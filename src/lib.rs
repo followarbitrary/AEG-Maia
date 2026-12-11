@@ -4,6 +4,7 @@ pub mod config;
 pub mod event;
 pub mod memory;
 pub mod module;
+pub mod net;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod process;
@@ -15,6 +16,12 @@ use std::path::Path;
 pub fn check(path: impl AsRef<Path>, registry: &Registry) -> Result<Config, String> {
     let config = Config::load(path)?;
     registry.validate(&config)?;
+    #[cfg(target_os = "linux")]
+    memory::SharedMemory::validate_layout(
+        config.memory.shared_bytes,
+        &registry.shared_plan(&config)?,
+    )
+    .map_err(|error| format!("shared memory layout: {error}"))?;
     Ok(config)
 }
 

@@ -488,15 +488,39 @@ mod tests {
     }
 
     fn assert_pipe_eof(reader: &OwnedFd) {
-        let mut byte = 0_u8;
-        // SAFETY: byte is valid writable storage.
-        let count = unsafe { libc::read(reader.as_raw_fd(), ptr::from_mut(&mut byte).cast(), 1) };
-        assert_eq!(
-            count,
-            0,
-            "a passed pipe writer leaked: {}",
-            io::Error::last_os_error()
-        );
+        // Parallel direct-fork tests can transiently inherit this writer before
+        // it is dropped locally. Their bounded children must exit before EOF;
+        // a real leaked writer in this process never reaches EOF and still fails.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let mut byte = 0_u8;
+            // SAFETY: byte is valid writable storage and reader remains owned.
+            let count =
+                unsafe { libc::read(reader.as_raw_fd(), ptr::from_mut(&mut byte).cast(), 1) };
+            if count == 0 {
+                return;
+            }
+            let error = io::Error::last_os_error();
+            assert!(
+                count == -1
+                    && (error.kind() == io::ErrorKind::WouldBlock
+                        || error.kind() == io::ErrorKind::Interrupted),
+                "unexpected pipe read: {count}, {error}"
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a passed pipe writer leaked: {error}"
+            );
+            let mut pollfd = libc::pollfd {
+                fd: reader.as_raw_fd(),
+                events: libc::POLLIN | libc::POLLHUP,
+                revents: 0,
+            };
+            // SAFETY: pollfd points to a live descriptor; timeout bounds the wait.
+            unsafe {
+                libc::poll(&mut pollfd, 1, 10);
+            }
+        }
     }
 
     #[test]

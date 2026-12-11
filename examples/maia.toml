@@ -10,6 +10,8 @@
 
 [process]
 workers = 2
+# Compatibility template for modules.echo only, NOT a core listener source.
+# Modules declare ListenerSpec metadata; master creates sockets and worker core accepts.
 listen = ["127.0.0.1:8080"]
 pid_file = "aeg-maia.pid"
 startup_timeout_ms = 5000
@@ -32,10 +34,20 @@ shared_bytes = 1048576
 
 # Binary-only demonstration protocol: send a newline-terminated request, e.g.
 # `printf 'ping\n' | nc 127.0.0.1 8080`. Replies include generation, slot, pid,
-# the monotonically increasing cross-generation shared counter, and the request.
+# the cross-generation shared counter, module/listener, module_shared, and request.
+# module_shared counts responses in 8 business bytes under a robust shared lock;
+# zero means the optional try-lock statistic was skipped (e.g. lock contention).
+# The module receives AcceptedConnection callbacks, never listeners or raw fds.
 # All socket I/O is nonblocking with bounded input/output and per-tick work.
 [modules.echo]
+# Optional override; [] disables this instance. Omitted primary echo uses process.listen.
+# listen = ["127.0.0.1:8080"]
 max_connections = 1024
 max_line_bytes = 16384
 # Optional worker-only startup delay (0..60000 ms) for startup/rollback demonstrations.
 startup_delay_ms = 0
+
+# Same demo implementation registered a second time to demonstrate core routing.
+# This instance defaults to no listeners. No socket is created by the module.
+[modules.echo_secondary]
+listen = [] # e.g. ["127.0.0.1:8081"]

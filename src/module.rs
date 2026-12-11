@@ -3,20 +3,27 @@
 //! # Direct-fork safety contract
 //!
 //! Module objects are constructed and registered in the single-threaded master,
-//! then inherited by direct `fork`. Constructors, `name`, registration, and
-//! `validate` are master-side operations: they MUST NOT create threads, initialize
-//! threaded runtimes, or leave any lock held across fork. Validation must not
-//! create runtime resources or mutate live worker state. Names must remain stable
-//! after registration. Create threads, connection state, and other worker-local
-//! runtime resources only in `start`, after fork. Never reuse master-held locks or
-//! thread-owned resources in a child. Modules are responsible for honoring this
-//! contract; `Send + Sync` alone does not make an object fork-safe.
+//! then inherited by direct `fork`. Constructors, `name`, registration,
+//! `validate`, `listeners`, and `shared_regions` are pure/inert master-side
+//! operations: they MUST NOT create threads or sockets, initialize threaded
+//! runtimes, or leave any lock held across fork. Validation and requirement
+//! planning must not acquire runtime resources or mutate live worker state.
+//! Names and declarations must remain stable for a given configuration.
+//!
+//! Create business state and other worker-local resources only in `start`, after
+//! fork. Modules must not bind or connect sockets: business connections arrive
+//! only through `on_connection` after the worker core accepts them. Never reuse
+//! master-held locks or thread-owned resources in a child. Private module state
+//! and `WorkerContext` must never be placed in shared-memory mappings. Modules
+//! are responsible for honoring this contract; `Send + Sync` alone does not make
+//! an object fork-safe.
 
 use crate::config::Config;
 use crate::event::EventBus;
+use crate::memory::RegionSpec;
+use crate::net::{AcceptedConnection, ListenerBinding, ListenerSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -39,10 +46,9 @@ pub trait PeerDirectory: Send + Sync {
 
 /// Resources created for a worker after fork.
 ///
-/// Listener sockets are inherited from the master. Modules, not the core, accept
-/// business connections. A module must check `accepting` before accepting: it is
-/// false before activation and becomes false again when graceful draining starts.
-/// Existing connections should continue draining after that transition.
+/// Listener sockets are owned by the core, not exposed to modules. The worker
+/// core dispatches accepted connections to `Module::on_connection`. Module state
+/// and this context are process-private and must never be stored in shared mmap.
 pub struct WorkerContext {
     pub slot: usize,
     pub generation: u64,
@@ -50,7 +56,9 @@ pub struct WorkerContext {
     pub events: Arc<EventBus>,
     pub pool: crate::memory::BufferPool,
     pub shared: Arc<crate::memory::SharedMemory>,
-    pub listeners: Vec<TcpListener>,
+    /// Read-only lifecycle observation for modules, not permission to call accept.
+    /// The core sets this false before activation and when draining starts;
+    /// modules must not change it and should continue draining existing work.
     pub accepting: AtomicBool,
     pub peers: Arc<dyn PeerDirectory>,
 }
@@ -65,12 +73,36 @@ pub trait Module: Send + Sync {
         Ok(())
     }
 
-    /// Allocate runtime resources here, in the worker after fork.
+    /// Declare listeners in the master without creating sockets or other resources.
+    /// Names are module-local; the registry validates names and address ownership.
+    fn listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
+        Ok(vec![])
+    }
+
+    /// Declare shared data regions in the master without acquiring resources.
+    /// Names are module-local; the registry adds the `module::` namespace prefix.
+    fn shared_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
+        Ok(vec![])
+    }
+
+    /// Create private business state in the worker after fork, never bind/connect.
     fn start(&self, _ctx: &WorkerContext) -> Result<(), String> {
         Ok(())
     }
 
-    /// Perform bounded/nonblocking work; honor `ctx.accepting` for new connections.
+    /// Receive a nonblocking connection accepted by the worker core.
+    /// `listener` is the module-local name from `ListenerSpec`. Retain unfinished
+    /// I/O only in private worker state, never in a shared-memory region.
+    fn on_connection(
+        &self,
+        _listener: &str,
+        _connection: AcceptedConnection,
+        _ctx: &WorkerContext,
+    ) -> Result<(), String> {
+        Err("module has no connection handler".into())
+    }
+
+    /// Perform bounded/nonblocking business work; never create or accept sockets.
     fn tick(&self, _ctx: &WorkerContext) -> Result<(), String> {
         Ok(())
     }
@@ -97,12 +129,15 @@ impl Registry {
         Self::default()
     }
 
-    /// Register an inert module. Duplicate and empty names are rejected.
+    /// Register an inert module. Duplicate/empty names and `::` are rejected.
     /// This runs in the master and must obey the direct-fork safety contract.
     pub fn register(&mut self, module: Arc<dyn Module>) -> Result<(), String> {
         let name = module.name();
         if name.is_empty() {
             return Err("module name must not be empty".into());
+        }
+        if name.contains("::") {
+            return Err("module name must not contain ::".into());
         }
         if self.modules.iter().any(|existing| existing.name() == name) {
             return Err(format!("duplicate module name {name:?}"));
@@ -125,7 +160,112 @@ impl Registry {
                 .validate(config.modules.get(module.name()))
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
         }
+        self.listener_plan(config)?;
+        self.shared_plan(config)?;
         Ok(())
+    }
+
+    /// Validate declarative listener ownership without creating any sockets.
+    /// Bindings preserve module registration order and per-module declaration order.
+    pub fn listener_plan(&self, config: &Config) -> Result<Vec<ListenerBinding>, String> {
+        let mut plan = Vec::new();
+        let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
+        for module in &self.modules {
+            let mut names = BTreeSet::new();
+            let specs = module
+                .listeners(config)
+                .map_err(|error| format!("module {:?} listeners: {error}", module.name()))?;
+            for spec in specs {
+                if spec.name.is_empty() || spec.name.contains("::") {
+                    return Err(format!(
+                        "module {:?}: listener name {:?} must be nonempty and must not contain ::",
+                        module.name(),
+                        spec.name
+                    ));
+                }
+                if !names.insert(spec.name.clone()) {
+                    return Err(format!(
+                        "module {:?}: duplicate listener name {:?}",
+                        module.name(),
+                        spec.name
+                    ));
+                }
+                if spec.address.port() == 0 {
+                    return Err(format!(
+                        "module {:?} listener {:?}: port must be greater than zero",
+                        module.name(),
+                        spec.name
+                    ));
+                }
+                if let Some(existing) = addresses.iter().find(|existing| {
+                    existing.port() == spec.address.port()
+                        && existing.is_ipv4() == spec.address.is_ipv4()
+                        && (existing.ip() == spec.address.ip()
+                            || existing.ip().is_unspecified()
+                            || spec.address.ip().is_unspecified())
+                }) {
+                    return Err(format!(
+                        "module {:?} listener {:?}: conflicting listener address {} (already requested {}); shared-port routing is unsupported",
+                        module.name(),
+                        spec.name,
+                        spec.address,
+                        existing
+                    ));
+                }
+                addresses.push(spec.address);
+                plan.push(ListenerBinding {
+                    module: module.name().to_owned(),
+                    name: spec.name,
+                    address: spec.address,
+                });
+            }
+        }
+        Ok(plan)
+    }
+
+    /// Validate shared region declarations and qualify each local name as `module::name`.
+    /// This is pure planning: allocation and capacity validation belong to SharedMemory.
+    pub fn shared_plan(&self, config: &Config) -> Result<Vec<RegionSpec>, String> {
+        let mut plan = Vec::new();
+        let mut global_names = BTreeSet::new();
+        for module in &self.modules {
+            let mut names = BTreeSet::new();
+            let specs = module
+                .shared_regions(config)
+                .map_err(|error| format!("module {:?} shared regions: {error}", module.name()))?;
+            for spec in specs {
+                if spec.name.is_empty() || spec.name.contains("::") {
+                    return Err(format!(
+                        "module {:?}: shared region name {:?} must be nonempty and must not contain ::",
+                        module.name(),
+                        spec.name
+                    ));
+                }
+                if !names.insert(spec.name.clone()) {
+                    return Err(format!(
+                        "module {:?}: duplicate shared region name {:?}",
+                        module.name(),
+                        spec.name
+                    ));
+                }
+                if spec.bytes == 0 {
+                    return Err(format!(
+                        "module {:?} shared region {:?}: bytes must be greater than zero",
+                        module.name(),
+                        spec.name
+                    ));
+                }
+                let name = format!("{}::{}", module.name(), spec.name);
+                if !global_names.insert(name.clone()) {
+                    return Err(format!("duplicate shared region name {name:?}"));
+                }
+                plan.push(RegionSpec {
+                    name,
+                    bytes: spec.bytes,
+                });
+            }
+        }
+        Ok(plan)
     }
 
     pub fn modules(&self) -> &[Arc<dyn Module>] {
@@ -157,6 +297,12 @@ mod tests {
                 .contains("duplicate")
         );
         assert!(registry.register(Arc::new(Named(""))).is_err());
+        assert!(
+            registry
+                .register(Arc::new(Named("parent::child")))
+                .unwrap_err()
+                .contains("must not contain ::")
+        );
         let names: Vec<_> = registry
             .modules()
             .iter()
@@ -257,6 +403,292 @@ mod tests {
         };
         let encoded = serde_json::to_string(&peer).unwrap();
         assert_eq!(serde_json::from_str::<PeerInfo>(&encoded).unwrap(), peer);
+    }
+
+    struct Requirements {
+        name: &'static str,
+        listeners: Vec<ListenerSpec>,
+        regions: Vec<RegionSpec>,
+    }
+
+    impl Module for Requirements {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
+            Ok(self.listeners.clone())
+        }
+
+        fn shared_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
+            Ok(self.regions.clone())
+        }
+    }
+
+    fn listener(name: &str, address: &str) -> ListenerSpec {
+        ListenerSpec {
+            name: name.into(),
+            address: address.parse().unwrap(),
+        }
+    }
+
+    fn region(name: &str, bytes: usize) -> RegionSpec {
+        RegionSpec {
+            name: name.into(),
+            bytes,
+        }
+    }
+
+    fn requirements_registry(listeners: Vec<ListenerSpec>, regions: Vec<RegionSpec>) -> Registry {
+        let mut registry = Registry::new();
+        registry
+            .register(Arc::new(Requirements {
+                name: "demo",
+                listeners,
+                regions,
+            }))
+            .unwrap();
+        registry
+    }
+
+    #[test]
+    fn default_module_declares_no_network_or_shared_regions() {
+        let config = Config::default();
+        let module = Named("background");
+        assert!(module.listeners(&config).unwrap().is_empty());
+        assert!(module.shared_regions(&config).unwrap().is_empty());
+        let mut registry = Registry::new();
+        registry.register(Arc::new(module)).unwrap();
+        assert!(registry.listener_plan(&config).unwrap().is_empty());
+        assert!(registry.shared_plan(&config).unwrap().is_empty());
+        registry.validate(&config).unwrap();
+    }
+
+    #[test]
+    fn listener_plan_preserves_module_and_local_names_in_registration_order() {
+        let mut registry = Registry::new();
+        registry
+            .register(Arc::new(Requirements {
+                name: "second",
+                listeners: vec![
+                    listener("http", "127.0.0.1:18080"),
+                    listener("metrics", "0.0.0.0:19090"),
+                ],
+                regions: vec![],
+            }))
+            .unwrap();
+        registry
+            .register(Arc::new(Requirements {
+                name: "first",
+                listeners: vec![listener("http", "[::1]:28080")],
+                regions: vec![],
+            }))
+            .unwrap();
+        assert_eq!(
+            registry.listener_plan(&Config::default()).unwrap(),
+            vec![
+                ListenerBinding {
+                    module: "second".into(),
+                    name: "http".into(),
+                    address: "127.0.0.1:18080".parse().unwrap()
+                },
+                ListenerBinding {
+                    module: "second".into(),
+                    name: "metrics".into(),
+                    address: "0.0.0.0:19090".parse().unwrap()
+                },
+                ListenerBinding {
+                    module: "first".into(),
+                    name: "http".into(),
+                    address: "[::1]:28080".parse().unwrap()
+                },
+            ]
+        );
+        registry.validate(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn listener_plan_rejects_invalid_names_zero_ports_and_local_duplicates() {
+        let cases = [
+            (vec![listener("", "127.0.0.1:18080")], "nonempty"),
+            (
+                vec![listener("web::http", "127.0.0.1:18080")],
+                "must not contain ::",
+            ),
+            (vec![listener("http", "127.0.0.1:0")], "port"),
+            (
+                vec![
+                    listener("http", "127.0.0.1:18080"),
+                    listener("http", "127.0.0.1:18081"),
+                ],
+                "duplicate listener name",
+            ),
+            (
+                vec![
+                    listener("http", "127.0.0.1:18080"),
+                    listener("other", "127.0.0.1:18080"),
+                ],
+                "conflicting listener address",
+            ),
+        ];
+        for (listeners, expected) in cases {
+            let registry = requirements_registry(listeners, vec![]);
+            let error = registry.listener_plan(&Config::default()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                registry
+                    .validate(&Config::default())
+                    .unwrap_err()
+                    .contains(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn listener_address_cannot_be_shared_across_modules() {
+        let mut registry = requirements_registry(vec![listener("http", "127.0.0.1:18080")], vec![]);
+        registry
+            .register(Arc::new(Requirements {
+                name: "another",
+                listeners: vec![listener("other", "127.0.0.1:18080")],
+                regions: vec![],
+            }))
+            .unwrap();
+        let error = registry.listener_plan(&Config::default()).unwrap_err();
+        assert!(error.contains("conflicting listener address"));
+        assert!(error.contains("another"));
+        assert!(registry.validate(&Config::default()).is_err());
+    }
+
+    #[test]
+    fn wildcard_listener_conflicts_with_concrete_address_in_either_order() {
+        for (wildcard, concrete) in [
+            ("0.0.0.0:18080", "127.0.0.1:18080"),
+            ("[::]:18080", "[::1]:18080"),
+        ] {
+            for addresses in [[wildcard, concrete], [concrete, wildcard]] {
+                let mut registry =
+                    requirements_registry(vec![listener("http", addresses[0])], vec![]);
+                registry
+                    .register(Arc::new(Requirements {
+                        name: "another",
+                        listeners: vec![listener("http", addresses[1])],
+                        regions: vec![],
+                    }))
+                    .unwrap();
+                assert!(
+                    registry
+                        .validate(&Config::default())
+                        .unwrap_err()
+                        .contains("conflicting listener address")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn listener_ip_families_and_disjoint_concrete_ips_are_independent() {
+        // The master uses IPV6_V6ONLY, so IPv6 wildcard does not own IPv4 ports.
+        let registry = requirements_registry(
+            vec![
+                listener("ipv4", "0.0.0.0:18080"),
+                listener("ipv6", "[::]:18080"),
+                listener("loopback", "127.0.0.1:18081"),
+                listener("other", "127.0.0.2:18081"),
+            ],
+            vec![],
+        );
+        assert_eq!(registry.listener_plan(&Config::default()).unwrap().len(), 4);
+        registry.validate(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn listener_planning_does_not_bind_or_probe_sockets() {
+        // An already-bound address is valid as a declaration: planning/check must
+        // not attempt to bind it. Binding remains a separate master operation.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry = requirements_registry(
+            vec![ListenerSpec {
+                name: "http".into(),
+                address: occupied.local_addr().unwrap(),
+            }],
+            vec![],
+        );
+        registry.validate(&Config::default()).unwrap();
+        assert_eq!(
+            registry.listener_plan(&Config::default()).unwrap()[0].address,
+            occupied.local_addr().unwrap()
+        );
+    }
+
+    #[test]
+    fn shared_plan_namespaces_regions_and_preserves_order() {
+        let mut registry =
+            requirements_registry(vec![], vec![region("stats", 8), region("cache", 64)]);
+        registry
+            .register(Arc::new(Requirements {
+                name: "another",
+                listeners: vec![],
+                regions: vec![region("stats", 16)],
+            }))
+            .unwrap();
+        let plan = registry.shared_plan(&Config::default()).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                region("demo::stats", 8),
+                region("demo::cache", 64),
+                region("another::stats", 16)
+            ]
+        );
+        registry.validate(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn shared_plan_rejects_invalid_local_names_sizes_and_duplicates() {
+        let cases = [
+            (vec![region("", 8)], "nonempty"),
+            (vec![region("demo::stats", 8)], "must not contain ::"),
+            (vec![region("stats", 0)], "bytes"),
+            (
+                vec![region("stats", 8), region("stats", 16)],
+                "duplicate shared region name",
+            ),
+        ];
+        for (regions, expected) in cases {
+            let registry = requirements_registry(vec![], regions);
+            let error = registry.shared_plan(&Config::default()).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(
+                registry
+                    .validate(&Config::default())
+                    .unwrap_err()
+                    .contains(expected)
+            );
+        }
+    }
+
+    struct FailingRequirements;
+    impl Module for FailingRequirements {
+        fn name(&self) -> &str {
+            "failing"
+        }
+        fn listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
+            Err("invalid listener settings".into())
+        }
+        fn shared_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
+            Err("invalid region settings".into())
+        }
+    }
+
+    #[test]
+    fn requirement_errors_include_module_and_original_reason() {
+        let mut registry = Registry::new();
+        registry.register(Arc::new(FailingRequirements)).unwrap();
+        let error = registry.listener_plan(&Config::default()).unwrap_err();
+        assert!(error.contains("failing") && error.contains("invalid listener settings"));
+        let error = registry.shared_plan(&Config::default()).unwrap_err();
+        assert!(error.contains("failing") && error.contains("invalid region settings"));
     }
 
     #[test]

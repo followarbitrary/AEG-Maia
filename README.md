@@ -28,7 +28,8 @@ cargo build --release
 - [配置](src/config.rs)：严格 TOML、默认值和校验；拒绝未知字段/模块名。
 - [模块](src/module.rs)：显式注册表、生命周期、WorkerContext、PeerDirectory。
 - [事件](src/event.rs)：worker 内同步总线；快照发布、回调不持锁，可重入。
-- [内存](src/memory.rs)：worker 私有可回收池、master 管理的共享原子映射。
+- [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
+- [监听接口](src/net.rs)和[worker acceptor](src/process/acceptor.rs)：监听需求、统一accept与连接回调。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
 - [主程序](src/main.rs)：参数解析、演示业务模块和库的组装。
@@ -38,13 +39,23 @@ master 是**单线程**，只做配置、监听资源、进程表与生命周期
 ### 模块生命周期
 
 ```text
-master: register -> validate
-worker: start -> Ready -> Activate -> tick -> quiesce -> is_drained -> stop
+master: register -> validate -> listener_plan/shared_plan -> 创建socket/共享映射
+worker: start -> Ready -> Activate(注册epoll)
+        -> epoll监听事件 -> Accept Mutex -> accept -> 释放锁 -> on_connection
+        -> tick(存量业务) -> QUIT(移除监听事件) -> quiesce -> is_drained -> stop
 ```
 
-模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询和 master 侧 validate 必须不创建运行资源、后台线程，不得带着已持有的锁跨 fork。线程、连接和 worker 事件订阅在 start 内创建；stop 必须释放资源并 join 模块线程。worker 回调应有界、非阻塞；慢回调会阻塞该 worker 的控制处理。核心约每10ms调用 tick，演示业务采用非阻塞轮询，**不是生产级高吞吐网络框架**。
+模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理；已接管连接的业务协议仍由模块处理，演示模块在tick中进行有界非阻塞IO，不声称所有业务连接读写已经自动接入epoll。
 
-核心把继承的 listener 和 accepting 标志交给模块；模块必须仅在 accepting=true 时接收新业务，quiesce 后只处理存量。多个模块对监听 fd 的分工、业务排空判定属于模块责任。默认所有已注册模块均参与生命周期；modules 配置表提供模块参数，不是动态插件系统。
+### 监听资源归属
+
+模块通过 `listeners(&Config) -> Vec<ListenerSpec>` 申报名称和地址，Registry生成带模块归属的ListenerBinding计划；master唯一负责socket/bind/listen并复用不变地址。不同模块或同模块重复绑定同一地址，以及同端口/同IP族的wildcard重叠，check即拒绝，不偷偷加入共享端口分流。IPv6监听设置v6only，IPv4/IPv6分开。
+
+worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移除监听事件，再调用quiesce，陈旧就绪事件也不再accept。Accept Mutex跨worker和跨代共享，仅覆盖每次最多16条accept的有界批次，**业务回调前释放**，也不在锁内进行日志IO；accept遇到fd/内存资源压力时，当前worker对应监听暂停epoll 100ms后重试，避免LT忙转。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管已设为非阻塞的连接；业务没有监听fd、bind/connect/accept或底层socket提取API。单连接回调拒绝只记日志/关闭连接，不视为整个worker失败。
+
+WorkerContext、事件总线、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
+
+当前统一网络接口覆盖TCP监听和接收连接；主动外连、UDP、Unix socket等尚未扩展，不应由业务自行创建来绕过资源所有权。示例里的process.listen仅作为主echo模块的兼容需求模板，core不直接读取它来绑定；允许空列表。各模块可使用自己的modules.<name>.listen。
 
 ## 配置与换代
 
@@ -70,7 +81,7 @@ SIGHUP
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
 - 排空超时后 SIGTERM；从 SIGTERM 起等 kill_timeout_ms 后 SIGKILL。
 - 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 对最老的必要数量排空代发送 SIGKILL，**waitpid 确认退出后**才继续建立新代。强制策略可能丢连接。
-- 监听地址可增删；移除地址等最后相关旧 worker 退出后释放。shared_bytes 和 pid_file 不允许热变更，需完整重启 master。
+- 监听地址可增删；旧worker在QUIT时移除epoll并关闭监听fd，master收到Quiesced确认后释放不再使用的监听socket，不等待存量连接排空，避免已删除端口保持LISTEN却无人accept。shared_bytes、共享区域名称/大小/顺序和 pid_file 不允许热变更，需完整重启 master。每代保留独立的监听归属计划，因此路由变更不改变旧连接所属模块。
 - Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux PDEATHSIG 防止 master 意外死亡后遗留 worker。
 
@@ -91,7 +102,7 @@ SIGHUP
 
 master-worker 使用非阻塞 Unix `SOCK_SEQPACKET` socketpair + epoll。帧为 serde JSON 数据体（外部配置为 TOML），单包最大256KiB，模块配置中的浮点数要求有限值（拒绝 nan/inf，避免JSON快照失真）。SCM_RIGHTS 是 sendmsg 辅助数据，不是信号。
 
-worker2 继承现存进程表的通信端；master 将 worker2 的通信端通过 SCM_RIGHTS 发给已存在的 worker1。每个 worker 只读自己的接收端，对其他 worker 只写其 channel；没有额外的两两 socketpair 网格，但每个进程仍持有其他 worker 的通信端。退出/补拉通知带 incarnation，避免 slot 复用后的旧通知误删新 channel。核心只管理通信 fd 和监听 fd，业务连接由 worker 模块创建。
+worker2 继承现存进程表的通信端；master 将 worker2 的通信端通过 SCM_RIGHTS 发给已存在的 worker1。每个 worker 只读自己的接收端，对其他 worker 只写其 channel；没有额外的两两 socketpair 网格，但每个进程仍持有其他 worker 的通信端。退出/补拉通知带 incarnation，避免 slot 复用后的旧通知误删新 channel。核心管理通信fd和监听fd；连接fd由worker core通过accept取得，再交给模块，业务不直接调用socket创建接口。
 
 PeerDirectory 提供进程表快照。业务数据通过共享内存交换，不提供复用控制 socket 的业务数据发送接口，防止业务流量饿死 QUIT/Activate。控制帧出站遇到 WouldBlock 或 SCM_RIGHTS 在途 fd 限额时排队重试，不静默丢弃；待发送 fd 只记录 slot/incarnation，发送时借用存活表项，不为每条拓扑通知预先 dup fd。
 
@@ -105,7 +116,13 @@ BufferPool 在 fork 后创建，不在 master 建带锁缓存。2次幂分桶，
 
 ### 跨代共享区
 
-master 在首次 fork 前创建 MAP_SHARED|MAP_ANONYMOUS 映射，所有代和补拉进程继承同一映射。SharedMemory 提供 SeqCst AtomicU64 槽的 load/store/fetch_add；槽0约定留给示例计数器，业务使用1..len。只有原子槽，不暴露可变切片或跨进程 Rust 指针，不依赖可能因 SIGKILL 永久锁住的自旋锁。
+master在首次fork前创建MAP_SHARED|MAP_ANONYMOUS映射，所有代/补拉进程继承同一映射。共享区只含同步原语、原子和模块定义的业务字节，不放worker ctx、连接、Rust容器/指针或普通Rust Mutex。名称/偏移元数据也保存在进程私有句柄中。
+
+模块通过shared_regions声明RegionSpec{name,bytes}，Registry加上module::命名空间。总shared_bytes包括Accept Mutex、每区锁/业务字节、对齐及剩余AtomicU64槽；至少保留计数槽0。原子API提供SeqCst load/store/fetch_add，不能越过原子槽访问区域数据。
+
+每业务区独立采用PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST：try_region在竞争时返回None；guard仅通过HRTB闭包with_bytes访问业务字节，借用不能逃逸闭包（不提供Deref或切片getter），避免robust持有线程死亡与泄漏guard组合产生安全Rust别名。业务schema/版本/编码由模块实现。持有者死亡后新guard的owner_died=true，模块修复或清零后必须make_consistent；不修复就释放会使该区域ENOTRECOVERABLE，核心不会擅自修复业务数据。每锁额外的共享原子终态标记保证poison后稳定报错，也规避部分glibc在重复trylock时返回Busy的缺陷。guard绑定获取线程，不能Send/Sync。pthread ownerdeath只覆盖未解锁的持锁线程实际死亡；Rust panic若先展开并正常解锁，不自动报告EOWNERDEAD，也不回滚半写数据。模块需自行用版本/提交标志保证业务一致性，锁不是事务。Accept Mutex不保护业务数据，因此owner死亡时core可直接恢复其一致性。
+
+master自己不获取这些锁。禁止持有guard的进程再fork，不能把master中的锁/guard带进子进程；但**其他worker持锁时master照常可以fork**，新worker继承同一同步对象。完整重启master重建映射；跨reload保持固定区域布局，防止新旧代以不同偏移解释业务数据。
 
 **当前不是通用消息队列或跨进程堆。** 多槽消息布局、通知、容量/满队列策略和崩溃一致性需要你按业务确定，模块可在这层基础上扩展。原子槽安全不代表多字段更新是事务；进程可能在两次 store 间崩溃。仅支持有64位原子的Linux目标。完整重启master会重建共享区，不持久化数据。
 
@@ -114,12 +131,13 @@ master 在首次 fork 前创建 MAP_SHARED|MAP_ANONYMOUS 映射，所有代和�
 ```sh
 cargo fmt --all -- --check
 cargo test --all-targets
+cargo test --doc
 cargo clippy --all-targets -- -D warnings
 ```
 
-本次验证：Linux容器 Rust 1.100.1，43项库测试 + 2项命令测试 + 11项真实进程集成测试全部通过，release构建成功；Windows Rust 1.97.1，30项库测试 + 2项命令测试全部通过。Windows本机及Linux交叉目标均通过 Clippy -D warnings，格式检查通过。
+本轮验证：Linux容器Rust 1.100.1 / Debian glibc 2.41，67项库测试 + 3项命令/演示测试 + 16项真实进程集成测试 + 2项借用逃逸compile-fail文档测试全部通过；release构建及release二进制check成功。Windows Rust 1.97.1，43项库测试 + 3项命令/演示测试 + 2项compile-fail文档测试全部通过。格式检查、Windows本机及Linux交叉目标Clippy -D warnings均通过。
 
-Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动。Windows不假装执行Linux运行时测试。
+Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。Windows不假装执行Linux运行时测试。
 
 ## 尚未扩展
 

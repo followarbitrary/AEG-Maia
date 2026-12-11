@@ -22,7 +22,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessConfig {
     pub workers: usize,
-    /// Numeric socket addresses; names are deliberately not resolved at startup.
+    /// Compatibility defaults consumed by the demo module when declaring listeners.
+    /// The core binds only module-registered ListenerSpec addresses; [] is allowed.
     pub listen: Vec<String>,
     pub pid_file: PathBuf,
     pub startup_timeout_ms: u64,
@@ -137,9 +138,6 @@ impl Config {
         let process = &self.process;
         if !(1..=256).contains(&process.workers) {
             return Err("process.workers must be between 1 and 256".into());
-        }
-        if process.listen.is_empty() {
-            return Err("process.listen must contain at least one socket address".into());
         }
         let mut addresses = BTreeSet::new();
         for address in &process.listen {
@@ -347,8 +345,10 @@ mod tests {
 
     #[test]
     fn invalid_listeners_and_pid_paths_are_rejected() {
+        let mut no_network = Config::default();
+        no_network.process.listen.clear();
+        no_network.validate().unwrap();
         for listen in [
-            vec![],
             vec!["localhost:8080".into()],
             vec!["127.0.0.1".into()],
             vec!["127.0.0.1:0".into()],

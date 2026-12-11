@@ -1,15 +1,16 @@
-//! Process-local reusable buffers and a minimal, fork-inherited atomic mapping.
+//! Process-local buffer pools and fork-inherited, robustly locked shared bytes.
 //!
 //! Create each [`BufferPool`] **after** forking its worker: its ordinary Rust
 //! mutex is process-local, not an interprocess synchronization primitive. The
 //! pool starts no threads; workers call [`BufferPool::reclaim_idle`] on ticks.
 //!
-//! Create [`SharedMemory`] once in the single-threaded Linux master, before
-//! forking either generation of workers. The mapping contains only native
-//! `AtomicU64` slots, never Rust pointers, containers, or process-local locks.
-//! Slot zero is reserved by convention for the demonstration counter. This is
-//! an atomic shared region, **not** a transactional mailbox or reliable queue:
-//! modules must define their own multi-slot consistency and crash protocol.
+//! Create [`SharedMemory`] once in a single-threaded Linux master, before worker
+//! generations fork. Its mapping holds only process-shared robust pthread
+//! mutexes, named business bytes and native atomic slots. All Rust
+//! metadata (including region names and offsets) remains process-private.
+//! Never fork a process while it or its other threads hold a guard. Locks held
+//! in other worker processes do not prevent master-side fork. Modules must
+//! repair owner-dead business state explicitly; this is not a reliable queue.
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -174,61 +175,245 @@ impl Drop for PooledBuffer {
     }
 }
 
+/// A named, independently locked byte region in a shared mapping.
+/// Names and layout metadata stay process-private and are inherited on fork.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegionSpec {
+    pub name: String,
+    pub bytes: usize,
+}
+
 #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
 mod shared {
+    use super::RegionSpec;
     use std::io;
-    use std::mem::size_of;
+    use std::marker::PhantomData;
+    use std::mem::{MaybeUninit, align_of, size_of};
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    /// An anonymous shared mapping inherited across direct Linux `fork`.
-    ///
-    /// `create(bytes)` maps exactly that byte budget; `len()` is the number of
-    /// whole `AtomicU64` slots. Any trailing partial slot is unused. All slots
-    /// start at zero; slot zero is reserved by convention for the counter.
-    ///
-    /// Individual operations are sequentially consistent and cannot tear.
-    /// There is no lock, owner PID, or in-progress writer state: a worker death
-    /// cannot wedge another worker. A killed operation may or may not have
-    /// taken effect, and there is no multi-slot transaction, durability,
-    /// delivery guarantee, or way to infer whether a dead worker committed.
-    /// Application protocols must account for that uncertainty explicitly.
-    ///
-    /// This object exposes no mutable slices or arbitrary Rust objects. Keep
-    /// it in an `Arc` for threads. Parent/child mappings have independent
-    /// lifetimes: dropping one unmaps only that process's view. New and old
-    /// workers must inherit the same master mapping; recreating the mapping
-    /// would create unrelated storage. Its size cannot be changed in place.
-    #[derive(Debug)]
-    pub struct SharedMemory {
-        slots: NonNull<AtomicU64>,
-        mapped_bytes: usize,
-        slot_count: usize,
+    // Only a native shared lock and terminal synchronization state are mapped.
+    // No Rust owner, Arc counter, name, pointer or business schema lives here.
+    #[repr(C)]
+    struct SharedMutex {
+        raw: libc::pthread_mutex_t,
+        poisoned: AtomicBool,
     }
 
-    // SAFETY: mmap is page aligned; every slot is initialized before Self is
-    // published. The address and bounds never change. Only native lock-free
-    // AtomicU64 operations access these slots (target_has_atomic = "64"); no
-    // non-atomic aliases or process-local synchronization state exist. Linux
-    // MAP_SHARED preserves cache-coherent atomic access across inherited
-    // mappings. Moving Self transfers mapping ownership, not slot contents.
-    unsafe impl Send for SharedMemory {}
-    // SAFETY: shared references expose only atomic operations. Drop requires
-    // exclusive ownership, so safe references/Arc users cannot race munmap.
-    // A different process's munmap does not invalidate this process's view.
-    unsafe impl Sync for SharedMemory {}
+    #[derive(Debug)]
+    struct RegionLayout {
+        mutex: usize,
+        data: usize,
+        bytes: usize,
+    }
+
+    #[derive(Debug)]
+    struct Layout {
+        accept: usize,
+        regions: Vec<RegionLayout>,
+        atomics: usize,
+        slots: usize,
+    }
+
+    fn invalid(message: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, message)
+    }
+
+    fn align_up(offset: usize, alignment: usize) -> io::Result<usize> {
+        offset
+            .checked_add(alignment - 1)
+            .map(|value| value & !(alignment - 1))
+            .ok_or_else(|| invalid("shared memory alignment overflow"))
+    }
+
+    fn reserve(cursor: &mut usize, bytes: usize, alignment: usize) -> io::Result<usize> {
+        let start = align_up(*cursor, alignment)?;
+        *cursor = start
+            .checked_add(bytes)
+            .ok_or_else(|| invalid("shared memory layout overflow"))?;
+        Ok(start)
+    }
+
+    impl Layout {
+        fn new(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
+            if bytes == 0 || bytes > isize::MAX as usize {
+                return Err(invalid("shared memory capacity must be 1..=isize::MAX"));
+            }
+            let mut cursor = 0;
+            let accept = reserve(
+                &mut cursor,
+                size_of::<SharedMutex>(),
+                align_of::<SharedMutex>(),
+            )?;
+            let mut layouts = Vec::new();
+            layouts
+                .try_reserve_exact(regions.len())
+                .map_err(io::Error::other)?;
+            for (index, region) in regions.iter().enumerate() {
+                if region.name.is_empty() || region.bytes == 0 {
+                    return Err(invalid(
+                        "shared regions require a nonempty name and positive bytes",
+                    ));
+                }
+                if regions[..index]
+                    .iter()
+                    .any(|prior| prior.name == region.name)
+                {
+                    return Err(invalid("duplicate shared region name"));
+                }
+                let mutex = reserve(
+                    &mut cursor,
+                    size_of::<SharedMutex>(),
+                    align_of::<SharedMutex>(),
+                )?;
+                let data = reserve(&mut cursor, region.bytes, 1)?;
+                if cursor > bytes {
+                    return Err(invalid("shared region plan exceeds total capacity"));
+                }
+                layouts.push(RegionLayout {
+                    mutex,
+                    data,
+                    bytes: region.bytes,
+                });
+            }
+            let atomics = align_up(cursor, align_of::<AtomicU64>())?;
+            let minimum = atomics
+                .checked_add(size_of::<AtomicU64>())
+                .ok_or_else(|| invalid("shared atomic area overflow"))?;
+            if minimum > bytes {
+                return Err(invalid(
+                    "shared memory must also fit its locks and counter slot",
+                ));
+            }
+            Ok(Self {
+                accept,
+                regions: layouts,
+                atomics,
+                slots: (bytes - atomics) / size_of::<AtomicU64>(),
+            })
+        }
+    }
+
+    /// A fixed-capacity anonymous Linux mapping inherited across direct fork.
+    ///
+    /// The requested bytes are the TOTAL budget: global accept mutex,
+    /// per-region mutexes and their atomic terminal-poison flags, region bytes,
+    /// padding, then remaining atomic slots. At least slot zero (counter) must
+    /// fit. Regions start zero-filled; len() counts only application AtomicU64
+    /// slots, not lock poison flags, bytes or named regions.
+    ///
+    /// Only byte storage, native atomics and process-shared robust pthread mutexes
+    /// inhabit the mapping. Names, Vecs, offsets and owner pointers live in this
+    /// process-private struct. Never put contexts, process tables, Arcs, application
+    /// pointers, ordinary Rust Mutexes, or other Rust-owned values in region bytes.
+    ///
+    /// Create once in a single-threaded master before forking worker generations.
+    /// **Never fork a process while that process holds an accept or region
+    /// guard**, including in any of its other threads; prevent those threads
+    /// acquiring guards during fork too. A lock held by a DIFFERENT worker
+    /// process does not prevent the master from forking a new generation. A child
+    /// of a multithreaded parent must obey the usual async-signal-safety rules
+    /// until exec. Every generation must
+    /// inherit this same mapping and immutable plan; recreating produces unrelated
+    /// storage. The last process-local Arc owner unmaps only this process's view,
+    /// and never destroys mutexes another process may still use. Each guard
+    /// strongly retains that private mapping owner: forgetting a guard deliberately
+    /// leaks its mapping rather than unmapping a mutex still linked into pthread
+    /// robust-list state. All Arc bookkeeping is process-private, not MAP_SHARED.
+    #[derive(Debug)]
+    pub struct SharedMemory {
+        inner: Arc<Mapping>,
+    }
+
+    // Every pointer, Vec, Arc counter and layout field is process-private.
+    // Only the allocation referenced by mapping is MAP_SHARED.
+    #[derive(Debug)]
+    struct Mapping {
+        mapping: NonNull<u8>,
+        mapped_bytes: usize,
+        layout: Layout,
+        region_specs: Vec<RegionSpec>,
+    }
+
+    // SAFETY: Layout checks all additions, alignment and bounds before mmap.
+    // Accept lock, each region lock/data interval and atomic area are
+    // pairwise disjoint. Page-aligned base is checked for both native alignments.
+    // Every slot/lock/poison flag is initialized before publication. AtomicU64
+    // references touch only their slots; AtomicBool references only their own
+    // disjoint lock fields. Bytes are borrowed only inside an HRTB closure under
+    // their nonrecursive robust lock. No byte reference escapes even a leaked
+    // guard whose thread later dies (robust recovery could otherwise alias it).
+    // Guards are !Send/!Sync, so unlock runs on the acquiring thread. Private
+    // metadata is immutable; MAP_SHARED permits cache-coherent native atomics.
+    unsafe impl Send for Mapping {}
+    // SAFETY: same disjointness/locking argument for &Self. Every acquired guard
+    // retains a strong private Arc, even if forgotten, so a robust-list entry
+    // cannot outlive its mapped mutex. Another process's munmap cannot invalidate us.
+    unsafe impl Sync for Mapping {}
+
+    struct MutexAttributes(libc::pthread_mutexattr_t);
+
+    impl MutexAttributes {
+        fn new() -> io::Result<Self> {
+            let mut attributes = MaybeUninit::uninit();
+            // SAFETY: pthread initializes a correctly sized local out-pointer.
+            let status = unsafe { libc::pthread_mutexattr_init(attributes.as_mut_ptr()) };
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status));
+            }
+            // SAFETY: init succeeded; attributes stay process-private.
+            let mut attributes = Self(unsafe { attributes.assume_init() });
+            for status in [
+                // SAFETY: each setter receives initialized, exclusive attrs.
+                unsafe {
+                    libc::pthread_mutexattr_setpshared(
+                        &mut attributes.0,
+                        libc::PTHREAD_PROCESS_SHARED,
+                    )
+                },
+                unsafe {
+                    libc::pthread_mutexattr_setrobust(&mut attributes.0, libc::PTHREAD_MUTEX_ROBUST)
+                },
+                // NORMAL trylock returns EBUSY even on same-thread reentry.
+                unsafe {
+                    libc::pthread_mutexattr_settype(&mut attributes.0, libc::PTHREAD_MUTEX_NORMAL)
+                },
+            ] {
+                if status != 0 {
+                    return Err(io::Error::from_raw_os_error(status));
+                }
+            }
+            Ok(attributes)
+        }
+    }
+
+    impl Drop for MutexAttributes {
+        fn drop(&mut self) {
+            // SAFETY: destroys only this initialized process-local attribute.
+            unsafe { libc::pthread_mutexattr_destroy(&mut self.0) };
+        }
+    }
 
     impl SharedMemory {
         pub fn create(bytes: usize) -> io::Result<Self> {
-            if bytes < size_of::<AtomicU64>() || bytes > isize::MAX as usize {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "shared memory requires at least one AtomicU64 and at most isize::MAX bytes",
-                ));
-            }
-            // SAFETY: an anonymous read/write mapping needs no file
-            // descriptor. bytes was checked to be nonzero and representable.
-            let mapping = unsafe {
+            Self::create_with_regions(bytes, &[])
+        }
+
+        /// Check names, all offsets/alignment/overflow and total capacity without
+        /// mapping memory or initializing any pthread synchronization primitive.
+        pub fn validate_layout(bytes: usize, regions: &[RegionSpec]) -> io::Result<()> {
+            Layout::new(bytes, regions).map(|_| ())
+        }
+
+        pub fn create_with_regions(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
+            let layout = Layout::new(bytes, regions)?;
+            let attributes = MutexAttributes::new()?;
+            // Clone metadata before publishing/forking; none of it is mapped.
+            let region_specs = regions.to_vec();
+            // SAFETY: layout validated the nonzero representable total length.
+            let address = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     bytes,
@@ -238,104 +423,898 @@ mod shared {
                     0,
                 )
             };
-            if mapping == libc::MAP_FAILED {
+            if address == libc::MAP_FAILED {
                 return Err(io::Error::last_os_error());
             }
-            let Some(slots) = NonNull::new(mapping.cast::<AtomicU64>()) else {
-                // SAFETY: a successful zero-address mapping still must be
-                // unmapped, but cannot support Rust references/NonNull.
-                unsafe { libc::munmap(mapping, bytes) };
+            let Some(mapping) = NonNull::new(address.cast::<u8>()) else {
+                // SAFETY: even unusable zero-address success must be unmapped.
+                unsafe { libc::munmap(address, bytes) };
                 return Err(io::Error::other("mmap returned a null address"));
             };
-            let slot_count = bytes / size_of::<AtomicU64>();
-            for index in 0..slot_count {
-                // SAFETY: page alignment satisfies AtomicU64 alignment. Each
-                // complete slot lies in this exclusively owned mapping; no
-                // process/thread can access it before create returns.
-                unsafe { slots.as_ptr().add(index).write(AtomicU64::new(0)) };
+            let shared = Self {
+                inner: Arc::new(Mapping {
+                    mapping,
+                    mapped_bytes: bytes,
+                    layout,
+                    region_specs,
+                }),
+            };
+            if address as usize % align_of::<AtomicU64>() != 0
+                || address as usize % align_of::<SharedMutex>() != 0
+            {
+                return Err(io::Error::other(
+                    "mmap base does not satisfy native alignment",
+                ));
             }
-            Ok(Self {
-                slots,
-                mapped_bytes: bytes,
-                slot_count,
-            })
+            for offset in std::iter::once(shared.inner.layout.accept).chain(
+                shared
+                    .inner
+                    .layout
+                    .regions
+                    .iter()
+                    .map(|region| region.mutex),
+            ) {
+                // SAFETY: repr(C) lock storage is aligned/disjoint and private
+                // during construction; initialize only the atomic field here.
+                unsafe {
+                    std::ptr::addr_of_mut!((*shared.mutex_storage(offset)).poisoned)
+                        .write(AtomicBool::new(false));
+                }
+                // SAFETY: each aligned, disjoint interval is exclusively owned;
+                // no thread/process can see the mapping before create returns.
+                let status =
+                    unsafe { libc::pthread_mutex_init(shared.mutex(offset), &attributes.0) };
+                if status != 0 {
+                    // Drop unmaps partial initialization too, without destroying
+                    // any mutex in a potentially inherited shared mapping.
+                    return Err(io::Error::from_raw_os_error(status));
+                }
+            }
+            for index in 0..shared.inner.layout.slots {
+                // SAFETY: complete initialized slots fit the checked interval.
+                unsafe { shared.atomics().add(index).write(AtomicU64::new(0)) };
+            }
+            Ok(shared)
         }
 
-        /// Total slots, including the reserved counter slot at index zero.
+        pub fn region_specs(&self) -> &[RegionSpec] {
+            &self.inner.region_specs
+        }
+
+        /// Application AtomicU64 slots, including counter zero; excludes the
+        /// internal AtomicBool terminal-poison flags.
         pub fn len(&self) -> usize {
-            self.slot_count
+            self.inner.layout.slots
         }
 
-        /// A successfully created Linux mapping is never empty.
+        /// A successfully created Linux mapping always has at least slot zero.
         pub fn is_empty(&self) -> bool {
-            self.slot_count == 0
+            self.len() == 0
+        }
+
+        fn mutex_storage(&self, offset: usize) -> *mut SharedMutex {
+            // SAFETY: all callers use a checked, aligned storage offset.
+            unsafe { self.inner.mapping.as_ptr().add(offset).cast() }
+        }
+
+        fn mutex(&self, offset: usize) -> *mut libc::pthread_mutex_t {
+            // SAFETY: repr(C) places raw first; no reference to the surrounding
+            // storage is created while pthread mutates its own field.
+            unsafe { std::ptr::addr_of_mut!((*self.mutex_storage(offset)).raw) }
+        }
+
+        fn poisoned(&self, offset: usize) -> &AtomicBool {
+            // SAFETY: only this initialized atomic field is borrowed, never the
+            // native pthread field or the surrounding shared storage as a whole.
+            unsafe { &*std::ptr::addr_of!((*self.mutex_storage(offset)).poisoned) }
+        }
+
+        fn atomics(&self) -> *mut AtomicU64 {
+            // SAFETY: checked atomic interval is initialized and disjoint.
+            unsafe {
+                self.inner
+                    .mapping
+                    .as_ptr()
+                    .add(self.inner.layout.atomics)
+                    .cast()
+            }
         }
 
         fn slot(&self, index: usize) -> io::Result<&AtomicU64> {
-            if index >= self.slot_count {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "shared atomic slot index is out of bounds",
-                ));
+            if index >= self.len() {
+                return Err(invalid("shared atomic slot index is out of bounds"));
             }
-            // SAFETY: the index is in bounds, the slot was initialized, and
-            // &self keeps the mapping alive. Only shared atomic access escapes.
-            Ok(unsafe { &*self.slots.as_ptr().add(index) })
+            // SAFETY: index is in bounds; only atomic references escape.
+            Ok(unsafe { &*self.atomics().add(index) })
         }
 
         pub fn load(&self, index: usize) -> io::Result<u64> {
             Ok(self.slot(index)?.load(Ordering::SeqCst))
         }
-
         pub fn store(&self, index: usize, value: u64) -> io::Result<()> {
             self.slot(index)?.store(value, Ordering::SeqCst);
             Ok(())
         }
-
-        /// Add modulo 2^64, returning the value **before** the addition.
+        /// Add modulo 2^64, returning the value BEFORE the addition.
         pub fn fetch_add(&self, index: usize, delta: u64) -> io::Result<u64> {
             Ok(self.slot(index)?.fetch_add(delta, Ordering::SeqCst))
         }
-
-        /// Increment reserved slot zero, returning its **new** value.
-        ///
-        /// Overflow wraps modulo 2^64, as for every other shared atomic slot.
+        /// Increment reserved slot zero, returning its new (wrapping) value.
         pub fn increment_counter(&self) -> u64 {
-            // SAFETY: create requires at least one initialized atomic slot.
-            unsafe { self.slots.as_ref() }
+            // SAFETY: construction reserves at least one initialized atomic.
+            unsafe { &*self.atomics() }
                 .fetch_add(1, Ordering::SeqCst)
                 .wrapping_add(1)
         }
-
         pub fn counter(&self) -> u64 {
-            // SAFETY: create requires at least one initialized atomic slot.
-            unsafe { self.slots.as_ref() }.load(Ordering::SeqCst)
+            // SAFETY: construction reserves at least one initialized atomic.
+            unsafe { &*self.atomics() }.load(Ordering::SeqCst)
+        }
+
+        fn try_mutex(&self, offset: usize) -> io::Result<Option<MutexGuard<'_>>> {
+            let poisoned = self.poisoned(offset);
+            if poisoned.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::ENOTRECOVERABLE));
+            }
+            let mutex = self.mutex(offset);
+            // glibc BZ #27458: trylock may return ENOTRECOVERABLE without
+            // releasing its lock word, making subsequent calls return EBUSY.
+            // Shared terminal poison bypasses that path after an unrepaired
+            // Drop. In-flight calls recheck poison below; even if one hits that
+            // glibc bug, its error path clears pending and never enqueues the
+            // mutex. The unusable native lock word need not be inspected/reset.
+            // Do NOT substitute timedlock: some glibc timeout paths leave the
+            // robust-list pending pointer uncleared, creating a lifetime hazard.
+            // SAFETY: initialized robust NORMAL mutex is protected by self.inner.
+            // Success immediately gives the guard another strong mapping owner.
+            let status = unsafe { libc::pthread_mutex_trylock(mutex) };
+            let result = match status {
+                0 | libc::EOWNERDEAD => Ok(Some(MutexGuard {
+                    mutex,
+                    poisoned: poisoned as *const AtomicBool,
+                    owner_died: status == libc::EOWNERDEAD,
+                    needs_consistent: status == libc::EOWNERDEAD,
+                    _owner: PhantomData,
+                    _mapping: Arc::clone(&self.inner),
+                    _not_send_sync: PhantomData,
+                })),
+                libc::EBUSY => Ok(None),
+                libc::ENOTRECOVERABLE => {
+                    poisoned.store(true, Ordering::Release);
+                    Err(io::Error::from_raw_os_error(status))
+                }
+                status => Err(io::Error::from_raw_os_error(status)),
+            };
+            // Recheck ALL paths, including successful owner-death acquisition:
+            // a poison publisher could die between publishing and unlocking.
+            // Never hand terminal data back to a module. Dropping a just-created
+            // internal guard unlocks it (without making owner-dead data valid).
+            if poisoned.load(Ordering::Acquire) {
+                drop(result);
+                Err(io::Error::from_raw_os_error(libc::ENOTRECOVERABLE))
+            } else {
+                result
+            }
+        }
+
+        /// Nonblocking global accept admission shared by all worker generations.
+        /// Busy (including recursive acquisition) returns None. Owner death is
+        /// automatically made consistent because this lock protects no business
+        /// state. The RAII guard unlocks on Drop and is neither Send nor Sync.
+        pub fn try_accept_lock(&self) -> io::Result<Option<AcceptGuard<'_>>> {
+            let Some(mut lock) = self.try_mutex(self.inner.layout.accept)? else {
+                return Ok(None);
+            };
+            lock.make_consistent()?;
+            Ok(Some(AcceptGuard { _lock: lock }))
+        }
+
+        /// Borrow named bytes exclusively without blocking a worker.
+        /// Busy (including recursion) returns None; an unknown name is InvalidInput.
+        /// EOWNERDEAD grants ownership, but does NOT repair bytes: inspect
+        /// owner_died(), repair/clear bytes, then call make_consistent(). Dropping
+        /// without repair permanently poisons this region with ENOTRECOVERABLE.
+        pub fn try_region(&self, name: &str) -> io::Result<Option<RegionGuard<'_>>> {
+            let index = self
+                .inner
+                .region_specs
+                .iter()
+                .position(|region| region.name == name)
+                .ok_or_else(|| invalid("unknown shared region name"))?;
+            let region = &self.inner.layout.regions[index];
+            let Some(lock) = self.try_mutex(region.mutex)? else {
+                return Ok(None);
+            };
+            Ok(Some(RegionGuard {
+                lock,
+                // SAFETY: validated interval disjoint from locks/atomics/others.
+                data: unsafe { self.inner.mapping.as_ptr().add(region.data) },
+                bytes: region.bytes,
+            }))
         }
     }
 
-    impl Drop for SharedMemory {
-        fn drop(&mut self) {
-            // SAFETY: this is the original address/length from mmap; unique
-            // ownership means no safe local references remain. AtomicU64 has
-            // no destructor, and no other process's mapping is invalidated.
-            unsafe {
-                libc::munmap(self.slots.as_ptr().cast(), self.mapped_bytes);
+    #[derive(Debug)]
+    struct MutexGuard<'a> {
+        mutex: *mut libc::pthread_mutex_t,
+        poisoned: *const AtomicBool,
+        owner_died: bool,
+        needs_consistent: bool,
+        _owner: PhantomData<&'a SharedMemory>,
+        // Dropped AFTER MutexGuard::drop unlocks/removes the pthread list node.
+        // If the guard is forgotten, this Arc is deliberately forgotten too.
+        _mapping: Arc<Mapping>,
+        _not_send_sync: PhantomData<Rc<()>>,
+    }
+
+    impl MutexGuard<'_> {
+        fn make_consistent(&mut self) -> io::Result<()> {
+            if self.needs_consistent {
+                // SAFETY: this thread owns this robust mutex with EOWNERDEAD.
+                let status = unsafe { libc::pthread_mutex_consistent(self.mutex) };
+                if status != 0 {
+                    return Err(io::Error::from_raw_os_error(status));
+                }
+                self.needs_consistent = false;
             }
+            Ok(())
+        }
+    }
+
+    impl Drop for MutexGuard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: !Send/!Sync keeps unlock on the owning thread; _mapping
+            // keeps the mutex mapped until AFTER unlock removes its robust-list
+            // node, then automatic field destruction releases the strong Arc.
+            // Publish terminal state BEFORE unlocking, including if killed
+            // between these operations. This is synchronization state, not a
+            // module dirty/commit protocol; ordinary panic still unlocks normally.
+            if self.needs_consistent {
+                // SAFETY: _mapping retains this initialized disjoint atomic.
+                unsafe { &*self.poisoned }.store(true, Ordering::Release);
+            }
+            // Inconsistent native unlock intentionally poisons too.
+            // Drop never panics, even when unlocking a damaged mutex fails.
+            unsafe { libc::pthread_mutex_unlock(self.mutex) };
+        }
+    }
+
+    /// RAII accept admission bound to its acquiring thread and mapping.
+    /// Never fork while holding this guard. Neither Send nor Sync.
+    #[derive(Debug)]
+    pub struct AcceptGuard<'a> {
+        _lock: MutexGuard<'a>,
+    }
+
+    /// Exclusive bytes protected by one process-shared robust mutex.
+    /// Never fork while holding this guard. Neither Send nor Sync.
+    /// After owner death, repair/clear business data then call make_consistent().
+    /// Dropping without doing so makes future acquisitions ENOTRECOVERABLE.
+    ///
+    /// Owner death means the owning thread died WITHOUT unlocking. Ordinary Rust
+    /// panic unwinding runs Drop and unlocks normally, so it does not set
+    /// owner_died() or detect partially written data. Modules needing transactional
+    /// consistency must define their own commit/version/dirty protocol, including
+    /// panic handling; pthread robustness alone is not a business transaction.
+    #[derive(Debug)]
+    pub struct RegionGuard<'a> {
+        lock: MutexGuard<'a>,
+        data: *mut u8,
+        bytes: usize,
+    }
+
+    impl RegionGuard<'_> {
+        /// True if this acquisition recovered a dead owner's mutex. Stays true
+        /// after make_consistent() so the acquisition's history is preserved.
+        pub fn owner_died(&self) -> bool {
+            self.lock.owner_died
+        }
+        /// Mark module-repaired bytes consistent; does not itself repair data.
+        /// A normal or already repaired guard is a no-op.
+        pub fn make_consistent(&mut self) -> io::Result<()> {
+            self.lock.make_consistent()
+        }
+
+        /// Access bytes only for the dynamic extent of this closure.
+        ///
+        /// The higher-ranked lifetime prevents either shared or mutable byte
+        /// references escaping in R or captured state. This is essential for
+        /// robust locks: a leaked guard can outlive its owning thread, whose
+        /// death permits another thread to recover the mutex. Deref/DerefMut
+        /// would let an escaped reference survive that recovery and alias bytes.
+        ///
+        /// ```compile_fail
+        /// use aeg_maia::memory::RegionGuard;
+        /// fn escape<'g>(guard: &'g mut RegionGuard<'_>) -> &'g mut [u8] {
+        ///     guard.with_bytes(|bytes| bytes)
+        /// }
+        /// ```
+        ///
+        /// ```compile_fail
+        /// use aeg_maia::memory::RegionGuard;
+        /// fn escape_shared<'g>(guard: &'g mut RegionGuard<'_>) -> &'g [u8] {
+        ///     guard.with_bytes(|bytes| &*bytes)
+        /// }
+        /// ```
+        pub fn with_bytes<R>(&mut self, operation: impl for<'a> FnOnce(&'a mut [u8]) -> R) -> R {
+            // SAFETY: checked, disjoint region interval and exclusive mutex.
+            // No reference can escape this HRTB call, even if guard is leaked.
+            operation(unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes) })
+        }
+    }
+
+    impl Drop for Mapping {
+        fn drop(&mut self) {
+            // SAFETY: original mapping/length; no references or guard Arcs remain.
+            // Forgotten guards retain their Arc forever, so a pthread robust-list
+            // node cannot refer into a mapping unmapped by this destructor.
+            // Do NOT destroy mutexes: another process may still be using them.
+            unsafe { libc::munmap(self.mapping.as_ptr().cast(), self.mapped_bytes) };
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::sync::Arc;
+
+        fn spec(name: &str, bytes: usize) -> RegionSpec {
+            RegionSpec {
+                name: name.to_owned(),
+                bytes,
+            }
+        }
+
+        fn minimum_bytes(regions: &[RegionSpec]) -> usize {
+            Layout::new(4096, regions).unwrap().atomics + size_of::<AtomicU64>()
+        }
+
+        #[test]
+        fn shared_slots_are_zeroed_bounded_and_total_byte_budgeted() {
+            let overhead = minimum_bytes(&[]) - size_of::<AtomicU64>();
+            let shared = SharedMemory::create(overhead + 3 * size_of::<AtomicU64>() + 1).unwrap();
+            assert_eq!(shared.len(), 3);
+            assert!(!shared.is_empty());
+            assert!(shared.region_specs().is_empty());
+            for index in 0..shared.len() {
+                assert_eq!(shared.load(index).unwrap(), 0);
+            }
+            shared.store(1, 41).unwrap();
+            assert_eq!(shared.fetch_add(1, 1).unwrap(), 41);
+            assert_eq!(shared.load(1).unwrap(), 42);
+            assert_eq!(shared.load(2).unwrap(), 0);
+            for index in [shared.len(), usize::MAX] {
+                assert_eq!(
+                    shared.load(index).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(
+                    shared.store(index, 5).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(
+                    shared.fetch_add(index, 5).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+        }
+
+        #[test]
+        fn invalid_mapping_sizes_and_region_plans_fail_without_mapping() {
+            let minimum = minimum_bytes(&[]);
+            for bytes in [0, size_of::<AtomicU64>() - 1, minimum - 1, usize::MAX] {
+                assert_eq!(
+                    SharedMemory::create(bytes).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(
+                    SharedMemory::validate_layout(bytes, &[])
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            for regions in [
+                vec![spec("", 1)],
+                vec![spec("zero", 0)],
+                vec![spec("same", 1), spec("same", 2)],
+                vec![spec("oversize", 4096)],
+                vec![spec("overflow", usize::MAX)],
+            ] {
+                assert_eq!(
+                    SharedMemory::validate_layout(4096, &regions)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+                assert_eq!(
+                    SharedMemory::create_with_regions(4096, &regions)
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+            // Exercise checked arithmetic directly without attempting huge maps.
+            assert_eq!(
+                align_up(usize::MAX, align_of::<AtomicU64>())
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+            let mut cursor = usize::MAX - 1;
+            assert!(reserve(&mut cursor, 8, 1).is_err());
+            assert!(SharedMemory::validate_layout(minimum, &[]).is_ok());
+        }
+
+        #[test]
+        fn regions_and_locks_are_disjoint_aligned_and_fit_exact_capacity() {
+            // Odd lengths force padding between bytes, locks and atomic slots.
+            let specs = [spec("first", 3), spec("second", 9)];
+            let minimum = minimum_bytes(&specs);
+            assert!(SharedMemory::validate_layout(minimum - 1, &specs).is_err());
+            let shared = SharedMemory::create_with_regions(minimum, &specs).unwrap();
+            assert_eq!(shared.len(), 1);
+            assert_eq!(shared.region_specs(), specs);
+            assert_eq!(shared.inner.layout.accept, 0);
+            let mut end = size_of::<SharedMutex>();
+            for region in &shared.inner.layout.regions {
+                assert!(!shared.poisoned(region.mutex).load(Ordering::Acquire));
+                let raw = shared.mutex(region.mutex) as usize;
+                let poison = shared.poisoned(region.mutex) as *const AtomicBool as usize;
+                assert!(poison >= raw + size_of::<libc::pthread_mutex_t>());
+                assert!(poison + size_of::<AtomicBool>() <= raw + size_of::<SharedMutex>());
+                assert_eq!(region.mutex % align_of::<SharedMutex>(), 0);
+                assert!(region.mutex >= end);
+                assert!(region.data >= region.mutex + size_of::<SharedMutex>());
+                end = region.data + region.bytes;
+            }
+            assert_eq!(shared.inner.layout.accept % align_of::<SharedMutex>(), 0);
+            assert!(
+                shared.inner.layout.regions[0].mutex
+                    >= shared.inner.layout.accept + size_of::<SharedMutex>()
+            );
+            assert_eq!(shared.inner.layout.atomics % align_of::<AtomicU64>(), 0);
+            assert!(shared.inner.layout.atomics >= end);
+            assert_eq!(
+                shared.inner.layout.atomics + size_of::<AtomicU64>(),
+                minimum
+            );
+            let mut first = shared.try_region("first").unwrap().unwrap();
+            let mut second = shared.try_region("second").unwrap().unwrap();
+            let accept = shared.try_accept_lock().unwrap().unwrap();
+            first.with_bytes(|bytes| {
+                assert_eq!(bytes.len(), 3);
+                assert_eq!(bytes, &[0; 3]);
+                bytes.fill(0x55);
+            });
+            second.with_bytes(|bytes| {
+                assert_eq!(bytes.len(), 9);
+                assert_eq!(bytes, &[0; 9]);
+                bytes.fill(0xaa);
+            });
+            shared.store(0, u64::MAX).unwrap();
+            first.with_bytes(|bytes| assert_eq!(bytes, &[0x55; 3]));
+            second.with_bytes(|bytes| assert_eq!(bytes, &[0xaa; 9]));
+            assert!(shared.try_region("first").unwrap().is_none());
+            assert!(shared.try_region("second").unwrap().is_none());
+            assert!(shared.try_accept_lock().unwrap().is_none());
+            assert!(!first.owner_died());
+            first.make_consistent().unwrap(); // ordinary guards are a no-op
+            drop((first, second, accept));
+            assert!(shared.try_region("first").unwrap().is_some());
+            assert!(shared.try_region("second").unwrap().is_some());
+            assert!(shared.try_accept_lock().unwrap().is_some());
+            assert_eq!(
+                shared.try_region("absent").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(shared.counter(), u64::MAX);
+        }
+
+        #[test]
+        fn region_specs_are_an_owned_private_snapshot() {
+            let mut plan = vec![spec("original", 7)];
+            let shared = SharedMemory::create_with_regions(512, &plan).unwrap();
+            plan[0].name.clear();
+            plan[0].bytes = 100;
+            assert_eq!(shared.region_specs(), &[spec("original", 7)]);
+            assert_eq!(
+                shared
+                    .try_region("original")
+                    .unwrap()
+                    .unwrap()
+                    .with_bytes(|bytes| bytes.len()),
+                7
+            );
+        }
+
+        #[test]
+        fn counter_and_slot_arithmetic_wrap_without_panicking() {
+            let shared = SharedMemory::create(minimum_bytes(&[]) + size_of::<AtomicU64>()).unwrap();
+            assert_eq!(shared.counter(), 0);
+            assert_eq!(shared.increment_counter(), 1);
+            shared.store(0, u64::MAX).unwrap();
+            assert_eq!(shared.increment_counter(), 0);
+            shared.store(1, u64::MAX).unwrap();
+            assert_eq!(shared.fetch_add(1, 2).unwrap(), u64::MAX);
+            assert_eq!(shared.load(1).unwrap(), 1);
+        }
+
+        #[test]
+        fn shared_atomic_slots_are_safe_for_simultaneous_threads() {
+            let shared = Arc::new(SharedMemory::create(512).unwrap());
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let shared = Arc::clone(&shared);
+                    std::thread::spawn(move || {
+                        for _ in 0..2000 {
+                            shared.increment_counter();
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            assert_eq!(shared.counter(), 16000);
+        }
+
+        #[test]
+        fn region_threads_serialize_bytes_without_blocking_other_regions() {
+            let shared = Arc::new(
+                SharedMemory::create_with_regions(512, &[spec("count", 8), spec("independent", 1)])
+                    .unwrap(),
+            );
+            let mut independent = shared.try_region("independent").unwrap().unwrap();
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    let shared = Arc::clone(&shared);
+                    std::thread::spawn(move || {
+                        for _ in 0..500 {
+                            loop {
+                                if let Some(mut guard) = shared.try_region("count").unwrap() {
+                                    guard.with_bytes(|bytes| {
+                                        let value =
+                                            u64::from_ne_bytes(bytes[..].try_into().unwrap());
+                                        bytes.copy_from_slice(&(value + 1).to_ne_bytes());
+                                    });
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let mut guard = shared.try_region("count").unwrap().unwrap();
+            assert_eq!(
+                guard.with_bytes(|bytes| u64::from_ne_bytes(bytes[..].try_into().unwrap())),
+                4000
+            );
+            independent.with_bytes(|bytes| assert_eq!(bytes, &[0]));
+        }
+
+        // These tests run inside cargo's multithreaded harness. Child branches
+        // NEVER allocate, format, assert, unwind, reconfigure a lock, or run Rust
+        // destructors. All state/pointers and pthread mutexes predate fork. Only
+        // native atomic/raw byte access, existing pthread trylock/unlock, POSIX
+        // descriptor/signal calls and _exit execute in the child.
+        fn wait_child(pid: libc::pid_t) -> i32 {
+            let mut status = 0;
+            loop {
+                let result = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if result == pid {
+                    return status;
+                }
+                let error = io::Error::last_os_error();
+                if result == -1 && error.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                panic!("waitpid failed: {error}");
+            }
+        }
+
+        #[test]
+        fn forked_worker_generations_share_regions_and_atomics() {
+            let shared = SharedMemory::create_with_regions(512, &[spec("generation", 1)]).unwrap();
+            let mutex = shared.mutex(shared.inner.layout.regions[0].mutex);
+            let data = unsafe {
+                shared
+                    .inner
+                    .mapping
+                    .as_ptr()
+                    .add(shared.inner.layout.regions[0].data)
+            };
+            let counter = shared.atomics();
+            for expected in 1..=2 {
+                // No guard is held in parent or another thread at this fork.
+                let pid = unsafe { libc::fork() };
+                assert!(pid >= 0, "fork: {}", io::Error::last_os_error());
+                if pid == 0 {
+                    unsafe {
+                        if libc::pthread_mutex_trylock(mutex) != 0 {
+                            libc::_exit(70);
+                        }
+                        data.write(data.read().wrapping_add(1));
+                        (*counter).fetch_add(1, Ordering::SeqCst);
+                        if libc::pthread_mutex_unlock(mutex) != 0 {
+                            libc::_exit(71);
+                        }
+                        libc::_exit(0);
+                    }
+                }
+                let status = wait_child(pid);
+                assert!(libc::WIFEXITED(status));
+                assert_eq!(libc::WEXITSTATUS(status), 0);
+                assert_eq!(shared.counter(), expected);
+                assert_eq!(
+                    shared
+                        .try_region("generation")
+                        .unwrap()
+                        .unwrap()
+                        .with_bytes(|bytes| bytes[0]),
+                    expected as u8
+                );
+                assert_eq!(shared.region_specs(), &[spec("generation", 1)]);
+            }
+        }
+
+        fn kill_child_holding(shared: &SharedMemory, offset: usize, data: *mut u8) {
+            let mutex = shared.mutex(offset);
+            let mut pipe = [-1; 2];
+            assert_eq!(
+                unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) },
+                0
+            );
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                unsafe {
+                    libc::close(pipe[0]);
+                    libc::close(pipe[1]);
+                }
+                panic!("fork: {}", io::Error::last_os_error());
+            }
+            if pid == 0 {
+                unsafe {
+                    libc::close(pipe[0]);
+                    if libc::pthread_mutex_trylock(mutex) != 0 {
+                        libc::_exit(70);
+                    }
+                    if !data.is_null() {
+                        data.write(0xa5);
+                    }
+                    let ready = 1u8;
+                    if libc::write(pipe[1], (&ready as *const u8).cast(), 1) != 1 {
+                        libc::_exit(71);
+                    }
+                    loop {
+                        libc::pause();
+                    }
+                }
+            }
+            unsafe {
+                libc::close(pipe[1]);
+            }
+            // A bounded handshake avoids both readiness races and hanging the
+            // suite if child setup fails. Always kill/reap before any assertion.
+            let mut descriptor = libc::pollfd {
+                fd: pipe[0],
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut descriptor, 1, 10000) };
+            let mut byte = 0u8;
+            let read = if ready > 0 {
+                unsafe { libc::read(pipe[0], (&mut byte as *mut u8).cast(), 1) }
+            } else {
+                -1
+            };
+            let busy = matches!(shared.try_mutex(offset), Ok(None));
+            let killed = unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe {
+                libc::close(pipe[0]);
+            }
+            let status = wait_child(pid);
+            assert_eq!(read, 1, "child did not acquire its mutex");
+            assert_eq!(byte, 1);
+            assert!(busy, "other process must not acquire a live owner's lock");
+            assert_eq!(killed, 0);
+            assert!(libc::WIFSIGNALED(status));
+            assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+        }
+
+        #[test]
+        fn normal_guards_release_private_mapping_owners_after_unlock() {
+            let shared = SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap();
+            let mapping = Arc::downgrade(&shared.inner);
+            let accept = shared.try_accept_lock().unwrap().unwrap();
+            let region = shared.try_region("state").unwrap().unwrap();
+            assert_eq!(mapping.strong_count(), 3);
+            drop(accept);
+            assert_eq!(mapping.strong_count(), 2);
+            assert!(shared.try_accept_lock().unwrap().is_some());
+            drop(region);
+            assert_eq!(mapping.strong_count(), 1);
+            assert!(shared.try_region("state").unwrap().is_some());
+            drop(shared);
+            assert!(mapping.upgrade().is_none());
+        }
+
+        fn forgotten_guard_retains_mapping(forget_accept: bool) {
+            let shared = SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap();
+            let mapping = Arc::downgrade(&shared.inner);
+            if forget_accept {
+                std::mem::forget(shared.try_accept_lock().unwrap().unwrap());
+            } else {
+                let mut guard = shared.try_region("state").unwrap().unwrap();
+                guard.with_bytes(|bytes| bytes[0] = 7);
+                std::mem::forget(guard);
+            }
+            assert_eq!(mapping.strong_count(), 2);
+            drop(shared);
+            // The leaked guard is still linked into this thread's native robust
+            // list. Its private Arc must keep that mutex mapped after owner Drop.
+            assert_eq!(mapping.strong_count(), 1);
+            assert!(mapping.upgrade().is_some());
+            // Manipulate the same native robust list using other live mutexes;
+            // the forgotten mapping must remain valid throughout and at exit.
+            let other = SharedMemory::create_with_regions(512, &[spec("other", 1)]).unwrap();
+            let accept = other.try_accept_lock().unwrap().unwrap();
+            let mut region = other.try_region("other").unwrap().unwrap();
+            region.with_bytes(|bytes| bytes[0] = 9);
+            drop((region, accept));
+            drop(other);
+            assert_eq!(mapping.strong_count(), 1);
+            // Intentionally leak one mapping/Arc for safety, never munmap a
+            // pthread robust-list entry merely because its Rust guard was lost.
+        }
+
+        #[test]
+        fn forgotten_accept_guard_keeps_mapping_alive_after_owner_drop() {
+            forgotten_guard_retains_mapping(true);
+        }
+
+        #[test]
+        fn forgotten_region_guard_keeps_mapping_alive_after_owner_drop() {
+            forgotten_guard_retains_mapping(false);
+        }
+
+        #[test]
+        fn leaked_region_guard_recovers_after_its_owner_thread_exits() {
+            let shared =
+                Arc::new(SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap());
+            let worker_shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut guard = worker_shared.try_region("state").unwrap().unwrap();
+                guard.with_bytes(|bytes| bytes[0] = 42);
+                // Safe Rust may forget/leak a guard. Thread death must recover
+                // it, but HRTB access guarantees no live reference escaped.
+                std::mem::forget(guard);
+            })
+            .join()
+            .unwrap();
+            let mut guard = shared.try_region("state").unwrap().unwrap();
+            assert!(guard.owner_died());
+            guard.with_bytes(|bytes| {
+                assert_eq!(bytes[0], 42);
+                bytes.fill(0);
+            });
+            guard.make_consistent().unwrap();
+            drop(guard);
+            assert!(!shared.try_region("state").unwrap().unwrap().owner_died());
+        }
+
+        #[test]
+        fn sigkilled_accept_owner_is_automatically_recovered() {
+            let shared = SharedMemory::create(512).unwrap();
+            kill_child_holding(&shared, shared.inner.layout.accept, std::ptr::null_mut());
+            let guard = shared.try_accept_lock().unwrap().unwrap();
+            assert!(shared.try_accept_lock().unwrap().is_none());
+            drop(guard);
+            // An unrepaired robust unlock would make this ENOTRECOVERABLE.
+            assert!(shared.try_accept_lock().unwrap().is_some());
+        }
+
+        #[test]
+        fn sigkilled_region_owner_requires_explicit_business_repair() {
+            let shared = SharedMemory::create_with_regions(512, &[spec("state", 4)]).unwrap();
+            let region = &shared.inner.layout.regions[0];
+            let data = unsafe { shared.inner.mapping.as_ptr().add(region.data) };
+            kill_child_holding(&shared, region.mutex, data);
+            let mut guard = shared.try_region("state").unwrap().unwrap();
+            assert!(guard.owner_died());
+            guard.with_bytes(|bytes| {
+                assert_eq!(bytes[0], 0xa5); // no implicit application-data recovery
+                bytes.fill(0);
+            });
+            guard.make_consistent().unwrap();
+            guard.make_consistent().unwrap(); // idempotent after recovery
+            assert!(guard.owner_died());
+            drop(guard);
+            let mut guard = shared.try_region("state").unwrap().unwrap();
+            assert!(!guard.owner_died());
+            guard.with_bytes(|bytes| assert_eq!(bytes, &[0; 4]));
+        }
+
+        #[test]
+        fn unrepaired_owner_dead_drop_poisons_only_that_region() {
+            let shared =
+                SharedMemory::create_with_regions(512, &[spec("bad", 1), spec("good", 1)]).unwrap();
+            let region = &shared.inner.layout.regions[0];
+            let data = unsafe { shared.inner.mapping.as_ptr().add(region.data) };
+            kill_child_holding(&shared, region.mutex, data);
+            let guard = shared.try_region("bad").unwrap().unwrap();
+            assert!(guard.owner_died());
+            drop(guard); // deliberately omit make_consistent
+            assert!(shared.poisoned(region.mutex).load(Ordering::Acquire));
+            assert!(
+                !shared
+                    .poisoned(shared.inner.layout.regions[1].mutex)
+                    .load(Ordering::Acquire)
+            );
+            // Every attempt must remain an error, not become busy after one
+            // ENOTRECOVERABLE result (glibc trylock regression BZ #27458).
+            for _ in 0..4 {
+                assert_eq!(
+                    shared.try_region("bad").unwrap_err().raw_os_error(),
+                    Some(libc::ENOTRECOVERABLE)
+                );
+            }
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        for _ in 0..4 {
+                            assert_eq!(
+                                shared.try_region("bad").unwrap_err().raw_os_error(),
+                                Some(libc::ENOTRECOVERABLE)
+                            );
+                        }
+                    })
+                    .join()
+                    .unwrap();
+            });
+            shared
+                .try_region("good")
+                .unwrap()
+                .unwrap()
+                .with_bytes(|bytes| bytes[0] = 7);
+            assert_eq!(
+                shared
+                    .try_region("good")
+                    .unwrap()
+                    .unwrap()
+                    .with_bytes(|bytes| bytes[0]),
+                7
+            );
+            assert!(shared.try_accept_lock().unwrap().is_some());
+            assert_eq!(shared.increment_counter(), 1);
         }
     }
 }
 
 #[cfg(not(all(target_os = "linux", target_has_atomic = "64")))]
 mod shared {
+    use super::RegionSpec;
     use std::io;
+    use std::marker::PhantomData;
+    use std::rc::Rc;
 
-    /// Linux-only shared atomic mapping. Construction is unsupported here.
-    ///
-    /// All fallible operations return `Unsupported`. The infallible counter
-    /// methods cannot be reached through safe construction on this platform.
+    /// Linux-only mapping. All fallible APIs return Unsupported here.
     #[derive(Debug)]
     pub struct SharedMemory {
         _private: (),
+    }
+    /// Unsupported guard; cannot be constructed through this public API.
+    #[derive(Debug)]
+    pub struct AcceptGuard<'a> {
+        _private: PhantomData<(&'a SharedMemory, Rc<()>)>,
+    }
+    /// Unsupported guard; cannot be constructed through this public API.
+    #[derive(Debug)]
+    pub struct RegionGuard<'a> {
+        _private: PhantomData<(&'a SharedMemory, Rc<()>)>,
     }
 
     fn unsupported() -> io::Error {
@@ -344,43 +1323,76 @@ mod shared {
             "shared memory requires Linux and native 64-bit atomics",
         )
     }
-
     impl SharedMemory {
         pub fn create(_bytes: usize) -> io::Result<Self> {
             Err(unsupported())
         }
-
+        pub fn create_with_regions(_bytes: usize, _regions: &[RegionSpec]) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        pub fn validate_layout(_bytes: usize, _regions: &[RegionSpec]) -> io::Result<()> {
+            Err(unsupported())
+        }
+        pub fn region_specs(&self) -> &[RegionSpec] {
+            &[]
+        }
         pub fn len(&self) -> usize {
             0
         }
-
         pub fn is_empty(&self) -> bool {
             true
         }
-
         pub fn load(&self, _index: usize) -> io::Result<u64> {
             Err(unsupported())
         }
-
         pub fn store(&self, _index: usize, _value: u64) -> io::Result<()> {
             Err(unsupported())
         }
-
         pub fn fetch_add(&self, _index: usize, _delta: u64) -> io::Result<u64> {
             Err(unsupported())
         }
-
-        pub fn increment_counter(&self) -> u64 {
-            unreachable!("SharedMemory::create is unsupported on this platform")
+        pub fn try_accept_lock(&self) -> io::Result<Option<AcceptGuard<'_>>> {
+            Err(unsupported())
         }
-
+        pub fn try_region(&self, _name: &str) -> io::Result<Option<RegionGuard<'_>>> {
+            Err(unsupported())
+        }
+        pub fn increment_counter(&self) -> u64 {
+            unreachable!("SharedMemory construction is unsupported on this platform")
+        }
         pub fn counter(&self) -> u64 {
-            unreachable!("SharedMemory::create is unsupported on this platform")
+            unreachable!("SharedMemory construction is unsupported on this platform")
+        }
+    }
+    impl RegionGuard<'_> {
+        pub fn owner_died(&self) -> bool {
+            false
+        }
+        pub fn make_consistent(&mut self) -> io::Result<()> {
+            Err(unsupported())
+        }
+        /// Same lifetime-confined byte API as Linux; construction is unsupported.
+        ///
+        /// ```compile_fail
+        /// use aeg_maia::memory::RegionGuard;
+        /// fn escape<'g>(guard: &'g mut RegionGuard<'_>) -> &'g mut [u8] {
+        ///     guard.with_bytes(|bytes| bytes)
+        /// }
+        /// ```
+        ///
+        /// ```compile_fail
+        /// use aeg_maia::memory::RegionGuard;
+        /// fn escape_shared<'g>(guard: &'g mut RegionGuard<'_>) -> &'g [u8] {
+        ///     guard.with_bytes(|bytes| &*bytes)
+        /// }
+        /// ```
+        pub fn with_bytes<R>(&mut self, _operation: impl for<'a> FnOnce(&'a mut [u8]) -> R) -> R {
+            unreachable!("RegionGuard construction is unsupported on this platform")
         }
     }
 }
 
-pub use shared::SharedMemory;
+pub use shared::{AcceptGuard, RegionGuard, SharedMemory};
 
 #[cfg(test)]
 mod tests {
@@ -525,121 +1537,45 @@ mod tests {
     fn shared_memory_is_explicitly_unsupported_on_other_platforms() {
         let error = SharedMemory::create(64).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        let plan = [RegionSpec {
+            name: "state".into(),
+            bytes: 8,
+        }];
+        assert_eq!(
+            SharedMemory::create_with_regions(512, &plan)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            SharedMemory::validate_layout(512, &plan)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::Unsupported
+        );
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
-    mod linux {
-        use super::*;
-        use std::io;
-        use std::sync::atomic::AtomicU64;
-
-        #[test]
-        fn shared_slots_are_zeroed_bounded_and_byte_budgeted() {
-            let shared = SharedMemory::create(3 * std::mem::size_of::<AtomicU64>() + 1).unwrap();
-            assert_eq!(shared.len(), 3);
-            assert!(!shared.is_empty());
-            for index in 0..shared.len() {
-                assert_eq!(shared.load(index).unwrap(), 0);
-            }
-            shared.store(1, 41).unwrap();
-            assert_eq!(shared.fetch_add(1, 1).unwrap(), 41);
-            assert_eq!(shared.load(1).unwrap(), 42);
-            assert_eq!(shared.load(2).unwrap(), 0);
-            for index in [3, usize::MAX] {
-                assert_eq!(
-                    shared.load(index).unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-                assert_eq!(
-                    shared.store(index, 5).unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-                assert_eq!(
-                    shared.fetch_add(index, 5).unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-            }
-            assert_eq!(shared.load(1).unwrap(), 42);
+    #[test]
+    fn shared_owner_is_send_sync_but_guards_are_thread_bound() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<SharedMemory>();
+        // If a guard ever acquires Send/Sync, inference becomes ambiguous and
+        // this test fails to compile. No external static-assertions dependency.
+        trait AmbiguousIfSend<A> {
+            fn marker() {}
         }
-
-        #[test]
-        fn invalid_mapping_sizes_fail_without_mapping() {
-            for bytes in [0, std::mem::size_of::<AtomicU64>() - 1, usize::MAX] {
-                assert_eq!(
-                    SharedMemory::create(bytes).unwrap_err().kind(),
-                    io::ErrorKind::InvalidInput
-                );
-            }
+        struct IsSend;
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<IsSend> for T {}
+        let _ = <AcceptGuard<'static> as AmbiguousIfSend<_>>::marker;
+        let _ = <RegionGuard<'static> as AmbiguousIfSend<_>>::marker;
+        trait AmbiguousIfSync<A> {
+            fn marker() {}
         }
-
-        #[test]
-        fn counter_and_slot_arithmetic_wrap_without_panicking() {
-            let shared = SharedMemory::create(16).unwrap();
-            assert_eq!(shared.counter(), 0);
-            assert_eq!(shared.increment_counter(), 1);
-            assert_eq!(shared.counter(), 1);
-            shared.store(0, u64::MAX).unwrap();
-            assert_eq!(shared.increment_counter(), 0);
-            shared.store(1, u64::MAX).unwrap();
-            assert_eq!(shared.fetch_add(1, 2).unwrap(), u64::MAX);
-            assert_eq!(shared.load(1).unwrap(), 1);
-        }
-
-        #[test]
-        fn shared_atomics_support_arc_and_concurrent_updates() {
-            fn assert_send_sync<T: Send + Sync>() {}
-            assert_send_sync::<SharedMemory>();
-            let shared = Arc::new(SharedMemory::create(16).unwrap());
-            let threads: Vec<_> = (0..8)
-                .map(|_| {
-                    let shared = Arc::clone(&shared);
-                    std::thread::spawn(move || {
-                        for _ in 0..1000 {
-                            shared.increment_counter();
-                            shared.fetch_add(1, 2).unwrap();
-                        }
-                    })
-                })
-                .collect();
-            for thread in threads {
-                thread.join().unwrap();
-            }
-            assert_eq!(shared.counter(), 8000);
-            assert_eq!(shared.load(1).unwrap(), 16000);
-        }
-
-        #[test]
-        fn fork_inherits_the_same_atomic_counter() {
-            let shared = SharedMemory::create(8).unwrap();
-            // A Rust test harness is multithreaded. The child intentionally
-            // executes ONLY native atomics and async-signal-safe _exit: no
-            // allocation, Rust mutex, formatting, panic, or destructors.
-            // Production creates/forks from a single-threaded master instead.
-            let pid = unsafe { libc::fork() };
-            if pid == 0 {
-                for _ in 0..1000 {
-                    shared.increment_counter();
-                }
-                unsafe { libc::_exit(0) };
-            }
-            assert!(pid > 0, "fork failed: {}", io::Error::last_os_error());
-            for _ in 0..1000 {
-                shared.increment_counter();
-            }
-            let mut status = 0;
-            loop {
-                let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-                if waited == pid {
-                    break;
-                }
-                assert_eq!(
-                    io::Error::last_os_error().kind(),
-                    io::ErrorKind::Interrupted
-                );
-            }
-            assert!(libc::WIFEXITED(status));
-            assert_eq!(libc::WEXITSTATUS(status), 0);
-            assert_eq!(shared.counter(), 2000);
-        }
+        struct IsSync;
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<IsSync> for T {}
+        let _ = <AcceptGuard<'static> as AmbiguousIfSync<_>>::marker;
+        let _ = <RegionGuard<'static> as AmbiguousIfSync<_>>::marker;
     }
 }

@@ -3,11 +3,12 @@ use crate::{
     config::{Config, DrainingOverflow},
     memory::SharedMemory,
     module::{PeerInfo, Registry},
+    net::ListenerBinding,
     platform::{Channel, Poller, Signals},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::TcpListener,
+    net::{SocketAddr, TcpListener},
     os::fd::{AsRawFd, BorrowedFd, OwnedFd},
     path::{Path, PathBuf},
     sync::Arc,
@@ -28,8 +29,10 @@ struct Child {
     channel: Channel,
     outbox: VecDeque<Outbound>,
     config: Arc<Config>,
+    bindings: Arc<Vec<ListenerBinding>>,
     ready: bool,
     activated: bool,
+    quiesced: bool,
     deadline: Instant,
     retiring: Option<Instant>,
     terminated: Option<Instant>,
@@ -39,12 +42,14 @@ struct Pending {
     generation: u64,
     config: Arc<Config>,
     deadline: Instant,
+    bindings: Arc<Vec<ListenerBinding>>,
     activating: bool,
 }
 struct Restart {
     at: Instant,
     generation: u64,
     config: Arc<Config>,
+    bindings: Arc<Vec<ListenerBinding>>,
 }
 struct Master {
     path: PathBuf,
@@ -54,7 +59,8 @@ struct Master {
     signals: Signals,
     poller: Poller,
     shared: Arc<SharedMemory>,
-    listeners: BTreeMap<String, TcpListener>,
+    listeners: BTreeMap<SocketAddr, TcpListener>,
+    bindings: Arc<Vec<ListenerBinding>>,
     children: BTreeMap<usize, Child>,
     restarts: BTreeMap<usize, Restart>,
     failures: BTreeMap<usize, VecDeque<Instant>>,
@@ -77,7 +83,12 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let signals = Signals::new()?;
     let poller = Poller::new()?;
     poller.add(signals.as_raw_fd(), 0)?;
-    let shared = Arc::new(SharedMemory::create(config.memory.shared_bytes)?);
+    let regions = registry.shared_plan(&config)?;
+    let shared = Arc::new(SharedMemory::create_with_regions(
+        config.memory.shared_bytes,
+        &regions,
+    )?);
+    let bindings = Arc::new(registry.listener_plan(&config)?);
     let mut master = Master {
         path: std::fs::canonicalize(path)?,
         registry,
@@ -86,6 +97,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         poller,
         shared,
         listeners: BTreeMap::new(),
+        bindings,
         children: BTreeMap::new(),
         restarts: BTreeMap::new(),
         failures: BTreeMap::new(),
@@ -105,6 +117,10 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
 
 impl Master {
     fn begin_generation(&mut self, config: Arc<Config>) -> Result<()> {
+        let bindings = Arc::new(self.registry.listener_plan(&config)?);
+        if self.registry.shared_plan(&config)? != self.shared.region_specs() {
+            return Err("shared region layout is immutable until master restart".into());
+        }
         // The config snapshot must fit a single seqpacket, including wire metadata.
         if serde_json::to_vec(&Wire::Init {
             config: (*config).clone(),
@@ -120,9 +136,9 @@ impl Master {
         }
         // Bind new listener addresses transactionally. Existing descriptors remain open.
         let mut added = Vec::new();
-        for address in &config.process.listen {
-            if !self.listeners.contains_key(address) {
-                let socket_address: std::net::SocketAddr = address.parse()?;
+        for binding in bindings.iter() {
+            let socket_address = binding.address;
+            if !self.listeners.contains_key(&socket_address) {
                 let socket = socket2::Socket::new(
                     socket2::Domain::for_address(socket_address),
                     socket2::Type::STREAM,
@@ -136,7 +152,7 @@ impl Master {
                 socket.bind(&socket_address.into())?;
                 socket.listen(1024)?;
                 let listener: TcpListener = socket.into();
-                added.push((address.clone(), listener));
+                added.push((socket_address, listener));
             }
         }
         self.listeners.extend(added);
@@ -150,7 +166,7 @@ impl Master {
         let needed = open
             .saturating_add(self.children.len())
             .saturating_add(config.process.workers.saturating_mul(2))
-            .saturating_add(config.process.listen.len())
+            .saturating_add(bindings.len())
             .saturating_add(8);
         if needed as u64 > limit.rlim_cur {
             self.cleanup_listeners();
@@ -166,6 +182,7 @@ impl Master {
             generation,
             config: config.clone(),
             deadline: Instant::now() + Duration::from_millis(config.process.startup_timeout_ms),
+            bindings: bindings.clone(),
             activating: false,
         });
         for _ in 0..config.process.workers {
@@ -173,7 +190,7 @@ impl Master {
                 .find(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
                 .unwrap();
             self.failures.remove(&slot);
-            if let Err(error) = self.spawn(slot, generation, config.clone()) {
+            if let Err(error) = self.spawn(slot, generation, config.clone(), bindings.clone()) {
                 self.abort_pending(&format!("fork failed: {error}"));
                 return Err(error);
             }
@@ -185,7 +202,13 @@ impl Master {
         Ok(())
     }
 
-    fn spawn(&mut self, slot: usize, generation: u64, config: Arc<Config>) -> Result<()> {
+    fn spawn(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        config: Arc<Config>,
+        bindings: Arc<Vec<ListenerBinding>>,
+    ) -> Result<()> {
         require_single_thread()?;
         let (parent, child) = Channel::pair()?;
         let incarnation = self.next_incarnation;
@@ -197,8 +220,11 @@ impl Master {
             }
         }
         let mut inherited_listeners = Vec::new();
-        for address in &config.process.listen {
-            inherited_listeners.push(self.listeners[address].try_clone()?);
+        for binding in bindings.iter() {
+            inherited_listeners.push((
+                binding.clone(),
+                self.listeners[&binding.address].try_clone()?,
+            ));
         }
         // Capture every supervisor-owned descriptor that the child must not retain.
         let mut close_fds = vec![
@@ -268,8 +294,10 @@ impl Master {
                 channel: parent,
                 outbox: VecDeque::new(),
                 config: config.clone(),
+                bindings,
                 ready: false,
                 activated: false,
+                quiesced: false,
                 deadline,
                 retiring: None,
                 terminated: None,
@@ -383,6 +411,17 @@ impl Master {
                             c.activated = true;
                         }
                     }
+                    Wire::Quiesced => {
+                        if let Some(c) = self.children.get_mut(&slot) {
+                            if c.retiring.is_some() {
+                                c.quiesced = true;
+                                eprintln!(
+                                    "master: quiesced generation={} slot={slot}",
+                                    c.info.generation
+                                );
+                            }
+                        }
+                    }
                     Wire::Failed(error) => {
                         eprintln!("master: worker slot={slot} failed: {error}");
                         if let Some(c) = self.children.get(&slot) {
@@ -425,6 +464,9 @@ impl Master {
         }
         let result = (|| -> Result<()> {
             let candidate = Arc::new(crate::check(&self.path, &self.registry)?);
+            if self.registry.shared_plan(&candidate)? != self.shared.region_specs() {
+                return Err("shared region layout is immutable until master restart".into());
+            }
             if candidate.memory.shared_bytes != self.config.memory.shared_bytes {
                 return Err("shared_bytes is immutable until master restart".into());
             }
@@ -501,6 +543,7 @@ impl Master {
         let pending = self.pending.take().unwrap();
         let previous = self.active.replace(generation);
         self.config = pending.config;
+        self.bindings = pending.bindings;
         self.ever_active = true;
         if let Some(old) = previous {
             let now = Instant::now();
@@ -582,7 +625,7 @@ impl Master {
                 && child.retiring.is_none()
                 && Some(child.info.generation) == self.active
             {
-                self.schedule_restart(slot, child.info.generation, child.config);
+                self.schedule_restart(slot, child.info.generation, child.config, child.bindings);
             }
         }
         self.draining.retain(|generation, _| {
@@ -593,7 +636,13 @@ impl Master {
         self.cleanup_listeners();
     }
 
-    fn schedule_restart(&mut self, slot: usize, generation: u64, config: Arc<Config>) {
+    fn schedule_restart(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        config: Arc<Config>,
+        bindings: Arc<Vec<ListenerBinding>>,
+    ) {
         let now = Instant::now();
         let policy = &config.process.restart;
         let history = self.failures.entry(slot).or_default();
@@ -620,6 +669,7 @@ impl Master {
                 at: now + Duration::from_millis(delay),
                 generation,
                 config,
+                bindings,
             },
         );
         eprintln!("master: restart scheduled slot={slot} backoff_ms={delay}");
@@ -663,14 +713,24 @@ impl Master {
         for slot in due {
             let restart = self.restarts.remove(&slot).unwrap();
             if !self.stopping && Some(restart.generation) == self.active {
-                if let Err(error) = self.spawn(slot, restart.generation, restart.config.clone()) {
+                if let Err(error) = self.spawn(
+                    slot,
+                    restart.generation,
+                    restart.config.clone(),
+                    restart.bindings.clone(),
+                ) {
                     eprintln!("master: respawn failed slot={slot}: {error}");
                     if let Some(c) = self.children.get_mut(&slot) {
                         unsafe {
                             libc::kill(c.info.pid, libc::SIGKILL);
                         }
                     } else {
-                        self.schedule_restart(slot, restart.generation, restart.config);
+                        self.schedule_restart(
+                            slot,
+                            restart.generation,
+                            restart.config,
+                            restart.bindings,
+                        );
                     }
                 }
             }
@@ -691,15 +751,15 @@ impl Master {
 
     fn cleanup_listeners(&mut self) {
         self.listeners.retain(|address, _| {
-            self.config.process.listen.contains(address)
+            (!self.stopping && self.bindings.iter().any(|b| &b.address == address))
                 || self
                     .pending
                     .as_ref()
-                    .is_some_and(|p| p.config.process.listen.contains(address))
+                    .is_some_and(|p| p.bindings.iter().any(|b| &b.address == address))
                 || self
                     .children
                     .values()
-                    .any(|c| c.config.process.listen.contains(address))
+                    .any(|c| !c.quiesced && c.bindings.iter().any(|b| &b.address == address))
         });
     }
     fn stop(&mut self, fast: bool) {

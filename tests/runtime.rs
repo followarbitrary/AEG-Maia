@@ -6,8 +6,8 @@ use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -341,6 +341,9 @@ struct Reply {
     pid: i32,
     shared: u64,
     peers: usize,
+    module: String,
+    listener: String,
+    module_shared: u64,
 }
 struct Client(BufReader<TcpStream>);
 impl Client {
@@ -377,7 +380,18 @@ impl Client {
             slot: field("slot=")? as usize,
             pid: field("pid=")? as i32,
             shared: field("shared=")?,
+            module_shared: field("module_shared=")?,
             peers: field("peers=")? as usize,
+            module: header
+                .split_whitespace()
+                .find_map(|value| value.strip_prefix("module="))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, header.to_owned()))?
+                .to_owned(),
+            listener: header
+                .split_whitespace()
+                .find_map(|value| value.strip_prefix("listener="))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, header.to_owned()))?
+                .to_owned(),
         })
     }
 }
@@ -913,6 +927,301 @@ fn inherited_and_scm_rights_peer_directories_track_respawn_and_generations() {
     wait_peer_count(&mut current, 0);
     drop(current);
     runtime.stop();
+}
+
+#[test]
+fn callback_connection_capacity_drops_overflow_without_worker_failure() {
+    let mut runtime = Runtime::start_configured(
+        "callback-capacity",
+        1,
+        |text| text.replace("max_connections = 128", "max_connections = 1"),
+        None,
+    );
+    let (mut held, original) = runtime.wait_client_generation(1);
+    let mut overflow = runtime.connect();
+    let error = overflow
+        .request("capacity overflow")
+        .expect_err("overflow connection was retained");
+    assert!(
+        matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+        ),
+        "overflow was not promptly dropped: {error}"
+    );
+    assert_eq!(
+        held.request("existing client remains healthy").unwrap().pid,
+        original.pid
+    );
+    runtime.wait_children(vec![original.pid]);
+    assert!(!runtime.master.logs().contains("master: restart scheduled"));
+    drop(overflow);
+    drop(held);
+    assert_eq!(runtime.wait_generation(1).pid, original.pid);
+    runtime.stop();
+}
+
+#[test]
+fn demo_declares_listener_metadata_without_direct_socket_operations() {
+    // Regression guard for this binary-only business implementation. The core
+    // owns all listening handles; callbacks receive only AcceptedConnection.
+    let demo = include_str!("../src/main.rs");
+    for forbidden in [
+        "TcpListener",
+        "TcpStream",
+        ".accept(",
+        "::bind(",
+        "::connect(",
+        "from_raw_fd",
+    ] {
+        assert!(
+            !demo.contains(forbidden),
+            "business module contains {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn check_validates_module_listener_conflicts_without_opening_sockets() {
+    let directory = TempDirectory::new("listener-check");
+    let primary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secondary = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first_address = primary.local_addr().unwrap();
+    let second_address = secondary.local_addr().unwrap();
+    let path = directory.0.join("maia.toml");
+    let valid = format!(
+        "{}[modules.echo_secondary]\nlisten = [\"{second_address}\"]\n",
+        config(first_address, 2)
+    );
+    fs::write(&path, &valid).unwrap();
+    // Both addresses are occupied. A pure metadata check must still succeed.
+    let mut check = ManagedChild::spawn(&directory.0, "valid", &["check"]);
+    assert!(check.wait().success(), "{}", check.logs());
+    assert!(!directory.0.join("aeg-maia.pid").exists());
+
+    fs::write(
+        &path,
+        valid.replace(&second_address.to_string(), &first_address.to_string()),
+    )
+    .unwrap();
+    let mut conflict = ManagedChild::spawn(&directory.0, "conflict", &["check"]);
+    assert!(
+        !conflict.wait().success(),
+        "duplicate module listener was accepted"
+    );
+    assert!(
+        conflict.logs().contains(&first_address.to_string()),
+        "{}",
+        conflict.logs()
+    );
+    assert!(!directory.0.join("aeg-maia.pid").exists());
+}
+
+#[test]
+fn two_workers_route_concurrent_modules_and_preserve_old_connections_when_routes_swap() {
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let secondary_address = reservation.local_addr().unwrap();
+    let mut runtime = Runtime::start_configured(
+        "module-routes",
+        2,
+        |mut text| {
+            text.push_str(&format!(
+                "[modules.echo_secondary]\nlisten = [\"{secondary_address}\"]\n"
+            ));
+            drop(reservation);
+            text
+        },
+        None,
+    );
+    let initial_workers = runtime.children();
+    assert_eq!(initial_workers.len(), 2);
+    let barrier = Arc::new(Barrier::new(33));
+    let mut requests = Vec::new();
+    for index in 0..32 {
+        let address = if index % 2 == 0 {
+            runtime.address
+        } else {
+            secondary_address
+        };
+        let expected_module = if index % 2 == 0 {
+            "echo"
+        } else {
+            "echo_secondary"
+        };
+        let barrier = Arc::clone(&barrier);
+        requests.push(thread::spawn(move || {
+            barrier.wait();
+            let mut client = Client::connect(address).unwrap();
+            let reply = client.request(&format!("concurrent-{index}")).unwrap();
+            assert_eq!(reply.module, expected_module);
+            assert_eq!(reply.listener, "tcp-0");
+            assert_eq!(reply.generation, 1);
+            reply.pid
+        }));
+    }
+    barrier.wait();
+    for request in requests {
+        assert!(initial_workers.contains(&request.join().unwrap()));
+    }
+    runtime.wait_children(initial_workers.clone());
+    let mut primary_old = runtime.connect();
+    let original_primary = primary_old.request("primary before swap").unwrap();
+    let mut secondary_old = Client::connect(secondary_address).unwrap();
+    let original_secondary = secondary_old.request("secondary before swap").unwrap();
+    assert_eq!(original_primary.module, "echo");
+    assert_eq!(original_secondary.module, "echo_secondary");
+    assert!(original_primary.module_shared > 0);
+    assert!(original_secondary.module_shared > 0);
+
+    // Keep the listening addresses and raw sockets, but reverse their business
+    // owners in the new generation. process.listen remains just the demo default.
+    let mut swapped = config(runtime.address, 2);
+    swapped.push_str(&format!(
+        "listen = [\"{secondary_address}\"]\n[modules.echo_secondary]\nlisten = [\"{}\"]\n",
+        runtime.address
+    ));
+    runtime.write_text(swapped);
+    runtime.signal("reload");
+    let promoted = runtime.wait_generation(2);
+    assert_eq!(promoted.module, "echo_secondary");
+    assert!(
+        promoted.module_shared > original_secondary.module_shared,
+        "secondary stats reset on reload"
+    );
+    // Promotion queues Quit to the old workers; allow those control messages
+    // to arrive before insisting this second address belongs to generation 2.
+    let (secondary_new, swapped_reply) = poll("new generation on second module address", || {
+        let mut client = Client::connect(secondary_address).ok()?;
+        let reply = client.request("secondary address new owner").ok()?;
+        (reply.generation == 2).then_some((client, reply))
+    });
+    assert_eq!(swapped_reply.module, "echo");
+    assert_eq!(swapped_reply.listener, "tcp-0");
+    assert_eq!(swapped_reply.generation, 2);
+    assert!(
+        swapped_reply.module_shared > original_primary.module_shared,
+        "primary stats reset on reload"
+    );
+    assert!(!initial_workers.contains(&swapped_reply.pid));
+
+    for (client, original) in [
+        (&mut primary_old, &original_primary),
+        (&mut secondary_old, &original_secondary),
+    ] {
+        let draining = client.request("old route still drains").unwrap();
+        assert_eq!(draining.generation, 1);
+        assert_eq!(draining.pid, original.pid);
+        assert_eq!(draining.module, original.module);
+        assert!(draining.shared > original.shared);
+    }
+    drop(primary_old);
+    drop(secondary_old);
+    poll("old module routes drained and reaped", || {
+        initial_workers
+            .iter()
+            .all(|pid| !runtime.children().contains(pid))
+            .then_some(())
+    });
+    let mut after_drain = runtime.connect();
+    assert_eq!(
+        after_drain.request("swapped route remains").unwrap().module,
+        "echo_secondary"
+    );
+    drop(after_drain);
+    drop(secondary_new);
+    runtime.stop();
+}
+
+#[test]
+fn removed_listener_closes_before_old_connections_drain_and_stop_still_drains() {
+    let mut runtime = Runtime::start("retired-listener", 1);
+    let old_address = runtime.address;
+    let (mut old_client, original) = runtime.wait_client_generation(1);
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let new_address = reservation.local_addr().unwrap();
+    assert_ne!(old_address, new_address);
+    runtime.write_text(config(new_address, 1));
+    drop(reservation);
+    runtime.signal("reload");
+    runtime.address = new_address;
+    let (mut current_client, current) = runtime.wait_client_generation(2);
+    assert_ne!(current.pid, original.pid);
+    runtime.wait_log("master: quiesced generation=1");
+
+    // A retained listening fd would complete this handshake into a backlog
+    // which no draining worker accepts: an apparent connection, then a black
+    // hole. The old business stream must not keep that listening socket alive.
+    poll(
+        "removed address rejects new connections while its old stream is alive",
+        || {
+            runtime.master.assert_running();
+            match TcpStream::connect_timeout(&old_address, Duration::from_millis(200)) {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => Some(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    None
+                }
+                Ok(stream) => {
+                    drop(stream);
+                    None
+                }
+                Err(error) => panic!("unexpected retired-listener connect failure: {error}"),
+            }
+        },
+    );
+    let draining = old_client
+        .request("old stream after its listener was removed")
+        .unwrap();
+    assert_eq!(draining.generation, 1);
+    assert_eq!(draining.pid, original.pid);
+    assert_eq!(draining.module, "echo");
+    let active = current_client
+        .request("new address remains active")
+        .unwrap();
+    assert_eq!(active.generation, 2);
+    assert_eq!(active.pid, current.pid);
+    assert_eq!(active.module, "echo");
+
+    runtime.signal("stop");
+    runtime.wait_log("master: quiesced generation=2");
+    runtime.master.assert_running();
+    assert_eq!(
+        old_client
+            .request("old stream after graceful stop")
+            .unwrap()
+            .pid,
+        original.pid
+    );
+    assert_eq!(
+        current_client
+            .request("new stream after graceful stop")
+            .unwrap()
+            .pid,
+        current.pid
+    );
+    drop(old_client);
+    let old_status = runtime.wait_reaped(original.pid);
+    assert!(libc::WIFEXITED(old_status));
+    assert_eq!(libc::WEXITSTATUS(old_status), 0);
+    runtime.wait_children(vec![current.pid]);
+    runtime.master.assert_running();
+    assert_eq!(
+        current_client
+            .request("last stream continues draining")
+            .unwrap()
+            .generation,
+        2
+    );
+    drop(current_client);
+    assert!(runtime.master.wait().success(), "{}", runtime.master.logs());
+    assert!(!aeg_maia::process::is_master_running(&runtime.pidfile()));
 }
 
 #[test]

@@ -1,12 +1,13 @@
 //! Command-line entry point and a deliberately small, nonblocking demo module.
+use aeg_maia::config::Config;
+use aeg_maia::memory::RegionSpec;
 use aeg_maia::module::{Module, Registry, WorkerContext};
+use aeg_maia::net::{AcceptedConnection, ListenerSpec};
 use serde::Deserialize;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 const HELP: &str = "aeg-maia - foreground modular worker runtime
@@ -117,7 +118,9 @@ fn set_action(action: &mut Option<Action>, value: Action) -> Result<(), String> 
 fn registry() -> Result<Registry, String> {
     let mut registry = Registry::new();
     // No worker resources or threads exist in the master. start initializes state after fork.
-    registry.register(Arc::new(Echo::new()))?;
+    registry.register(Arc::new(Echo::new("echo")))?;
+    // Another instance demonstrates callback routing, not a second core protocol.
+    registry.register(Arc::new(Echo::new("echo_secondary")))?;
     Ok(registry)
 }
 
@@ -192,6 +195,7 @@ const IO_BUDGET: usize = 64 * 1024;
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct EchoSettings {
+    listen: Option<Vec<String>>,
     max_connections: usize,
     max_line_bytes: usize,
     startup_delay_ms: u64,
@@ -200,6 +204,7 @@ struct EchoSettings {
 impl Default for EchoSettings {
     fn default() -> Self {
         Self {
+            listen: None,
             max_connections: 1024,
             max_line_bytes: 16 * 1024,
             startup_delay_ms: 0,
@@ -216,7 +221,7 @@ impl EchoSettings {
                 .map_err(|e| format!("echo configuration: {e}"))?,
             None => Self::default(),
         };
-        if !(1..=65_536).contains(&settings.max_connections) {
+        if !(1..=65536).contains(&settings.max_connections) {
             return Err("echo.max_connections must be between 1 and 65536".into());
         }
         if !(1..=64 * 1024).contains(&settings.max_line_bytes) {
@@ -230,16 +235,17 @@ impl EchoSettings {
 }
 
 struct Echo {
+    name: &'static str,
+    // This ordinary mutex and all connection state are process-private, never mapped.
     state: Mutex<Option<EchoState>>,
 }
 struct EchoState {
     settings: EchoSettings,
-    listeners: Vec<TcpListener>,
-    accepting: bool,
     connections: Vec<Connection>,
 }
 struct Connection {
-    stream: TcpStream,
+    stream: AcceptedConnection,
+    listener: String,
     input: Vec<u8>,
     output: Vec<u8>,
     written: usize,
@@ -247,8 +253,9 @@ struct Connection {
 }
 
 impl Echo {
-    fn new() -> Self {
+    fn new(name: &'static str) -> Self {
         Self {
+            name,
             state: Mutex::new(None),
         }
     }
@@ -256,76 +263,89 @@ impl Echo {
 
 impl Module for Echo {
     fn name(&self) -> &str {
-        "echo"
+        self.name
     }
     fn validate(&self, value: Option<&toml::Value>) -> Result<(), String> {
         EchoSettings::parse(value).map(|_| ())
     }
+    fn listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
+        let settings = EchoSettings::parse(config.modules.get(self.name))?;
+        // process.listen is only a compatibility template for the primary demo.
+        // The core listens exclusively to module declarations, never this field.
+        let addresses = settings.listen.as_deref().unwrap_or_else(|| {
+            if self.name == "echo" {
+                &config.process.listen
+            } else {
+                &[]
+            }
+        });
+        addresses
+            .iter()
+            .enumerate()
+            .map(|(index, address)| {
+                Ok(ListenerSpec {
+                    name: format!("tcp-{index}"),
+                    address: address
+                        .parse()
+                        .map_err(|error| format!("{}.listen[{index}]: {error}", self.name))?,
+                })
+            })
+            .collect()
+    }
+    fn shared_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
+        Ok(vec![RegionSpec {
+            name: "stats".into(),
+            bytes: 8,
+        }])
+    }
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
-        let settings = EchoSettings::parse(ctx.config.modules.get("echo"))?;
+        let settings = EchoSettings::parse(ctx.config.modules.get(self.name))?;
         // Optional demo startup work; never delay master-side configuration validation.
         if settings.startup_delay_ms != 0 {
             std::thread::sleep(std::time::Duration::from_millis(settings.startup_delay_ms));
         }
-        let listeners = ctx
-            .listeners
-            .iter()
-            .map(|listener| {
-                let listener = listener.try_clone().map_err(|e| e.to_string())?;
-                listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-                Ok(listener)
-            })
-            .collect::<Result<Vec<_>, String>>()?;
         *self.state.lock().map_err(|_| "echo state poisoned")? = Some(EchoState {
             settings,
-            listeners,
-            accepting: true,
             connections: Vec::new(),
+        });
+        Ok(())
+    }
+    fn on_connection(
+        &self,
+        listener: &str,
+        connection: AcceptedConnection,
+        _ctx: &WorkerContext,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock().map_err(|_| "echo state poisoned")?;
+        let state = state.as_mut().ok_or("echo has not started")?;
+        if state.connections.len() >= state.settings.max_connections {
+            // Admission limits are normal service pressure, not a worker failure.
+            // Dropping this accepted connection leaves the worker healthy.
+            return Ok(());
+        }
+        state.connections.push(Connection {
+            stream: connection,
+            listener: listener.to_owned(),
+            input: Vec::new(),
+            output: Vec::new(),
+            written: 0,
+            eof: false,
         });
         Ok(())
     }
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|_| "echo state poisoned")?;
         let state = state.as_mut().ok_or("echo has not started")?;
-        if state.accepting && ctx.accepting.load(Ordering::Acquire) {
-            for listener in &state.listeners {
-                for _ in 0..32 {
-                    if state.connections.len() >= state.settings.max_connections {
-                        break;
-                    }
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            stream.set_nonblocking(true).map_err(|e| e.to_string())?;
-                            let _ = stream.set_nodelay(true);
-                            state.connections.push(Connection {
-                                stream,
-                                input: Vec::new(),
-                                output: Vec::new(),
-                                written: 0,
-                                eof: false,
-                            });
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(error) => return Err(format!("echo accept: {error}")),
-                    }
-                }
-            }
-        }
         let mut scratch = ctx.pool.acquire(8192);
         let max_line_bytes = state.settings.max_line_bytes;
         state
             .connections
-            .retain_mut(|connection| connection.tick(ctx, &mut scratch, max_line_bytes));
+            .retain_mut(|connection| connection.tick(ctx, self.name, &mut scratch, max_line_bytes));
         Ok(())
     }
     fn quiesce(&self, _ctx: &WorkerContext) {
-        if let Ok(mut state) = self.state.lock() {
-            if let Some(state) = state.as_mut() {
-                state.accepting = false;
-                state.listeners.clear();
-            }
-        }
+        // Core has already removed listen fds from epoll. Keep existing streams
+        // alive: tick continues servicing them until peers close.
     }
     fn is_drained(&self) -> bool {
         self.state
@@ -344,8 +364,38 @@ impl Module for Echo {
     }
 }
 
+// Count demo responses in business bytes, independent of the legacy shared=
+// atomic. Busy locks skip this optional statistic rather than blocking a worker.
+fn increment_business_stat(ctx: &WorkerContext, module: &str) -> Option<u64> {
+    let mut stats = ctx.shared.try_region(&format!("{module}::stats")).ok()??;
+    let owner_died = stats.owner_died();
+    let value = stats.with_bytes(|data| {
+        if owner_died {
+            // A dead writer may have torn these bytes. Reset this disposable
+            // business statistic before accumulating another response.
+            data[..8].fill(0);
+        }
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&data[..8]);
+        let value = u64::from_le_bytes(bytes).wrapping_add(1);
+        data[..8].copy_from_slice(&value.to_le_bytes());
+        value
+    });
+    if owner_died {
+        // The closure has finished repairing the bytes; no borrowed view escapes.
+        stats.make_consistent().ok()?;
+    }
+    Some(value)
+}
+
 impl Connection {
-    fn tick(&mut self, ctx: &WorkerContext, scratch: &mut [u8], max_line_bytes: usize) -> bool {
+    fn tick(
+        &mut self,
+        ctx: &WorkerContext,
+        module: &str,
+        scratch: &mut [u8],
+        max_line_bytes: usize,
+    ) -> bool {
         // Bound CPU and memory per connection per tick. Slow peers cannot grow
         // an unlimited response queue or block another worker connection.
         let mut received = 0;
@@ -363,13 +413,18 @@ impl Connection {
                             return false;
                         }
                         let shared = ctx.shared.increment_counter();
+                        // Zero denotes a skipped (contended/unavailable) optional statistic.
+                        let module_shared = increment_business_stat(ctx, module).unwrap_or(0);
                         let prefix = format!(
-                            "generation={} slot={} pid={} shared={} peers={} request=",
+                            "generation={} slot={} pid={} shared={} peers={} module={} listener={} module_shared={} request=",
                             ctx.generation,
                             ctx.slot,
                             std::process::id(),
                             shared,
-                            ctx.peers.peers().len()
+                            ctx.peers.peers().len(),
+                            module,
+                            self.listener,
+                            module_shared
                         );
                         if self.output.len() + prefix.len() + end + 1 > MAX_PENDING_BYTES {
                             return false;
@@ -445,6 +500,39 @@ mod tests {
             assert!(parse(args).is_err(), "{args:?}");
         }
         assert_eq!(parse(&["--help"]).unwrap().action, Action::Help);
+    }
+    #[test]
+    fn echo_listener_declarations_are_indexed_and_instance_specific() {
+        let mut config = Config::default();
+        config.process.listen = vec!["127.0.0.1:19001".into(), "127.0.0.1:19002".into()];
+        let primary = Echo::new("echo");
+        let secondary = Echo::new("echo_secondary");
+        let listeners = primary.listeners(&config).unwrap();
+        assert_eq!(listeners.len(), 2);
+        assert_eq!(listeners[0].name, "tcp-0");
+        assert_eq!(listeners[1].name, "tcp-1");
+        assert_eq!(listeners[1].address.to_string(), "127.0.0.1:19002");
+        assert!(secondary.listeners(&config).unwrap().is_empty());
+        config.modules.insert(
+            "echo_secondary".into(),
+            "listen = [\"127.0.0.1:19003\"]".parse().unwrap(),
+        );
+        assert_eq!(
+            secondary.listeners(&config).unwrap()[0].address.to_string(),
+            "127.0.0.1:19003"
+        );
+        config
+            .modules
+            .insert("echo".into(), "listen = []".parse().unwrap());
+        assert!(primary.listeners(&config).unwrap().is_empty());
+        for module in [&primary, &secondary] {
+            let regions = module.shared_regions(&config).unwrap();
+            assert_eq!(regions.len(), 1);
+            assert_eq!(regions[0].name, "stats");
+            assert_eq!(regions[0].bytes, 8);
+            // Pure metadata never starts a worker or initializes private state.
+            assert!(module.state.lock().unwrap().is_none());
+        }
     }
     #[test]
     fn echo_configuration_is_strict_and_bounded() {

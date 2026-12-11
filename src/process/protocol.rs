@@ -13,6 +13,7 @@ pub(super) enum Wire {
     Activate,
     Activated,
     Quit,
+    Quiesced,
     AddPeer(PeerInfo),
     RemovePeer {
         slot: usize,

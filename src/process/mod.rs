@@ -1,4 +1,5 @@
 //! Linux supervisor. The master is deliberately single-threaded: no fork+exec.
+mod acceptor;
 mod master;
 mod protocol;
 mod worker;

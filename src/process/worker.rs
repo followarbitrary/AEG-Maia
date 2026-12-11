@@ -1,8 +1,9 @@
-use super::{Result, protocol::Wire};
+use super::{Result, acceptor::Acceptor, protocol::Wire};
 use crate::{
     event::EventBus,
     memory::{BufferPool, SharedMemory},
     module::{PeerDirectory, PeerInfo, Registry, WorkerContext},
+    net::ListenerBinding,
     platform::{Channel, Poller, reset_worker_signals},
 };
 use std::{
@@ -33,7 +34,7 @@ impl PeerDirectory for PeerNetwork {
 pub(super) fn run(
     channel: Channel,
     inherited_peers: Vec<(PeerInfo, OwnedFd)>,
-    listeners: Vec<TcpListener>,
+    listeners: Vec<(ListenerBinding, TcpListener)>,
     shared: Arc<SharedMemory>,
     registry: &Registry,
 ) -> Result<()> {
@@ -69,6 +70,7 @@ pub(super) fn run(
                 .collect(),
         ),
     });
+    let mut acceptor = Acceptor::new(listeners, registry)?;
     let pool = BufferPool::new(
         config.memory.pool_max_cached_bytes,
         Duration::from_millis(config.memory.pool_idle_ms),
@@ -80,7 +82,6 @@ pub(super) fn run(
         events: Arc::new(EventBus::new()),
         pool,
         shared,
-        listeners,
         accepting: AtomicBool::new(false),
         peers: network.clone(),
     };
@@ -100,6 +101,7 @@ pub(super) fn run(
     let result = (|| -> Result<()> {
         let mut outgoing = VecDeque::from([Wire::Ready]);
         let mut draining = false;
+        let mut ready_tokens = Vec::new();
         let mut last_reclaim = Instant::now();
         loop {
             while let Some(message) = outgoing.front() {
@@ -117,6 +119,7 @@ pub(super) fn run(
                 };
                 match packet.message {
                     Wire::Activate if !draining => {
+                        acceptor.activate(&poller)?;
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
@@ -124,6 +127,8 @@ pub(super) fn run(
                         if !draining {
                             draining = true;
                             ctx.accepting.store(false, Ordering::Release);
+                            acceptor.quiesce(&poller)?;
+                            outgoing.push_back(Wire::Quiesced);
                             for module in registry.modules().iter().rev() {
                                 module.quiesce(&ctx);
                             }
@@ -155,6 +160,10 @@ pub(super) fn run(
                     _ => {}
                 }
             }
+            if !draining && ctx.accepting.load(Ordering::Acquire) {
+                acceptor.dispatch(&ready_tokens, &ctx.shared, registry, &ctx, &poller)?;
+            }
+            ready_tokens.clear();
             for module in registry.modules() {
                 module.tick(&ctx)?;
             }
@@ -166,7 +175,7 @@ pub(super) fn run(
                 last_reclaim = Instant::now();
             }
             match poller.wait(10) {
-                Ok(_) => {}
+                Ok(tokens) => ready_tokens = tokens,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e.into()),
             }

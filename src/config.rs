@@ -1,0 +1,397 @@
+//! Strict TOML configuration and validation, performed before workers are forked.
+
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+
+/// Longest accepted finite timeout (24 hours), in milliseconds.
+pub const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
+/// Shared mappings smaller than one page are not useful to the runtime.
+pub const MIN_SHARED_BYTES: usize = 4 * 1_024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub process: ProcessConfig,
+    pub memory: MemoryConfig,
+    pub modules: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcessConfig {
+    pub workers: usize,
+    /// Numeric socket addresses; names are deliberately not resolved at startup.
+    pub listen: Vec<String>,
+    pub pid_file: PathBuf,
+    pub startup_timeout_ms: u64,
+    /// Zero means that graceful draining has no time limit.
+    pub drain_timeout_ms: u64,
+    pub kill_timeout_ms: u64,
+    pub max_draining_generations: usize,
+    pub draining_overflow: DrainingOverflow,
+    pub restart: RestartConfig,
+}
+
+impl Default for ProcessConfig {
+    fn default() -> Self {
+        Self {
+            workers: 2,
+            listen: vec!["127.0.0.1:8080".into()],
+            pid_file: PathBuf::from("aeg-maia.pid"),
+            startup_timeout_ms: 5_000,
+            drain_timeout_ms: 0,
+            kill_timeout_ms: 5_000,
+            max_draining_generations: 2,
+            draining_overflow: DrainingOverflow::Reject,
+            restart: RestartConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrainingOverflow {
+    #[default]
+    Reject,
+    TerminateOldest,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RestartConfig {
+    /// Zero disables automatic restarts.
+    pub max_retries: u32,
+    pub window_ms: u64,
+    /// Zero permits an immediate retry.
+    pub backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
+impl Default for RestartConfig {
+    fn default() -> Self {
+        Self {
+            max_retries: 5,
+            window_ms: 60_000,
+            backoff_ms: 100,
+            max_backoff_ms: 5_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    pub pool_max_cached_bytes: usize,
+    pub pool_idle_ms: u64,
+    pub shared_bytes: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            pool_max_cached_bytes: 8 * 1_024 * 1_024,
+            pool_idle_ms: 30_000,
+            shared_bytes: 1_024 * 1_024,
+        }
+    }
+}
+
+impl Config {
+    /// Load and validate TOML. Relative PID paths are intentionally left untouched;
+    /// the master uses them relative to its startup working directory.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = path.as_ref();
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("read configuration {}: {error}", path.display()))?;
+        let mut config: Self = toml::from_str(&text)
+            .map_err(|error| format!("parse configuration {}: {error}", path.display()))?;
+        config
+            .validate()
+            .map_err(|error| format!("invalid configuration {}: {error}", path.display()))?;
+        // Canonical keys ensure equivalent IPv6 spellings reuse the same listener.
+        for address in &mut config.process.listen {
+            *address = address
+                .parse::<SocketAddr>()
+                .expect("validated socket address")
+                .to_string();
+        }
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        fn finite(value: &toml::Value) -> bool {
+            match value {
+                toml::Value::Float(f) => f.is_finite(),
+                toml::Value::Array(values) => values.iter().all(finite),
+                toml::Value::Table(values) => values.values().all(finite),
+                _ => true,
+            }
+        }
+        if !self.modules.values().all(finite) {
+            return Err(
+                "module configuration floats must be finite for the JSON control protocol".into(),
+            );
+        }
+        let process = &self.process;
+        if !(1..=256).contains(&process.workers) {
+            return Err("process.workers must be between 1 and 256".into());
+        }
+        if process.listen.is_empty() {
+            return Err("process.listen must contain at least one socket address".into());
+        }
+        let mut addresses = BTreeSet::new();
+        for address in &process.listen {
+            let parsed: SocketAddr = address.parse().map_err(|error| {
+                format!(
+                    "process.listen contains invalid numeric socket address {address:?}: {error}"
+                )
+            })?;
+            if parsed.port() == 0 {
+                return Err(format!(
+                    "process.listen address {address:?} must have a nonzero port"
+                ));
+            }
+            if !addresses.insert(parsed) {
+                return Err(format!(
+                    "process.listen contains duplicate address {address:?}"
+                ));
+            }
+        }
+        if process.pid_file.as_os_str().is_empty() || process.pid_file.file_name().is_none() {
+            return Err("process.pid_file must name a file".into());
+        }
+        if process
+            .pid_file
+            .as_os_str()
+            .to_string_lossy()
+            .contains('\0')
+        {
+            return Err("process.pid_file must not contain NUL bytes".into());
+        }
+        timeout(
+            "process.startup_timeout_ms",
+            process.startup_timeout_ms,
+            false,
+        )?;
+        timeout("process.drain_timeout_ms", process.drain_timeout_ms, true)?;
+        timeout("process.kill_timeout_ms", process.kill_timeout_ms, false)?;
+        if !(1..=256).contains(&process.max_draining_generations) {
+            return Err("process.max_draining_generations must be between 1 and 256".into());
+        }
+        timeout(
+            "process.restart.window_ms",
+            process.restart.window_ms,
+            false,
+        )?;
+        timeout(
+            "process.restart.backoff_ms",
+            process.restart.backoff_ms,
+            true,
+        )?;
+        timeout(
+            "process.restart.max_backoff_ms",
+            process.restart.max_backoff_ms,
+            true,
+        )?;
+        if process.restart.backoff_ms > process.restart.max_backoff_ms {
+            return Err("process.restart.backoff_ms must not exceed max_backoff_ms".into());
+        }
+        if self.memory.pool_max_cached_bytes == 0
+            || self.memory.pool_max_cached_bytes > isize::MAX as usize
+        {
+            return Err("memory.pool_max_cached_bytes must be between 1 and isize::MAX".into());
+        }
+        timeout("memory.pool_idle_ms", self.memory.pool_idle_ms, false)?;
+        if !(MIN_SHARED_BYTES..=isize::MAX as usize).contains(&self.memory.shared_bytes) {
+            return Err(format!(
+                "memory.shared_bytes must be between {MIN_SHARED_BYTES} and isize::MAX"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn timeout(name: &str, value: u64, allow_zero: bool) -> Result<(), String> {
+    if (!allow_zero && value == 0) || value > MAX_TIMEOUT_MS {
+        let min = u64::from(!allow_zero);
+        return Err(format!(
+            "{name} must be between {min} and {MAX_TIMEOUT_MS} milliseconds"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid_and_match_empty_toml() {
+        let config: Config = toml::from_str("").unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.process.workers, 2);
+        assert_eq!(config.process.listen, ["127.0.0.1:8080"]);
+        assert_eq!(config.process.pid_file, PathBuf::from("aeg-maia.pid"));
+        assert_eq!(config.process.startup_timeout_ms, 5_000);
+        assert_eq!(config.process.drain_timeout_ms, 0);
+        assert_eq!(config.process.kill_timeout_ms, 5_000);
+        assert_eq!(config.process.max_draining_generations, 2);
+        assert_eq!(config.process.draining_overflow, DrainingOverflow::Reject);
+        assert_eq!(config.process.restart.max_retries, 5);
+        assert_eq!(config.process.restart.window_ms, 60_000);
+        assert_eq!(config.process.restart.backoff_ms, 100);
+        assert_eq!(config.process.restart.max_backoff_ms, 5_000);
+        assert_eq!(config.memory.pool_max_cached_bytes, 8 * 1_024 * 1_024);
+        assert_eq!(config.memory.pool_idle_ms, 30_000);
+        assert_eq!(config.memory.shared_bytes, 1_024 * 1_024);
+        assert!(config.modules.is_empty());
+    }
+
+    #[test]
+    fn nested_defaults_and_modules_round_trip() {
+        let config: Config = toml::from_str(
+            "[process]\nworkers = 3\ndraining_overflow = \"terminate_oldest\"\n\
+             [modules.demo]\nmessage = \"hello\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.process.workers, 3);
+        assert_eq!(config.process.restart.window_ms, 60_000);
+        assert_eq!(
+            config.process.draining_overflow,
+            DrainingOverflow::TerminateOldest
+        );
+        assert_eq!(config.modules["demo"]["message"].as_str(), Some("hello"));
+        let encoded = toml::to_string(&config).unwrap();
+        let decoded: Config = toml::from_str(&encoded).unwrap();
+        decoded.validate().unwrap();
+        assert_eq!(decoded.modules, config.modules);
+    }
+
+    #[test]
+    fn json_snapshot_preserves_module_types_and_rejects_nonfinite_floats() {
+        let config: Config = toml::from_str(
+            "[modules.demo]\ndate = 2026-12-11T12:00:00Z\nratio = 1.25\nitems = [1, 2]\n"
+                .replace("\\n", "\n")
+                .as_str(),
+        )
+        .unwrap();
+        let encoded = serde_json::to_vec(&config).unwrap();
+        let decoded: Config = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.modules, config.modules);
+        for value in ["nan", "inf", "-inf"] {
+            let config: Config =
+                toml::from_str(&format!("[modules.demo]\nvalue = {value}\n").replace("\\n", "\n"))
+                    .unwrap();
+            assert!(config.validate().unwrap_err().contains("finite"));
+        }
+    }
+
+    #[test]
+    fn unknown_fields_and_wrong_types_are_rejected() {
+        for text in [
+            "unknown = true",
+            "[process]\nworker = 2",
+            "[process.restart]\nwindows_ms = 2",
+            "[memory]\nshared_byte = 4096",
+            "[process]\nworkers = -1",
+            "[process]\ndraining_overflow = \"terminate-oldest\"",
+        ] {
+            assert!(toml::from_str::<Config>(text).is_err(), "accepted {text}");
+        }
+    }
+
+    #[test]
+    fn invalid_numeric_limits_are_rejected() {
+        let cases: &[fn(&mut Config)] = &[
+            |c| c.process.workers = 0,
+            |c| c.process.workers = 257,
+            |c| c.process.startup_timeout_ms = 0,
+            |c| c.process.startup_timeout_ms = MAX_TIMEOUT_MS + 1,
+            |c| c.process.drain_timeout_ms = u64::MAX,
+            |c| c.process.kill_timeout_ms = 0,
+            |c| c.process.max_draining_generations = 0,
+            |c| c.process.max_draining_generations = 257,
+            |c| c.process.restart.window_ms = 0,
+            |c| c.process.restart.window_ms = u64::MAX,
+            |c| c.process.restart.backoff_ms = 5_001,
+            |c| c.process.restart.max_backoff_ms = u64::MAX,
+            |c| c.memory.pool_max_cached_bytes = 0,
+            |c| c.memory.pool_max_cached_bytes = usize::MAX,
+            |c| c.memory.pool_idle_ms = 0,
+            |c| c.memory.pool_idle_ms = u64::MAX,
+            |c| c.memory.shared_bytes = MIN_SHARED_BYTES - 1,
+            |c| c.memory.shared_bytes = usize::MAX,
+        ];
+        for (index, change) in cases.iter().enumerate() {
+            let mut config = Config::default();
+            change(&mut config);
+            assert!(config.validate().is_err(), "accepted invalid case {index}");
+        }
+    }
+
+    #[test]
+    fn boundary_values_and_disabled_restarts_are_valid() {
+        let mut config = Config::default();
+        config.process.workers = 256;
+        config.process.max_draining_generations = 256;
+        config.process.startup_timeout_ms = MAX_TIMEOUT_MS;
+        config.process.restart.max_retries = 0;
+        config.process.restart.backoff_ms = 0;
+        config.process.restart.max_backoff_ms = 0;
+        config.memory.shared_bytes = MIN_SHARED_BYTES;
+        config.process.listen = vec!["[::1]:8080".into()];
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn invalid_listeners_and_pid_paths_are_rejected() {
+        for listen in [
+            vec![],
+            vec!["localhost:8080".into()],
+            vec!["127.0.0.1".into()],
+            vec!["127.0.0.1:0".into()],
+            vec!["127.0.0.1:65536".into()],
+            vec!["127.0.0.1:8080".into(), "127.0.0.1:8080".into()],
+            vec!["[::1]:8080".into(), "[0:0:0:0:0:0:0:1]:8080".into()],
+        ] {
+            let mut config = Config::default();
+            config.process.listen = listen;
+            assert!(config.validate().is_err());
+        }
+        let mut config = Config::default();
+        config.process.pid_file = PathBuf::new();
+        assert!(config.validate().is_err());
+        config.process.pid_file = PathBuf::from("bad\0pid");
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn load_validates_and_preserves_relative_pid_path() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "aeg-maia-config-{}-{unique}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[process]\npid_file = \"run/maia.pid\"\n").unwrap();
+        let result = Config::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            result.unwrap().process.pid_file,
+            PathBuf::from("run/maia.pid")
+        );
+        std::fs::write(&path, "[process]\nworkers = 0\n").unwrap();
+        let error = Config::load(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        assert!(error.contains("process.workers"));
+        assert!(
+            Config::load(&path)
+                .unwrap_err()
+                .contains("read configuration")
+        );
+    }
+}

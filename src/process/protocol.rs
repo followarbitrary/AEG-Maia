@@ -1,0 +1,22 @@
+use crate::{config::Config, module::PeerInfo};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(super) enum Wire {
+    Init {
+        config: Config,
+        slot: usize,
+        generation: u64,
+        incarnation: u64,
+    },
+    Ready,
+    Activate,
+    Activated,
+    Quit,
+    AddPeer(PeerInfo),
+    RemovePeer {
+        slot: usize,
+        incarnation: u64,
+    },
+    Failed(String),
+}

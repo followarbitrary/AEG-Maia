@@ -1,0 +1,41 @@
+# Start from the repository root: aeg-maia run -c examples/maia.toml
+# The pid file is relative to the CURRENT WORKING DIRECTORY, not this file.
+# It remains after shutdown; only a held lock identifies a running master.
+# aeg-maia check -c examples/maia.toml
+# aeg-maia -s reload       # SIGHUP only; invalid updates leave the old generation live
+# aeg-maia -s stop         # SIGQUIT; existing connections may finish indefinitely
+# aeg-maia -s restart -c examples/maia.toml
+# restart waits for graceful stop, then runs a NEW master in the foreground.
+# -p selects an old master for control only; configure pid_file below for run.
+
+[process]
+workers = 2
+listen = ["127.0.0.1:8080"]
+pid_file = "aeg-maia.pid"
+startup_timeout_ms = 5000
+# Zero means no deadline: close old clients to let draining workers exit.
+drain_timeout_ms = 0
+kill_timeout_ms = 5000
+max_draining_generations = 2
+draining_overflow = "reject" # or "terminate_oldest"
+
+[process.restart]
+max_retries = 5
+window_ms = 60000
+backoff_ms = 100
+max_backoff_ms = 5000
+
+[memory]
+pool_max_cached_bytes = 8388608
+pool_idle_ms = 30000
+shared_bytes = 1048576
+
+# Binary-only demonstration protocol: send a newline-terminated request, e.g.
+# `printf 'ping\n' | nc 127.0.0.1 8080`. Replies include generation, slot, pid,
+# the monotonically increasing cross-generation shared counter, and the request.
+# All socket I/O is nonblocking with bounded input/output and per-tick work.
+[modules.echo]
+max_connections = 1024
+max_line_bytes = 16384
+# Optional worker-only startup delay (0..60000 ms) for startup/rollback demonstrations.
+startup_delay_ms = 0

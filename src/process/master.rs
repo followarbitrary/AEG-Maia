@@ -115,7 +115,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     require_single_thread()?;
     let (config, variables) = crate::check_with_variables(path, &registry)?;
     let config = Arc::new(config);
-    let pid_file = PidFile::acquire(&config.process.pid_file)?;
+    let pid_file = PidFile::acquire(&config.process.pid_file, path)?;
     // Prepare once in the master; workers inherit the selected sinks and variable getters.
     let logger =
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);

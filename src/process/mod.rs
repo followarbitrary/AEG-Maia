@@ -8,7 +8,10 @@ use crate::module::Registry;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::Path,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -95,7 +98,9 @@ struct PidFile {
     file: File,
 }
 impl PidFile {
-    fn acquire(path: &Path) -> Result<Self> {
+    fn acquire(path: &Path, config_path: &Path) -> Result<Self> {
+        let config_file = File::open(config_path)?;
+        let config_metadata = config_file.metadata()?;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -104,6 +109,14 @@ impl PidFile {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(path)?;
+        // Compare the opened inode before any truncation or write. Path equality
+        // cannot detect hard links or a configuration opened through a symlink.
+        let pid_metadata = file.metadata()?;
+        if pid_metadata.dev() == config_metadata.dev()
+            && pid_metadata.ino() == config_metadata.ino()
+        {
+            return Err("PID file must not refer to the configuration file".into());
+        }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!(
                 "master already running or cannot lock {}: {}",
@@ -131,4 +144,66 @@ pub fn is_master_running(path: &Path) -> bool {
     };
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
     rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink, time::SystemTime};
+
+    #[test]
+    fn pid_file_protects_config_inodes_and_preserves_normal_locking() {
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "maia-pid-config-inodes-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let config = dir.join("maia.toml");
+        let original = b"[process]\nworkers = 1\n";
+        fs::write(&config, original).unwrap();
+        let hard = dir.join("maia.hard");
+        let symbolic = dir.join("maia.symlink");
+        fs::hard_link(&config, &hard).unwrap();
+        symlink(&config, &symbolic).unwrap();
+        let dotted = dir.join(".").join("maia.toml");
+        for alias in [&config, &hard, &dotted] {
+            for entry in [&config, &symbolic] {
+                let error = PidFile::acquire(alias, entry).err().unwrap();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("PID file must not refer to the configuration file"),
+                    "{error}"
+                );
+                assert_eq!(fs::read(&config).unwrap(), original);
+                assert!(
+                    !is_master_running(alias),
+                    "rejection must not retain a lock"
+                );
+            }
+        }
+        // PID symlinks remain rejected by O_NOFOLLOW, without changing their target.
+        assert!(PidFile::acquire(&symbolic, &config).is_err());
+        assert_eq!(fs::read(&config).unwrap(), original);
+
+        // A distinct inode may be created/reused, stays locked, and persists on drop.
+        let pid_path = dir.join("master.pid");
+        for _ in 0..2 {
+            let pid_file = PidFile::acquire(&pid_path, &config).unwrap();
+            let contents = format!("{}\n", std::process::id());
+            assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
+            assert!(is_master_running(&pid_path));
+            assert!(PidFile::acquire(&pid_path, &config).is_err());
+            assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
+            assert_eq!(fs::read(&config).unwrap(), original);
+            drop(pid_file);
+            assert!(pid_path.exists());
+            assert!(!is_master_running(&pid_path));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

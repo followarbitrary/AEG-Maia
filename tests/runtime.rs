@@ -1051,6 +1051,50 @@ fn demo_declares_listener_metadata_without_direct_socket_operations() {
 }
 
 #[test]
+fn startup_rejects_pid_config_inode_collisions_without_modifying_config() {
+    for case in ["same", "dotted", "absolute", "hard", "config-symlink"] {
+        let directory = TempDirectory::new(&format!("pid-config-{case}"));
+        let config_path = directory.0.join("maia.toml");
+        let pid_path = match case {
+            "same" | "config-symlink" => "maia.toml".to_owned(),
+            "dotted" => "./maia.toml".to_owned(),
+            "absolute" => config_path.to_str().unwrap().to_owned(),
+            "hard" => "maia.hard".to_owned(),
+            _ => unreachable!(),
+        };
+        let original = format!(
+            "[process]\nworkers = 1\nlisten = []\npid_file = {}\n",
+            toml::Value::String(pid_path)
+        );
+        fs::write(&config_path, &original).unwrap();
+        if case == "hard" {
+            fs::hard_link(&config_path, directory.0.join("maia.hard")).unwrap();
+        }
+        let entry = if case == "config-symlink" {
+            std::os::unix::fs::symlink("maia.toml", directory.0.join("entry.toml")).unwrap();
+            "entry.toml"
+        } else {
+            "maia.toml"
+        };
+        let mut master = ManagedChild::spawn(&directory.0, "master", &["run", "-c", entry]);
+        assert!(!master.wait().success(), "{case}: {}", master.logs());
+        assert!(
+            master
+                .logs()
+                .contains("PID file must not refer to the configuration file"),
+            "{case}: {}",
+            master.logs()
+        );
+        assert_eq!(
+            fs::read_to_string(&config_path).unwrap(),
+            original,
+            "{case}"
+        );
+        assert!(!aeg_maia::process::is_master_running(&config_path));
+    }
+}
+
+#[test]
 fn check_validates_module_listener_conflicts_without_opening_sockets() {
     let directory = TempDirectory::new("listener-check");
     let primary = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -5,6 +5,7 @@
 mod tests;
 use super::Result;
 use crate::{
+    logging::Level,
     memory::SharedMemory,
     module::{Registry, WorkerContext},
     net::{AcceptedConnection, ListenerBinding},
@@ -170,9 +171,13 @@ impl Acceptor {
                     .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
                 {
                     // Logging can block: never do it while holding Accept Mutex.
-                    eprintln!(
-                        "worker: accept resource pressure listener={}: {error}",
-                        listener.binding.name
+                    ctx.logger.report(
+                        Level::Warn,
+                        "acceptor",
+                        format_args!(
+                            "worker: accept resource pressure listener={}: {error}",
+                            listener.binding.name
+                        ),
                     );
                     listener.last_pressure_log = Some(now);
                 }
@@ -182,9 +187,13 @@ impl Acceptor {
                 if let Err(error) = module.on_connection(&listener.binding.name, connection, ctx) {
                     // The callback owns this connection: an application rejection does
                     // not turn one bad client into a worker-wide restart.
-                    eprintln!(
-                        "worker: connection callback module={} listener={}: {error}",
-                        listener.binding.module, listener.binding.name
+                    ctx.logger.report(
+                        Level::Warn,
+                        "acceptor",
+                        format_args!(
+                            "worker: connection callback module={} listener={}: {error}",
+                            listener.binding.module, listener.binding.name
+                        ),
                     );
                 }
             }

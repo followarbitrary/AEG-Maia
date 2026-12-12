@@ -630,10 +630,33 @@ mod tests {
         receiver.send(&17_u64, None).unwrap();
         assert_eq!(sender.recv::<u64>().unwrap().unwrap().message, 17);
         drop(sender);
-        assert_eq!(
-            receiver.recv::<Message>().unwrap_err().kind(),
-            io::ErrorKind::UnexpectedEof
-        );
+        // Concurrent direct-fork tests can briefly inherit the sender, just as
+        // they can inherit pipe writers in assert_pipe_eof. EOF is eventual.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match receiver.recv::<Message>() {
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                    break;
+                }
+                Ok(None) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "channel sender leaked"
+                    );
+                    let mut pollfd = libc::pollfd {
+                        fd: receiver.as_raw_fd(),
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    };
+                    // SAFETY: live descriptor, one initialized pollfd, bounded wait.
+                    unsafe {
+                        libc::poll(&mut pollfd, 1, 10);
+                    }
+                }
+                Ok(Some(_)) => panic!("unexpected extra channel packet"),
+            }
+        }
     }
 
     #[test]

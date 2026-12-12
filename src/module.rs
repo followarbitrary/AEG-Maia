@@ -54,6 +54,9 @@ pub struct WorkerContext {
     pub generation: u64,
     pub config: Arc<Config>,
     pub events: Arc<EventBus>,
+    /// Process-private synchronous logger. Use the module name as target.
+    /// Log outside business/shared locks; an output can perform blocking I/O.
+    pub logger: crate::logging::Logger,
     pub pool: crate::memory::BufferPool,
     pub shared: Arc<crate::memory::SharedMemory>,
     /// Read-only lifecycle observation for modules, not permission to call accept.

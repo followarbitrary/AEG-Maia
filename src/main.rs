@@ -308,29 +308,47 @@ impl Module for Echo {
             settings,
             connections: Vec::new(),
         });
+        // Release the private state mutex before potentially blocking log output.
+        let _ = ctx.logger.info(self.name(), format_args!("module started"));
         Ok(())
     }
     fn on_connection(
         &self,
         listener: &str,
         connection: AcceptedConnection,
-        _ctx: &WorkerContext,
+        ctx: &WorkerContext,
     ) -> Result<(), String> {
-        let mut state = self.state.lock().map_err(|_| "echo state poisoned")?;
-        let state = state.as_mut().ok_or("echo has not started")?;
-        if state.connections.len() >= state.settings.max_connections {
-            // Admission limits are normal service pressure, not a worker failure.
+        let admitted = {
+            let mut state = self.state.lock().map_err(|_| "echo state poisoned")?;
+            let state = state.as_mut().ok_or("echo has not started")?;
+            if state.connections.len() >= state.settings.max_connections {
+                false
+            } else {
+                state.connections.push(Connection {
+                    stream: connection,
+                    listener: listener.to_owned(),
+                    input: Vec::new(),
+                    output: Vec::new(),
+                    written: 0,
+                    eof: false,
+                });
+                true
+            }
+        };
+        // Logging is best-effort and always outside the module state lock. Only
+        // connection admission is logged, never each request or event-loop tick.
+        if admitted {
+            let _ = ctx.logger.debug(
+                self.name(),
+                format_args!("connection accepted listener={listener}"),
+            );
+        } else {
             // Dropping this accepted connection leaves the worker healthy.
-            return Ok(());
+            let _ = ctx.logger.warn(
+                self.name(),
+                format_args!("connection rejected: capacity reached listener={listener}"),
+            );
         }
-        state.connections.push(Connection {
-            stream: connection,
-            listener: listener.to_owned(),
-            input: Vec::new(),
-            output: Vec::new(),
-            written: 0,
-            eof: false,
-        });
         Ok(())
     }
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
@@ -343,9 +361,12 @@ impl Module for Echo {
             .retain_mut(|connection| connection.tick(ctx, self.name, &mut scratch, max_line_bytes));
         Ok(())
     }
-    fn quiesce(&self, _ctx: &WorkerContext) {
+    fn quiesce(&self, ctx: &WorkerContext) {
         // Core has already removed listen fds from epoll. Keep existing streams
         // alive: tick continues servicing them until peers close.
+        let _ = ctx
+            .logger
+            .info(self.name(), format_args!("module quiescing"));
     }
     fn is_drained(&self) -> bool {
         self.state
@@ -357,10 +378,11 @@ impl Module for Echo {
             })
             .unwrap_or(false)
     }
-    fn stop(&self, _ctx: &WorkerContext) {
+    fn stop(&self, ctx: &WorkerContext) {
         if let Ok(mut state) = self.state.lock() {
             *state = None;
         }
+        let _ = ctx.logger.info(self.name(), format_args!("module stopped"));
     }
 }
 

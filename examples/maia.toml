@@ -32,6 +32,37 @@ pool_max_cached_bytes = 8388608
 pool_idle_ms = 30000
 shared_bytes = 1048576
 
+# Logging is synchronous and process-private: no background thread or shared-memory logger.
+# Each level has an EXACT route, not a minimum severity / threshold. To capture all
+# application levels in one file, list that file separately for every desired level.
+# console writes stderr (CLI check/help output still writes stdout).
+[logging]
+# Default: UTC ISO-8601 timestamp including milliseconds, uppercase padded level.
+format = "{timestamp} [{level:<5}] [{target}] {message}"
+# Other fields: {unix_ms}, {pid} (current process on every call), {role},
+# {generation}, {slot}; unavailable generation/slot render "-" (e.g. master).
+# WorkerContext.logger automatically carries the worker generation/slot snapshot.
+# Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
+# Example: format = "{{maia}} {unix_ms} {role} {pid:>8} g={generation} s={slot} [{target}] {message}"
+
+[logging.outputs]
+trace = ["null"]
+debug = ["null"] # Set ["console"] to observe connection admission, not each request.
+info = ["console"] # Module start / quiesce / stop and core lifecycle events.
+warn = ["console"] # Includes the demo module capacity-rejection warning.
+error = ["console"]
+# Any level may tee, e.g. info = ["console", "file:logs/app.log"].
+# Separate routing example: warn = ["file:logs/warn.log"], error = [].
+# [] mutes a level; "null", "/dev/null", and "dev/null" all discard without opening a file.
+# File paths are relative to startup CURRENT WORKING DIRECTORY, not this TOML.
+# Create parent directories yourself BEFORE run/reload; directories are never auto-created.
+# Files open in append mode; no automatic rotation, flushing thread, or async queue.
+# A reload opens/validates candidate outputs before promotion; an open failure
+# keeps the active workers and logger. On success master/new workers use the new
+# format/routes, while old long-lived connections drain with their old logger.
+# check validates only template/sink syntax: it never opens or creates log files,
+# and cannot predict runtime permission errors or a missing parent directory.
+
 # Binary-only demonstration protocol: send a newline-terminated request, e.g.
 # `printf 'ping\n' | nc 127.0.0.1 8080`. Replies include generation, slot, pid,
 # the cross-generation shared counter, module/listener, module_shared, and request.

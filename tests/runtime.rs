@@ -43,6 +43,7 @@ struct ManagedChild {
     child: Child,
     group: i32,
     log: PathBuf,
+    stdout: PathBuf,
 }
 impl ManagedChild {
     fn spawn(directory: &Path, name: &str, args: &[&str]) -> Self {
@@ -67,12 +68,18 @@ impl ManagedChild {
             .append(true)
             .open(&log)
             .unwrap();
+        let stdout = directory.join(format!("{name}.stdout"));
+        let stdout_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stdout)
+            .unwrap();
         let mut command = Command::new(BIN);
         command
             .args(args)
             .current_dir(directory)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(output.try_clone().unwrap()))
+            .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(output))
             .process_group(0);
         if let Some(nofile) = nofile {
@@ -96,6 +103,7 @@ impl ManagedChild {
             group: child.id() as i32,
             child,
             log,
+            stdout,
         }
     }
     fn id(&self) -> i32 {
@@ -112,7 +120,13 @@ impl ManagedChild {
         );
     }
     fn logs(&self) -> String {
-        fs::read_to_string(&self.log).unwrap_or_default()
+        // Keep the legacy combined view for CLI assertions, but preserve the two
+        // streams separately so logging tests prove console means stderr only.
+        format!(
+            "{}{}",
+            fs::read_to_string(&self.log).unwrap_or_default(),
+            fs::read_to_string(&self.stdout).unwrap_or_default(),
+        )
     }
 }
 impl Drop for ManagedChild {
@@ -194,6 +208,22 @@ impl Runtime {
         configure: impl FnOnce(String) -> String,
         nofile: Option<libc::rlim_t>,
     ) -> Self {
+        let mut runtime = Self::spawn_configured(label, workers, configure, nofile);
+        runtime.wait_generation(1);
+        runtime
+    }
+    // Custom logging tests must not use the stderr/default-format readiness path.
+    fn start_logged(label: &str, workers: usize, configure: impl FnOnce(String) -> String) -> Self {
+        let mut runtime = Self::spawn_configured(label, workers, configure, None);
+        runtime.wait_response_generation(1);
+        runtime
+    }
+    fn spawn_configured(
+        label: &str,
+        workers: usize,
+        configure: impl FnOnce(String) -> String,
+        nofile: Option<libc::rlim_t>,
+    ) -> Self {
         let directory = TempDirectory::new(label);
         let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
@@ -205,12 +235,11 @@ impl Runtime {
         .unwrap();
         drop(reservation);
         let master = ManagedChild::spawn_with_limit(&directory.0, "master", &["run"], nofile);
-        let mut runtime = Self {
+        let runtime = Self {
             master,
             directory,
             address,
         };
-        runtime.wait_generation(1);
         let pid = poll("pid file", || {
             fs::read_to_string(runtime.pidfile())
                 .ok()?
@@ -257,7 +286,12 @@ impl Runtime {
             // A worker can answer immediately after Activate, before the master
             // receives its ack. Wait for promotion before issuing another control.
             let active = format!("master: active generation={generation}");
-            if !self.master.logs().lines().any(|line| line == active) {
+            if !self
+                .master
+                .logs()
+                .lines()
+                .any(|line| line.ends_with(&active))
+            {
                 return None;
             }
             let mut client = Client::connect(self.address).ok()?;
@@ -267,6 +301,23 @@ impl Runtime {
     }
     fn wait_generation(&mut self, generation: u64) -> Reply {
         self.wait_client_generation(generation).1
+    }
+    fn wait_response_generation(&mut self, generation: u64) -> (Client, Reply) {
+        poll("response generation without console logs", || {
+            self.master.assert_running();
+            let mut client = Client::connect(self.address).ok()?;
+            let reply = client.request("logging readiness").ok()?;
+            (reply.generation == generation).then_some((client, reply))
+        })
+    }
+    fn file_logs(&self, name: &str) -> String {
+        fs::read_to_string(self.directory.0.join(name)).unwrap_or_default()
+    }
+    fn wait_file_log(&self, name: &str, text: &str) -> String {
+        poll("configured file log event", || {
+            let logs = self.file_logs(name);
+            logs.contains(text).then_some(logs)
+        })
     }
     fn write_text(&self, text: String) {
         fs::write(self.directory.0.join("maia.toml"), text).unwrap();
@@ -296,7 +347,7 @@ impl Runtime {
             let logs = self.master.logs();
             logs.lines()
                 .find(|line| {
-                    line.starts_with("master: reaped ") && line.contains(&format!(" pid={pid} "))
+                    line.contains("master: reaped ") && line.contains(&format!(" pid={pid} "))
                 })?
                 .split_whitespace()
                 .find_map(|field| field.strip_prefix("status="))?
@@ -308,9 +359,7 @@ impl Runtime {
         poll("candidate worker fork", || {
             let logs = self.master.logs();
             logs.lines()
-                .find(|line| {
-                    line.starts_with(&format!("master: spawned generation={generation} "))
-                })?
+                .find(|line| line.contains(&format!("master: spawned generation={generation} ")))?
                 .split_whitespace()
                 .find_map(|field| field.strip_prefix("pid="))?
                 .parse()
@@ -1252,4 +1301,647 @@ fn forty_eight_workers_start_under_a_1024_descriptor_limit() {
     );
     drop(client);
     runtime.stop();
+}
+
+// All five routes are exact matches, not a severity threshold. JSON strings and
+// string arrays are also TOML-compatible here and keep the test fixtures readable.
+fn logging_config(format: &str, outputs: [&[&str]; 5]) -> String {
+    let mut text = format!(
+        "\n[logging]\nformat = {}\n[logging.outputs]\n",
+        serde_json::to_string(format).unwrap(),
+    );
+    for (level, sinks) in ["trace", "debug", "info", "warn", "error"]
+        .into_iter()
+        .zip(outputs)
+    {
+        text.push_str(&format!(
+            "{level} = {}\n",
+            serde_json::to_string(sinks).unwrap()
+        ));
+    }
+    text
+}
+
+#[test]
+fn logging_formats_worker_context_and_routes_exact_levels_with_tee() {
+    const FORMAT: &str = "{{record}}|{timestamp}|{unix_ms}|{level:<5}|{pid}|{role:^8}|{generation:>3}|{slot:>3}|{target:<16}|{message}";
+    let routes = logging_config(
+        FORMAT,
+        [
+            &["null"],
+            &["console"],
+            &["file:info.log", "file:tee.log"],
+            &["file:warn.log"],
+            &[],
+        ],
+    );
+    let mut runtime = Runtime::start_logged("logging-routes", 1, |text| {
+        text.replace("max_connections = 128", "max_connections = 1") + &routes
+    });
+    runtime.wait_file_log("info.log", "master: active generation=1");
+    let (mut held, reply) = runtime.wait_response_generation(1);
+    let info = runtime.wait_file_log("info.log", "module started");
+    let fields: Vec<_> = info
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<_> = line.split('|').collect();
+            (fields.len() == 10 && fields[8].trim() == "echo" && fields[9] == "module started")
+                .then_some(fields)
+        })
+        .expect("module start must use configured file logger");
+    assert_eq!(fields[0], "{record}");
+    let timestamp = fields[1];
+    assert_eq!(
+        timestamp.len(),
+        24,
+        "UTC timestamp with milliseconds: {timestamp}"
+    );
+    for (index, expected) in [
+        (4, '-'),
+        (7, '-'),
+        (10, 'T'),
+        (13, ':'),
+        (16, ':'),
+        (19, '.'),
+        (23, 'Z'),
+    ] {
+        assert_eq!(timestamp.as_bytes()[index], expected as u8);
+    }
+    assert!(timestamp.bytes().enumerate().all(|(index, value)| {
+        [4, 7, 10, 13, 16, 19, 23].contains(&index) || value.is_ascii_digit()
+    }));
+    let unix_ms = fields[2].parse::<u64>().unwrap();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    assert!(unix_ms.abs_diff(now_ms) < 60_000);
+    assert_eq!(fields[3], "INFO ");
+    assert_eq!(
+        fields[4].parse::<i32>().unwrap(),
+        reply.pid,
+        "pid must be evaluated after fork"
+    );
+    assert_ne!(reply.pid, runtime.master.id());
+    assert_eq!(fields[5], " worker ");
+    assert_eq!(fields[6], "  1");
+    assert_eq!(fields[7], format!("{:>3}", reply.slot));
+    assert_eq!(fields[8], format!("{:<16}", "echo"));
+    let master_fields: Vec<_> = info
+        .lines()
+        .find(|line| line.ends_with("master: active generation=1"))
+        .unwrap()
+        .split('|')
+        .collect();
+    assert_eq!(
+        master_fields[4].parse::<i32>().unwrap(),
+        runtime.master.id()
+    );
+    assert_eq!(master_fields[5].trim(), "master");
+    assert_eq!(master_fields[6], "  -");
+    assert_eq!(master_fields[7], "  -");
+
+    // A second stream exceeds the module's per-worker cap. Warn must not leak
+    // into Info even though it is more severe, and the held stream stays live.
+    let rejected = Client::connect(runtime.address)
+        .unwrap()
+        .request("overflow");
+    assert!(rejected.is_err());
+    runtime.wait_file_log("warn.log", "connection rejected: capacity reached");
+    assert_eq!(
+        held.request("capacity did not kill worker").unwrap().pid,
+        reply.pid
+    );
+    drop(held);
+    runtime.stop();
+    let info = runtime.file_logs("info.log");
+    let tee = runtime.file_logs("tee.log");
+    let mut info_lines: Vec<_> = info.lines().collect();
+    let mut tee_lines: Vec<_> = tee.lines().collect();
+    info_lines.sort_unstable();
+    tee_lines.sort_unstable();
+    assert_eq!(
+        info_lines, tee_lines,
+        "both Info sinks receive every identical record; cross-process ordering is not promised"
+    );
+    assert!(
+        info.lines()
+            .all(|line| line.split('|').nth(3) == Some("INFO "))
+    );
+    let warn = runtime.file_logs("warn.log");
+    assert!(
+        warn.lines()
+            .all(|line| line.split('|').nth(3) == Some("WARN "))
+    );
+    assert!(!warn.contains("module started"));
+    let console = fs::read_to_string(&runtime.master.log).unwrap();
+    assert!(console.contains("connection accepted listener=tcp-0"));
+    assert!(
+        console
+            .lines()
+            .all(|line| line.split('|').nth(3) == Some("DEBUG")),
+        "{console}"
+    );
+    assert!(
+        fs::read_to_string(&runtime.master.stdout)
+            .unwrap()
+            .is_empty(),
+        "console is stderr, not stdout"
+    );
+    assert!(!runtime.directory.0.join("dev").exists());
+    assert!(!runtime.directory.0.join("null").exists());
+}
+
+#[test]
+fn logging_appends_and_keeps_multiworker_records_on_complete_lines() {
+    const FORMAT: &str = "BEGIN|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}|END";
+    let routes = logging_config(FORMAT, [&[], &[], &["file:workers.log"], &[], &[]]);
+    let mut runtime = Runtime::start_logged("logging-append", 4, |text| text + &routes);
+    runtime.wait_file_log("workers.log", "master: active generation=1");
+    runtime.stop();
+    let first = runtime.file_logs("workers.log");
+    let starts = |logs: &str| -> Vec<(i32, usize)> {
+        logs.lines()
+            .filter_map(|line| {
+                let fields: Vec<_> = line.split('|').collect();
+                (fields.len() == 9 && fields[6] == "echo" && fields[7] == "module started")
+                    .then(|| (fields[2].parse().unwrap(), fields[5].parse().unwrap()))
+            })
+            .collect()
+    };
+    let first_workers = starts(&first);
+    assert_eq!(first_workers.len(), 4);
+    let first_pids: std::collections::HashSet<_> =
+        first_workers.iter().map(|(pid, _)| *pid).collect();
+    let slots: std::collections::HashSet<_> = first_workers.iter().map(|(_, slot)| *slot).collect();
+    assert_eq!(first_pids.len(), 4);
+    assert_eq!(slots.len(), 4);
+    // Reopening the relative file path must preserve the first run verbatim.
+    runtime.master = ManagedChild::spawn(&runtime.directory.0, "master-again", &["run"]);
+    runtime.wait_response_generation(1);
+    poll("all workers in second appended run", || {
+        (starts(&runtime.file_logs("workers.log")).len() == 8).then_some(())
+    });
+    runtime.stop();
+    let appended = runtime.file_logs("workers.log");
+    assert!(appended.starts_with(&first));
+    assert!(appended.len() > first.len());
+    assert!(appended.ends_with('\n'));
+    for line in appended.lines() {
+        let fields: Vec<_> = line.split('|').collect();
+        assert_eq!(fields.len(), 9, "interleaved/partial record: {line}");
+        assert_eq!(fields[0], "BEGIN");
+        assert_eq!(fields[1], "INFO");
+        assert!(fields[2].parse::<i32>().unwrap() > 0);
+        assert!(["master", "worker"].contains(&fields[3]));
+        assert!(!fields[6].is_empty());
+        assert_eq!(fields[8], "END");
+        assert_eq!(line.matches("BEGIN|").count(), 1);
+    }
+    assert!(
+        runtime.master.logs().is_empty(),
+        "file-only logs must not fall back to stderr"
+    );
+}
+
+#[test]
+fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapshot() {
+    const OLD: &str = "OLD|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
+    const NEW: &str = "NEW|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
+    let old_routes = logging_config(OLD, [&[], &[], &["file:old.log"], &["file:old.log"], &[]]);
+    let new_routes = logging_config(NEW, [&[], &[], &["file:new.log"], &["file:new.log"], &[]]);
+    let mut runtime = Runtime::start_logged("logging-reload", 1, |text| text + &old_routes);
+    runtime.wait_file_log("old.log", "master: active generation=1");
+    let (mut old_client, old) = runtime.wait_response_generation(1);
+    runtime.write_text(config(runtime.address, 1) + &new_routes);
+    runtime.signal("reload");
+    runtime.wait_file_log("new.log", "master: active generation=2");
+    let (mut current_client, current) = runtime.wait_response_generation(2);
+    assert_ne!(current.pid, old.pid);
+    runtime.wait_file_log(
+        "old.log",
+        &format!(
+            "OLD|INFO|{}|worker|1|{}|echo|module quiescing",
+            old.pid, old.slot
+        ),
+    );
+    runtime.wait_file_log(
+        "new.log",
+        &format!(
+            "NEW|INFO|{}|worker|2|{}|echo|module started",
+            current.pid, current.slot
+        ),
+    );
+    let old_path = fs::canonicalize(runtime.directory.0.join("old.log")).unwrap();
+    let new_path = fs::canonicalize(runtime.directory.0.join("new.log")).unwrap();
+    let current_fds = logging_open_paths(current.pid);
+    assert!(current_fds.contains(&new_path));
+    assert!(
+        !current_fds.contains(&old_path),
+        "new worker inherited an obsolete log fd"
+    );
+    let old_fds = logging_open_paths(old.pid);
+    assert!(old_fds.contains(&old_path));
+    assert!(!old_fds.contains(&new_path));
+    assert_eq!(
+        old_client
+            .request("old stream keeps its generation")
+            .unwrap()
+            .pid,
+        old.pid
+    );
+    let active = format!("NEW|INFO|{}|master|", runtime.master.id());
+    assert!(
+        runtime
+            .file_logs("new.log")
+            .lines()
+            .any(|line| line.starts_with(&active) && line.ends_with("master: active generation=2"))
+    );
+    assert!(
+        !runtime
+            .file_logs("old.log")
+            .contains("master: active generation=2")
+    );
+    // An absent parent rejects preparation without replacing the live logger.
+    let invalid = logging_config(
+        "BROKEN|{message}",
+        [
+            &[],
+            &[],
+            &["file:absent/never.log"],
+            &["file:absent/never.log"],
+            &[],
+        ],
+    );
+    runtime.write_text(config(runtime.address, 1) + &invalid);
+    runtime.signal("reload");
+    let rejected = runtime.wait_file_log("new.log", "master: reload rejected:");
+    assert!(
+        rejected
+            .lines()
+            .any(|line| line.starts_with("NEW|WARN|") && line.contains("master: reload rejected:"))
+    );
+    assert!(!runtime.directory.0.join("absent").exists());
+    let (probe, retained) = runtime.wait_response_generation(2);
+    assert_eq!(retained.pid, current.pid);
+    drop(probe);
+    assert_eq!(
+        current_client
+            .request("failed reload keeps active worker")
+            .unwrap()
+            .pid,
+        current.pid
+    );
+    assert_eq!(
+        old_client
+            .request("failed reload keeps old long connection")
+            .unwrap()
+            .pid,
+        old.pid
+    );
+    assert!(!runtime.file_logs("old.log").contains("BROKEN|"));
+    assert!(!runtime.file_logs("new.log").contains("BROKEN|"));
+    drop(old_client);
+    runtime.wait_file_log(
+        "old.log",
+        &format!(
+            "OLD|INFO|{}|worker|1|{}|echo|module stopped",
+            old.pid, old.slot
+        ),
+    );
+    runtime.signal("stop");
+    runtime.wait_file_log(
+        "new.log",
+        &format!(
+            "NEW|INFO|{}|worker|2|{}|echo|module quiescing",
+            current.pid, current.slot
+        ),
+    );
+    assert_eq!(
+        current_client
+            .request("new logger while draining")
+            .unwrap()
+            .generation,
+        2
+    );
+    drop(current_client);
+    assert!(runtime.master.wait().success(), "{}", runtime.master.logs());
+    runtime.wait_file_log(
+        "new.log",
+        &format!(
+            "NEW|INFO|{}|worker|2|{}|echo|module stopped",
+            current.pid, current.slot
+        ),
+    );
+    assert!(
+        runtime
+            .file_logs("old.log")
+            .lines()
+            .all(|line| line.starts_with("OLD|"))
+    );
+    assert!(
+        runtime
+            .file_logs("new.log")
+            .lines()
+            .all(|line| line.starts_with("NEW|"))
+    );
+    assert!(runtime.master.logs().is_empty());
+}
+
+#[test]
+fn logging_check_validates_templates_and_sinks_without_creating_outputs() {
+    let directory = TempDirectory::new("logging-check");
+    let address: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+    let path = directory.0.join("maia.toml");
+    let valid = logging_config(
+        "{{ok}} {level:<5} {message}",
+        [
+            &["null"],
+            &["/dev/null"],
+            &["console", "file:created.log", "file:missing/child.log"],
+            &["dev/null"],
+            &[],
+        ],
+    );
+    fs::write(&path, config(address, 1) + &valid).unwrap();
+    let check = || {
+        Command::new(BIN)
+            .arg("check")
+            .current_dir(&directory.0)
+            .output()
+            .unwrap()
+    };
+    let output = check();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "ok",
+        "check command output is not a runtime log"
+    );
+    assert!(output.stderr.is_empty());
+    assert!(!directory.0.join("created.log").exists());
+    assert!(!directory.0.join("missing").exists());
+    assert!(!directory.0.join("dev").exists());
+    assert!(!directory.0.join("aeg-maia.pid").exists());
+    for (format, sink) in [
+        ("{unknown}", "console"),
+        ("{message", "console"),
+        ("{level:05}", "console"),
+        ("{message}", "syslog"),
+        ("{message}", "file:"),
+    ] {
+        let invalid = logging_config(format, [&[], &[], &[sink], &[], &[]]);
+        fs::write(&path, config(address, 1) + &invalid).unwrap();
+        let output = check();
+        assert!(
+            !output.status.success(),
+            "accepted invalid format={format:?} sink={sink:?}"
+        );
+        assert!(output.stdout.is_empty());
+        assert!(
+            !output.stderr.is_empty(),
+            "bootstrap validation errors remain on stderr"
+        );
+    }
+    assert!(!directory.0.join("created.log").exists());
+    assert!(!directory.0.join("missing").exists());
+}
+
+#[test]
+fn logging_null_aliases_and_empty_routes_are_silent_during_real_forked_runtime() {
+    let routes = logging_config(
+        "{message}",
+        [&["null"], &["/dev/null"], &["dev/null"], &[], &[]],
+    );
+    let mut runtime = Runtime::start_logged("logging-null", 1, |text| text + &routes);
+    let (mut client, original) = runtime.wait_response_generation(1);
+    assert_eq!(
+        client.request("silent but healthy").unwrap().pid,
+        original.pid
+    );
+    drop(client);
+    runtime.stop();
+    assert!(fs::read_to_string(&runtime.master.log).unwrap().is_empty());
+    assert!(
+        fs::read_to_string(&runtime.master.stdout)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !runtime.directory.0.join("dev").exists(),
+        "dev/null is a discard alias, not a relative file path"
+    );
+    assert!(!runtime.directory.0.join("null").exists());
+}
+
+// Read actual inherited descriptors, not the configuration a process is meant
+// to use; this catches leaked candidate handles even when no log was emitted.
+fn logging_open_paths(pid: i32) -> Vec<PathBuf> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .collect()
+}
+
+fn logging_spawned_pid(runtime: &Runtime, file: &str, generation: u64) -> i32 {
+    let marker = format!("master: spawned generation={generation} ");
+    runtime
+        .wait_file_log(file, &marker)
+        .lines()
+        .find(|line| line.contains(&marker))
+        .unwrap()
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("pid="))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn logging_startup_rollback_drops_open_candidate_and_preserves_active_logger() {
+    const OLD: &str = "OLD|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
+    const CANDIDATE: &str = "CANDIDATE|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
+    let old_routes = logging_config(
+        OLD,
+        [&[], &[], &["file:active.log"], &["file:active.log"], &[]],
+    );
+    let candidate_routes = logging_config(
+        CANDIDATE,
+        [
+            &[],
+            &[],
+            &["file:candidate.log"],
+            &["file:candidate.log"],
+            &[],
+        ],
+    );
+    let mut runtime =
+        Runtime::start_logged("logging-startup-rollback", 1, |text| text + &old_routes);
+    runtime.wait_file_log("active.log", "master: active generation=1");
+    let (mut held, original) = runtime.wait_response_generation(1);
+    let candidate = config(runtime.address, 1)
+        .replace("startup_timeout_ms = 3000", "startup_timeout_ms = 600")
+        + "startup_delay_ms = 1500\n"
+        + &candidate_routes;
+    runtime.write_text(candidate);
+    runtime.signal("reload");
+    let candidate_pid = logging_spawned_pid(&runtime, "active.log", 2);
+    let active_path = fs::canonicalize(runtime.directory.0.join("active.log")).unwrap();
+    let candidate_path = fs::canonicalize(runtime.directory.0.join("candidate.log")).unwrap();
+    let pending_fds = logging_open_paths(runtime.master.id());
+    assert!(pending_fds.contains(&active_path));
+    assert!(
+        pending_fds.contains(&candidate_path),
+        "candidate log was opened successfully before startup timed out"
+    );
+    let rollback = runtime.wait_file_log(
+        "active.log",
+        "master: rollback generation=2: startup timeout",
+    );
+    assert!(rollback.lines().any(|line| line.starts_with("OLD|WARN|")
+        && line.ends_with("master: rollback generation=2: startup timeout")));
+    runtime.wait_children(vec![original.pid]);
+    assert!(
+        !aeg_maia::process::is_alive(candidate_pid),
+        "failed candidate must be killed and reaped"
+    );
+    poll("candidate logger descriptor released by rollback", || {
+        (!logging_open_paths(runtime.master.id()).contains(&candidate_path)).then_some(())
+    });
+    assert!(logging_open_paths(runtime.master.id()).contains(&active_path));
+    let retained = held
+        .request("old long connection survives startup rollback")
+        .unwrap();
+    assert_eq!(retained.pid, original.pid);
+    assert_eq!(retained.generation, 1);
+    let (probe, fresh) = runtime.wait_response_generation(1);
+    assert_eq!(fresh.pid, original.pid);
+    drop(probe);
+    assert!(!runtime.file_logs("active.log").contains("module quiescing"));
+    assert!(!runtime.file_logs("active.log").contains("CANDIDATE|"));
+    assert!(
+        !runtime
+            .file_logs("candidate.log")
+            .contains("master: active generation=2")
+    );
+    drop(held);
+    runtime.stop();
+    runtime.wait_file_log(
+        "active.log",
+        &format!(
+            "OLD|INFO|{}|worker|1|{}|echo|module stopped",
+            original.pid, original.slot
+        ),
+    );
+    assert!(runtime.master.logs().is_empty());
+}
+
+#[test]
+fn logging_active_respawn_while_candidate_pending_uses_only_active_logger() {
+    const OLD: &str = "OLD|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
+    const NEXT: &str = "NEXT|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
+    let old_routes = logging_config(
+        OLD,
+        [&[], &[], &["file:active.log"], &["file:active.log"], &[]],
+    );
+    let next_routes = logging_config(
+        NEXT,
+        [&[], &[], &["file:next.log"], &["file:next.log"], &[]],
+    );
+    let mut runtime =
+        Runtime::start_logged("logging-pending-respawn", 1, |text| text + &old_routes);
+    runtime.wait_file_log("active.log", "master: active generation=1");
+    let (old_client, original) = runtime.wait_response_generation(1);
+    let candidate = config(runtime.address, 1)
+        .replace("startup_timeout_ms = 3000", "startup_timeout_ms = 8000")
+        + "startup_delay_ms = 1500\n"
+        + &next_routes;
+    runtime.write_text(candidate);
+    runtime.signal("reload");
+    let candidate_pid = logging_spawned_pid(&runtime, "active.log", 2);
+    // Keep the candidate deterministically pending while the active worker
+    // respawns; a startup delay gives us time to stop it before any activation.
+    send_signal(candidate_pid, libc::SIGSTOP);
+    wait_stopped(candidate_pid);
+    let active_path = fs::canonicalize(runtime.directory.0.join("active.log")).unwrap();
+    let next_path = fs::canonicalize(runtime.directory.0.join("next.log")).unwrap();
+    assert!(logging_open_paths(runtime.master.id()).contains(&next_path));
+    send_signal(original.pid, libc::SIGKILL);
+    drop(old_client);
+    let (mut replacement_client, replacement) =
+        poll("active worker respawn while candidate is stopped", || {
+            runtime.master.assert_running();
+            let mut client = Client::connect(runtime.address).ok()?;
+            let reply = client.request("active respawn under pending reload").ok()?;
+            (reply.generation == 1 && reply.slot == original.slot && reply.pid != original.pid)
+                .then_some((client, reply))
+        });
+    runtime.wait_file_log(
+        "active.log",
+        &format!(
+            "OLD|INFO|{}|worker|1|{}|echo|module started",
+            replacement.pid, replacement.slot
+        ),
+    );
+    let replacement_fds = logging_open_paths(replacement.pid);
+    assert!(replacement_fds.contains(&active_path));
+    assert!(
+        !replacement_fds.contains(&next_path),
+        "active respawn inherited the pending candidate logger"
+    );
+    assert!(
+        !runtime
+            .file_logs("next.log")
+            .contains(&format!("|{}|worker|", replacement.pid))
+    );
+    assert!(
+        !runtime
+            .file_logs("active.log")
+            .contains("master: active generation=2")
+    );
+
+    send_signal(candidate_pid, libc::SIGCONT);
+    let promoted_logs = runtime.wait_file_log("next.log", "master: active generation=2");
+    assert!(promoted_logs.lines().any(
+        |line| line.starts_with("NEXT|INFO|") && line.ends_with("master: active generation=2")
+    ));
+    let (current_client, current) = runtime.wait_response_generation(2);
+    assert_eq!(current.pid, candidate_pid);
+    assert_eq!(
+        replacement_client
+            .request("respawned old connection still drains")
+            .unwrap()
+            .pid,
+        replacement.pid
+    );
+    runtime.wait_file_log(
+        "active.log",
+        &format!(
+            "OLD|INFO|{}|worker|1|{}|echo|module quiescing",
+            replacement.pid, replacement.slot
+        ),
+    );
+    let master_fds = logging_open_paths(runtime.master.id());
+    assert!(master_fds.contains(&next_path));
+    assert!(!master_fds.contains(&active_path));
+    drop(replacement_client);
+    drop(current_client);
+    runtime.stop();
+    assert!(
+        runtime
+            .file_logs("active.log")
+            .lines()
+            .all(|line| line.starts_with("OLD|"))
+    );
+    assert!(
+        runtime
+            .file_logs("next.log")
+            .lines()
+            .all(|line| line.starts_with("NEXT|"))
+    );
+    assert!(runtime.master.logs().is_empty());
 }

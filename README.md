@@ -18,7 +18,7 @@ cargo build --release
 ```
 
 前台运行，不自行 daemonize；可由 systemd / 容器管理。默认配置路径为 `maia.toml`。相对 PID 路径以**启动时工作目录**为基准，不是配置所在目录；控制命令用 `-p PATH` 选择 PID 文件。
-\多个实例必须使用不同 PID 文件和监听地址。PID 文件采用独占 flock，子进程关闭继承锁 fd。**PID 文件退出后保留，不手动删除运行中的 PID 文件**；未锁的陈旧文件不能用于发送信号，restart 通过锁是否释放判断退出，避免 PID 僵尸与复用问题。
+多个实例必须使用不同 PID 文件和监听地址。PID 文件采用独占 flock，子进程关闭继承锁 fd。**PID 文件退出后保留，不手动删除运行中的 PID 文件**；未锁的陈旧文件不能用于发送信号，restart 通过锁是否释放判断退出，避免 PID 僵尸与复用问题。
 
 演示模块是 binary 中显式注册的有界非阻塞 TCP 行协议 echo。向监听端口发送一行文本，可观察响应中的 generation、slot、pid、shared，便于验证换代和共享计数器。现有连接在 QUIT 后继续处理，客户端关闭后排空；因此无限排空时长连接可以让旧进程一直存活。
 
@@ -29,6 +29,7 @@ cargo build --release
 - [模块](src/module.rs)：显式注册表、生命周期、WorkerContext、PeerDirectory。
 - [事件](src/event.rs)：worker 内同步总线；快照发布、回调不持锁，可重入。
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
+- [日志](src/logging.rs)：模块日志接口、格式模板及按等级路由console/file/null，无后台线程。
 - [监听接口](src/net.rs)和[worker acceptor](src/process/acceptor.rs)：监听需求、统一accept与连接回调。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
@@ -56,6 +57,39 @@ worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移�
 WorkerContext、事件总线、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
 
 当前统一网络接口覆盖TCP监听和接收连接；主动外连、UDP、Unix socket等尚未扩展，不应由业务自行创建来绕过资源所有权。示例里的process.listen仅作为主echo模块的兼容需求模板，core不直接读取它来绑定；允许空列表。各模块可使用自己的modules.<name>.listen。
+
+## 日志系统
+
+模块使用进程私有的WorkerContext.logger，不直接操作日志文件，也不需要全局logger。支持trace/debug/info/warn/error五个等级；默认trace/debug丢弃，info/warn/error输出console（**stderr**，不污染CLI标准输出）。
+
+```toml
+[logging]
+format = "{timestamp} [{level:<5}] pid={pid} {role} gen={generation} slot={slot} [{target}] {message}"
+
+[logging.outputs]
+trace = ["null"]
+debug = ["/dev/null"]
+info = ["console", "file:maia.log"]
+warn = ["file:warn.log"]
+error = ["console", "file:error.log"]
+```
+
+每个等级是**精确路由**，不隐含继承到其他等级的输出；数组支持同时输出到多处。空数组也会静音，null、/dev/null、dev/null均表示直接丢弃（不真正打开设备文件，Windows也适用）。缺省字段保留默认值。file:PATH以追加方式打开，路径相对**启动工作目录**，不自动创建父目录，不截断已有文件；file只能指向普通文件，不能与PID或当前配置文件指向同一inode。
+
+format支持{timestamp}（UTC ISO 8601毫秒）、{unix_ms}、{level}、{pid}、{role}、{generation}、{slot}、{target}、{message}。PID在记录时获取，不误用fork前的master PID；无generation/slot时显示“-”。用{{和}}输出花括号，用:<N、:>N、:^N控制左/右/居中对齐（宽度1..128），例如{level:<5}。格式保持单行，禁止字面控制字符；动态字段中的控制字符转义。模板上限4096字节，单条记录（含换行）也限制4096字节，超长内容按UTF-8边界截断。
+
+```rust
+// 在Module生命周期/连接回调内，target使用模块名。
+let _ = ctx.logger.info(self.name(), format_args!("started generation={}", ctx.generation));
+let _ = ctx.logger.warn(self.name(), "connection limit reached");
+// 方法返回io::Result<()>，模块可自行处理输出错误，不必忽略。
+```
+
+Logger可克隆并跨模块线程使用；enabled(Level)可用于避免昂贵的禁用等级消息构造。日志配置/句柄属于进程私有数据，**不放入共享区**。master在fork前打开日志文件，worker继承已准备的对应代句柄；不增加后台线程或日志IPC。每条记录先完整渲染，再以单次append/write输出，多个sink均尝试，返回首个输出错误；不承诺跨文件全局排序、网络文件系统上的记录原子性或fsync持久性。core的best-effort日志失败时仅向stderr发紧急诊断，不递归记录；CLI参数和日志初始化前的失败也仍可在stderr显示。
+
+**日志为同步IO，慢磁盘/console管道可能阻塞调用者**。模块应在私有状态锁、共享区域锁和Accept Mutex外记录日志。core已经在释放Accept Mutex后才记录accept错误。
+
+手动SIGHUP reload同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。新worker会关闭不属于自身日志快照的继承fd，避免多次换代积累无用日志句柄。check仅校验语法/模板，不创建日志文件，因此不保证输出路径在运行时可打开。当前不自动轮转/压缩，不提供独立reopen信号。
 
 ## 配置与换代
 
@@ -135,9 +169,9 @@ cargo test --doc
 cargo clippy --all-targets -- -D warnings
 ```
 
-本轮验证：Linux容器Rust 1.100.1 / Debian glibc 2.41，67项库测试 + 3项命令/演示测试 + 16项真实进程集成测试 + 2项借用逃逸compile-fail文档测试全部通过；release构建及release二进制check成功。Windows Rust 1.97.1，43项库测试 + 3项命令/演示测试 + 2项compile-fail文档测试全部通过。格式检查、Windows本机及Linux交叉目标Clippy -D warnings均通过。
+本轮验证：Linux容器Rust 1.100.1 / Debian glibc 2.41，89项库测试 + 3项命令/演示测试 + 23项真实进程集成测试 + 2项借用逃逸compile-fail文档测试全部通过；release构建及release二进制check成功。Windows Rust 1.97.1，59项库测试 + 3项命令/演示测试 + 2项compile-fail文档测试全部通过。格式检查、Windows本机及Linux交叉目标Clippy -D warnings均通过。
 
-Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。Windows不假装执行Linux运行时测试。
+Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
 
 ## 尚未扩展
 

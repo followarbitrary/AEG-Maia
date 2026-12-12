@@ -15,6 +15,7 @@ pub const MIN_SHARED_BYTES: usize = 4 * 1_024;
 pub struct Config {
     pub process: ProcessConfig,
     pub memory: MemoryConfig,
+    pub logging: crate::logging::LogConfig,
     pub modules: BTreeMap<String, toml::Value>,
 }
 
@@ -122,6 +123,31 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.logging
+            .validate()
+            .map_err(|error| format!("logging: {error}"))?;
+        for outputs in [
+            &self.logging.outputs.trace,
+            &self.logging.outputs.debug,
+            &self.logging.outputs.info,
+            &self.logging.outputs.warn,
+            &self.logging.outputs.error,
+        ] {
+            for output in outputs {
+                if output.strip_prefix("file:").is_some_and(|path| {
+                    Path::new(path)
+                        .components()
+                        .filter(|part| *part != std::path::Component::CurDir)
+                        .eq(self
+                            .process
+                            .pid_file
+                            .components()
+                            .filter(|part| *part != std::path::Component::CurDir))
+                }) {
+                    return Err("logging file must not be the process.pid_file".into());
+                }
+            }
+        }
         fn finite(value: &toml::Value) -> bool {
             match value {
                 toml::Value::Float(f) => f.is_finite(),
@@ -224,6 +250,53 @@ fn timeout(name: &str, value: u64, allow_zero: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logging_configuration_survives_toml_and_worker_snapshots() {
+        let config: Config = toml::from_str(
+            r#"
+[logging]
+format = "{level:>5}|{pid}|{target}|{message}"
+[logging.outputs]
+trace = []
+debug = ["/dev/null"]
+info = ["file:app.log"]
+warn = ["console", "file:warn.log"]
+error = ["console"]
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let from_json: Config =
+            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let from_toml: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        for snapshot in [from_json, from_toml] {
+            snapshot.validate().unwrap();
+            assert_eq!(snapshot.logging.format, config.logging.format);
+            assert_eq!(snapshot.logging.outputs.warn, ["console", "file:warn.log"]);
+            assert_eq!(snapshot.logging.outputs.info, ["file:app.log"]);
+            assert!(snapshot.logging.outputs.trace.is_empty());
+        }
+    }
+
+    #[test]
+    fn invalid_logging_is_rejected_by_the_top_level_validator() {
+        for text in [
+            "[logging]\nformat = \"{missing}\"",
+            "[logging.outputs]\ninfo = [\"network\"]",
+            "[logging.outputs]\ninfo = [\"file:\"]",
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            assert!(config.validate().unwrap_err().contains("logging"));
+        }
+        for path in ["aeg-maia.pid", "./aeg-maia.pid"] {
+            let mut config = Config::default();
+            config.logging.outputs.info = vec![format!("file:{path}")];
+            assert!(config.validate().unwrap_err().contains("pid_file"));
+        }
+        assert!(toml::from_str::<Config>("[logging]\nunknown = true").is_err());
+        assert!(toml::from_str::<Config>("[logging.outputs]\nwarning = [\"console\"]").is_err());
+    }
 
     #[test]
     fn defaults_are_valid_and_match_empty_toml() {

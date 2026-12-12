@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) enum Wire {
     Init {
-        config: Config,
+        config: Box<Config>,
         slot: usize,
         generation: u64,
         incarnation: u64,

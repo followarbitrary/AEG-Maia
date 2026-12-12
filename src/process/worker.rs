@@ -1,6 +1,7 @@
 use super::{Result, acceptor::Acceptor, protocol::Wire};
 use crate::{
     event::EventBus,
+    logging::{Level, Logger},
     memory::{BufferPool, SharedMemory},
     module::{PeerDirectory, PeerInfo, Registry, WorkerContext},
     net::ListenerBinding,
@@ -37,6 +38,7 @@ pub(super) fn run(
     listeners: Vec<(ListenerBinding, TcpListener)>,
     shared: Arc<SharedMemory>,
     registry: &Registry,
+    logger: Logger,
 ) -> Result<()> {
     reset_worker_signals()?;
     let mut poller = Poller::new()?;
@@ -78,7 +80,8 @@ pub(super) fn run(
     let ctx = WorkerContext {
         slot,
         generation,
-        config: Arc::new(config),
+        config: Arc::from(config),
+        logger,
         events: Arc::new(EventBus::new()),
         pool,
         shared,
@@ -132,7 +135,13 @@ pub(super) fn run(
                             for module in registry.modules().iter().rev() {
                                 module.quiesce(&ctx);
                             }
-                            eprintln!("worker: draining generation={generation} slot={slot}");
+                            ctx.logger.report(
+                                Level::Info,
+                                "worker",
+                                format_args!(
+                                    "worker: draining generation={generation} slot={slot}"
+                                ),
+                            );
                         }
                     }
                     Wire::AddPeer(info) => {

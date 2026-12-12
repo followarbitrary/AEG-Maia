@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     config::Config,
     event::EventBus,
+    logging::Logger,
     memory::BufferPool,
     module::{Module, PeerDirectory, PeerInfo},
 };
@@ -100,6 +101,7 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         slot: 0,
         generation: 1,
         config: Arc::new(Config::default()),
+        logger: Logger::default(),
         events: Arc::new(EventBus::new()),
         pool: BufferPool::new(4096, Duration::from_secs(1)),
         shared: shared.clone(),

@@ -1,6 +1,7 @@
 use super::{PidFile, Result, protocol::Wire, require_single_thread, worker};
 use crate::{
     config::{Config, DrainingOverflow},
+    logging::{Level, Logger},
     memory::SharedMemory,
     module::{PeerInfo, Registry},
     net::ListenerBinding,
@@ -9,7 +10,10 @@ use crate::{
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{SocketAddr, TcpListener},
-    os::fd::{AsRawFd, BorrowedFd, OwnedFd},
+    os::{
+        fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
+        unix::fs::MetadataExt,
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -18,6 +22,36 @@ use std::{
 fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
     // SAFETY: caller retains ownership for the duration of this duplication.
     unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
+}
+
+// A forked child exits with _exit and never drops the inherited Master stack.
+// Close each unselected descriptor exactly once, but preserve the selected
+// logger even when its cloned handles also appear in the supervisor's fields.
+fn child_close_fds(selected_log_fds: &[RawFd], mut supervisor_fds: Vec<RawFd>) -> Vec<RawFd> {
+    supervisor_fds.retain(|fd| !selected_log_fds.contains(fd));
+    supervisor_fds.sort_unstable();
+    supervisor_fds.dedup();
+    supervisor_fds
+}
+
+// Compare opened files, not names: hard links and symlinks must not turn the
+// PID file or current configuration into log text. Opening never writes or truncates.
+fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path) -> Result<()> {
+    let pid_metadata = pid_file.file.metadata()?;
+    let config_metadata = std::fs::metadata(config_path)?;
+    for fd in log_fds {
+        let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut metadata) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if metadata.st_dev == pid_metadata.dev() && metadata.st_ino == pid_metadata.ino() {
+            return Err("logging file must not refer to the PID file".into());
+        }
+        if metadata.st_dev == config_metadata.dev() && metadata.st_ino == config_metadata.ino() {
+            return Err("logging file must not refer to the configuration file".into());
+        }
+    }
+    Ok(())
 }
 
 struct Outbound {
@@ -40,6 +74,7 @@ struct Child {
 }
 struct Pending {
     generation: u64,
+    logger: Logger,
     config: Arc<Config>,
     deadline: Instant,
     bindings: Arc<Vec<ListenerBinding>>,
@@ -55,6 +90,7 @@ struct Master {
     path: PathBuf,
     registry: Registry,
     config: Arc<Config>,
+    logger: Logger,
     // PidFile is explicitly last: no new master until all workers are reaped.
     signals: Signals,
     poller: Poller,
@@ -71,7 +107,7 @@ struct Master {
     next_incarnation: u64,
     stopping: bool,
     ever_active: bool,
-    deferred_reload: Option<Arc<Config>>,
+    deferred_reload: Option<(Arc<Config>, Logger)>,
     pid_file: PidFile,
 }
 
@@ -79,6 +115,9 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     require_single_thread()?;
     let config = Arc::new(crate::check(path, &registry)?);
     let pid_file = PidFile::acquire(&config.process.pid_file)?;
+    // Open once in the master; workers only inherit this immutable sink snapshot.
+    let logger = Logger::open(&config.logging)?.with_context("master", None, None);
+    validate_log_fds(logger.file_fds(), &pid_file, path)?;
     let _signal_mask = super::SignalMask::save()?;
     let signals = Signals::new()?;
     let poller = Poller::new()?;
@@ -93,6 +132,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         path: std::fs::canonicalize(path)?,
         registry,
         config: config.clone(),
+        logger: logger.clone(),
         signals,
         poller,
         shared,
@@ -111,19 +151,19 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         deferred_reload: None,
         pid_file,
     };
-    master.begin_generation(config)?;
+    master.begin_generation(config, logger)?;
     master.event_loop()
 }
 
 impl Master {
-    fn begin_generation(&mut self, config: Arc<Config>) -> Result<()> {
+    fn begin_generation(&mut self, config: Arc<Config>, logger: Logger) -> Result<()> {
         let bindings = Arc::new(self.registry.listener_plan(&config)?);
         if self.registry.shared_plan(&config)? != self.shared.region_specs() {
             return Err("shared region layout is immutable until master restart".into());
         }
         // The config snapshot must fit a single seqpacket, including wire metadata.
         if serde_json::to_vec(&Wire::Init {
-            config: (*config).clone(),
+            config: Box::new((*config).clone()),
             slot: 0,
             generation: u64::MAX,
             incarnation: u64::MAX,
@@ -156,7 +196,9 @@ impl Master {
             }
         }
         self.listeners.extend(added);
-        // Account for parent channels and the temporary pre-fork peer/listener
+        // Both active and candidate log files are already open, so /proc/self/fd
+        // includes their actual FD budget (do not count cloned Loggers again).
+        // Also account for parent channels and temporary pre-fork peer/listener
         // duplicates. Fail before creating a partial generation under low nofile.
         let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
@@ -180,6 +222,7 @@ impl Master {
         self.next_generation += 1;
         self.pending = Some(Pending {
             generation,
+            logger: logger.with_context("master", None, None),
             config: config.clone(),
             deadline: Instant::now() + Duration::from_millis(config.process.startup_timeout_ms),
             bindings: bindings.clone(),
@@ -190,14 +233,21 @@ impl Master {
                 .find(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
                 .unwrap();
             self.failures.remove(&slot);
-            if let Err(error) = self.spawn(slot, generation, config.clone(), bindings.clone()) {
+            let logger = self.pending.as_ref().unwrap().logger.clone();
+            if let Err(error) =
+                self.spawn(slot, generation, config.clone(), bindings.clone(), logger)
+            {
                 self.abort_pending(&format!("fork failed: {error}"));
                 return Err(error);
             }
         }
-        eprintln!(
-            "master: starting generation={generation} workers={}",
-            config.process.workers
+        self.logger.report(
+            Level::Info,
+            "master",
+            format_args!(
+                "master: starting generation={generation} workers={}",
+                config.process.workers
+            ),
         );
         Ok(())
     }
@@ -208,6 +258,7 @@ impl Master {
         generation: u64,
         config: Arc<Config>,
         bindings: Arc<Vec<ListenerBinding>>,
+        logger: Logger,
     ) -> Result<()> {
         require_single_thread()?;
         let (parent, child) = Channel::pair()?;
@@ -235,6 +286,14 @@ impl Master {
         ];
         close_fds.extend(self.children.values().map(|c| c.channel.as_raw_fd()));
         close_fds.extend(self.listeners.values().map(AsRawFd::as_raw_fd));
+        for supervisor_logger in std::iter::once(&self.logger)
+            .chain(self.pending.as_ref().map(|pending| &pending.logger))
+            .chain(self.deferred_reload.as_ref().map(|(_, logger)| logger))
+        {
+            close_fds.extend(supervisor_logger.file_fds());
+        }
+        let close_fds = child_close_fds(&logger.file_fds(), close_fds);
+        let worker_logger = logger.with_context("worker", Some(generation), Some(slot));
         let master_pid = std::process::id() as i32;
         // SAFETY: master is single-threaded, callbacks are forbidden to retain locks or
         // create threads before fork. Child never unwinds into inherited supervisor state.
@@ -264,14 +323,18 @@ impl Master {
                     inherited_listeners,
                     self.shared.clone(),
                     &self.registry,
+                    worker_logger.clone(),
                 )
             })) {
                 Ok(Ok(())) => 0,
                 Ok(Err(error)) => {
-                    eprintln!("worker: {error}");
+                    worker_logger.report(Level::Error, "worker", format_args!("worker: {error}"));
                     1
                 }
-                Err(_) => 101,
+                Err(_) => {
+                    worker_logger.report(Level::Error, "worker", "worker: panicked");
+                    101
+                }
             };
             unsafe {
                 libc::_exit(code);
@@ -310,7 +373,7 @@ impl Master {
         self.queue(
             slot,
             Wire::Init {
-                config: (*config).clone(),
+                config: Box::new((*config).clone()),
                 slot,
                 generation,
                 incarnation,
@@ -330,9 +393,9 @@ impl Master {
                 Some((slot, incarnation)),
             );
         }
-        eprintln!(
+        self.logger.report(Level::Info, "master", format_args!(
             "master: spawned generation={generation} slot={slot} pid={pid} incarnation={incarnation}"
-        );
+        ));
         self.flush();
         Ok(())
     }
@@ -376,7 +439,14 @@ impl Master {
                         break;
                     }
                     Err(error) => {
-                        eprintln!("master: channel failure slot={}: {error}", child.info.slot);
+                        self.logger.report(
+                            Level::Error,
+                            "master",
+                            format_args!(
+                                "master: channel failure slot={}: {error}",
+                                child.info.slot
+                            ),
+                        );
                         child.channel_closed = true;
                         child.outbox.clear();
                         let _ = self.poller.delete(child.channel.as_raw_fd());
@@ -415,25 +485,42 @@ impl Master {
                         if let Some(c) = self.children.get_mut(&slot) {
                             if c.retiring.is_some() {
                                 c.quiesced = true;
-                                eprintln!(
-                                    "master: quiesced generation={} slot={slot}",
-                                    c.info.generation
+                                self.logger.report(
+                                    Level::Info,
+                                    "master",
+                                    format_args!(
+                                        "master: quiesced generation={} slot={slot}",
+                                        c.info.generation
+                                    ),
                                 );
                             }
                         }
                     }
                     Wire::Failed(error) => {
-                        eprintln!("master: worker slot={slot} failed: {error}");
+                        self.logger.report(
+                            Level::Error,
+                            "master",
+                            format_args!("master: worker slot={slot} failed: {error}"),
+                        );
                         if let Some(c) = self.children.get(&slot) {
                             unsafe {
                                 libc::kill(c.info.pid, libc::SIGKILL);
                             }
                         }
                     }
-                    _ => eprintln!("master: unexpected control frame from slot={slot}"),
+                    _ => self.logger.report(
+                        Level::Warn,
+                        "master",
+                        format_args!("master: unexpected control frame from slot={slot}"),
+                    ),
                 },
                 Ok(None) => return,
-                Err(_) => {
+                Err(error) => {
+                    self.logger.report(
+                        Level::Error,
+                        "master",
+                        format_args!("master: channel failure slot={slot}: {error}"),
+                    );
                     if let Some(c) = self.children.get_mut(&slot) {
                         c.channel_closed = true;
                         c.outbox.clear();
@@ -452,14 +539,22 @@ impl Master {
 
     fn reload(&mut self) {
         if self.stopping || self.pending.is_some() || self.deferred_reload.is_some() {
-            eprintln!("master: reload rejected: stop/start in progress");
+            self.logger.report(
+                Level::Warn,
+                "master",
+                format_args!("master: reload rejected: stop/start in progress"),
+            );
             return;
         }
         if self.children.values().any(|c| {
             Some(c.info.generation) != self.active
                 && !self.draining.contains_key(&c.info.generation)
         }) {
-            eprintln!("master: reload rejected: rollback cleanup in progress");
+            self.logger.report(
+                Level::Warn,
+                "master",
+                format_args!("master: reload rejected: rollback cleanup in progress"),
+            );
             return;
         }
         let result = (|| -> Result<()> {
@@ -473,6 +568,10 @@ impl Master {
             if candidate.process.pid_file != self.config.process.pid_file {
                 return Err("pid_file is immutable until master restart".into());
             }
+            // Pre-open before disturbing any generation. An invalid log path rejects
+            // this reload while the active master and workers retain their old sinks.
+            let logger = Logger::open(&candidate.logging)?;
+            validate_log_fds(logger.file_fds(), &self.pid_file, &self.path)?;
             if self.draining.len() >= candidate.process.max_draining_generations {
                 match candidate.process.draining_overflow {
                     DrainingOverflow::Reject => {
@@ -496,19 +595,23 @@ impl Master {
                         self.reap();
                         if self.draining.len() >= candidate.process.max_draining_generations {
                             // Defer this validated candidate until the oldest is reaped.
-                            self.deferred_reload = Some(candidate);
-                            eprintln!(
+                            self.deferred_reload = Some((candidate, logger));
+                            self.logger.report(Level::Warn, "master", format_args!(
                                 "master: reload waiting for oldest draining generation={oldest:?}"
-                            );
+                            ));
                             return Ok(());
                         }
                     }
                 }
             }
-            self.begin_generation(candidate)
+            self.begin_generation(candidate, logger)
         })();
         if let Err(error) = result {
-            eprintln!("master: reload rejected: {error}");
+            self.logger.report(
+                Level::Warn,
+                "master",
+                format_args!("master: reload rejected: {error}"),
+            );
         }
     }
 
@@ -542,6 +645,7 @@ impl Master {
         }
         let pending = self.pending.take().unwrap();
         let previous = self.active.replace(generation);
+        self.logger = pending.logger;
         self.config = pending.config;
         self.bindings = pending.bindings;
         self.ever_active = true;
@@ -561,7 +665,11 @@ impl Master {
                 self.retire(slot, now);
             }
         }
-        eprintln!("master: active generation={generation}");
+        self.logger.report(
+            Level::Info,
+            "master",
+            format_args!("master: active generation={generation}"),
+        );
     }
 
     fn retire(&mut self, slot: usize, now: Instant) {
@@ -575,9 +683,13 @@ impl Master {
     }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
-            eprintln!(
-                "master: rollback generation={}: {reason}",
-                pending.generation
+            self.logger.report(
+                Level::Warn,
+                "master",
+                format_args!(
+                    "master: rollback generation={}: {reason}",
+                    pending.generation
+                ),
             );
             for c in self
                 .children
@@ -606,9 +718,13 @@ impl Master {
             }
             let child = self.children.remove(&slot).unwrap();
             let _ = self.poller.delete(child.channel.as_raw_fd());
-            eprintln!(
-                "master: reaped generation={} slot={slot} pid={pid} status={status}",
-                child.info.generation
+            self.logger.report(
+                Level::Info,
+                "master",
+                format_args!(
+                    "master: reaped generation={} slot={slot} pid={pid} status={status}",
+                    child.info.generation
+                ),
             );
             let recipients: Vec<_> = self.children.keys().copied().collect();
             for recipient in recipients {
@@ -653,9 +769,9 @@ impl Master {
             history.pop_front();
         }
         if history.len() >= policy.max_retries as usize {
-            eprintln!(
+            self.logger.report(Level::Error, "master", format_args!(
                 "master: restart limit exhausted slot={slot} generation={generation}; slot disabled until reload"
-            );
+            ));
             return;
         }
         let delay = policy
@@ -672,7 +788,11 @@ impl Master {
                 bindings,
             },
         );
-        eprintln!("master: restart scheduled slot={slot} backoff_ms={delay}");
+        self.logger.report(
+            Level::Warn,
+            "master",
+            format_args!("master: restart scheduled slot={slot} backoff_ms={delay}"),
+        );
     }
 
     fn timers(&mut self) {
@@ -688,7 +808,11 @@ impl Master {
                         libc::kill(c.info.pid, libc::SIGTERM);
                     }
                     c.terminated = Some(now);
-                    eprintln!("master: terminate slot={}", c.info.slot);
+                    self.logger.report(
+                        Level::Warn,
+                        "master",
+                        format_args!("master: terminate slot={}", c.info.slot),
+                    );
                 }
                 if c.terminated.is_some_and(|start| {
                     now.duration_since(start)
@@ -718,8 +842,13 @@ impl Master {
                     restart.generation,
                     restart.config.clone(),
                     restart.bindings.clone(),
+                    self.logger.clone(),
                 ) {
-                    eprintln!("master: respawn failed slot={slot}: {error}");
+                    self.logger.report(
+                        Level::Error,
+                        "master",
+                        format_args!("master: respawn failed slot={slot}: {error}"),
+                    );
                     if let Some(c) = self.children.get_mut(&slot) {
                         unsafe {
                             libc::kill(c.info.pid, libc::SIGKILL);
@@ -740,11 +869,15 @@ impl Master {
             && self
                 .deferred_reload
                 .as_ref()
-                .is_some_and(|c| self.draining.len() < c.process.max_draining_generations)
+                .is_some_and(|(c, _)| self.draining.len() < c.process.max_draining_generations)
         {
-            let config = self.deferred_reload.take().unwrap();
-            if let Err(error) = self.begin_generation(config) {
-                eprintln!("master: deferred reload failed: {error}");
+            let (config, logger) = self.deferred_reload.take().unwrap();
+            if let Err(error) = self.begin_generation(config, logger) {
+                self.logger.report(
+                    Level::Warn,
+                    "master",
+                    format_args!("master: deferred reload failed: {error}"),
+                );
             }
         }
     }
@@ -832,5 +965,80 @@ impl Drop for Master {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_descriptor_cleanup_preserves_selected_logs_and_deduplicates() {
+        // Active + pending + deferred snapshots can repeat shared file handles.
+        // A candidate worker preserves its own logs and discards the active logs.
+        assert_eq!(
+            child_close_fds(&[12, 14], vec![9, 7, 12, 11, 9, 14, 12, 13, 11]),
+            vec![7, 9, 11, 13]
+        );
+        // A respawn of the active generation does the inverse, even mid-reload.
+        assert_eq!(
+            child_close_fds(&[9, 11], vec![9, 7, 12, 11, 9, 14, 12, 13, 11]),
+            vec![7, 12, 13, 14]
+        );
+        assert_eq!(child_close_fds(&[], vec![5, 3, 5]), vec![3, 5]);
+    }
+
+    #[test]
+    fn logger_files_reject_pid_and_config_inodes_including_aliases() {
+        use std::{fs::OpenOptions, os::unix::fs::symlink, time::SystemTime};
+        let unique = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("maia-log-inodes-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pid_path = dir.join("master.pid");
+        let config_path = dir.join("maia.toml");
+        std::fs::write(&pid_path, "123\n").unwrap();
+        std::fs::write(&config_path, "# preserved configuration\n").unwrap();
+        let pid_file = PidFile {
+            file: OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&pid_path)
+                .unwrap(),
+        };
+        for (label, protected) in [("pid", &pid_path), ("config", &config_path)] {
+            let hard = dir.join(format!("{label}.hard"));
+            let symbolic = dir.join(format!("{label}.symlink"));
+            std::fs::hard_link(protected, &hard).unwrap();
+            symlink(protected, &symbolic).unwrap();
+            for alias in [protected, &hard, &symbolic] {
+                let log = OpenOptions::new().append(true).open(alias).unwrap();
+                let error =
+                    validate_log_fds(vec![log.as_raw_fd()], &pid_file, &config_path).unwrap_err();
+                assert!(error.to_string().contains(if label == "pid" {
+                    "PID file"
+                } else {
+                    "configuration file"
+                }));
+            }
+        }
+        let separate = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open(dir.join("runtime.log"))
+            .unwrap();
+        validate_log_fds(vec![separate.as_raw_fd()], &pid_file, &config_path).unwrap();
+        validate_log_fds(Vec::new(), &pid_file, &config_path).unwrap();
+        assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), "123\n");
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            "# preserved configuration\n"
+        );
+        drop(separate);
+        drop(pid_file);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -159,7 +159,8 @@ impl Config {
         }
         if !self.modules.values().all(finite) {
             return Err(
-                "module configuration floats must be finite for the JSON control protocol".into(),
+                "module configuration floats must be finite for binary configuration snapshots"
+                    .into(),
             );
         }
         let process = &self.process;
@@ -251,6 +252,22 @@ fn timeout(name: &str, value: u64, allow_zero: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::{ControlMessage, InitFrame, Packet, WorkerIdentity};
+
+    fn worker_snapshot(config: &Config) -> Config {
+        let frame = ControlMessage::Init(InitFrame {
+            config: Box::new(config.clone()),
+            worker: WorkerIdentity {
+                slot: 0,
+                generation: 1,
+                incarnation: 1,
+            },
+        });
+        match ControlMessage::decode(&frame.encode().unwrap()).unwrap() {
+            ControlMessage::Init(frame) => *frame.config,
+            _ => panic!("Init frame changed kind"),
+        }
+    }
 
     #[test]
     fn logging_configuration_survives_toml_and_worker_snapshots() {
@@ -269,10 +286,9 @@ error = ["console"]
         )
         .unwrap();
         config.validate().unwrap();
-        let from_json: Config =
-            serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+        let from_binary = worker_snapshot(&config);
         let from_toml: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
-        for snapshot in [from_json, from_toml] {
+        for snapshot in [from_binary, from_toml] {
             snapshot.validate().unwrap();
             assert_eq!(snapshot.logging.format, config.logging.format);
             assert_eq!(snapshot.logging.directory, PathBuf::from("custom-logs"));
@@ -380,15 +396,14 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
     }
 
     #[test]
-    fn json_snapshot_preserves_module_types_and_rejects_nonfinite_floats() {
+    fn binary_snapshot_preserves_module_types_and_rejects_nonfinite_floats() {
         let config: Config = toml::from_str(
             "[modules.demo]\ndate = 2026-12-11T12:00:00Z\nratio = 1.25\nitems = [1, 2]\n"
                 .replace("\\n", "\n")
                 .as_str(),
         )
         .unwrap();
-        let encoded = serde_json::to_vec(&config).unwrap();
-        let decoded: Config = serde_json::from_slice(&encoded).unwrap();
+        let decoded = worker_snapshot(&config);
         assert_eq!(decoded.modules, config.modules);
         for value in ["nan", "inf", "-inf"] {
             let config: Config =

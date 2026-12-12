@@ -31,7 +31,8 @@ cargo build --release
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
 - [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
 - [日志](<src/logging.rs>)：显式LoggingModule服务，统一变量的消费者及按等级路由console/file/null，无后台线程。
-- [监听接口](src/net.rs)和[worker acceptor](src/process/acceptor.rs)：监听需求、统一accept与连接回调。
+- [网络接口](<src/net.rs>)和[worker acceptor](<src/process/acceptor.rs>)：全局监听需求、被动Acceptor与worker私有主动Connector，统一Connection I/O能力。
+- [二进制控制帧](<src/ipc.rs>)：版本头、类型化payload、显式定长数值/有界变长数据编解码。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
 - [主程序](src/main.rs)：参数解析、演示业务模块和库的组装。
@@ -52,13 +53,35 @@ worker: start -> Ready -> Activate(注册epoll)
 
 ### 监听资源归属
 
-模块通过 `listeners(&Config) -> Vec<ListenerSpec>` 申报名称和地址，Registry生成带模块归属的ListenerBinding计划；master唯一负责socket/bind/listen并复用不变地址。不同模块或同模块重复绑定同一地址，以及同端口/同IP族的wildcard重叠，check即拒绝，不偷偷加入共享端口分流。IPv6监听设置v6only，IPv4/IPv6分开。
+模块通过 `listeners(&Config) -> Vec<ListenerSpec>` 申报名称和地址，Registry生成带模块归属的ListenerBinding计划；这些声明表示跨worker共享、具有全局生命周期的监听资源，master只负责其socket/bind/listen与跨代复用；这不表示master创建所有网络FD。accept产生的连接和Connector主动连接都属于对应worker。不同模块或同模块重复绑定同一地址，以及同端口/同IP族的wildcard重叠，check即拒绝，不偷偷加入共享端口分流。IPv6监听设置v6only，IPv4/IPv6分开。
 
-worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移除监听事件，再调用quiesce，陈旧就绪事件也不再accept。Accept Mutex跨worker和跨代共享，仅覆盖每次最多16条accept的有界批次，**业务回调前释放**，也不在锁内进行日志IO；accept遇到fd/内存资源压力时，当前worker对应监听暂停epoll 100ms后重试，避免LT忙转。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管已设为非阻塞的连接；业务没有监听fd、bind/connect/accept或底层socket提取API。单连接回调拒绝只记日志/关闭连接，不视为整个worker失败。
+worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移除监听事件，再调用quiesce，陈旧就绪事件也不再accept。Accept Mutex跨worker和跨代共享，仅覆盖每次最多16条accept的有界批次，**业务回调前释放**，也不在锁内进行日志IO；accept遇到fd/内存资源压力时，当前worker对应监听暂停epoll 100ms后重试，避免LT忙转。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管已设为非阻塞的连接；业务没有全局监听fd、原始bind/connect/accept或底层socket提取API，但可通过ctx.connector发起worker本地连接。单连接回调拒绝只记日志/关闭连接，不视为整个worker失败。
 
 WorkerContext、事件总线、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
 
-当前统一网络接口覆盖TCP监听和接收连接；主动外连、UDP、Unix socket等尚未扩展，不应由业务自行创建来绕过资源所有权。示例里的process.listen仅作为主echo模块的兼容需求模板，core不直接读取它来绑定；允许空列表。各模块可使用自己的modules.<name>.listen。
+当前统一网络接口覆盖TCP共享监听、Acceptor接收连接以及Connector主动连接；UDP、Unix socket、worker私有监听与DNS尚未扩展，不应由业务自行创建来绕过资源所有权。示例里的process.listen仅作为主echo模块的兼容需求模板，core不直接读取它来绑定；允许空列表。各模块可使用自己的modules.<name>.listen。
+
+### Connector：worker本地主动连接
+
+Connector是核心网络能力，不依赖HTTP/Stream/Mail。模块在fork后的start、连接回调或tick中发起请求，保存Connecting并在后续有界tick中poll；不自己实现非阻塞socket/connect/SO_ERROR逻辑。master不会创建、传递或持有这些外连FD，取消/失败/超时/Drop由worker本地释放。
+
+```rust
+use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint};
+use aeg_maia::module::WorkerContext;
+use std::net::SocketAddr;
+
+fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting> {
+    let request = ConnectRequest::new(RemoteEndpoint::new(address)?, ConnectOptions::default());
+    ctx.connector.connect(request)
+}
+// 后续tick：pending.poll()? 返回None仍在连接，Some(connection)表示成功一次。
+// 失败后或成功交付后不可重新poll；pending.cancel()或Drop取消尚未完成的连接。
+```
+
+- RemoteEndpoint、ConnectOptions、ConnectRequest封装地址/超时/选项，不直接暴露socket或raw FD。地址仅接受数字IP，拒绝未指定地址及port0，不做同步DNS。
+- socket在connect之前设为nonblocking；poll只做零等待就绪探测，结合SO_ERROR与peer确认，不把SO_ERROR==0误判为已连接。超时使用单调时钟，默认5秒；回调不应循环忙等。
+- Connection统一Read/Write与地址查询；AcceptedConnection、ConnectedConnection是相同安全I/O能力的兼容别名，通过ConnectionOrigin区分来源，不允许提取/克隆底层socket。
+- 当前Connector尝试由模块tick驱动，不声称已自动接入核心epoll外连事件派发；完整业务协议读写/重试/连接池仍归模块。排空时停止发起新工作，并自行决定现有尝试取消或完成。
 
 ## 日志系统
 
@@ -204,9 +227,11 @@ SIGHUP
 
 ### 通信 fd
 
-master-worker 使用非阻塞 Unix `SOCK_SEQPACKET` socketpair + epoll。帧为 serde JSON 数据体（外部配置为 TOML），单包最大256KiB，模块配置中的浮点数要求有限值（拒绝 nan/inf，避免JSON快照失真）。SCM_RIGHTS 是 sendmsg 辅助数据，不是信号。
+master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧已改为显式二进制协议，外部配置仍为TOML。版本1使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。版本1同时限制单集合4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
 
-worker2 继承现存进程表的通信端；master 将 worker2 的通信端通过 SCM_RIGHTS 发给已存在的 worker1。每个 worker 只读自己的接收端，对其他 worker 只写其 channel；没有额外的两两 socketpair 网格，但每个进程仍持有其他 worker 的通信端。退出/补拉通知带 incarnation，避免 slot 复用后的旧通知误删新 channel。核心管理通信fd和监听fd；连接fd由worker core通过accept取得，再交给模块，业务不直接调用socket创建接口。
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader封装相关字段，业务代码不拼接raw字节。解码严格拒绝错误magic/version/type、非零保留位、长度/尾随字节/UTF-8/递归深度异常、重复键、错误FD声明；只有AddPeer允许且要求1个FD，其余消息必须0个。Channel同时核验实际收到的FD数，解码/截断/数量错误均释放OwnedFd，旧JSON帧不再兼容。
+
+worker2 继承现存进程表的通信端；master 将 worker2 的通信端通过 SCM_RIGHTS 发给已存在的 worker1。每个 worker 只读自己的接收端，对其他 worker 只写其 channel；没有额外的两两 socketpair 网格，但每个进程仍持有其他 worker 的通信端。退出/补拉通知带 incarnation，避免 slot 复用后的旧通知误删新 channel。核心管理通信fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
 PeerDirectory 提供进程表快照。业务数据通过共享内存交换，不提供复用控制 socket 的业务数据发送接口，防止业务流量饿死 QUIT/Activate。控制帧出站遇到 WouldBlock 或 SCM_RIGHTS 在途 fd 限额时排队重试，不静默丢弃；待发送 fd 只记录 slot/incarnation，发送时借用存活表项，不为每条拓扑通知预先 dup fd。
 
@@ -239,10 +264,10 @@ cargo test --doc
 cargo clippy --all-targets -- -D warnings
 ```
 
-本次统一变量系统/Logging模块重构验证：Windows Rust 1.97.1，104项库测试 + 5项命令/演示测试 + 1项统一变量示例文档测试 + 2项compile-fail文档测试全部通过（共112项）；Windows release构建及release二进制check成功。格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings均通过。当前Docker Desktop Linux Engine返回HTTP 500，因此本次Linux运行期测试/发布构建未能执行（不是通过）；Linux集成用例已增至31项并通过交叉编译检查。目录改造前的最近一次完整Linux验证为Rust 1.100.1 / Debian glibc 2.41，89库 + 3命令/演示 + 23多进程集成 + 2compile-fail文档测试及release构建/check均通过。
+本次Connector/二进制控制协议重构验证：Windows Rust 1.97.1，128项库测试 + 5项命令/演示测试 + 2项API文档测试（含Connector编译样例）+ 2项compile-fail文档测试全部通过（共137项）；Windows release构建及release二进制check成功。格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings均通过。当前Docker Desktop Linux Engine返回HTTP 500，因此本次Linux运行期测试/发布构建未能执行（不是通过）；Linux集成用例已增至31项并通过交叉编译检查。目录改造前的最近一次完整Linux验证为Rust 1.100.1 / Debian glibc 2.41，89库 + 3命令/演示 + 23多进程集成 + 2compile-fail文档测试及release构建/check均通过。
 
-Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。目录相关用例覆盖系统临时目录/maia默认值、显式目录与绝对文件优先级、并发递归建目录、追加与重载、console/null及check不建目录、创建失败不fallback及PID路径保护。自定义字段用例覆盖用户完整模板、HTTP字段实值、缺失/空值、保留名/重复名/双64上限、绑定与单条覆盖隔离、clone/with_context、单次转义、禁用等级短路、UTF-8边界和恰好4095字节时不再求值后续Display。统一变量测试覆盖配置阶段零求值、两阶段模块注册顺序、重名/只读、动态typed data和Atomic值、Context借用、getter错误/panic隔离、变量逐记录惰性缓存、元数据防覆写、未知变量check与reload拒绝及活动代保留。目录改造前的Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
+Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。目录相关用例覆盖系统临时目录/maia默认值、显式目录与绝对文件优先级、并发递归建目录、追加与重载、console/null及check不建目录、创建失败不fallback及PID路径保护。自定义字段用例覆盖用户完整模板、HTTP字段实值、缺失/空值、保留名/重复名/双64上限、绑定与单条覆盖隔离、clone/with_context、单次转义、禁用等级短路、UTF-8边界和恰好4095字节时不再求值后续Display。统一变量测试覆盖配置阶段零求值、两阶段模块注册顺序、重名/只读、动态typed data和Atomic值、Context借用、getter错误/panic隔离、变量逐记录惰性缓存、元数据防覆写、未知变量check与reload拒绝及活动代保留。新增Connector测试覆盖IPv4/IPv6真实连接读写、拒绝、WouldBlock、超时、取消/Drop、terminal状态、peer确认和CLOEXEC/nonblocking。便携二进制codec测试覆盖所有控制帧/配置字段/TOML类型、golden字节、边界/畸形/变异输入、原始平台路径；Linux传输用例还覆盖FD数量错误、坏帧/截断/空帧清理、精确帧大小与fork后EOF。目录改造前的Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
 
 ## 尚未扩展
 
-Windows原生后端、动态库模块、通用可靠共享内存消息队列、模块依赖排序、CPU亲和性/降权/资源硬限制、监控导出和日志轮转。上述内容没有擅自加入首版。
+Windows原生进程监督/IPC后端、动态库模块、通用可靠共享内存消息队列、模块依赖排序、CPU亲和性/降权/资源硬限制、监控导出和日志轮转。上述内容没有擅自加入首版。

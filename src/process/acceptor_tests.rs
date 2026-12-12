@@ -5,6 +5,7 @@ use crate::{
     logging::Logger,
     memory::BufferPool,
     module::{Module, PeerDirectory, PeerInfo},
+    net::Connector,
 };
 use std::{
     net::TcpStream,
@@ -107,6 +108,7 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         events: Arc::new(EventBus::new()),
         pool: BufferPool::new(4096, Duration::from_secs(1)),
         shared: shared.clone(),
+        connector: Connector::new(),
         accepting: AtomicBool::new(true),
         peers: Arc::new(NoPeers),
     };

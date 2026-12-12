@@ -1,6 +1,11 @@
-use super::{PidFile, Result, protocol::Wire, require_single_thread, worker};
+use super::{
+    PidFile, Result,
+    protocol::{InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
+    require_single_thread, worker,
+};
 use crate::{
     config::{Config, DrainingOverflow},
+    ipc::Packet,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
     module::{PeerInfo, Registry},
@@ -163,18 +168,20 @@ impl Master {
         if self.registry.shared_plan(&config)? != self.shared.region_specs() {
             return Err("shared region layout is immutable until master restart".into());
         }
-        // The config snapshot must fit a single seqpacket, including wire metadata.
-        if serde_json::to_vec(&Wire::Init {
+        // Encode the complete binary frame, including its header, before any fork.
+        if Wire::Init(InitFrame {
             config: Box::new((*config).clone()),
-            slot: 0,
-            generation: u64::MAX,
-            incarnation: u64::MAX,
-        })?
+            worker: WorkerIdentity {
+                slot: usize::MAX,
+                generation: u64::MAX,
+                incarnation: u64::MAX,
+            },
+        })
+        .encode()?
         .len()
-            + 64
             > crate::platform::MAX_PACKET
         {
-            return Err("configuration snapshot is too large for a control packet".into());
+            return Err("configuration snapshot is too large for a binary control frame".into());
         }
         // Bind new listener addresses transactionally. Existing descriptors remain open.
         let mut added = Vec::new();
@@ -374,12 +381,14 @@ impl Master {
             .add(self.children[&slot].channel.as_raw_fd(), slot as u64 + 1)?;
         self.queue(
             slot,
-            Wire::Init {
+            Wire::Init(InitFrame {
                 config: Box::new((*config).clone()),
-                slot,
-                generation,
-                incarnation,
-            },
+                worker: WorkerIdentity {
+                    slot,
+                    generation,
+                    incarnation,
+                },
+            }),
             None,
         );
         let recipients: Vec<_> = self
@@ -498,11 +507,11 @@ impl Master {
                             }
                         }
                     }
-                    Wire::Failed(error) => {
+                    Wire::Failed(failure) => {
                         self.logger.report(
                             Level::Error,
                             "master",
-                            format_args!("master: worker slot={slot} failed: {error}"),
+                            format_args!("master: worker slot={slot} failed: {}", failure.message),
                         );
                         if let Some(c) = self.children.get(&slot) {
                             unsafe {
@@ -513,7 +522,7 @@ impl Master {
                     _ => self.logger.report(
                         Level::Warn,
                         "master",
-                        format_args!("master: unexpected control frame from slot={slot}"),
+                        format_args!("master: unexpected binary control frame from slot={slot}"),
                     ),
                 },
                 Ok(None) => return,
@@ -733,10 +742,12 @@ impl Master {
             for recipient in recipients {
                 self.queue(
                     recipient,
-                    Wire::RemovePeer {
-                        slot,
-                        incarnation: child.info.incarnation,
-                    },
+                    Wire::RemovePeer(RemovePeerFrame {
+                        peer: PeerKey {
+                            slot,
+                            incarnation: child.info.incarnation,
+                        },
+                    }),
                     None,
                 );
             }

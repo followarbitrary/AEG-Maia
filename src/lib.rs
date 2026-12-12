@@ -2,6 +2,7 @@
 //! Windows process/IPC backend is intentionally not implemented yet.
 pub mod config;
 pub mod event;
+pub mod ipc;
 pub mod logging;
 pub mod memory;
 pub mod module;

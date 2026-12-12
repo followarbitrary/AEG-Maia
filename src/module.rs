@@ -12,8 +12,9 @@
 //! Names and declarations must remain stable for a given configuration.
 //!
 //! Create business state and other worker-local resources only in `start`, after
-//! fork. Modules must not bind or connect sockets: business connections arrive
-//! only through `on_connection` after the worker core accepts them. Never reuse
+//! fork. Global listeners are declared for master ownership; passive business
+//! connections arrive through `on_connection`. Worker-local outbound sockets are
+//! created through `WorkerContext::connector`, never in configuration hooks. Never reuse
 //! master-held locks or thread-owned resources in a child. Private module state
 //! and `WorkerContext` must never be placed in shared-memory mappings. Modules
 //! are responsible for honoring this contract; `Send + Sync` alone does not make
@@ -63,6 +64,9 @@ pub struct WorkerContext {
     /// Configuration-time variable definitions and dynamic getters, privately inherited.
     /// Runtime request data is supplied through `variables::Scope`, never registered here.
     pub variables: crate::variables::Registry,
+    /// Core nonblocking active-connect capability. Outbound FDs are worker-private,
+    /// never master-owned listeners or control-channel descriptors.
+    pub connector: crate::net::Connector,
     pub pool: crate::memory::BufferPool,
     pub shared: Arc<crate::memory::SharedMemory>,
     /// Read-only lifecycle observation for modules, not permission to call accept.
@@ -113,7 +117,8 @@ pub trait Module: Send + Sync {
         Ok(vec![])
     }
 
-    /// Create private business state in the worker after fork, never bind/connect.
+    /// Create private business state after fork; active TCP uses `ctx.connector`.
+    /// Do not bind global listeners or issue raw socket/connect/accept syscalls.
     fn start(&self, _ctx: &WorkerContext) -> Result<(), String> {
         Ok(())
     }
@@ -130,7 +135,8 @@ pub trait Module: Send + Sync {
         Err("module has no connection handler".into())
     }
 
-    /// Perform bounded/nonblocking business work; never create or accept sockets.
+    /// Perform bounded/nonblocking work, including polling core Connector attempts.
+    /// Never accept or bypass core network ownership with raw socket syscalls.
     fn tick(&self, _ctx: &WorkerContext) -> Result<(), String> {
         Ok(())
     }

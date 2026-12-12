@@ -1,0 +1,321 @@
+use super::*;
+use crate::net::ConnectionOrigin;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+
+fn request(address: SocketAddr) -> ConnectRequest {
+    ConnectRequest::new(
+        RemoteEndpoint::new(address).unwrap(),
+        ConnectOptions::default(),
+    )
+}
+
+// Tests wait between probes; the production connector never sleeps or spins.
+fn finish(attempt: &mut Connecting) -> io::Result<ConnectedConnection> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match attempt.poll()? {
+            Some(connection) => return Ok(connection),
+            None => {
+                assert!(Instant::now() < deadline, "test connection did not finish");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+fn accept(listener: &TcpListener) -> TcpStream {
+    listener.set_nonblocking(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                return stream;
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "test accept did not finish");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("test accept failed: {error}"),
+        }
+    }
+}
+
+fn assert_terminal(attempt: &mut Connecting) {
+    assert!(
+        attempt.stream.is_none(),
+        "terminal attempt retained a descriptor"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            attempt.poll().unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+    }
+    attempt.cancel(); // Cancellation remains safe after every terminal state.
+}
+
+#[test]
+fn endpoints_are_numeric_concrete_and_nonzero() {
+    for address in [
+        "0.0.0.0:80",
+        "[::]:80",
+        "127.0.0.1:0",
+        "[::1]:0",
+        "localhost:80",
+        "example.org:443",
+        "invalid",
+    ] {
+        assert_eq!(
+            address.parse::<RemoteEndpoint>().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    for address in ["127.0.0.1:443", "[::1]:25", "[fe80::1%7]:80"] {
+        let endpoint = address.parse::<RemoteEndpoint>().unwrap();
+        assert_eq!(endpoint.address(), address.parse::<SocketAddr>().unwrap());
+    }
+}
+
+#[test]
+fn options_validate_timeout_and_requests_keep_metadata() {
+    let defaults = ConnectOptions::default();
+    assert_eq!(defaults.timeout(), Duration::from_secs(5));
+    assert_eq!(defaults.tcp_nodelay(), None);
+    assert_eq!(
+        ConnectOptions::new(Duration::ZERO).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        ConnectOptions::new(Duration::MAX).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let options = ConnectOptions::new(Duration::from_millis(123))
+        .unwrap()
+        .with_tcp_nodelay(true);
+    assert_eq!(options.timeout(), Duration::from_millis(123));
+    assert_eq!(options.tcp_nodelay(), Some(true));
+    assert_eq!(defaults.with_tcp_nodelay(false).tcp_nodelay(), Some(false));
+    let endpoint = "127.0.0.1:443".parse().unwrap();
+    let request = ConnectRequest::new(endpoint, options);
+    assert_eq!(request.endpoint(), endpoint);
+    assert_eq!(request.options(), options);
+    // Configuration-only construction owns no sockets or state.
+    assert_eq!(std::mem::size_of::<Connector>(), 0);
+    let _ = Connector::new();
+    let _ = Connector::default();
+}
+
+fn loopback_roundtrip(listener: TcpListener) {
+    let address = listener.local_addr().unwrap();
+    let options = ConnectOptions::default().with_tcp_nodelay(true);
+    let mut attempt = Connector::new()
+        .connect(ConnectRequest::new(
+            RemoteEndpoint::new(address).unwrap(),
+            options,
+        ))
+        .unwrap();
+    let mut connection = finish(&mut attempt).unwrap();
+    assert_terminal(&mut attempt);
+    let mut peer = accept(&listener);
+    assert_eq!(connection.origin(), ConnectionOrigin::Connected);
+    assert_eq!(connection.peer_addr().unwrap(), address);
+    assert_eq!(connection.local_addr().unwrap(), peer.peer_addr().unwrap());
+    assert_eq!(connection.peer_addr().unwrap(), peer.local_addr().unwrap());
+    assert!(connection.stream.nodelay().unwrap());
+    let mut byte = [0; 1];
+    assert_eq!(
+        connection.read(&mut byte).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    connection.write_all(b"hello").unwrap();
+    connection.flush().unwrap();
+    let mut message = [0; 5];
+    peer.read_exact(&mut message).unwrap();
+    assert_eq!(&message, b"hello");
+    peer.write_all(b"world").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut count = 0;
+    while count < message.len() {
+        match connection.read(&mut message[count..]) {
+            Ok(0) => panic!("premature EOF"),
+            Ok(size) => count += size,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("response read failed: {error}"),
+        }
+    }
+    assert_eq!(&message, b"world");
+    drop(connection);
+    assert_eq!(peer.read(&mut byte).unwrap(), 0);
+}
+
+#[test]
+fn ipv4_connect_is_nonblocking_and_preserves_addresses_and_io() {
+    loopback_roundtrip(TcpListener::bind("127.0.0.1:0").unwrap());
+}
+
+#[test]
+fn ipv6_connect_roundtrip_when_available() {
+    match TcpListener::bind("[::1]:0") {
+        Ok(listener) => loopback_roundtrip(listener),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
+            ) => {}
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(10047) => {} // WSAEAFNOSUPPORT
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::EAFNOSUPPORT) => {}
+        Err(error) => panic!("unexpected IPv6 listener error: {error}"),
+    }
+}
+
+#[test]
+fn refused_connection_is_error_and_cannot_be_polled_into_success() {
+    // Reserve the port without listening, avoiding a free-port reuse race with
+    // other tests while still eliciting a real TCP refusal from the kernel.
+    let reservation = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    reservation
+        .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+        .unwrap();
+    let address = reservation.local_addr().unwrap().as_socket().unwrap();
+    match Connector::new().connect(request(address)) {
+        Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused),
+        Ok(mut attempt) => {
+            assert_eq!(
+                finish(&mut attempt).unwrap_err().kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+            assert_terminal(&mut attempt);
+        }
+    }
+}
+
+#[test]
+fn deadline_expiry_is_deterministic_terminal_and_closes_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut attempt = Connector::new()
+        .connect(request(listener.local_addr().unwrap()))
+        .unwrap();
+    let mut peer = accept(&listener);
+    // Inject the exact monotonic deadline, without relying on network timing.
+    assert_eq!(
+        attempt.poll_at(attempt.deadline).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_terminal(&mut attempt);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn pending_cancel_and_drop_close_the_socket() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connector = Connector::new();
+    let mut attempt = connector
+        .connect(request(listener.local_addr().unwrap()))
+        .unwrap();
+    let mut peer = accept(&listener);
+    // The request has not been polled or delivered as a connection yet.
+    assert!(attempt.stream.is_some());
+    attempt.cancel();
+    attempt.cancel();
+    assert_terminal(&mut attempt);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    let attempt = connector
+        .connect(request(listener.local_addr().unwrap()))
+        .unwrap();
+    let mut peer = accept(&listener);
+    drop(attempt);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn zero_so_error_on_unconnected_socket_is_not_success() {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    let stream: TcpStream = socket.into();
+    assert!(stream.take_error().unwrap().is_none());
+    // poll can say writable/error for an unconnected socket. A peer check must
+    // still reject it, even though SO_ERROR is zero.
+    assert!(!matches!(check_connected(&stream), Ok(true)));
+    let mut attempt = Connecting {
+        stream: Some(stream),
+        deadline: Instant::now() + Duration::from_secs(5),
+    };
+    for _ in 0..3 {
+        assert!(!matches!(attempt.poll(), Ok(Some(_))));
+    }
+    attempt.cancel();
+    assert_terminal(&mut attempt);
+}
+
+#[test]
+fn a_nonready_socket_stays_pending_until_cancelled() {
+    // A fully connected stream with its send buffer filled is deterministically
+    // not writable, unlike timing-dependent SYNs to a chosen external address.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut attempt = Connector::new()
+        .connect(request(listener.local_addr().unwrap()))
+        .unwrap();
+    let _peer = accept(&listener);
+    let stream = attempt.stream.as_mut().unwrap();
+    let bytes = [0u8; 65536];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(Instant::now() < deadline, "could not fill send buffer");
+        match stream.write(&bytes) {
+            Ok(0) => panic!("zero write before send buffer full"),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("fill send buffer: {error}"),
+        }
+    }
+    // The peer can briefly ACK additional buffered bytes; keep filling until a
+    // readiness probe observes genuine backpressure, with a bounded test wait.
+    loop {
+        if sys::readiness(attempt.stream.as_ref().unwrap())
+            .unwrap()
+            .is_none()
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        let _ = attempt.stream.as_mut().unwrap().write(&bytes);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(attempt.poll().unwrap().is_none());
+    assert!(attempt.stream.is_some());
+    attempt.cancel();
+    assert_terminal(&mut attempt);
+}
+
+#[cfg(unix)]
+#[test]
+fn outbound_socket_is_cloexec_and_nonblocking() {
+    use std::os::fd::AsRawFd;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let attempt = Connector::new()
+        .connect(request(listener.local_addr().unwrap()))
+        .unwrap();
+    let fd = attempt.stream.as_ref().unwrap().as_raw_fd();
+    // SAFETY: the stream owns a valid descriptor for both nonmutating queries.
+    assert_ne!(
+        unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
+    assert_ne!(
+        unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK,
+        0
+    );
+}

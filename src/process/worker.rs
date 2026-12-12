@@ -1,10 +1,14 @@
-use super::{Result, acceptor::Acceptor, protocol::Wire};
+use super::{
+    Result,
+    acceptor::Acceptor,
+    protocol::{FailureFrame, InitFrame, RemovePeerFrame, Wire, WorkerIdentity},
+};
 use crate::{
     event::EventBus,
     logging::{Level, Logger},
     memory::{BufferPool, SharedMemory},
     module::{PeerDirectory, PeerInfo, Registry, WorkerContext},
-    net::ListenerBinding,
+    net::{Connector, ListenerBinding},
     platform::{Channel, Poller, reset_worker_signals},
 };
 use std::{
@@ -47,13 +51,16 @@ pub(super) fn run(
     let (config, slot, generation, _incarnation) = loop {
         match channel.recv::<Wire>()? {
             Some(packet) => match packet.message {
-                Wire::Init {
+                Wire::Init(InitFrame {
                     config,
-                    slot,
-                    generation,
-                    incarnation,
-                } => break (config, slot, generation, incarnation),
-                _ => return Err("expected initial configuration snapshot".into()),
+                    worker:
+                        WorkerIdentity {
+                            slot,
+                            generation,
+                            incarnation,
+                        },
+                }) => break (config, slot, generation, incarnation),
+                _ => return Err("expected initial binary configuration snapshot".into()),
             },
             None => {
                 if Instant::now() >= deadline {
@@ -87,6 +94,8 @@ pub(super) fn run(
         events: Arc::new(EventBus::new()),
         pool,
         shared,
+        // Worker-local outbound connections are created only after fork.
+        connector: Connector::new(),
         accepting: AtomicBool::new(false),
         peers: network.clone(),
     };
@@ -97,7 +106,9 @@ pub(super) fn run(
                 other.stop(&ctx);
             }
             let _ = channel.send(
-                &Wire::Failed(format!("module {}: {error}", module.name())),
+                &Wire::Failed(FailureFrame {
+                    message: format!("module {}: {error}", module.name()),
+                }),
                 None,
             );
             return Err(error.into());
@@ -158,14 +169,14 @@ pub(super) fn run(
                             channels.insert(info.slot, (info, Channel::from_owned(fd)));
                         }
                     }
-                    Wire::RemovePeer { slot, incarnation } => {
+                    Wire::RemovePeer(RemovePeerFrame { peer }) => {
                         let mut channels =
                             network.channels.lock().unwrap_or_else(|p| p.into_inner());
                         if channels
-                            .get(&slot)
-                            .is_some_and(|(info, _)| info.incarnation == incarnation)
+                            .get(&peer.slot)
+                            .is_some_and(|(info, _)| info.incarnation == peer.incarnation)
                         {
-                            channels.remove(&slot);
+                            channels.remove(&peer.slot);
                         }
                     }
                     _ => {}

@@ -1,7 +1,12 @@
-//! Declarative listener requirements and worker-accepted business connections.
+//! Declarative listeners and worker-private, nonblocking TCP capabilities.
 //!
-//! Modules describe sockets; the master binds them and the worker core accepts
-//! connections. Business code receives only the accepted I/O capability below.
+//! The master owns cross-worker listener setup, not all network descriptors.
+//! Workers accept passive connections and initiate active connections through
+//! [`Connector`]. Modules only request/poll connections and use bounded I/O.
+
+mod connector;
+
+pub use connector::{ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
@@ -31,21 +36,49 @@ pub struct ListenerBinding {
     pub address: SocketAddr,
 }
 
-/// An owned, nonblocking TCP connection accepted by the worker core.
+/// How the worker core established a business connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionOrigin {
+    Accepted,
+    Connected,
+}
+
+/// An owned, nonblocking TCP connection established by the worker core.
 ///
 /// Modules cannot construct, clone, or extract the underlying socket through this
 /// API. Use `Read` and `Write` for bounded I/O and retain the connection in private
 /// worker state when an operation returns `WouldBlock`. Dropping it closes it.
 #[derive(Debug)]
-pub struct AcceptedConnection {
+pub struct Connection {
     stream: TcpStream,
+    origin: ConnectionOrigin,
 }
 
-impl AcceptedConnection {
+/// A passive connection accepted from a declared listener (legacy API name).
+pub type AcceptedConnection = Connection;
+/// An active connection established by a worker-private [`Connector`].
+pub type ConnectedConnection = Connection;
+
+impl Connection {
     /// The core must already have made the accepted stream nonblocking.
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn new(stream: TcpStream) -> Self {
-        Self { stream }
+        Self {
+            stream,
+            origin: ConnectionOrigin::Accepted,
+        }
+    }
+
+    // Only the connector core can turn an outbound socket into a capability.
+    fn connected(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            origin: ConnectionOrigin::Connected,
+        }
+    }
+
+    pub fn origin(&self) -> ConnectionOrigin {
+        self.origin
     }
 
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
@@ -57,7 +90,7 @@ impl AcceptedConnection {
     }
 }
 
-impl Read for AcceptedConnection {
+impl Read for Connection {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.stream.read(buf)
     }
@@ -67,7 +100,7 @@ impl Read for AcceptedConnection {
     }
 }
 
-impl Write for AcceptedConnection {
+impl Write for Connection {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.stream.write(buf)
     }
@@ -125,6 +158,7 @@ mod tests {
         let (stream, peer) = listener.accept().unwrap();
         stream.set_nonblocking(true).unwrap();
         let mut connection = AcceptedConnection::new(stream);
+        assert_eq!(connection.origin(), ConnectionOrigin::Accepted);
         assert_eq!(connection.peer_addr().unwrap(), peer);
         assert_eq!(
             connection.peer_addr().unwrap(),

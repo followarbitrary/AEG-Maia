@@ -5,10 +5,8 @@ use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
 
-use serde::{Serialize, de::DeserializeOwned};
-
-/// Maximum serialized JSON packet size, including any framing (there is none).
-pub const MAX_PACKET: usize = 256 * 1024;
+/// Maximum complete binary IPC frame size, including its codec header.
+pub const MAX_PACKET: usize = crate::ipc::MAX_FRAME_SIZE;
 
 // More than one descriptor is invalid. Space for several lets us explicitly
 // collect/close extras; Linux closes undisclosed descriptors on MSG_CTRUNC.
@@ -87,10 +85,18 @@ impl Channel {
         Self { fd }
     }
 
-    /// Send one atomic JSON packet, optionally passing a borrowed descriptor.
+    /// Send one atomic binary frame, optionally passing a borrowed descriptor.
     /// WouldBlock is returned to the caller for queuing; this never waits.
-    pub fn send<T: Serialize>(&self, msg: &T, fd: Option<RawFd>) -> io::Result<()> {
-        let bytes = serde_json::to_vec(msg).map_err(invalid_data)?;
+    pub fn send<T: crate::ipc::Packet>(&self, msg: &T, fd: Option<RawFd>) -> io::Result<()> {
+        // Validate before encoding: even a failed send never takes ownership of
+        // the borrowed descriptor or emits a frame with missing/excess rights.
+        if msg.descriptor_count() != usize::from(fd.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IPC packet descriptor count does not match supplied descriptor",
+            ));
+        }
+        let bytes = msg.encode()?;
         if bytes.len() > MAX_PACKET {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -101,7 +107,7 @@ impl Channel {
     }
 
     /// Receive one packet. None means WouldBlock; peer EOF is UnexpectedEof.
-    pub fn recv<T: DeserializeOwned>(&self) -> io::Result<Option<Received<T>>> {
+    pub fn recv<T: crate::ipc::Packet>(&self) -> io::Result<Option<Received<T>>> {
         let mut bytes = vec![0_u8; MAX_PACKET];
         let mut control = control_buffer(CONTROL_FDS);
         loop {
@@ -132,7 +138,7 @@ impl Channel {
                 }
             }
             // Adopt all installed descriptors BEFORE validating anything else.
-            // Every error path then closes them, including JSON and EOF errors.
+            // Every error path then closes them, including decode and EOF errors.
             let mut descriptors = collect_descriptors(&header)?;
             if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
                 return Err(invalid_data("truncated IPC packet or ancillary data"));
@@ -146,8 +152,12 @@ impl Channel {
                     "IPC peer closed",
                 ));
             }
-            let message =
-                serde_json::from_slice(&bytes[..length as usize]).map_err(invalid_data)?;
+            let message = T::decode(&bytes[..length as usize])?;
+            if message.descriptor_count() != descriptors.len() {
+                return Err(invalid_data(
+                    "IPC packet descriptor count does not match received descriptors",
+                ));
+            }
             return Ok(Some(Received {
                 message,
                 fd: descriptors.pop(),
@@ -468,12 +478,20 @@ pub fn send_signal(pid: i32, signal: i32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde::{Deserialize, Serialize};
+    use crate::ipc::{ControlMessage, FailureFrame, Packet};
+    use crate::module::PeerInfo;
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
-    struct Message {
-        generation: u64,
-        text: String,
+    fn test_peer() -> PeerInfo {
+        PeerInfo {
+            slot: 3,
+            pid: 1234,
+            generation: 42,
+            incarnation: 17,
+        }
+    }
+
+    fn failure(message: String) -> ControlMessage {
+        ControlMessage::Failed(FailureFrame { message })
     }
 
     fn pipe() -> (OwnedFd, OwnedFd) {
@@ -523,6 +541,36 @@ mod tests {
         }
     }
 
+    fn assert_channel_eof(receiver: &Channel) {
+        // A concurrent direct-fork test may briefly inherit the sender. Never
+        // assume immediate EOF, but fail rather than hang if an owner leaks it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            match receiver.recv::<ControlMessage>() {
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+                    return;
+                }
+                Ok(None) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "channel sender leaked"
+                    );
+                    let mut pollfd = libc::pollfd {
+                        fd: receiver.as_raw_fd(),
+                        events: libc::POLLIN | libc::POLLHUP,
+                        revents: 0,
+                    };
+                    // SAFETY: live descriptor, one initialized pollfd, bounded wait.
+                    unsafe {
+                        libc::poll(&mut pollfd, 1, 10);
+                    }
+                }
+                Ok(Some(_)) => panic!("unexpected extra channel frame"),
+            }
+        }
+    }
+
     #[test]
     fn channel_pair_flags_and_owned_adoption() {
         let (sender, receiver) = Channel::pair().unwrap();
@@ -540,8 +588,10 @@ mod tests {
         let original = sender.as_raw_fd();
         let adopted = Channel::from_owned(sender.fd);
         assert_eq!(adopted.as_raw_fd(), original);
-        adopted.send(&1_u8, None).unwrap();
-        assert_eq!(receiver.recv::<u8>().unwrap().unwrap().message, 1);
+        adopted.send(&ControlMessage::Ready, None).unwrap();
+        let received = receiver.recv::<ControlMessage>().unwrap().unwrap();
+        assert!(matches!(received.message, ControlMessage::Ready));
+        assert!(received.fd.is_none());
     }
 
     #[test]
@@ -597,18 +647,19 @@ mod tests {
     }
 
     #[test]
-    fn serde_and_descriptor_roundtrip() {
+    fn binary_control_and_descriptor_ownership_roundtrip() {
         let (sender, receiver) = Channel::pair().unwrap();
-        assert!(receiver.recv::<Message>().unwrap().is_none());
-        let expected = Message {
-            generation: 42,
-            text: "hello worker".into(),
-        };
+        assert!(receiver.recv::<ControlMessage>().unwrap().is_none());
+        let expected = ControlMessage::AddPeer(test_peer());
+        assert_eq!(expected.descriptor_count(), 1);
         let (reader, writer) = pipe();
         sender.send(&expected, Some(writer.as_raw_fd())).unwrap();
         drop(writer);
-        let received = receiver.recv::<Message>().unwrap().unwrap();
-        assert_eq!(received.message, expected);
+        let received = receiver.recv::<ControlMessage>().unwrap().unwrap();
+        let ControlMessage::AddPeer(peer) = received.message else {
+            panic!("expected AddPeer frame");
+        };
+        assert_eq!(peer, test_peer());
         let writer = received.fd.unwrap();
         // SAFETY: fcntl F_GETFD has no variadic argument.
         assert_ne!(
@@ -627,49 +678,214 @@ mod tests {
             1
         );
         assert_eq!(byte, b'x');
-        receiver.send(&17_u64, None).unwrap();
-        assert_eq!(sender.recv::<u64>().unwrap().unwrap().message, 17);
+        // The received FD is the only remaining writer: Received owns it, and
+        // dropping that ownership must really close the installed descriptor.
+        drop(writer);
+        assert_pipe_eof(&reader);
+        receiver.send(&ControlMessage::Activated, None).unwrap();
+        let received = sender.recv::<ControlMessage>().unwrap().unwrap();
+        assert!(matches!(received.message, ControlMessage::Activated));
+        assert!(received.fd.is_none());
         drop(sender);
-        // Concurrent direct-fork tests can briefly inherit the sender, just as
-        // they can inherit pipe writers in assert_pipe_eof. EOF is eventual.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            match receiver.recv::<Message>() {
-                Err(error) => {
-                    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
-                    break;
-                }
-                Ok(None) => {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "channel sender leaked"
-                    );
-                    let mut pollfd = libc::pollfd {
-                        fd: receiver.as_raw_fd(),
-                        events: libc::POLLIN | libc::POLLHUP,
-                        revents: 0,
-                    };
-                    // SAFETY: live descriptor, one initialized pollfd, bounded wait.
+        assert_channel_eof(&receiver);
+    }
+
+    #[test]
+    fn fork_inherited_sender_eof_has_a_bounded_wait() {
+        struct Child(libc::pid_t);
+        impl Drop for Child {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    // SAFETY: this unreaped child cannot have a reused PID.
+                    // Kill on any assertion failure so a failed test leaks no child.
                     unsafe {
-                        libc::poll(&mut pollfd, 1, 10);
+                        libc::kill(self.0, libc::SIGKILL);
+                        while libc::waitpid(self.0, ptr::null_mut(), 0) < 0 {
+                            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                                break;
+                            }
+                        }
                     }
                 }
-                Ok(Some(_)) => panic!("unexpected extra channel packet"),
             }
+        }
+
+        let (sender, receiver) = Channel::pair().unwrap();
+        let (release_reader, release_writer) = pipe();
+        // SAFETY: the child only calls async-signal-safe syscalls, then _exit;
+        // it never enters the allocator/test harness or runs Rust destructors.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed: {}", io::Error::last_os_error());
+        if pid == 0 {
+            unsafe {
+                libc::close(receiver.as_raw_fd());
+                libc::close(release_writer.as_raw_fd());
+                let mut pollfd = libc::pollfd {
+                    fd: release_reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = libc::poll(&mut pollfd, 1, 3000);
+                let mut byte = 0_u8;
+                let count = if ready > 0 {
+                    libc::read(
+                        release_reader.as_raw_fd(),
+                        ptr::from_mut(&mut byte).cast(),
+                        1,
+                    )
+                } else {
+                    -1
+                };
+                // The kernel closes the inherited sender on process exit.
+                libc::_exit(if count == 1 && byte == b'x' { 0 } else { 1 });
+            }
+        }
+        let mut child = Child(pid);
+        drop(release_reader);
+        drop(sender);
+        // Our sender is gone, but the child still owns its inherited copy.
+        assert!(receiver.recv::<ControlMessage>().unwrap().is_none());
+        // SAFETY: release_writer and the one-byte string are live.
+        assert_eq!(
+            unsafe { libc::write(release_writer.as_raw_fd(), b"x".as_ptr().cast(), 1) },
+            1
+        );
+        drop(release_writer);
+        assert_channel_eof(&receiver);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            let mut status = 0;
+            // SAFETY: child is ours, status is writable, WNOHANG never blocks.
+            let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if result == pid {
+                child.0 = 0;
+                assert!(libc::WIFEXITED(status));
+                assert_eq!(libc::WEXITSTATUS(status), 0);
+                break;
+            }
+            if result < 0 {
+                assert_eq!(
+                    io::Error::last_os_error().kind(),
+                    io::ErrorKind::Interrupted
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fork child did not exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
     #[test]
-    fn malformed_json_closes_passed_descriptor() {
+    fn malformed_binary_frames_close_passed_descriptor() {
+        let valid = ControlMessage::AddPeer(test_peer()).encode().unwrap();
+        let mut wrong_magic = valid.clone();
+        wrong_magic[0] ^= 0xff;
+        let mut trailing_byte = valid.clone();
+        trailing_byte.push(0);
+        for bytes in [
+            b"not a binary frame".to_vec(),
+            wrong_magic,
+            valid[..3].to_vec(),
+            valid[..valid.len() - 1].to_vec(),
+            trailing_byte,
+        ] {
+            let (sender, receiver) = Channel::pair().unwrap();
+            let (reader, writer) = pipe();
+            send_packet(sender.as_raw_fd(), &bytes, &[writer.as_raw_fd()]).unwrap();
+            drop(writer);
+            assert_eq!(
+                receiver.recv::<ControlMessage>().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_pipe_eof(&reader);
+        }
+    }
+
+    #[test]
+    fn send_checks_descriptor_count_before_encode_without_taking_ownership() {
+        struct MustNotEncode(usize);
+        impl Packet for MustNotEncode {
+            fn encode(&self) -> io::Result<Vec<u8>> {
+                panic!("descriptor mismatch must be checked before encoding");
+            }
+
+            fn decode(_: &[u8]) -> io::Result<Self> {
+                unreachable!("send-only test packet")
+            }
+
+            fn descriptor_count(&self) -> usize {
+                self.0
+            }
+        }
+
         let (sender, receiver) = Channel::pair().unwrap();
         let (reader, writer) = pipe();
-        send_packet(sender.as_raw_fd(), b"not JSON", &[writer.as_raw_fd()]).unwrap();
+        for (count, fd) in [
+            (1, None),
+            (0, Some(writer.as_raw_fd())),
+            (2, None),
+            (2, Some(writer.as_raw_fd())),
+        ] {
+            assert_eq!(
+                sender.send(&MustNotEncode(count), fd).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        // Also exercise the real codec's expected rights counts.
+        assert_eq!(
+            sender
+                .send(&ControlMessage::Ready, Some(writer.as_raw_fd()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            sender
+                .send(&ControlMessage::AddPeer(test_peer()), None)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // SAFETY: F_GETFD only queries this still-borrowed descriptor.
+        assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_GETFD) } >= 0);
+        assert!(receiver.recv::<ControlMessage>().unwrap().is_none());
+        drop(writer);
+        assert_pipe_eof(&reader);
+    }
+
+    #[test]
+    fn valid_frames_with_mismatched_descriptor_counts_are_rejected() {
+        let (sender, receiver) = Channel::pair().unwrap();
+        let (reader, writer) = pipe();
+        let no_rights = ControlMessage::Ready;
+        assert_eq!(no_rights.descriptor_count(), 0);
+        send_packet(
+            sender.as_raw_fd(),
+            &no_rights.encode().unwrap(),
+            &[writer.as_raw_fd()],
+        )
+        .unwrap();
         drop(writer);
         assert_eq!(
-            receiver.recv::<Message>().unwrap_err().kind(),
+            receiver.recv::<ControlMessage>().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         assert_pipe_eof(&reader);
+
+        let needs_rights = ControlMessage::AddPeer(test_peer());
+        assert_eq!(needs_rights.descriptor_count(), 1);
+        send_packet(sender.as_raw_fd(), &needs_rights.encode().unwrap(), &[]).unwrap();
+        assert_eq!(
+            receiver.recv::<ControlMessage>().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Rejection consumed exactly one frame, without corrupting the channel.
+        sender.send(&ControlMessage::Ready, None).unwrap();
+        let received = receiver.recv::<ControlMessage>().unwrap().unwrap();
+        assert!(matches!(received.message, ControlMessage::Ready));
+        assert!(received.fd.is_none());
     }
 
     #[test]
@@ -679,13 +895,13 @@ mod tests {
             let (reader, writer) = pipe();
             send_packet(
                 sender.as_raw_fd(),
-                b"null",
+                &ControlMessage::AddPeer(test_peer()).encode().unwrap(),
                 &vec![writer.as_raw_fd(); count],
             )
             .unwrap();
             drop(writer);
             assert_eq!(
-                receiver.recv::<serde_json::Value>().unwrap_err().kind(),
+                receiver.recv::<ControlMessage>().unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert_pipe_eof(&reader);
@@ -698,30 +914,66 @@ mod tests {
         let (reader, writer) = pipe();
         send_packet(
             sender.as_raw_fd(),
-            &vec![b' '; MAX_PACKET + 1],
+            &vec![0; MAX_PACKET + 1],
             &[writer.as_raw_fd()],
         )
         .unwrap();
         drop(writer);
         assert_eq!(
-            receiver.recv::<serde_json::Value>().unwrap_err().kind(),
+            receiver.recv::<ControlMessage>().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         assert_pipe_eof(&reader);
     }
 
     #[test]
-    fn oversized_serialized_packet_is_rejected() {
+    fn empty_packet_closes_passed_descriptor_before_eof_error() {
         let (sender, receiver) = Channel::pair().unwrap();
-        let error = sender.send(&"x".repeat(MAX_PACKET), None).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(receiver.recv::<String>().unwrap().is_none());
-        // JSON string quotes count toward the exact byte limit.
-        sender.send(&"x".repeat(MAX_PACKET - 2), None).unwrap();
+        let (reader, writer) = pipe();
+        send_packet(sender.as_raw_fd(), &[], &[writer.as_raw_fd()]).unwrap();
+        drop(writer);
         assert_eq!(
-            receiver.recv::<String>().unwrap().unwrap().message.len(),
-            MAX_PACKET - 2
+            receiver.recv::<ControlMessage>().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
         );
+        assert_pipe_eof(&reader);
+    }
+
+    #[test]
+    fn exact_frame_limit_roundtrips_and_oversized_frame_is_rejected() {
+        // Deliberately bypass codec-side length validation to exercise Channel's
+        // independent complete-frame bound as well.
+        struct OversizedPacket;
+        impl Packet for OversizedPacket {
+            fn encode(&self) -> io::Result<Vec<u8>> {
+                Ok(vec![0; MAX_PACKET + 1])
+            }
+
+            fn decode(_: &[u8]) -> io::Result<Self> {
+                unreachable!("send-only test packet")
+            }
+
+            fn descriptor_count(&self) -> usize {
+                0
+            }
+        }
+
+        let (sender, receiver) = Channel::pair().unwrap();
+        assert_eq!(MAX_PACKET, 256 * 1024);
+        let error = sender.send(&OversizedPacket, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(receiver.recv::<ControlMessage>().unwrap().is_none());
+        // Header and binary string-length prefix both count toward the limit.
+        let overhead = failure(String::new()).encode().unwrap().len();
+        let message = failure("x".repeat(MAX_PACKET - overhead));
+        assert_eq!(message.encode().unwrap().len(), MAX_PACKET);
+        sender.send(&message, None).unwrap();
+        let received = receiver.recv::<ControlMessage>().unwrap().unwrap();
+        let ControlMessage::Failed(frame) = received.message else {
+            panic!("expected Failed frame");
+        };
+        assert_eq!(frame.message, "x".repeat(MAX_PACKET - overhead));
+        assert!(received.fd.is_none());
     }
 
     #[test]
@@ -731,20 +983,24 @@ mod tests {
         let token = 0x1234_5678_abcd_ef01;
         poller.add(receiver.as_raw_fd(), token).unwrap();
         assert!(poller.wait(0).unwrap().is_empty());
-        sender.send(&7_u64, None).unwrap();
+        sender.send(&ControlMessage::Ready, None).unwrap();
         assert_eq!(poller.wait(100).unwrap(), vec![token]);
         assert_eq!(poller.wait(0).unwrap(), vec![token]);
-        assert_eq!(receiver.recv::<u64>().unwrap().unwrap().message, 7);
+        assert!(matches!(
+            receiver.recv::<ControlMessage>().unwrap().unwrap().message,
+            ControlMessage::Ready
+        ));
         assert!(poller.wait(0).unwrap().is_empty());
         poller.delete(receiver.as_raw_fd()).unwrap();
-        sender.send(&8_u64, None).unwrap();
+        sender.send(&ControlMessage::Activated, None).unwrap();
         assert!(poller.wait(0).unwrap().is_empty());
     }
 
     #[test]
     fn full_socket_returns_would_block_without_partial_packets() {
         let (sender, receiver) = Channel::pair().unwrap();
-        let message = "x".repeat(32 * 1024);
+        let text = "x".repeat(32 * 1024);
+        let message = failure(text.clone());
         let mut sent = 0;
         loop {
             match sender.send(&message, None) {
@@ -757,8 +1013,12 @@ mod tests {
             assert!(sent < 1024, "socket queue unexpectedly unbounded");
         }
         let mut received = 0;
-        while let Some(packet) = receiver.recv::<String>().unwrap() {
-            assert_eq!(packet.message, message);
+        while let Some(packet) = receiver.recv::<ControlMessage>().unwrap() {
+            let ControlMessage::Failed(frame) = packet.message else {
+                panic!("expected Failed frame");
+            };
+            assert_eq!(frame.message, text);
+            assert!(packet.fd.is_none());
             received += 1;
         }
         assert_eq!(sent, received);

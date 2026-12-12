@@ -1,0 +1,359 @@
+//! Outbound TCP establishment. No resolver, executor, threads, or blocking waits.
+
+use super::ConnectedConnection;
+use socket2::{Domain, Protocol, Socket, Type};
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::str::FromStr;
+use std::time::{Duration, Instant};
+
+/// A validated numeric remote address; wildcards and port zero are not peers.
+/// Construction never performs DNS resolution or opens a socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RemoteEndpoint(SocketAddr);
+
+impl RemoteEndpoint {
+    pub fn new(address: SocketAddr) -> io::Result<Self> {
+        if address.ip().is_unspecified() || address.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "remote endpoint requires a concrete IP address and nonzero port",
+            ));
+        }
+        Ok(Self(address))
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.0
+    }
+}
+
+impl FromStr for RemoteEndpoint {
+    type Err = io::Error;
+
+    fn from_str(address: &str) -> io::Result<Self> {
+        Self::new(
+            address
+                .parse::<SocketAddr>()
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
+        )
+    }
+}
+
+/// Validated per-attempt options. The timeout includes connection establishment
+/// only, not subsequent business I/O. No options open descriptors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectOptions {
+    timeout: Duration,
+    tcp_nodelay: Option<bool>,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_secs(5),
+            tcp_nodelay: None,
+        }
+    }
+}
+
+impl ConnectOptions {
+    pub fn new(timeout: Duration) -> io::Result<Self> {
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connect timeout must be positive and fit a monotonic deadline",
+            ));
+        }
+        Ok(Self {
+            timeout,
+            ..Self::default()
+        })
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    pub fn with_tcp_nodelay(mut self, enabled: bool) -> Self {
+        self.tcp_nodelay = Some(enabled);
+        self
+    }
+
+    pub fn tcp_nodelay(&self) -> Option<bool> {
+        self.tcp_nodelay
+    }
+}
+
+/// A pure description of one outbound attempt, safe to prepare in configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConnectRequest {
+    endpoint: RemoteEndpoint,
+    options: ConnectOptions,
+}
+
+impl ConnectRequest {
+    pub fn new(endpoint: RemoteEndpoint, options: ConnectOptions) -> Self {
+        Self { endpoint, options }
+    }
+
+    pub fn endpoint(&self) -> RemoteEndpoint {
+        self.endpoint
+    }
+
+    pub fn options(&self) -> ConnectOptions {
+        self.options
+    }
+}
+
+/// Worker-private factory for active TCP connections, distinct from the passive
+/// acceptor. Construction is resource-free; call `connect` only from worker
+/// start/tick callbacks, never from master/configuration callbacks. Each attempt
+/// owns its descriptor locally and must be polled by its worker on later ticks.
+///
+/// ```no_run
+/// use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
+/// let request = ConnectRequest::new("127.0.0.1:443".parse()?, ConnectOptions::default());
+/// let mut pending = Connector::new().connect(request)?;
+/// // Call once per bounded worker tick, rather than spinning until completion.
+/// if let Some(connection) = pending.poll()? {
+///     assert!(connection.peer_addr()?.ip().is_loopback());
+///     // Retain the connection in private module state for nonblocking I/O.
+/// }
+/// # Ok::<(), std::io::Error>(())
+/// ```
+#[derive(Debug, Default)]
+pub struct Connector {
+    _private: (),
+}
+
+impl Connector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Initiate one numeric-address connection without waiting for the peer.
+    pub fn connect(&self, request: ConnectRequest) -> io::Result<Connecting> {
+        let deadline = Instant::now()
+            .checked_add(request.options.timeout)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "connect deadline overflow")
+            })?;
+        let address = request.endpoint.address();
+        // socket2 sets Unix CLOEXEC / Windows noninheritability at creation.
+        let socket = Socket::new(
+            Domain::for_address(address),
+            Type::STREAM,
+            Some(Protocol::TCP),
+        )?;
+        // Must precede connect: even the very first system call cannot block.
+        socket.set_nonblocking(true)?;
+        if let Some(enabled) = request.options.tcp_nodelay {
+            socket.set_tcp_nodelay(enabled)?;
+        }
+        match socket.connect(&address.into()) {
+            Ok(()) => {}
+            Err(error) if connect_pending(&error) => {}
+            Err(error) => return Err(error), // RAII closes every failed socket.
+        }
+        Ok(Connecting {
+            stream: Some(socket.into()),
+            deadline,
+        })
+    }
+}
+
+/// An owned in-flight connection. `None` means pending, `Some` transfers the
+/// connection exactly once. Errors, cancellation, success, and drop close or
+/// transfer ownership of the socket; polling a terminal attempt returns
+/// `NotConnected`, never a second success. No raw socket escapes this API.
+#[derive(Debug)]
+#[must_use = "poll the attempt on worker ticks or drop/cancel it"]
+pub struct Connecting {
+    stream: Option<TcpStream>,
+    deadline: Instant,
+}
+
+impl Connecting {
+    /// Check progress once, without sleeping, spinning, or waiting for readiness.
+    pub fn poll(&mut self) -> io::Result<Option<ConnectedConnection>> {
+        self.poll_at(Instant::now())
+    }
+
+    /// Idempotently cancel this attempt, immediately closing its owned socket.
+    pub fn cancel(&mut self) {
+        self.stream = None;
+    }
+
+    fn poll_at(&mut self, now: Instant) -> io::Result<Option<ConnectedConnection>> {
+        let stream = self.stream.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "connect attempt is terminal")
+        })?;
+        let result = if now >= self.deadline {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TCP connect timed out",
+            ))
+        } else {
+            check_connected(stream)
+        };
+        match result {
+            Ok(false) => Ok(None),
+            Ok(true) => Ok(Some(ConnectedConnection::connected(
+                self.stream.take().unwrap(),
+            ))),
+            Err(error) => {
+                self.stream = None;
+                Err(error)
+            }
+        }
+    }
+}
+
+fn connect_pending(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EINPROGRESS | libc::EALREADY)
+        )
+    }
+    #[cfg(windows)]
+    {
+        // WSAEWOULDBLOCK, WSAEINPROGRESS, WSAEALREADY.
+        matches!(error.raw_os_error(), Some(10035..=10037))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+fn peer_pending(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotConnected || connect_pending(error)
+}
+
+fn check_connected(stream: &TcpStream) -> io::Result<bool> {
+    let readiness = match sys::readiness(stream) {
+        Ok(None) => return Ok(false),
+        Ok(Some(readiness)) => readiness,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    // SO_ERROR alone is insufficient: it can be zero before connect completes,
+    // and reading it clears a saved error. Only examine it after readiness and
+    // require a real peer before reporting success. Errors terminalize the owner.
+    if let Some(error) = stream.take_error()? {
+        if connect_pending(&error) {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    match stream.peer_addr() {
+        Ok(_) => Ok(true),
+        Err(error) if peer_pending(&error) && !readiness.closed => Ok(false),
+        Err(error) if peer_pending(&error) => Err(io::Error::new(
+            io::ErrorKind::ConnectionAborted,
+            "socket closed before TCP connect completed",
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+struct Readiness {
+    closed: bool,
+}
+
+#[cfg(unix)]
+mod sys {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    pub(super) fn readiness(stream: &TcpStream) -> io::Result<Option<Readiness>> {
+        let mut descriptor = libc::pollfd {
+            fd: stream.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: one initialized pollfd remains live, with an exact count.
+        let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if descriptor.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+        Ok((result > 0).then_some(Readiness {
+            closed: descriptor.revents & (libc::POLLERR | libc::POLLHUP) != 0,
+        }))
+    }
+}
+
+#[cfg(windows)]
+mod sys {
+    use super::*;
+    use std::os::windows::io::{AsRawSocket, RawSocket};
+
+    // Winsock ABI, kept local so neither modules nor public capabilities expose
+    // a SOCKET. WSAPoll is available on every supported Windows version.
+    #[repr(C)]
+    struct WsaPollFd {
+        fd: RawSocket,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "Ws2_32")]
+    unsafe extern "system" {
+        fn WSAPoll(descriptors: *mut WsaPollFd, count: u32, timeout: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+
+    const POLLWRNORM: i16 = 0x0010;
+    const POLLERR: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0002;
+    const POLLNVAL: i16 = 0x0004;
+
+    pub(super) fn readiness(stream: &TcpStream) -> io::Result<Option<Readiness>> {
+        let mut descriptor = WsaPollFd {
+            fd: stream.as_raw_socket(),
+            events: POLLWRNORM,
+            revents: 0,
+        };
+        // SAFETY: WSAPoll gets one valid, initialized descriptor; timeout zero
+        // makes this call a readiness probe, never a blocking wait.
+        let result = unsafe { WSAPoll(&mut descriptor, 1, 0) };
+        if result < 0 {
+            // SAFETY: thread-local Winsock error must be read immediately.
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        if descriptor.revents & POLLNVAL != 0 {
+            return Err(io::Error::from_raw_os_error(10038)); // WSAENOTSOCK
+        }
+        Ok((result > 0).then_some(Readiness {
+            closed: descriptor.revents & (POLLERR | POLLHUP) != 0,
+        }))
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+mod sys {
+    use super::*;
+
+    pub(super) fn readiness(_: &TcpStream) -> io::Result<Option<Readiness>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "TCP readiness backend unavailable",
+        ))
+    }
+}
+
+#[cfg(test)]
+#[path = "connector_tests.rs"]
+mod tests;

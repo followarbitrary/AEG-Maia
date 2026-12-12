@@ -97,11 +97,13 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
     )
     .unwrap();
     let shared = Arc::new(SharedMemory::create(4096).unwrap());
+    let logger = Logger::default();
     let ctx = WorkerContext {
         slot: 0,
         generation: 1,
         config: Arc::new(Config::default()),
-        logger: Logger::default(),
+        variables: logger.variables().clone(),
+        logger,
         events: Arc::new(EventBus::new()),
         pool: BufferPool::new(4096, Duration::from_secs(1)),
         shared: shared.clone(),

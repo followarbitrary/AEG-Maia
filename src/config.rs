@@ -135,7 +135,8 @@ impl Config {
         ] {
             for output in outputs {
                 if output.strip_prefix("file:").is_some_and(|path| {
-                    Path::new(path)
+                    self.logging
+                        .resolve_file_path(Path::new(path))
                         .components()
                         .filter(|part| *part != std::path::Component::CurDir)
                         .eq(self
@@ -256,7 +257,8 @@ mod tests {
         let config: Config = toml::from_str(
             r#"
 [logging]
-format = "{level:>5}|{pid}|{target}|{message}"
+format = "{level:>5}|{pid}|{target}|{message}|{http_host}|{request_id}|{uri}|{request_url}"
+directory = "custom-logs"
 [logging.outputs]
 trace = []
 debug = ["/dev/null"]
@@ -273,6 +275,7 @@ error = ["console"]
         for snapshot in [from_json, from_toml] {
             snapshot.validate().unwrap();
             assert_eq!(snapshot.logging.format, config.logging.format);
+            assert_eq!(snapshot.logging.directory, PathBuf::from("custom-logs"));
             assert_eq!(snapshot.logging.outputs.warn, ["console", "file:warn.log"]);
             assert_eq!(snapshot.logging.outputs.info, ["file:app.log"]);
             assert!(snapshot.logging.outputs.trace.is_empty());
@@ -282,7 +285,7 @@ error = ["console"]
     #[test]
     fn invalid_logging_is_rejected_by_the_top_level_validator() {
         for text in [
-            "[logging]\nformat = \"{missing}\"",
+            "[logging]\nformat = \"{bad-name}\"",
             "[logging.outputs]\ninfo = [\"network\"]",
             "[logging.outputs]\ninfo = [\"file:\"]",
         ] {
@@ -291,6 +294,7 @@ error = ["console"]
         }
         for path in ["aeg-maia.pid", "./aeg-maia.pid"] {
             let mut config = Config::default();
+            config.logging.directory = PathBuf::from(".");
             config.logging.outputs.info = vec![format!("file:{path}")];
             assert!(config.validate().unwrap_err().contains("pid_file"));
         }
@@ -299,10 +303,45 @@ error = ["console"]
     }
 
     #[test]
+    fn log_template_static_validation_defers_variable_registration() {
+        let config: Config = toml::from_str(r#"
+[logging]
+format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}"
+"#).unwrap();
+        config.validate().unwrap();
+        for invalid in ["{bad-name}", "{9request_id}", "{http.host}"] {
+            let mut config = config.clone();
+            config.logging.format = invalid.into();
+            assert!(config.validate().unwrap_err().contains("logging"));
+        }
+    }
+
+    #[test]
+    fn logging_pid_protection_uses_resolved_file_destinations() {
+        let mut config = Config::default();
+        config.logging.outputs.info = vec!["file:aeg-maia.pid".into()];
+        // A matching basename in the default log directory is not the CWD PID file.
+        config.validate().unwrap();
+        config.process.pid_file = config.logging.directory.join("aeg-maia.pid");
+        assert!(config.validate().unwrap_err().contains("pid_file"));
+
+        config.logging.directory = PathBuf::from("state/logs");
+        config.process.pid_file = PathBuf::from("state/logs/aeg-maia.pid");
+        assert!(config.validate().unwrap_err().contains("pid_file"));
+
+        let absolute_pid = std::env::current_dir().unwrap().join("aeg-maia.pid");
+        config.process.pid_file = absolute_pid.clone();
+        config.logging.outputs.info = vec![format!("file:{}", absolute_pid.display())];
+        // Absolute file paths take precedence over the configured log directory.
+        assert!(config.validate().unwrap_err().contains("pid_file"));
+    }
+
+    #[test]
     fn defaults_are_valid_and_match_empty_toml() {
         let config: Config = toml::from_str("").unwrap();
         config.validate().unwrap();
         assert_eq!(config.process.workers, 2);
+        assert_eq!(config.logging.directory, std::env::temp_dir().join("maia"));
         assert_eq!(config.process.listen, ["127.0.0.1:8080"]);
         assert_eq!(config.process.pid_file, PathBuf::from("aeg-maia.pid"));
         assert_eq!(config.process.startup_timeout_ms, 5_000);

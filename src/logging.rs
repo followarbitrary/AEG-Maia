@@ -5,18 +5,32 @@
 //! LF) is at most 4096 UTF-8 bytes. Literal controls (including tabs and newlines)
 //! are forbidden in templates; dynamic controls and backslashes are escaped. Width
 //! counts Unicode scalar values, not terminal columns, and is a minimum, not a cap.
-//! Files use append/create, never create parent directories, and must be regular
-//! files. Linux opens nonblocking so even a symlink to a FIFO cannot block `open`.
+//! File sinks resolve relative paths under the configured directory (by default,
+//! the system temporary directory plus `maia`) and recursively create parents.
+//! Files use append/create and must be regular. Linux opens nonblocking so even
+//! a symlink to a FIFO cannot block `open`.
 //! One write per sink, with EINTR-only retries, minimizes local O_APPEND record
 //! interleaving; no cross-file ordering or fsync durability is promised.
+//!
+//! Templates consume names from an immutable, explicitly prepared variable registry.
+//! Modules register their own callbacks; logging has no knowledge of business data.
+//! Missing registered values render as `-`; empty values remain empty. Bound fields
+//! and per-record contexts supply raw values, escaped exactly once at the output edge.
 
+use crate::config::Config;
+use crate::module::Module;
+use crate::variables;
 use serde::{Deserialize, Serialize};
+use std::any::{Any, TypeId};
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 #[cfg(target_os = "linux")]
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +39,7 @@ use std::os::fd::{AsRawFd, RawFd};
 
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_TEXT_BYTES: usize = MAX_RECORD_BYTES - 1;
+const MAX_CUSTOM_FIELDS: usize = 64;
 const DEFAULT_FORMAT: &str = "{timestamp} [{level:<5}] [{target}] {message}";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +76,8 @@ impl Level {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogConfig {
+    /// Base for relative file sinks; a relative directory is itself relative to CWD.
+    pub directory: PathBuf,
     pub format: String,
     pub outputs: LogOutputs,
 }
@@ -68,6 +85,7 @@ pub struct LogConfig {
 impl Default for LogConfig {
     fn default() -> Self {
         Self {
+            directory: std::env::temp_dir().join("maia"),
             format: DEFAULT_FORMAT.into(),
             outputs: LogOutputs::default(),
         }
@@ -108,11 +126,116 @@ impl LogOutputs {
     }
 }
 
+/// Inert module declaring logging's read-only record metadata variables.
+/// Construction and validation acquire no resources, locks, or threads.
+#[derive(Debug, Default)]
+pub struct LoggingModule;
+
+const BUILTIN_NAMES: [&str; 9] = [
+    "timestamp",
+    "unix_ms",
+    "level",
+    "pid",
+    "role",
+    "generation",
+    "slot",
+    "target",
+    "message",
+];
+
+impl LoggingModule {
+    pub fn builtin_variables() -> variables::Registry {
+        builtin_variables()
+    }
+
+    pub fn prepare(config: &LogConfig, vars: variables::Registry) -> io::Result<Logger> {
+        Logger::open_with_variables(config, vars)
+    }
+}
+
+impl Module for LoggingModule {
+    fn name(&self) -> &str {
+        "logging"
+    }
+
+    fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {
+        if config.is_some() {
+            return Err(
+                "logging configuration belongs in top-level [logging], not [modules.logging]"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn register_variables(
+        &self,
+        _config: &Config,
+        builder: &mut variables::RegistryBuilder,
+    ) -> Result<(), String> {
+        register_builtins(builder)
+    }
+
+    fn validate_variables(
+        &self,
+        config: &Config,
+        vars: &variables::Registry,
+    ) -> Result<(), String> {
+        config.logging.validate_registered(vars)
+    }
+}
+
+fn register_builtins(builder: &mut variables::RegistryBuilder) -> Result<(), String> {
+    for name in BUILTIN_NAMES {
+        builder.register_readonly(name, move |ctx| ctx.value(name))?;
+    }
+    Ok(())
+}
+
+/// Built-in-only registry for standalone loggers. Business variables must be
+/// explicitly registered before calling [`Logger::open_with_variables`].
+pub fn builtin_variables() -> variables::Registry {
+    let mut builder = variables::RegistryBuilder::new();
+    register_builtins(&mut builder).expect("unique, valid built-in variable names");
+    builder.build()
+}
+
 impl LogConfig {
+    /// Purely check syntax, sinks, and every template name against a completed
+    /// registry. Never resolves callbacks or touches the filesystem.
+    pub fn validate_registered(&self, vars: &variables::Registry) -> Result<(), String> {
+        self.validate()?;
+        for part in parse_template(&self.format)? {
+            if let Part::Field(name, _) = part {
+                if !vars.contains(&name) {
+                    return Err(format!("unknown variable {name:?} in log format or fields"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the raw path after `file:` without filesystem access. Absolute
+    /// file paths take precedence over `directory`; no canonicalization occurs.
+    pub fn resolve_file_path(&self, path: impl AsRef<Path>) -> PathBuf {
+        let path = path.as_ref();
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.directory.join(path)
+        }
+    }
+
     /// Purely static validation: no file lookup, creation, or opening occurs here.
     /// Null aliases are equivalent; a null sink cannot be mixed with any other
     /// output. Duplicate output strings (including equivalent null aliases) fail.
     pub fn validate(&self) -> Result<(), String> {
+        if self.directory.as_os_str().is_empty() {
+            return Err("log directory cannot be empty".into());
+        }
+        if self.directory.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err("log directory contains NUL".into());
+        }
         parse_template(&self.format)?;
         for (index, outputs) in self.outputs.levels().iter().enumerate() {
             let mut seen = BTreeSet::new();
@@ -158,34 +281,35 @@ impl<'a> Output<'a> {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Field {
-    Timestamp,
-    UnixMs,
-    Level,
-    Pid,
-    Role,
-    Generation,
-    Slot,
-    Target,
-    Message,
+fn validate_field_name(name: &str) -> Result<(), String> {
+    variables::validate_name(name)
 }
 
-impl Field {
-    fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "timestamp" => Ok(Self::Timestamp),
-            "unix_ms" => Ok(Self::UnixMs),
-            "level" => Ok(Self::Level),
-            "pid" => Ok(Self::Pid),
-            "role" => Ok(Self::Role),
-            "generation" => Ok(Self::Generation),
-            "slot" => Ok(Self::Slot),
-            "target" => Ok(Self::Target),
-            "message" => Ok(Self::Message),
-            _ => Err(format!("unknown log format field {value:?}")),
+fn validate_custom_fields(vars: &variables::Registry, fields: &[(&str, &str)]) -> io::Result<()> {
+    // Check the cap first, before inspecting any key or value.
+    if fields.len() > MAX_CUSTOM_FIELDS {
+        return Err(invalid_input("at most 64 custom log fields are allowed"));
+    }
+    let mut seen = BTreeSet::new();
+    for &(name, _) in fields {
+        validate_field_name(name).map_err(invalid_input)?;
+        if !vars.contains(name) {
+            return Err(invalid_input(format!(
+                "unknown variable {name:?} in log format or fields"
+            )));
+        }
+        if vars.is_readonly(name) {
+            return Err(invalid_input(format!(
+                "custom log field cannot override read-only variable {name:?}"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(invalid_input(format!(
+                "duplicate custom log field {name:?}"
+            )));
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -198,7 +322,7 @@ enum Alignment {
 #[derive(Debug)]
 enum Part {
     Literal(String),
-    Field(Field, Option<(Alignment, usize)>),
+    Field(String, Option<(Alignment, usize)>),
 }
 
 fn is_control(ch: char) -> bool {
@@ -260,7 +384,8 @@ fn parse_template(template: &str) -> Result<Vec<Part>, String> {
                         (name, Some((alignment, width)))
                     }
                 };
-                parts.push(Part::Field(Field::parse(name)?, alignment));
+                validate_field_name(name)?;
+                parts.push(Part::Field(name.into(), alignment));
             }
             '}' => return Err("unmatched closing brace in log format".into()),
             ch => literal.push(ch),
@@ -289,6 +414,7 @@ impl Sink {
 
 #[derive(Debug)]
 struct Inner {
+    variables: variables::Registry,
     parts: Vec<Part>,
     routes: [Vec<Sink>; 5],
 }
@@ -302,10 +428,13 @@ struct Context {
 
 /// Cloneable, immutable logging handle. `open` calls have independent descriptors;
 /// clones and contexts share the same descriptors, without introducing locks.
+/// Bound custom fields are immutable, process-private `Arc`/`BTreeMap` data.
 #[derive(Debug, Clone)]
 pub struct Logger {
     inner: Arc<Inner>,
     context: Arc<Context>,
+    // Raw values are bounded to 4095 UTF-8 bytes and shared unchanged on merge.
+    fields: Arc<BTreeMap<String, Arc<str>>>,
 }
 
 impl Default for Logger {
@@ -317,9 +446,15 @@ impl Default for Logger {
 
 impl Logger {
     pub fn open(config: &LogConfig) -> io::Result<Self> {
-        config.validate().map_err(invalid_input)?;
+        Self::open_with_variables(config, builtin_variables())
+    }
+
+    /// Prepare immutable routes and a per-generation variable snapshot. All
+    /// template names are checked before any mkdir or file open is attempted.
+    pub fn open_with_variables(config: &LogConfig, vars: variables::Registry) -> io::Result<Self> {
+        config.validate_registered(&vars).map_err(invalid_input)?;
         let parts = parse_template(&config.format).map_err(invalid_input)?;
-        let mut files = BTreeMap::<String, Arc<File>>::new();
+        let mut files = BTreeMap::<PathBuf, Arc<File>>::new();
         let mut routes: [Vec<Sink>; 5] = std::array::from_fn(|_| Vec::new());
         for (index, outputs) in config.outputs.levels().iter().enumerate() {
             for output in *outputs {
@@ -327,9 +462,27 @@ impl Logger {
                     Output::Console => routes[index].push(Sink::Console),
                     Output::Null => {}
                     Output::File(path) => {
-                        let file = if let Some(file) = files.get(path) {
+                        let path = config.resolve_file_path(path);
+                        let file = if let Some(file) = files.get(&path) {
                             Arc::clone(file)
                         } else {
+                            if let Some(parent) =
+                                path.parent().filter(|p| !p.as_os_str().is_empty())
+                            {
+                                let mut builder = std::fs::DirBuilder::new();
+                                builder.recursive(true);
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::DirBuilderExt;
+                                    builder.mode(0o700);
+                                }
+                                builder.create(parent).map_err(|error| {
+                                    io::Error::new(
+                                        error.kind(),
+                                        format!("create log directory {parent:?}: {error}"),
+                                    )
+                                })?;
+                            }
                             let mut options = OpenOptions::new();
                             options.append(true).create(true);
                             #[cfg(unix)]
@@ -337,14 +490,20 @@ impl Logger {
                                 use std::os::unix::fs::OpenOptionsExt;
                                 options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
                             }
-                            let file = options.open(path)?;
+                            let file = options.open(&path).map_err(|error| {
+                                io::Error::new(
+                                    error.kind(),
+                                    format!("open log file {path:?}: {error}"),
+                                )
+                            })?;
                             if !file.metadata()?.is_file() {
                                 return Err(invalid_input(format!(
-                                    "log output is not a regular file: {path}"
+                                    "log output is not a regular file: {}",
+                                    path.display()
                                 )));
                             }
                             let file = Arc::new(file);
-                            files.insert(path.into(), Arc::clone(&file));
+                            files.insert(path, Arc::clone(&file));
                             file
                         };
                         routes[index].push(Sink::File(file));
@@ -353,24 +512,64 @@ impl Logger {
             }
         }
         Ok(Self {
-            inner: Arc::new(Inner { parts, routes }),
+            inner: Arc::new(Inner {
+                variables: vars,
+                parts,
+                routes,
+            }),
             context: Arc::new(Context {
                 role: "unknown".into(),
                 generation: None,
                 slot: None,
             }),
+            fields: Arc::new(BTreeMap::new()),
         })
     }
 
+    pub fn variables(&self) -> &variables::Registry {
+        &self.inner.variables
+    }
+
+    /// Replace process context while preserving bound fields and the variable snapshot.
     pub fn with_context(&self, role: &str, generation: Option<u64>, slot: Option<usize>) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
             context: Arc::new(Context {
-                role: escape_display(role).unwrap_or_default(),
+                role: bounded_raw(role),
                 generation,
                 slot,
             }),
+            fields: Arc::clone(&self.fields),
         }
+    }
+
+    /// Bind registered, non-read-only fields on a new logger. Invalid, duplicate,
+    /// unknown, or read-only names fail even if all routes are disabled. Both the
+    /// input and merged map are capped at 64 names. Values are copied as bounded
+    /// raw UTF-8 (4095 bytes); only rendering escapes them, never inheritance.
+    pub fn with_fields(&self, fields: &[(&str, &str)]) -> io::Result<Self> {
+        validate_custom_fields(self.variables(), fields)?;
+        let added = fields
+            .iter()
+            .filter(|(name, _)| !self.fields.contains_key(*name))
+            .count();
+        if self.fields.len() + added > MAX_CUSTOM_FIELDS {
+            return Err(invalid_input(
+                "at most 64 bound custom log fields are allowed",
+            ));
+        }
+        if fields.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut merged = (*self.fields).clone();
+        for &(name, value) in fields {
+            merged.insert(name.into(), Arc::from(bounded_raw(value)));
+        }
+        Ok(Self {
+            inner: Arc::clone(&self.inner),
+            context: Arc::clone(&self.context),
+            fields: Arc::new(merged),
+        })
     }
 
     /// Exact-level routing only: empty arrays and null aliases are disabled.
@@ -378,19 +577,61 @@ impl Logger {
         !self.inner.routes[level.index()].is_empty()
     }
 
+    /// Log without per-record custom fields; bound fields still apply.
     pub fn log(&self, level: Level, target: &str, message: impl fmt::Display) -> io::Result<()> {
+        self.log_with_fields(level, target, message, &[])
+    }
+
+    /// Log with borrowed, record-local custom fields overriding bound values.
+    ///
+    /// The slice length (at most 64) is checked before keys. All keys follow the
+    /// name, registration, read-only reservation, and duplicate rules of [`Self::with_fields`],
+    /// returning [`io::ErrorKind::InvalidInput`] even for unreferenced keys.
+    /// Only values referenced by the template are escaped/allocated, each in
+    /// at most 4095 UTF-8 bytes. No values or references are retained after this
+    /// call; overrides cannot affect the next record, this logger, or its parent.
+    /// The record is truncated on a UTF-8 boundary to at most 4096 bytes including
+    /// LF; rendering stops once full. Disabled/null routes return before key
+    /// validation, time lookup, or evaluating `message`'s [`fmt::Display`].
+    pub fn log_with_fields(
+        &self,
+        level: Level,
+        target: &str,
+        message: impl fmt::Display,
+        fields: &[(&str, &str)],
+    ) -> io::Result<()> {
+        if !self.enabled(level) {
+            return Ok(());
+        }
+        validate_custom_fields(self.variables(), fields)?;
+        self.log_with_context(level, target, message, &FieldContext(fields))
+    }
+
+    /// Resolve referenced variables lazily, once per name per record. A provider
+    /// failure rejects this record without changing routes or future records.
+    /// Disabled routes never query the context or format the message.
+    pub fn log_with_context(
+        &self,
+        level: Level,
+        target: &str,
+        message: impl fmt::Display,
+        context: &dyn variables::Context,
+    ) -> io::Result<()> {
         let sinks = &self.inner.routes[level.index()];
         if sinks.is_empty() {
             return Ok(());
         }
-        // In particular, never cache the master pid in an inherited logger.
-        let record = self.render(
+        let context = RecordContext {
+            logger: self,
             level,
             target,
-            message,
-            unix_millis(SystemTime::now()),
-            std::process::id(),
-        )?;
+            message: &message,
+            user: context,
+            unix_ms: OnceCell::new(),
+            pid: OnceCell::new(),
+            message_text: OnceCell::new(),
+        };
+        let record = self.render_context(&context)?;
         let mut first_error = None;
         for sink in sinks {
             if let Err(error) = sink.write(record.as_bytes()) {
@@ -405,24 +646,119 @@ impl Logger {
         }
     }
 
+    pub fn trace_with_context(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        context: &dyn variables::Context,
+    ) -> io::Result<()> {
+        self.log_with_context(Level::Trace, target, message, context)
+    }
+
     pub fn trace(&self, target: &str, message: impl fmt::Display) -> io::Result<()> {
-        self.log(Level::Trace, target, message)
+        self.trace_with_fields(target, message, &[])
+    }
+
+    /// Log at trace level with record-local fields; see [`Self::log_with_fields`].
+    pub fn trace_with_fields(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        fields: &[(&str, &str)],
+    ) -> io::Result<()> {
+        self.log_with_fields(Level::Trace, target, message, fields)
+    }
+
+    pub fn debug_with_context(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        context: &dyn variables::Context,
+    ) -> io::Result<()> {
+        self.log_with_context(Level::Debug, target, message, context)
     }
 
     pub fn debug(&self, target: &str, message: impl fmt::Display) -> io::Result<()> {
-        self.log(Level::Debug, target, message)
+        self.debug_with_fields(target, message, &[])
+    }
+
+    /// Log at debug level with record-local fields; see [`Self::log_with_fields`].
+    pub fn debug_with_fields(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        fields: &[(&str, &str)],
+    ) -> io::Result<()> {
+        self.log_with_fields(Level::Debug, target, message, fields)
+    }
+
+    pub fn info_with_context(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        context: &dyn variables::Context,
+    ) -> io::Result<()> {
+        self.log_with_context(Level::Info, target, message, context)
     }
 
     pub fn info(&self, target: &str, message: impl fmt::Display) -> io::Result<()> {
-        self.log(Level::Info, target, message)
+        self.info_with_fields(target, message, &[])
+    }
+
+    /// Log at info level with record-local fields; see [`Self::log_with_fields`].
+    pub fn info_with_fields(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        fields: &[(&str, &str)],
+    ) -> io::Result<()> {
+        self.log_with_fields(Level::Info, target, message, fields)
+    }
+
+    pub fn warn_with_context(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        context: &dyn variables::Context,
+    ) -> io::Result<()> {
+        self.log_with_context(Level::Warn, target, message, context)
     }
 
     pub fn warn(&self, target: &str, message: impl fmt::Display) -> io::Result<()> {
-        self.log(Level::Warn, target, message)
+        self.warn_with_fields(target, message, &[])
+    }
+
+    /// Log at warn level with record-local fields; see [`Self::log_with_fields`].
+    pub fn warn_with_fields(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        fields: &[(&str, &str)],
+    ) -> io::Result<()> {
+        self.log_with_fields(Level::Warn, target, message, fields)
+    }
+
+    pub fn error_with_context(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        context: &dyn variables::Context,
+    ) -> io::Result<()> {
+        self.log_with_context(Level::Error, target, message, context)
     }
 
     pub fn error(&self, target: &str, message: impl fmt::Display) -> io::Result<()> {
-        self.log(Level::Error, target, message)
+        self.error_with_fields(target, message, &[])
+    }
+
+    /// Log at error level with record-local fields; see [`Self::log_with_fields`].
+    pub fn error_with_fields(
+        &self,
+        target: &str,
+        message: impl fmt::Display,
+        fields: &[(&str, &str)],
+    ) -> io::Result<()> {
+        self.log_with_fields(Level::Error, target, message, fields)
     }
 
     /// Core-only best effort: a failed sink must not take down a worker. The
@@ -463,6 +799,7 @@ impl Logger {
             .collect()
     }
 
+    #[cfg(test)]
     fn render(
         &self,
         level: Level,
@@ -470,38 +807,41 @@ impl Logger {
         message: impl fmt::Display,
         unix_ms: i128,
         pid: u32,
+        fields: &[(&str, &str)],
     ) -> io::Result<String> {
-        let message = escape_display(message)?;
-        let target = escape_display(target)?;
-        let timestamp = utc_timestamp(unix_ms);
-        let unix_ms = unix_ms.to_string();
-        let pid = pid.to_string();
-        let generation = self
-            .context
-            .generation
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-".into());
-        let slot = self
-            .context
-            .slot
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "-".into());
+        validate_custom_fields(self.variables(), fields)?;
+        self.render_context(&RecordContext {
+            logger: self,
+            level,
+            target,
+            message: &message,
+            user: &FieldContext(fields),
+            unix_ms: OnceCell::from(unix_ms),
+            pid: OnceCell::from(pid),
+            message_text: OnceCell::new(),
+        })
+    }
+
+    fn render_context(&self, context: &RecordContext<'_>) -> io::Result<String> {
+        // Cache resolved and escaped strings, not callback tables split by kind.
+        let mut values = BTreeMap::<&str, String>::new();
         let mut record = BoundedText::new();
         for part in &self.inner.parts {
+            if record.full || record.text.len() == MAX_TEXT_BYTES {
+                break;
+            }
             match part {
                 Part::Literal(text) => record.push(text),
-                Part::Field(field, alignment) => {
-                    let text = match field {
-                        Field::Timestamp => &timestamp,
-                        Field::UnixMs => &unix_ms,
-                        Field::Level => level.name(),
-                        Field::Pid => &pid,
-                        Field::Role => &self.context.role,
-                        Field::Generation => &generation,
-                        Field::Slot => &slot,
-                        Field::Target => &target,
-                        Field::Message => &message,
-                    };
+                Part::Field(name, alignment) => {
+                    if !values.contains_key(name.as_str()) {
+                        let value = self
+                            .variables()
+                            .resolve(name, context)
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                        let escaped = escape_display(value.as_deref().unwrap_or("-"))?;
+                        values.insert(name, escaped);
+                    }
+                    let text = values.get(name.as_str()).unwrap();
                     let padding = alignment
                         .map(|(_, n)| n.saturating_sub(text.chars().count()))
                         .unwrap_or(0);
@@ -523,6 +863,102 @@ impl Logger {
         record.text.push('\n');
         Ok(record.text)
     }
+}
+
+/// Borrowed KV compatibility adapter; registry validation happens before use.
+struct FieldContext<'a>(&'a [(&'a str, &'a str)]);
+
+impl variables::Context for FieldContext<'_> {
+    fn value(&self, name: &str) -> Result<Option<Cow<'_, str>>, String> {
+        Ok(self
+            .0
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| Cow::Borrowed(*value)))
+    }
+}
+
+/// Real record metadata always wins over user values, including when a read-only
+/// callback delegates back into Context::value. Business typed data is opaque.
+struct RecordContext<'a> {
+    logger: &'a Logger,
+    level: Level,
+    target: &'a str,
+    message: &'a dyn fmt::Display,
+    user: &'a dyn variables::Context,
+    unix_ms: OnceCell<i128>,
+    pid: OnceCell<u32>,
+    message_text: OnceCell<Result<String, String>>,
+}
+
+impl RecordContext<'_> {
+    fn unix_ms(&self) -> i128 {
+        *self.unix_ms.get_or_init(|| unix_millis(SystemTime::now()))
+    }
+}
+
+impl variables::Context for RecordContext<'_> {
+    fn value(&self, name: &str) -> Result<Option<Cow<'_, str>>, String> {
+        let value = match name {
+            "timestamp" => Cow::Owned(utc_timestamp(self.unix_ms())),
+            "unix_ms" => Cow::Owned(self.unix_ms().to_string()),
+            "level" => Cow::Borrowed(self.level.name()),
+            // Never cache a master pid in the inherited logger.
+            "pid" => Cow::Owned(self.pid.get_or_init(std::process::id).to_string()),
+            "role" => Cow::Borrowed(self.logger.context.role.as_str()),
+            "generation" => Cow::Owned(
+                self.logger
+                    .context
+                    .generation
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            "slot" => Cow::Owned(
+                self.logger
+                    .context
+                    .slot
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+            ),
+            "target" => Cow::Borrowed(self.target),
+            "message" => match self.message_text.get_or_init(|| raw_display(self.message)) {
+                Ok(text) => Cow::Borrowed(text.as_str()),
+                Err(error) => return Err(error.clone()),
+            },
+            _ => {
+                if let Some(value) = self.user.value(name)? {
+                    return Ok(Some(value));
+                }
+                return Ok(self
+                    .logger
+                    .fields
+                    .get(name)
+                    .map(|value| Cow::Borrowed(&**value)));
+            }
+        };
+        Ok(Some(value))
+    }
+
+    fn data(&self, id: TypeId) -> Option<&dyn Any> {
+        self.user.data(id)
+    }
+}
+
+fn bounded_raw(value: &str) -> String {
+    let mut text = BoundedText::new();
+    text.push(value);
+    text.text
+}
+
+fn raw_display(value: &dyn fmt::Display) -> Result<String, String> {
+    let mut text = BoundedText::new();
+    if fmt::write(&mut text, format_args!("{value}")).is_err()
+        && !text.full
+        && text.text.len() != MAX_TEXT_BYTES
+    {
+        return Err("log message Display failed".into());
+    }
+    Ok(text.text)
 }
 
 fn invalid_input(message: impl Into<String>) -> io::Error {
@@ -604,7 +1040,11 @@ impl BoundedText {
 impl fmt::Write for BoundedText {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         self.push(text);
-        if self.full { Err(fmt::Error) } else { Ok(()) }
+        if self.full || self.text.len() == MAX_TEXT_BYTES {
+            Err(fmt::Error)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -680,7 +1120,6 @@ fn utc_timestamp(unix_ms: i128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const LEVELS: [Level; 5] = [
@@ -695,7 +1134,10 @@ mod tests {
     struct TestDir(PathBuf);
     impl TestDir {
         fn new() -> Self {
-            let path = std::env::temp_dir().join(format!(
+            Self::new_in(&std::env::temp_dir())
+        }
+        fn new_in(parent: &Path) -> Self {
+            let path = parent.join(format!(
                 "maia-logging-{}-{}-{}",
                 std::process::id(),
                 unix_millis(SystemTime::now()),
@@ -728,6 +1170,7 @@ mod tests {
                 warn,
                 error,
             },
+            ..LogConfig::default()
         }
     }
     fn silent_config(format: &str) -> LogConfig {
@@ -736,12 +1179,488 @@ mod tests {
     fn file_config(format: &str, path: &Path) -> LogConfig {
         config(format, std::array::from_fn(|_| vec![file_output(path)]))
     }
+    // A fixed test fixture declares variables explicitly, never inferred from a
+    // template. The callbacks exercise the same registry path as business modules.
+    fn custom_builder() -> variables::RegistryBuilder {
+        let mut builder = variables::RegistryBuilder::new();
+        register_builtins(&mut builder).unwrap();
+        for name in [
+            "http_host",
+            "HTTP_HOST",
+            "request_id",
+            "Request_id",
+            "uri",
+            "request_url",
+            "empty",
+            "missing",
+            "other",
+            "a",
+            "b",
+            "c",
+            "unused",
+            "used",
+            "extra",
+            "_",
+            "_0",
+            "AZaz09_",
+            "Level",
+        ] {
+            builder.register(name, move |ctx| ctx.value(name)).unwrap();
+        }
+        let max_name = "A".repeat(64);
+        builder.register_value(&max_name).unwrap();
+        for prefix in ["f", "r", "unused"] {
+            for number in 0..65 {
+                builder
+                    .register_value(&format!("{prefix}{number}"))
+                    .unwrap();
+            }
+        }
+        builder
+    }
+
+    fn open_custom(config: &LogConfig) -> io::Result<Logger> {
+        Logger::open_with_variables(config, custom_builder().build())
+    }
+
     fn render(format: &str, message: impl fmt::Display) -> String {
         Logger::open(&silent_config(format))
             .unwrap()
             .with_context("worker", Some(7), Some(2))
-            .render(Level::Info, "业务", message, 0, 123)
+            .render(Level::Info, "业务", message, 0, 123, &[])
             .unwrap()
+    }
+
+    #[test]
+    fn dynamic_typed_request_data_is_evaluated_at_each_record() {
+        use std::cell::Cell;
+        // Business types and names exist only in tests, never in the consumer.
+        struct Request {
+            host: String,
+            id: Cell<usize>,
+            uri: String,
+        }
+        let mut builder = variables::RegistryBuilder::new();
+        register_builtins(&mut builder).unwrap();
+        builder
+            .register("http_host", |ctx| {
+                Ok(ctx.get::<Request>().map(|r| Cow::Borrowed(r.host.as_str())))
+            })
+            .unwrap();
+        builder
+            .register("request_id", |ctx| {
+                Ok(ctx
+                    .get::<Request>()
+                    .map(|r| Cow::Owned(format!("req-{}", r.id.get()))))
+            })
+            .unwrap();
+        builder
+            .register("uri", |ctx| {
+                Ok(ctx.get::<Request>().map(|r| Cow::Borrowed(r.uri.as_str())))
+            })
+            .unwrap();
+        builder
+            .register("request_url", |ctx| {
+                Ok(ctx
+                    .get::<Request>()
+                    .map(|r| Cow::Owned(format!("https://{}{}", r.host, r.uri))))
+            })
+            .unwrap();
+        let dir = TestDir::new();
+        let path = dir.path("dynamic.log");
+        let logger = LoggingModule::prepare(
+            &file_config("{http_host}|{request_id}|{uri}|{request_url}", &path),
+            builder.build(),
+        )
+        .unwrap();
+        let request = Request {
+            host: "example.test".into(),
+            id: Cell::new(1),
+            uri: "/hello\n猫\\x".into(),
+        };
+        let scope = variables::Scope::new().with_data(&request);
+        logger
+            .info_with_context("web", PanicsOnDisplay, &scope)
+            .unwrap();
+        request.id.set(2);
+        logger
+            .info_with_context("web", PanicsOnDisplay, &scope)
+            .unwrap();
+        logger
+            .info_with_context("web", PanicsOnDisplay, &variables::Scope::new())
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "example.test|req-1|/hello\\n猫\\\\x|https://example.test/hello\\n猫\\\\x\n\
+             example.test|req-2|/hello\\n猫\\\\x|https://example.test/hello\\n猫\\\\x\n-|-|-|-\n"
+        );
+    }
+
+    #[test]
+    fn disabled_unreferenced_and_full_records_never_call_getters() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut builder = variables::RegistryBuilder::new();
+        register_builtins(&mut builder).unwrap();
+        let counter = Arc::clone(&calls);
+        builder
+            .register("expensive", move |_| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                panic!("unneeded getter must never run");
+            })
+            .unwrap();
+        let vars = builder.build();
+        let dir = TestDir::new();
+        let path = dir.path("lazy.log");
+        let scope = variables::Scope::new();
+        for output in [vec![], vec!["null".into()], vec!["/dev/null".into()]] {
+            let logger = Logger::open_with_variables(
+                &config(
+                    "{expensive}{message}",
+                    std::array::from_fn(|_| output.clone()),
+                ),
+                vars.clone(),
+            )
+            .unwrap();
+            for level in LEVELS {
+                logger
+                    .log_with_context(level, "unused", PanicsOnDisplay, &scope)
+                    .unwrap();
+            }
+        }
+        let logger =
+            Logger::open_with_variables(&file_config("literal", &path), vars.clone()).unwrap();
+        logger
+            .info_with_context("unused", PanicsOnDisplay, &scope)
+            .unwrap();
+        for prefix in [
+            "x".repeat(MAX_TEXT_BYTES),
+            "x".repeat(MAX_TEXT_BYTES - 3) + "猫",
+        ] {
+            let logger = Logger::open_with_variables(
+                &file_config(&format!("{prefix}{{expensive}}{{message}}"), &path),
+                vars.clone(),
+            );
+            // The configured template has a separate 4096-byte syntax cap.
+            assert!(logger.is_err());
+            let full = Logger::open_with_variables(
+                &file_config("{target}{expensive}{message}", &path),
+                vars.clone(),
+            )
+            .unwrap();
+            full.info_with_context(&prefix, PanicsOnDisplay, &scope)
+                .unwrap();
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn duplicate_placeholders_resolve_once_per_record_across_all_sinks() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let mut builder = variables::RegistryBuilder::new();
+        builder
+            .register("counter", move |_| {
+                Ok(Some(Cow::Owned(
+                    (counter.fetch_add(1, Ordering::Relaxed) + 1).to_string(),
+                )))
+            })
+            .unwrap();
+        let dir = TestDir::new();
+        let a = dir.path("a.log");
+        let b = dir.path("b.log");
+        let logger = Logger::open_with_variables(
+            &config(
+                "{counter}|{counter:>3}|{counter}",
+                std::array::from_fn(|_| vec![file_output(&a), file_output(&b)]),
+            ),
+            builder.build(),
+        )
+        .unwrap();
+        let scope = variables::Scope::new();
+        logger
+            .info_with_context("x", PanicsOnDisplay, &scope)
+            .unwrap();
+        logger
+            .info_with_context("x", PanicsOnDisplay, &scope)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        for path in [a, b] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "1|  1|1\n2|  2|2\n");
+        }
+    }
+
+    #[test]
+    fn module_registers_readonly_builtins_and_validation_is_order_independent() {
+        struct Provider;
+        impl Module for Provider {
+            fn name(&self) -> &str {
+                "provider"
+            }
+            fn register_variables(
+                &self,
+                _: &Config,
+                builder: &mut variables::RegistryBuilder,
+            ) -> Result<(), String> {
+                builder.register("business_value", |_| {
+                    panic!("validation must not call a getter")
+                })
+            }
+        }
+        let dir = TestDir::new();
+        let config = Config {
+            logging: file_config(
+                "{business_value}|{level}",
+                &dir.path("absent/nested/test.log"),
+            ),
+            ..Config::default()
+        };
+        for logging_first in [true, false] {
+            let mut modules = crate::module::Registry::new();
+            let logging: Arc<dyn Module> = Arc::new(LoggingModule);
+            let provider: Arc<dyn Module> = Arc::new(Provider);
+            for module in if logging_first {
+                [logging, provider]
+            } else {
+                [provider, logging]
+            } {
+                modules.register(module).unwrap();
+            }
+            let vars = modules.validate_with_variables(&config).unwrap();
+            assert!(vars.contains("business_value"));
+            for name in BUILTIN_NAMES {
+                assert!(vars.contains(name));
+                assert!(vars.is_readonly(name));
+            }
+            assert!(!dir.path("absent").exists());
+        }
+        assert_eq!(LoggingModule.name(), "logging");
+        assert!(LoggingModule.validate(None).is_ok());
+        assert!(
+            LoggingModule
+                .validate(Some(&toml::Value::Table(Default::default())))
+                .unwrap_err()
+                .contains("top-level [logging]")
+        );
+        let vars = LoggingModule::builtin_variables();
+        for name in BUILTIN_NAMES {
+            assert!(vars.is_readonly(name));
+        }
+        assert!(!vars.contains("business_value"));
+        assert!(Logger::default().variables().contains("message"));
+    }
+
+    #[test]
+    fn unknown_variables_are_rejected_before_any_filesystem_effects() {
+        let dir = TestDir::new();
+        let parent = dir.path("must-not-exist");
+        let existing = dir.path("existing.log");
+        std::fs::write(&existing, "unchanged\n").unwrap();
+        let mut cfg = config(
+            "{not_registered}",
+            std::array::from_fn(|_| vec![file_output(&existing), "file:new/nested.log".into()]),
+        );
+        cfg.directory = parent.clone();
+        cfg.validate().unwrap(); // Syntax does not require a registry.
+        assert!(
+            cfg.validate_registered(&builtin_variables())
+                .unwrap_err()
+                .contains("not_registered")
+        );
+        let error = Logger::open(&cfg).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("unknown variable"));
+        assert!(!parent.exists());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "unchanged\n");
+        // Even disabled formats are checked against the explicit schema.
+        assert!(Logger::open(&silent_config("{not_registered}")).is_err());
+        let logger = Logger::open(&silent_config("{message}")).unwrap();
+        assert_eq!(
+            logger
+                .with_fields(&[("not_registered", "x")])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let mut builder = variables::RegistryBuilder::new();
+        builder.register_value("not_registered").unwrap();
+        let prepared =
+            Logger::open_with_variables(&silent_config("{not_registered}"), builder.build())
+                .unwrap();
+        assert_eq!(
+            prepared
+                .render(Level::Info, "x", PanicsOnDisplay, 0, 1, &[])
+                .unwrap(),
+            "-\n"
+        );
+        assert!(!parent.exists());
+    }
+
+    #[test]
+    fn readonly_callbacks_use_real_metadata_and_ordinary_context_overrides_bindings() {
+        let dir = TestDir::new();
+        let path = dir.path("readonly.log");
+        let mut builder = variables::RegistryBuilder::new();
+        register_builtins(&mut builder).unwrap();
+        builder
+            .register("ordinary", |_| Ok(Some(Cow::Borrowed("provider"))))
+            .unwrap();
+        builder
+            .register_readonly("audit_target", |ctx| ctx.value("target"))
+            .unwrap();
+        let logger = Logger::open_with_variables(
+            &file_config("{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}|{audit_target}|{ordinary}", &path),
+            builder.build(),
+        ).unwrap().with_context("worker", Some(8), Some(3));
+        let logger = logger.with_fields(&[("ordinary", "bound\\raw")]).unwrap();
+        let cloned = logger.clone().with_context("worker", Some(8), Some(3));
+        assert!(std::ptr::eq(logger.variables(), cloned.variables()));
+        let scope = variables::Scope::new()
+            .with_value("level", "SPOOF")
+            .with_value("pid", "SPOOF")
+            .with_value("role", "SPOOF")
+            .with_value("generation", "SPOOF")
+            .with_value("slot", "SPOOF")
+            .with_value("target", "SPOOF")
+            .with_value("message", "SPOOF")
+            .with_value("audit_target", "SPOOF")
+            .with_value("ordinary", "context\nraw");
+        logger
+            .info_with_context("real-target", "real\nmessage", &scope)
+            .unwrap();
+        logger
+            .info_with_context("real-target", "real\nmessage", &variables::Scope::new())
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            format!(
+                "INFO|{pid}|worker|8|3|real-target|real\\nmessage|real-target|context\\nraw\n\
+             INFO|{pid}|worker|8|3|real-target|real\\nmessage|real-target|bound\\\\raw\n",
+                pid = std::process::id()
+            )
+        );
+        assert_eq!(
+            logger
+                .with_fields(&[("audit_target", "spoof")])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            logger
+                .info_with_fields("x", PanicsOnDisplay, &[("audit_target", "spoof")])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        // The renderer must consult the supplied registry even for built-in names.
+        let mut alternate = variables::RegistryBuilder::new();
+        alternate
+            .register_readonly("message", |_| Ok(Some(Cow::Borrowed("registry callback"))))
+            .unwrap();
+        let alternate =
+            Logger::open_with_variables(&silent_config("{message}"), alternate.build()).unwrap();
+        assert_eq!(
+            alternate
+                .render(Level::Info, "x", PanicsOnDisplay, 0, 1, &[])
+                .unwrap(),
+            "registry callback\n"
+        );
+    }
+
+    #[test]
+    fn provider_failure_rejects_only_that_record_and_preserves_other_sinks() {
+        use std::cell::Cell;
+        struct State(Cell<usize>);
+        let mut builder = variables::RegistryBuilder::new();
+        builder
+            .register("result", |ctx| {
+                match ctx.get::<State>().map(|s| s.0.get()) {
+                    Some(0) => Err("provider unavailable".into()),
+                    Some(1) => panic!("provider panic"),
+                    Some(_) => Ok(Some(Cow::Borrowed("recovered"))),
+                    None => Ok(None),
+                }
+            })
+            .unwrap();
+        let dir = TestDir::new();
+        let a = dir.path("first.log");
+        let b = dir.path("second.log");
+        let logger = Logger::open_with_variables(
+            &config(
+                "{result}",
+                std::array::from_fn(|_| vec![file_output(&a), file_output(&b)]),
+            ),
+            builder.build(),
+        )
+        .unwrap();
+        let state = State(Cell::new(0));
+        let scope = variables::Scope::new().with_data(&state);
+        for state_value in [0, 1] {
+            state.0.set(state_value);
+            let error = logger
+                .info_with_context("x", PanicsOnDisplay, &scope)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            for path in [&a, &b] {
+                assert_eq!(std::fs::read_to_string(path).unwrap(), "");
+            }
+        }
+        state.0.set(2);
+        logger
+            .info_with_context("x", PanicsOnDisplay, &scope)
+            .unwrap();
+        logger
+            .info_with_context("x", PanicsOnDisplay, &variables::Scope::new())
+            .unwrap();
+        for path in [a, b] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "recovered\n-\n");
+        }
+    }
+
+    #[test]
+    fn context_level_helpers_keep_exact_routes_and_message_is_bounded_raw() {
+        let dir = TestDir::new();
+        let paths: [PathBuf; 5] = std::array::from_fn(|i| dir.path(&format!("{i}.log")));
+        let logger = Logger::open_with_variables(
+            &config(
+                "{level}|{value}|{message}",
+                std::array::from_fn(|i| vec![file_output(&paths[i])]),
+            ),
+            {
+                let mut b = variables::RegistryBuilder::new();
+                register_builtins(&mut b).unwrap();
+                b.register_value("value").unwrap();
+                b.build()
+            },
+        )
+        .unwrap();
+        let scope = variables::Scope::new().with_value("value", "raw\\value");
+        logger.trace_with_context("x", "line\n", &scope).unwrap();
+        logger.debug_with_context("x", "line\n", &scope).unwrap();
+        logger.info_with_context("x", "line\n", &scope).unwrap();
+        logger.warn_with_context("x", "line\n", &scope).unwrap();
+        logger.error_with_context("x", "line\n", &scope).unwrap();
+        for (level, path) in LEVELS.into_iter().zip(paths) {
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                format!("{}|raw\\\\value|line\\n\n", level.name())
+            );
+        }
+        struct Exact<'a>(&'a std::cell::Cell<usize>);
+        impl fmt::Display for Exact<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.set(self.0.get() + 1);
+                f.write_str(&"x".repeat(MAX_TEXT_BYTES))?;
+                panic!("must stop at exactly 4095 raw bytes");
+            }
+        }
+        let calls = std::cell::Cell::new(0);
+        assert_eq!(
+            render("{message}{message}", Exact(&calls)).len(),
+            MAX_RECORD_BYTES
+        );
+        assert_eq!(calls.get(), 1);
+        assert_eq!(render("{message}", "one\\two\n"), "one\\\\two\\n\n");
     }
 
     #[test]
@@ -749,6 +1668,7 @@ mod tests {
         let cfg: LogConfig = toml::from_str("").unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.format, DEFAULT_FORMAT);
+        assert_eq!(cfg.directory, std::env::temp_dir().join("maia"));
         assert_eq!(cfg.outputs.trace, ["null"]);
         assert_eq!(cfg.outputs.debug, ["null"]);
         assert_eq!(cfg.outputs.info, ["console"]);
@@ -775,11 +1695,207 @@ mod tests {
             ));
         }
         let json = serde_json::to_string(&cfg).unwrap();
-        assert_eq!(
-            serde_json::from_str::<LogConfig>(&json).unwrap().format,
-            cfg.format
-        );
+        let json_value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json_value["directory"], cfg.directory.to_str().unwrap());
+        let decoded: LogConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.format, cfg.format);
+        assert_eq!(decoded.directory, cfg.directory);
+        let snapshot = toml::to_string(&cfg).unwrap();
+        let toml_value: toml::Value = toml::from_str(&snapshot).unwrap();
+        assert_eq!(toml_value["directory"].as_str(), cfg.directory.to_str());
+        let decoded: LogConfig = toml::from_str(&snapshot).unwrap();
+        assert_eq!(decoded.directory, cfg.directory);
+        let explicit: LogConfig = toml::from_str("directory = 'custom/logs'").unwrap();
+        assert_eq!(explicit.directory, Path::new("custom/logs"));
         assert!(!format!("{logger:?}").is_empty());
+    }
+
+    #[test]
+    fn default_file_sink_uses_system_temp_maia() {
+        let unique = TestDir::new();
+        let relative = Path::new(unique.0.file_name().unwrap()).join("default.log");
+        let cfg = file_config("{message}", &relative);
+        let path = cfg.resolve_file_path(&relative);
+        assert_eq!(path, std::env::temp_dir().join("maia").join(&relative));
+        let _cleanup = TestDir(path.parent().unwrap().to_path_buf());
+        assert!(!path.parent().unwrap().exists());
+        let logger = Logger::open(&cfg).unwrap();
+        logger.info("x", "temporary").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "temporary\n");
+    }
+
+    #[test]
+    fn directory_validation_is_static_and_rejects_empty_or_nul() {
+        for directory in [PathBuf::new(), PathBuf::from("bad\0directory")] {
+            let cfg = LogConfig {
+                directory,
+                ..LogConfig::default()
+            };
+            assert!(cfg.validate().is_err());
+            assert_eq!(
+                Logger::open(&cfg).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let dir = TestDir::new();
+        let file = dir.path("regular-file");
+        std::fs::write(&file, "existing").unwrap();
+        for directory in [dir.path("absent/nested"), file] {
+            let cfg = LogConfig {
+                directory,
+                ..LogConfig::default()
+            };
+            cfg.validate().unwrap();
+        }
+        assert!(!dir.path("absent").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_directory_checks_nul_without_lossy_conversion() {
+        use std::os::unix::ffi::OsStringExt;
+        for (bytes, valid) in [(vec![b'd', 0xff], true), (vec![b'd', 0xff, 0], false)] {
+            let cfg = LogConfig {
+                directory: std::ffi::OsString::from_vec(bytes).into(),
+                ..LogConfig::default()
+            };
+            assert_eq!(cfg.validate().is_ok(), valid);
+            // Serialization deliberately cannot snapshot a non-UTF-8 path.
+            assert!(serde_json::to_string(&cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn explicit_directory_and_absolute_file_take_precedence() {
+        let dir = TestDir::new();
+        let mut cfg = file_config("{message}", Path::new("nested/output.log"));
+        cfg.directory = dir.path("explicit");
+        let relative_path = dir.path("explicit/nested/output.log");
+        assert_eq!(cfg.resolve_file_path("nested/output.log"), relative_path);
+        let logger = Logger::open(&cfg).unwrap();
+        logger.info("x", "explicit").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&relative_path).unwrap(),
+            "explicit\n"
+        );
+        let absolute_path = dir.path("absolute/nested/output.log");
+        cfg.outputs = file_config("{message}", &absolute_path).outputs;
+        cfg.directory = dir.path("unused/directory");
+        assert_eq!(cfg.resolve_file_path(&absolute_path), absolute_path);
+        let logger = Logger::open(&cfg).unwrap();
+        logger.info("x", "absolute").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&absolute_path).unwrap(),
+            "absolute\n"
+        );
+        assert!(!cfg.directory.exists());
+        assert!(!dir.path("unused").exists());
+    }
+
+    #[test]
+    fn console_and_null_sinks_do_not_create_directories() {
+        let dir = TestDir::new();
+        let mut cfg = LogConfig {
+            directory: dir.path("absent/nested"),
+            ..LogConfig::default()
+        };
+        cfg.validate().unwrap();
+        Logger::open(&cfg).unwrap();
+        assert!(!dir.path("absent").exists());
+        for output in [
+            vec![],
+            vec!["null".into()],
+            vec!["/dev/null".into()],
+            vec!["dev/null".into()],
+        ] {
+            cfg.outputs = config("{message}", std::array::from_fn(|_| output.clone())).outputs;
+            Logger::open(&cfg).unwrap();
+            assert!(!dir.path("absent").exists());
+        }
+        // A console/null-only configuration need not even have a usable directory.
+        let file = dir.path("regular-file");
+        std::fs::write(&file, "unchanged").unwrap();
+        cfg.directory = file.clone();
+        Logger::open(&cfg).unwrap();
+        cfg.outputs = LogOutputs::default();
+        Logger::open(&cfg).unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "unchanged");
+    }
+
+    #[test]
+    fn recursive_creation_concurrent_opens_and_reopen_append() {
+        let dir = TestDir::new();
+        let path = dir.path("missing/nested/output.log");
+        let cfg = file_config("{message}", &path);
+        assert!(!path.parent().unwrap().exists());
+        let start = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|slot| {
+                let cfg = cfg.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    let logger = Logger::open(&cfg).unwrap();
+                    logger.info("x", format_args!("thread-{slot}")).unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let before = std::fs::read_to_string(&path).unwrap();
+        let lines: BTreeSet<_> = before.lines().collect();
+        assert_eq!(before.lines().count(), 8);
+        for slot in 0..8 {
+            assert!(lines.contains(format!("thread-{slot}").as_str()));
+        }
+        let reopened = Logger::open(&cfg).unwrap();
+        reopened.info("x", "reopened").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{before}reopened\n")
+        );
+    }
+
+    #[test]
+    fn regular_file_parent_is_error_without_fallback() {
+        let dir = TestDir::new();
+        let parent = dir.path("regular-file");
+        std::fs::write(&parent, "untouched").unwrap();
+        let mut cfg = file_config("{message}", Path::new("nested/output.log"));
+        cfg.directory = parent.clone();
+        cfg.validate().unwrap();
+        assert!(Logger::open(&cfg).is_err());
+        let absolute = parent.join("absolute.log");
+        cfg.outputs = file_config("{message}", &absolute).outputs;
+        cfg.validate().unwrap();
+        assert!(Logger::open(&cfg).is_err());
+        assert_eq!(std::fs::read_to_string(&parent).unwrap(), "untouched");
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_parent_directories_are_private_without_chmod_of_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new();
+        let existing = dir.path("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let before = std::fs::metadata(&existing).unwrap().permissions().mode();
+        let path = existing.join("new/nested/output.log");
+        let logger = Logger::open(&file_config("{message}", &path)).unwrap();
+        logger.info("x", "private").unwrap();
+        for parent in [existing.join("new"), existing.join("new/nested")] {
+            assert_eq!(
+                std::fs::metadata(parent).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
+        assert_eq!(
+            std::fs::metadata(&existing).unwrap().permissions().mode(),
+            before
+        );
     }
 
     #[test]
@@ -864,7 +1980,7 @@ mod tests {
     }
 
     #[test]
-    fn tee_and_append_and_relative_cwd_path() {
+    fn tee_and_append_and_relative_directory_from_cwd() {
         let dir = TestDir::new();
         let a = dir.path("a.log");
         let b = dir.path("b.log");
@@ -880,25 +1996,30 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&b).unwrap(), "first\nsecond\n");
         drop(logger);
-        let name = format!(
-            "maia-relative-log-{}-{}.log",
-            std::process::id(),
-            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        let relative_dir = TestDir::new_in(Path::new("."));
+        let mut cfg = file_config("{message}", Path::new("nested/relative.log"));
+        cfg.directory = relative_dir.path("configured");
+        assert!(cfg.directory.is_relative());
+        let resolved = cfg.resolve_file_path("nested/relative.log");
+        assert_eq!(
+            resolved,
+            relative_dir.path("configured/nested/relative.log")
         );
-        let relative = Path::new(&name);
-        let relative_logger = Logger::open(&file_config("{message}", relative)).unwrap();
+        let relative_logger = Logger::open(&cfg).unwrap();
         relative_logger.info("x", "cwd").unwrap();
         drop(relative_logger);
-        assert_eq!(std::fs::read_to_string(relative).unwrap(), "cwd\n");
-        std::fs::remove_file(relative).unwrap();
+        assert_eq!(std::fs::read_to_string(resolved).unwrap(), "cwd\n");
     }
 
     #[test]
     fn validation_and_failed_static_open_do_not_touch_filesystem() {
         let dir = TestDir::new();
-        let path = dir.path("new.log");
-        let mut cfg = file_config("{message}", &path);
+        let directory = dir.path("missing/nested");
+        let path = directory.join("new.log");
+        let mut cfg = file_config("{message}", Path::new("new.log"));
+        cfg.directory = directory.clone();
         cfg.validate().unwrap();
+        assert!(!directory.exists());
         assert!(!path.exists());
         cfg.outputs.error = vec!["invalid".into()];
         assert!(Logger::open(&cfg).is_err());
@@ -906,11 +2027,12 @@ mod tests {
             !path.exists(),
             "all validation must happen before any file opens"
         );
-        let missing = dir.path("missing").join("output.log");
-        let cfg = file_config("{message}", &missing);
-        cfg.validate().unwrap();
+        assert!(!directory.exists());
+        cfg.outputs.error.clear();
+        cfg.format = "{invalid-name}".into();
         assert!(Logger::open(&cfg).is_err());
-        assert!(!missing.parent().unwrap().exists());
+        assert!(!directory.exists());
+        assert!(!path.exists());
         let cfg = file_config("{message}", &dir.0);
         cfg.validate().unwrap();
         assert!(Logger::open(&cfg).is_err());
@@ -922,7 +2044,7 @@ mod tests {
             "{",
             "}",
             "{}",
-            "{unknown}",
+            "{invalid-name}",
             "{message",
             "{message{}}",
             "{message:5}",
@@ -975,18 +2097,22 @@ mod tests {
         assert_eq!(render("[{message:<1}]", "lengthy"), "[lengthy]\n");
         let logger = Logger::default();
         assert_eq!(
-            logger.render(Level::Warn, "core", "hello", 0, 5).unwrap(),
+            logger
+                .render(Level::Warn, "core", "hello", 0, 5, &[])
+                .unwrap(),
             "1970-01-01T00:00:00.000Z [WARN ] [core] hello\n"
         );
         let default_context = Logger::open(&silent_config("{role}|{generation}|{slot}")).unwrap();
         assert_eq!(
-            default_context.render(Level::Info, "x", "", 0, 1).unwrap(),
+            default_context
+                .render(Level::Info, "x", "", 0, 1, &[])
+                .unwrap(),
             "unknown|-|-\n"
         );
         let changed =
             default_context.with_context("worker\nrole", Some(u64::MAX), Some(usize::MAX));
         assert_eq!(
-            changed.render(Level::Info, "x", "", 0, 1).unwrap(),
+            changed.render(Level::Info, "x", "", 0, 1, &[]).unwrap(),
             format!("worker\\nrole|{}|{}\n", u64::MAX, usize::MAX)
         );
         assert_eq!(default_context.context.role, "unknown");
@@ -1000,7 +2126,7 @@ mod tests {
         );
         let logger = Logger::open(&silent_config("{target}")).unwrap();
         assert_eq!(
-            logger.render(Level::Info, "x\ny", "", 0, 1).unwrap(),
+            logger.render(Level::Info, "x\ny", "", 0, 1, &[]).unwrap(),
             "x\\ny\n"
         );
         for message in [
@@ -1043,6 +2169,480 @@ mod tests {
         assert_eq!(
             escape_display(Broken).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn direct_http_format_and_custom_fields_alongside_all_builtins() {
+        let fields = [
+            ("http_host", "example.test"),
+            ("request_id", "req-42"),
+            ("uri", "/hello?q=猫"),
+            ("request_url", "https://example.test/hello?q=猫"),
+        ];
+        let exact = "{http_host} {request_id} {uri} {request_url}";
+        let dir = TestDir::new();
+        let path = dir.path("http.log");
+        let logger = open_custom(&file_config(exact, &path)).unwrap();
+        logger
+            .info_with_fields("http", "accepted", &fields)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "example.test req-42 /hello?q=猫 https://example.test/hello?q=猫\n"
+        );
+        let logger = open_custom(&silent_config(&format!(
+            "{{timestamp}}|{{unix_ms}}|{{level}}|{{pid}}|{{role}}|{{generation}}|{{slot}}|{{target}}|{{message}}|{exact}"
+        )))
+        .unwrap()
+        .with_context("worker", Some(7), Some(2));
+        assert_eq!(
+            logger
+                .render(Level::Info, "http", "accepted", 0, 123, &fields)
+                .unwrap(),
+            "1970-01-01T00:00:00.000Z|0|INFO|123|worker|7|2|http|accepted|example.test req-42 /hello?q=猫 https://example.test/hello?q=猫\n"
+        );
+        assert!(
+            matches!(&parse_template("{request_id}").unwrap()[0], Part::Field(name, _) if name == "request_id")
+        );
+        // Custom fields belong in the format, not in an additional config table.
+        assert!(toml::from_str::<LogConfig>("[fields]\nrequest_id = 'value'").is_err());
+    }
+
+    #[test]
+    fn custom_missing_empty_repeated_alignment_and_brace_escaping() {
+        let logger = open_custom(&silent_config(
+            "{{{request_id}}}|[{empty}]|[{missing}]|[{request_id:<5}]|[{request_id:>5}]|[{request_id:^5}]|[{missing:^4}]|[{empty:>2}]|{Request_id}",
+        ))
+        .unwrap();
+        let fields = [("request_id", "猫咪"), ("empty", "")];
+        let expected = "{猫咪}|[]|[-]|[猫咪   ]|[   猫咪]|[ 猫咪  ]|[ -  ]|[  ]|-\n";
+        assert_eq!(
+            logger.render(Level::Info, "x", "", 0, 1, &fields).unwrap(),
+            expected
+        );
+        let bound = logger.with_fields(&fields).unwrap();
+        assert_eq!(
+            bound.render(Level::Info, "x", "", 0, 1, &[]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            bound
+                .render(Level::Info, "x", "", 0, 1, &[("request_id", "")])
+                .unwrap(),
+            "{}|[]|[-]|[     ]|[     ]|[     ]|[ -  ]|[  ]|-\n"
+        );
+    }
+
+    #[test]
+    fn custom_values_escape_once_across_binding_merge_clone_and_context() {
+        let logger = open_custom(&silent_config("{request_id}|{other}|{role}")).unwrap();
+        let raw = "a\nb\rc\td\0e\u{1b}f\\g\u{85}\u{2028}\u{2029}";
+        let escaped = "a\\nb\\rc\\td\\0e\\u{1b}f\\\\g\\u{85}\\u{2028}\\u{2029}";
+        let bound = logger.with_fields(&[("request_id", raw)]).unwrap();
+        let cloned = bound.clone();
+        assert!(Arc::ptr_eq(&bound.fields, &cloned.fields));
+        let context = cloned.with_context("worker", Some(3), Some(4));
+        assert!(Arc::ptr_eq(&bound.fields, &context.fields));
+        let merged = context.with_fields(&[("other", "extra\\value")]).unwrap();
+        assert!(Arc::ptr_eq(
+            &bound.fields["request_id"],
+            &merged.fields["request_id"]
+        ));
+        assert_eq!(
+            merged.render(Level::Info, "x", "", 0, 1, &[]).unwrap(),
+            format!("{escaped}|extra\\\\value|worker\n")
+        );
+        assert_eq!(
+            merged
+                .render(Level::Info, "x", "", 0, 1, &[("request_id", raw)])
+                .unwrap(),
+            format!("{escaped}|extra\\\\value|worker\n")
+        );
+        assert_eq!(
+            bound.render(Level::Info, "x", "", 0, 1, &[]).unwrap(),
+            format!("{escaped}|-|unknown\n")
+        );
+    }
+
+    #[test]
+    fn bound_fields_merge_override_and_record_isolation_with_context() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Logger>();
+        let dir = TestDir::new();
+        let path = dir.path("bindings.log");
+        let root = open_custom(&file_config("{role}|{a}|{b}|{c}", &path)).unwrap();
+        let parent = root.with_fields(&[("a", "parent"), ("b", "keep")]).unwrap();
+        let child = parent.with_fields(&[("a", "child"), ("c", "new")]).unwrap();
+        let child = child.with_context("worker", Some(1), Some(2));
+        child
+            .info_with_fields("x", "", &[("a", "record"), ("b", "")])
+            .unwrap();
+        child.info("x", "").unwrap();
+        parent.info("x", "").unwrap();
+        root.info("x", "").unwrap();
+        let moved_clone = child.clone();
+        std::thread::spawn(move || moved_clone.info("x", "").unwrap())
+            .join()
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "worker|record||new\nworker|child|keep|new\nunknown|parent|keep|-\nunknown|-|-|-\nworker|child|keep|new\n"
+        );
+        assert!(Arc::ptr_eq(
+            &child.fields,
+            &child.with_fields(&[]).unwrap().fields
+        ));
+        assert!(Arc::ptr_eq(&child.inner, &parent.inner));
+    }
+
+    #[test]
+    fn borrowed_and_shared_values_never_leak_into_following_records() {
+        let dir = TestDir::new();
+        let path = dir.path("borrowed.log");
+        let root = open_custom(&file_config("{request_id}|{uri}|{request_url}", &path)).unwrap();
+        let mut owned = String::from("bound-before");
+        let bound = root.with_fields(&[("request_id", &owned)]).unwrap();
+        owned.clear();
+        owned.push_str("bound-after");
+        {
+            let shared: Arc<str> = Arc::from("shared\\id");
+            let uri = String::from("/borrowed\nuri");
+            bound
+                .info_with_fields("http", "", &[("request_id", &shared), ("uri", &uri)])
+                .unwrap();
+            assert_eq!(Arc::strong_count(&shared), 1);
+        }
+        bound.info("http", "").unwrap();
+        root.info("core", "").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "shared\\\\id|/borrowed\\nuri|-\nbound-before|-|-\n-|-|-\n"
+        );
+    }
+
+    #[test]
+    fn reserved_custom_keys_rejected_before_display_even_when_unused() {
+        let dir = TestDir::new();
+        let path = dir.path("reserved.log");
+        let active = open_custom(&file_config("{message}", &path)).unwrap();
+        let disabled = open_custom(&silent_config("{message}")).unwrap();
+        for name in [
+            "timestamp",
+            "unix_ms",
+            "level",
+            "pid",
+            "role",
+            "generation",
+            "slot",
+            "target",
+            "message",
+        ] {
+            let fields = [(name, "forbidden")];
+            assert_eq!(
+                active.with_fields(&fields).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                disabled.with_fields(&fields).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                active
+                    .log_with_fields(Level::Info, "x", PanicsOnDisplay, &fields)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn custom_name_grammar_length_and_case_sensitivity() {
+        let dir = TestDir::new();
+        let path = dir.path("names.log");
+        let active = open_custom(&file_config("{message}", &path)).unwrap();
+        let long = "x".repeat(65);
+        let huge = "x".repeat(1_000_000);
+        for name in [
+            "", "0name", "hy-phen", "a.b", "a b", " x", "x ", "x:y", "x{y", "é", "中文",
+            "a\u{301}", "a\n", "a\0", &long, &huge,
+        ] {
+            let fields = [(name, "unused")];
+            let error = active.with_fields(&fields).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(
+                error.to_string().len() < 256,
+                "error must not copy a huge name"
+            );
+            let error = active
+                .info_with_fields("x", PanicsOnDisplay, &fields)
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().len() < 256);
+            assert!(validate_field_name(name).is_err());
+            assert!(silent_config(&format!("{{{name}}}")).validate().is_err());
+        }
+        let max_name = "A".repeat(64);
+        for name in [
+            "_",
+            "_0",
+            "AZaz09_",
+            "Level",
+            "HTTP_HOST",
+            "http_host",
+            &max_name,
+        ] {
+            active.with_fields(&[(name, "valid")]).unwrap();
+            active
+                .info_with_fields("x", "ok", &[(name, "valid")])
+                .unwrap();
+            silent_config(&format!("{{{name}}}")).validate().unwrap();
+        }
+        let logger = open_custom(&silent_config("{http_host}|{HTTP_HOST}|{Level}|{level}"))
+            .unwrap()
+            .with_fields(&[
+                ("http_host", "lower"),
+                ("HTTP_HOST", "upper"),
+                ("Level", "custom"),
+            ])
+            .unwrap();
+        assert_eq!(
+            logger.render(Level::Info, "x", "", 0, 1, &[]).unwrap(),
+            "lower|upper|custom|INFO\n"
+        );
+    }
+
+    #[test]
+    fn duplicate_custom_keys_rejected_without_changing_bound_values() {
+        let dir = TestDir::new();
+        let path = dir.path("duplicates.log");
+        let parent = open_custom(&file_config("{request_id}", &path))
+            .unwrap()
+            .with_fields(&[("request_id", "parent")])
+            .unwrap();
+        for fields in [
+            [("request_id", "a"), ("request_id", "b")],
+            [("unused", ""), ("unused", "")],
+        ] {
+            assert_eq!(
+                parent.with_fields(&fields).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                parent
+                    .info_with_fields("x", PanicsOnDisplay, &fields)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let child = parent.with_fields(&[("request_id", "child")]).unwrap();
+        child.info("x", "").unwrap();
+        parent.info("x", "").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "child\nparent\n");
+    }
+
+    #[test]
+    fn field_caps_are_checked_first_and_binding_merge_has_own_limit() {
+        let dir = TestDir::new();
+        let path = dir.path("caps.log");
+        let logger = open_custom(&file_config("{f0}|{f63}|{r0}|{r63}", &path)).unwrap();
+        let keys: Vec<_> = (0..65).map(|n| format!("f{n}")).collect();
+        let fields: Vec<_> = keys.iter().map(|key| (key.as_str(), "bound")).collect();
+        let bound = logger.with_fields(&fields[..64]).unwrap();
+        assert_eq!(bound.fields.len(), 64);
+        let replaced = bound.with_fields(&fields[..64]).unwrap();
+        assert_eq!(replaced.fields.len(), 64);
+        for fields in [&fields[..], &[("message", "invalid"); 65][..]] {
+            for error in [
+                logger.with_fields(fields).unwrap_err(),
+                logger
+                    .info_with_fields("x", PanicsOnDisplay, fields)
+                    .unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                assert_eq!(
+                    error.to_string(),
+                    "at most 64 custom log fields are allowed"
+                );
+            }
+        }
+        for fields in [
+            &[("extra", "x")][..],
+            &[("f0", "override"), ("extra", "x")][..],
+        ] {
+            assert_eq!(
+                bound.with_fields(fields).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        let child = bound.with_fields(&[("f0", "override")]).unwrap();
+        let request_keys: Vec<_> = (0..64).map(|n| format!("r{n}")).collect();
+        let record: Vec<_> = request_keys
+            .iter()
+            .map(|key| (key.as_str(), "record"))
+            .collect();
+        // The per-record cap is independent from the bound-map cap.
+        child.info_with_fields("x", "", &record).unwrap();
+        bound.info_with_fields("x", "", &fields[..64]).unwrap();
+        bound.info("x", "").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "override|bound|record|record\nbound|bound|-|-\nbound|bound|-|-\n"
+        );
+    }
+
+    #[test]
+    fn level_helpers_with_fields_keep_exact_routing_and_legacy_core_log() {
+        let dir = TestDir::new();
+        let paths: [PathBuf; 5] = std::array::from_fn(|index| dir.path(&format!("{index}.log")));
+        let core = open_custom(&config(
+            "{level}|{request_id}|{message}",
+            std::array::from_fn(|index| vec![file_output(&paths[index])]),
+        ))
+        .unwrap();
+        let module = core.with_fields(&[("request_id", "bound")]).unwrap();
+        let fields = [("request_id", "record")];
+        module.trace_with_fields("http", "new", &fields).unwrap();
+        module.debug_with_fields("http", "new", &fields).unwrap();
+        module.info_with_fields("http", "new", &fields).unwrap();
+        module.warn_with_fields("http", "new", &fields).unwrap();
+        module.error_with_fields("http", "new", &fields).unwrap();
+        module.trace("http", "legacy").unwrap();
+        module.debug("http", "legacy").unwrap();
+        module.info("http", "legacy").unwrap();
+        module.warn("http", "legacy").unwrap();
+        module.error("http", "legacy").unwrap();
+        for (index, level) in LEVELS.iter().enumerate() {
+            core.log(*level, "core", "core").unwrap();
+            let name = level.name();
+            assert_eq!(
+                std::fs::read_to_string(&paths[index]).unwrap(),
+                format!("{name}|record|new\n{name}|bound|legacy\n{name}|-|core\n")
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_custom_field_logging_skips_display_and_field_validation() {
+        for output in [
+            vec![],
+            vec!["null".into()],
+            vec!["/dev/null".into()],
+            vec!["dev/null".into()],
+        ] {
+            let logger = open_custom(&config(
+                "{message}|{request_id}",
+                std::array::from_fn(|_| output.clone()),
+            ))
+            .unwrap();
+            let invalid = [("message", "reserved"); 65];
+            for fields in [
+                &invalid[..],
+                &[("bad-key", "x")][..],
+                &[("same", "1"), ("same", "2")][..],
+            ] {
+                for level in LEVELS {
+                    logger
+                        .log_with_fields(level, "x", PanicsOnDisplay, fields)
+                        .unwrap();
+                }
+                logger
+                    .trace_with_fields("x", PanicsOnDisplay, fields)
+                    .unwrap();
+                logger
+                    .debug_with_fields("x", PanicsOnDisplay, fields)
+                    .unwrap();
+                logger
+                    .info_with_fields("x", PanicsOnDisplay, fields)
+                    .unwrap();
+                logger
+                    .warn_with_fields("x", PanicsOnDisplay, fields)
+                    .unwrap();
+                logger
+                    .error_with_fields("x", PanicsOnDisplay, fields)
+                    .unwrap();
+                assert_eq!(
+                    logger.with_fields(fields).unwrap_err().kind(),
+                    io::ErrorKind::InvalidInput
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn huge_custom_utf8_values_and_bound_storage_remain_bounded() {
+        let logger =
+            open_custom(&silent_config("prefix|{request_id}|{request_id}|suffix")).unwrap();
+        for value in [
+            "x".repeat(100_000),
+            "你".repeat(100_000),
+            "🐈".repeat(100_000),
+            "\n\\".repeat(100_000),
+        ] {
+            let fields = [("request_id", value.as_str())];
+            let bound = logger.with_fields(&fields).unwrap();
+            assert!(bound.fields["request_id"].len() <= MAX_TEXT_BYTES);
+            assert!(std::str::from_utf8(bound.fields["request_id"].as_bytes()).is_ok());
+            let from_bound = bound.render(Level::Info, "x", "", 0, 1, &[]).unwrap();
+            let from_record = logger.render(Level::Info, "x", "", 0, 1, &fields).unwrap();
+            assert_eq!(from_bound, from_record);
+            assert!(from_record.len() <= MAX_RECORD_BYTES);
+            assert!(from_record.len() > MAX_RECORD_BYTES - 4);
+            assert!(from_record.ends_with('\n'));
+            assert_eq!(from_record.bytes().filter(|ch| *ch == b'\n').count(), 1);
+            assert!(std::str::from_utf8(from_record.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn full_record_stops_later_fields_and_unreferenced_values_are_not_rendered() {
+        let logger = open_custom(&silent_config("{uri}{message}{request_url}")).unwrap();
+        let huge = "🐈".repeat(100_000);
+        // Exact capacity, as well as overflow, stops before evaluating Display.
+        for value in [
+            "x".repeat(MAX_TEXT_BYTES),
+            "x".repeat(MAX_TEXT_BYTES + 1),
+            format!("{}猫", "x".repeat(MAX_TEXT_BYTES - 3)),
+        ] {
+            let record = logger
+                .render(
+                    Level::Info,
+                    "x",
+                    PanicsOnDisplay,
+                    0,
+                    1,
+                    &[("uri", &value), ("request_url", &huge)],
+                )
+                .unwrap();
+            assert_eq!(record.len(), MAX_RECORD_BYTES);
+            assert!(record.ends_with('\n'));
+            let bound = logger.with_fields(&[("uri", &value)]).unwrap();
+            assert_eq!(
+                bound
+                    .render(Level::Info, "x", PanicsOnDisplay, 0, 1, &[])
+                    .unwrap(),
+                record
+            );
+        }
+        let short = open_custom(&silent_config("{used}")).unwrap();
+        let keys: Vec<_> = (0..63).map(|n| format!("unused{n}")).collect();
+        let mut fields: Vec<_> = keys
+            .iter()
+            .map(|key| (key.as_str(), huge.as_str()))
+            .collect();
+        fields.push(("used", "ok"));
+        assert_eq!(
+            short
+                .render(Level::Info, "x", PanicsOnDisplay, 0, 1, &fields)
+                .unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            short.render(Level::Info, "x", "", 0, 1, &[]).unwrap(),
+            "-\n"
         );
     }
 
@@ -1126,10 +2726,12 @@ mod tests {
         ];
         let logger = Logger {
             inner: Arc::new(Inner {
+                variables: builtin_variables(),
                 parts: parse_template("{message}").unwrap(),
                 routes,
             }),
             context: Arc::clone(&Logger::default().context),
+            fields: Arc::new(BTreeMap::new()),
         };
         let error = logger.info("x", "delivered").unwrap_err();
         assert!(error.raw_os_error().is_some());
@@ -1149,7 +2751,7 @@ mod tests {
     #[test]
     fn clones_concurrently_append_whole_records() {
         let dir = TestDir::new();
-        let path = dir.path("concurrent.log");
+        let path = dir.path("missing/nested/concurrent.log");
         let logger = Logger::open(&file_config("{slot}|{message}", &path)).unwrap();
         let mut threads = Vec::new();
         for slot in 0..8 {
@@ -1181,7 +2783,9 @@ mod tests {
     fn descriptors_shared_within_open_but_independent_between_opens() {
         let dir = TestDir::new();
         let path = dir.path("shared.log");
-        let cfg = file_config("{message}", &path);
+        let mut cfg = file_config("{message}", &path);
+        cfg.directory = dir.0.clone();
+        cfg.outputs.info = vec!["file:shared.log".into()];
         let a = Logger::open(&cfg).unwrap();
         let b = Logger::open(&cfg).unwrap();
         assert_eq!(a.file_fds().len(), 1);

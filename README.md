@@ -29,7 +29,8 @@ cargo build --release
 - [模块](src/module.rs)：显式注册表、生命周期、WorkerContext、PeerDirectory。
 - [事件](src/event.rs)：worker 内同步总线；快照发布、回调不持锁，可重入。
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
-- [日志](src/logging.rs)：模块日志接口、格式模板及按等级路由console/file/null，无后台线程。
+- [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
+- [日志](<src/logging.rs>)：显式LoggingModule服务，统一变量的消费者及按等级路由console/file/null，无后台线程。
 - [监听接口](src/net.rs)和[worker acceptor](src/process/acceptor.rs)：监听需求、统一accept与连接回调。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
@@ -40,13 +41,14 @@ master 是**单线程**，只做配置、监听资源、进程表与生命周期
 ### 模块生命周期
 
 ```text
-master: register -> validate -> listener_plan/shared_plan -> 创建socket/共享映射
+master: register modules -> validate -> register_variables(全部) -> validate_variables(全部)
+        -> 固定变量快照 -> listener_plan/shared_plan -> 准备日志/监听socket/共享映射
 worker: start -> Ready -> Activate(注册epoll)
         -> epoll监听事件 -> Accept Mutex -> accept -> 释放锁 -> on_connection
         -> tick(存量业务) -> QUIT(移除监听事件) -> quiesce -> is_drained -> stop
 ```
 
-模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理；已接管连接的业务协议仍由模块处理，演示模块在tick中进行有界非阻塞IO，不声称所有业务连接读写已经自动接入epoll。
+模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理；已接管连接的业务协议仍由模块处理，演示模块在tick中进行有界非阻塞IO，不声称所有业务连接读写已经自动接入epoll。
 
 ### 监听资源归属
 
@@ -65,6 +67,8 @@ WorkerContext、事件总线、线程/连接状态、内存池和进程表全部
 ```toml
 [logging]
 format = "{timestamp} [{level:<5}] pid={pid} {role} gen={generation} slot={slot} [{target}] {message}"
+# directory缺省为系统临时目录下的maia；取消注释可显式覆盖。
+# directory = "logs"
 
 [logging.outputs]
 trace = ["null"]
@@ -74,9 +78,75 @@ warn = ["file:warn.log"]
 error = ["console", "file:error.log"]
 ```
 
-每个等级是**精确路由**，不隐含继承到其他等级的输出；数组支持同时输出到多处。空数组也会静音，null、/dev/null、dev/null均表示直接丢弃（不真正打开设备文件，Windows也适用）。缺省字段保留默认值。file:PATH以追加方式打开，路径相对**启动工作目录**，不自动创建父目录，不截断已有文件；file只能指向普通文件，不能与PID或当前配置文件指向同一inode。
+每个等级是**精确路由**，不隐含继承到其他等级的输出；数组支持同时输出到多处。空数组也会静音，null、/dev/null、dev/null均表示直接丢弃（不真正打开设备文件，Windows也适用）。缺省字段保留默认值。file:PATH以追加方式打开，不截断已有文件；file只能指向普通文件，不能与PID或当前配置文件指向同一inode。
+
+文件日志的默认目录为std::env::temp_dir()/maia（例如Linux通常为/tmp/maia，Windows通常为%TEMP%\maia）。logging.directory可显式覆盖此目录；相对directory以**启动工作目录**为基准，directory="."可保留原先按工作目录解析文件名的行为。file:后的相对路径以directory为基准，绝对路径直接使用、不受directory影响。比如file:nested/app.log默认写入系统临时目录下maia/nested/app.log，directory="logs"时则写入启动工作目录下logs/nested/app.log。master打开文件前会**自动递归创建父目录**；仅console/null或空路由不会创建日志目录。Unix上新目录使用0700再受umask约束，不改变既有目录权限；目录创建/文件打开失败会报错，不会悄悄改写到另一个目录。
 
 format支持{timestamp}（UTC ISO 8601毫秒）、{unix_ms}、{level}、{pid}、{role}、{generation}、{slot}、{target}、{message}。PID在记录时获取，不误用fork前的master PID；无generation/slot时显示“-”。用{{和}}输出花括号，用:<N、:>N、:^N控制左/右/居中对齐（宽度1..128），例如{level:<5}。格式保持单行，禁止字面控制字符；动态字段中的控制字符转义。模板上限4096字节，单条记录（含换行）也限制4096字节，超长内容按UTF-8边界截断。
+
+### 统一变量系统与 Logging 模块
+
+Logging是显式注册的服务模块，不依赖HTTP/echo等业务模块。所有字段（包括timestamp、level、pid等日志元数据）都在同一个variables::Registry中登记并由同一个resolve接口求值，不再使用任意占位符或日志私有的变量定义/求值旁路；绑定值仅是运行期上下文数据。
+
+配置阶段分两步：先调用所有模块的register_variables注册名字/动态getter，再调用validate_variables校验所有消费者；所以Logging可在业务模块前注册。check和SIGHUP均拒绝未知变量、重名或非法名字，但**不调用getter、不创建日志目录或文件**。check_with_variables保留这次校验得到的同一份不可变快照，master用它准备logger；worker直接继承选中代的注册表和句柄，不重新注册，不通过IPC传函数或请求数据。
+
+业务模块示意（这里只展示变量声明，不是HTTP协议实现）：
+
+```rust
+use aeg_maia::{config::Config, module::{Module, WorkerContext}, variables::{RegistryBuilder, Scope}};
+use std::borrow::Cow;
+
+struct RequestFields { host: String, id: String, uri: String, url: String }
+struct HttpModule;
+impl Module for HttpModule {
+    fn name(&self) -> &str { "http" }
+    fn register_variables(&self, _: &Config, variables: &mut RegistryBuilder) -> Result<(), String> {
+        for (name, field) in [("http_host", 0), ("request_id", 1), ("uri", 2), ("request_url", 3)] {
+            variables.register(name, move |context| {
+                let Some(request) = context.get::<RequestFields>() else { return Ok(None); };
+                let value = match field {
+                    0 => &request.host, 1 => &request.id,
+                    2 => &request.uri, _ => &request.url,
+                };
+                Ok(Some(Cow::Borrowed(value.as_str())))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn request_finished(ctx: &WorkerContext, request: &RequestFields) -> std::io::Result<()> {
+    let scope = Scope::new().with_data(request);
+    ctx.logger.info_with_context("http", "request completed", &scope)
+}
+```
+
+应用组装时显式注册服务和业务模块：
+
+```rust
+let mut modules = aeg_maia::module::Registry::new();
+modules.register(std::sync::Arc::new(aeg_maia::logging::LoggingModule))?;
+modules.register(std::sync::Arc::new(HttpModule))?;
+```
+
+上述HTTP模块注册后，可直接配置：
+
+```toml
+[logging]
+format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}"
+```
+
+- names区分大小写、ASCII [A-Za-z_][A-Za-z0-9_]*、长度1..64字节。全局重名直接报错；冻结后的Registry没有注册API。
+- 未注册变量是配置错误；已注册但当前运行上下文无数据时才显示“-”，显式空字符串保留为空。对齐、单行转义和4096字节上限保持不变。
+- getter只在运行阶段、且模板实际引用时调用；禁用等级不求值。同一条记录重复出现的变量只求值一次，新记录重新取值。provider Err/panic导致本条渲染失败，不把错误当成空值；module可处理io::Error，core的report仍使用非递归stderr紧急诊断。
+- Scope借用业务对象或普通名字/值；Context/getter通用，不引用Logging，其他消费者也可用ctx.variables.resolve。getter应快速、无日志递归、无阻塞IO，不捕获活跃请求/持锁状态，不能在配置注册阶段执行。
+- register_readonly用于只读变量。Logging注册的元数据都是只读；字段便利接口with_fields、*_with_fields保留，但只是统一变量上下文适配器：名字必须已注册，不能覆盖只读变量；最多64绑定/64单条值，同数组内不允许重复。优先级为显式记录值 > 绑定值 > 动态getter > 已注册缺省“-”。
+- Registry、getter、Scope、请求对象与logger上下文全部为进程私有。换代成功后新worker/master使用新快照，旧worker继续旧快照；失败回滚不修改活跃代。共享区仍只有业务bytes/原子/锁，不存普通Rust容器。
+- 独立Logger::open仅提供Logging内置变量；自定义provider需先构建Registry，再用open_with_variables或LoggingModule::prepare。应用run/check请显式注册LoggingModule。配置沿用顶层[logging]，不使用[modules.logging]。
+- 当前TCP echo仅注册并动态获取listener；没有HTTP模块时，示例HTTP字段会在check时拒绝，不会由Logging伪造或硬编码业务值。
+
+
+### 普通日志调用
 
 ```rust
 // 在Module生命周期/连接回调内，target使用模块名。
@@ -89,7 +159,7 @@ Logger可克隆并跨模块线程使用；enabled(Level)可用于避免昂贵的
 
 **日志为同步IO，慢磁盘/console管道可能阻塞调用者**。模块应在私有状态锁、共享区域锁和Accept Mutex外记录日志。core已经在释放Accept Mutex后才记录accept错误。
 
-手动SIGHUP reload同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。新worker会关闭不属于自身日志快照的继承fd，避免多次换代积累无用日志句柄。check仅校验语法/模板，不创建日志文件，因此不保证输出路径在运行时可打开。当前不自动轮转/压缩，不提供独立reopen信号。
+手动SIGHUP reload同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。新worker会关闭不属于自身日志快照的继承fd，避免多次换代积累无用日志句柄。check校验语法/模板及变量注册关系，不求值getter、不创建日志文件或目录，因此不保证输出路径在运行时可打开。失败换代可能留下已创建的日志目录/空文件，不会删除它们以免误删其他进程的数据。当前不自动轮转/压缩，不提供独立reopen信号。
 
 ## 配置与换代
 
@@ -169,9 +239,9 @@ cargo test --doc
 cargo clippy --all-targets -- -D warnings
 ```
 
-本轮验证：Linux容器Rust 1.100.1 / Debian glibc 2.41，89项库测试 + 3项命令/演示测试 + 23项真实进程集成测试 + 2项借用逃逸compile-fail文档测试全部通过；release构建及release二进制check成功。Windows Rust 1.97.1，59项库测试 + 3项命令/演示测试 + 2项compile-fail文档测试全部通过。格式检查、Windows本机及Linux交叉目标Clippy -D warnings均通过。
+本次统一变量系统/Logging模块重构验证：Windows Rust 1.97.1，104项库测试 + 5项命令/演示测试 + 1项统一变量示例文档测试 + 2项compile-fail文档测试全部通过（共112项）；Windows release构建及release二进制check成功。格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings均通过。当前Docker Desktop Linux Engine返回HTTP 500，因此本次Linux运行期测试/发布构建未能执行（不是通过）；Linux集成用例已增至31项并通过交叉编译检查。目录改造前的最近一次完整Linux验证为Rust 1.100.1 / Debian glibc 2.41，89库 + 3命令/演示 + 23多进程集成 + 2compile-fail文档测试及release构建/check均通过。
 
-Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
+Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。目录相关用例覆盖系统临时目录/maia默认值、显式目录与绝对文件优先级、并发递归建目录、追加与重载、console/null及check不建目录、创建失败不fallback及PID路径保护。自定义字段用例覆盖用户完整模板、HTTP字段实值、缺失/空值、保留名/重复名/双64上限、绑定与单条覆盖隔离、clone/with_context、单次转义、禁用等级短路、UTF-8边界和恰好4095字节时不再求值后续Display。统一变量测试覆盖配置阶段零求值、两阶段模块注册顺序、重名/只读、动态typed data和Atomic值、Context借用、getter错误/panic隔离、变量逐记录惰性缓存、元数据防覆写、未知变量check与reload拒绝及活动代保留。目录改造前的Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
 
 ## 尚未扩展
 

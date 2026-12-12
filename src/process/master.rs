@@ -1,7 +1,7 @@
 use super::{PidFile, Result, protocol::Wire, require_single_thread, worker};
 use crate::{
     config::{Config, DrainingOverflow},
-    logging::{Level, Logger},
+    logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
     module::{PeerInfo, Registry},
     net::ListenerBinding,
@@ -113,10 +113,12 @@ struct Master {
 
 pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     require_single_thread()?;
-    let config = Arc::new(crate::check(path, &registry)?);
+    let (config, variables) = crate::check_with_variables(path, &registry)?;
+    let config = Arc::new(config);
     let pid_file = PidFile::acquire(&config.process.pid_file)?;
-    // Open once in the master; workers only inherit this immutable sink snapshot.
-    let logger = Logger::open(&config.logging)?.with_context("master", None, None);
+    // Prepare once in the master; workers inherit the selected sinks and variable getters.
+    let logger =
+        LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
     validate_log_fds(logger.file_fds(), &pid_file, path)?;
     let _signal_mask = super::SignalMask::save()?;
     let signals = Signals::new()?;
@@ -558,7 +560,8 @@ impl Master {
             return;
         }
         let result = (|| -> Result<()> {
-            let candidate = Arc::new(crate::check(&self.path, &self.registry)?);
+            let (candidate, variables) = crate::check_with_variables(&self.path, &self.registry)?;
+            let candidate = Arc::new(candidate);
             if self.registry.shared_plan(&candidate)? != self.shared.region_specs() {
                 return Err("shared region layout is immutable until master restart".into());
             }
@@ -568,9 +571,9 @@ impl Master {
             if candidate.process.pid_file != self.config.process.pid_file {
                 return Err("pid_file is immutable until master restart".into());
             }
-            // Pre-open before disturbing any generation. An invalid log path rejects
-            // this reload while the active master and workers retain their old sinks.
-            let logger = Logger::open(&candidate.logging)?;
+            // Prepare before disturbing any generation. The candidate logger owns its
+            // variable snapshot, including while deferred; active workers keep the old one.
+            let logger = LoggingModule::prepare(&candidate.logging, variables)?;
             validate_log_fds(logger.file_fds(), &self.pid_file, &self.path)?;
             if self.draining.len() >= candidate.process.max_draining_generations {
                 match candidate.process.draining_overflow {

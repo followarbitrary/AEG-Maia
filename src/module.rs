@@ -4,7 +4,8 @@
 //!
 //! Module objects are constructed and registered in the single-threaded master,
 //! then inherited by direct `fork`. Constructors, `name`, registration,
-//! `validate`, `listeners`, and `shared_regions` are pure/inert master-side
+//! `validate`, `register_variables`, `validate_variables`, `listeners`, and
+//! `shared_regions` are pure/inert master-side
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
@@ -55,8 +56,13 @@ pub struct WorkerContext {
     pub config: Arc<Config>,
     pub events: Arc<EventBus>,
     /// Process-private synchronous logger. Use the module name as target.
+    /// Bind module/request metadata with `Logger::with_fields`, or use
+    /// `Logger::info_with_fields` (and other levels) for one-record fields.
     /// Log outside business/shared locks; an output can perform blocking I/O.
     pub logger: crate::logging::Logger,
+    /// Configuration-time variable definitions and dynamic getters, privately inherited.
+    /// Runtime request data is supplied through `variables::Scope`, never registered here.
+    pub variables: crate::variables::Registry,
     pub pool: crate::memory::BufferPool,
     pub shared: Arc<crate::memory::SharedMemory>,
     /// Read-only lifecycle observation for modules, not permission to call accept.
@@ -73,6 +79,25 @@ pub trait Module: Send + Sync {
 
     /// Called in the master, before fork; do not start threads or acquire resources.
     fn validate(&self, _config: Option<&toml::Value>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Declare variable names and inert dynamic resolvers during configuration, before fork.
+    /// Do not call resolvers, acquire runtime resources, or capture live request/worker state.
+    fn register_variables(
+        &self,
+        _config: &Config,
+        _variables: &mut crate::variables::RegistryBuilder,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Validate variable consumers only after every module has registered its definitions.
+    fn validate_variables(
+        &self,
+        _config: &Config,
+        _variables: &crate::variables::Registry,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -152,6 +177,14 @@ impl Registry {
     /// Reject unknown configuration sections before validating all registered modules.
     /// A module without a configuration section receives `None`.
     pub fn validate(&self, config: &Config) -> Result<(), String> {
+        self.validate_with_variables(config).map(|_| ())
+    }
+
+    /// Validate all pure configuration hooks and keep the variable snapshot they checked.
+    pub fn validate_with_variables(
+        &self,
+        config: &Config,
+    ) -> Result<crate::variables::Registry, String> {
         let names: BTreeSet<&str> = self.modules.iter().map(|module| module.name()).collect();
         for name in config.modules.keys() {
             if !names.contains(name.as_str()) {
@@ -165,7 +198,27 @@ impl Registry {
         }
         self.listener_plan(config)?;
         self.shared_plan(config)?;
-        Ok(())
+        self.variable_plan(config)
+    }
+
+    /// Two-phase variable planning: all providers register before any consumer validates.
+    /// The result contains only immutable private definitions; it is not serialized or mmap data.
+    pub fn variable_plan(&self, config: &Config) -> Result<crate::variables::Registry, String> {
+        let mut builder = crate::variables::RegistryBuilder::new();
+        for module in &self.modules {
+            module
+                .register_variables(config, &mut builder)
+                .map_err(|error| format!("module {:?} variables: {error}", module.name()))?;
+        }
+        let variables = builder.build();
+        for module in &self.modules {
+            module
+                .validate_variables(config, &variables)
+                .map_err(|error| {
+                    format!("module {:?} variable validation: {error}", module.name())
+                })?;
+        }
+        Ok(variables)
     }
 
     /// Validate declarative listener ownership without creating any sockets.
@@ -280,6 +333,134 @@ impl Registry {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    struct VariableProvider {
+        name: &'static str,
+        registrations: Arc<std::sync::atomic::AtomicUsize>,
+        evaluations: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Module for VariableProvider {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn register_variables(
+            &self,
+            config: &Config,
+            builder: &mut crate::variables::RegistryBuilder,
+        ) -> Result<(), String> {
+            self.registrations
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let value = config.process.workers.to_string();
+            let evaluations = self.evaluations.clone();
+            builder.register("configured_workers", move |_| {
+                evaluations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Some(std::borrow::Cow::Owned(value.clone())))
+            })
+        }
+    }
+    struct LateVariableConsumer;
+    impl Module for LateVariableConsumer {
+        fn name(&self) -> &str {
+            "consumer"
+        }
+        fn validate_variables(
+            &self,
+            _config: &Config,
+            variables: &crate::variables::Registry,
+        ) -> Result<(), String> {
+            if variables.contains("configured_workers") {
+                Ok(())
+            } else {
+                Err("configured_workers is missing".into())
+            }
+        }
+    }
+
+    #[test]
+    fn variable_planning_is_two_phase_lazy_and_generation_private() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let evaluations = Arc::new(AtomicUsize::new(0));
+        let mut registry = Registry::new();
+        registry.register(Arc::new(LateVariableConsumer)).unwrap();
+        registry
+            .register(Arc::new(VariableProvider {
+                name: "provider",
+                registrations: registrations.clone(),
+                evaluations: evaluations.clone(),
+            }))
+            .unwrap();
+        let mut config = Config::default();
+        let old = registry.validate_with_variables(&config).unwrap();
+        assert_eq!(registrations.load(Ordering::SeqCst), 1);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 0);
+        config.process.workers = 7;
+        let new = registry.validate_with_variables(&config).unwrap();
+        assert_eq!(registrations.load(Ordering::SeqCst), 2);
+        assert_eq!(evaluations.load(Ordering::SeqCst), 0);
+        let context = crate::variables::Scope::new();
+        assert_eq!(
+            old.resolve("configured_workers", &context)
+                .unwrap()
+                .unwrap(),
+            "2"
+        );
+        assert_eq!(
+            new.resolve("configured_workers", &context)
+                .unwrap()
+                .unwrap(),
+            "7"
+        );
+        assert_eq!(evaluations.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn variable_provider_conflicts_include_module_name() {
+        let mut registry = Registry::new();
+        for name in ["first_provider", "second_provider"] {
+            registry
+                .register(Arc::new(VariableProvider {
+                    name,
+                    registrations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                    evaluations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                }))
+                .unwrap();
+        }
+        let error = registry
+            .validate_with_variables(&Config::default())
+            .unwrap_err();
+        assert!(error.contains("second_provider"), "{error}");
+        assert!(error.contains("configured_workers"), "{error}");
+    }
+
+    #[test]
+    fn logging_module_checks_all_registered_providers_before_opening() {
+        let mut registry = Registry::new();
+        registry
+            .register(Arc::new(crate::logging::LoggingModule))
+            .unwrap();
+        let mut config = Config::default();
+        config.logging.format = "{configured_workers} [{level}] {message}".into();
+        config.validate().unwrap(); // Syntax only; registration is the module plan's job.
+        assert!(
+            registry
+                .validate_with_variables(&config)
+                .unwrap_err()
+                .contains("configured_workers")
+        );
+        registry
+            .register(Arc::new(VariableProvider {
+                name: "provider",
+                registrations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                evaluations: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }))
+            .unwrap();
+        let variables = registry.validate_with_variables(&config).unwrap();
+        assert!(variables.contains("configured_workers"));
+        assert!(variables.contains("timestamp"));
+        assert!(variables.is_readonly("pid"));
+        crate::logging::LoggingModule::prepare(&config.logging, variables).unwrap();
+    }
 
     struct Named(&'static str);
     impl Module for Named {

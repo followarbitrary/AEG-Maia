@@ -81,6 +81,8 @@ pub(super) fn run(
         slot,
         generation,
         config: Arc::from(config),
+        // Reuse the master-prepared snapshot; never register getters again after fork.
+        variables: logger.variables().clone(),
         logger,
         events: Arc::new(EventBus::new()),
         pool,

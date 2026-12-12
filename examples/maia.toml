@@ -37,11 +37,35 @@ shared_bytes = 1048576
 # application levels in one file, list that file separately for every desired level.
 # console writes stderr (CLI check/help output still writes stdout).
 [logging]
+# Default directory: OS temporary directory / maia (std::env::temp_dir().join("maia"),
+# e.g. /tmp/maia on Linux). It is not relative to this configuration file.
+# Optional override; a relative directory is based on the process startup CWD:
+# directory = "logs"
 # Default: UTC ISO-8601 timestamp including milliseconds, uppercase padded level.
 format = "{timestamp} [{level:<5}] [{target}] {message}"
 # Other fields: {unix_ms}, {pid} (current process on every call), {role},
 # {generation}, {slot}; unavailable generation/slot render "-" (e.g. master).
 # WorkerContext.logger automatically carries the worker generation/slot snapshot.
+# The binary explicitly registers logging::LoggingModule before the Echo modules.
+# Every module registers variable getters in register_variables(config, builder);
+# only after ALL modules register does ModuleRegistry validate template names.
+# Names are ASCII identifiers [A-Za-z_][A-Za-z0-9_]*, 1..64 bytes. Built-ins
+# timestamp/unix_ms/level/pid/role/generation/slot/target/message are read-only.
+# Unknown (unregistered) variables are configuration errors, never implicit "-".
+# Echo registers one global {listener} getter shared by both Echo instances. Its
+# closure captures no business state: at runtime it reads typed EchoLogContext data.
+# Only enabled Debug/Warn connection-admission logs construct that data and pass
+# Scope::new().with_data(&context) to *_with_context(target, message, &scope).
+# Scope borrows the runtime data; the registry stores only Send + Sync getters,
+# never request values. Registered variables with no runtime data render "-":
+# startup/master Info records have no listener. No per-request or per-tick logs.
+# Example for echo: format = "{level} [{target}] {message} listener={listener}"
+# Legacy with_fields/*_with_fields APIs also require each variable to be registered;
+# they cannot override read-only built-ins. Values are escaped and records bounded.
+# This Echo protocol is NOT HTTP and does not register or invent HTTP metadata.
+# An HTTP provider must first register http_host/request_id/uri/request_url getters
+# and supply its real runtime typed data/Scope. Only THEN is this template valid:
+# format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}"
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
 # Example: format = "{{maia}} {unix_ms} {role} {pid:>8} g={generation} s={slot} [{target}] {message}"
 
@@ -54,14 +78,19 @@ error = ["console"]
 # Any level may tee, e.g. info = ["console", "file:logs/app.log"].
 # Separate routing example: warn = ["file:logs/warn.log"], error = [].
 # [] mutes a level; "null", "/dev/null", and "dev/null" all discard without opening a file.
-# File paths are relative to startup CURRENT WORKING DIRECTORY, not this TOML.
-# Create parent directories yourself BEFORE run/reload; directories are never auto-created.
+# Relative file paths resolve beneath logging.directory; with the default directory,
+# "file:logs/app.log" goes to <OS temp>/maia/logs/app.log. An absolute file path
+# takes precedence and is unchanged by directory (e.g. "file:/var/log/maia/app.log").
+# run/reload recursively create missing parent directories for FILE outputs only.
+# console/null/empty routes do not create logging.directory; no pre-creation is needed.
 # Files open in append mode; no automatic rotation, flushing thread, or async queue.
 # A reload opens/validates candidate outputs before promotion; an open failure
 # keeps the active workers and logger. On success master/new workers use the new
 # format/routes, while old long-lived connections drain with their old logger.
-# check validates only template/sink syntax: it never opens or creates log files,
-# and cannot predict runtime permission errors or a missing parent directory.
+# check validates template/sink syntax AND registered variables without opening
+# or creating log files/directories. Config::validate checks syntax; ModuleRegistry
+# checks names after registration. Neither can predict runtime permission errors
+# or a parent that is a file.
 
 # Binary-only demonstration protocol: send a newline-terminated request, e.g.
 # `printf 'ping\n' | nc 127.0.0.1 8080`. Replies include generation, slot, pid,

@@ -1,9 +1,12 @@
 //! Command-line entry point and a deliberately small, nonblocking demo module.
 use aeg_maia::config::Config;
+use aeg_maia::logging::{self, Level};
 use aeg_maia::memory::RegionSpec;
 use aeg_maia::module::{Module, Registry, WorkerContext};
 use aeg_maia::net::{AcceptedConnection, ListenerSpec};
+use aeg_maia::variables::{self, Scope};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -117,6 +120,8 @@ fn set_action(action: &mut Option<Action>, value: Action) -> Result<(), String> 
 
 fn registry() -> Result<Registry, String> {
     let mut registry = Registry::new();
+    // Logging is an explicit module and consumes the common variable registry.
+    registry.register(Arc::new(logging::LoggingModule))?;
     // No worker resources or threads exist in the master. start initializes state after fork.
     registry.register(Arc::new(Echo::new("echo")))?;
     // Another instance demonstrates callback routing, not a second core protocol.
@@ -239,6 +244,12 @@ struct Echo {
     // This ordinary mutex and all connection state are process-private, never mapped.
     state: Mutex<Option<EchoState>>,
 }
+// Runtime-only typed data. The registered getter borrows this call's listener;
+// neither configuration nor the registry captures connection/module state.
+struct EchoLogContext {
+    listener: String,
+}
+
 struct EchoState {
     settings: EchoSettings,
     connections: Vec<Connection>,
@@ -267,6 +278,21 @@ impl Module for Echo {
     }
     fn validate(&self, value: Option<&toml::Value>) -> Result<(), String> {
         EchoSettings::parse(value).map(|_| ())
+    }
+    fn register_variables(
+        &self,
+        _config: &Config,
+        builder: &mut variables::RegistryBuilder,
+    ) -> Result<(), String> {
+        // The two Echo instances share a typed provider, not duplicate global keys.
+        if self.name == "echo" {
+            builder.register("listener", |ctx| {
+                Ok(ctx
+                    .get::<EchoLogContext>()
+                    .map(|data| Cow::Borrowed(data.listener.as_str())))
+            })?;
+        }
+        Ok(())
     }
     fn listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
         let settings = EchoSettings::parse(config.modules.get(self.name))?;
@@ -338,15 +364,25 @@ impl Module for Echo {
         // Logging is best-effort and always outside the module state lock. Only
         // connection admission is logged, never each request or event-loop tick.
         if admitted {
-            let _ = ctx.logger.debug(
-                self.name(),
-                format_args!("connection accepted listener={listener}"),
-            );
-        } else {
+            if ctx.logger.enabled(Level::Debug) {
+                let context = EchoLogContext {
+                    listener: listener.to_owned(),
+                };
+                let _ = ctx.logger.debug_with_context(
+                    self.name(),
+                    format_args!("connection accepted listener={listener}"),
+                    &Scope::new().with_data(&context),
+                );
+            }
+        } else if ctx.logger.enabled(Level::Warn) {
             // Dropping this accepted connection leaves the worker healthy.
-            let _ = ctx.logger.warn(
+            let context = EchoLogContext {
+                listener: listener.to_owned(),
+            };
+            let _ = ctx.logger.warn_with_context(
                 self.name(),
                 format_args!("connection rejected: capacity reached listener={listener}"),
+                &Scope::new().with_data(&context),
             );
         }
         Ok(())
@@ -555,6 +591,80 @@ mod tests {
             // Pure metadata never starts a worker or initializes private state.
             assert!(module.state.lock().unwrap().is_none());
         }
+    }
+    #[test]
+    fn echo_variable_definition_is_shared_once_and_reads_runtime_data_each_time() {
+        let config = Config::default();
+        let primary = Echo::new("echo");
+        let secondary = Echo::new("echo_secondary");
+        let mut builder = variables::RegistryBuilder::new();
+        primary.register_variables(&config, &mut builder).unwrap();
+        secondary.register_variables(&config, &mut builder).unwrap();
+        let variables = builder.build();
+        assert_eq!(variables.names().collect::<Vec<_>>(), ["listener"]);
+        assert!(primary.state.lock().unwrap().is_none());
+        assert!(secondary.state.lock().unwrap().is_none());
+        assert!(
+            variables
+                .resolve("listener", &Scope::new())
+                .unwrap()
+                .is_none()
+        );
+
+        // Only runtime operations construct data. Both instances use this same
+        // typed provider; a later call cannot reuse a cached listener value.
+        let mut context = EchoLogContext {
+            listener: "tcp-0".to_owned(),
+        };
+        assert_eq!(
+            variables
+                .resolve("listener", &Scope::new().with_data(&context))
+                .unwrap()
+                .as_deref(),
+            Some("tcp-0"),
+        );
+        context.listener = "tcp-1".to_owned();
+        assert_eq!(
+            variables
+                .resolve("listener", &Scope::new().with_data(&context))
+                .unwrap()
+                .as_deref(),
+            Some("tcp-1"),
+        );
+        assert!(
+            variables
+                .resolve("listener", &Scope::new())
+                .unwrap()
+                .is_none()
+        );
+    }
+    #[test]
+    fn binary_explicitly_registers_logging_and_only_real_echo_variables() {
+        let registry = registry().unwrap();
+        assert_eq!(
+            registry
+                .modules()
+                .iter()
+                .map(|module| module.name())
+                .collect::<Vec<_>>(),
+            ["logging", "echo", "echo_secondary"],
+        );
+        let mut config = Config::default();
+        config.logging.format = "{level} {message} listener={listener}".into();
+        config.validate().unwrap();
+        let variables = registry.variable_plan(&config).unwrap();
+        assert!(variables.contains("listener"));
+        assert!(variables.contains("message"));
+        for name in ["http_host", "request_id", "uri", "request_url"] {
+            assert!(!variables.contains(name), "Echo must not invent {name}");
+        }
+        config.logging.format = "{http_host}".into();
+        // Config only checks grammar. Unknown names are rejected once every
+        // provider had an opportunity to register, even though Logging is first.
+        config.validate().unwrap();
+        let error = registry.validate(&config).unwrap_err();
+        assert!(error.contains("unknown variable"), "{error}");
+        assert!(error.contains("http_host"), "{error}");
     }
     #[test]
     fn echo_configuration_is_strict_and_bounded() {

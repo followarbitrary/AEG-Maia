@@ -55,6 +55,15 @@ impl ManagedChild {
         args: &[&str],
         nofile: Option<libc::rlim_t>,
     ) -> Self {
+        Self::spawn_configured(directory, name, args, nofile, &[])
+    }
+    fn spawn_configured(
+        directory: &Path,
+        name: &str,
+        args: &[&str],
+        nofile: Option<libc::rlim_t>,
+        environment: &[(&str, &Path)],
+    ) -> Self {
         SUBREAPER.call_once(|| {
             // SAFETY: prctl changes only this test process's orphan reaping policy.
             assert_eq!(
@@ -82,6 +91,9 @@ impl ManagedChild {
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(output))
             .process_group(0);
+        for (name, value) in environment {
+            command.env(name, value);
+        }
         if let Some(nofile) = nofile {
             // SAFETY: the post-fork callback only invokes the async-signal-safe
             // setrlimit syscall wrapper before std immediately execs the binary.
@@ -290,7 +302,12 @@ impl Runtime {
                 .master
                 .logs()
                 .lines()
-                .any(|line| line.ends_with(&active))
+                .filter_map(|line| line.split_once(&active))
+                .any(|(_, tail)| {
+                    tail.as_bytes()
+                        .first()
+                        .is_none_or(|byte| !byte.is_ascii_digit())
+                })
             {
                 return None;
             }
@@ -1306,10 +1323,26 @@ fn forty_eight_workers_start_under_a_1024_descriptor_limit() {
 // All five routes are exact matches, not a severity threshold. JSON strings and
 // string arrays are also TOML-compatible here and keep the test fixtures readable.
 fn logging_config(format: &str, outputs: [&[&str]; 5]) -> String {
-    let mut text = format!(
-        "\n[logging]\nformat = {}\n[logging.outputs]\n",
+    // Existing fixtures intentionally keep log files in their private startup CWD.
+    logging_config_with_directory(Some("."), format, outputs)
+}
+
+fn logging_config_with_directory(
+    directory: Option<&str>,
+    format: &str,
+    outputs: [&[&str]; 5],
+) -> String {
+    let mut text = "\n[logging]\n".to_owned();
+    if let Some(directory) = directory {
+        text.push_str(&format!(
+            "directory = {}\n",
+            serde_json::to_string(directory).unwrap(),
+        ));
+    }
+    text.push_str(&format!(
+        "format = {}\n[logging.outputs]\n",
         serde_json::to_string(format).unwrap(),
-    );
+    ));
     for (level, sinks) in ["trace", "debug", "info", "warn", "error"]
         .into_iter()
         .zip(outputs)
@@ -1320,6 +1353,133 @@ fn logging_config(format: &str, outputs: [&[&str]; 5]) -> String {
         ));
     }
     text
+}
+
+// Set only the executed child's OS-temp environment, never the parallel test process.
+// Keep the config under a different directory so relative logging.directory is
+// proven to resolve against startup CWD, rather than the TOML's parent.
+fn logging_runtime_with_os_temp(label: &str, routes: &str, os_temp: &Path) -> Runtime {
+    let directory = TempDirectory::new(label);
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    fs::create_dir(directory.0.join("config")).unwrap();
+    fs::write(
+        directory.0.join("config/maia.toml"),
+        config(address, 1) + routes,
+    )
+    .unwrap();
+    drop(reservation);
+    let master = ManagedChild::spawn_configured(
+        &directory.0,
+        "master",
+        &["run", "-c", "config/maia.toml"],
+        None,
+        &[("TMPDIR", os_temp), ("TMP", os_temp), ("TEMP", os_temp)],
+    );
+    let mut runtime = Runtime {
+        master,
+        directory,
+        address,
+    };
+    runtime.wait_response_generation(1);
+    runtime
+}
+
+#[test]
+fn logging_default_directory_uses_child_os_temp_and_creates_nested_parents() {
+    let private_temp = TempDirectory::new("logging-default-os-temp");
+    let os_temp = private_temp.0.join("system-temp");
+    fs::create_dir(&os_temp).unwrap();
+    let path = os_temp.join("maia/nested/startup/app.log");
+    assert!(!os_temp.join("maia").exists());
+    let routes = logging_config_with_directory(
+        None,
+        "{level}|{role}|{message}",
+        [&[], &[], &["file:nested/startup/app.log"], &[], &[]],
+    );
+    assert!(!routes.contains("directory ="));
+    let mut runtime = logging_runtime_with_os_temp("logging-default-directory", &routes, &os_temp);
+    let logs = runtime.wait_file_log(path.to_str().unwrap(), "master: active generation=1");
+    assert!(logs.contains("INFO|worker|module started"));
+    assert!(path.parent().unwrap().is_dir());
+    assert!(!runtime.directory.0.join("nested").exists());
+    assert!(!runtime.directory.0.join("maia").exists());
+    assert!(!runtime.directory.0.join("config/nested").exists());
+    runtime.stop();
+    assert!(
+        runtime
+            .file_logs(path.to_str().unwrap())
+            .contains("module stopped")
+    );
+    assert!(runtime.master.logs().is_empty());
+}
+
+#[test]
+fn logging_explicit_directory_overrides_os_temp_and_is_relative_to_startup_cwd() {
+    let private_temp = TempDirectory::new("logging-explicit-os-temp");
+    let os_temp = private_temp.0.join("system-temp");
+    fs::create_dir(&os_temp).unwrap();
+    let routes = logging_config_with_directory(
+        Some("configured/logs"),
+        "{level}|{role}|{message}",
+        [&[], &[], &["file:nested/app.log"], &[], &[]],
+    );
+    let mut runtime = logging_runtime_with_os_temp("logging-explicit-directory", &routes, &os_temp);
+    runtime.wait_file_log(
+        "configured/logs/nested/app.log",
+        "master: active generation=1",
+    );
+    assert!(runtime.directory.0.join("configured/logs/nested").is_dir());
+    assert!(!runtime.directory.0.join("config/configured").exists());
+    assert!(!runtime.directory.0.join("nested").exists());
+    assert!(!os_temp.join("maia").exists());
+    runtime.stop();
+    assert!(runtime.master.logs().is_empty());
+}
+
+#[test]
+fn logging_absolute_file_ignores_directory_and_creates_its_own_parents() {
+    let private_temp = TempDirectory::new("logging-absolute-os-temp");
+    let os_temp = private_temp.0.join("system-temp");
+    fs::create_dir(&os_temp).unwrap();
+    let path = private_temp.0.join("absolute/nested/app.log");
+    assert!(path.is_absolute());
+    assert!(!path.parent().unwrap().exists());
+    let sink = format!("file:{}", path.display());
+    let routes = logging_config_with_directory(
+        Some("unused/logging/directory"),
+        "{level}|{role}|{message}",
+        [&[], &[], &[sink.as_str()], &[], &[]],
+    );
+    let mut runtime = logging_runtime_with_os_temp("logging-absolute-file", &routes, &os_temp);
+    runtime.wait_file_log(path.to_str().unwrap(), "master: active generation=1");
+    assert!(path.parent().unwrap().is_dir());
+    assert!(!runtime.directory.0.join("unused").exists());
+    assert!(!os_temp.join("maia").exists());
+    runtime.stop();
+    assert!(runtime.master.logs().is_empty());
+}
+
+#[test]
+fn logging_console_does_not_create_configured_directory() {
+    let routes = logging_config_with_directory(
+        Some("unused/console/nested"),
+        "{level}|{role}|{message}",
+        [&[], &[], &["console"], &["console"], &["console"]],
+    );
+    let mut runtime = Runtime::start_logged("logging-console-directory", 1, |text| text + &routes);
+    runtime.wait_log("master: active generation=1");
+    assert!(!runtime.directory.0.join("unused").exists());
+    runtime.stop();
+    let stderr = fs::read_to_string(&runtime.master.log).unwrap();
+    assert!(stderr.contains("INFO|worker|module started"));
+    assert!(stderr.contains("INFO|worker|module stopped"));
+    assert!(
+        fs::read_to_string(&runtime.master.stdout)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!runtime.directory.0.join("unused").exists());
 }
 
 #[test]
@@ -1505,35 +1665,162 @@ fn logging_appends_and_keeps_multiworker_records_on_complete_lines() {
 }
 
 #[test]
+fn logging_http_template_without_provider_is_rejected_before_creating_outputs() {
+    // Registration-omission regression: Echo is not an HTTP provider. Do not make
+    // this pass by installing fake HTTP getters in Logging or the demo binary.
+    const FORMAT: &str = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}";
+    let directory = TempDirectory::new("logging-http-provider-missing");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    let routes = logging_config_with_directory(
+        Some("not-created/logging"),
+        FORMAT,
+        [&[], &[], &["file:nested/app.log"], &[], &[]],
+    );
+    fs::write(directory.0.join("maia.toml"), config(address, 1) + &routes).unwrap();
+    for action in ["check", "run"] {
+        let mut child = ManagedChild::spawn(&directory.0, action, &[action, "-c", "maia.toml"]);
+        assert!(
+            !child.wait().success(),
+            "{action} accepted absent HTTP provider"
+        );
+        let error = fs::read_to_string(&child.log).unwrap();
+        assert!(fs::read_to_string(&child.stdout).unwrap().is_empty());
+        assert!(
+            error.to_ascii_lowercase().contains("unknown variable"),
+            "{error}"
+        );
+        assert!(error.contains("http_host"), "{error}");
+        assert!(!directory.0.join("not-created").exists());
+        assert!(!directory.0.join("aeg-maia.pid").exists());
+    }
+}
+
+#[test]
+fn logging_registered_listener_is_dynamic_and_missing_runtime_data_renders_dash() {
+    const FORMAT: &str = "{level}|{role}|{target}|{message}|listener={listener}";
+    let routes = logging_config(
+        FORMAT,
+        [
+            &[],
+            &["file:fields.log"],
+            &["file:fields.log"],
+            &["file:fields.log"],
+            &[],
+        ],
+    );
+    let mut runtime = Runtime::start_logged("logging-module-fields", 1, |text| {
+        text.replace("max_connections = 128", "max_connections = 1") + &routes
+    });
+    runtime.wait_file_log("fields.log", "master: active generation=1|listener=-");
+    let (mut held, reply) = runtime.wait_response_generation(1);
+    assert_eq!(reply.listener, "tcp-0");
+    runtime.wait_file_log(
+        "fields.log",
+        "DEBUG|worker|echo|connection accepted listener=tcp-0|listener=tcp-0",
+    );
+    assert!(
+        Client::connect(runtime.address)
+            .unwrap()
+            .request("overflow")
+            .is_err()
+    );
+    let logs = runtime.wait_file_log(
+        "fields.log",
+        "WARN|worker|echo|connection rejected: capacity reached listener=tcp-0|listener=tcp-0",
+    );
+    assert!(logs.contains("INFO|worker|echo|module started|listener=-"));
+    assert!(
+        logs.lines()
+            .filter(|line| line.starts_with("INFO|"))
+            .all(|line| { line.contains("|listener=-") })
+    );
+    assert_eq!(
+        held.request("business payload is not a log record")
+            .unwrap()
+            .pid,
+        reply.pid
+    );
+    assert!(
+        !runtime
+            .file_logs("fields.log")
+            .contains("business payload is not a log record")
+    );
+    drop(held);
+    runtime.stop();
+    assert!(runtime.master.logs().is_empty());
+}
+
+#[test]
 fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapshot() {
-    const OLD: &str = "OLD|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
-    const NEW: &str = "NEW|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}";
-    let old_routes = logging_config(OLD, [&[], &[], &["file:old.log"], &["file:old.log"], &[]]);
-    let new_routes = logging_config(NEW, [&[], &[], &["file:new.log"], &["file:new.log"], &[]]);
+    const OLD: &str =
+        "OLD|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}|listener={listener}";
+    const NEW: &str =
+        "NEW|{level}|{pid}|{role}|{generation}|{slot}|{target}|{message}|listener={listener}";
+    let old_routes = logging_config(
+        OLD,
+        [
+            &[],
+            &["file:old.log"],
+            &["file:old.log"],
+            &["file:old.log"],
+            &[],
+        ],
+    );
+    let new_routes = logging_config(
+        NEW,
+        [
+            &[],
+            &["file:created-on-reload/nested/new.log"],
+            &["file:created-on-reload/nested/new.log"],
+            &["file:created-on-reload/nested/new.log"],
+            &[],
+        ],
+    );
     let mut runtime = Runtime::start_logged("logging-reload", 1, |text| text + &old_routes);
     runtime.wait_file_log("old.log", "master: active generation=1");
     let (mut old_client, old) = runtime.wait_response_generation(1);
-    runtime.write_text(config(runtime.address, 1) + &new_routes);
-    runtime.signal("reload");
-    runtime.wait_file_log("new.log", "master: active generation=2");
-    let (mut current_client, current) = runtime.wait_response_generation(2);
-    assert_ne!(current.pid, old.pid);
+    assert_eq!(old.listener, "tcp-0");
     runtime.wait_file_log(
         "old.log",
         &format!(
-            "OLD|INFO|{}|worker|1|{}|echo|module quiescing",
+            "OLD|DEBUG|{}|worker|1|{}|echo|connection accepted listener=tcp-0|listener=tcp-0",
+            old.pid, old.slot
+        ),
+    );
+    runtime.write_text(config(runtime.address, 1) + &new_routes);
+    assert!(!runtime.directory.0.join("created-on-reload").exists());
+    runtime.signal("reload");
+    runtime.wait_file_log(
+        "created-on-reload/nested/new.log",
+        "master: active generation=2",
+    );
+    let (mut current_client, current) = runtime.wait_response_generation(2);
+    assert_ne!(current.pid, old.pid);
+    runtime.wait_file_log(
+        "created-on-reload/nested/new.log",
+        &format!(
+            "NEW|DEBUG|{}|worker|2|{}|echo|connection accepted listener=tcp-0|listener=tcp-0",
+            current.pid, current.slot
+        ),
+    );
+    runtime.wait_file_log(
+        "old.log",
+        &format!(
+            "OLD|INFO|{}|worker|1|{}|echo|module quiescing|listener=-",
             old.pid, old.slot
         ),
     );
     runtime.wait_file_log(
-        "new.log",
+        "created-on-reload/nested/new.log",
         &format!(
-            "NEW|INFO|{}|worker|2|{}|echo|module started",
+            "NEW|INFO|{}|worker|2|{}|echo|module started|listener=-",
             current.pid, current.slot
         ),
     );
     let old_path = fs::canonicalize(runtime.directory.0.join("old.log")).unwrap();
-    let new_path = fs::canonicalize(runtime.directory.0.join("new.log")).unwrap();
+    let new_path =
+        fs::canonicalize(runtime.directory.0.join("created-on-reload/nested/new.log")).unwrap();
     let current_fds = logging_open_paths(current.pid);
     assert!(current_fds.contains(&new_path));
     assert!(
@@ -1553,35 +1840,46 @@ fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapsho
     let active = format!("NEW|INFO|{}|master|", runtime.master.id());
     assert!(
         runtime
-            .file_logs("new.log")
+            .file_logs("created-on-reload/nested/new.log")
             .lines()
-            .any(|line| line.starts_with(&active) && line.ends_with("master: active generation=2"))
+            .any(|line| {
+                line.starts_with(&active)
+                    && line.contains("|master: active generation=2|listener=-")
+            })
     );
     assert!(
         !runtime
             .file_logs("old.log")
             .contains("master: active generation=2")
     );
-    // An absent parent rejects preparation without replacing the live logger.
+    // A regular-file parent still rejects preparation without replacing the live logger.
+    fs::write(runtime.directory.0.join("blocked"), "not a directory").unwrap();
     let invalid = logging_config(
         "BROKEN|{message}",
         [
             &[],
             &[],
-            &["file:absent/never.log"],
-            &["file:absent/never.log"],
+            &["file:blocked/app.log"],
+            &["file:blocked/app.log"],
             &[],
         ],
     );
     runtime.write_text(config(runtime.address, 1) + &invalid);
     runtime.signal("reload");
-    let rejected = runtime.wait_file_log("new.log", "master: reload rejected:");
+    let rejected = runtime.wait_file_log(
+        "created-on-reload/nested/new.log",
+        "master: reload rejected:",
+    );
     assert!(
         rejected
             .lines()
             .any(|line| line.starts_with("NEW|WARN|") && line.contains("master: reload rejected:"))
     );
-    assert!(!runtime.directory.0.join("absent").exists());
+    assert_eq!(
+        fs::read_to_string(runtime.directory.0.join("blocked")).unwrap(),
+        "not a directory"
+    );
+    assert!(!runtime.directory.0.join("blocked/app.log").exists());
     let (probe, retained) = runtime.wait_response_generation(2);
     assert_eq!(retained.pid, current.pid);
     drop(probe);
@@ -1600,20 +1898,24 @@ fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapsho
         old.pid
     );
     assert!(!runtime.file_logs("old.log").contains("BROKEN|"));
-    assert!(!runtime.file_logs("new.log").contains("BROKEN|"));
+    assert!(
+        !runtime
+            .file_logs("created-on-reload/nested/new.log")
+            .contains("BROKEN|")
+    );
     drop(old_client);
     runtime.wait_file_log(
         "old.log",
         &format!(
-            "OLD|INFO|{}|worker|1|{}|echo|module stopped",
+            "OLD|INFO|{}|worker|1|{}|echo|module stopped|listener=-",
             old.pid, old.slot
         ),
     );
     runtime.signal("stop");
     runtime.wait_file_log(
-        "new.log",
+        "created-on-reload/nested/new.log",
         &format!(
-            "NEW|INFO|{}|worker|2|{}|echo|module quiescing",
+            "NEW|INFO|{}|worker|2|{}|echo|module quiescing|listener=-",
             current.pid, current.slot
         ),
     );
@@ -1627,9 +1929,9 @@ fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapsho
     drop(current_client);
     assert!(runtime.master.wait().success(), "{}", runtime.master.logs());
     runtime.wait_file_log(
-        "new.log",
+        "created-on-reload/nested/new.log",
         &format!(
-            "NEW|INFO|{}|worker|2|{}|echo|module stopped",
+            "NEW|INFO|{}|worker|2|{}|echo|module stopped|listener=-",
             current.pid, current.slot
         ),
     );
@@ -1641,7 +1943,7 @@ fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapsho
     );
     assert!(
         runtime
-            .file_logs("new.log")
+            .file_logs("created-on-reload/nested/new.log")
             .lines()
             .all(|line| line.starts_with("NEW|"))
     );
@@ -1653,48 +1955,64 @@ fn logging_check_validates_templates_and_sinks_without_creating_outputs() {
     let directory = TempDirectory::new("logging-check");
     let address: SocketAddr = "127.0.0.1:18080".parse().unwrap();
     let path = directory.0.join("maia.toml");
-    let valid = logging_config(
-        "{{ok}} {level:<5} {message}",
-        [
-            &["null"],
-            &["/dev/null"],
-            &["console", "file:created.log", "file:missing/child.log"],
-            &["dev/null"],
-            &[],
-        ],
-    );
-    fs::write(&path, config(address, 1) + &valid).unwrap();
+    let os_temp = directory.0.join("system-temp");
     let check = || {
         Command::new(BIN)
             .arg("check")
             .current_dir(&directory.0)
+            .env("TMPDIR", &os_temp)
+            .env("TMP", &os_temp)
+            .env("TEMP", &os_temp)
             .output()
             .unwrap()
     };
-    let output = check();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        "ok",
-        "check command output is not a runtime log"
-    );
-    assert!(output.stderr.is_empty());
-    assert!(!directory.0.join("created.log").exists());
-    assert!(!directory.0.join("missing").exists());
-    assert!(!directory.0.join("dev").exists());
-    assert!(!directory.0.join("aeg-maia.pid").exists());
+    for configured_directory in [Some("not-created/logging"), None] {
+        let valid = logging_config_with_directory(
+            configured_directory,
+            "{{ok}} {timestamp} {level:<5} {pid} {role} {generation} {slot} {target} {message} listener={listener}",
+            [
+                &["null"],
+                &["/dev/null"],
+                &["console", "file:created.log", "file:missing/child.log"],
+                &["dev/null"],
+                &[],
+            ],
+        );
+        fs::write(&path, config(address, 1) + &valid).unwrap();
+        let output = check();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "ok",
+            "check command output is not a runtime log"
+        );
+        assert!(output.stderr.is_empty());
+        assert!(!directory.0.join("created.log").exists());
+        assert!(!directory.0.join("missing").exists());
+        assert!(!directory.0.join("not-created").exists());
+        assert!(
+            !os_temp.exists(),
+            "check created the default OS-temp log directory"
+        );
+        assert!(!directory.0.join("dev").exists());
+        assert!(!directory.0.join("aeg-maia.pid").exists());
+    }
     for (format, sink) in [
-        ("{unknown}", "console"),
+        ("{bad-name}", "console"),
         ("{message", "console"),
         ("{level:05}", "console"),
         ("{message}", "syslog"),
         ("{message}", "file:"),
     ] {
-        let invalid = logging_config(format, [&[], &[], &[sink], &[], &[]]);
+        let invalid = logging_config_with_directory(
+            Some("not-created/logging"),
+            format,
+            [&[], &[], &[sink], &[], &[]],
+        );
         fs::write(&path, config(address, 1) + &invalid).unwrap();
         let output = check();
         assert!(
@@ -1709,15 +2027,134 @@ fn logging_check_validates_templates_and_sinks_without_creating_outputs() {
     }
     assert!(!directory.0.join("created.log").exists());
     assert!(!directory.0.join("missing").exists());
+    assert!(!directory.0.join("not-created").exists());
+    assert!(!os_temp.exists());
+}
+
+#[test]
+fn logging_unknown_variable_check_rejects_typos_without_creating_directories() {
+    let directory = TempDirectory::new("logging-unknown-variable-check");
+    let address: SocketAddr = "127.0.0.1:18080".parse().unwrap();
+    let os_temp = directory.0.join("system-temp");
+    for unknown in ["listner", "unregistered_variable"] {
+        for configured_directory in [Some("not-created/logging"), None] {
+            let routes = logging_config_with_directory(
+                configured_directory,
+                &format!("{{level}} {{message}} {{listener}} {{{unknown}}}"),
+                [&[], &[], &["file:nested/app.log"], &[], &[]],
+            );
+            fs::write(directory.0.join("maia.toml"), config(address, 1) + &routes).unwrap();
+            let output = Command::new(BIN)
+                .arg("check")
+                .current_dir(&directory.0)
+                .env("TMPDIR", &os_temp)
+                .env("TMP", &os_temp)
+                .env("TEMP", &os_temp)
+                .output()
+                .unwrap();
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !output.status.success(),
+                "accepted unknown variable {unknown}"
+            );
+            assert!(output.stdout.is_empty());
+            assert!(
+                error.to_ascii_lowercase().contains("unknown variable"),
+                "{error}"
+            );
+            assert!(error.contains(unknown), "{error}");
+            assert!(!directory.0.join("not-created").exists());
+            assert!(!os_temp.exists());
+            assert!(!directory.0.join("nested").exists());
+            assert!(!directory.0.join("aeg-maia.pid").exists());
+        }
+    }
+}
+
+#[test]
+fn logging_unknown_variable_sighup_preserves_active_generation_and_registry() {
+    const ACTIVE: &str =
+        "ACTIVE|{level}|{role}|{generation}|{target}|{message}|listener={listener}";
+    let active_routes = logging_config(
+        ACTIVE,
+        [
+            &[],
+            &["file:active.log"],
+            &["file:active.log"],
+            &["file:active.log"],
+            &[],
+        ],
+    );
+    let mut runtime =
+        Runtime::start_logged("logging-variable-rollback", 1, |text| text + &active_routes);
+    runtime.wait_file_log("active.log", "master: active generation=1|listener=-");
+    let (mut held, original) = runtime.wait_response_generation(1);
+    let active_path = fs::canonicalize(runtime.directory.0.join("active.log")).unwrap();
+    let original_children = runtime.children();
+    let invalid = logging_config_with_directory(
+        Some("not-created/candidate"),
+        "CANDIDATE|{message}|listener={listener}|{listner}",
+        [
+            &[],
+            &[],
+            &["file:nested/app.log"],
+            &["file:nested/app.log"],
+            &[],
+        ],
+    );
+    runtime.write_text(config(runtime.address, 1) + &invalid);
+    // CLI sends SIGHUP only, so an asynchronous validation rejection is expected.
+    runtime.signal("reload");
+    let rejected = runtime.wait_file_log("active.log", "master: reload rejected:");
+    let rejection = rejected
+        .lines()
+        .find(|line| line.contains("master: reload rejected:"))
+        .unwrap();
+    assert!(rejection.starts_with("ACTIVE|WARN|master|"), "{rejection}");
+    assert!(
+        rejection.to_ascii_lowercase().contains("unknown variable"),
+        "{rejection}"
+    );
+    assert!(rejection.contains("listner"), "{rejection}");
+    assert!(rejection.contains("|listener=-"), "{rejection}");
+    assert!(!runtime.directory.0.join("not-created").exists());
+    runtime.wait_children(original_children);
+    assert!(logging_open_paths(runtime.master.id()).contains(&active_path));
+    assert!(logging_open_paths(original.pid).contains(&active_path));
+    assert_eq!(
+        held.request("held stream after unknown variable rejection")
+            .unwrap()
+            .pid,
+        original.pid
+    );
+    let (fresh, reply) = runtime.wait_response_generation(1);
+    assert_eq!(reply.pid, original.pid);
+    assert_eq!(reply.listener, "tcp-0");
+    drop(fresh);
+    let active = runtime.file_logs("active.log");
+    assert!(
+        active.contains(
+            "ACTIVE|DEBUG|worker|1|echo|connection accepted listener=tcp-0|listener=tcp-0"
+        )
+    );
+    assert!(!active.contains("master: spawned generation=2"));
+    assert!(!active.contains("module quiescing"));
+    assert!(!active.contains("CANDIDATE|"));
+    drop(held);
+    runtime.stop();
+    assert!(!runtime.directory.0.join("not-created").exists());
+    assert!(runtime.master.logs().is_empty());
 }
 
 #[test]
 fn logging_null_aliases_and_empty_routes_are_silent_during_real_forked_runtime() {
-    let routes = logging_config(
+    let routes = logging_config_with_directory(
+        Some("unused/null/nested"),
         "{message}",
         [&["null"], &["/dev/null"], &["dev/null"], &[], &[]],
     );
     let mut runtime = Runtime::start_logged("logging-null", 1, |text| text + &routes);
+    assert!(!runtime.directory.0.join("unused").exists());
     let (mut client, original) = runtime.wait_response_generation(1);
     assert_eq!(
         client.request("silent but healthy").unwrap().pid,
@@ -1736,6 +2173,7 @@ fn logging_null_aliases_and_empty_routes_are_silent_during_real_forked_runtime()
         "dev/null is a discard alias, not a relative file path"
     );
     assert!(!runtime.directory.0.join("null").exists());
+    assert!(!runtime.directory.0.join("unused").exists());
 }
 
 // Read actual inherited descriptors, not the configuration a process is meant

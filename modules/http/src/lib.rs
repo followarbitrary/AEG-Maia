@@ -6,13 +6,14 @@
 //! No business socket or request state is created while registering this module.
 
 pub mod config;
+mod matcher;
 pub mod router;
 pub mod types;
 pub mod v1;
 pub mod v2;
 pub mod v3;
 
-pub use config::{HttpConfig, RouteConfig};
+pub use config::{HttpConfig, MatchType, RouteConfig};
 pub use router::Router;
 pub use types::{AccessLog, Handler, Header, Request, Response, Version};
 

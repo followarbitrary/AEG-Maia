@@ -9,5 +9,6 @@ description = "Versioned HTTP service module for aeg-maia"
 
 [dependencies]
 aeg-maia = { path = "../.." }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

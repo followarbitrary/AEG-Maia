@@ -17,6 +17,16 @@ const MAX_METHOD_BYTES: usize = 32;
 // fewer than 33 * (32 + 2) bytes, well below the encoder header byte budget.
 const MAX_METHODS_PER_PATH: usize = 32;
 
+/// How a configured route path is interpreted.
+#[derive(Copy, Clone, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchType {
+    #[default]
+    Exact,
+    Prefix,
+    Regex,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConfig {
@@ -50,6 +60,7 @@ impl Default for HttpConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouteConfig {
+    pub match_type: MatchType,
     pub path: String,
     pub method: String,
     pub status: u16,
@@ -60,6 +71,7 @@ pub struct RouteConfig {
 impl Default for RouteConfig {
     fn default() -> Self {
         Self {
+            match_type: MatchType::Exact,
             path: "/".into(),
             method: "GET".into(),
             status: 200,
@@ -135,23 +147,25 @@ impl HttpConfig {
             ));
         }
         let mut routes = BTreeSet::new();
-        let mut methods_per_path: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut methods_per_path: BTreeMap<(MatchType, &str), usize> = BTreeMap::new();
         for (index, route) in self.routes.iter().enumerate() {
             route
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
-            if !routes.insert((&route.method, &route.path)) {
+            if !routes.insert((route.match_type, &route.method, &route.path)) {
                 return Err(format!(
-                    "HTTP routes contains duplicate {} {}",
-                    route.method, route.path
+                    "HTTP routes contains duplicate {:?} {} {}",
+                    route.match_type, route.method, route.path
                 ));
             }
-            let methods = methods_per_path.entry(route.path.as_str()).or_default();
+            let methods = methods_per_path
+                .entry((route.match_type, route.path.as_str()))
+                .or_default();
             *methods += 1;
             if *methods > MAX_METHODS_PER_PATH {
                 return Err(format!(
-                    "HTTP route path {:?} must not contain more than {MAX_METHODS_PER_PATH} distinct methods (reserved Allow response budget)",
-                    route.path
+                    "HTTP {:?} route path {:?} must not contain more than {MAX_METHODS_PER_PATH} distinct methods (reserved Allow response budget)",
+                    route.match_type, route.path
                 ));
             }
         }
@@ -161,15 +175,7 @@ impl HttpConfig {
 
 impl RouteConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.path.starts_with('/')
-            || !self.path.is_ascii()
-            || self
-                .path
-                .bytes()
-                .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'?' || byte == b'#')
-        {
-            return Err("path must be an ASCII origin path starting with / without query, fragment, spaces or controls".into());
-        }
+        super::matcher::compile(self.match_type, &self.path)?;
         if self.method.len() > MAX_METHOD_BYTES
             || !is_token(&self.method)
             || self.method.bytes().any(|byte| byte.is_ascii_lowercase())
@@ -263,11 +269,88 @@ mod tests {
         }
         let config = parse("[[routes]]").unwrap();
         let route = &config.routes[0];
+        assert_eq!(route.match_type, MatchType::Exact);
         assert_eq!(route.path, "/");
         assert_eq!(route.method, "GET");
         assert_eq!(route.status, 200);
         assert!(route.body.is_empty());
         assert!(route.headers.is_empty());
+    }
+
+    #[test]
+    fn match_types_deserialize_and_validate_their_own_syntax() {
+        assert_eq!(MatchType::default(), MatchType::Exact);
+        for (name, expected, path) in [
+            ("exact", MatchType::Exact, "/literal/:id"),
+            ("prefix", MatchType::Prefix, "/:id/{id}/*"),
+            ("regex", MatchType::Regex, "/ab?(?:c|d)#?"),
+        ] {
+            let config = parse(&format!(
+                "[[routes]]\nmatch_type = {name:?}\npath = {path:?}"
+            ))
+            .unwrap();
+            assert_eq!(config.routes[0].match_type, expected);
+            assert_eq!(config.routes[0].path, path);
+        }
+        for value in [
+            "Exact", "PREFIX", "pattern", "PATTERN", "glob", "", "regex ",
+        ] {
+            assert!(parse(&format!("[[routes]]\nmatch_type = {value:?}")).is_err());
+        }
+        for value in ["1", "false", "[]", "{}"] {
+            assert!(parse(&format!("[[routes]]\nmatch_type = {value}")).is_err());
+        }
+        for (name, path) in [("prefix", "relative"), ("regex", "[")] {
+            let error = parse(&format!(
+                "[[routes]]\nmatch_type = {name:?}\npath = {path:?}"
+            ))
+            .unwrap_err();
+            assert!(error.contains("routes[0]"), "{error}");
+            assert!(error.to_ascii_lowercase().contains(name), "{error}");
+        }
+        for name in ["exact", "prefix"] {
+            assert!(
+                parse(&format!(
+                    "[[routes]]\nmatch_type = {name:?}\npath = '/a?b#c'"
+                ))
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn uniqueness_and_allow_budget_are_scoped_to_mode_and_path() {
+        let modes = [MatchType::Exact, MatchType::Prefix, MatchType::Regex];
+        let mut config = HttpConfig {
+            routes: modes
+                .into_iter()
+                .flat_map(|match_type| {
+                    (0..32).map(move |index| RouteConfig {
+                        match_type,
+                        path: "/shared".into(),
+                        method: format!("M{index}"),
+                        ..RouteConfig::default()
+                    })
+                })
+                .collect(),
+            ..HttpConfig::default()
+        };
+        assert!(config.validate().is_ok());
+        for mode in modes {
+            config.routes.push(RouteConfig {
+                match_type: mode,
+                path: "/shared".into(),
+                method: "EXTRA".into(),
+                ..RouteConfig::default()
+            });
+            let error = config.validate().unwrap_err();
+            assert!(error.contains("32 distinct methods"), "{error}");
+            assert!(error.contains(&format!("{mode:?}")), "{error}");
+            config.routes.pop();
+        }
+        config.routes.push(config.routes[32].clone());
+        let error = config.validate().unwrap_err();
+        assert!(error.contains("duplicate Prefix M0 /shared"), "{error}");
     }
 
     #[test]

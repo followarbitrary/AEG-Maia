@@ -208,6 +208,44 @@ body = "accepted"
     )
 }
 
+fn with_matching_routes(mut text: String) -> String {
+    // Declare weaker types first, and place longer prefixes on both sides of
+    // shorter ones, to make precedence independent of file order.
+    // Repeated (type, path) entries deliberately have other groups between them.
+    for (match_type, path, method, body) in [
+        ("regex", "/priority/.*", "GET", "regex-priority"),
+        ("regex", "/health", "POST", "not-default-exact"),
+        ("prefix", "/priority/long/", "GET", "long-prefix"),
+        ("prefix", "/priority/", "GET", "prefix-priority"),
+        ("prefix", "/priority/long/deep/", "GET", "deepest-prefix"),
+        ("exact", "/priority/fixed", "GET", "exact-priority"),
+        ("prefix", "/priority/long/", "POST", "long-prefix-post"),
+        ("prefix", "/priority/", "POST", "short-prefix-post"),
+        ("prefix", "/priority/", "DELETE", "short-prefix-delete"),
+        ("regex", "/priority/.*", "PUT", "regex-fallback"),
+        ("regex", "/ordered/[0-9]+", "GET", "first-regex"),
+        ("regex", "/ordered/.*", "DELETE", "later-regex"),
+        ("regex", "/ordered/[0-9]+", "POST", "first-regex-post"),
+        ("prefix", "/api", "GET", "api-prefix"),
+        ("prefix", "/assets/", "GET", "asset-tree"),
+        (
+            "prefix",
+            "/literal/:name/{name}/*",
+            "GET",
+            "static :name {name}",
+        ),
+        ("regex", "/reports/[0-9]+", "GET", "numeric-report"),
+        ("regex", "/branch/(red|blue)", "GET", "branch-alternative"),
+    ] {
+        let path = toml::Value::String(path.to_owned());
+        let body = toml::Value::String(body.to_owned());
+        text.push_str(&format!(
+            "\n[[modules.http.routes]]\nmatch_type = \"{match_type}\"\npath = {path}\nmethod = \"{method}\"\nbody = {body}\n"
+        ));
+    }
+    text
+}
+
 struct Runtime {
     // Drop the child before removing the configuration/log directory.
     master: ManagedChild,
@@ -469,6 +507,118 @@ fn exact_paths_return_404_and_wrong_methods_return_405_with_allow() {
         .collect::<Vec<_>>();
     assert!(allow.contains(&"GET"), "{response:?}");
     assert!(allow.contains(&"HEAD"), "{response:?}");
+    runtime.stop();
+}
+
+#[test]
+fn prefix_and_regex_routes_match_literal_prefixes_full_paths_and_head_without_interpolating_body() {
+    let mut runtime =
+        Runtime::start_configured("matching-semantics", "root", &["*"], with_matching_routes);
+    for (path, body) in [
+        ("/api", "api-prefix"),
+        ("/api?ignored=/extra", "api-prefix"),
+        ("/api/", "api-prefix"),
+        ("/api/users/alice", "api-prefix"),
+        ("/apix", "api-prefix"),
+        ("/assets/", "asset-tree"),
+        ("/assets/css/main.css", "asset-tree"),
+        ("/literal/:name/{name}/*", "static :name {name}"),
+        ("/literal/:name/{name}/*/child", "static :name {name}"),
+        ("/reports/42?ignored=yes", "numeric-report"),
+        ("/branch/red", "branch-alternative"),
+        ("/branch/blue", "branch-alternative"),
+    ] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 200, "GET {path}: {response:?}");
+        assert_eq!(response.body, body.as_bytes(), "GET {path}");
+        let mut head = runtime.connect();
+        head.send(&format!(
+            "HEAD {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ));
+        let response = head.response(true);
+        assert_eq!(response.status, 200, "HEAD {path}: {response:?}");
+        assert_eq!(response.header("content-length"), body.len().to_string());
+        assert!(response.body.is_empty());
+        // Check the wire, not only the HEAD-aware response parser.
+        head.assert_closed();
+    }
+    for path in [
+        "/ap",
+        "/API",
+        "/missing?ignored=/api",
+        "/assets",
+        "/assets-other",
+        "/literal/alice/team/file",
+        "/literal/:name/{name}/file",
+        "/reports/not-a-number",
+        "/reports/42suffix",
+        "/prefix/reports/42",
+        "/reports/42/extra",
+        "/prefix/branch/red",
+        "/branch/blue/extra",
+    ] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 404, "{path}: {response:?}");
+    }
+    runtime.stop();
+}
+
+#[test]
+fn route_type_longest_prefix_and_first_regex_group_are_resolved_before_methods() {
+    let mut runtime =
+        Runtime::start_configured("matching-precedence", "root", &["*"], with_matching_routes);
+    for (method, path, body) in [
+        ("GET", "/health", "ok\n"),
+        ("GET", "/priority/fixed", "exact-priority"),
+        ("GET", "/priority/other", "prefix-priority"),
+        ("GET", "/priority/two/segments", "prefix-priority"),
+        ("GET", "/priority/long/child?ignored=yes", "long-prefix"),
+        ("GET", "/priority/long/deep/child", "deepest-prefix"),
+        ("POST", "/priority/long/child", "long-prefix-post"),
+        ("POST", "/priority/other", "short-prefix-post"),
+        ("DELETE", "/priority/other", "short-prefix-delete"),
+        ("GET", "/ordered/42", "first-regex"),
+        ("POST", "/ordered/42", "first-regex-post"),
+        ("DELETE", "/ordered/word", "later-regex"),
+    ] {
+        let response = runtime.exchange(
+            &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 200, "{method} {path}: {response:?}");
+        assert_eq!(response.body, body.as_bytes(), "{method} {path}");
+    }
+    for (method, path, expected_allow) in [
+        ("POST", "/health", vec!["GET", "HEAD"]),
+        ("POST", "/priority/fixed", vec!["GET", "HEAD"]),
+        (
+            "DELETE",
+            "/priority/long/child",
+            vec!["GET", "HEAD", "POST"],
+        ),
+        ("PUT", "/priority/long/child", vec!["GET", "HEAD", "POST"]),
+        ("POST", "/priority/long/deep/child", vec!["GET", "HEAD"]),
+        ("DELETE", "/ordered/42", vec!["GET", "HEAD", "POST"]),
+    ] {
+        let response = runtime.exchange(
+            &format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 405, "{method} {path}: {response:?}");
+        let mut allow = response
+            .header("allow")
+            .split(',')
+            .map(str::trim)
+            .collect::<Vec<_>>();
+        allow.sort_unstable();
+        assert_eq!(allow, expected_allow, "{method} {path}: {response:?}");
+    }
     runtime.stop();
 }
 
@@ -780,6 +930,80 @@ fn sighup_switches_routes_and_drains_an_inflight_old_connection() {
     assert!(!logs.contains("master: restart scheduled"), "{logs}");
     drop(old);
     drop(idle);
+    runtime.stop();
+}
+
+#[test]
+fn sighup_rebuilds_prefix_and_regex_routes_while_inflight_requests_keep_old_rules() {
+    let mut runtime =
+        Runtime::start_configured("matching-reload", "root", &["*"], with_matching_routes);
+    for (path, status) in [
+        ("/reports/42", 200),
+        ("/reports/word", 404),
+        ("/api", 200),
+        ("/apix", 200),
+        ("/assets", 404),
+        ("/assets/", 200),
+        ("/assets/css/main.css", 200),
+    ] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(
+            response.status, status,
+            "before reload {path}: {response:?}"
+        );
+    }
+    let mut old = runtime.connect();
+    old.send("GET /assets/css/main.css HTTP/1.1\r\nHost: local");
+    old.assert_no_response_yet();
+    let updated = with_matching_routes(configuration(runtime.address, "root", &["*"]))
+        .replace("/reports/[0-9]+", "/reports/[a-z]+")
+        .replace("/api", "/api/")
+        .replace("/assets/", "/assets/images/");
+    runtime.write_config(&updated);
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    for (path, body) in [
+        ("/reports/word", "numeric-report"),
+        ("/api/", "api-prefix"),
+        ("/api/users/alice", "api-prefix"),
+        ("/assets/images/", "asset-tree"),
+        ("/assets/images/logo.css", "asset-tree"),
+    ] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 200, "after reload {path}: {response:?}");
+        assert_eq!(response.body, body.as_bytes(), "after reload {path}");
+    }
+    for path in [
+        "/reports/42",
+        "/api",
+        "/apix",
+        "/assets",
+        "/assets/",
+        "/assets/css/main.css",
+    ] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 404, "after reload {path}: {response:?}");
+    }
+    // This path no longer matches in generation 2, but an in-flight request
+    // must finish using the generation 1 immutable prefix table.
+    old.send("host\r\n\r\n");
+    let response = old.response(false);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body, b"asset-tree");
+    assert_eq!(response.header("connection"), "close");
+    old.assert_closed();
+    let logs = runtime.wait_log("master: reaped generation=1 ");
+    assert!(!logs.contains("master: restart scheduled"), "{logs}");
+    drop(old);
     runtime.stop();
 }
 

@@ -207,9 +207,31 @@ body = '{"ok":true}'
 headers = { "Content-Type" = "application/json" }
 ```
 
+在现有路由后还可添加 prefix / regex 路由，例如：
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/users/"
+body = "matched users\n" # 静态文本，不会插入路径内容
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/assets/"
+body = "matched assets\n" # 不是文件服务，不会读取磁盘
+
+[[modules.http.routes]]
+match_type = "regex"
+path = '/items/[0-9]+' # 自动全路径匹配；无需手写锚点
+body = "matched a numeric item\n"
+```
+
 - listen为数字IP:端口；共享监听由master创建，HTTP仅接收worker侧安全Connection，不自行bind/accept。HTTP连接状态/缓冲和请求ID都是fork后的worker私有数据。
 - allowed_hosts默认["*"]；域名大小写不敏感，可写IPv4、括号IPv6及可选端口。配置未带端口允许请求任意端口；带端口则精确匹配。不做DNS/IDNA或子域通配，拒绝非法authority；不允许的Host返回403。生产部署应显式限制域名。
-- 路由是method+path精确匹配，method最多32个ASCII token字符且同一路径最多32种显式method；path保留百分号编码、不做URL解码/路径正规化，匹配时排除query；未匹配404，方法不符405+Allow。HEAD可显式配置，否则回退GET且不发送body、保留表示Content-Length。body是静态UTF-8文本，可配JSON字符串和Content-Type；没有脚本执行、文件读取或变量插值。
+- `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对原始路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。所有类型匹配时均排除 query，保留百分号编码、不做 URL 解码或路径正规化，默认区分大小写；每条 `path` / 正则表达式最多 4096 字节。
+- `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，编译大小上限 256KiB、嵌套深度上限 64。
+- 路径组按 `exact > prefix > regex` 优先级选择；多个 `prefix` 匹配时选择**最长前缀**，不按配置顺序；`regex` 按 `(match_type, path)` **第一次出现的顺序**选择第一个匹配路径组。同一类型、同一 `path` 的多个 method 共享该组，即使配置项不相邻。选定路径组后才查 method / HEAD→GET：命中路径但方法不符直接返回 405 + Allow，**不尝试较短前缀、后续路径组或低优先级类型**；所有路径组都不匹配才返回 404。method 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式 method；HEAD 可显式配置，否则回退 GET 且不发送 body、保留表示 Content-Length。
+- body 仍是静态 UTF-8 文本，可配 JSON 字符串和 Content-Type；路径内容与 regex 捕获组均不导出或插入 body，没有脚本执行、文件读取或变量插值。
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、分块到达的请求和流水请求。这里的分块到达指TCP分片，不是chunked编码。拒绝重复Host/Content-Length、TE+CL、obs-fold、非法头部、超限头/体等歧义；暂不支持chunked(501)、Expect/100-continue(417)、升级/h2c、TLS、WebSocket、反向代理及HTTP/2/3。
 - max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length/Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
 - 每tick轮转最多64连接，每连接最多4请求/32KiB I/O，部分读写、WouldBlock、EOF均由v1状态机处理；不是把HTTP业务读写隐含接入core epoll。QUIT后空闲keep-alive关闭，在途请求有界完成并关闭，仍受idle和全局drain_timeout约束。SIGHUP后新worker使用新路由，旧worker按旧快照排空。

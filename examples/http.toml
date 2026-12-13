@@ -53,7 +53,14 @@ max_body_bytes = 65536
 idle_timeout_ms = 15000
 access_log = true
 
-# Exact paths (excluding the query string); method defaults to GET, status to 200.
+# match_type is exact (default), prefix or regex. The old pattern value is rejected.
+# Exact paths match fully; prefixes use literal starts_with on the raw path, not
+# path segments: /api includes /api/v1 and /apix; /api/ excludes /api but includes
+# itself and descendants. :name, {name}, * and ** are ordinary characters in
+# exact/prefix paths, not parameter or wildcard syntax.
+# All matching excludes the query, preserves percent encoding, does not decode or
+# normalize paths, and is case-sensitive by default. Each path is at most 4096 bytes.
+# method defaults to GET, status to 200.
 # HEAD falls back to GET and preserves Content-Length without sending the body.
 [[modules.http.routes]]
 path = "/"
@@ -72,6 +79,40 @@ path = "/json"
 status = 200
 body = '{"service":"maia","ok":true}'
 headers = { "Content-Type" = "application/json", "X-Example" = "maia" }
+
+# Matching selects a path group first: exact > prefix > regex. The longest matching
+# prefix wins, regardless of configuration order. Regex groups are tried in their
+# first-appearance order until one matches.
+# Entries with the same type and path share a group, even if not adjacent.
+# Only then is the method selected (including HEAD -> GET). A method mismatch
+# returns 405 + Allow, without falling back to shorter prefixes, later groups or
+# lower-priority types.
+# No matching path group returns 404.
+# Bodies remain static UTF-8: no path/capture extraction or interpolation,
+# script execution, or file reads.
+
+# Includes /users/ itself and descendants, but not /users.
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/users/"
+body = "matched users\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+# Includes /assets/ itself and descendants, but not /assets; it does not serve files.
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/assets/"
+body = "matched assets\n"
+
+# Rust regex syntax, automatically matched against the entire path, not a substring.
+# Expressions must be non-empty ASCII without raw whitespace or control characters.
+# No look-around or backreferences; no backtracking. Compilation limits: 256 KiB
+# compiled size and nesting depth 64. TOML literal strings preserve backslashes.
+[[modules.http.routes]]
+match_type = "regex"
+path = '/items/[0-9]+'
+body = "matched a numeric item\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
 # Content-Length request bodies, keep-alive and pipelining are supported.
 # Chunked Transfer-Encoding is not implemented (501); TE+CL is rejected (400).

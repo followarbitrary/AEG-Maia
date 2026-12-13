@@ -1,14 +1,26 @@
-//! In-memory exact-path static routing, with no filesystem or template execution.
+//! In-memory exact, prefix and regex static routing; no filesystem or templates.
 
-use super::config::{HttpConfig, RouteConfig};
+use super::config::{HttpConfig, MatchType, RouteConfig};
+use super::matcher;
 use super::types::{Authority, Handler, Header, Request, Response, Version, parse_authority};
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
+
+type Methods = BTreeMap<String, RouteConfig>;
+
+#[derive(Debug, Clone)]
+struct MatchedRoutes {
+    matcher: Regex,
+    methods: Methods,
+}
 
 #[derive(Debug, Clone)]
 pub struct Router {
     any_host: bool,
     allowed_hosts: Vec<Authority>,
-    routes: BTreeMap<String, BTreeMap<String, RouteConfig>>,
+    routes: BTreeMap<String, Methods>,
+    prefixes: BTreeMap<String, Methods>,
+    regexes: Vec<MatchedRoutes>,
 }
 
 impl Router {
@@ -21,18 +33,61 @@ impl Router {
             .filter(|host| host.as_str() != "*")
             .map(|host| parse_authority(host))
             .collect::<Result<_, _>>()?;
-        let mut routes: BTreeMap<String, BTreeMap<String, RouteConfig>> = BTreeMap::new();
+        let mut routes: BTreeMap<String, Methods> = BTreeMap::new();
+        let mut prefixes: BTreeMap<String, Methods> = BTreeMap::new();
+        let mut regexes: Vec<MatchedRoutes> = Vec::new();
+        let mut indices = BTreeMap::new();
         for route in &config.routes {
-            routes
-                .entry(route.path.clone())
-                .or_default()
-                .insert(route.method.clone(), route.clone());
+            let methods = match route.match_type {
+                MatchType::Exact => routes.entry(route.path.clone()).or_default(),
+                MatchType::Prefix => prefixes.entry(route.path.clone()).or_default(),
+                MatchType::Regex => {
+                    let index = match indices.entry(route.path.clone()) {
+                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let index = regexes.len();
+                            regexes.push(MatchedRoutes {
+                                matcher: matcher::compile(MatchType::Regex, &route.path)?
+                                    .expect("regex route has a compiled matcher"),
+                                methods: Methods::new(),
+                            });
+                            entry.insert(index);
+                            index
+                        }
+                    };
+                    &mut regexes[index].methods
+                }
+            };
+            methods.insert(route.method.clone(), route.clone());
         }
         Ok(Self {
             any_host,
             allowed_hosts,
             routes,
+            prefixes,
+            regexes,
         })
+    }
+
+    // Select the path group before the method. A more general route must not
+    // bypass a more specific route's method restrictions. Prefixes use longest
+    // literal match; only regex groups retain first-appearance config order.
+    fn methods_for_path(&self, path: &str) -> Option<&Methods> {
+        self.routes
+            .get(path)
+            .or_else(|| {
+                self.prefixes
+                    .iter()
+                    .filter(|(prefix, _)| path.starts_with(prefix.as_str()))
+                    .max_by_key(|(prefix, _)| prefix.len())
+                    .map(|(_, methods)| methods)
+            })
+            .or_else(|| {
+                self.regexes
+                    .iter()
+                    .find(|group| group.matcher.is_match(path))
+                    .map(|group| &group.methods)
+            })
     }
 
     fn empty(status: u16) -> Response {
@@ -65,7 +120,7 @@ impl Handler for Router {
             None if !self.any_host => return Self::empty(403),
             None => {}
         }
-        let Some(methods) = self.routes.get(request.path()) else {
+        let Some(methods) = self.methods_for_path(request.path()) else {
             return Self::empty(404);
         };
         let route = methods.get(&request.method).or_else(|| {
@@ -171,6 +226,179 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    fn route(kind: MatchType, path: &str, method: &str, body: &str) -> RouteConfig {
+        RouteConfig {
+            match_type: kind,
+            path: path.into(),
+            method: method.into(),
+            body: body.into(),
+            ..RouteConfig::default()
+        }
+    }
+
+    #[test]
+    fn prefixes_are_literal_case_sensitive_and_ignore_query_without_decoding() {
+        let config = HttpConfig {
+            routes: vec![
+                route(MatchType::Prefix, "/api", "GET", "api"),
+                route(MatchType::Prefix, "/assets/", "GET", "asset"),
+                route(MatchType::Prefix, "/literal/:id/{name}/*", "GET", "literal"),
+                route(MatchType::Regex, "/orders/[0-9]+", "GET", "order"),
+                route(MatchType::Regex, "/a|/b", "GET", "alternative"),
+            ],
+            ..HttpConfig::default()
+        };
+        let router = Router::new(&config).unwrap();
+        for (path, body) in [
+            ("/api", "api"),
+            ("/api?x=1", "api"),
+            ("/api/42/more", "api"),
+            ("/apix", "api"),
+            ("/api%2F42", "api"),
+            ("/assets/", "asset"),
+            ("/assets/css/app.css?x=1", "asset"),
+            ("/literal/:id/{name}/*", "literal"),
+            ("/literal/:id/{name}/*/more", "literal"),
+            ("/orders/123?x=abc", "order"),
+            ("/a", "alternative"),
+            ("/b", "alternative"),
+        ] {
+            let response = router.handle(&request("GET", path, Some("a")));
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(response.body, body.as_bytes(), "{path}");
+        }
+        for path in [
+            "/ap",
+            "/API",
+            "/%61pi",
+            "/other?x=/api",
+            "/assets",
+            "/literal/42/alice/file",
+            "/orders/abc",
+            "/orders/1/",
+            "/prefix/orders/1",
+            "/aa",
+            "/bb",
+        ] {
+            assert_eq!(
+                router.handle(&request("GET", path, Some("a"))).status,
+                404,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_then_longest_prefix_then_regex_precedes_method_selection() {
+        let config = HttpConfig {
+            routes: vec![
+                route(MatchType::Regex, "/.*", "GET", "regex"),
+                route(MatchType::Prefix, "/", "DELETE", "root"),
+                route(MatchType::Prefix, "/users/admin", "POST", "admin"),
+                route(MatchType::Prefix, "/users/", "GET", "users"),
+                route(MatchType::Exact, "/users/me", "POST", "exact"),
+                route(MatchType::Prefix, "/users/", "POST", "users post"),
+                route(MatchType::Prefix, "/users/", "HEAD", "explicit head"),
+            ],
+            ..HttpConfig::default()
+        };
+        let router = Router::new(&config).unwrap();
+        for (method, path, body) in [
+            ("POST", "/users/me", "exact"),
+            ("GET", "/users/42", "users"),
+            ("POST", "/users/42", "users post"),
+            ("HEAD", "/users/42", "explicit head"),
+            ("POST", "/users/admin/settings", "admin"),
+            ("DELETE", "/other", "root"),
+        ] {
+            let response = router.handle(&request(method, path, Some("a")));
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, body.as_bytes());
+        }
+        for (method, path, allow) in [
+            ("GET", "/users/me", "POST"),
+            ("GET", "/users/admin/settings", "POST"),
+            ("DELETE", "/users/42", "GET, HEAD, POST"),
+            ("GET", "/other", "DELETE"),
+        ] {
+            let response = router.handle(&request(method, path, Some("a")));
+            assert_eq!(
+                response.status, 405,
+                "{method} {path} must not fall through"
+            );
+            assert_eq!(response.headers[0].value, allow);
+        }
+        let mut restricted = config;
+        restricted.allowed_hosts = vec!["allowed".into()];
+        let router = Router::new(&restricted).unwrap();
+        assert_eq!(
+            router
+                .handle(&request("GET", "/users/42", Some("other")))
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn longest_prefix_wins_independent_of_configuration_order() {
+        let mut config = HttpConfig {
+            routes: vec![
+                route(MatchType::Prefix, "/a", "GET", "short"),
+                route(MatchType::Prefix, "/abc", "GET", "long"),
+                route(MatchType::Prefix, "/ab", "GET", "medium"),
+            ],
+            ..HttpConfig::default()
+        };
+        for _ in 0..2 {
+            let router = Router::new(&config).unwrap();
+            for (path, body) in [("/a", "short"), ("/ab", "medium"), ("/abcd", "long")] {
+                assert_eq!(
+                    router.handle(&request("GET", path, Some("a"))).body,
+                    body.as_bytes()
+                );
+                assert_eq!(
+                    router.handle(&request("HEAD", path, Some("a"))).body,
+                    body.as_bytes()
+                );
+            }
+            config.routes.reverse();
+        }
+    }
+
+    #[test]
+    fn matching_modes_share_literal_path_and_regex_groups_keep_first_order() {
+        let config = HttpConfig {
+            routes: vec![
+                route(MatchType::Regex, "/users/", "GET", "regex"),
+                route(MatchType::Prefix, "/users/", "GET", "prefix"),
+                route(MatchType::Exact, "/users/", "GET", "exact"),
+                route(MatchType::Regex, "/z/[0-9]+", "POST", "first"),
+                route(MatchType::Regex, "/z/.*", "GET", "later"),
+                route(MatchType::Regex, "/z/[0-9]+", "HEAD", "regex head"),
+            ],
+            ..HttpConfig::default()
+        };
+        let router = Router::new(&config).unwrap();
+        for (method, path, body) in [
+            ("GET", "/users/", "exact"),
+            ("GET", "/users/a", "prefix"),
+            ("POST", "/z/123", "first"),
+            ("HEAD", "/z/123", "regex head"),
+            ("GET", "/z/abc", "later"),
+        ] {
+            let response = router.handle(&request(method, path, Some("a")));
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, body.as_bytes());
+        }
+        let response = router.handle(&request("GET", "/z/123", Some("a")));
+        assert_eq!(response.status, 405);
+        assert_eq!(response.headers[0].value, "HEAD, POST");
+        assert_eq!(
+            router.handle(&request("GET", "/missing", Some("a"))).status,
+            404
+        );
     }
 
     #[test]

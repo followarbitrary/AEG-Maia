@@ -7,6 +7,7 @@ pub mod logging;
 pub mod memory;
 pub mod module;
 pub mod net;
+pub mod peer;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod process;

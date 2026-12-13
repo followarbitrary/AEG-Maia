@@ -10,24 +10,20 @@ use crate::{
     memory::SharedMemory,
     module::{PeerInfo, Registry},
     net::ListenerBinding,
+    peer::linux::PeerNamespace,
     platform::{Channel, Poller, Signals},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{SocketAddr, TcpListener},
     os::{
-        fd::{AsRawFd, BorrowedFd, OwnedFd, RawFd},
+        fd::{AsRawFd, RawFd},
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
-
-fn duplicate(fd: i32) -> std::io::Result<OwnedFd> {
-    // SAFETY: caller retains ownership for the duration of this duplication.
-    unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()
-}
 
 // A forked child exits with _exit and never drops the inherited Master stack.
 // Close each unselected descriptor exactly once, but preserve the selected
@@ -59,14 +55,10 @@ fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path)
     Ok(())
 }
 
-struct Outbound {
-    message: Wire,
-    fd: Option<(usize, u64)>,
-}
 struct Child {
     info: PeerInfo,
     channel: Channel,
-    outbox: VecDeque<Outbound>,
+    outbox: VecDeque<Wire>,
     config: Arc<Config>,
     bindings: Arc<Vec<ListenerBinding>>,
     ready: bool,
@@ -92,6 +84,7 @@ struct Restart {
     bindings: Arc<Vec<ListenerBinding>>,
 }
 struct Master {
+    peer_namespace: PeerNamespace,
     path: PathBuf,
     registry: Registry,
     config: Arc<Config>,
@@ -136,6 +129,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     )?);
     let bindings = Arc::new(registry.listener_plan(&config)?);
     let mut master = Master {
+        peer_namespace: PeerNamespace::new()?,
         path: std::fs::canonicalize(path)?,
         registry,
         config: config.clone(),
@@ -207,15 +201,16 @@ impl Master {
         self.listeners.extend(added);
         // Both active and candidate log files are already open, so /proc/self/fd
         // includes their actual FD budget (do not count cloned Loggers again).
-        // Also account for parent channels and temporary pre-fork peer/listener
-        // duplicates. Fail before creating a partial generation under low nofile.
+        // Also account for parent channels and temporary pre-fork listener
+        // duplicates and the one temporary direct-message inbox for the new child.
+        // Peer snapshots contain metadata only, never other workers' descriptors.
+        // Fail before creating a partial generation under low nofile.
         let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
         if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let open = std::fs::read_dir("/proc/self/fd")?.count();
         let needed = open
-            .saturating_add(self.children.len())
             .saturating_add(config.process.workers.saturating_mul(2))
             .saturating_add(bindings.len())
             .saturating_add(8);
@@ -273,12 +268,15 @@ impl Master {
         let (parent, child) = Channel::pair()?;
         let incarnation = self.next_incarnation;
         self.next_incarnation += 1;
-        let mut peers = Vec::new();
-        for other in self.children.values() {
-            if !other.channel_closed {
-                peers.push((other.info.clone(), duplicate(other.channel.as_raw_fd())?));
-            }
-        }
+        // A distinct mailbox, not a duplicate of any supervisor control endpoint.
+        // The parent closes its copy immediately after fork; payloads bypass master.
+        let peer_inbox = self.peer_namespace.bind(slot, incarnation)?;
+        let peers = self
+            .children
+            .values()
+            .filter(|other| !other.channel_closed)
+            .map(|other| other.info.clone())
+            .collect();
         let mut inherited_listeners = Vec::new();
         for binding in bindings.iter() {
             inherited_listeners.push((
@@ -329,6 +327,7 @@ impl Master {
                 worker::run(
                     child,
                     peers,
+                    peer_inbox,
                     inherited_listeners,
                     self.shared.clone(),
                     &self.registry,
@@ -351,6 +350,7 @@ impl Master {
         }
         drop(child);
         drop(peers);
+        drop(peer_inbox);
         drop(inherited_listeners);
         let info = PeerInfo {
             slot,
@@ -389,7 +389,6 @@ impl Master {
                     incarnation,
                 },
             }),
-            None,
         );
         let recipients: Vec<_> = self
             .children
@@ -398,11 +397,7 @@ impl Master {
             .filter(|s| *s != slot)
             .collect();
         for recipient in recipients {
-            self.queue(
-                recipient,
-                Wire::AddPeer(info.clone()),
-                Some((slot, incarnation)),
-            );
+            self.queue(recipient, Wire::AddPeer(info.clone()));
         }
         self.logger.report(Level::Info, "master", format_args!(
             "master: spawned generation={generation} slot={slot} pid={pid} incarnation={incarnation}"
@@ -411,44 +406,22 @@ impl Master {
         Ok(())
     }
 
-    fn queue(&mut self, slot: usize, message: Wire, fd: Option<(usize, u64)>) {
+    fn queue(&mut self, slot: usize, message: Wire) {
         if let Some(child) = self.children.get_mut(&slot) {
-            child.outbox.push_back(Outbound { message, fd });
+            child.outbox.push_back(message);
         }
     }
     fn flush(&mut self) {
-        // Borrow live descriptors only while sending, never duplicate one per queued
-        // topology update (which grows quadratically and exhausts RLIMIT_NOFILE).
-        let descriptors: BTreeMap<_, _> = self
-            .children
-            .values()
-            .map(|c| ((c.info.slot, c.info.incarnation), c.channel.as_raw_fd()))
-            .collect();
         for child in self.children.values_mut() {
             if child.channel_closed {
                 continue;
             }
-            while let Some(item) = child.outbox.front() {
-                let fd = match item.fd {
-                    Some(key) => match descriptors.get(&key) {
-                        Some(fd) => Some(*fd),
-                        None => {
-                            child.outbox.pop_front();
-                            continue;
-                        }
-                    },
-                    None => None,
-                };
-                match child.channel.send(&item.message, fd) {
+            while let Some(message) = child.outbox.front() {
+                match child.channel.send(message, None) {
                     Ok(()) => {
                         child.outbox.pop_front();
                     }
-                    Err(e)
-                        if e.kind() == std::io::ErrorKind::WouldBlock
-                            || e.raw_os_error() == Some(libc::ETOOMANYREFS) =>
-                    {
-                        break;
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(error) => {
                         self.logger.report(
                             Level::Error,
@@ -483,7 +456,7 @@ impl Master {
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.ready = true;
                             if Some(c.info.generation) == self.active && c.retiring.is_none() {
-                                self.queue(slot, Wire::Activate, None);
+                                self.queue(slot, Wire::Activate);
                             }
                         }
                     }
@@ -536,8 +509,8 @@ impl Master {
                         c.channel_closed = true;
                         c.outbox.clear();
                         let _ = self.poller.delete(c.channel.as_raw_fd());
-                        // Peer writers may retain this endpoint, so EOF is not a liveness
-                        // detector. SIGCHLD/waitpid is authoritative. A broken channel is fatal.
+                        // SIGCHLD/waitpid is authoritative for process lifetime;
+                        // a broken control channel is fatal regardless of exit status.
                         unsafe {
                             libc::kill(c.info.pid, libc::SIGKILL);
                         }
@@ -649,7 +622,7 @@ impl Master {
         if !pending.activating && members.iter().all(|s| self.children[s].ready) {
             self.pending.as_mut().unwrap().activating = true;
             for slot in &members {
-                self.queue(*slot, Wire::Activate, None);
+                self.queue(*slot, Wire::Activate);
             }
         }
         if !members.iter().all(|s| self.children[s].activated) {
@@ -690,7 +663,7 @@ impl Master {
                 return;
             }
             c.retiring = Some(now);
-            self.queue(slot, Wire::Quit, None);
+            self.queue(slot, Wire::Quit);
         }
     }
     fn abort_pending(&mut self, reason: &str) {
@@ -748,7 +721,6 @@ impl Master {
                             incarnation: child.info.incarnation,
                         },
                     }),
-                    None,
                 );
             }
             if !self.stopping

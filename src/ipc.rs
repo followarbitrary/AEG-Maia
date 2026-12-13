@@ -1,10 +1,13 @@
-//! Portable, bounded version-1 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-2 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is magic[4], version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 1 requires zero flags/reserved; message kinds
-//! 1..=9 follow `ControlMessage` declaration order. Payloads use fixed-width scalar
-//! fields, u32 byte/collection lengths and recursively tagged TOML values. Strings
+//! flags:u16, reserved:u32. Version 2 requires zero fd_count/flags/reserved for every
+//! control message, including metadata-only AddPeer. Version 1 required an AddPeer
+//! descriptor and is incompatible: it is rejected, not negotiated. Header size and
+//! payload layouts are unchanged. Message kinds 1..=9 follow `ControlMessage`
+//! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
+//! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
 //! with explicit tags: foreign native encodings are rejected, never guessed/lossy.
 
@@ -19,7 +22,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 1;
+pub const FRAME_VERSION: u16 = 2;
 const MAX_STRING_BYTES: usize = MAX_FRAME_SIZE - HEADER_SIZE - 4;
 const MAX_COLLECTION_ITEMS: usize = 4096;
 const MAX_VALUE_NODES: usize = 8192;
@@ -92,8 +95,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        7 => Ok(1),
-        1..=6 | 8..=9 => Ok(0),
+        1..=9 => Ok(0),
         _ => Err(invalid("unknown control message kind")),
     }
 }
@@ -161,7 +163,7 @@ impl FrameHeader {
 
 impl Packet for ControlMessage {
     fn descriptor_count(&self) -> usize {
-        usize::from(matches!(self, Self::AddPeer(_)))
+        0
     }
 
     fn encode(&self) -> io::Result<Vec<u8>> {
@@ -820,11 +822,11 @@ mod tests {
         ];
         for (index, message) in messages.iter().enumerate() {
             roundtrip(message);
-            assert_eq!(message.descriptor_count(), usize::from(index == 6));
+            assert_eq!(message.descriptor_count(), 0);
             let bytes = message.encode().unwrap();
             let header = FrameHeader::decode(&bytes[..HEADER_SIZE]).unwrap();
             assert_eq!(usize::from(header.kind), index + 1);
-            assert_eq!(usize::from(header.fd_count), message.descriptor_count());
+            assert_eq!(header.fd_count, 0);
         }
     }
 
@@ -852,7 +854,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -866,7 +868,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 1, 0, 7, 0, 28, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 2, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -895,13 +897,77 @@ mod tests {
         })
         .encode()
         .unwrap();
-        add[12] = 0;
+        add[12] = 1;
         invalid_frame(&add);
         // Header length matches the datagram, but no-payload variants still reject extra data.
         let mut trailing = ready;
         trailing.push(0);
         trailing[8..12].copy_from_slice(&1u32.to_le_bytes());
         invalid_frame(&trailing);
+    }
+
+    #[test]
+    fn add_peer_is_metadata_only_and_rejects_legacy_descriptor_policy() {
+        let message = ControlMessage::AddPeer(PeerInfo {
+            slot: 7,
+            pid: 1234,
+            generation: 5,
+            incarnation: 11,
+        });
+        assert_eq!(message.descriptor_count(), 0);
+        roundtrip(&message);
+        let bytes = message.encode().unwrap();
+        let header = FrameHeader::decode(&bytes[..HEADER_SIZE]).unwrap();
+        assert_eq!(header.fd_count, 0);
+        assert_eq!(header.payload_len, 28);
+        assert_eq!(bytes.len(), HEADER_SIZE + 28);
+        for count in [1, 2, u16::MAX] {
+            let mut legacy_header = header.clone();
+            legacy_header.fd_count = count;
+            assert_eq!(
+                legacy_header.encode().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            let mut legacy_bytes = bytes.clone();
+            legacy_bytes[12..14].copy_from_slice(&count.to_le_bytes());
+            assert_eq!(
+                FrameHeader::decode(&legacy_bytes[..HEADER_SIZE])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+            invalid_frame(&legacy_bytes);
+        }
+    }
+
+    #[test]
+    fn previous_and_unknown_protocol_versions_are_rejected() {
+        for message in [
+            ControlMessage::Ready,
+            ControlMessage::AddPeer(PeerInfo {
+                slot: 0,
+                pid: 1,
+                generation: 0,
+                incarnation: 1,
+            }),
+        ] {
+            for version in [0, 1, FRAME_VERSION + 1, u16::MAX] {
+                let mut bytes = message.encode().unwrap();
+                bytes[4..6].copy_from_slice(&version.to_le_bytes());
+                assert_eq!(
+                    FrameHeader::decode(&bytes[..HEADER_SIZE])
+                        .unwrap_err()
+                        .kind(),
+                    io::ErrorKind::InvalidData
+                );
+                invalid_frame(&bytes);
+                // Even version 1's former AddPeer descriptor policy is rejected.
+                if matches!(message, ControlMessage::AddPeer(_)) && version == 1 {
+                    bytes[12..14].copy_from_slice(&1u16.to_le_bytes());
+                    invalid_frame(&bytes);
+                }
+            }
+        }
     }
 
     #[test]

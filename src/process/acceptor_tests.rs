@@ -18,6 +18,11 @@ impl PeerDirectory for NoPeers {
         Vec::new()
     }
 }
+impl crate::peer::PeerTransport for NoPeers {
+    fn try_send(&self, _target: &PeerInfo, _module: &str, _payload: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::NotFound, "no test peers"))
+    }
+}
 struct Handler {
     name: &'static str,
     calls: Arc<Mutex<Vec<(String, String)>>>,
@@ -111,6 +116,7 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         connector: Connector::new(),
         accepting: AtomicBool::new(true),
         peers: Arc::new(NoPeers),
+        peer_transport: Arc::new(NoPeers),
     };
     let mut poller = Poller::new().unwrap();
     acceptor.activate(&poller).unwrap();

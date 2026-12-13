@@ -120,7 +120,7 @@ impl Channel {
             header.msg_iov = ptr::from_mut(&mut iov);
             header.msg_iovlen = 1;
             header.msg_control = control.as_mut_ptr().cast();
-            header.msg_controllen = control.len() * size_of::<usize>();
+            header.msg_controllen = (control.len() * size_of::<usize>()) as _;
             // SAFETY: all header buffers are valid, writable and live.
             let length = unsafe {
                 libc::recvmsg(
@@ -195,13 +195,13 @@ fn send_packet(socket: RawFd, bytes: &[u8], descriptors: &[RawFd]) -> io::Result
     header.msg_iovlen = 1;
     if !descriptors.is_empty() {
         header.msg_control = control.as_mut_ptr().cast();
-        header.msg_controllen = control.len() * size_of::<usize>();
+        header.msg_controllen = (control.len() * size_of::<usize>()) as _;
         // SAFETY: control is aligned, writable and sized for all descriptors.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&header);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of_val(descriptors) as u32) as usize;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of_val(descriptors) as u32) as _;
             ptr::copy_nonoverlapping(
                 descriptors.as_ptr().cast::<u8>(),
                 libc::CMSG_DATA(cmsg),
@@ -230,6 +230,8 @@ fn send_packet(socket: RawFd, bytes: &[u8], descriptors: &[RawFd]) -> io::Result
     }
 }
 
+// libc uses usize for these lengths on glibc, but u32 on 64-bit musl.
+#[allow(clippy::unnecessary_cast)]
 fn collect_descriptors(header: &libc::msghdr) -> io::Result<Vec<OwnedFd>> {
     let mut descriptors = Vec::new();
     let mut invalid = false;
@@ -241,8 +243,10 @@ fn collect_descriptors(header: &libc::msghdr) -> io::Result<Vec<OwnedFd>> {
                 .cast::<u8>()
                 .offset_from(header.msg_control.cast::<u8>()) as usize;
             let base_length = libc::CMSG_LEN(0) as usize;
-            let length = (*cmsg).cmsg_len;
-            if length < base_length || length > header.msg_controllen.saturating_sub(offset) {
+            let length = (*cmsg).cmsg_len as usize;
+            if length < base_length
+                || length > (header.msg_controllen as usize).saturating_sub(offset)
+            {
                 return Err(invalid_data("invalid ancillary header length"));
             }
             if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
@@ -494,6 +498,28 @@ mod tests {
         ControlMessage::Failed(FailureFrame { message })
     }
 
+    // Runtime control messages never pass FDs. Keep Channel's generic SCM_RIGHTS
+    // support covered with a separate packet that explicitly requires one.
+    #[derive(Debug)]
+    struct DescriptorPacket;
+
+    impl Packet for DescriptorPacket {
+        fn encode(&self) -> io::Result<Vec<u8>> {
+            Ok(b"test descriptor packet".to_vec())
+        }
+
+        fn decode(bytes: &[u8]) -> io::Result<Self> {
+            if bytes != b"test descriptor packet" {
+                return Err(invalid_data("invalid test descriptor packet"));
+            }
+            Ok(Self)
+        }
+
+        fn descriptor_count(&self) -> usize {
+            1
+        }
+    }
+
     fn pipe() -> (OwnedFd, OwnedFd) {
         let mut fds = [-1; 2];
         // SAFETY: fds provides two output slots.
@@ -647,19 +673,37 @@ mod tests {
     }
 
     #[test]
-    fn binary_control_and_descriptor_ownership_roundtrip() {
+    fn binary_control_roundtrip_without_descriptors() {
         let (sender, receiver) = Channel::pair().unwrap();
         assert!(receiver.recv::<ControlMessage>().unwrap().is_none());
         let expected = ControlMessage::AddPeer(test_peer());
-        assert_eq!(expected.descriptor_count(), 1);
-        let (reader, writer) = pipe();
-        sender.send(&expected, Some(writer.as_raw_fd())).unwrap();
-        drop(writer);
+        assert_eq!(expected.descriptor_count(), 0);
+        sender.send(&expected, None).unwrap();
         let received = receiver.recv::<ControlMessage>().unwrap().unwrap();
         let ControlMessage::AddPeer(peer) = received.message else {
             panic!("expected AddPeer frame");
         };
         assert_eq!(peer, test_peer());
+        assert!(received.fd.is_none());
+        receiver.send(&ControlMessage::Activated, None).unwrap();
+        let received = sender.recv::<ControlMessage>().unwrap().unwrap();
+        assert!(matches!(received.message, ControlMessage::Activated));
+        assert!(received.fd.is_none());
+        drop(sender);
+        assert_channel_eof(&receiver);
+    }
+
+    #[test]
+    fn generic_packet_descriptor_ownership_roundtrip() {
+        let (sender, receiver) = Channel::pair().unwrap();
+        assert!(receiver.recv::<DescriptorPacket>().unwrap().is_none());
+        let expected = DescriptorPacket;
+        assert_eq!(expected.descriptor_count(), 1);
+        let (reader, writer) = pipe();
+        sender.send(&expected, Some(writer.as_raw_fd())).unwrap();
+        drop(writer);
+        let received = receiver.recv::<DescriptorPacket>().unwrap().unwrap();
+        assert_eq!(received.message.descriptor_count(), 1);
         let writer = received.fd.unwrap();
         // SAFETY: fcntl F_GETFD has no variadic argument.
         assert_ne!(
@@ -682,10 +726,6 @@ mod tests {
         // dropping that ownership must really close the installed descriptor.
         drop(writer);
         assert_pipe_eof(&reader);
-        receiver.send(&ControlMessage::Activated, None).unwrap();
-        let received = sender.recv::<ControlMessage>().unwrap().unwrap();
-        assert!(matches!(received.message, ControlMessage::Activated));
-        assert!(received.fd.is_none());
         drop(sender);
         assert_channel_eof(&receiver);
     }
@@ -782,11 +822,17 @@ mod tests {
         let valid = ControlMessage::AddPeer(test_peer()).encode().unwrap();
         let mut wrong_magic = valid.clone();
         wrong_magic[0] ^= 0xff;
+        let mut legacy_fd_policy = valid.clone();
+        legacy_fd_policy[12..14].copy_from_slice(&1u16.to_le_bytes());
+        let mut legacy_version = legacy_fd_policy.clone();
+        legacy_version[4..6].copy_from_slice(&1u16.to_le_bytes());
         let mut trailing_byte = valid.clone();
         trailing_byte.push(0);
         for bytes in [
             b"not a binary frame".to_vec(),
             wrong_magic,
+            legacy_fd_policy,
+            legacy_version,
             valid[..3].to_vec(),
             valid[..valid.len() - 1].to_vec(),
             trailing_byte,
@@ -843,7 +889,10 @@ mod tests {
         );
         assert_eq!(
             sender
-                .send(&ControlMessage::AddPeer(test_peer()), None)
+                .send(
+                    &ControlMessage::AddPeer(test_peer()),
+                    Some(writer.as_raw_fd()),
+                )
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
@@ -858,27 +907,28 @@ mod tests {
     #[test]
     fn valid_frames_with_mismatched_descriptor_counts_are_rejected() {
         let (sender, receiver) = Channel::pair().unwrap();
-        let (reader, writer) = pipe();
-        let no_rights = ControlMessage::Ready;
-        assert_eq!(no_rights.descriptor_count(), 0);
-        send_packet(
-            sender.as_raw_fd(),
-            &no_rights.encode().unwrap(),
-            &[writer.as_raw_fd()],
-        )
-        .unwrap();
-        drop(writer);
-        assert_eq!(
-            receiver.recv::<ControlMessage>().unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert_pipe_eof(&reader);
+        for no_rights in [ControlMessage::Ready, ControlMessage::AddPeer(test_peer())] {
+            let (reader, writer) = pipe();
+            assert_eq!(no_rights.descriptor_count(), 0);
+            send_packet(
+                sender.as_raw_fd(),
+                &no_rights.encode().unwrap(),
+                &[writer.as_raw_fd()],
+            )
+            .unwrap();
+            drop(writer);
+            assert_eq!(
+                receiver.recv::<ControlMessage>().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_pipe_eof(&reader);
+        }
 
-        let needs_rights = ControlMessage::AddPeer(test_peer());
+        let needs_rights = DescriptorPacket;
         assert_eq!(needs_rights.descriptor_count(), 1);
         send_packet(sender.as_raw_fd(), &needs_rights.encode().unwrap(), &[]).unwrap();
         assert_eq!(
-            receiver.recv::<ControlMessage>().unwrap_err().kind(),
+            receiver.recv::<DescriptorPacket>().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
         // Rejection consumed exactly one frame, without corrupting the channel.
@@ -895,13 +945,13 @@ mod tests {
             let (reader, writer) = pipe();
             send_packet(
                 sender.as_raw_fd(),
-                &ControlMessage::AddPeer(test_peer()).encode().unwrap(),
+                &DescriptorPacket.encode().unwrap(),
                 &vec![writer.as_raw_fd(); count],
             )
             .unwrap();
             drop(writer);
             assert_eq!(
-                receiver.recv::<ControlMessage>().unwrap_err().kind(),
+                receiver.recv::<DescriptorPacket>().unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert_pipe_eof(&reader);

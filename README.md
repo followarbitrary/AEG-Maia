@@ -216,10 +216,10 @@ SIGHUP
 
 表项身份为 `slot + generation + incarnation + pid`。活跃代 worker 意外退出时：
 
-1. SIGCHLD/waitpid 确认退出，通知其他 worker 删除旧 incarnation 的 channel；不能只以 socket EOF 判断存活，因为其他 worker 持有通信 fd。
+1. SIGCHLD/waitpid 确认退出，通知其他 worker 删除旧 incarnation 的 peer 身份元数据；控制 socket EOF 不替代 waitpid 的生命周期确认。
 2. slot 的滑动时间窗口记录失败次数，指数退避：默认100ms起、上限5000ms、60秒窗口最多5次补拉。
 3. 新建 socketpair、fork，复用原 slot、保持原 generation，提升 incarnation。
-4. 向其他 worker 发送 AddPeer + SCM_RIGHTS 更新 channel；补拉进程也完成 Ready/Activate。
+4. 向其他 worker 发送不带 FD 的 AddPeer 更新身份元数据；补拉进程也完成 Ready/Activate。
 
 超过上限后 slot 停用并记日志，不无上限重试；人工 reload 可新建完整一代。max_retries=0 禁用补拉；fork/启动失败同样消耗预算；主动排空代不补拉。
 
@@ -227,17 +227,23 @@ SIGHUP
 
 ### 通信 fd
 
-master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧已改为显式二进制协议，外部配置仍为TOML。版本1使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。版本1同时限制单集合4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
+master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧已改为显式二进制协议，外部配置仍为TOML。版本2使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。版本2同时限制单集合4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
 
-InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader封装相关字段，业务代码不拼接raw字节。解码严格拒绝错误magic/version/type、非零保留位、长度/尾随字节/UTF-8/递归深度异常、重复键、错误FD声明；只有AddPeer允许且要求1个FD，其余消息必须0个。Channel同时核验实际收到的FD数，解码/截断/数量错误均释放OwnedFd，旧JSON帧不再兼容。
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader封装相关字段，业务代码不拼接raw字节。解码严格拒绝错误magic/version/type、非零保留位、长度/尾随字节/UTF-8/递归深度异常、重复键、错误FD声明；所有runtime控制消息（包括AddPeer）必须0个FD。Channel同时核验实际收到的FD数，解码/截断/数量错误均释放OwnedFd，旧版本及旧JSON帧不再兼容。
 
-worker2 继承现存进程表的通信端；master 将 worker2 的通信端通过 SCM_RIGHTS 发给已存在的 worker1。每个 worker 只读自己的接收端，对其他 worker 只写其 channel；没有额外的两两 socketpair 网格，但每个进程仍持有其他 worker 的通信端。退出/补拉通知带 incarnation，避免 slot 复用后的旧通知误删新 channel。核心管理通信fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
+worker的初始peer目录由fork继承的`Vec<PeerInfo>`身份快照建立，不复制或持有其他worker的master端控制fd；已运行worker通过不带FD的AddPeer/RemovePeer更新目录。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory 提供进程表快照。业务数据通过共享内存交换，不提供复用控制 socket 的业务数据发送接口，防止业务流量饿死 QUIT/Activate。控制帧出站遇到 WouldBlock 或 SCM_RIGHTS 在途 fd 限额时排队重试，不静默丢弃；待发送 fd 只记录 slot/incarnation，发送时借用存活表项，不为每条拓扑通知预先 dup fd。
+PeerDirectory只提供身份元数据，直接业务消息由`WorkerContext::peer_transport`提供。每个worker独占一个非阻塞Unix datagram抽象地址邮箱，地址包含每master随机命名空间及slot/incarnation；master在fork前创建本次邮箱，fork后关闭自己的副本。发送方直接投递目标worker的邮箱，master不转发、不接收业务payload；worker将邮箱接入自己的epoll。它既不复用控制socket，也不建立两两FD网格，每worker只额外持有一个数据邮箱FD。控制帧出站遇到WouldBlock时仍排队重试；peer身份更新不携带FD，控制协议保持v2。底层Channel仍保留通用SCM_RIGHTS能力。
 
-每次建代在 fork 前保守预检 RLIMIT_NOFILE，低限额时拒绝候选代并保留活跃代。上限256 worker是配置校验边界，不承诺任意 nofile 下均可并存多代；master 的峰值还包括 fork 前临时复制的 peer/listener fd。部署时应随 worker 数量、监听数及 draining 上限提高 nofile。
+模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
 
-这些是同一应用内的可信 worker，不是互不信任插件间的安全边界；fd 通道不提供消息鉴权。
+单条payload最多`peer::MAX_PEER_PAYLOAD`（16KiB），模块名最多256个UTF-8字节。发送是原子、非阻塞的，不建立隐式用户态队列：WouldBlock时由模块保存有界待发送状态并在后续tick重试，不要让它作为tick错误退出整个worker。成功仅表示本地内核接收该数据报，不保证对方已执行回调或业务成功；接收方退出、peer拓扑与数据到达顺序等可能导致消息无法处理。业务需要ACK、超时、幂等或重试时自行定义，不提供持久化、恰好一次或自动RPC。每轮最多处理16条数据消息，先处理控制消息，避免业务邮箱持续繁忙饿死生命周期。
+
+peer回调在排空期间仍可执行，模块应停止发起不必要的新请求，但保留在途回复所需资源；通过`is_drained`计入未完成peer任务，并在stop中终止自己的线程/重试队列。默认回调拒绝消息；回调返回错误仅记录该消息失败，不直接终止worker。事件总线仍只在单个worker内同步发布，不是此跨worker数据通道的替代品。
+
+每次建代在fork前保守预检RLIMIT_NOFILE，低限额时拒绝候选代并保留活跃代。上限256 worker是配置校验边界，不承诺任意nofile下均可并存多代；master的峰值还包括各worker的控制端和fork前临时复制的listener fd，但不再有peer fd复制。部署时应随worker数量、监听数及draining上限提高nofile。
+
+这些是同一应用内的可信worker，不是互不信任插件间的安全边界。数据邮箱检查内核PID和worker身份以排除陈旧/无关来源，但不声称隔离同进程内的恶意Rust模块；也没有加密或业务授权。控制通道本身不提供模块级消息鉴权。
 
 ### 私有内存池
 
@@ -267,6 +273,10 @@ cargo clippy --all-targets -- -D warnings
 本次Connector/二进制控制协议重构验证：Windows Rust 1.97.1，128项库测试 + 5项命令/演示测试 + 2项API文档测试（含Connector编译样例）+ 2项compile-fail文档测试全部通过（共137项）；Windows release构建及release二进制check成功。格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings均通过。当前Docker Desktop Linux Engine返回HTTP 500，因此本次Linux运行期测试/发布构建未能执行（不是通过）；Linux集成用例已增至31项并通过交叉编译检查。目录改造前的最近一次完整Linux验证为Rust 1.100.1 / Debian glibc 2.41，89库 + 3命令/演示 + 23多进程集成 + 2compile-fail文档测试及release构建/check均通过。
 
 Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。目录相关用例覆盖系统临时目录/maia默认值、显式目录与绝对文件优先级、并发递归建目录、追加与重载、console/null及check不建目录、创建失败不fallback及PID路径保护。自定义字段用例覆盖用户完整模板、HTTP字段实值、缺失/空值、保留名/重复名/双64上限、绑定与单条覆盖隔离、clone/with_context、单次转义、禁用等级短路、UTF-8边界和恰好4095字节时不再求值后续Display。统一变量测试覆盖配置阶段零求值、两阶段模块注册顺序、重名/只读、动态typed data和Atomic值、Context借用、getter错误/panic隔离、变量逐记录惰性缓存、元数据防覆写、未知变量check与reload拒绝及活动代保留。新增Connector测试覆盖IPv4/IPv6真实连接读写、拒绝、WouldBlock、超时、取消/Drop、terminal状态、peer确认和CLOEXEC/nonblocking。便携二进制codec测试覆盖所有控制帧/配置字段/TOML类型、golden字节、边界/畸形/变异输入、原始平台路径；Linux传输用例还覆盖FD数量错误、坏帧/截断/空帧清理、精确帧大小与fork后EOF。目录改造前的Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
+
+本次peer元数据瘦身验证：Windows Rust 1.97.1，130项库测试 + 5项命令/演示测试 + 4项文档测试通过；格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings通过。新增Linux回归检查每worker仅保留自身控制socket，并在补拉、跨代并存和排空后重复检查；同时覆盖peer身份过滤、元数据帧零FD与旧协议拒绝，底层SCM_RIGHTS传输测试保留。Docker Desktop Linux Engine仍返回HTTP 500，因此Linux运行期用例本次仅通过交叉编译检查，未实际执行。
+
+本轮worker直连验证：Windows Rust 1.97.1，134项库测试 + 5项命令测试 + 4项文档测试通过；格式检查、Windows及Linux GNU交叉目标全targets Clippy -D warnings通过。Docker daemon不可用，但已通过Windows交叉构建x86_64-unknown-linux-musl静态程序，并在WSL2 Linux 6.18.33.2实际执行：182项库测试 + 5项命令测试 + 33项多进程集成回归全部通过。独立peer_runtime进程测试及额外5轮重复均通过：确认master处于SIGSTOP后生成新nonce，验证16KiB真实worker往返、超限拒绝、同slot补拉后的陈旧身份拒绝，以及held排空旧代与活动新代双向消息。资源回归同时验证master没有数据邮箱FD、每worker恰有一个独有数据邮箱且仅保留自身控制端；/proc解析支持非UTF-8抽象地址。这里的Linux运行结果是musl/WSL实测，不是GNU/glibc执行或仅交叉编译，也不包含本轮Linux release验证。上面两段描述的是此前轮次的历史验证边界。
 
 ## 尚未扩展
 

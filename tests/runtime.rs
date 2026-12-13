@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 //! Real foreground masters, isolated files and process groups; no fork from the test harness.
+use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -736,6 +737,95 @@ fn wait_peer_count(client: &mut Client, count: usize) -> Reply {
     })
 }
 
+// Read actual inherited descriptors, not the configuration a process is meant
+// to use; this also catches leaked handles when no log was emitted.
+fn open_fd_paths(pid: i32) -> Vec<PathBuf> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+        .collect()
+}
+
+fn unix_socket_inodes(pid: i32, socket_type: &str) -> Vec<u64> {
+    // /proc/net/unix covers the network namespace, so intersect the requested type
+    // entries with this process's actual fd targets. Shared TCP listeners and
+    // accepted business connections must not count as peer control descriptors.
+    // Keep one entry per FD, including duplicate references to the same inode.
+    // Abstract socket names may contain arbitrary bytes (including newlines).
+    // Only the fixed ASCII type/inode columns matter, never the pathname.
+    let unix = fs::read(format!("/proc/{pid}/net/unix")).unwrap();
+    let matching: BTreeSet<u64> = unix
+        .split(|byte| *byte == b'\n')
+        .skip(1)
+        .filter_map(|line| {
+            let mut fields = line
+                .split(|byte| byte.is_ascii_whitespace())
+                .filter(|field| !field.is_empty());
+            if fields.nth(4)? != socket_type.as_bytes() {
+                return None;
+            }
+            std::str::from_utf8(fields.nth(1)?).ok()?.parse().ok()
+        })
+        .collect();
+    open_fd_paths(pid)
+        .iter()
+        .filter_map(|path| {
+            path.to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?
+                .parse::<u64>()
+                .ok()
+        })
+        .filter(|inode| matching.contains(inode))
+        .collect()
+}
+
+fn assert_private_worker_control_sockets(runtime: &Runtime, workers: &[i32]) {
+    runtime.wait_children(workers.to_vec());
+    let master_sockets = unix_socket_inodes(runtime.master.id(), "0005");
+    assert_eq!(
+        master_sockets.len(),
+        workers.len(),
+        "master must own exactly one control endpoint per live worker: {master_sockets:?}"
+    );
+    let master_sockets: BTreeSet<_> = master_sockets.into_iter().collect();
+    let master_data = unix_socket_inodes(runtime.master.id(), "0002");
+    assert!(
+        master_data.is_empty(),
+        "master retained data inbox FDs: {master_data:?}"
+    );
+    let mut worker_sockets = BTreeSet::new();
+    let mut worker_inboxes = BTreeSet::new();
+    for &pid in workers {
+        let inbox = unix_socket_inodes(pid, "0002");
+        assert_eq!(
+            inbox.len(),
+            1,
+            "worker {pid} must own exactly one data inbox FD: {inbox:?}"
+        );
+        assert!(
+            worker_inboxes.insert(inbox[0]),
+            "worker {pid} inherited another inbox: {inbox:?}"
+        );
+        let sockets = unix_socket_inodes(pid, "0005");
+        assert_eq!(
+            sockets.len(),
+            1,
+            "worker {pid} must own only its own control endpoint: {sockets:?}"
+        );
+        let sockets: BTreeSet<_> = sockets.into_iter().collect();
+        assert!(
+            sockets.is_disjoint(&master_sockets),
+            "worker {pid} retained a master-end peer control fd: {sockets:?}; master={master_sockets:?}"
+        );
+        assert!(
+            sockets.is_disjoint(&worker_sockets),
+            "worker {pid} shares another worker's control endpoint: {sockets:?}"
+        );
+        worker_sockets.extend(sockets);
+    }
+}
+
 #[test]
 fn startup_timeout_rolls_back_without_quiescing_the_active_generation() {
     let mut runtime = Runtime::start("startup-rollback", 1);
@@ -947,7 +1037,7 @@ fn repeated_worker_crashes_exhaust_retry_budget_until_reload() {
 }
 
 #[test]
-fn inherited_and_scm_rights_peer_directories_track_respawn_and_generations() {
+fn inherited_and_control_updated_peer_metadata_tracks_respawn_and_generations() {
     let mut runtime = Runtime::start_configured(
         "peer-updates",
         2,
@@ -965,9 +1055,11 @@ fn inherited_and_scm_rights_peer_directories_track_respawn_and_generations() {
     let (mut victim, victim_info) = runtime.wait_client_generation(1);
     assert_ne!(victim_info.pid, observer_info.pid);
     send_signal(observer_info.pid, libc::SIGCONT);
-    // The earlier fork receives AddPeer/SCM_RIGHTS; the later fork inherits its peer.
+    // The earlier fork receives metadata-only AddPeer; the later fork inherits
+    // a PeerInfo snapshot. Neither path gives a worker another control endpoint.
     wait_peer_count(&mut victim, 1);
     wait_peer_count(&mut observer, 1);
+    assert_private_worker_control_sockets(&runtime, &[observer_info.pid, victim_info.pid]);
     send_signal(victim_info.pid, libc::SIGKILL);
     assert_signaled(runtime.wait_reaped(victim_info.pid), libc::SIGKILL);
     drop(victim);
@@ -981,17 +1073,34 @@ fn inherited_and_scm_rights_peer_directories_track_respawn_and_generations() {
     send_signal(observer_info.pid, libc::SIGCONT);
     wait_peer_count(&mut observer, 1);
     wait_peer_count(&mut replacement, 1);
+    assert_private_worker_control_sockets(&runtime, &[observer_info.pid, replacement_info.pid]);
     runtime.write_config(1);
     runtime.signal("reload");
     let (mut current, current_info) = runtime.wait_client_generation(2);
     wait_peer_count(&mut current, 2);
     wait_peer_count(&mut observer, 2);
     wait_peer_count(&mut replacement, 2);
+    assert_private_worker_control_sockets(
+        &runtime,
+        &[observer_info.pid, replacement_info.pid, current_info.pid],
+    );
     drop(observer);
     drop(replacement);
     runtime.wait_children(vec![current_info.pid]);
     wait_peer_count(&mut current, 0);
+    assert_private_worker_control_sockets(&runtime, &[current_info.pid]);
     drop(current);
+    runtime.stop();
+}
+
+#[test]
+fn workers_keep_only_their_own_control_socket_not_peer_master_ends() {
+    let mut runtime = Runtime::start("peer-control-fds", 4);
+    // Active-generation acknowledgement proves every child finished its fork
+    // cleanup; inspect all workers, without accept scheduling or fixed sleeps.
+    let workers = runtime.children();
+    assert_eq!(workers.len(), 4);
+    assert_private_worker_control_sockets(&runtime, &workers);
     runtime.stop();
 }
 
@@ -1865,13 +1974,13 @@ fn logging_reload_switches_master_and_new_workers_but_retains_old_worker_snapsho
     let old_path = fs::canonicalize(runtime.directory.0.join("old.log")).unwrap();
     let new_path =
         fs::canonicalize(runtime.directory.0.join("created-on-reload/nested/new.log")).unwrap();
-    let current_fds = logging_open_paths(current.pid);
+    let current_fds = open_fd_paths(current.pid);
     assert!(current_fds.contains(&new_path));
     assert!(
         !current_fds.contains(&old_path),
         "new worker inherited an obsolete log fd"
     );
-    let old_fds = logging_open_paths(old.pid);
+    let old_fds = open_fd_paths(old.pid);
     assert!(old_fds.contains(&old_path));
     assert!(!old_fds.contains(&new_path));
     assert_eq!(
@@ -2163,8 +2272,8 @@ fn logging_unknown_variable_sighup_preserves_active_generation_and_registry() {
     assert!(rejection.contains("|listener=-"), "{rejection}");
     assert!(!runtime.directory.0.join("not-created").exists());
     runtime.wait_children(original_children);
-    assert!(logging_open_paths(runtime.master.id()).contains(&active_path));
-    assert!(logging_open_paths(original.pid).contains(&active_path));
+    assert!(open_fd_paths(runtime.master.id()).contains(&active_path));
+    assert!(open_fd_paths(original.pid).contains(&active_path));
     assert_eq!(
         held.request("held stream after unknown variable rejection")
             .unwrap()
@@ -2220,15 +2329,6 @@ fn logging_null_aliases_and_empty_routes_are_silent_during_real_forked_runtime()
     assert!(!runtime.directory.0.join("unused").exists());
 }
 
-// Read actual inherited descriptors, not the configuration a process is meant
-// to use; this catches leaked candidate handles even when no log was emitted.
-fn logging_open_paths(pid: i32) -> Vec<PathBuf> {
-    fs::read_dir(format!("/proc/{pid}/fd"))
-        .unwrap()
-        .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
-        .collect()
-}
-
 fn logging_spawned_pid(runtime: &Runtime, file: &str, generation: u64) -> i32 {
     let marker = format!("master: spawned generation={generation} ");
     runtime
@@ -2274,7 +2374,7 @@ fn logging_startup_rollback_drops_open_candidate_and_preserves_active_logger() {
     let candidate_pid = logging_spawned_pid(&runtime, "active.log", 2);
     let active_path = fs::canonicalize(runtime.directory.0.join("active.log")).unwrap();
     let candidate_path = fs::canonicalize(runtime.directory.0.join("candidate.log")).unwrap();
-    let pending_fds = logging_open_paths(runtime.master.id());
+    let pending_fds = open_fd_paths(runtime.master.id());
     assert!(pending_fds.contains(&active_path));
     assert!(
         pending_fds.contains(&candidate_path),
@@ -2292,9 +2392,9 @@ fn logging_startup_rollback_drops_open_candidate_and_preserves_active_logger() {
         "failed candidate must be killed and reaped"
     );
     poll("candidate logger descriptor released by rollback", || {
-        (!logging_open_paths(runtime.master.id()).contains(&candidate_path)).then_some(())
+        (!open_fd_paths(runtime.master.id()).contains(&candidate_path)).then_some(())
     });
-    assert!(logging_open_paths(runtime.master.id()).contains(&active_path));
+    assert!(open_fd_paths(runtime.master.id()).contains(&active_path));
     let retained = held
         .request("old long connection survives startup rollback")
         .unwrap();
@@ -2351,7 +2451,7 @@ fn logging_active_respawn_while_candidate_pending_uses_only_active_logger() {
     wait_stopped(candidate_pid);
     let active_path = fs::canonicalize(runtime.directory.0.join("active.log")).unwrap();
     let next_path = fs::canonicalize(runtime.directory.0.join("next.log")).unwrap();
-    assert!(logging_open_paths(runtime.master.id()).contains(&next_path));
+    assert!(open_fd_paths(runtime.master.id()).contains(&next_path));
     send_signal(original.pid, libc::SIGKILL);
     drop(old_client);
     let (mut replacement_client, replacement) =
@@ -2369,7 +2469,7 @@ fn logging_active_respawn_while_candidate_pending_uses_only_active_logger() {
             replacement.pid, replacement.slot
         ),
     );
-    let replacement_fds = logging_open_paths(replacement.pid);
+    let replacement_fds = open_fd_paths(replacement.pid);
     assert!(replacement_fds.contains(&active_path));
     assert!(
         !replacement_fds.contains(&next_path),
@@ -2407,7 +2507,7 @@ fn logging_active_respawn_while_candidate_pending_uses_only_active_logger() {
             replacement.pid, replacement.slot
         ),
     );
-    let master_fds = logging_open_paths(runtime.master.id());
+    let master_fds = open_fd_paths(runtime.master.id());
     assert!(master_fds.contains(&next_path));
     assert!(!master_fds.contains(&active_path));
     drop(replacement_client);

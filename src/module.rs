@@ -29,7 +29,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-/// Identity of a worker in a peer transport snapshot.
+/// Identity of a worker in a peer metadata snapshot.
 ///
 /// A slot may be reused: generation and incarnation distinguish stale identities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +40,9 @@ pub struct PeerInfo {
     pub incarnation: u64,
 }
 
-/// Snapshot of the worker channel table. Business communication uses shared memory;
-/// control sockets are not exposed as an unbounded business-message transport.
+/// Snapshot of other workers' identities, without peer sockets or descriptors.
+/// Direct business messages use `WorkerContext::peer_transport`; shared memory
+/// remains available for shared state. Neither uses supervisor control packets.
 pub trait PeerDirectory: Send + Sync {
     fn peers(&self) -> Vec<PeerInfo>;
 }
@@ -74,6 +75,9 @@ pub struct WorkerContext {
     /// modules must not change it and should continue draining existing work.
     pub accepting: AtomicBool,
     pub peers: Arc<dyn PeerDirectory>,
+    /// Bounded, nonblocking direct messages to another worker's module.
+    /// Separate from the master control channel; retry WouldBlock explicitly.
+    pub peer_transport: Arc<dyn crate::peer::PeerTransport>,
 }
 
 /// A module has pure master-side validation and a worker-side lifecycle.
@@ -133,6 +137,18 @@ pub trait Module: Send + Sync {
         _ctx: &WorkerContext,
     ) -> Result<(), String> {
         Err("module has no connection handler".into())
+    }
+
+    /// Handle a message delivered directly from another worker, without master relay.
+    /// The sender identity is checked by the transport. Callback work must be bounded
+    /// and nonblocking; an error rejects this message, not the entire worker.
+    /// Callbacks continue during drain so modules can finish in-flight peer work.
+    fn on_peer_message(
+        &self,
+        _message: crate::peer::PeerMessage,
+        _ctx: &WorkerContext,
+    ) -> Result<(), String> {
+        Err("module has no peer message handler".into())
     }
 
     /// Perform bounded/nonblocking work, including polling core Connector attempts.

@@ -1,7 +1,7 @@
 use super::{
     Result,
     acceptor::Acceptor,
-    protocol::{FailureFrame, InitFrame, RemovePeerFrame, Wire, WorkerIdentity},
+    protocol::{FailureFrame, InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
 };
 use crate::{
     event::EventBus,
@@ -9,12 +9,13 @@ use crate::{
     memory::{BufferPool, SharedMemory},
     module::{PeerDirectory, PeerInfo, Registry, WorkerContext},
     net::{Connector, ListenerBinding},
+    peer::linux::PeerInbox,
     platform::{Channel, Poller, reset_worker_signals},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     net::TcpListener,
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::AsRawFd,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -22,23 +23,54 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct PeerNetwork {
-    channels: Mutex<BTreeMap<usize, (PeerInfo, Channel)>>,
+struct PeerTable {
+    entries: Mutex<BTreeMap<usize, PeerInfo>>,
 }
-impl PeerDirectory for PeerNetwork {
+impl PeerTable {
+    fn new(snapshot: Vec<PeerInfo>) -> Self {
+        Self {
+            entries: Mutex::new(snapshot.into_iter().map(|info| (info.slot, info)).collect()),
+        }
+    }
+
+    fn add(&self, own_slot: usize, info: PeerInfo) {
+        if info.slot == own_slot {
+            return;
+        }
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if entries
+            .get(&info.slot)
+            .is_none_or(|old| old.incarnation < info.incarnation)
+        {
+            entries.insert(info.slot, info);
+        }
+    }
+
+    fn remove(&self, peer: PeerKey) {
+        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if entries
+            .get(&peer.slot)
+            .is_some_and(|info| info.incarnation == peer.incarnation)
+        {
+            entries.remove(&peer.slot);
+        }
+    }
+}
+impl PeerDirectory for PeerTable {
     fn peers(&self) -> Vec<PeerInfo> {
-        self.channels
+        self.entries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .values()
-            .map(|(i, _)| i.clone())
+            .cloned()
             .collect()
     }
 }
 
 pub(super) fn run(
     channel: Channel,
-    inherited_peers: Vec<(PeerInfo, OwnedFd)>,
+    inherited_peers: Vec<PeerInfo>,
+    peer_inbox: PeerInbox,
     listeners: Vec<(ListenerBinding, TcpListener)>,
     shared: Arc<SharedMemory>,
     registry: &Registry,
@@ -48,7 +80,7 @@ pub(super) fn run(
     let mut poller = Poller::new()?;
     poller.add(channel.as_raw_fd(), 0)?;
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (config, slot, generation, _incarnation) = loop {
+    let (config, slot, generation, incarnation) = loop {
         match channel.recv::<Wire>()? {
             Some(packet) => match packet.message {
                 Wire::Init(InitFrame {
@@ -71,14 +103,25 @@ pub(super) fn run(
         }
     };
     config.validate()?;
-    let network = Arc::new(PeerNetwork {
-        channels: Mutex::new(
-            inherited_peers
-                .into_iter()
-                .map(|(info, fd)| (info.slot, (info, Channel::from_owned(fd))))
+    let peers = Arc::new(PeerTable::new(inherited_peers));
+    let peer_socket = Arc::new(
+        peer_inbox.into_transport(
+            PeerInfo {
+                slot,
+                pid: std::process::id() as i32,
+                generation,
+                incarnation,
+            },
+            peers.clone(),
+            registry
+                .modules()
+                .iter()
+                .map(|m| m.name().to_owned())
                 .collect(),
         ),
-    });
+    );
+    const PEER_TOKEN: u64 = u64::MAX;
+    poller.add(peer_socket.as_raw_fd(), PEER_TOKEN)?;
     let mut acceptor = Acceptor::new(listeners, registry)?;
     let pool = BufferPool::new(
         config.memory.pool_max_cached_bytes,
@@ -97,7 +140,8 @@ pub(super) fn run(
         // Worker-local outbound connections are created only after fork.
         connector: Connector::new(),
         accepting: AtomicBool::new(false),
-        peers: network.clone(),
+        peers: peers.clone(),
+        peer_transport: peer_socket.clone(),
     };
     for (started, module) in registry.modules().iter().enumerate() {
         if let Err(error) = module.start(&ctx) {
@@ -158,30 +202,37 @@ pub(super) fn run(
                         }
                     }
                     Wire::AddPeer(info) => {
-                        let fd = packet.fd.ok_or("AddPeer without SCM_RIGHTS descriptor")?;
-                        let mut channels =
-                            network.channels.lock().unwrap_or_else(|p| p.into_inner());
-                        if info.slot != slot
-                            && channels
-                                .get(&info.slot)
-                                .is_none_or(|(old, _)| old.incarnation < info.incarnation)
-                        {
-                            channels.insert(info.slot, (info, Channel::from_owned(fd)));
-                        }
+                        peers.add(slot, info);
                     }
                     Wire::RemovePeer(RemovePeerFrame { peer }) => {
-                        let mut channels =
-                            network.channels.lock().unwrap_or_else(|p| p.into_inner());
-                        if channels
-                            .get(&peer.slot)
-                            .is_some_and(|(info, _)| info.incarnation == peer.incarnation)
-                        {
-                            channels.remove(&peer.slot);
-                        }
+                        peers.remove(peer);
                     }
                     _ => {}
                 }
             }
+            // Control is processed first. Bound direct-message work so a busy
+            // mailbox cannot starve lifecycle handling, accepts or module ticks.
+            if ready_tokens.contains(&PEER_TOKEN) {
+                for _ in 0..16 {
+                    let (target, message) = match peer_socket.recv() {
+                        Ok(Some(message)) => message,
+                        Ok(None) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) => return Err(error.into()),
+                    };
+                    if let Some(module) = registry.modules().iter().find(|m| m.name() == target) {
+                        if let Err(error) = module.on_peer_message(message, &ctx) {
+                            ctx.logger.report(
+                                Level::Warn,
+                                "worker",
+                                format_args!("worker: peer callback module={target}: {error}"),
+                            );
+                        }
+                    }
+                }
+            }
+            ready_tokens.retain(|token| *token != PEER_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
                 acceptor.dispatch(&ready_tokens, &ctx.shared, registry, &ctx, &poller)?;
             }
@@ -208,4 +259,80 @@ pub(super) fn run(
         module.stop(&ctx);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(slot: usize, generation: u64, incarnation: u64) -> PeerInfo {
+        PeerInfo {
+            slot,
+            pid: 100 + incarnation as i32,
+            generation,
+            incarnation,
+        }
+    }
+
+    #[test]
+    fn peer_snapshots_contain_only_sorted_identity_metadata() {
+        let first = peer(1, 2, 3);
+        let second = peer(4, 1, 2);
+        let peers = PeerTable::new(vec![second.clone(), first.clone()]);
+        assert_eq!(peers.peers(), vec![first, second]);
+        assert!(PeerTable::new(Vec::new()).peers().is_empty());
+    }
+
+    #[test]
+    fn queued_peer_add_remove_and_respawn_converge_in_control_channel_order() {
+        let peers = PeerTable::new(Vec::new());
+        // An observer can be paused while the master queues an entire lifetime.
+        // No descriptor lookup is needed: FIFO delivery removes the dead identity
+        // before the same slot is populated by a replacement incarnation.
+        peers.add(0, peer(2, 1, 10));
+        peers.remove(PeerKey {
+            slot: 2,
+            incarnation: 10,
+        });
+        let replacement = peer(2, 1, 11);
+        peers.add(0, replacement.clone());
+        assert_eq!(peers.peers(), vec![replacement]);
+    }
+
+    #[test]
+    fn peer_updates_ignore_self_duplicates_and_stale_incarnations() {
+        let original = peer(2, 1, 10);
+        let peers = PeerTable::new(vec![original.clone()]);
+        peers.add(0, peer(0, 2, 40));
+        peers.add(0, peer(2, 9, 9));
+        peers.add(0, peer(2, 9, 10));
+        assert_eq!(peers.peers(), vec![original]);
+
+        // Respawn may reuse both slot and generation; incarnation is the authority.
+        let replacement = peer(2, 1, 11);
+        peers.add(0, replacement.clone());
+        peers.remove(PeerKey {
+            slot: 2,
+            incarnation: 10,
+        });
+        assert_eq!(peers.peers(), vec![replacement.clone()]);
+
+        let next_generation = peer(5, 2, 12);
+        peers.add(0, next_generation.clone());
+        assert_eq!(peers.peers(), vec![replacement, next_generation.clone()]);
+        peers.remove(PeerKey {
+            slot: 2,
+            incarnation: 11,
+        });
+        peers.remove(PeerKey {
+            slot: 99,
+            incarnation: 12,
+        });
+        assert_eq!(peers.peers(), vec![next_generation]);
+        peers.remove(PeerKey {
+            slot: 5,
+            incarnation: 12,
+        });
+        assert!(peers.peers().is_empty());
+    }
 }

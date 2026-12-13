@@ -3,8 +3,8 @@
 //! A response must finish before another pipelined request is dispatched. In
 //! particular, a slow receiver cannot turn pipelined input into an output queue.
 
-use super::parser::{ParseLimits, RequestParser};
-use super::response::encode_response;
+use super::parser::{ParseLimits, RequestParser, max_request_bytes};
+use super::response::{encode_response, encode_response_with_framing};
 use crate::config::HttpConfig;
 use crate::types::{AccessLog, Handler, Header, Response, Version};
 use aeg_maia::net::AcceptedConnection;
@@ -64,6 +64,7 @@ struct State {
     eof: bool,
     draining: bool,
     closed: bool,
+    requests_handled: usize,
     last_activity: Instant,
 }
 
@@ -78,6 +79,7 @@ impl State {
             eof: false,
             draining: false,
             closed: false,
+            requests_handled: 0,
             last_activity: now,
         }
     }
@@ -109,19 +111,20 @@ impl State {
     ) -> bool {
         // Subtract instants instead of adding an unchecked, potentially enormous
         // configured duration to an Instant. Only successful I/O refreshes idle.
-        if now.saturating_duration_since(self.last_activity)
-            >= Duration::from_millis(config.idle_timeout_ms)
-        {
+        let timeout_ms =
+            if self.requests_handled > 0 && self.input.is_empty() && self.output.is_empty() {
+                config.effective_keep_alive_timeout_ms()
+            } else {
+                config.idle_timeout_ms
+            };
+        if now.saturating_duration_since(self.last_activity) >= Duration::from_millis(timeout_ms) {
             return false;
         }
         let limits = ParseLimits {
             max_header_bytes: config.max_header_bytes,
             max_body_bytes: config.max_body_bytes,
         };
-        let input_limit = config
-            .max_header_bytes
-            .saturating_add(config.max_body_bytes)
-            .saturating_add(READ_CHUNK);
+        let input_limit = max_request_bytes(limits).saturating_add(READ_CHUNK);
         let mut io_left = IO_BUDGET;
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
@@ -186,12 +189,19 @@ impl State {
                         name: "X-Request-Id".into(),
                         value: request_id.clone(),
                     });
-                    self.close_after_write = !parsed.keep_alive || self.draining || self.eof;
-                    let status = match encode_response(
+                    self.requests_handled = self.requests_handled.saturating_add(1);
+                    self.close_after_write = !config.keep_alive
+                        || !parsed.keep_alive
+                        || self.draining
+                        || self.eof
+                        || (config.keep_alive_max_requests != 0
+                            && self.requests_handled >= config.keep_alive_max_requests);
+                    let status = match encode_response_with_framing(
                         &response,
                         request.version,
                         head,
                         self.close_after_write,
+                        config.chunked_response,
                     ) {
                         Ok(encoded) => {
                             self.output = encoded;
@@ -548,7 +558,7 @@ mod tests {
                 "Expect: 100-continue\r\nContent-Length: 1\r\n".to_owned(),
                 417,
             ),
-            ("Transfer-Encoding: chunked\r\n".to_owned(), 501),
+            ("Transfer-Encoding: chunked, chunked\r\n".to_owned(), 400),
             (
                 "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n".to_owned(),
                 400,
@@ -736,7 +746,11 @@ mod tests {
             assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
             assert!(io.read_bytes + io.output.len() - before <= IO_BUDGET);
             assert!(
-                state.input.len() <= config.max_header_bytes + config.max_body_bytes + READ_CHUNK
+                state.input.len()
+                    <= max_request_bytes(ParseLimits {
+                        max_header_bytes: config.max_header_bytes,
+                        max_body_bytes: config.max_body_bytes,
+                    }) + READ_CHUNK
             );
             if handler.count() == 1 && state.output.is_empty() {
                 break;
@@ -765,7 +779,7 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: a\r\n\r\n".as_slice(),
             b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
                 .as_slice(),
-            b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n".as_slice(),
+            b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n".as_slice(),
         ] {
             let handler = TestHandler::new();
             let mut state = State::new(now);
@@ -888,6 +902,204 @@ mod tests {
         assert!(!tick(&mut state, &mut io, &config, &handler, true, now).alive);
         assert_eq!(handler.count(), 1);
         assert!(text(&io).ends_with("/first"));
+    }
+
+    #[test]
+    fn keep_alive_switch_and_request_cap_stop_buffered_pipelines() {
+        let now = Instant::now();
+        for (enabled, cap, expected) in [(false, 0, 1), (true, 2, 2), (true, 5, 5)] {
+            let config = HttpConfig {
+                keep_alive: enabled,
+                keep_alive_max_requests: cap,
+                ..HttpConfig::default()
+            };
+            let handler = TestHandler::new();
+            let mut state = State::new(now);
+            let input = request("/").repeat(10);
+            let mut io = ScriptedIo::new(&input);
+            let mut alive = true;
+            for _ in 0..10 {
+                alive = tick(&mut state, &mut io, &config, &handler, false, now).alive;
+                if !alive {
+                    break;
+                }
+            }
+            assert!(!alive);
+            assert_eq!(handler.count(), expected);
+            assert_eq!(state.requests_handled, expected);
+            assert_eq!(text(&io).matches("HTTP/1.1 200").count(), expected);
+            assert_eq!(text(&io).matches("Connection: close").count(), 1);
+        }
+        let config = HttpConfig {
+            keep_alive: false,
+            ..HttpConfig::default()
+        };
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let wire = b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n".repeat(2);
+        let mut io = ScriptedIo::new(&wire);
+        assert!(!tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert_eq!(handler.count(), 1);
+        assert!(text(&io).contains("Connection: close\r\n"));
+    }
+
+    #[test]
+    fn keep_alive_timeout_only_applies_between_completed_exchanges() {
+        let now = Instant::now();
+        let config = HttpConfig {
+            idle_timeout_ms: 1000,
+            keep_alive_timeout_ms: Some(10),
+            ..HttpConfig::default()
+        };
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&request("/"));
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert!(state.output.is_empty());
+        assert!(
+            tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(9)
+            )
+            .alive
+        );
+        assert!(
+            !tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(10)
+            )
+            .alive
+        );
+
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&request("/"));
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        io.input
+            .extend(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na");
+        assert!(
+            tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(5)
+            )
+            .alive
+        );
+        assert!(
+            tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(20)
+            )
+            .alive
+        );
+        assert!(
+            !tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(1005)
+            )
+            .alive
+        );
+
+        // A longer keep-alive timeout must not be capped by the in-flight timeout.
+        let config = HttpConfig {
+            idle_timeout_ms: 10,
+            keep_alive_timeout_ms: Some(100),
+            ..HttpConfig::default()
+        };
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&request("/"));
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert!(
+            tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(99)
+            )
+            .alive
+        );
+        assert!(
+            !tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                false,
+                now + Duration::from_millis(100)
+            )
+            .alive
+        );
+    }
+
+    #[test]
+    fn chunked_request_decodes_before_dispatch_and_keeps_pipeline_boundary() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;ext=ok\r\na\r\n2\r\nbc\r\n0\r\nX-Checksum: yes\r\n\r\nGET /next HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        io.read_quantum = 1;
+        let mut alive = true;
+        for _ in 0..20 {
+            alive = tick(&mut state, &mut io, &config, &handler, false, now).alive;
+            if !alive {
+                break;
+            }
+        }
+        assert!(!alive);
+        assert_eq!(handler.count(), 2);
+        assert_eq!(text(&io).matches("HTTP/1.1 200").count(), 2);
+        assert!(text(&io).contains("\r\n\r\nabcHTTP/1.1 200"));
+        assert!(text(&io).ends_with("/next"));
+    }
+
+    #[test]
+    fn chunked_response_obeys_partial_writes_and_closes_at_request_cap() {
+        let now = Instant::now();
+        let config = HttpConfig {
+            chunked_response: true,
+            keep_alive_max_requests: 1,
+            ..HttpConfig::default()
+        };
+        let mut handler = TestHandler::new();
+        handler.body_size = Some(17000);
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&[request("/"), request("/never")].concat());
+        io.write_quantum = 257;
+        let mut alive = true;
+        for _ in 0..20 {
+            alive = tick(&mut state, &mut io, &config, &handler, false, now).alive;
+            if !alive {
+                break;
+            }
+        }
+        assert!(!alive);
+        assert_eq!(handler.count(), 1);
+        let wire = text(&io);
+        assert!(wire.contains("Transfer-Encoding: chunked\r\n"));
+        assert!(!wire.contains("Content-Length:"));
+        assert!(wire.contains("Connection: close\r\n"));
+        assert!(wire.ends_with("\r\n0\r\n\r\n"));
     }
 
     #[test]

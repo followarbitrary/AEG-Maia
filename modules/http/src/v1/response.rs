@@ -8,6 +8,7 @@ use crate::types::{
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
+const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Encode a final response. Caller headers cannot override transport framing.
 /// HEAD preserves the representation's byte length without emitting its body.
@@ -16,6 +17,20 @@ pub fn encode_response(
     version: Version,
     head: bool,
     close: bool,
+) -> Result<Vec<u8>, String> {
+    encode_response_with_framing(response, version, head, close, false)
+}
+
+/// Encode a static response into one bounded wire buffer, optionally chunked.
+/// Chunked framing is used only for HTTP/1.1 and never for 204, 205 or 304.
+/// HEAD may advertise chunked framing, but emits neither chunks nor a terminator.
+/// This chunks an existing body; it is not an asynchronous streaming interface.
+pub fn encode_response_with_framing(
+    response: &Response,
+    version: Version,
+    head: bool,
+    close: bool,
+    chunked: bool,
 ) -> Result<Vec<u8>, String> {
     if !(200..=599).contains(&response.status) {
         return Err("response status must be a final status between 200 and 599".into());
@@ -81,7 +96,10 @@ pub fn encode_response(
         )?;
     }
     let no_body = response.status == 204 || response.status == 304;
-    if !no_body {
+    let chunked = chunked && version == Version::Http11 && !no_body && response.status != 205;
+    if chunked {
+        append_header(&mut output, &mut count, "Transfer-Encoding", "chunked")?;
+    } else if !no_body {
         append_header(
             &mut output,
             &mut count,
@@ -99,7 +117,16 @@ pub fn encode_response(
     }
     output.extend_from_slice(b"\r\n");
     if !head && !no_body {
-        output.extend_from_slice(&response.body);
+        if chunked {
+            for chunk in response.body.chunks(RESPONSE_CHUNK_BYTES) {
+                output.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                output.extend_from_slice(chunk);
+                output.extend_from_slice(b"\r\n");
+            }
+            output.extend_from_slice(b"0\r\n\r\n");
+        } else {
+            output.extend_from_slice(&response.body);
+        }
     }
     Ok(output)
 }
@@ -242,6 +269,234 @@ mod tests {
             name: name.into(),
             value: value.into(),
         }
+    }
+
+    fn split_wire(output: &[u8]) -> (&[u8], &[u8]) {
+        let end = output.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        output.split_at(end)
+    }
+
+    #[test]
+    fn chunked_static_body_has_authoritative_framing_and_terminal_chunk() {
+        for body in [b"".as_slice(), b"hello", b"\0\xff\r\n"] {
+            let output = encode_response_with_framing(
+                &response(200, body),
+                Version::Http11,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+            let (headers, encoded) = split_wire(&output);
+            let headers = std::str::from_utf8(headers).unwrap();
+            assert_eq!(headers.matches("Transfer-Encoding: chunked\r\n").count(), 1);
+            assert!(!headers.contains("Content-Length"));
+            let mut expected = Vec::new();
+            if !body.is_empty() {
+                expected.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+                expected.extend_from_slice(body);
+                expected.extend_from_slice(b"\r\n");
+            }
+            expected.extend_from_slice(b"0\r\n\r\n");
+            assert_eq!(encoded, expected);
+        }
+    }
+
+    #[test]
+    fn chunked_static_body_splits_at_eight_kibibytes_and_preserves_bytes() {
+        for size in [
+            RESPONSE_CHUNK_BYTES,
+            RESPONSE_CHUNK_BYTES * 2 + 3,
+            MAX_RESPONSE_BODY_BYTES,
+        ] {
+            let body: Vec<u8> = (0..size).map(|index| (index % 256) as u8).collect();
+            let output = encode_response_with_framing(
+                &response(200, &body),
+                Version::Http11,
+                false,
+                false,
+                true,
+            )
+            .unwrap();
+            let (_, mut encoded) = split_wire(&output);
+            for chunk in body.chunks(RESPONSE_CHUNK_BYTES) {
+                let prefix = format!("{:x}\r\n", chunk.len());
+                assert!(encoded.starts_with(prefix.as_bytes()));
+                encoded = &encoded[prefix.len()..];
+                assert_eq!(&encoded[..chunk.len()], chunk);
+                assert_eq!(&encoded[chunk.len()..chunk.len() + 2], b"\r\n");
+                encoded = &encoded[chunk.len() + 2..];
+            }
+            assert_eq!(encoded, b"0\r\n\r\n");
+        }
+        let too_large = response(200, &vec![0; MAX_RESPONSE_BODY_BYTES + 1]);
+        for head in [false, true] {
+            assert!(
+                encode_response_with_framing(&too_large, Version::Http11, head, false, true)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_head_advertises_framing_without_any_chunks_even_for_empty_body() {
+        for body in [b"".as_slice(), b"representation"] {
+            let output = encode_response_with_framing(
+                &response(200, body),
+                Version::Http11,
+                true,
+                true,
+                true,
+            )
+            .unwrap();
+            let (headers, encoded) = split_wire(&output);
+            let headers = std::str::from_utf8(headers).unwrap();
+            assert!(headers.contains("Transfer-Encoding: chunked\r\n"));
+            assert!(headers.contains("Connection: close\r\n"));
+            assert!(!headers.contains("Content-Length"));
+            assert!(encoded.is_empty());
+        }
+    }
+
+    #[test]
+    fn chunked_http10_falls_back_to_length_and_wrapper_keeps_length_framing() {
+        let mut r = response(200, b"hello");
+        r.headers
+            .push(header("Date", "Sun, 06 Nov 1994 08:49:37 GMT"));
+        for version in [Version::Http10, Version::Http11] {
+            for head in [false, true] {
+                for close in [false, true] {
+                    let legacy = encode_response(&r, version, head, close).unwrap();
+                    assert_eq!(
+                        legacy,
+                        encode_response_with_framing(&r, version, head, close, false).unwrap()
+                    );
+                    if version == Version::Http10 {
+                        assert_eq!(
+                            legacy,
+                            encode_response_with_framing(&r, version, head, close, true).unwrap()
+                        );
+                    }
+                    let (headers, body) = split_wire(&legacy);
+                    let headers = std::str::from_utf8(headers).unwrap();
+                    assert!(headers.contains("Content-Length: 5\r\n"));
+                    assert!(!headers.contains("Transfer-Encoding"));
+                    assert_eq!(body, if head { b"".as_slice() } else { b"hello" });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_suppressed_statuses_never_send_transfer_encoding_or_chunks() {
+        for status in [204, 205, 304] {
+            for version in [Version::Http10, Version::Http11] {
+                for head in [false, true] {
+                    // 204/304 retain the existing suppression of a supplied body.
+                    let body = if status == 205 {
+                        b"".as_slice()
+                    } else {
+                        b"ignored"
+                    };
+                    let output = encode_response_with_framing(
+                        &response(status, body),
+                        version,
+                        head,
+                        false,
+                        true,
+                    )
+                    .unwrap();
+                    let (headers, encoded) = split_wire(&output);
+                    let headers = std::str::from_utf8(headers).unwrap();
+                    assert!(!headers.contains("Transfer-Encoding"));
+                    assert_eq!(headers.contains("Content-Length: 0\r\n"), status == 205);
+                    assert_eq!(headers.contains("Content-Length"), status == 205);
+                    assert!(encoded.is_empty());
+                    assert!(
+                        encode_response_with_framing(
+                            &response(205, b"invalid"),
+                            version,
+                            head,
+                            false,
+                            true,
+                        )
+                        .is_err()
+                    );
+                }
+            }
+        }
+        for status in [0, 100, 199, 600, u16::MAX] {
+            assert!(
+                encode_response_with_framing(
+                    &response(status, b""),
+                    Version::Http11,
+                    false,
+                    false,
+                    true
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_framing_rejects_all_caller_framing_headers_even_on_head_and_bodyless_statuses() {
+        for name in [
+            "Content-Length",
+            "cOnTeNt-LeNgTh",
+            "Transfer-Encoding",
+            "tRaNsFeR-EnCoDiNg",
+            "Connection",
+            "Upgrade",
+            "Keep-Alive",
+            "Proxy-Connection",
+            "Trailer",
+            "TE",
+        ] {
+            for status in [200, 204, 205, 304] {
+                for head in [false, true] {
+                    let mut r = response(status, b"");
+                    r.headers.push(header(name, "chunked"));
+                    assert!(
+                        encode_response_with_framing(&r, Version::Http11, head, false, true)
+                            .is_err(),
+                        "{name}, {status}, {head}"
+                    );
+                }
+            }
+        }
+        let mut r = response(200, b"");
+        r.headers = vec![
+            header("Content-Length", "0"),
+            header("Transfer-Encoding", "chunked"),
+        ];
+        assert!(encode_response_with_framing(&r, Version::Http11, false, false, true).is_err());
+    }
+
+    #[test]
+    fn chunked_generated_headers_share_exact_count_and_byte_budgets() {
+        let mut r = response(200, b"");
+        r.headers = (0..61).map(|_| header("X", "v")).collect();
+        assert!(encode_response_with_framing(&r, Version::Http11, false, false, true).is_ok());
+        assert!(encode_response_with_framing(&r, Version::Http11, false, true, true).is_err());
+        r.headers.push(header("X", "v"));
+        assert!(encode_response_with_framing(&r, Version::Http11, false, false, true).is_err());
+        r.headers = (0..65).map(|_| header("X", "v")).collect();
+        assert!(encode_response_with_framing(&r, Version::Http11, false, false, true).is_err());
+        r.headers.clear();
+        let output = encode_response_with_framing(&r, Version::Http11, false, false, true).unwrap();
+        let baseline = split_wire(&output).0.len();
+        r.headers
+            .push(header("X", &"v".repeat(MAX_HEADER_BYTES - baseline - 5)));
+        let output = encode_response_with_framing(&r, Version::Http11, false, false, true).unwrap();
+        assert_eq!(split_wire(&output).0.len(), MAX_HEADER_BYTES);
+        assert_eq!(split_wire(&output).1, b"0\r\n\r\n");
+        r.headers[0].value.push('v');
+        assert!(encode_response_with_framing(&r, Version::Http11, false, false, true).is_err());
+        r.headers.clear();
+        r.body = vec![0; MAX_RESPONSE_BODY_BYTES];
+        let output = encode_response_with_framing(&r, Version::Http11, false, false, true).unwrap();
+        assert!(output.len() > MAX_HEADER_BYTES);
     }
 
     #[test]

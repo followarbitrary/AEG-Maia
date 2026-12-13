@@ -49,8 +49,22 @@ listen = ["127.0.0.1:8080"]
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 max_connections = 1024
 max_header_bytes = 16384
+# For chunked requests this limits decoded body bytes, not encoded wire bytes.
 max_body_bytes = 65536
+# No-I/O timeout while processing a request or sending its response.
 idle_timeout_ms = 15000
+# Global HTTP settings, not per-route options.
+keep_alive = true
+# Only the idle wait for the next request after a fully sent response.
+# Omit to use idle_timeout_ms; explicit values must be 1..=86400000 ms.
+keep_alive_timeout_ms = 15000
+# 0 means unlimited; maximum 1000000. At the limit, send Connection: close
+# on that response and do not process the remaining pipelined requests.
+keep_alive_max_requests = 0
+# HTTP/1.1: encode the static body in chunks of at most 8 KiB, without CL.
+# HTTP/1.0 falls back to Content-Length. This is not a streaming handler API
+# and does not read files. Error responses may still use Content-Length.
+chunked_response = false
 access_log = true
 
 # match_type is exact (default), prefix or regex. The old pattern value is rejected.
@@ -61,7 +75,9 @@ access_log = true
 # All matching excludes the query, preserves percent encoding, does not decode or
 # normalize paths, and is case-sensitive by default. Each path is at most 4096 bytes.
 # method defaults to GET, status to 200.
-# HEAD falls back to GET and preserves Content-Length without sending the body.
+# HEAD falls back to GET without sending a body (or any chunk/zero terminator).
+# Content-Length framing preserves the representation length for HEAD.
+# 204/304 are not chunked; 205 uses Content-Length: 0.
 [[modules.http.routes]]
 path = "/"
 method = "GET"
@@ -115,4 +131,8 @@ body = "matched a numeric item\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
 # Content-Length request bodies, keep-alive and pipelining are supported.
-# Chunked Transfer-Encoding is not implemented (501); TE+CL is rejected (400).
+# HTTP/1.1 also accepts a single Transfer-Encoding: chunked, hexadecimal chunk
+# sizes, valid extensions and safe trailers. Trailers are validated only and
+# are not merged into request headers. Chunk metadata and trailers are bounded.
+# TE+CL and HTTP/1.0 Transfer-Encoding are rejected (400); unknown TE gets 501.
+# Expect/100-continue is still rejected (417), without sending an interim 100.

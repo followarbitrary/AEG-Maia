@@ -1,6 +1,7 @@
 //! Bounded, incremental HTTP/1 framing; no routing or socket I/O.
 
 use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
+use std::collections::BTreeSet;
 
 const MAX_HEADERS: usize = 64;
 
@@ -49,6 +50,16 @@ impl Default for RequestContext {
 struct ParsedHead {
     parsed: ParsedRequest,
     head_length: usize,
+    chunks: Option<ChunkDecoder>,
+}
+
+/// Includes worst-case one-byte chunks, bounded extra metadata, and termination.
+pub(super) fn max_request_bytes(limits: ParseLimits) -> usize {
+    limits
+        .max_header_bytes
+        .saturating_mul(2)
+        .saturating_add(limits.max_body_bytes.saturating_mul(6))
+        .saturating_add(128)
 }
 
 /// The driver only appends input until a request completes, then calls reset
@@ -107,9 +118,18 @@ impl RequestParser {
                 });
             self.head = parse_head(input, limits)?;
         }
-        let Some(head) = self.head.as_ref() else {
+        let Some(head) = self.head.as_mut() else {
             return Ok(None);
         };
+        if let Some(chunks) = head.chunks.as_mut() {
+            if !chunks.decode(input, &mut head.parsed.request.body, limits)? {
+                return Ok(None);
+            }
+            head.parsed.consumed = chunks.cursor;
+            return Ok(Some(
+                self.head.take().expect("complete chunked request").parsed,
+            ));
+        }
         if input.len() < head.parsed.consumed {
             return Ok(None);
         }
@@ -155,7 +175,9 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
     let mut headers = Vec::new();
     let mut host = false;
     let mut content_length = None;
-    let mut transfer_encoding = false;
+    let mut transfer_encoding = None;
+    let mut trailer_names = BTreeSet::new();
+    let mut connection_names = BTreeSet::new();
     let mut expect = false;
     let mut upgrade = false;
     let mut connection_close = false;
@@ -194,7 +216,16 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
                 .map_err(|_| error(400, "Invalid Content-Length"))?;
             content_length = Some(length);
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            transfer_encoding = true;
+            if transfer_encoding.replace(value).is_some() {
+                return Err(error(400, "Duplicate Transfer-Encoding"));
+            }
+        } else if name.eq_ignore_ascii_case("trailer") {
+            for token in value.split(",").map(|v| v.trim_matches([' ', '\t'])) {
+                if !is_token(token) || forbidden_trailer(token) {
+                    return Err(error(400, "Invalid Trailer declaration"));
+                }
+                trailer_names.insert(token.to_ascii_lowercase());
+            }
         } else if name.eq_ignore_ascii_case("expect") {
             expect = true;
         } else if name.eq_ignore_ascii_case("upgrade") {
@@ -207,6 +238,7 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
                 connection_close |= token.eq_ignore_ascii_case("close");
                 connection_keep_alive |= token.eq_ignore_ascii_case("keep-alive");
                 upgrade |= token.eq_ignore_ascii_case("upgrade");
+                connection_names.insert(token.to_ascii_lowercase());
             }
         }
         headers.push(Header {
@@ -217,11 +249,19 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
     if version == Version::Http11 && !host {
         return Err(error(400, "Host header required"));
     }
-    if transfer_encoding && content_length.is_some() {
+    if transfer_encoding.is_some() && content_length.is_some() {
         return Err(error(400, "Ambiguous request framing"));
     }
-    if transfer_encoding {
-        return Err(error(501, "Transfer-Encoding is not supported"));
+    if let Some(value) = transfer_encoding {
+        if version != Version::Http11 {
+            return Err(error(400, "Transfer-Encoding requires HTTP/1.1"));
+        }
+        validate_transfer_encoding(value)?;
+    }
+    if !trailer_names.is_disjoint(&connection_names)
+        || (!trailer_names.is_empty() && transfer_encoding.is_none())
+    {
+        return Err(error(400, "Invalid Trailer declaration"));
     }
     if expect {
         return Err(error(417, "Expect is not supported"));
@@ -251,7 +291,334 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
             keep_alive,
         },
         head_length: head.len(),
+        chunks: transfer_encoding.map(|_| ChunkDecoder {
+            cursor: head.len(),
+            line_start: head.len(),
+            phase: ChunkPhase::Size,
+            metadata: 0,
+            trailer_count: 0,
+            size_value: 0,
+            size_digits: 0,
+            size_done: false,
+            declared: trailer_names,
+            connection_names,
+        }),
     }))
+}
+
+#[derive(Clone, Copy)]
+enum ChunkPhase {
+    Size,
+    Data(usize),
+    DataCr,
+    DataLf,
+    Trailers,
+    Complete,
+}
+
+struct ChunkDecoder {
+    cursor: usize,
+    line_start: usize,
+    phase: ChunkPhase,
+    metadata: usize,
+    trailer_count: usize,
+    size_value: usize,
+    size_digits: usize,
+    size_done: bool,
+    declared: BTreeSet<String>,
+    connection_names: BTreeSet<String>,
+}
+
+impl ChunkDecoder {
+    // Only new bytes are inspected. The original input is retained by the driver,
+    // so line fragments need neither copying nor rescanning.
+    fn line(
+        &mut self,
+        input: &[u8],
+        limits: ParseLimits,
+        trailer: bool,
+        remaining: usize,
+    ) -> Result<Option<std::ops::Range<usize>>, ParseError> {
+        let budget = limits.max_header_bytes.saturating_add(120);
+        let line_limit = budget.min(8192);
+        while let Some(&byte) = input.get(self.cursor) {
+            let previous_cr = self.cursor > self.line_start && input[self.cursor - 1] == b'\r';
+            if (byte == b'\n' && !previous_cr) || (previous_cr && byte != b'\n') {
+                return Err(error(400, "Chunk lines require CRLF"));
+            }
+            if !trailer && !self.size_done {
+                if let Some(digit) = (byte as char).to_digit(16) {
+                    self.size_value = self
+                        .size_value
+                        .checked_mul(16)
+                        .and_then(|n| n.checked_add(digit as usize))
+                        .ok_or_else(|| error(413, "Request body too large"))?;
+                    if self.size_value > remaining {
+                        return Err(error(413, "Request body too large"));
+                    }
+                    self.size_digits += 1;
+                } else {
+                    if self.size_digits == 0 {
+                        return Err(error(400, "Invalid chunk size"));
+                    }
+                    self.size_done = true;
+                }
+            }
+            // One size digit plus CRLF is covered by the six-byte-per-body-byte
+            // allowance; extra digits/extensions and all trailers share a budget.
+            if trailer || (self.cursor > self.line_start && byte != b'\r' && byte != b'\n') {
+                self.metadata = self.metadata.saturating_add(1);
+                if self.metadata > budget {
+                    return Err(error(431, "Chunk metadata too large"));
+                }
+            }
+            self.cursor += 1;
+            if self.cursor - self.line_start > line_limit {
+                return Err(error(431, "Chunk line too large"));
+            }
+            if byte == b'\n' {
+                let range = self.line_start..self.cursor - 2;
+                self.line_start = self.cursor;
+                return Ok(Some(range));
+            }
+        }
+        Ok(None)
+    }
+
+    fn decode(
+        &mut self,
+        input: &[u8],
+        body: &mut Vec<u8>,
+        limits: ParseLimits,
+    ) -> Result<bool, ParseError> {
+        loop {
+            match self.phase {
+                ChunkPhase::Size => {
+                    let Some(range) = self.line(
+                        input,
+                        limits,
+                        false,
+                        limits.max_body_bytes.saturating_sub(body.len()),
+                    )?
+                    else {
+                        return Ok(false);
+                    };
+                    let line = &input[range];
+                    let mut end = self.size_digits;
+                    let size = self.size_value;
+                    parse_parameters(line, &mut end, false)?;
+                    if end != line.len() {
+                        return Err(error(400, "Invalid chunk extension"));
+                    }
+                    self.phase = if size == 0 {
+                        ChunkPhase::Trailers
+                    } else {
+                        ChunkPhase::Data(size)
+                    };
+                }
+                ChunkPhase::Data(remaining) => {
+                    let count = remaining.min(input.len().saturating_sub(self.cursor));
+                    if count == 0 {
+                        return Ok(false);
+                    }
+                    body.extend_from_slice(&input[self.cursor..self.cursor + count]);
+                    self.cursor += count;
+                    self.phase = if count == remaining {
+                        ChunkPhase::DataCr
+                    } else {
+                        ChunkPhase::Data(remaining - count)
+                    };
+                }
+                ChunkPhase::DataCr | ChunkPhase::DataLf => {
+                    let Some(&byte) = input.get(self.cursor) else {
+                        return Ok(false);
+                    };
+                    let cr = matches!(self.phase, ChunkPhase::DataCr);
+                    if byte != if cr { b'\r' } else { b'\n' } {
+                        return Err(error(400, "Chunk data requires CRLF"));
+                    }
+                    self.cursor += 1;
+                    self.phase = if cr {
+                        ChunkPhase::DataLf
+                    } else {
+                        ChunkPhase::Size
+                    };
+                    self.line_start = self.cursor;
+                    if !cr {
+                        self.size_value = 0;
+                        self.size_digits = 0;
+                        self.size_done = false;
+                    }
+                }
+                ChunkPhase::Trailers => {
+                    let Some(range) = self.line(input, limits, true, 0)? else {
+                        return Ok(false);
+                    };
+                    if range.is_empty() {
+                        self.phase = ChunkPhase::Complete;
+                        continue;
+                    }
+                    self.trailer_count += 1;
+                    if self.trailer_count > MAX_HEADERS {
+                        return Err(error(431, "Too many trailers"));
+                    }
+                    let line = std::str::from_utf8(&input[range])
+                        .map_err(|_| error(400, "Invalid trailer"))?;
+                    let (name, value) = line
+                        .split_once(':')
+                        .ok_or_else(|| error(400, "Invalid trailer"))?;
+                    let name_lower = name.to_ascii_lowercase();
+                    if !is_token(name)
+                        || !valid_header_value(value.trim_matches([' ', '\t']))
+                        || forbidden_trailer(name)
+                        || self.connection_names.contains(&name_lower)
+                        || (!self.declared.is_empty() && !self.declared.contains(&name_lower))
+                    {
+                        return Err(error(400, "Forbidden or invalid trailer"));
+                    }
+                    // Validated trailers deliberately never enter application headers.
+                }
+                ChunkPhase::Complete => return Ok(true),
+            }
+        }
+    }
+}
+
+fn forbidden_trailer(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("content-")
+        || name.starts_with("proxy-")
+        || name.starts_with("x-forwarded-")
+        || matches!(
+            name.as_str(),
+            "host"
+                | "connection"
+                | "transfer-encoding"
+                | "trailer"
+                | "te"
+                | "upgrade"
+                | "keep-alive"
+                | "expect"
+                | "authorization"
+                | "www-authenticate"
+                | "authentication-info"
+                | "cookie"
+                | "set-cookie"
+                | "cache-control"
+                | "range"
+                | "if-range"
+                | "max-forwards"
+                | "forwarded"
+                | "origin"
+                | "referer"
+                | "if-match"
+                | "if-none-match"
+                | "if-modified-since"
+                | "if-unmodified-since"
+        )
+}
+
+fn token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+fn skip_ows(bytes: &[u8], pos: &mut usize) {
+    while bytes.get(*pos).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+        *pos += 1;
+    }
+}
+
+fn token_end(bytes: &[u8], pos: &mut usize) -> Result<(), ParseError> {
+    let start = *pos;
+    while bytes.get(*pos).is_some_and(|b| token_byte(*b)) {
+        *pos += 1;
+    }
+    if *pos == start {
+        return Err(error(400, "Invalid framing token"));
+    }
+    Ok(())
+}
+
+// Chunk extensions allow a bare name; transfer parameters require a value.
+fn parse_parameters(bytes: &[u8], pos: &mut usize, require_value: bool) -> Result<(), ParseError> {
+    loop {
+        skip_ows(bytes, pos);
+        if bytes.get(*pos) != Some(&b';') {
+            return Ok(());
+        }
+        *pos += 1;
+        skip_ows(bytes, pos);
+        token_end(bytes, pos)?;
+        skip_ows(bytes, pos);
+        if bytes.get(*pos) != Some(&b'=') {
+            if require_value {
+                return Err(error(400, "Invalid transfer parameter"));
+            }
+            continue;
+        }
+        *pos += 1;
+        skip_ows(bytes, pos);
+        if bytes.get(*pos) != Some(&b'"') {
+            token_end(bytes, pos)?;
+            continue;
+        }
+        *pos += 1;
+        loop {
+            let byte = *bytes
+                .get(*pos)
+                .ok_or_else(|| error(400, "Unterminated quoted extension"))?;
+            *pos += 1;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let escaped = *bytes
+                        .get(*pos)
+                        .ok_or_else(|| error(400, "Invalid quoted extension"))?;
+                    if !(escaped == b'\t' || escaped == b' ' || escaped >= 0x21 && escaped != 0x7f)
+                    {
+                        return Err(error(400, "Invalid quoted extension"));
+                    }
+                    *pos += 1;
+                }
+                b'\t' | b' ' | 0x21 | 0x23..=0x5b | 0x5d..=0x7e | 0x80..=0xff => {}
+                _ => return Err(error(400, "Invalid quoted extension")),
+            }
+        }
+    }
+}
+
+fn validate_transfer_encoding(value: &str) -> Result<(), ParseError> {
+    let bytes = value.as_bytes();
+    let mut pos = 0;
+    let mut chunked = false;
+    let mut unsupported = false;
+    loop {
+        skip_ows(bytes, &mut pos);
+        let start = pos;
+        token_end(bytes, &mut pos)?;
+        let coding_chunked = bytes[start..pos].eq_ignore_ascii_case(b"chunked");
+        let token_finish = pos;
+        parse_parameters(bytes, &mut pos, true)?;
+        if coding_chunked && bytes[token_finish..pos].contains(&b';') {
+            return Err(error(400, "Chunked coding cannot have parameters"));
+        }
+        if chunked {
+            return Err(error(400, "Chunked coding must occur once and last"));
+        }
+        chunked = coding_chunked;
+        unsupported |= !coding_chunked;
+        if pos == bytes.len() {
+            break;
+        }
+        if bytes[pos] != b',' {
+            return Err(error(400, "Invalid Transfer-Encoding list"));
+        }
+        pos += 1;
+    }
+    if unsupported {
+        return Err(error(501, "Transfer coding is not supported"));
+    }
+    Ok(())
 }
 
 fn parse_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
@@ -533,9 +900,20 @@ mod tests {
         }
     }
 
+    fn chunked_wire(body: &[u8]) -> Vec<u8> {
+        let mut wire = request_with("Transfer-Encoding: ChUnKeD\r\n");
+        wire.extend_from_slice(body);
+        wire
+    }
+
     #[test]
     fn unsupported_transfer_encoding_fails_without_body() {
-        for value in ["chunked", "identity", "gzip, chunked", ""] {
+        for value in [
+            "identity",
+            "gzip",
+            "gzip, chunked",
+            "gzip;level=\"a,b\", chunked",
+        ] {
             assert_eq!(
                 status(
                     &request_with(&format!("Transfer-Encoding: {value}\r\n")),
@@ -544,6 +922,373 @@ mod tests {
                 501
             );
         }
+    }
+
+    #[test]
+    fn invalid_transfer_lists_and_http10_are_bad_request() {
+        for value in [
+            "",
+            ",",
+            ",chunked",
+            "chunked,",
+            "gzip,,chunked",
+            "chunked, gzip",
+            "chunked, chunked",
+            "ChUnKeD, chunked",
+            "chunked;p=x",
+            "gzip;p, chunked",
+            "gzip;p=\"unterminated, chunked",
+            "chun ked",
+        ] {
+            assert_eq!(
+                status(
+                    &request_with(&format!("Transfer-Encoding: {value}\r\n")),
+                    LIMITS
+                ),
+                400,
+                "{value}"
+            );
+        }
+        assert_eq!(
+            status(
+                &request_with("Transfer-Encoding: chunked\r\ntransfer-encoding: chunked\r\n"),
+                LIMITS
+            ),
+            400
+        );
+        for value in ["chunked", "gzip"] {
+            let wire = format!("POST / HTTP/1.0\r\nTransfer-Encoding: {value}\r\n\r\n");
+            assert_eq!(status(wire.as_bytes(), LIMITS), 400);
+        }
+        for value in ["", "gzip", "chunked, gzip", "chunked"] {
+            assert_eq!(
+                status(
+                    &request_with(&format!(
+                        "Transfer-Encoding: {value}\r\nContent-Length: 999999\r\n"
+                    )),
+                    LIMITS
+                ),
+                400
+            );
+        }
+    }
+
+    #[test]
+    fn chunked_every_prefix_split_and_byte_preserves_binary_and_pipeline() {
+        let wire = chunked_wire(b"3;flag;name=token;quoted=\"a,b;\\\"c\"\r\na\0\xff\r\n2\r\nbc\r\n0;done=yes\r\nX-Checksum: fine\r\n\r\n");
+        let expected = b"a\0\xffbc";
+        for split in 0..wire.len() {
+            let mut parser = RequestParser::default();
+            assert!(
+                parser.parse(&wire[..split], LIMITS).unwrap().is_none(),
+                "prefix {split}"
+            );
+            let result = parser.parse(&wire, LIMITS).unwrap().unwrap();
+            assert_eq!(result.request.body, expected);
+            assert_eq!(result.consumed, wire.len());
+            assert!(
+                !result
+                    .request
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("x-checksum"))
+            );
+        }
+        let mut parser = RequestParser::default();
+        for end in 1..wire.len() {
+            assert!(
+                parser.parse(&wire[..end], LIMITS).unwrap().is_none(),
+                "byte {end}"
+            );
+        }
+        let mut pipeline = wire.clone();
+        pipeline.extend_from_slice(b"GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n");
+        let result = parser.parse(&pipeline, LIMITS).unwrap().unwrap();
+        assert_eq!(result.request.body, expected);
+        assert_eq!(result.consumed, wire.len());
+        assert_eq!(parsed(&pipeline[result.consumed..]).request.uri, "/next");
+    }
+
+    #[test]
+    fn chunked_retains_head_and_skips_unchanged_line_and_data() {
+        let mut input = request_with("Transfer-Encoding: chunked\r\n");
+        let mut parser = RequestParser::default();
+        assert!(parser.parse(&input, LIMITS).unwrap().is_none());
+        let headers = parser
+            .head
+            .as_ref()
+            .unwrap()
+            .parsed
+            .request
+            .headers
+            .as_ptr();
+        for byte in b"3;long=\"extension\"\r\nab" {
+            input.push(*byte);
+            assert!(parser.parse(&input, LIMITS).unwrap().is_none());
+            let cursor = parser
+                .head
+                .as_ref()
+                .unwrap()
+                .chunks
+                .as_ref()
+                .unwrap()
+                .cursor;
+            assert_eq!(cursor, input.len());
+            assert_eq!(
+                parser
+                    .head
+                    .as_ref()
+                    .unwrap()
+                    .parsed
+                    .request
+                    .headers
+                    .as_ptr(),
+                headers
+            );
+            let passes = parser.parse_passes;
+            for _ in 0..10 {
+                assert!(parser.parse(&input, LIMITS).unwrap().is_none());
+            }
+            assert_eq!(parser.parse_passes, passes);
+            assert_eq!(parser.head_passes, 1);
+        }
+        assert_eq!(parser.head.as_ref().unwrap().parsed.request.body, b"ab");
+        input.extend_from_slice(b"c\r\n0\r\n\r\n");
+        assert_eq!(
+            parser.parse(&input, LIMITS).unwrap().unwrap().request.body,
+            b"abc"
+        );
+    }
+
+    #[test]
+    fn malformed_chunks_extensions_and_crlf_are_bad_request() {
+        for body in [
+            b"+1\r\n".as_slice(),
+            b"-1\r\n",
+            b" 1\r\n",
+            b"0x1\r\n",
+            b"\r\n",
+            b"1;=bad\r\n",
+            b"1;name=\r\n",
+            b"1;name=\"unterminated\r\n",
+            b"1;name=\"bad\x7f\"\r\n",
+            b"1;name=\"bad\\\x01\"\r\n",
+            b"1\n",
+            b"1\rX",
+            b"1\r\nx\n",
+            b"1\r\nx\rX",
+            b"0\r\nX: v\n",
+            b"0\r\n folded: value\r\n\r\n",
+            b"0\r\nX : value\r\n\r\n",
+            b"0\r\nX: bad\0\r\n\r\n",
+        ] {
+            assert_eq!(status(&chunked_wire(body), LIMITS), 400, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn huge_sizes_fail_early_and_decoded_total_is_bounded() {
+        for body in [
+            b"100000000000000000000000000000000".as_slice(),
+            b"11",
+            b"2\r\nab\r\n2",
+        ] {
+            assert_eq!(
+                status(
+                    &chunked_wire(body),
+                    ParseLimits {
+                        max_body_bytes: 3,
+                        ..LIMITS
+                    }
+                ),
+                413
+            );
+        }
+        assert_eq!(
+            parsed(&chunked_wire(b"A\r\n0123456789\r\n0\r\n\r\n"))
+                .request
+                .body,
+            b"0123456789"
+        );
+        let wire = chunked_wire(b"2\r\nab\r\n1\r\nc\r\n0\r\n\r\n");
+        assert_eq!(
+            parse_request(
+                &wire,
+                ParseLimits {
+                    max_body_bytes: 3,
+                    ..LIMITS
+                }
+            )
+            .unwrap()
+            .unwrap()
+            .request
+            .body,
+            b"abc"
+        );
+        assert!(parsed(&chunked_wire(b"0\r\n\r\n")).request.body.is_empty());
+    }
+
+    #[test]
+    fn chunk_metadata_lines_counts_and_aggregate_are_bounded() {
+        for body in [
+            format!("1;x={}", "x".repeat(8192)),
+            format!("0\r\nX: {}", "x".repeat(8192)),
+            format!("0\r\n{}\r\n", "X: v\r\n".repeat(65)),
+        ] {
+            assert_eq!(status(&chunked_wire(body.as_bytes()), LIMITS), 431);
+        }
+        let limits = ParseLimits {
+            max_header_bytes: 256,
+            max_body_bytes: 1000,
+        };
+        let body = format!("{}0\r\n\r\n", "1;x=12345678\r\nx\r\n".repeat(100));
+        assert_eq!(status(&chunked_wire(body.as_bytes()), limits), 431);
+    }
+
+    #[test]
+    fn trailer_names_declarations_and_connection_fields_are_validated() {
+        for name in [
+            "Host",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "Trailer",
+            "Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "Content-Encoding",
+            "Proxy-Authorization",
+            "Keep-Alive",
+            "Expect",
+            "Upgrade",
+            "TE",
+            "X-Forwarded-For",
+        ] {
+            assert_eq!(
+                status(
+                    &chunked_wire(format!("0\r\n{name}: bad\r\n\r\n").as_bytes()),
+                    LIMITS
+                ),
+                400,
+                "{name}"
+            );
+            assert_eq!(
+                status(
+                    &request_with(&format!(
+                        "Transfer-Encoding: chunked\r\nTrailer: {name}\r\n"
+                    )),
+                    LIMITS
+                ),
+                400
+            );
+        }
+        for extra in [
+            "Trailer: X-Test,\r\n",
+            "Trailer: bad name\r\n",
+            "Trailer: X-Hop\r\nConnection: X-Hop\r\n",
+        ] {
+            assert_eq!(
+                status(
+                    &request_with(&format!("Transfer-Encoding: chunked\r\n{extra}")),
+                    LIMITS
+                ),
+                400
+            );
+        }
+        for (extra, body, result) in [
+            ("Trailer: X-Checksum\r\n", "0\r\nX-Checksum: yes\r\n\r\n", 0),
+            ("Trailer: X-Checksum\r\n", "0\r\nX-Other: no\r\n\r\n", 400),
+            ("Connection: X-Hop\r\n", "0\r\nX-Hop: no\r\n\r\n", 400),
+        ] {
+            let mut wire = request_with(&format!("Transfer-Encoding: chunked\r\n{extra}"));
+            wire.extend_from_slice(body.as_bytes());
+            if result == 0 {
+                assert!(parsed(&wire).request.body.is_empty());
+            } else {
+                assert_eq!(status(&wire, LIMITS), result);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_declared_and_connection_tokens_are_deduplicated() {
+        let extra = format!(
+            "Transfer-Encoding: chunked\r\nTrailer: {}a\r\nConnection: {}b\r\n",
+            "a,".repeat(3000),
+            "b,".repeat(3000)
+        );
+        let mut wire = request_with(&extra);
+        let mut parser = RequestParser::default();
+        assert!(parser.parse(&wire, LIMITS).unwrap().is_none());
+        let chunks = parser.head.as_ref().unwrap().chunks.as_ref().unwrap();
+        assert_eq!(chunks.declared.len(), 1);
+        assert_eq!(chunks.connection_names.len(), 1);
+        wire.extend_from_slice(b"0\r\na: safe\r\n\r\n");
+        assert!(
+            parser
+                .parse(&wire, LIMITS)
+                .unwrap()
+                .unwrap()
+                .request
+                .body
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn chunk_errors_preserve_head_context() {
+        for body in [
+            b"z\r\n".as_slice(),
+            b"ffffffffff",
+            b"0\r\nHost: bad\r\n\r\n",
+        ] {
+            let mut wire =
+                b"HEAD / HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    .to_vec();
+            wire.extend_from_slice(body);
+            let mut parser = RequestParser::default();
+            assert!(parser.parse(&wire, LIMITS).is_err());
+            assert_eq!(
+                parser.context(),
+                RequestContext {
+                    version: Version::Http11,
+                    head: true
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn wire_budget_covers_maximum_one_byte_chunks_extensions_and_trailers() {
+        for count in [0, 1, 32, 1024] {
+            let mut wire = request_with(&format!(
+                "Transfer-Encoding: chunked\r\nX-Pad: {}\r\n",
+                "p".repeat(200)
+            ));
+            let limits = ParseLimits {
+                max_header_bytes: wire.len(),
+                max_body_bytes: count,
+            };
+            for i in 0..count {
+                wire.extend_from_slice(if i == 0 {
+                    b"1;ext=token\r\nx\r\n"
+                } else {
+                    b"1\r\nx\r\n"
+                });
+            }
+            wire.extend_from_slice(b"000;done=\"yes\"\r\nX-Checksum: yes\r\n\r\n");
+            assert!(wire.len() <= max_request_bytes(limits));
+            let result = parse_request(&wire, limits).unwrap().unwrap();
+            assert_eq!(result.request.body, vec![b'x'; count]);
+            assert_eq!(result.consumed, wire.len());
+        }
+        assert_eq!(
+            max_request_bytes(ParseLimits {
+                max_header_bytes: usize::MAX,
+                max_body_bytes: usize::MAX
+            }),
+            usize::MAX
+        );
     }
 
     #[test]

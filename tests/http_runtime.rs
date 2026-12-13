@@ -329,6 +329,7 @@ struct Response {
     status: u16,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
+    chunk_sizes: Vec<usize>,
 }
 impl Response {
     fn header(&self, name: &str) -> &str {
@@ -373,19 +374,61 @@ impl Client {
             );
             assert!(headers.len() < 100);
         }
-        let length: usize = headers
-            .get("content-length")
-            .expect("bounded response length")
-            .parse()
-            .unwrap();
-        assert!(length <= 1024 * 1024);
-        let mut body = vec![0; if head { 0 } else { length }];
-        self.0.read_exact(&mut body).unwrap();
+        let mut body = Vec::new();
+        let mut chunk_sizes = Vec::new();
+        if !head && !matches!(status, 204 | 304) {
+            if let Some(encoding) = headers.get("transfer-encoding") {
+                assert_eq!(encoding, "chunked");
+                assert!(!headers.contains_key("content-length"));
+                loop {
+                    line.clear();
+                    assert!(
+                        self.0.read_line(&mut line).unwrap() > 0,
+                        "EOF in chunk size"
+                    );
+                    assert!(line.ends_with("\r\n"), "invalid chunk size: {line:?}");
+                    let size = line.trim_end_matches("\r\n").split(';').next().unwrap();
+                    let size = usize::from_str_radix(size, 16).unwrap();
+                    if size == 0 {
+                        loop {
+                            line.clear();
+                            assert!(
+                                self.0.read_line(&mut line).unwrap() > 0,
+                                "EOF in chunk trailers"
+                            );
+                            if line == "\r\n" {
+                                break;
+                            }
+                            assert!(line.ends_with("\r\n") && line.contains(':'));
+                        }
+                        break;
+                    }
+                    assert!(size <= 1024 * 1024 - body.len(), "response too large");
+                    chunk_sizes.push(size);
+                    let start = body.len();
+                    body.resize(start + size, 0);
+                    self.0.read_exact(&mut body[start..]).unwrap();
+                    let mut ending = [0; 2];
+                    self.0.read_exact(&mut ending).unwrap();
+                    assert_eq!(&ending, b"\r\n");
+                }
+            } else {
+                let length: usize = headers
+                    .get("content-length")
+                    .expect("bounded response length")
+                    .parse()
+                    .unwrap();
+                assert!(length <= 1024 * 1024);
+                body.resize(length, 0);
+                self.0.read_exact(&mut body).unwrap();
+            }
+        }
         Response {
             version,
             status,
             headers,
             body,
+            chunk_sizes,
         }
     }
     fn assert_closed(&mut self) {
@@ -649,6 +692,146 @@ fn fragmented_headers_and_content_length_body_preserve_pipeline_boundaries() {
 }
 
 #[test]
+fn fragmented_chunked_body_extensions_and_trailers_preserve_pipeline_boundaries() {
+    let mut runtime = Runtime::start("chunked-fragments", "root", &["*"]);
+    let mut client = runtime.connect();
+    client.send("POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: ChUnKeD\r\n\r\n");
+    client.send("4;tag=first\r");
+    client.assert_no_response_yet();
+    client.send("\nWi");
+    client.assert_no_response_yet();
+    // The partially decoded request must not block other connections.
+    assert_eq!(
+        runtime
+            .exchange(
+                "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                false,
+            )
+            .status,
+        200
+    );
+    client.send("ki\r");
+    client.send("\n5;tag=second\r\npedia\r\n0;done=yes\r\nX-Checksum: safe");
+    // Dispatch must wait for the end of trailers, not merely the zero chunk.
+    client.assert_no_response_yet();
+    client.send("\r\nX-Note: ignored\r\n\r\nPOST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    for _ in 0..2 {
+        let response = client.response(false);
+        assert_eq!(response.status, 202);
+        assert_eq!(response.body, b"accepted");
+    }
+    assert_eq!(client.response(false).body, b"ok\n");
+    client.assert_closed();
+    runtime.stop();
+}
+
+#[test]
+fn invalid_transfer_encodings_and_chunk_frames_close_without_dispatching_pipeline() {
+    let mut runtime = Runtime::start("chunked-reject", "root", &["*"]);
+    let cases = [
+        (
+            "HTTP/1.0",
+            "Transfer-Encoding: chunked\r\n",
+            "0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n",
+            "0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n",
+            "0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked, chunked\r\n",
+            "0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked,\r\n",
+            "0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: ,chunked\r\n",
+            "0\r\n\r\n",
+            400,
+        ),
+        ("HTTP/1.1", "Transfer-Encoding: \r\n", "0\r\n\r\n", 400),
+        ("HTTP/1.1", "Transfer-Encoding: gzip\r\n", "0\r\n\r\n", 501),
+        ("HTTP/1.1", "Transfer-Encoding: chunked\r\n", "xyz\r\n", 400),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked\r\n",
+            "-1\r\nx\r\n0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked\r\n",
+            "1\r\nxXX0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked\r\n",
+            "0\r\nContent-Length: 0\r\n\r\n",
+            400,
+        ),
+        (
+            "HTTP/1.1",
+            "Transfer-Encoding: chunked\r\n",
+            "0\r\nHost: evil.test\r\n\r\n",
+            400,
+        ),
+    ];
+    for (version, headers, body, status) in cases {
+        let mut client = runtime.connect();
+        client.send(&format!(
+            "POST /submit {version}\r\nHost: localhost\r\n{headers}\r\n{body}GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        ));
+        let response = client.response(false);
+        assert_eq!(
+            response.status, status,
+            "{version} {headers:?} {body:?}: {response:?}"
+        );
+        assert_eq!(response.header("connection"), "close");
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn chunked_decoded_body_limit_is_cumulative_and_allows_the_exact_boundary() {
+    let mut runtime = Runtime::start_configured("chunked-limits", "root", &["*"], |text| {
+        text.replace("max_body_bytes = 65536", "max_body_bytes = 4")
+    });
+    for body in ["5\r\n", "3\r\nabc\r\n2\r\n"] {
+        let mut client = runtime.connect();
+        // Reject as soon as the size exceeds the limit, without awaiting data.
+        client.send(&format!(
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{body}"
+        ));
+        assert_eq!(client.response(false).status, 413, "{body:?}");
+        client.assert_closed();
+    }
+    let mut exact = runtime.connect();
+    exact.send("POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n2;part=one\r\nab\r\n2\r\ncd\r\n0\r\nX-Checksum: safe\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(exact.response(false).status, 202);
+    assert_eq!(exact.response(false).body, b"ok\n");
+    exact.assert_closed();
+    runtime.stop();
+}
+
+#[test]
 fn http_10_and_11_keep_alive_and_explicit_close() {
     let mut runtime = Runtime::start("persistence", "root", &["*"]);
     for version in ["HTTP/1.0", "HTTP/1.1"] {
@@ -677,6 +860,204 @@ fn http_10_and_11_keep_alive_and_explicit_close() {
 }
 
 #[test]
+fn chunked_responses_use_bounded_chunks_and_handle_empty_head_and_http_10() {
+    let large_body = "café-".repeat(4096) + "tail";
+    let mut runtime = Runtime::start_configured("chunked-responses", &large_body, &["*"], |text| {
+        let mut text = text.replace(
+            "access_log = true",
+            "access_log = true\nchunked_response = true",
+        );
+        text.push_str("\n[[modules.http.routes]]\npath = \"/empty\"\nbody = \"\"\n");
+        text
+    });
+    let mut client = runtime.connect();
+    client.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET /empty HTTP/1.1\r\nHost: localhost\r\n\r\nHEAD / HTTP/1.1\r\nHost: localhost\r\n\r\nGET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let large = client.response(false);
+    assert_eq!(large.status, 200);
+    assert_eq!(large.header("transfer-encoding"), "chunked");
+    assert!(!large.headers.contains_key("content-length"));
+    assert_eq!(large.body, large_body.as_bytes());
+    assert_eq!(large.chunk_sizes, vec![8192, 8192, 8192, 4]);
+    let empty = client.response(false);
+    assert_eq!(empty.status, 200);
+    assert_eq!(empty.header("transfer-encoding"), "chunked");
+    assert!(!empty.headers.contains_key("content-length"));
+    assert!(empty.body.is_empty());
+    assert!(empty.chunk_sizes.is_empty());
+    let head = client.response(true);
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    if let Some(encoding) = head.headers.get("transfer-encoding") {
+        assert_eq!(encoding, "chunked");
+        assert!(!head.headers.contains_key("content-length"));
+    } else {
+        assert_eq!(head.header("content-length"), large_body.len().to_string());
+    }
+    // Parsing the next status also proves HEAD emitted no terminating chunk.
+    assert_eq!(client.response(false).body, b"ok\n");
+    client.assert_closed();
+    for method in ["GET", "HEAD"] {
+        let mut client = runtime.connect();
+        client.send(&format!("{method} / HTTP/1.0\r\nHost: localhost\r\n\r\n"));
+        let response = client.response(method == "HEAD");
+        assert_eq!(response.version, "HTTP/1.0");
+        assert_eq!(response.status, 200);
+        assert!(!response.headers.contains_key("transfer-encoding"));
+        assert_eq!(
+            response.header("content-length"),
+            large_body.len().to_string()
+        );
+        if method == "GET" {
+            assert_eq!(response.body, large_body.as_bytes());
+        } else {
+            assert!(response.body.is_empty());
+        }
+        client.assert_closed();
+    }
+    // EOF on a standalone HEAD detects leaked body/terminal bytes as well.
+    let mut head = runtime.connect();
+    head.send("HEAD / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(head.response(true).status, 200);
+    head.assert_closed();
+    runtime.stop();
+}
+
+#[test]
+fn no_body_statuses_suppress_framing_or_use_zero_length_for_205() {
+    for chunked in [false, true] {
+        let mut runtime = Runtime::start_configured("bodyless-statuses", "root", &["*"], |text| {
+            let mut text = text.replace(
+                "access_log = true",
+                &format!("access_log = true\nchunked_response = {chunked}"),
+            );
+            for status in [204, 205, 304] {
+                text.push_str(&format!(
+                    "\n[[modules.http.routes]]\npath = \"/status-{status}\"\nstatus = {status}\nbody = \"\"\n"
+                ));
+            }
+            text
+        });
+        for version in ["HTTP/1.0", "HTTP/1.1"] {
+            let mut client = runtime.connect();
+            for status in [204, 205, 304] {
+                client.send(&format!("GET /status-{status} {version}\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n"));
+                let response = client.response(false);
+                assert_eq!(response.status, status);
+                assert!(response.body.is_empty());
+                assert!(!response.headers.contains_key("transfer-encoding"));
+                if status == 205 {
+                    assert_eq!(response.header("content-length"), "0");
+                } else {
+                    assert!(!response.headers.contains_key("content-length"));
+                }
+            }
+            // No spurious body bytes may remain after any bodyless status.
+            client.send(&format!(
+                "GET /health {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ));
+            assert_eq!(client.response(false).body, b"ok\n");
+            client.assert_closed();
+        }
+        runtime.stop();
+    }
+}
+
+#[test]
+fn disabling_keep_alive_closes_after_one_response_without_dispatching_pipeline() {
+    let mut runtime = Runtime::start_configured("keep-alive-disabled", "root", &["*"], |text| {
+        text.replace("access_log = true", "access_log = true\nkeep_alive = false")
+    });
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let mut client = runtime.connect();
+        client.send(&format!("GET / {version}\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\nGET /health {version}\r\nHost: localhost\r\n\r\n"));
+        let response = client.response(false);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, b"root");
+        assert_eq!(response.header("connection"), "close");
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn keep_alive_request_limit_marks_the_second_response_close_and_discards_pipeline() {
+    let mut runtime = Runtime::start_configured("keep-alive-limit", "root", &["*"], |text| {
+        text.replace(
+            "access_log = true",
+            "access_log = true\nkeep_alive_max_requests = 2",
+        )
+    });
+    let mut client = runtime.connect();
+    client.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    let first = client.response(false);
+    assert_eq!(first.status, 200);
+    // HTTP/1.1 persists by default; an explicit keep-alive field is unnecessary.
+    assert_ne!(
+        first.headers.get("connection").map(String::as_str),
+        Some("close")
+    );
+    client.send(
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\nGET /json HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let second = client.response(false);
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body, b"root");
+    assert_eq!(second.header("connection"), "close");
+    client.assert_closed();
+    // The limit is per connection, not a worker-wide request counter.
+    let mut fresh = runtime.connect();
+    fresh.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_ne!(
+        fresh
+            .response(false)
+            .headers
+            .get("connection")
+            .map(String::as_str),
+        Some("close")
+    );
+    drop(fresh);
+    runtime.stop();
+}
+
+#[test]
+fn idle_keep_alive_timeout_uses_explicit_setting_or_idle_timeout_fallback() {
+    for explicit in [false, true] {
+        let mut runtime = Runtime::start_configured("keep-alive-timeout", "root", &["*"], |text| {
+            if explicit {
+                // idle_timeout_ms stays at 15 seconds, well above the blocking
+                // client read deadline; only the new keep-alive timeout can pass.
+                text.replace(
+                    "access_log = true",
+                    "access_log = true\nkeep_alive_timeout_ms = 100",
+                )
+            } else {
+                text.replace("idle_timeout_ms = 15000", "idle_timeout_ms = 100")
+            }
+        });
+        let mut client = runtime.connect();
+        client.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let response = client.response(false);
+        assert_eq!(response.status, 200);
+        assert_ne!(
+            response.headers.get("connection").map(String::as_str),
+            Some("close")
+        );
+        // Block on the socket rather than sleeping and guessing when it closed.
+        client.assert_closed();
+        assert_eq!(
+            runtime
+                .exchange(
+                    "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                    false,
+                )
+                .status,
+            200
+        );
+        runtime.stop();
+    }
+}
+
+#[test]
 fn malformed_hosts_and_smuggling_framing_are_rejected_and_connections_close() {
     let mut runtime = Runtime::start("reject-framing", "root", &["*"]);
     let cases = [
@@ -702,7 +1083,7 @@ fn malformed_hosts_and_smuggling_framing_are_rejected_and_connections_close() {
             400,
         ),
         (
-            "POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: gzip\r\n\r\n0\r\n\r\n",
             501,
         ),
         (
@@ -740,7 +1121,12 @@ fn head_framing_errors_preserve_protocol_and_never_send_a_body_or_dispatch_pipel
             "Expect: 100-continue\r\nContent-Length: 1\r\n".to_owned(),
             417,
         ),
-        ("Transfer-Encoding: chunked\r\n".to_owned(), 501),
+        // HTTP/1.1 accepts chunked framing but not this malformed chunk size;
+        // HTTP/1.0 rejects Transfer-Encoding itself.
+        (
+            "Transfer-Encoding: chunked\r\n\r\nnot-hex\r\n".to_owned(),
+            400,
+        ),
         (
             "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n".to_owned(),
             400,

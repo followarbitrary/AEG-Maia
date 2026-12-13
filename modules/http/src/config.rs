@@ -38,6 +38,10 @@ pub struct HttpConfig {
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,
     pub idle_timeout_ms: u64,
+    pub keep_alive: bool,
+    pub keep_alive_timeout_ms: Option<u64>,
+    pub keep_alive_max_requests: usize,
+    pub chunked_response: bool,
     pub access_log: bool,
 }
 
@@ -52,6 +56,10 @@ impl Default for HttpConfig {
             max_header_bytes: 16384,
             max_body_bytes: 65536,
             idle_timeout_ms: 15000,
+            keep_alive: true,
+            keep_alive_timeout_ms: None,
+            keep_alive_max_requests: 0,
+            chunked_response: false,
             access_log: true,
         }
     }
@@ -82,6 +90,11 @@ impl Default for RouteConfig {
 }
 
 impl HttpConfig {
+    /// Idle timeout between persistent requests, falling back to the I/O timeout.
+    pub fn effective_keep_alive_timeout_ms(&self) -> u64 {
+        self.keep_alive_timeout_ms.unwrap_or(self.idle_timeout_ms)
+    }
+
     /// Deserialize and validate a module TOML table without performing I/O.
     pub fn parse(value: Option<&toml::Value>) -> Result<Self, String> {
         let config = match value {
@@ -117,6 +130,15 @@ impl HttpConfig {
         }
         if !(1..=86400000).contains(&self.idle_timeout_ms) {
             return Err("HTTP idle_timeout_ms must be between 1 and 86400000".into());
+        }
+        if self
+            .keep_alive_timeout_ms
+            .is_some_and(|timeout| !(1..=86400000).contains(&timeout))
+        {
+            return Err("HTTP keep_alive_timeout_ms must be between 1 and 86400000".into());
+        }
+        if self.keep_alive_max_requests > 1000000 {
+            return Err("HTTP keep_alive_max_requests must not exceed 1000000".into());
         }
         let mut addresses = BTreeSet::new();
         for address in &self.listen {
@@ -265,6 +287,11 @@ mod tests {
             assert_eq!(config.max_header_bytes, 16384);
             assert_eq!(config.max_body_bytes, 65536);
             assert_eq!(config.idle_timeout_ms, 15000);
+            assert!(config.keep_alive);
+            assert_eq!(config.keep_alive_timeout_ms, None);
+            assert_eq!(config.effective_keep_alive_timeout_ms(), 15000);
+            assert_eq!(config.keep_alive_max_requests, 0);
+            assert!(!config.chunked_response);
             assert!(config.access_log);
         }
         let config = parse("[[routes]]").unwrap();
@@ -275,6 +302,56 @@ mod tests {
         assert_eq!(route.status, 200);
         assert!(route.body.is_empty());
         assert!(route.headers.is_empty());
+    }
+
+    #[test]
+    fn persistence_and_chunked_options_parse_and_timeout_falls_back() {
+        let config = parse(
+            "keep_alive = false\nkeep_alive_timeout_ms = 250\nkeep_alive_max_requests = 12\nchunked_response = true\nidle_timeout_ms = 500",
+        )
+        .unwrap();
+        assert!(!config.keep_alive);
+        assert_eq!(config.keep_alive_timeout_ms, Some(250));
+        assert_eq!(config.effective_keep_alive_timeout_ms(), 250);
+        assert_eq!(config.keep_alive_max_requests, 12);
+        assert!(config.chunked_response);
+        let mut config = parse("idle_timeout_ms = 123").unwrap();
+        assert_eq!(config.effective_keep_alive_timeout_ms(), 123);
+        config.idle_timeout_ms = 456;
+        assert_eq!(config.effective_keep_alive_timeout_ms(), 456);
+    }
+
+    #[test]
+    fn persistence_and_chunked_options_have_strict_types_and_ranges() {
+        for field in ["keep_alive", "chunked_response"] {
+            for value in ["0", "1", "\"true\"", "[]", "{}"] {
+                let text = format!("{field} = {value}");
+                assert!(parse(&text).is_err(), "accepted {text}");
+            }
+        }
+        for field in ["keep_alive_timeout_ms", "keep_alive_max_requests"] {
+            for value in ["-1", "1.5", "true", "\"1\"", "[]", "{}"] {
+                let text = format!("{field} = {value}");
+                assert!(parse(&text).is_err(), "accepted {text}");
+            }
+        }
+        for text in [
+            "keep_alive_timeout_ms = 0",
+            "keep_alive_timeout_ms = 86400001",
+            "keep_alive_max_requests = 1000001",
+            "keep_alive = false\nkeep_alive_timeout_ms = 0",
+            "keep_alive = false\nkeep_alive_max_requests = 1000001",
+        ] {
+            assert!(parse(text).is_err(), "accepted {text}");
+        }
+        for timeout in [1, 86400000] {
+            let config = parse(&format!("keep_alive_timeout_ms = {timeout}")).unwrap();
+            assert_eq!(config.effective_keep_alive_timeout_ms(), timeout);
+        }
+        for limit in [0, 1, 1000000] {
+            let config = parse(&format!("keep_alive_max_requests = {limit}")).unwrap();
+            assert_eq!(config.keep_alive_max_requests, limit);
+        }
     }
 
     #[test]

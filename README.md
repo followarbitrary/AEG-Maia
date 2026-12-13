@@ -1,26 +1,38 @@
 # AEG Maia
 
-Rust **stable / Edition 2024** 薄核心模块系统，单 package 提供 library crate `aeg_maia` 和 binary `aeg-maia`。不使用 Tokio。
+Rust **stable / Edition 2024** 薄核心模块系统，不使用 Tokio。根 package `aeg-maia` **只提供 library crate `aeg_maia`**（含公共 `cli::main(registry_factory)`），不内置业务模块或应用 binary。独立业务 crate 由前置工具按显式清单组装成 `aeg-maia` 可执行程序；Logging 是 core 内置服务，不参与业务模块选择。
 
 > 当前实现 Linux 后端。Windows 可编译配置、事件、模块抽象和私有内存池，并执行 check；进程运行、共享映射和控制命令明确返回不支持，不伪装为已实现。
 
 ## 构建与运行
 
+在仓库根目录执行。构建工具和业务模块是独立 crate；根目录 `cargo build` 只构建 core，不会生成应用程序。完整的新模块开发、清单格式和构建选项见[模块开发与编译装配](<docs/module-assembly.md>)。
+
 ```sh
-cargo build --release
-./target/release/aeg-maia check -c examples/maia.toml
-./target/release/aeg-maia run -c examples/maia.toml
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+./target/assembled/default/target/release/aeg-maia check -c examples/maia.toml
+./target/assembled/default/target/release/aeg-maia run -c examples/maia.toml
 # 另一个终端；reload只发送SIGHUP，不读取候选配置
-./target/release/aeg-maia -s reload
-./target/release/aeg-maia -s stop
+./target/assembled/default/target/release/aeg-maia -s reload
+./target/assembled/default/target/release/aeg-maia -s stop
 # 完整停止master并等待，再在当前前台启动，不是平滑reload
-./target/release/aeg-maia -s restart -c examples/maia.toml
+./target/assembled/default/target/release/aeg-maia -s restart -c examples/maia.toml
 ```
+
+Windows 对应程序名为 `aeg-maia.exe`，支持 `check` / `--help`；不支持的进程运行与控制命令明确报错，不要把编译成功或跳过的 Linux 测试当作运行期验证。上例 `--release` 位于 `--` 后，选择的是**组装应用**的构建模式。
+
+| 构建计划 | 有序业务注册组 |
+| --- | --- |
+| [default](<builds/default.toml>) | HTTP，然后 Echo（含 `echo` / `echo_secondary` 两实例） |
+| [http-only](<builds/http-only.toml>) | 仅 HTTP |
+| [core-only](<builds/core-only.toml>) | `modules = []`，仅 core / 内置 Logging |
+
+工具不默认选择业务模块，也不按名称排序、补依赖模块或由 core 限制业务组合。业务注册组顺序完全来自计划或重复 `--module` 参数；Echo 两实例是一个注册组，编译者不能据此控制组内实例顺序。模块的 Rust 依赖写在自己的 Cargo 清单中，业务依赖不会反向加入 core。**构建计划决定编译进哪些模块；运行配置只配置已有模块，reload 不能增删编译模块。**
 
 前台运行，不自行 daemonize；可由 systemd / 容器管理。默认配置路径为 `maia.toml`。相对 PID 路径以**启动时工作目录**为基准，不是配置所在目录；控制命令用 `-p PATH` 选择 PID 文件。
 多个实例必须使用不同 PID 文件和监听地址。PID 文件采用独占 flock，子进程关闭继承锁 fd。**PID 文件退出后保留，不手动删除运行中的 PID 文件**；未锁的陈旧文件不能用于发送信号，restart 通过锁是否释放判断退出，避免 PID 僵尸与复用问题。
 
-演示模块是 binary 中显式注册的有界非阻塞 TCP 行协议 echo。向监听端口发送一行文本，可观察响应中的 generation、slot、pid、shared，便于验证换代和共享计数器。现有连接在 QUIT 后继续处理，客户端关闭后排空；因此无限排空时长连接可以让旧进程一直存活。
+[Echo crate](<modules/echo/Cargo.toml>) 提供有界非阻塞 TCP 行协议演示模块，只有选择其注册组的应用才包含它。向监听端口发送一行文本，可观察响应中的 generation、slot、pid、shared，便于验证换代和共享计数器。现有连接在 QUIT 后继续处理，客户端关闭后排空；因此无限排空时长连接可以让旧进程一直存活。
 
 ## 边界与结构
 
@@ -30,20 +42,24 @@ cargo build --release
 - [事件](src/event.rs)：worker 内同步总线；快照发布、回调不持锁，可重入。
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
 - [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
-- [日志](<src/logging.rs>)：显式LoggingModule服务，统一变量的消费者及按等级路由console/file/null，无后台线程。
+- [日志](<src/logging.rs>)：core 内置服务，统一变量的消费者及按等级路由console/file/null，无后台线程，无需显式注册。
 - [网络接口](<src/net.rs>)和[worker acceptor](<src/process/acceptor.rs>)：全局监听需求、被动Acceptor与worker私有主动Connector，统一Connection I/O能力。
 - [二进制控制帧](<src/ipc.rs>)：版本头、类型化payload、显式定长数值/有界变长数据编解码。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
-- [主程序](src/main.rs)：参数解析、演示业务模块和库的组装。
+- [公共 CLI](<src/cli.rs>)：参数解析及 `cli::main(registry_factory)`，不引用具体业务模块。
+- [前置装配工具](<tools/maia-build/Cargo.toml>)：Cargo 解析应用依赖图前生成独立 workspace、应用 Cargo 清单、入口和有序装配记录；不改根清单。
+- [HTTP crate](<modules/http/Cargo.toml>) / [Echo crate](<modules/echo/Cargo.toml>)：各自拥有 Cargo 清单、模块元数据与业务依赖。
 
 master 是**单线程**，只做配置、监听资源、进程表与生命周期协调；每个 worker 加载相同的注册模块。master 直接 `fork` 后进入 worker Rust 逻辑，**不 exec、不启动另一个 binary，也不用线程冒充 worker**。每次 fork 前检查 `/proc/self/task`，需要 Linux procfs。
 
 ### 模块生命周期
 
 ```text
-master: register modules -> validate -> register_variables(全部) -> validate_variables(全部)
-        -> 固定变量快照 -> listener_plan/shared_plan -> 准备日志/监听socket/共享映射
+master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan
+         -> 注册core内置变量 -> register_variables(全部业务provider) -> freeze
+        -> 统一验证Logging/业务consumer
+        -> 准备日志/监听socket/共享映射
 worker: start -> Ready -> Activate(注册epoll)
         -> epoll监听事件 -> Accept Mutex -> accept -> 释放锁 -> on_connection
         -> tick(存量业务) -> QUIT(移除监听事件) -> quiesce -> is_drained -> stop
@@ -85,17 +101,18 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 
 ## HTTP 模块
 
-目录按版本划分：[共享配置](<src/http/config.rs>)、[通用请求/响应和Handler接口](<src/http/types.rs>)、[路由器](<src/http/router.rs>) 与 [HTTP/1](<src/http/v1/mod.rs>) 分开；[HTTP/2](<src/http/v2/mod.rs>)/[HTTP/3](<src/http/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule在binary中显式注册，默认无监听，不改变原Echo示例。
+HTTP 是独立 package `maia-module-http`，不是 `aeg_maia::http` 或 core feature。目录按版本划分：[共享配置](<modules/http/src/config.rs>)、[通用请求/响应和Handler接口](<modules/http/src/types.rs>)、[路由器](<modules/http/src/router.rs>) 与 [HTTP/1](<modules/http/src/v1/mod.rs>) 分开；[HTTP/2](<modules/http/src/v2/mod.rs>)/[HTTP/3](<modules/http/src/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule 经所选模块清单的注册入口加入应用，默认无监听。
 
-可直接使用 [HTTP完整配置](<examples/http.toml>)：
+默认装配或 HTTP-only 装配可使用[HTTP完整配置](<examples/http.toml>)。下面显式只编译 HTTP：
 
 ```sh
-aeg-maia check -c examples/http.toml
-aeg-maia run -c examples/http.toml
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/http-only.toml --output-dir target/assembled/http-only --release
+./target/assembled/http-only/target/release/aeg-maia check -c examples/http.toml
+./target/assembled/http-only/target/release/aeg-maia run -c examples/http.toml
 curl -i http://localhost:8080/health
 ```
 
-最小配置如下。注意process.listen是独立Echo模块的兼容监听，HTTP单独使用时设为空，避免抢占同一端口。
+最小配置如下。process.listen 只是独立 Echo 模块的兼容监听模板，core 不据此绑定端口；设为空也使这份配置可用于同时编入 Echo 的默认应用，避免额外启用 Echo 监听。未编入 Echo 时不要添加 `[modules.echo]` / `[modules.echo_secondary]`。
 
 ```toml
 [process]
@@ -151,13 +168,13 @@ error = ["console", "file:error.log"]
 
 format支持{timestamp}（UTC ISO 8601毫秒）、{unix_ms}、{level}、{pid}、{role}、{generation}、{slot}、{target}、{message}。PID在记录时获取，不误用fork前的master PID；无generation/slot时显示“-”。用{{和}}输出花括号，用:<N、:>N、:^N控制左/右/居中对齐（宽度1..128），例如{level:<5}。格式保持单行，禁止字面控制字符；动态字段中的控制字符转义。模板上限4096字节，单条记录（含换行）也限制4096字节，超长内容按UTF-8边界截断。
 
-### 统一变量系统与 Logging 模块
+### 统一变量系统与内置 Logging
 
-Logging是显式注册的服务模块，不依赖HTTP/echo等业务模块。所有字段（包括timestamp、level、pid等日志元数据）都在同一个variables::Registry中登记并由同一个resolve接口求值，不再使用任意占位符或日志私有的变量定义/求值旁路；绑定值仅是运行期上下文数据。
+Logging 是 core 内置服务，不是可选业务 crate，无需在计划、模块元数据或 Registry 中显式注册，也不依赖 HTTP/Echo。所有字段（包括timestamp、level、pid等日志元数据）都在同一个variables::Registry中登记并由同一个resolve接口求值，不再使用任意占位符或日志私有的变量定义/求值旁路；绑定值仅是运行期上下文数据。
 
-配置阶段分两步：先调用所有模块的register_variables注册名字/动态getter，再调用validate_variables校验所有消费者；所以Logging可在业务模块前注册。check和SIGHUP均拒绝未知变量、重名或非法名字，但**不调用getter、不创建日志目录或文件**。check_with_variables保留这次校验得到的同一份不可变快照，master用它准备logger；worker直接继承选中代的注册表和句柄，不重新注册，不通过IPC传函数或请求数据。
+配置阶段先注册 core 内置变量，再按业务顺序调用全部 `register_variables` 注册名字/动态 getter；**冻结同一份变量快照之后**，统一验证 Logging 模板和各业务模块的 `validate_variables` 消费者。业务 provider 可以晚于 consumer 注册，不需为了日志调整装配顺序。check和SIGHUP均拒绝未知变量、重名或非法名字，但**不调用getter、不创建日志目录或文件**。check_with_variables保留这次校验得到的同一份不可变快照，master用它准备logger；worker直接继承选中代的注册表和句柄，不重新注册，不通过IPC传函数或请求数据。
 
-业务模块变量机制示意（这里只展示声明，不是HTTP协议实现；实际HTTP服务直接注册http::HttpModule::new()，不要再同时注册下面的同名示例模块）：
+业务模块变量机制示意（这里只展示声明，不是HTTP协议实现；实际HTTP服务由 `maia_module_http::register` 注册，不要再同时注册下面的同名示例模块）：
 
 ```rust
 use aeg_maia::{config::Config, module::{Module, WorkerContext}, variables::{RegistryBuilder, Scope}};
@@ -188,11 +205,10 @@ fn request_finished(ctx: &WorkerContext, request: &RequestFields) -> std::io::Re
 }
 ```
 
-应用组装时显式注册服务和业务模块：
+业务 crate 的注册入口只注册业务模块，Logging 自动可用。前置工具负责生成调用这些入口的应用；手动调用 core API 时，同样不注册日志服务：
 
 ```rust
 let mut modules = aeg_maia::module::Registry::new();
-modules.register(std::sync::Arc::new(aeg_maia::logging::LoggingModule))?;
 modules.register(std::sync::Arc::new(HttpModule))?;
 ```
 
@@ -209,8 +225,8 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
 - Scope借用业务对象或普通名字/值；Context/getter通用，不引用Logging，其他消费者也可用ctx.variables.resolve。getter应快速、无日志递归、无阻塞IO，不捕获活跃请求/持锁状态，不能在配置注册阶段执行。
 - register_readonly用于只读变量。Logging注册的元数据都是只读；字段便利接口with_fields、*_with_fields保留，但只是统一变量上下文适配器：名字必须已注册，不能覆盖只读变量；最多64绑定/64单条值，同数组内不允许重复。优先级为显式记录值 > 绑定值 > 动态getter > 已注册缺省“-”。
 - Registry、getter、Scope、请求对象与logger上下文全部为进程私有。换代成功后新worker/master使用新快照，旧worker继续旧快照；失败回滚不修改活跃代。共享区仍只有业务bytes/原子/锁，不存普通Rust容器。
-- 独立Logger::open仅提供Logging内置变量；自定义provider需先构建Registry，再用open_with_variables或LoggingModule::prepare。应用run/check请显式注册LoggingModule。配置沿用顶层[logging]，不使用[modules.logging]。
-- 当前binary已显式注册真实HttpModule并声明这六个HTTP变量；TCP echo只提供自己的listener上下文，所以HTTP字段在Echo/生命周期日志仍为-。仅在组装时未注册HttpModule的应用中，这些名字才会被check作为未知变量拒绝；Logging不会伪造业务值。
+- 独立 `Logger::open` 仅提供 Logging 内置变量；自定义 provider 需由调用方构建完整变量 Registry，再用 `open_with_variables`。应用 `run` / `check` 自动准备内置日志服务。配置沿用顶层 `[logging]`，不使用 `[modules.logging]`；保留名 `logging` 不能用于业务模块。
+- 只有编入并注册 HTTP 的应用才声明这六个HTTP变量；TCP echo只提供自己的listener上下文，所以HTTP字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
 
 
 ### 普通日志调用
@@ -247,6 +263,7 @@ SIGHUP
 不变地址复用同一监听 socket，允许切换期间短暂同时 accept。不是严格请求分界：QUIT 被处理前旧代仍可能接到少量连接。启动/就绪/激活失败或超时清理新代、保留旧代；回滚点在旧代 QUIT 之前。短暂激活的新代可能已接到请求，故回滚不是业务事务回滚。
 
 - **reload 成功仅表示 SIGHUP 已发送**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号可能合并；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
+- reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
 - startup_timeout_ms 限制模块启动及 Ready/Activated 握手。
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
@@ -307,22 +324,38 @@ master自己不获取这些锁。禁止持有guard的进程再fork，不能把ma
 
 ## 验证
 
+根 Cargo 清单只面向 core；`cargo test` 不会自动测试独立业务 crate 或构建应用。默认还包含自带 Probe 的独立 `peer_runtime`（Linux 真进程测试，非 Linux 明确跳过）；需要装配产物的回归受 `runtime-tests` 测试 feature 控制，此 feature 不是业务模块选择开关。
+
 ```sh
-cargo fmt --all -- --check
+# core 单元/文档与默认测试目标
 cargo test --all-targets
 cargo test --doc
-cargo clippy --all-targets -- -D warnings
+# 独立业务模块和前置工具
+cargo test --manifest-path modules/http/Cargo.toml
+cargo test --manifest-path modules/echo/Cargo.toml
+cargo test --manifest-path tools/maia-build/Cargo.toml
 ```
 
-本次Connector/二进制控制协议重构验证：Windows Rust 1.97.1，128项库测试 + 5项命令/演示测试 + 2项API文档测试（含Connector编译样例）+ 2项compile-fail文档测试全部通过（共137项）；Windows release构建及release二进制check成功。格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings均通过。当前Docker Desktop Linux Engine返回HTTP 500，因此本次Linux运行期测试/发布构建未能执行（不是通过）；Linux集成用例已增至31项并通过交叉编译检查。目录改造前的最近一次完整Linux验证为Rust 1.100.1 / Debian glibc 2.41，89库 + 3命令/演示 + 23多进程集成 + 2compile-fail文档测试及release构建/check均通过。
+Linux 上先构建默认装配，再以绝对路径指定被测程序，才执行完整装配/HTTP/Echo运行期回归：
 
-Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享计数器、换代/启动超时回滚/跨代共享、原slot补拉与退避耗尽、排空上限的两种策略、SIGTERM→SIGKILL升级、peer表增删、48worker在nofile=1024下启动；并验证双模块32并发请求与换代路由交换、模块数据跨代保留、容量拒绝不杀worker、删除监听端口后旧连接继续排空、Accept Mutex回调前释放、SIGKILL持锁恢复、终态poison重复报错、guard忘记后的映射保活。新增日志测试覆盖精确等级路由/tee/null、格式与Unicode边界、PID/配置文件inode保护、FIFO非阻塞拒绝、克隆并发追加、fork后PID、日志热更新与失败回滚、pending期间active补拉和/proc继承fd隔离。目录相关用例覆盖系统临时目录/maia默认值、显式目录与绝对文件优先级、并发递归建目录、追加与重载、console/null及check不建目录、创建失败不fallback及PID路径保护。自定义字段用例覆盖用户完整模板、HTTP字段实值、缺失/空值、保留名/重复名/双64上限、绑定与单条覆盖隔离、clone/with_context、单次转义、禁用等级短路、UTF-8边界和恰好4095字节时不再求值后续Display。统一变量测试覆盖配置阶段零求值、两阶段模块注册顺序、重名/只读、动态typed data和Atomic值、Context借用、getter错误/panic隔离、变量逐记录惰性缓存、元数据防覆写、未知变量check与reload拒绝及活动代保留。新增Connector测试覆盖IPv4/IPv6真实连接读写、拒绝、WouldBlock、超时、取消/Drop、terminal状态、peer确认和CLOEXEC/nonblocking。便携二进制codec测试覆盖所有控制帧/配置字段/TOML类型、golden字节、边界/畸形/变异输入、原始平台路径；Linux传输用例还覆盖FD数量错误、坏帧/截断/空帧清理、精确帧大小与fork后EOF。目录改造前的Linux并行库测试重复10轮全部通过。Windows不假装执行Linux运行时测试。
+```sh
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
+cargo test --features runtime-tests --all-targets
+```
 
-本次peer元数据瘦身验证：Windows Rust 1.97.1，130项库测试 + 5项命令/演示测试 + 4项文档测试通过；格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings通过。新增Linux回归检查每worker仅保留自身控制socket，并在补拉、跨代并存和排空后重复检查；同时覆盖peer身份过滤、元数据帧零FD与旧协议拒绝，底层SCM_RIGHTS传输测试保留。Docker Desktop Linux Engine仍返回HTTP 500，因此Linux运行期用例本次仅通过交叉编译检查，未实际执行。
+Windows 可对 Windows 装配产物执行便携 CLI 回归（PowerShell 设置 `$env:AEG_MAIA_TEST_BIN` 为 `.exe` 的绝对路径），但 Linux 专有测试被跳过，不能据此声称 fork/IPC/换代已验证。交叉编译也不等于在目标平台执行；实际运行需 Linux/WSL/容器中的兼容程序及其绝对路径。
 
-本轮worker直连验证：Windows Rust 1.97.1，134项库测试 + 5项命令测试 + 4项文档测试通过；格式检查、Windows及Linux GNU交叉目标全targets Clippy -D warnings通过。Docker daemon不可用，但已通过Windows交叉构建x86_64-unknown-linux-musl静态程序，并在WSL2 Linux 6.18.33.2实际执行：182项库测试 + 5项命令测试 + 33项多进程集成回归全部通过。独立peer_runtime进程测试及额外5轮重复均通过：确认master处于SIGSTOP后生成新nonce，验证16KiB真实worker往返、超限拒绝、同slot补拉后的陈旧身份拒绝，以及held排空旧代与活动新代双向消息。资源回归同时验证master没有数据邮箱FD、每worker恰有一个独有数据邮箱且仅保留自身控制端；/proc解析支持非UTF-8抽象地址。这里的Linux运行结果是musl/WSL实测，不是GNU/glibc执行或仅交叉编译，也不包含本轮Linux release验证。上面两段描述的是此前轮次的历史验证边界。
+`--locked` / `--offline` 的可复现构建、各 crate 格式与 Clippy 检查说明见[开发指引](<docs/module-assembly.md#验证与交付>)。本节是验证步骤，不表示本轮已经全部执行或通过。
 
-最新HTTP模块验证：Windows Rust 1.97.1，220项库测试 + 5项命令/演示测试 + 4项文档测试通过；格式检查、Windows及Linux GNU交叉目标全targets Clippy -D warnings通过。Windows与x86_64-unknown-linux-musl release均构建成功，HTTP示例配置的两个平台release check通过。Docker daemon本轮无可用pipe，但musl静态程序已在WSL2 Linux 6.18.33.2实际执行：268项库测试 + 5项命令测试 + 33项原多进程集成 + 11项新增HTTP集成全部通过，独立peer_runtime真实worker消息场景也通过；HTTP 11项另以4线程并发重复3轮全部通过。HTTP回归包含路由/Host/HEAD/UTF-8/分片与body流水/非法framing及关闭/纯check/访问变量实值/SIGHUP旧请求排空与新路由/非法候选回滚。测试中的程序路径可用AEG_MAIA_TEST_BIN显式覆盖，便于宿主交叉构建后在Linux运行，默认仍使用Cargo给定路径。这里的实际Linux执行基于musl/WSL，不是GNU/glibc运行；前文各段是历史验证边界。
+本轮模块装配改造实测：Windows core 143 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析单测、10 项清单/锁回归和 1 项真实离线 Cargo 外部依赖集成通过。在 WSL2 Linux / musl 中实际执行 core 190 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项、33 项进程集成、11 项 HTTP 集成及独立 peer 场景通过。默认组合 Windows release、HTTP-only/core-only 构建与配置 check、锁定离线重建，以及环境/配置隐式目标的实际产物路径验证通过。各工程格式与 Clippy 检查通过；这些 Linux 结果不是 GNU/glibc 运行结果，Windows 也未执行 Linux 专有后端。
+
+<details>
+<summary>拆分前的历史验证边界（不代表本轮结果）</summary>
+
+此前 HTTP 版本记录了 Windows 单元/命令/文档测试、Windows 与 Linux musl release 构建及配置 check；并曾在 WSL2 Linux 6.18.33.2 中实际执行 musl 库测试、多进程/HTTP 集成和 worker 直连消息回归。它不是 GNU/glibc 运行结果，也不是当前独立 crate / 装配工具改造的验证。当前轮次的测试命令、平台和结果应以最终交付报告及 CI 为准。
+
+</details>
 
 ## 尚未扩展
 

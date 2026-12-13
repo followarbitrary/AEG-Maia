@@ -1,0 +1,210 @@
+# 模块开发与编译装配
+
+本文命令从仓库根目录执行。先读[项目边界与运行配置](<../README.md>)；模块契约以 [Module / Registry](<../src/module.rs>) 为准。这里的“模块”是编译期链接的可信 Rust crate，不是动态库插件、运行期包管理器或 OS 安全沙箱。
+
+## 1. 三层职责
+
+- **core**：根 [Cargo 清单](<../Cargo.toml>) 只提供 `aeg_maia` library，以及公共 `cli::main(make_registry: fn() -> Result<Registry, String>) -> std::process::ExitCode`；不反向依赖业务 crate，不内置 HTTP/Echo。Logging 是 core 内置服务，不需要注册。
+- **业务 crate**：[HTTP](<../modules/http/Cargo.toml>)（package `maia-module-http`）和 [Echo](<../modules/echo/Cargo.toml>)（package `maia-module-echo`）各自拥有 Cargo 清单、模块元数据和依赖；第三方模块也按相同协议接入。
+- **前置工具**：[maia-build](<../tools/maia-build/Cargo.toml>) 是独立 crate。先读取显式选择，再在输出目录生成独立 workspace、应用 `Cargo.toml`、`src/main.rs` 和有序 `assembly.toml`，然后才让 Cargo 解析应用依赖图。它不修改根清单，不通过 `build.rs` 事后补业务依赖。
+
+生成的入口按选择顺序调用业务注册函数，再把 registry factory 交给公共 CLI。core 只处理 Registry 和生命周期；新增业务不需要在 core 写特殊分支、业务白名单或 feature 开关。
+
+## 2. 显式选择业务与顺序
+
+[默认计划](<../builds/default.toml>) 的完整格式：
+
+```toml
+schema_version = 1
+name = "default"
+
+[[modules]]
+manifest = "../modules/http/module.toml"
+
+[[modules]]
+manifest = "../modules/echo/module.toml"
+```
+
+- `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
+- 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
+- [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
+- 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
+- 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
+
+不用计划时，重复 `--module`，参数按传入顺序保留；路径可指模块目录或其元数据文件，相对调用时工作目录解析：
+
+```sh
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/http --module modules/echo/module.toml --output-dir target/assembled/custom --release
+```
+
+不能把 `[modules.http]` 等运行配置当成编译选择。未编入的模块配置和未注册变量会被拒绝；已编入模块即使没有配置节也会参与生命周期，`validate` 会收到 `None`，是否允许缺省配置由模块自己决定。
+
+## 3. generate / check / build
+
+三个动作使用相同的选择与输出参数：
+
+```sh
+# 只验证元数据并生成应用，不调用 Cargo 编译应用，也不执行模块注册函数
+cargo run --manifest-path tools/maia-build/Cargo.toml -- generate --plan builds/default.toml --output-dir target/assembled/default --release
+
+# 生成后执行 cargo check；这不是检查运行 TOML 的 aeg-maia check
+cargo run --manifest-path tools/maia-build/Cargo.toml -- check --plan builds/default.toml --output-dir target/assembled/default --release
+
+# 生成后执行 cargo build，输出独立可执行程序
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+```
+
+| 参数 | 含义 |
+| --- | --- |
+| `--plan PATH` | 读取 schema version 1 的构建计划；与 `--module` 互斥 |
+| `--module PATH` | 可重复，显式保留传入顺序；不自动选其他业务模块 |
+| `--core PATH` | 选择 core 目录；默认是工具所属仓库的 core，不按当前工作目录猜测 |
+| `--output-dir PATH` | 生成应用的根目录；相对路径以当前工作目录为准 |
+| `--release` | 应用使用 release profile；缺省为 debug |
+| `--target TRIPLE` | 交给应用 Cargo 构建；需要已安装目标工具链和所需 linker |
+| `--locked` | 应用 Cargo 不得改变锁文件；不是自动创建锁文件 |
+| `--offline` | 应用 Cargo 不联网；依赖和目标构建前提必须事先准备 |
+
+`generate` 也接受这些参数，但不调用应用 Cargo，因此不能据此证明依赖可解析、函数存在、签名匹配或程序可运行。未知字段、版本或非法元数据会被拒绝，不支持任意 Rust 注册表达式。模块源码会参与编译，运行注册函数时也会执行模块代码，因此只装配可信代码。
+
+未指定输出目录时，工具在 core 的 `target/maia/` 下使用有序来源、target/profile 等生成的稳定指纹目录；以工具实际报告路径为准。显式指定输出后，目录中保留独立 Cargo 锁文件和构建缓存。**不同模块选择、顺序或来源/元数据使用不同输出目录**；工具会拒绝与已有装配身份不一致的目录，而不是静默覆盖为另一套应用。同一选择可在同一个显式输出目录构建不同 profile/target，其产物按 Cargo 目录布局共存；`assembly.toml` 记录最近一次生成参数。
+
+未通过 Cargo 环境或配置额外指定目标时，发布构建的可执行程序位置：
+
+```text
+<output-dir>/target/release/aeg-maia        # Linux
+<output-dir>/target/release/aeg-maia.exe    # Windows
+<output-dir>/target/<TRIPLE>/release/aeg-maia[.exe]  # 使用 --target 时
+```
+
+未指定 `--release` 时把 `release` 换成 `debug`。例如显式输出为 `target/assembled/default`，Linux 发布产物就是 `target/assembled/default/target/release/aeg-maia`，不是根目录的 `target/release/aeg-maia`。若设置 `CARGO_BUILD_TARGET` 或 Cargo 的 `build.target`，实际路径也可能包含目标 triple；显式 `--target` 可避免依赖隐式目标选择。工具在 `build` 成功后根据 Cargo 的 `compiler-artifact` 事件报告真实可执行程序路径，而不是按宿主平台猜测。`generate` / `check` 只报告工程路径，不声称已经生成程序。交叉编译产物不能直接当宿主程序运行。
+
+调用 Cargo 时保留调用者的工作目录，并继承标准输入和标准错误；标准输出逐行解析产物事件，普通输出和诊断仍转发显示。构建失败保留非零退出状态，输出目录的排他锁持续持有到 Cargo 退出。
+
+不要手工把生成工程加入根 workspace，也不要在生成入口里维护注册列表；改模块源码或计划后重新运行工具。`assembly.toml` 用于审计本次选择及顺序，不是运行配置，也不是热加载清单。同一输出目录用排他锁防止并发生成/构建；异常退出若残留锁，只能在确认没有对应构建进程后人工处理，不能绕过仍在进行的构建。
+
+### 锁文件和离线构建
+
+工具本身和生成应用属于不同 Cargo 工程。`cargo run` 的 `--` **之前**的 Cargo 参数作用于工具；`--` **之后**的参数才交给 maia-build 并用于应用：
+
+```sh
+# 首次构建生成应用锁文件（需要依赖可用）
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+
+# 同一装配已有锁文件，且所需依赖已缓存后，再使用严格/离线构建
+cargo run --locked --offline --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release --locked --offline
+```
+
+生成工程第一次使用 `--locked` 且没有应用锁文件时，遵循 Cargo 行为报错；不要将其解释成工具自动帮你锁定依赖。重新生成不会删除现有锁文件。升级依赖或修改模块依赖后，应明确更新应用锁文件，再执行 `--locked` 校验。各独立 crate 的锁文件只管各自测试/工具构建，不能替代生成应用自己的锁文件。
+
+## 4. 新建业务模块
+
+以 `modules/hello/` 为例，新建以下三个文件；不修改根 Cargo 清单或 core。
+
+`modules/hello/Cargo.toml`：模块声明自己的全部依赖；如果使用 serde/toml 等，必须在这里显式添加，不能借用 core 的间接依赖。
+
+```toml
+[package]
+name = "maia-module-hello"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[workspace]
+
+[dependencies]
+aeg-maia = { path = "../.." }
+```
+
+`modules/hello/module.toml`：与自己的 Cargo 清单位于同一目录。`id` 是元数据身份，不要求等于 Cargo package 名；真实 package 名只从 Cargo 清单读取。
+
+```toml
+schema_version = 1
+id = "hello"
+
+[registration]
+entry = "register"
+instances = ["hello"]
+```
+
+`entry` 是库根部导出的单个 ASCII Rust 函数标识符，不是 `module::path`、关键字或表达式。`instances` 描述注册函数实际新增的实例；工具拒绝重复或保留的 `logging` 名称，生成的 factory 在调用注册函数后检查新增实例与声明一致。一个组的元数据与注册实现应共同维护；不要依赖声明来让工具重新排列函数内部行为。
+
+`modules/hello/src/lib.rs`：最小的无监听业务模块。资源只能在 fork 后的 worker 生命周期里创建。
+
+```rust
+use aeg_maia::module::{Module, Registry, WorkerContext};
+use std::sync::Arc;
+
+struct Hello;
+
+impl Module for Hello {
+    fn name(&self) -> &str { "hello" }
+
+    fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
+        ctx.logger.info(self.name(), "hello worker").map_err(|error| error.to_string())
+    }
+}
+
+pub fn register(registry: &mut Registry) -> Result<(), String> {
+    registry.register(Arc::new(Hello))
+}
+```
+
+先独立测试，再显式加入自己的计划或命令：
+
+```sh
+cargo test --manifest-path modules/hello/Cargo.toml
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/hello --output-dir target/assembled/hello --release
+```
+
+若加入计划，路径仍相对计划文件；不要再同时传 `--module`。构建会验证函数是否导出及签名是否兼容，应用 `check` 会调用生成的 factory 并验证实际注册实例。不要注册 `LoggingModule`；其公开准备辅助 API 不表示它是业务 `Module`。
+
+### 必须遵守的 fork / 生命周期契约
+
+- 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`shared_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
+- `start` 在 fork 后初始化 worker 私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
+- 共享监听用 `ListenerSpec` 申报，core 创建监听资源并 accept 后交付安全 Connection；worker 主动外连用 `ctx.connector`。不绕过 core 自行 bind/connect/accept，也不在 master 初始化业务 socket。
+- 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
+- 使用 `ctx.logger`，锁外记录日志；日志是同步 I/O，可能阻塞。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。
+- Rust 容器、上下文、连接、线程和普通锁均为进程私有；共享区只放模块明确设计的 bytes / 原子 / 进程共享同步对象，不是跨进程堆。
+
+## 5. 运行配置与 reload
+
+[默认运行配置](<../examples/maia.toml>) 包含 Echo 两实例配置，应配默认装配；[HTTP 配置](<../examples/http.toml>) 可配默认或 HTTP-only 装配。core-only 应使用不含任何业务配置节、也不引用业务变量的 TOML，例如：
+
+```toml
+[process]
+listen = []
+pid_file = "aeg-maia-core.pid"
+```
+
+`process.listen` 只是 Echo 主实例的兼容模板，core 不直接据此绑定端口；业务未编入时不要期待这一字段自动生成服务器。配置检查不打开日志文件，也不保证运行时资源可取得。
+
+运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。Linux `reload` 只发送 SIGHUP，master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、共享布局、排空与回滚限制仍遵循 [README](<../README.md#配置与换代>)，本次拆分不改变这些安全边界。
+
+## 验证与交付
+
+根 `cargo test` 只覆盖 core 工程的默认目标，不会发现独立 crate；真实 worker 的独立 peer 回归自行注册 Probe。分别测试全部工程：
+
+```sh
+cargo test --locked --all-targets
+cargo test --locked --doc
+cargo test --locked --manifest-path modules/http/Cargo.toml
+cargo test --locked --manifest-path modules/echo/Cargo.toml
+cargo test --locked --manifest-path tools/maia-build/Cargo.toml
+```
+
+业务装配的 CLI / HTTP / Echo 回归显式启用 `runtime-tests`，以默认组装产物作为被测程序。该 feature 只控制测试目标，不选择或编入 HTTP/Echo：
+
+```sh
+# Linux，先准备与运行平台匹配的应用
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
+cargo test --locked --features runtime-tests --all-targets
+```
+
+`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径；不要依赖根工程不存在的 Cargo binary。Windows 设置 PowerShell `$env:AEG_MAIA_TEST_BIN` 指向 Windows `.exe` 后，可运行便携 CLI 检查；Linux 专有进程测试在 Windows 明确跳过，不能报告成 Linux 通过。交叉目标构建、目标程序 `check`、实际多进程集成是不同验证层级，应分别记录。
+
+跨宿主执行便携 `assembled_cli` 回归时，还可设置 `AEG_MAIA_TEST_ROOT` 为**运行环境的仓库根目录**，用于定位示例配置；通常本机执行无需设置。此变量不替代被测程序路径，也不会把宿主路径自动映射到容器/WSL。
+
+格式/Clippy 同样按工程执行：根及各独立 crate 分别使用 `cargo fmt --manifest-path <Cargo.toml> -- --check`、`cargo clippy --manifest-path <Cargo.toml> --all-targets -- -D warnings`；需要时另检查 `--features runtime-tests` 和交叉目标。不要假定根 `--all` 覆盖独立 workspace。提交模块实现时同时维护元数据、自己的依赖锁文件、计划与回归；提交应用时保留有序装配记录和应用锁文件。本文给出操作步骤，不声称这些检查在本轮已全部通过。

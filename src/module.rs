@@ -168,7 +168,8 @@ pub trait Module: Send + Sync {
     fn stop(&self, _ctx: &WorkerContext) {}
 }
 
-/// Insertion-ordered collection built in the master before any worker is forked.
+/// Insertion-ordered business modules built in the master before any worker is forked.
+/// Core logging is always present and is not stored in this collection.
 #[derive(Default)]
 pub struct Registry {
     modules: Vec<Arc<dyn Module>>,
@@ -179,12 +180,16 @@ impl Registry {
         Self::default()
     }
 
-    /// Register an inert module. Duplicate/empty names and `::` are rejected.
+    /// Register an inert business module. Duplicate/empty names, `::`, and the
+    /// core-reserved name `logging` are rejected.
     /// This runs in the master and must obey the direct-fork safety contract.
     pub fn register(&mut self, module: Arc<dyn Module>) -> Result<(), String> {
         let name = module.name();
         if name.is_empty() {
             return Err("module name must not be empty".into());
+        }
+        if name == "logging" {
+            return Err("module name logging is reserved for core logging".into());
         }
         if name.contains("::") {
             return Err("module name must not contain ::".into());
@@ -207,6 +212,7 @@ impl Registry {
         &self,
         config: &Config,
     ) -> Result<crate::variables::Registry, String> {
+        crate::logging::LoggingModule::validate(config.modules.get("logging"))?;
         let names: BTreeSet<&str> = self.modules.iter().map(|module| module.name()).collect();
         for name in config.modules.keys() {
             if !names.contains(name.as_str()) {
@@ -223,16 +229,21 @@ impl Registry {
         self.variable_plan(config)
     }
 
-    /// Two-phase variable planning: all providers register before any consumer validates.
+    /// Two-phase variable planning: core logging metadata is registered first, then
+    /// every business provider, before logging and business consumers validate.
     /// The result contains only immutable private definitions; it is not serialized or mmap data.
     pub fn variable_plan(&self, config: &Config) -> Result<crate::variables::Registry, String> {
         let mut builder = crate::variables::RegistryBuilder::new();
+        crate::logging::LoggingModule::register_variables(&mut builder)
+            .map_err(|error| format!("core logging variables: {error}"))?;
         for module in &self.modules {
             module
                 .register_variables(config, &mut builder)
                 .map_err(|error| format!("module {:?} variables: {error}", module.name()))?;
         }
         let variables = builder.build();
+        crate::logging::LoggingModule::validate_variables(config, &variables)
+            .map_err(|error| format!("core logging variable validation: {error}"))?;
         for module in &self.modules {
             module
                 .validate_variables(config, &variables)
@@ -390,10 +401,10 @@ mod tests {
             _config: &Config,
             variables: &crate::variables::Registry,
         ) -> Result<(), String> {
-            if variables.contains("configured_workers") {
+            if variables.contains("configured_workers") && variables.is_readonly("message") {
                 Ok(())
             } else {
-                Err("configured_workers is missing".into())
+                Err("configured_workers or core log metadata is missing".into())
             }
         }
     }
@@ -456,11 +467,8 @@ mod tests {
     }
 
     #[test]
-    fn logging_module_checks_all_registered_providers_before_opening() {
+    fn core_logging_checks_all_business_providers_before_opening() {
         let mut registry = Registry::new();
-        registry
-            .register(Arc::new(crate::logging::LoggingModule))
-            .unwrap();
         let mut config = Config::default();
         config.logging.format = "{configured_workers} [{level}] {message}".into();
         config.validate().unwrap(); // Syntax only; registration is the module plan's job.
@@ -488,6 +496,83 @@ mod tests {
     impl Module for Named {
         fn name(&self) -> &str {
             self.0
+        }
+    }
+
+    #[test]
+    fn empty_business_registry_still_has_core_log_metadata() {
+        let registry = Registry::new();
+        assert!(registry.modules().is_empty());
+        let variables = registry
+            .validate_with_variables(&Config::default())
+            .unwrap();
+        let builtins = crate::logging::builtin_variables();
+        assert_eq!(
+            variables.names().collect::<Vec<_>>(),
+            builtins.names().collect::<Vec<_>>(),
+        );
+        for name in builtins.names() {
+            assert!(variables.is_readonly(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn logging_name_is_reserved_even_for_an_unrelated_module() {
+        let mut registry = Registry::new();
+        let error = registry.register(Arc::new(Named("logging"))).unwrap_err();
+        assert!(
+            error.contains("reserved") && error.contains("logging"),
+            "{error}"
+        );
+        assert!(registry.modules().is_empty());
+    }
+
+    struct MetadataOverride {
+        variable: &'static str,
+        readonly: bool,
+    }
+    impl Module for MetadataOverride {
+        fn name(&self) -> &str {
+            "metadata_override"
+        }
+        fn register_variables(
+            &self,
+            _config: &Config,
+            builder: &mut crate::variables::RegistryBuilder,
+        ) -> Result<(), String> {
+            if self.readonly {
+                builder.register_readonly(self.variable, |_| Ok(None))
+            } else {
+                builder.register_value(self.variable)
+            }
+        }
+    }
+
+    #[test]
+    fn business_providers_cannot_redefine_any_core_log_metadata() {
+        for variable in [
+            "timestamp",
+            "unix_ms",
+            "level",
+            "pid",
+            "role",
+            "generation",
+            "slot",
+            "target",
+            "message",
+        ] {
+            for readonly in [false, true] {
+                let mut registry = Registry::new();
+                registry
+                    .register(Arc::new(MetadataOverride { variable, readonly }))
+                    .unwrap();
+                let error = registry.variable_plan(&Config::default()).unwrap_err();
+                assert!(error.contains("metadata_override"), "{error}");
+                assert!(
+                    error.contains(variable) && error.contains("already registered"),
+                    "{error}"
+                );
+            }
         }
     }
 
@@ -581,6 +666,23 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown module \"typo\"")
         );
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn modules_logging_is_rejected_before_business_callbacks() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut registry = Registry::new();
+        registry
+            .register(Arc::new(Validating {
+                name: "demo",
+                seen: Arc::clone(&seen),
+            }))
+            .unwrap();
+        let config: Config = toml::from_str("[modules.logging]\nformat = '{message}'").unwrap();
+        let error = registry.validate(&config).unwrap_err();
+        assert!(error.contains("top-level [logging]"), "{error}");
+        assert!(error.contains("[modules.logging]"), "{error}");
         assert!(seen.lock().unwrap().is_empty());
     }
 

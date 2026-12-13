@@ -1,201 +1,23 @@
-//! Command-line entry point and a deliberately small, nonblocking demo module.
+//! Bounded, nonblocking Echo demo module with primary and secondary instances.
+
 use aeg_maia::config::Config;
-use aeg_maia::logging::{self, Level};
+use aeg_maia::logging::Level;
 use aeg_maia::memory::RegionSpec;
-use aeg_maia::module::{Module, Registry, WorkerContext};
+use aeg_maia::module::{Module, WorkerContext};
 use aeg_maia::net::{AcceptedConnection, ListenerSpec};
 use aeg_maia::variables::{self, Scope};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::env;
-use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const HELP: &str = "aeg-maia - foreground modular worker runtime
-
-USAGE:
-  aeg-maia run [-c PATH]
-  aeg-maia check [-c PATH]
-  aeg-maia -s reload|stop|restart [-c PATH] [-p PIDFILE]
-  aeg-maia --help
-
-OPTIONS:
-  -c PATH      Configuration file (default: maia.toml)
-  -p PIDFILE   Control target, relative to the current directory
-               (default: aeg-maia.pid); not accepted by run or check
-  -h, --help   Show this help
-
-CONTROL (Linux only):
-  reload       Send SIGHUP only; the master validates configuration asynchronously
-  stop         Send SIGQUIT; gracefully drain every generation
-  restart      Stop, wait for the old master to exit, then run in this foreground
-               process. -p selects ONLY the old master; the new master uses the
-               pid_file from -c. This is not a reload.
-
-run also uses process.pid_file from the configuration, relative to the current
-directory. Windows supports check/help; run and control are Unsupported.
-";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Action {
-    Help,
-    Run,
-    Check,
-    Reload,
-    Stop,
-    Restart,
-}
-
-#[derive(Debug)]
-struct Arguments {
-    action: Action,
-    config: PathBuf,
-    pid_file: PathBuf,
-}
-
-fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, String> {
-    let args: Vec<_> = args.into_iter().collect();
-    if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
-        return Ok(Arguments {
-            action: Action::Help,
-            config: "maia.toml".into(),
-            pid_file: "aeg-maia.pid".into(),
-        });
-    }
-    let mut action = None;
-    let mut config = None;
-    let mut pid_file = None;
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        match arg.to_str() {
-            Some("run") => set_action(&mut action, Action::Run)?,
-            Some("check") => set_action(&mut action, Action::Check)?,
-            Some("-s") => {
-                let command = args.next().ok_or("-s requires reload, stop, or restart")?;
-                let command = match command.to_str() {
-                    Some("reload") => Action::Reload,
-                    Some("stop") => Action::Stop,
-                    Some("restart") => Action::Restart,
-                    _ => return Err("-s requires reload, stop, or restart".into()),
-                };
-                set_action(&mut action, command)?;
-            }
-            Some("-c") => {
-                if config.is_some() {
-                    return Err("-c may only be supplied once".into());
-                }
-                config = Some(PathBuf::from(args.next().ok_or("-c requires a path")?));
-            }
-            Some("-p") => {
-                if pid_file.is_some() {
-                    return Err("-p may only be supplied once".into());
-                }
-                pid_file = Some(PathBuf::from(args.next().ok_or("-p requires a path")?));
-            }
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
-        }
-    }
-    let action = action.ok_or("expected run, check, or -s reload|stop|restart")?;
-    if pid_file.is_some() && matches!(action, Action::Run | Action::Check) {
-        return Err(
-            "-p is only supported for control commands; set process.pid_file for run".into(),
-        );
-    }
-    Ok(Arguments {
-        action,
-        config: config.unwrap_or_else(|| "maia.toml".into()),
-        pid_file: pid_file.unwrap_or_else(|| "aeg-maia.pid".into()),
-    })
-}
-
-fn set_action(action: &mut Option<Action>, value: Action) -> Result<(), String> {
-    if action.replace(value).is_some() {
-        Err("specify exactly one command".into())
-    } else {
-        Ok(())
-    }
-}
-
-fn registry() -> Result<Registry, String> {
-    let mut registry = Registry::new();
-    // Logging is an explicit module and consumes the common variable registry.
-    registry.register(Arc::new(logging::LoggingModule))?;
-    // HTTP supplies real request-scoped variables even when no listeners are configured.
-    registry.register(Arc::new(aeg_maia::http::HttpModule::new()))?;
-    // No worker resources or threads exist in the master. start initializes state after fork.
+/// Register both instances in callback-routing order without starting workers.
+pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String> {
     registry.register(Arc::new(Echo::new("echo")))?;
-    // Another instance demonstrates callback routing, not a second core protocol.
-    registry.register(Arc::new(Echo::new("echo_secondary")))?;
-    Ok(registry)
+    registry.register(Arc::new(Echo::new("echo_secondary")))
 }
 
-fn execute(args: Arguments) -> Result<(), String> {
-    match args.action {
-        Action::Help => {
-            print!("{HELP}");
-            Ok(())
-        }
-        Action::Check => {
-            aeg_maia::check(&args.config, &registry()?)?;
-            println!("ok");
-            Ok(())
-        }
-        Action::Run => {
-            #[cfg(target_os = "linux")]
-            {
-                aeg_maia::run(&args.config, registry()?)
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Err("Unsupported: run requires the Linux process backend".into())
-            }
-        }
-        Action::Reload | Action::Stop | Action::Restart => control(args),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn control(args: Arguments) -> Result<(), String> {
-    use aeg_maia::process::{self, Control};
-    let command = if args.action == Action::Reload {
-        Control::Reload
-    } else {
-        Control::Stop
-    };
-    // In particular, reload must never open or validate the configuration here.
-    process::control(&args.pid_file, command)?;
-    if args.action == Action::Restart {
-        // The persistent pidfile is unlocked only after every old worker exits.
-        // A zombie PID can still look alive, and unlinking would create an inode
-        // race with a concurrent master; the held file lock is the authority.
-        while process::is_master_running(&args.pid_file) {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        aeg_maia::run(&args.config, registry()?)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn control(args: Arguments) -> Result<(), String> {
-    let _ = args.pid_file;
-    Err("Unsupported: control commands require the Linux process backend".into())
-}
-
-fn main() -> std::process::ExitCode {
-    match parse_arguments(env::args_os().skip(1)).and_then(execute) {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("aeg-maia: {error}");
-            std::process::ExitCode::FAILURE
-        }
-    }
-}
-
-// This Echo demo is intentionally binary-only and independent of the library's
-// HTTP module. Each response is one line followed by the request bytes.
+// Each response is one line followed by the request bytes.
 const MAX_PENDING_BYTES: usize = 256 * 1024;
 const IO_BUDGET: usize = 64 * 1024;
 
@@ -531,36 +353,28 @@ impl Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn parse(args: &[&str]) -> Result<Arguments, String> {
-        parse_arguments(args.iter().map(OsString::from))
-    }
+    use aeg_maia::module::Registry;
+
     #[test]
-    fn command_line_defaults_and_restrictions() {
-        let args = parse(&["run"]).unwrap();
-        assert_eq!(args.action, Action::Run);
-        assert_eq!(args.config, PathBuf::from("maia.toml"));
+    fn registration_preserves_instance_order_and_primary_only_provider() {
+        let mut registry = Registry::new();
+        let existing = registry.modules().len();
+        register(&mut registry).unwrap();
         assert_eq!(
-            parse(&["-s", "reload"]).unwrap().pid_file,
-            PathBuf::from("aeg-maia.pid")
+            registry.modules()[existing..]
+                .iter()
+                .map(|module| module.name())
+                .collect::<Vec<_>>(),
+            ["echo", "echo_secondary"],
         );
+        let variables = registry.variable_plan(&Config::default()).unwrap();
         assert_eq!(
-            parse(&["-s", "restart", "-c", "other.toml", "-p", "old.pid"])
-                .unwrap()
-                .action,
-            Action::Restart
+            variables.names().filter(|name| *name == "listener").count(),
+            1
         );
-        for args in [
-            &["run", "-p", "x"][..],
-            &["check", "-p", "x"],
-            &["run", "check"],
-            &["-s", "unknown"],
-            &["-c"],
-            &["run", "--wat"],
-        ] {
-            assert!(parse(args).is_err(), "{args:?}");
-        }
-        assert_eq!(parse(&["--help"]).unwrap().action, Action::Help);
+        assert!(register(&mut registry).is_err());
     }
+
     #[test]
     fn echo_listener_declarations_are_indexed_and_instance_specific() {
         let mut config = Config::default();
@@ -639,45 +453,6 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-    }
-    #[test]
-    fn binary_explicitly_registers_logging_http_and_echo_variable_providers() {
-        let registry = registry().unwrap();
-        assert_eq!(
-            registry
-                .modules()
-                .iter()
-                .map(|module| module.name())
-                .collect::<Vec<_>>(),
-            ["logging", "http", "echo", "echo_secondary"],
-        );
-        let mut config = Config::default();
-        config.logging.format = "{level} {message} listener={listener}".into();
-        config.validate().unwrap();
-        let variables = registry.variable_plan(&config).unwrap();
-        assert!(variables.contains("listener"));
-        assert!(variables.contains("message"));
-        for name in [
-            "http_host",
-            "request_id",
-            "uri",
-            "request_url",
-            "http_method",
-            "http_status",
-        ] {
-            assert!(variables.contains(name), "HTTP must register {name}");
-            assert!(variables.resolve(name, &Scope::new()).unwrap().is_none());
-        }
-        config.logging.format = "{http_host}".into();
-        config.validate().unwrap();
-        registry.validate(&config).unwrap();
-        config.logging.format = "{unregistered_typo}".into();
-        // Config only checks grammar. Unknown names are rejected once every
-        // provider had an opportunity to register, even though Logging is first.
-        config.validate().unwrap();
-        let error = registry.validate(&config).unwrap_err();
-        assert!(error.contains("unknown variable"), "{error}");
-        assert!(error.contains("unregistered_typo"), "{error}");
     }
     #[test]
     fn echo_configuration_is_strict_and_bounded() {

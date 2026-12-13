@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::http::types::{
+use crate::types::{
     Header, MAX_RESPONSE_BODY_BYTES, Response, Version, is_token, valid_header_value,
 };
 

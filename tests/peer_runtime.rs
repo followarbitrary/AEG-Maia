@@ -13,7 +13,6 @@ fn main() {
 #[cfg(target_os = "linux")]
 mod linux {
     use aeg_maia::config::Config;
-    use aeg_maia::logging::LoggingModule;
     use aeg_maia::module::{Module, PeerInfo, Registry, WorkerContext};
     use aeg_maia::net::{AcceptedConnection, ListenerSpec};
     use aeg_maia::peer::PeerMessage;
@@ -40,7 +39,6 @@ mod linux {
         if args.get(1).is_some_and(|arg| arg == "--peer-child") {
             assert_eq!(args.len(), 3, "child requires CONFIG");
             let mut registry = Registry::new();
-            registry.register(Arc::new(LoggingModule)).unwrap();
             // Inert until start/on_connection; the child remains single-threaded.
             registry.register(Arc::new(Probe::default())).unwrap();
             if let Err(error) = aeg_maia::run(PathBuf::from(&args[2]), registry) {

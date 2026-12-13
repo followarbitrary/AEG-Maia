@@ -11,7 +11,28 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-      - run: cargo fmt --all -- --check
-      - run: cargo test --locked --all-targets
-      - run: cargo test --locked --doc
-      - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check independent packages
+        shell: pwsh
+        run: |
+          $manifests = @("Cargo.toml", "modules/http/Cargo.toml", "modules/echo/Cargo.toml", "tools/maia-build/Cargo.toml")
+          foreach ($manifest in $manifests) {
+            cargo fmt --manifest-path $manifest -- --check
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked --manifest-path $manifest --all-targets
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --locked --manifest-path $manifest --doc
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo clippy --locked --manifest-path $manifest --all-targets -- -D warnings
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Build default assembly and run application regressions
+        shell: pwsh
+        run: |
+          cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $suffix = if ($IsWindows) { ".exe" } else { "" }
+          $env:AEG_MAIA_TEST_BIN = Join-Path $PWD "target/assembled/default/target/debug/aeg-maia$suffix"
+          cargo test --locked --features runtime-tests --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy --locked --features runtime-tests --all-targets -- -D warnings
+          exit $LASTEXITCODE

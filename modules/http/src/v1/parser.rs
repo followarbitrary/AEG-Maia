@@ -1,6 +1,6 @@
 //! Bounded, incremental HTTP/1 framing; no routing or socket I/O.
 
-use crate::http::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
+use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
 
 const MAX_HEADERS: usize = 64;
 

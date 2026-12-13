@@ -1,4 +1,4 @@
-# HTTP/1.0 and HTTP/1.1, served by the real library HttpModule.
+# HTTP/1.0 and HTTP/1.1, served by the independent HTTP module crate.
 # aeg-maia check -c examples/http.toml
 # aeg-maia run -c examples/http.toml
 # curl -i http://localhost:8080/health

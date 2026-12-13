@@ -1,0 +1,8 @@
+schema_version = 1
+name = "default"
+
+[[modules]]
+manifest = "../modules/http/module.toml"
+
+[[modules]]
+manifest = "../modules/echo/module.toml"

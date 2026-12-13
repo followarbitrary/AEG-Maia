@@ -17,10 +17,10 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 static SUBREAPER: Once = Once::new();
 
 fn binary() -> PathBuf {
-    // Cross-built tests can run through a Linux runner with a target-side path.
+    // The application is assembled independently; core has no business binary.
     std::env::var_os("AEG_MAIA_TEST_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_aeg-maia").into())
+        .expect("set AEG_MAIA_TEST_BIN to the absolute path of the default assembled binary")
 }
 
 struct TempDirectory(PathBuf);
@@ -1147,9 +1147,9 @@ fn callback_connection_capacity_drops_overflow_without_worker_failure() {
 
 #[test]
 fn demo_declares_listener_metadata_without_direct_socket_operations() {
-    // Regression guard for this binary-only business implementation. The core
+    // Regression guard for this independent business module. The core
     // owns all listening handles; callbacks receive only AcceptedConnection.
-    let demo = include_str!("../src/main.rs");
+    let demo = include_str!("../modules/echo/src/lib.rs");
     for forbidden in [
         "TcpListener",
         "TcpStream",

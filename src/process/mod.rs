@@ -153,6 +153,23 @@ mod tests {
 
     #[test]
     fn pid_file_protects_config_inodes_and_preserves_normal_locking() {
+        // Other unit tests fork concurrently. Their children could briefly inherit
+        // this test's open flock and make a dropped PidFile appear still locked.
+        // Exec an isolated test process instead of weakening the lock assertion.
+        const CHILD: &str = "AEG_MAIA_PID_INODE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::tests::pid_file_protects_config_inodes_and_preserves_normal_locking",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated PID inode test failed: {status}");
+            return;
+        }
         let unique = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()

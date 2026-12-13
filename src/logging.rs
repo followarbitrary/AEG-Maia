@@ -12,13 +12,13 @@
 //! One write per sink, with EINTR-only retries, minimizes local O_APPEND record
 //! interleaving; no cross-file ordering or fsync durability is promised.
 //!
-//! Templates consume names from an immutable, explicitly prepared variable registry.
-//! Modules register their own callbacks; logging has no knowledge of business data.
+//! Logging is a mandatory core facility, not a registered business module. Templates
+//! consume an immutable variable plan: core record metadata is registered first, then
+//! business modules register callbacks; logging has no knowledge of business data.
 //! Missing registered values render as `-`; empty values remain empty. Bound fields
 //! and per-record contexts supply raw values, escaped exactly once at the output edge.
 
 use crate::config::Config;
-use crate::module::Module;
 use crate::variables;
 use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
@@ -126,8 +126,9 @@ impl LogOutputs {
     }
 }
 
-/// Inert module declaring logging's read-only record metadata variables.
-/// Construction and validation acquire no resources, locks, or threads.
+/// Mandatory core logging facility, automatically included in every variable plan.
+/// This is not a business `Module` and must not be registered in a module registry.
+/// Planning is inert; only `prepare` opens sinks, on the existing master resource path.
 #[derive(Debug, Default)]
 pub struct LoggingModule;
 
@@ -151,14 +152,8 @@ impl LoggingModule {
     pub fn prepare(config: &LogConfig, vars: variables::Registry) -> io::Result<Logger> {
         Logger::open_with_variables(config, vars)
     }
-}
 
-impl Module for LoggingModule {
-    fn name(&self) -> &str {
-        "logging"
-    }
-
-    fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {
+    pub(crate) fn validate(config: Option<&toml::Value>) -> Result<(), String> {
         if config.is_some() {
             return Err(
                 "logging configuration belongs in top-level [logging], not [modules.logging]"
@@ -168,16 +163,13 @@ impl Module for LoggingModule {
         Ok(())
     }
 
-    fn register_variables(
-        &self,
-        _config: &Config,
+    pub(crate) fn register_variables(
         builder: &mut variables::RegistryBuilder,
     ) -> Result<(), String> {
         register_builtins(builder)
     }
 
-    fn validate_variables(
-        &self,
+    pub(crate) fn validate_variables(
         config: &Config,
         vars: &variables::Registry,
     ) -> Result<(), String> {
@@ -1120,6 +1112,7 @@ fn utc_timestamp(unix_ms: i128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::module::Module;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const LEVELS: [Level; 5] = [
@@ -1390,7 +1383,7 @@ mod tests {
     }
 
     #[test]
-    fn module_registers_readonly_builtins_and_validation_is_order_independent() {
+    fn core_logging_uses_business_providers_without_opening_sinks_or_evaluating_getters() {
         struct Provider;
         impl Module for Provider {
             fn name(&self) -> &str {
@@ -1414,30 +1407,18 @@ mod tests {
             ),
             ..Config::default()
         };
-        for logging_first in [true, false] {
-            let mut modules = crate::module::Registry::new();
-            let logging: Arc<dyn Module> = Arc::new(LoggingModule);
-            let provider: Arc<dyn Module> = Arc::new(Provider);
-            for module in if logging_first {
-                [logging, provider]
-            } else {
-                [provider, logging]
-            } {
-                modules.register(module).unwrap();
-            }
-            let vars = modules.validate_with_variables(&config).unwrap();
-            assert!(vars.contains("business_value"));
-            for name in BUILTIN_NAMES {
-                assert!(vars.contains(name));
-                assert!(vars.is_readonly(name));
-            }
-            assert!(!dir.path("absent").exists());
+        let mut modules = crate::module::Registry::new();
+        modules.register(Arc::new(Provider)).unwrap();
+        let vars = modules.validate_with_variables(&config).unwrap();
+        assert!(vars.contains("business_value"));
+        for name in BUILTIN_NAMES {
+            assert!(vars.contains(name));
+            assert!(vars.is_readonly(name));
         }
-        assert_eq!(LoggingModule.name(), "logging");
-        assert!(LoggingModule.validate(None).is_ok());
+        assert!(!dir.path("absent").exists());
+        assert!(LoggingModule::validate(None).is_ok());
         assert!(
-            LoggingModule
-                .validate(Some(&toml::Value::Table(Default::default())))
+            LoggingModule::validate(Some(&toml::Value::Table(Default::default())))
                 .unwrap_err()
                 .contains("top-level [logging]")
         );

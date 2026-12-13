@@ -16,11 +16,11 @@ pub use config::{HttpConfig, RouteConfig};
 pub use router::Router;
 pub use types::{AccessLog, Handler, Header, Request, Response, Version};
 
-use crate::config::Config;
-use crate::logging::Level;
-use crate::module::{Module, WorkerContext};
-use crate::net::{AcceptedConnection, ListenerSpec};
-use crate::variables::{RegistryBuilder, Scope};
+use aeg_maia::config::Config;
+use aeg_maia::logging::Level;
+use aeg_maia::module::{Module, WorkerContext};
+use aeg_maia::net::{AcceptedConnection, ListenerSpec};
+use aeg_maia::variables::{RegistryBuilder, Scope};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -37,9 +37,13 @@ pub const VARIABLES: [&str; 6] = [
     "http_status",
 ];
 
-/// Explicitly register this module together with LoggingModule. Without a
-/// `[modules.http]` listener it remains inert; variable definitions are available
-/// even when a particular record has no HTTP request context.
+/// Register the HTTP instance without creating worker resources.
+pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String> {
+    registry.register(Arc::new(HttpModule::new()))
+}
+
+/// Without a `[modules.http]` listener this module remains inert. Variable
+/// definitions are available even when a record has no HTTP request context.
 #[derive(Default)]
 pub struct HttpModule {
     state: Mutex<Option<WorkerState>>,
@@ -258,8 +262,20 @@ impl Module for HttpModule {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logging::LoggingModule;
-    use crate::module::Registry;
+    use aeg_maia::module::Registry;
+
+    #[test]
+    fn registration_adds_one_http_instance_without_worker_state() {
+        let mut registry = Registry::new();
+        let existing = registry.modules().len();
+        register(&mut registry).unwrap();
+        assert_eq!(registry.modules().len(), existing + 1);
+        let http = &registry.modules()[existing];
+        assert_eq!(http.name(), "http");
+        assert!(http.is_drained());
+        assert!(http.listeners(&Config::default()).unwrap().is_empty());
+        assert!(register(&mut registry).is_err());
+    }
 
     #[test]
     fn unconfigured_http_declares_no_listeners_and_getters_are_lazy() {
@@ -311,7 +327,6 @@ mod tests {
     #[test]
     fn http_variables_are_known_before_logging_consumer_validation() {
         let mut modules = Registry::new();
-        modules.register(Arc::new(LoggingModule)).unwrap();
         modules.register(Arc::new(HttpModule::new())).unwrap();
         let mut config = Config::default();
         config.logging.format = "{http_host} {request_id} {uri} {request_url} {http_status}".into();

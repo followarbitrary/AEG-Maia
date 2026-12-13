@@ -1,0 +1,6 @@
+schema_version = 1
+id = "echo"
+
+[registration]
+entry = "register"
+instances = ["echo", "echo_secondary"]

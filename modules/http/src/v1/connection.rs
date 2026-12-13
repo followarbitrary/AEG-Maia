@@ -5,9 +5,9 @@
 
 use super::parser::{ParseLimits, parse_request};
 use super::response::encode_response;
-use crate::http::config::HttpConfig;
-use crate::http::types::{AccessLog, Handler, Header, Response, Version};
-use crate::net::AcceptedConnection;
+use crate::config::HttpConfig;
+use crate::types::{AccessLog, Handler, Header, Response, Version};
+use aeg_maia::net::AcceptedConnection;
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -318,7 +318,7 @@ fn error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::types::Request;
+    use crate::types::Request;
     use std::collections::VecDeque;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -902,20 +902,24 @@ mod tests {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
         stream.set_nonblocking(true).unwrap();
-        let mut connection = Some(Connection::new(
-            AcceptedConnection::new(stream),
-            Instant::now(),
-        ));
+        // Exercise the transport over real I/O without constructing a core-only
+        // accepted-connection capability from outside the core crate.
+        let mut state = State::new(Instant::now());
+        let mut stream = Some(stream);
         let config = HttpConfig::default();
         let handler = TestHandler::new();
         let first = b"POST /loopback HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhe";
         client.write_all(first).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while connection.as_ref().unwrap().state.input.len() < first.len() {
-            let result = connection
-                .as_mut()
-                .unwrap()
-                .tick(&config, &handler, false, &mut || "loopback-id".into());
+        while state.input.len() < first.len() {
+            let result = state.tick(
+                stream.as_mut().unwrap(),
+                &config,
+                &handler,
+                false,
+                &mut || "loopback-id".into(),
+                Instant::now(),
+            );
             assert!(result.alive && result.logs.is_empty());
             assert!(
                 Instant::now() < deadline,
@@ -930,11 +934,18 @@ mod tests {
         let mut logs = Vec::new();
         let mut eof = false;
         while !eof {
-            if let Some(current) = connection.as_mut() {
-                let result = current.tick(&config, &handler, false, &mut || "loopback-id".into());
+            if let Some(current) = stream.as_mut() {
+                let result = state.tick(
+                    current,
+                    &config,
+                    &handler,
+                    false,
+                    &mut || "loopback-id".into(),
+                    Instant::now(),
+                );
                 logs.extend(result.logs);
                 if !result.alive {
-                    connection.take();
+                    stream.take();
                 }
             }
             let mut buffer = [0; 1024];
@@ -951,7 +962,7 @@ mod tests {
             assert!(Instant::now() < deadline, "loopback response timed out");
             std::thread::yield_now();
         }
-        assert!(connection.is_none());
+        assert!(stream.is_none());
         assert_eq!(handler.count(), 1);
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].request_id, "loopback-id");

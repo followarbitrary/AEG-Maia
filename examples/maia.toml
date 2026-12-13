@@ -46,7 +46,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message}"
 # Other fields: {unix_ms}, {pid} (current process on every call), {role},
 # {generation}, {slot}; unavailable generation/slot render "-" (e.g. master).
 # WorkerContext.logger automatically carries the worker generation/slot snapshot.
-# The binary explicitly registers LoggingModule, HttpModule, then the Echo modules.
+# Logging is built into core. builds/default.toml assembles HTTP, then Echo.
 # Every module registers variable getters in register_variables(config, builder);
 # only after ALL modules register does ModuleRegistry validate template names.
 # Names are ASCII identifiers [A-Za-z_][A-Za-z0-9_]*, 1..64 bytes. Built-ins
@@ -94,7 +94,7 @@ error = ["console"]
 # checks names after registration. Neither can predict runtime permission errors
 # or a parent that is a file.
 
-# Binary-only demonstration protocol: send a newline-terminated request, e.g.
+# Independent Echo module demonstration: send a newline-terminated request, e.g.
 # `printf 'ping\n' | nc 127.0.0.1 8080`. Replies include generation, slot, pid,
 # the cross-generation shared counter, module/listener, module_shared, and request.
 # module_shared counts responses in 8 business bytes under a robust shared lock;

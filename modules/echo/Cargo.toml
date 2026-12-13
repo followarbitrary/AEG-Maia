@@ -1,0 +1,13 @@
+[package]
+name = "maia-module-echo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Nonblocking Echo demo module for aeg-maia"
+
+[workspace]
+
+[dependencies]
+aeg-maia = { path = "../.." }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

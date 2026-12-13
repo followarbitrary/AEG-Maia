@@ -4,19 +4,35 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Thin, directly-forked modular worker runtime"
+autobins = false
 
 [lib]
 name = "aeg_maia"
 path = "src/lib.rs"
 
-[[bin]]
-name = "aeg-maia"
-path = "src/main.rs"
-
 [[test]]
 name = "peer_runtime"
 path = "tests/peer_runtime.rs"
 harness = false
+
+[[test]]
+name = "runtime"
+path = "tests/runtime.rs"
+required-features = ["runtime-tests"]
+
+[[test]]
+name = "http_runtime"
+path = "tests/http_runtime.rs"
+required-features = ["runtime-tests"]
+
+[[test]]
+name = "assembled_cli"
+path = "tests/assembled_cli.rs"
+required-features = ["runtime-tests"]
+
+[features]
+# These tests exercise an independently assembled binary, never a core-owned bin.
+runtime-tests = []
 
 [dependencies]
 libc = "0.2"

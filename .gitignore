@@ -1,5 +1,6 @@
 # Rust build artifacts and rustfmt backups
 /target/
+**/target/
 **/*.rs.bk
 
 # Runtime files

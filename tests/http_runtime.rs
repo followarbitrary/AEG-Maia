@@ -17,10 +17,10 @@ static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 static SUBREAPER: Once = Once::new();
 
 fn binary() -> PathBuf {
-    // Cross-built tests can run through a Linux runner with a target-side path.
+    // The application is assembled independently; core has no business binary.
     std::env::var_os("AEG_MAIA_TEST_BIN")
         .map(PathBuf::from)
-        .unwrap_or_else(|| env!("CARGO_BIN_EXE_aeg-maia").into())
+        .expect("set AEG_MAIA_TEST_BIN to the absolute path of the default assembled binary")
 }
 
 struct TempDirectory(PathBuf);

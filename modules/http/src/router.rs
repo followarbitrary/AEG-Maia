@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn largest_legal_custom_headers_leave_room_for_runtime_and_encoder_headers() {
-        use crate::http::v1::response::encode_response;
+        use crate::v1::response::encode_response;
 
         let mut config = config(&["*"]);
         let route = &mut config.routes[0];
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn largest_legal_method_set_encodes_405_with_bounded_allow() {
-        use crate::http::v1::response::encode_response;
+        use crate::v1::response::encode_response;
 
         let mut config = config(&["*"]);
         config.routes = (0..31)

@@ -1,0 +1,253 @@
+//! Reusable command-line frontend for applications supplying business modules.
+//! The factory runs only for check, Linux run, or the new master in restart.
+//! Help, reload, and stop never construct a registry or validate configuration.
+use crate::module::Registry;
+use std::env;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+const HELP: &str = "aeg-maia - foreground modular worker runtime
+
+USAGE:
+  aeg-maia run [-c PATH]
+  aeg-maia check [-c PATH]
+  aeg-maia -s reload|stop|restart [-c PATH] [-p PIDFILE]
+  aeg-maia --help
+
+OPTIONS:
+  -c PATH      Configuration file (default: maia.toml)
+  -p PIDFILE   Control target, relative to the current directory
+               (default: aeg-maia.pid); not accepted by run or check
+  -h, --help   Show this help
+
+CONTROL (Linux only):
+  reload       Send SIGHUP only; the master validates configuration asynchronously
+  stop         Send SIGQUIT; gracefully drain every generation
+  restart      Stop, wait for the old master to exit, then run in this foreground
+               process. -p selects ONLY the old master; the new master uses the
+               pid_file from -c. This is not a reload.
+
+run also uses process.pid_file from the configuration, relative to the current
+directory. Windows supports check/help; run and control are Unsupported.
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Help,
+    Run,
+    Check,
+    Reload,
+    Stop,
+    Restart,
+}
+
+#[derive(Debug)]
+struct Arguments {
+    action: Action,
+    config: PathBuf,
+    pid_file: PathBuf,
+}
+
+fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments, String> {
+    let args: Vec<_> = args.into_iter().collect();
+    if args.is_empty() || args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Arguments {
+            action: Action::Help,
+            config: "maia.toml".into(),
+            pid_file: "aeg-maia.pid".into(),
+        });
+    }
+    let mut action = None;
+    let mut config = None;
+    let mut pid_file = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("run") => set_action(&mut action, Action::Run)?,
+            Some("check") => set_action(&mut action, Action::Check)?,
+            Some("-s") => {
+                let command = args.next().ok_or("-s requires reload, stop, or restart")?;
+                let command = match command.to_str() {
+                    Some("reload") => Action::Reload,
+                    Some("stop") => Action::Stop,
+                    Some("restart") => Action::Restart,
+                    _ => return Err("-s requires reload, stop, or restart".into()),
+                };
+                set_action(&mut action, command)?;
+            }
+            Some("-c") => {
+                if config.is_some() {
+                    return Err("-c may only be supplied once".into());
+                }
+                config = Some(PathBuf::from(args.next().ok_or("-c requires a path")?));
+            }
+            Some("-p") => {
+                if pid_file.is_some() {
+                    return Err("-p may only be supplied once".into());
+                }
+                pid_file = Some(PathBuf::from(args.next().ok_or("-p requires a path")?));
+            }
+            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+        }
+    }
+    let action = action.ok_or("expected run, check, or -s reload|stop|restart")?;
+    if pid_file.is_some() && matches!(action, Action::Run | Action::Check) {
+        return Err(
+            "-p is only supported for control commands; set process.pid_file for run".into(),
+        );
+    }
+    Ok(Arguments {
+        action,
+        config: config.unwrap_or_else(|| "maia.toml".into()),
+        pid_file: pid_file.unwrap_or_else(|| "aeg-maia.pid".into()),
+    })
+}
+
+fn set_action(action: &mut Option<Action>, value: Action) -> Result<(), String> {
+    if action.replace(value).is_some() {
+        Err("specify exactly one command".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn execute(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> Result<(), String> {
+    match args.action {
+        Action::Help => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Action::Check => {
+            crate::check(&args.config, &make_registry()?)?;
+            println!("ok");
+            Ok(())
+        }
+        Action::Run => {
+            #[cfg(target_os = "linux")]
+            {
+                crate::run(&args.config, make_registry()?)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("Unsupported: run requires the Linux process backend".into())
+            }
+        }
+        Action::Reload | Action::Stop | Action::Restart => control(args, make_registry),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> Result<(), String> {
+    use crate::process::{self, Control};
+    let command = if args.action == Action::Reload {
+        Control::Reload
+    } else {
+        Control::Stop
+    };
+    // In particular, reload must never open or validate the configuration here.
+    process::control(&args.pid_file, command)?;
+    if args.action == Action::Restart {
+        // The persistent pidfile is unlocked only after every old worker exits.
+        // A zombie PID can still look alive, and unlinking would create an inode
+        // race with a concurrent master; the held file lock is the authority.
+        while process::is_master_running(&args.pid_file) {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        crate::run(&args.config, make_registry()?)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> Result<(), String> {
+    let _ = (args.pid_file, make_registry);
+    Err("Unsupported: control commands require the Linux process backend".into())
+}
+
+/// Run the shared CLI with an inert, fork-safe business-module registry factory.
+/// The factory is not called for help, reload, or stop.
+pub fn main(make_registry: fn() -> Result<Registry, String>) -> std::process::ExitCode {
+    match parse_arguments(env::args_os().skip(1)).and_then(|args| execute(args, make_registry)) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("aeg-maia: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(args: &[&str]) -> Result<Arguments, String> {
+        parse_arguments(args.iter().map(OsString::from))
+    }
+    #[test]
+    fn command_line_defaults_and_restrictions() {
+        let args = parse(&["run"]).unwrap();
+        assert_eq!(args.action, Action::Run);
+        assert_eq!(args.config, PathBuf::from("maia.toml"));
+        assert_eq!(
+            parse(&["-s", "reload"]).unwrap().pid_file,
+            PathBuf::from("aeg-maia.pid")
+        );
+        assert_eq!(
+            parse(&["-s", "restart", "-c", "other.toml", "-p", "old.pid"])
+                .unwrap()
+                .action,
+            Action::Restart
+        );
+        for args in [
+            &["run", "-p", "x"][..],
+            &["check", "-p", "x"],
+            &["run", "check"],
+            &["-s", "unknown"],
+            &["-c"],
+            &["run", "--wat"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert_eq!(parse(&["--help"]).unwrap().action, Action::Help);
+    }
+
+    #[test]
+    fn help_does_not_construct_a_registry() {
+        fn forbidden_factory() -> Result<Registry, String> {
+            panic!("help must not construct a registry");
+        }
+        for args in [&[][..], &["--help"][..], &["-h"][..]] {
+            execute(parse(args).unwrap(), forbidden_factory).unwrap();
+        }
+    }
+
+    #[test]
+    fn check_propagates_registry_factory_errors_before_reading_configuration() {
+        fn failing_factory() -> Result<Registry, String> {
+            Err("business registry failed".into())
+        }
+        assert_eq!(
+            execute(parse(&["check"]).unwrap(), failing_factory).unwrap_err(),
+            "business registry failed",
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn unsupported_commands_do_not_construct_a_registry() {
+        fn forbidden_factory() -> Result<Registry, String> {
+            panic!("unsupported commands must not construct a registry");
+        }
+        for args in [
+            &["run"][..],
+            &["-s", "reload"][..],
+            &["-s", "stop"][..],
+            &["-s", "restart"][..],
+        ] {
+            assert!(
+                execute(parse(args).unwrap(), forbidden_factory)
+                    .unwrap_err()
+                    .contains("Unsupported")
+            );
+        }
+    }
+}

@@ -31,6 +31,7 @@ Windows 对应程序名为 `aeg-maia.exe`，支持 `check` / `--help`；不支�
 
 前台运行，不自行 daemonize；可由 systemd / 容器管理。默认配置路径为 `maia.toml`。相对 PID 路径以**启动时工作目录**为基准，不是配置所在目录；控制命令用 `-p PATH` 选择 PID 文件。
 多个实例必须使用不同 PID 文件和监听地址。PID 文件采用独占 flock，子进程关闭继承锁 fd。**PID 文件退出后保留，不手动删除运行中的 PID 文件**；未锁的陈旧文件不能用于发送信号，restart 通过锁是否释放判断退出，避免 PID 僵尸与复用问题。
+master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 reload 不会触发 SIGHUP 的默认终止动作；PID 可见仍不代表 worker 已就绪，正在建代时的 reload 按后文规则处理。
 
 [Echo crate](<modules/echo/Cargo.toml>) 提供有界非阻塞 TCP 行协议演示模块，只有选择其注册组的应用才包含它。向监听端口发送一行文本，可观察响应中的 generation、slot、pid、shared，便于验证换代和共享计数器。现有连接在 QUIT 后继续处理，客户端关闭后排空；因此无限排空时长连接可以让旧进程一直存活。
 
@@ -142,6 +143,7 @@ headers = { "Content-Type" = "application/json" }
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、分块到达的请求和流水请求。这里的分块到达指TCP分片，不是chunked编码。拒绝重复Host/Content-Length、TE+CL、obs-fold、非法头部、超限头/体等歧义；暂不支持chunked(501)、Expect/100-continue(417)、升级/h2c、TLS、WebSocket、反向代理及HTTP/2/3。
 - max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length/Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
 - 每tick轮转最多64连接，每连接最多4请求/32KiB I/O，部分读写、WouldBlock、EOF均由v1状态机处理；不是把HTTP业务读写隐含接入core epoll。QUIT后空闲keep-alive关闭，在途请求有界完成并关闭，仍受idle和全局drain_timeout约束。SIGHUP后新worker使用新路由，旧worker按旧快照排空。
+  未完成请求缓存解析进度，没有新输入时不重新解析或复制请求头；已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
 - access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。uri保留原query，http_host是请求Host，request_url由实际Host和target组成；无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
 
 ## 日志系统
@@ -247,6 +249,7 @@ Logger可克隆并跨模块线程使用；enabled(Level)可用于避免昂贵的
 ## 配置与换代
 
 完整配置见[示例](examples/maia.toml)。时间字段单位为毫秒。默认：workers=2，startup_timeout_ms=5000，drain_timeout_ms=0，kill_timeout_ms=5000，max_draining_generations=2，draining_overflow=reject。
+配置入口保存为基于启动工作目录的绝对路径，不固定启动时的软链接目标；每次 reload 重新打开该入口，因此可以原子切换配置文件或配置目录软链接。PID 文件的相对路径仍以启动工作目录解析，不改为相对配置文件目录。
 
 ```text
 SIGHUP
@@ -295,6 +298,7 @@ InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader�
 worker的初始peer目录由fork继承的`Vec<PeerInfo>`身份快照建立，不复制或持有其他worker的master端控制fd；已运行worker通过不带FD的AddPeer/RemovePeer更新目录。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
 PeerDirectory只提供身份元数据，直接业务消息由`WorkerContext::peer_transport`提供。每个worker独占一个非阻塞Unix datagram抽象地址邮箱，地址包含每master随机命名空间及slot/incarnation；master在fork前创建本次邮箱，fork后关闭自己的副本。发送方直接投递目标worker的邮箱，master不转发、不接收业务payload；worker将邮箱接入自己的epoll。它既不复用控制socket，也不建立两两FD网格，每worker只额外持有一个数据邮箱FD。控制帧出站遇到WouldBlock时仍排队重试；peer身份更新不携带FD，控制协议保持v2。底层Channel仍保留通用SCM_RIGHTS能力。
+master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
 
@@ -348,7 +352,9 @@ Windows 可对 Windows 装配产物执行便携 CLI 回归（PowerShell 设置 `
 
 `--locked` / `--offline` 的可复现构建、各 crate 格式与 Clippy 检查说明见[开发指引](<docs/module-assembly.md#验证与交付>)。本节是验证步骤，不表示本轮已经全部执行或通过。
 
-本轮模块装配改造实测：Windows core 143 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析单测、10 项清单/锁回归和 1 项真实离线 Cargo 外部依赖集成通过。在 WSL2 Linux / musl 中实际执行 core 190 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项、33 项进程集成、11 项 HTTP 集成及独立 peer 场景通过。默认组合 Windows release、HTTP-only/core-only 构建与配置 check、锁定离线重建，以及环境/配置隐式目标的实际产物路径验证通过。各工程格式与 Clippy 检查通过；这些 Linux 结果不是 GNU/glibc 运行结果，Windows 也未执行 Linux 专有后端。
+本次六项审查修复实测：Windows core 143 项、HTTP 95 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析、10 项清单/锁、4 项路径防误写回归及 1 项真实离线 Cargo 外部依赖集成通过。WSL2 Linux / musl 实际执行 core 196 项（8 线程重复 5 轮）、HTTP 95 项、Echo 4 项、装配 CLI 4 项、35 项进程集成、13 项 HTTP 集成及独立 peer 场景通过；装配工具另实跑 3 项输出解析、10 项清单/锁和 5 项 Unix 路径回归。HTTP 无新字节探针的重复解析分配从每 tick 134 次降为 0，HEAD 417 错误响应实测不再发送 body。默认装配 Windows/Linux debug 构建、各工程格式和 Clippy 检查通过；GNU 仅交叉检查，未执行 glibc 产物，Linux 的 Cargo 离线外部依赖集成未执行。
+
+模块装配阶段的历史实测（不代表本次修复重跑）：Windows core 143 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析单测、10 项清单/锁回归和 1 项真实离线 Cargo 外部依赖集成通过。在 WSL2 Linux / musl 中实际执行 core 190 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项、33 项进程集成、11 项 HTTP 集成及独立 peer 场景通过。默认组合 Windows release、HTTP-only/core-only 构建与配置 check、锁定离线重建，以及环境/配置隐式目标的实际产物路径验证通过。各工程格式与 Clippy 检查通过；这些 Linux 结果不是 GNU/glibc 运行结果，Windows 也未执行 Linux 专有后端。
 
 <details>
 <summary>拆分前的历史验证边界（不代表本轮结果）</summary>

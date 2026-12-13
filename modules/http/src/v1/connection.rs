@@ -3,7 +3,7 @@
 //! A response must finish before another pipelined request is dispatched. In
 //! particular, a slow receiver cannot turn pipelined input into an output queue.
 
-use super::parser::{ParseLimits, parse_request};
+use super::parser::{ParseLimits, RequestParser};
 use super::response::encode_response;
 use crate::config::HttpConfig;
 use crate::types::{AccessLog, Handler, Header, Response, Version};
@@ -57,6 +57,7 @@ impl Connection {
 // I/O tests without exposing raw sockets, descriptors, or a second public API.
 struct State {
     input: Vec<u8>,
+    parser: RequestParser,
     output: Vec<u8>,
     written: usize,
     close_after_write: bool,
@@ -70,6 +71,7 @@ impl State {
     fn new(now: Instant) -> Self {
         Self {
             input: Vec::new(),
+            parser: RequestParser::default(),
             output: Vec::new(),
             written: 0,
             close_after_write: false,
@@ -160,7 +162,7 @@ impl State {
             if handled == REQUEST_BUDGET {
                 return true;
             }
-            match parse_request(&self.input, limits) {
+            match self.parser.parse(&self.input, limits) {
                 Ok(Some(parsed)) => {
                     // Guard the framing boundary even if a future parser has a
                     // regression; malformed clients must not trigger drain panics.
@@ -169,6 +171,9 @@ impl State {
                         continue;
                     }
                     self.input.drain(..parsed.consumed);
+                    // Buffered pipeline is new parser input even without socket
+                    // activity; budget yields must not strand it on the next tick.
+                    self.parser.reset();
                     let request = parsed.request;
                     let head = request.method == "HEAD";
                     let mut response = handler.handle(&request);
@@ -208,8 +213,8 @@ impl State {
                     }
                 }
                 Err(error) => {
-                    // An unparsed request has no trusted request metadata. Do not
-                    // fabricate an access event from its partial input.
+                    // A valid request line supplies response framing only, not
+                    // a validated request from which to fabricate access events.
                     self.queue_error(error.status);
                 }
                 Ok(None) => {
@@ -258,8 +263,10 @@ impl State {
     }
 
     fn queue_error(&mut self, status: u16) {
+        let context = self.parser.context();
         self.input.clear();
-        self.output = error_response(status, Version::Http11, false, None).0;
+        self.parser.reset();
+        self.output = error_response(status, context.version, context.head, None).0;
         self.written = 0;
         self.close_after_write = true;
     }
@@ -492,6 +499,133 @@ mod tests {
     }
 
     #[test]
+    fn would_block_ticks_do_not_reparse_headers_or_a_cached_slow_body() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        for wire in [
+            b"POST / HTTP/1.1\r\nHost: ex".to_vec(),
+            format!(
+                "POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n{}\r\nhe",
+                "X: v\r\n".repeat(62)
+            )
+            .into_bytes(),
+        ] {
+            let mut state = State::new(now);
+            let mut io = ScriptedIo::new(&wire);
+            assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+            assert_eq!(state.parser.parse_passes, 1);
+            assert_eq!(state.parser.head_passes, 1);
+            let reads = io.read_calls;
+            for _ in 0..100 {
+                let result = tick(&mut state, &mut io, &config, &handler, false, now);
+                assert!(result.alive && result.logs.is_empty());
+            }
+            assert_eq!(
+                io.read_calls,
+                reads + 100,
+                "each tick probes transport once"
+            );
+            assert_eq!(
+                state.parser.parse_passes, 1,
+                "no unchanged-input parser work"
+            );
+            assert_eq!(state.parser.head_passes, 1);
+        }
+        assert_eq!(handler.count(), 0);
+    }
+
+    #[test]
+    fn head_parse_errors_keep_version_and_representation_length_without_body() {
+        let now = Instant::now();
+        let config = HttpConfig {
+            max_header_bytes: 256,
+            max_body_bytes: 4,
+            ..HttpConfig::default()
+        };
+        let cases = [
+            (
+                "Expect: 100-continue\r\nContent-Length: 1\r\n".to_owned(),
+                417,
+            ),
+            ("Transfer-Encoding: chunked\r\n".to_owned(), 501),
+            (
+                "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n".to_owned(),
+                400,
+            ),
+            ("Content-Length: 5\r\n".to_owned(), 413),
+            (format!("X: {}\r\n", "x".repeat(256)), 431),
+            ("Broken\r\n".to_owned(), 400),
+        ];
+        for version in ["1.0", "1.1"] {
+            for method in ["HEAD", "GET"] {
+                for (headers, status) in &cases {
+                    let handler = TestHandler::new();
+                    let mut state = State::new(now);
+                    let wire =
+                        format!("{method} / HTTP/{version}\r\nHost: example.test\r\n{headers}\r\n");
+                    let mut io = ScriptedIo::new(wire.as_bytes());
+                    let result = tick(&mut state, &mut io, &config, &handler, false, now);
+                    assert!(!result.alive && result.logs.is_empty());
+                    assert_eq!(handler.count(), 0);
+                    let output = text(&io);
+                    assert!(
+                        output.starts_with(&format!("HTTP/{version} {status} ")),
+                        "{output:?}"
+                    );
+                    let (head, body) = output.split_once("\r\n\r\n").unwrap();
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Content-Length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    assert!(length > 0);
+                    assert_eq!(body.len(), if method == "HEAD" { 0 } else { length });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_head_body_eof_retains_context_during_drain() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(b"HEAD / HTTP/1.0\r\nContent-Length: 5\r\n\r\nx");
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        let passes = state.parser.parse_passes;
+        io.eof = true;
+        let result = tick(&mut state, &mut io, &config, &handler, true, now);
+        assert!(!result.alive && result.logs.is_empty());
+        assert_eq!(
+            state.parser.parse_passes, passes,
+            "EOF is not new request bytes"
+        );
+        assert_eq!(handler.count(), 0);
+        assert!(text(&io).starts_with("HTTP/1.0 400 "));
+        assert!(text(&io).ends_with("\r\n\r\n"));
+    }
+
+    #[test]
+    fn pipeline_reset_does_not_reuse_previous_head_error_context() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(
+            b"HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\nGET / HTTP/1.0\r\nBroken\r\n\r\n",
+        );
+        let result = tick(&mut state, &mut io, &config, &handler, false, now);
+        assert!(!result.alive);
+        assert_eq!(result.logs.len(), 1);
+        assert_eq!(handler.count(), 1);
+        assert!(text(&io).contains("HTTP/1.0 400 "));
+        assert!(text(&io).ends_with("\r\n\r\nBad request\n"));
+    }
+
+    #[test]
     fn fragmented_body_partial_io_and_interrupted_are_resumed_once() {
         let now = Instant::now();
         let config = HttpConfig::default();
@@ -575,10 +709,14 @@ mod tests {
         let mut state = State::new(now);
         let mut io = ScriptedIo::new(&request("/").repeat(12));
         for expected in [4, 8, 12] {
+            let bytes = io.read_bytes;
             let result = tick(&mut state, &mut io, &config, &handler, false, now);
             assert!(result.alive);
             assert_eq!(result.logs.len(), 4);
             assert_eq!(handler.count(), expected);
+            if expected > 4 {
+                assert_eq!(io.read_bytes, bytes, "buffered pipeline needs no new I/O");
+            }
         }
     }
 
@@ -894,6 +1032,67 @@ mod tests {
         );
         assert!(!output.contains("/first"));
         assert!(output.ends_with("/last"));
+    }
+
+    #[test]
+    fn loopback_invalid_handler_response_preserves_head_and_protocol() {
+        for version in ["1.0", "1.1"] {
+            for method in ["GET", "HEAD"] {
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_nonblocking(true).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                client
+                    .write_all(
+                        format!("{method} / HTTP/{version}\r\nHost: example.test\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .unwrap();
+                let mut state = State::new(Instant::now());
+                let config = HttpConfig::default();
+                let mut handler = TestHandler::new();
+                handler.invalid = true;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let result = state.tick(
+                        &mut stream,
+                        &config,
+                        &handler,
+                        false,
+                        &mut || "loopback-id".into(),
+                        Instant::now(),
+                    );
+                    if !result.alive {
+                        assert_eq!(result.logs.len(), 1);
+                        assert_eq!(result.logs[0].status, 500);
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "invalid handler response timed out"
+                    );
+                    std::thread::yield_now();
+                }
+                drop(stream);
+                let mut output = String::new();
+                client.read_to_string(&mut output).unwrap();
+                assert!(output.starts_with(&format!("HTTP/{version} 500 ")));
+                assert!(output.contains("Content-Length: 22\r\n"));
+                let (_, body) = output.split_once("\r\n\r\n").unwrap();
+                assert_eq!(
+                    body,
+                    if method == "HEAD" {
+                        ""
+                    } else {
+                        "Internal server error\n"
+                    }
+                );
+                assert_eq!(handler.count(), 1);
+            }
+        }
     }
 
     #[test]

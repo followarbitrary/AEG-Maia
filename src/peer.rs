@@ -800,6 +800,23 @@ pub(crate) mod linux {
 
         #[test]
         fn linux_unexpected_rights_are_all_closed_even_on_data_or_control_truncation() {
+            const ISOLATED: &str = "AEG_MAIA_PEER_RIGHTS_TEST";
+            if std::env::var(ISOLATED).as_deref() != Ok("1") {
+                // Immediate EOF is meaningful only when no unrelated libtest
+                // thread can fork and briefly inherit the writer. Create all
+                // fixture sockets after exec, in a single-test subprocess.
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "peer::linux::tests::linux_unexpected_rights_are_all_closed_even_on_data_or_control_truncation",
+                        "--test-threads=1",
+                    ])
+                    .env(ISOLATED, "1")
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "isolated rights test failed: {status}");
+                return;
+            }
             let (first, second, _, _) = pair();
             for mode in 0..3 {
                 let (mut reader, writer) = UnixStream::pair().unwrap();

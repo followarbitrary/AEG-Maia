@@ -593,6 +593,88 @@ fn generations_reload_respawn_shared_memory_and_graceful_stop() {
 }
 
 #[test]
+fn reload_follows_atomic_replacement_of_the_initial_config_symlink() {
+    let directory = TempDirectory::new("reload-config-symlink");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    let config_directory = directory.0.join("config");
+    fs::create_dir(&config_directory).unwrap();
+    fs::write(config_directory.join("v1.toml"), config(address, 1)).unwrap();
+    fs::write(config_directory.join("v2.toml"), config(address, 2)).unwrap();
+    fs::write(
+        config_directory.join("invalid.toml"),
+        "[process\ninvalid TOML",
+    )
+    .unwrap();
+    fs::write(config_directory.join("v3.toml"), config(address, 1)).unwrap();
+    // The entry must already be a symlink at startup: replacing a regular file
+    // with one later cannot detect a master that canonicalizes its initial -c.
+    std::os::unix::fs::symlink("v1.toml", config_directory.join("current.toml")).unwrap();
+    drop(reservation);
+    let master = ManagedChild::spawn(
+        &directory.0,
+        "master",
+        &["run", "-c", "config/current.toml"],
+    );
+    let mut runtime = Runtime {
+        master,
+        directory,
+        address,
+    };
+    let first = runtime.wait_generation(1);
+    runtime.wait_children(vec![first.pid]);
+    assert_eq!(
+        fs::read_to_string(runtime.pidfile()).unwrap().trim(),
+        runtime.master.id().to_string()
+    );
+    assert!(
+        !config_directory.join("aeg-maia.pid").exists(),
+        "relative PID paths must still resolve against startup CWD"
+    );
+    let replace_entry = |target| {
+        let next = config_directory.join("next.toml");
+        std::os::unix::fs::symlink(target, &next).unwrap();
+        fs::rename(next, config_directory.join("current.toml")).unwrap();
+    };
+
+    replace_entry("v2.toml");
+    runtime.signal("reload");
+    let second = runtime.wait_generation(2);
+    runtime.wait_reaped(first.pid);
+    let second_workers = runtime.children();
+    assert_eq!(
+        second_workers.len(),
+        2,
+        "reload must read the new symlink target"
+    );
+    assert!(second_workers.contains(&second.pid));
+    assert!(!second_workers.contains(&first.pid));
+    runtime.wait_children(second_workers.clone());
+
+    replace_entry("invalid.toml");
+    runtime.signal("reload");
+    runtime.wait_log("master: reload rejected:");
+    let retained = runtime.wait_generation(2);
+    assert!(second_workers.contains(&retained.pid));
+    runtime.wait_children(second_workers.clone());
+    assert!(
+        !runtime
+            .master
+            .logs()
+            .contains("master: starting generation=3")
+    );
+
+    replace_entry("v3.toml");
+    runtime.signal("reload");
+    let third = runtime.wait_generation(3);
+    for pid in second_workers {
+        runtime.wait_reaped(pid);
+    }
+    runtime.wait_children(vec![third.pid]);
+    runtime.stop();
+}
+
+#[test]
 fn restart_waits_for_old_master_then_runs_a_new_foreground_master() {
     let mut runtime = Runtime::start("restart", 1);
     let mut old_client = runtime.connect();
@@ -1163,6 +1245,104 @@ fn demo_declares_listener_metadata_without_direct_socket_operations() {
             "business module contains {forbidden}"
         );
     }
+}
+
+#[test]
+fn published_startup_pid_has_control_signals_blocked_and_queues_cli_reload() {
+    let directory = TempDirectory::new("startup-pid-signals");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    // Ordinary, distinct files make logger preparation nontrivial without
+    // FIFOs, injected hooks, or exceeding a typical CI RLIMIT_NOFILE of 1024.
+    let files: Vec<_> = (0..128)
+        .map(|index| format!("file:startup-{index}.log"))
+        .collect();
+    let mut info = vec!["console"];
+    info.extend(files.iter().map(String::as_str));
+    let routes = logging_config("{message}", [&[], &[], &info, &["console"], &["console"]]);
+    fs::write(directory.0.join("maia.toml"), config(address, 1) + &routes).unwrap();
+    drop(reservation);
+    let master = ManagedChild::spawn(&directory.0, "master", &["run"]);
+    let mut runtime = Runtime {
+        master,
+        directory,
+        address,
+    };
+    // Do not use spawn_configured's 20ms PID poll or wait for an active worker:
+    // freeze the RAII-owned master as soon as its full PID has been published.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = fs::read_to_string(runtime.pidfile()) {
+            // writeln! may publish the digits before its final newline.
+            if text.ends_with('\n') {
+                assert_eq!(text.trim().parse::<i32>().unwrap(), runtime.master.id());
+                send_signal(runtime.master.id(), libc::SIGSTOP);
+                break;
+            }
+        }
+        runtime.master.assert_running();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for startup PID publication"
+        );
+        thread::yield_now();
+    }
+    // ManagedChild kills the dedicated process group even if an assertion
+    // panics while SIGSTOP is in effect, including any already-forked workers.
+    wait_stopped(runtime.master.id());
+    let status_path = format!("/proc/{}/status", runtime.master.id());
+    let signal_mask = |status: &str, name: &str| {
+        let hex = status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .unwrap()
+            .trim();
+        u64::from_str_radix(hex, 16).unwrap()
+    };
+    let status = fs::read_to_string(&status_path).unwrap();
+    let blocked = signal_mask(&status, "SigBlk:");
+    for signal in [
+        libc::SIGHUP,
+        libc::SIGQUIT,
+        libc::SIGTERM,
+        libc::SIGINT,
+        libc::SIGCHLD,
+    ] {
+        assert_ne!(
+            blocked & (1_u64 << (signal - 1)),
+            0,
+            "signal {signal} unblocked after PID publication:\n{status}"
+        );
+    }
+    // The real control CLI must succeed before the stopped master can receive
+    // the HUP through signalfd. Inspect the kernel pending mask as a handshake.
+    runtime.signal("reload");
+    let status = fs::read_to_string(&status_path).unwrap();
+    let pending = signal_mask(&status, "SigPnd:") | signal_mask(&status, "ShdPnd:");
+    assert_ne!(
+        pending & (1_u64 << (libc::SIGHUP - 1)),
+        0,
+        "CLI reload did not queue SIGHUP:\n{status}"
+    );
+    send_signal(runtime.master.id(), libc::SIGCONT);
+    // A fast machine may already have activated generation 1 before SIGSTOP.
+    // Both normal reload and rejection of a still-pending startup are valid;
+    // never require catching one particular logger-preparation instruction.
+    let generation = poll("queued startup reload handled", || {
+        runtime.master.assert_running();
+        let logs = runtime.master.logs();
+        if logs.contains("master: starting generation=2") {
+            Some(2)
+        } else if logs.contains("master: reload rejected: stop/start in progress") {
+            Some(1)
+        } else {
+            None
+        }
+    });
+    let active = runtime.wait_generation(generation);
+    runtime.wait_children(vec![active.pid]);
+    assert!(runtime.directory.0.join("startup-127.log").is_file());
+    runtime.stop();
 }
 
 #[test]

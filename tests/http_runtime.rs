@@ -287,6 +287,7 @@ impl Runtime {
 
 #[derive(Debug)]
 struct Response {
+    version: String,
     status: u16,
     headers: BTreeMap<String, String>,
     body: Vec<u8>,
@@ -316,6 +317,7 @@ impl Client {
             "EOF before HTTP status"
         );
         assert!(line.starts_with("HTTP/1."), "invalid status line: {line:?}");
+        let version = line.split_whitespace().next().unwrap().to_owned();
         let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
         let mut headers = BTreeMap::new();
         loop {
@@ -342,6 +344,7 @@ impl Client {
         let mut body = vec![0; if head { 0 } else { length }];
         self.0.read_exact(&mut body).unwrap();
         Response {
+            version,
             status,
             headers,
             body,
@@ -573,6 +576,109 @@ fn malformed_hosts_and_smuggling_framing_are_rejected_and_connections_close() {
         );
         client.assert_closed();
     }
+    runtime.stop();
+}
+
+#[test]
+fn head_framing_errors_preserve_protocol_and_never_send_a_body_or_dispatch_pipeline() {
+    let mut runtime = Runtime::start_configured("head-errors", "root", &["*"], |text| {
+        text.replace("max_header_bytes = 16384", "max_header_bytes = 256")
+            .replace("max_body_bytes = 65536", "max_body_bytes = 4")
+    });
+    let cases = [
+        (
+            "Expect: 100-continue\r\nContent-Length: 1\r\n".to_owned(),
+            417,
+        ),
+        ("Transfer-Encoding: chunked\r\n".to_owned(), 501),
+        (
+            "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n".to_owned(),
+            400,
+        ),
+        ("Content-Length: 5\r\n".to_owned(), 413),
+        (format!("X-Large: {}\r\n", "x".repeat(256)), 431),
+        ("Host : invalid\r\n".to_owned(), 400),
+    ];
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        for (headers, status) in &cases {
+            let mut representation_length = None;
+            for method in ["GET", "HEAD"] {
+                let mut client = runtime.connect();
+                client.send(&format!("{method} / {version}\r\nHost: localhost\r\n{headers}\r\nGET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+                let response = client.response(method == "HEAD");
+                assert_eq!(response.status, *status, "{method} {headers:?}");
+                assert_eq!(response.version, version);
+                assert_eq!(response.header("connection"), "close");
+                let length: usize = response.header("content-length").parse().unwrap();
+                assert!(length > 0);
+                if method == "GET" {
+                    assert_eq!(response.body.len(), length);
+                    representation_length = Some(length);
+                } else {
+                    assert!(response.body.is_empty());
+                    assert_eq!(Some(length), representation_length);
+                }
+                // Reading until EOF catches both leaked HEAD body bytes and a
+                // wrongly dispatched second request, not just framing metadata.
+                client.assert_closed();
+            }
+        }
+    }
+    for line in [
+        "HEADLIKE / HTTP/1.0",
+        "head / HTTP/1.0",
+        "HEAD  / HTTP/1.0",
+        "HEAD / HTTP/1.0 extra",
+        "HEAD /bad#fragment HTTP/1.0",
+    ] {
+        let mut client = runtime.connect();
+        client.send(&format!(
+            "{line}\r\nHost: localhost\r\nExpect: 100-continue\r\n\r\n"
+        ));
+        let response = client.response(false);
+        assert!(
+            !response.body.is_empty(),
+            "invalid HEAD prefix must not suppress body: {line}"
+        );
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn slow_body_then_buffered_pipeline_and_half_close_make_progress_across_ticks() {
+    let mut runtime = Runtime::start("pipeline-eof", "root", &["*"]);
+    let mut client = runtime.connect();
+    client.send("POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhe");
+    client.assert_no_response_yet();
+    // More than the four-request tick budget, delivered in one write. There is
+    // no later network input to wake up a wrongly parked userspace pipeline.
+    client
+        .send(&("llo".to_owned() + &"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(12)));
+    client
+        .0
+        .get_mut()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    assert_eq!(client.response(false).status, 202);
+    for _ in 0..12 {
+        assert_eq!(client.response(false).body, b"ok\n");
+    }
+    client.assert_closed();
+
+    let mut truncated = runtime.connect();
+    truncated.send("HEAD / HTTP/1.0\r\nContent-Length: 5\r\n\r\nx");
+    truncated.assert_no_response_yet();
+    truncated
+        .0
+        .get_mut()
+        .shutdown(std::net::Shutdown::Write)
+        .unwrap();
+    let response = truncated.response(true);
+    assert_eq!(response.version, "HTTP/1.0");
+    assert_eq!(response.status, 400);
+    assert!(response.header("content-length").parse::<usize>().unwrap() > 0);
+    truncated.assert_closed();
     runtime.stop();
 }
 

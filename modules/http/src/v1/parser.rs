@@ -29,12 +29,106 @@ fn error(status: u16, message: &'static str) -> ParseError {
     ParseError { status, message }
 }
 
+/// Response framing metadata, not a validated request or access-log record.
+/// Only an exact, supported request line can establish this context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct RequestContext {
+    pub version: Version,
+    pub head: bool,
+}
+
+impl Default for RequestContext {
+    fn default() -> Self {
+        Self {
+            version: Version::Http11,
+            head: false,
+        }
+    }
+}
+
+struct ParsedHead {
+    parsed: ParsedRequest,
+    head_length: usize,
+}
+
+/// The driver only appends input until a request completes, then calls reset
+/// after consuming it. This makes unchanged lengths a reliable no-work signal.
+#[derive(Default)]
+pub(super) struct RequestParser {
+    last_input_length: usize,
+    head: Option<ParsedHead>,
+    context: Option<RequestContext>,
+    #[cfg(test)]
+    pub parse_passes: usize,
+    #[cfg(test)]
+    pub head_passes: usize,
+}
+
+impl RequestParser {
+    pub fn reset(&mut self) {
+        self.last_input_length = 0;
+        self.head = None;
+        self.context = None;
+    }
+
+    pub fn context(&self) -> RequestContext {
+        self.context.unwrap_or_default()
+    }
+
+    pub fn parse(
+        &mut self,
+        input: &[u8],
+        limits: ParseLimits,
+    ) -> Result<Option<ParsedRequest>, ParseError> {
+        if input.len() == self.last_input_length {
+            return Ok(None);
+        }
+        self.last_input_length = input.len();
+        #[cfg(test)]
+        {
+            self.parse_passes += 1;
+        }
+        if self.head.is_none() {
+            #[cfg(test)]
+            {
+                self.head_passes += 1;
+            }
+            // Restrict inspection to the bounded head prefix. Invalid UTF-8 or
+            // malformed fields after a valid line do not erase HEAD semantics.
+            let prefix = &input[..input.len().min(limits.max_header_bytes.saturating_add(1))];
+            self.context = prefix
+                .windows(2)
+                .position(|w| w == b"\r\n")
+                .and_then(|end| std::str::from_utf8(&prefix[..end]).ok())
+                .and_then(|line| parse_request_line(line).ok())
+                .map(|(method, _, version)| RequestContext {
+                    version,
+                    head: method == "HEAD",
+                });
+            self.head = parse_head(input, limits)?;
+        }
+        let Some(head) = self.head.as_ref() else {
+            return Ok(None);
+        };
+        if input.len() < head.parsed.consumed {
+            return Ok(None);
+        }
+        let mut head = self.head.take().expect("complete parsed head");
+        head.parsed.request.body = input[head.head_length..head.parsed.consumed].to_vec();
+        Ok(Some(head.parsed))
+    }
+}
+
 /// Parse one origin-form request. Incomplete input is not an error.
 /// Unsupported framing fails at the complete head, without waiting for a body.
 pub fn parse_request(
     input: &[u8],
     limits: ParseLimits,
 ) -> Result<Option<ParsedRequest>, ParseError> {
+    RequestParser::default().parse(input, limits)
+}
+
+fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, ParseError> {
     // Search only a bounded head prefix; never validate body/pipeline as headers.
     let prefix = &input[..input.len().min(limits.max_header_bytes.saturating_add(1))];
     let head_end = prefix
@@ -57,21 +151,7 @@ pub fn parse_request(
         .map_err(|_| error(400, "Invalid request headers"))?;
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
-    let mut parts = request_line.split(' ');
-    let method = parts.next().unwrap_or_default();
-    let uri = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-    if parts.next().is_some() || !is_token(method) || !valid_uri(uri) {
-        return Err(error(400, "Invalid request line"));
-    }
-    let version = match version {
-        "HTTP/1.0" => Version::Http10,
-        "HTTP/1.1" => Version::Http11,
-        other if other.starts_with("HTTP/") => {
-            return Err(error(505, "HTTP version not supported"));
-        }
-        _ => return Err(error(400, "Invalid request line")),
-    };
+    let (method, uri, version) = parse_request_line(request_line)?;
     let mut headers = Vec::new();
     let mut host = false;
     let mut content_length = None;
@@ -157,21 +237,40 @@ pub fn parse_request(
         .len()
         .checked_add(body_length)
         .ok_or_else(|| error(413, "Request body too large"))?;
-    if input.len() < consumed {
-        return Ok(None);
-    }
     let keep_alive = !connection_close && (version == Version::Http11 || connection_keep_alive);
-    Ok(Some(ParsedRequest {
-        request: Request {
-            method: method.to_owned(),
-            uri: uri.to_owned(),
-            version,
-            headers,
-            body: input[head.len()..consumed].to_vec(),
+    Ok(Some(ParsedHead {
+        parsed: ParsedRequest {
+            request: Request {
+                method: method.to_owned(),
+                uri: uri.to_owned(),
+                version,
+                headers,
+                body: Vec::new(),
+            },
+            consumed,
+            keep_alive,
         },
-        consumed,
-        keep_alive,
+        head_length: head.len(),
     }))
+}
+
+fn parse_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
+    let mut parts = line.split(' ');
+    let method = parts.next().unwrap_or_default();
+    let uri = parts.next().unwrap_or_default();
+    let version = parts.next().unwrap_or_default();
+    if parts.next().is_some() || !is_token(method) || !valid_uri(uri) {
+        return Err(error(400, "Invalid request line"));
+    }
+    let version = match version {
+        "HTTP/1.0" => Version::Http10,
+        "HTTP/1.1" => Version::Http11,
+        other if other.starts_with("HTTP/") => {
+            return Err(error(505, "HTTP version not supported"));
+        }
+        _ => return Err(error(400, "Invalid request line")),
+    };
+    Ok((method, uri, version))
 }
 
 fn valid_uri(uri: &str) -> bool {
@@ -213,6 +312,106 @@ mod tests {
 
     fn request_with(headers: &str) -> Vec<u8> {
         format!("POST /path?key=value HTTP/1.1\r\nHost: example.com\r\n{headers}\r\n").into_bytes()
+    }
+
+    #[test]
+    fn incremental_parser_retains_head_and_skips_unchanged_input() {
+        let mut parser = RequestParser::default();
+        let mut input = request_with("Content-Length: 4\r\n");
+        assert!(parser.parse(&input, LIMITS).unwrap().is_none());
+        let headers = parser
+            .head
+            .as_ref()
+            .unwrap()
+            .parsed
+            .request
+            .headers
+            .as_ptr();
+        for byte in b"abc" {
+            for _ in 0..10 {
+                assert!(parser.parse(&input, LIMITS).unwrap().is_none());
+            }
+            input.push(*byte);
+            assert!(parser.parse(&input, LIMITS).unwrap().is_none());
+            assert_eq!(
+                parser
+                    .head
+                    .as_ref()
+                    .unwrap()
+                    .parsed
+                    .request
+                    .headers
+                    .as_ptr(),
+                headers
+            );
+        }
+        assert_eq!(parser.parse_passes, 4);
+        assert_eq!(parser.head_passes, 1);
+        input.extend_from_slice(b"dHEAD /next HTTP/1.0\r\n\r\n");
+        let first = parser.parse(&input, LIMITS).unwrap().unwrap();
+        assert_eq!(first.request.body, b"abcd");
+        input.drain(..first.consumed);
+        parser.reset();
+        let second = parser.parse(&input, LIMITS).unwrap().unwrap();
+        assert_eq!(second.request.method, "HEAD");
+        assert_eq!(second.request.version, Version::Http10);
+        assert_eq!(parser.head_passes, 2);
+    }
+
+    #[test]
+    fn error_context_requires_an_exact_valid_supported_request_line() {
+        for line in [
+            "HEAD  / HTTP/1.0",
+            "HEAD / HTTP/1.0 extra",
+            "HEAD /bad#fragment HTTP/1.0",
+            "HEAD / HTTP/2.0",
+            "HEAD / NOPE",
+            "HEAD\t/ HTTP/1.0",
+        ] {
+            let mut parser = RequestParser::default();
+            let wire = format!("{line}\r\nBroken\r\n\r\n");
+            assert!(parser.parse(wire.as_bytes(), LIMITS).is_err());
+            assert_eq!(parser.context, None, "{line:?}");
+        }
+        for (method, head) in [
+            ("HEAD", true),
+            ("HEADLIKE", false),
+            ("head", false),
+            ("GET", false),
+        ] {
+            for version in [Version::Http10, Version::Http11] {
+                let protocol = if version == Version::Http10 {
+                    "1.0"
+                } else {
+                    "1.1"
+                };
+                let wire = format!("{method} / HTTP/{protocol}\r\nBroken\r\n\r\n");
+                let mut parser = RequestParser::default();
+                assert!(parser.parse(wire.as_bytes(), LIMITS).is_err());
+                assert_eq!(parser.context, Some(RequestContext { version, head }));
+            }
+        }
+    }
+
+    #[test]
+    fn head_context_survives_header_count_and_encoding_errors() {
+        for (wire, status) in [
+            (
+                format!("HEAD / HTTP/1.0\r\n{}\r\n", "X: v\r\n".repeat(65)).into_bytes(),
+                431,
+            ),
+            (b"HEAD / HTTP/1.0\r\nX: \xff\r\n\r\n".to_vec(), 400),
+        ] {
+            let mut parser = RequestParser::default();
+            assert_eq!(parser.parse(&wire, LIMITS).unwrap_err().status, status);
+            assert_eq!(
+                parser.context(),
+                RequestContext {
+                    version: Version::Http10,
+                    head: true
+                }
+            );
+        }
     }
 
     #[test]

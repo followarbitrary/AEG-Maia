@@ -142,7 +142,63 @@ impl Drop for OutputLock {
 }
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+fn is_output_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions and other reparse points need not report is_symlink().
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn validate_output_path(path: &Path, directory: bool) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "cannot inspect generated output path {}: {error}",
+                path.display()
+            ));
+        }
+    };
+    if is_output_link(&metadata) {
+        return Err(format!(
+            "refusing linked generated output path {}",
+            path.display()
+        ));
+    }
+    if (directory && !metadata.is_dir()) || (!directory && !metadata.is_file()) {
+        return Err(format!(
+            "generated output path {} must be a regular {}",
+            path.display(),
+            if directory { "directory" } else { "file" }
+        ));
+    }
+    Ok(())
+}
+
+fn validate_output_paths(directory: &Path) -> Result<(), String> {
+    // Validate parents before inspecting children, and every generated destination
+    // before changing inventory. The explicitly chosen output root was canonicalized;
+    // links below it are not supported, even when they point back inside the root.
+    validate_output_path(&directory.join("src"), true)?;
+    for relative in ["assembly.toml", "Cargo.toml", "src/main.rs"] {
+        validate_output_path(&directory.join(relative), false)?;
+    }
+    // This is preflight validation, not an OS sandbox against concurrent hostile
+    // replacement of parent directories after they have been checked.
+    Ok(())
+}
+
 fn write_if_changed(path: &Path, content: &str) -> Result<(), String> {
+    // Atomic rename does not follow a final file link, but the comparison read does.
+    validate_output_path(path, false)?;
     match fs::read(path) {
         Ok(existing) if existing == content.as_bytes() => return Ok(()),
         Ok(_) => {}
@@ -204,6 +260,7 @@ pub fn generate(options: &Options, assembly: &Assembly) -> Result<Generated, Str
         .map_err(|e| format!("cannot create output {}: {e}", output.display()))?;
     let directory = canonical(&output, "output directory")?;
     let lock = OutputLock::acquire(&directory)?;
+    validate_output_paths(&directory)?;
     let inventory_path = directory.join("assembly.toml");
     match fs::read_to_string(&inventory_path) {
         Ok(existing)
@@ -226,10 +283,13 @@ pub fn generate(options: &Options, assembly: &Assembly) -> Result<Generated, Str
         }
         Err(e) => return Err(format!("cannot read {}: {e}", inventory_path.display())),
     }
-    // Mark ownership first, so interrupted generation is repairable on retry.
+    let manifest = cargo_toml(assembly)?;
+    validate_output_paths(&directory)?;
+    // Mark ownership before writing generated files, so interruption is repairable.
+    // All known output path/type errors have already been checked above.
     write_if_changed(&inventory_path, &inventory)?;
     fs::create_dir_all(directory.join("src")).map_err(|e| format!("create generated src: {e}"))?;
-    write_if_changed(&directory.join("Cargo.toml"), &cargo_toml(assembly)?)?;
+    write_if_changed(&directory.join("Cargo.toml"), &manifest)?;
     write_if_changed(&directory.join("src/main.rs"), &main_rs(assembly))?;
     let mut artifact = directory.join("target");
     if let Some(target) = &assembly.target {

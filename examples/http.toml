@@ -22,6 +22,10 @@ pool_max_cached_bytes = 8388608
 pool_idle_ms = 30000
 shared_bytes = 1048576
 
+[timer]
+backend = "wheel" # or "rbtree"
+# Changing the timer backend requires a master restart; reload rejects the change.
+
 [logging]
 directory = "logs/http"
 # HTTP fields come from the current request, not from Logging or Echo.

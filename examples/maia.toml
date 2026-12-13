@@ -32,6 +32,10 @@ pool_max_cached_bytes = 8388608
 pool_idle_ms = 30000
 shared_bytes = 1048576
 
+[timer]
+backend = "wheel" # or "rbtree"
+# Changing the timer backend requires a master restart; reload rejects the change.
+
 # Logging is synchronous and process-private: no background thread or shared-memory logger.
 # Each level has an EXACT route, not a minimum severity / threshold. To capture all
 # application levels in one file, list that file separately for every desired level.

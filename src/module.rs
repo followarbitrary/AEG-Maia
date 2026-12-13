@@ -57,6 +57,11 @@ pub struct WorkerContext {
     pub generation: u64,
     pub config: Arc<Config>,
     pub events: Arc<EventBus>,
+    /// Worker-private timer queue using the configured wheel or red-black backend.
+    /// Callbacks run on the core event loop, including during drain. Cancel module
+    /// timers in quiesce/stop as appropriate;
+    /// timers do not independently keep a draining worker alive. Do not dispatch here.
+    pub timers: crate::timer::TimerService,
     /// Process-private synchronous logger. Use the module name as target.
     /// Bind module/request metadata with `Logger::with_fields`, or use
     /// `Logger::info_with_fields` (and other levels) for one-record fields.

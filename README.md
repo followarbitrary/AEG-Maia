@@ -41,6 +41,7 @@ master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 r
 - [配置](src/config.rs)：严格 TOML、默认值和校验；拒绝未知字段/模块名。
 - [模块](src/module.rs)：显式注册表、生命周期、WorkerContext、PeerDirectory。
 - [事件](src/event.rs)：worker 内同步总线；快照发布、回调不持锁，可重入。
+- [定时器](<src/timer.rs>)：Master / Worker 各自私有的 intrusive 时间轮或红黑树；Master 监督进程生命周期，Worker 执行业务定时任务，均由各自事件循环驱动。
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
 - [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
 - [日志](<src/logging.rs>)：core 内置服务，统一变量的消费者及按等级路由console/file/null，无后台线程，无需显式注册。
@@ -59,11 +60,13 @@ master 是**单线程**，只做配置、监听资源、进程表与生命周期
 ```text
 master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan
          -> 注册core内置变量 -> register_variables(全部业务provider) -> freeze
-        -> 统一验证Logging/业务consumer
-        -> 准备日志/监听socket/共享映射
-worker: start -> Ready -> Activate(注册epoll)
+         -> 统一验证Logging/业务consumer
+         -> 准备日志/监听socket/共享映射
+         -> 私有timers监督startup / drain / kill / restart backoff
+worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
         -> epoll监听事件 -> Accept Mutex -> accept -> 释放锁 -> on_connection
-        -> tick(存量业务) -> QUIT(移除监听事件) -> quiesce -> is_drained -> stop
+        -> timers(到期回调) -> tick(存量业务)
+        -> QUIT(移除监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
 模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理；已接管连接的业务协议仍由模块处理，演示模块在tick中进行有界非阻塞IO，不声称所有业务连接读写已经自动接入epoll。
@@ -74,7 +77,7 @@ worker: start -> Ready -> Activate(注册epoll)
 
 worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移除监听事件，再调用quiesce，陈旧就绪事件也不再accept。Accept Mutex跨worker和跨代共享，仅覆盖每次最多16条accept的有界批次，**业务回调前释放**，也不在锁内进行日志IO；accept遇到fd/内存资源压力时，当前worker对应监听暂停epoll 100ms后重试，避免LT忙转。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管已设为非阻塞的连接；业务没有全局监听fd、原始bind/connect/accept或底层socket提取API，但可通过ctx.connector发起worker本地连接。单连接回调拒绝只记日志/关闭连接，不视为整个worker失败。
 
-WorkerContext、事件总线、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
+WorkerContext、事件总线、定时器、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
 
 当前统一网络接口覆盖TCP共享监听、Acceptor接收连接以及Connector主动连接；UDP、Unix socket、worker私有监听与DNS尚未扩展，不应由业务自行创建来绕过资源所有权。示例里的process.listen仅作为主echo模块的兼容需求模板，core不直接读取它来绑定；允许空列表。各模块可使用自己的modules.<name>.listen。
 
@@ -99,6 +102,73 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 - socket在connect之前设为nonblocking；poll只做零等待就绪探测，结合SO_ERROR与peer确认，不把SO_ERROR==0误判为已连接。超时使用单调时钟，默认5秒；回调不应循环忙等。
 - Connection统一Read/Write与地址查询；AcceptedConnection、ConnectedConnection是相同安全I/O能力的兼容别名，通过ConnectionOrigin区分来源，不允许提取/克隆底层socket。
 - 当前Connector尝试由模块tick驱动，不声称已自动接入核心epoll外连事件派发；完整业务协议读写/重试/连接池仍归模块。排空时停止发起新工作，并自行决定现有尝试取消或完成。
+
+## 定时器：进程私有双后端与公共接口
+
+core 公开 `aeg_maia::timer::{TimerBackend, TimerService, TimerId, TimerError, DispatchBudget, DispatchStats}`。`TimerBackend::{Wheel, RbTree}` 是两种**生产后端**：`TimerService::new()` / `default()` 选择 Wheel，`TimerService::with_backend(backend)` 显式选择，`backend()` 查询构造时的选择。模块直接使用 `ctx.timers`，不需注册定时器模块或创建线程。Windows 可独立使用和测试两种队列；Master / Worker 进程运行仍只支持 Linux。
+
+```toml
+[timer]
+backend = "wheel" # 默认；改为 "rbtree" 选择生产红黑树
+```
+
+该顶层配置对应 `Config.timer.backend`，不是 `[modules.timer]`；只接受小写 `wheel` / `rbtree`。Master 创建私有服务，仅监督 Pending 代 startup、活跃代补生 worker startup、非零 drain 超时、TERM 后 kill 超时及 restart backoff。每个 Worker 在 fork 后按配置快照创建全新服务，仅处理本进程业务定时器；新旧代、不同 worker 与 Master 互不驱动对方队列。**TimerId、节点、回调与 action inbox 不通过 IPC 或共享内存传递**；配置快照只传后端选择，进程管理仍用既有控制 IPC / 信号。切换后端必须完整重启 Master；不同 backend 的 reload 明确拒绝且保留活跃代，不迁移 live timers。同 backend 正常 reload。完整职责与测试方法见[定时器运行时设计](<docs/timer-runtime.md>)。
+
+```rust
+use aeg_maia::module::WorkerContext;
+use aeg_maia::timer::{TimerError, TimerId};
+use std::time::Duration;
+
+// 在模块start/连接回调/tick中调用，模块状态保存ID供quiesce/stop取消。
+fn arm(ctx: &WorkerContext) -> Result<TimerId, TimerError> {
+    let logger = ctx.logger.clone();
+    ctx.timers.schedule_once(Duration::from_millis(250), move |id| {
+        let _ = logger.info("my_module", format!("timer fired: {id:?}"));
+    })
+}
+// ctx.timers.reset(id, Duration::from_secs(1))?; // 保留ID，重置截止时间
+// ctx.timers.cancel(id);                         // 取消并释放捕获对象
+```
+
+| 接口 | 语义 |
+| --- | --- |
+| `new()` / `default()` / `with_backend(TimerBackend)` / `backend()` | 创建 Wheel 默认或指定后端的私有服务，查询其固定选择；无运行中切换接口 |
+| `schedule_once(delay, callback)` / `schedule_at(Instant, callback)` | 单次；截止时间向上取整，零延迟也不在注册时内联调用，已过去且达到量化tick的任务立即可执行 |
+| `schedule_interval(interval, callback)` | 首次在一个周期后执行；固定频率、ID不变；零周期报错 |
+| `cancel(id) -> bool` | 取消尚未选中执行的回调；已选中的可能仍执行 |
+| `reset(id, delay)` / `reset_at(id, Instant)` | 保留回调/ID；周期定时器以新截止时间重启相位，周期不变；非法时间不破坏原任务 |
+| `contains(id)` / `len()` / `is_empty()` | 查询尚待执行的任务；已触发的单次ID失效，不复用，其他服务的ID无效 |
+| `dispatch(max_callbacks)` | 兼容入口，采用默认维护/耗时预算，返回实际回调数；传0不做工作 |
+| `dispatch_with_budget(DispatchBudget)` | 独立设置维护节点数、回调数及软耗时，返回`DispatchStats`计数/积压/忙状态/耗时 |
+| `next_timeout(max_wait)` | 返回poll等待时间；到期维护/回调积压时返回0；`ctx.timers`已由core驱动，模块不得自行派发 |
+| `shutdown()` | 永久关闭全部clone，丢弃待执行任务并拒绝新增/重置；幂等，不等待已选中回调 |
+
+- **共同精度与 intrusive 存储**：两种后端统一按单调时钟将绝对截止时间向上量化到 1ms，不提前触发；亚毫秒周期向上取整至 1ms，超出 u64 毫秒或 `Instant` 可表示范围返回 `OutOfRange`。`TimerEvent` 直接内嵌 wheel 双链 / RB 链接，`entries` 保存同一事件；链接以稳定 u64 ID 索引，不是裸指针，没有另外 Box 分配的树包装节点。reset 复用同一节点，cancel 无墓碑残留。业务对象仍保存 `TimerId` 负责取消与生命周期，不暴露内部链接供业务修改。
+- **算法取舍**：Wheel 是 8 层 × 256 槽、底层 1ms 的时间轮；HashMap 索引配合 intrusive 桶链使插入 / 取消 / 重置为期望 O(1)。位图按占用桶跳跃，不逐毫秒扫描空时间；粗层边界可能产生级联工作。RbTree 是带旋转、颜色与黑高约束的真实红黑树，键为 `(deadline_tick, stable_id)`，缓存最小节点；注册 / 取消 / 重置为 O(log N) 树操作（ID 查找期望 O(1)），最早截止查询 O(1)，没有级联。它不是旧基准里的 Box LLRB，也不是 BTreeMap。复杂度不能代替实际负载与内存测量。
+- **双预算与续跑**：Worker core 先处理控制/连接，再以每轮最多 **256 个节点维护单位 + 64 次回调**、**1ms 软总耗时**推进服务，随后运行模块 tick。Wheel 每次降层或到期入 READY 计 1 次维护，同一节点可多次计数；RB 每个 due 节点摘树并入 READY 计 1 次维护，其 O(log N) 删除 / 修复是这个单位内部的工作，不按每次旋转计数。因此二者维护数不能直接当 CPU 加速比。未完成节点保留链接 / 索引，可在轮间取消 / 重置；Wheel 游标不越过未完成维护。两种后端都用已观察时间截点合并周期，避免滞后处理造成追赶。维护与回调预算独立，允许任一计数为 0；`max_duration = Duration::ZERO` 不执行维护 / 回调。
+- **派发与延迟**：剩余到期维护/回调使下一次poll零等待，让业务tick与定时器分轮推进。正常等待保留既有10ms上限，并向上取整为epoll毫秒。软耗时在每次迁移/回调前检查，无法抢占正在执行的回调、析构、锁等待或OS调度；既不保证整次派发硬性小于1ms，也不保证HTTP尾延迟。预算降低连续占用，但会增加定时器过载时的触发延迟和总处理轮数。
+- **周期和重入**：自动错过的多个周期合并为一次，下一次排到本轮时间截点之后，避免追赶风暴。下次任务在回调前安装，因此回调可用自身ID取消/重置。显式reset到已到期时间或新增立即任务可在本轮再次执行，但总数仍受budget限制。同截止时间顺序不保证。
+- **并发与异常**：可clone到模块线程注册/取消，但不会主动唤醒epoll，跨线程新任务最多另受 Worker 正常10ms等待影响。回调在派发线程同步执行，不持队列锁；回调和捕获对象析构可重入注册/取消等接口。递归/并发dispatch返回0，不并发运行回调。panic向调用者传播，不毒化队列锁，周期的下次任务仍已安排。
+- **生命周期**：QUIT期间继续派发以帮助在途业务排空，定时器本身不延长`is_drained`判定；模块应在quiesce停止周期性新工作，在stop取消自己的定时器。启动失败、运行失败及正常退出均在stop后shutdown；析构也有关闭兜底。丢弃ID不取消任务，丢弃一个service clone不关闭其他clone；回调捕获service强clone形成的引用环需cancel/shutdown解除。
+
+Master 同样使用有界派发，但回调只投递本地 action inbox；dispatch 返回、队列锁与 inbox 锁释放后，主循环才执行发信号 / fork 等生命周期动作。子进程事件核对完整 slot / generation / incarnation（及 pid）与 `TimerId`，Pending 事件核对 generation 与 `TimerId`，防止陈旧事件作用于新身份。Master 的 poll 等待为 `timers.next_timeout(20ms)`，即既有 20ms 上限与下一定时边界取较小值，并向上取整到 epoll 毫秒；有到期积压则零等待，不再逐轮全表扫描 child / restart 超时。Pending 提交前仍保留 O(1) `startup_deadline` 硬边界核对，到期 timer 积压未完成时暂缓提交，避免预算使超时建代被误提交。`drain_timeout_ms = 0` 仍表示无限排空，正常优雅退役不建立自动 TERM / KILL 倒计时。
+
+独立事件循环可以显式选择预算；worker业务只使用注册/取消等接口，不自行调用派发：
+
+```rust
+use aeg_maia::timer::{DispatchBudget, TimerBackend, TimerService};
+use std::time::Duration;
+let timers = TimerService::with_backend(TimerBackend::RbTree);
+assert_eq!(timers.backend(), TimerBackend::RbTree);
+let stats = timers.dispatch_with_budget(DispatchBudget {
+    max_maintenance: 256,
+    max_callbacks: 64,
+    max_duration: Duration::from_millis(1),
+});
+// stats.maintenance / stats.callbacks / stats.has_pending / stats.busy / stats.elapsed
+```
+
+当前双后端的设计、预算单位与验证方式见[定时器运行时设计](<docs/timer-runtime.md>)。旧版 Wheel / Box LLRB 的方法与历史实测保留在[队列对照](<docs/timer-queues.md>)及[单热点续期对照](<docs/timer-hot-reset.md>)，原始 CSV 不变；它们**不是新生产 RB 或本轮 intrusive 改造的性能数据**，也不替代真实 TCP/HTTP 尾延迟压测。
 
 ## HTTP 模块
 
@@ -267,6 +337,7 @@ SIGHUP
 
 - **reload 成功仅表示 SIGHUP 已发送**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号可能合并；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
 - reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
+- `timer.backend` 只能在完整启动时选择；同值可正常 reload，不同值明确拒绝，需完整重启 master，不对 Master 或任何 Worker 迁移 live timers。
 - startup_timeout_ms 限制模块启动及 Ready/Activated 握手。
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
@@ -291,13 +362,13 @@ SIGHUP
 
 ### 通信 fd
 
-master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧已改为显式二进制协议，外部配置仍为TOML。版本2使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。版本2同时限制单集合4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
+master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧是显式二进制协议，外部配置仍为TOML。**控制协议 v3** 使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。v3 配置快照新增 timer backend tag，仅表示队列选择，不传 timer 对象、TimerId、节点或回调。单集合最多4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
 
-InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader封装相关字段，业务代码不拼接raw字节。解码严格拒绝错误magic/version/type、非零保留位、长度/尾随字节/UTF-8/递归深度异常、重复键、错误FD声明；所有runtime控制消息（包括AddPeer）必须0个FD。Channel同时核验实际收到的FD数，解码/截断/数量错误均释放OwnedFd，旧版本及旧JSON帧不再兼容。
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader封装相关字段，业务代码不拼接raw字节。解码严格拒绝错误magic/version/type、非零保留位、长度/尾随字节/UTF-8/递归深度异常、重复键、错误FD声明；所有runtime控制消息（包括AddPeer）必须0个FD。Channel同时核验实际收到的FD数，解码/截断/数量错误均释放OwnedFd；v1 / v2 控制帧及旧JSON帧明确拒绝，不再兼容。
 
 worker的初始peer目录由fork继承的`Vec<PeerInfo>`身份快照建立，不复制或持有其他worker的master端控制fd；已运行worker通过不带FD的AddPeer/RemovePeer更新目录。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory只提供身份元数据，直接业务消息由`WorkerContext::peer_transport`提供。每个worker独占一个非阻塞Unix datagram抽象地址邮箱，地址包含每master随机命名空间及slot/incarnation；master在fork前创建本次邮箱，fork后关闭自己的副本。发送方直接投递目标worker的邮箱，master不转发、不接收业务payload；worker将邮箱接入自己的epoll。它既不复用控制socket，也不建立两两FD网格，每worker只额外持有一个数据邮箱FD。控制帧出站遇到WouldBlock时仍排队重试；peer身份更新不携带FD，控制协议保持v2。底层Channel仍保留通用SCM_RIGHTS能力。
+PeerDirectory只提供身份元数据，直接业务消息由`WorkerContext::peer_transport`提供。每个worker独占一个非阻塞Unix datagram抽象地址邮箱，地址包含每master随机命名空间及slot/incarnation；master在fork前创建本次邮箱，fork后关闭自己的副本。发送方直接投递目标worker的邮箱，master不转发、不接收业务payload；worker将邮箱接入自己的epoll。它既不复用控制socket，也不建立两两FD网格，每worker只额外持有一个数据邮箱FD。控制帧出站遇到WouldBlock时仍排队重试；peer身份更新不携带FD，使用控制协议 v3。**peer 业务数据帧的独立协议不因本次控制帧升级而改变**。底层Channel仍保留通用SCM_RIGHTS能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
@@ -328,7 +399,7 @@ master自己不获取这些锁。禁止持有guard的进程再fork，不能把ma
 
 ## 验证
 
-根 Cargo 清单只面向 core；`cargo test` 不会自动测试独立业务 crate 或构建应用。默认还包含自带 Probe 的独立 `peer_runtime`（Linux 真进程测试，非 Linux 明确跳过）；需要装配产物的回归受 `runtime-tests` 测试 feature 控制，此 feature 不是业务模块选择开关。
+根 Cargo 清单只面向 core；`cargo test` 不会自动测试独立业务 crate 或构建应用。默认还包含自带 Probe 的独立 `peer_runtime` 和 `timer_runtime`（Linux 真进程测试，非 Linux 明确跳过）；需要装配产物的回归受 `runtime-tests` 测试 feature 控制，此 feature 不是业务模块选择开关。
 
 ```sh
 # core 单元/文档与默认测试目标
@@ -352,7 +423,9 @@ Windows 可对 Windows 装配产物执行便携 CLI 回归（PowerShell 设置 `
 
 `--locked` / `--offline` 的可复现构建、各 crate 格式与 Clippy 检查说明见[开发指引](<docs/module-assembly.md#验证与交付>)。本节是验证步骤，不表示本轮已经全部执行或通过。
 
-本次六项审查修复实测：Windows core 143 项、HTTP 95 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析、10 项清单/锁、4 项路径防误写回归及 1 项真实离线 Cargo 外部依赖集成通过。WSL2 Linux / musl 实际执行 core 196 项（8 线程重复 5 轮）、HTTP 95 项、Echo 4 项、装配 CLI 4 项、35 项进程集成、13 项 HTTP 集成及独立 peer 场景通过；装配工具另实跑 3 项输出解析、10 项清单/锁和 5 项 Unix 路径回归。HTTP 无新字节探针的重复解析分配从每 tick 134 次降为 0，HEAD 417 错误响应实测不再发送 body。默认装配 Windows/Linux debug 构建、各工程格式和 Clippy 检查通过；GNU 仅交叉检查，未执行 glibc 产物，Linux 的 Cargo 离线外部依赖集成未执行。
+下面两段为此前版本的历史结果，不代表本轮 intrusive 双后端 / Master 监督定时器已通过验证；本轮结果以最终交付记录为准。
+
+此前六项审查修复实测：Windows core 143 项、HTTP 95 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析、10 项清单/锁、4 项路径防误写回归及 1 项真实离线 Cargo 外部依赖集成通过。WSL2 Linux / musl 实际执行 core 196 项（8 线程重复 5 轮）、HTTP 95 项、Echo 4 项、装配 CLI 4 项、35 项进程集成、13 项 HTTP 集成及独立 peer 场景通过；装配工具另实跑 3 项输出解析、10 项清单/锁和 5 项 Unix 路径回归。HTTP 无新字节探针的重复解析分配从每 tick 134 次降为 0，HEAD 417 错误响应实测不再发送 body。默认装配 Windows/Linux debug 构建、各工程格式和 Clippy 检查通过；GNU 仅交叉检查，未执行 glibc 产物，Linux 的 Cargo 离线外部依赖集成未执行。
 
 模块装配阶段的历史实测（不代表本次修复重跑）：Windows core 143 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项及 core 文档 4 项通过；装配工具 3 项输出解析单测、10 项清单/锁回归和 1 项真实离线 Cargo 外部依赖集成通过。在 WSL2 Linux / musl 中实际执行 core 190 项、HTTP 87 项、Echo 4 项、装配 CLI 4 项、33 项进程集成、11 项 HTTP 集成及独立 peer 场景通过。默认组合 Windows release、HTTP-only/core-only 构建与配置 check、锁定离线重建，以及环境/配置隐式目标的实际产物路径验证通过。各工程格式与 Clippy 检查通过；这些 Linux 结果不是 GNU/glibc 运行结果，Windows 也未执行 Linux 专有后端。
 

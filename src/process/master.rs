@@ -12,6 +12,7 @@ use crate::{
     net::ListenerBinding,
     peer::linux::PeerNamespace,
     platform::{Channel, Poller, Signals},
+    timer::{DispatchBudget, TimerId, TimerService},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -21,7 +22,7 @@ use std::{
         unix::fs::MetadataExt,
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -61,6 +62,52 @@ fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path)
 const MAX_OUTBOX_FRAMES: usize = 1024;
 const MAX_OUTBOX_BYTES: usize = 1024 * 1024;
 
+// Only this process drives this queue. Callbacks never signal/fork or borrow
+// Master: they publish an identity-tagged action, handled after dispatch returns.
+type SupervisorInbox = Arc<Mutex<VecDeque<SupervisorEvent>>>;
+
+#[derive(Clone)]
+enum SupervisorAction {
+    PendingStartup(u64),
+    ChildStartup(PeerInfo),
+    Drain(PeerInfo),
+    Kill(PeerInfo),
+    Restart(PeerInfo),
+}
+
+struct SupervisorEvent {
+    timer: TimerId,
+    action: SupervisorAction,
+}
+
+fn schedule_supervisor(
+    timers: &TimerService,
+    inbox: &SupervisorInbox,
+    deadline: Instant,
+    action: SupervisorAction,
+) -> TimerId {
+    let inbox = inbox.clone();
+    timers
+        .schedule_at(deadline, move |timer| {
+            inbox
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_back(SupervisorEvent {
+                    timer,
+                    action: action.clone(),
+                });
+        })
+        // Config validates the bounded millisecond timeouts before any fork;
+        // the private service remains open until Master::drop.
+        .expect("validated supervisor deadline on an open timer service")
+}
+
+fn cancel_timer(timers: &TimerService, timer: &mut Option<TimerId>) {
+    if let Some(timer) = timer.take() {
+        timers.cancel(timer);
+    }
+}
+
 struct Queued {
     message: Wire,
     byte_len: usize,
@@ -76,12 +123,20 @@ struct Child {
     ready: bool,
     activated: bool,
     quiesced: bool,
-    deadline: Instant,
+    startup_timer: Option<TimerId>,
+    drain_timer: Option<TimerId>,
+    kill_timer: Option<TimerId>,
     retiring: Option<Instant>,
     terminated: Option<Instant>,
     channel_closed: bool,
 }
 impl Child {
+    fn cancel_timers(&mut self, timers: &TimerService) {
+        cancel_timer(timers, &mut self.startup_timer);
+        cancel_timer(timers, &mut self.drain_timer);
+        cancel_timer(timers, &mut self.kill_timer);
+    }
+
     fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) {
         if self.channel_closed {
             return;
@@ -163,13 +218,16 @@ struct Pending {
     generation: u64,
     logger: Logger,
     config: Arc<Config>,
-    deadline: Instant,
+    startup_timer: TimerId,
+    // Final commit guard only: dispatch's clock snapshot (and wheel rounding)
+    // must not let activation cross the aggregate hard startup boundary.
+    startup_deadline: Instant,
     bindings: Arc<Vec<ListenerBinding>>,
     activating: bool,
 }
 struct Restart {
-    at: Instant,
-    generation: u64,
+    source: PeerInfo,
+    timer: TimerId,
     config: Arc<Config>,
     bindings: Arc<Vec<ListenerBinding>>,
 }
@@ -196,6 +254,8 @@ struct Master {
     stopping: bool,
     ever_active: bool,
     deferred_reload: Option<(Arc<Config>, Logger)>,
+    timers: TimerService,
+    supervisor_inbox: SupervisorInbox,
     pid_file: PidFile,
 }
 
@@ -246,6 +306,11 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         stopping: false,
         ever_active: false,
         deferred_reload: None,
+        // Construct before the initial fork, with no dispatch/callback/lock
+        // active at fork. A child never drives this inherited supervisor queue;
+        // worker::run creates its own independent business timer service.
+        timers: TimerService::with_backend(config.timer.backend),
+        supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
         pid_file,
     };
     master.begin_generation(config, logger)?;
@@ -320,11 +385,20 @@ impl Master {
         }
         let generation = self.next_generation;
         self.next_generation += 1;
+        let startup_deadline =
+            Instant::now() + Duration::from_millis(config.process.startup_timeout_ms);
+        let startup_timer = schedule_supervisor(
+            &self.timers,
+            &self.supervisor_inbox,
+            startup_deadline,
+            SupervisorAction::PendingStartup(generation),
+        );
         self.pending = Some(Pending {
             generation,
             logger: logger.with_context("master", None, None),
             config: config.clone(),
-            deadline: Instant::now() + Duration::from_millis(config.process.startup_timeout_ms),
+            startup_timer,
+            startup_deadline,
             bindings: bindings.clone(),
             activating: false,
         });
@@ -454,7 +528,16 @@ impl Master {
             generation,
             incarnation,
         };
-        let deadline = Instant::now() + Duration::from_millis(config.process.startup_timeout_ms);
+        // Pending generations have one aggregate hard startup timer. Only an
+        // active-generation replacement needs an individual startup timer.
+        let startup_timer = (Some(generation) == self.active).then(|| {
+            schedule_supervisor(
+                &self.timers,
+                &self.supervisor_inbox,
+                Instant::now() + Duration::from_millis(config.process.startup_timeout_ms),
+                SupervisorAction::ChildStartup(info.clone()),
+            )
+        });
         self.children.insert(
             slot,
             Child {
@@ -467,7 +550,9 @@ impl Master {
                 ready: false,
                 activated: false,
                 quiesced: false,
-                deadline,
+                startup_timer,
+                drain_timer: None,
+                kill_timer: None,
                 retiring: None,
                 terminated: None,
                 channel_closed: false,
@@ -506,11 +591,17 @@ impl Master {
     fn queue(&mut self, slot: usize, message: Wire) {
         if let Some(child) = self.children.get_mut(&slot) {
             child.queue(message, &self.poller, &self.logger);
+            if child.channel_closed {
+                child.cancel_timers(&self.timers);
+            }
         }
     }
     fn flush(&mut self) {
         for child in self.children.values_mut() {
             child.flush(&self.poller, &self.logger);
+            if child.channel_closed {
+                child.cancel_timers(&self.timers);
+            }
         }
     }
 
@@ -533,6 +624,7 @@ impl Master {
                     Wire::Activated => {
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.activated = true;
+                            cancel_timer(&self.timers, &mut c.startup_timer);
                         }
                     }
                     Wire::Quiesced => {
@@ -556,7 +648,8 @@ impl Master {
                             "master",
                             format_args!("master: worker slot={slot} failed: {}", failure.message),
                         );
-                        if let Some(c) = self.children.get(&slot) {
+                        if let Some(c) = self.children.get_mut(&slot) {
+                            c.cancel_timers(&self.timers);
                             unsafe {
                                 libc::kill(c.info.pid, libc::SIGKILL);
                             }
@@ -574,6 +667,7 @@ impl Master {
                         // SIGCHLD/waitpid is authoritative for process lifetime;
                         // a broken control channel is fatal regardless of exit status.
                         c.fail_channel(&self.poller, &self.logger, error);
+                        c.cancel_timers(&self.timers);
                     }
                     return;
                 }
@@ -604,6 +698,9 @@ impl Master {
         let result = (|| -> Result<()> {
             let (candidate, variables) = crate::check_with_variables(&self.path, &self.registry)?;
             let candidate = Arc::new(candidate);
+            if candidate.timer.backend != self.config.timer.backend {
+                return Err("timer.backend is immutable until master restart".into());
+            }
             if self.registry.shared_plan(&candidate)? != self.shared.region_specs() {
                 return Err("shared region layout is immutable until master restart".into());
             }
@@ -630,9 +727,10 @@ impl Master {
                         let oldest: Vec<_> = self.draining.keys().copied().take(count).collect();
                         for c in self
                             .children
-                            .values()
+                            .values_mut()
                             .filter(|c| oldest.contains(&c.info.generation))
                         {
+                            c.cancel_timers(&self.timers);
                             unsafe {
                                 libc::kill(c.info.pid, libc::SIGKILL);
                             }
@@ -675,10 +773,6 @@ impl Master {
             self.abort_pending("worker exited during startup");
             return;
         }
-        if Instant::now() >= pending.deadline {
-            self.abort_pending("startup timeout");
-            return;
-        }
         if !pending.activating && members.iter().all(|s| self.children[s].ready) {
             self.pending.as_mut().unwrap().activating = true;
             for slot in &members {
@@ -688,7 +782,14 @@ impl Master {
         if !members.iter().all(|s| self.children[s].activated) {
             return;
         }
+        // This O(1) transition guard is not a deadline sweep. Actual timeout
+        // actions are timer-driven, including while workers never become Ready.
+        if Instant::now() >= self.pending.as_ref().unwrap().startup_deadline {
+            self.abort_pending("startup timeout");
+            return;
+        }
         let pending = self.pending.take().unwrap();
+        self.timers.cancel(pending.startup_timer);
         let previous = self.active.replace(generation);
         self.logger = pending.logger;
         self.config = pending.config;
@@ -705,7 +806,14 @@ impl Master {
             if !slots.is_empty() {
                 self.draining.insert(old, now);
             }
-            self.restarts.retain(|_, r| r.generation != old);
+            self.restarts.retain(|_, r| {
+                if r.source.generation == old {
+                    self.timers.cancel(r.timer);
+                    false
+                } else {
+                    true
+                }
+            });
             for slot in slots {
                 self.retire(slot, now);
             }
@@ -723,11 +831,23 @@ impl Master {
                 return;
             }
             c.retiring = Some(now);
+            c.cancel_timers(&self.timers);
+            // Zero explicitly means unlimited graceful drain, never an
+            // immediate TERM and never an automatic KILL.
+            if c.config.process.drain_timeout_ms > 0 {
+                c.drain_timer = Some(schedule_supervisor(
+                    &self.timers,
+                    &self.supervisor_inbox,
+                    now + Duration::from_millis(c.config.process.drain_timeout_ms),
+                    SupervisorAction::Drain(c.info.clone()),
+                ));
+            }
             self.queue(slot, Wire::Quit);
         }
     }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
+            self.timers.cancel(pending.startup_timer);
             self.logger.report(
                 Level::Warn,
                 "master",
@@ -741,6 +861,7 @@ impl Master {
                 .values_mut()
                 .filter(|c| c.info.generation == pending.generation)
             {
+                c.cancel_timers(&self.timers);
                 c.retiring = Some(Instant::now());
                 unsafe {
                     libc::kill(c.info.pid, libc::SIGKILL);
@@ -761,7 +882,8 @@ impl Master {
             {
                 continue;
             }
-            let child = self.children.remove(&slot).unwrap();
+            let mut child = self.children.remove(&slot).unwrap();
+            child.cancel_timers(&self.timers);
             let _ = self.poller.delete(child.channel.as_raw_fd());
             self.logger.report(
                 Level::Info,
@@ -787,7 +909,7 @@ impl Master {
                 && child.retiring.is_none()
                 && Some(child.info.generation) == self.active
             {
-                self.schedule_restart(slot, child.info.generation, child.config, child.bindings);
+                self.schedule_restart(child.info, child.config, child.bindings);
             }
         }
         self.draining.retain(|generation, _| {
@@ -800,11 +922,12 @@ impl Master {
 
     fn schedule_restart(
         &mut self,
-        slot: usize,
-        generation: u64,
+        source: PeerInfo,
         config: Arc<Config>,
         bindings: Arc<Vec<ListenerBinding>>,
     ) {
+        let slot = source.slot;
+        let generation = source.generation;
         let now = Instant::now();
         let policy = &config.process.restart;
         let history = self.failures.entry(slot).or_default();
@@ -825,15 +948,23 @@ impl Master {
             .saturating_mul(1u64 << history.len().min(31))
             .min(policy.max_backoff_ms);
         history.push_back(now);
-        self.restarts.insert(
+        let timer = schedule_supervisor(
+            &self.timers,
+            &self.supervisor_inbox,
+            now + Duration::from_millis(delay),
+            SupervisorAction::Restart(source.clone()),
+        );
+        if let Some(previous) = self.restarts.insert(
             slot,
             Restart {
-                at: now + Duration::from_millis(delay),
-                generation,
+                source,
+                timer,
                 config,
                 bindings,
             },
-        );
+        ) {
+            self.timers.cancel(previous.timer);
+        }
         self.logger.report(
             Level::Warn,
             "master",
@@ -841,51 +972,103 @@ impl Master {
         );
     }
 
-    fn timers(&mut self) {
-        let now = Instant::now();
-        for c in self.children.values_mut() {
-            if let Some(start) = c.retiring {
-                let timeout = c.config.process.drain_timeout_ms;
-                if c.terminated.is_none()
-                    && timeout > 0
-                    && now.duration_since(start) >= Duration::from_millis(timeout)
-                {
-                    unsafe {
-                        libc::kill(c.info.pid, libc::SIGTERM);
-                    }
-                    c.terminated = Some(now);
-                    self.logger.report(
-                        Level::Warn,
-                        "master",
-                        format_args!("master: terminate slot={}", c.info.slot),
-                    );
-                }
-                if c.terminated.is_some_and(|start| {
-                    now.duration_since(start)
-                        >= Duration::from_millis(c.config.process.kill_timeout_ms)
+    fn terminate(&mut self, slot: usize, now: Instant) {
+        let Some(c) = self.children.get_mut(&slot) else {
+            return;
+        };
+        c.cancel_timers(&self.timers);
+        unsafe {
+            libc::kill(c.info.pid, libc::SIGTERM);
+        }
+        c.terminated = Some(now);
+        c.kill_timer = Some(schedule_supervisor(
+            &self.timers,
+            &self.supervisor_inbox,
+            now + Duration::from_millis(c.config.process.kill_timeout_ms),
+            SupervisorAction::Kill(c.info.clone()),
+        ));
+        self.logger.report(
+            Level::Warn,
+            "master",
+            format_args!("master: terminate slot={slot}"),
+        );
+    }
+
+    fn process_supervisor_event(&mut self, event: SupervisorEvent) {
+        let SupervisorEvent { timer, action } = event;
+        match action {
+            SupervisorAction::PendingStartup(generation) => {
+                if self.pending.as_ref().is_some_and(|pending| {
+                    pending.generation == generation && pending.startup_timer == timer
                 }) {
-                    unsafe {
-                        libc::kill(c.info.pid, libc::SIGKILL);
-                    }
-                }
-            } else if !c.activated && Some(c.info.generation) == self.active && now >= c.deadline {
-                unsafe {
-                    libc::kill(c.info.pid, libc::SIGKILL);
+                    self.abort_pending("startup timeout");
                 }
             }
-        }
-        let due: Vec<_> = self
-            .restarts
-            .iter()
-            .filter(|(_, r)| r.at <= now)
-            .map(|(s, _)| *s)
-            .collect();
-        for slot in due {
-            let restart = self.restarts.remove(&slot).unwrap();
-            if !self.stopping && Some(restart.generation) == self.active {
+            SupervisorAction::ChildStartup(info) => {
+                if let Some(c) = self.children.get_mut(&info.slot) {
+                    if c.info == info
+                        && c.startup_timer == Some(timer)
+                        && Some(info.generation) == self.active
+                        && !self.stopping
+                        && !c.activated
+                        && c.retiring.is_none()
+                        && !c.channel_closed
+                    {
+                        c.cancel_timers(&self.timers);
+                        unsafe {
+                            libc::kill(c.info.pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            SupervisorAction::Drain(info) => {
+                if self.children.get(&info.slot).is_some_and(|c| {
+                    c.info == info
+                        && c.drain_timer == Some(timer)
+                        && c.retiring.is_some()
+                        && c.terminated.is_none()
+                        && c.config.process.drain_timeout_ms > 0
+                        && !c.channel_closed
+                }) {
+                    self.terminate(info.slot, Instant::now());
+                }
+            }
+            SupervisorAction::Kill(info) => {
+                if let Some(c) = self.children.get_mut(&info.slot) {
+                    if c.info == info
+                        && c.kill_timer == Some(timer)
+                        && c.retiring.is_some()
+                        && c.terminated.is_some()
+                        && !c.channel_closed
+                    {
+                        c.cancel_timers(&self.timers);
+                        unsafe {
+                            libc::kill(c.info.pid, libc::SIGKILL);
+                        }
+                    }
+                }
+            }
+            SupervisorAction::Restart(info) => {
+                // A fired one-shot can already be in the inbox when cancelled.
+                // Never remove a replacement Restart or touch a reused slot.
+                if !self
+                    .restarts
+                    .get(&info.slot)
+                    .is_some_and(|restart| restart.source == info && restart.timer == timer)
+                {
+                    return;
+                }
+                let restart = self.restarts.remove(&info.slot).unwrap();
+                self.timers.cancel(restart.timer);
+                if self.stopping
+                    || Some(info.generation) != self.active
+                    || self.children.contains_key(&info.slot)
+                {
+                    return;
+                }
                 if let Err(error) = self.spawn(
-                    slot,
-                    restart.generation,
+                    info.slot,
+                    info.generation,
                     restart.config.clone(),
                     restart.bindings.clone(),
                     self.logger.clone(),
@@ -893,23 +1076,39 @@ impl Master {
                     self.logger.report(
                         Level::Error,
                         "master",
-                        format_args!("master: respawn failed slot={slot}: {error}"),
+                        format_args!("master: respawn failed slot={}: {error}", info.slot),
                     );
-                    if let Some(c) = self.children.get_mut(&slot) {
+                    if let Some(c) = self.children.get_mut(&info.slot) {
+                        c.cancel_timers(&self.timers);
                         unsafe {
                             libc::kill(c.info.pid, libc::SIGKILL);
                         }
                     } else {
-                        self.schedule_restart(
-                            slot,
-                            restart.generation,
-                            restart.config,
-                            restart.bindings,
-                        );
+                        self.schedule_restart(info, restart.config, restart.bindings);
                     }
                 }
             }
         }
+    }
+
+    fn dispatch_supervisor(&mut self) -> bool {
+        let stats = self.timers.dispatch_with_budget(DispatchBudget::default());
+        // Release the inbox lock before any handler can fork. Dispatch has also
+        // returned, so no inherited timer service lock/callback is active.
+        let events = {
+            let mut inbox = self
+                .supervisor_inbox
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *inbox)
+        };
+        for event in events {
+            self.process_supervisor_event(event);
+        }
+        stats.has_pending
+    }
+
+    fn progress_deferred_reload(&mut self) {
         if !self.stopping
             && self.pending.is_none()
             && self
@@ -944,25 +1143,27 @@ impl Master {
     fn stop(&mut self, fast: bool) {
         self.stopping = true;
         self.deferred_reload = None;
-        self.restarts.clear();
+        for (_, restart) in std::mem::take(&mut self.restarts) {
+            self.timers.cancel(restart.timer);
+        }
         self.abort_pending("master stopping");
         let slots: Vec<_> = self.children.keys().copied().collect();
         let now = Instant::now();
         for slot in slots {
             self.retire(slot, now);
             if fast {
-                let c = self.children.get_mut(&slot).unwrap();
-                unsafe {
-                    libc::kill(c.info.pid, libc::SIGTERM);
-                }
-                c.terminated = Some(now);
+                self.terminate(slot, now);
             }
         }
     }
     fn event_loop(&mut self) -> Result<()> {
         loop {
             self.flush();
-            let events = match self.poller.wait(20) {
+            // next_timeout returns zero for due/unfinished timer work, including
+            // maintenance or callbacks left over by the default dual budget.
+            let timeout = self.timers.next_timeout(Duration::from_millis(20));
+            let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(20) as i32;
+            let events = match self.poller.wait(timeout_ms) {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e.into()),
@@ -983,8 +1184,13 @@ impl Master {
                 }
             }
             self.reap();
-            self.progress_pending();
-            self.timers();
+            // Do not commit a pending generation while budgeted due work can
+            // still contain its hard startup timeout. Drain the backlog with
+            // zero-wait turns, keeping control I/O and reaping ahead of timers.
+            if !self.dispatch_supervisor() {
+                self.progress_pending();
+            }
+            self.progress_deferred_reload();
             if self.stopping && self.children.is_empty() {
                 return Ok(());
             }
@@ -996,6 +1202,11 @@ impl Master {
 }
 impl Drop for Master {
     fn drop(&mut self) {
+        self.timers.shutdown();
+        self.supervisor_inbox
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         for child in self.children.values() {
             unsafe {
                 libc::kill(child.info.pid, libc::SIGKILL);
@@ -1111,7 +1322,9 @@ mod tests {
             ready: true,
             activated: true,
             quiesced: false,
-            deadline: Instant::now(),
+            startup_timer: None,
+            drain_timer: None,
+            kill_timer: None,
             retiring: None,
             terminated: None,
             channel_closed: false,
@@ -1138,8 +1351,9 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
-        // Other parallel fork tests may otherwise transiently inherit our peer
-        // endpoint and hide EOF. Exec closes their CLOEXEC channels first.
+        // Isolate child-owning tests from other tests' signal state and forked
+        // descriptor copies. Production reap targets tracked PIDs; exec also
+        // closes inherited CLOEXEC endpoints that could otherwise hide peer EOF.
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1151,6 +1365,557 @@ mod tests {
             .unwrap();
         assert!(status.success(), "isolated test {name} failed: {status}");
         true
+    }
+
+    fn with_test_master<T>(
+        backend: crate::timer::TimerBackend,
+        test: impl FnOnce(&mut Master) -> T,
+    ) -> T {
+        let dir = TestDir::new("supervisor-timers");
+        let _mask = super::super::SignalMask::save().unwrap();
+        let path = dir.0.join("maia.toml");
+        std::fs::write(&path, "").unwrap();
+        let mut config = Config::default();
+        config.process.workers = 1;
+        config.timer.backend = backend;
+        let config = Arc::new(config);
+        let logger = Logger::open(&config.logging).unwrap();
+        let signals = Signals::new().unwrap();
+        let poller = Poller::new().unwrap();
+        poller.add(signals.as_raw_fd(), 0).unwrap();
+        let mut master = Master {
+            peer_namespace: PeerNamespace::new().unwrap(),
+            path: path.clone(),
+            registry: Registry::new(),
+            config,
+            logger,
+            signals,
+            poller,
+            shared: Arc::new(SharedMemory::create(4096).unwrap()),
+            listeners: BTreeMap::new(),
+            bindings: Arc::new(Vec::new()),
+            children: BTreeMap::new(),
+            restarts: BTreeMap::new(),
+            failures: BTreeMap::new(),
+            active: Some(1),
+            pending: None,
+            draining: BTreeMap::new(),
+            next_generation: 2,
+            next_incarnation: 2,
+            stopping: false,
+            ever_active: true,
+            deferred_reload: None,
+            timers: TimerService::with_backend(backend),
+            supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
+            pid_file: PidFile::acquire(&dir.0.join("master.pid"), &path).unwrap(),
+        };
+        test(&mut master)
+        // Master drops first, shutting down timers and reaping every owned PID,
+        // even on assertion failure; only then is this thread's mask restored.
+    }
+
+    fn insert_test_child(master: &mut Master, slot: usize) -> Channel {
+        let (mut child, peer, mut process) = test_child(slot, &master.poller);
+        child.config = master.config.clone();
+        master.children.insert(slot, child);
+        // Transfer exclusive PID ownership to Master, including panic cleanup.
+        process.0 = 0;
+        peer
+    }
+
+    fn future_event(master: &Master, action: SupervisorAction) -> TimerId {
+        schedule_supervisor(
+            &master.timers,
+            &master.supervisor_inbox,
+            Instant::now() + Duration::from_secs(60),
+            action,
+        )
+    }
+
+    fn assert_child_running(master: &Master, slot: usize) {
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    master.children[&slot].info.pid as libc::id_t,
+                    &mut status,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe { status.si_pid() },
+            0,
+            "stale event killed current worker"
+        );
+    }
+
+    fn wait_child_exit(master: &Master, slot: usize) {
+        // Observe without reaping: Master retains a real, unreaped PID through
+        // all assertions, and is always responsible for the authoritative reap.
+        let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        loop {
+            let result = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    master.children[&slot].info.pid as libc::id_t,
+                    &mut status,
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            if result == 0 {
+                break;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::Interrupted
+            );
+        }
+        assert_eq!(unsafe { status.si_status() }, libc::SIGKILL);
+    }
+
+    #[test]
+    fn supervisor_child_events_reject_stale_generation_incarnation_and_token() {
+        if isolated_test("supervisor_child_events_reject_stale_generation_incarnation_and_token") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let info = master.children[&0].info.clone();
+                for kind in 0..3 {
+                    let action = |info| match kind {
+                        0 => SupervisorAction::ChildStartup(info),
+                        1 => SupervisorAction::Drain(info),
+                        _ => SupervisorAction::Kill(info),
+                    };
+                    let timer = future_event(master, action(info.clone()));
+                    let wrong_timer = future_event(master, action(info.clone()));
+                    {
+                        let c = master.children.get_mut(&0).unwrap();
+                        c.cancel_timers(&master.timers);
+                        c.activated = false;
+                        c.retiring = (kind > 0).then(Instant::now);
+                        c.terminated = (kind == 2).then(Instant::now);
+                        Arc::make_mut(&mut c.config).process.drain_timeout_ms = 10;
+                        match kind {
+                            0 => c.startup_timer = Some(timer),
+                            1 => c.drain_timer = Some(timer),
+                            _ => c.kill_timer = Some(timer),
+                        }
+                    }
+                    for stale in [
+                        PeerInfo {
+                            generation: 2,
+                            ..info.clone()
+                        },
+                        PeerInfo {
+                            incarnation: 2,
+                            ..info.clone()
+                        },
+                        PeerInfo {
+                            slot: 1,
+                            ..info.clone()
+                        },
+                        PeerInfo {
+                            pid: info.pid + 1,
+                            ..info.clone()
+                        },
+                    ] {
+                        master.process_supervisor_event(SupervisorEvent {
+                            timer,
+                            action: action(stale),
+                        });
+                    }
+                    master.process_supervisor_event(SupervisorEvent {
+                        timer: wrong_timer,
+                        action: action(info.clone()),
+                    });
+                    assert!(master.timers.contains(timer));
+                    assert_child_running(master, 0);
+                    master.timers.cancel(wrong_timer);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_pending_rejects_stale_generation_and_already_queued_token() {
+        if isolated_test("supervisor_pending_rejects_stale_generation_and_already_queued_token") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let old = schedule_supervisor(
+                    &master.timers,
+                    &master.supervisor_inbox,
+                    Instant::now() - Duration::from_secs(1),
+                    SupervisorAction::PendingStartup(1),
+                );
+                assert_eq!(master.timers.dispatch(1), 1);
+                assert!(!master.timers.cancel(old)); // Already in the inbox.
+                let current = future_event(master, SupervisorAction::PendingStartup(1));
+                master.pending = Some(Pending {
+                    generation: 1,
+                    logger: master.logger.clone(),
+                    config: master.config.clone(),
+                    startup_timer: current,
+                    startup_deadline: Instant::now() + Duration::from_secs(60),
+                    bindings: master.bindings.clone(),
+                    activating: false,
+                });
+                master.process_supervisor_event(SupervisorEvent {
+                    timer: current,
+                    action: SupervisorAction::PendingStartup(2),
+                });
+                master.dispatch_supervisor();
+                assert_eq!(master.pending.as_ref().unwrap().startup_timer, current);
+                assert_child_running(master, 0);
+                master.process_supervisor_event(SupervisorEvent {
+                    timer: current,
+                    action: SupervisorAction::PendingStartup(1),
+                });
+                assert!(master.pending.is_none());
+                assert!(!master.timers.contains(current));
+                assert!(master.children[&0].retiring.is_some());
+                wait_child_exit(master, 0);
+                master.reap();
+                assert!(master.children.is_empty());
+                assert!(master.restarts.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_activation_cancels_startup_even_after_callback_queued() {
+        if isolated_test("supervisor_activation_cancels_startup_even_after_callback_queued") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let peer = insert_test_child(master, 0);
+                let info = master.children[&0].info.clone();
+                let timer = schedule_supervisor(
+                    &master.timers,
+                    &master.supervisor_inbox,
+                    Instant::now() - Duration::from_secs(1),
+                    SupervisorAction::ChildStartup(info),
+                );
+                let c = master.children.get_mut(&0).unwrap();
+                c.activated = false;
+                c.startup_timer = Some(timer);
+                assert_eq!(master.timers.dispatch(1), 1);
+                peer.send(&Wire::Activated, None).unwrap();
+                master.receive(0);
+                master.dispatch_supervisor();
+                assert!(master.children[&0].activated);
+                assert!(master.children[&0].startup_timer.is_none());
+                assert_child_running(master, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_active_replacement_startup_timeout_kills_and_restarts() {
+        if isolated_test("supervisor_active_replacement_startup_timeout_kills_and_restarts") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let info = master.children[&0].info.clone();
+                let startup = schedule_supervisor(
+                    &master.timers,
+                    &master.supervisor_inbox,
+                    Instant::now() - Duration::from_secs(1),
+                    SupervisorAction::ChildStartup(info.clone()),
+                );
+                let c = master.children.get_mut(&0).unwrap();
+                c.activated = false;
+                c.startup_timer = Some(startup);
+                master.dispatch_supervisor();
+                assert!(master.children[&0].startup_timer.is_none());
+                assert!(!master.timers.contains(startup));
+                wait_child_exit(master, 0);
+                master.reap();
+                assert!(master.children.is_empty());
+                assert_eq!(master.restarts[&0].source, info);
+                master.stop(false);
+                assert!(master.timers.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_zero_drain_is_unlimited_and_fast_stop_still_arms_kill() {
+        if isolated_test("supervisor_zero_drain_is_unlimited_and_fast_stop_still_arms_kill") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let info = master.children[&0].info.clone();
+                let startup = future_event(master, SupervisorAction::ChildStartup(info));
+                master.children.get_mut(&0).unwrap().startup_timer = Some(startup);
+                master.retire(0, Instant::now() - Duration::from_secs(1));
+                master.dispatch_supervisor();
+                let c = &master.children[&0];
+                assert!(c.retiring.is_some());
+                assert!(c.startup_timer.is_none());
+                assert!(c.drain_timer.is_none());
+                assert!(c.kill_timer.is_none());
+                assert!(c.terminated.is_none());
+                assert!(master.timers.is_empty());
+                assert_child_running(master, 0);
+                master.stop(true);
+                assert!(master.children[&0].terminated.is_some());
+                assert!(master.children[&0].kill_timer.is_some());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_drain_fires_term_then_kill_and_reap_cancels_handles() {
+        if isolated_test("supervisor_drain_fires_term_then_kill_and_reap_cancels_handles") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let pid = master.children[&0].info.pid;
+                unsafe {
+                    libc::kill(pid, libc::SIGSTOP);
+                }
+                let mut status = 0;
+                assert_eq!(
+                    unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) },
+                    pid
+                );
+                assert!(libc::WIFSTOPPED(status));
+                Arc::make_mut(&mut master.children.get_mut(&0).unwrap().config)
+                    .process
+                    .drain_timeout_ms = 10;
+                master.retire(0, Instant::now() - Duration::from_secs(1));
+                let drain = master.children[&0].drain_timer.unwrap();
+                master.dispatch_supervisor();
+                assert!(!master.timers.contains(drain));
+                let c = &master.children[&0];
+                assert!(c.drain_timer.is_none());
+                assert!(c.terminated.is_some());
+                let kill = c.kill_timer.unwrap();
+                let info = c.info.clone();
+                assert!(master.timers.contains(kill));
+                master.process_supervisor_event(SupervisorEvent {
+                    timer: kill,
+                    action: SupervisorAction::Kill(info),
+                });
+                wait_child_exit(master, 0);
+                master.reap();
+                assert!(master.children.is_empty());
+                assert!(master.restarts.is_empty());
+                assert!(master.timers.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_reap_cancels_child_handles_and_stop_cancels_restart() {
+        if isolated_test("supervisor_reap_cancels_child_handles_and_stop_cancels_restart") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let info = master.children[&0].info.clone();
+                let startup = future_event(master, SupervisorAction::ChildStartup(info.clone()));
+                let drain = future_event(master, SupervisorAction::Drain(info.clone()));
+                let kill = future_event(master, SupervisorAction::Kill(info.clone()));
+                let c = master.children.get_mut(&0).unwrap();
+                c.startup_timer = Some(startup);
+                c.drain_timer = Some(drain);
+                c.kill_timer = Some(kill);
+                unsafe {
+                    libc::kill(info.pid, libc::SIGKILL);
+                }
+                wait_child_exit(master, 0);
+                master.reap();
+                for timer in [startup, drain, kill] {
+                    assert!(!master.timers.contains(timer));
+                }
+                assert_eq!(master.restarts[&0].source, info);
+                let restart = master.restarts[&0].timer;
+                assert!(master.timers.contains(restart));
+                master.stop(false);
+                assert!(master.restarts.is_empty());
+                assert!(!master.timers.contains(restart));
+                master.process_supervisor_event(SupervisorEvent {
+                    timer: restart,
+                    action: SupervisorAction::Restart(info),
+                });
+                assert!(master.children.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_restart_rejects_stale_tokens_identities_and_occupied_slots() {
+        if isolated_test("supervisor_restart_rejects_stale_tokens_identities_and_occupied_slots") {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                let info = master.children[&0].info.clone();
+                master.schedule_restart(
+                    info.clone(),
+                    master.config.clone(),
+                    master.bindings.clone(),
+                );
+                let old = master.restarts[&0].timer;
+                master.schedule_restart(
+                    info.clone(),
+                    master.config.clone(),
+                    master.bindings.clone(),
+                );
+                let current = master.restarts[&0].timer;
+                assert!(!master.timers.contains(old));
+                for stale in [
+                    PeerInfo {
+                        generation: 2,
+                        ..info.clone()
+                    },
+                    PeerInfo {
+                        incarnation: 2,
+                        ..info.clone()
+                    },
+                ] {
+                    master.process_supervisor_event(SupervisorEvent {
+                        timer: current,
+                        action: SupervisorAction::Restart(stale),
+                    });
+                }
+                master.process_supervisor_event(SupervisorEvent {
+                    timer: old,
+                    action: SupervisorAction::Restart(info.clone()),
+                });
+                assert_eq!(master.restarts[&0].timer, current);
+                master.process_supervisor_event(SupervisorEvent {
+                    timer: current,
+                    action: SupervisorAction::Restart(info),
+                });
+                assert!(master.restarts.is_empty());
+                assert_eq!(master.children.len(), 1);
+                assert_child_running(master, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_generation_commit_cancels_pending_and_previous_restart_handles() {
+        if isolated_test(
+            "supervisor_generation_commit_cancels_pending_and_previous_restart_handles",
+        ) {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _old_peer = insert_test_child(master, 0);
+                let _new_peer = insert_test_child(master, 1);
+                master.children.get_mut(&1).unwrap().info.generation = 2;
+                let mut source = master.children[&0].info.clone();
+                source.slot = 3;
+                master.schedule_restart(source, master.config.clone(), master.bindings.clone());
+                let restart = master.restarts[&3].timer;
+                let startup = future_event(master, SupervisorAction::PendingStartup(2));
+                master.pending = Some(Pending {
+                    generation: 2,
+                    logger: master.logger.clone(),
+                    config: master.config.clone(),
+                    startup_timer: startup,
+                    startup_deadline: Instant::now() + Duration::from_secs(60),
+                    bindings: master.bindings.clone(),
+                    activating: true,
+                });
+                master.progress_pending();
+                assert_eq!(master.active, Some(2));
+                assert!(master.pending.is_none());
+                assert!(!master.timers.contains(startup));
+                assert!(!master.timers.contains(restart));
+                assert!(master.restarts.is_empty());
+                assert!(master.children[&0].retiring.is_some());
+                assert!(master.children[&1].retiring.is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_pending_commit_guard_rejects_deadline_crossed_after_dispatch() {
+        if isolated_test("supervisor_pending_commit_guard_rejects_deadline_crossed_after_dispatch")
+        {
+            return;
+        }
+        use crate::timer::TimerBackend::{RbTree, Wheel};
+        for backend in [Wheel, RbTree] {
+            with_test_master(backend, |master| {
+                let _peer = insert_test_child(master, 0);
+                master.children.get_mut(&0).unwrap().info.generation = 2;
+                // Simulate crossing the boundary after dispatch's clock sample,
+                // before its rounded timer callback is eligible/delivered.
+                let startup = future_event(master, SupervisorAction::PendingStartup(2));
+                master.pending = Some(Pending {
+                    generation: 2,
+                    logger: master.logger.clone(),
+                    config: master.config.clone(),
+                    startup_timer: startup,
+                    startup_deadline: Instant::now() - Duration::from_secs(1),
+                    bindings: master.bindings.clone(),
+                    activating: true,
+                });
+                assert!(!master.dispatch_supervisor());
+                master.progress_pending();
+                assert_eq!(master.active, Some(1));
+                assert!(master.pending.is_none());
+                assert!(!master.timers.contains(startup));
+                wait_child_exit(master, 0);
+                master.reap();
+                assert!(master.children.is_empty());
+                assert!(master.restarts.is_empty());
+            });
+        }
+    }
+
+    #[test]
+    fn supervisor_master_drop_shuts_down_private_service() {
+        if isolated_test("supervisor_master_drop_shuts_down_private_service") {
+            return;
+        }
+        use crate::timer::{
+            TimerBackend::{RbTree, Wheel},
+            TimerError,
+        };
+        for backend in [Wheel, RbTree] {
+            let timers = with_test_master(backend, |master| {
+                future_event(master, SupervisorAction::PendingStartup(9));
+                master.timers.clone()
+            });
+            assert!(timers.is_empty());
+            assert_eq!(
+                timers.schedule_once(Duration::ZERO, |_| {}),
+                Err(TimerError::Closed)
+            );
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub mod peer;
 pub mod platform;
 #[cfg(target_os = "linux")]
 pub mod process;
+pub mod timer;
 pub mod variables;
 
 use config::Config;

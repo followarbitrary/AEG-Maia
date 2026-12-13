@@ -111,6 +111,7 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         variables: logger.variables().clone(),
         logger,
         events: Arc::new(EventBus::new()),
+        timers: crate::timer::TimerService::new(),
         pool: BufferPool::new(4096, Duration::from_secs(1)),
         shared: shared.clone(),
         connector: Connector::new(),

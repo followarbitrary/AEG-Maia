@@ -1,19 +1,24 @@
-//! Portable, bounded version-2 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-3 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is magic[4], version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 2 requires zero fd_count/flags/reserved for every
-//! control message, including metadata-only AddPeer. Version 1 required an AddPeer
-//! descriptor and is incompatible: it is rejected, not negotiated. Header size and
-//! payload layouts are unchanged. Message kinds 1..=9 follow `ControlMessage`
+//! flags:u16, reserved:u32. Version 3 adds a timer backend byte (0=wheel, 1=rbtree)
+//! after logging and before modules in Init's configuration snapshot. Like version 2,
+//! it requires zero fd_count/flags/reserved, including metadata-only AddPeer. Versions
+//! 1 (AddPeer required a descriptor) and 2 (no timer backend) are incompatible and
+//! rejected, not negotiated. Header size and other payload layouts are unchanged.
+//! Message kinds 1..=9 follow `ControlMessage`
 //! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
 //! with explicit tags: foreign native encodings are rejected, never guessed/lossy.
 
-use crate::config::{Config, DrainingOverflow, MemoryConfig, ProcessConfig, RestartConfig};
+use crate::config::{
+    Config, DrainingOverflow, MemoryConfig, ProcessConfig, RestartConfig, TimerConfig,
+};
 use crate::logging::{LogConfig, LogOutputs};
 use crate::module::PeerInfo;
+use crate::timer::TimerBackend;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -22,7 +27,10 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 2;
+pub const FRAME_VERSION: u16 = 3;
+// Stable wire tags, independent of Rust enum discriminants and serde spellings.
+const TIMER_BACKEND_WHEEL: u8 = 0;
+const TIMER_BACKEND_RBTREE: u8 = 1;
 const MAX_STRING_BYTES: usize = MAX_FRAME_SIZE - HEADER_SIZE - 4;
 const MAX_COLLECTION_ITEMS: usize = 4096;
 const MAX_VALUE_NODES: usize = 8192;
@@ -398,6 +406,10 @@ impl Encoder {
         ] {
             self.strings(values)?;
         }
+        self.u8(match config.timer.backend {
+            TimerBackend::Wheel => TIMER_BACKEND_WHEEL,
+            TimerBackend::RbTree => TIMER_BACKEND_RBTREE,
+        })?;
         self.count(config.modules.len())?;
         for (key, value) in &config.modules {
             self.string(key)?;
@@ -650,6 +662,13 @@ impl<'a> Decoder<'a> {
                 error: self.strings()?,
             },
         };
+        let timer = TimerConfig {
+            backend: match self.u8()? {
+                TIMER_BACKEND_WHEEL => TimerBackend::Wheel,
+                TIMER_BACKEND_RBTREE => TimerBackend::RbTree,
+                _ => return Err(invalid("unknown timer backend tag")),
+            },
+        };
         let count = self.count(5)?;
         let mut modules = BTreeMap::new();
         for _ in 0..count {
@@ -662,6 +681,7 @@ impl<'a> Decoder<'a> {
         Ok(Config {
             process,
             memory,
+            timer,
             logging,
             modules,
         })
@@ -777,6 +797,7 @@ mod tests {
             pool_idle_ms: 2001,
             shared_bytes: 16384,
         };
+        c.timer.backend = TimerBackend::RbTree;
         c.logging.directory = PathBuf::from("custom/logs");
         c.logging.format = "{level:<7}|{message}|{custom_name}".into();
         c.logging.outputs = LogOutputs {
@@ -840,6 +861,7 @@ mod tests {
             assert_eq!(decoded.config.modules, config.modules);
             assert_eq!(decoded.config.process.pid_file, config.process.pid_file);
             assert_eq!(decoded.config.logging.directory, config.logging.directory);
+            assert_eq!(decoded.config.timer.backend, config.timer.backend);
             assert_eq!(
                 decoded.config.logging.outputs.warn,
                 config.logging.outputs.warn
@@ -854,7 +876,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 2, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -868,11 +890,57 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 2, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 3, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
         );
+    }
+
+    #[test]
+    fn timer_backend_wire_tags_are_stable_and_roundtrip() {
+        let mut previous: Option<Vec<u8>> = None;
+        for (backend, tag) in [(TimerBackend::Wheel, 0), (TimerBackend::RbTree, 1)] {
+            let mut config = Config::default();
+            config.timer.backend = backend;
+            let message = init(config);
+            let bytes = message.encode().unwrap();
+            // Golden suffix: the backend byte immediately precedes the empty modules count.
+            assert_eq!(&bytes[bytes.len() - 5..], &[tag, 0, 0, 0, 0]);
+            let ControlMessage::Init(decoded) = roundtrip(&message) else {
+                panic!("wrong variant")
+            };
+            assert_eq!(decoded.config.timer.backend, backend);
+            if let Some(mut wheel) = previous.take() {
+                let offset = wheel.len() - 5;
+                wheel[offset] = 1;
+                assert_eq!(wheel, bytes);
+            } else {
+                previous = Some(bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_or_missing_timer_backend_tags_are_rejected() {
+        let bytes = init(Config::default()).encode().unwrap();
+        let offset = bytes.len() - 5;
+        for tag in 2..=u8::MAX {
+            let mut malformed = bytes.clone();
+            malformed[offset] = tag;
+            invalid_frame(&malformed);
+            assert!(
+                ControlMessage::decode(&malformed)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unknown timer backend tag")
+            );
+        }
+        let mut missing = bytes;
+        missing.remove(offset);
+        let payload_len = u32::try_from(missing.len() - HEADER_SIZE).unwrap();
+        missing[8..12].copy_from_slice(&payload_len.to_le_bytes());
+        invalid_frame(&missing);
     }
 
     #[test]
@@ -943,6 +1011,7 @@ mod tests {
     #[test]
     fn previous_and_unknown_protocol_versions_are_rejected() {
         for message in [
+            init(Config::default()),
             ControlMessage::Ready,
             ControlMessage::AddPeer(PeerInfo {
                 slot: 0,
@@ -951,7 +1020,7 @@ mod tests {
                 incarnation: 1,
             }),
         ] {
-            for version in [0, 1, FRAME_VERSION + 1, u16::MAX] {
+            for version in [0, 1, 2, FRAME_VERSION + 1, u16::MAX] {
                 let mut bytes = message.encode().unwrap();
                 bytes[4..6].copy_from_slice(&version.to_le_bytes());
                 assert_eq!(
@@ -1042,6 +1111,32 @@ mod tests {
             );
         }
         assert!(init(config).encode().is_err());
+    }
+
+    #[test]
+    fn configuration_frame_size_boundary_includes_each_backend_tag() {
+        for backend in [TimerBackend::Wheel, TimerBackend::RbTree] {
+            let mut config = Config::default();
+            config.timer.backend = backend;
+            config
+                .modules
+                .insert("padding".into(), toml::Value::String(String::new()));
+            let overhead = init(config.clone()).encode().unwrap().len();
+            let padding = "x".repeat(MAX_FRAME_SIZE - overhead);
+            config
+                .modules
+                .insert("padding".into(), toml::Value::String(padding.clone()));
+            let message = init(config.clone());
+            assert_eq!(message.encode().unwrap().len(), MAX_FRAME_SIZE);
+            roundtrip(&message);
+            config
+                .modules
+                .insert("padding".into(), toml::Value::String(padding + "x"));
+            assert_eq!(
+                init(config).encode().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     fn module_writer(count: usize) -> Encoder {

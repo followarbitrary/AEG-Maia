@@ -16,6 +16,11 @@ path = "tests/peer_runtime.rs"
 harness = false
 
 [[test]]
+name = "timer_runtime"
+path = "tests/timer_runtime.rs"
+harness = false
+
+[[test]]
 name = "runtime"
 path = "tests/runtime.rs"
 required-features = ["runtime-tests"]

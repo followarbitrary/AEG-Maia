@@ -15,8 +15,24 @@ pub const MIN_SHARED_BYTES: usize = 4 * 1_024;
 pub struct Config {
     pub process: ProcessConfig,
     pub memory: MemoryConfig,
+    pub timer: TimerConfig,
     pub logging: crate::logging::LogConfig,
     pub modules: BTreeMap<String, toml::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimerConfig {
+    /// Master/Worker process-local queue implementation; changing it requires a master restart.
+    pub backend: crate::timer::TimerBackend,
+}
+
+impl Default for TimerConfig {
+    fn default() -> Self {
+        Self {
+            backend: crate::timer::TimerBackend::Wheel,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +372,10 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
     fn defaults_are_valid_and_match_empty_toml() {
         let config: Config = toml::from_str("").unwrap();
         config.validate().unwrap();
+        assert_eq!(config.timer.backend, crate::timer::TimerBackend::Wheel);
+        assert_eq!(Config::default().timer.backend, config.timer.backend);
+        let empty_timer: Config = toml::from_str("[timer]\n").unwrap();
+        assert_eq!(empty_timer.timer.backend, config.timer.backend);
         assert_eq!(config.process.workers, 2);
         assert_eq!(config.logging.directory, std::env::temp_dir().join("maia"));
         assert_eq!(config.process.listen, ["127.0.0.1:8080"]);
@@ -373,6 +393,62 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.memory.pool_idle_ms, 30_000);
         assert_eq!(config.memory.shared_bytes, 1_024 * 1_024);
         assert!(config.modules.is_empty());
+    }
+
+    #[test]
+    fn timer_configuration_survives_toml_and_worker_snapshots() {
+        use crate::timer::TimerBackend;
+
+        for (name, backend) in [
+            ("wheel", TimerBackend::Wheel),
+            ("rbtree", TimerBackend::RbTree),
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[timer]\nbackend = \"{name}\"\n")).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.timer.backend, backend);
+            let encoded = toml::to_string(&config).unwrap();
+            let serialized: toml::Value = toml::from_str(&encoded).unwrap();
+            assert_eq!(serialized["timer"]["backend"].as_str(), Some(name));
+            let from_toml: Config = toml::from_str(&encoded).unwrap();
+            for snapshot in [worker_snapshot(&config), from_toml] {
+                snapshot.validate().unwrap();
+                assert_eq!(snapshot.timer.backend, backend);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_timer_backends_and_unknown_fields_are_rejected() {
+        for text in [
+            "[timer]\nbackend = \"heap\"",
+            "[timer]\nbackend = \"Wheel\"",
+            "[timer]\nbackend = \"rb_tree\"",
+            "[timer]\nbackend = \"\"",
+            "[timer]\nbackend = 0",
+            "[timer]\nbackend = true",
+            "[timer]\nbackend = []",
+            "[timer]\nbackend = { wheel = {} }",
+            "[timer]\nbackend = { rbtree = {} }",
+            "[timer]\nunknown = true",
+            "[timer]\nbackend = \"wheel\"\nunknown = true",
+            "[timer]\nbackend = \"rbtree\"\nunknown = true",
+        ] {
+            assert!(toml::from_str::<Config>(text).is_err(), "accepted {text}");
+        }
+    }
+
+    #[test]
+    fn sample_configurations_select_wheel_and_survive_worker_snapshots() {
+        for text in [
+            include_str!("../examples/maia.toml"),
+            include_str!("../examples/http.toml"),
+        ] {
+            let config: Config = toml::from_str(text).unwrap();
+            config.validate().unwrap();
+            assert_eq!(config.timer.backend, crate::timer::TimerBackend::Wheel);
+            assert_eq!(worker_snapshot(&config).timer.backend, config.timer.backend);
+        }
     }
 
     #[test]

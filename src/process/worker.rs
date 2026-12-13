@@ -127,6 +127,7 @@ pub(super) fn run(
         config.memory.pool_max_cached_bytes,
         Duration::from_millis(config.memory.pool_idle_ms),
     );
+    let timer_backend = config.timer.backend;
     let ctx = WorkerContext {
         slot,
         generation,
@@ -135,6 +136,8 @@ pub(super) fn run(
         variables: logger.variables().clone(),
         logger,
         events: Arc::new(EventBus::new()),
+        // Construct a fresh queue after fork; no master timer state is inherited.
+        timers: crate::timer::TimerService::with_backend(timer_backend),
         pool,
         shared,
         // Worker-local outbound connections are created only after fork.
@@ -143,12 +146,24 @@ pub(super) fn run(
         peers: peers.clone(),
         peer_transport: peer_socket.clone(),
     };
+    // Also break callback/service reference cycles on startup failure or unwinding.
+    // Declared after ctx so it runs before the context is dropped, after stop hooks.
+    struct TimerShutdown<'a>(&'a crate::timer::TimerService);
+    impl Drop for TimerShutdown<'_> {
+        fn drop(&mut self) {
+            self.0.shutdown();
+        }
+    }
+    let _timers = TimerShutdown(&ctx.timers);
     for (started, module) in registry.modules().iter().enumerate() {
         if let Err(error) = module.start(&ctx) {
             module.stop(&ctx);
             for other in registry.modules()[..started].iter().rev() {
                 other.stop(&ctx);
             }
+            // A Failed report allows the master to kill this child immediately.
+            // Finish timer cleanup before publishing that report, not only on return.
+            ctx.timers.shutdown();
             let _ = channel.send(
                 &Wire::Failed(FailureFrame {
                     message: format!("module {}: {error}", module.name()),
@@ -237,6 +252,11 @@ pub(super) fn run(
                 acceptor.dispatch(&ready_tokens, &ctx.shared, registry, &ctx, &poller)?;
             }
             ready_tokens.clear();
+            // Bound both cascades (256 node moves) and callbacks (64), plus a soft
+            // 1ms turn limit. Partial cascades resume after business I/O gets a turn.
+            // Timer callbacks still remain available for in-flight work during drain.
+            ctx.timers
+                .dispatch_with_budget(crate::timer::DispatchBudget::default());
             for module in registry.modules() {
                 module.tick(&ctx)?;
             }
@@ -247,7 +267,11 @@ pub(super) fn run(
                 ctx.pool.reclaim_idle();
                 last_reclaim = Instant::now();
             }
-            match poller.wait(10) {
+            // epoll uses whole milliseconds. Round up, retaining the existing 10ms
+            // module-tick cap; due maintenance/callback backlog must not sleep at all.
+            let timeout = ctx.timers.next_timeout(Duration::from_millis(10));
+            let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
+            match poller.wait(timeout_ms) {
                 Ok(tokens) => ready_tokens = tokens,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e.into()),

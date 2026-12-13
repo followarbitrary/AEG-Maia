@@ -46,7 +46,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message}"
 # Other fields: {unix_ms}, {pid} (current process on every call), {role},
 # {generation}, {slot}; unavailable generation/slot render "-" (e.g. master).
 # WorkerContext.logger automatically carries the worker generation/slot snapshot.
-# The binary explicitly registers logging::LoggingModule before the Echo modules.
+# The binary explicitly registers LoggingModule, HttpModule, then the Echo modules.
 # Every module registers variable getters in register_variables(config, builder);
 # only after ALL modules register does ModuleRegistry validate template names.
 # Names are ASCII identifiers [A-Za-z_][A-Za-z0-9_]*, 1..64 bytes. Built-ins
@@ -63,8 +63,10 @@ format = "{timestamp} [{level:<5}] [{target}] {message}"
 # Legacy with_fields/*_with_fields APIs also require each variable to be registered;
 # they cannot override read-only built-ins. Values are escaped and records bounded.
 # This Echo protocol is NOT HTTP and does not register or invent HTTP metadata.
-# An HTTP provider must first register http_host/request_id/uri/request_url getters
-# and supply its real runtime typed data/Scope. Only THEN is this template valid:
+# The real HTTP module registers http_host/request_id/uri/request_url/http_method/
+# http_status getters and supplies request-scoped data for HTTP access records.
+# It has no listeners by default; see examples/http.toml for an HTTP-only server.
+# This template is valid; Echo/master records render missing HTTP data as "-":
 # format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}"
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
 # Example: format = "{{maia}} {unix_ms} {role} {pid:>8} g={generation} s={slot} [{target}] {message}"

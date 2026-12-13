@@ -1,0 +1,73 @@
+# HTTP/1.0 and HTTP/1.1, served by the real library HttpModule.
+# aeg-maia check -c examples/http.toml
+# aeg-maia run -c examples/http.toml
+# curl -i http://localhost:8080/health
+# Reload routes with: aeg-maia -s reload -p aeg-maia-http.pid
+# Stop gracefully with: aeg-maia -s stop -p aeg-maia-http.pid
+# Paths, pid files and logging.directory are relative to the startup CWD.
+
+[process]
+workers = 2
+# Disable the independent newline Echo demo (and its legacy default port).
+listen = []
+pid_file = "aeg-maia-http.pid"
+startup_timeout_ms = 5000
+drain_timeout_ms = 5000
+kill_timeout_ms = 1000
+max_draining_generations = 2
+draining_overflow = "reject"
+
+[memory]
+pool_max_cached_bytes = 8388608
+pool_idle_ms = 30000
+shared_bytes = 1048576
+
+[logging]
+directory = "logs/http"
+# HTTP fields come from the current request, not from Logging or Echo.
+# Lifecycle records have no current request and render these fields as '-'.
+format = "{timestamp} [{level:<5}] [{target}] {message} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
+
+[logging.outputs]
+trace = ["null"]
+debug = ["null"]
+info = ["console", "file:access.log"]
+warn = ["console", "file:error.log"]
+error = ["console", "file:error.log"]
+
+[modules.http]
+# Only v1 is implemented. v2/v3 are rejected, not silently downgraded.
+version = "v1"
+# Listeners must be numeric socket addresses; no listener is enabled by default.
+listen = ["127.0.0.1:8080"]
+# Host matching is case-insensitive. Omit a port to permit any request port.
+# A bracketed IPv6 host is a TOML string, not a TOML array.
+allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
+max_connections = 1024
+max_header_bytes = 16384
+max_body_bytes = 65536
+idle_timeout_ms = 15000
+access_log = true
+
+# Exact paths (excluding the query string); method defaults to GET, status to 200.
+# HEAD falls back to GET and preserves Content-Length without sending the body.
+[[modules.http.routes]]
+path = "/"
+method = "GET"
+status = 200
+body = "Hello from Maia HTTP!\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[modules.http.routes]]
+path = "/health"
+body = "ok\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[modules.http.routes]]
+path = "/json"
+status = 200
+body = '{"service":"maia","ok":true}'
+headers = { "Content-Type" = "application/json", "X-Example" = "maia" }
+
+# Content-Length request bodies, keep-alive and pipelining are supported.
+# Chunked Transfer-Encoding is not implemented (501); TE+CL is rejected (400).

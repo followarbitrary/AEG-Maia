@@ -122,6 +122,8 @@ fn registry() -> Result<Registry, String> {
     let mut registry = Registry::new();
     // Logging is an explicit module and consumes the common variable registry.
     registry.register(Arc::new(logging::LoggingModule))?;
+    // HTTP supplies real request-scoped variables even when no listeners are configured.
+    registry.register(Arc::new(aeg_maia::http::HttpModule::new()))?;
     // No worker resources or threads exist in the master. start initializes state after fork.
     registry.register(Arc::new(Echo::new("echo")))?;
     // Another instance demonstrates callback routing, not a second core protocol.
@@ -192,8 +194,8 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-// This module is intentionally binary-only: the runtime library contains no
-// application protocol. Each response is one line followed by the request bytes.
+// This Echo demo is intentionally binary-only and independent of the library's
+// HTTP module. Each response is one line followed by the request bytes.
 const MAX_PENDING_BYTES: usize = 256 * 1024;
 const IO_BUDGET: usize = 64 * 1024;
 
@@ -639,7 +641,7 @@ mod tests {
         );
     }
     #[test]
-    fn binary_explicitly_registers_logging_and_only_real_echo_variables() {
+    fn binary_explicitly_registers_logging_http_and_echo_variable_providers() {
         let registry = registry().unwrap();
         assert_eq!(
             registry
@@ -647,7 +649,7 @@ mod tests {
                 .iter()
                 .map(|module| module.name())
                 .collect::<Vec<_>>(),
-            ["logging", "echo", "echo_secondary"],
+            ["logging", "http", "echo", "echo_secondary"],
         );
         let mut config = Config::default();
         config.logging.format = "{level} {message} listener={listener}".into();
@@ -655,16 +657,27 @@ mod tests {
         let variables = registry.variable_plan(&config).unwrap();
         assert!(variables.contains("listener"));
         assert!(variables.contains("message"));
-        for name in ["http_host", "request_id", "uri", "request_url"] {
-            assert!(!variables.contains(name), "Echo must not invent {name}");
+        for name in [
+            "http_host",
+            "request_id",
+            "uri",
+            "request_url",
+            "http_method",
+            "http_status",
+        ] {
+            assert!(variables.contains(name), "HTTP must register {name}");
+            assert!(variables.resolve(name, &Scope::new()).unwrap().is_none());
         }
         config.logging.format = "{http_host}".into();
+        config.validate().unwrap();
+        registry.validate(&config).unwrap();
+        config.logging.format = "{unregistered_typo}".into();
         // Config only checks grammar. Unknown names are rejected once every
         // provider had an opportunity to register, even though Logging is first.
         config.validate().unwrap();
         let error = registry.validate(&config).unwrap_err();
         assert!(error.contains("unknown variable"), "{error}");
-        assert!(error.contains("http_host"), "{error}");
+        assert!(error.contains("unregistered_typo"), "{error}");
     }
     #[test]
     fn echo_configuration_is_strict_and_bounded() {

@@ -1,0 +1,739 @@
+#![cfg(target_os = "linux")]
+//! Real HTTP masters in isolated process groups; never fork the Rust test harness.
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(10);
+static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
+static SUBREAPER: Once = Once::new();
+
+fn binary() -> PathBuf {
+    // Cross-built tests can run through a Linux runner with a target-side path.
+    std::env::var_os("AEG_MAIA_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_aeg-maia").into())
+}
+
+struct TempDirectory(PathBuf);
+impl TempDirectory {
+    fn new(label: &str) -> Self {
+        loop {
+            let serial = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "aeg-maia-http-{label}-{}-{serial}",
+                std::process::id()
+            ));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", path.display()),
+            }
+        }
+    }
+}
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// The group is cleaned on every path, including assertions/timeouts. Subreaping
+// also collects orphaned workers when container PID 1 does not reap children.
+struct ManagedChild {
+    child: Child,
+    group: i32,
+    stderr: PathBuf,
+    stdout: PathBuf,
+}
+impl ManagedChild {
+    fn spawn(directory: &Path, name: &str, args: &[&str]) -> Self {
+        SUBREAPER.call_once(|| {
+            // SAFETY: this changes only the test process's orphan reaping policy.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+                0
+            );
+        });
+        let stderr = directory.join(format!("{name}.stderr"));
+        let stdout = directory.join(format!("{name}.stdout"));
+        let open = |path: &Path| {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .unwrap()
+        };
+        let child = Command::new(binary())
+            .args(args)
+            .current_dir(directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(open(&stdout)))
+            .stderr(Stdio::from(open(&stderr)))
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Self {
+            group: child.id() as i32,
+            child,
+            stderr,
+            stdout,
+        }
+    }
+    fn logs(&self) -> String {
+        format!(
+            "{}{}",
+            fs::read_to_string(&self.stderr).unwrap_or_default(),
+            fs::read_to_string(&self.stdout).unwrap_or_default()
+        )
+    }
+    fn wait(&mut self) -> ExitStatus {
+        poll("child exit", || self.child.try_wait().unwrap())
+    }
+    fn assert_running(&mut self) {
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "master exited: {}",
+            self.logs()
+        );
+    }
+    fn signal(&self, signal: i32) {
+        // SAFETY: the child id identifies our live foreground master.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+}
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        // SAFETY: each child has its own process group; no other test uses it.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: a null status is allowed and WNOHANG bounds each wait.
+            let reaped = unsafe { libc::waitpid(-self.group, std::ptr::null_mut(), libc::WNOHANG) };
+            if reaped < 0 || Instant::now() >= deadline {
+                break;
+            }
+            if reaped == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if thread::panicking() {
+            eprintln!("child output:\n{}", self.logs());
+        }
+    }
+}
+
+fn poll<T>(description: &str, mut operation: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Some(value) = operation() {
+            return value;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {description}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn configuration(address: SocketAddr, body: &str, hosts: &[&str]) -> String {
+    let body = toml::Value::String(body.to_owned()).to_string();
+    let hosts = hosts
+        .iter()
+        .map(|host| format!("\"{host}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"[process]
+workers = 1
+listen = []
+pid_file = "http.pid"
+startup_timeout_ms = 3000
+drain_timeout_ms = 0
+kill_timeout_ms = 1000
+max_draining_generations = 2
+draining_overflow = "reject"
+[memory]
+shared_bytes = 4096
+[logging]
+directory = "runtime-logs"
+format = "LOG|{{generation}}|{{role}}|{{target}}|{{message}}|host={{http_host}}|id={{request_id}}|uri={{uri}}|url={{request_url}}|method={{http_method}}|status={{http_status}}|END"
+[logging.outputs]
+trace = ["null"]
+debug = ["null"]
+info = ["file:events.log"]
+warn = ["file:events.log"]
+error = ["file:events.log"]
+[modules.http]
+version = "v1"
+listen = ["{address}"]
+allowed_hosts = [{hosts}]
+max_connections = 128
+max_header_bytes = 16384
+max_body_bytes = 65536
+idle_timeout_ms = 15000
+access_log = true
+[[modules.http.routes]]
+path = "/"
+method = "GET"
+status = 200
+body = {body}
+headers = {{ "Content-Type" = "text/plain; charset=utf-8", "X-Route" = "root" }}
+[[modules.http.routes]]
+path = "/health"
+body = "ok\n"
+[[modules.http.routes]]
+path = "/json"
+status = 201
+body = '{{"ok":true}}'
+headers = {{ "Content-Type" = "application/json", "X-Route" = "json" }}
+[[modules.http.routes]]
+path = "/submit"
+method = "POST"
+status = 202
+body = "accepted"
+"#
+    )
+}
+
+struct Runtime {
+    // Drop the child before removing the configuration/log directory.
+    master: ManagedChild,
+    directory: TempDirectory,
+    address: SocketAddr,
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("HTTP runtime events:\n{}", self.logs());
+        }
+    }
+}
+impl Runtime {
+    fn start(label: &str, body: &str, hosts: &[&str]) -> Self {
+        Self::start_configured(label, body, hosts, |text| text)
+    }
+    fn start_configured(
+        label: &str,
+        body: &str,
+        hosts: &[&str],
+        configure: impl FnOnce(String) -> String,
+    ) -> Self {
+        let directory = TempDirectory::new(label);
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap();
+        fs::write(
+            directory.0.join("http.toml"),
+            configure(configuration(address, body, hosts)),
+        )
+        .unwrap();
+        drop(reservation);
+        let master = ManagedChild::spawn(&directory.0, "master", &["run", "-c", "http.toml"]);
+        let mut runtime = Self {
+            master,
+            directory,
+            address,
+        };
+        runtime.wait_generation(1);
+        runtime
+    }
+    fn logs(&self) -> String {
+        fs::read_to_string(self.directory.0.join("runtime-logs/events.log")).unwrap_or_default()
+    }
+    fn wait_log(&mut self, text: &str) -> String {
+        poll(text, || {
+            self.master.assert_running();
+            let logs = self.logs();
+            logs.contains(text).then_some(logs)
+        })
+    }
+    fn wait_generation(&mut self, generation: u64) {
+        // Match a delimited message, not ends_with: HTTP fields follow it.
+        self.wait_log(&format!("|master: active generation={generation}|"));
+    }
+    fn write_config(&self, text: &str) {
+        fs::write(self.directory.0.join("http.toml"), text).unwrap();
+    }
+    fn connect(&self) -> Client {
+        Client::connect(self.address).unwrap()
+    }
+    fn exchange(&self, request: &str, head: bool) -> Response {
+        let mut client = self.connect();
+        client.send(request);
+        client.response(head)
+    }
+    fn stop(&mut self) {
+        self.master.signal(libc::SIGQUIT);
+        assert!(
+            self.master.wait().success(),
+            "{}\n{}",
+            self.master.logs(),
+            self.logs()
+        );
+    }
+}
+
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+impl Response {
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .unwrap_or_else(|| panic!("missing {name}: {self:?}"))
+    }
+}
+struct Client(BufReader<TcpStream>);
+impl Client {
+    fn connect(address: SocketAddr) -> io::Result<Self> {
+        let stream = TcpStream::connect_timeout(&address, Duration::from_millis(250))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        Ok(Self(BufReader::new(stream)))
+    }
+    fn send(&mut self, text: &str) {
+        self.0.get_mut().write_all(text.as_bytes()).unwrap();
+    }
+    fn response(&mut self, head: bool) -> Response {
+        let mut line = String::new();
+        assert!(
+            self.0.read_line(&mut line).unwrap() > 0,
+            "EOF before HTTP status"
+        );
+        assert!(line.starts_with("HTTP/1."), "invalid status line: {line:?}");
+        let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut headers = BTreeMap::new();
+        loop {
+            line.clear();
+            assert!(self.0.read_line(&mut line).unwrap() > 0, "EOF in headers");
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.trim_end_matches("\r\n").split_once(':').unwrap();
+            assert!(
+                headers
+                    .insert(name.to_ascii_lowercase(), value.trim().to_owned())
+                    .is_none(),
+                "duplicate header: {line:?}"
+            );
+            assert!(headers.len() < 100);
+        }
+        let length: usize = headers
+            .get("content-length")
+            .expect("bounded response length")
+            .parse()
+            .unwrap();
+        assert!(length <= 1024 * 1024);
+        let mut body = vec![0; if head { 0 } else { length }];
+        self.0.read_exact(&mut body).unwrap();
+        Response {
+            status,
+            headers,
+            body,
+        }
+    }
+    fn assert_closed(&mut self) {
+        let mut byte = [0];
+        match self.0.read(&mut byte) {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                ) => {}
+            result => panic!("expected closed connection with no extra response, got {result:?}"),
+        }
+    }
+    fn assert_no_response_yet(&mut self) {
+        self.0
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let mut byte = [0];
+        let error = self
+            .0
+            .read(&mut byte)
+            .expect_err("incomplete body must not dispatch");
+        assert!(
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{error}"
+        );
+        self.0
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+    }
+}
+
+#[test]
+fn get_head_query_status_headers_and_utf8_body() {
+    let mut runtime = Runtime::start("responses", "hello café\n", &["*"]);
+    let root = runtime.exchange(
+        "GET /?q=hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(root.status, 200);
+    assert_eq!(root.body, "hello café\n".as_bytes());
+    assert_eq!(root.header("content-length"), root.body.len().to_string());
+    assert_eq!(root.header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(root.header("x-route"), "root");
+    let mut pipeline = runtime.connect();
+    pipeline.send("HEAD /?head=yes HTTP/1.1\r\nHost: localhost\r\n\r\nGET /json?x=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let head = pipeline.response(true);
+    assert_eq!(head.status, 200);
+    assert!(head.body.is_empty());
+    assert_eq!(head.header("content-length"), root.header("content-length"));
+    let json = pipeline.response(false);
+    assert_eq!(json.status, 201);
+    assert_eq!(json.body, br#"{"ok":true}"#);
+    assert_eq!(json.header("content-type"), "application/json");
+    assert_eq!(json.header("x-route"), "json");
+    pipeline.assert_closed();
+    drop(pipeline);
+    runtime.stop();
+}
+
+#[test]
+fn allowed_hosts_match_case_and_optional_ports_and_reject_unlisted_hosts() {
+    let mut runtime = Runtime::start(
+        "hosts",
+        "welcome",
+        &["example.test", "locked.test:8443", "[::1]"],
+    );
+    for host in [
+        "ExAmPlE.TeSt",
+        "EXAMPLE.test:12345",
+        "LOCKED.TEST:8443",
+        "[::1]:8080",
+    ] {
+        let response = runtime.exchange(
+            &format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 200, "{host}: {response:?}");
+    }
+    for host in [
+        "other.test",
+        "locked.test",
+        "locked.test:8444",
+        "example.test.evil",
+    ] {
+        let mut client = runtime.connect();
+        client.send(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        assert_eq!(client.response(false).status, 403, "{host}");
+        // A forbidden but well-framed request may keep the connection alive.
+        client.send("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n");
+        assert_eq!(client.response(false).status, 200, "after forbidden {host}");
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn exact_paths_return_404_and_wrong_methods_return_405_with_allow() {
+    let mut runtime = Runtime::start("routing", "root", &["*"]);
+    for path in ["/missing", "/health/", "/HEALTH"] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 404, "{path}");
+    }
+    let response = runtime.exchange("POST /health?ignored=yes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", false);
+    assert_eq!(response.status, 405);
+    let allow = response
+        .header("allow")
+        .split(',')
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    assert!(allow.contains(&"GET"), "{response:?}");
+    assert!(allow.contains(&"HEAD"), "{response:?}");
+    runtime.stop();
+}
+
+#[test]
+fn fragmented_headers_and_content_length_body_preserve_pipeline_boundaries() {
+    let mut runtime = Runtime::start("fragments", "root", &["*"]);
+    let mut client = runtime.connect();
+    client.send("POST /sub");
+    client.send("mit HTTP/1.1\r\nHost: local");
+    client.send("host\r\nContent-Length: 5\r\n\r\nhe");
+    client.assert_no_response_yet();
+    // An incomplete request must never block the worker from serving another fd.
+    let other = runtime.exchange(
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(other.status, 200);
+    client.send("lloGET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let first = client.response(false);
+    assert_eq!(first.status, 202);
+    assert_eq!(first.body, b"accepted");
+    let second = client.response(false);
+    assert_eq!(second.status, 200);
+    assert_eq!(second.body, b"ok\n");
+    client.assert_closed();
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http_10_and_11_keep_alive_and_explicit_close() {
+    let mut runtime = Runtime::start("persistence", "root", &["*"]);
+    for version in ["HTTP/1.0", "HTTP/1.1"] {
+        let mut client = runtime.connect();
+        let keep_alive = if version == "HTTP/1.0" {
+            "Connection: keep-alive\r\n"
+        } else {
+            ""
+        };
+        client.send(&format!(
+            "GET /health {version}\r\nHost: localhost\r\n{keep_alive}\r\n"
+        ));
+        assert_eq!(client.response(false).status, 200);
+        client.send(&format!(
+            "GET / {version}\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ));
+        assert_eq!(client.response(false).body, b"root");
+        client.assert_closed();
+    }
+    let mut client = runtime.connect();
+    client.send("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n");
+    assert_eq!(client.response(false).status, 200);
+    client.assert_closed();
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn malformed_hosts_and_smuggling_framing_are_rejected_and_connections_close() {
+    let mut runtime = Runtime::start("reject-framing", "root", &["*"]);
+    let cases = [
+        ("GET / HTTP/1.1\r\n\r\n", 400),
+        (
+            "GET / HTTP/1.1\r\nHost: localhost\r\nHost: evil.test\r\n\r\n",
+            400,
+        ),
+        ("GET / HTTP/1.1\r\nHost: bad host\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: user@localhost\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: [::1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: localhost:abc\r\n\r\n", 400),
+        (
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nx",
+            400,
+        ),
+        (
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: +1\r\n\r\nx",
+            400,
+        ),
+        (
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+            400,
+        ),
+        (
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            501,
+        ),
+        (
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+            417,
+        ),
+        ("GET / HTTP/1.1\r\nHost : localhost\r\n\r\n", 400),
+        (
+            "GET / HTTP/1.1\r\nHost: localhost\r\n folded: yes\r\n\r\n",
+            400,
+        ),
+    ];
+    for (request, status) in cases {
+        let mut client = runtime.connect();
+        // A rejected frame must never dispatch the otherwise-valid next request.
+        client.send(&(request.to_owned() + "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        let response = client.response(false);
+        assert_eq!(
+            response.status, status,
+            "request={request:?}, response={response:?}"
+        );
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn access_logs_resolve_real_request_variables_and_missing_lifecycle_data() {
+    let mut runtime = Runtime::start("access", "root", &["audit.test"]);
+    for query in ["one", "two"] {
+        let response = runtime.exchange(&format!("GET /health?probe={query} HTTP/1.1\r\nHost: audit.test:7777\r\nConnection: close\r\n\r\n"), false);
+        assert_eq!(response.status, 200);
+    }
+    let logs = runtime.wait_log("|uri=/health?probe=two|");
+    let mut ids = Vec::new();
+    for query in ["one", "two"] {
+        let line = logs
+            .lines()
+            .find(|line| line.contains(&format!("|uri=/health?probe={query}|")))
+            .unwrap();
+        assert!(line.contains("|host=audit.test:7777|"), "{line}");
+        assert!(
+            line.contains(&format!(
+                "|url=http://audit.test:7777/health?probe={query}|"
+            )),
+            "{line}"
+        );
+        assert!(line.contains("|method=GET|status=200|"), "{line}");
+        let id = line
+            .split('|')
+            .find_map(|field| field.strip_prefix("id="))
+            .unwrap();
+        assert!(!id.is_empty() && id != "-", "{line}");
+        ids.push(id.to_owned());
+    }
+    assert_ne!(ids[0], ids[1], "request ids must not be cached per worker");
+    let lifecycle = logs
+        .lines()
+        .find(|line| line.contains("|master: active generation=1|"))
+        .unwrap();
+    assert!(
+        lifecycle.contains("|host=-|id=-|uri=-|url=-|method=-|status=-|"),
+        "{lifecycle}"
+    );
+    runtime.stop();
+}
+
+#[test]
+fn check_validates_http_without_binding_or_creating_logs_and_rejects_unimplemented_versions() {
+    let directory = TempDirectory::new("check");
+    // Keep the port occupied throughout check. Any attempt to bind would fail.
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let text = configuration(reservation.local_addr().unwrap(), "check", &["*"]);
+    fs::write(directory.0.join("http.toml"), &text).unwrap();
+    let mut check = ManagedChild::spawn(&directory.0, "valid", &["check", "-c", "http.toml"]);
+    assert!(check.wait().success(), "{}", check.logs());
+    assert_eq!(fs::read_to_string(&check.stdout).unwrap(), "ok\n");
+    assert!(!directory.0.join("runtime-logs").exists());
+    assert!(!directory.0.join("http.pid").exists());
+    for version in ["v2", "v3"] {
+        fs::write(
+            directory.0.join("http.toml"),
+            text.replace("version = \"v1\"", &format!("version = \"{version}\"")),
+        )
+        .unwrap();
+        let mut check = ManagedChild::spawn(&directory.0, version, &["check", "-c", "http.toml"]);
+        assert!(
+            !check.wait().success(),
+            "{version} unexpectedly implemented"
+        );
+        assert!(!directory.0.join("runtime-logs").exists());
+        assert!(!directory.0.join("http.pid").exists());
+    }
+}
+
+#[test]
+fn sighup_switches_routes_and_drains_an_inflight_old_connection() {
+    let mut runtime = Runtime::start("reload", "old-generation", &["*"]);
+    let mut idle = runtime.connect();
+    idle.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(idle.response(false).status, 200);
+    let mut old = runtime.connect();
+    old.send("GET / HTTP/1.1\r\nHost: local");
+    old.assert_no_response_yet();
+    runtime.write_config(&configuration(runtime.address, "new-generation", &["*"]));
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    let new = runtime.exchange(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(new.body, b"new-generation");
+    // The old worker must not wait forever for an idle keep-alive peer.
+    idle.assert_closed();
+    // But a request already in progress retains its old immutable route snapshot.
+    old.send("host\r\n\r\n");
+    let response = old.response(false);
+    assert_eq!(response.body, b"old-generation");
+    assert_eq!(response.header("connection"), "close");
+    old.assert_closed();
+    let logs = runtime.wait_log("master: reaped generation=1 ");
+    assert!(!logs.contains("master: restart scheduled"), "{logs}");
+    drop(old);
+    drop(idle);
+    runtime.stop();
+}
+
+#[test]
+fn invalid_http_reload_keeps_the_old_generation_and_does_not_open_candidate_logs() {
+    let mut runtime = Runtime::start("reload-invalid", "still-active", &["*"]);
+    let mut old = runtime.connect();
+    old.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(old.response(false).body, b"still-active");
+    let invalid = configuration(runtime.address, "not-promoted", &["*"])
+        .replace("version = \"v1\"", "version = \"v2\"")
+        .replace("runtime-logs", "candidate-must-not-exist/nested");
+    runtime.write_config(&invalid);
+    runtime.master.signal(libc::SIGHUP);
+    let logs = runtime.wait_log("master: reload rejected:");
+    assert!(!logs.contains("master: spawned generation=2"), "{logs}");
+    assert!(!logs.contains("master: active generation=2"), "{logs}");
+    assert!(
+        !runtime
+            .directory
+            .0
+            .join("candidate-must-not-exist")
+            .exists()
+    );
+    old.send("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert_eq!(old.response(false).body, b"still-active");
+    old.assert_closed();
+    let new = runtime.exchange(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(new.body, b"still-active");
+    drop(old);
+    runtime.stop();
+}
+
+#[test]
+fn configured_header_and_body_limits_reject_oversized_requests_without_stalling() {
+    let mut runtime = Runtime::start_configured("limits", "root", &["*"], |text| {
+        text.replace("max_header_bytes = 16384", "max_header_bytes = 256")
+            .replace("max_body_bytes = 65536", "max_body_bytes = 4")
+    });
+    let mut headers = runtime.connect();
+    headers.send(&format!(
+        "GET / HTTP/1.1\r\nHost: localhost\r\nX-Large: {}\r\n\r\n",
+        "x".repeat(300)
+    ));
+    assert_eq!(headers.response(false).status, 431);
+    headers.assert_closed();
+    let mut body = runtime.connect();
+    // The framing limit is known from the header, so do not send the large body.
+    body.send("POST /submit HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\n");
+    assert_eq!(body.response(false).status, 413);
+    body.assert_closed();
+    let healthy = runtime.exchange(
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(healthy.status, 200);
+    drop(headers);
+    drop(body);
+    runtime.stop();
+}

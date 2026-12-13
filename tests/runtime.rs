@@ -12,10 +12,16 @@ use std::sync::{Arc, Barrier, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_aeg-maia");
 const WAIT: Duration = Duration::from_secs(10);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 static SUBREAPER: Once = Once::new();
+
+fn binary() -> PathBuf {
+    // Cross-built tests can run through a Linux runner with a target-side path.
+    std::env::var_os("AEG_MAIA_TEST_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_aeg-maia").into())
+}
 
 struct TempDirectory(PathBuf);
 impl TempDirectory {
@@ -84,7 +90,7 @@ impl ManagedChild {
             .append(true)
             .open(&stdout)
             .unwrap();
-        let mut command = Command::new(BIN);
+        let mut command = Command::new(binary());
         command
             .args(args)
             .current_dir(directory)
@@ -1818,11 +1824,11 @@ fn logging_appends_and_keeps_multiworker_records_on_complete_lines() {
 }
 
 #[test]
-fn logging_http_template_without_provider_is_rejected_before_creating_outputs() {
-    // Registration-omission regression: Echo is not an HTTP provider. Do not make
-    // this pass by installing fake HTTP getters in Logging or the demo binary.
+fn logging_http_template_uses_registered_provider_without_creating_outputs_in_check() {
+    // The binary now loads the real HTTP module. Its default has no listeners,
+    // but its request-scoped variable definitions are available during check.
     const FORMAT: &str = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}";
-    let directory = TempDirectory::new("logging-http-provider-missing");
+    let directory = TempDirectory::new("logging-http-provider-check");
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reservation.local_addr().unwrap();
     let routes = logging_config_with_directory(
@@ -1831,22 +1837,12 @@ fn logging_http_template_without_provider_is_rejected_before_creating_outputs() 
         [&[], &[], &["file:nested/app.log"], &[], &[]],
     );
     fs::write(directory.0.join("maia.toml"), config(address, 1) + &routes).unwrap();
-    for action in ["check", "run"] {
-        let mut child = ManagedChild::spawn(&directory.0, action, &[action, "-c", "maia.toml"]);
-        assert!(
-            !child.wait().success(),
-            "{action} accepted absent HTTP provider"
-        );
-        let error = fs::read_to_string(&child.log).unwrap();
-        assert!(fs::read_to_string(&child.stdout).unwrap().is_empty());
-        assert!(
-            error.to_ascii_lowercase().contains("unknown variable"),
-            "{error}"
-        );
-        assert!(error.contains("http_host"), "{error}");
-        assert!(!directory.0.join("not-created").exists());
-        assert!(!directory.0.join("aeg-maia.pid").exists());
-    }
+    let mut child = ManagedChild::spawn(&directory.0, "check", &["check", "-c", "maia.toml"]);
+    assert!(child.wait().success(), "{}", child.logs());
+    assert_eq!(fs::read_to_string(&child.stdout).unwrap(), "ok\n");
+    assert!(fs::read_to_string(&child.log).unwrap().is_empty());
+    assert!(!directory.0.join("not-created").exists());
+    assert!(!directory.0.join("aeg-maia.pid").exists());
 }
 
 #[test]
@@ -2110,7 +2106,7 @@ fn logging_check_validates_templates_and_sinks_without_creating_outputs() {
     let path = directory.0.join("maia.toml");
     let os_temp = directory.0.join("system-temp");
     let check = || {
-        Command::new(BIN)
+        Command::new(binary())
             .arg("check")
             .current_dir(&directory.0)
             .env("TMPDIR", &os_temp)
@@ -2197,7 +2193,7 @@ fn logging_unknown_variable_check_rejects_typos_without_creating_directories() {
                 [&[], &[], &["file:nested/app.log"], &[], &[]],
             );
             fs::write(directory.0.join("maia.toml"), config(address, 1) + &routes).unwrap();
-            let output = Command::new(BIN)
+            let output = Command::new(binary())
                 .arg("check")
                 .current_dir(&directory.0)
                 .env("TMPDIR", &os_temp)

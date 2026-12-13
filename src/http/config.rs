@@ -1,0 +1,564 @@
+//! Pure, bounded HTTP module configuration. No listener is opened here.
+
+use super::types::{MAX_RESPONSE_BODY_BYTES, is_token, parse_authority, valid_header_value};
+use serde::Deserialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+
+const MAX_ROUTES: usize = 1024;
+// Reserve capacity for X-Request-Id, Date, Content-Type, Content-Length and
+// Connection, plus the status line and terminating CRLF in the byte budget.
+const RESERVED_RESPONSE_HEADERS: usize = 5;
+const RESERVED_RESPONSE_HEADER_BYTES: usize = 512;
+const MAX_ROUTE_HEADERS: usize = 64 - RESERVED_RESPONSE_HEADERS;
+const MAX_ROUTE_HEADER_BYTES: usize = 16 * 1024 - RESERVED_RESPONSE_HEADER_BYTES;
+const MAX_METHOD_BYTES: usize = 32;
+// This also bounds the generated Allow field, including an implicit HEAD, to
+// fewer than 33 * (32 + 2) bytes, well below the encoder header byte budget.
+const MAX_METHODS_PER_PATH: usize = 32;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HttpConfig {
+    pub version: String,
+    pub listen: Vec<String>,
+    pub allowed_hosts: Vec<String>,
+    pub routes: Vec<RouteConfig>,
+    pub max_connections: usize,
+    pub max_header_bytes: usize,
+    pub max_body_bytes: usize,
+    pub idle_timeout_ms: u64,
+    pub access_log: bool,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            version: "v1".into(),
+            listen: Vec::new(),
+            allowed_hosts: vec!["*".into()],
+            routes: Vec::new(),
+            max_connections: 1024,
+            max_header_bytes: 16384,
+            max_body_bytes: 65536,
+            idle_timeout_ms: 15000,
+            access_log: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouteConfig {
+    pub path: String,
+    pub method: String,
+    pub status: u16,
+    pub body: String,
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Default for RouteConfig {
+    fn default() -> Self {
+        Self {
+            path: "/".into(),
+            method: "GET".into(),
+            status: 200,
+            body: String::new(),
+            headers: BTreeMap::new(),
+        }
+    }
+}
+
+impl HttpConfig {
+    /// Deserialize and validate a module TOML table without performing I/O.
+    pub fn parse(value: Option<&toml::Value>) -> Result<Self, String> {
+        let config = match value {
+            Some(value) => value
+                .clone()
+                .try_into::<Self>()
+                .map_err(|error| format!("invalid HTTP configuration: {error}"))?,
+            None => Self::default(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        match self.version.as_str() {
+            "v1" => {}
+            "v2" | "v3" => return Err(format!("HTTP {} is not implemented", self.version)),
+            _ => {
+                return Err(format!(
+                    "unsupported HTTP version {:?}; expected v1",
+                    self.version
+                ));
+            }
+        }
+        if !(1..=65536).contains(&self.max_connections) {
+            return Err("HTTP max_connections must be between 1 and 65536".into());
+        }
+        if !(128..=65536).contains(&self.max_header_bytes) {
+            return Err("HTTP max_header_bytes must be between 128 and 65536".into());
+        }
+        if self.max_body_bytes > 1048576 {
+            return Err("HTTP max_body_bytes must not exceed 1048576".into());
+        }
+        if !(1..=86400000).contains(&self.idle_timeout_ms) {
+            return Err("HTTP idle_timeout_ms must be between 1 and 86400000".into());
+        }
+        let mut addresses = BTreeSet::new();
+        for address in &self.listen {
+            let parsed = address.parse::<SocketAddr>().map_err(|error| {
+                format!("HTTP listen requires a numeric socket address {address:?}: {error}")
+            })?;
+            if parsed.port() == 0 {
+                return Err(format!(
+                    "HTTP listen address {address:?} must have a nonzero port"
+                ));
+            }
+            if !addresses.insert(parsed) {
+                return Err(format!(
+                    "HTTP listen contains duplicate address {address:?}"
+                ));
+            }
+        }
+        for host in &self.allowed_hosts {
+            if host != "*" {
+                parse_authority(host).map_err(|error| {
+                    format!("HTTP allowed_hosts contains invalid authority {host:?}: {error}")
+                })?;
+            }
+        }
+        if self.routes.len() > MAX_ROUTES {
+            return Err(format!(
+                "HTTP routes must not contain more than {MAX_ROUTES} entries"
+            ));
+        }
+        let mut routes = BTreeSet::new();
+        let mut methods_per_path: BTreeMap<&str, usize> = BTreeMap::new();
+        for (index, route) in self.routes.iter().enumerate() {
+            route
+                .validate()
+                .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+            if !routes.insert((&route.method, &route.path)) {
+                return Err(format!(
+                    "HTTP routes contains duplicate {} {}",
+                    route.method, route.path
+                ));
+            }
+            let methods = methods_per_path.entry(route.path.as_str()).or_default();
+            *methods += 1;
+            if *methods > MAX_METHODS_PER_PATH {
+                return Err(format!(
+                    "HTTP route path {:?} must not contain more than {MAX_METHODS_PER_PATH} distinct methods (reserved Allow response budget)",
+                    route.path
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RouteConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.path.starts_with('/')
+            || !self.path.is_ascii()
+            || self
+                .path
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == b' ' || byte == b'?' || byte == b'#')
+        {
+            return Err("path must be an ASCII origin path starting with / without query, fragment, spaces or controls".into());
+        }
+        if self.method.len() > MAX_METHOD_BYTES
+            || !is_token(&self.method)
+            || self.method.bytes().any(|byte| byte.is_ascii_lowercase())
+        {
+            return Err(format!(
+                "method must be an uppercase ASCII HTTP token of at most {MAX_METHOD_BYTES} bytes (reserved Allow response budget)"
+            ));
+        }
+        if !(200..=599).contains(&self.status) {
+            return Err("status must be between 200 and 599".into());
+        }
+        if matches!(self.status, 204 | 205 | 304) && !self.body.is_empty() {
+            return Err(format!("status {} requires an empty body", self.status));
+        }
+        if self.body.len() > MAX_RESPONSE_BODY_BYTES {
+            return Err(format!(
+                "body must not exceed {MAX_RESPONSE_BODY_BYTES} UTF-8 bytes"
+            ));
+        }
+        if self.headers.len() > MAX_ROUTE_HEADERS {
+            return Err(format!(
+                "headers must not contain more than {MAX_ROUTE_HEADERS} entries ({RESERVED_RESPONSE_HEADERS} headers reserved for the HTTP transport)"
+            ));
+        }
+        let mut header_bytes = 0usize;
+        let mut names = BTreeSet::new();
+        for (name, value) in &self.headers {
+            if !is_token(name) {
+                return Err(format!("invalid header name {name:?}"));
+            }
+            let lower = name.to_ascii_lowercase();
+            if !names.insert(lower.clone()) {
+                return Err(format!("duplicate case-insensitive header name {name:?}"));
+            }
+            if matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "upgrade"
+                    | "trailer"
+                    | "keep-alive"
+                    | "te"
+                    | "proxy-connection"
+                    | "proxy-authenticate"
+                    | "proxy-authorization"
+                    | "x-request-id"
+            ) {
+                return Err(format!(
+                    "header {name:?} is reserved for the HTTP transport"
+                ));
+            }
+            if !valid_header_value(value) || value.bytes().any(|byte| byte.is_ascii_control()) {
+                return Err(format!("header {name:?} contains a control character"));
+            }
+            // Count the complete serialized field, including colon, space and CRLF.
+            header_bytes = header_bytes
+                .saturating_add(name.len())
+                .saturating_add(value.len())
+                .saturating_add(4);
+            if header_bytes > MAX_ROUTE_HEADER_BYTES {
+                return Err(format!(
+                    "headers must not exceed {MAX_ROUTE_HEADER_BYTES} serialized bytes ({RESERVED_RESPONSE_HEADER_BYTES} bytes reserved for the HTTP transport)"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<HttpConfig, String> {
+        HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
+    }
+
+    #[test]
+    fn defaults_are_bounded_and_listen_is_opt_in() {
+        for config in [HttpConfig::parse(None).unwrap(), parse("").unwrap()] {
+            assert_eq!(config.version, "v1");
+            assert!(config.listen.is_empty());
+            assert_eq!(config.allowed_hosts, ["*"]);
+            assert!(config.routes.is_empty());
+            assert_eq!(config.max_connections, 1024);
+            assert_eq!(config.max_header_bytes, 16384);
+            assert_eq!(config.max_body_bytes, 65536);
+            assert_eq!(config.idle_timeout_ms, 15000);
+            assert!(config.access_log);
+        }
+        let config = parse("[[routes]]").unwrap();
+        let route = &config.routes[0];
+        assert_eq!(route.path, "/");
+        assert_eq!(route.method, "GET");
+        assert_eq!(route.status, 200);
+        assert!(route.body.is_empty());
+        assert!(route.headers.is_empty());
+    }
+
+    #[test]
+    fn deserialization_rejects_unknown_fields_and_wrong_types() {
+        for text in [
+            "max_connection = 5",
+            "[[routes]]\nunknown = 1",
+            "max_connections = -1",
+            "max_connections = 1.5",
+            "access_log = 1",
+            "listen = \"127.0.0.1:80\"",
+            "routes = [\"bad\"]",
+            "[[routes]]\nstatus = 70000",
+            "[[routes]]\nstatus = -1",
+        ] {
+            assert!(parse(text).is_err(), "accepted {text:?}");
+        }
+        assert!(HttpConfig::parse(Some(&toml::Value::String("bad".into()))).is_err());
+    }
+
+    #[test]
+    fn version_and_numeric_limits_are_validated() {
+        for version in ["v2", "v3"] {
+            let error = parse(&format!("version = {version:?}")).unwrap_err();
+            assert!(error.contains("not implemented"), "{error}");
+        }
+        assert!(parse("version = \"HTTP/1.1\"").is_err());
+        for text in [
+            "max_connections = 0",
+            "max_connections = 65537",
+            "max_header_bytes = 127",
+            "max_header_bytes = 65537",
+            "max_body_bytes = 1048577",
+            "idle_timeout_ms = 0",
+            "idle_timeout_ms = 86400001",
+        ] {
+            assert!(parse(text).is_err(), "accepted {text}");
+        }
+        for text in [
+            "max_connections = 1",
+            "max_connections = 65536",
+            "max_header_bytes = 128",
+            "max_header_bytes = 65536",
+            "max_body_bytes = 0",
+            "max_body_bytes = 1048576",
+            "idle_timeout_ms = 1",
+            "idle_timeout_ms = 86400000",
+            "access_log = false",
+        ] {
+            assert!(parse(text).is_ok(), "rejected {text}");
+        }
+    }
+
+    #[test]
+    fn listen_and_allowed_hosts_validation_is_pure() {
+        assert!(parse("listen = [\"127.0.0.1:1\", \"[::1]:65535\"]").is_ok());
+        for addresses in [
+            vec!["localhost:80"],
+            vec!["127.0.0.1:0"],
+            vec!["[::1]:0"],
+            vec!["127.0.0.1:80", "127.0.0.1:80"],
+            vec!["[::1]:80", "[0:0:0:0:0:0:0:1]:80"],
+        ] {
+            let config = HttpConfig {
+                listen: addresses.into_iter().map(str::to_owned).collect(),
+                ..HttpConfig::default()
+            };
+            assert!(config.validate().is_err());
+        }
+        for host in [
+            "*",
+            "EXAMPLE.com.",
+            "example.com:80",
+            "127.0.0.1",
+            "[::1]:443",
+        ] {
+            let config = HttpConfig {
+                allowed_hosts: vec![host.into()],
+                ..HttpConfig::default()
+            };
+            assert!(config.validate().is_ok(), "{host}");
+        }
+        for host in [
+            "*.example.com",
+            "例子.test",
+            "example.com:0",
+            "example.com/a",
+            "a,b",
+        ] {
+            let config = HttpConfig {
+                allowed_hosts: vec![host.into()],
+                ..HttpConfig::default()
+            };
+            assert!(config.validate().is_err(), "{host}");
+        }
+        assert!(parse("allowed_hosts = []").is_ok());
+    }
+
+    #[test]
+    fn route_paths_methods_and_uniqueness_are_strict() {
+        for path in [
+            "",
+            "relative",
+            "http://a/",
+            "/a b",
+            "/a?b",
+            "/a#b",
+            "/中文",
+            "/a\t",
+            "/a\u{7f}",
+        ] {
+            let route = RouteConfig {
+                path: path.into(),
+                ..RouteConfig::default()
+            };
+            assert!(route.validate().is_err(), "{path:?}");
+        }
+        for method in ["", "get", "Get", "G ET", "GET:", "中文"] {
+            let route = RouteConfig {
+                method: method.into(),
+                ..RouteConfig::default()
+            };
+            assert!(route.validate().is_err(), "{method:?}");
+        }
+        for method in ["GET", "HEAD", "POST", "CUSTOM-123", "M!X"] {
+            let route = RouteConfig {
+                method: method.into(),
+                path: "/a%20b".into(),
+                ..RouteConfig::default()
+            };
+            assert!(route.validate().is_ok());
+        }
+        let mut config = HttpConfig {
+            routes: vec![RouteConfig::default(); 2],
+            ..HttpConfig::default()
+        };
+        assert!(config.validate().unwrap_err().contains("duplicate"));
+        config.routes[1].method = "HEAD".into();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn route_count_and_utf8_body_limits_count_bytes() {
+        let mut config = HttpConfig {
+            routes: (0..1024)
+                .map(|i| RouteConfig {
+                    path: format!("/{i}"),
+                    ..RouteConfig::default()
+                })
+                .collect(),
+            ..HttpConfig::default()
+        };
+        assert!(config.validate().is_ok());
+        config.routes.push(RouteConfig {
+            path: "/overflow".into(),
+            ..RouteConfig::default()
+        });
+        assert!(config.validate().is_err());
+        let mut route = RouteConfig {
+            body: "é".repeat(MAX_RESPONSE_BODY_BYTES / 2),
+            ..RouteConfig::default()
+        };
+        assert_eq!(route.body.len(), MAX_RESPONSE_BODY_BYTES);
+        assert!(route.validate().is_ok());
+        route.body.push('x');
+        assert!(route.validate().is_err());
+    }
+
+    #[test]
+    fn every_response_status_obeys_empty_body_rules() {
+        for status in 0..=700u16 {
+            let mut route = RouteConfig {
+                status,
+                ..RouteConfig::default()
+            };
+            assert_eq!(
+                route.validate().is_ok(),
+                (200..=599).contains(&status),
+                "empty status {status}"
+            );
+            route.body = "body".into();
+            assert_eq!(
+                route.validate().is_ok(),
+                (200..=599).contains(&status) && !matches!(status, 204 | 205 | 304),
+                "body status {status}"
+            );
+        }
+    }
+
+    #[test]
+    fn route_headers_reject_injection_framing_and_hop_by_hop_fields() {
+        for name in [
+            "Content-Length",
+            "TRANSFER-ENCODING",
+            "Connection",
+            "Upgrade",
+            "Trailer",
+            "Keep-Alive",
+            "TE",
+            "Proxy-Connection",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "X-Request-Id",
+            "",
+            "Bad Name",
+            "Bad:",
+        ] {
+            let route = RouteConfig {
+                headers: [(name.into(), "x".into())].into(),
+                ..RouteConfig::default()
+            };
+            assert!(route.validate().is_err(), "{name}");
+        }
+        for value in ["x\r\nInjected: true", "x\n", "x\0", "x\t", "x\u{7f}"] {
+            let route = RouteConfig {
+                headers: [("X-Test".into(), value.into())].into(),
+                ..RouteConfig::default()
+            };
+            assert!(route.validate().is_err(), "{value:?}");
+        }
+        let route = RouteConfig {
+            headers: [
+                ("Content-Type".into(), "text/plain; charset=utf-8".into()),
+                ("X-Unicode".into(), "中文".into()),
+            ]
+            .into(),
+            ..RouteConfig::default()
+        };
+        assert!(route.validate().is_ok());
+        let route = RouteConfig {
+            headers: [
+                ("X-Test".into(), "one".into()),
+                ("x-test".into(), "two".into()),
+            ]
+            .into(),
+            ..RouteConfig::default()
+        };
+        assert!(route.validate().is_err());
+    }
+
+    #[test]
+    fn route_header_count_and_aggregate_serialized_bytes_are_bounded() {
+        let mut route = RouteConfig {
+            headers: (0..59)
+                .map(|index| (format!("X-{index}"), "".into()))
+                .collect(),
+            ..RouteConfig::default()
+        };
+        assert!(route.validate().is_ok());
+        route.headers.insert("X-Overflow".into(), "".into());
+        assert_eq!(route.headers.len(), 60);
+        assert!(route.validate().unwrap_err().contains("5 headers reserved"));
+        route.headers = [("X".into(), "a".repeat(MAX_ROUTE_HEADER_BYTES - 5))].into();
+        assert!(route.validate().is_ok());
+        route.headers.get_mut("X").unwrap().push('a');
+        assert!(route.validate().unwrap_err().contains("512 bytes reserved"));
+    }
+
+    #[test]
+    fn method_length_and_distinct_methods_per_path_reserve_allow_budget() {
+        let mut route = RouteConfig {
+            method: "M".repeat(32),
+            ..RouteConfig::default()
+        };
+        assert!(route.validate().is_ok());
+        route.method.push('M');
+        assert!(route.validate().unwrap_err().contains("at most 32 bytes"));
+        let mut config = HttpConfig {
+            routes: (0..32)
+                .map(|index| RouteConfig {
+                    method: format!("M{index:031}"),
+                    ..RouteConfig::default()
+                })
+                .collect(),
+            ..HttpConfig::default()
+        };
+        assert!(config.validate().is_ok());
+        config.routes.push(RouteConfig {
+            method: "GET".into(),
+            ..RouteConfig::default()
+        });
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("32 distinct methods")
+        );
+        config.routes.last_mut().unwrap().path = "/other".into();
+        assert!(
+            config.validate().is_ok(),
+            "method budgets apply per path, not globally"
+        );
+    }
+}

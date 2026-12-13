@@ -83,6 +83,50 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 - Connection统一Read/Write与地址查询；AcceptedConnection、ConnectedConnection是相同安全I/O能力的兼容别名，通过ConnectionOrigin区分来源，不允许提取/克隆底层socket。
 - 当前Connector尝试由模块tick驱动，不声称已自动接入核心epoll外连事件派发；完整业务协议读写/重试/连接池仍归模块。排空时停止发起新工作，并自行决定现有尝试取消或完成。
 
+## HTTP 模块
+
+目录按版本划分：[共享配置](<src/http/config.rs>)、[通用请求/响应和Handler接口](<src/http/types.rs>)、[路由器](<src/http/router.rs>) 与 [HTTP/1](<src/http/v1/mod.rs>) 分开；[HTTP/2](<src/http/v2/mod.rs>)/[HTTP/3](<src/http/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule在binary中显式注册，默认无监听，不改变原Echo示例。
+
+可直接使用 [HTTP完整配置](<examples/http.toml>)：
+
+```sh
+aeg-maia check -c examples/http.toml
+aeg-maia run -c examples/http.toml
+curl -i http://localhost:8080/health
+```
+
+最小配置如下。注意process.listen是独立Echo模块的兼容监听，HTTP单独使用时设为空，避免抢占同一端口。
+
+```toml
+[process]
+listen = []
+
+[modules.http]
+version = "v1"
+listen = ["127.0.0.1:8080"]
+allowed_hosts = ["localhost", "127.0.0.1", "api.example.com"]
+
+[[modules.http.routes]]
+path = "/health"
+method = "GET"
+status = 200
+body = "ok\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[modules.http.routes]]
+path = "/json"
+body = '{"ok":true}'
+headers = { "Content-Type" = "application/json" }
+```
+
+- listen为数字IP:端口；共享监听由master创建，HTTP仅接收worker侧安全Connection，不自行bind/accept。HTTP连接状态/缓冲和请求ID都是fork后的worker私有数据。
+- allowed_hosts默认["*"]；域名大小写不敏感，可写IPv4、括号IPv6及可选端口。配置未带端口允许请求任意端口；带端口则精确匹配。不做DNS/IDNA或子域通配，拒绝非法authority；不允许的Host返回403。生产部署应显式限制域名。
+- 路由是method+path精确匹配，method最多32个ASCII token字符且同一路径最多32种显式method；path保留百分号编码、不做URL解码/路径正规化，匹配时排除query；未匹配404，方法不符405+Allow。HEAD可显式配置，否则回退GET且不发送body、保留表示Content-Length。body是静态UTF-8文本，可配JSON字符串和Content-Type；没有脚本执行、文件读取或变量插值。
+- 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、分块到达的请求和流水请求。这里的分块到达指TCP分片，不是chunked编码。拒绝重复Host/Content-Length、TE+CL、obs-fold、非法头部、超限头/体等歧义；暂不支持chunked(501)、Expect/100-continue(417)、升级/h2c、TLS、WebSocket、反向代理及HTTP/2/3。
+- max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length/Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
+- 每tick轮转最多64连接，每连接最多4请求/32KiB I/O，部分读写、WouldBlock、EOF均由v1状态机处理；不是把HTTP业务读写隐含接入core epoll。QUIT后空闲keep-alive关闭，在途请求有界完成并关闭，仍受idle和全局drain_timeout约束。SIGHUP后新worker使用新路由，旧worker按旧快照排空。
+- access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。uri保留原query，http_host是请求Host，request_url由实际Host和target组成；无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
+
 ## 日志系统
 
 模块使用进程私有的WorkerContext.logger，不直接操作日志文件，也不需要全局logger。支持trace/debug/info/warn/error五个等级；默认trace/debug丢弃，info/warn/error输出console（**stderr**，不污染CLI标准输出）。
@@ -113,7 +157,7 @@ Logging是显式注册的服务模块，不依赖HTTP/echo等业务模块。所�
 
 配置阶段分两步：先调用所有模块的register_variables注册名字/动态getter，再调用validate_variables校验所有消费者；所以Logging可在业务模块前注册。check和SIGHUP均拒绝未知变量、重名或非法名字，但**不调用getter、不创建日志目录或文件**。check_with_variables保留这次校验得到的同一份不可变快照，master用它准备logger；worker直接继承选中代的注册表和句柄，不重新注册，不通过IPC传函数或请求数据。
 
-业务模块示意（这里只展示变量声明，不是HTTP协议实现）：
+业务模块变量机制示意（这里只展示声明，不是HTTP协议实现；实际HTTP服务直接注册http::HttpModule::new()，不要再同时注册下面的同名示例模块）：
 
 ```rust
 use aeg_maia::{config::Config, module::{Module, WorkerContext}, variables::{RegistryBuilder, Scope}};
@@ -166,7 +210,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
 - register_readonly用于只读变量。Logging注册的元数据都是只读；字段便利接口with_fields、*_with_fields保留，但只是统一变量上下文适配器：名字必须已注册，不能覆盖只读变量；最多64绑定/64单条值，同数组内不允许重复。优先级为显式记录值 > 绑定值 > 动态getter > 已注册缺省“-”。
 - Registry、getter、Scope、请求对象与logger上下文全部为进程私有。换代成功后新worker/master使用新快照，旧worker继续旧快照；失败回滚不修改活跃代。共享区仍只有业务bytes/原子/锁，不存普通Rust容器。
 - 独立Logger::open仅提供Logging内置变量；自定义provider需先构建Registry，再用open_with_variables或LoggingModule::prepare。应用run/check请显式注册LoggingModule。配置沿用顶层[logging]，不使用[modules.logging]。
-- 当前TCP echo仅注册并动态获取listener；没有HTTP模块时，示例HTTP字段会在check时拒绝，不会由Logging伪造或硬编码业务值。
+- 当前binary已显式注册真实HttpModule并声明这六个HTTP变量；TCP echo只提供自己的listener上下文，所以HTTP字段在Echo/生命周期日志仍为-。仅在组装时未注册HttpModule的应用中，这些名字才会被check作为未知变量拒绝；Logging不会伪造业务值。
 
 
 ### 普通日志调用
@@ -277,6 +321,8 @@ Linux测试覆盖socketpair/SCM_RIGHTS与fd清理、epoll/signalfd、fork共享�
 本次peer元数据瘦身验证：Windows Rust 1.97.1，130项库测试 + 5项命令/演示测试 + 4项文档测试通过；格式检查、Windows本机及Linux交叉目标全targets的Clippy -D warnings通过。新增Linux回归检查每worker仅保留自身控制socket，并在补拉、跨代并存和排空后重复检查；同时覆盖peer身份过滤、元数据帧零FD与旧协议拒绝，底层SCM_RIGHTS传输测试保留。Docker Desktop Linux Engine仍返回HTTP 500，因此Linux运行期用例本次仅通过交叉编译检查，未实际执行。
 
 本轮worker直连验证：Windows Rust 1.97.1，134项库测试 + 5项命令测试 + 4项文档测试通过；格式检查、Windows及Linux GNU交叉目标全targets Clippy -D warnings通过。Docker daemon不可用，但已通过Windows交叉构建x86_64-unknown-linux-musl静态程序，并在WSL2 Linux 6.18.33.2实际执行：182项库测试 + 5项命令测试 + 33项多进程集成回归全部通过。独立peer_runtime进程测试及额外5轮重复均通过：确认master处于SIGSTOP后生成新nonce，验证16KiB真实worker往返、超限拒绝、同slot补拉后的陈旧身份拒绝，以及held排空旧代与活动新代双向消息。资源回归同时验证master没有数据邮箱FD、每worker恰有一个独有数据邮箱且仅保留自身控制端；/proc解析支持非UTF-8抽象地址。这里的Linux运行结果是musl/WSL实测，不是GNU/glibc执行或仅交叉编译，也不包含本轮Linux release验证。上面两段描述的是此前轮次的历史验证边界。
+
+最新HTTP模块验证：Windows Rust 1.97.1，220项库测试 + 5项命令/演示测试 + 4项文档测试通过；格式检查、Windows及Linux GNU交叉目标全targets Clippy -D warnings通过。Windows与x86_64-unknown-linux-musl release均构建成功，HTTP示例配置的两个平台release check通过。Docker daemon本轮无可用pipe，但musl静态程序已在WSL2 Linux 6.18.33.2实际执行：268项库测试 + 5项命令测试 + 33项原多进程集成 + 11项新增HTTP集成全部通过，独立peer_runtime真实worker消息场景也通过；HTTP 11项另以4线程并发重复3轮全部通过。HTTP回归包含路由/Host/HEAD/UTF-8/分片与body流水/非法framing及关闭/纯check/访问变量实值/SIGHUP旧请求排空与新路由/非法候选回滚。测试中的程序路径可用AEG_MAIA_TEST_BIN显式覆盖，便于宿主交叉构建后在Linux运行，默认仍使用Cargo给定路径。这里的实际Linux执行基于musl/WSL，不是GNU/glibc运行；前文各段是历史验证边界。
 
 ## 尚未扩展
 

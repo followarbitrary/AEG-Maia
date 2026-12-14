@@ -5,7 +5,7 @@
 ## 1. 三层职责
 
 - **core**：根 [Cargo 清单](<../Cargo.toml>) 只提供 `aeg_maia` library，以及公共 `cli::main(make_registry: fn() -> Result<Registry, String>) -> std::process::ExitCode`；不反向依赖业务 crate，不内置 HTTP/Echo。Logging 是 core 内置服务，不需要注册。
-- **业务 crate**：[HTTP](<../modules/http/Cargo.toml>)（package `maia-module-http`）和 [Echo](<../modules/echo/Cargo.toml>)（package `maia-module-echo`）各自拥有 Cargo 清单、模块元数据和依赖；第三方模块也按相同协议接入。
+- **业务 crate**：[HTTP](<../modules/http/Cargo.toml>)（package `maia-module-http`）和 [Echo](<../modules/echo/Cargo.toml>)（package `maia-module-echo`）各自拥有 Cargo 清单、模块元数据和依赖；第三方模块也按相同协议接入。TLS 是核心通用网络能力，各协议模块在内部封装自己的配置与适配，不注册独立 TLS 业务模块。
 - **前置工具**：[maia-build](<../tools/maia-build/Cargo.toml>) 是独立 crate。先读取显式选择，再在输出目录生成独立 workspace、应用 `Cargo.toml`、`src/main.rs` 和有序 `assembly.toml`，然后才让 Cargo 解析应用依赖图。它不修改根清单，不通过 `build.rs` 事后补业务依赖。
 
 生成的入口按选择顺序调用业务注册函数，再把 registry factory 交给公共 CLI。core 只处理 Registry 和生命周期；新增业务不需要在 core 写特殊分支、业务白名单或 feature 开关。
@@ -28,6 +28,7 @@ manifest = "../modules/echo/module.toml"
 - `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
 - 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
 - [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
+- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP；由运行配置 `[modules.http.tls]` 启用 HTTP 内部 TLS 适配，不需要额外注册组或业务 crate，详见 [TLS 说明](<tls.md>)。
 - 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
 - 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
 

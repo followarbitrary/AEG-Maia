@@ -1,0 +1,731 @@
+#![cfg(target_os = "linux")]
+//! Real TLS + HTTP assembled application; requires openssl, curl, and
+//! AEG_MAIA_TLS_TEST_BIN pointing to the binary built from builds/https.toml.
+use std::ffi::OsStr;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const WAIT: Duration = Duration::from_secs(10);
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+static SUBREAPER: Once = Once::new();
+
+fn binary() -> PathBuf {
+    let path = std::env::var_os("AEG_MAIA_TLS_TEST_BIN")
+        .map(PathBuf::from)
+        .expect("set AEG_MAIA_TLS_TEST_BIN to the absolute builds/https.toml assembled binary");
+    assert!(path.is_absolute(), "AEG_MAIA_TLS_TEST_BIN must be absolute");
+    path
+}
+
+struct TempDirectory(PathBuf);
+impl TempDirectory {
+    fn new() -> Self {
+        loop {
+            let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("aeg-maia-https-{}-{serial}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("create {}: {error}", path.display()),
+            }
+        }
+    }
+}
+impl Drop for TempDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// Every application AND external tool has a bounded lifetime, file-backed
+// output (no full pipe deadlocks), and its own group for panic-safe cleanup.
+struct ManagedChild {
+    child: Child,
+    group: i32,
+    stdout: PathBuf,
+    stderr: PathBuf,
+}
+impl ManagedChild {
+    fn spawn(directory: &Path, name: &str, program: impl AsRef<OsStr>, args: &[&str]) -> Self {
+        SUBREAPER.call_once(|| {
+            // SAFETY: only changes orphan reaping policy for this test process.
+            assert_eq!(
+                unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+                0
+            );
+        });
+        let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let stdout = directory.join(format!("{name}-{serial}.stdout"));
+        let stderr = directory.join(format!("{name}-{serial}.stderr"));
+        let open = |path: &Path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .unwrap()
+        };
+        let child = Command::new(program.as_ref())
+            .args(args)
+            .current_dir(directory)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(open(&stdout)))
+            .stderr(Stdio::from(open(&stderr)))
+            .process_group(0)
+            .spawn()
+            .unwrap_or_else(|error| panic!(
+                "cannot execute {:?}: {error}; HTTPS runtime tests require openssl, curl, and AEG_MAIA_TLS_TEST_BIN (never silently skipped)",
+                program.as_ref()
+            ));
+        Self {
+            group: child.id() as i32,
+            child,
+            stdout,
+            stderr,
+        }
+    }
+    fn stdout(&self) -> String {
+        fs::read_to_string(&self.stdout).unwrap_or_default()
+    }
+    fn logs(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.stdout(),
+            fs::read_to_string(&self.stderr).unwrap_or_default()
+        )
+    }
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "child timeout: {}", self.logs());
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn signal(&self, signal: i32) {
+        // SAFETY: child id belongs to our foreground master.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
+    }
+    fn assert_running(&mut self) {
+        assert!(
+            self.child.try_wait().unwrap().is_none(),
+            "master exited: {}",
+            self.logs()
+        );
+    }
+}
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        // SAFETY: only this child and its descendants occupy this process group.
+        unsafe {
+            libc::kill(-self.group, libc::SIGKILL);
+        }
+        let _ = self.child.wait();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: null status is permitted; WNOHANG keeps cleanup bounded.
+            let result = unsafe { libc::waitpid(-self.group, std::ptr::null_mut(), libc::WNOHANG) };
+            if result < 0 || Instant::now() >= deadline {
+                break;
+            }
+            if result == 0 {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if thread::panicking() {
+            eprintln!("child output:\n{}", self.logs());
+        }
+    }
+}
+
+fn certificates(directory: &Path) {
+    let mut openssl = ManagedChild::spawn(
+        directory,
+        "certificate",
+        "openssl",
+        &[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-sha256",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+        ],
+    );
+    assert!(
+        openssl.wait().success(),
+        "openssl req failed: {}",
+        openssl.logs()
+    );
+    fs::write(directory.join("bad-cert.pem"), "not a PEM certificate\n").unwrap();
+}
+
+fn quoted_path(path: &Path) -> String {
+    toml::Value::String(path.to_str().unwrap().to_owned()).to_string()
+}
+
+fn configuration(directory: &Path, address: SocketAddr, body: &str) -> String {
+    let pid = quoted_path(&directory.join("https.pid"));
+    let certificate = quoted_path(&directory.join("cert.pem"));
+    let key = quoted_path(&directory.join("key.pem"));
+    let body = toml::Value::String(body.to_owned());
+    format!(
+        r#"[process]
+workers = 1
+listen = []
+pid_file = {pid}
+startup_timeout_ms = 3000
+drain_timeout_ms = 2000
+kill_timeout_ms = 1000
+max_draining_generations = 2
+[memory]
+shared_bytes = 4096
+[logging]
+directory = "runtime-logs"
+format = "LOG|{{generation}}|{{role}}|{{message}}|END|uri={{uri}}|status={{http_status}}|TLS|sni={{tls_server_name}}|alpn={{tls_alpn}}|version={{tls_version}}|cipher={{tls_cipher_suite}}|resumed={{tls_resumed}}|ENDTLS"
+[logging.outputs]
+trace = ["null"]
+debug = ["null"]
+info = ["file:events.log"]
+warn = ["file:events.log"]
+error = ["file:events.log"]
+[modules.http]
+version = "v1"
+listen = ["{address}"]
+idle_timeout_ms = 5000
+[modules.http.tls]
+certificate = {certificate}
+private_key = {key}
+handshake_timeout_ms = 500
+server_names = ["localhost"]
+unknown_sni = "reject"
+missing_sni = "reject"
+[modules.http.tls.session]
+enabled = true
+capacity = 256
+lifetime_secs = 86400
+tls13_tickets = 2
+[[modules.http.routes]]
+path = "/health"
+body = {body}
+"#
+    )
+}
+
+struct Runtime {
+    // Field order guarantees all child processes die before temporary files go.
+    master: ManagedChild,
+    directory: TempDirectory,
+    address: SocketAddr,
+}
+impl Runtime {
+    fn start() -> Self {
+        let directory = TempDirectory::new();
+        certificates(&directory.0);
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap();
+        fs::write(
+            directory.0.join("https.toml"),
+            configuration(&directory.0, address, "initial\n"),
+        )
+        .unwrap();
+        drop(reservation);
+        let master = ManagedChild::spawn(
+            &directory.0,
+            "master",
+            binary(),
+            &["run", "-c", "https.toml"],
+        );
+        let mut runtime = Self {
+            master,
+            directory,
+            address,
+        };
+        runtime.wait_log("|master: active generation=1|");
+        runtime
+    }
+    fn events(&self) -> String {
+        fs::read_to_string(self.directory.0.join("runtime-logs/events.log")).unwrap_or_default()
+    }
+    fn wait_log(&mut self, needle: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.master.assert_running();
+            let events = self.events();
+            if events.contains(needle) {
+                return events;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing {needle}: {events}\n{}",
+                self.master.logs()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn health(&mut self, expected: &str) {
+        self.master.assert_running();
+        // Count only successful health records, not malformed-request access logs
+        // or a previous curl's record. Every invocation starts a fresh TLS client.
+        const ACCESS: &str = "|uri=/health|status=200|TLS|";
+        let previous = self
+            .events()
+            .lines()
+            .filter(|line| line.contains(ACCESS))
+            .count();
+        let port = self.address.port();
+        let resolve = format!("localhost:{port}:127.0.0.1");
+        let url = format!("https://localhost:{port}/health");
+        // No -k: both the self-signed CA and SAN hostname MUST validate. Ignore
+        // Content-Length to require EOF, not merely a complete body; two seconds
+        // is less than HTTP idle_timeout_ms, so Connection: close must work.
+        let mut curl = ManagedChild::spawn(
+            &self.directory.0,
+            "curl",
+            "curl",
+            &[
+                "--disable",
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--http1.1",
+                "--noproxy",
+                "*",
+                "--connect-timeout",
+                "2",
+                "--max-time",
+                "2",
+                "--cacert",
+                "cert.pem",
+                "--resolve",
+                &resolve,
+                "--include",
+                "--ignore-content-length",
+                "--header",
+                "Connection: close",
+                &url,
+            ],
+        );
+        assert!(
+            curl.wait().success(),
+            "verified HTTPS request failed: {}\n{}",
+            curl.logs(),
+            self.events()
+        );
+        let response = curl.stdout();
+        let (headers, body) = response
+            .split_once("\r\n\r\n")
+            .expect("HTTP response headers");
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{response:?}");
+        assert!(
+            headers
+                .lines()
+                .any(|line| line.eq_ignore_ascii_case("connection: close")),
+            "{headers}"
+        );
+        assert_eq!(body, expected, "HTTPS response: {response:?}");
+
+        let deadline = Instant::now() + WAIT;
+        loop {
+            self.master.assert_running();
+            let events = self.events();
+            if let Some(access) = events
+                .lines()
+                .filter(|line| line.contains(ACCESS))
+                .nth(previous)
+            {
+                assert!(
+                    access.contains("|TLS|sni=localhost|alpn=http/1.1|"),
+                    "missing negotiated SNI/ALPN: {access}"
+                );
+                assert!(
+                    access.contains("|version=TLSv1.2|") || access.contains("|version=TLSv1.3|"),
+                    "missing negotiated TLS version: {access}"
+                );
+                let cipher = access
+                    .split("|cipher=")
+                    .nth(1)
+                    .unwrap()
+                    .split('|')
+                    .next()
+                    .unwrap();
+                assert!(
+                    cipher.starts_with("0x")
+                        && cipher.len() == 6
+                        && cipher[2..].bytes().all(|byte| byte.is_ascii_hexdigit()),
+                    "missing negotiated cipher suite: {access}"
+                );
+                assert!(
+                    access.contains("|resumed=false|ENDTLS"),
+                    "fresh curl client must not resume a TLS session: {access}"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "missing fresh HTTPS access log: {events}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(1)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        stream
+    }
+    fn reload(&self, text: &str) {
+        fs::write(self.directory.0.join("https.toml"), text).unwrap();
+        self.master.signal(libc::SIGHUP);
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            eprintln!("HTTPS runtime events:\n{}", self.events());
+        }
+    }
+}
+
+fn assert_closed(stream: &mut TcpStream) {
+    let mut byte = [0];
+    match stream.read(&mut byte) {
+        Ok(0) => {}
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+            ) => {}
+        result => panic!("expected peer closure before read timeout, got {result:?}"),
+    }
+}
+
+#[test]
+fn verified_https_close_handshake_timeout_reload_and_graceful_quit() {
+    let mut runtime = Runtime::start();
+    runtime.health("initial\n");
+
+    let port = runtime.address.port();
+    let resolve = format!("unknown.test:{port}:127.0.0.1");
+    let unknown_url = format!("https://unknown.test:{port}/health");
+    // Only this negative probe skips certificate verification: otherwise the
+    // localhost certificate's hostname mismatch could hide a fallback bug.
+    // With fallback enabled this request would get a successful HTTP response.
+    let mut unknown_sni = ManagedChild::spawn(
+        &runtime.directory.0,
+        "unknown-sni",
+        "curl",
+        &[
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--http1.1",
+            "--noproxy",
+            "*",
+            "--connect-timeout",
+            "2",
+            "--max-time",
+            "2",
+            "--insecure",
+            "--resolve",
+            &resolve,
+            &unknown_url,
+        ],
+    );
+    assert_eq!(
+        unknown_sni.wait().code(),
+        Some(35),
+        "unknown SNI must fail the TLS handshake, not certificate verification or HTTP: {}",
+        unknown_sni.logs()
+    );
+    assert!(unknown_sni.stdout().is_empty(), "{}", unknown_sni.logs());
+    runtime.health("initial\n");
+
+    let connect = format!("localhost:{port}");
+    let mut missing_sni = ManagedChild::spawn(
+        &runtime.directory.0,
+        "missing-sni",
+        "openssl",
+        &["s_client", "-noservername", "-connect", &connect, "-brief"],
+    );
+    assert!(
+        !missing_sni.wait().success(),
+        "missing SNI must fail the TLS handshake: {}",
+        missing_sni.logs()
+    );
+    let missing_logs = missing_sni.logs();
+    assert!(
+        !missing_logs.contains("CONNECTION ESTABLISHED")
+            && !missing_logs.contains("Protocol version:"),
+        "missing SNI unexpectedly completed a TLS handshake: {missing_logs}"
+    );
+    runtime.health("initial\n");
+
+    // Plain HTTP must never be dispatched as a successful HTTP request on TLS.
+    let mut plaintext = runtime.connect();
+    plaintext
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut received = Vec::new();
+    loop {
+        let mut buffer = [0; 1024];
+        match plaintext.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => {
+                received.extend_from_slice(&buffer[..count]);
+                assert!(received.len() < 8192, "unbounded plaintext response");
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                break;
+            }
+            Err(error) => panic!("TLS port did not reject plaintext promptly: {error}"),
+        }
+    }
+    assert!(
+        !received.windows(9).any(|bytes| bytes == b"HTTP/1.1 "),
+        "plaintext HTTP response: {received:?}"
+    );
+    assert!(
+        !received.windows(9).any(|bytes| bytes == b"HTTP/1.0 "),
+        "plaintext HTTP response: {received:?}"
+    );
+    drop(plaintext);
+
+    // A blocking, serial handshake loop would spend at least 8 * 500ms here
+    // before accepting curl, exceeding its 2s limit. The async path must serve
+    // a verified request while stalled peers independently reach their timeout.
+    let mut stalled: Vec<_> = (0..8).map(|_| runtime.connect()).collect();
+    runtime.health("initial\n");
+    for stream in &mut stalled {
+        assert_closed(stream);
+    }
+    drop(stalled);
+    runtime.health("initial\n");
+
+    let updated = configuration(&runtime.directory.0, runtime.address, "reloaded\n");
+    runtime.reload(&updated);
+    runtime.wait_log("|master: active generation=2|");
+    runtime.health("reloaded\n");
+
+    let invalid = configuration(
+        &runtime.directory.0,
+        runtime.address,
+        "must-not-be-promoted\n",
+    )
+    .replace(
+        &quoted_path(&runtime.directory.0.join("cert.pem")),
+        &quoted_path(&runtime.directory.0.join("bad-cert.pem")),
+    );
+    runtime.reload(&invalid);
+    let events = runtime.wait_log("master: reload rejected:");
+    assert!(!events.contains("master: active generation=3"), "{events}");
+    assert!(!events.contains("master: spawned generation=3"), "{events}");
+    runtime.health("reloaded\n");
+
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(
+        runtime.master.wait().success(),
+        "{}\n{}",
+        runtime.master.logs(),
+        runtime.events()
+    );
+    assert!(
+        runtime.directory.0.join("https.pid").exists(),
+        "graceful quit must preserve the stable PID lock file"
+    );
+}
+
+#[test]
+fn check_rejects_legacy_tls_configuration_and_invalid_inline_tls() {
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    // A valid check must not bind, log, or create its PID file.
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let valid = configuration(&directory.0, reservation.local_addr().unwrap(), "check\n");
+    let certificate = quoted_path(&directory.0.join("cert.pem"));
+    let key = quoted_path(&directory.0.join("key.pem"));
+    for (name, text, success) in [
+        ("valid", valid.clone(), true),
+        (
+            "legacy-tls-profile",
+            valid.replace("[modules.http]", "[modules.http]\ntls_profile = \"local\""),
+            false,
+        ),
+        (
+            "legacy-tls-module",
+            format!(
+                "{valid}\n[modules.tls]\n[modules.tls.profiles.local]\ncertificate = {certificate}\nprivate_key = {key}\nhandshake_timeout_ms = 500\n"
+            ),
+            false,
+        ),
+        (
+            "missing-certificate-field",
+            valid.replace(&format!("certificate = {certificate}\n"), ""),
+            false,
+        ),
+        (
+            "missing-key-field",
+            valid.replace(&format!("private_key = {key}\n"), ""),
+            false,
+        ),
+        (
+            "unknown-inline-tls-field",
+            valid.replace(
+                "[modules.http.tls]",
+                "[modules.http.tls]\nunknown_field = true",
+            ),
+            false,
+        ),
+        (
+            "missing-certificate",
+            valid.replace(&certificate, &quoted_path(&directory.0.join("missing.pem"))),
+            false,
+        ),
+        (
+            "invalid-certificate",
+            valid.replace(
+                &certificate,
+                &quoted_path(&directory.0.join("bad-cert.pem")),
+            ),
+            false,
+        ),
+        (
+            "missing-key",
+            valid.replace(&key, &quoted_path(&directory.0.join("missing-key.pem"))),
+            false,
+        ),
+        (
+            "unknown-sni-policy",
+            valid.replace("unknown_sni = \"reject\"", "unknown_sni = \"ignore\""),
+            false,
+        ),
+        (
+            "unknown-missing-sni-policy",
+            valid.replace("missing_sni = \"reject\"", "missing_sni = \"ignore\""),
+            false,
+        ),
+        (
+            "invalid-dns-name",
+            valid.replace(
+                "server_names = [\"localhost\"]",
+                "server_names = [\"bad_name.test\"]",
+            ),
+            false,
+        ),
+        (
+            "wildcard-dns-name",
+            valid.replace(
+                "server_names = [\"localhost\"]",
+                "server_names = [\"*.test\"]",
+            ),
+            false,
+        ),
+        (
+            "ip-instead-of-dns-name",
+            valid.replace(
+                "server_names = [\"localhost\"]",
+                "server_names = [\"127.0.0.1\"]",
+            ),
+            false,
+        ),
+        (
+            "duplicate-dns-name",
+            valid.replace(
+                "server_names = [\"localhost\"]",
+                "server_names = [\"localhost\", \"LOCALHOST\"]",
+            ),
+            false,
+        ),
+        (
+            "conflicting-sni-dns-name",
+            format!(
+                "{valid}\n[[modules.http.tls.sni]]\nserver_names = [\"LOCALHOST\"]\ncertificate = {certificate}\nprivate_key = {key}\n"
+            ),
+            false,
+        ),
+        (
+            "zero-session-capacity",
+            valid.replace("capacity = 256", "capacity = 0"),
+            false,
+        ),
+        (
+            "excessive-session-capacity",
+            valid.replace("capacity = 256", "capacity = 65537"),
+            false,
+        ),
+        (
+            "zero-session-lifetime",
+            valid.replace("lifetime_secs = 86400", "lifetime_secs = 0"),
+            false,
+        ),
+        (
+            "excessive-session-lifetime",
+            valid.replace("lifetime_secs = 86400", "lifetime_secs = 604801"),
+            false,
+        ),
+        (
+            "negative-session-tickets",
+            valid.replace("tls13_tickets = 2", "tls13_tickets = -1"),
+            false,
+        ),
+        (
+            "excessive-session-tickets",
+            valid.replace("tls13_tickets = 2", "tls13_tickets = 9"),
+            false,
+        ),
+        (
+            "missing-extra-sni-certificate",
+            format!(
+                "{valid}\n[[modules.http.tls.sni]]\nserver_names = [\"extra.test\"]\ncertificate = {}\nprivate_key = {key}\n",
+                quoted_path(&directory.0.join("missing-sni-cert.pem")),
+            ),
+            false,
+        ),
+    ] {
+        fs::write(directory.0.join("https.toml"), text).unwrap();
+        let mut check =
+            ManagedChild::spawn(&directory.0, name, binary(), &["check", "-c", "https.toml"]);
+        assert_eq!(check.wait().success(), success, "{name}: {}", check.logs());
+        if success {
+            assert_eq!(check.stdout(), "ok\n");
+        }
+        assert!(
+            !directory.0.join("runtime-logs").exists(),
+            "{name} created logs"
+        );
+        assert!(
+            !directory.0.join("https.pid").exists(),
+            "{name} created PID file"
+        );
+    }
+}

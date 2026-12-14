@@ -1,5 +1,6 @@
 //! Pure, bounded HTTP module configuration. No listener is opened here.
 
+use super::tls::HttpTlsConfig;
 use super::types::{MAX_RESPONSE_BODY_BYTES, is_token, parse_authority, valid_header_value};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,6 +33,8 @@ pub enum MatchType {
 pub struct HttpConfig {
     pub version: String,
     pub listen: Vec<String>,
+    /// Inline server TLS configuration; applies to all HTTP listeners when present.
+    pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
     pub max_connections: usize,
@@ -50,6 +53,7 @@ impl Default for HttpConfig {
         Self {
             version: "v1".into(),
             listen: Vec::new(),
+            tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
             max_connections: 1024,
@@ -121,6 +125,9 @@ impl HttpConfig {
         }
         if !(1..=65536).contains(&self.max_connections) {
             return Err("HTTP max_connections must be between 1 and 65536".into());
+        }
+        if let Some(tls) = &self.tls {
+            tls.validate_structure()?;
         }
         if !(128..=65536).contains(&self.max_header_bytes) {
             return Err("HTTP max_header_bytes must be between 128 and 65536".into());
@@ -281,6 +288,7 @@ mod tests {
         for config in [HttpConfig::parse(None).unwrap(), parse("").unwrap()] {
             assert_eq!(config.version, "v1");
             assert!(config.listen.is_empty());
+            assert!(config.tls.is_none());
             assert_eq!(config.allowed_hosts, ["*"]);
             assert!(config.routes.is_empty());
             assert_eq!(config.max_connections, 1024);
@@ -302,6 +310,14 @@ mod tests {
         assert_eq!(route.status, 200);
         assert!(route.body.is_empty());
         assert!(route.headers.is_empty());
+    }
+
+    #[test]
+    fn legacy_tls_profile_is_an_unknown_field() {
+        for value in ["''", "'   '", "1", "true", "[]", "{}"] {
+            let error = parse(&format!("tls_profile = {value}")).unwrap_err();
+            assert!(error.contains("unknown field `tls_profile`"), "{error}");
+        }
     }
 
     #[test]

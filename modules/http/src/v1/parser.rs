@@ -281,6 +281,7 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
     Ok(Some(ParsedHead {
         parsed: ParsedRequest {
             request: Request {
+                tls: None,
                 method: method.to_owned(),
                 uri: uri.to_owned(),
                 version,

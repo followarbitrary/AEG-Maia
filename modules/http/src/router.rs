@@ -167,6 +167,7 @@ mod tests {
 
     fn request(method: &str, uri: &str, host: Option<&str>) -> Request {
         Request {
+            tls: None,
             method: method.into(),
             uri: uri.into(),
             version: Version::Http11,

@@ -1,0 +1,5 @@
+schema_version = 1
+name = "https"
+
+[[modules]]
+manifest = "../modules/http/module.toml"

@@ -1,0 +1,151 @@
+# 核心 SSL/TLS 与业务协议适配
+
+## 分层设计
+
+通用 TLS 属于 core 的 `aeg_maia::net::tls` 和统一 `Connection`，不注册独立 TLS 业务模块。HTTP 在内部封装 `[modules.http.tls]` 配置、证书校验和 HTTP/1.1 ALPN，不拥有 TLS 握手循环。后续 Stream 等模块也应在各自内部实现协议 TLS 适配与配置，直接调用核心接口，而不是共享 HTTP 的 TLS 配置或依赖额外业务模块。
+
+```text
+core socket / readiness reactor
+  -> Connection 的 Plain / TLS I/O 分派
+  -> 业务统一 Read / Write（HTTP / 其他协议）
+
+readiness callback -> 有界握手状态机 -> 完成 / 失败回调
+incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
+```
+
+“替换连接读写函数”通过内部 transport 分派实现：`Connection::start_tls_server` 升级同一连接的 I/O，业务不需要另造 TLS wrapper，也不接触 raw fd。核心加载器默认 ALPN 为空，HTTP 适配层才选择 `http/1.1`。
+
+业务在 worker 接收连接后选择自己的 TLS 配置；升级后继续将原 `Connection` 交给协议解析器：
+
+```rust
+use aeg_maia::net::{Connection, Connector, tls};
+use std::{io, sync::Arc, time::Duration};
+
+fn enable_tls(connection: &mut Connection, connector: &Connector,
+              config: Arc<tls::rustls::ServerConfig>) -> io::Result<()> {
+    connection.start_tls_server(config, Duration::from_secs(10))?;
+    connection.on_tls_handshake(|result| {
+        // 核心脱锁调用；按业务需要处理完成/失败与metadata，不自行poll握手。
+        let _ = result;
+    })?;
+    connector.register_connection(connection)
+}
+```
+
+Linux worker 将连接 reactor 接入主 epoll；真实可读/可写事件驱动握手与密文收发，并按 TLS 状态更新兴趣，避免永久 EPOLLOUT 忙转。周期维护仅处理注册、兴趣和超时，不轮询握手网络 I/O。握手回调脱锁执行且至多一次；没有网络事件时超时也会生效。
+
+TLS `Read` / `Write` 面向明文队列，`flush` 在密文未发完时返回 `WouldBlock`，不由业务反向驱动握手。HTTP tick 仍负责协议解析与请求处理，最终响应和 close_notify 经核心事件驱动冲刷后再关闭。Windows 显式事件派发支持传输单测，不等于支持 Windows master/worker 进程。
+
+QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握手、尚无 HTTP 请求的连接采用取消策略；已有请求继续按原排空规则处理。Drop 取消未交付的握手回调并关闭连接。
+
+## rustls 与 OpenSSL 的选择
+
+当前采用 **rustls 0.23 + ring**，支持 TLS 1.2 / 1.3，无 Tokio、无全局 crypto provider。ring 含本地编译部分，不将整个加密依赖链称为纯 Rust。
+
+| 后端 | 指纹入口 | 本次取舍 |
+| --- | --- | --- |
+| rustls | 在 `read_tls` 的输入边界采集原始 ClientHello，增量重组 TLS record / handshake | 保持现有有界非阻塞模型；不依赖 OpenSSL 安装，作为默认后端 |
+| OpenSSL | 消息回调提供握手消息，但异常或过大消息不保证触发回调 | 同样可做 JA 指纹，但增加 libssl 原生依赖、FFI 和 WANT_READ / WANT_WRITE 适配；需要其特有生态时再考虑 |
+
+参考：[rustls 数据流设计](https://docs.rs/rustls/0.23.49/rustls/#design-overview)、[OpenSSL 消息回调](https://docs.openssl.org/3.5/man3/SSL_CTX_set_msg_callback/)、[JA3 定义](https://github.com/salesforce/ja3#how-it-works)、[JA4 官方规范](https://github.com/FoxIO-LLC/ja4/blob/main/technical_details/JA4.md)。指纹需求本身不要求切换到 OpenSSL。
+
+## JA 系列指纹入口
+
+不能用协商后的版本、cipher、ALPN 反推客户端指纹。核心在交给 rustls 前保存第一条 ClientHello：处理 TCP 切片和跨 TLS record 分片，保留原始 handshake、cipher 与 extension 原序、GREASE、重复项和未知项；算法层再按对应规范过滤、排序和哈希，不在采集阶段转成 map/set。重复扩展可能被 TLS 校验拒绝，不能因此提前丢掉原始观测信息。
+
+采集器限制为 128 KiB，完整后冻结；超限、截断或畸形不得作为正常指纹输入。当前只保存首条 ClientHello，不采集 HelloRetryRequest 后第二条 ClientHello，不解密 ECH 内层。**本轮提供原始数据入口，尚未输出 JA3/JA4 哈希**。JA4S 另需 ServerHello，JA4H 属于 HTTP 请求层，不混入通用 TLS 后端。
+
+## 装配与运行
+
+从仓库根目录执行：
+
+HTTPS 现在只装配 HTTP。旧的 `target/assembled/https` 属于不同模块组合，装配工具会拒绝覆盖；以下使用新的 `target/assembled/http-tls` 输出目录。
+
+```sh
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
+mkdir -p certs
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.pem -out certs/localhost.pem -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
+./target/assembled/http-tls/target/release/aeg-maia check -c examples/https.toml
+./target/assembled/http-tls/target/release/aeg-maia run -c examples/https.toml
+# 另一个终端，验证证书，不使用 -k
+curl --cacert certs/localhost.pem https://localhost:8443/health
+```
+
+示例证书仅供开发；生产使用受信任 CA 签发的证书链（叶证书在前），私钥为未加密 PEM，限制文件权限，不提交真实私钥。Windows 可构建并运行 `check`（程序名 `aeg-maia.exe`），不支持进程运行；需自行准备 OpenSSL。
+
+```toml
+[modules.http]
+listen = ["127.0.0.1:8443"]
+
+[modules.http.tls]
+certificate = "certs/localhost.pem"
+private_key = "certs/localhost-key.pem"
+handshake_timeout_ms = 10000
+```
+
+完整配置见 [HTTPS 示例](<../examples/https.toml>)。相对证书路径和 PID 路径均以启动工作目录为基准，不是 TOML 所在目录。HTTPS 装配只选择 HTTP，与 HTTP-only 的模块选择一致；默认装配中的 HTTP 也具备此能力。
+
+HTTP 配置检查调用核心接口验证 PEM 和密钥匹配，不创建 socket/线程，不保留 master TLS 连接。worker fork 后加载私有配置，通过 `ctx.connector.register_connection` 将升级后的连接注册核心网络服务。缺少证书/私钥字段、错误证书、握手失败均不回退明文。
+
+不配置 `[modules.http.tls]` 时保持明文；配置后同一 HTTP 实例的全部监听使用该 TLS 配置，不支持在一个实例混合明文与 TLS。旧的 `tls_profile` 字段及独立 TLS 模块配置将明确拒绝，不做兼容映射。当前 HTTP 仅声明 HTTP/1.1 ALPN，支持下述精确 SNI 多证书选择；不宣称支持 HTTP/2、HTTP/3、mTLS、TLS 客户端或自动签证。
+
+## Session 策略
+
+核心 `SessionPolicy` / `configure_sessions` 提供协议无关、有界、带单调时钟 TTL 的内存 Session 存储。HTTP 只解析配置并映射该策略，不自行存储会话。默认开启、容量 256、缓存 TTL 86400 秒、每次 TLS 1.3 握手最多签发 2 个 ticket：
+
+```toml
+[modules.http.tls.session]
+enabled = true
+capacity = 256         # 1..=65536
+lifetime_secs = 86400  # 1..=604800；本地缓存 TTL
+tls13_tickets = 2      # 0..=8
+```
+
+`enabled = false` 同时禁用服务器 Session 缓存和新 ticket 签发。`tls13_tickets = 0` 只控制 TLS 1.3 新 ticket 数量，不表示禁用 TLS 1.2 Session。当前使用有状态恢复，显式关闭无状态 ticket 加密器；`lifetime_secs` 是本地缓存保留时间，不修改 rustls 向客户端声明的 ticket lifetime，实际恢复还受协议和客户端限制。
+
+同一 worker 的该 TLS 配置由连接共享，缓存可用于 TLS 1.2 / 1.3 恢复。不同配置实例、worker、reload 代隔离；不默认跨进程共享缓存，不持久化会话，不承诺 reload 后仍能恢复旧 Session。修改证书、SNI 或认证策略时重新加载配置会建立新缓存，避免安全上下文混用。跨 SNI 恢复仍须通过 rustls 的服务名校验；0-RTT 不启用。
+
+容量满时采用 FIFO 淘汰；读取不刷新插入次序或 TTL，替换同一个 key 则重新计时。到期项在访问缓存时清理，不启动额外线程或定时器。
+
+## HTTP SNI 证书选择
+
+配置解析、域名策略和选证书属于 HTTP 内部适配，握手执行仍归核心。顶层证书是 fallback 证书；`server_names` 将明确名称绑定到它，额外名称/证书放在 `sni` 列表：
+
+```toml
+[modules.http.tls]
+certificate = "certs/default.pem"
+private_key = "certs/default-key.pem"
+server_names = ["www.example.test"]
+unknown_sni = "reject"  # fallback（默认）或 reject
+missing_sni = "reject"  # fallback（默认）或 reject；与 unknown 独立
+
+[[modules.http.tls.sni]]
+server_names = ["api.example.test", "api2.example.test"]
+certificate = "certs/api.pem"
+private_key = "certs/api-key.pem"
+```
+
+目前只支持精确 ASCII DNS 名匹配，大小写不敏感；不支持通配符、尾随点、IP、端口或隐式后缀匹配。需要国际化域名时显式提供合法 ASCII A-label，不做自动 IDNA 转换。规范化后重复或冲突名称、缺少名称的 SNI 项会被拒绝；check 会加载验证所有证书/私钥，不只校验默认证书。实际部署仍须确保证书 SAN 覆盖配置名称，客户端执行证书验证。
+
+`unknown_sni = reject` 只接受显式名称映射；空 `server_names` 不代表接受任意名称。`missing_sni` 独立决定无 SNI 客户端能否使用默认证书。未配置新选项时均为 fallback，兼容旧单证书行为。SNI 不是 HTTP Host：证书选择在 HTTP 解析前完成，Host 路由/允许列表仍独立生效。严格拒绝无 SNI 后，直接访问 IP 的客户端通常会失败，应使用域名或 curl `--resolve`。
+
+## TLS 与业务上下文
+
+核心 `TlsHandshakeInfo` 包含验证后的 SNI、协商 ALPN、TLS 版本、cipher suite、是否恢复，以及原始 ClientHello。HTTP 在握手完成后保存一份 `Arc` 快照，通过 `Request.tls` 交给 `Handler`，并在 `AccessLog.tls` 中携带；同连接 keep-alive / pipeline 请求共享快照，明文请求为 `None`，不逐请求深拷贝原始 ClientHello。
+
+HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`。无 TLS/业务上下文时显示 `-`；TLS 版本显示如 `TLSv1.3`，cipher 显示 `0x1301`，恢复状态显示 `true` / `false`。HTTP URL scheme 在构造访问上下文时即使用 HTTPS，不仅在最终日志字符串上替换。
+
+TLS 已完成但 HTTP 解析失败时也产生访问记录，缺少的 host、URI、method 保持空缺，不伪造请求字段。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
+
+证书不自动热监控。替换文件后显式 reload：候选校验失败保留旧代；成功后新 worker 加载新证书，旧连接在旧代排空。检查与 worker 加载之间文件变化仍可能导致新 worker 启动失败，应原子替换文件并保留回退版本。
+
+```sh
+./target/assembled/http-tls/target/release/aeg-maia -s reload -p aeg-maia-https.pid
+./target/assembled/http-tls/target/release/aeg-maia -s stop -p aeg-maia-https.pid
+cargo test --locked --lib net::
+cargo test --locked --manifest-path modules/http/Cargo.toml
+# Linux，另需 openssl / curl
+AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia" cargo test --locked --features runtime-tests --test https_runtime
+```
+
+Windows 传输单测不能替代 Linux epoll / fork / reload / 排空运行期验证。

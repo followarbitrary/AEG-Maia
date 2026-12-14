@@ -1,0 +1,237 @@
+//! Per-request IDs from bounded HTTP header samples, time and fresh OS randomness.
+use ring::digest::{self, SHA256};
+use ring::rand::{SecureRandom, SystemRandom};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const HEADER_SCAN_LIMIT: usize = 1024;
+const HEADER_SAMPLE_BYTES: usize = 256;
+
+/// Inspect at most 1 KiB and stop at the end of the protocol headers. In particular,
+/// neither locating the header boundary nor hashing can scan a large request body.
+pub(crate) fn header_data(input: &[u8]) -> &[u8] {
+    let prefix = &input[..input.len().min(HEADER_SCAN_LIMIT)];
+    let end = prefix
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .map_or(prefix.len(), |position| position + 4);
+    &prefix[..end]
+}
+
+/// Hash a random window (up to 256 bytes) from the first 1 KiB of the request line/
+/// headers together with a timestamp and a fresh 256-bit OS-random value. Bodies
+/// are excluded, even if a caller supplies a full wire request. No counter or
+/// inherited userspace RNG state is used. Identical requests at the same instant
+/// still get independent random inputs on every worker and deployment.
+///
+/// The digest is truncated to 128 bits: collisions are negligibly likely, not
+/// impossible. This opaque correlation ID is not an authentication credential.
+/// Random-source failure returns None; the transport must close without dispatch.
+pub(crate) fn generate(request_data: &[u8]) -> Option<String> {
+    generate_with(request_data, SystemTime::now(), |random| {
+        SystemRandom::new().fill(random).is_ok()
+    })
+}
+
+fn generate_with(
+    request_data: &[u8],
+    now: SystemTime,
+    fill_random: impl FnOnce(&mut [u8; 32]) -> bool,
+) -> Option<String> {
+    let mut random = [0; 32];
+    if !fill_random(&mut random) {
+        return None;
+    }
+    // Encode the sign too, so clocks before the epoch remain valid and distinct.
+    // Clock rollback/coarse resolution is safe: uniqueness relies on fresh entropy.
+    let (before_epoch, timestamp) = match now.duration_since(UNIX_EPOCH) {
+        Ok(duration) => (0, duration),
+        Err(error) => (1, error.duration()),
+    };
+    let mut hash = digest::Context::new(&SHA256);
+    hash.update(b"maia-http-request-id-v2");
+    hash.update(&[before_epoch]);
+    hash.update(&timestamp.as_nanos().to_be_bytes());
+    hash.update(&random);
+    let headers = header_data(request_data);
+    let sample_len = headers.len().min(HEADER_SAMPLE_BYTES);
+    let selector = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
+    let start = selector as usize % (headers.len() - sample_len + 1);
+    let sample = &headers[start..start + sample_len];
+    hash.update(&(sample.len() as u64).to_be_bytes());
+    hash.update(sample);
+    let hash = hash.finish();
+    let mut id = String::with_capacity(32);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for &byte in &hash.as_ref()[..16] {
+        id.push(HEX[(byte >> 4) as usize] as char);
+        id.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Some(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::time::Duration;
+
+    const REQUEST: &[u8] =
+        b"POST /submit?q=one HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\n\r\na\0b";
+
+    fn fixed_id(data: &[u8], now: SystemTime, random: u8) -> String {
+        generate_with(data, now, |bytes| {
+            bytes.fill(random);
+            true
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn identical_requests_at_same_timestamp_use_fresh_randomness() {
+        let mut seen = HashSet::new();
+        for _ in 0..10_000 {
+            let id = generate_with(REQUEST, UNIX_EPOCH, |bytes| {
+                SystemRandom::new().fill(bytes).is_ok()
+            })
+            .unwrap();
+            assert_eq!(id.len(), 32);
+            assert!(
+                id.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+            assert!(seen.insert(id));
+        }
+    }
+
+    #[test]
+    fn request_timestamp_and_randomness_each_affect_id() {
+        let now = UNIX_EPOCH + Duration::new(1234, 5678);
+        let baseline = fixed_id(REQUEST, now, 0xab);
+        // This short request's entire protocol/header section fits the sample.
+        for position in 0..header_data(REQUEST).len() {
+            let mut changed = REQUEST.to_vec();
+            changed[position] ^= 1;
+            assert_ne!(fixed_id(&changed, now, 0xab), baseline);
+        }
+        assert_ne!(
+            // Windows SystemTime has 100 ns granularity; use a portable delta.
+            fixed_id(REQUEST, now + Duration::from_micros(1), 0xab),
+            baseline
+        );
+        assert_ne!(fixed_id(REQUEST, now, 0xcd), baseline);
+        assert_ne!(
+            fixed_id(REQUEST, UNIX_EPOCH - Duration::new(1234, 5678), 0xab),
+            baseline
+        );
+    }
+
+    #[test]
+    fn digest_encoding_matches_the_defined_input_layout() {
+        let mut input = b"maia-http-request-id-v2".to_vec();
+        input.push(0);
+        input.extend_from_slice(&1000u128.to_be_bytes());
+        input.extend_from_slice(&[0xab; 32]);
+        input.extend_from_slice(&(header_data(REQUEST).len() as u64).to_be_bytes());
+        input.extend_from_slice(header_data(REQUEST));
+        let expected = digest::digest(&SHA256, &input).as_ref()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(
+            fixed_id(REQUEST, UNIX_EPOCH + Duration::from_micros(1), 0xab),
+            expected
+        );
+    }
+
+    #[test]
+    fn entropy_failure_never_falls_back_to_timestamp_or_request_only() {
+        assert!(
+            generate_with(REQUEST, UNIX_EPOCH, |bytes| {
+                bytes[..8].fill(0xab); // Even a partially filled buffer must be rejected.
+                false
+            })
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn concurrent_generators_share_no_seed_or_sequence() {
+        let workers = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    (0..1000)
+                        .map(|_| generate(REQUEST).unwrap())
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut seen = HashSet::new();
+        for worker in workers {
+            for id in worker.join().unwrap() {
+                assert!(seen.insert(id));
+            }
+        }
+    }
+
+    #[test]
+    fn bodies_and_pipeline_successors_never_participate() {
+        let headers = b"POST / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 10000000\r\n\r\n";
+        let expected = fixed_id(headers, UNIX_EPOCH, 0xab);
+        let mut input = headers.to_vec();
+        input.extend(vec![0xff; 10_000_000]);
+        input.extend_from_slice(b"GET /next HTTP/1.1\r\nHost: other.test\r\n\r\n");
+        assert_eq!(header_data(&input), headers);
+        assert_eq!(fixed_id(&input, UNIX_EPOCH, 0xab), expected);
+    }
+
+    #[test]
+    fn header_boundary_at_scan_limit_never_includes_body() {
+        for delimiter_start in 1018..1026 {
+            let mut wire = vec![b'a'; delimiter_start];
+            wire.extend_from_slice(b"\r\n\r\nprivate-body");
+            let expected_end = (delimiter_start + 4).min(HEADER_SCAN_LIMIT);
+            assert_eq!(header_data(&wire), &wire[..expected_end]);
+        }
+    }
+
+    #[test]
+    fn long_or_malformed_headers_are_bounded_and_randomly_sampled() {
+        let input = (0..4096)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<_>>();
+        assert_eq!(header_data(&input).len(), HEADER_SCAN_LIMIT);
+        let id = fixed_id(&input, UNIX_EPOCH, 0); // selector zero: first 256 bytes
+        let mut outside_sample = input.clone();
+        outside_sample[HEADER_SAMPLE_BYTES] ^= 1;
+        assert_eq!(fixed_id(&outside_sample, UNIX_EPOCH, 0), id);
+        let mut inside_sample = input.clone();
+        inside_sample[HEADER_SAMPLE_BYTES - 1] ^= 1;
+        assert_ne!(fixed_id(&inside_sample, UNIX_EPOCH, 0), id);
+        let mut beyond_limit = input.clone();
+        beyond_limit[HEADER_SCAN_LIMIT..].fill(0xff);
+        assert_eq!(
+            fixed_id(&beyond_limit, UNIX_EPOCH, 0xab),
+            fixed_id(&input, UNIX_EPOCH, 0xab)
+        );
+        // Same entropy except the sample selector (start=1), verified independently.
+        let sampled = generate_with(&input, UNIX_EPOCH, |bytes| {
+            bytes[3] = 1;
+            true
+        })
+        .unwrap();
+        let mut shifted_input = b"maia-http-request-id-v2".to_vec();
+        shifted_input.push(0);
+        shifted_input.extend_from_slice(&0u128.to_be_bytes());
+        let mut random = [0; 32];
+        random[3] = 1;
+        shifted_input.extend_from_slice(&random);
+        shifted_input.extend_from_slice(&(HEADER_SAMPLE_BYTES as u64).to_be_bytes());
+        shifted_input.extend_from_slice(&input[1..1 + HEADER_SAMPLE_BYTES]);
+        let expected = digest::digest(&SHA256, &shifted_input).as_ref()[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        assert_eq!(sampled, expected);
+        assert!(generate(b"").is_some());
+    }
+}

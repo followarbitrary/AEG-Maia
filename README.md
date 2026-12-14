@@ -25,6 +25,7 @@ Windows 对应程序名为 `aeg-maia.exe`，支持 `check` / `--help`；不支�
 | --- | --- |
 | [default](<builds/default.toml>) | HTTP，然后 Echo（含 `echo` / `echo_secondary` 两实例） |
 | [http-only](<builds/http-only.toml>) | 仅 HTTP |
+| [https](<builds/https.toml>) | 仅 HTTP（通过内部 TLS 适配启用 HTTPS） |
 | [core-only](<builds/core-only.toml>) | `modules = []`，仅 core / 内置 Logging |
 
 工具不默认选择业务模块，也不按名称排序、补依赖模块或由 core 限制业务组合。业务注册组顺序完全来自计划或重复 `--module` 参数；Echo 两实例是一个注册组，编译者不能据此控制组内实例顺序。模块的 Rust 依赖写在自己的 Cargo 清单中，业务依赖不会反向加入 core。**构建计划决定编译进哪些模块；运行配置只配置已有模块，reload 不能增删编译模块。**
@@ -69,7 +70,7 @@ worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
         -> QUIT(移除监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理；已接管连接的业务协议仍由模块处理，演示模块在tick中进行有界非阻塞IO，不声称所有业务连接读写已经自动接入epoll。
+模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理，注册TLS连接的握手/密文收发由核心连接reactor驱动；业务协议解析仍由模块在tick中有界推进，不声称所有业务协议都已事件化。
 
 ### 监听资源归属
 
@@ -170,6 +171,12 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 当前双后端的设计、预算单位与验证方式见[定时器运行时设计](<docs/timer-runtime.md>)。旧版 Wheel / Box LLRB 的方法与历史实测保留在[队列对照](<docs/timer-queues.md>)及[单热点续期对照](<docs/timer-hot-reset.md>)，原始 CSV 不变；它们**不是新生产 RB 或本轮 intrusive 改造的性能数据**，也不替代真实 TCP/HTTP 尾延迟压测。
 
+## 核心 TLS 与 HTTP 内部 HTTPS 适配
+
+core 的统一 `Connection` 基于 rustls 提供 TLS 1.2 / 1.3 服务端能力：升级时切换内部读写分派，握手由网络就绪回调驱动，业务继续使用 `Read` / `Write`。不存在独立 TLS 业务模块；HTTP 在内部通过 `[modules.http.tls]` 封装证书配置与 HTTP/1.1 ALPN，未配置该表仍为明文。后续 Stream 等协议模块同样自行适配核心 TLS 接口，不依赖其他业务模块的 TLS 配置。核心保留原序 ClientHello 的 JA3/JA4 数据入口（尚未生成哈希）。使用 [HTTPS 装配计划](<builds/https.toml>) 与 [HTTPS 配置](<examples/https.toml>)，均只需选择 HTTP；选型、生命周期和边界见 [TLS 设计说明](<docs/tls.md>)。
+
+核心提供显式有界 Session 缓存与 TTL 策略；HTTP 通过 `[modules.http.tls.session]` 配置，worker/代之间默认隔离。HTTP 内部支持精确 DNS SNI 选证书，以及未知/缺失 SNI 的独立 fallback/reject 策略。`Request.tls` 与 `AccessLog.tls` 共享核心握手快照，提供 SNI、ALPN、版本、cipher 和恢复状态，不在每请求复制原始 ClientHello；相关日志变量见 TLS 说明。
+
 ## HTTP 模块
 
 HTTP 是独立 package `maia-module-http`，不是 `aeg_maia::http` 或 core feature。目录按版本划分：[共享配置](<modules/http/src/config.rs>)、[通用请求/响应和Handler接口](<modules/http/src/types.rs>)、[路由器](<modules/http/src/router.rs>) 与 [HTTP/1](<modules/http/src/v1/mod.rs>) 分开；[HTTP/2](<modules/http/src/v2/mod.rs>)/[HTTP/3](<modules/http/src/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule 经所选模块清单的注册入口加入应用，默认无监听。
@@ -233,13 +240,14 @@ body = "matched a numeric item\n"
 - 路径组按 `exact > prefix > regex` 优先级选择；多个 `prefix` 匹配时选择**最长前缀**，不按配置顺序；`regex` 按 `(match_type, path)` **第一次出现的顺序**选择第一个匹配路径组。同一类型、同一 `path` 的多个 method 共享该组，即使配置项不相邻。选定路径组后才查 method / HEAD→GET：命中路径但方法不符直接返回 405 + Allow，**不尝试较短前缀、后续路径组或低优先级类型**；所有路径组都不匹配才返回 404。method 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式 method；HEAD 可显式配置，否则回退 GET，均不发送 body；使用 Content-Length 帧边界时保留表示长度，chunked 响应的 HEAD 规则见下文。
 - body 仍是静态 UTF-8 文本，可配 JSON 字符串和 Content-Type；路径内容与 regex 捕获组均不导出或插入 body，没有脚本执行、文件读取或变量插值。
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；trailers 仅验证，不合并到请求 headers。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
-- 拒绝重复Host/Content-Length、TE+CL（400）、obs-fold、非法头部、超限头/体等歧义；HTTP/1.0 携带 Transfer-Encoding 返回400，未知 Transfer-Encoding 返回501。Expect/100-continue 仍返回417，不发送100中间响应；暂不支持升级/h2c、TLS、WebSocket、反向代理及HTTP/2/3。
+- 拒绝重复Host/Content-Length、TE+CL（400）、obs-fold、非法头部、超限头/体等歧义；HTTP/1.0 携带 Transfer-Encoding 返回400，未知 Transfer-Encoding 返回501。Expect/100-continue 仍返回417，不发送100中间响应；可用内部 TLS 适配启用 HTTPS，暂不支持升级/h2c、WebSocket、反向代理及HTTP/2/3。
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
 - `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。这只是静态响应的传输编码选项，**不是流式业务接口，也不会读取文件**。
 - max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
 - 每tick轮转最多64连接，每连接最多4请求/32KiB I/O，部分读写、WouldBlock、EOF均由v1状态机处理；不是把HTTP业务读写隐含接入core epoll。QUIT后空闲keep-alive关闭，在途请求有界完成并关闭，仍受idle和全局drain_timeout约束。SIGHUP后新worker使用新路由，旧worker按旧快照排空。
   未完成请求缓存解析进度，没有新输入时不重新解析或复制请求头；已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
 - access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。uri保留原query，http_host是请求Host，request_url由实际Host和target组成；无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
+- `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
 
 ## 日志系统
 
@@ -323,7 +331,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
 - register_readonly用于只读变量。Logging注册的元数据都是只读；字段便利接口with_fields、*_with_fields保留，但只是统一变量上下文适配器：名字必须已注册，不能覆盖只读变量；最多64绑定/64单条值，同数组内不允许重复。优先级为显式记录值 > 绑定值 > 动态getter > 已注册缺省“-”。
 - Registry、getter、Scope、请求对象与logger上下文全部为进程私有。换代成功后新worker/master使用新快照，旧worker继续旧快照；失败回滚不修改活跃代。共享区仍只有业务bytes/原子/锁，不存普通Rust容器。
 - 独立 `Logger::open` 仅提供 Logging 内置变量；自定义 provider 需由调用方构建完整变量 Registry，再用 `open_with_variables`。应用 `run` / `check` 自动准备内置日志服务。配置沿用顶层 `[logging]`，不使用 `[modules.logging]`；保留名 `logging` 不能用于业务模块。
-- 只有编入并注册 HTTP 的应用才声明这六个HTTP变量；TCP echo只提供自己的listener上下文，所以HTTP字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
+- 只有编入并注册 HTTP 的应用才声明六个 HTTP 变量及五个 TLS 上下文变量（`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`）；TCP echo只提供自己的listener上下文，所以这些字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
 
 
 ### 普通日志调用

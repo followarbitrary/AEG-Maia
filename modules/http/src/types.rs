@@ -1,6 +1,8 @@
 //! Transport-independent HTTP messages and strict authority validation.
 
+use aeg_maia::net::TlsHandshakeInfo;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 
@@ -18,6 +20,8 @@ pub struct Header {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// Immutable, connection-scoped handshake snapshot; absent on plaintext HTTP.
+    pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub method: String,
     pub uri: String,
     pub version: Version,
@@ -179,6 +183,7 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
 /// Request facts captured by the transport, not inferred or fabricated by logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLog {
+    pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub http_host: Option<String>,
     pub request_id: String,
     pub uri: Option<String>,
@@ -190,10 +195,16 @@ pub struct AccessLog {
 impl AccessLog {
     pub fn from_request(request: &Request, request_id: String, status: u16) -> Self {
         let http_host = request.host().map(str::to_owned);
+        let scheme = if request.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
         let request_url = http_host
             .as_ref()
-            .map(|host| format!("http://{host}{}", request.uri));
+            .map(|host| format!("{scheme}://{host}{}", request.uri));
         Self {
+            tls: request.tls.clone(),
             http_host,
             request_id,
             uri: Some(request.uri.clone()),
@@ -210,6 +221,7 @@ mod tests {
 
     fn request(host: Option<&str>) -> Request {
         Request {
+            tls: None,
             method: "GET".into(),
             uri: "/a%20b?key=value?more".into(),
             version: Version::Http11,

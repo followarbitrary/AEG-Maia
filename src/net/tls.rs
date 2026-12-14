@@ -1,0 +1,387 @@
+//! Protocol-neutral, bounded nonblocking server-side TLS.
+//! No sockets, threads, or process-global crypto provider are created.
+
+pub use rustls;
+pub mod hello;
+pub mod session;
+pub use session::{SessionPolicy, configure_sessions};
+
+use rustls::ServerConnection;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const BUFFER_LIMIT: usize = 64 * 1024;
+const IO_BUDGET: usize = 64 * 1024;
+const IO_ROUNDS: usize = 16;
+const MAX_PEM_BYTES: u64 = 1024 * 1024;
+
+/// Load bounded PEM certificate/key files with an explicit ring provider.
+/// The configuration has no ALPN protocols; protocol modules choose their own.
+/// File handles are closed before return; no global provider is installed.
+pub fn load_server_config(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let certified_key = load_certified_key(cert_path, key_path)?;
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS versions: {e}"))?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
+            certified_key,
+        )));
+    configure_sessions(&mut config, &SessionPolicy::default())?;
+    Ok(Arc::new(config))
+}
+
+/// Load bounded PEM material for a protocol-owned certificate resolver.
+/// Uses the explicit ring provider and verifies certificate/key consistency.
+pub fn load_certified_key(
+    cert_path: &str,
+    key_path: &str,
+) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    let cert_bytes = read_pem(cert_path)?;
+    let key_bytes = read_pem(key_path)?;
+    let mut certificates = Vec::new();
+    for item in rustls_pemfile::read_all(&mut cert_bytes.as_slice()) {
+        match item.map_err(|e| format!("certificate PEM: {e}"))? {
+            rustls_pemfile::Item::X509Certificate(cert) => certificates.push(cert),
+            _ => return Err("certificate PEM must contain only X509 certificates".into()),
+        }
+    }
+    if certificates.is_empty() {
+        return Err("certificate PEM has no certificates".into());
+    }
+    let mut keys = Vec::new();
+    for item in rustls_pemfile::read_all(&mut key_bytes.as_slice()) {
+        let key = match item.map_err(|e| format!("private_key PEM: {e}"))? {
+            rustls_pemfile::Item::Pkcs1Key(key) => key.into(),
+            rustls_pemfile::Item::Pkcs8Key(key) => key.into(),
+            rustls_pemfile::Item::Sec1Key(key) => key.into(),
+            _ => return Err("private_key PEM must contain only a private key".into()),
+        };
+        keys.push(key);
+    }
+    if keys.len() != 1 {
+        return Err("private_key PEM must contain exactly one key".into());
+    }
+    // Explicitly choose ring: no global provider or aws-lc build, and no PQ support.
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let certified_key =
+        rustls::sign::CertifiedKey::from_der(certificates, keys.remove(0), &provider)
+            .map_err(|e| format!("TLS certificate/private_key: {e}"))?;
+    Ok(Arc::new(certified_key))
+}
+
+fn read_pem(path: &str) -> Result<Vec<u8>, String> {
+    let file = File::open(path).map_err(|e| format!("TLS file {path:?}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("TLS file {path:?}: {e}"))?;
+    if bytes.len() as u64 > MAX_PEM_BYTES {
+        return Err(format!("TLS file {path:?} exceeds 1 MiB"));
+    }
+    Ok(bytes)
+}
+
+/// Server-side TLS over a caller-supplied **nonblocking** transport.
+///
+/// `poll_io` is the only network driver. Each call
+/// performs at most 16 rounds and reads/writes at most 64 KiB per direction.
+/// `Read`/`Write` only access rustls plaintext queues; writes during handshake
+/// return `WouldBlock`. The rustls application writer has a 64 KiB buffer limit;
+/// handshake/control records are not covered by that application-data limit.
+/// There is deliberately no public raw-transport accessor or socket-specific API.
+pub struct TlsStream<S: Read + Write> {
+    io: S,
+    connection: ServerConnection,
+    started: Instant,
+    timeout: Duration,
+    transport_eof: bool,
+    peer_closed: bool,
+    local_closed: bool,
+    io_progress: u64,
+    failure: Option<(io::ErrorKind, String)>,
+    capture: hello::ClientHelloCapture,
+}
+
+impl<S: Read + Write> TlsStream<S> {
+    pub fn new(io: S, config: Arc<rustls::ServerConfig>, timeout: Duration) -> io::Result<Self> {
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TLS handshake timeout must be positive",
+            ));
+        }
+        let mut connection = ServerConnection::new(config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        connection.set_buffer_limit(Some(BUFFER_LIMIT));
+        Ok(Self {
+            io,
+            connection,
+            started: Instant::now(),
+            timeout,
+            transport_eof: false,
+            peer_closed: false,
+            local_closed: false,
+            io_progress: 0,
+            failure: None,
+            capture: hello::ClientHelloCapture::new(),
+        })
+    }
+
+    pub fn is_handshaking(&self) -> bool {
+        self.connection.is_handshaking()
+    }
+
+    /// Successful ciphertext bytes read/written, wrapping on overflow.
+    /// Compare snapshots to detect actual wire progress (including handshake traffic).
+    pub fn io_progress(&self) -> u64 {
+        self.io_progress
+    }
+
+    /// Check the sticky error and handshake deadline without any transport I/O.
+    pub fn check_timeout(&mut self) -> io::Result<()> {
+        if let Some((kind, message)) = &self.failure {
+            return Err(io::Error::new(*kind, message.clone()));
+        }
+        if self.is_handshaking() && self.started.elapsed() >= self.timeout {
+            return self.fail(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TLS handshake timed out",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the reactor should watch transport readability.
+    pub fn wants_read(&self) -> bool {
+        self.failure.is_none()
+            && !self.transport_eof
+            && !self.peer_closed
+            && self.connection.wants_read()
+    }
+
+    /// Whether ciphertext is queued for the reactor to write.
+    pub fn wants_write(&self) -> bool {
+        self.failure.is_none() && self.connection.wants_write()
+    }
+
+    pub fn negotiated_alpn(&self) -> Option<&[u8]> {
+        self.connection.alpn_protocol()
+    }
+
+    /// The DNS name parsed and validated by rustls, not raw ClientHello bytes.
+    pub fn server_name(&self) -> Option<&str> {
+        self.connection.server_name()
+    }
+
+    pub fn protocol_version(&self) -> Option<u16> {
+        self.connection.protocol_version().map(u16::from)
+    }
+
+    pub fn cipher_suite(&self) -> Option<u16> {
+        self.connection
+            .negotiated_cipher_suite()
+            .map(|suite| u16::from(suite.suite()))
+    }
+
+    pub fn resumed(&self) -> bool {
+        self.connection.handshake_kind() == Some(rustls::HandshakeKind::Resumed)
+    }
+
+    /// The first raw ClientHello, captured before rustls processes its ciphertext.
+    /// Available even if rustls subsequently rejects the handshake. The capture
+    /// freezes after that first hello; a HelloRetryRequest second hello is ignored.
+    pub fn client_hello(&self) -> Option<&hello::ClientHello> {
+        self.capture.client_hello()
+    }
+
+    // Only the core reactor may inspect its owned transport (e.g. descriptor).
+    pub(crate) fn get_ref(&self) -> &S {
+        &self.io
+    }
+
+    fn fail<T>(&mut self, error: io::Error) -> io::Result<T> {
+        self.failure = Some((error.kind(), error.to_string()));
+        Err(error)
+    }
+
+    /// Low-level reactor driver: advance bounded pending TLS operations.
+    ///
+    /// Call only from core readiness/event callbacks, not business protocol code.
+    /// Lack of readiness is not an error. `Read`, `Write`, `flush`, and timeout
+    /// checks never drive network I/O; `Connection` encapsulates this interface.
+    pub fn poll_io(&mut self) -> io::Result<()> {
+        self.check_timeout()?;
+        let mut read_budget = IO_BUDGET;
+        let mut write_budget = IO_BUDGET;
+        for _ in 0..IO_ROUNDS {
+            let mut progressed = false;
+            if self.connection.wants_write() && write_budget > 0 {
+                let mut writer = LimitedWriter {
+                    io: &mut self.io,
+                    remaining: write_budget,
+                };
+                match self.connection.write_tls(&mut writer) {
+                    Ok(0) => {
+                        return self.fail(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "TLS transport write returned zero",
+                        ));
+                    }
+                    Ok(n) => {
+                        write_budget -= n;
+                        self.io_progress = self.io_progress.wrapping_add(n as u64);
+                        progressed = true;
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return self.fail(e),
+                }
+            }
+            if !self.transport_eof
+                && !self.peer_closed
+                && self.connection.wants_read()
+                && read_budget > 0
+            {
+                let mut reader = ObservedReader {
+                    io: &mut self.io,
+                    capture: &mut self.capture,
+                    remaining: read_budget,
+                };
+                match self.connection.read_tls(&mut reader) {
+                    Ok(n) => {
+                        read_budget -= n;
+                        self.io_progress = self.io_progress.wrapping_add(n as u64);
+                        self.transport_eof = n == 0;
+                        progressed = n > 0 || progressed;
+                        match self.connection.process_new_packets() {
+                            Ok(state) => self.peer_closed = state.peer_has_closed(),
+                            Err(e) => {
+                                return self.fail(io::Error::new(io::ErrorKind::InvalidData, e));
+                            }
+                        }
+                        if self.transport_eof && self.is_handshaking() {
+                            return self.fail(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "TLS transport closed during handshake",
+                            ));
+                        }
+                    }
+                    Err(e)
+                        if e.kind() == io::ErrorKind::WouldBlock
+                            || e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return self.fail(e),
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        self.check_timeout()
+    }
+
+    /// Queue a TLS close-notify. The core reactor must poll to send it.
+    pub fn send_close_notify(&mut self) {
+        if !self.local_closed {
+            self.connection.send_close_notify();
+            self.local_closed = true;
+        }
+    }
+}
+
+impl<S: Read + Write> Read for TlsStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.check_timeout()?;
+        self.connection.reader().read(buf)
+    }
+}
+
+impl<S: Read + Write> Write for TlsStream<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.check_timeout()?;
+        if self.local_closed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "TLS write after close-notify",
+            ));
+        }
+        if self.is_handshaking() {
+            return Err(would_block());
+        }
+        match self.connection.writer().write(buf) {
+            Ok(0) => Err(would_block()),
+            result => result,
+        }
+    }
+
+    /// Inspect pending TLS output only; never read, write, or flush the transport.
+    fn flush(&mut self) -> io::Result<()> {
+        self.check_timeout()?;
+        if self.is_handshaking() || self.connection.wants_write() {
+            return Err(would_block());
+        }
+        Ok(())
+    }
+}
+
+fn would_block() -> io::Error {
+    io::Error::from(io::ErrorKind::WouldBlock)
+}
+
+// Observe each successful transport read before rustls receives those bytes.
+// A capture error prevents the bytes reaching rustls and becomes sticky.
+struct ObservedReader<'a, S> {
+    io: &'a mut S,
+    capture: &'a mut hello::ClientHelloCapture,
+    remaining: usize,
+}
+
+impl<S: Read> Read for ObservedReader<'_, S> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let limit = bytes.len().min(self.remaining);
+        if limit == 0 {
+            return Err(would_block());
+        }
+        let n = self.io.read(&mut bytes[..limit])?;
+        self.remaining -= n;
+        self.capture.feed(&bytes[..n])?;
+        Ok(n)
+    }
+}
+
+struct LimitedWriter<'a, S> {
+    io: &'a mut S,
+    remaining: usize,
+}
+impl<S: Write> Write for LimitedWriter<'_, S> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let limit = bytes.len().min(self.remaining);
+        if limit == 0 {
+            return Err(would_block());
+        }
+        let n = self.io.write(&bytes[..limit])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.io.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests;

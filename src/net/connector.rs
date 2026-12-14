@@ -1,6 +1,6 @@
 //! Outbound TCP establishment. No resolver, executor, threads, or blocking waits.
 
-use super::ConnectedConnection;
+use super::{ConnectedConnection, Connection, reactor::ConnectionReactor};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
@@ -124,12 +124,60 @@ impl ConnectRequest {
 /// ```
 #[derive(Debug, Default)]
 pub struct Connector {
-    _private: (),
+    pub(super) reactor: std::sync::Arc<std::sync::Mutex<ConnectionReactor>>,
 }
 
 impl Connector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach an accepted connection without exposing or cloning its socket.
+    /// Registration is idempotent and may precede an in-place TLS upgrade.
+    pub fn register_connection(&self, connection: &Connection) -> io::Result<()> {
+        self.reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register(connection)
+    }
+
+    /// Maintain handshake deadlines and readiness interests, with no network I/O.
+    pub fn service_connections(&self) -> io::Result<()> {
+        let mut callbacks = Vec::new();
+        let result = self
+            .reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .service(&mut callbacks);
+        for (cancellation, callback, outcome) in callbacks {
+            if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                callback(outcome);
+            }
+        }
+        result
+    }
+
+    /// Dispatch at most 64 genuinely ready connections without blocking.
+    /// Linux workers call this only after the nested epoll becomes readable.
+    /// It is also an explicit portable event-loop entry point for tests.
+    pub fn dispatch_network_events(&self) -> io::Result<usize> {
+        let mut callbacks = Vec::new();
+        let result = self
+            .reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dispatch(&mut callbacks);
+        for (cancellation, callback, outcome) in callbacks {
+            if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                callback(outcome);
+            }
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn reactor_fd(&self) -> io::Result<std::os::fd::RawFd> {
+        self.reactor.lock().unwrap_or_else(|p| p.into_inner()).fd()
     }
 
     /// Initiate one numeric-address connection without waiting for the peer.
@@ -159,6 +207,7 @@ impl Connector {
         Ok(Connecting {
             stream: Some(socket.into()),
             deadline,
+            reactor: self.reactor.clone(),
         })
     }
 }
@@ -172,6 +221,7 @@ impl Connector {
 pub struct Connecting {
     stream: Option<TcpStream>,
     deadline: Instant,
+    pub(super) reactor: std::sync::Arc<std::sync::Mutex<ConnectionReactor>>,
 }
 
 impl Connecting {
@@ -199,9 +249,14 @@ impl Connecting {
         };
         match result {
             Ok(false) => Ok(None),
-            Ok(true) => Ok(Some(ConnectedConnection::connected(
-                self.stream.take().unwrap(),
-            ))),
+            Ok(true) => {
+                let connection = ConnectedConnection::connected(self.stream.take().unwrap());
+                self.reactor
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .register(&connection)?;
+                Ok(Some(connection))
+            }
             Err(error) => {
                 self.stream = None;
                 Err(error)

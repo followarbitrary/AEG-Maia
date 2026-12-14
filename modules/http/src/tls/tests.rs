@@ -1,0 +1,275 @@
+use super::*;
+use crate::{HttpConfig, HttpModule};
+use aeg_maia::config::Config;
+use aeg_maia::module::{Module, Registry};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+mod sni;
+
+struct Fixture {
+    directory: PathBuf,
+    tls: HttpTlsConfig,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let directory = std::env::temp_dir().join(format!(
+            "maia-http-tls-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let generated = rcgen::generate_simple_self_signed(vec![
+            "localhost".into(),
+            "default.example".into(),
+            "other.example".into(),
+            "unknown.example".into(),
+        ])
+        .unwrap();
+        let cert = directory.join("server.pem");
+        let key = directory.join("key.pem");
+        std::fs::write(&cert, generated.cert.pem()).unwrap();
+        std::fs::write(&key, generated.key_pair.serialize_pem()).unwrap();
+        Self {
+            directory,
+            tls: HttpTlsConfig {
+                certificate: cert.to_string_lossy().into_owned(),
+                private_key: key.to_string_lossy().into_owned(),
+                handshake_timeout_ms: 10_000,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn config(&self) -> Config {
+        let mut config = Config::default();
+        config.modules.insert(
+            "http".into(),
+            toml::Value::Table(toml::toml! {
+                listen = ["127.0.0.1:443"]
+                [tls]
+                certificate = (self.tls.certificate.clone())
+                private_key = (self.tls.private_key.clone())
+            }),
+        );
+        config
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+
+fn parse(text: &str) -> Result<HttpConfig, String> {
+    HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
+}
+
+fn http_registry() -> Registry {
+    let mut registry = Registry::new();
+    crate::register(&mut registry).unwrap();
+    registry
+}
+
+#[test]
+fn inline_tls_parse_is_pure_and_defaults_only_the_timeout() {
+    let directory =
+        std::env::temp_dir().join(format!("maia-http-tls-absent-{}", std::process::id()));
+    assert!(!directory.exists());
+    let tls = parse(&format!(
+        "[tls]\ncertificate = {}\nprivate_key = {}",
+        toml::Value::String(directory.join("cert.pem").to_string_lossy().into_owned()),
+        toml::Value::String(directory.join("key.pem").to_string_lossy().into_owned()),
+    ))
+    .unwrap()
+    .tls
+    .unwrap();
+    assert_eq!(tls.handshake_timeout_ms, 10_000);
+    tls.validate_structure().unwrap();
+    assert!(tls.validate().is_err());
+    assert!(!directory.exists());
+    assert!(parse("").unwrap().tls.is_none());
+    for timeout in [1, 300_000] {
+        assert_eq!(
+            parse(&format!(
+                "[tls]\ncertificate='x'\nprivate_key='y'\nhandshake_timeout_ms={timeout}"
+            ))
+            .unwrap()
+            .tls
+            .unwrap()
+            .handshake_timeout_ms,
+            timeout
+        );
+    }
+}
+
+#[test]
+fn inline_tls_fields_are_required_strictly_typed_and_bounded() {
+    for text in [
+        "[tls]",
+        "[tls]\ncertificate='x'",
+        "[tls]\nprivate_key='y'",
+        "tls='profile'",
+        "tls=[]",
+        "tls=true",
+        "[tls]\ncertificate='x'\nprivate_key='y'\nunknown=true",
+        "[tls]\ncertificate='x'\nprivate_key='y'\nalpn=['h2']",
+        "[tls]\ncertificate='x'\nprivate_key='y'\nprofiles={}",
+    ] {
+        assert!(parse(text).is_err(), "accepted {text}");
+    }
+    for field in ["certificate", "private_key"] {
+        for value in ["''", "'   '", "1", "true", "[]", "{}"] {
+            let other = if field == "certificate" {
+                "private_key"
+            } else {
+                "certificate"
+            };
+            let text = format!("[tls]\n{field}={value}\n{other}='x'");
+            assert!(parse(&text).is_err(), "accepted {text}");
+        }
+    }
+    for value in ["0", "300001", "-1", "1.5", "'10000'", "true", "[]", "{}"] {
+        let text = format!("[tls]\ncertificate='x'\nprivate_key='y'\nhandshake_timeout_ms={value}");
+        assert!(parse(&text).is_err(), "accepted {text}");
+    }
+    for field in ["certificate", "private_key"] {
+        for path in ["x".repeat(4097), "x\0y".into()] {
+            let mut tls = HttpTlsConfig {
+                certificate: "x".into(),
+                private_key: "y".into(),
+                handshake_timeout_ms: 10_000,
+                ..Default::default()
+            };
+            if field == "certificate" {
+                tls.certificate = path;
+            } else {
+                tls.private_key = path;
+            }
+            assert!(tls.validate_structure().unwrap_err().contains(field));
+        }
+    }
+    let tls = HttpTlsConfig {
+        certificate: "x".repeat(4096),
+        private_key: "y".repeat(4096),
+        handshake_timeout_ms: 10_000,
+        ..Default::default()
+    };
+    tls.validate_structure().unwrap();
+}
+
+#[test]
+fn http_only_registry_accepts_inline_tls_without_retaining_resources() {
+    let fixture = Fixture::new();
+    let registry = http_registry();
+    let config = fixture.config();
+    let certificate_before = std::fs::read(&fixture.tls.certificate).unwrap();
+    let key_before = std::fs::read(&fixture.tls.private_key).unwrap();
+    registry.validate(&config).unwrap();
+    registry.validate(&config).unwrap();
+    assert_eq!(registry.modules().len(), 1);
+    assert_eq!(registry.modules()[0].name(), "http");
+    assert!(registry.modules()[0].is_drained());
+    assert!(registry.shared_plan(&config).unwrap().is_empty());
+    assert_eq!(registry.listener_plan(&config).unwrap().len(), 1);
+    assert_eq!(
+        std::fs::read(&fixture.tls.certificate).unwrap(),
+        certificate_before
+    );
+    assert_eq!(std::fs::read(&fixture.tls.private_key).unwrap(), key_before);
+    assert_eq!(std::fs::read_dir(&fixture.directory).unwrap().count(), 2);
+    // Validation closes its file handles and does not cache accepted credentials.
+    std::fs::remove_file(&fixture.tls.private_key).unwrap();
+    assert!(registry.validate(&config).is_err());
+}
+
+#[test]
+fn http_only_registry_rejects_the_removed_tls_module_and_profile_field() {
+    let registry = http_registry();
+    let mut config = Config::default();
+    config
+        .modules
+        .insert("tls".into(), toml::Value::Table(Default::default()));
+    let error = registry.validate(&config).unwrap_err();
+    assert!(error.contains("tls"), "{error}");
+    assert!(
+        error.contains("unknown") || error.contains("not registered"),
+        "{error}"
+    );
+    config.modules.clear();
+    config
+        .modules
+        .insert("http".into(), "tls_profile='edge'".parse().unwrap());
+    let error = registry.validate(&config).unwrap_err();
+    assert!(error.contains("unknown field `tls_profile`"), "{error}");
+}
+
+#[test]
+fn load_applies_http11_alpn_without_a_global_crypto_provider() {
+    // Other HTTP client tests may install rustls' default provider. Verify this
+    // invariant in an isolated test process rather than racing that global state.
+    const ISOLATED: &str = "MAIA_HTTP_TLS_PROVIDER_TEST";
+    if std::env::var_os(ISOLATED).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tls::tests::load_applies_http11_alpn_without_a_global_crypto_provider",
+            ])
+            .env(ISOLATED, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    let fixture = Fixture::new();
+    fixture.tls.validate().unwrap();
+    let server = fixture.tls.load().unwrap();
+    assert_eq!(server.alpn_protocols, [b"http/1.1".to_vec()]);
+    assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    let core =
+        aeg_maia::net::tls::load_server_config(&fixture.tls.certificate, &fixture.tls.private_key)
+            .unwrap();
+    assert!(core.alpn_protocols.is_empty());
+}
+
+#[test]
+fn module_validation_rejects_bad_certificate_key_mismatch_and_missing_files() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    let registry = http_registry();
+    let config = fixture.config();
+    let http_value = config.modules.get("http");
+    HttpModule::new().validate(http_value).unwrap();
+    let key = std::fs::read(&fixture.tls.private_key).unwrap();
+    let certificate = std::fs::read(&fixture.tls.certificate).unwrap();
+    for bad_key in [
+        b"not a key".to_vec(),
+        std::fs::read(&other.tls.private_key).unwrap(),
+        certificate.clone(),
+        [key.clone(), key.clone()].concat(),
+        vec![b'x'; 1024 * 1024 + 1],
+    ] {
+        std::fs::write(&fixture.tls.private_key, bad_key).unwrap();
+        assert!(HttpConfig::parse(http_value).is_ok());
+        assert!(HttpModule::new().validate(http_value).is_err());
+        assert!(registry.validate(&config).is_err());
+    }
+    std::fs::write(&fixture.tls.private_key, &key).unwrap();
+    for bad_certificate in [
+        b"not a certificate".to_vec(),
+        b"-----BEGIN CERTIFICATE-----\ninvalid!\n-----END CERTIFICATE-----".to_vec(),
+        key,
+        vec![b'x'; 1024 * 1024 + 1],
+    ] {
+        std::fs::write(&fixture.tls.certificate, bad_certificate).unwrap();
+        assert!(HttpConfig::parse(http_value).is_ok());
+        assert!(HttpModule::new().validate(http_value).is_err());
+        assert!(registry.validate(&config).is_err());
+    }
+    std::fs::remove_file(&fixture.tls.certificate).unwrap();
+    assert!(registry.validate(&config).is_err());
+}

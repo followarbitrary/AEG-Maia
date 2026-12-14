@@ -30,8 +30,11 @@ jobs:
         run: |
           cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $suffix = if ($IsWindows) { ".exe" } else { "" }
           $env:AEG_MAIA_TEST_BIN = Join-Path $PWD "target/assembled/default/target/debug/aeg-maia$suffix"
+          $env:AEG_MAIA_TLS_TEST_BIN = Join-Path $PWD "target/assembled/http-tls/target/debug/aeg-maia$suffix"
           cargo test --locked --features runtime-tests --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --features runtime-tests --all-targets -- -D warnings

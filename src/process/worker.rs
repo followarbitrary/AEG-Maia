@@ -155,6 +155,9 @@ pub(super) fn run(
         }
     }
     let _timers = TimerShutdown(&ctx.timers);
+    // Construct the nested readiness descriptor only in the worker, after fork.
+    const NETWORK_TOKEN: u64 = u64::MAX - 1;
+    poller.add(ctx.connector.reactor_fd()?, NETWORK_TOKEN)?;
     for (started, module) in registry.modules().iter().enumerate() {
         if let Err(error) = module.start(&ctx) {
             module.stop(&ctx);
@@ -247,7 +250,10 @@ pub(super) fn run(
                     }
                 }
             }
-            ready_tokens.retain(|token| *token != PEER_TOKEN);
+            if ready_tokens.contains(&NETWORK_TOKEN) {
+                ctx.connector.dispatch_network_events()?;
+            }
+            ready_tokens.retain(|token| *token != PEER_TOKEN && *token != NETWORK_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
                 acceptor.dispatch(&ready_tokens, &ctx.shared, registry, &ctx, &poller)?;
             }
@@ -260,6 +266,8 @@ pub(super) fn run(
             for module in registry.modules() {
                 module.tick(&ctx)?;
             }
+            // No socket I/O: notice new registrations, writes and handshake timeouts.
+            ctx.connector.service_connections()?;
             if draining && registry.modules().iter().all(|m| m.is_drained()) {
                 return Ok(());
             }

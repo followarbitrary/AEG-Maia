@@ -1221,9 +1221,11 @@ fn slow_body_then_buffered_pipeline_and_half_close_make_progress_across_ticks() 
 #[test]
 fn access_logs_resolve_real_request_variables_and_missing_lifecycle_data() {
     let mut runtime = Runtime::start("access", "root", &["audit.test"]);
+    let mut response_ids = Vec::new();
     for query in ["one", "two"] {
         let response = runtime.exchange(&format!("GET /health?probe={query} HTTP/1.1\r\nHost: audit.test:7777\r\nConnection: close\r\n\r\n"), false);
         assert_eq!(response.status, 200);
+        response_ids.push(response.header("x-request-id").to_owned());
     }
     let logs = runtime.wait_log("|uri=/health?probe=two|");
     let mut ids = Vec::new();
@@ -1244,9 +1246,18 @@ fn access_logs_resolve_real_request_variables_and_missing_lifecycle_data() {
             .split('|')
             .find_map(|field| field.strip_prefix("id="))
             .unwrap();
-        assert!(!id.is_empty() && id != "-", "{line}");
+        assert_eq!(id.len(), 32, "{line}");
+        assert!(
+            id.bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+            "{line}"
+        );
         ids.push(id.to_owned());
     }
+    assert_eq!(
+        ids, response_ids,
+        "logs and response headers must share the ID"
+    );
     assert_ne!(ids[0], ids[1], "request ids must not be cached per worker");
     let lifecycle = logs
         .lines()

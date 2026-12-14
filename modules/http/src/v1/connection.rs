@@ -1,14 +1,14 @@
 //! One bounded HTTP/1.x exchange at a time over a nonblocking core connection.
 //!
-//! A response must finish before another pipelined request is dispatched. In
-//! particular, a slow receiver cannot turn pipelined input into an output queue.
+//! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
 use super::parser::{ParseLimits, RequestParser, max_request_bytes};
 use super::response::{encode_response, encode_response_with_framing};
 use crate::config::HttpConfig;
 use crate::types::{AccessLog, Handler, Header, Response, Version};
-use aeg_maia::net::AcceptedConnection;
+use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 32 * 1024;
@@ -18,20 +18,30 @@ const READ_CHUNK: usize = 8192;
 
 pub(crate) struct TickResult {
     pub alive: bool,
-    /// Requests handled, not a claim that their responses reached the peer.
+    /// HTTP outcomes (including parse failures), not proof of delivery to the peer.
     pub logs: Vec<AccessLog>,
 }
 
 pub(crate) struct Connection {
-    stream: AcceptedConnection,
+    stream: CoreConnection,
     state: State,
+    closing: bool,
+    last_io_progress: u64,
+    was_handshaking: bool,
+    tls_snapshot_taken: bool,
 }
 
 impl Connection {
-    pub(crate) fn new(stream: AcceptedConnection, now: Instant) -> Self {
+    pub(crate) fn new(stream: CoreConnection, now: Instant) -> Self {
+        let last_io_progress = stream.io_progress();
+        let was_handshaking = stream.is_handshaking();
         Self {
             stream,
             state: State::new(now),
+            closing: false,
+            last_io_progress,
+            was_handshaking,
+            tls_snapshot_taken: false,
         }
     }
 
@@ -40,22 +50,64 @@ impl Connection {
         config: &HttpConfig,
         handler: &dyn Handler,
         draining: bool,
-        next_id: &mut dyn FnMut() -> String,
+        next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
     ) -> TickResult {
-        self.state.tick(
-            &mut self.stream,
-            config,
-            handler,
-            draining,
-            next_id,
-            Instant::now(),
-        )
+        let now = Instant::now();
+        let progress = self.stream.io_progress();
+        let handshaking = self.stream.is_handshaking();
+        if progress != self.last_io_progress || (self.was_handshaking && !handshaking) {
+            self.state.last_activity = now;
+        }
+        self.last_io_progress = progress;
+        self.was_handshaking = handshaking;
+        if handshaking {
+            // Timeout/error completion belongs to the core reactor, not HTTP.
+            // Drain may cancel a handshake before any HTTP request was accepted.
+            return TickResult {
+                alive: !draining,
+                logs: Vec::new(),
+            };
+        }
+        if !self.tls_snapshot_taken {
+            // Snapshot only after the reactor finishes the handshake. In particular,
+            // never copy the retained raw ClientHello on every tick or request.
+            self.state.tls = self.stream.tls_info().map(Arc::new);
+            self.tls_snapshot_taken = true;
+        }
+        if self.closing {
+            let alive = now.saturating_duration_since(self.state.last_activity)
+                < Duration::from_millis(config.idle_timeout_ms)
+                && match self.stream.flush() {
+                    Ok(()) => false,
+                    Err(error) => matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ),
+                };
+            return TickResult {
+                alive,
+                logs: Vec::new(),
+            };
+        }
+        let mut result = self
+            .state
+            .tick(&mut self.stream, config, handler, draining, next_id, now);
+        if self.stream.is_tls() && !result.alive && self.state.output.is_empty() {
+            // Retain the connection until the reactor flushes the close alert.
+            self.stream.send_close_notify();
+            self.closing = true;
+            self.state.last_activity = now;
+            result.alive = true;
+        }
+        result
     }
 }
 
 // Keeping the driver separate from the capability permits deterministic partial
 // I/O tests without exposing raw sockets, descriptors, or a second public API.
 struct State {
+    /// Set once by the owning connection after handshake; plaintext stays None.
+    tls: Option<Arc<TlsHandshakeInfo>>,
     input: Vec<u8>,
     parser: RequestParser,
     output: Vec<u8>,
@@ -71,6 +123,7 @@ struct State {
 impl State {
     fn new(now: Instant) -> Self {
         Self {
+            tls: None,
             input: Vec::new(),
             parser: RequestParser::default(),
             output: Vec::new(),
@@ -90,7 +143,7 @@ impl State {
         config: &HttpConfig,
         handler: &dyn Handler,
         draining: bool,
-        next_id: &mut dyn FnMut() -> String,
+        next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
         now: Instant,
     ) -> TickResult {
         let mut logs = Vec::new();
@@ -105,7 +158,7 @@ impl State {
         stream: &mut S,
         config: &HttpConfig,
         handler: &dyn Handler,
-        next_id: &mut dyn FnMut() -> String,
+        next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
         now: Instant,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
@@ -136,6 +189,25 @@ impl State {
                 // still closes after that response when draining begins.
                 self.close_after_write |= self.draining;
                 if self.written == self.output.len() {
+                    // A TLS write only queues plaintext. Do not dispatch the next
+                    // pipeline request or drop the final response until all its
+                    // ciphertext has reached the underlying nonblocking stream.
+                    if attempts_left == 0 {
+                        return true;
+                    }
+                    attempts_left -= 1;
+                    match stream.flush() {
+                        Ok(()) => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            return true;
+                        }
+                        Err(_) => return false,
+                    }
                     self.output.clear();
                     self.written = 0;
                     if self.close_after_write {
@@ -170,17 +242,26 @@ impl State {
                     // Guard the framing boundary even if a future parser has a
                     // regression; malformed clients must not trigger drain panics.
                     if parsed.consumed == 0 || parsed.consumed > self.input.len() {
-                        self.queue_error(500);
+                        if !self.queue_error(500, config.access_log, next_id, logs) {
+                            return false;
+                        }
                         continue;
                     }
+                    // Only bounded protocol/header data, never a body or pipeline successor.
+                    // Obtain entropy before dispatching any business side effects.
+                    let Some(request_id) = next_id(crate::request_id::header_data(
+                        &self.input[..parsed.consumed],
+                    )) else {
+                        return false;
+                    };
                     self.input.drain(..parsed.consumed);
                     // Buffered pipeline is new parser input even without socket
                     // activity; budget yields must not strand it on the next tick.
                     self.parser.reset();
-                    let request = parsed.request;
+                    let mut request = parsed.request;
+                    request.tls = self.tls.clone();
                     let head = request.method == "HEAD";
                     let mut response = handler.handle(&request);
-                    let request_id = next_id();
                     // Exactly one authoritative transport-generated identifier.
                     response
                         .headers
@@ -223,16 +304,19 @@ impl State {
                     }
                 }
                 Err(error) => {
-                    // A valid request line supplies response framing only, not
-                    // a validated request from which to fabricate access events.
-                    self.queue_error(error.status);
+                    // Log the failure without fabricating validated request facts.
+                    if !self.queue_error(error.status, config.access_log, next_id, logs) {
+                        return false;
+                    }
                 }
                 Ok(None) => {
                     if self.eof {
                         if self.input.is_empty() {
                             return false;
                         }
-                        self.queue_error(400);
+                        if !self.queue_error(400, config.access_log, next_id, logs) {
+                            return false;
+                        }
                         continue;
                     }
                     if io_left == 0 || attempts_left == 0 {
@@ -240,7 +324,9 @@ impl State {
                     }
                     let remaining = input_limit.saturating_sub(self.input.len());
                     if remaining == 0 {
-                        self.queue_error(413);
+                        if !self.queue_error(413, config.access_log, next_id, logs) {
+                            return false;
+                        }
                         continue;
                     }
                     let count = remaining.min(io_left).min(scratch.len());
@@ -272,13 +358,37 @@ impl State {
         }
     }
 
-    fn queue_error(&mut self, status: u16) {
+    fn queue_error(
+        &mut self,
+        status: u16,
+        access_log: bool,
+        next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
+        logs: &mut Vec<AccessLog>,
+    ) -> bool {
         let context = self.parser.context();
+        // Sample bounded protocol/header data before clearing malformed input.
+        let Some(request_id) = next_id(crate::request_id::header_data(&self.input)) else {
+            return false;
+        };
         self.input.clear();
         self.parser.reset();
-        self.output = error_response(status, context.version, context.head, None).0;
+        let (output, status) =
+            error_response(status, context.version, context.head, Some(&request_id));
+        self.output = output;
+        if access_log {
+            logs.push(AccessLog {
+                tls: self.tls.clone(),
+                http_host: None,
+                request_id,
+                uri: None,
+                request_url: None,
+                method: None,
+                status,
+            });
+        }
         self.written = 0;
         self.close_after_write = true;
+        true
     }
 }
 
@@ -336,12 +446,16 @@ fn error_response(
 mod tests {
     use super::*;
     use crate::types::Request;
+    use aeg_maia::net::tls::rustls;
+    use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
     use std::collections::VecDeque;
     use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct TestHandler {
         calls: AtomicUsize,
+        seen_tls: std::sync::Mutex<Vec<Option<Arc<TlsHandshakeInfo>>>>,
         body_size: Option<usize>,
         invalid: bool,
     }
@@ -350,6 +464,7 @@ mod tests {
         fn new() -> Self {
             Self {
                 calls: AtomicUsize::new(0),
+                seen_tls: std::sync::Mutex::new(Vec::new()),
                 body_size: None,
                 invalid: false,
             }
@@ -363,6 +478,15 @@ mod tests {
     impl Handler for TestHandler {
         fn handle(&self, request: &Request) -> Response {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            self.seen_tls.lock().unwrap().push(request.tls.clone());
+            let access = AccessLog::from_request(request, "handler-view".into(), 200);
+            if let Some(url) = access.request_url {
+                assert!(url.starts_with(if request.tls.is_some() {
+                    "https://"
+                } else {
+                    "http://"
+                }));
+            }
             Response {
                 status: 200,
                 headers: vec![Header {
@@ -403,6 +527,9 @@ mod tests {
         zero_write: bool,
         fail_read: bool,
         fail_write: bool,
+        block_flush: bool,
+        fail_flush: bool,
+        flush_calls: usize,
     }
 
     impl ScriptedIo {
@@ -422,6 +549,9 @@ mod tests {
                 zero_write: false,
                 fail_read: false,
                 fail_write: false,
+                block_flush: false,
+                fail_flush: false,
+                flush_calls: 0,
             }
         }
     }
@@ -478,7 +608,14 @@ mod tests {
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            self.flush_calls += 1;
+            if self.fail_flush {
+                Err(io::ErrorKind::BrokenPipe.into())
+            } else if self.block_flush {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -495,7 +632,7 @@ mod tests {
             config,
             handler,
             draining,
-            &mut || "transport-id".into(),
+            &mut |_| Some("transport-id".into()),
             now,
         )
     }
@@ -506,6 +643,533 @@ mod tests {
 
     fn text(io: &ScriptedIo) -> String {
         String::from_utf8(io.output.clone()).unwrap()
+    }
+
+    #[test]
+    fn id_input_excludes_fixed_and_chunked_bodies_and_pipeline_successors() {
+        for framing in ["Content-Length: 3", "Transfer-Encoding: chunked"] {
+            let now = Instant::now();
+            let config = HttpConfig::default();
+            let handler = TestHandler::new();
+            let headers =
+                format!("POST /first HTTP/1.1\r\nHost: example.test\r\n{framing}\r\n\r\n")
+                    .into_bytes();
+            let mut input = headers.clone();
+            input.extend_from_slice(if framing.starts_with("Content") {
+                b"a\0b"
+            } else {
+                b"3\r\na\0b\r\n0\r\n\r\n"
+            });
+            let second = request("/second");
+            input.extend_from_slice(&second);
+            let mut io = ScriptedIo::new(&input);
+            let mut state = State::new(now);
+            let mut captured = Vec::new();
+            let result = state.tick(
+                &mut io,
+                &config,
+                &handler,
+                false,
+                &mut |data| {
+                    captured.push(data.to_vec());
+                    crate::request_id::generate(data)
+                },
+                now,
+            );
+            assert!(result.alive);
+            assert_eq!(handler.count(), 2);
+            assert_eq!(captured, [headers, second]);
+        }
+    }
+
+    #[test]
+    fn id_entropy_failure_closes_without_dispatch_response_or_log() {
+        for input in [
+            request("/valid"),
+            b"GET / HTTP/1.1\r\nBroken\r\n\r\nsecret body".to_vec(),
+        ] {
+            let now = Instant::now();
+            let config = HttpConfig::default();
+            let handler = TestHandler::new();
+            let mut io = ScriptedIo::new(&input);
+            let mut state = State::new(now);
+            let mut calls = 0;
+            let mut fail_id = |data: &[u8]| {
+                calls += 1;
+                assert_eq!(data, crate::request_id::header_data(&input));
+                None
+            };
+            let result = state.tick(&mut io, &config, &handler, false, &mut fail_id, now);
+            assert!(!result.alive);
+            assert!(result.logs.is_empty());
+            assert!(io.output.is_empty());
+            assert_eq!(handler.count(), 0);
+            assert!(
+                !state
+                    .tick(&mut io, &config, &handler, false, &mut fail_id, now)
+                    .alive
+            );
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn generated_ids_match_headers_and_logs_for_pipeline_and_parse_error() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let mut input = request("/first");
+        input.extend(request("/second"));
+        input.extend_from_slice(b"GET / HTTP/1.1\r\nBroken\r\n\r\n");
+        let mut io = ScriptedIo::new(&input);
+        let result = state.tick(
+            &mut io,
+            &config,
+            &handler,
+            false,
+            &mut crate::request_id::generate,
+            now,
+        );
+        assert!(!result.alive);
+        assert_eq!(handler.count(), 2);
+        assert_eq!(
+            result.logs.iter().map(|log| log.status).collect::<Vec<_>>(),
+            [200, 200, 400]
+        );
+        let output = text(&io);
+        let response_ids = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("X-Request-Id: "))
+            .collect::<Vec<_>>();
+        let logged_ids = result
+            .logs
+            .iter()
+            .map(|log| log.request_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(response_ids, logged_ids);
+        let unique = logged_ids
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), 3);
+        for id in logged_ids {
+            assert_eq!(id.len(), 32);
+            assert!(
+                id.bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            );
+        }
+    }
+
+    #[test]
+    fn https_loopback_keeps_pipeline_head_chunking_and_final_body() {
+        for head in [false, true] {
+            // Each case exercises a fresh handshake, not the previous case's ticket.
+            let (server_config, client_config) = tls_configs();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut server_socket, client_socket) = core_pair(&listener);
+            let connector = Connector::new();
+            server_socket
+                .start_tls_server(server_config.clone(), Duration::from_secs(5))
+                .unwrap();
+            connector.register_connection(&server_socket).unwrap();
+            client_socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            client_socket
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let client_config = client_config.clone();
+            let client = std::thread::spawn(move || {
+                let session =
+                    rustls::ClientConnection::new(client_config, "localhost".try_into().unwrap())
+                        .unwrap();
+                let mut stream = rustls::StreamOwned::new(session, client_socket);
+                // Keep-alive, chunked response, HEAD, then explicit close.
+                let method = if head { "HEAD" } else { "GET" };
+                stream.write_all(format!("{method} /first HTTP/1.1\r\nHost: localhost\r\n\r\nGET /last HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+                stream.flush().unwrap();
+                assert_eq!(stream.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+                let mut output = Vec::new();
+                let mut scratch = [0; 4096];
+                loop {
+                    match stream.read(&mut scratch) {
+                        Ok(0) => break,
+                        Ok(count) => output.extend_from_slice(&scratch[..count]),
+                        Err(error) => panic!("TLS client read: {error}"),
+                    }
+                }
+                output
+            });
+            let now = Instant::now();
+            let mut connection = Connection::new(server_socket, now);
+            let config = HttpConfig {
+                chunked_response: true,
+                ..HttpConfig::default()
+            };
+            let mut handler = TestHandler::new();
+            handler.body_size = Some(65536);
+            let mut logs = Vec::new();
+            let deadline = now + Duration::from_secs(5);
+            loop {
+                connector.dispatch_network_events().unwrap();
+                let result =
+                    connection.tick(&config, &handler, false, &mut |_| Some("tls-id".into()));
+                logs.extend(result.logs);
+                if !result.alive {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "HTTPS exchange stalled");
+                std::thread::yield_now();
+            }
+            drop(connection);
+            let output = String::from_utf8(client.join().unwrap()).unwrap();
+            assert_eq!(handler.count(), 2);
+            assert_eq!(logs.len(), 2);
+            let seen = handler.seen_tls.lock().unwrap();
+            let tls = seen[0]
+                .as_ref()
+                .expect("TLS context must reach the handler");
+            assert_eq!(tls.server_name.as_deref(), Some("localhost"));
+            assert_eq!(tls.negotiated_alpn.as_deref(), Some(b"http/1.1".as_slice()));
+            assert!(matches!(tls.protocol_version, Some(0x0303 | 0x0304)));
+            assert!(tls.cipher_suite.is_some());
+            assert!(!tls.resumed);
+            assert!(Arc::ptr_eq(tls, seen[1].as_ref().unwrap()));
+            for log in &logs {
+                assert!(Arc::ptr_eq(tls, log.tls.as_ref().unwrap()));
+            }
+            assert_eq!(
+                logs[0].request_url.as_deref(),
+                Some("https://localhost/first")
+            );
+            assert_eq!(output.matches("HTTP/1.1 200").count(), 2);
+            assert_eq!(
+                output
+                    .split(|ch| ch != 'x')
+                    .map(str::len)
+                    .filter(|count| *count >= 32)
+                    .sum::<usize>(),
+                if head { 65536 } else { 131072 }
+            );
+            assert!(output.ends_with("\r\n0\r\n\r\n"));
+            assert!(output.contains("X-Request-Id: tls-id"));
+        }
+    }
+
+    #[test]
+    fn tls_snapshot_survives_body_pipeline_keepalive_and_error_without_plaintext_leak() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let tls = Arc::new(TlsHandshakeInfo {
+            server_name: Some("example.test".into()),
+            negotiated_alpn: Some(b"http/1.1".to_vec()),
+            protocol_version: Some(0x0304),
+            cipher_suite: Some(0x1301),
+            resumed: true,
+            client_hello: None,
+        });
+        let mut state = State::new(now);
+        state.tls = Some(tls.clone());
+        let mut io = ScriptedIo::new(
+            b"POST /body HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhe",
+        );
+        let mut ids = 0;
+        let mut next_id = |_: &[u8]| {
+            ids += 1;
+            Some(format!("id-{ids}"))
+        };
+        let first = state.tick(&mut io, &config, &handler, false, &mut next_id, now);
+        assert!(first.alive && first.logs.is_empty());
+        io.input.extend(b"llo".iter().copied());
+        io.input.extend(request("/pipeline"));
+        let body = state.tick(&mut io, &config, &handler, false, &mut next_id, now);
+        assert!(body.alive);
+        assert_eq!(body.logs.len(), 2);
+        assert!(text(&io).contains("hello"));
+        io.input.extend(request("/keepalive"));
+        let keepalive = state.tick(&mut io, &config, &handler, false, &mut next_id, now);
+        assert_eq!(keepalive.logs.len(), 1);
+        for access in body.logs.iter().chain(&keepalive.logs) {
+            assert!(Arc::ptr_eq(access.tls.as_ref().unwrap(), &tls));
+            assert!(
+                access
+                    .request_url
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("https://")
+            );
+        }
+        for seen in handler.seen_tls.lock().unwrap().iter() {
+            assert!(Arc::ptr_eq(seen.as_ref().unwrap(), &tls));
+        }
+        io.input
+            .extend(b"GET / HTTP/1.1\r\nBroken\r\n\r\n".iter().copied());
+        let error = state.tick(&mut io, &config, &handler, false, &mut next_id, now);
+        assert!(!error.alive);
+        assert_eq!(error.logs.len(), 1);
+        let access = &error.logs[0];
+        assert_eq!(access.status, 400);
+        assert_eq!(access.request_id, "id-4");
+        assert!(Arc::ptr_eq(access.tls.as_ref().unwrap(), &tls));
+        assert!(access.http_host.is_none() && access.uri.is_none() && access.method.is_none());
+        assert!(access.request_url.is_none());
+        assert!(
+            state
+                .tick(&mut io, &config, &handler, false, &mut next_id, now)
+                .logs
+                .is_empty()
+        );
+        assert_eq!(ids, 4);
+
+        let mut plaintext = State::new(now);
+        let mut plain_io = ScriptedIo::new(&request("/plain"));
+        let plain_handler = TestHandler::new();
+        let plain = tick(
+            &mut plaintext,
+            &mut plain_io,
+            &config,
+            &plain_handler,
+            false,
+            now,
+        );
+        assert_eq!(plain.logs.len(), 1);
+        assert!(plain.logs[0].tls.is_none());
+        assert_eq!(
+            plain.logs[0].request_url.as_deref(),
+            Some("http://example.test/plain")
+        );
+        assert!(plain_handler.seen_tls.lock().unwrap()[0].is_none());
+    }
+
+    // Tests use the TLS crate's sole enabled crypto provider (ring).
+    #[allow(deprecated)]
+    fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+        let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = generated.cert.der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der());
+        let mut server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.into())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut client = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        client.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        (Arc::new(server), Arc::new(client))
+    }
+
+    // A core-owned outbound capability can run server TLS too; raw sockets never
+    // enter the HTTP adapter. Only the peer side is a standard-library socket.
+    fn core_pair(listener: &TcpListener) -> (CoreConnection, TcpStream) {
+        let connector = Connector::new();
+        let mut pending = connector
+            .connect(ConnectRequest::new(
+                listener.local_addr().unwrap().to_string().parse().unwrap(),
+                ConnectOptions::default(),
+            ))
+            .unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(connection) = pending.poll().unwrap() {
+                return (connection, peer);
+            }
+            assert!(Instant::now() < deadline, "core connect stalled");
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn tls_handshake_pending_errors_timeout_and_drain_never_dispatch_http() {
+        let (server, _) = tls_configs();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        for mode in ["drain", "invalid", "expired"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (mut stream, mut peer) = core_pair(&listener);
+            let connector = Connector::new();
+            let timeout = if mode == "expired" {
+                Duration::from_nanos(1)
+            } else {
+                Duration::from_secs(5)
+            };
+            stream.start_tls_server(server.clone(), timeout).unwrap();
+            connector.register_connection(&stream).unwrap();
+            let mut connection = Connection::new(stream, Instant::now());
+            if mode != "expired" {
+                for _ in 0..3 {
+                    let result =
+                        connection.tick(&config, &handler, false, &mut |_| Some("unused".into()));
+                    assert!(result.alive && result.logs.is_empty());
+                }
+                assert_eq!(
+                    connection.stream.io_progress(),
+                    0,
+                    "HTTP tick must not drive TLS I/O"
+                );
+            }
+            if mode == "invalid" {
+                peer.write_all(&request("/plaintext")).unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                connector.dispatch_network_events().unwrap();
+                let result = connection.tick(&config, &handler, mode == "drain", &mut |_| {
+                    Some("unused".into())
+                });
+                assert!(result.logs.is_empty());
+                if !result.alive {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "failed TLS connection retained");
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(handler.count(), 0);
+    }
+
+    #[test]
+    fn tls_reactor_progress_refreshes_idle_and_close_waits_for_events() {
+        let (server, client_config) = tls_configs();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (mut stream, mut peer) = core_pair(&listener);
+        peer.set_nonblocking(true).unwrap();
+        let connector = Connector::new();
+        stream
+            .start_tls_server(server, Duration::from_secs(5))
+            .unwrap();
+        connector.register_connection(&stream).unwrap();
+        let mut connection = Connection::new(stream, Instant::now());
+        let mut client =
+            rustls::ClientConnection::new(client_config, "localhost".try_into().unwrap()).unwrap();
+        let drive_client = |client: &mut rustls::ClientConnection, peer: &mut TcpStream| {
+            if client.wants_write() {
+                match client.write_tls(peer) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("client write: {error}"),
+                }
+            }
+            match client.read_tls(peer) {
+                Ok(_) => {
+                    client.process_new_packets().unwrap();
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("client read: {error}"),
+            }
+        };
+        let config = HttpConfig {
+            keep_alive: false,
+            idle_timeout_ms: 100,
+            ..HttpConfig::default()
+        };
+        let handler = TestHandler::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while connection.stream.is_handshaking() || client.is_handshaking() {
+            drive_client(&mut client, &mut peer);
+            connector.dispatch_network_events().unwrap();
+            assert!(
+                connection
+                    .tick(&config, &handler, false, &mut |_| Some("id".into()))
+                    .alive
+            );
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        client.writer().write_all(&request("/progress")).unwrap();
+        drive_client(&mut client, &mut peer);
+        connection.state.last_activity = Instant::now() - Duration::from_secs(1);
+        // Only readiness-driven wire progress may rescue this expired timestamp.
+        loop {
+            connector.dispatch_network_events().unwrap();
+            if connection.stream.io_progress() != connection.last_io_progress {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(
+            connection
+                .tick(&config, &handler, false, &mut |_| Some("id".into()))
+                .alive
+        );
+        assert!(connection.state.last_activity.elapsed() < Duration::from_millis(100));
+        while !connection.closing {
+            drive_client(&mut client, &mut peer);
+            connector.dispatch_network_events().unwrap();
+            assert!(
+                connection
+                    .tick(&config, &handler, false, &mut |_| Some("id".into()))
+                    .alive
+            );
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let progress = connection.stream.io_progress();
+        assert!(
+            connection
+                .tick(&config, &handler, true, &mut |_| Some("id".into()))
+                .alive
+        );
+        assert_eq!(
+            connection.stream.io_progress(),
+            progress,
+            "HTTP close flush must not perform network I/O"
+        );
+        connection.state.last_activity = Instant::now() - Duration::from_secs(1);
+        assert!(
+            !connection
+                .tick(&config, &handler, true, &mut |_| Some("id".into()))
+                .alive
+        );
+        assert_eq!(handler.count(), 1);
+    }
+
+    #[test]
+    fn final_response_and_drain_wait_for_flush_not_just_plaintext_write() {
+        let now = Instant::now();
+        for draining in [false, true] {
+            let config = HttpConfig {
+                keep_alive: false,
+                ..HttpConfig::default()
+            };
+            let handler = TestHandler::new();
+            let mut state = State::new(now);
+            let mut io = ScriptedIo::new(&request("/final"));
+            io.block_flush = true;
+            assert!(tick(&mut state, &mut io, &config, &handler, draining, now).alive);
+            assert_eq!(state.written, state.output.len());
+            for _ in 0..3 {
+                assert!(tick(&mut state, &mut io, &config, &handler, draining, now).alive);
+            }
+            assert_eq!(handler.count(), 1);
+            io.block_flush = false;
+            assert!(!tick(&mut state, &mut io, &config, &handler, draining, now).alive);
+            assert!(text(&io).ends_with("/final"));
+        }
+    }
+
+    #[test]
+    fn pending_flush_blocks_pipeline_and_flush_failure_is_connection_local() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&[request("/first"), request("/next")].concat());
+        io.block_flush = true;
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert_eq!(handler.count(), 1);
+        io.block_flush = false;
+        io.fail_flush = true;
+        assert!(!tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert_eq!(handler.count(), 1);
+        assert!(!text(&io).contains("/next"));
     }
 
     #[test]
@@ -576,7 +1240,11 @@ mod tests {
                         format!("{method} / HTTP/{version}\r\nHost: example.test\r\n{headers}\r\n");
                     let mut io = ScriptedIo::new(wire.as_bytes());
                     let result = tick(&mut state, &mut io, &config, &handler, false, now);
-                    assert!(!result.alive && result.logs.is_empty());
+                    assert!(!result.alive);
+                    assert_eq!(result.logs.len(), 1);
+                    assert_eq!(result.logs[0].status, *status);
+                    assert!(result.logs[0].uri.is_none());
+                    assert!(result.logs[0].tls.is_none());
                     assert_eq!(handler.count(), 0);
                     let output = text(&io);
                     assert!(
@@ -608,7 +1276,9 @@ mod tests {
         let passes = state.parser.parse_passes;
         io.eof = true;
         let result = tick(&mut state, &mut io, &config, &handler, true, now);
-        assert!(!result.alive && result.logs.is_empty());
+        assert!(!result.alive);
+        assert_eq!(result.logs.len(), 1);
+        assert_eq!(result.logs[0].status, 400);
         assert_eq!(
             state.parser.parse_passes, passes,
             "EOF is not new request bytes"
@@ -629,7 +1299,8 @@ mod tests {
         );
         let result = tick(&mut state, &mut io, &config, &handler, false, now);
         assert!(!result.alive);
-        assert_eq!(result.logs.len(), 1);
+        assert_eq!(result.logs.len(), 2);
+        assert_eq!(result.logs[1].status, 400);
         assert_eq!(handler.count(), 1);
         assert!(text(&io).contains("HTTP/1.0 400 "));
         assert!(text(&io).ends_with("\r\n\r\nBad request\n"));
@@ -785,7 +1456,11 @@ mod tests {
             let mut state = State::new(now);
             let mut io = ScriptedIo::new(input);
             let result = tick(&mut state, &mut io, &config, &handler, false, now);
-            assert!(!result.alive && result.logs.is_empty());
+            assert!(!result.alive);
+            assert_eq!(result.logs.len(), 1);
+            let access = &result.logs[0];
+            assert!(access.http_host.is_none() && access.uri.is_none() && access.method.is_none());
+            assert!(access.request_url.is_none() && access.tls.is_none());
             assert_eq!(handler.count(), 0);
             assert!(text(&io).starts_with("HTTP/1.1 "));
             assert!(text(&io).to_ascii_lowercase().contains("connection: close"));
@@ -1274,7 +1949,7 @@ mod tests {
                         &config,
                         &handler,
                         false,
-                        &mut || "loopback-id".into(),
+                        &mut |_| Some("loopback-id".into()),
                         Instant::now(),
                     );
                     if !result.alive {
@@ -1328,7 +2003,7 @@ mod tests {
                 &config,
                 &handler,
                 false,
-                &mut || "loopback-id".into(),
+                &mut |_| Some("loopback-id".into()),
                 Instant::now(),
             );
             assert!(result.alive && result.logs.is_empty());
@@ -1351,7 +2026,7 @@ mod tests {
                     &config,
                     &handler,
                     false,
-                    &mut || "loopback-id".into(),
+                    &mut |_| Some("loopback-id".into()),
                     Instant::now(),
                 );
                 logs.extend(result.logs);

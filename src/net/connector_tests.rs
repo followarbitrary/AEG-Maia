@@ -107,10 +107,11 @@ fn options_validate_timeout_and_requests_keep_metadata() {
     let request = ConnectRequest::new(endpoint, options);
     assert_eq!(request.endpoint(), endpoint);
     assert_eq!(request.options(), options);
-    // Configuration-only construction owns no sockets or state.
-    assert_eq!(std::mem::size_of::<Connector>(), 0);
-    let _ = Connector::new();
-    let _ = Connector::default();
+    // Configuration-only construction is lazy: no descriptors or registrations.
+    let connector = Connector::new();
+    assert!(connector.reactor.lock().unwrap().is_empty());
+    let connector = Connector::default();
+    assert!(connector.reactor.lock().unwrap().is_empty());
 }
 
 fn loopback_roundtrip(listener: TcpListener) {
@@ -129,7 +130,7 @@ fn loopback_roundtrip(listener: TcpListener) {
     assert_eq!(connection.peer_addr().unwrap(), address);
     assert_eq!(connection.local_addr().unwrap(), peer.peer_addr().unwrap());
     assert_eq!(connection.peer_addr().unwrap(), peer.local_addr().unwrap());
-    assert!(connection.stream.nodelay().unwrap());
+    assert!(connection.lock().socket().unwrap().nodelay().unwrap());
     let mut byte = [0; 1];
     assert_eq!(
         connection.read(&mut byte).unwrap_err().kind(),
@@ -252,6 +253,7 @@ fn zero_so_error_on_unconnected_socket_is_not_success() {
     let mut attempt = Connecting {
         stream: Some(stream),
         deadline: Instant::now() + Duration::from_secs(5),
+        reactor: Default::default(),
     };
     for _ in 0..3 {
         assert!(!matches!(attempt.poll(), Ok(Some(_))));

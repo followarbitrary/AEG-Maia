@@ -1,0 +1,327 @@
+use super::*;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::{
+    net::TcpListener,
+    time::{Duration, Instant},
+};
+
+#[allow(deprecated)]
+fn config() -> (
+    Arc<tls::rustls::ServerConfig>,
+    tls::rustls::ClientConnection,
+) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let provider = Arc::new(tls::rustls::crypto::ring::default_provider());
+    let mut server = tls::rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            tls::rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()).into(),
+        )
+        .unwrap();
+    server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let mut roots = tls::rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut client = tls::rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client.alpn_protocols = server.alpn_protocols.clone();
+    (
+        Arc::new(server),
+        tls::rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
+            .unwrap(),
+    )
+}
+fn pair() -> (Connection, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    stream.set_nonblocking(true).unwrap();
+    peer.set_nonblocking(true).unwrap();
+    (Connection::new(stream), peer)
+}
+fn client_io(client: &mut tls::rustls::ClientConnection, peer: &mut TcpStream) {
+    if client.wants_write() {
+        match client.write_tls(peer) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    match client.read_tls(peer) {
+        Ok(_) => {
+            client.process_new_packets().unwrap();
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[test]
+#[allow(deprecated)]
+fn real_readiness_drives_handshake_transparent_io_and_disarms_writes() {
+    let connector = Arc::new(Connector::new());
+    let (mut connection, mut peer) = pair();
+    let (server, mut client) = config();
+    connection
+        .start_tls_server(server, Duration::from_secs(5))
+        .unwrap();
+    connector.register_connection(&connection).unwrap();
+    connector.register_connection(&connection).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = count.clone();
+    let reentrant = connector.clone();
+    let weak = Arc::downgrade(&connection.state);
+    connection
+        .on_tls_handshake(move |result| {
+            let info = result.unwrap();
+            assert_eq!(
+                info.negotiated_alpn.as_deref(),
+                Some(b"http/1.1".as_slice())
+            );
+            assert!(info.client_hello.is_some());
+            assert!(
+                weak.upgrade().unwrap().try_lock().is_ok(),
+                "callback holds connection lock"
+            );
+            reentrant.service_connections().unwrap();
+            observed.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    for _ in 0..3 {
+        connector.dispatch_network_events().unwrap();
+    }
+    assert_eq!(connection.io_progress(), 0);
+    // Even when bytes are ready, maintenance and application operations cannot drive TLS.
+    client.write_tls(&mut peer).unwrap();
+    connector.service_connections().unwrap();
+    assert!(connection.read(&mut [0]).is_err());
+    assert!(connection.flush().is_err());
+    assert_eq!(connection.io_progress(), 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connection.is_handshaking() || client.is_handshaking() {
+        connector.dispatch_network_events().unwrap();
+        client_io(&mut client, &mut peer);
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    for _ in 0..3 {
+        connector.dispatch_network_events().unwrap();
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    connection.write_all(b"response").unwrap();
+    assert!(connection.wants_write());
+    assert_eq!(
+        connection.flush().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let mut received = Vec::new();
+    while received.len() < 8 {
+        connector.dispatch_network_events().unwrap();
+        client_io(&mut client, &mut peer);
+        let mut bytes = [0; 8];
+        match client.reader().read(&mut bytes) {
+            Ok(n) => received.extend_from_slice(&bytes[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("{e}"),
+        }
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(received, b"response");
+    assert!(!connection.wants_write());
+    connection.flush().unwrap();
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().write_interests_disabled());
+    for _ in 0..3 {
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    }
+}
+
+#[test]
+fn deadline_without_readiness_reports_once_and_drop_cancels_queued_callback() {
+    let connector = Arc::new(Connector::new());
+    let (server, _) = config();
+    let (mut first, mut peer1) = pair();
+    let (mut second, _peer2) = pair();
+    first
+        .start_tls_server(server.clone(), Duration::from_nanos(1))
+        .unwrap();
+    second
+        .start_tls_server(server, Duration::from_nanos(1))
+        .unwrap();
+    connector.register_connection(&first).unwrap();
+    connector.register_connection(&second).unwrap();
+    let second = Arc::new(Mutex::new(Some(second)));
+    let second_drop = second.clone();
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let calls = first_calls.clone();
+    first
+        .on_tls_handshake(move |result| {
+            assert_eq!(result.unwrap_err().kind, io::ErrorKind::TimedOut);
+            calls.fetch_add(1, Ordering::Relaxed);
+            drop(second_drop.lock().unwrap().take());
+        })
+        .unwrap();
+    second
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .on_tls_handshake(|_| panic!("dropped queued callback ran"))
+        .unwrap();
+    connector.service_connections().unwrap();
+    connector.service_connections().unwrap();
+    assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+    assert!(!first.is_handshaking());
+    assert_eq!(first.io_progress(), 0);
+    assert_eq!(
+        first.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    assert_eq!(
+        peer1.read(&mut [0]).unwrap(),
+        0,
+        "failed transport must close its peer"
+    );
+}
+
+#[test]
+fn drop_cancels_pending_and_callback_captures_destruct_outside_locks() {
+    struct Reenter(Arc<Connector>);
+    impl Drop for Reenter {
+        fn drop(&mut self) {
+            self.0.service_connections().unwrap();
+        }
+    }
+    let connector = Arc::new(Connector::new());
+    let (server, _) = config();
+    let (mut connection, _peer) = pair();
+    connection
+        .start_tls_server(server, Duration::from_secs(10))
+        .unwrap();
+    connector.register_connection(&connection).unwrap();
+    let weak = Arc::downgrade(&connection.state);
+    let probe = Reenter(connector.clone());
+    connection
+        .on_tls_handshake(move |_| {
+            drop(probe);
+            panic!("cancelled callback ran");
+        })
+        .unwrap();
+    drop(connection);
+    assert!(weak.upgrade().is_none());
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
+fn dropped_registration_tokens_never_alias_new_connections() {
+    let connector = Connector::new();
+    let (server, _) = config();
+    for _ in 0..128 {
+        let (mut connection, _peer) = pair();
+        connection
+            .start_tls_server(server.clone(), Duration::from_secs(10))
+            .unwrap();
+        connector.register_connection(&connection).unwrap();
+        connector.service_connections().unwrap();
+        drop(connection);
+    }
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+    let (mut live, _peer) = pair();
+    live.start_tls_server(server, Duration::from_secs(10))
+        .unwrap();
+    connector.register_connection(&live).unwrap();
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert_eq!(live.io_progress(), 0);
+}
+
+#[test]
+fn bounded_dispatch_resumes_all_ready_connections_and_nested_epoll_stays_ready() {
+    let connector = Connector::new();
+    let (server, mut client) = config();
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    let mut connections = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..130 {
+        let (mut connection, mut peer) = pair();
+        connection
+            .start_tls_server(server.clone(), Duration::from_secs(10))
+            .unwrap();
+        connector.register_connection(&connection).unwrap();
+        peer.write_all(&hello).unwrap();
+        connections.push(connection);
+        peers.push(peer);
+    }
+    connector.service_connections().unwrap();
+    #[cfg(target_os = "linux")]
+    let mut outer = {
+        let poller = crate::platform::Poller::new().unwrap();
+        poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+        poller
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connections
+        .iter()
+        .any(|connection| connection.io_progress() == 0)
+    {
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            outer.wait(100).unwrap(),
+            vec![42],
+            "nested LT epoll lost ready work after a bounded dispatch"
+        );
+        let dispatched = connector.dispatch_network_events().unwrap();
+        assert!(dispatched <= 64);
+        assert!(Instant::now() < deadline, "ready connections starved");
+    }
+    assert!(
+        connections
+            .iter()
+            .all(|connection| connection.client_hello().is_some())
+    );
+}
+
+#[test]
+fn failed_handshake_keeps_captured_client_hello_and_notifies_once() {
+    let connector = Connector::new();
+    let (server, mut client) = config();
+    let (mut connection, mut peer) = pair();
+    connection
+        .start_tls_server(server, Duration::from_secs(5))
+        .unwrap();
+    connector.register_connection(&connection).unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let observed = count.clone();
+    connection
+        .on_tls_handshake(move |result| {
+            assert!(result.is_err());
+            observed.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    client.write_tls(&mut peer).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connection.client_hello().is_none() {
+        connector.dispatch_network_events().unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    let captured = connection.client_hello().unwrap();
+    drop(peer);
+    while connection.is_handshaking() {
+        connector.dispatch_network_events().unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    connector.dispatch_network_events().unwrap();
+    connector.service_connections().unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    assert_eq!(connection.client_hello().unwrap(), captured);
+}

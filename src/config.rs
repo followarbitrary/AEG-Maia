@@ -439,16 +439,16 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
     }
 
     #[test]
-    fn sample_configurations_select_wheel_and_survive_worker_snapshots() {
-        for text in [
-            include_str!("../examples/maia.toml"),
-            include_str!("../examples/http.toml"),
-        ] {
-            let config: Config = toml::from_str(text).unwrap();
-            config.validate().unwrap();
-            assert_eq!(config.timer.backend, crate::timer::TimerBackend::Wheel);
-            assert_eq!(worker_snapshot(&config).timer.backend, config.timer.backend);
-        }
+    fn unified_example_selects_wheel_and_survives_worker_snapshots() {
+        let config: Config = toml::from_str(include_str!("../examples/maia.toml")).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.timer.backend, crate::timer::TimerBackend::Wheel);
+        assert!(config.process.listen.is_empty());
+        assert_eq!(config.modules.len(), 1);
+        assert!(config.modules.contains_key("http"));
+        let snapshot = worker_snapshot(&config);
+        assert_eq!(snapshot.timer.backend, config.timer.backend);
+        assert_eq!(snapshot.modules, config.modules);
     }
 
     #[test]

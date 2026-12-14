@@ -1,119 +1,301 @@
-# Start from the repository root: aeg-maia run -c examples/maia.toml
-# The pid file is relative to the CURRENT WORKING DIRECTORY, not this file.
-# It remains after shutdown; only a held lock identifies a running master.
-# aeg-maia check -c examples/maia.toml
-# aeg-maia -s reload       # SIGHUP only; invalid updates leave the old generation live
-# aeg-maia -s stop         # SIGQUIT; existing connections may finish indefinitely
-# aeg-maia -s restart -c examples/maia.toml
-# restart waits for graceful stop, then runs a NEW master in the foreground.
-# -p selects an old master for control only; configure pid_file below for run.
+# Maia: unified, annotated runtime configuration.
+# Run commands from the repository root; replace `aeg-maia` with the assembled binary.
+#   aeg-maia check -c examples/maia.toml
+#   aeg-maia run -c examples/maia.toml
+#   curl -i http://localhost:8080/health
+#   aeg-maia -s reload -p aeg-maia.pid
+#   aeg-maia -s stop -p aeg-maia.pid
+#   aeg-maia -s restart -p aeg-maia.pid -c examples/maia.toml
+#
+# Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.
+# Works with builds/default.toml and builds/http-only.toml (also builds/https.toml).
+# Build plans under builds/ select compiled modules; they are NOT runtime configs.
+# Optional Echo and HTTPS examples are included below, commented out deliberately.
+# Do not add a [modules.NAME] table unless that module is compiled into the binary.
+# For core-only: remove ALL module tables and use the generic logging format below.
+#
+# All relative paths use the startup working directory, NOT this file's directory.
+# Time values are milliseconds unless the option explicitly ends in _secs.
+# All documented numeric ranges include both endpoints.
+# Values below are example choices; comments distinguish them from code defaults.
+# Unknown keys, unassembled module tables, unregistered log variables and duplicate keys fail.
+# Windows supports check/help; Linux is required for run and process control.
 
+# ============================================================================
+# 1. Process lifecycle and worker supervision
+# ============================================================================
 [process]
+# Worker process count: 1..256; default 2.
 workers = 2
-# Compatibility template for modules.echo only, NOT a core listener source.
-# Modules declare ListenerSpec metadata; master creates sockets and worker core accepts.
-listen = ["127.0.0.1:8080"]
+# Legacy PRIMARY Echo listener template, NOT a core or HTTP listener list.
+# Code default is ["127.0.0.1:8080"]; [] prevents Echo from taking HTTP's port.
+# Numeric IP:port only, nonzero ports, no duplicates. Modules declare actual sockets.
+listen = []
+# PID/lock file; default "aeg-maia.pid". Parent directory must already exist.
+# It remains after exit. Do not delete a running master's PID file: the lock is identity.
 pid_file = "aeg-maia.pid"
+# Deadline for preparing a worker generation: 1..86400000; default 5000.
 startup_timeout_ms = 5000
-# Zero means no deadline: close old clients to let draining workers exit.
-drain_timeout_ms = 0
+# Graceful drain deadline: 0..86400000; code default 0 means NO deadline.
+# This example chooses 5000 so old long-lived clients cannot hold shutdown forever.
+drain_timeout_ms = 5000
+# Wait after termination before forced killing: 1..86400000; default 5000.
 kill_timeout_ms = 5000
+# Maximum concurrently draining old generations: 1..256; default 2.
 max_draining_generations = 2
-draining_overflow = "reject" # or "terminate_oldest"
+# At capacity: "reject" (default) rejects reload; "terminate_oldest" SIGKILLs the oldest.
+draining_overflow = "reject"
 
 [process.restart]
+# Per-slot automatic crash retries: 0..4294967295; default 5; 0 disables retries.
+# Exhausting the rolling window's retry budget disables the slot until reload.
 max_retries = 5
+# Retry accounting window: 1..86400000; default 60000.
 window_ms = 60000
+# Initial retry delay: 0..86400000; default 100; 0 permits an immediate retry.
 backoff_ms = 100
+# Retry delay cap: 0..86400000; default 5000; must be >= backoff_ms.
 max_backoff_ms = 5000
 
+# reload only sends SIGHUP; acceptance/failure is reported asynchronously in logs.
+# stop sends SIGQUIT and drains; restart waits for stop, then starts a NEW foreground master.
+# reload/stop do not read -c or discover pid_file from TOML: use -p for a custom path.
+# timer.backend, memory.shared_bytes, pid_file and shared-region layout require restart.
+
+# ============================================================================
+# 2. Worker-private memory pool and shared mapping
+# ============================================================================
 [memory]
+# Private pool cache budget in bytes: 1..isize::MAX; default 8 MiB.
+# This is NOT a cap on total worker RSS, HTTP buffers, or all heap allocations.
 pool_max_cached_bytes = 8388608
+# Idle pooled-block retention: 1..86400000; default 30000 ms.
 pool_idle_ms = 30000
+# Shared mapping size: 4096..isize::MAX; default 1 MiB; changing it requires restart.
+# Must also fit the runtime/module layout; ordinary Rust heaps are never shared.
 shared_bytes = 1048576
 
+# ============================================================================
+# 3. Process-local timer queues
+# ============================================================================
 [timer]
-backend = "wheel" # or "rbtree"
-# Changing the timer backend requires a master restart; reload rejects the change.
+# "wheel" (default) or "rbtree"; applies to master/worker private timer services.
+# A backend change is rejected on reload: perform a full master restart instead.
+backend = "wheel"
 
-# Logging is synchronous and process-private: no background thread or shared-memory logger.
-# Each level has an EXACT route, not a minimum severity / threshold. To capture all
-# application levels in one file, list that file separately for every desired level.
-# console writes stderr (CLI check/help output still writes stdout).
+# ============================================================================
+# 4. Synchronous logging: exact-level routing, not severity thresholds
+# ============================================================================
 [logging]
-# Default directory: OS temporary directory / maia (std::env::temp_dir().join("maia"),
-# e.g. /tmp/maia on Linux). It is not relative to this configuration file.
-# Optional override; a relative directory is based on the process startup CWD:
-# directory = "logs"
-# Default: UTC ISO-8601 timestamp including milliseconds, uppercase padded level.
-format = "{timestamp} [{level:<5}] [{target}] {message}"
-# Other fields: {unix_ms}, {pid} (current process on every call), {role},
-# {generation}, {slot}; unavailable generation/slot render "-" (e.g. master).
-# WorkerContext.logger automatically carries the worker generation/slot snapshot.
-# Logging is built into core. builds/default.toml assembles HTTP, then Echo.
-# Every module registers variable getters in register_variables(config, builder);
-# only after ALL modules register does ModuleRegistry validate template names.
-# Names are ASCII identifiers [A-Za-z_][A-Za-z0-9_]*, 1..64 bytes. Built-ins
-# timestamp/unix_ms/level/pid/role/generation/slot/target/message are read-only.
-# Unknown (unregistered) variables are configuration errors, never implicit "-".
-# Echo registers one global {listener} getter shared by both Echo instances. Its
-# closure captures no business state: at runtime it reads typed EchoLogContext data.
-# Only enabled Debug/Warn connection-admission logs construct that data and pass
-# Scope::new().with_data(&context) to *_with_context(target, message, &scope).
-# Scope borrows the runtime data; the registry stores only Send + Sync getters,
-# never request values. Registered variables with no runtime data render "-":
-# startup/master Info records have no listener. No per-request or per-tick logs.
-# Example for echo: format = "{level} [{target}] {message} listener={listener}"
-# Legacy with_fields/*_with_fields APIs also require each variable to be registered;
-# they cannot override read-only built-ins. Values are escaped and records bounded.
-# This Echo protocol is NOT HTTP and does not register or invent HTTP metadata.
-# The real HTTP module registers http_host/request_id/uri/request_url/http_method/
-# http_status getters and supplies request-scoped data for HTTP access records.
-# It has no listeners by default; see examples/http.toml for an HTTP-only server.
-# This template is valid; Echo/master records render missing HTTP data as "-":
-# format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}"
+# File sink base directory. Code default: OS temporary directory / maia.
+# This example chooses <startup CWD>/logs/maia. Absolute file sinks ignore this base.
+directory = "logs/maia"
+# Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
+# HTTP registers: http_host, request_id, uri, request_url, http_method, http_status,
+# tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
+# Echo registers listener only when its registration group is compiled in.
+# Registered variables with no current context render '-'; unknown names are errors.
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
-# Example: format = "{{maia}} {unix_ms} {role} {pid:>8} g={generation} s={slot} [{target}] {message}"
+# Format <=4096 bytes, no literal controls/newlines; alignment widths are 1..128.
+# Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
+format = "{timestamp} [{level:<5}] [{target}] {message} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
 
 [logging.outputs]
+# Each level is routed separately; [] disables it. To capture all levels in one file,
+# list that file under EACH desired level. console writes stderr, not stdout.
+# null, /dev/null and dev/null discard without opening files.
+# Null cannot be mixed with other sinks; duplicate sinks within one level are errors.
+# Code defaults: trace/debug=["null"], info/warn/error=["console"].
 trace = ["null"]
-debug = ["null"] # Set ["console"] to observe connection admission, not each request.
-info = ["console"] # Module start / quiesce / stop and core lifecycle events.
-warn = ["console"] # Includes the demo module capacity-rejection warning.
-error = ["console"]
-# Any level may tee, e.g. info = ["console", "file:logs/app.log"].
-# Separate routing example: warn = ["file:logs/warn.log"], error = [].
-# [] mutes a level; "null", "/dev/null", and "dev/null" all discard without opening a file.
-# Relative file paths resolve beneath logging.directory; with the default directory,
-# "file:logs/app.log" goes to <OS temp>/maia/logs/app.log. An absolute file path
-# takes precedence and is unchanged by directory (e.g. "file:/var/log/maia/app.log").
-# run/reload recursively create missing parent directories for FILE outputs only.
-# console/null/empty routes do not create logging.directory; no pre-creation is needed.
-# Files open in append mode; no automatic rotation, flushing thread, or async queue.
-# A reload opens/validates candidate outputs before promotion; an open failure
-# keeps the active workers and logger. On success master/new workers use the new
-# format/routes, while old long-lived connections drain with their old logger.
-# check validates template/sink syntax AND registered variables without opening
-# or creating log files/directories. Config::validate checks syntax; ModuleRegistry
-# checks names after registration. Neither can predict runtime permission errors
-# or a parent that is a file.
+debug = ["null"]
+# Info includes lifecycle and HTTP access records when modules.http.access_log is true.
+# Resolved example: <startup CWD>/logs/maia/access.log.
+info = ["console", "file:access.log"]
+warn = ["console", "file:error.log"]
+error = ["console", "file:error.log"]
+# File sinks append; there is no rotation, async queue or flushing thread.
+# run/reload create missing FILE parent directories; console/null do not create them.
+# check validates syntax/variables without opening files or creating directories.
+# Logging may block on I/O. Never use the PID file as a log destination.
+# Reload prepares new sinks before promotion; old workers retain their old logger.
 
-# Independent Echo module demonstration: send a newline-terminated request, e.g.
-# `printf 'ping\n' | nc 127.0.0.1 8080`. Replies include generation, slot, pid,
-# the cross-generation shared counter, module/listener, module_shared, and request.
-# module_shared counts responses in 8 business bytes under a robust shared lock;
-# zero means the optional try-lock statistic was skipped (e.g. lock contention).
-# The module receives AcceptedConnection callbacks, never listeners or raw fds.
-# All socket I/O is nonblocking with bounded input/output and per-tick work.
-[modules.echo]
-# Optional override; [] disables this instance. Omitted primary echo uses process.listen.
-# listen = ["127.0.0.1:8080"]
+# ============================================================================
+# 5. HTTP/1 service (the only active business configuration in this example)
+# ============================================================================
+[modules.http]
+# Only "v1" is implemented (HTTP/1.0 and HTTP/1.1); v2/v3 are rejected, not downgraded.
+version = "v1"
+# No listeners by default. Numeric IPv4:port or [IPv6]:port; nonzero, unique addresses.
+# Loopback is deliberate; use 0.0.0.0 or [::] only if external exposure is intended.
+listen = ["127.0.0.1:8080"]
+# Code default ["*"] permits all hosts; this example restricts accepted authorities.
+# Case-insensitive; domains may end in a dot. Omitted port permits any request port;
+# an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.
+# [] denies all hosts; '*' is the sole wildcard. Invalid Host returns 400; denied Host 403.
+allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
+# Per-worker concurrent connections: 1..65536; default 1024.
 max_connections = 1024
-max_line_bytes = 16384
-# Optional worker-only startup delay (0..60000 ms) for startup/rollback demonstrations.
-startup_delay_ms = 0
+# Request-line + headers byte limit: 128..65536; default 16384; at most 64 header fields.
+max_header_bytes = 16384
+# Decoded request body byte limit: 0..1048576; default 65536. Chunk metadata is bounded too.
+max_body_bytes = 65536
+# No-I/O timeout during request receive/response send: 1..86400000; default 15000.
+idle_timeout_ms = 15000
+# Allow persistent connections; default true. false closes after one response.
+keep_alive = true
+# Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.
+keep_alive_timeout_ms = 15000
+# Requests per connection: 0..1000000; default 0 (unlimited). At the cap the response
+# says Connection: close, and remaining pipelined requests are not dispatched.
+keep_alive_max_requests = 0
+# Default false: Content-Length framing. true uses <=8KiB chunks for static HTTP/1.1 bodies;
+# HTTP/1.0 falls back to Content-Length. Not a streaming API or file-serving option.
+# HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
+chunked_response = false
+# Emit per-request access records (including protocol errors) through the shared logger.
+# Default true. Records describe handled/queued outcomes, not proof of client delivery.
+access_log = true
 
-# Same demo implementation registered a second time to demonstrate core routing.
-# This instance defaults to no listeners. No socket is created by the module.
-[modules.echo_secondary]
-listen = [] # e.g. ["127.0.0.1:8081"]
+# Request framing: Content-Length or one HTTP/1.1 Transfer-Encoding: chunked is supported.
+# Duplicate Host/Content-Length, TE+CL, HTTP/1.0 TE, obs-fold and malformed framing fail.
+# Safe trailers are checked, not merged into headers. Unknown TE: 501; Expect: 417.
+# No 100-continue, protocol upgrade, WebSocket, reverse proxy, HTTP/2 or HTTP/3 support.
+
+# ============================================================================
+# 6. Static routes: every [[...]] adds one route; up to 1024 routes total
+# ============================================================================
+# Route fields and defaults:
+#   match_type = exact | prefix | regex (default exact; old 'pattern' is rejected).
+#   path       = raw path / full-path regex, at most 4096 bytes (default '/').
+#   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
+#   status     = final status, 200..599 (default 200).
+#   body       = static UTF-8 text, <=65536 bytes (default empty).
+#   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
+# Framing/hop-by-hop headers and X-Request-Id are managed by the runtime, not routes.
+# 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
+# At most 32 explicit methods per (match_type, path); duplicate triples are rejected.
+# Matching strips query but preserves percent encoding; no decoding/normalization.
+# exact/prefix are literal and case-sensitive: :name, {name}, * and ** are NOT patterns.
+# prefix '/api' also matches '/apix'; prefix '/api/' does not match '/api'.
+# Resolution: exact > longest prefix > first matching regex path group.
+# A group's first appearance determines regex order, even if its methods are nonadjacent.
+# Method lookup follows path selection; mismatch is 405 + Allow with NO group fallback.
+# No matching group is 404. No path/capture substitution, scripts, or file reads.
+
+[[modules.http.routes]]
+match_type = "exact"
+path = "/"
+method = "GET"
+status = 200
+body = "Hello from Maia HTTP!\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[modules.http.routes]]
+path = "/health"
+body = "ok\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[modules.http.routes]]
+path = "/json"
+body = '{"service":"maia","ok":true}'
+headers = { "Content-Type" = "application/json", "X-Example" = "maia" }
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/users/"
+body = "matched users\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/assets/"
+body = "matched assets\n"
+
+# Rust regex syntax; full-path matching is automatic, not substring search.
+# Nonempty ASCII expression, no raw whitespace/controls; no look-around/backreferences.
+# Compiled size <=256KiB; nesting depth <=64. Literal TOML strings preserve backslashes.
+[[modules.http.routes]]
+match_type = "regex"
+path = '/items/[0-9]+'
+body = "matched a numeric item\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+# ============================================================================
+# 7. Optional Echo demo: enable ONLY in a binary assembled with modules/echo
+# ============================================================================
+# This is a newline TCP protocol, NOT HTTP. Test: printf 'ping\n' | nc 127.0.0.1 8081
+# The Echo registration group includes both echo and echo_secondary instances.
+# Omitted primary listen inherits process.listen; omitted secondary listen defaults [].
+# An explicit [] disables listeners for that instance. Choose ports distinct from HTTP.
+# max_connections: 1..65536, default 1024; max_line_bytes: 1..65536, default 16384.
+# startup_delay_ms: 0..60000, default 0; worker-only delay for startup/rollback demos.
+# Do not uncomment these tables in an HTTP-only binary: unknown modules are rejected.
+# BEGIN OPTIONAL ECHO
+# [modules.echo]
+# listen = ["127.0.0.1:8081"]
+# max_connections = 1024
+# max_line_bytes = 16384
+# startup_delay_ms = 0
+#
+# [modules.echo_secondary]
+# listen = ["127.0.0.1:8082"]
+# max_connections = 1024
+# max_line_bytes = 16384
+# startup_delay_ms = 0
+# END OPTIONAL ECHO
+
+# ============================================================================
+# 8. Optional HTTPS: use the SAME HTTP module and routes, not a separate module
+# ============================================================================
+# 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
+# 2) Change modules.http.listen ABOVE to ["127.0.0.1:8443"] if you want the conventional
+#    example TLS port. Do not append a second [modules.http] table here.
+# 3) Uncomment only the OPTIONAL TLS block. Keep OPTIONAL SNI commented unless needed.
+# 4) check, then run; curl --cacert certs/localhost.pem https://localhost:8443/health
+# Without [modules.http.tls], listeners are plain HTTP. With it, ALL HTTP listeners
+# use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
+# Supports TLS 1.2/1.3 and HTTP/1.1 ALPN; no HTTP/2/3, mTLS, client TLS or auto certificates.
+# certificate/private_key: required nonempty paths, <=4096 bytes, no NUL.
+# Each PEM file is limited to 1 MiB; only X509 certificates or one supported key per file.
+# Supply PEM leaf-first certificate chain and matching UNENCRYPTED PEM private key.
+# Protect private-key permissions; never commit production keys. check loads every pair.
+# handshake_timeout_ms: 1..300000, default 10000.
+# server_names: exact case-insensitive ASCII DNS names mapped to the default certificate;
+# default []. No wildcards, IPs, ports, trailing dots or implicit suffix/IDNA conversion.
+# unknown_sni / missing_sni: fallback (CODE DEFAULT) or reject, independent policies.
+# This example chooses reject, so use localhost/SNI rather than connecting directly by IP.
+# SNI selection is separate from HTTP allowed_hosts; configure both deliberately.
+# BEGIN OPTIONAL TLS
+# [modules.http.tls]
+# certificate = "certs/localhost.pem"
+# private_key = "certs/localhost-key.pem"
+# handshake_timeout_ms = 10000
+# server_names = ["localhost"]
+# unknown_sni = "reject"
+# missing_sni = "reject"
+#
+# [modules.http.tls.session]
+# enabled = true
+# capacity = 256
+# lifetime_secs = 86400
+# tls13_tickets = 2
+# END OPTIONAL TLS
+# session.enabled: default true; false disables cache and new ticket issuance.
+# session.capacity: 1..65536, default 256 (validated even when disabled).
+# session.lifetime_secs: 1..604800, default 86400; local cache TTL, not ticket lifetime.
+# session.tls13_tickets: 0..8, default 2; 0 alone does NOT disable TLS 1.2 sessions.
+# Caches are worker/config/generation-private, FIFO/TTL bounded, not persistent/shared.
+# No 0-RTT; do not assume sessions survive reload. Certificates are not auto-watched.
+# Replace files atomically, then reload; invalid candidates keep the active generation.
+
+# Extra SNI certificates are optional (at most 128 entries). Enable TLS above first.
+# Each entry needs nonempty server_names plus its own certificate/private_key paths.
+# Names must be unique across default/extra entries after case normalization.
+# check validates every PEM pair; operators must ensure SAN covers the configured names.
+# If serving this hostname, also add api.example.test to modules.http.allowed_hosts ABOVE.
+# BEGIN OPTIONAL SNI
+# [[modules.http.tls.sni]]
+# server_names = ["api.example.test"]
+# certificate = "certs/api.pem"
+# private_key = "certs/api-key.pem"
+# END OPTIONAL SNI

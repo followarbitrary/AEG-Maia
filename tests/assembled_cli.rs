@@ -40,15 +40,64 @@ fn assembled_cli_preserves_help_and_example_checks() {
     let help = invoke(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("USAGE:"));
-    for example in ["maia.toml", "http.toml"] {
-        let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-        let path = root.join("examples").join(example);
-        let result = invoke(&["check", "-c", path.to_str().unwrap()]);
-        assert!(result.status.success(), "{:?}", result);
-        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
-    }
+    let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    let path = root.join("examples/maia.toml");
+    let result = invoke(&["check", "-c", path.to_str().unwrap()]);
+    assert!(result.status.success(), "{:?}", result);
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
+}
+
+fn enable_optional(text: &str, name: &str) -> String {
+    let begin = format!("# BEGIN OPTIONAL {name}");
+    let end = format!("# END OPTIONAL {name}");
+    let (before, rest) = text.split_once(&begin).expect("optional block begins");
+    let (block, after) = rest.split_once(&end).expect("optional block ends");
+    let enabled = block
+        .lines()
+        .map(|line| line.strip_prefix("# ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{before}{begin}{enabled}\n{end}{after}")
+}
+
+#[test]
+fn unified_example_optional_echo_tables_validate() {
+    let scratch = Scratch::new();
+    let text = enable_optional(include_str!("../examples/maia.toml"), "ECHO");
+    let config: Config = toml::from_str(&text).unwrap();
+    assert!(config.modules.contains_key("echo"));
+    assert!(config.modules.contains_key("echo_secondary"));
+    let result = scratch.check(&config);
+    assert!(result.status.success(), "{:?}", result);
+}
+
+#[test]
+fn unified_example_optional_tls_session_and_sni_validate_with_real_pem() {
+    let scratch = Scratch::new();
+    let text = enable_optional(include_str!("../examples/maia.toml"), "TLS");
+    let text = enable_optional(&text, "SNI");
+    let mut config: Config = toml::from_str(&text).unwrap();
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".into(), "api.example.test".into()])
+            .unwrap();
+    let certificate = scratch.0.join("certificate.pem");
+    let private_key = scratch.0.join("private-key.pem");
+    std::fs::write(&certificate, cert.cert.pem()).unwrap();
+    std::fs::write(&private_key, cert.key_pair.serialize_pem()).unwrap();
+    let tls = config
+        .modules
+        .get_mut("http")
+        .unwrap()
+        .get_mut("tls")
+        .unwrap();
+    tls["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
+    tls["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
+    tls["sni"][0]["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
+    tls["sni"][0]["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
+    let result = scratch.check(&config);
+    assert!(result.status.success(), "{:?}", result);
 }
 
 #[test]

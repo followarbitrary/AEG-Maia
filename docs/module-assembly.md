@@ -173,7 +173,7 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 ## 5. 运行配置与 reload
 
-[默认运行配置](<../examples/maia.toml>) 包含 Echo 两实例配置，应配默认装配；[HTTP 配置](<../examples/http.toml>) 可配默认或 HTTP-only 装配。core-only 应使用不含任何业务配置节、也不引用业务变量的 TOML，例如：
+The single [runtime configuration](<../examples/maia.toml>) works with default and HTTP-only assemblies. Its active profile enables HTTP; `process.listen = []` keeps both registered Echo instances idle. Optional Echo tables may be uncommented only in a binary assembled with Echo. TLS/session/SNI examples are in the same file and need valid certificates before enabling. Core-only must omit all business tables and use only core log variables, for example:
 
 ```toml
 [process]

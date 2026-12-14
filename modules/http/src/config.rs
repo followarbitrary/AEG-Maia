@@ -284,6 +284,20 @@ mod tests {
     }
 
     #[test]
+    fn unified_runtime_example_keeps_optional_tables_disabled() {
+        let config: aeg_maia::config::Config =
+            toml::from_str(include_str!("../../../examples/maia.toml"))
+                .expect("valid unified core configuration");
+        config.validate().unwrap();
+        let http = HttpConfig::parse(config.modules.get("http")).unwrap();
+        assert_eq!(http.listen, ["127.0.0.1:8080"]);
+        assert_eq!(http.routes.len(), 6);
+        assert!(http.tls.is_none());
+        assert_eq!(config.modules.len(), 1);
+        assert!(config.process.listen.is_empty());
+    }
+
+    #[test]
     fn defaults_are_bounded_and_listen_is_opt_in() {
         for config in [HttpConfig::parse(None).unwrap(), parse("").unwrap()] {
             assert_eq!(config.version, "v1");

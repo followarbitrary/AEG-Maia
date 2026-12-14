@@ -59,15 +59,16 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 从仓库根目录执行：
 
-HTTPS 现在只装配 HTTP。旧的 `target/assembled/https` 属于不同模块组合，装配工具会拒绝覆盖；以下使用新的 `target/assembled/http-tls` 输出目录。
+HTTPS assembles only HTTP. Older `target/assembled/https` output may belong to a different module selection, so the commands below use `target/assembled/http-tls`. The only runtime example is now `examples/maia.toml`: after generating the PEM files, uncomment its OPTIONAL TLS block and change `modules.http.listen` to `["127.0.0.1:8443"]`. Leave OPTIONAL ECHO and OPTIONAL SNI disabled unless their modules/resources are available. Merely choosing port 8443 or the HTTPS build plan does not enable TLS.
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
 mkdir -p certs
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.pem -out certs/localhost.pem -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
-./target/assembled/http-tls/target/release/aeg-maia check -c examples/https.toml
-./target/assembled/http-tls/target/release/aeg-maia run -c examples/https.toml
-# 另一个终端，验证证书，不使用 -k
+# Edit examples/maia.toml as described above before checking/running.
+./target/assembled/http-tls/target/release/aeg-maia check -c examples/maia.toml
+./target/assembled/http-tls/target/release/aeg-maia run -c examples/maia.toml
+# In another terminal: validate the certificate; do not use -k.
 curl --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
@@ -83,7 +84,7 @@ private_key = "certs/localhost-key.pem"
 handshake_timeout_ms = 10000
 ```
 
-完整配置见 [HTTPS 示例](<../examples/https.toml>)。相对证书路径和 PID 路径均以启动工作目录为基准，不是 TOML 所在目录。HTTPS 装配只选择 HTTP，与 HTTP-only 的模块选择一致；默认装配中的 HTTP 也具备此能力。
+See the optional TLS/session/SNI sections in the [unified configuration](<../examples/maia.toml>). Relative certificate and PID paths use the startup working directory, not the TOML directory. HTTPS and HTTP-only select the same HTTP module; the default assembly also supports its TLS adapter.
 
 HTTP 配置检查调用核心接口验证 PEM 和密钥匹配，不创建 socket/线程，不保留 master TLS 连接。worker fork 后加载私有配置，通过 `ctx.connector.register_connection` 将升级后的连接注册核心网络服务。缺少证书/私钥字段、错误证书、握手失败均不回退明文。
 

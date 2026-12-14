@@ -1,0 +1,73 @@
+series,run,ns_per_request
+"BEFORE:short GET / full",1,444
+"BEFORE:short GET / full",2,327.5
+"BEFORE:short GET / full",3,315.7
+"BEFORE:URI 1024 B / full",1,902
+"BEFORE:URI 1024 B / full",2,761.5
+"BEFORE:URI 1024 B / full",3,778.8
+"BEFORE:URI 8192 B / full",1,3656.4
+"BEFORE:URI 8192 B / full",2,4778
+"BEFORE:URI 8192 B / full",3,3618.9
+"BEFORE:60 headers / full",1,7726.1
+"BEFORE:60 headers / full",2,8175.8
+"BEFORE:60 headers / full",3,7704.9
+"BEFORE:16 KiB / full",1,5283.3
+"BEFORE:16 KiB / full",2,4872.7
+"BEFORE:16 KiB / full",3,4896.6
+"BEFORE:16 KiB / chunk 1",1,198247.9
+"BEFORE:16 KiB / chunk 1",2,200767.9
+"BEFORE:16 KiB / chunk 1",3,206293
+"BEFORE:16 KiB / chunk 64",1,13102
+"BEFORE:16 KiB / chunk 64",2,14142
+"BEFORE:16 KiB / chunk 64",3,13404.1
+"BEFORE:16 KiB / chunk 1024",1,5826.7
+"BEFORE:16 KiB / chunk 1024",2,6853.5
+"BEFORE:16 KiB / chunk 1024",3,5679.2
+"BEFORE:64 KiB / full",1,31701
+"BEFORE:64 KiB / full",2,18199.9
+"BEFORE:64 KiB / full",3,18270.2
+"BEFORE:64 KiB / chunk 1",1,883552.6
+"BEFORE:64 KiB / chunk 1",2,919031.5
+"BEFORE:64 KiB / chunk 1",3,909522.5
+"BEFORE:64 KiB / chunk 64",1,69076
+"BEFORE:64 KiB / chunk 64",2,87296.9
+"BEFORE:64 KiB / chunk 64",3,87221.1
+"BEFORE:64 KiB / chunk 1024",1,25533.3
+"BEFORE:64 KiB / chunk 1024",2,42456.9
+"BEFORE:64 KiB / chunk 1024",3,37488.6
+"DIRECT:short GET / full",1,286.2
+"DIRECT:short GET / full",2,298.7
+"DIRECT:short GET / full",3,277.1
+"DIRECT:URI 1024 B / full",1,457.4
+"DIRECT:URI 1024 B / full",2,448.9
+"DIRECT:URI 1024 B / full",3,457.2
+"DIRECT:URI 8192 B / full",1,1516.7
+"DIRECT:URI 8192 B / full",2,1502.6
+"DIRECT:URI 8192 B / full",3,1514
+"DIRECT:60 headers / full",1,6022.1
+"DIRECT:60 headers / full",2,6072.9
+"DIRECT:60 headers / full",3,6114
+"DIRECT:16 KiB / full",1,1560.4
+"DIRECT:16 KiB / full",2,1696.1
+"DIRECT:16 KiB / full",3,1564
+"DIRECT:16 KiB / chunk 1",1,196204.7
+"DIRECT:16 KiB / chunk 1",2,211646.8
+"DIRECT:16 KiB / chunk 1",3,193968.4
+"DIRECT:16 KiB / chunk 64",1,9670.2
+"DIRECT:16 KiB / chunk 64",2,9394.1
+"DIRECT:16 KiB / chunk 64",3,9603.4
+"DIRECT:16 KiB / chunk 1024",1,2219.2
+"DIRECT:16 KiB / chunk 1024",2,2210.8
+"DIRECT:16 KiB / chunk 1024",3,2209.8
+"DIRECT:64 KiB / full",1,9454.8
+"DIRECT:64 KiB / full",2,5157.7
+"DIRECT:64 KiB / full",3,9200.3
+"DIRECT:64 KiB / chunk 1",1,786082.2
+"DIRECT:64 KiB / chunk 1",2,913247.7
+"DIRECT:64 KiB / chunk 1",3,811379.4
+"DIRECT:64 KiB / chunk 64",1,38726.7
+"DIRECT:64 KiB / chunk 64",2,67682
+"DIRECT:64 KiB / chunk 64",3,40008.6
+"DIRECT:64 KiB / chunk 1024",1,8147.8
+"DIRECT:64 KiB / chunk 1024",2,12518.9
+"DIRECT:64 KiB / chunk 1024",3,8120.3

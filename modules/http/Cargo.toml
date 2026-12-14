@@ -9,6 +9,7 @@ description = "Versioned HTTP service module for aeg-maia"
 
 [dependencies]
 aeg-maia = { path = "../.." }
+memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }
@@ -18,3 +19,11 @@ toml = "0.8"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 # Keep the certificate generator compatible with Rust 1.85.
 time = "=0.3.36"
+
+[[bench]]
+name = "parser"
+harness = false
+
+[[bench]]
+name = "byteclass"
+harness = false

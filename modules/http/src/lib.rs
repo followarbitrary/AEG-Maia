@@ -6,6 +6,7 @@
 //! OS randomness, timestamps and bounded HTTP header samples for each request.
 //! No business socket or request state is created while registering this module.
 
+mod byteclass;
 pub mod config;
 mod matcher;
 mod request_id;

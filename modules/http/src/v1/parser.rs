@@ -1,9 +1,30 @@
 //! Bounded, incremental HTTP/1 framing; no routing or socket I/O.
 
 use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
+use memchr::{memchr2_iter, memmem};
 use std::collections::BTreeSet;
 
 const MAX_HEADERS: usize = 64;
+
+/// Lines from a UTF-8 head whose CRLF framing has already been validated.
+/// Structural byte searches share the architecture backend with validation.
+struct HeadLines<'a>(Option<&'a str>);
+
+impl<'a> Iterator for HeadLines<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let rest = self.0.take()?;
+        if let Some(end) = crate::byteclass::find(rest.as_bytes(), b'\r') {
+            // A CR in this bounded, validated head always has an LF successor.
+            debug_assert_eq!(rest.as_bytes().get(end + 1), Some(&b'\n'));
+            self.0 = Some(&rest[end + 2..]);
+            Some(&rest[..end])
+        } else {
+            Some(rest)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ParseLimits {
@@ -67,17 +88,25 @@ pub(super) fn max_request_bytes(limits: ParseLimits) -> usize {
 #[derive(Default)]
 pub(super) struct RequestParser {
     last_input_length: usize,
+    head_scanned: usize,
+    request_line_done: bool,
     head: Option<ParsedHead>,
     context: Option<RequestContext>,
     #[cfg(test)]
     pub parse_passes: usize,
     #[cfg(test)]
     pub head_passes: usize,
+    #[cfg(test)]
+    pub head_decodes: usize,
+    #[cfg(test)]
+    pub head_scan_bytes: usize,
 }
 
 impl RequestParser {
     pub fn reset(&mut self) {
         self.last_input_length = 0;
+        self.head_scanned = 0;
+        self.request_line_done = false;
         self.head = None;
         self.context = None;
     }
@@ -104,19 +133,14 @@ impl RequestParser {
             {
                 self.head_passes += 1;
             }
-            // Restrict inspection to the bounded head prefix. Invalid UTF-8 or
-            // malformed fields after a valid line do not erase HEAD semantics.
-            let prefix = &input[..input.len().min(limits.max_header_bytes.saturating_add(1))];
-            self.context = prefix
-                .windows(2)
-                .position(|w| w == b"\r\n")
-                .and_then(|end| std::str::from_utf8(&prefix[..end]).ok())
-                .and_then(|line| parse_request_line(line).ok())
-                .map(|(method, _, version)| RequestContext {
-                    version,
-                    head: method == "HEAD",
-                });
-            self.head = parse_head(input, limits)?;
+            let Some(end) = self.scan_head(input, limits)? else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            {
+                self.head_decodes += 1;
+            }
+            self.head = Some(parse_head(&input[..end], limits)?);
         }
         let Some(head) = self.head.as_mut() else {
             return Ok(None);
@@ -137,6 +161,62 @@ impl RequestParser {
         head.parsed.request.body = input[head.head_length..head.parsed.consumed].to_vec();
         Ok(Some(head.parsed))
     }
+
+    /// Search only appended bytes, retaining delimiter overlap across reads.
+    /// memchr uses runtime-selected SIMD where supported, with a portable fallback;
+    /// no target-cpu flags, unaligned loads or unsafe code are needed here.
+    fn scan_head(
+        &mut self,
+        input: &[u8],
+        limits: ParseLimits,
+    ) -> Result<Option<usize>, ParseError> {
+        let prefix = &input[..input.len().min(limits.max_header_bytes.saturating_add(1))];
+        // The private driver appends input with fixed limits until reset().
+        debug_assert!(self.head_scanned <= prefix.len());
+        if !self.request_line_done {
+            let start = self.head_scanned.saturating_sub(1);
+            #[cfg(test)]
+            {
+                self.head_scan_bytes += prefix.len() - start;
+            }
+            if let Some(end) = memmem::find(&prefix[start..], b"\r\n") {
+                self.request_line_done = true;
+                // Cache error-response metadata only. Request-line errors must
+                // still wait for the full head's framing and UTF-8 validation.
+                self.context = std::str::from_utf8(&prefix[..start + end])
+                    .ok()
+                    .and_then(|line| parse_request_line(line).ok())
+                    .map(|(method, _, version)| RequestContext {
+                        version,
+                        head: method == "HEAD",
+                    });
+            }
+        }
+        let start = self.head_scanned.saturating_sub(3);
+        #[cfg(test)]
+        {
+            self.head_scan_bytes += prefix.len() - start;
+        }
+        let head_end = memmem::find(&prefix[start..], b"\r\n\r\n").map(|offset| start + offset + 4);
+        // Preserve 431 precedence when a complete delimiter crosses the limit.
+        if head_end.is_some_and(|end| end > limits.max_header_bytes) {
+            return Err(error(431, "Request headers too large"));
+        }
+        let end = head_end.unwrap_or(prefix.len());
+        let start = self.head_scanned.saturating_sub(1);
+        #[cfg(test)]
+        {
+            self.head_scan_bytes += end - start;
+        }
+        // Revisit a trailing CR to check its newly arrived successor. Use the
+        // whole bounded head for neighbour checks, never body/pipeline bytes.
+        validate_line_endings(&prefix[..end], start)?;
+        self.head_scanned = end;
+        if head_end.is_none() && input.len() > limits.max_header_bytes {
+            return Err(error(431, "Request headers too large"));
+        }
+        Ok(head_end)
+    }
 }
 
 /// Parse one origin-form request. Incomplete input is not an error.
@@ -148,28 +228,11 @@ pub fn parse_request(
     RequestParser::default().parse(input, limits)
 }
 
-fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, ParseError> {
-    // Search only a bounded head prefix; never validate body/pipeline as headers.
-    let prefix = &input[..input.len().min(limits.max_header_bytes.saturating_add(1))];
-    let head_end = prefix
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4);
-    let head = match head_end {
-        Some(end) if end <= limits.max_header_bytes => &input[..end],
-        Some(_) => return Err(error(431, "Request headers too large")),
-        None => {
-            validate_line_endings(prefix)?;
-            if input.len() > limits.max_header_bytes {
-                return Err(error(431, "Request headers too large"));
-            }
-            return Ok(None);
-        }
-    };
-    validate_line_endings(head)?;
+/// Decode an already delimited, CRLF-validated head exactly once.
+fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError> {
     let text = std::str::from_utf8(&head[..head.len() - 4])
         .map_err(|_| error(400, "Invalid request headers"))?;
-    let mut lines = text.split("\r\n");
+    let mut lines = HeadLines(Some(text));
     let request_line = lines.next().unwrap_or_default();
     let (method, uri, version) = parse_request_line(request_line)?;
     let mut headers = Vec::new();
@@ -189,9 +252,9 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
         if line.starts_with([' ', '\t']) {
             return Err(error(400, "Obsolete header folding is not supported"));
         }
-        let (name, value) = line
-            .split_once(':')
+        let colon = crate::byteclass::find(line.as_bytes(), b':')
             .ok_or_else(|| error(400, "Invalid header"))?;
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
         if !is_token(name) {
             return Err(error(400, "Invalid header name"));
         }
@@ -278,7 +341,7 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
         .checked_add(body_length)
         .ok_or_else(|| error(413, "Request body too large"))?;
     let keep_alive = !connection_close && (version == Version::Http11 || connection_keep_alive);
-    Ok(Some(ParsedHead {
+    Ok(ParsedHead {
         parsed: ParsedRequest {
             request: Request {
                 tls: None,
@@ -304,7 +367,7 @@ fn parse_head(input: &[u8], limits: ParseLimits) -> Result<Option<ParsedHead>, P
             declared: trailer_names,
             connection_names,
         }),
-    }))
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -623,11 +686,16 @@ fn validate_transfer_encoding(value: &str) -> Result<(), ParseError> {
 }
 
 fn parse_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
-    let mut parts = line.split(' ');
-    let method = parts.next().unwrap_or_default();
-    let uri = parts.next().unwrap_or_default();
-    let version = parts.next().unwrap_or_default();
-    if parts.next().is_some() || !is_token(method) || !valid_uri(uri) {
+    let method_end = crate::byteclass::find(line.as_bytes(), b' ')
+        .ok_or_else(|| error(400, "Invalid request line"))?;
+    let rest = &line[method_end + 1..];
+    let uri_end = crate::byteclass::find(rest.as_bytes(), b' ')
+        .ok_or_else(|| error(400, "Invalid request line"))?;
+    let (method, uri, version) = (&line[..method_end], &rest[..uri_end], &rest[uri_end + 1..]);
+    if crate::byteclass::find(version.as_bytes(), b' ').is_some()
+        || !is_token(method)
+        || !valid_uri(uri)
+    {
         return Err(error(400, "Invalid request line"));
     }
     let version = match version {
@@ -642,11 +710,13 @@ fn parse_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
 }
 
 fn valid_uri(uri: &str) -> bool {
-    uri.starts_with('/') && uri.bytes().all(|b| b > b' ' && b < 0x7f && b != b'#')
+    uri.starts_with('/') && crate::byteclass::all(uri.as_bytes(), crate::byteclass::Class::Uri)
 }
 
-fn validate_line_endings(bytes: &[u8]) -> Result<(), ParseError> {
-    for (index, &byte) in bytes.iter().enumerate() {
+fn validate_line_endings(bytes: &[u8], start: usize) -> Result<(), ParseError> {
+    for offset in memchr2_iter(b'\r', b'\n', &bytes[start..]) {
+        let index = start + offset;
+        let byte = bytes[index];
         if (byte == b'\n' && (index == 0 || bytes[index - 1] != b'\r'))
             || (byte == b'\r' && bytes.get(index + 1).is_some_and(|b| *b != b'\n'))
         {
@@ -655,6 +725,13 @@ fn validate_line_endings(bytes: &[u8]) -> Result<(), ParseError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "parser/scan_tests.rs"]
+mod scan_tests;
+#[cfg(test)]
+#[path = "parser/structural_tests.rs"]
+mod structural_tests;
 
 #[cfg(test)]
 mod tests {

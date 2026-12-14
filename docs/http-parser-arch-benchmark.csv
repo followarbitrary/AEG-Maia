@@ -1,0 +1,217 @@
+series,run,ns_per_request_or_call
+"PREVIOUS:short GET / full",1,321.5
+"PREVIOUS:short GET / full",2,321.5
+"PREVIOUS:short GET / full",3,318.1
+"PREVIOUS:URI 1024 B / full",1,1170.6
+"PREVIOUS:URI 1024 B / full",2,1154.1
+"PREVIOUS:URI 1024 B / full",3,1182.2
+"PREVIOUS:URI 8192 B / full",1,6632.2
+"PREVIOUS:URI 8192 B / full",2,6548.9
+"PREVIOUS:URI 8192 B / full",3,6576.8
+"PREVIOUS:60 headers / full",1,8440.6
+"PREVIOUS:60 headers / full",2,8437.9
+"PREVIOUS:60 headers / full",3,8383.5
+"PREVIOUS:16 KiB / full",1,8653.4
+"PREVIOUS:16 KiB / full",2,8169.9
+"PREVIOUS:16 KiB / full",3,8025
+"PREVIOUS:16 KiB / chunk 1",1,202096.4
+"PREVIOUS:16 KiB / chunk 1",2,197883.6
+"PREVIOUS:16 KiB / chunk 1",3,200352.5
+"PREVIOUS:16 KiB / chunk 64",1,16648.3
+"PREVIOUS:16 KiB / chunk 64",2,16447.7
+"PREVIOUS:16 KiB / chunk 64",3,16180.3
+"PREVIOUS:16 KiB / chunk 1024",1,9018.7
+"PREVIOUS:16 KiB / chunk 1024",2,8892
+"PREVIOUS:16 KiB / chunk 1024",3,8673.9
+"PREVIOUS:64 KiB / full",1,31698.5
+"PREVIOUS:64 KiB / full",2,30835.1
+"PREVIOUS:64 KiB / full",3,39049.4
+"PREVIOUS:64 KiB / chunk 1",1,938294.4
+"PREVIOUS:64 KiB / chunk 1",2,924683.8
+"PREVIOUS:64 KiB / chunk 1",3,870176.1
+"PREVIOUS:64 KiB / chunk 64",1,100330.7
+"PREVIOUS:64 KiB / chunk 64",2,98865.3
+"PREVIOUS:64 KiB / chunk 64",3,80980.1
+"PREVIOUS:64 KiB / chunk 1024",1,59801.6
+"PREVIOUS:64 KiB / chunk 1024",2,54203.5
+"PREVIOUS:64 KiB / chunk 1024",3,39780.3
+"EXPLICIT_SIMD:short GET / full",1,359.5
+"EXPLICIT_SIMD:short GET / full",2,318.1
+"EXPLICIT_SIMD:short GET / full",3,311.2
+"EXPLICIT_SIMD:URI 1024 B / full",1,760.1
+"EXPLICIT_SIMD:URI 1024 B / full",2,757.1
+"EXPLICIT_SIMD:URI 1024 B / full",3,750.4
+"EXPLICIT_SIMD:URI 8192 B / full",1,3575.6
+"EXPLICIT_SIMD:URI 8192 B / full",2,3554.6
+"EXPLICIT_SIMD:URI 8192 B / full",3,3536.5
+"EXPLICIT_SIMD:60 headers / full",1,7851.3
+"EXPLICIT_SIMD:60 headers / full",2,7899.2
+"EXPLICIT_SIMD:60 headers / full",3,7579.6
+"EXPLICIT_SIMD:16 KiB / full",1,4913.3
+"EXPLICIT_SIMD:16 KiB / full",2,4805
+"EXPLICIT_SIMD:16 KiB / full",3,4795.2
+"EXPLICIT_SIMD:16 KiB / chunk 1",1,197792.9
+"EXPLICIT_SIMD:16 KiB / chunk 1",2,197955.2
+"EXPLICIT_SIMD:16 KiB / chunk 1",3,199685.8
+"EXPLICIT_SIMD:16 KiB / chunk 64",1,13178.1
+"EXPLICIT_SIMD:16 KiB / chunk 64",2,13039.3
+"EXPLICIT_SIMD:16 KiB / chunk 64",3,13101.8
+"EXPLICIT_SIMD:16 KiB / chunk 1024",1,5604.4
+"EXPLICIT_SIMD:16 KiB / chunk 1024",2,5529
+"EXPLICIT_SIMD:16 KiB / chunk 1024",3,5759.3
+"EXPLICIT_SIMD:64 KiB / full",1,18740.1
+"EXPLICIT_SIMD:64 KiB / full",2,33959.4
+"EXPLICIT_SIMD:64 KiB / full",3,23737.7
+"EXPLICIT_SIMD:64 KiB / chunk 1",1,918079.3
+"EXPLICIT_SIMD:64 KiB / chunk 1",2,1022447.5
+"EXPLICIT_SIMD:64 KiB / chunk 1",3,824348.8
+"EXPLICIT_SIMD:64 KiB / chunk 64",1,85609.8
+"EXPLICIT_SIMD:64 KiB / chunk 64",2,91010.2
+"EXPLICIT_SIMD:64 KiB / chunk 64",3,59015.4
+"EXPLICIT_SIMD:64 KiB / chunk 1024",1,40022.6
+"EXPLICIT_SIMD:64 KiB / chunk 1024",2,30411.3
+"EXPLICIT_SIMD:64 KiB / chunk 1024",3,22231.8
+"scalar:token:8",1,2.92
+"scalar:token:8",2,2.83
+"scalar:token:8",3,2.81
+"native:token:8",1,2.92
+"native:token:8",2,2.89
+"native:token:8",3,2.9
+"scalar:token:15",1,4.89
+"scalar:token:15",2,4.94
+"scalar:token:15",3,5.04
+"native:token:15",1,5.01
+"native:token:15",2,5.07
+"native:token:15",3,5.18
+"scalar:token:16",1,5.34
+"scalar:token:16",2,5.14
+"scalar:token:16",3,5.44
+"native:token:16",1,5.44
+"native:token:16",2,5.42
+"native:token:16",3,5.26
+"scalar:token:31",1,10.13
+"scalar:token:31",2,9.65
+"scalar:token:31",3,9.55
+"native:token:31",1,10.06
+"native:token:31",2,10.09
+"native:token:31",3,10.18
+"scalar:token:32",1,9.79
+"scalar:token:32",2,10.22
+"scalar:token:32",3,10.12
+"native:token:32",1,2.22
+"native:token:32",2,2.2
+"native:token:32",3,2.33
+"scalar:token:64",1,19.39
+"scalar:token:64",2,19.17
+"scalar:token:64",3,19.72
+"native:token:64",1,2.7
+"native:token:64",2,2.71
+"native:token:64",3,2.68
+"scalar:token:1024",1,304.9
+"scalar:token:1024",2,313.78
+"scalar:token:1024",3,310.76
+"native:token:1024",1,24.63
+"native:token:1024",2,24.46
+"native:token:1024",3,24.4
+"scalar:token:16384",1,4704.25
+"scalar:token:16384",2,4739.69
+"scalar:token:16384",3,4620.25
+"native:token:16384",1,379.87
+"native:token:16384",2,382.74
+"native:token:16384",3,379.02
+"scalar:header value:8",1,3.06
+"scalar:header value:8",2,3.1
+"scalar:header value:8",3,3.05
+"native:header value:8",1,3.1
+"native:header value:8",2,3.17
+"native:header value:8",3,3.15
+"scalar:header value:15",1,4.97
+"scalar:header value:15",2,5.09
+"scalar:header value:15",3,4.92
+"native:header value:15",1,5.33
+"native:header value:15",2,5.02
+"native:header value:15",3,5.52
+"scalar:header value:16",1,5.19
+"scalar:header value:16",2,5.46
+"scalar:header value:16",3,5.3
+"native:header value:16",1,5.34
+"native:header value:16",2,5.35
+"native:header value:16",3,5.34
+"scalar:header value:31",1,9.38
+"scalar:header value:31",2,9.32
+"scalar:header value:31",3,9.55
+"native:header value:31",1,9.57
+"native:header value:31",2,9.38
+"native:header value:31",3,9.59
+"scalar:header value:32",1,9.88
+"scalar:header value:32",2,10.08
+"scalar:header value:32",3,9.73
+"native:header value:32",1,2.24
+"native:header value:32",2,2.21
+"native:header value:32",3,2.22
+"scalar:header value:64",1,17.78
+"scalar:header value:64",2,18.37
+"scalar:header value:64",3,18.08
+"native:header value:64",1,2.66
+"native:header value:64",2,2.65
+"native:header value:64",3,2.65
+"scalar:header value:1024",1,276.73
+"scalar:header value:1024",2,288.2
+"scalar:header value:1024",3,284.98
+"native:header value:1024",1,25.02
+"native:header value:1024",2,24.43
+"native:header value:1024",3,24.72
+"scalar:header value:16384",1,4851.13
+"scalar:header value:16384",2,4237.39
+"scalar:header value:16384",3,4200.88
+"native:header value:16384",1,511.47
+"native:header value:16384",2,393.57
+"native:header value:16384",3,397.45
+"scalar:URI:8",1,3.07
+"scalar:URI:8",2,3.14
+"scalar:URI:8",3,3.16
+"native:URI:8",1,3.16
+"native:URI:8",2,3.14
+"native:URI:8",3,3.17
+"scalar:URI:15",1,5.28
+"scalar:URI:15",2,5.31
+"scalar:URI:15",3,5.22
+"native:URI:15",1,5.47
+"native:URI:15",2,5.08
+"native:URI:15",3,6.1
+"scalar:URI:16",1,5.57
+"scalar:URI:16",2,5.31
+"scalar:URI:16",3,5.96
+"native:URI:16",1,5.42
+"native:URI:16",2,5.63
+"native:URI:16",3,5.49
+"scalar:URI:31",1,9.56
+"scalar:URI:31",2,12.8
+"scalar:URI:31",3,9.56
+"native:URI:31",1,9.92
+"native:URI:31",2,10.08
+"native:URI:31",3,9.72
+"scalar:URI:32",1,11.95
+"scalar:URI:32",2,10.01
+"scalar:URI:32",3,10.21
+"native:URI:32",1,3.67
+"native:URI:32",2,2.34
+"native:URI:32",3,2.28
+"scalar:URI:64",1,24.64
+"scalar:URI:64",2,18.91
+"scalar:URI:64",3,19.02
+"native:URI:64",1,2.82
+"native:URI:64",2,2.81
+"native:URI:64",3,2.78
+"scalar:URI:1024",1,305.9
+"scalar:URI:1024",2,309.55
+"scalar:URI:1024",3,299.77
+"native:URI:1024",1,25.57
+"native:URI:1024",2,26.18
+"native:URI:1024",3,29.55
+"scalar:URI:16384",1,4671.8
+"scalar:URI:16384",2,4779.32
+"scalar:URI:16384",3,5754.39
+"native:URI:16384",1,398.59
+"native:URI:16384",2,406.64
+"native:URI:16384",3,407.69

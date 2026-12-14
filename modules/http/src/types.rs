@@ -62,34 +62,12 @@ pub trait Handler: Send + Sync {
 
 /// RFC HTTP token: nonempty ASCII tchar sequence.
 pub fn is_token(value: &str) -> bool {
-    !value.is_empty()
-        && value.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric()
-                || matches!(
-                    byte,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
+    !value.is_empty() && crate::byteclass::all(value.as_bytes(), crate::byteclass::Class::Token)
 }
 
 /// Empty and UTF-8 values are permitted, as is horizontal tab (HTTP field OWS).
 pub fn valid_header_value(value: &str) -> bool {
-    value
-        .bytes()
-        .all(|byte| byte == b'\t' || (!byte.is_ascii_control()))
+    crate::byteclass::all(value.as_bytes(), crate::byteclass::Class::HeaderValue)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

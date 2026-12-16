@@ -173,7 +173,7 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 ## 核心 TLS 与 HTTP 内部 HTTPS 适配
 
-The core `Connection` uses rustls for TLS 1.2/1.3; business code continues using `Read`/`Write` while the reactor drives handshakes. HTTP configures its internal TLS adapter and HTTP/1.1 ALPN through `[modules.http.tls]`; there is no separate TLS business module. Use the [HTTPS assembly plan](<builds/https.toml>) with the optional TLS/session/SNI blocks in the [unified configuration](<examples/maia.toml>). Generate valid certificates, enable the TLS block, and change the HTTP listener to port 8443 before following the HTTPS commands. TLS applies to every listener of that HTTP instance. See the [TLS design](<docs/tls.md>) for lifecycle, raw ClientHello fingerprint inputs, and limitations.
+核心的 `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3。握手由 reactor 驱动，业务代码继续使用 `Read` 和 `Write` 收发数据。HTTP 模块通过 `[modules.http.tls]` 配置内部 TLS 适配器和 HTTP/1.1 的 ALPN 协商，无需单独注册 TLS 业务模块。启用 HTTPS 时，请使用 [HTTPS 构建计划](<builds/https.toml>)，并按需选用[统一配置文件](<examples/maia.toml>)中的 TLS、会话缓存和 SNI 配置段。运行 HTTPS 示例命令前，请先生成有效证书，启用 TLS 配置段，并将 HTTP 监听端口改为 `8443`。启用后，该 HTTP 实例的所有监听地址都使用 TLS。连接生命周期、计算指纹所需的原始 ClientHello 数据和功能限制见 [TLS 设计说明](<docs/tls.md>)。
 
 核心提供显式有界 Session 缓存与 TTL 策略；HTTP 通过 `[modules.http.tls.session]` 配置，worker/代之间默认隔离。HTTP 内部支持精确 DNS SNI 选证书，以及未知/缺失 SNI 的独立 fallback/reject 策略。`Request.tls` 与 `AccessLog.tls` 共享核心握手快照，提供 SNI、ALPN、版本、cipher 和恢复状态，不在每请求复制原始 ClientHello；相关日志变量见 TLS 说明。
 
@@ -181,7 +181,7 @@ The core `Connection` uses rustls for TLS 1.2/1.3; business code continues using
 
 HTTP 是独立 package `maia-module-http`，不是 `aeg_maia::http` 或 core feature。目录按版本划分：[共享配置](<modules/http/src/config.rs>)、[通用请求/响应和Handler接口](<modules/http/src/types.rs>)、[路由器](<modules/http/src/router.rs>) 与 [HTTP/1](<modules/http/src/v1/mod.rs>) 分开；[HTTP/2](<modules/http/src/v2/mod.rs>)/[HTTP/3](<modules/http/src/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule 经所选模块清单的注册入口加入应用，默认无监听。
 
-The [unified runtime configuration](<examples/maia.toml>) works with both default and HTTP-only assemblies. It starts plain HTTP on `127.0.0.1:8080`; Echo, TLS, session-cache and extra-SNI examples are documented in the same file and disabled until uncommented. Build only HTTP with:
+[统一运行配置](<examples/maia.toml>) 同时适用于默认构建和仅包含 HTTP 的构建。默认在 `127.0.0.1:8080` 提供明文 HTTP 服务。同一文件中还提供了 Echo、TLS、会话缓存和额外 SNI 证书的配置示例，取消相应注释后才会启用。以下命令用于单独构建、检查和运行 HTTP 服务。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/http-only.toml --output-dir target/assembled/http-only --release

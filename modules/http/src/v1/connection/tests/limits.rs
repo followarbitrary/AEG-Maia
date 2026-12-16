@@ -1,0 +1,251 @@
+use super::*;
+use crate::admission::Admission;
+use std::net::SocketAddr;
+
+fn ms(value: u64) -> Duration {
+    Duration::from_millis(value)
+}
+
+#[test]
+fn a_trickle_cannot_extend_absolute_deadlines_even_during_drain() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        idle_timeout_ms: 50,
+        header_timeout_ms: 100,
+        body_timeout_ms: 160,
+        min_read_bytes_per_sec: 0,
+        ..HttpConfig::default()
+    };
+    for (head, suffix, deadline) in [
+        ("GET / HTTP/1.1\r\nHost: ", "name", 100),
+        (
+            "POST / HTTP/1.1\r\nHost: x",
+            "\r\nContent-Length: 9\r\n\r\na",
+            160,
+        ),
+        (
+            "POST / HTTP/1.1\r\nHost: x",
+            "\r\nTransfer-Encoding: chunked\r\n\r\n9\r\na",
+            160,
+        ),
+    ] {
+        let mut state = State::new(now);
+        let handler = TestHandler::new();
+        let mut io = ScriptedIo::new(head.as_bytes());
+        let start = now + ms(25);
+        assert!(tick(&mut state, &mut io, &config, &handler, false, start).alive);
+        io.input.extend(suffix.as_bytes());
+        for t in (30..deadline).step_by(30) {
+            io.input.push_back(b'z');
+            assert!(
+                tick(
+                    &mut state,
+                    &mut io,
+                    &config,
+                    &handler,
+                    t >= 60,
+                    start + ms(t)
+                )
+                .alive
+            );
+        }
+        assert_eq!(state.deadline(&config), Some(start + ms(deadline)));
+        io.write_allowance = 0;
+        let result = tick(
+            &mut state,
+            &mut io,
+            &config,
+            &handler,
+            true,
+            start + ms(deadline),
+        );
+        assert!(result.alive);
+        assert_eq!(result.logs[0].status, 408);
+        assert!(state.input.is_empty());
+        io.write_allowance = usize::MAX;
+        let result = tick(
+            &mut state,
+            &mut io,
+            &config,
+            &handler,
+            true,
+            start + ms(deadline + 1),
+        );
+        assert!(!result.alive && result.logs.is_empty());
+        assert_eq!(handler.count(), 0);
+        assert!(text(&io).starts_with("HTTP/1.1 408 Request Timeout\r\n"));
+    }
+}
+
+#[test]
+fn shorter_body_deadline_applies_even_if_the_last_header_read_contains_the_entire_body() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        header_timeout_ms: 200,
+        body_timeout_ms: 100,
+        ..HttpConfig::default()
+    };
+    for (tail, status) in [
+        ("Content-Length: 1\r\n\r\nx", 408),
+        ("Transfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n", 408),
+        ("Content-Length: 0\r\n\r\n", 200),
+    ] {
+        let handler = TestHandler::new();
+        let mut io = ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\n");
+        let mut state = State::new(now);
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        io.input.extend(tail.as_bytes());
+        let result = tick(&mut state, &mut io, &config, &handler, false, now + ms(150));
+        assert_eq!(result.logs[0].status, status, "{tail}");
+        assert_eq!(handler.count(), usize::from(status == 200));
+    }
+}
+
+#[test]
+fn pipeline_preserves_first_byte_timestamp_but_completed_requests_do_not_expire_while_waiting() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        header_timeout_ms: 100,
+        ..HttpConfig::default()
+    };
+    for (trailing, expected) in [(b"GE".to_vec(), 408), (request("/second"), 200)] {
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&[request("/first"), trailing].concat());
+        let handler = TestHandler::new();
+        io.write_allowance = 1;
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert_eq!(handler.count(), 1);
+        io.write_allowance = usize::MAX;
+        let second = tick(&mut state, &mut io, &config, &handler, false, now + ms(110));
+        assert_eq!(second.logs[0].status, expected);
+        assert!(text(&io).contains(&format!("/firstHTTP/1.1 {expected} ")));
+    }
+}
+
+#[test]
+fn rate_checks_only_credit_the_current_phase_and_exclude_chunk_framing() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        min_read_grace_ms: 100,
+        min_read_bytes_per_sec: 100,
+        ..HttpConfig::default()
+    };
+    let handler = TestHandler::new();
+    for wire in [
+        "GE",
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99\r\n\r\nx",
+        "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1;long=extension\r\nx\r\n",
+    ] {
+        let mut io = ScriptedIo::new(wire.as_bytes());
+        let mut state = State::new(now);
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+        assert_eq!(state.deadline(&config), Some(now + ms(100)));
+        let result = tick(&mut state, &mut io, &config, &handler, false, now + ms(100));
+        assert_eq!(result.logs[0].status, 408);
+        assert!(!result.alive);
+    }
+    let mut state = State::new(now);
+    let mut io = ScriptedIo::new(b"GET /hello");
+    assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+    // Exactly 10 bytes in 100ms meets the limit.
+    assert_eq!(state.deadline(&config), Some(now + ms(101)));
+    io.input.extend(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+    let result = tick(&mut state, &mut io, &config, &handler, false, now + ms(100));
+    assert_eq!(result.logs[0].status, 200);
+}
+
+#[test]
+fn drain_deadline_bounds_progress_on_a_blocked_response() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        idle_timeout_ms: 100,
+        header_timeout_ms: 100,
+        body_timeout_ms: 150,
+        ..HttpConfig::default()
+    };
+    let mut state = State::new(now);
+    let mut io = ScriptedIo::new(&request("/"));
+    let handler = TestHandler::new();
+    for elapsed in [0, 75, 140] {
+        io.write_allowance = 1;
+        assert!(
+            tick(
+                &mut state,
+                &mut io,
+                &config,
+                &handler,
+                true,
+                now + ms(elapsed)
+            )
+            .alive
+        );
+    }
+    assert_eq!(state.deadline(&config), Some(now + ms(150)));
+    io.write_allowance = usize::MAX;
+    assert!(!tick(&mut state, &mut io, &config, &handler, true, now + ms(150)).alive);
+    assert_eq!(io.output.len(), 3);
+}
+
+#[test]
+fn worker_budget_accounts_for_decoded_chunks_and_returns_credit_after_the_exchange() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        max_buffer_bytes: 64 * 1024,
+        ..HttpConfig::default()
+    };
+    let admission = Admission::new(config.max_buffer_bytes);
+    let peer: SocketAddr = "192.0.2.10:9876".parse().unwrap();
+    let mut first = State::new(now);
+    first.lease = admission.acquire(peer, 0);
+    let mut second = State::new(now);
+    second.lease = admission.acquire(peer, 0);
+    let handler = TestHandler::new();
+    let mut data =
+        b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n6000\r\n".to_vec();
+    data.extend(vec![b'x'; 24576]);
+    let mut io = ScriptedIo::new(&data);
+    assert!(tick(&mut first, &mut io, &config, &handler, false, now).alive);
+    assert!(first.parser.retained_bytes() >= 24576);
+    let remaining = second.lease.as_ref().unwrap().buffer_limit();
+    assert_eq!(remaining + first.retained_bytes(), config.max_buffer_bytes);
+    let mut over = ScriptedIo::new(&vec![b'G'; remaining + 1]);
+    let large_headers = HttpConfig {
+        max_header_bytes: 65536,
+        ..config.clone()
+    };
+    let mut result = tick(&mut second, &mut over, &large_headers, &handler, false, now);
+    while result.alive {
+        assert!(second.yielded);
+        result = tick(&mut second, &mut over, &large_headers, &handler, false, now);
+    }
+    assert_eq!(result.logs[0].status, 503);
+    assert_eq!(result.logs[0].peer_addr, Some(peer));
+    assert_eq!(handler.count(), 0);
+    io.input.extend(b"\r\n0\r\n\r\n");
+    let result = tick(&mut first, &mut io, &config, &handler, false, now);
+    assert_eq!(result.logs[0].status, 200);
+    assert_eq!(result.logs[0].peer_addr, Some(peer));
+    assert!(first.retained_bytes() <= READ_CHUNK);
+    assert!(second.lease.as_ref().unwrap().buffer_limit() >= config.max_buffer_bytes - READ_CHUNK);
+}
+
+#[test]
+fn fixed_body_growth_stops_at_content_length_and_releases_oversized_buffers() {
+    let now = Instant::now();
+    let mut state = State::new(now);
+    let config = HttpConfig::default();
+    let mut handler = TestHandler::new();
+    handler.body_size = Some(1);
+    let mut wire = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n".to_vec();
+    wire.extend(vec![b'x'; 65535]);
+    let mut io = ScriptedIo::new(&wire);
+    for _ in 0..3 {
+        assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+    }
+    assert_eq!(state.input.len(), wire.len());
+    assert!(state.input.capacity() <= wire.len() + 1);
+    io.input.push_back(b'x');
+    assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+    assert_eq!(handler.count(), 1);
+    assert_eq!(state.retained_bytes(), 0);
+}

@@ -162,6 +162,13 @@ pub trait Module: Send + Sync {
         Ok(())
     }
 
+    /// Whether a bounded turn left immediately runnable work. The worker still
+    /// checks control, network and timers, but does not sleep before the next turn.
+    /// Return false while waiting for socket readiness or a future deadline.
+    fn has_pending_work(&self) -> bool {
+        false
+    }
+
     /// Stop creating work, but preserve existing connections until they drain.
     fn quiesce(&self, _ctx: &WorkerContext) {}
 

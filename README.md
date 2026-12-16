@@ -70,7 +70,7 @@ worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
         -> QUIT(移除监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理，注册TLS连接的握手/密文收发由核心连接reactor驱动；业务协议解析仍由模块在tick中有界推进，不声称所有业务协议都已事件化。
+模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理，HTTP 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
 
 ### 监听资源归属
 
@@ -147,7 +147,7 @@ fn arm(ctx: &WorkerContext) -> Result<TimerId, TimerError> {
 - **共同精度与 intrusive 存储**：两种后端统一按单调时钟将绝对截止时间向上量化到 1ms，不提前触发；亚毫秒周期向上取整至 1ms，超出 u64 毫秒或 `Instant` 可表示范围返回 `OutOfRange`。`TimerEvent` 直接内嵌 wheel 双链 / RB 链接，`entries` 保存同一事件；链接以稳定 u64 ID 索引，不是裸指针，没有另外 Box 分配的树包装节点。reset 复用同一节点，cancel 无墓碑残留。业务对象仍保存 `TimerId` 负责取消与生命周期，不暴露内部链接供业务修改。
 - **算法取舍**：Wheel 是 8 层 × 256 槽、底层 1ms 的时间轮；HashMap 索引配合 intrusive 桶链使插入 / 取消 / 重置为期望 O(1)。位图按占用桶跳跃，不逐毫秒扫描空时间；粗层边界可能产生级联工作。RbTree 是带旋转、颜色与黑高约束的真实红黑树，键为 `(deadline_tick, stable_id)`，缓存最小节点；注册 / 取消 / 重置为 O(log N) 树操作（ID 查找期望 O(1)），最早截止查询 O(1)，没有级联。它不是旧基准里的 Box LLRB，也不是 BTreeMap。复杂度不能代替实际负载与内存测量。
 - **双预算与续跑**：Worker core 先处理控制/连接，再以每轮最多 **256 个节点维护单位 + 64 次回调**、**1ms 软总耗时**推进服务，随后运行模块 tick。Wheel 每次降层或到期入 READY 计 1 次维护，同一节点可多次计数；RB 每个 due 节点摘树并入 READY 计 1 次维护，其 O(log N) 删除 / 修复是这个单位内部的工作，不按每次旋转计数。因此二者维护数不能直接当 CPU 加速比。未完成节点保留链接 / 索引，可在轮间取消 / 重置；Wheel 游标不越过未完成维护。两种后端都用已观察时间截点合并周期，避免滞后处理造成追赶。维护与回调预算独立，允许任一计数为 0；`max_duration = Duration::ZERO` 不执行维护 / 回调。
-- **派发与延迟**：剩余到期维护/回调使下一次poll零等待，让业务tick与定时器分轮推进。正常等待保留既有10ms上限，并向上取整为epoll毫秒。软耗时在每次迁移/回调前检查，无法抢占正在执行的回调、析构、锁等待或OS调度；既不保证整次派发硬性小于1ms，也不保证HTTP尾延迟。预算降低连续占用，但会增加定时器过载时的触发延迟和总处理轮数。
+- **派发与延迟**：到期维护、回调或模块可立即继续的工作使下一次 poll 零等待，让业务tick与定时器分轮推进。正常等待保留既有10ms上限，并向上取整为epoll毫秒。软耗时在每次迁移/回调前检查，无法抢占正在执行的回调、析构、锁等待或OS调度；既不保证整次派发硬性小于1ms，也不保证HTTP尾延迟。预算降低连续占用，但会增加定时器过载时的触发延迟和总处理轮数。
 - **周期和重入**：自动错过的多个周期合并为一次，下一次排到本轮时间截点之后，避免追赶风暴。下次任务在回调前安装，因此回调可用自身ID取消/重置。显式reset到已到期时间或新增立即任务可在本轮再次执行，但总数仍受budget限制。同截止时间顺序不保证。
 - **并发与异常**：可clone到模块线程注册/取消，但不会主动唤醒epoll，跨线程新任务最多另受 Worker 正常10ms等待影响。回调在派发线程同步执行，不持队列锁；回调和捕获对象析构可重入注册/取消等接口。递归/并发dispatch返回0，不并发运行回调。panic向调用者传播，不毒化队列锁，周期的下次任务仍已安排。
 - **生命周期**：QUIT期间继续派发以帮助在途业务排空，定时器本身不延长`is_drained`判定；模块应在quiesce停止周期性新工作，在stop取消自己的定时器。启动失败、运行失败及正常退出均在stop后shutdown；析构也有关闭兜底。丢弃ID不取消任务，丢弃一个service clone不关闭其他clone；回调捕获service强clone形成的引用环需cancel/shutdown解除。
@@ -235,8 +235,9 @@ body = "matched a numeric item\n"
 
 - listen为数字IP:端口；共享监听由master创建，HTTP仅接收worker侧安全Connection，不自行bind/accept。HTTP连接状态/缓冲和请求ID都是fork后的worker私有数据。
 - allowed_hosts默认["*"]；域名大小写不敏感，可写IPv4、括号IPv6及可选端口。配置未带端口允许请求任意端口；带端口则精确匹配。不做DNS/IDNA或子域通配，拒绝非法authority；不允许的Host返回403。生产部署应显式限制域名。
-- `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对原始路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。所有类型匹配时均排除 query，保留百分号编码、不做 URL 解码或路径正规化，默认区分大小写；每条 `path` / 正则表达式最多 4096 字节。
-- `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，编译大小上限 256KiB、嵌套深度上限 64。
+- `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对规范化路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。每条 `path` 或正则表达式最多 4096 字节，默认区分大小写。
+- 三种路由都使用去掉 query 后的规范化路径。合并连续斜杠，解码百分号转义的字母、数字和 `-._~`，其余合法转义的十六进制字母统一大写。例如 `/%61dmin` 和 `//admin` 都按 `/admin` 路由，保留有意义的末尾斜杠。独立的 `.` 或 `..` 路径段（含编码形式）、反斜杠、残缺或非法转义、百分号编码的控制字符以及 `%2F`、`%5C`、`%3F`、`%23`、`%25` 返回 400。exact 和 prefix 配置必须使用规范形式，否则 check 和 reload 会拒绝配置。正则表达式直接匹配规范化结果。
+- `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，单条编译大小上限 256KiB、嵌套深度上限 64。前缀路由预先建立有序区间索引。正则组达到 8 个时尝试合并为上限 1 MiB 的 `RegexSet`，合并失败时按原顺序逐条匹配。
 - 路径组按 `exact > prefix > regex` 优先级选择；多个 `prefix` 匹配时选择**最长前缀**，不按配置顺序；`regex` 按 `(match_type, path)` **第一次出现的顺序**选择第一个匹配路径组。同一类型、同一 `path` 的多个 method 共享该组，即使配置项不相邻。选定路径组后才查 method / HEAD→GET：命中路径但方法不符直接返回 405 + Allow，**不尝试较短前缀、后续路径组或低优先级类型**；所有路径组都不匹配才返回 404。method 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式 method；HEAD 可显式配置，否则回退 GET，均不发送 body；使用 Content-Length 帧边界时保留表示长度，chunked 响应的 HEAD 规则见下文。
 - body 仍是静态 UTF-8 文本，可配 JSON 字符串和 Content-Type；路径内容与 regex 捕获组均不导出或插入 body，没有脚本执行、文件读取或变量插值。
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；trailers 仅验证，不合并到请求 headers。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
@@ -244,12 +245,16 @@ body = "matched a numeric item\n"
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
 - `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。这只是静态响应的传输编码选项，**不是流式业务接口，也不会读取文件**。
 - max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
-- 每tick轮转最多64连接，每连接最多4请求/32KiB I/O，部分读写、WouldBlock、EOF均由v1状态机处理；不是把HTTP业务读写隐含接入core epoll。QUIT后空闲keep-alive关闭，在途请求有界完成并关闭，仍受idle和全局drain_timeout约束。SIGHUP后新worker使用新路由，旧worker按旧快照排空。
-  未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
+- 每个 worker 对所有 HTTP 监听统一计数。`max_connections_per_ip` 默认 64，设为 0 关闭单 IP 限制。反向代理或 NAT 后的用户可能共享一个名额池，需要按部署调整。超出总数或单 IP 限制时，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。每个 worker 每秒最多写一条拒绝告警，后续拒绝计数合并到下一条告警。
+- `max_buffer_bytes` 默认 67108864（64 MiB），限制每个 worker 跨轮保留的 HTTP 输入、解析器和输出缓冲容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
+- 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。未收完整的请求超时或速率过低时返回 408 并关闭，未开始请求的空闲连接到期直接关闭。
+- HTTP 每轮最多处理 64 个就绪连接，每个连接最多 4 个请求、32 KiB I/O。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
+- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间单个 HTTP 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。SIGHUP 后新 worker 使用新路由，旧 worker 按旧快照排空。
+- 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
   token / URI / header value 字节校验另有显式架构实现：x86_64 使用 SSSE3 `_mm_shuffle_epi8` 双 nibble 查表，AArch64 使用 NEON `vqtbl1q_u8` / `vandq_u8`；运行时检测特性，短输入、尾部及不支持的 CPU 走标量，不越界读取。
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
   解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
-- access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。uri保留原query，http_host是请求Host，request_url由实际Host和target组成；无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
+- access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。`Request.peer_addr` 和 `AccessLog.peer_addr` 传递 TCP 对端地址。日志变量 `remote_addr`、`remote_port`、`peer_addr` 分别输出 IP、端口和完整套接字地址，包括解析失败时。它们不采信转发头。`uri` 保留原始编码和 query，`http_host` 是请求 Host，`request_url` 由实际 Host 和原始 target 组成。无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
 - `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
 
 ## 日志系统
@@ -334,7 +339,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
 - register_readonly用于只读变量。Logging注册的元数据都是只读；字段便利接口with_fields、*_with_fields保留，但只是统一变量上下文适配器：名字必须已注册，不能覆盖只读变量；最多64绑定/64单条值，同数组内不允许重复。优先级为显式记录值 > 绑定值 > 动态getter > 已注册缺省“-”。
 - Registry、getter、Scope、请求对象与logger上下文全部为进程私有。换代成功后新worker/master使用新快照，旧worker继续旧快照；失败回滚不修改活跃代。共享区仍只有业务bytes/原子/锁，不存普通Rust容器。
 - 独立 `Logger::open` 仅提供 Logging 内置变量；自定义 provider 需由调用方构建完整变量 Registry，再用 `open_with_variables`。应用 `run` / `check` 自动准备内置日志服务。配置沿用顶层 `[logging]`，不使用 `[modules.logging]`；保留名 `logging` 不能用于业务模块。
-- 只有编入并注册 HTTP 的应用才声明六个 HTTP 变量及五个 TLS 上下文变量（`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`）；TCP echo只提供自己的listener上下文，所以这些字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
+- 只有编入并注册 HTTP 的应用才声明九个 HTTP 变量及五个 TLS 上下文变量（`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`）；TCP echo只提供自己的listener上下文，所以这些字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
 
 
 ### 普通日志调用

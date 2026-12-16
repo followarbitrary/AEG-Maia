@@ -167,6 +167,8 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 - `start` 在 fork 后初始化 worker 私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 在 fork 后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
 - 共享监听用 `ListenerSpec` 申报，core 创建监听资源并 accept 后交付安全 Connection；worker 主动外连用 `ctx.connector`。不绕过 core 自行 bind/connect/accept，也不在 master 初始化业务 socket。
+- 事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 将就绪通知送入自己的工作队列。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
+- 如果 `tick` 用完预算后还有可立即执行的工作，模块的 `has_pending_work()` 应返回 `true`，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 `false`，避免忙等。默认实现返回 `false`。HTTP 的[调度器](<../modules/http/src/scheduler.rs>)演示了就绪去重、定时器清理和排空唤醒。
 - 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
 - 使用 `ctx.logger`，锁外记录日志；日志是同步 I/O，可能阻塞。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。
 - Rust 容器、上下文、连接、线程和普通锁均为进程私有；共享区只放模块明确设计的 bytes / 原子 / 进程共享同步对象，不是跨进程堆。

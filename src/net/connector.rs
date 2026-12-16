@@ -133,7 +133,9 @@ impl Connector {
     }
 
     /// Attach an accepted connection without exposing or cloning its socket.
-    /// Registration is idempotent and may precede an in-place TLS upgrade.
+    /// Registration is idempotent on the same connector and may precede an
+    /// in-place TLS upgrade. A second live reactor cannot own this connection.
+    /// Call [`Connection::watch_io`] to receive readiness notifications.
     pub fn register_connection(&self, connection: &Connection) -> io::Result<()> {
         self.reactor
             .lock()
@@ -143,17 +145,13 @@ impl Connector {
 
     /// Maintain handshake deadlines and readiness interests, with no network I/O.
     pub fn service_connections(&self) -> io::Result<()> {
-        let mut callbacks = Vec::new();
+        let mut notifications = super::Notifications::default();
         let result = self
             .reactor
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .service(&mut callbacks);
-        for (cancellation, callback, outcome) in callbacks {
-            if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
-                callback(outcome);
-            }
-        }
+            .service(&mut notifications);
+        notifications.deliver();
         result
     }
 
@@ -161,17 +159,13 @@ impl Connector {
     /// Linux workers call this only after the nested epoll becomes readable.
     /// It is also an explicit portable event-loop entry point for tests.
     pub fn dispatch_network_events(&self) -> io::Result<usize> {
-        let mut callbacks = Vec::new();
+        let mut notifications = super::Notifications::default();
         let result = self
             .reactor
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .dispatch(&mut callbacks);
-        for (cancellation, callback, outcome) in callbacks {
-            if !cancellation.load(std::sync::atomic::Ordering::Acquire) {
-                callback(outcome);
-            }
-        }
+            .dispatch(&mut notifications);
+        notifications.deliver();
         result
     }
 

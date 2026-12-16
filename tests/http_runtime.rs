@@ -1464,3 +1464,181 @@ fn configured_header_and_body_limits_reject_oversized_requests_without_stalling(
     drop(body);
     runtime.stop();
 }
+
+#[test]
+fn route_selection_uses_canonical_path_and_access_logs_keep_the_original_peer_and_uri() {
+    let mut runtime = Runtime::start_configured("canonical", "root", &["*"], |text| {
+        let mut text = text.replace(
+            "|END\"",
+            "|ip={remote_addr}|port={remote_port}|peer={peer_addr}|END\"",
+        );
+        text.push_str(
+            r#"
+[[modules.http.routes]]
+path = "/admin"
+status = 403
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/"
+body = "public"
+"#,
+        );
+        text
+    });
+    let mut client = runtime.connect();
+    let addr = client.0.get_ref().local_addr().unwrap();
+    for (path, expected) in [
+        ("/public", 200),
+        ("/admin", 403),
+        ("//admin", 403),
+        ("/%61dmin?x=//%2f", 403),
+        ("/%2e%2e/admin", 400),
+        ("/a%2fb", 400),
+    ] {
+        client.send(&format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n"
+        ));
+        assert_eq!(client.response(false).status, expected, "{path}");
+    }
+    client.send("GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n");
+    let error = client.response(false);
+    assert_eq!(error.status, 400);
+    let logs = runtime.wait_log(error.header("x-request-id"));
+    let peer = format!("|ip=127.0.0.1|port={}|peer={addr}|", addr.port());
+    for needle in ["|uri=/%61dmin?x=//%2f|", error.header("x-request-id")] {
+        assert!(
+            logs.lines()
+                .any(|line| line.contains(needle) && line.contains(&peer)),
+            "{logs}"
+        );
+    }
+    runtime.stop();
+}
+
+#[test]
+fn request_deadlines_return_408_and_let_the_old_generation_exit_without_a_process_deadline() {
+    let mut runtime = Runtime::start_configured("deadlines", "old", &["*"], |text| {
+        text.replace(
+            "idle_timeout_ms = 15000",
+            "idle_timeout_ms = 5000\nheader_timeout_ms = 600\nbody_timeout_ms = 850\nmin_read_bytes_per_sec = 0",
+        )
+    });
+    let mut header = runtime.connect();
+    let mut body = runtime.connect();
+    let mut chunked = runtime.connect();
+    header.send("GET / HTTP/1.1\r\nHost: ");
+    body.send("POST /submit HTTP/1.1\r\nHost: test\r\nContent-Length: 30\r\n\r\nx");
+    chunked
+        .send("POST /submit HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n1e\r\nx");
+    header.assert_no_response_yet();
+    header.send("t");
+    body.send("y");
+    chunked.send("y");
+    runtime.write_config(&configuration(runtime.address, "new", &["*"]));
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    let new = runtime.exchange(
+        "GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(new.body, b"new");
+    // No further network input. The worker must service all three timers while draining.
+    for mut client in [header, body, chunked] {
+        let response = client.response(false);
+        assert_eq!(response.status, 408);
+        assert_eq!(response.header("connection"), "close");
+        client.assert_closed();
+    }
+    let logs = runtime.wait_log("master: reaped generation=1 ");
+    assert_eq!(logs.matches("|status=408|").count(), 3, "{logs}");
+    runtime.stop();
+}
+
+#[test]
+fn ip_limit_rejects_without_a_request_and_releases_the_slot_after_timeout() {
+    let mut runtime = Runtime::start_configured("ip-limit", "root", &["*"], |text| {
+        text.replace(
+            "max_connections = 128",
+            "max_connections = 8\nmax_connections_per_ip = 1\nmin_read_grace_ms = 800\nmin_read_bytes_per_sec = 1024",
+        ) + "\n[timer]\nbackend = \"rbtree\"\n"
+    });
+    let mut first = runtime.connect();
+    first.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\nG");
+    assert_eq!(first.response(false).status, 200);
+    for _ in 0..8 {
+        let mut rejected = runtime.connect();
+        let response = rejected.response(false);
+        assert_eq!(response.status, 503);
+        assert_eq!(response.header("connection"), "close");
+        rejected.assert_closed();
+    }
+    assert_eq!(first.response(false).status, 408);
+    first.assert_closed();
+    let response = runtime.exchange(
+        "GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(response.status, 200);
+    let logs = runtime.wait_log("HTTP connection rejected");
+    assert_eq!(
+        logs.matches("HTTP connection rejected").count(),
+        1,
+        "{logs}"
+    );
+    runtime.stop();
+}
+
+#[test]
+fn worker_buffer_budget_is_shared_and_released_by_keep_alive_connections() {
+    let mut runtime = Runtime::start_configured("buffer-budget", "root", &["*"], |text| {
+        text.replace(
+            "max_body_bytes = 65536",
+            "max_body_bytes = 65536\nmax_buffer_bytes = 102400",
+        )
+    });
+    let mut first = runtime.connect();
+    let fragment = format!(
+        "POST /submit HTTP/1.1\r\nHost: test\r\nContent-Length: 57345\r\n\r\n{}",
+        "x".repeat(57344)
+    );
+    first.send(&fragment);
+    first.assert_no_response_yet();
+    let mut second = runtime.connect();
+    second.send(&fragment);
+    assert_eq!(second.response(false).status, 503);
+    second.assert_closed();
+    first.send("!");
+    assert_eq!(first.response(false).status, 202);
+    let mut third = runtime.connect();
+    third.send(&fragment);
+    third.send("!");
+    assert_eq!(third.response(false).status, 202);
+    first.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
+    assert_eq!(first.response(false).status, 200);
+    runtime.stop();
+}
+
+#[test]
+fn plaintext_keep_alive_and_large_upload_make_progress_with_many_parked_connections() {
+    let mut runtime = Runtime::start_configured("ready-only", "root", &["*"], |text| {
+        text.replace(
+            "max_connections = 128",
+            "max_connections = 320\nmax_connections_per_ip = 0",
+        )
+        .replace("max_body_bytes = 65536", "max_body_bytes = 1048576")
+    });
+    let idle: Vec<_> = (0..256).map(|_| runtime.connect()).collect();
+    let mut active = runtime.connect();
+    active.send("POST /submit HTTP/1.1\r\nHost: test\r\nContent-Length: 1048576\r\n\r\n");
+    active.send(&"x".repeat(1048576));
+    assert_eq!(active.response(false).status, 202);
+    for _ in 0..8 {
+        active.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
+        assert_eq!(active.response(false).status, 200);
+    }
+    // Quiescing must wake more than one batch, even with no peer I/O.
+    runtime.stop();
+    for mut connection in idle {
+        connection.assert_closed();
+    }
+}

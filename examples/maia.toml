@@ -92,13 +92,14 @@ backend = "wheel"
 directory = "logs/maia"
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, uri, request_url, http_method, http_status,
+# remote_addr (IP), remote_port, peer_addr (IP and port from the TCP connection),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
 # Format <=4096 bytes, no literal controls/newlines; alignment widths are 1..128.
 # Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
-format = "{timestamp} [{level:<5}] [{target}] {message} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
+format = "{timestamp} [{level:<5}] [{target}] {message} peer={peer_addr} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
 
 [logging.outputs]
 # Each level is routed separately; [] disables it. To capture all levels in one file,
@@ -135,12 +136,26 @@ listen = ["127.0.0.1:8080"]
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # Per-worker concurrent connections: 1..65536; default 1024.
 max_connections = 1024
+# Per-worker connections per socket IP, across all HTTP listeners. 0 disables.
+# Clients behind a proxy or NAT can share one address. Forwarded headers are ignored.
+max_connections_per_ip = 64
+# Total retained HTTP input, parser and output buffers per worker, in bytes.
+# Excludes TLS, socket buffers, temporary allocations and other process memory.
+max_buffer_bytes = 67108864
 # Request-line + headers byte limit: 128..65536; default 16384; at most 64 header fields.
 max_header_bytes = 16384
 # Decoded request body byte limit: 0..1048576; default 65536. Chunk metadata is bounded too.
 max_body_bytes = 65536
 # No-I/O timeout during request receive/response send: 1..86400000; default 15000.
 idle_timeout_ms = 15000
+# Both deadlines start at the first byte of each request. I/O never extends them.
+# Each accepts 1..86400000 ms. An unfinished request times out with 408 and closes.
+header_timeout_ms = 5000
+body_timeout_ms = 30000
+# Check average header and decoded body rates separately after a grace period
+# for each phase. Set the rate to 0 to disable this check. Deadlines still apply.
+min_read_bytes_per_sec = 128
+min_read_grace_ms = 2000
 # Allow persistent connections; default true. false closes after one response.
 keep_alive = true
 # Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.
@@ -166,7 +181,7 @@ access_log = true
 # ============================================================================
 # Route fields and defaults:
 #   match_type = exact | prefix | regex (default exact; old 'pattern' is rejected).
-#   path       = raw path / full-path regex, at most 4096 bytes (default '/').
+#   path       = canonical path / full-path regex, at most 4096 bytes (default '/').
 #   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
 #   status     = final status, 200..599 (default 200).
 #   body       = static UTF-8 text, <=65536 bytes (default empty).
@@ -174,7 +189,10 @@ access_log = true
 # Framing/hop-by-hop headers and X-Request-Id are managed by the runtime, not routes.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
 # At most 32 explicit methods per (match_type, path); duplicate triples are rejected.
-# Matching strips query but preserves percent encoding; no decoding/normalization.
+# All matchers ignore the query, merge repeated slashes, decode unreserved bytes
+# and uppercase other valid escapes. Log variables retain the original target.
+# Dot segments, backslashes, malformed escapes, escaped controls and escaped
+# /, backslash, ?, # or % return 400. Write exact/prefix paths in canonical form.
 # exact/prefix are literal and case-sensitive: :name, {name}, * and ** are NOT patterns.
 # prefix '/api' also matches '/apix'; prefix '/api/' does not match '/api'.
 # Resolution: exact > longest prefix > first matching regex path group.

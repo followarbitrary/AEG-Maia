@@ -201,23 +201,19 @@ pub(super) fn run(
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
-                    Wire::Quit => {
-                        if !draining {
-                            draining = true;
-                            ctx.accepting.store(false, Ordering::Release);
-                            acceptor.quiesce(&poller)?;
-                            outgoing.push_back(Wire::Quiesced);
-                            for module in registry.modules().iter().rev() {
-                                module.quiesce(&ctx);
-                            }
-                            ctx.logger.report(
-                                Level::Info,
-                                "worker",
-                                format_args!(
-                                    "worker: draining generation={generation} slot={slot}"
-                                ),
-                            );
+                    Wire::Quit if !draining => {
+                        draining = true;
+                        ctx.accepting.store(false, Ordering::Release);
+                        acceptor.quiesce(&poller)?;
+                        outgoing.push_back(Wire::Quiesced);
+                        for module in registry.modules().iter().rev() {
+                            module.quiesce(&ctx);
                         }
+                        ctx.logger.report(
+                            Level::Info,
+                            "worker",
+                            format_args!("worker: draining generation={generation} slot={slot}"),
+                        );
                     }
                     Wire::AddPeer(info) => {
                         peers.add(slot, info);
@@ -277,7 +273,11 @@ pub(super) fn run(
             }
             // epoll uses whole milliseconds. Round up, retaining the existing 10ms
             // module-tick cap; due maintenance/callback backlog must not sleep at all.
-            let timeout = ctx.timers.next_timeout(Duration::from_millis(10));
+            let timeout = if registry.modules().iter().any(|m| m.has_pending_work()) {
+                Duration::ZERO
+            } else {
+                ctx.timers.next_timeout(Duration::from_millis(10))
+            };
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
             match poller.wait(timeout_ms) {
                 Ok(tokens) => ready_tokens = tokens,

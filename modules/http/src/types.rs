@@ -1,7 +1,7 @@
 //! Transport-independent HTTP messages and strict authority validation.
 
 use aeg_maia::net::TlsHandshakeInfo;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
@@ -20,6 +20,8 @@ pub struct Header {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
+    /// TCP peer supplied by the transport, absent for standalone parsed messages.
+    pub peer_addr: Option<SocketAddr>,
     /// Immutable, connection-scoped handshake snapshot; absent on plaintext HTTP.
     pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub method: String,
@@ -161,6 +163,8 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
 /// Request facts captured by the transport, not inferred or fabricated by logging.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLog {
+    /// Original socket address, including for failures before HTTP headers validate.
+    pub peer_addr: Option<SocketAddr>,
     pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub http_host: Option<String>,
     pub request_id: String,
@@ -182,6 +186,7 @@ impl AccessLog {
             .as_ref()
             .map(|host| format!("{scheme}://{host}{}", request.uri));
         Self {
+            peer_addr: request.peer_addr,
             tls: request.tls.clone(),
             http_host,
             request_id,
@@ -199,6 +204,7 @@ mod tests {
 
     fn request(host: Option<&str>) -> Request {
         Request {
+            peer_addr: None,
             tls: None,
             method: "GET".into(),
             uri: "/a%20b?key=value?more".into(),

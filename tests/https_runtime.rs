@@ -166,6 +166,8 @@ fn certificates(directory: &Path) {
             "/CN=localhost",
             "-addext",
             "subjectAltName=DNS:localhost",
+            "-addext",
+            "basicConstraints=critical,CA:FALSE",
             "-keyout",
             "key.pem",
             "-out",
@@ -202,7 +204,7 @@ max_draining_generations = 2
 shared_bytes = 4096
 [logging]
 directory = "runtime-logs"
-format = "LOG|{{generation}}|{{role}}|{{message}}|END|uri={{uri}}|status={{http_status}}|TLS|sni={{tls_server_name}}|alpn={{tls_alpn}}|version={{tls_version}}|cipher={{tls_cipher_suite}}|resumed={{tls_resumed}}|ENDTLS"
+format = "LOG|{{generation}}|{{role}}|{{message}}|END|uri={{uri}}|status={{http_status}}|TLS|sni={{tls_server_name}}|alpn={{tls_alpn}}|version={{tls_version}}|cipher={{tls_cipher_suite}}|resumed={{tls_resumed}}|ENDTLS|peer={{peer_addr}}|"
 [logging.outputs]
 trace = ["null"]
 debug = ["null"]
@@ -422,6 +424,55 @@ fn assert_closed(stream: &mut TcpStream) {
             ) => {}
         result => panic!("expected peer closure before read timeout, got {result:?}"),
     }
+}
+
+#[test]
+fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
+    let mut runtime = Runtime::start();
+    let config = configuration(&runtime.directory.0, runtime.address, "ok").replace(
+        "idle_timeout_ms = 5000",
+        "idle_timeout_ms = 5000\nheader_timeout_ms = 250",
+    );
+    runtime.reload(&config);
+    runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
+
+    let certs = fs::read(runtime.directory.0.join("cert.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut certs.as_slice()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols.push(b"http/1.1".to_vec());
+    let socket = runtime.connect();
+    let local = socket.local_addr().unwrap();
+    let client =
+        rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
+    let mut tls = rustls::StreamOwned::new(client, socket);
+    tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nHEAD / HTTP/1.1\r\nHost:")
+        .unwrap();
+    tls.flush().unwrap();
+    let mut wire = String::new();
+    tls.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 200 "), "{wire}");
+    let (_, timeout) = wire
+        .split_once("\r\n\r\nokHTTP/1.1 408 Request Timeout\r\n")
+        .unwrap();
+    assert!(timeout.contains("Connection: close\r\n"), "{timeout}");
+    assert!(timeout.ends_with("\r\n\r\n"), "HEAD must not send a body");
+    let logs = runtime.wait_log("|status=408|");
+    let peer = format!("|peer={local}|");
+    let records: Vec<_> = logs.lines().filter(|line| line.contains(&peer)).collect();
+    assert_eq!(records.len(), 2, "{logs}");
+    assert!(records[1].contains("|status=408|TLS|sni=localhost|alpn=http/1.1|"));
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
 }
 
 #[test]

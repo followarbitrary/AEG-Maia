@@ -1,14 +1,37 @@
 //! Worker-private readiness driver. Registration is weak and tokens never repeat.
-use super::{Completion, Connection, ConnectionState};
+use super::{Connection, ConnectionState, Notifications};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Mutex, Weak},
+    time::Instant,
 };
 const DISPATCH_BUDGET: usize = 64;
+// Application I/O only marks changed tokens. The worker consumes these after
+// each turn without visiting idle connections or nesting the reactor lock in
+// a connection lock. Repeated mutations of one connection coalesce.
+type Changes = Mutex<BTreeSet<u64>>;
+
+pub(super) struct Registration {
+    token: u64,
+    changes: Weak<Changes>,
+}
+impl Registration {
+    pub(super) fn mark(&self) {
+        if let Some(changes) = self.changes.upgrade() {
+            changes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(self.token);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ConnectionReactor {
     next_token: u64,
+    changes: Arc<Changes>,
+    handshakes: BTreeSet<(Instant, u64)>,
     entries: BTreeMap<u64, Entry>,
     backend: Option<sys::Backend>,
     #[cfg(not(target_os = "linux"))]
@@ -17,6 +40,7 @@ pub(super) struct ConnectionReactor {
 struct Entry {
     state: Weak<Mutex<ConnectionState>>,
     interest: (bool, bool),
+    deadline: Option<Instant>,
 }
 impl std::fmt::Debug for ConnectionReactor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -39,9 +63,19 @@ impl ConnectionReactor {
         self.entries.is_empty()
     }
     pub(super) fn register(&mut self, connection: &Connection) -> io::Result<()> {
-        let weak = Arc::downgrade(&connection.state);
-        if self.entries.values().any(|e| e.state.ptr_eq(&weak)) {
-            return Ok(());
+        let mut state = connection.lock();
+        if let Some(changes) = state
+            .registration
+            .as_ref()
+            .and_then(|r| r.changes.upgrade())
+        {
+            if Arc::ptr_eq(&changes, &self.changes) {
+                return Ok(());
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "connection belongs to another live reactor",
+            ));
         }
         self.next_token = self
             .next_token
@@ -50,10 +84,16 @@ impl ConnectionReactor {
         self.entries.insert(
             self.next_token,
             Entry {
-                state: weak,
+                state: Arc::downgrade(&connection.state),
                 interest: (false, false),
+                deadline: None,
             },
         );
+        state.registration = Some(Registration {
+            token: self.next_token,
+            changes: Arc::downgrade(&self.changes),
+        });
+        state.changed();
         Ok(())
     }
     fn backend(&mut self) -> io::Result<&mut sys::Backend> {
@@ -67,51 +107,76 @@ impl ConnectionReactor {
         Ok(self.backend()?.fd())
     }
     /// Timeout/interest maintenance only. No socket reads or writes here.
-    pub(super) fn service(&mut self, completions: &mut Vec<Completion>) -> io::Result<()> {
-        let mut dead = Vec::new();
-        let mut changes = Vec::new();
-        for (&token, entry) in &mut self.entries {
-            let Some(state) = entry.state.upgrade() else {
-                dead.push(token);
-                continue;
-            };
-            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.cancelled {
-                dead.push(token);
-                continue;
+    pub(super) fn service(&mut self, notifications: &mut Notifications) -> io::Result<()> {
+        let mut changes =
+            std::mem::take(&mut *self.changes.lock().unwrap_or_else(|p| p.into_inner()));
+        let now = Instant::now();
+        while let Some(&(deadline, token)) = self.handshakes.first() {
+            if deadline > now {
+                break;
             }
-            if let Some(completion) = state.advance(false) {
-                completions.push(completion);
-            }
-            let interest = state.interest();
-            if interest != entry.interest {
-                changes.push((token, entry.state.clone(), entry.interest, interest));
-            }
+            self.handshakes.pop_first();
+            changes.insert(token);
         }
-        // Do NOT DEL a dead registration by its old fd: a closed fd may already
-        // identify a completely different socket. close removed it from epoll.
-        for token in dead {
-            self.entries.remove(&token);
-        }
-        for (token, weak, old, new) in changes {
-            let Some(state) = weak.upgrade() else {
-                continue;
-            };
-            let state = state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.cancelled {
-                continue;
-            }
-            if let Some(socket) = state.socket() {
-                self.backend()?.interest(socket, token, old, new)?;
-                if let Some(entry) = self.entries.get_mut(&token) {
-                    entry.interest = new;
-                }
-            }
+        for token in changes {
+            self.update(token, false, notifications)?;
         }
         Ok(())
     }
-    pub(super) fn dispatch(&mut self, completions: &mut Vec<Completion>) -> io::Result<usize> {
-        self.service(completions)?;
+
+    fn update(
+        &mut self,
+        token: u64,
+        ready: bool,
+        notifications: &mut Notifications,
+    ) -> io::Result<bool> {
+        let Some(entry) = self.entries.get(&token) else {
+            return Ok(false);
+        };
+        let Some(state) = entry.state.upgrade() else {
+            self.remove(token);
+            return Ok(false);
+        };
+        let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.cancelled {
+            self.remove(token);
+            return Ok(false);
+        }
+        if ready && state.interest() == (false, false) {
+            return Ok(false);
+        }
+        state.advance(ready, notifications);
+        let deadline = state.handshake_deadline();
+        let old = entry.interest;
+        let new = state.interest();
+        if deadline != entry.deadline {
+            if let Some(previous) = entry.deadline {
+                self.handshakes.remove(&(previous, token));
+            }
+            if let Some(deadline) = deadline {
+                self.handshakes.insert((deadline, token));
+            }
+            self.entries.get_mut(&token).unwrap().deadline = deadline;
+        }
+        if new != old {
+            if let Some(socket) = state.socket() {
+                self.backend()?.interest(socket, token, old, new)?;
+            }
+            self.entries.get_mut(&token).unwrap().interest = new;
+        }
+        Ok(true)
+    }
+
+    fn remove(&mut self, token: u64) {
+        // Do NOT DEL a dead registration by its old fd. close removed it from
+        // epoll and that fd may already identify a completely different socket.
+        if let Some(deadline) = self.entries.remove(&token).and_then(|entry| entry.deadline) {
+            self.handshakes.remove(&(deadline, token));
+        }
+    }
+
+    pub(super) fn dispatch(&mut self, notifications: &mut Notifications) -> io::Result<usize> {
+        self.service(notifications)?;
         #[cfg(target_os = "linux")]
         let ready = if let Some(backend) = &mut self.backend {
             backend.ready()?
@@ -152,23 +217,12 @@ impl ConnectionReactor {
         };
         let mut count = 0;
         for token in ready.into_iter().take(DISPATCH_BUDGET) {
-            let Some(entry) = self.entries.get(&token) else {
-                continue;
-            };
-            let Some(state) = entry.state.upgrade() else {
-                continue;
-            };
-            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.cancelled || state.interest() == (false, false) {
-                continue;
+            // Reconcile each TLS interest immediately, including disarming
+            // writable after all ciphertext drains.
+            if self.update(token, true, notifications)? {
+                count += 1;
             }
-            if let Some(completion) = state.advance(true) {
-                completions.push(completion);
-            }
-            count += 1;
         }
-        // Immediately disarm EPOLLOUT after ciphertext drains, before outer wait.
-        self.service(completions)?;
         Ok(count)
     }
 }

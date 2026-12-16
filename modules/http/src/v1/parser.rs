@@ -72,6 +72,8 @@ struct ParsedHead {
     parsed: ParsedRequest,
     head_length: usize,
     chunks: Option<ChunkDecoder>,
+    // Computed once, only when a head survives a receive operation.
+    header_capacity: Option<usize>,
 }
 
 /// Includes worst-case one-byte chunks, bounded extra metadata, and termination.
@@ -83,8 +85,8 @@ pub(super) fn max_request_bytes(limits: ParseLimits) -> usize {
         .saturating_add(128)
 }
 
-/// The driver only appends input until a request completes, then calls reset
-/// after consuming it. This makes unchanged lengths a reliable no-work signal.
+/// Only the parser compacts the receive buffer. The driver appends new bytes
+/// until a request completes, then calls reset after consuming it.
 #[derive(Default)]
 pub(super) struct RequestParser {
     last_input_length: usize,
@@ -113,6 +115,76 @@ impl RequestParser {
 
     pub fn context(&self) -> RequestContext {
         self.context.unwrap_or_default()
+    }
+
+    pub(super) fn head_length(&self) -> Option<usize> {
+        self.head.as_ref().map(|head| head.head_length)
+    }
+
+    /// Limit geometric growth to this request when its final size is known.
+    pub(super) fn expected_length(&self) -> Option<usize> {
+        let head = self.head.as_ref()?;
+        head.chunks.is_none().then_some(head.parsed.consumed)
+    }
+
+    /// Count entity data only. Chunk sizes, extensions and trailers do not
+    /// contribute to meeting the minimum transfer rate.
+    pub(super) fn body_bytes(&self, input_len: usize) -> usize {
+        self.head.as_ref().map_or(0, |head| {
+            if head.chunks.is_some() {
+                head.parsed.request.body.len()
+            } else {
+                input_len.saturating_sub(head.head_length)
+            }
+        })
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.head.as_ref().map_or(0, |head| {
+            head.header_capacity.unwrap_or(0) + head.parsed.request.body.capacity()
+        })
+    }
+
+    /// The transport owns a mutable receive buffer. After incremental decoding,
+    /// discard consumed chunk frames, keeping the original head for sampling
+    /// and any unfinished line for the next read. The body moves directly to
+    /// the handler on completion. The public slice parser retains wire offsets.
+    pub(super) fn parse_buffered(
+        &mut self,
+        input: &mut Vec<u8>,
+        limits: ParseLimits,
+    ) -> Result<Option<ParsedRequest>, ParseError> {
+        let result = self.parse(input, limits)?;
+        if let Some(head) = self.head.as_mut() {
+            head.header_capacity.get_or_insert_with(|| {
+                let request = &head.parsed.request;
+                let mut bytes = request.method.capacity()
+                    + request.uri.capacity()
+                    + request.headers.capacity() * size_of::<Header>();
+                for header in &request.headers {
+                    bytes += header.name.capacity() + header.value.capacity();
+                }
+                if let Some(chunks) = &head.chunks {
+                    for name in chunks.declared.iter().chain(&chunks.connection_names) {
+                        bytes += size_of::<String>() + name.capacity();
+                    }
+                }
+                bytes
+            });
+            if let Some(chunks) = &mut head.chunks {
+                let keep_from = match chunks.phase {
+                    ChunkPhase::Size | ChunkPhase::Trailers => chunks.line_start,
+                    _ => chunks.cursor,
+                };
+                if keep_from > head.head_length {
+                    input.drain(head.head_length..keep_from);
+                    chunks.cursor -= keep_from - head.head_length;
+                    chunks.line_start = head.head_length;
+                    self.last_input_length = input.len();
+                }
+            }
+        }
+        Ok(result)
     }
 
     pub fn parse(
@@ -344,6 +416,7 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
     Ok(ParsedHead {
         parsed: ParsedRequest {
             request: Request {
+                peer_addr: None,
                 tls: None,
                 method: method.to_owned(),
                 uri: uri.to_owned(),
@@ -355,6 +428,7 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
             keep_alive,
         },
         head_length: head.len(),
+        header_capacity: None,
         chunks: transfer_encoding.map(|_| ChunkDecoder {
             cursor: head.len(),
             line_start: head.len(),
@@ -364,8 +438,8 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
             size_value: 0,
             size_digits: 0,
             size_done: false,
-            declared: trailer_names,
-            connection_names,
+            declared: trailer_names.into_iter().collect(),
+            connection_names: connection_names.into_iter().collect(),
         }),
     })
 }
@@ -389,13 +463,13 @@ struct ChunkDecoder {
     size_value: usize,
     size_digits: usize,
     size_done: bool,
-    declared: BTreeSet<String>,
-    connection_names: BTreeSet<String>,
+    // Sorted, deduplicated, with no per-node tree allocations retained.
+    declared: Box<[String]>,
+    connection_names: Box<[String]>,
 }
 
 impl ChunkDecoder {
-    // Only new bytes are inspected. The original input is retained by the driver,
-    // so line fragments need neither copying nor rescanning.
+    // Only new bytes are inspected. Unfinished lines survive buffer compaction.
     fn line(
         &mut self,
         input: &[u8],
@@ -535,8 +609,9 @@ impl ChunkDecoder {
                     if !is_token(name)
                         || !valid_header_value(value.trim_matches([' ', '\t']))
                         || forbidden_trailer(name)
-                        || self.connection_names.contains(&name_lower)
-                        || (!self.declared.is_empty() && !self.declared.contains(&name_lower))
+                        || self.connection_names.binary_search(&name_lower).is_ok()
+                        || (!self.declared.is_empty()
+                            && self.declared.binary_search(&name_lower).is_err())
                     {
                         return Err(error(400, "Forbidden or invalid trailer"));
                     }
@@ -1085,6 +1160,80 @@ mod tests {
         assert_eq!(result.request.body, expected);
         assert_eq!(result.consumed, wire.len());
         assert_eq!(parsed(&pipeline[result.consumed..]).request.uri, "/next");
+    }
+
+    #[test]
+    fn buffered_chunks_compact_across_fragment_sizes_and_preserve_pipeline() {
+        let header = chunked_wire(b"");
+        let wire = chunked_wire(b"3;flag\r\na\0\xff\r\n2\r\nbc\r\n0;done=yes\r\nX-Sum: ok\r\n\r\n");
+        let next = b"GET /next HTTP/1.1\r\nHost: test\r\n\r\n";
+        for step in 1..=wire.len() {
+            let mut parser = RequestParser::default();
+            let mut input = Vec::new();
+            let mut chunks = wire.chunks(step).peekable();
+            while let Some(chunk) = chunks.next() {
+                input.extend_from_slice(chunk);
+                if chunks.peek().is_none() {
+                    input.extend_from_slice(next);
+                    break;
+                }
+                assert!(parser.parse_buffered(&mut input, LIMITS).unwrap().is_none());
+                let passes = parser.parse_passes;
+                assert!(parser.parse_buffered(&mut input, LIMITS).unwrap().is_none());
+                assert_eq!(parser.parse_passes, passes);
+                if let Some(length) = parser.head_length() {
+                    assert_eq!(length, header.len());
+                    assert_eq!(parser.expected_length(), None);
+                    assert!(parser.retained_bytes() > 0);
+                    assert!(parser.retained_bytes() >= parser.body_bytes(input.len()));
+                }
+            }
+            let result = parser.parse_buffered(&mut input, LIMITS).unwrap().unwrap();
+            assert_eq!(result.request.body, b"a\0\xffbc");
+            assert!(input.starts_with(&header));
+            assert_eq!(&input[result.consumed..], next);
+            assert_eq!(parser.retained_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn fragmented_tiny_chunks_do_not_accumulate_metadata_or_count_it_as_progress() {
+        let mut input = chunked_wire(b"");
+        let header = input.len();
+        let mut parser = RequestParser::default();
+        for count in 1..=1024 {
+            input.extend_from_slice(b"1;flag\r\nx\r\n");
+            assert!(parser.parse_buffered(&mut input, LIMITS).unwrap().is_none());
+            assert_eq!(parser.body_bytes(input.len()), count);
+            assert_eq!(input.len(), header);
+        }
+        input.extend_from_slice(b"0\r\n\r\n");
+        let result = parser.parse_buffered(&mut input, LIMITS).unwrap().unwrap();
+        assert_eq!(result.request.body, vec![b'x'; 1024]);
+        assert_eq!(result.consumed, input.len());
+    }
+
+    #[test]
+    fn compacted_chunks_still_enforce_cumulative_body_and_metadata_limits() {
+        for (max_body_bytes, expected) in [(2, 413), (1024, 431)] {
+            let limits = ParseLimits {
+                max_header_bytes: 128,
+                max_body_bytes,
+            };
+            let mut parser = RequestParser::default();
+            let mut input = chunked_wire(b"");
+            let head_len = input.len();
+            // Each frame consumes one entity byte and eight metadata bytes.
+            let valid_frames = if expected == 413 { 2 } else { (128 + 120) / 8 };
+            for _ in 0..valid_frames {
+                input.extend_from_slice(b"1;abcdefg\r\nx\r\n");
+                assert!(parser.parse_buffered(&mut input, limits).unwrap().is_none());
+                assert_eq!(input.len(), head_len);
+            }
+            input.extend_from_slice(b"1;abcdefg\r\nx\r\n");
+            let err = parser.parse_buffered(&mut input, limits).unwrap_err();
+            assert_eq!(err.status, expected);
+        }
     }
 
     #[test]

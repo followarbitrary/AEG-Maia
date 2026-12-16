@@ -325,3 +325,93 @@ fn failed_handshake_keeps_captured_client_hello_and_notifies_once() {
     assert_eq!(count.load(Ordering::Relaxed), 1);
     assert_eq!(connection.client_hello().unwrap(), captured);
 }
+
+struct ReadyCounter(AtomicUsize);
+
+impl std::task::Wake for ReadyCounter {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn plain_read_write_interest_is_explicit_and_never_drives_io() {
+    let connector = Connector::new();
+    let (mut connection, mut peer) = pair();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&connection).unwrap();
+    connection.watch_io(ready.clone().into());
+    connection.set_interest(true, false);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    peer.write_all(b"ab").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ready.0.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline, "no read notification");
+        connector.dispatch_network_events().unwrap();
+    }
+    let mut bytes = [0; 2];
+    connection.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ab");
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    connection.set_interest(false, true);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 2);
+    connection.set_interest(true, false);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert!(connector.reactor.lock().unwrap().write_interests_disabled());
+    connection.set_interest(false, false);
+    peer.write_all(b"c").unwrap();
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    drop(connection);
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
+fn registration_is_idempotent_and_does_not_keep_the_reactor_alive() {
+    let first = Connector::new();
+    let second = Connector::new();
+    let (mut connection, mut peer) = pair();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connection.watch_io(ready.clone().into());
+    first.register_connection(&connection).unwrap();
+    first.register_connection(&connection).unwrap();
+    first.service_connections().unwrap();
+    assert_eq!(
+        second.register_connection(&connection).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    drop(first);
+    second.register_connection(&connection).unwrap();
+    peer.write_all(b"x").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ready.0.load(Ordering::Relaxed) == 0 {
+        second.dispatch_network_events().unwrap();
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn tls_timeout_without_network_readiness_wakes_the_consumer_once() {
+    let connector = Connector::new();
+    let (server, _) = config();
+    let (mut connection, _peer) = pair();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&connection).unwrap();
+    connection.watch_io(ready.clone().into());
+    connector.service_connections().unwrap();
+    connection
+        .start_tls_server(server, Duration::from_millis(30))
+        .unwrap();
+    connector.service_connections().unwrap();
+    std::thread::sleep(Duration::from_millis(35));
+    connector.service_connections().unwrap();
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        connection.read(&mut [0]).unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    connector.service_connections().unwrap();
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+}

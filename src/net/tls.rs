@@ -140,10 +140,25 @@ impl<S: Read + Write> TlsStream<S> {
         self.connection.is_handshaking()
     }
 
+    pub(super) fn handshake_deadline(&self) -> Option<Instant> {
+        if self.is_handshaking() {
+            self.started.checked_add(self.timeout)
+        } else {
+            None
+        }
+    }
+
     /// Successful ciphertext bytes read/written, wrapping on overflow.
     /// Compare snapshots to detect actual wire progress (including handshake traffic).
     pub fn io_progress(&self) -> u64 {
         self.io_progress
+    }
+
+    pub(super) fn has_plaintext(&mut self) -> bool {
+        self.connection
+            .reader()
+            .into_first_chunk()
+            .is_ok_and(|chunk| !chunk.is_empty())
     }
 
     /// Check the sticky error and handshake deadline without any transport I/O.

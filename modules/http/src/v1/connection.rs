@@ -4,11 +4,13 @@
 
 use super::parser::{ParseLimits, RequestParser, max_request_bytes};
 use super::response::{encode_response, encode_response_with_framing};
+use crate::admission::Lease;
 use crate::config::HttpConfig;
 use crate::types::{AccessLog, Handler, Header, Response, Version};
 use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 32 * 1024;
@@ -45,6 +47,27 @@ impl Connection {
         }
     }
 
+    pub(crate) fn watch_io(&mut self, waker: Waker) {
+        self.stream.watch_io(waker);
+    }
+
+    pub(crate) fn yielded(&self) -> bool {
+        self.state.yielded
+    }
+
+    pub(crate) fn with_limits(mut self, lease: Lease) -> Self {
+        self.state.lease = Some(lease);
+        self
+    }
+
+    pub(crate) fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        // The core owns the TLS handshake deadline and wakes us on completion.
+        if self.was_handshaking {
+            return None;
+        }
+        self.state.deadline(config)
+    }
+
     pub(crate) fn tick(
         &mut self,
         config: &HttpConfig,
@@ -53,9 +76,17 @@ impl Connection {
         next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
     ) -> TickResult {
         let now = Instant::now();
+        self.state.begin_drain(draining, config, now);
         let progress = self.stream.io_progress();
         let handshaking = self.stream.is_handshaking();
-        if progress != self.last_io_progress || (self.was_handshaking && !handshaking) {
+        // TLS records can arrive one ciphertext byte at a time. While waiting
+        // for HTTP, only application data or handshake completion counts.
+        if (self.was_handshaking && !handshaking)
+            || (progress != self.last_io_progress
+                && (self.closing
+                    || !self.state.output.is_empty()
+                    || self.stream.has_tls_plaintext()))
+        {
             self.state.last_activity = now;
         }
         self.last_io_progress = progress;
@@ -77,6 +108,7 @@ impl Connection {
         if self.closing {
             let alive = now.saturating_duration_since(self.state.last_activity)
                 < Duration::from_millis(config.idle_timeout_ms)
+                && self.state.drain_deadline.is_none_or(|end| now < end)
                 && match self.stream.flush() {
                     Ok(()) => false,
                     Err(error) => matches!(
@@ -92,12 +124,16 @@ impl Connection {
         let mut result = self
             .state
             .tick(&mut self.stream, config, handler, draining, next_id, now);
-        if self.stream.is_tls() && !result.alive && self.state.output.is_empty() {
+        if result.alive {
+            let write = !self.state.output.is_empty();
+            self.stream.set_interest(!write, write);
+        }
+        if self.state.tls.is_some() && !result.alive && self.state.output.is_empty() {
             // Retain the connection until the reactor flushes the close alert.
             self.stream.send_close_notify();
             self.closing = true;
             self.state.last_activity = now;
-            result.alive = true;
+            result.alive = self.stream.wants_write();
         }
         result
     }
@@ -106,6 +142,8 @@ impl Connection {
 // Keeping the driver separate from the capability permits deterministic partial
 // I/O tests without exposing raw sockets, descriptors, or a second public API.
 struct State {
+    /// Absent in socket-independent unit tests.
+    lease: Option<Lease>,
     /// Set once by the owning connection after handshake; plaintext stays None.
     tls: Option<Arc<TlsHandshakeInfo>>,
     input: Vec<u8>,
@@ -117,12 +155,19 @@ struct State {
     draining: bool,
     closed: bool,
     requests_handled: usize,
+    // Only budget exhaustion needs a continuation. WouldBlock needs readiness.
+    yielded: bool,
     last_activity: Instant,
+    last_read: Instant,
+    request_started: Option<Instant>,
+    body_started: Option<Instant>,
+    drain_deadline: Option<Instant>,
 }
 
 impl State {
     fn new(now: Instant) -> Self {
         Self {
+            lease: None,
             tls: None,
             input: Vec::new(),
             parser: RequestParser::default(),
@@ -133,8 +178,105 @@ impl State {
             draining: false,
             closed: false,
             requests_handled: 0,
+            yielded: false,
             last_activity: now,
+            last_read: now,
+            request_started: None,
+            body_started: None,
+            drain_deadline: None,
         }
+    }
+
+    fn begin_drain(&mut self, draining: bool, config: &HttpConfig, now: Instant) {
+        if draining && !self.draining {
+            self.draining = true;
+            // Limit even a peer that keeps accepting response bytes slowly.
+            // A partial request retains its earlier absolute read deadline.
+            let timeout_ms = config
+                .idle_timeout_ms
+                .max(config.header_timeout_ms)
+                .max(config.body_timeout_ms);
+            self.drain_deadline = now.checked_add(Duration::from_millis(timeout_ms));
+        }
+    }
+
+    fn read_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        let start = self.request_started?;
+        let (timeout_ms, phase, bytes) = match self.body_started {
+            Some(body) => (
+                config.body_timeout_ms,
+                body,
+                self.parser.body_bytes(self.input.len()),
+            ),
+            None => (config.header_timeout_ms, start, self.input.len()),
+        };
+        let absolute = start.checked_add(Duration::from_millis(timeout_ms));
+        if config.min_read_bytes_per_sec == 0 {
+            return absolute;
+        }
+        // Wake at the first whole millisecond the average falls below the
+        // configured minimum. Chunk metadata never buys extra body time.
+        let rate_ms = (bytes as u64).saturating_mul(1000) / config.min_read_bytes_per_sec;
+        let rate = phase.checked_add(Duration::from_millis(
+            config.min_read_grace_ms.max(rate_ms.saturating_add(1)),
+        ));
+        absolute.into_iter().chain(rate).min()
+    }
+
+    fn idle_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        let idle = if !self.closed
+            && self.output.is_empty()
+            && self.requests_handled > 0
+            && self.input.is_empty()
+        {
+            config.effective_keep_alive_timeout_ms()
+        } else {
+            config.idle_timeout_ms
+        };
+        self.last_activity.checked_add(Duration::from_millis(idle))
+    }
+
+    fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        self.idle_deadline(config)
+            .into_iter()
+            .chain(self.drain_deadline)
+            .chain(if !self.closed && self.output.is_empty() {
+                self.read_deadline(config)
+            } else {
+                None
+            })
+            .min()
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.input.capacity() + self.output.capacity() + self.parser.retained_bytes()
+    }
+
+    fn append(&mut self, bytes: &[u8], limit: usize, growth_cap: usize) -> bool {
+        let required = self.input.len() + bytes.len();
+        if required > limit {
+            return false;
+        }
+        if required > self.input.capacity() {
+            // Double on demand, without reserving an entire advertised body or
+            // letting geometric growth exceed the worker or message budget.
+            let target = self
+                .input
+                .capacity()
+                .saturating_mul(2)
+                .min(growth_cap)
+                .max(required)
+                .min(limit);
+            if self
+                .input
+                .try_reserve_exact(target - self.input.len())
+                .is_err()
+            {
+                return false;
+            }
+        }
+        self.input.extend_from_slice(bytes);
+        true
     }
 
     fn tick<S: Read + Write>(
@@ -147,8 +289,20 @@ impl State {
         now: Instant,
     ) -> TickResult {
         let mut logs = Vec::new();
-        self.draining |= draining;
-        let alive = !self.closed && self.drive(stream, config, handler, next_id, now, &mut logs);
+        self.yielded = false;
+        self.begin_drain(draining, config, now);
+        let mut alive =
+            !self.closed && self.drive(stream, config, handler, next_id, now, &mut logs);
+        if !alive {
+            // A TLS close alert can outlive the HTTP exchange.
+            self.input = Vec::new();
+            self.parser.reset();
+        }
+        let retained = self.retained_bytes();
+        if let Some(lease) = &mut self.lease {
+            // A blocked error response might not fit. Never park an uncharged buffer.
+            alive &= lease.retain(retained);
+        }
         self.closed |= !alive;
         TickResult { alive, logs }
     }
@@ -162,22 +316,33 @@ impl State {
         now: Instant,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
-        // Subtract instants instead of adding an unchecked, potentially enormous
-        // configured duration to an Instant. Only successful I/O refreshes idle.
-        let timeout_ms =
-            if self.requests_handled > 0 && self.input.is_empty() && self.output.is_empty() {
-                config.effective_keep_alive_timeout_ms()
-            } else {
-                config.idle_timeout_ms
-            };
-        if now.saturating_duration_since(self.last_activity) >= Duration::from_millis(timeout_ms) {
+        if self.drain_deadline.is_some_and(|end| now >= end) && !self.output.is_empty() {
             return false;
+        }
+        if self.idle_deadline(config).is_some_and(|end| now >= end) {
+            if !self.output.is_empty()
+                || self.request_started.is_none()
+                || !self.queue_error(408, config.access_log, next_id, logs)
+            {
+                return false;
+            }
+            // Give a pending 408 a fresh, bounded write window even when idle
+            // timeout and the absolute deadline expired together.
+            self.last_activity = now;
         }
         let limits = ParseLimits {
             max_header_bytes: config.max_header_bytes,
             max_body_bytes: config.max_body_bytes,
         };
         let input_limit = max_request_bytes(limits).saturating_add(READ_CHUNK);
+        let buffer_limit = self
+            .lease
+            .as_ref()
+            .map_or(config.max_buffer_bytes, Lease::buffer_limit);
+        let growth_cap = config
+            .max_header_bytes
+            .saturating_add(config.max_body_bytes)
+            .saturating_add(READ_CHUNK);
         let mut io_left = IO_BUDGET;
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
@@ -193,22 +358,17 @@ impl State {
                     // pipeline request or drop the final response until all its
                     // ciphertext has reached the underlying nonblocking stream.
                     if attempts_left == 0 {
+                        self.yielded = true;
                         return true;
                     }
                     attempts_left -= 1;
                     match stream.flush() {
                         Ok(()) => {}
-                        Err(error)
-                            if matches!(
-                                error.kind(),
-                                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                            ) =>
-                        {
-                            return true;
-                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                         Err(_) => return false,
                     }
-                    self.output.clear();
+                    self.output = Vec::new();
                     self.written = 0;
                     if self.close_after_write {
                         return false;
@@ -216,6 +376,7 @@ impl State {
                     continue;
                 }
                 if io_left == 0 || attempts_left == 0 {
+                    self.yielded = true;
                     return true;
                 }
                 let end = self.written + io_left.min(self.output.len() - self.written);
@@ -235,14 +396,31 @@ impl State {
             }
 
             if handled == REQUEST_BUDGET {
+                self.yielded = true;
                 return true;
             }
-            match self.parser.parse(&self.input, limits) {
+            match self.parser.parse_buffered(&mut self.input, limits) {
                 Ok(Some(parsed)) => {
                     // Guard the framing boundary even if a future parser has a
                     // regression; malformed clients must not trigger drain panics.
                     if parsed.consumed == 0 || parsed.consumed > self.input.len() {
                         if !self.queue_error(500, config.access_log, next_id, logs) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    // The final header fragment may also carry an entire body
+                    // when the configured body deadline is the shorter one.
+                    // Use its arrival, not time spent writing an earlier response.
+                    if config.body_timeout_ms < config.header_timeout_ms
+                        && self.request_started.is_some_and(|start| {
+                            self.last_read.saturating_duration_since(start)
+                                >= Duration::from_millis(config.body_timeout_ms)
+                        })
+                        && (!parsed.request.body.is_empty()
+                            || parsed.request.header("transfer-encoding").is_some())
+                    {
+                        if !self.queue_error(408, config.access_log, next_id, logs) {
                             return false;
                         }
                         continue;
@@ -255,10 +433,16 @@ impl State {
                         return false;
                     };
                     self.input.drain(..parsed.consumed);
+                    if self.input.capacity() > READ_CHUNK {
+                        self.input.shrink_to_fit();
+                    }
+                    self.request_started = (!self.input.is_empty()).then_some(self.last_read);
+                    self.body_started = None;
                     // Buffered pipeline is new parser input even without socket
                     // activity; budget yields must not strand it on the next tick.
                     self.parser.reset();
                     let mut request = parsed.request;
+                    request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
                     request.tls = self.tls.clone();
                     let head = request.method == "HEAD";
                     let mut response = handler.handle(&request);
@@ -277,7 +461,7 @@ impl State {
                         || self.eof
                         || (config.keep_alive_max_requests != 0
                             && self.requests_handled >= config.keep_alive_max_requests);
-                    let status = match encode_response_with_framing(
+                    let mut status = match encode_response_with_framing(
                         &response,
                         request.version,
                         head,
@@ -298,6 +482,12 @@ impl State {
                             status
                         }
                     };
+                    if self.retained_bytes() > buffer_limit {
+                        self.input = Vec::new();
+                        self.close_after_write = true;
+                        (self.output, status) =
+                            error_response(503, request.version, head, Some(&request_id));
+                    }
                     handled += 1;
                     if config.access_log {
                         logs.push(AccessLog::from_request(&request, request_id, status));
@@ -310,6 +500,26 @@ impl State {
                     }
                 }
                 Ok(None) => {
+                    if self.parser.head_length().is_some() {
+                        self.body_started.get_or_insert(self.last_read);
+                    }
+                    // Parse previously buffered pipeline bytes before testing
+                    // read deadlines. No new I/O is attempted past the deadline.
+                    if self.read_deadline(config).is_some_and(|end| now >= end)
+                        || self.drain_deadline.is_some_and(|end| now >= end)
+                    {
+                        if !self.queue_error(408, config.access_log, next_id, logs) {
+                            return false;
+                        }
+                        self.last_activity = now;
+                        continue;
+                    }
+                    if self.retained_bytes() > buffer_limit {
+                        if !self.queue_error(503, config.access_log, next_id, logs) {
+                            return false;
+                        }
+                        continue;
+                    }
                     if self.eof {
                         if self.input.is_empty() {
                             return false;
@@ -320,6 +530,7 @@ impl State {
                         continue;
                     }
                     if io_left == 0 || attempts_left == 0 {
+                        self.yielded = true;
                         return true;
                     }
                     let remaining = input_limit.saturating_sub(self.input.len());
@@ -334,15 +545,20 @@ impl State {
                     match stream.read(&mut scratch[..count]) {
                         Ok(0) => self.eof = true,
                         Ok(count) => {
-                            // Avoid geometric Vec growth beyond the input cap.
-                            if self.input.capacity() - self.input.len() < count
-                                && self.input.try_reserve_exact(count).is_err()
+                            io_left -= count;
+                            self.last_activity = now;
+                            self.last_read = now;
+                            self.request_started.get_or_insert(now);
+                            let available =
+                                buffer_limit.saturating_sub(self.parser.retained_bytes());
+                            if !self.append(
+                                &scratch[..count],
+                                available.min(input_limit),
+                                self.parser.expected_length().unwrap_or(growth_cap),
+                            ) && !self.queue_error(503, config.access_log, next_id, logs)
                             {
                                 return false;
                             }
-                            self.input.extend_from_slice(&scratch[..count]);
-                            io_left -= count;
-                            self.last_activity = now;
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -370,13 +586,16 @@ impl State {
         let Some(request_id) = next_id(crate::request_id::header_data(&self.input)) else {
             return false;
         };
-        self.input.clear();
+        self.input = Vec::new();
         self.parser.reset();
+        self.request_started = None;
+        self.body_started = None;
         let (output, status) =
             error_response(status, context.version, context.head, Some(&request_id));
         self.output = output;
         if access_log {
             logs.push(AccessLog {
+                peer_addr: self.lease.as_ref().map(|lease| lease.peer_addr),
                 tls: self.tls.clone(),
                 http_host: None,
                 request_id,
@@ -407,10 +626,12 @@ fn error_response(
     };
     let message: &[u8] = match status {
         400 => b"Bad request\n",
+        408 => b"Request timeout\n",
         413 => b"Payload too large\n",
         414 => b"Request URI too long\n",
         431 => b"Request headers too large\n",
         501 => b"Not implemented\n",
+        503 => b"Service unavailable\n",
         505 => b"HTTP version not supported\n",
         500 => b"Internal server error\n",
         _ => b"HTTP request failed\n",
@@ -445,9 +666,11 @@ fn error_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scheduler::Scheduler;
     use crate::types::Request;
     use aeg_maia::net::tls::rustls;
     use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
+    use aeg_maia::timer::{TimerBackend, TimerService};
     use std::collections::VecDeque;
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::sync::Arc;
@@ -645,6 +868,8 @@ mod tests {
         String::from_utf8(io.output.clone()).unwrap()
     }
 
+    mod limits;
+
     #[test]
     fn id_input_excludes_fixed_and_chunked_bodies_and_pipeline_successors() {
         for framing in ["Content-Length: 3", "Transfer-Encoding: chunked"] {
@@ -803,27 +1028,30 @@ mod tests {
                 output
             });
             let now = Instant::now();
-            let mut connection = Connection::new(server_socket, now);
+            let timers = TimerService::new();
+            let mut scheduler = Scheduler::new(timers.clone());
             let config = HttpConfig {
                 chunked_response: true,
                 ..HttpConfig::default()
             };
+            scheduler
+                .insert(Connection::new(server_socket, now), &config)
+                .unwrap();
+            assert!(timers.is_empty(), "TLS still owns the handshake timeout");
             let mut handler = TestHandler::new();
             handler.body_size = Some(65536);
             let mut logs = Vec::new();
             let deadline = now + Duration::from_secs(5);
             loop {
                 connector.dispatch_network_events().unwrap();
-                let result =
-                    connection.tick(&config, &handler, false, &mut |_| Some("tls-id".into()));
-                logs.extend(result.logs);
-                if !result.alive {
+                logs.extend(scheduler.tick(&config, &handler, false).unwrap());
+                if scheduler.is_empty() {
                     break;
                 }
                 assert!(Instant::now() < deadline, "HTTPS exchange stalled");
                 std::thread::yield_now();
             }
-            drop(connection);
+            assert!(timers.is_empty(), "close must cancel the HTTP deadline");
             let output = String::from_utf8(client.join().unwrap()).unwrap();
             assert_eq!(handler.count(), 2);
             assert_eq!(logs.len(), 2);
@@ -854,7 +1082,9 @@ mod tests {
                 if head { 65536 } else { 131072 }
             );
             assert!(output.ends_with("\r\n0\r\n\r\n"));
-            assert!(output.contains("X-Request-Id: tls-id"));
+            for access in &logs {
+                assert!(output.contains(&format!("X-Request-Id: {}", access.request_id)));
+            }
         }
     }
 
@@ -986,6 +1216,159 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_waits_for_readiness_and_resumes_budget_without_network_input() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = Connector::new();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let config = HttpConfig::default();
+        let mut handler = TestHandler::new();
+        handler.body_size = Some(65536);
+        let (stream, mut peer) = core_pair(&listener);
+        connector.register_connection(&stream).unwrap();
+        scheduler
+            .insert(Connection::new(stream, Instant::now()), &config)
+            .unwrap();
+        peer.write_all(&request("/ready")).unwrap();
+        connector.service_connections().unwrap();
+        // Data is in the kernel, but no dispatch occurred: an idle tick must
+        // neither probe the connection nor run a handler.
+        assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+        assert!(!scheduler.has_pending_work());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !scheduler.has_pending_work() {
+            connector.dispatch_network_events().unwrap();
+            assert!(Instant::now() < deadline);
+        }
+        // Repeated level-triggered notifications must coalesce. Otherwise one
+        // connection could consume multiple 32 KiB budgets in a single turn.
+        for _ in 0..4 {
+            connector.dispatch_network_events().unwrap();
+        }
+        assert_eq!(scheduler.tick(&config, &handler, false).unwrap().len(), 1);
+        assert!(scheduler.has_pending_work());
+        assert_eq!(timers.len(), 1);
+        peer.set_nonblocking(true).unwrap();
+        let mut response = Vec::new();
+        let mut buf = [0; 8192];
+        let body = vec![b'x'; 65536];
+        while !response.ends_with(&body) {
+            match peer.read(&mut buf) {
+                Ok(0) => panic!("connection closed before the response"),
+                Ok(n) => response.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            if !scheduler.has_pending_work() {
+                connector.dispatch_network_events().unwrap();
+            }
+            assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+            assert!(Instant::now() < deadline);
+        }
+        assert_eq!(handler.count(), 1);
+        assert!(!scheduler.has_pending_work(), "WouldBlock must park");
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+        assert_eq!(timers.len(), 1);
+        scheduler.wake_all();
+        scheduler.tick(&config, &handler, true).unwrap();
+        assert!(scheduler.is_empty() && timers.is_empty());
+    }
+
+    #[test]
+    fn buffered_pipeline_continues_without_another_reactor_notification() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = Connector::new();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let (stream, mut peer) = core_pair(&listener);
+        connector.register_connection(&stream).unwrap();
+        scheduler
+            .insert(Connection::new(stream, Instant::now()), &config)
+            .unwrap();
+        peer.write_all(&request("/").repeat(REQUEST_BUDGET * 2 + 1))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !scheduler.has_pending_work() {
+            connector.dispatch_network_events().unwrap();
+            assert!(Instant::now() < deadline);
+        }
+        for expected in [REQUEST_BUDGET, REQUEST_BUDGET, 1] {
+            assert!(scheduler.has_pending_work());
+            let logs = scheduler.tick(&config, &handler, false).unwrap();
+            assert_eq!(logs.len(), expected);
+            assert_eq!(timers.len(), 1);
+        }
+        assert!(!scheduler.has_pending_work());
+        assert_eq!(handler.count(), REQUEST_BUDGET * 2 + 1);
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    }
+
+    #[test]
+    fn drain_wakes_idle_connections_and_resumes_across_bounded_batches() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = Connector::new();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut peers = Vec::new();
+        for _ in 0..=crate::CONNECTIONS_PER_TICK {
+            let (stream, peer) = core_pair(&listener);
+            connector.register_connection(&stream).unwrap();
+            scheduler
+                .insert(Connection::new(stream, Instant::now()), &config)
+                .unwrap();
+            peers.push(peer);
+        }
+        assert!(!scheduler.has_pending_work());
+        scheduler.wake_all();
+        scheduler.wake_all();
+        assert!(scheduler.has_pending_work());
+        scheduler.tick(&config, &handler, true).unwrap();
+        assert_eq!(scheduler.len(), 1);
+        assert_eq!(timers.len(), 1);
+        assert!(scheduler.has_pending_work());
+        scheduler.tick(&config, &handler, true).unwrap();
+        assert!(scheduler.is_empty() && timers.is_empty());
+        assert!(!scheduler.has_pending_work());
+    }
+
+    #[test]
+    fn timers_expire_idle_sockets_and_stop_cancels_remaining_deadlines() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for backend in [TimerBackend::Wheel, TimerBackend::RbTree] {
+            let connector = Connector::new();
+            let timers = TimerService::with_backend(backend);
+            let mut scheduler = Scheduler::new(timers.clone());
+            let config = HttpConfig::default();
+            let handler = TestHandler::new();
+            let (expired, _idle) = core_pair(&listener);
+            let (live, _other) = core_pair(&listener);
+            connector.register_connection(&expired).unwrap();
+            connector.register_connection(&live).unwrap();
+            let past = Instant::now() - Duration::from_millis(config.idle_timeout_ms + 1);
+            scheduler
+                .insert(Connection::new(expired, past), &config)
+                .unwrap();
+            scheduler
+                .insert(Connection::new(live, Instant::now()), &config)
+                .unwrap();
+            assert_eq!(timers.len(), 2);
+            assert!(!scheduler.has_pending_work());
+            timers.dispatch(8);
+            assert!(scheduler.has_pending_work());
+            assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+            assert_eq!(scheduler.len(), 1);
+            assert!(!scheduler.has_pending_work());
+            assert_eq!(timers.len(), 1);
+            drop(scheduler);
+            assert!(timers.is_empty());
+        }
+    }
+
+    #[test]
     fn tls_handshake_pending_errors_timeout_and_drain_never_dispatch_http() {
         let (server, _) = tls_configs();
         let config = HttpConfig::default();
@@ -1083,12 +1466,30 @@ mod tests {
             std::thread::yield_now();
         }
         client.writer().write_all(&request("/progress")).unwrap();
-        drive_client(&mut client, &mut peer);
+        let mut record = Vec::new();
+        client.write_tls(&mut record).unwrap();
+        let last_activity = connection.state.last_activity;
+        peer.write_all(&record[..1]).unwrap();
+        while connection.stream.io_progress() == connection.last_io_progress {
+            connector.dispatch_network_events().unwrap();
+            assert!(Instant::now() < deadline);
+        }
+        assert!(
+            connection
+                .tick(&config, &handler, false, &mut |_| Some("id".into()))
+                .alive
+        );
+        assert_eq!(
+            connection.state.last_activity, last_activity,
+            "partial TLS records cannot refresh the HTTP idle deadline"
+        );
+        assert_eq!(handler.count(), 0);
+        peer.write_all(&record[1..]).unwrap();
         connection.state.last_activity = Instant::now() - Duration::from_secs(1);
-        // Only readiness-driven wire progress may rescue this expired timestamp.
+        // An authenticated application record can refresh this expired timestamp.
         loop {
             connector.dispatch_network_events().unwrap();
-            if connection.stream.io_progress() != connection.last_io_progress {
+            if connection.stream.has_tls_plaintext() {
                 break;
             }
             assert!(Instant::now() < deadline);
@@ -1394,6 +1795,7 @@ mod tests {
             let result = tick(&mut state, &mut io, &config, &handler, false, now);
             assert!(result.alive);
             assert_eq!(result.logs.len(), 4);
+            assert!(state.yielded, "buffered work must resume without waiting");
             assert_eq!(handler.count(), expected);
             if expected > 4 {
                 assert_eq!(io.read_bytes, bytes, "buffered pipeline needs no new I/O");
@@ -1434,6 +1836,10 @@ mod tests {
         io.read_interrupts = usize::MAX;
         assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
         assert_eq!(io.read_calls, IO_ATTEMPT_BUDGET);
+        assert!(
+            state.yielded,
+            "interruptions must not lose the continuation"
+        );
         assert_eq!(io.read_bytes, 0);
         io.read_interrupts = 0;
         io.write_interrupts = usize::MAX;

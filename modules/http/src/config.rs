@@ -38,9 +38,19 @@ pub struct HttpConfig {
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
     pub max_connections: usize,
+    /// Per-worker quota on concurrent connections from the same socket IP (zero disables).
+    pub max_connections_per_ip: usize,
+    /// Aggregate capacity of retained HTTP buffers in each worker.
+    pub max_buffer_bytes: usize,
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,
     pub idle_timeout_ms: u64,
+    /// Absolute header and whole-body deadlines, both from the first request byte.
+    pub header_timeout_ms: u64,
+    pub body_timeout_ms: u64,
+    /// Minimum average rate for headers and body separately (zero disables).
+    pub min_read_bytes_per_sec: u64,
+    pub min_read_grace_ms: u64,
     pub keep_alive: bool,
     pub keep_alive_timeout_ms: Option<u64>,
     pub keep_alive_max_requests: usize,
@@ -57,9 +67,15 @@ impl Default for HttpConfig {
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
             max_connections: 1024,
+            max_connections_per_ip: 64,
+            max_buffer_bytes: 64 * 1024 * 1024,
             max_header_bytes: 16384,
             max_body_bytes: 65536,
             idle_timeout_ms: 15000,
+            header_timeout_ms: 5000,
+            body_timeout_ms: 30000,
+            min_read_bytes_per_sec: 128,
+            min_read_grace_ms: 2000,
             keep_alive: true,
             keep_alive_timeout_ms: None,
             keep_alive_max_requests: 0,
@@ -126,6 +142,12 @@ impl HttpConfig {
         if !(1..=65536).contains(&self.max_connections) {
             return Err("HTTP max_connections must be between 1 and 65536".into());
         }
+        if self.max_connections_per_ip > 65536 {
+            return Err("HTTP max_connections_per_ip must not exceed 65536".into());
+        }
+        if self.max_buffer_bytes == 0 {
+            return Err("HTTP max_buffer_bytes must be positive".into());
+        }
         if let Some(tls) = &self.tls {
             tls.validate_structure()?;
         }
@@ -135,8 +157,15 @@ impl HttpConfig {
         if self.max_body_bytes > 1048576 {
             return Err("HTTP max_body_bytes must not exceed 1048576".into());
         }
-        if !(1..=86400000).contains(&self.idle_timeout_ms) {
-            return Err("HTTP idle_timeout_ms must be between 1 and 86400000".into());
+        for (name, value) in [
+            ("idle_timeout_ms", self.idle_timeout_ms),
+            ("header_timeout_ms", self.header_timeout_ms),
+            ("body_timeout_ms", self.body_timeout_ms),
+            ("min_read_grace_ms", self.min_read_grace_ms),
+        ] {
+            if !(1..=86400000).contains(&value) {
+                return Err(format!("HTTP {name} must be between 1 and 86400000"));
+            }
         }
         if self
             .keep_alive_timeout_ms
@@ -306,6 +335,12 @@ mod tests {
             assert_eq!(config.allowed_hosts, ["*"]);
             assert!(config.routes.is_empty());
             assert_eq!(config.max_connections, 1024);
+            assert_eq!(config.max_connections_per_ip, 64);
+            assert_eq!(config.max_buffer_bytes, 64 * 1024 * 1024);
+            assert_eq!(config.header_timeout_ms, 5000);
+            assert_eq!(config.body_timeout_ms, 30000);
+            assert_eq!(config.min_read_bytes_per_sec, 128);
+            assert_eq!(config.min_read_grace_ms, 2000);
             assert_eq!(config.max_header_bytes, 16384);
             assert_eq!(config.max_body_bytes, 65536);
             assert_eq!(config.idle_timeout_ms, 15000);
@@ -488,6 +523,15 @@ mod tests {
         for text in [
             "max_connections = 0",
             "max_connections = 65537",
+            "max_connections_per_ip = 65537",
+            "max_buffer_bytes = 0",
+            "header_timeout_ms = 0",
+            "header_timeout_ms = 86400001",
+            "body_timeout_ms = 0",
+            "body_timeout_ms = 86400001",
+            "min_read_bytes_per_sec = -1",
+            "min_read_grace_ms = 0",
+            "min_read_grace_ms = 86400001",
             "max_header_bytes = 127",
             "max_header_bytes = 65537",
             "max_body_bytes = 1048577",
@@ -499,6 +543,13 @@ mod tests {
         for text in [
             "max_connections = 1",
             "max_connections = 65536",
+            "max_connections_per_ip = 0",
+            "max_connections_per_ip = 65536",
+            "max_buffer_bytes = 8192",
+            "header_timeout_ms = 1",
+            "body_timeout_ms = 86400000",
+            "min_read_bytes_per_sec = 0",
+            "min_read_grace_ms = 1",
             "max_header_bytes = 128",
             "max_header_bytes = 65536",
             "max_body_bytes = 0",

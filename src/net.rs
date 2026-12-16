@@ -13,6 +13,11 @@ pub use connector::{ConnectOptions, ConnectRequest, Connecting, Connector, Remot
 use serde::{Deserialize, Serialize};
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::Waker;
 
 /// A listener requested by a module, with a name local to that module.
 ///
@@ -76,25 +81,60 @@ impl From<io::Error> for TlsFailure {
     }
 }
 type HandshakeCallback = Box<dyn FnOnce(Result<TlsHandshakeInfo, TlsFailure>) + Send + 'static>;
-pub(super) type Completion = (
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
+type Completion = (
+    Arc<AtomicBool>,
     HandshakeCallback,
     Result<TlsHandshakeInfo, TlsFailure>,
 );
+#[derive(Default)]
+struct Notifications {
+    handshakes: Vec<Completion>,
+    ready: Vec<(Arc<AtomicBool>, Arc<Waker>)>,
+}
+impl Notifications {
+    // Both kinds of user code may reenter the connector. Never invoke them with
+    // the connection or reactor locked.
+    fn deliver(self) {
+        for (cancelled, callback, outcome) in self.handshakes {
+            if !cancelled.load(Ordering::Acquire) {
+                callback(outcome);
+            }
+        }
+        for (cancelled, waker) in self.ready {
+            if !cancelled.load(Ordering::Acquire) {
+                waker.wake_by_ref();
+            }
+        }
+    }
+}
 enum Transport {
     Plain(TcpStream),
     Tls(Box<tls::TlsStream<TcpStream>>),
 }
 pub(super) struct ConnectionState {
     transport: Option<Transport>,
+    registration: Option<reactor::Registration>,
+    waker: Option<Arc<Waker>>,
+    plain_interest: (bool, bool),
     callback: Option<HandshakeCallback>,
     outcome: Option<Result<TlsHandshakeInfo, TlsFailure>>,
     failure: Option<TlsFailure>,
     callback_registered: bool,
     cancelled: bool,
-    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancellation: Arc<AtomicBool>,
 }
 impl ConnectionState {
+    fn changed(&self) {
+        if let Some(registration) = &self.registration {
+            registration.mark();
+        }
+    }
+    fn handshake_deadline(&self) -> Option<std::time::Instant> {
+        match &self.transport {
+            Some(Transport::Tls(s)) if self.failure.is_none() => s.handshake_deadline(),
+            _ => None,
+        }
+    }
     fn socket(&self) -> Option<&TcpStream> {
         match self.transport.as_ref()? {
             Transport::Plain(s) => Some(s),
@@ -122,10 +162,11 @@ impl ConnectionState {
             _ => None,
         }
     }
-    fn advance(&mut self, ready: bool) -> Option<Completion> {
+    fn advance(&mut self, ready: bool, notifications: &mut Notifications) {
         if self.cancelled {
-            return None;
+            return;
         }
+        let mut notify = ready;
         if self.failure.is_none() {
             if let Some(Transport::Tls(tls)) = &mut self.transport {
                 let result = if ready {
@@ -137,6 +178,7 @@ impl ConnectionState {
                     // Stop the failed transport immediately but retain TLS/ClientHello metadata.
                     let _ = tls.get_ref().shutdown(std::net::Shutdown::Both);
                     self.failure = Some(error.into());
+                    notify = true;
                 }
             }
         }
@@ -147,13 +189,20 @@ impl ConnectionState {
                 self.outcome = Some(Ok(info));
             }
         }
-        match (&self.outcome, self.callback.take()) {
-            (Some(outcome), Some(callback)) => {
-                Some((self.cancellation.clone(), callback, outcome.clone()))
+        if let Some(outcome) = &self.outcome {
+            if let Some(callback) = self.callback.take() {
+                notifications.handshakes.push((
+                    self.cancellation.clone(),
+                    callback,
+                    outcome.clone(),
+                ));
             }
-            (_, callback) => {
-                self.callback = callback;
-                None
+        }
+        if notify {
+            if let Some(waker) = &self.waker {
+                notifications
+                    .ready
+                    .push((self.cancellation.clone(), waker.clone()));
             }
         }
     }
@@ -163,7 +212,8 @@ impl ConnectionState {
         }
         match &self.transport {
             Some(Transport::Tls(s)) => (s.wants_read(), s.wants_write()),
-            _ => (false, false),
+            Some(Transport::Plain(_)) => self.plain_interest,
+            None => (false, false),
         }
     }
 }
@@ -189,6 +239,9 @@ impl Connection {
             origin,
             state: std::sync::Arc::new(std::sync::Mutex::new(ConnectionState {
                 transport: Some(Transport::Plain(stream)),
+                registration: None,
+                waker: None,
+                plain_interest: (false, false),
                 callback: None,
                 outcome: None,
                 failure: None,
@@ -211,6 +264,32 @@ impl Connection {
     pub fn origin(&self) -> ConnectionOrigin {
         self.origin
     }
+    /// Arrange level-triggered notifications after registration with the worker
+    /// connector. Plain connections start read-only. TLS derives its interests
+    /// from the engine and also wakes on handshake failure without socket I/O.
+    /// The waker runs outside core locks and should enqueue bounded module work.
+    pub fn watch_io(&mut self, waker: Waker) {
+        let mut state = self.lock();
+        let previous = state.waker.replace(Arc::new(waker));
+        state.plain_interest = (true, false);
+        state.changed();
+        drop(state);
+        drop(previous);
+    }
+
+    /// Change the plaintext socket interests. Arm writable only when blocked
+    /// on a write, since a socket with send space is continuously writable.
+    /// TLS ciphertext interests remain under reactor control.
+    pub fn set_interest(&mut self, readable: bool, writable: bool) {
+        let mut state = self.lock();
+        let interest = (readable, writable);
+        if state.plain_interest != interest && matches!(state.transport, Some(Transport::Plain(_)))
+        {
+            state.plain_interest = interest;
+            state.changed();
+        }
+    }
+
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.lock()
             .socket()
@@ -245,6 +324,7 @@ impl Connection {
         let Some(Transport::Plain(socket)) = state.transport.take() else {
             unreachable!()
         };
+        state.changed();
         match tls::TlsStream::new(socket, config, timeout) {
             Ok(tls) => {
                 state.transport = Some(Transport::Tls(Box::new(tls)));
@@ -280,6 +360,7 @@ impl Connection {
         }
         state.callback_registered = true;
         state.callback = Some(Box::new(callback));
+        state.changed();
         Ok(())
     }
     pub fn is_tls(&self) -> bool {
@@ -306,28 +387,44 @@ impl Connection {
             _ => 0,
         }
     }
+    /// Whether the TLS engine has authenticated data ready for an application
+    /// read. Inspecting the queue neither consumes bytes nor drives the socket.
+    pub fn has_tls_plaintext(&self) -> bool {
+        match &mut self.lock().transport {
+            Some(Transport::Tls(s)) => s.has_plaintext(),
+            _ => false,
+        }
+    }
     pub fn wants_write(&self) -> bool {
         self.lock().interest().1
     }
     /// Queue a close-notify without socket I/O. Retain the connection until flush succeeds.
     pub fn send_close_notify(&mut self) {
-        if let Some(Transport::Tls(s)) = &mut self.lock().transport {
+        let mut state = self.lock();
+        if let Some(Transport::Tls(s)) = &mut state.transport {
             s.send_close_notify();
+            state.changed();
         }
     }
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        let (callback, transport) = {
+        let (callback, transport, waker) = {
             let mut state = self.lock();
             state.cancelled = true;
+            state.changed();
             state
                 .cancellation
                 .store(true, std::sync::atomic::Ordering::Release);
-            (state.callback.take(), state.transport.take())
+            (
+                state.callback.take(),
+                state.transport.take(),
+                state.waker.take(),
+            )
         };
         // Captured callback objects may themselves reenter a connector or drop connections.
         drop(callback);
+        drop(waker);
         drop(transport);
     }
 }
@@ -337,7 +434,11 @@ impl Read for Connection {
         state.check_failure()?;
         match &mut state.transport {
             Some(Transport::Plain(s)) => s.read(buf),
-            Some(Transport::Tls(s)) => s.read(buf),
+            Some(Transport::Tls(s)) => {
+                let result = s.read(buf);
+                state.changed();
+                result
+            }
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -346,7 +447,11 @@ impl Read for Connection {
         state.check_failure()?;
         match &mut state.transport {
             Some(Transport::Plain(s)) => s.read_vectored(bufs),
-            Some(Transport::Tls(s)) => s.read_vectored(bufs),
+            Some(Transport::Tls(s)) => {
+                let result = s.read_vectored(bufs);
+                state.changed();
+                result
+            }
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -357,7 +462,11 @@ impl Write for Connection {
         state.check_failure()?;
         match &mut state.transport {
             Some(Transport::Plain(s)) => s.write(buf),
-            Some(Transport::Tls(s)) => s.write(buf),
+            Some(Transport::Tls(s)) => {
+                let result = s.write(buf);
+                state.changed();
+                result
+            }
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }
@@ -366,7 +475,11 @@ impl Write for Connection {
         state.check_failure()?;
         match &mut state.transport {
             Some(Transport::Plain(s)) => s.write_vectored(bufs),
-            Some(Transport::Tls(s)) => s.write_vectored(bufs),
+            Some(Transport::Tls(s)) => {
+                let result = s.write_vectored(bufs);
+                state.changed();
+                result
+            }
             None => Err(io::ErrorKind::NotConnected.into()),
         }
     }

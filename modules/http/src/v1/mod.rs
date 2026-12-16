@@ -1,4 +1,4 @@
-//! Bounded, tick-driven HTTP/1.x transport.
+//! Bounded, readiness-driven HTTP/1.x transport.
 
 mod connection;
 pub mod parser;

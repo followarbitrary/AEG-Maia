@@ -3,15 +3,42 @@
 use super::config::{HttpConfig, MatchType, RouteConfig};
 use super::matcher;
 use super::types::{Authority, Handler, Header, Request, Response, Version, parse_authority};
-use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 
 type Methods = BTreeMap<String, RouteConfig>;
 
-#[derive(Debug, Clone)]
-struct MatchedRoutes {
-    matcher: Regex,
-    methods: Methods,
+#[derive(Debug, Clone, Default)]
+struct PrefixIndex {
+    boundaries: BTreeMap<String, Option<usize>>,
+    groups: Vec<Methods>,
+}
+
+impl PrefixIndex {
+    fn new(prefixes: BTreeMap<String, Methods>) -> Self {
+        let mut index = Self::default();
+        // Prefixes form nested or disjoint intervals in lexical order. Visit
+        // parents first, restoring their group at each child's exclusive end.
+        // For example, /ab matches every path in [/ab, /ac).
+        for (prefix, methods) in prefixes {
+            let parent = index.lookup(&prefix);
+            let mut end = prefix.clone();
+            // Validated nonempty printable ASCII, so the successor always fits.
+            let last = end.pop().expect("nonempty route prefix");
+            end.push(char::from(last as u8 + 1));
+            index.boundaries.insert(prefix, Some(index.groups.len()));
+            index.boundaries.insert(end, parent);
+            index.groups.push(methods);
+        }
+        index
+    }
+
+    fn lookup(&self, path: &str) -> Option<usize> {
+        self.boundaries
+            .range::<str, _>((Unbounded, Included(path)))
+            .next_back()
+            .and_then(|(_, group)| *group)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -19,8 +46,9 @@ pub struct Router {
     any_host: bool,
     allowed_hosts: Vec<Authority>,
     routes: BTreeMap<String, Methods>,
-    prefixes: BTreeMap<String, Methods>,
-    regexes: Vec<MatchedRoutes>,
+    prefixes: PrefixIndex,
+    regexes: matcher::RegexGroups,
+    regex_methods: Vec<Methods>,
 }
 
 impl Router {
@@ -35,27 +63,21 @@ impl Router {
             .collect::<Result<_, _>>()?;
         let mut routes: BTreeMap<String, Methods> = BTreeMap::new();
         let mut prefixes: BTreeMap<String, Methods> = BTreeMap::new();
-        let mut regexes: Vec<MatchedRoutes> = Vec::new();
+        let mut patterns = Vec::new();
+        let mut regex_methods = Vec::new();
         let mut indices = BTreeMap::new();
         for route in &config.routes {
             let methods = match route.match_type {
                 MatchType::Exact => routes.entry(route.path.clone()).or_default(),
                 MatchType::Prefix => prefixes.entry(route.path.clone()).or_default(),
                 MatchType::Regex => {
-                    let index = match indices.entry(route.path.clone()) {
-                        std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let index = regexes.len();
-                            regexes.push(MatchedRoutes {
-                                matcher: matcher::compile(MatchType::Regex, &route.path)?
-                                    .expect("regex route has a compiled matcher"),
-                                methods: Methods::new(),
-                            });
-                            entry.insert(index);
-                            index
-                        }
-                    };
-                    &mut regexes[index].methods
+                    let index = indices.entry(route.path.as_str()).or_insert_with(|| {
+                        let index = patterns.len();
+                        patterns.push(route.path.as_str());
+                        regex_methods.push(Methods::new());
+                        index
+                    });
+                    &mut regex_methods[*index]
                 }
             };
             methods.insert(route.method.clone(), route.clone());
@@ -64,8 +86,9 @@ impl Router {
             any_host,
             allowed_hosts,
             routes,
-            prefixes,
-            regexes,
+            prefixes: PrefixIndex::new(prefixes),
+            regexes: matcher::RegexGroups::new(&patterns)?,
+            regex_methods,
         })
     }
 
@@ -77,16 +100,13 @@ impl Router {
             .get(path)
             .or_else(|| {
                 self.prefixes
-                    .iter()
-                    .filter(|(prefix, _)| path.starts_with(prefix.as_str()))
-                    .max_by_key(|(prefix, _)| prefix.len())
-                    .map(|(_, methods)| methods)
+                    .lookup(path)
+                    .map(|index| &self.prefixes.groups[index])
             })
             .or_else(|| {
                 self.regexes
-                    .iter()
-                    .find(|group| group.matcher.is_match(path))
-                    .map(|group| &group.methods)
+                    .first_match(path)
+                    .map(|index| &self.regex_methods[index])
             })
     }
 
@@ -120,7 +140,10 @@ impl Handler for Router {
             None if !self.any_host => return Self::empty(403),
             None => {}
         }
-        let Some(methods) = self.methods_for_path(request.path()) else {
+        let Some(path) = matcher::normalize_path(request.path()) else {
+            return Self::empty(400);
+        };
+        let Some(methods) = self.methods_for_path(&path) else {
             return Self::empty(404);
         };
         let route = methods.get(&request.method).or_else(|| {
@@ -167,6 +190,7 @@ mod tests {
 
     fn request(method: &str, uri: &str, host: Option<&str>) -> Request {
         Request {
+            peer_addr: None,
             tls: None,
             method: method.into(),
             uri: uri.into(),
@@ -200,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_path_ignores_query_but_does_not_decode_or_evaluate() {
+    fn exact_path_ignores_query_and_serves_literal_body() {
         let router = Router::new(&config(&["*"])).unwrap();
         let response = router.handle(&request("GET", "/hello?x=1", Some("example.com")));
         assert_eq!(response.status, 200);
@@ -218,7 +242,7 @@ mod tests {
                 }
             ]
         );
-        for path in ["/hell", "/hello/", "/Hello", "/%68ello", "/unknown"] {
+        for path in ["/hell", "/hello/", "/Hello", "/unknown"] {
             assert_eq!(
                 router
                     .handle(&request("GET", path, Some("example.com")))
@@ -240,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn prefixes_are_literal_case_sensitive_and_ignore_query_without_decoding() {
+    fn prefixes_are_literal_case_sensitive_and_ignore_query() {
         let config = HttpConfig {
             routes: vec![
                 route(MatchType::Prefix, "/api", "GET", "api"),
@@ -257,12 +281,13 @@ mod tests {
             ("/api?x=1", "api"),
             ("/api/42/more", "api"),
             ("/apix", "api"),
-            ("/api%2F42", "api"),
+            ("/%61pi", "api"),
             ("/assets/", "asset"),
             ("/assets/css/app.css?x=1", "asset"),
             ("/literal/:id/{name}/*", "literal"),
             ("/literal/:id/{name}/*/more", "literal"),
             ("/orders/123?x=abc", "order"),
+            ("//orders//%3123?x=abc", "order"),
             ("/a", "alternative"),
             ("/b", "alternative"),
         ] {
@@ -273,7 +298,6 @@ mod tests {
         for path in [
             "/ap",
             "/API",
-            "/%61pi",
             "/other?x=/api",
             "/assets",
             "/literal/42/alice/file",
@@ -286,6 +310,64 @@ mod tests {
             assert_eq!(
                 router.handle(&request("GET", path, Some("a"))).status,
                 404,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_paths_cannot_bypass_specific_routes_or_method_checks() {
+        let config = HttpConfig {
+            routes: vec![
+                route(MatchType::Prefix, "/", "GET", "public"),
+                RouteConfig {
+                    status: 403,
+                    ..route(MatchType::Exact, "/admin", "GET", "forbidden")
+                },
+                route(MatchType::Prefix, "/private/", "POST", "restricted"),
+                route(MatchType::Exact, "/%E9%9B%AA%20file", "GET", "encoded"),
+            ],
+            ..HttpConfig::default()
+        };
+        let router = Router::new(&config).unwrap();
+        for path in ["/admin", "//admin", "/%61dmin", "///ad%6Din?x=/../%2f"] {
+            let request = request("GET", path, Some("a"));
+            assert_eq!(router.handle(&request).status, 403, "{path}");
+            assert_eq!(request.uri, path);
+        }
+        let restricted = router.handle(&request("GET", "//%70rivate//doc", Some("a")));
+        assert_eq!(restricted.status, 405);
+        assert_eq!(restricted.headers[0].value, "POST");
+        assert_eq!(
+            router
+                .handle(&request("GET", "/%e9%9b%aa%20file", Some("a")))
+                .body,
+            b"encoded"
+        );
+        for path in [
+            "/%",
+            "/%0",
+            "/%fg",
+            "/%00",
+            "/%0a",
+            "/%7F",
+            "/%3F",
+            "/%23",
+            "/%2Fadmin",
+            "/a%5cb",
+            "/a\\b",
+            "/%2561dmin",
+            "/../admin",
+            "/./admin",
+            "/%2e/admin",
+            "/a/.%2E/admin",
+            "/%2E%2e",
+            "/admin/.",
+            "/admin/..",
+        ] {
+            assert_eq!(
+                router.handle(&request("GET", path, Some("a"))).status,
+                400,
                 "{path}"
             );
         }
@@ -365,6 +447,68 @@ mod tests {
                 );
             }
             config.routes.reverse();
+        }
+    }
+
+    #[test]
+    fn prefix_boundaries_restore_parents_and_handle_adjacent_groups() {
+        let prefixes = ["/a", "/ab", "/abc", "/abd", "/abz", "/ac", "/a~", "/c"];
+        let config = HttpConfig {
+            routes: prefixes
+                .iter()
+                .rev()
+                .map(|prefix| route(MatchType::Prefix, prefix, "GET", prefix))
+                .collect(),
+            ..HttpConfig::default()
+        };
+        let router = Router::new(&config).unwrap();
+        for base in ["/", "/a", "/ab", "/abc", "/c"] {
+            for suffix in ['/', 'a', 'b', 'c', 'd', 'e', 'z', '{', '~'] {
+                let path = format!("{base}{suffix}");
+                let expected = prefixes
+                    .iter()
+                    .copied()
+                    .filter(|prefix| path.starts_with(prefix))
+                    .max_by_key(|prefix| prefix.len());
+                let actual = router
+                    .methods_for_path(&path)
+                    .map(|methods| methods["GET"].path.as_str());
+                assert_eq!(actual, expected, "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn combined_regexes_keep_full_path_anchors_and_first_matching_method_group() {
+        let mut config = HttpConfig {
+            routes: vec![
+                route(MatchType::Regex, "/items/[0-9]+|/item", "POST", "first"),
+                route(MatchType::Regex, "/items/.*", "GET", "later"),
+                route(MatchType::Regex, "/items/[0-9]+|/item", "HEAD", "explicit"),
+            ],
+            ..HttpConfig::default()
+        };
+        for index in 0..10 {
+            config.routes.push(route(
+                MatchType::Regex,
+                &format!("/path/{index}"),
+                "GET",
+                "other",
+            ));
+        }
+        let router = Router::new(&config).unwrap();
+        assert!(matches!(router.regexes, matcher::RegexGroups::Set(_)));
+        for (method, path, status, body) in [
+            ("GET", "/items/42", 405, ""),
+            ("HEAD", "/items/42", 200, "explicit"),
+            ("POST", "/item", 200, "first"),
+            ("GET", "/items/42suffix", 200, "later"),
+            ("GET", "/itemx", 404, ""),
+            ("GET", "/path/9", 200, "other"),
+        ] {
+            let response = router.handle(&request(method, path, Some("a")));
+            assert_eq!(response.status, status, "{method} {path}");
+            assert_eq!(response.body, body.as_bytes());
         }
     }
 

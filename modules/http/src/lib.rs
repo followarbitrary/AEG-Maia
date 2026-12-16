@@ -6,11 +6,13 @@
 //! OS randomness, timestamps and bounded HTTP header samples for each request.
 //! No business socket or request state is created while registering this module.
 
+mod admission;
 mod byteclass;
 pub mod config;
 mod matcher;
 mod request_id;
 pub mod router;
+mod scheduler;
 pub mod tls;
 pub mod types;
 pub mod v1;
@@ -22,20 +24,27 @@ pub use router::Router;
 pub use tls::HttpTlsConfig;
 pub use types::{AccessLog, Handler, Header, Request, Response, Version};
 
+use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, WorkerContext};
 use aeg_maia::net::tls::rustls;
 use aeg_maia::net::{AcceptedConnection, ListenerSpec};
 use aeg_maia::variables::{RegistryBuilder, Scope};
+use scheduler::Scheduler;
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CONNECTIONS_PER_TICK: usize = 64;
-pub const VARIABLES: [&str; 11] = [
+const UNAVAILABLE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+pub const VARIABLES: [&str; 14] = [
+    "remote_addr",
+    "remote_port",
+    "peer_addr",
     "http_host",
     "request_id",
     "uri",
@@ -64,7 +73,8 @@ pub struct HttpModule {
 struct WorkerState {
     config: HttpConfig,
     router: Arc<Router>,
-    connections: VecDeque<v1::Connection>,
+    connections: Scheduler,
+    admission: Admission,
     draining: bool,
     tls: Option<(Arc<rustls::ServerConfig>, Duration)>,
 }
@@ -100,6 +110,13 @@ impl Module for HttpModule {
                     return Ok(None);
                 };
                 let value = match name {
+                    "remote_addr" => access
+                        .peer_addr
+                        .map(|addr| Cow::Owned(addr.ip().to_string())),
+                    "remote_port" => access
+                        .peer_addr
+                        .map(|addr| Cow::Owned(addr.port().to_string())),
+                    "peer_addr" => access.peer_addr.map(|addr| Cow::Owned(addr.to_string())),
                     "http_host" => access.http_host.as_deref().map(Cow::Borrowed),
                     "request_id" => Some(Cow::Borrowed(access.request_id.as_str())),
                     "uri" => access.uri.as_deref().map(Cow::Borrowed),
@@ -184,9 +201,10 @@ impl Module for HttpModule {
             })
             .transpose()?;
         let state = WorkerState {
+            admission: Admission::new(config.max_buffer_bytes),
             config,
             router,
-            connections: VecDeque::new(),
+            connections: Scheduler::new(ctx.timers.clone()),
             draining: false,
             tls,
         };
@@ -203,40 +221,57 @@ impl Module for HttpModule {
         connection: AcceptedConnection,
         ctx: &WorkerContext,
     ) -> Result<(), String> {
-        let admitted = {
-            let mut state = self.state.lock().map_err(|_| "http state poisoned")?;
-            let state = state.as_mut().ok_or("HTTP module has not started")?;
-            if state.draining
-                || !ctx.accepting.load(Ordering::Acquire)
-                || state.connections.len() >= state.config.max_connections
-            {
-                false
-            } else {
-                let now = Instant::now();
-                let mut connection = connection;
-                if let Some((server, timeout)) = &state.tls {
-                    if connection
-                        .start_tls_server(server.clone(), *timeout)
-                        .is_err()
-                        || ctx.connector.register_connection(&connection).is_err()
-                    {
-                        // TLS setup failure affects only this connection.
-                        return Ok(());
-                    }
-                }
+        let mut connection = connection;
+        let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
+        let state = guard.as_mut().ok_or("HTTP module has not started")?;
+        let now = Instant::now();
+        let lease = if state.draining
+            || !ctx.accepting.load(Ordering::Acquire)
+            || state.connections.len() >= state.config.max_connections
+        {
+            None
+        } else {
+            connection.peer_addr().ok().and_then(|peer| {
                 state
-                    .connections
-                    .push_back(v1::Connection::new(connection, now));
-                true
-            }
+                    .admission
+                    .acquire(peer, state.config.max_connections_per_ip)
+            })
         };
-        if !admitted {
-            let _ = ctx.logger.warn(
-                self.name(),
-                "HTTP connection rejected: capacity or draining",
-            );
+        let Some(lease) = lease else {
+            let warning = state.admission.rejection_warning(now);
+            let plaintext = state.tls.is_none();
+            drop(guard);
+            if plaintext {
+                // Discard one pending fragment to avoid a TCP reset on close.
+                // Neither wait on a slow peer nor send plaintext on a TLS port.
+                let _ = connection.read(&mut [0; 1024]);
+                let _ = connection.write(UNAVAILABLE);
+            }
+            drop(connection);
+            if let Some(count) = warning {
+                let _ = ctx.logger.warn(
+                    self.name(),
+                    format_args!("HTTP connection rejected: capacity or draining (count={count})"),
+                );
+            }
+            return Ok(());
+        };
+        if let Some((server, timeout)) = &state.tls {
+            if connection
+                .start_tls_server(server.clone(), *timeout)
+                .is_err()
+            {
+                // TLS setup failure affects only this connection.
+                return Ok(());
+            }
         }
-        Ok(())
+        ctx.connector
+            .register_connection(&connection)
+            .map_err(|error| error.to_string())?;
+        state.connections.insert(
+            v1::Connection::new(connection, now).with_limits(lease),
+            &state.config,
+        )
     }
 
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
@@ -250,23 +285,7 @@ impl Module for HttpModule {
                 draining,
                 ..
             } = state;
-            let count = connections.len().min(CONNECTIONS_PER_TICK);
-            let mut logs = Vec::new();
-            let mut next_id = request_id::generate;
-            for _ in 0..count {
-                let Some(mut connection) = connections.pop_front() else {
-                    break;
-                };
-                let v1::TickResult {
-                    alive,
-                    logs: connection_logs,
-                } = connection.tick(config, router.as_ref(), *draining, &mut next_id);
-                logs.extend(connection_logs);
-                if alive {
-                    connections.push_back(connection);
-                }
-            }
-            logs
+            connections.tick(config, router.as_ref(), *draining)?
         };
         // Potentially blocking log output must never run under the state mutex.
         for access in logs {
@@ -279,6 +298,14 @@ impl Module for HttpModule {
         Ok(())
     }
 
+    fn has_pending_work(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .as_ref()
+                .is_some_and(|s| s.connections.has_pending_work())
+        })
+    }
+
     fn quiesce(&self, ctx: &WorkerContext) {
         let enabled = self
             .state
@@ -286,6 +313,7 @@ impl Module for HttpModule {
             .map(|mut state| {
                 state.as_mut().is_some_and(|state| {
                     state.draining = true;
+                    state.connections.wake_all();
                     !state.config.listen.is_empty()
                 })
             })
@@ -382,6 +410,7 @@ mod tests {
             .unwrap();
         let variables = builder.build();
         let request = Request {
+            peer_addr: Some("[2001:db8::1]:1234".parse().unwrap()),
             tls: None,
             method: "GET".into(),
             uri: "/health?probe=one".into(),
@@ -395,6 +424,9 @@ mod tests {
         let access = AccessLog::from_request(&request, "r-42".into(), 200);
         let scope = Scope::new().with_data(&access);
         for (name, expected) in [
+            ("remote_addr", "2001:db8::1"),
+            ("remote_port", "1234"),
+            ("peer_addr", "[2001:db8::1]:1234"),
             ("http_host", "audit.test:7777"),
             ("request_id", "r-42"),
             ("uri", "/health?probe=one"),
@@ -415,6 +447,7 @@ mod tests {
             .unwrap();
         let variables = builder.build();
         let mut access = AccessLog {
+            peer_addr: None,
             tls: Some(Arc::new(TlsHandshakeInfo {
                 server_name: Some("example.test".into()),
                 negotiated_alpn: Some(b"http/1.1".to_vec()),

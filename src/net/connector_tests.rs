@@ -48,6 +48,14 @@ fn accept(listener: &TcpListener) -> TcpStream {
     }
 }
 
+fn loopback_pair() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client =
+        TcpStream::connect_timeout(&listener.local_addr().unwrap(), Duration::from_secs(5))
+            .unwrap();
+    (client, accept(&listener))
+}
+
 fn assert_terminal(attempt: &mut Connecting) {
     assert!(
         attempt.stream.is_none(),
@@ -184,13 +192,11 @@ fn ipv6_connect_roundtrip_when_available() {
 
 #[test]
 fn refused_connection_is_error_and_cannot_be_polled_into_success() {
-    // Reserve the port without listening, avoiding a free-port reuse race with
-    // other tests while still eliciting a real TCP refusal from the kernel.
-    let reservation = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-    reservation
-        .bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
-        .unwrap();
-    let address = reservation.local_addr().unwrap().as_socket().unwrap();
+    // On macOS a bound but unconnected socket can leave a new connect pending
+    // until timeout. Keep a loopback pair alive and target the client's port:
+    // it stays reserved, but no listener can accept a second connection there.
+    let (client, _peer) = loopback_pair();
+    let address = client.local_addr().unwrap();
     match Connector::new().connect(request(address)) {
         Err(error) => assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused),
         Ok(mut attempt) => {
@@ -264,39 +270,31 @@ fn zero_so_error_on_unconnected_socket_is_not_success() {
 
 #[test]
 fn a_nonready_socket_stays_pending_until_cancelled() {
-    // A fully connected stream with its send buffer filled is deterministically
-    // not writable, unlike timing-dependent SYNs to a chosen external address.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut attempt = Connector::new()
-        .connect(request(listener.local_addr().unwrap()))
-        .unwrap();
-    let _peer = accept(&listener);
-    let stream = attempt.stream.as_mut().unwrap();
+    // Keep the peer open without reading so the sender eventually stalls.
+    let (mut stream, _peer) = loopback_pair();
+    stream.set_nonblocking(true).unwrap();
     let bytes = [0u8; 65536];
     let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    let mut attempt = loop {
         assert!(Instant::now() < deadline, "could not fill send buffer");
         match stream.write(&bytes) {
             Ok(0) => panic!("zero write before send buffer full"),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => panic!("fill send buffer: {error}"),
         }
-    }
-    // The peer can briefly ACK additional buffered bytes; keep filling until a
-    // readiness probe observes genuine backpressure, with a bounded test wait.
-    loop {
-        if sys::readiness(attempt.stream.as_ref().unwrap())
-            .unwrap()
-            .is_none()
-        {
-            break;
+        // An ACK can restore writability after WouldBlock. Use poll itself as
+        // the only readiness probe. If it transfers ownership, the original
+        // handle lets us continue filling the same socket.
+        let mut probe = Connecting {
+            stream: Some(stream.try_clone().unwrap()),
+            deadline,
+            reactor: Default::default(),
+        };
+        if probe.poll().unwrap().is_none() {
+            break probe;
         }
-        assert!(Instant::now() < deadline);
-        let _ = attempt.stream.as_mut().unwrap().write(&bytes);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    assert!(attempt.poll().unwrap().is_none());
+    };
     assert!(attempt.stream.is_some());
     attempt.cancel();
     assert_terminal(&mut attempt);

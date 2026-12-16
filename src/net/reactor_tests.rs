@@ -216,6 +216,12 @@ fn deadline_without_readiness_reports_once_and_drop_cancels_queued_callback() {
         first.read(&mut [0]).unwrap_err().kind(),
         io::ErrorKind::TimedOut
     );
+    // The peer may observe the FIN after the local shutdown has returned.
+    // Bound the wait for EOF on the test peer only.
+    peer1
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    peer1.set_nonblocking(false).unwrap();
     assert_eq!(
         peer1.read(&mut [0]).unwrap(),
         0,

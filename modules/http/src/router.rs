@@ -1,12 +1,12 @@
 //! In-memory exact, prefix and regex static routing; no filesystem or templates.
 
-use super::config::{HttpConfig, MatchType, RouteConfig};
+use super::config::{HttpConfig, MatchType};
 use super::matcher;
 use super::types::{Authority, Handler, Header, Request, Response, Version, parse_authority};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
 
-type Methods = BTreeMap<String, RouteConfig>;
+type Methods = BTreeMap<String, Response>;
 
 #[derive(Debug, Clone, Default)]
 struct PrefixIndex {
@@ -80,7 +80,19 @@ impl Router {
                     &mut regex_methods[*index]
                 }
             };
-            methods.insert(route.method.clone(), route.clone());
+            let response = Response {
+                status: route.status,
+                headers: route
+                    .headers
+                    .iter()
+                    .map(|(name, value)| Header {
+                        name: name.clone(),
+                        value: value.clone(),
+                    })
+                    .collect(),
+                body: route.body.as_bytes().into(),
+            };
+            methods.insert(route.method.clone(), response);
         }
         Ok(Self {
             any_host,
@@ -114,7 +126,7 @@ impl Router {
         Response {
             status,
             headers: Vec::new(),
-            body: Vec::new(),
+            body: Default::default(),
         }
     }
 }
@@ -164,29 +176,19 @@ impl Handler for Router {
                     name: "Allow".into(),
                     value: allow.into_iter().collect::<Vec<_>>().join(", "),
                 }],
-                body: Vec::new(),
+                body: Default::default(),
             };
         };
-        // Preserve the representation for HEAD; the encoder suppresses wire body
-        // bytes while deriving the same Content-Length that GET would carry.
-        Response {
-            status: route.status,
-            headers: route
-                .headers
-                .iter()
-                .map(|(name, value)| Header {
-                    name: name.clone(),
-                    value: value.clone(),
-                })
-                .collect(),
-            body: route.body.as_bytes().to_vec(),
-        }
+        // The transport can amend its own headers while sharing the body, even
+        // for HEAD where the encoder will only inspect its length.
+        route.clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::RouteConfig;
 
     fn request(method: &str, uri: &str, host: Option<&str>) -> Request {
         Request {
@@ -229,7 +231,7 @@ mod tests {
         let router = Router::new(&config(&["*"])).unwrap();
         let response = router.handle(&request("GET", "/hello?x=1", Some("example.com")));
         assert_eq!(response.status, 200);
-        assert_eq!(response.body, "你好 ${not_a_template}".as_bytes());
+        assert_eq!(response.body.as_ref(), "你好 ${not_a_template}".as_bytes());
         assert_eq!(
             response.headers,
             [
@@ -294,7 +296,7 @@ mod tests {
         ] {
             let response = router.handle(&request("GET", path, Some("a")));
             assert_eq!(response.status, 200, "{path}");
-            assert_eq!(response.body, body.as_bytes(), "{path}");
+            assert_eq!(response.body.as_ref(), body.as_bytes(), "{path}");
         }
         for path in [
             "/ap",
@@ -342,7 +344,8 @@ mod tests {
         assert_eq!(
             router
                 .handle(&request("GET", "/%e9%9b%aa%20file", Some("a")))
-                .body,
+                .body
+                .as_ref(),
             b"encoded"
         );
         for path in [
@@ -399,7 +402,7 @@ mod tests {
         ] {
             let response = router.handle(&request(method, path, Some("a")));
             assert_eq!(response.status, 200);
-            assert_eq!(response.body, body.as_bytes());
+            assert_eq!(response.body.as_ref(), body.as_bytes());
         }
         for (method, path, allow) in [
             ("GET", "/users/me", "POST"),
@@ -439,11 +442,17 @@ mod tests {
             let router = Router::new(&config).unwrap();
             for (path, body) in [("/a", "short"), ("/ab", "medium"), ("/abcd", "long")] {
                 assert_eq!(
-                    router.handle(&request("GET", path, Some("a"))).body,
+                    router
+                        .handle(&request("GET", path, Some("a")))
+                        .body
+                        .as_ref(),
                     body.as_bytes()
                 );
                 assert_eq!(
-                    router.handle(&request("HEAD", path, Some("a"))).body,
+                    router
+                        .handle(&request("HEAD", path, Some("a")))
+                        .body
+                        .as_ref(),
                     body.as_bytes()
                 );
             }
@@ -473,8 +482,8 @@ mod tests {
                     .max_by_key(|prefix| prefix.len());
                 let actual = router
                     .methods_for_path(&path)
-                    .map(|methods| methods["GET"].path.as_str());
-                assert_eq!(actual, expected, "{path}");
+                    .map(|methods| methods["GET"].body.as_ref());
+                assert_eq!(actual, expected.map(str::as_bytes), "{path}");
             }
         }
     }
@@ -509,7 +518,7 @@ mod tests {
         ] {
             let response = router.handle(&request(method, path, Some("a")));
             assert_eq!(response.status, status, "{method} {path}");
-            assert_eq!(response.body, body.as_bytes());
+            assert_eq!(response.body.as_ref(), body.as_bytes());
         }
     }
 
@@ -536,7 +545,7 @@ mod tests {
         ] {
             let response = router.handle(&request(method, path, Some("a")));
             assert_eq!(response.status, 200);
-            assert_eq!(response.body, body.as_bytes());
+            assert_eq!(response.body.as_ref(), body.as_bytes());
         }
         let response = router.handle(&request("GET", "/z/123", Some("a")));
         assert_eq!(response.status, 405);
@@ -611,6 +620,25 @@ mod tests {
     }
 
     #[test]
+    fn static_get_and_head_share_the_compiled_representation() {
+        let mut config = config(&["*"]);
+        config.routes[0].body = "x".repeat(64 * 1024);
+        let router = Router::new(&config).unwrap();
+        let get = router.handle(&request("GET", "/hello", Some("a")));
+        let again = router.handle(&request("GET", "/hello", Some("a")));
+        let head = router.handle(&request("HEAD", "/hello", Some("a")));
+        assert_eq!(get.body.len(), 64 * 1024);
+        assert_eq!(get.body.as_ptr(), again.body.as_ptr());
+        assert_eq!(get.body.as_ptr(), head.body.as_ptr());
+
+        let wire =
+            crate::v1::response::encode_response(&head, Version::Http11, true, false).unwrap();
+        let wire = std::str::from_utf8(&wire).unwrap();
+        assert!(wire.contains("Content-Length: 65536\r\n"));
+        assert!(wire.ends_with("\r\n\r\n"));
+    }
+
+    #[test]
     fn head_falls_back_to_get_but_explicit_head_takes_priority() {
         let mut config = config(&["*"]);
         let router = Router::new(&config).unwrap();
@@ -627,7 +655,7 @@ mod tests {
         let router = Router::new(&config).unwrap();
         let head = router.handle(&request("HEAD", "/hello", Some("a")));
         assert_eq!(head.status, 202);
-        assert_eq!(head.body, b"explicit");
+        assert_eq!(head.body.as_ref(), b"explicit");
     }
 
     #[test]

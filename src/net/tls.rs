@@ -218,6 +218,10 @@ impl<S: Read + Write> TlsStream<S> {
         self.capture.client_hello()
     }
 
+    pub(super) fn shared_client_hello(&self) -> Option<Arc<hello::ClientHello>> {
+        self.capture.shared_client_hello()
+    }
+
     // Only the core reactor may inspect its owned transport (e.g. descriptor).
     pub(crate) fn get_ref(&self) -> &S {
         &self.io

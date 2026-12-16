@@ -187,6 +187,51 @@ fn drain_deadline_bounds_progress_on_a_blocked_response() {
 }
 
 #[test]
+fn worker_budget_charges_only_the_encoded_static_response_and_retained_input() {
+    let now = Instant::now();
+    let peer: SocketAddr = "192.0.2.10:9876".parse().unwrap();
+    for chunked_response in [true, false] {
+        for (limit_kib, expected) in [(12, 200), (8, 503)] {
+            let config = HttpConfig {
+                max_buffer_bytes: limit_kib * 1024,
+                chunked_response,
+                routes: vec![crate::RouteConfig {
+                    body: "x".repeat(8192),
+                    ..Default::default()
+                }],
+                ..HttpConfig::default()
+            };
+            let router = crate::Router::new(&config).unwrap();
+            let admission = Admission::new(config.max_buffer_bytes);
+            let mut state = State::new(now);
+            state.lease = admission.acquire(peer, &config);
+            let mut io = ScriptedIo::new(&request("/"));
+            io.write_allowance = 0;
+            let result = state.tick(
+                &mut io,
+                &config,
+                &router,
+                false,
+                &mut |_| Some("transport-id".into()),
+                now,
+            );
+            assert!(result.alive);
+            assert_eq!(
+                result.logs[0].status, expected,
+                "{chunked_response} {limit_kib}"
+            );
+            assert!(
+                state
+                    .output
+                    .starts_with(format!("HTTP/1.1 {expected} ").as_bytes())
+            );
+            let remaining = admission.acquire(peer, &config).unwrap().buffer_limit();
+            assert_eq!(remaining + state.retained_bytes(), config.max_buffer_bytes);
+        }
+    }
+}
+
+#[test]
 fn worker_budget_accounts_for_decoded_chunks_and_returns_credit_after_the_exchange() {
     let now = Instant::now();
     let config = HttpConfig {

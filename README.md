@@ -45,7 +45,7 @@ master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 r
 - [定时器](<src/timer.rs>)：Master / Worker 各自私有的 intrusive 时间轮或红黑树；Master 监督进程生命周期，Worker 执行业务定时任务，均由各自事件循环驱动。
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
 - [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
-- [日志](<src/logging.rs>)：core 内置服务，统一变量的消费者及按等级路由console/file/null，无后台线程，无需显式注册。
+- [日志](<src/logging.rs>) 是 core 内置服务，按等级路由到 console、file 或 null。master 同步写入，worker 使用进程私有的有界队列批量写入。
 - [网络接口](<src/net.rs>)和[worker acceptor](<src/process/acceptor.rs>)：全局监听需求、被动Acceptor与worker私有主动Connector，统一Connection I/O能力。
 - [二进制控制帧](<src/ipc.rs>)：版本头、类型化payload、显式定长数值/有界变长数据编解码。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
@@ -234,12 +234,14 @@ body = "matched a numeric item\n"
 ```
 
 - listen为数字IP:端口；共享监听由master创建，HTTP仅接收worker侧安全Connection，不自行bind/accept。HTTP连接状态/缓冲和请求ID都是fork后的worker私有数据。
+- `[modules.http]` 下的 `tcp_nodelay` 默认 `true`。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
 - allowed_hosts默认["*"]；域名大小写不敏感，可写IPv4、括号IPv6及可选端口。配置未带端口允许请求任意端口；带端口则精确匹配。不做DNS/IDNA或子域通配，拒绝非法authority；不允许的Host返回403。生产部署应显式限制域名。
 - `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对规范化路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。每条 `path` 或正则表达式最多 4096 字节，默认区分大小写。
 - 三种路由都使用去掉 query 后的规范化路径。合并连续斜杠，解码百分号转义的字母、数字和 `-._~`，其余合法转义的十六进制字母统一大写。例如 `/%61dmin` 和 `//admin` 都按 `/admin` 路由，保留有意义的末尾斜杠。独立的 `.` 或 `..` 路径段（含编码形式）、反斜杠、残缺或非法转义、百分号编码的控制字符以及 `%2F`、`%5C`、`%3F`、`%23`、`%25` 返回 400。exact 和 prefix 配置必须使用规范形式，否则 check 和 reload 会拒绝配置。正则表达式直接匹配规范化结果。
 - `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，单条编译大小上限 256KiB、嵌套深度上限 64。前缀路由预先建立有序区间索引。正则组达到 8 个时尝试合并为上限 1 MiB 的 `RegexSet`，合并失败时按原顺序逐条匹配。
 - 路径组按 `exact > prefix > regex` 优先级选择；多个 `prefix` 匹配时选择**最长前缀**，不按配置顺序；`regex` 按 `(match_type, path)` **第一次出现的顺序**选择第一个匹配路径组。同一类型、同一 `path` 的多个 method 共享该组，即使配置项不相邻。选定路径组后才查 method / HEAD→GET：命中路径但方法不符直接返回 405 + Allow，**不尝试较短前缀、后续路径组或低优先级类型**；所有路径组都不匹配才返回 404。method 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式 method；HEAD 可显式配置，否则回退 GET，均不发送 body；使用 Content-Length 帧边界时保留表示长度，chunked 响应的 HEAD 规则见下文。
 - body 仍是静态 UTF-8 文本，可配 JSON 字符串和 Content-Type；路径内容与 regex 捕获组均不导出或插入 body，没有脚本执行、文件读取或变量插值。
+- 路由表通过 `Arc<[u8]>` 共享静态正文。HEAD 只读取表示长度，GET 编码时将正文写入输出缓冲。Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；trailers 仅验证，不合并到请求 headers。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
 - 拒绝重复Host/Content-Length、TE+CL（400）、obs-fold、非法头部、超限头/体等歧义；HTTP/1.0 携带 Transfer-Encoding 返回400，未知 Transfer-Encoding 返回501。Expect/100-continue 仍返回417，不发送100中间响应；可用内部 TLS 适配启用 HTTPS，暂不支持升级/h2c、WebSocket、反向代理及HTTP/2/3。
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
@@ -254,7 +256,8 @@ body = "matched a numeric item\n"
   token / URI / header value 字节校验另有显式架构实现：x86_64 使用 SSSE3 `_mm_shuffle_epi8` 双 nibble 查表，AArch64 使用 NEON `vqtbl1q_u8` / `vandq_u8`；运行时检测特性，短输入、尾部及不支持的 CPU 走标量，不越界读取。
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
   解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
-- access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。`Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`uri` 保留原始编码和 query，`http_host` 是请求 Host，`request_url` 由实际 Host 和原始 target 组成。无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
+- `access_log` 默认 `true`。worker 启动时读取已解析的日志模板，按需保留 `http_host`、`http_method` 和 `uri`，仅在使用 `request_url` 时拼接完整 URL。若模板引用其他模块定义的变量，HTTP 会保留完整访问记录，供自定义 getter 读取。独立调用 `AccessLog::from_request` 仍返回完整快照。
+- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`uri` 保留原始编码和 query，`http_host` 是请求 Host，`request_url` 由实际 Host 和原始 target 组成。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
 - `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
 
 ### 反向代理与共享 NAT 出口
@@ -370,9 +373,11 @@ let _ = ctx.logger.warn(self.name(), "connection limit reached");
 // 方法返回io::Result<()>，模块可自行处理输出错误，不必忽略。
 ```
 
-Logger可克隆并跨模块线程使用；enabled(Level)可用于避免昂贵的禁用等级消息构造。日志配置/句柄属于进程私有数据，**不放入共享区**。master在fork前打开日志文件，worker继承已准备的对应代句柄；不增加后台线程或日志IPC。每条记录先完整渲染，再以单次append/write输出，多个sink均尝试，返回首个输出错误；不承诺跨文件全局排序、网络文件系统上的记录原子性或fsync持久性。core的best-effort日志失败时仅向stderr发紧急诊断，不递归记录；CLI参数和日志初始化前的失败也仍可在stderr显示。
+Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用的等级构造消息。配置和句柄由进程私有，master 在 fork 前打开文件，worker 继承对应代的句柄。master 和独立创建的 Logger 同步写入，尝试全部目标并返回首个写入错误。慢设备仍会阻塞这些同步调用。
 
-**日志为同步IO，慢磁盘/console管道可能阻塞调用者**。模块应在私有状态锁、共享区域锁和Accept Mutex外记录日志。core已经在释放Accept Mutex后才记录accept错误。
+启用输出的 worker 在 fork 后启动一个写入线程。调用线程在锁外求值变量并渲染单条记录，队列只接收已渲染的文本。每个 worker 最多排队 1024 条，写入线程按 FIFO 每次取最多 64 条，不等待凑满。连续同等级记录合并写入，每次写入不超过 4096 字节。
+
+**队列满时丢弃新记录并返回 `WouldBlock`**。入队成功不代表写入成功。`Logger::dropped_records()` 统计满队列丢弃条数，`failed_batches()` 统计至少一个目标写入失败的批次数。worker 正常退出时最多等待 1 秒排空，超时或强制退出可能丢失未写完的记录。不保证跨进程或跨文件顺序、网络文件系统上的记录原子性或 fsync 持久性。
 
 手动SIGHUP reload同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。新worker会关闭不属于自身日志快照的继承fd，避免多次换代积累无用日志句柄。check校验语法/模板及变量注册关系，不求值getter、不创建日志文件或目录，因此不保证输出路径在运行时可打开。失败换代可能留下已创建的日志目录/空文件，不会删除它们以免误删其他进程的数据。当前不自动轮转/压缩，不提供独立reopen信号。
 
@@ -421,6 +426,8 @@ SIGHUP
 ## IPC 与内存
 
 ### 通信 fd
+
+worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
 master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧是显式二进制协议，外部配置仍为TOML。**控制协议 v3** 使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。v3 配置快照新增 timer backend tag，仅表示队列选择，不传 timer 对象、TimerId、节点或回调。单集合最多4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
 
@@ -471,12 +478,17 @@ cargo test --manifest-path modules/echo/Cargo.toml
 cargo test --manifest-path tools/maia-build/Cargo.toml
 ```
 
-Linux 上先构建默认装配，再以绝对路径指定被测程序，才执行完整装配/HTTP/Echo运行期回归：
+Linux 上的完整运行期测试需要默认装配、HTTPS 装配、`openssl` 和 `curl`。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/https --release
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
+export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/https/target/release/aeg-maia"
 cargo test --features runtime-tests --all-targets
+
+# 可选，单 worker 回环对照默认设置与关闭 TCP_NODELAY 时每批 1、2、16 个请求的延迟中位数
+cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture
 ```
 
 Windows 可对 Windows 装配产物执行便携 CLI 回归（PowerShell 设置 `$env:AEG_MAIA_TEST_BIN` 为 `.exe` 的绝对路径），但 Linux 专有测试被跳过，不能据此声称 fork/IPC/换代已验证。交叉编译也不等于在目标平台执行；实际运行需 Linux/WSL/容器中的兼容程序及其绝对路径。

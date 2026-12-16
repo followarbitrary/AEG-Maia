@@ -170,7 +170,7 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 - 事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 将就绪通知送入自己的工作队列。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
 - 如果 `tick` 用完预算后还有可立即执行的工作，模块的 `has_pending_work()` 应返回 `true`，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 `false`，避免忙等。默认实现返回 `false`。HTTP 的[调度器](<../modules/http/src/scheduler.rs>)演示了就绪去重、定时器清理和排空唤醒。
 - 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
-- 使用 `ctx.logger`，锁外记录日志；日志是同步 I/O，可能阻塞。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。
+- 使用 `ctx.logger` 在锁外记录日志。变量在调用线程求值，worker 的日志线程批量写入已渲染的记录。队列满时丢弃新记录并返回 `WouldBlock`，可通过 `dropped_records()` 和 `failed_batches()` 查看累计丢弃条数及写入失败批次。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。
 - Rust 容器、上下文、连接、线程和普通锁均为进程私有；共享区只放模块明确设计的 bytes / 原子 / 进程共享同步对象，不是跨进程堆。
 
 ## 5. 运行配置与 reload
@@ -201,12 +201,14 @@ cargo test --locked --manifest-path modules/echo/Cargo.toml
 cargo test --locked --manifest-path tools/maia-build/Cargo.toml
 ```
 
-业务装配的 CLI / HTTP / Echo 回归显式启用 `runtime-tests`，以默认组装产物作为被测程序。该 feature 只控制测试目标，不选择或编入 HTTP/Echo：
+业务装配的 CLI / HTTP / Echo 回归使用默认装配，HTTPS 回归使用独立的 HTTPS 装配并依赖 `openssl` 和 `curl`。`runtime-tests` 只控制测试目标。
 
 ```sh
 # Linux，先准备与运行平台匹配的应用
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/https --release
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
+export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/https/target/release/aeg-maia"
 cargo test --locked --features runtime-tests --all-targets
 ```
 

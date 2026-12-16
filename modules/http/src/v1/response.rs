@@ -1,5 +1,6 @@
 //! HTTP/1 response encoding with authoritative framing and bounded output.
 
+use std::io::Write;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::{
@@ -48,16 +49,13 @@ pub fn encode_response_with_framing(
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
     };
-    let mut output = format!(
-        "{protocol} {} {}\r\n",
-        response.status,
-        reason(response.status)
-    )
-    .into_bytes();
-    let mut count = 0;
+    let reason = reason(response.status);
+    // The validated status has exactly three digits. Include the final empty line.
+    let mut header_bytes = protocol.len() + " 000 \r\n\r\n".len() + reason.len();
     let mut content_type = false;
     let mut date = false;
     for Header { name, value } in &response.headers {
+        header_bytes = add_header_size(header_bytes, name, value)?;
         if !is_token(name) || !valid_header_value(value) {
             return Err("invalid response header".into());
         }
@@ -78,48 +76,62 @@ pub fn encode_response_with_framing(
         }
         content_type |= name.eq_ignore_ascii_case("content-type");
         date |= name.eq_ignore_ascii_case("date");
-        append_header(&mut output, &mut count, name, value)?;
     }
-    if !date {
+    let date = (!date).then(|| {
         let seconds = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        append_header(&mut output, &mut count, "Date", &http_date(seconds))?;
-    }
-    if !content_type {
-        append_header(
-            &mut output,
-            &mut count,
-            "Content-Type",
-            "text/plain; charset=utf-8",
-        )?;
-    }
+        http_date(seconds)
+    });
     let no_body = response.status == 204 || response.status == 304;
     let chunked = chunked && version == Version::Http11 && !no_body && response.status != 205;
-    if chunked {
-        append_header(&mut output, &mut count, "Transfer-Encoding", "chunked")?;
-    } else if !no_body {
-        append_header(
-            &mut output,
-            &mut count,
-            "Content-Length",
-            &response.body.len().to_string(),
-        )?;
+    let length = (!chunked && !no_body).then(|| response.body.len().to_string());
+    let generated = [
+        date.as_deref().map(|value| ("Date", value)),
+        (!content_type).then_some(("Content-Type", "text/plain; charset=utf-8")),
+        chunked.then_some(("Transfer-Encoding", "chunked")),
+        length.as_deref().map(|value| ("Content-Length", value)),
+        if close {
+            Some(("Connection", "close"))
+        } else {
+            (version == Version::Http10).then_some(("Connection", "keep-alive"))
+        },
+    ];
+    for (index, (name, value)) in generated.iter().flatten().enumerate() {
+        if response.headers.len() + index >= MAX_HEADERS {
+            return Err("response headers exceed limits".into());
+        }
+        header_bytes = add_header_size(header_bytes, name, value)?;
     }
-    if close {
-        append_header(&mut output, &mut count, "Connection", "close")?;
-    } else if version == Version::Http10 {
-        append_header(&mut output, &mut count, "Connection", "keep-alive")?;
+
+    // Retained capacity is charged to the worker. Size the wire buffer before
+    // writing so the last CRLF or terminal chunk cannot double the allocation.
+    let body_bytes = if head || no_body {
+        0
+    } else if chunked {
+        let mut bytes = response.body.len() + b"0\r\n\r\n".len();
+        for chunk in response.body.chunks(RESPONSE_CHUNK_BYTES) {
+            // Nonempty chunk: hexadecimal size plus two CRLF pairs.
+            bytes += chunk.len().ilog(16) as usize + 1 + 4;
+        }
+        bytes
+    } else {
+        response.body.len()
+    };
+    let mut output = Vec::with_capacity(header_bytes + body_bytes);
+    write!(output, "{protocol} {} {reason}\r\n", response.status).expect("write to Vec");
+    for Header { name, value } in &response.headers {
+        append_header(&mut output, name, value);
     }
-    if output.len() + 2 > MAX_HEADER_BYTES {
-        return Err("response headers exceed 16 KiB".into());
+    for (name, value) in generated.into_iter().flatten() {
+        append_header(&mut output, name, value);
     }
     output.extend_from_slice(b"\r\n");
     if !head && !no_body {
         if chunked {
             for chunk in response.body.chunks(RESPONSE_CHUNK_BYTES) {
-                output.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                write!(output, "{:x}\r\n", chunk.len()).expect("write to Vec");
                 output.extend_from_slice(chunk);
                 output.extend_from_slice(b"\r\n");
             }
@@ -128,31 +140,26 @@ pub fn encode_response_with_framing(
             output.extend_from_slice(&response.body);
         }
     }
+    debug_assert_eq!(output.len(), header_bytes + body_bytes);
     Ok(output)
 }
 
-fn append_header(
-    output: &mut Vec<u8>,
-    count: &mut usize,
-    name: &str,
-    value: &str,
-) -> Result<(), String> {
-    // Include the final empty line and count generated fields against limits.
-    let length = name
-        .len()
-        .checked_add(value.len())
-        .and_then(|n| n.checked_add(4))
-        .and_then(|n| n.checked_add(output.len()))
-        .and_then(|n| n.checked_add(2));
-    if *count >= MAX_HEADERS || length.is_none_or(|n| n > MAX_HEADER_BYTES) {
+fn add_header_size(bytes: usize, name: &str, value: &str) -> Result<usize, String> {
+    let bytes = bytes
+        .saturating_add(name.len())
+        .saturating_add(value.len())
+        .saturating_add(4);
+    if bytes > MAX_HEADER_BYTES {
         return Err("response headers exceed limits".into());
     }
+    Ok(bytes)
+}
+
+fn append_header(output: &mut Vec<u8>, name: &str, value: &str) {
     output.extend_from_slice(name.as_bytes());
     output.extend_from_slice(b": ");
     output.extend_from_slice(value.as_bytes());
     output.extend_from_slice(b"\r\n");
-    *count += 1;
-    Ok(())
 }
 
 // Gregorian civil date conversion: no libc/local timezone, locks, or I/O.
@@ -256,7 +263,7 @@ mod tests {
         Response {
             status,
             headers: Vec::new(),
-            body: body.to_vec(),
+            body: body.into(),
         }
     }
 
@@ -299,6 +306,39 @@ mod tests {
             }
             expected.extend_from_slice(b"0\r\n\r\n");
             assert_eq!(encoded, expected);
+        }
+    }
+
+    #[test]
+    fn wire_capacity_matches_encoded_size_for_both_framings() {
+        for size in [
+            0,
+            1,
+            15,
+            16,
+            255,
+            256,
+            4095,
+            4096,
+            RESPONSE_CHUNK_BYTES - 1,
+            RESPONSE_CHUNK_BYTES,
+            RESPONSE_CHUNK_BYTES + 1,
+            MAX_RESPONSE_BODY_BYTES,
+        ] {
+            let response = response(200, &vec![0; size]);
+            for chunked in [true, false] {
+                for head in [false, true] {
+                    let wire = encode_response_with_framing(
+                        &response,
+                        Version::Http11,
+                        head,
+                        false,
+                        chunked,
+                    )
+                    .unwrap();
+                    assert_eq!(wire.capacity(), wire.len(), "{size} {chunked} {head}");
+                }
+            }
         }
     }
 
@@ -494,7 +534,7 @@ mod tests {
         r.headers[0].value.push('v');
         assert!(encode_response_with_framing(&r, Version::Http11, false, false, true).is_err());
         r.headers.clear();
-        r.body = vec![0; MAX_RESPONSE_BODY_BYTES];
+        r.body = vec![0; MAX_RESPONSE_BODY_BYTES].into();
         let output = encode_response_with_framing(&r, Version::Http11, false, false, true).unwrap();
         assert!(output.len() > MAX_HEADER_BYTES);
     }
@@ -644,7 +684,7 @@ mod tests {
     fn body_limit_is_exact_and_applies_to_head_too() {
         let mut r = response(200, &vec![b'x'; MAX_RESPONSE_BODY_BYTES]);
         assert!(encode_response(&r, Version::Http11, false, false).is_ok());
-        r.body.push(b'x');
+        r.body = vec![b'x'; MAX_RESPONSE_BODY_BYTES + 1].into();
         for head in [false, true] {
             assert!(encode_response(&r, Version::Http11, head, false).is_err());
         }
@@ -678,7 +718,7 @@ mod tests {
         r.headers[0].value.push('v');
         assert!(encode_response(&r, Version::Http11, false, false).is_err());
         r.headers.clear();
-        r.body = vec![b'x'; MAX_RESPONSE_BODY_BYTES];
+        r.body = vec![b'x'; MAX_RESPONSE_BODY_BYTES].into();
         assert!(
             encode_response(&r, Version::Http11, false, false)
                 .unwrap()

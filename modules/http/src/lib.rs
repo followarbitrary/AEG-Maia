@@ -31,7 +31,7 @@ use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, WorkerContext};
 use aeg_maia::net::tls::rustls;
 use aeg_maia::net::{AcceptedConnection, ListenerSpec};
-use aeg_maia::variables::{RegistryBuilder, Scope};
+use aeg_maia::variables::RegistryBuilder;
 use scheduler::Scheduler;
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -74,6 +74,7 @@ pub struct HttpModule {
 
 struct WorkerState {
     config: HttpConfig,
+    access_fields: types::AccessFields,
     router: Arc<Router>,
     connections: Scheduler,
     admission: Admission,
@@ -193,6 +194,8 @@ impl Module for HttpModule {
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = !config.listen.is_empty();
         let router = Arc::new(Router::new(&config)?);
+        // The router now owns the compiled routes and shared response bodies.
+        config.routes = Vec::new();
         // Certificate/key I/O and rustls state are worker-private, loaded once.
         let tls = config
             .tls
@@ -204,6 +207,7 @@ impl Module for HttpModule {
             .transpose()?;
         let state = WorkerState {
             admission: Admission::new(config.max_buffer_bytes),
+            access_fields: types::AccessFields::for_logger(&ctx.logger),
             config,
             router,
             connections: Scheduler::new(ctx.timers.clone()),
@@ -257,6 +261,10 @@ impl Module for HttpModule {
             }
             return Ok(());
         };
+        // Apply the HTTP policy after admission and outside the accept mutex.
+        connection
+            .set_tcp_nodelay(state.config.tcp_nodelay)
+            .map_err(|error| format!("set TCP_NODELAY: {error}"))?;
         if let Some((server, timeout)) = &state.tls {
             if connection
                 .start_tls_server(server.clone(), *timeout)
@@ -270,7 +278,9 @@ impl Module for HttpModule {
             .register_connection(&connection)
             .map_err(|error| error.to_string())?;
         state.connections.insert(
-            v1::Connection::new(connection, now).with_limits(lease),
+            v1::Connection::new(connection, now)
+                .with_limits(lease)
+                .with_access_fields(state.access_fields),
             &state.config,
         )
     }
@@ -288,13 +298,11 @@ impl Module for HttpModule {
             } = state;
             connections.tick(config, router.as_ref(), *draining)?
         };
-        // Potentially blocking log output must never run under the state mutex.
+        // Resolve getters and enqueue rendered records outside the state mutex.
         for access in logs {
-            let _ = ctx.logger.info_with_context(
-                self.name(),
-                "HTTP request handled",
-                &Scope::new().with_data(&access),
-            );
+            let _ = ctx
+                .logger
+                .info_with_context(self.name(), "HTTP request handled", &access);
         }
         Ok(())
     }
@@ -355,6 +363,7 @@ impl Module for HttpModule {
 mod tests {
     use super::*;
     use aeg_maia::module::Registry;
+    use aeg_maia::variables::Scope;
 
     #[test]
     fn registration_adds_one_http_instance_without_worker_state() {

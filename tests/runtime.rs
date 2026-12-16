@@ -1738,8 +1738,9 @@ fn logging_default_directory_uses_child_os_temp_and_creates_nested_parents() {
     );
     assert!(!routes.contains("directory ="));
     let mut runtime = logging_runtime_with_os_temp("logging-default-directory", &routes, &os_temp);
-    let logs = runtime.wait_file_log(path.to_str().unwrap(), "master: active generation=1");
-    assert!(logs.contains("INFO|worker|module started"));
+    // The worker writer and the master can append in either order.
+    runtime.wait_file_log(path.to_str().unwrap(), "master: active generation=1");
+    runtime.wait_file_log(path.to_str().unwrap(), "INFO|worker|module started");
     assert!(path.parent().unwrap().is_dir());
     assert!(!runtime.directory.0.join("nested").exists());
     assert!(!runtime.directory.0.join("maia").exists());

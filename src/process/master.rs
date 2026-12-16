@@ -1,6 +1,6 @@
 use super::{
     PidFile, Result,
-    protocol::{InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
+    protocol::{FailureFrame, InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
     require_single_thread, worker,
 };
 use crate::{
@@ -11,7 +11,7 @@ use crate::{
     module::{PeerInfo, Registry},
     net::ListenerBinding,
     peer::linux::PeerNamespace,
-    platform::{Channel, Poller, Signals},
+    platform::{Channel, Poller, Signals, reset_worker_signals},
     timer::{DispatchBudget, TimerId, TimerService},
 };
 use std::{
@@ -34,6 +34,57 @@ fn child_close_fds(selected_log_fds: &[RawFd], mut supervisor_fds: Vec<RawFd>) -
     supervisor_fds.sort_unstable();
     supervisor_fds.dedup();
     supervisor_fds
+}
+
+// Child only. Keep its control endpoint alive until _exit: an early EOF or a
+// Failed frame allows the supervisor to kill us while logs are still pending.
+fn run_worker(
+    channel: &Channel,
+    logger: Logger,
+    run: impl FnOnce(Logger) -> Result<worker::Exit>,
+) -> i32 {
+    // Start the writer after fork with the same signal mask as the event loop.
+    let (logger, writer) = match reset_worker_signals().and_then(|()| logger.with_worker_writer()) {
+        Ok(worker) => worker,
+        Err(error) => {
+            // The writer is unavailable. Only the nonblocking control
+            // channel can safely report initialization failure here.
+            let _ = channel.send(
+                &Wire::Failed(FailureFrame {
+                    message: format!("worker initialization: {error}"),
+                }),
+                None,
+            );
+            return 1;
+        }
+    };
+    let mut failure = None;
+    let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(logger.clone())))
+    {
+        Ok(Ok(worker::Exit::Drained)) => 0,
+        Ok(Ok(worker::Exit::StartFailed(frame))) => {
+            logger.report(
+                Level::Error,
+                "worker",
+                format_args!("worker: {}", frame.message),
+            );
+            failure = Some(frame);
+            1
+        }
+        Ok(Err(error)) => {
+            logger.report(Level::Error, "worker", format_args!("worker: {error}"));
+            1
+        }
+        Err(_) => {
+            logger.report(Level::Error, "worker", "worker: panicked");
+            101
+        }
+    };
+    drop(writer);
+    if let Some(frame) = failure {
+        let _ = channel.send(&Wire::Failed(frame), None);
+    }
+    code
 }
 
 // Compare opened files, not names: hard links and symlinks must not turn the
@@ -493,27 +544,21 @@ impl Master {
                     libc::_exit(1);
                 }
             }
-            let code = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                worker::run(
-                    child,
-                    peers,
-                    peer_inbox,
-                    inherited_listeners,
-                    self.shared.clone(),
-                    &self.registry,
-                    worker_logger.clone(),
-                )
-            })) {
-                Ok(Ok(())) => 0,
-                Ok(Err(error)) => {
-                    worker_logger.report(Level::Error, "worker", format_args!("worker: {error}"));
-                    1
-                }
-                Err(_) => {
-                    worker_logger.report(Level::Error, "worker", "worker: panicked");
-                    101
-                }
-            };
+            // Also contain unwinding during writer initialization or cleanup.
+            let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_worker(&child, worker_logger, |logger| {
+                    worker::run(
+                        &child,
+                        peers,
+                        peer_inbox,
+                        inherited_listeners,
+                        self.shared.clone(),
+                        &self.registry,
+                        logger,
+                    )
+                })
+            }))
+            .unwrap_or(101);
             unsafe {
                 libc::_exit(code);
             }
@@ -1247,6 +1292,49 @@ mod tests {
     impl Drop for TestDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn worker_error_and_unwind_diagnostics_drain_before_control_closes() {
+        // run_worker resets signal dispositions, so run outside the suite.
+        if isolated_test("worker_error_and_unwind_diagnostics_drain_before_control_closes") {
+            return;
+        }
+        let dir = TestDir::new("worker-exit");
+        for (case, expected_code, diagnostic) in [
+            ("start", 1, "module failed"),
+            ("run", 1, "run failed"),
+            ("panic", 101, "panicked"),
+        ] {
+            let mut config = Config::default().logging;
+            config.directory = dir.0.clone();
+            config.format = "{message}".into();
+            config.outputs.info = vec![format!("file:{case}")];
+            config.outputs.error = config.outputs.info.clone();
+            let (master, child) = Channel::pair().unwrap();
+            let code = run_worker(&child, Logger::open(&config).unwrap(), |logger| {
+                logger.info("test", "before")?;
+                match case {
+                    "start" => Ok(worker::Exit::StartFailed(FailureFrame {
+                        message: diagnostic.into(),
+                    })),
+                    "run" => Err(diagnostic.into()),
+                    _ => panic!("injected worker panic"),
+                }
+            });
+            assert_eq!(code, expected_code);
+            assert_eq!(
+                std::fs::read_to_string(dir.0.join(case)).unwrap(),
+                format!("before\nworker: {diagnostic}\n")
+            );
+            if case == "start" {
+                let frame = master.recv::<Wire>().unwrap().unwrap();
+                assert!(
+                    matches!(frame.message, Wire::Failed(error) if error.message == diagnostic)
+                );
+            }
+            assert!(master.recv::<Wire>().unwrap().is_none());
         }
     }
 

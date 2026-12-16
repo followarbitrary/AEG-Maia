@@ -5,6 +5,7 @@
 //! GREASE values are deliberately preserved; no fingerprint hashes are made.
 
 use std::io;
+use std::sync::Arc;
 
 /// Maximum input consumed before the first ClientHello completes, including
 /// TLS record headers. Bytes following that hello are never buffered or counted.
@@ -88,7 +89,7 @@ pub struct ClientHelloCapture {
     consumed: usize,
     handshake: Vec<u8>,
     handshake_len: Option<usize>,
-    hello: Option<ClientHello>,
+    hello: Option<Arc<ClientHello>>,
     failed: bool,
 }
 
@@ -98,7 +99,11 @@ impl ClientHelloCapture {
     }
 
     pub fn client_hello(&self) -> Option<&ClientHello> {
-        self.hello.as_ref()
+        self.hello.as_deref()
+    }
+
+    pub(super) fn shared_client_hello(&self) -> Option<Arc<ClientHello>> {
+        self.hello.clone()
     }
 
     pub fn feed(&mut self, input: &[u8]) -> io::Result<()> {
@@ -173,7 +178,7 @@ impl ClientHelloCapture {
             }
             if self.handshake_len == Some(self.handshake.len()) {
                 let hello = parse_client_hello(std::mem::take(&mut self.handshake))?;
-                self.hello = Some(hello);
+                self.hello = Some(Arc::new(hello));
                 return Ok(());
             }
             if self.record_remaining == 0 {

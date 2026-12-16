@@ -65,6 +65,21 @@ fn client_io(client: &mut tls::rustls::ClientConnection, peer: &mut TcpStream) {
 }
 
 #[test]
+fn tcp_nodelay_changes_only_the_selected_accepted_socket() {
+    let (connection, _peer) = pair();
+    let (other, _other_peer) = pair();
+    let original = other.lock().socket().unwrap().nodelay().unwrap();
+    for enabled in [true, false] {
+        connection.set_tcp_nodelay(enabled).unwrap();
+        assert_eq!(
+            connection.lock().socket().unwrap().nodelay().unwrap(),
+            enabled
+        );
+        assert_eq!(other.lock().socket().unwrap().nodelay().unwrap(), original);
+    }
+}
+
+#[test]
 #[allow(deprecated)]
 fn real_readiness_drives_handshake_transparent_io_and_disarms_writes() {
     let connector = Arc::new(Connector::new());
@@ -116,6 +131,22 @@ fn real_readiness_drives_handshake_transparent_io_and_disarms_writes() {
         connector.dispatch_network_events().unwrap();
     }
     assert_eq!(count.load(Ordering::Relaxed), 1);
+    // Capture, saved handshake and HTTP's tls_info() snapshot must refer to
+    // the very same wire bytes, including extensions used by fingerprinting.
+    let snapshot = connection.tls_info().unwrap().client_hello.unwrap();
+    let hello = connection.client_hello().unwrap();
+    {
+        let state = connection.lock();
+        let Some(Transport::Tls(stream)) = &state.transport else {
+            panic!("expected TLS transport");
+        };
+        let captured = stream.client_hello().unwrap();
+        let saved = state.outcome.as_ref().unwrap().as_ref().unwrap();
+        let saved = saved.client_hello.as_ref().unwrap();
+        assert!(std::ptr::eq(captured, saved.as_ref()));
+        assert!(Arc::ptr_eq(saved, &snapshot));
+        assert!(Arc::ptr_eq(saved, &hello));
+    }
     connection.write_all(b"response").unwrap();
     assert!(connection.wants_write());
     assert_eq!(

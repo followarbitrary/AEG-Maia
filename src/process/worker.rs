@@ -10,7 +10,7 @@ use crate::{
     module::{PeerDirectory, PeerInfo, Registry, WorkerContext},
     net::{Connector, ListenerBinding},
     peer::linux::PeerInbox,
-    platform::{Channel, Poller, reset_worker_signals},
+    platform::{Channel, Poller},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -67,41 +67,70 @@ impl PeerDirectory for PeerTable {
     }
 }
 
+const CONTROL_TOKEN: u64 = 0;
+
+fn receive_init(channel: &Channel, poller: &mut Poller) -> Result<InitFrame> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("initial snapshot timeout".into());
+        }
+        let timeout_ms = remaining.as_nanos().div_ceil(1_000_000) as i32;
+        if !poller.wait(timeout_ms)?.contains(&CONTROL_TOKEN) {
+            continue;
+        }
+        if let Some(packet) = channel.recv::<Wire>()? {
+            return match packet.message {
+                Wire::Init(frame) => Ok(frame),
+                _ => Err("expected initial binary configuration snapshot".into()),
+            };
+        }
+    }
+}
+
+fn drain_control(
+    channel: &Channel,
+    ready_tokens: &[u64],
+    mut handle: impl FnMut(Wire) -> Result<()>,
+) -> Result<()> {
+    if ready_tokens.contains(&CONTROL_TOKEN) {
+        // Level-triggered epoll reports any backlog again on the next turn.
+        for _ in 0..64 {
+            let Some(packet) = channel.recv::<Wire>()? else {
+                break;
+            };
+            handle(packet.message)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) enum Exit {
+    Drained,
+    StartFailed(FailureFrame),
+}
+
 pub(super) fn run(
-    channel: Channel,
+    channel: &Channel,
     inherited_peers: Vec<PeerInfo>,
     peer_inbox: PeerInbox,
     listeners: Vec<(ListenerBinding, TcpListener)>,
     shared: Arc<SharedMemory>,
     registry: &Registry,
     logger: Logger,
-) -> Result<()> {
-    reset_worker_signals()?;
+) -> Result<Exit> {
     let mut poller = Poller::new()?;
-    poller.add(channel.as_raw_fd(), 0)?;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let (config, slot, generation, incarnation) = loop {
-        match channel.recv::<Wire>()? {
-            Some(packet) => match packet.message {
-                Wire::Init(InitFrame {
-                    config,
-                    worker:
-                        WorkerIdentity {
-                            slot,
-                            generation,
-                            incarnation,
-                        },
-                }) => break (config, slot, generation, incarnation),
-                _ => return Err("expected initial binary configuration snapshot".into()),
+    poller.add(channel.as_raw_fd(), CONTROL_TOKEN)?;
+    let InitFrame {
+        config,
+        worker:
+            WorkerIdentity {
+                slot,
+                generation,
+                incarnation,
             },
-            None => {
-                if Instant::now() >= deadline {
-                    return Err("initial snapshot timeout".into());
-                }
-                poller.wait(20)?;
-            }
-        }
-    };
+    } = receive_init(channel, &mut poller)?;
     config.validate()?;
     let peers = Arc::new(PeerTable::new(inherited_peers));
     let peer_socket = Arc::new(
@@ -164,38 +193,22 @@ pub(super) fn run(
             for other in registry.modules()[..started].iter().rev() {
                 other.stop(&ctx);
             }
-            // A Failed report allows the master to kill this child immediately.
-            // Finish timer cleanup before publishing that report, not only on return.
-            ctx.timers.shutdown();
-            let _ = channel.send(
-                &Wire::Failed(FailureFrame {
-                    message: format!("module {}: {error}", module.name()),
-                }),
-                None,
-            );
-            return Err(error.into());
+            // Return through the timer and log guards before notifying the
+            // master, which may kill us as soon as it sees a Failed frame.
+            return Ok(Exit::StartFailed(FailureFrame {
+                message: format!("module {}: {error}", module.name()),
+            }));
         }
     }
     let result = (|| -> Result<()> {
         let mut outgoing = VecDeque::from([Wire::Ready]);
         let mut draining = false;
-        let mut ready_tokens = Vec::new();
+        // Master may already have queued peer updates behind Init.
+        let mut ready_tokens = poller.wait(0)?;
         let mut last_reclaim = Instant::now();
         loop {
-            while let Some(message) = outgoing.front() {
-                match channel.send(message, None) {
-                    Ok(()) => {
-                        outgoing.pop_front();
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            for _ in 0..64 {
-                let Some(packet) = channel.recv::<Wire>()? else {
-                    break;
-                };
-                match packet.message {
+            drain_control(channel, &ready_tokens, |message| {
+                match message {
                     Wire::Activate if !draining => {
                         acceptor.activate(&poller)?;
                         ctx.accepting.store(true, Ordering::Release);
@@ -222,6 +235,17 @@ pub(super) fn run(
                         peers.remove(peer);
                     }
                     _ => {}
+                }
+                Ok(())
+            })?;
+            // Flush acknowledgements in the same turn, even on immediate drain.
+            while let Some(message) = outgoing.front() {
+                match channel.send(message, None) {
+                    Ok(()) => {
+                        outgoing.pop_front();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
                 }
             }
             // Control is processed first. Bound direct-message work so a busy
@@ -290,7 +314,7 @@ pub(super) fn run(
     for module in registry.modules().iter().rev() {
         module.stop(&ctx);
     }
-    result
+    result.map(|()| Exit::Drained)
 }
 
 #[cfg(test)]
@@ -304,6 +328,78 @@ mod tests {
             generation,
             incarnation,
         }
+    }
+
+    #[test]
+    fn startup_consumes_only_init_and_control_reports_eof() {
+        let (master, worker) = Channel::pair().unwrap();
+        let mut poller = Poller::new().unwrap();
+        poller.add(worker.as_raw_fd(), CONTROL_TOKEN).unwrap();
+        let identity = WorkerIdentity {
+            slot: 1,
+            generation: 2,
+            incarnation: 3,
+        };
+        master
+            .send(
+                &Wire::Init(InitFrame {
+                    config: Box::default(),
+                    worker: identity.clone(),
+                }),
+                None,
+            )
+            .unwrap();
+        master.send(&Wire::Quit, None).unwrap();
+        assert_eq!(receive_init(&worker, &mut poller).unwrap().worker, identity);
+
+        // Shut down even copies briefly inherited by concurrent fork tests.
+        // SAFETY: master owns a live connected socket.
+        assert_eq!(
+            unsafe { libc::shutdown(master.as_raw_fd(), libc::SHUT_WR) },
+            0
+        );
+        let mut quit = false;
+        let error = drain_control(&worker, &poller.wait(100).unwrap(), |message| {
+            quit = matches!(message, Wire::Quit);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(quit);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn control_reads_only_on_readiness_and_resumes_backlog_next_turn() {
+        let (master, worker) = Channel::pair().unwrap();
+        let mut poller = Poller::new().unwrap();
+        poller.add(worker.as_raw_fd(), CONTROL_TOKEN).unwrap();
+        for _ in 0..64 {
+            master.send(&Wire::Activate, None).unwrap();
+        }
+        master.send(&Wire::Quit, None).unwrap();
+
+        for tokens in [&[][..], &[1, u64::MAX][..]] {
+            drain_control(&worker, tokens, |_| panic!("read without readiness")).unwrap();
+        }
+        let mut count = 0;
+        drain_control(&worker, &poller.wait(100).unwrap(), |message| {
+            assert!(matches!(message, Wire::Activate));
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 64);
+        drain_control(&worker, &poller.wait(100).unwrap(), |message| {
+            assert!(matches!(message, Wire::Quit));
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, 65);
+        assert!(poller.wait(0).unwrap().is_empty());
     }
 
     #[test]

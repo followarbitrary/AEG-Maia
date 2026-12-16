@@ -84,7 +84,7 @@ shared_bytes = 1048576
 backend = "wheel"
 
 # ============================================================================
-# 4. Synchronous logging: exact-level routing, not severity thresholds
+# 4. Logging with exact-level routing
 # ============================================================================
 [logging]
 # File sink base directory. Code default: OS temporary directory / maia.
@@ -115,10 +115,12 @@ debug = ["null"]
 info = ["console", "file:access.log"]
 warn = ["console", "file:error.log"]
 error = ["console", "file:error.log"]
-# File sinks append; there is no rotation, async queue or flushing thread.
+# File sinks append without rotation. Master writes synchronously. Each worker
+# queues up to 1024 rendered records and batches writes on a private thread.
+# Full queues discard new records. On exit the worker waits up to 1s to drain.
 # run/reload create missing FILE parent directories; console/null do not create them.
 # check validates syntax/variables without opening files or creating directories.
-# Logging may block on I/O. Never use the PID file as a log destination.
+# Never use the PID file as a log destination.
 # Reload prepares new sinks before promotion; old workers retain their old logger.
 
 # ============================================================================
@@ -130,6 +132,9 @@ version = "v1"
 # No listeners by default. Numeric IPv4:port or [IPv6]:port; nonzero, unique addresses.
 # Loopback is deliberate; use 0.0.0.0 or [::] only if external exposure is intended.
 listen = ["127.0.0.1:8080"]
+# Disable Nagle for accepted HTTP and HTTPS sockets (default true).
+# Set false to allow TCP to combine small writes while awaiting ACKs.
+tcp_nodelay = true
 # Code default ["*"] permits all hosts; this example restricts accepted authorities.
 # Case-insensitive; domains may end in a dot. Omitted port permits any request port;
 # an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.

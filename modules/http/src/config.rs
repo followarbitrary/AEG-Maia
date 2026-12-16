@@ -36,6 +36,8 @@ pub enum MatchType {
 pub struct HttpConfig {
     pub version: String,
     pub listen: Vec<String>,
+    /// Disable Nagle's algorithm for HTTP and HTTPS connections.
+    pub tcp_nodelay: bool,
     /// Inline server TLS configuration; applies to all HTTP listeners when present.
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
@@ -71,6 +73,7 @@ impl Default for HttpConfig {
         Self {
             version: "v1".into(),
             listen: Vec::new(),
+            tcp_nodelay: true,
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
@@ -423,6 +426,22 @@ mod tests {
         assert_eq!(route.status, 200);
         assert!(route.body.is_empty());
         assert!(route.headers.is_empty());
+    }
+
+    #[test]
+    fn tcp_nodelay_is_an_optional_boolean() {
+        assert!(parse("").unwrap().tcp_nodelay);
+        for value in [true, false] {
+            assert_eq!(
+                parse(&format!("tcp_nodelay = {value}"))
+                    .unwrap()
+                    .tcp_nodelay,
+                value
+            );
+        }
+        for value in ["0", "1", "'true'"] {
+            assert!(parse(&format!("tcp_nodelay = {value}")).is_err());
+        }
     }
 
     #[test]

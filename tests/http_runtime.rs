@@ -860,6 +860,67 @@ fn http_10_and_11_keep_alive_and_explicit_close() {
 }
 
 #[test]
+#[ignore = "loopback benchmark, requires a release build and an idle host"]
+fn small_response_pipeline_latency() {
+    // Measure whole batches. Delayed ACK timing is host-dependent, so no
+    // absolute time threshold belongs in the functional test suite.
+    for (policy, option) in [("default", ""), ("off", "tcp_nodelay = false")] {
+        let mut runtime = Runtime::start_configured("pipeline-latency", "ok", &["*"], |text| {
+            text.replace(
+                "access_log = true",
+                &format!("access_log = false\n{option}"),
+            )
+        });
+        for depth in [1, 2, 16] {
+            let mut client = runtime.connect();
+            let batch = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(depth);
+            let mut samples = Vec::with_capacity(31);
+            for round in 0..41 {
+                let start = Instant::now();
+                client.send(&batch);
+                for _ in 0..depth {
+                    let response = client.response(false);
+                    assert_eq!(response.status, 200);
+                    assert_eq!(response.body, b"ok");
+                }
+                if round >= 10 {
+                    samples.push(start.elapsed());
+                }
+            }
+            samples.sort_unstable();
+            let median = samples[samples.len() / 2];
+            println!("tcp_nodelay={policy} depth={depth} batch median={median:?}");
+        }
+        runtime.stop();
+    }
+}
+
+#[test]
+fn chunked_body_fits_the_worker_budget_without_relaxing_capacity_limits() {
+    let body = "x".repeat(8192);
+    for (budget, status) in [(12 * 1024, 200), (8 * 1024, 503)] {
+        let mut runtime = Runtime::start_configured("chunked-budget", &body, &["*"], |text| {
+            text.replace(
+                "access_log = true",
+                &format!(
+                    "access_log = false\nchunked_response = true\nmax_buffer_bytes = {budget}"
+                ),
+            )
+        });
+        let response = runtime.exchange(
+            "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            false,
+        );
+        assert_eq!(response.status, status, "budget={budget}");
+        if status == 200 {
+            assert_eq!(response.chunk_sizes, [8192]);
+            assert_eq!(response.body, body.as_bytes());
+        }
+        runtime.stop();
+    }
+}
+
+#[test]
 fn chunked_responses_use_bounded_chunks_and_handle_empty_head_and_http_10() {
     let large_body = "café-".repeat(4096) + "tail";
     let mut runtime = Runtime::start_configured("chunked-responses", &large_body, &["*"], |text| {

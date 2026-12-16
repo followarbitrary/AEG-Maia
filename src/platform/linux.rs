@@ -1,5 +1,6 @@
 //! Nonblocking, descriptor-owning Linux process primitives.
 
+use std::cell::Cell;
 use std::io;
 use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -26,6 +27,17 @@ const MANAGED_SIGNALS: [i32; 7] = [
 pub struct Received<T> {
     pub message: T,
     pub fd: Option<OwnedFd>,
+}
+
+struct ReceiveBuffers {
+    bytes: Vec<u8>,
+    control: Vec<usize>,
+}
+
+thread_local! {
+    // Master receives from many channels on one thread. Cache one frame per
+    // receiving thread instead of retaining MAX_PACKET per supervised worker.
+    static RECEIVE_BUFFERS: Cell<Option<ReceiveBuffers>> = const { Cell::new(None) };
 }
 
 /// An owning, nonblocking Unix sequenced-packet endpoint.
@@ -108,8 +120,22 @@ impl Channel {
 
     /// Receive one packet. None means WouldBlock; peer EOF is UnexpectedEof.
     pub fn recv<T: crate::ipc::Packet>(&self) -> io::Result<Option<Received<T>>> {
-        let mut bytes = vec![0_u8; MAX_PACKET];
-        let mut control = control_buffer(CONTROL_FDS);
+        // Take the buffers out while decoding: a custom Packet::decode may
+        // itself receive another packet without aliasing the current frame.
+        let mut buffers = RECEIVE_BUFFERS.take().unwrap_or_else(|| ReceiveBuffers {
+            bytes: vec![0; MAX_PACKET],
+            control: control_buffer(CONTROL_FDS),
+        });
+        let result = self.recv_into(&mut buffers);
+        RECEIVE_BUFFERS.set(Some(buffers));
+        result
+    }
+
+    fn recv_into<T: crate::ipc::Packet>(
+        &self,
+        buffers: &mut ReceiveBuffers,
+    ) -> io::Result<Option<Received<T>>> {
+        let ReceiveBuffers { bytes, control } = buffers;
         loop {
             let mut iov = libc::iovec {
                 iov_base: bytes.as_mut_ptr().cast(),
@@ -691,6 +717,25 @@ mod tests {
         assert!(received.fd.is_none());
         drop(sender);
         assert_channel_eof(&receiver);
+    }
+
+    #[test]
+    fn receive_buffers_are_reused_across_channels_and_empty_reads() {
+        let (a, b) = Channel::pair().unwrap();
+        assert!(a.recv::<ControlMessage>().unwrap().is_none());
+        let buffers = RECEIVE_BUFFERS.take().unwrap();
+        let pointers = (buffers.bytes.as_ptr(), buffers.control.as_ptr());
+        RECEIVE_BUFFERS.set(Some(buffers));
+
+        for (sender, receiver) in [(&a, &b), (&b, &a)] {
+            sender.send(&ControlMessage::Ready, None).unwrap();
+            let packet = receiver.recv::<ControlMessage>().unwrap().unwrap();
+            assert!(matches!(packet.message, ControlMessage::Ready));
+            assert!(receiver.recv::<ControlMessage>().unwrap().is_none());
+            let buffers = RECEIVE_BUFFERS.take().unwrap();
+            assert_eq!(pointers, (buffers.bytes.as_ptr(), buffers.control.as_ptr()));
+            RECEIVE_BUFFERS.set(Some(buffers));
+        }
     }
 
     #[test]

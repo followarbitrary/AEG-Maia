@@ -158,7 +158,7 @@ impl Module for Echo {
             settings,
             connections: Vec::new(),
         });
-        // Release the private state mutex before potentially blocking log output.
+        // Release the private state mutex before resolving log variables.
         let _ = ctx.logger.info(self.name(), format_args!("module started"));
         Ok(())
     }

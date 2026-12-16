@@ -54,7 +54,8 @@ pub enum ConnectionOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsHandshakeInfo {
     pub negotiated_alpn: Option<Vec<u8>>,
-    pub client_hello: Option<tls::hello::ClientHello>,
+    /// The immutable first ClientHello, shared with the transport and callbacks.
+    pub client_hello: Option<Arc<tls::hello::ClientHello>>,
     /// DNS name parsed and validated by rustls, not the raw offered SNI bytes.
     pub server_name: Option<String>,
     pub protocol_version: Option<u16>,
@@ -152,7 +153,7 @@ impl ConnectionState {
             Transport::Tls(s) if !s.is_handshaking() && self.failure.is_none() => {
                 Some(TlsHandshakeInfo {
                     negotiated_alpn: s.negotiated_alpn().map(|a| a.to_vec()),
-                    client_hello: s.client_hello().cloned(),
+                    client_hello: s.shared_client_hello(),
                     server_name: s.server_name().map(str::to_owned),
                     protocol_version: s.protocol_version(),
                     cipher_suite: s.cipher_suite(),
@@ -302,6 +303,14 @@ impl Connection {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
             .local_addr()
     }
+    /// Change TCP_NODELAY on this connection without exposing the socket.
+    /// Accepted sockets keep their OS defaults until their module opts in.
+    pub fn set_tcp_nodelay(&self, enabled: bool) -> io::Result<()> {
+        self.lock()
+            .socket()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
+            .set_nodelay(enabled)
+    }
     /// Upgrade in place before any application I/O; register with the worker connector.
     pub fn start_tls_server(
         &mut self,
@@ -375,9 +384,10 @@ impl Connection {
     pub fn tls_info(&self) -> Option<TlsHandshakeInfo> {
         self.lock().info()
     }
-    pub fn client_hello(&self) -> Option<tls::hello::ClientHello> {
+    /// Share the captured hello even if the TLS handshake subsequently failed.
+    pub fn client_hello(&self) -> Option<Arc<tls::hello::ClientHello>> {
         match &self.lock().transport {
-            Some(Transport::Tls(s)) => s.client_hello().cloned(),
+            Some(Transport::Tls(s)) => s.shared_client_hello(),
             _ => None,
         }
     }

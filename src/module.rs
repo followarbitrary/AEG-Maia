@@ -62,10 +62,11 @@ pub struct WorkerContext {
     /// timers in quiesce/stop as appropriate;
     /// timers do not independently keep a draining worker alive. Do not dispatch here.
     pub timers: crate::timer::TimerService,
-    /// Process-private synchronous logger. Use the module name as target.
+    /// Process-private queued logger. Use the module name as target.
     /// Bind module/request metadata with `Logger::with_fields`, or use
     /// `Logger::info_with_fields` (and other levels) for one-record fields.
-    /// Log outside business/shared locks; an output can perform blocking I/O.
+    /// Log outside locks. Getters run here, and a full queue drops the new
+    /// record and returns WouldBlock instead of waiting for the writer.
     pub logger: crate::logging::Logger,
     /// Configuration-time variable definitions and dynamic getters, privately inherited.
     /// Runtime request data is supplied through `variables::Scope`, never registered here.

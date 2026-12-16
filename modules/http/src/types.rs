@@ -57,7 +57,8 @@ impl Request {
 pub struct Response {
     pub status: u16,
     pub headers: Vec<Header>,
-    pub body: Vec<u8>,
+    /// Immutable representation shared by static routes. HEAD uses only its length.
+    pub body: Arc<[u8]>,
 }
 
 pub trait Handler: Send + Sync {
@@ -178,17 +179,21 @@ pub struct AccessLog {
     pub status: u16,
 }
 
+// A single typed access record needs no per-request Scope map allocation.
+impl aeg_maia::variables::Context for AccessLog {
+    fn data(&self, id: std::any::TypeId) -> Option<&dyn std::any::Any> {
+        (id == std::any::TypeId::of::<Self>()).then_some(self)
+    }
+}
+
 impl AccessLog {
+    /// A complete snapshot for callers borrowing a request. The worker can
+    /// instead move selected fields out of a completed request.
     pub fn from_request(request: &Request, request_id: String, status: u16) -> Self {
         let http_host = request.host().map(str::to_owned);
-        let scheme = if request.tls.is_some() {
-            "https"
-        } else {
-            "http"
-        };
         let request_url = http_host
             .as_ref()
-            .map(|host| format!("{scheme}://{host}{}", request.uri));
+            .map(|host| request_url(request.tls.is_some(), host, &request.uri));
         Self {
             peer_addr: request.peer_addr,
             client_ip: request.client_ip,
@@ -198,6 +203,77 @@ impl AccessLog {
             uri: Some(request.uri.clone()),
             request_url,
             method: Some(request.method.clone()),
+            status,
+        }
+    }
+}
+
+fn request_url(tls: bool, host: &str, uri: &str) -> String {
+    let prefix = if tls { "https://" } else { "http://" };
+    let mut url = String::with_capacity(prefix.len() + host.len() + uri.len());
+    url.push_str(prefix);
+    url.push_str(host);
+    url.push_str(uri);
+    url
+}
+
+/// Plan string capture once per worker. Addresses, request ID and the shared
+/// TLS handle already belong to the request and need no additional allocation.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AccessFields {
+    host: bool,
+    method: bool,
+    uri: bool,
+    url: bool,
+}
+
+impl AccessFields {
+    pub(crate) const ALL: Self = Self {
+        host: true,
+        method: true,
+        uri: true,
+        url: true,
+    };
+
+    pub(crate) fn for_logger(logger: &aeg_maia::logging::Logger) -> Self {
+        let mut fields = Self::default();
+        for name in logger.module_fields() {
+            match name {
+                "http_host" => fields.host = true,
+                "http_method" => fields.method = true,
+                "uri" => fields.uri = true,
+                "request_url" => fields.url = true,
+                // Third-party getters may inspect arbitrary AccessLog fields.
+                _ if !crate::VARIABLES.contains(&name) => return Self::ALL,
+                _ => {}
+            }
+        }
+        fields
+    }
+
+    pub(crate) fn capture(self, request: Request, request_id: String, status: u16) -> AccessLog {
+        let host = if self.host || self.url {
+            request
+                .headers
+                .into_iter()
+                .find(|header| header.name.eq_ignore_ascii_case("host"))
+                .map(|header| header.value)
+        } else {
+            None
+        };
+        let request_url = host
+            .as_ref()
+            .filter(|_| self.url)
+            .map(|host| request_url(request.tls.is_some(), host, &request.uri));
+        AccessLog {
+            peer_addr: request.peer_addr,
+            client_ip: request.client_ip,
+            tls: request.tls,
+            http_host: host.filter(|_| self.host),
+            request_id,
+            uri: self.uri.then_some(request.uri),
+            request_url,
+            method: self.method.then_some(request.method),
             status,
         }
     }
@@ -346,6 +422,49 @@ mod tests {
         assert_eq!(request.header("unknown"), None);
         assert_eq!(request.path(), "/a%20b");
         assert_eq!(request.uri, "/a%20b?key=value?more");
+    }
+
+    #[test]
+    fn captured_fields_move_request_storage_and_support_external_getters() {
+        use aeg_maia::{
+            logging::{LogConfig, Logger},
+            variables::RegistryBuilder,
+        };
+        let mut variables = RegistryBuilder::new();
+        variables
+            .register("custom_url", |ctx| {
+                Ok(ctx
+                    .get::<AccessLog>()
+                    .and_then(|access| access.request_url.as_deref())
+                    .map(std::borrow::Cow::Borrowed))
+            })
+            .unwrap();
+        let logger = Logger::open_with_variables(
+            &LogConfig {
+                format: "{custom_url}".into(),
+                ..LogConfig::default()
+            },
+            variables.build(),
+        )
+        .unwrap();
+        let request = request(Some("Example.COM:8080"));
+        let (uri, host, method) = (
+            request.uri.as_ptr(),
+            request.host().unwrap().as_ptr(),
+            request.method.as_ptr(),
+        );
+        let access = AccessFields::for_logger(&logger).capture(request, "id".into(), 200);
+        assert_eq!(access.uri.as_ref().unwrap().as_ptr(), uri);
+        assert_eq!(access.http_host.as_ref().unwrap().as_ptr(), host);
+        assert_eq!(access.method.as_ref().unwrap().as_ptr(), method);
+        assert_eq!(
+            logger
+                .variables()
+                .resolve("custom_url", &access)
+                .unwrap()
+                .as_deref(),
+            Some("http://Example.COM:8080/a%20b?key=value?more")
+        );
     }
 
     #[test]

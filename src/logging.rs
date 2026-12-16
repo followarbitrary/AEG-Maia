@@ -1,7 +1,7 @@
-//! Synchronous, process-private logging for a single-threaded, directly-forked master.
+//! Process-private logging for a single-threaded, directly-forked master.
 //!
-//! Configuration and opened files are immutable and shared only by `Arc`; there are
-//! no logger threads, global logger, or Rust locks. Each record (including its final
+//! Master and standalone loggers write synchronously. Only workers start a bounded
+//! writer after fork. Each record (including its final
 //! LF) is at most 4096 UTF-8 bytes. Literal controls (including tabs and newlines)
 //! are forbidden in templates; dynamic controls and backslashes are escaped. Width
 //! counts Unicode scalar values, not terminal columns, and is a minimum, not a cap.
@@ -9,7 +9,7 @@
 //! the system temporary directory plus `maia`) and recursively create parents.
 //! Files use append/create and must be regular. Linux opens nonblocking so even
 //! a symlink to a FIFO cannot block `open`.
-//! One write per sink, with EINTR-only retries, minimizes local O_APPEND record
+//! One write per sink and batch, with EINTR-only retries, minimizes local O_APPEND record
 //! interleaving; no cross-file ordering or fsync durability is promised.
 //!
 //! Logging is a mandatory core facility, not a registered business module. Templates
@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -36,6 +36,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, RawFd};
+
+mod writer;
 
 const MAX_RECORD_BYTES: usize = 4096;
 const MAX_TEXT_BYTES: usize = MAX_RECORD_BYTES - 1;
@@ -411,6 +413,18 @@ struct Inner {
     routes: [Vec<Sink>; 5],
 }
 
+impl Inner {
+    fn write(&self, level: Level, bytes: &[u8]) -> io::Result<()> {
+        let mut first_error = None;
+        for sink in &self.routes[level.index()] {
+            if let Err(error) = sink.write(bytes) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
 #[derive(Debug)]
 struct Context {
     role: String,
@@ -419,11 +433,12 @@ struct Context {
 }
 
 /// Cloneable, immutable logging handle. `open` calls have independent descriptors;
-/// clones and contexts share the same descriptors, without introducing locks.
+/// clones and contexts share the same descriptors and worker queue, if present.
 /// Bound custom fields are immutable, process-private `Arc`/`BTreeMap` data.
 #[derive(Debug, Clone)]
 pub struct Logger {
     inner: Arc<Inner>,
+    queue: Option<Arc<writer::Queue>>,
     context: Arc<Context>,
     // Raw values are bounded to 4095 UTF-8 bytes and shared unchanged on merge.
     fields: Arc<BTreeMap<String, Arc<str>>>,
@@ -504,6 +519,7 @@ impl Logger {
             }
         }
         Ok(Self {
+            queue: None,
             inner: Arc::new(Inner {
                 variables: vars,
                 parts,
@@ -522,10 +538,21 @@ impl Logger {
         &self.inner.variables
     }
 
+    /// Non-core names referenced by this parsed template, in use order.
+    /// Module providers can plan request capture once, without parsing the
+    /// format again or confusing escaped braces with variable references.
+    pub fn module_fields(&self) -> impl Iterator<Item = &str> {
+        self.inner.parts.iter().filter_map(|part| match part {
+            Part::Field(name, _) if !BUILTIN_NAMES.contains(&name.as_str()) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     /// Replace process context while preserving bound fields and the variable snapshot.
     pub fn with_context(&self, role: &str, generation: Option<u64>, slot: Option<usize>) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            queue: self.queue.clone(),
             context: Arc::new(Context {
                 role: bounded_raw(role),
                 generation,
@@ -559,6 +586,7 @@ impl Logger {
         }
         Ok(Self {
             inner: Arc::clone(&self.inner),
+            queue: self.queue.clone(),
             context: Arc::clone(&self.context),
             fields: Arc::new(merged),
         })
@@ -602,6 +630,9 @@ impl Logger {
     /// Resolve referenced variables lazily, once per name per record. A provider
     /// failure rejects this record without changing routes or future records.
     /// Disabled routes never query the context or format the message.
+    /// In workers success means the rendered record was queued. A full queue
+    /// drops the new record and returns `WouldBlock`; a stopped writer returns
+    /// `BrokenPipe`. Standalone and master loggers return sink errors directly.
     pub fn log_with_context(
         &self,
         level: Level,
@@ -624,17 +655,9 @@ impl Logger {
             message_text: OnceCell::new(),
         };
         let record = self.render_context(&context)?;
-        let mut first_error = None;
-        for sink in sinks {
-            if let Err(error) = sink.write(record.as_bytes()) {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
-        }
-        match first_error {
-            Some(error) => Err(error),
-            None => Ok(()),
+        match &self.queue {
+            Some(queue) => queue.submit(writer::Route::Level(level), record),
+            None => self.inner.write(level, record.as_bytes()),
         }
     }
 
@@ -753,11 +776,20 @@ impl Logger {
         self.log_with_fields(Level::Error, target, message, fields)
     }
 
-    /// Core-only best effort: a failed sink must not take down a worker. The
-    /// emergency goes straight to stderr once, never recursively through a logger.
-    #[cfg(target_os = "linux")]
+    /// Core-only best effort. Emergency diagnostics bypass the failing template
+    /// and use the same worker writer, or synchronous stderr in the master.
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn report(&self, level: Level, target: &str, message: impl fmt::Display) {
         if let Err(error) = self.log(level, target, message) {
+            // Never turn worker overload into a blocking emergency write.
+            if self.queue.is_some()
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe
+                )
+            {
+                return;
+            }
             let mut emergency = BoundedText::new();
             let _ = write!(
                 &mut emergency,
@@ -769,7 +801,11 @@ impl Logger {
                 emergency.push(&text);
             }
             emergency.text.push('\n');
-            let _ = write_record(emergency.text.as_bytes(), console_write);
+            if let Some(queue) = &self.queue {
+                let _ = queue.submit(writer::Route::Emergency, emergency.text);
+            } else {
+                let _ = write_record(emergency.text.as_bytes(), console_write);
+            }
         }
     }
 
@@ -2706,6 +2742,7 @@ mod tests {
             Sink::File(bad_file),
         ];
         let logger = Logger {
+            queue: None,
             inner: Arc::new(Inner {
                 variables: builtin_variables(),
                 parts: parse_template("{message}").unwrap(),
@@ -2727,6 +2764,76 @@ mod tests {
                 "delivered\nbest effort\n"
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn worker_does_not_block_on_slow_output_and_rejects_excess_records() {
+        use std::io::Read;
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        use std::time::Duration;
+
+        let (mut sink, mut peer) = UnixStream::pair().unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let mut filled = 0;
+        loop {
+            match sink.write(&[0; MAX_RECORD_BYTES]) {
+                Ok(n) => filled += n,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("failed to fill socket: {other:?}"),
+            }
+        }
+        sink.set_nonblocking(false).unwrap();
+        sink.set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut logger = Logger::default().with_context("worker", Some(1), Some(0));
+        let inner = Arc::get_mut(&mut logger.inner).unwrap();
+        inner.parts = parse_template("{message}").unwrap();
+        inner.routes[Level::Info.index()] =
+            vec![Sink::File(Arc::new(File::from(OwnedFd::from(sink))))];
+        let (logger, writer) = logger.with_worker_writer().unwrap();
+        let mut sent = 0;
+        for _ in 0..2048 {
+            match logger.info("test", "queued") {
+                Ok(()) => sent += 1,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected queue result: {other:?}"),
+            }
+        }
+        assert!((1024..=1088).contains(&sent));
+        assert_eq!(logger.dropped_records(), 1);
+        peer.read_exact(&mut vec![0; filled]).unwrap();
+        let expected = "queued\n".repeat(sent);
+        let mut bytes = vec![0; expected.len()];
+        peer.read_exact(&mut bytes).unwrap();
+        assert_eq!(bytes, expected.as_bytes());
+        drop(writer);
+        assert_eq!(logger.failed_batches(), 0);
+    }
+
+    #[test]
+    fn worker_drain_includes_clones_and_preserves_independent_master_logger() {
+        let dir = TestDir::new();
+        let path = dir.path("drain.log");
+        let master = Logger::open(&file_config("{role} {message}", &path)).unwrap();
+        let (worker, writer) = master.clone().with_worker_writer().unwrap();
+        let child = worker.with_context("worker", Some(2), Some(1));
+        for i in 0..500 {
+            child.info("test", i).unwrap();
+        }
+        drop(writer);
+        assert_eq!(
+            worker.info("test", "late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        master.info("test", "after").unwrap();
+        let mut expected: String = (0..500).map(|i| format!("worker {i}\n")).collect();
+        expected.push_str("unknown after\n");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), expected);
+        let silent = Logger::open(&silent_config("{message}")).unwrap();
+        let (_, writer) = silent.with_worker_writer().unwrap();
+        assert!(writer.is_none());
     }
 
     #[test]

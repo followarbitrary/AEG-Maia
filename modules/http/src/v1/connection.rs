@@ -6,7 +6,7 @@ use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
 use super::response::{encode_response, encode_response_with_framing};
 use crate::admission::Lease;
 use crate::config::HttpConfig;
-use crate::types::{AccessLog, Handler, Header, Response, Version};
+use crate::types::{AccessFields, AccessLog, Handler, Header, Response, Version};
 use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -57,6 +57,11 @@ impl Connection {
 
     pub(crate) fn with_limits(mut self, lease: Lease) -> Self {
         self.state.lease = Some(lease);
+        self
+    }
+
+    pub(crate) fn with_access_fields(mut self, fields: AccessFields) -> Self {
+        self.state.access_fields = fields;
         self
     }
 
@@ -144,6 +149,7 @@ impl Connection {
 struct State {
     /// Absent in socket-independent unit tests.
     lease: Option<Lease>,
+    access_fields: AccessFields,
     /// Set once by the owning connection after handshake; plaintext stays None.
     tls: Option<Arc<TlsHandshakeInfo>>,
     input: Vec<u8>,
@@ -168,6 +174,7 @@ impl State {
     fn new(now: Instant) -> Self {
         Self {
             lease: None,
+            access_fields: AccessFields::ALL,
             tls: None,
             input: Vec::new(),
             parser: RequestParser::default(),
@@ -508,7 +515,7 @@ impl State {
                     }
                     handled += 1;
                     if config.access_log {
-                        logs.push(AccessLog::from_request(&request, request_id, status));
+                        logs.push(self.access_fields.capture(request, request_id, status));
                     }
                 }
                 Err(error) => {
@@ -664,7 +671,7 @@ fn error_response(
             })
             .into_iter()
             .collect(),
-        body: message.to_vec(),
+        body: message.into(),
     };
     if let Ok(encoded) = encode_response(&response, version, head, true) {
         return (encoded, status);
@@ -743,12 +750,12 @@ mod tests {
                 body: self.body_size.map_or_else(
                     || {
                         if request.body.is_empty() {
-                            request.uri.as_bytes().to_vec()
+                            request.uri.as_bytes().into()
                         } else {
-                            request.body.clone()
+                            request.body.as_slice().into()
                         }
                     },
-                    |size| vec![b'x'; size],
+                    |size| vec![b'x'; size].into(),
                 ),
             }
         }
@@ -1865,6 +1872,54 @@ mod tests {
         assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
         assert!(io.write_calls < IO_ATTEMPT_BUDGET);
         assert!(!state.output.is_empty());
+    }
+
+    #[test]
+    fn access_record_retains_only_strings_used_by_template() {
+        use aeg_maia::{config::Config, logging::Logger, module::Registry};
+
+        let mut registry = Registry::new();
+        crate::register(&mut registry).unwrap();
+        let target = format!("/?{}", "q".repeat(8192));
+        for (format, host, method, uri, url) in [
+            (
+                "{http_status} {{uri}} {{request_url}}",
+                false,
+                false,
+                false,
+                false,
+            ),
+            ("{http_host} {http_method}", true, true, false, false),
+            ("{uri:<10}", false, false, true, false),
+            ("{request_url}", false, false, false, true),
+        ] {
+            let mut config = Config::default();
+            config.logging.format = format.into();
+            let variables = registry.validate_with_variables(&config).unwrap();
+            let logger = Logger::open_with_variables(&config.logging, variables).unwrap();
+            let now = Instant::now();
+            let mut state = State::new(now);
+            state.access_fields = AccessFields::for_logger(&logger);
+            let mut io = ScriptedIo::new(&request(&target));
+            let result = tick(
+                &mut state,
+                &mut io,
+                &HttpConfig::default(),
+                &TestHandler::new(),
+                false,
+                now,
+            );
+            assert_eq!(result.logs.len(), 1);
+            let access = &result.logs[0];
+            assert_eq!(
+                access.uri.as_deref(),
+                uri.then_some(target.as_str()),
+                "{format}"
+            );
+            assert_eq!(access.request_url.is_some(), url, "{format}");
+            assert_eq!(access.http_host.is_some(), host, "{format}");
+            assert_eq!(access.method.is_some(), method, "{format}");
+        }
     }
 
     #[test]

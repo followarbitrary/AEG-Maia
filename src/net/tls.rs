@@ -106,7 +106,8 @@ pub struct TlsStream<S: Read + Write> {
     transport_eof: bool,
     peer_closed: bool,
     local_closed: bool,
-    io_progress: u64,
+    bytes_read: u64,
+    bytes_written: u64,
     failure: Option<(io::ErrorKind, String)>,
     capture: hello::ClientHelloCapture,
 }
@@ -130,7 +131,8 @@ impl<S: Read + Write> TlsStream<S> {
             transport_eof: false,
             peer_closed: false,
             local_closed: false,
-            io_progress: 0,
+            bytes_read: 0,
+            bytes_written: 0,
             failure: None,
             capture: hello::ClientHelloCapture::new(),
         })
@@ -151,7 +153,13 @@ impl<S: Read + Write> TlsStream<S> {
     /// Successful ciphertext bytes read/written, wrapping on overflow.
     /// Compare snapshots to detect actual wire progress (including handshake traffic).
     pub fn io_progress(&self) -> u64 {
-        self.io_progress
+        self.bytes_read.wrapping_add(self.bytes_written)
+    }
+
+    /// Ciphertext accepted by the transport, wrapping on overflow. Enqueuing
+    /// plaintext and receiving records do not advance this counter.
+    pub fn write_progress(&self) -> u64 {
+        self.bytes_written
     }
 
     pub(super) fn has_plaintext(&mut self) -> bool {
@@ -257,7 +265,7 @@ impl<S: Read + Write> TlsStream<S> {
                     }
                     Ok(n) => {
                         write_budget -= n;
-                        self.io_progress = self.io_progress.wrapping_add(n as u64);
+                        self.bytes_written = self.bytes_written.wrapping_add(n as u64);
                         progressed = true;
                     }
                     Err(e)
@@ -279,7 +287,7 @@ impl<S: Read + Write> TlsStream<S> {
                 match self.connection.read_tls(&mut reader) {
                     Ok(n) => {
                         read_budget -= n;
-                        self.io_progress = self.io_progress.wrapping_add(n as u64);
+                        self.bytes_read = self.bytes_read.wrapping_add(n as u64);
                         self.transport_eof = n == 0;
                         progressed = n > 0 || progressed;
                         match self.connection.process_new_packets() {

@@ -169,7 +169,7 @@ draining_overflow = "reject"
 shared_bytes = 4096
 [logging]
 directory = "runtime-logs"
-format = "LOG|{{generation}}|{{role}}|{{target}}|{{message}}|host={{http_host}}|id={{request_id}}|uri={{uri}}|url={{request_url}}|method={{http_method}}|status={{http_status}}|END"
+format = "LOG|{{generation}}|{{role}}|{{target}}|{{message}}|host={{http_host}}|id={{request_id}}|uri={{uri}}|url={{request_url}}|method={{http_method}}|status={{http_status}}|path={{path}}|END"
 [logging.outputs]
 trace = ["null"]
 debug = ["null"]
@@ -523,10 +523,26 @@ fn allowed_hosts_match_case_and_optional_ports_and_reject_unlisted_hosts() {
         let mut client = runtime.connect();
         client.send(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
         assert_eq!(client.response(false).status, 403, "{host}");
-        // A forbidden but well-framed request may keep the connection alive.
+        // A forbidden bodyless request may keep the connection alive.
         client.send("GET / HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n");
         assert_eq!(client.response(false).status, 200, "after forbidden {host}");
         client.assert_closed();
+    }
+    for (host, path, status) in [
+        ("locked.test:8444", "/submit", 403),
+        ("locked.test:8443", "/%2e%2e/submit", 400),
+    ] {
+        for framing in ["Content-Length: 1024", "Transfer-Encoding: chunked"] {
+            let mut client = runtime.connect();
+            // Withhold the body. The denial must be sent immediately.
+            client.send(&format!(
+                "POST {path} HTTP/1.1\r\nHost: {host}\r\n{framing}\r\n\r\n"
+            ));
+            let response = client.response(false);
+            assert_eq!(response.status, status, "{host} {path} {framing}");
+            assert_eq!(response.header("connection"), "close");
+            client.assert_closed();
+        }
     }
     runtime.stop();
 }
@@ -1288,21 +1304,23 @@ fn access_logs_resolve_real_request_variables_and_missing_lifecycle_data() {
         assert_eq!(response.status, 200);
         response_ids.push(response.header("x-request-id").to_owned());
     }
-    let logs = runtime.wait_log("|uri=/health?probe=two|");
+    let logs = runtime.wait_log(&response_ids[1]);
+    assert!(!logs.contains("probe="), "{logs}");
     let mut ids = Vec::new();
-    for query in ["one", "two"] {
+    for response_id in &response_ids {
         let line = logs
             .lines()
-            .find(|line| line.contains(&format!("|uri=/health?probe={query}|")))
+            .find(|line| line.contains(response_id))
             .unwrap();
         assert!(line.contains("|host=audit.test:7777|"), "{line}");
         assert!(
-            line.contains(&format!(
-                "|url=http://audit.test:7777/health?probe={query}|"
-            )),
+            line.contains("|uri=/health|url=http://audit.test:7777/health|"),
             "{line}"
         );
-        assert!(line.contains("|method=GET|status=200|"), "{line}");
+        assert!(
+            line.contains("|method=GET|status=200|path=/health|"),
+            "{line}"
+        );
         let id = line
             .split('|')
             .find_map(|field| field.strip_prefix("id="))
@@ -1325,9 +1343,51 @@ fn access_logs_resolve_real_request_variables_and_missing_lifecycle_data() {
         .find(|line| line.contains("|master: active generation=1|"))
         .unwrap();
     assert!(
-        lifecycle.contains("|host=-|id=-|uri=-|url=-|method=-|status=-|"),
+        lifecycle.contains("|host=-|id=-|uri=-|url=-|method=-|status=-|path=-|"),
         "{lifecycle}"
     );
+
+    // Even a legacy template with method/status after the URI should fit a log line.
+    let response = runtime.exchange(
+        &format!(
+            "GET /{}?secret=yes HTTP/1.1\r\nHost: audit.test\r\nConnection: close\r\n\r\n",
+            "p".repeat(8192)
+        ),
+        false,
+    );
+    assert_eq!(response.status, 404);
+    let id = response.header("x-request-id");
+    let logs = runtime.wait_log(id);
+    let line = logs.lines().find(|line| line.contains(id)).unwrap();
+    assert!(line.contains("|method=GET|status=404|") && line.ends_with("|END"));
+    for field in ["path=", "uri=", "url="] {
+        let value = line
+            .split('|')
+            .find_map(|part| part.strip_prefix(field))
+            .unwrap();
+        assert_eq!(value.len(), 1024, "{field}");
+    }
+    runtime.stop();
+}
+
+#[test]
+fn access_log_query_opt_in_preserves_path_privacy() {
+    let mut runtime = Runtime::start_configured("log-query", "root", &["*"], |text| {
+        text.replace(
+            "access_log = true",
+            "access_log = true\naccess_log_include_query = true",
+        )
+    });
+    let response = runtime.exchange(
+        "GET /health?probe=one HTTP/1.1\r\nHost: audit.test\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(response.status, 200);
+    let id = response.header("x-request-id");
+    let logs = runtime.wait_log(id);
+    let line = logs.lines().find(|line| line.contains(id)).unwrap();
+    assert!(line.contains("|uri=/health?probe=one|url=http://audit.test/health?probe=one|"));
+    assert!(line.contains("|path=/health|"));
     runtime.stop();
 }
 
@@ -1566,7 +1626,7 @@ body = "public"
     assert_eq!(error.status, 400);
     let logs = runtime.wait_log(error.header("x-request-id"));
     let peer = format!("|ip=127.0.0.1|port={}|peer={addr}|", addr.port());
-    for needle in ["|uri=/%61dmin?x=//%2f|", error.header("x-request-id")] {
+    for needle in ["|uri=/%61dmin|", error.header("x-request-id")] {
         assert!(
             logs.lines()
                 .any(|line| line.contains(needle) && line.contains(&peer)),
@@ -1612,6 +1672,57 @@ fn request_deadlines_return_408_and_let_the_old_generation_exit_without_a_proces
     }
     let logs = runtime.wait_log("master: reaped generation=1 ");
     assert_eq!(logs.matches("|status=408|").count(), 3, "{logs}");
+    runtime.stop();
+}
+
+#[test]
+fn stalled_response_releases_the_worker_slot_before_idle_timeout() {
+    let mut runtime =
+        Runtime::start_configured("write-timeout", &"x".repeat(65536), &["*"], |text| {
+            text.replace(
+                "max_connections = 128",
+                "max_connections = 1\nwrite_timeout_ms = 500\nmin_write_bytes_per_sec = 0",
+            )
+        });
+    let mut stalled = runtime.connect();
+    socket2::SockRef::from(stalled.0.get_ref())
+        .set_recv_buffer_size(4096)
+        .unwrap();
+    // Queue more response data than the socket buffers can hold. Keep this
+    // client open without reading anything, even while probing the same worker.
+    stalled.send(&"GET / HTTP/1.1\r\nHost: test\r\n\r\n".repeat(256));
+    runtime.wait_log("|uri=/|");
+    assert_eq!(runtime.connect().response(false).status, 503);
+
+    // The worker rejects excess connections immediately, before any request.
+    // The poll deadline (10 s) is shorter than the configured 15 s idle timeout.
+    let mut fresh = poll("stalled writer to release the worker slot", || {
+        let mut client = runtime.connect();
+        let stream = client.0.get_ref();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        match stream.peek(&mut [0]) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                Some(client)
+            }
+            _ => {
+                assert_eq!(client.response(false).status, 503);
+                None
+            }
+        }
+    });
+    fresh.send("GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    assert_eq!(fresh.response(false).status, 200);
+    assert!(runtime.logs().matches("|uri=/|").count() < 256);
     runtime.stop();
 }
 
@@ -1707,7 +1818,7 @@ fn trusted_proxy_enforces_forwarded_quota_before_receiving_the_body() {
 }
 
 #[test]
-fn proxy_pipeline_reassigns_the_connection_slot_and_checks_each_request() {
+fn proxy_pipeline_releases_each_slot_before_the_next_pooled_request() {
     let mut runtime = proxy_runtime("proxy-pipeline", r#"["127.0.0.1"]"#);
     let first = "GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n";
     let next = "GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.2\r\n\r\n";
@@ -1722,15 +1833,16 @@ fn proxy_pipeline_reassigns_the_connection_slot_and_checks_each_request() {
     other.send(first);
     assert_eq!(other.response(false).status, 200);
     other.send(next);
-    assert_eq!(other.response(false).status, 503);
-    other.assert_closed();
+    assert_eq!(other.response(false).status, 200);
+    pool.send(next);
+    assert_eq!(pool.response(false).status, 200);
 
-    let direct = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
-    pool.send(direct);
+    let without_xff = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    pool.send(without_xff);
     let fallback = pool.response(false);
     assert_eq!(fallback.status, 200);
     assert_client_log(&mut runtime, &pool, &fallback, "127.0.0.1");
-    assert_eq!(runtime.exchange(direct, false).status, 503);
+    assert_eq!(runtime.exchange(without_xff, false).status, 200);
     assert_eq!(runtime.exchange(next, false).status, 200);
     runtime.stop();
 }

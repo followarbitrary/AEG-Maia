@@ -28,20 +28,19 @@ pub(crate) struct Connection {
     stream: CoreConnection,
     state: State,
     closing: bool,
-    last_io_progress: u64,
+    last_tls_written: u64,
     was_handshaking: bool,
     tls_snapshot_taken: bool,
 }
 
 impl Connection {
     pub(crate) fn new(stream: CoreConnection, now: Instant) -> Self {
-        let last_io_progress = stream.io_progress();
         let was_handshaking = stream.is_handshaking();
         Self {
             stream,
             state: State::new(now),
             closing: false,
-            last_io_progress,
+            last_tls_written: 0,
             was_handshaking,
             tls_snapshot_taken: false,
         }
@@ -82,19 +81,10 @@ impl Connection {
     ) -> TickResult {
         let now = Instant::now();
         self.state.begin_drain(draining, config, now);
-        let progress = self.stream.io_progress();
         let handshaking = self.stream.is_handshaking();
-        // TLS records can arrive one ciphertext byte at a time. While waiting
-        // for HTTP, only application data or handshake completion counts.
-        if (self.was_handshaking && !handshaking)
-            || (progress != self.last_io_progress
-                && (self.closing
-                    || !self.state.output.is_empty()
-                    || self.stream.has_tls_plaintext()))
-        {
+        if self.was_handshaking && !handshaking {
             self.state.last_activity = now;
         }
-        self.last_io_progress = progress;
         self.was_handshaking = handshaking;
         if handshaking {
             // Timeout/error completion belongs to the core reactor, not HTTP.
@@ -110,10 +100,24 @@ impl Connection {
             self.state.tls = self.stream.tls_info().map(Arc::new);
             self.tls_snapshot_taken = true;
         }
+        if self.state.tls.is_some() {
+            // Snapshot before dispatch so handshake traffic and earlier responses
+            // cannot earn credit for a newly queued response.
+            let written = self.stream.tls_write_progress();
+            if self.state.write_started.is_some() {
+                let delta = written.wrapping_sub(self.last_tls_written);
+                if delta != 0 {
+                    self.state.tls_sent = self.state.tls_sent.saturating_add(delta);
+                    self.state.last_activity = now;
+                }
+            } else if self.stream.has_tls_plaintext() {
+                // Partial TLS records cannot renew the HTTP read idle timer.
+                self.state.last_activity = now;
+            }
+            self.last_tls_written = written;
+        }
         if self.closing {
-            let alive = now.saturating_duration_since(self.state.last_activity)
-                < Duration::from_millis(config.idle_timeout_ms)
-                && self.state.drain_deadline.is_none_or(|end| now < end)
+            let alive = self.state.deadline(config).is_none_or(|end| now < end)
                 && match self.stream.flush() {
                     Ok(()) => false,
                     Err(error) => matches!(
@@ -137,6 +141,9 @@ impl Connection {
             // Retain the connection until the reactor flushes the close alert.
             self.stream.send_close_notify();
             self.closing = true;
+            // Preserve the final response's deadline. An idle close has no
+            // response in flight, so bound the alert starting here.
+            self.state.write_started.get_or_insert(now);
             self.state.last_activity = now;
             result.alive = self.stream.wants_write();
         }
@@ -155,7 +162,10 @@ struct State {
     input: Vec<u8>,
     parser: RequestParser,
     output: Vec<u8>,
+    // Plaintext consumed by Write, including any data still queued in rustls.
     written: usize,
+    write_started: Option<Instant>,
+    tls_sent: u64,
     close_after_write: bool,
     eof: bool,
     draining: bool,
@@ -180,6 +190,8 @@ impl State {
             parser: RequestParser::default(),
             output: Vec::new(),
             written: 0,
+            write_started: None,
+            tls_sent: 0,
             close_after_write: false,
             eof: false,
             draining: false,
@@ -218,15 +230,29 @@ impl State {
             None => (config.header_timeout_ms, start, self.input.len()),
         };
         let absolute = start.checked_add(Duration::from_millis(timeout_ms));
-        if config.min_read_bytes_per_sec == 0 {
-            return absolute;
-        }
-        // Wake at the first whole millisecond the average falls below the
-        // configured minimum. Chunk metadata never buys extra body time.
-        let rate_ms = (bytes as u64).saturating_mul(1000) / config.min_read_bytes_per_sec;
-        let rate = phase.checked_add(Duration::from_millis(
-            config.min_read_grace_ms.max(rate_ms.saturating_add(1)),
-        ));
+        let rate = rate_deadline(
+            phase,
+            bytes as u64,
+            config.min_read_bytes_per_sec,
+            config.min_read_grace_ms,
+        );
+        absolute.into_iter().chain(rate).min()
+    }
+
+    fn write_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        let start = self.write_started?;
+        let absolute = start.checked_add(Duration::from_millis(config.write_timeout_ms));
+        let sent = if self.tls.is_some() {
+            self.tls_sent
+        } else {
+            self.written as u64
+        };
+        let rate = rate_deadline(
+            start,
+            sent,
+            config.min_write_bytes_per_sec,
+            config.min_write_grace_ms,
+        );
         absolute.into_iter().chain(rate).min()
     }
 
@@ -250,7 +276,7 @@ impl State {
             .chain(if !self.closed && self.output.is_empty() {
                 self.read_deadline(config)
             } else {
-                None
+                self.write_deadline(config)
             })
             .min()
     }
@@ -323,12 +349,13 @@ impl State {
         now: Instant,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
-        if self.drain_deadline.is_some_and(|end| now >= end) && !self.output.is_empty() {
-            return false;
-        }
-        if self.idle_deadline(config).is_some_and(|end| now >= end) {
-            if !self.output.is_empty()
-                || self.request_started.is_none()
+        // Never queue a second response on a timed-out or partially sent one.
+        if !self.output.is_empty() {
+            if self.deadline(config).is_some_and(|end| now >= end) {
+                return false;
+            }
+        } else if self.idle_deadline(config).is_some_and(|end| now >= end) {
+            if self.request_started.is_none()
                 || !self.queue_error(408, config.access_log, next_id, logs)
             {
                 return false;
@@ -357,6 +384,7 @@ impl State {
 
         loop {
             if !self.output.is_empty() {
+                self.write_started.get_or_insert(now);
                 // Headers already in flight cannot be rewritten, but the socket
                 // still closes after that response when draining begins.
                 self.close_after_write |= self.draining;
@@ -375,11 +403,16 @@ impl State {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                         Err(_) => return false,
                     }
+                    if let Some(lease) = &mut self.lease {
+                        lease.finish_request();
+                    }
                     self.output = Vec::new();
                     self.written = 0;
                     if self.close_after_write {
                         return false;
                     }
+                    self.write_started = None;
+                    self.tls_sent = 0;
                     continue;
                 }
                 if io_left == 0 || attempts_left == 0 {
@@ -393,7 +426,9 @@ impl State {
                     Ok(count) => {
                         self.written += count;
                         io_left -= count;
-                        self.last_activity = now;
+                        if self.tls.is_none() {
+                            self.last_activity = now;
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
@@ -406,23 +441,31 @@ impl State {
                 self.yielded = true;
                 return true;
             }
-            let parsed = self
-                .parser
-                .parse_buffered(&mut self.input, limits, |headers| {
-                    if let Some(lease) = &mut self.lease {
-                        lease
-                            .admit_head(config, headers)
-                            .map_err(|status| ParseError {
-                                status,
-                                message: if status == 400 {
-                                    "Invalid X-Forwarded-For"
-                                } else {
-                                    "Client connection limit reached"
-                                },
-                            })?;
-                    }
-                    Ok(())
-                });
+            let parsed = self.parser.parse_buffered(&mut self.input, limits, |head| {
+                if let Some(lease) = &mut self.lease {
+                    lease
+                        .admit_head(config, &head.request().headers)
+                        .map_err(|status| ParseError {
+                            status,
+                            message: if status == 400 {
+                                "Invalid X-Forwarded-For"
+                            } else {
+                                "Client connection limit reached"
+                            },
+                        })?;
+                }
+                // Bodyless requests are ready for dispatch immediately and
+                // may safely keep the connection alive even on denial.
+                if head.has_body() {
+                    handler
+                        .validate_head(head.request())
+                        .map_err(|status| ParseError {
+                            status,
+                            message: "Request head rejected",
+                        })?;
+                }
+                Ok(())
+            });
             match parsed {
                 Ok(Some(parsed)) => {
                     // Guard the framing boundary even if a future parser has a
@@ -515,7 +558,12 @@ impl State {
                     }
                     handled += 1;
                     if config.access_log {
-                        logs.push(self.access_fields.capture(request, request_id, status));
+                        logs.push(self.access_fields.capture(
+                            request,
+                            request_id,
+                            status,
+                            config.access_log_include_query,
+                        ));
                     }
                 }
                 Err(error) => {
@@ -637,6 +685,14 @@ impl State {
     }
 }
 
+/// First whole millisecond at which the average falls below the minimum.
+fn rate_deadline(start: Instant, bytes: u64, minimum: u64, grace_ms: u64) -> Option<Instant> {
+    let rate_ms = bytes.saturating_mul(1000).checked_div(minimum)?;
+    start.checked_add(Duration::from_millis(
+        grace_ms.max(rate_ms.saturating_add(1)),
+    ))
+}
+
 /// Produce only trusted headers/body and never recurse if an encoder rejects an
 /// invalid caller-provided request id. The last-resort response is static ASCII.
 fn error_response(
@@ -652,6 +708,7 @@ fn error_response(
     };
     let message: &[u8] = match status {
         400 => b"Bad request\n",
+        403 => b"Forbidden\n",
         408 => b"Request timeout\n",
         413 => b"Payload too large\n",
         414 => b"Request URI too long\n",
@@ -872,7 +929,7 @@ mod tests {
         state: &mut State,
         io: &mut ScriptedIo,
         config: &HttpConfig,
-        handler: &TestHandler,
+        handler: &dyn Handler,
         draining: bool,
         now: Instant,
     ) -> TickResult {
@@ -895,6 +952,76 @@ mod tests {
     }
 
     mod limits;
+    mod write;
+
+    #[test]
+    fn rejected_heads_do_not_wait_for_a_body_or_decode_buffered_chunks() {
+        let now = Instant::now();
+        let config = HttpConfig {
+            allowed_hosts: vec!["example.test".into()],
+            ..HttpConfig::default()
+        };
+        let router = crate::Router::new(&config).unwrap();
+        for (host, path, status) in [
+            ("other.test", "/", 403),
+            ("example.test", "/a/%2e%2e/b", 400),
+        ] {
+            for (method, framing, suffix) in [
+                ("POST", "Content-Length: 100", ""),
+                ("POST", "Transfer-Encoding: chunked", ""),
+                ("HEAD", "Content-Length: 1", ""),
+                (
+                    "POST",
+                    "Content-Length: 3",
+                    "abcGET / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+                ),
+                // A decoder would return 413 for this oversized chunk.
+                ("POST", "Transfer-Encoding: chunked", "10001\r\n"),
+            ] {
+                let wire = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{framing}\r\n\r\n{suffix}"
+                );
+                let mut io = ScriptedIo::new(wire.as_bytes());
+                let mut state = State::new(now);
+                let result = tick(&mut state, &mut io, &config, &router, false, now);
+                assert!(!result.alive, "{wire:?}");
+                assert_eq!(io.read_calls, 1);
+                assert_eq!(result.logs.len(), 1);
+                assert_eq!(result.logs[0].status, status, "{wire:?}");
+                let response = text(&io);
+                assert!(response.starts_with(&format!("HTTP/1.1 {status} ")));
+                assert!(response.contains("Connection: close\r\n"));
+                assert_eq!(response.matches("HTTP/1.1").count(), 1);
+                if method == "HEAD" {
+                    assert!(response.ends_with("\r\n\r\n"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bodyless_denials_preserve_keep_alive_and_the_next_request_boundary() {
+        let now = Instant::now();
+        let config = HttpConfig {
+            allowed_hosts: vec!["example.test".into()],
+            routes: vec![crate::RouteConfig::default()],
+            ..HttpConfig::default()
+        };
+        let router = crate::Router::new(&config).unwrap();
+        let mut io = ScriptedIo::new(
+            b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n\
+              POST /%2f HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n\
+              GET / HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        let result = tick(&mut State::new(now), &mut io, &config, &router, false, now);
+        assert!(result.alive);
+        assert_eq!(
+            result.logs.iter().map(|log| log.status).collect::<Vec<_>>(),
+            [403, 400, 200]
+        );
+        assert_eq!(result.logs[0].http_host.as_deref(), Some("other.test"));
+        assert_eq!(result.logs[1].uri.as_deref(), Some("/%2f"));
+    }
 
     #[test]
     fn id_input_excludes_fixed_and_chunked_bodies_and_pipeline_successors() {
@@ -1495,8 +1622,9 @@ mod tests {
         let mut record = Vec::new();
         client.write_tls(&mut record).unwrap();
         let last_activity = connection.state.last_activity;
+        let before_partial = connection.stream.io_progress();
         peer.write_all(&record[..1]).unwrap();
-        while connection.stream.io_progress() == connection.last_io_progress {
+        while connection.stream.io_progress() == before_partial {
             connector.dispatch_network_events().unwrap();
             assert!(Instant::now() < deadline);
         }
@@ -1527,6 +1655,9 @@ mod tests {
                 .alive
         );
         assert!(connection.state.last_activity.elapsed() < Duration::from_millis(100));
+        let write_started = connection.state.write_started.unwrap();
+        let before_write = connection.stream.tls_write_progress();
+        assert_eq!(connection.state.tls_sent, 0);
         while !connection.closing {
             drive_client(&mut client, &mut peer);
             connector.dispatch_network_events().unwrap();
@@ -1538,6 +1669,12 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+        assert!(connection.state.tls_sent > 0);
+        assert_eq!(
+            connection.state.tls_sent,
+            connection.stream.tls_write_progress() - before_write
+        );
+        assert_eq!(connection.state.write_started, Some(write_started));
         let progress = connection.stream.io_progress();
         assert!(
             connection
@@ -1891,6 +2028,7 @@ mod tests {
             ),
             ("{http_host} {http_method}", true, true, false, false),
             ("{uri:<10}", false, false, true, false),
+            ("{path}", false, false, true, false),
             ("{request_url}", false, false, false, true),
         ] {
             let mut config = Config::default();
@@ -1911,15 +2049,46 @@ mod tests {
             );
             assert_eq!(result.logs.len(), 1);
             let access = &result.logs[0];
+            assert_eq!(access.uri.as_deref(), uri.then_some("/"), "{format}");
             assert_eq!(
-                access.uri.as_deref(),
-                uri.then_some(target.as_str()),
+                access.request_url.as_deref(),
+                url.then_some("http://example.test/"),
                 "{format}"
             );
-            assert_eq!(access.request_url.is_some(), url, "{format}");
             assert_eq!(access.http_host.is_some(), host, "{format}");
             assert_eq!(access.method.is_some(), method, "{format}");
         }
+    }
+
+    #[test]
+    fn logging_query_is_opt_in_and_path_remains_query_free() {
+        use aeg_maia::{config::Config, module::Registry};
+
+        let mut registry = Registry::new();
+        crate::register(&mut registry).unwrap();
+        let variables = registry
+            .validate_with_variables(&Config::default())
+            .unwrap();
+        let table = "access_log_include_query = true".parse().unwrap();
+        let config = HttpConfig::parse(Some(&table)).unwrap();
+        let now = Instant::now();
+        let mut state = State::new(now);
+        let mut io = ScriptedIo::new(&request("/%61?x=1?more"));
+        let result = tick(
+            &mut state,
+            &mut io,
+            &config,
+            &TestHandler::new(),
+            false,
+            now,
+        );
+        let log = &result.logs[0];
+        assert_eq!(variables.resolve("path", log).unwrap().unwrap(), "/%61");
+        assert_eq!(log.uri.as_deref(), Some("/%61?x=1?more"));
+        assert_eq!(
+            log.request_url.as_deref(),
+            Some("http://example.test/%61?x=1?more")
+        );
     }
 
     #[test]

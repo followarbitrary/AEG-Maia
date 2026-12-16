@@ -47,10 +47,12 @@ impl Request {
 
     /// The origin-form path, preserving its encoding but excluding the query.
     pub fn path(&self) -> &str {
-        self.uri
-            .split_once('?')
-            .map_or(self.uri.as_str(), |(path, _)| path)
+        uri_path(&self.uri)
     }
+}
+
+fn uri_path(uri: &str) -> &str {
+    uri.split_once('?').map_or(uri, |(path, _)| path)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +64,13 @@ pub struct Response {
 }
 
 pub trait Handler: Send + Sync {
+    /// Check a syntactically valid request before receiving a framed body.
+    /// The body and transport metadata are not available yet. Keep this check
+    /// side-effect free. Bodyless and standalone requests go straight to handle.
+    fn validate_head(&self, _request: &Request) -> Result<(), u16> {
+        Ok(())
+    }
+
     fn handle(&self, request: &Request) -> Response;
 }
 
@@ -187,20 +196,26 @@ impl aeg_maia::variables::Context for AccessLog {
 }
 
 impl AccessLog {
-    /// A complete snapshot for callers borrowing a request. The worker can
-    /// instead move selected fields out of a completed request.
+    /// Derive the path from the same bounded target, even when query logging is enabled.
+    pub fn path(&self) -> Option<&str> {
+        self.uri.as_deref().map(uri_path)
+    }
+
+    /// Snapshot a borrowed request using the default log policy. The worker
+    /// can instead move selected fields out of a completed request.
     pub fn from_request(request: &Request, request_id: String, status: u16) -> Self {
         let http_host = request.host().map(str::to_owned);
+        let uri = log_target(&request.uri, false);
         let request_url = http_host
             .as_ref()
-            .map(|host| request_url(request.tls.is_some(), host, &request.uri));
+            .map(|host| request_url(request.tls.is_some(), host, uri));
         Self {
             peer_addr: request.peer_addr,
             client_ip: request.client_ip,
             tls: request.tls.clone(),
             http_host,
             request_id,
-            uri: Some(request.uri.clone()),
+            uri: Some(uri.to_owned()),
             request_url,
             method: Some(request.method.clone()),
             status,
@@ -208,12 +223,37 @@ impl AccessLog {
     }
 }
 
+// Keep room for other fields within the logger's 4096-byte line limit.
+const MAX_LOG_URI_BYTES: usize = 1024;
+
+fn log_prefix(value: &str, limit: usize) -> &str {
+    let mut end = value.len().min(limit);
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    &value[..end]
+}
+
+fn log_target(uri: &str, include_query: bool) -> &str {
+    let target = log_prefix(uri, MAX_LOG_URI_BYTES);
+    if include_query {
+        target
+    } else {
+        uri_path(target)
+    }
+}
+
 fn request_url(tls: bool, host: &str, uri: &str) -> String {
     let prefix = if tls { "https://" } else { "http://" };
-    let mut url = String::with_capacity(prefix.len() + host.len() + uri.len());
-    url.push_str(prefix);
-    url.push_str(host);
-    url.push_str(uri);
+    let len = prefix.len() + host.len() + uri.len();
+    let mut url = String::with_capacity(len.min(MAX_LOG_URI_BYTES));
+    for part in [prefix, host, uri] {
+        let remaining = MAX_LOG_URI_BYTES - url.len();
+        url.push_str(log_prefix(part, remaining));
+        if part.len() >= remaining {
+            break;
+        }
+    }
     url
 }
 
@@ -223,6 +263,7 @@ fn request_url(tls: bool, host: &str, uri: &str) -> String {
 pub(crate) struct AccessFields {
     host: bool,
     method: bool,
+    path: bool,
     uri: bool,
     url: bool,
 }
@@ -231,6 +272,7 @@ impl AccessFields {
     pub(crate) const ALL: Self = Self {
         host: true,
         method: true,
+        path: true,
         uri: true,
         url: true,
     };
@@ -241,6 +283,7 @@ impl AccessFields {
             match name {
                 "http_host" => fields.host = true,
                 "http_method" => fields.method = true,
+                "path" => fields.path = true,
                 "uri" => fields.uri = true,
                 "request_url" => fields.url = true,
                 // Third-party getters may inspect arbitrary AccessLog fields.
@@ -251,7 +294,13 @@ impl AccessFields {
         fields
     }
 
-    pub(crate) fn capture(self, request: Request, request_id: String, status: u16) -> AccessLog {
+    pub(crate) fn capture(
+        self,
+        request: Request,
+        request_id: String,
+        status: u16,
+        include_query: bool,
+    ) -> AccessLog {
         let host = if self.host || self.url {
             request
                 .headers
@@ -261,17 +310,27 @@ impl AccessFields {
         } else {
             None
         };
+        // Apply the policy before constructing any URL or exposing log data
+        // to third-party getters. The handler has already seen the original URI.
+        let mut uri = request.uri;
+        if self.path || self.uri || self.url {
+            let include_query = include_query && (self.uri || self.url);
+            uri.truncate(log_target(&uri, include_query).len());
+            if uri.capacity() > MAX_LOG_URI_BYTES && (self.path || self.uri) {
+                uri.shrink_to_fit();
+            }
+        }
         let request_url = host
             .as_ref()
             .filter(|_| self.url)
-            .map(|host| request_url(request.tls.is_some(), host, &request.uri));
+            .map(|host| request_url(request.tls.is_some(), host, &uri));
         AccessLog {
             peer_addr: request.peer_addr,
             client_ip: request.client_ip,
             tls: request.tls,
             http_host: host.filter(|_| self.host),
             request_id,
-            uri: self.uri.then_some(request.uri),
+            uri: (self.path || self.uri).then_some(uri),
             request_url,
             method: self.method.then_some(request.method),
             status,
@@ -453,7 +512,7 @@ mod tests {
             request.host().unwrap().as_ptr(),
             request.method.as_ptr(),
         );
-        let access = AccessFields::for_logger(&logger).capture(request, "id".into(), 200);
+        let access = AccessFields::for_logger(&logger).capture(request, "id".into(), 200, false);
         assert_eq!(access.uri.as_ref().unwrap().as_ptr(), uri);
         assert_eq!(access.http_host.as_ref().unwrap().as_ptr(), host);
         assert_eq!(access.method.as_ref().unwrap().as_ptr(), method);
@@ -463,12 +522,13 @@ mod tests {
                 .resolve("custom_url", &access)
                 .unwrap()
                 .as_deref(),
-            Some("http://Example.COM:8080/a%20b?key=value?more")
+            Some("http://Example.COM:8080/a%20b")
         );
+        assert_eq!(access.uri.as_deref(), Some("/a%20b"));
     }
 
     #[test]
-    fn access_log_keeps_raw_host_query_and_request_identity() {
+    fn access_log_omits_query_but_keeps_raw_host_path_and_request_identity() {
         let log = AccessLog::from_request(
             &request(Some("Example.COM:8080")),
             "worker-1-request-3".into(),
@@ -476,10 +536,10 @@ mod tests {
         );
         assert_eq!(log.http_host.as_deref(), Some("Example.COM:8080"));
         assert_eq!(log.request_id, "worker-1-request-3");
-        assert_eq!(log.uri.as_deref(), Some("/a%20b?key=value?more"));
+        assert_eq!(log.uri.as_deref(), Some("/a%20b"));
         assert_eq!(
             log.request_url.as_deref(),
-            Some("http://Example.COM:8080/a%20b?key=value?more")
+            Some("http://Example.COM:8080/a%20b")
         );
         assert_eq!(log.method.as_deref(), Some("GET"));
         assert_eq!(log.status, 201);
@@ -488,5 +548,17 @@ mod tests {
         assert_eq!(no_host.request_url, None);
         assert!(no_host.uri.is_some());
         assert_eq!(no_host.method.as_deref(), Some("GET"));
+    }
+
+    #[test]
+    fn access_log_bounds_uri_and_url_independently_at_utf8_boundaries() {
+        let mut request = request(Some("test"));
+        request.uri = format!("/{}?secret=yes", "猫".repeat(400));
+        let log = AccessLog::from_request(&request, "id".into(), 200);
+        assert_eq!(log.uri.unwrap(), format!("/{}", "猫".repeat(341)));
+        assert_eq!(
+            log.request_url.unwrap(),
+            format!("http://test/{}", "猫".repeat(337))
+        );
     }
 }

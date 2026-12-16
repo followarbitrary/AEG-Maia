@@ -3,6 +3,7 @@
 use super::config::{HttpConfig, MatchType};
 use super::matcher;
 use super::types::{Authority, Handler, Header, Request, Response, Version, parse_authority};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
 
@@ -129,31 +130,37 @@ impl Router {
             body: Default::default(),
         }
     }
-}
 
-impl Handler for Router {
-    fn handle(&self, request: &Request) -> Response {
+    fn checked_path<'a>(&self, request: &'a Request) -> Result<Cow<'a, str>, u16> {
         match request.host() {
             Some(raw_host) => {
-                let host = match parse_authority(raw_host) {
-                    Ok(host) => host,
-                    Err(_) => return Self::empty(400),
-                };
+                let host = parse_authority(raw_host).map_err(|_| 400u16)?;
                 if !self.any_host
                     && !self.allowed_hosts.iter().any(|allowed| {
                         allowed.host == host.host
                             && (allowed.port.is_none() || allowed.port == host.port)
                     })
                 {
-                    return Self::empty(403);
+                    return Err(403);
                 }
             }
-            None if request.version == Version::Http11 => return Self::empty(400),
-            None if !self.any_host => return Self::empty(403),
+            None if request.version == Version::Http11 => return Err(400),
+            None if !self.any_host => return Err(403),
             None => {}
         }
-        let Some(path) = matcher::normalize_path(request.path()) else {
-            return Self::empty(400);
+        matcher::normalize_path(request.path()).ok_or(400)
+    }
+}
+
+impl Handler for Router {
+    fn validate_head(&self, request: &Request) -> Result<(), u16> {
+        self.checked_path(request).map(|_| ())
+    }
+
+    fn handle(&self, request: &Request) -> Response {
+        let path = match self.checked_path(request) {
+            Ok(path) => path,
+            Err(status) => return Self::empty(status),
         };
         let Some(methods) = self.methods_for_path(&path) else {
             return Self::empty(404);

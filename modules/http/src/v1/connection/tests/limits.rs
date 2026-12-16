@@ -296,6 +296,63 @@ fn fixed_body_growth_stops_at_content_length_and_releases_oversized_buffers() {
 }
 
 #[test]
+fn proxy_quota_is_held_until_flush_and_reusable_across_pooled_connections() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        max_connections_per_ip: 1,
+        trusted_proxies: vec!["10.0.0.2".parse().unwrap()],
+        access_log: false,
+        ..HttpConfig::default()
+    };
+    let admission = Admission::new(config.max_buffer_bytes);
+    let client: SocketAddr = "192.0.2.1:1234".parse().unwrap();
+    let mut first = State::new(now);
+    first.lease = Some(
+        admission
+            .acquire("10.0.0.2:80".parse().unwrap(), &config)
+            .unwrap(),
+    );
+    let mut second = State::new(now);
+    second.lease = Some(
+        admission
+            .acquire("10.0.0.2:81".parse().unwrap(), &config)
+            .unwrap(),
+    );
+    let handler = TestHandler::new();
+    let request = b"GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n";
+    let mut io = ScriptedIo::new(request);
+    io.write_allowance = 1;
+    assert!(tick(&mut first, &mut io, &config, &handler, false, now).alive);
+    assert!(admission.acquire(client, &config).is_none());
+    io.write_allowance = usize::MAX;
+    io.block_flush = true;
+    assert!(tick(&mut first, &mut io, &config, &handler, false, now).alive);
+    assert_eq!(io.flush_calls, 1);
+    assert!(admission.acquire(client, &config).is_none());
+    io.block_flush = false;
+    assert!(tick(&mut first, &mut io, &config, &handler, false, now).alive);
+    for state in [&mut second, &mut first] {
+        let mut io = ScriptedIo::new(request);
+        assert!(tick(state, &mut io, &config, &handler, false, now).alive);
+        assert!(text(&io).starts_with("HTTP/1.1 200 "));
+    }
+
+    let mut direct = State::new(now);
+    direct.lease = Some(admission.acquire(client, &config).unwrap());
+    // Dropping an idle proxy must not return this client's slot a second time.
+    drop(second);
+    let mut io = ScriptedIo::new(request);
+    assert!(tick(&mut direct, &mut io, &config, &handler, false, now).alive);
+    assert!(admission.acquire(client, &config).is_none());
+    let mut io = ScriptedIo::new(request);
+    assert!(!tick(&mut first, &mut io, &config, &handler, false, now).alive);
+    assert!(text(&io).starts_with("HTTP/1.1 503 "));
+    assert!(admission.acquire(client, &config).is_none());
+    drop(direct);
+    assert!(admission.acquire(client, &config).is_some());
+}
+
+#[test]
 fn proxy_limits_apply_at_validated_headers_and_share_counts_with_direct_peers() {
     let now = Instant::now();
     let config = HttpConfig {
@@ -342,7 +399,6 @@ fn proxy_limits_apply_at_validated_headers_and_share_counts_with_direct_peers() 
     assert_eq!(timeout.logs[0].status, 408);
     assert_eq!(timeout.logs[0].client_ip, Some(client.ip()));
     assert_eq!(handler.count(), 0);
-    drop(first);
     assert!(admission.acquire(client, &config).is_some());
 }
 
@@ -381,7 +437,6 @@ fn failed_pipeline_switch_logs_the_requested_client_without_leaking_the_old_one(
         assert_eq!(result.logs[1].status, status);
         assert_eq!(result.logs[1].client_ip, Some(expected));
         assert_eq!(result.logs[1].peer_addr, Some(peer));
-        drop(state);
         assert!(admission.acquire(client, &config).is_some());
         assert!(admission.acquire(busy, &config).is_none());
     }

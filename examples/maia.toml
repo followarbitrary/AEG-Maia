@@ -91,7 +91,7 @@ backend = "wheel"
 # This example chooses <startup CWD>/logs/maia. Absolute file sinks ignore this base.
 directory = "logs/maia"
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
-# HTTP registers: http_host, request_id, uri, request_url, http_method, http_status,
+# HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
 # client_ip / remote_addr (effective client IP), remote_port (TCP peer port),
 # peer_addr (original TCP peer IP and port, even behind a proxy),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
@@ -100,7 +100,8 @@ directory = "logs/maia"
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
 # Format <=4096 bytes, no literal controls/newlines; alignment widths are 1..128.
 # Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
-format = "{timestamp} [{level:<5}] [{target}] {message} client={client_ip} peer={peer_addr} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
+# Keep status, ID and method before variable-length request fields. {path} never includes a query.
+format = "{timestamp} [{level:<5}] [{target}] status={http_status} id={request_id} method={http_method} {message} client={client_ip} peer={peer_addr} host={http_host} path={path}"
 
 [logging.outputs]
 # Each level is routed separately; [] disables it. To capture all levels in one file,
@@ -142,7 +143,9 @@ tcp_nodelay = true
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # Per-worker concurrent connections: 1..65536; default 1024.
 max_connections = 1024
-# Per-worker connections per client IP across all HTTP listeners. 0 disables the default.
+# Shared per-IP quota per worker across all HTTP listeners. Direct peers count
+# TCP connections. Trusted proxies count active requests through response flush.
+# 0 disables the default quota.
 max_connections_per_ip = 64
 # Only list controlled proxies that overwrite X-Forwarded-For or append their TCP
 # source address. Empty by default. Accepts IPv4/IPv6 addresses and aligned CIDRs.
@@ -166,6 +169,12 @@ body_timeout_ms = 30000
 # for each phase. Set the rate to 0 to disable this check. Deadlines still apply.
 min_read_bytes_per_sec = 128
 min_read_grace_ms = 2000
+# Each response has an absolute deadline through the final TLS flush.
+# Count bytes written to the socket, including TLS framing. A rate of 0
+# disables only the minimum rate check. Both durations accept 1..86400000 ms.
+write_timeout_ms = 30000
+min_write_bytes_per_sec = 128
+min_write_grace_ms = 2000
 # Allow persistent connections; default true. false closes after one response.
 keep_alive = true
 # Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.
@@ -180,6 +189,9 @@ chunked_response = false
 # Emit per-request access records (including protocol errors) through the shared logger.
 # Default true. Records describe handled/queued outcomes, not proof of client delivery.
 access_log = true
+# {uri} and {request_url} omit the query by default. Enabling it may expose tokens
+# to every configured info sink. {path}, {uri} and {request_url} each allow up to 1024 bytes.
+access_log_include_query = false
 
 # Request framing: Content-Length or one HTTP/1.1 Transfer-Encoding: chunked is supported.
 # Duplicate Host/Content-Length, TE+CL, HTTP/1.0 TE, obs-fold and malformed framing fail.

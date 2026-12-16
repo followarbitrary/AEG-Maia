@@ -33,8 +33,9 @@ pub(crate) struct Lease {
     usage: Arc<Mutex<Usage>>,
     pub(crate) peer_addr: SocketAddr,
     trusted_proxy: bool,
+    // Held for the TCP connection on direct peers, or a single HTTP exchange on proxies.
     counted_ip: Option<IpAddr>,
-    // Per-request identity is separate from the slot held during keep-alive.
+    // Preserve the requested identity for logging even when admission fails.
     request_ip: Option<IpAddr>,
     charged: usize,
 }
@@ -63,7 +64,7 @@ impl Admission {
         };
         // A trusted proxy can pool connections for many clients. The worker's
         // global connection and buffer limits still apply before the first head.
-        if !lease.trusted_proxy && !lease.assign(ip, config) {
+        if !lease.trusted_proxy && !lease.reserve_ip(ip, config) {
             return None;
         }
         Some(lease)
@@ -85,10 +86,8 @@ impl Admission {
 }
 
 impl Lease {
-    fn assign(&mut self, ip: IpAddr, config: &HttpConfig) -> bool {
-        if self.counted_ip == Some(ip) {
-            return true;
-        }
+    fn reserve_ip(&mut self, ip: IpAddr, config: &HttpConfig) -> bool {
+        debug_assert!(self.counted_ip.is_none());
         let limit = config.connection_limit_for(ip);
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         let count = usage.by_ip.entry(ip).or_default();
@@ -96,9 +95,7 @@ impl Lease {
             return false;
         }
         *count += 1;
-        if let Some(previous) = self.counted_ip.replace(ip) {
-            usage.release_ip(previous);
-        }
+        self.counted_ip = Some(ip);
         true
     }
 
@@ -116,10 +113,23 @@ impl Lease {
             .map_err(|_| 400u16)?
             .unwrap_or_else(|| self.peer_addr.ip().to_canonical());
         self.request_ip = Some(ip);
-        if !self.assign(ip, config) {
+        if !self.reserve_ip(ip, config) {
             return Err(503);
         }
         Ok(())
+    }
+
+    /// A pooled proxy may reuse this connection for any client. Keep the TCP
+    /// lease and its buffer charge, but return the slot after the response flush.
+    pub(crate) fn finish_request(&mut self) {
+        if !self.trusted_proxy {
+            return;
+        }
+        self.request_ip = None;
+        if let Some(ip) = self.counted_ip.take() {
+            let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+            usage.release_ip(ip);
+        }
     }
 
     /// Before a valid head (including malformed pipelined requests), report

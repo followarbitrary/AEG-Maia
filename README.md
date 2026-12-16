@@ -235,7 +235,8 @@ body = "matched a numeric item\n"
 
 - listen为数字IP:端口；共享监听由master创建，HTTP仅接收worker侧安全Connection，不自行bind/accept。HTTP连接状态/缓冲和请求ID都是fork后的worker私有数据。
 - `[modules.http]` 下的 `tcp_nodelay` 默认 `true`。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
-- allowed_hosts默认["*"]；域名大小写不敏感，可写IPv4、括号IPv6及可选端口。配置未带端口允许请求任意端口；带端口则精确匹配。不做DNS/IDNA或子域通配，拒绝非法authority；不允许的Host返回403。生产部署应显式限制域名。
+- `allowed_hosts` 默认 `["*"]`。域名大小写不敏感，支持 IPv4、括号 IPv6 及可选端口。未配置端口时允许请求使用任意端口，配置端口后要求精确匹配。不做 DNS、IDNA 或子域通配。生产部署应显式限制域名。
+- 完成请求头解析和客户端限额检查后，HTTP 在读取后续正文或解码 chunk 前检查 Host 白名单和路径。Host 不在白名单返回 403，非法 Host 或路径返回 400。若请求声明了非零 `Content-Length` 或使用 chunked，提前拒绝时响应携带 `Connection: close`，并丢弃剩余输入。无请求体的白名单或路径拒绝仍遵循 keep-alive 配置。
 - `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对规范化路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。每条 `path` 或正则表达式最多 4096 字节，默认区分大小写。
 - 三种路由都使用去掉 query 后的规范化路径。合并连续斜杠，解码百分号转义的字母、数字和 `-._~`，其余合法转义的十六进制字母统一大写。例如 `/%61dmin` 和 `//admin` 都按 `/admin` 路由，保留有意义的末尾斜杠。独立的 `.` 或 `..` 路径段（含编码形式）、反斜杠、残缺或非法转义、百分号编码的控制字符以及 `%2F`、`%5C`、`%3F`、`%23`、`%25` 返回 400。exact 和 prefix 配置必须使用规范形式，否则 check 和 reload 会拒绝配置。正则表达式直接匹配规范化结果。
 - `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，单条编译大小上限 256KiB、嵌套深度上限 64。前缀路由预先建立有序区间索引。正则组达到 8 个时尝试合并为上限 1 MiB 的 `RegexSet`，合并失败时按原顺序逐条匹配。
@@ -250,14 +251,16 @@ body = "matched a numeric item\n"
 - 每个 worker 对所有 HTTP 监听统一计数。`max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。每个 worker 每秒最多写一条接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
 - `max_buffer_bytes` 默认 67108864（64 MiB），限制每个 worker 跨轮保留的 HTTP 输入、解析器和输出缓冲容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。未收完整的请求超时或速率过低时返回 408 并关闭，未开始请求的空闲连接到期直接关闭。
+- 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。发送超时或速率过低时直接关闭连接。部署时请根据响应大小和客户端网络条件调整。
 - HTTP 每轮最多处理 64 个就绪连接，每个连接最多 4 个请求、32 KiB I/O。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
 - QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间单个 HTTP 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。SIGHUP 后新 worker 使用新路由，旧 worker 按旧快照排空。
 - 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
   token / URI / header value 字节校验另有显式架构实现：x86_64 使用 SSSE3 `_mm_shuffle_epi8` 双 nibble 查表，AArch64 使用 NEON `vqtbl1q_u8` / `vandq_u8`；运行时检测特性，短输入、尾部及不支持的 CPU 走标量，不越界读取。
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
   解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
-- `access_log` 默认 `true`。worker 启动时读取已解析的日志模板，按需保留 `http_host`、`http_method` 和 `uri`，仅在使用 `request_url` 时拼接完整 URL。若模板引用其他模块定义的变量，HTTP 会保留完整访问记录，供自定义 getter 读取。独立调用 `AccessLog::from_request` 仍返回完整快照。
-- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`uri` 保留原始编码和 query，`http_host` 是请求 Host，`request_url` 由实际 Host 和原始 target 组成。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
+- `access_log` 默认 `true`。日志变量 `{path}` 始终只保留原始编码的路径。`{uri}` 和 `{request_url}` 默认也省略查询串，后者包含协议和请求 Host。仅当 `[modules.http]` 显式设置 `access_log_include_query = true` 时，这两个字段才包含查询串，可能将令牌等敏感信息写入所有 info 输出。三个字段各自最多 1024 字节，按 UTF-8 边界截断，URL 的协议和 Host 也计入上限。建议像示例一样将状态码、请求 ID、方法放在路径等可变长度字段之前。
+- worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 `AccessLog::from_request` 始终使用默认策略。业务处理器仍可读取原始 `Request.uri`。
+- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
 - `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
 
 ### 反向代理与共享 NAT 出口
@@ -275,7 +278,7 @@ max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 
 来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按 TCP 对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400 并关闭连接。
 
-代理连接从接入起就受 `max_connections`、缓冲预算和超时约束。请求头校验通过后、处理请求体前检查客户端限额，超限时返回 503 并关闭连接。每个 keep-alive 或流水请求都重新取址。同一连接复用同一 IP 不重复计数，切换客户端时转移名额，空闲期间保留上一次的名额，关闭时释放。
+每个 worker 对同一 IP 的直连 TCP 连接和可信代理转发的在途请求合并计数。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括流水请求和未携带 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限时返回 503 并关闭连接。响应发送完成（包括 TLS 刷写）或连接中断后释放名额。空闲的代理连接不占用客户端名额，仍受 `max_connections`、缓冲预算和超时约束。
 
 在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在每个 worker 上同时保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高 worker 总连接上限。
 
@@ -315,17 +318,16 @@ Logging 是 core 内置服务，不是可选业务 crate，无需在计划、模
 use aeg_maia::{config::Config, module::{Module, WorkerContext}, variables::{RegistryBuilder, Scope}};
 use std::borrow::Cow;
 
-struct RequestFields { host: String, id: String, uri: String, url: String }
+struct RequestFields { host: String, id: String, path: String }
 struct HttpModule;
 impl Module for HttpModule {
     fn name(&self) -> &str { "http" }
     fn register_variables(&self, _: &Config, variables: &mut RegistryBuilder) -> Result<(), String> {
-        for (name, field) in [("http_host", 0), ("request_id", 1), ("uri", 2), ("request_url", 3)] {
+        for (name, field) in [("http_host", 0), ("request_id", 1), ("path", 2)] {
             variables.register(name, move |context| {
                 let Some(request) = context.get::<RequestFields>() else { return Ok(None); };
                 let value = match field {
-                    0 => &request.host, 1 => &request.id,
-                    2 => &request.uri, _ => &request.url,
+                    0 => &request.host, 1 => &request.id, _ => &request.path,
                 };
                 Ok(Some(Cow::Borrowed(value.as_str())))
             })?;
@@ -351,7 +353,7 @@ modules.register(std::sync::Arc::new(HttpModule))?;
 
 ```toml
 [logging]
-format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id} {uri} {request_url}"
+format = "{timestamp} [{level:<5}] [{target}] {message} id={request_id} host={http_host} path={path}"
 ```
 
 - names区分大小写、ASCII [A-Za-z_][A-Za-z0-9_]*、长度1..64字节。全局重名直接报错；冻结后的Registry没有注册API。

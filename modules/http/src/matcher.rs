@@ -8,8 +8,8 @@ const MAX_PATH_BYTES: usize = 4096;
 const REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const REGEX_SET_SIZE_LIMIT: usize = 1024 * 1024;
 
-/// Canonicalize only the path used for route selection. The original request
-/// target remains available for logging, including its untouched query.
+/// Canonicalize only the path used for route selection. The handler keeps the
+/// original request target and access logging applies its own query policy.
 pub(super) fn normalize_path(path: &str) -> Option<Cow<'_, str>> {
     if !path.starts_with('/')
         || path

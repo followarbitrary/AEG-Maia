@@ -42,13 +42,14 @@ use std::time::{Duration, Instant};
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-pub const VARIABLES: [&str; 15] = [
+pub const VARIABLES: [&str; 16] = [
     "remote_addr",
     "client_ip",
     "remote_port",
     "peer_addr",
     "http_host",
     "request_id",
+    "path",
     "uri",
     "request_url",
     "http_method",
@@ -122,6 +123,7 @@ impl Module for HttpModule {
                     "peer_addr" => access.peer_addr.map(|addr| Cow::Owned(addr.to_string())),
                     "http_host" => access.http_host.as_deref().map(Cow::Borrowed),
                     "request_id" => Some(Cow::Borrowed(access.request_id.as_str())),
+                    "path" => access.path().map(Cow::Borrowed),
                     "uri" => access.uri.as_deref().map(Cow::Borrowed),
                     "request_url" => access.request_url.as_deref().map(Cow::Borrowed),
                     "http_method" => access.method.as_deref().map(Cow::Borrowed),
@@ -441,8 +443,9 @@ mod tests {
             ("peer_addr", "[2001:db8::1]:1234"),
             ("http_host", "audit.test:7777"),
             ("request_id", "r-42"),
-            ("uri", "/health?probe=one"),
-            ("request_url", "http://audit.test:7777/health?probe=one"),
+            ("uri", "/health"),
+            ("request_url", "http://audit.test:7777/health"),
+            ("path", "/health"),
             ("http_method", "GET"),
             ("http_status", "200"),
         ] {

@@ -235,7 +235,9 @@ fn encrypted_round_trip_with_partial_io_and_clean_close() {
     assert!(server.client_hello().is_some());
     let progress = server.io_progress();
     assert!(progress > 0);
+    let before_write = server.write_progress();
     assert_eq!(server.write(b"secret response").unwrap(), 15);
+    assert_eq!(server.write_progress(), before_write);
     assert_eq!(
         server.io_progress(),
         progress,
@@ -254,14 +256,26 @@ fn encrypted_round_trip_with_partial_io_and_clean_close() {
     server.flush().unwrap();
     assert!(server.io_progress() > progress);
     let ciphertext: Vec<_> = wire.borrow().bytes.iter().copied().collect();
+    assert_eq!(
+        server.write_progress() - before_write,
+        ciphertext.len() as u64
+    );
     assert!(!ciphertext.windows(15).any(|w| w == b"secret response"));
     client_poll(&mut client, &mut client_io);
     let mut response = [0; 15];
     client.reader().read_exact(&mut response).unwrap();
     assert_eq!(&response, b"secret response");
+    let written = server.write_progress();
+    let progress = server.io_progress();
     client.writer().write_all(b"secret request").unwrap();
     client_poll(&mut client, &mut client_io);
     server.poll_io().unwrap();
+    assert!(server.io_progress() > progress);
+    assert_eq!(
+        server.write_progress(),
+        written,
+        "reads cannot count as writes"
+    );
     let before = *counts.borrow();
     let mut request = [0; 14];
     server.read_exact(&mut request).unwrap();

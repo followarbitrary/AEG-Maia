@@ -43,7 +43,8 @@ pub struct HttpConfig {
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
     pub max_connections: usize,
-    /// Per-worker quota on concurrent connections from the same client IP (zero disables).
+    /// Per-worker IP quota for direct connections and active requests via trusted
+    /// proxies, counted together (zero disables the default quota).
     pub max_connections_per_ip: usize,
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
     #[serde(deserialize_with = "deserialize_ip_limits")]
@@ -61,11 +62,18 @@ pub struct HttpConfig {
     /// Minimum average rate for headers and body separately (zero disables).
     pub min_read_bytes_per_sec: u64,
     pub min_read_grace_ms: u64,
+    /// Per-response deadline, including flushing queued TLS records.
+    pub write_timeout_ms: u64,
+    /// Minimum average transport write rate per response (zero disables).
+    pub min_write_bytes_per_sec: u64,
+    pub min_write_grace_ms: u64,
     pub keep_alive: bool,
     pub keep_alive_timeout_ms: Option<u64>,
     pub keep_alive_max_requests: usize,
     pub chunked_response: bool,
     pub access_log: bool,
+    /// Include potentially sensitive query strings in the uri and request_url log fields.
+    pub access_log_include_query: bool,
 }
 
 impl Default for HttpConfig {
@@ -89,11 +97,15 @@ impl Default for HttpConfig {
             body_timeout_ms: 30000,
             min_read_bytes_per_sec: 128,
             min_read_grace_ms: 2000,
+            write_timeout_ms: 30000,
+            min_write_bytes_per_sec: 128,
+            min_write_grace_ms: 2000,
             keep_alive: true,
             keep_alive_timeout_ms: None,
             keep_alive_max_requests: 0,
             chunked_response: false,
             access_log: true,
+            access_log_include_query: false,
         }
     }
 }
@@ -227,6 +239,8 @@ impl HttpConfig {
             ("header_timeout_ms", self.header_timeout_ms),
             ("body_timeout_ms", self.body_timeout_ms),
             ("min_read_grace_ms", self.min_read_grace_ms),
+            ("write_timeout_ms", self.write_timeout_ms),
+            ("min_write_grace_ms", self.min_write_grace_ms),
         ] {
             if !(1..=86400000).contains(&value) {
                 return Err(format!("HTTP {name} must be between 1 and 86400000"));
@@ -408,6 +422,9 @@ mod tests {
             assert_eq!(config.body_timeout_ms, 30000);
             assert_eq!(config.min_read_bytes_per_sec, 128);
             assert_eq!(config.min_read_grace_ms, 2000);
+            assert_eq!(config.write_timeout_ms, 30000);
+            assert_eq!(config.min_write_bytes_per_sec, 128);
+            assert_eq!(config.min_write_grace_ms, 2000);
             assert_eq!(config.max_header_bytes, 16384);
             assert_eq!(config.max_body_bytes, 65536);
             assert_eq!(config.idle_timeout_ms, 15000);
@@ -417,6 +434,7 @@ mod tests {
             assert_eq!(config.keep_alive_max_requests, 0);
             assert!(!config.chunked_response);
             assert!(config.access_log);
+            assert!(!config.access_log_include_query);
         }
         let config = parse("[[routes]]").unwrap();
         let route = &config.routes[0];
@@ -612,6 +630,11 @@ mod tests {
             "header_timeout_ms = 86400001",
             "body_timeout_ms = 0",
             "body_timeout_ms = 86400001",
+            "write_timeout_ms = 0",
+            "write_timeout_ms = 86400001",
+            "min_write_bytes_per_sec = -1",
+            "min_write_grace_ms = 0",
+            "min_write_grace_ms = 86400001",
             "min_read_bytes_per_sec = -1",
             "min_read_grace_ms = 0",
             "min_read_grace_ms = 86400001",
@@ -631,6 +654,10 @@ mod tests {
             "max_buffer_bytes = 8192",
             "header_timeout_ms = 1",
             "body_timeout_ms = 86400000",
+            "write_timeout_ms = 1",
+            "write_timeout_ms = 86400000",
+            "min_write_bytes_per_sec = 0",
+            "min_write_grace_ms = 1",
             "min_read_bytes_per_sec = 0",
             "min_read_grace_ms = 1",
             "max_header_bytes = 128",

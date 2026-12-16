@@ -397,6 +397,14 @@ impl Connection {
             _ => 0,
         }
     }
+    /// Wrapping count of ciphertext bytes written to the TLS socket. Plain
+    /// connections return zero and report progress directly through Write.
+    pub fn tls_write_progress(&self) -> u64 {
+        match &self.lock().transport {
+            Some(Transport::Tls(s)) => s.write_progress(),
+            _ => 0,
+        }
+    }
     /// Whether the TLS engine has authenticated data ready for an application
     /// read. Inspecting the queue neither consumes bytes nor drives the socket.
     pub fn has_tls_plaintext(&self) -> bool {

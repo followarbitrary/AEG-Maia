@@ -68,12 +68,23 @@ impl Default for RequestContext {
     }
 }
 
-struct ParsedHead {
+pub(super) struct ParsedHead {
     parsed: ParsedRequest,
     head_length: usize,
     chunks: Option<ChunkDecoder>,
     // Computed once, only when a head survives a receive operation.
     header_capacity: Option<usize>,
+}
+
+impl ParsedHead {
+    pub(super) fn request(&self) -> &Request {
+        &self.parsed.request
+    }
+
+    /// Decide from framing alone, before touching any coalesced body.
+    pub(super) fn has_body(&self) -> bool {
+        self.chunks.is_some() || self.parsed.consumed > self.head_length
+    }
 }
 
 /// Includes worst-case one-byte chunks, bounded extra metadata, and termination.
@@ -153,7 +164,7 @@ impl RequestParser {
         &mut self,
         input: &mut Vec<u8>,
         limits: ParseLimits,
-        on_head: impl FnOnce(&[Header]) -> Result<(), ParseError>,
+        on_head: impl FnOnce(&ParsedHead) -> Result<(), ParseError>,
     ) -> Result<Option<ParsedRequest>, ParseError> {
         let result = self.parse_with_head(input, limits, on_head)?;
         if let Some(head) = self.head.as_mut() {
@@ -200,7 +211,7 @@ impl RequestParser {
         &mut self,
         input: &[u8],
         limits: ParseLimits,
-        on_head: impl FnOnce(&[Header]) -> Result<(), ParseError>,
+        on_head: impl FnOnce(&ParsedHead) -> Result<(), ParseError>,
     ) -> Result<Option<ParsedRequest>, ParseError> {
         if input.len() == self.last_input_length {
             return Ok(None);
@@ -223,7 +234,7 @@ impl RequestParser {
                 self.head_decodes += 1;
             }
             let head = parse_head(&input[..end], limits)?;
-            on_head(&head.parsed.request.headers)?;
+            on_head(&head)?;
             self.head = Some(head);
         }
         let Some(head) = self.head.as_mut() else {

@@ -34,7 +34,9 @@ fn enable_tls(connection: &mut Connection, connector: &Connector,
 
 Linux worker 将连接 reactor 接入主 epoll；真实可读/可写事件驱动握手与密文收发，并按 TLS 状态更新兴趣，避免永久 EPOLLOUT 忙转。周期维护仅处理注册、兴趣和超时，不轮询握手网络 I/O。握手回调脱锁执行且至多一次；没有网络事件时超时也会生效。
 
-TLS `Read` / `Write` 面向明文队列，`flush` 在密文未发完时返回 `WouldBlock`，不由业务反向驱动握手。HTTP tick 仍负责协议解析与请求处理，最终响应和 close_notify 经核心事件驱动冲刷后再关闭。Windows 显式事件派发支持传输单测，不等于支持 Windows master/worker 进程。
+TLS `Read` / `Write` 面向明文队列，`flush` 在密文未发完时返回 `WouldBlock`。核心事件循环负责将密文写入套接字。`Connection::io_progress()` 保留双向密文字节总数，`Connection::tls_write_progress()` 只累计套接字接受的密文字节，包含 TLS 控制记录。两个计数器溢出时回绕，明文连接均返回 0。
+
+HTTP 等待响应刷写时，只按发送计数的增量刷新空闲时间并检查最低发送速率。接收到的数据和写入 rustls 队列的明文均不计入。`write_timeout_ms` 覆盖最终响应和随后的 `close_notify` 刷写，超过期限直接关闭。Windows 显式事件派发支持传输单测，不等于支持 Windows master/worker 进程。
 
 QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握手、尚无 HTTP 请求的连接采用取消策略；已有请求继续按原排空规则处理。Drop 取消未交付的握手回调并关闭连接。
 

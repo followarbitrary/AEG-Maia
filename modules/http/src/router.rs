@@ -191,6 +191,7 @@ mod tests {
     fn request(method: &str, uri: &str, host: Option<&str>) -> Request {
         Request {
             peer_addr: None,
+            client_ip: None,
             tls: None,
             method: method.into(),
             uri: uri.into(),

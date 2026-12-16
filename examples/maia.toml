@@ -92,14 +92,15 @@ backend = "wheel"
 directory = "logs/maia"
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, uri, request_url, http_method, http_status,
-# remote_addr (IP), remote_port, peer_addr (IP and port from the TCP connection),
+# client_ip / remote_addr (effective client IP), remote_port (TCP peer port),
+# peer_addr (original TCP peer IP and port, even behind a proxy),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
 # Format <=4096 bytes, no literal controls/newlines; alignment widths are 1..128.
 # Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
-format = "{timestamp} [{level:<5}] [{target}] {message} peer={peer_addr} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
+format = "{timestamp} [{level:<5}] [{target}] {message} client={client_ip} peer={peer_addr} host={http_host} id={request_id} uri={uri} url={request_url} method={http_method} status={http_status}"
 
 [logging.outputs]
 # Each level is routed separately; [] disables it. To capture all levels in one file,
@@ -136,9 +137,13 @@ listen = ["127.0.0.1:8080"]
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # Per-worker concurrent connections: 1..65536; default 1024.
 max_connections = 1024
-# Per-worker connections per socket IP, across all HTTP listeners. 0 disables.
-# Clients behind a proxy or NAT can share one address. Forwarded headers are ignored.
+# Per-worker connections per client IP across all HTTP listeners. 0 disables the default.
 max_connections_per_ip = 64
+# Only list controlled proxies that overwrite X-Forwarded-For or append their TCP
+# source address. Empty by default. Accepts IPv4/IPv6 addresses and aligned CIDRs.
+# trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
+# Exact client-IP quotas for shared NAT exits. These never grant proxy trust.
+# max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 # Total retained HTTP input, parser and output buffers per worker, in bytes.
 # Excludes TLS, socket buffers, temporary allocations and other process memory.
 max_buffer_bytes = 67108864

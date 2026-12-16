@@ -1,12 +1,15 @@
 //! Pure, bounded HTTP module configuration. No listener is opened here.
 
+pub use super::proxy::TrustedProxy;
 use super::tls::HttpTlsConfig;
 use super::types::{MAX_RESPONSE_BODY_BYTES, is_token, parse_authority, valid_header_value};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 const MAX_ROUTES: usize = 1024;
+const MAX_TRUSTED_PROXIES: usize = 256;
+const MAX_IP_OVERRIDES: usize = 256;
 // Reserve capacity for X-Request-Id, Date, Content-Type, Content-Length and
 // Connection, plus the status line and terminating CRLF in the byte budget.
 const RESERVED_RESPONSE_HEADERS: usize = 5;
@@ -38,8 +41,13 @@ pub struct HttpConfig {
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
     pub max_connections: usize,
-    /// Per-worker quota on concurrent connections from the same socket IP (zero disables).
+    /// Per-worker quota on concurrent connections from the same client IP (zero disables).
     pub max_connections_per_ip: usize,
+    /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
+    #[serde(deserialize_with = "deserialize_ip_limits")]
+    pub max_connections_per_ip_overrides: BTreeMap<IpAddr, usize>,
+    /// Only these TCP peers and proxy hops may supply X-Forwarded-For addresses.
+    pub trusted_proxies: Vec<TrustedProxy>,
     /// Aggregate capacity of retained HTTP buffers in each worker.
     pub max_buffer_bytes: usize,
     pub max_header_bytes: usize,
@@ -68,6 +76,8 @@ impl Default for HttpConfig {
             routes: Vec::new(),
             max_connections: 1024,
             max_connections_per_ip: 64,
+            max_connections_per_ip_overrides: BTreeMap::new(),
+            trusted_proxies: Vec::new(),
             max_buffer_bytes: 64 * 1024 * 1024,
             max_header_bytes: 16384,
             max_body_bytes: 65536,
@@ -109,7 +119,36 @@ impl Default for RouteConfig {
     }
 }
 
+// Distinct TOML keys can represent the same IPv6 address. Reject conflicting
+// entries instead of letting insertion order silently select a quota.
+fn deserialize_ip_limits<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<IpAddr, usize>, D::Error> {
+    let mut limits = BTreeMap::new();
+    for (key, limit) in BTreeMap::<String, usize>::deserialize(deserializer)? {
+        let ip = key.parse::<IpAddr>().map_err(|_| {
+            D::Error::custom(format!(
+                "HTTP max_connections_per_ip_overrides requires numeric IP addresses, got {key:?}"
+            ))
+        })?;
+        if limits.insert(ip, limit).is_some() {
+            return Err(D::Error::custom(format!(
+                "HTTP max_connections_per_ip_overrides contains duplicate IP {ip}"
+            )));
+        }
+    }
+    Ok(limits)
+}
+
 impl HttpConfig {
+    /// Resolve a per-client exception, falling back to the worker's default quota.
+    pub fn connection_limit_for(&self, ip: IpAddr) -> usize {
+        self.max_connections_per_ip_overrides
+            .get(&ip.to_canonical())
+            .copied()
+            .unwrap_or(self.max_connections_per_ip)
+    }
+
     /// Idle timeout between persistent requests, falling back to the I/O timeout.
     pub fn effective_keep_alive_timeout_ms(&self) -> u64 {
         self.keep_alive_timeout_ms.unwrap_or(self.idle_timeout_ms)
@@ -144,6 +183,29 @@ impl HttpConfig {
         }
         if self.max_connections_per_ip > 65536 {
             return Err("HTTP max_connections_per_ip must not exceed 65536".into());
+        }
+        if self.max_connections_per_ip_overrides.len() > MAX_IP_OVERRIDES {
+            return Err(format!(
+                "HTTP max_connections_per_ip_overrides must not contain more than {MAX_IP_OVERRIDES} entries"
+            ));
+        }
+        for (&ip, &limit) in &self.max_connections_per_ip_overrides {
+            if ip != ip.to_canonical() {
+                return Err(format!(
+                    "HTTP max_connections_per_ip_overrides requires IPv4 key {} instead of {ip}",
+                    ip.to_canonical()
+                ));
+            }
+            if limit > 65536 {
+                return Err(format!(
+                    "HTTP max_connections_per_ip_overrides limit for {ip} must not exceed 65536"
+                ));
+            }
+        }
+        if self.trusted_proxies.len() > MAX_TRUSTED_PROXIES {
+            return Err(format!(
+                "HTTP trusted_proxies must not contain more than {MAX_TRUSTED_PROXIES} entries"
+            ));
         }
         if self.max_buffer_bytes == 0 {
             return Err("HTTP max_buffer_bytes must be positive".into());
@@ -336,6 +398,8 @@ mod tests {
             assert!(config.routes.is_empty());
             assert_eq!(config.max_connections, 1024);
             assert_eq!(config.max_connections_per_ip, 64);
+            assert!(config.max_connections_per_ip_overrides.is_empty());
+            assert!(config.trusted_proxies.is_empty());
             assert_eq!(config.max_buffer_bytes, 64 * 1024 * 1024);
             assert_eq!(config.header_timeout_ms, 5000);
             assert_eq!(config.body_timeout_ms, 30000);
@@ -560,6 +624,65 @@ mod tests {
         ] {
             assert!(parse(text).is_ok(), "rejected {text}");
         }
+    }
+
+    #[test]
+    fn per_ip_exceptions_are_exact_and_do_not_grant_proxy_trust() {
+        let mut config = parse(
+            r#"
+            max_connections_per_ip = 3
+            max_connections_per_ip_overrides = { "203.0.113.8" = 256, "2001:db8::1" = 0 }
+            "#,
+        )
+        .unwrap();
+        for (address, expected) in [
+            ("203.0.113.8", 256),
+            ("::ffff:203.0.113.8", 256),
+            ("203.0.113.9", 3),
+            ("2001:db8::1", 0),
+            ("2001:db8::2", 3),
+        ] {
+            let ip = address.parse().unwrap();
+            assert_eq!(config.connection_limit_for(ip), expected);
+            assert!(!config.is_trusted_proxy(ip));
+        }
+        config.max_connections_per_ip = 0;
+        assert_eq!(
+            config.connection_limit_for("203.0.113.8".parse().unwrap()),
+            256
+        );
+        assert_eq!(
+            config.connection_limit_for("203.0.113.9".parse().unwrap()),
+            0
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_invalid_per_ip_exceptions() {
+        for table in [
+            r#""host" = 1"#,
+            r#""192.0.2.0/24" = 1"#,
+            r#""192.0.2.1:80" = 1"#,
+            r#""::ffff:192.0.2.1" = 1"#,
+            r#""::1" = 1, "0:0:0:0:0:0:0:1" = 0"#,
+            r#""192.0.2.1" = -1"#,
+            r#""192.0.2.1" = 65537"#,
+        ] {
+            let text = format!("max_connections_per_ip_overrides = {{ {table} }}");
+            assert!(parse(&text).is_err(), "accepted {text:?}");
+        }
+        let mut config = HttpConfig::default();
+        for n in 0..MAX_IP_OVERRIDES {
+            config.max_connections_per_ip_overrides.insert(
+                IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, n as u8)),
+                65536,
+            );
+        }
+        config.validate().unwrap();
+        config
+            .max_connections_per_ip_overrides
+            .insert("::1".parse().unwrap(), 0);
+        assert!(config.validate().is_err());
     }
 
     #[test]

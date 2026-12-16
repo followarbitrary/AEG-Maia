@@ -10,6 +10,7 @@ mod admission;
 mod byteclass;
 pub mod config;
 mod matcher;
+mod proxy;
 mod request_id;
 pub mod router;
 mod scheduler;
@@ -19,7 +20,7 @@ pub mod v1;
 pub mod v2;
 pub mod v3;
 
-pub use config::{HttpConfig, MatchType, RouteConfig};
+pub use config::{HttpConfig, MatchType, RouteConfig, TrustedProxy};
 pub use router::Router;
 pub use tls::HttpTlsConfig;
 pub use types::{AccessLog, Handler, Header, Request, Response, Version};
@@ -41,8 +42,9 @@ use std::time::{Duration, Instant};
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-pub const VARIABLES: [&str; 14] = [
+pub const VARIABLES: [&str; 15] = [
     "remote_addr",
+    "client_ip",
     "remote_port",
     "peer_addr",
     "http_host",
@@ -110,9 +112,9 @@ impl Module for HttpModule {
                     return Ok(None);
                 };
                 let value = match name {
-                    "remote_addr" => access
-                        .peer_addr
-                        .map(|addr| Cow::Owned(addr.ip().to_string())),
+                    "remote_addr" | "client_ip" => {
+                        access.client_ip.map(|ip| Cow::Owned(ip.to_string()))
+                    }
                     "remote_port" => access
                         .peer_addr
                         .map(|addr| Cow::Owned(addr.port().to_string())),
@@ -231,11 +233,10 @@ impl Module for HttpModule {
         {
             None
         } else {
-            connection.peer_addr().ok().and_then(|peer| {
-                state
-                    .admission
-                    .acquire(peer, state.config.max_connections_per_ip)
-            })
+            connection
+                .peer_addr()
+                .ok()
+                .and_then(|peer| state.admission.acquire(peer, &state.config))
         };
         let Some(lease) = lease else {
             let warning = state.admission.rejection_warning(now);
@@ -411,6 +412,7 @@ mod tests {
         let variables = builder.build();
         let request = Request {
             peer_addr: Some("[2001:db8::1]:1234".parse().unwrap()),
+            client_ip: Some("192.0.2.4".parse().unwrap()),
             tls: None,
             method: "GET".into(),
             uri: "/health?probe=one".into(),
@@ -424,7 +426,8 @@ mod tests {
         let access = AccessLog::from_request(&request, "r-42".into(), 200);
         let scope = Scope::new().with_data(&access);
         for (name, expected) in [
-            ("remote_addr", "2001:db8::1"),
+            ("remote_addr", "192.0.2.4"),
+            ("client_ip", "192.0.2.4"),
             ("remote_port", "1234"),
             ("peer_addr", "[2001:db8::1]:1234"),
             ("http_host", "audit.test:7777"),
@@ -448,6 +451,7 @@ mod tests {
         let variables = builder.build();
         let mut access = AccessLog {
             peer_addr: None,
+            client_ip: None,
             tls: Some(Arc::new(TlsHandshakeInfo {
                 server_name: Some("example.test".into()),
                 negotiated_alpn: Some(b"http/1.1".to_vec()),

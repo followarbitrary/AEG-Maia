@@ -153,8 +153,9 @@ impl RequestParser {
         &mut self,
         input: &mut Vec<u8>,
         limits: ParseLimits,
+        on_head: impl FnOnce(&[Header]) -> Result<(), ParseError>,
     ) -> Result<Option<ParsedRequest>, ParseError> {
-        let result = self.parse(input, limits)?;
+        let result = self.parse_with_head(input, limits, on_head)?;
         if let Some(head) = self.head.as_mut() {
             head.header_capacity.get_or_insert_with(|| {
                 let request = &head.parsed.request;
@@ -192,6 +193,15 @@ impl RequestParser {
         input: &[u8],
         limits: ParseLimits,
     ) -> Result<Option<ParsedRequest>, ParseError> {
+        self.parse_with_head(input, limits, |_| Ok(()))
+    }
+
+    fn parse_with_head(
+        &mut self,
+        input: &[u8],
+        limits: ParseLimits,
+        on_head: impl FnOnce(&[Header]) -> Result<(), ParseError>,
+    ) -> Result<Option<ParsedRequest>, ParseError> {
         if input.len() == self.last_input_length {
             return Ok(None);
         }
@@ -212,7 +222,9 @@ impl RequestParser {
             {
                 self.head_decodes += 1;
             }
-            self.head = Some(parse_head(&input[..end], limits)?);
+            let head = parse_head(&input[..end], limits)?;
+            on_head(&head.parsed.request.headers)?;
+            self.head = Some(head);
         }
         let Some(head) = self.head.as_mut() else {
             return Ok(None);
@@ -417,6 +429,7 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
         parsed: ParsedRequest {
             request: Request {
                 peer_addr: None,
+                client_ip: None,
                 tls: None,
                 method: method.to_owned(),
                 uri: uri.to_owned(),
@@ -1177,9 +1190,19 @@ mod tests {
                     input.extend_from_slice(next);
                     break;
                 }
-                assert!(parser.parse_buffered(&mut input, LIMITS).unwrap().is_none());
+                assert!(
+                    parser
+                        .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                        .unwrap()
+                        .is_none()
+                );
                 let passes = parser.parse_passes;
-                assert!(parser.parse_buffered(&mut input, LIMITS).unwrap().is_none());
+                assert!(
+                    parser
+                        .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                        .unwrap()
+                        .is_none()
+                );
                 assert_eq!(parser.parse_passes, passes);
                 if let Some(length) = parser.head_length() {
                     assert_eq!(length, header.len());
@@ -1188,7 +1211,10 @@ mod tests {
                     assert!(parser.retained_bytes() >= parser.body_bytes(input.len()));
                 }
             }
-            let result = parser.parse_buffered(&mut input, LIMITS).unwrap().unwrap();
+            let result = parser
+                .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                .unwrap()
+                .unwrap();
             assert_eq!(result.request.body, b"a\0\xffbc");
             assert!(input.starts_with(&header));
             assert_eq!(&input[result.consumed..], next);
@@ -1203,12 +1229,20 @@ mod tests {
         let mut parser = RequestParser::default();
         for count in 1..=1024 {
             input.extend_from_slice(b"1;flag\r\nx\r\n");
-            assert!(parser.parse_buffered(&mut input, LIMITS).unwrap().is_none());
+            assert!(
+                parser
+                    .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(parser.body_bytes(input.len()), count);
             assert_eq!(input.len(), header);
         }
         input.extend_from_slice(b"0\r\n\r\n");
-        let result = parser.parse_buffered(&mut input, LIMITS).unwrap().unwrap();
+        let result = parser
+            .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+            .unwrap()
+            .unwrap();
         assert_eq!(result.request.body, vec![b'x'; 1024]);
         assert_eq!(result.consumed, input.len());
     }
@@ -1227,11 +1261,18 @@ mod tests {
             let valid_frames = if expected == 413 { 2 } else { (128 + 120) / 8 };
             for _ in 0..valid_frames {
                 input.extend_from_slice(b"1;abcdefg\r\nx\r\n");
-                assert!(parser.parse_buffered(&mut input, limits).unwrap().is_none());
+                assert!(
+                    parser
+                        .parse_buffered(&mut input, limits, |_| Ok(()))
+                        .unwrap()
+                        .is_none()
+                );
                 assert_eq!(input.len(), head_len);
             }
             input.extend_from_slice(b"1;abcdefg\r\nx\r\n");
-            let err = parser.parse_buffered(&mut input, limits).unwrap_err();
+            let err = parser
+                .parse_buffered(&mut input, limits, |_| Ok(()))
+                .unwrap_err();
             assert_eq!(err.status, expected);
         }
     }

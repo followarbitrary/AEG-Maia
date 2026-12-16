@@ -1588,6 +1588,161 @@ fn ip_limit_rejects_without_a_request_and_releases_the_slot_after_timeout() {
     runtime.stop();
 }
 
+fn proxy_runtime(label: &str, proxies: &str) -> Runtime {
+    Runtime::start_configured(label, "root", &["*"], |text| {
+        text.replace(
+            "max_connections = 128",
+            &format!("max_connections_per_ip = 1\ntrusted_proxies = {proxies}"),
+        )
+        .replace(
+            "|END\"",
+            "|remote={remote_addr}|client={client_ip}|peer={peer_addr}|END\"",
+        )
+    })
+}
+
+fn assert_client_log(runtime: &mut Runtime, stream: &Client, response: &Response, ip: &str) {
+    let peer = stream.0.get_ref().local_addr().unwrap();
+    let expected = format!("|remote={ip}|client={ip}|peer={peer}|");
+    let id = response.header("x-request-id");
+    let logs = runtime.wait_log(id);
+    assert!(
+        logs.lines()
+            .any(|line| line.contains(id) && line.contains(&expected)),
+        "missing {expected} for {id}: {logs}"
+    );
+}
+
+#[test]
+fn trusted_proxy_enforces_forwarded_quota_before_receiving_the_body() {
+    let mut runtime = proxy_runtime("proxy-body", r#"["127.0.0.1", "10.0.0.0/8"]"#);
+    let mut first = runtime.connect();
+    first.send(
+        "POST /submit HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\
+         X-Forwarded-For: 192.0.2.1, 198.51.100.7\r\nx-forwarded-for: 10.0.0.1\r\n\r\na",
+    );
+    first.assert_no_response_yet();
+    let mut same = runtime.connect();
+    same.send(
+        "POST /submit HTTP/1.1\r\nHost: test\r\nContent-Length: 2\r\n\
+         X-Forwarded-For: 198.51.100.7\r\n\r\n",
+    );
+    let rejected = same.response(false);
+    assert_eq!(rejected.status, 503);
+    assert_eq!(rejected.header("connection"), "close");
+    assert_client_log(&mut runtime, &same, &rejected, "198.51.100.7");
+    same.assert_closed();
+
+    let mut other = runtime.connect();
+    other.send("GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 2001:db8::1\r\n\r\n");
+    let get = other.response(false);
+    assert_eq!(get.status, 200);
+    assert_client_log(&mut runtime, &other, &get, "2001:db8::1");
+    first.send("b");
+    let post = first.response(false);
+    assert_eq!(post.status, 202);
+    assert_client_log(&mut runtime, &first, &post, "198.51.100.7");
+    runtime.stop();
+}
+
+#[test]
+fn proxy_pipeline_reassigns_the_connection_slot_and_checks_each_request() {
+    let mut runtime = proxy_runtime("proxy-pipeline", r#"["127.0.0.1"]"#);
+    let first = "GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n";
+    let next = "GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.2\r\n\r\n";
+    let mut pool = runtime.connect();
+    pool.send(&format!("{first}{next}{next}"));
+    for ip in ["192.0.2.1", "192.0.2.2", "192.0.2.2"] {
+        let response = pool.response(false);
+        assert_eq!(response.status, 200);
+        assert_client_log(&mut runtime, &pool, &response, ip);
+    }
+    let mut other = runtime.connect();
+    other.send(first);
+    assert_eq!(other.response(false).status, 200);
+    other.send(next);
+    assert_eq!(other.response(false).status, 503);
+    other.assert_closed();
+
+    let direct = "GET / HTTP/1.1\r\nHost: test\r\n\r\n";
+    pool.send(direct);
+    let fallback = pool.response(false);
+    assert_eq!(fallback.status, 200);
+    assert_client_log(&mut runtime, &pool, &fallback, "127.0.0.1");
+    assert_eq!(runtime.exchange(direct, false).status, 503);
+    assert_eq!(runtime.exchange(next, false).status, 200);
+    runtime.stop();
+}
+
+#[test]
+fn invalid_forwarding_chain_is_rejected_only_from_a_trusted_peer() {
+    let request =
+        "GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1, invalid, 10.0.0.1\r\n\r\n";
+    let mut trusted = proxy_runtime("proxy-invalid", r#"["127.0.0.1", "10.0.0.0/8"]"#);
+    let mut bad = trusted.connect();
+    bad.send(request);
+    assert_eq!(bad.response(false).status, 400);
+    bad.assert_closed();
+    trusted.stop();
+
+    let mut untrusted = proxy_runtime("proxy-untrusted", r#"["10.0.0.0/8"]"#);
+    let mut client = untrusted.connect();
+    client.send(request);
+    let response = client.response(false);
+    assert_eq!(response.status, 200);
+    assert_client_log(&mut untrusted, &client, &response, "127.0.0.1");
+    let mut blocked = untrusted.connect();
+    assert_eq!(blocked.response(false).status, 503);
+    blocked.assert_closed();
+    untrusted.stop();
+}
+
+#[test]
+fn shared_nat_can_have_a_larger_quota_without_trusting_it_as_a_proxy() {
+    let mut runtime = Runtime::start_configured("nat-limit", "root", &["*"], |text| {
+        text.replace(
+            "max_connections = 128",
+            "max_connections_per_ip = 1\nmax_connections_per_ip_overrides = { \"127.0.0.1\" = 2 }",
+        )
+        .replace(
+            "|END\"",
+            "|remote={remote_addr}|client={client_ip}|peer={peer_addr}|END\"",
+        )
+    });
+    let mut first = runtime.connect();
+    let mut second = runtime.connect();
+    for client in [&mut first, &mut second] {
+        client.send("GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.5\r\n\r\n");
+        let response = client.response(false);
+        assert_eq!(response.status, 200);
+        assert_client_log(&mut runtime, client, &response, "127.0.0.1");
+    }
+    let mut blocked = runtime.connect();
+    assert_eq!(blocked.response(false).status, 503);
+    blocked.assert_closed();
+    runtime.stop();
+}
+
+#[test]
+fn proxy_sockets_still_use_the_worker_limit_before_identification() {
+    let mut runtime = Runtime::start_configured("proxy-total", "root", &["*"], |text| {
+        text.replace(
+            "max_connections = 128",
+            "max_connections = 2\nmax_connections_per_ip = 1\ntrusted_proxies = [\"127.0.0.1\"]",
+        )
+    });
+    let mut first = runtime.connect();
+    let mut second = runtime.connect();
+    let mut excess = runtime.connect();
+    assert_eq!(excess.response(false).status, 503);
+    excess.assert_closed();
+    first.send("GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n");
+    second.send("GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.2\r\n\r\n");
+    assert_eq!(first.response(false).status, 200);
+    assert_eq!(second.response(false).status, 200);
+    runtime.stop();
+}
+
 #[test]
 fn worker_buffer_budget_is_shared_and_released_by_keep_alive_connections() {
     let mut runtime = Runtime::start_configured("buffer-budget", "root", &["*"], |text| {

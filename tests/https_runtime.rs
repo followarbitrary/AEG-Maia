@@ -429,10 +429,15 @@ fn assert_closed(stream: &mut TcpStream) {
 #[test]
 fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
     let mut runtime = Runtime::start();
-    let config = configuration(&runtime.directory.0, runtime.address, "ok").replace(
-        "idle_timeout_ms = 5000",
-        "idle_timeout_ms = 5000\nheader_timeout_ms = 250",
-    );
+    let config = configuration(&runtime.directory.0, runtime.address, "ok")
+        .replace(
+            "idle_timeout_ms = 5000",
+            "idle_timeout_ms = 5000\nheader_timeout_ms = 250\ntrusted_proxies = [\"127.0.0.1\"]",
+        )
+        .replace(
+            "|peer={peer_addr}|",
+            "|peer={peer_addr}|client={client_ip}|",
+        );
     runtime.reload(&config);
     runtime.wait_log("|master: active generation=2|");
     runtime.wait_log("master: reaped generation=1 ");
@@ -455,8 +460,11 @@ fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
     let client =
         rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
     let mut tls = rustls::StreamOwned::new(client, socket);
-    tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\nHEAD / HTTP/1.1\r\nHost:")
-        .unwrap();
+    tls.write_all(
+        b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.7\r\n\r\n\
+          HEAD / HTTP/1.1\r\nHost:",
+    )
+    .unwrap();
     tls.flush().unwrap();
     let mut wire = String::new();
     tls.read_to_string(&mut wire).unwrap();
@@ -470,6 +478,8 @@ fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
     let peer = format!("|peer={local}|");
     let records: Vec<_> = logs.lines().filter(|line| line.contains(&peer)).collect();
     assert_eq!(records.len(), 2, "{logs}");
+    assert!(records[0].contains("|client=192.0.2.7|"));
+    assert!(records[1].contains("|client=127.0.0.1|"));
     assert!(records[1].contains("|status=408|TLS|sni=localhost|alpn=http/1.1|"));
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());

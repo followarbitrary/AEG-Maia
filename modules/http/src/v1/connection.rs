@@ -2,7 +2,7 @@
 //!
 //! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
-use super::parser::{ParseLimits, RequestParser, max_request_bytes};
+use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
 use super::response::{encode_response, encode_response_with_framing};
 use crate::admission::Lease;
 use crate::config::HttpConfig;
@@ -399,7 +399,24 @@ impl State {
                 self.yielded = true;
                 return true;
             }
-            match self.parser.parse_buffered(&mut self.input, limits) {
+            let parsed = self
+                .parser
+                .parse_buffered(&mut self.input, limits, |headers| {
+                    if let Some(lease) = &mut self.lease {
+                        lease
+                            .admit_head(config, headers)
+                            .map_err(|status| ParseError {
+                                status,
+                                message: if status == 400 {
+                                    "Invalid X-Forwarded-For"
+                                } else {
+                                    "Client connection limit reached"
+                                },
+                            })?;
+                    }
+                    Ok(())
+                });
+            match parsed {
                 Ok(Some(parsed)) => {
                     // Guard the framing boundary even if a future parser has a
                     // regression; malformed clients must not trigger drain panics.
@@ -443,6 +460,7 @@ impl State {
                     self.parser.reset();
                     let mut request = parsed.request;
                     request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
+                    request.client_ip = self.lease.as_mut().map(Lease::take_client_ip);
                     request.tls = self.tls.clone();
                     let head = request.method == "HEAD";
                     let mut response = handler.handle(&request);
@@ -596,6 +614,7 @@ impl State {
         if access_log {
             logs.push(AccessLog {
                 peer_addr: self.lease.as_ref().map(|lease| lease.peer_addr),
+                client_ip: self.lease.as_mut().map(Lease::take_client_ip),
                 tls: self.tls.clone(),
                 http_host: None,
                 request_id,

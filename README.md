@@ -245,7 +245,7 @@ body = "matched a numeric item\n"
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
 - `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。这只是静态响应的传输编码选项，**不是流式业务接口，也不会读取文件**。
 - max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
-- 每个 worker 对所有 HTTP 监听统一计数。`max_connections_per_ip` 默认 64，设为 0 关闭单 IP 限制。反向代理或 NAT 后的用户可能共享一个名额池，需要按部署调整。超出总数或单 IP 限制时，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。每个 worker 每秒最多写一条拒绝告警，后续拒绝计数合并到下一条告警。
+- 每个 worker 对所有 HTTP 监听统一计数。`max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。每个 worker 每秒最多写一条接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
 - `max_buffer_bytes` 默认 67108864（64 MiB），限制每个 worker 跨轮保留的 HTTP 输入、解析器和输出缓冲容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。未收完整的请求超时或速率过低时返回 408 并关闭，未开始请求的空闲连接到期直接关闭。
 - HTTP 每轮最多处理 64 个就绪连接，每个连接最多 4 个请求、32 KiB I/O。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
@@ -254,8 +254,27 @@ body = "matched a numeric item\n"
   token / URI / header value 字节校验另有显式架构实现：x86_64 使用 SSSE3 `_mm_shuffle_epi8` 双 nibble 查表，AArch64 使用 NEON `vqtbl1q_u8` / `vandq_u8`；运行时检测特性，短输入、尾部及不支持的 CPU 走标量，不越界读取。
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
   解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
-- access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。`Request.peer_addr` 和 `AccessLog.peer_addr` 传递 TCP 对端地址。日志变量 `remote_addr`、`remote_port`、`peer_addr` 分别输出 IP、端口和完整套接字地址，包括解析失败时。它们不采信转发头。`uri` 保留原始编码和 query，`http_host` 是请求 Host，`request_url` 由实际 Host 和原始 target 组成。无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
+- access_log默认true，通过统一变量注册表输出http_host、request_id、uri、request_url、http_method、http_status。`Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`uri` 保留原始编码和 query，`http_host` 是请求 Host，`request_url` 由实际 Host 和原始 target 组成。无HTTP上下文的生命周期日志为-。日志在HTTP状态锁外写入，不记录请求体，handled日志表示已处理/排队响应，不承诺客户端已收到完整响应。
 - `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
+
+### 反向代理与共享 NAT 出口
+
+按部署需要将以下选项加入现有的 `[modules.http]` 段。示例地址需替换为实际地址。
+
+```toml
+[modules.http]
+max_connections_per_ip = 64
+trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
+max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
+```
+
+默认 `trusted_proxies = []`，所有连接都按 TCP 对端 IP 限额，忽略 `X-Forwarded-For`。使用**反向代理**时，仅将受控代理的 IPv4、IPv6 地址或专用 CIDR 加入列表，最多 256 项。CIDR 必须使用网络地址且前缀长度大于 0。入口代理应使用实际看到的来源 IP 覆盖客户端传来的同名头，或将该 IP 追加到最右侧。不要把普通客户端所在的网段列为可信代理。
+
+来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按 TCP 对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400 并关闭连接。
+
+代理连接从接入起就受 `max_connections`、缓冲预算和超时约束。请求头校验通过后、处理请求体前检查客户端限额，超限时返回 503 并关闭连接。每个 keep-alive 或流水请求都重新取址。同一连接复用同一 IP 不重复计数，切换客户端时转移名额，空闲期间保留上一次的名额，关闭时释放。
+
+在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在每个 worker 上同时保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高 worker 总连接上限。
 
 ## 日志系统
 
@@ -339,7 +358,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
 - register_readonly用于只读变量。Logging注册的元数据都是只读；字段便利接口with_fields、*_with_fields保留，但只是统一变量上下文适配器：名字必须已注册，不能覆盖只读变量；最多64绑定/64单条值，同数组内不允许重复。优先级为显式记录值 > 绑定值 > 动态getter > 已注册缺省“-”。
 - Registry、getter、Scope、请求对象与logger上下文全部为进程私有。换代成功后新worker/master使用新快照，旧worker继续旧快照；失败回滚不修改活跃代。共享区仍只有业务bytes/原子/锁，不存普通Rust容器。
 - 独立 `Logger::open` 仅提供 Logging 内置变量；自定义 provider 需由调用方构建完整变量 Registry，再用 `open_with_variables`。应用 `run` / `check` 自动准备内置日志服务。配置沿用顶层 `[logging]`，不使用 `[modules.logging]`；保留名 `logging` 不能用于业务模块。
-- 只有编入并注册 HTTP 的应用才声明九个 HTTP 变量及五个 TLS 上下文变量（`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`）；TCP echo只提供自己的listener上下文，所以这些字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
+- 只有编入并注册 HTTP 的应用才声明十个 HTTP 变量及五个 TLS 上下文变量（`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`）；TCP echo只提供自己的listener上下文，所以这些字段在Echo/生命周期日志仍为-。未编入 HTTP 时引用这些名字会被check作为未知变量拒绝；Logging不会伪造业务值。
 
 
 ### 普通日志调用

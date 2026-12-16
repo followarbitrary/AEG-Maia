@@ -1,4 +1,5 @@
 //! Worker-local limits shared by plaintext and TLS listeners.
+use crate::{Header, HttpConfig};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
@@ -15,11 +16,26 @@ struct Usage {
     remaining: usize,
 }
 
+impl Usage {
+    fn release_ip(&mut self, ip: IpAddr) {
+        if let Some(count) = self.by_ip.get_mut(&ip) {
+            *count -= 1;
+            if *count == 0 {
+                self.by_ip.remove(&ip);
+            }
+        }
+    }
+}
+
 /// Owned by the HTTP connection, including during TLS setup and shutdown.
 /// Every exit path (failed registration, timeout, drain, peer reset) releases it.
 pub(crate) struct Lease {
     usage: Arc<Mutex<Usage>>,
     pub(crate) peer_addr: SocketAddr,
+    trusted_proxy: bool,
+    counted_ip: Option<IpAddr>,
+    // Per-request identity is separate from the slot held during keep-alive.
+    request_ip: Option<IpAddr>,
     charged: usize,
 }
 
@@ -35,21 +51,22 @@ impl Admission {
         }
     }
 
-    pub(crate) fn acquire(&self, peer_addr: SocketAddr, max_per_ip: usize) -> Option<Lease> {
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        let count = usage
-            .by_ip
-            .entry(peer_addr.ip().to_canonical())
-            .or_default();
-        if max_per_ip != 0 && *count >= max_per_ip {
-            return None;
-        }
-        *count += 1;
-        Some(Lease {
+    pub(crate) fn acquire(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
+        let ip = peer_addr.ip().to_canonical();
+        let mut lease = Lease {
             usage: self.usage.clone(),
             peer_addr,
+            trusted_proxy: config.is_trusted_proxy(ip),
+            counted_ip: None,
+            request_ip: None,
             charged: 0,
-        })
+        };
+        // A trusted proxy can pool connections for many clients. The worker's
+        // global connection and buffer limits still apply before the first head.
+        if !lease.trusted_proxy && !lease.assign(ip, config) {
+            return None;
+        }
+        Some(lease)
     }
 
     /// The first rejection is visible immediately. Subsequent warnings aggregate
@@ -68,6 +85,51 @@ impl Admission {
 }
 
 impl Lease {
+    fn assign(&mut self, ip: IpAddr, config: &HttpConfig) -> bool {
+        if self.counted_ip == Some(ip) {
+            return true;
+        }
+        let limit = config.connection_limit_for(ip);
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let count = usage.by_ip.entry(ip).or_default();
+        if limit != 0 && *count >= limit {
+            return false;
+        }
+        *count += 1;
+        if let Some(previous) = self.counted_ip.replace(ip) {
+            usage.release_ip(previous);
+        }
+        true
+    }
+
+    /// Run exactly once per validated head, before accepting any body data.
+    pub(crate) fn admit_head(
+        &mut self,
+        config: &HttpConfig,
+        headers: &[Header],
+    ) -> Result<(), u16> {
+        if !self.trusted_proxy {
+            return Ok(());
+        }
+        let ip = config
+            .forwarded_client_ip(headers)
+            .map_err(|_| 400u16)?
+            .unwrap_or_else(|| self.peer_addr.ip().to_canonical());
+        self.request_ip = Some(ip);
+        if !self.assign(ip, config) {
+            return Err(503);
+        }
+        Ok(())
+    }
+
+    /// Before a valid head (including malformed pipelined requests), report
+    /// only the socket address, never a prior request's forwarded identity.
+    pub(crate) fn take_client_ip(&mut self) -> IpAddr {
+        self.request_ip
+            .take()
+            .unwrap_or_else(|| self.peer_addr.ip().to_canonical())
+    }
+
     /// The worker drives one connection at a time under the module state lock.
     /// Reconcile actual retained capacities once per turn instead of per read.
     pub(crate) fn buffer_limit(&self) -> usize {
@@ -96,12 +158,8 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         usage.remaining += self.charged;
-        let ip = self.peer_addr.ip().to_canonical();
-        if let Some(count) = usage.by_ip.get_mut(&ip) {
-            *count -= 1;
-            if *count == 0 {
-                usage.by_ip.remove(&ip);
-            }
+        if let Some(ip) = self.counted_ip {
+            usage.release_ip(ip);
         }
     }
 }
@@ -113,20 +171,30 @@ mod tests {
     #[test]
     fn admission_counts_ips_without_ports_and_returns_all_resources_on_drop() {
         let admission = Admission::new(1024);
+        let config = HttpConfig {
+            max_connections_per_ip: 1,
+            ..HttpConfig::default()
+        };
         let a = "192.0.2.1:1".parse().unwrap();
-        let mut first = admission.acquire(a, 1).unwrap();
+        let mut first = admission.acquire(a, &config).unwrap();
         assert!(
             admission
-                .acquire("192.0.2.1:2".parse().unwrap(), 1)
+                .acquire("192.0.2.1:2".parse().unwrap(), &config)
                 .is_none()
         );
         assert!(
             admission
-                .acquire("[::ffff:192.0.2.1]:3".parse().unwrap(), 1)
+                .acquire("[::ffff:192.0.2.1]:3".parse().unwrap(), &config)
                 .is_none()
         );
-        assert!(admission.acquire(a, 0).is_some());
-        let mut other = admission.acquire("[::1]:1".parse().unwrap(), 1).unwrap();
+        let unlimited = HttpConfig {
+            max_connections_per_ip: 0,
+            ..HttpConfig::default()
+        };
+        assert!(admission.acquire(a, &unlimited).is_some());
+        let mut other = admission
+            .acquire("[::1]:1".parse().unwrap(), &config)
+            .unwrap();
         assert!(first.retain(768));
         assert_eq!(other.buffer_limit(), 256);
         assert!(!other.retain(257));
@@ -136,7 +204,7 @@ mod tests {
         assert_eq!(other.buffer_limit(), 512);
         drop(first);
         assert_eq!(other.buffer_limit(), 1024);
-        assert!(admission.acquire(a, 1).is_some());
+        assert!(admission.acquire(a, &config).is_some());
         drop(other);
         assert!(admission.usage.lock().unwrap().by_ip.is_empty());
     }

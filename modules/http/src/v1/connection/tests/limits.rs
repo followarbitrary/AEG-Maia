@@ -196,9 +196,9 @@ fn worker_budget_accounts_for_decoded_chunks_and_returns_credit_after_the_exchan
     let admission = Admission::new(config.max_buffer_bytes);
     let peer: SocketAddr = "192.0.2.10:9876".parse().unwrap();
     let mut first = State::new(now);
-    first.lease = admission.acquire(peer, 0);
+    first.lease = admission.acquire(peer, &config);
     let mut second = State::new(now);
-    second.lease = admission.acquire(peer, 0);
+    second.lease = admission.acquire(peer, &config);
     let handler = TestHandler::new();
     let mut data =
         b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n6000\r\n".to_vec();
@@ -248,4 +248,96 @@ fn fixed_body_growth_stops_at_content_length_and_releases_oversized_buffers() {
     assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
     assert_eq!(handler.count(), 1);
     assert_eq!(state.retained_bytes(), 0);
+}
+
+#[test]
+fn proxy_limits_apply_at_validated_headers_and_share_counts_with_direct_peers() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        max_connections_per_ip: 1,
+        trusted_proxies: vec!["10.0.0.0/24".parse().unwrap()],
+        ..HttpConfig::default()
+    };
+    let admission = Admission::new(config.max_buffer_bytes);
+    let peer = "10.0.0.2:8080".parse().unwrap();
+    let client: SocketAddr = "192.0.2.1:9001".parse().unwrap();
+    let mut first = State::new(now);
+    first.lease = Some(admission.acquire(peer, &config).unwrap());
+    let mut second = State::new(now);
+    second.lease = Some(admission.acquire(peer, &config).unwrap());
+    let handler = TestHandler::new();
+    let mut partial = ScriptedIo::new(
+        b"POST / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\nTransfer-Encoding: chunked\r\n",
+    );
+    assert!(tick(&mut first, &mut partial, &config, &handler, false, now).alive);
+    assert!(admission.acquire(client, &config).is_some());
+    partial.input.extend(b"\r\n4\r\na");
+    assert!(tick(&mut first, &mut partial, &config, &handler, false, now).alive);
+    assert!(admission.acquire(client, &config).is_none());
+    let mut blocked = ScriptedIo::new(
+        b"HEAD / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: ::ffff:192.0.2.1\r\nContent-Length: 1\r\n\r\n",
+    );
+    let rejected = tick(&mut second, &mut blocked, &config, &handler, false, now);
+    assert!(!rejected.alive);
+    assert_eq!(rejected.logs[0].status, 503);
+    assert_eq!(rejected.logs[0].client_ip, Some(client.ip()));
+    assert_eq!(rejected.logs[0].peer_addr, Some(peer));
+    assert!(text(&blocked).ends_with("\r\n\r\n"));
+    drop(second);
+    assert!(admission.acquire(client, &config).is_none());
+    let timeout = tick(
+        &mut first,
+        &mut partial,
+        &config,
+        &handler,
+        false,
+        now + ms(3000),
+    );
+    assert!(!timeout.alive);
+    assert_eq!(timeout.logs[0].status, 408);
+    assert_eq!(timeout.logs[0].client_ip, Some(client.ip()));
+    assert_eq!(handler.count(), 0);
+    drop(first);
+    assert!(admission.acquire(client, &config).is_some());
+}
+
+#[test]
+fn failed_pipeline_switch_logs_the_requested_client_without_leaking_the_old_one() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        max_connections_per_ip: 1,
+        trusted_proxies: vec!["10.0.0.2".parse().unwrap()],
+        ..HttpConfig::default()
+    };
+    let admission = Admission::new(config.max_buffer_bytes);
+    let peer: SocketAddr = "10.0.0.2:88".parse().unwrap();
+    let client: SocketAddr = "192.0.2.1:9010".parse().unwrap();
+    let busy: SocketAddr = "192.0.2.2:9020".parse().unwrap();
+    let _direct = admission.acquire(busy, &config).unwrap();
+    for (header, status, expected) in [
+        ("X-Forwarded-For: 192.0.2.2", 503, busy.ip()),
+        ("X-Forwarded-For: invalid", 400, peer.ip()),
+        ("Host: duplicate", 400, peer.ip()),
+    ] {
+        let mut state = State::new(now);
+        state.lease = Some(admission.acquire(peer, &config).unwrap());
+        let handler = TestHandler::new();
+        let mut io = ScriptedIo::new(
+            format!(
+                "GET / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n\
+             GET / HTTP/1.1\r\nHost: test\r\n{header}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        let result = tick(&mut state, &mut io, &config, &handler, false, now);
+        assert!(!result.alive);
+        assert_eq!(handler.count(), 1);
+        assert_eq!(result.logs[0].client_ip, Some(client.ip()));
+        assert_eq!(result.logs[1].status, status);
+        assert_eq!(result.logs[1].client_ip, Some(expected));
+        assert_eq!(result.logs[1].peer_addr, Some(peer));
+        drop(state);
+        assert!(admission.acquire(client, &config).is_some());
+        assert!(admission.acquire(busy, &config).is_none());
+    }
 }

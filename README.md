@@ -1,6 +1,6 @@
 # AEG Maia
 
-Rust **stable / Edition 2024** 薄核心模块系统，不使用 Tokio。根 package `aeg-maia` **只提供 library crate `aeg_maia`**（含公共 `cli::main(registry_factory)`），不内置业务模块或应用 binary。独立业务 crate 由前置工具按显式清单组装成 `aeg-maia` 可执行程序；Logging 是 core 内置服务，不参与业务模块选择。
+AEG Maia 是采用 Rust 2024 版的薄核心模块系统，支持 **Rust 1.85 及以上版本**，不使用 Tokio。根 package `aeg-maia` **只提供 library crate `aeg_maia`**（含公共 `cli::main(registry_factory)`），不内置业务模块或应用 binary。独立业务 crate 由前置工具按显式清单组装成 `aeg-maia` 可执行程序；Logging 是 core 内置服务，不参与业务模块选择。
 
 > 当前实现 Linux 后端。Windows 可编译配置、事件、模块抽象和私有内存池，并执行 check；进程运行、共享映射和控制命令明确返回不支持，不伪装为已实现。
 
@@ -332,7 +332,7 @@ body = "matched a numeric item\n"
 - HTTP/2 每条连接固定预留 16 KiB，其中 8 KiB 用于 HPACK 解码器，8 KiB 用于可复用发送缓冲。输入缓冲、头部块分片、排队的 DATA 和超出预留的发送缓冲按实际容量另计。自定义处理器的 `Reply::Buffered` 正文按每流保留的完整长度计入，内置路由共享的内联正文无需逐流重复计费。连接预留失败时关闭连接，单流缓冲不足时尽力向该流返回 503。
 - HTTP/2 的 `check` 为一条连接、完整接收窗口、头部块、帧和小响应留出空间，要求 `max_buffer_bytes` 至少为 `107016 + max(max_header_bytes, 16384)` 字节。默认头部上限下最低为 123,400 字节。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。HTTP/1 和 HTTP/2 的头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。HTTP/3 只检查正文读取速率。HTTP/1 请求未收完就超时或速率过低时返回 408 并关闭。HTTP/2 每个流独立计时，其他流的读写进展不会延长其期限。上传超时可单独向该流返回 408，连接前言、帧或头部块接收超时会关闭连接。
-- 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。HTTP/3 按流检查生成的正文速率。HTTP/1 和 HTTP/2 按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。HTTP/2 还按流检查 DATA 发送进度，单流超时可重置该流。连接写入超时或速率过低时直接关闭连接。部署时请根据响应大小和客户端网络条件调整。
+- 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。HTTP/3 按流检查生成的正文速率。HTTP/1 和 HTTP/2 按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。HTTP/2 还按流检查 DATA 发送进度，单流超时可重置该流。连接写入超时或速率过低时直接关闭连接。异步读取器在等待上游或磁盘数据时暂停最低写速率计时。客户端写阻塞、TLS 刷写和等待流控窗口期间已有数据可发送时仍检查写速率。详见[上游响应超时](#上游响应超时)。
 - HTTP/1 和 HTTP/2 每轮最多处理 64 个就绪连接，每条连接按 32 KiB 的 I/O 预算推进。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
 - QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 和 HTTP/3 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。SIGHUP 重载成功后新 worker 使用新路由，旧 TCP 连接按旧快照排空，旧 QUIC 连接关闭。
 - HTTP/1 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
@@ -392,7 +392,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 }
 ```
 
-已有的 `route.build_handler()` 仍可单独构建内联响应、静态文件、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可按上例统一改用 `handlers.build(route)`。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定共享状态和注册探测。`Router` 会为每个不同的处理器实例调用一次该方法。
+已有的 `route.build_handler()` 仍可单独构建内联响应、静态文件、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可按上例统一改用 `handlers.build(route)`。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
 
 | 业务场景 | 接口与行为 |
 | --- | --- |
@@ -400,7 +400,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 | 流式上传 | 在 `begin_body` 返回 `BodyMode::Stream`。每个请求独享一个 `BodySink`，通过 `chunk` 接收解码后的字节。全部正文和 trailers 验证成功后只调用一次 `finish`，由它返回最终响应。取消、超时或格式错误时直接释放 sink，持久化操作应在 `finish` 中提交。 |
 | 忽略正文 | `BodyMode::Discard` 逐段校验和计数，完成后将空正文传给 `respond`。内联响应和静态文件处理器使用此模式。无正文请求直接进入 `respond`，默认调用 `handle`。 |
 | 流式下载 | 覆盖 `respond` 或通过 `BodySink::finish` 返回 `StreamResponse::new(status, headers, length, reader).into()`。给定长度时发送 Content-Length，未知长度时 HTTP/1.1 使用 chunked，HTTP/1.0 发送完关闭连接，HTTP/2 用 `END_STREAM` 结束该流，HTTP/3 用 QUIC FIN 标记结束。HEAD 只发送头部。 |
-| 需要等待读写就绪的处理器 | 上传期间在 `begin_body` 返回 `BodyMode::Exchange`。无正文或已完成上传的请求可返回 `Reply::Pending`。worker 调用 `Exchange::poll`，根据网络事件或定时器唤醒并继续处理。该方法接收 `worker: &ExchangeContext`，可通过 `worker.connector` 和 `worker.resolver` 访问共享的连接器和解析器。 |
+| 需要等待读写就绪的处理器 | 上传期间在 `begin_body` 返回 `BodyMode::Exchange`。无正文或已完成上传的请求可返回 `Reply::Pending`。worker 调用 `Exchange::poll`，根据网络事件、文件线程通知或定时器唤醒并继续处理。该方法接收 `worker: &ExchangeContext`，可通过 `worker.connector` 和 `worker.resolver` 访问共享的连接器和解析器。 |
 
 `max_body_bytes` 默认 65536，限制解码后的总字节数。流式上传、反向代理和丢弃模式可显式调高到 1 MiB 以上。每次读写按连接预算推进，响应端每次按需读取最多 8 KiB，发送完上一块才读取下一块。
 
@@ -432,8 +432,9 @@ headers = { "Cache-Control" = "public, max-age=3600" }
 - 文件处理器将**完整的规范化路径**拼接到根目录下，保留匹配前缀。`GET /images/a.png?v=1` 读取 `public/images/a.png`，`GET /images/` 读取 `public/images/index.html`。即使存在 `public/a.png`，这条路由也不会处理 `/a.png`。只有匹配到文件处理器时才查找文件，找不到时直接返回 404。
 - 只允许 `GET`（默认）和 `HEAD`，`status` 必须为 200，`body` 必须为空。可省略这三个字段。文件按打开时的长度流式发送，HEAD 保留 Content-Length 并省略正文。
 - 成功响应默认按扩展名设置 `Content-Type`，未知类型使用 `application/octet-stream`，并附上 `X-Content-Type-Options: nosniff`。路由的 `headers` 可以覆盖这两项。默认给 `X-Content-Type-Options` 预留一个位置，至多配置 58 个响应头。显式配置该头时，上限为 59 个。
-- 文件服务仅支持 Unix。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。
-- 请选择仅含公开内容的本地目录，避免放入私钥、配置或指向敏感数据的硬链接。文件查找与读取是同步操作，慢磁盘或网络文件系统会拖慢同一 worker 上的其他请求。
+- 文件服务仅支持 Unix。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。打开后检查文件描述符，硬链接计数不为 1 的文件返回 404。
+- 每个启用文件服务的 worker 都有两个文件线程，供该 worker 上的所有静态路由共享。文件线程负责查找文件、读取元数据和分块读取正文。`StaticFileHandler::respond` 对合法路径返回 `Reply::Pending`。最多同时保留 128 个文件任务或正在发送的文件流，名额耗尽时新请求返回 503。每个 GET 额外计入一个不超过 8 KiB、且至多为 `max_buffer_bytes` 一半的读取块。HEAD 不读正文。
+- 使用仅含公开文件的本地目录，禁止不可信用户写入。链接计数检查不能替代目录权限。取消请求可以释放排队的读取数据，已经进入内核的文件操作需要等待返回。慢存储可能占满文件线程或延长停机时间。
 
 ### 反向代理
 
@@ -524,7 +525,7 @@ proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 
 
 **每组的每个节点每轮由一个 worker 发起探测。** 同组的多条路由和新旧 worker 共用探测计划。每次探测的租期为 `timeout_ms` 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。
 
-仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + idle_timeout_ms + write_timeout_ms + 100` 毫秒。
+仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + proxy_response_timeout_ms + write_timeout_ms + 100` 毫秒。
 
 **故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时更新 Host 并保留原始请求目标和正文。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限，客户端侧的超时仍然生效。
 
@@ -559,12 +560,27 @@ ca_file = "certs/origin-ca.pem"
 #### 请求与响应转发
 
 - 代理按规范化路径选路，转发时保留请求方法、**原始编码的完整路径和查询串**。访问 `http://localhost:8080/api/items?id=42` 时，上游收到 `GET /api/items?id=42 HTTP/1.1` 和 `Host: localhost:9000`。即使连接到了 `127.0.0.1`，Host 仍使用配置的上游主机名和端口。客户端的 Host 或 absolute-form 目标无法改变上游地址。
-- Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP、本次入站连接是否使用 TLS、有效请求 Host 分别生成 `X-Forwarded-For`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`。HTTP/1.0 请求缺少 Host 时省略最后一项。
+- Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP 和入站连接是否使用 TLS 生成 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
+- **只有显式配置不含 `"*"` 的 `allowed_hosts` 且有效 Host 匹配时，代理才生成 `X-Forwarded-Host`。** 默认配置仍允许合法 Host 访问路由，但省略该转发头。若上游使用它生成绝对链接或重定向，请配置明确的域名。白名单只写域名会接受并转发任意合法端口，需要固定端口时请写完整的 `域名:端口`。
 - 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。HTTP/1 请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。HTTP/2 请求含 `Connection` 会触发流级协议错误，HTTP/3 返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
 - 代理到上游均使用 HTTP/1.1。HTTP/2 和 HTTP/3 流式上传保留已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
 - 上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O，写入受阻时暂停从另一端拉取正文。明文上游每次就绪只通知一次，重试读写后按需重新订阅，避免客户端受流控限制时反复唤醒 worker。
 - 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
-- HTTP/1 和 HTTP/2 等待上游时，`idle_timeout_ms` 限制客户端上一次有效 I/O 到响应头完整到达的时间，零散的上游响应头不会续期。上传因上游写入受阻而暂停时，暂停时间不计入客户端最低读取速率，整个请求仍受 `body_timeout_ms` 限制。HTTP/3 上传完成后，等待响应头的期限取 `idle_timeout_ms` 和 `write_timeout_ms` 中较短的一项，连接空闲期限仍独立生效。响应开始后沿用 HTTP 写入期限。向客户端发送最终响应头之前，解析失败、连接失败或响应格式错误返回 502，上游超时返回 504。发送最终响应头后若传输失败，HTTP/1 关闭客户端连接，HTTP/2 和 HTTP/3 重置该流。
+
+#### 上游响应超时
+
+在 `[modules.http]` 下配置 `proxy_response_timeout_ms`，取值为 1 到 86400000 毫秒，省略时沿用 `idle_timeout_ms`（默认 15000）。此设置适用于所有代理路由，独立于连接池回收和健康检查。
+
+- 请求接收完成后，等待完整最终响应头的时间包含余下的建连和发送时间。零散的响应头不会延长期限。此时超时返回 504，连接失败或响应格式错误返回 502。上传期间仍受 `body_timeout_ms` 限制，因上游背压而暂停读取的时间不计入客户端最低读取速率。
+- 响应开始后，每次等待下一段上游正文都受该超时限制。等待期间暂停客户端最低写速率计时，`write_timeout_ms` 仍限制整个响应的发送时间。已发送最终响应头后发生超时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置对应的流。
+- HTTP/3 还受 QUIC 连接空闲期限约束。长轮询时，服务端 `idle_timeout_ms` 和对端协商的空闲上限都要容纳预期的静默时间。
+
+例如，允许上游在 60 秒内返回响应头，或在两段正文间最多静默 60 秒，单次 SSE 响应最长发送 10 分钟。把以下字段合并到现有的 `[modules.http]`，并让上游在空闲期限前发送心跳。写入总时限到期后客户端需要重连。
+
+```toml
+proxy_response_timeout_ms = 60000
+write_timeout_ms = 600000
+```
 
 #### 上游连接池
 

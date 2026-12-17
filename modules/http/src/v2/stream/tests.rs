@@ -135,10 +135,23 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
             Outcome::Pending
         ));
         assert!(!stream.wants_window());
+        // A file reader uses the ordinary idle limit. A slow read should
+        // not use up the downstream rate window or inherit proxy settings.
+        let mut cfg = turn.config.clone();
+        cfg.proxy_response_timeout_ms = Some(100);
+        assert_eq!(
+            stream.timeout_deadline(&cfg),
+            turn.now + Duration::from_secs(15)
+        );
+        turn.now += Duration::from_secs(3);
         assert!(matches!(
             stream.advance(turn, &mut output, &mut 0),
             Outcome::Pending
         ));
+        assert_eq!(
+            stream.timeout_deadline(&cfg),
+            turn.now + Duration::from_secs(2)
+        );
         let Phase::Response(body) = &stream.phase else {
             unreachable!()
         };
@@ -209,6 +222,9 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
         }
     }
     impl crate::Exchange for Origin {
+        fn uses_proxy_timeouts(&self) -> bool {
+            true
+        }
         fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
             unreachable!()
         }
@@ -232,7 +248,7 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
         }
     }
 
-    for reading_body in [false, true] {
+    for (reading_body, lookahead) in [(false, false), (true, false), (true, true)] {
         for blocked in [false, true] {
             let origin = Origin {
                 reading_body,
@@ -251,12 +267,36 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
                         stream.advance(turn, &mut wire, &mut 1),
                         Outcome::Progress
                     ));
+                    if lookahead {
+                        // Unknown-length responses probe for EOF even when
+                        // the last DATA frame used the remaining window.
+                        let Phase::Response(body) = &mut stream.phase else {
+                            unreachable!()
+                        };
+                        body.remaining = None;
+                        stream.window = 0;
+                    }
                 }
                 assert!(matches!(
                     stream.advance(turn, &mut wire, &mut 1),
                     Outcome::Pending
                 ));
+                stream.window = 1;
+                // Partial DATA after END_STREAM is not upload progress.
+                stream.partial_data(1, turn.now + Duration::from_secs(1));
                 turn.write_blocked = blocked;
+                // The stream is waiting for its origin, even after the
+                // downstream minimum-rate grace period has elapsed.
+                let mut config = turn.config.clone();
+                config.proxy_response_timeout_ms = Some(20_000);
+                assert_eq!(
+                    stream.timeout_deadline(&config),
+                    turn.now + Duration::from_secs(20)
+                );
+                assert_eq!(
+                    stream.timeout_deadline(turn.config),
+                    turn.now + Duration::from_secs(15)
+                );
                 turn.now = stream.timeout_deadline(turn.config);
                 let result = stream.advance(turn, &mut wire, &mut 1);
                 if reading_body {

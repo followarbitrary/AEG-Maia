@@ -153,28 +153,31 @@ unsafe fn ssse3(bytes: &[u8], class: Class) -> bool {
     use std::arch::x86_64::*;
 
     let table = tables(class);
-    // SAFETY: each table is exactly 16 initialized bytes; loadu needs no alignment.
-    let low = unsafe { _mm_loadu_si128(table.low.as_ptr().cast()) };
-    // SAFETY: each table is exactly 16 initialized bytes; loadu needs no alignment.
-    let high = unsafe { _mm_loadu_si128(table.high.as_ptr().cast()) };
-    let mask = _mm_set1_epi8(15);
-    let zero = _mm_setzero_si128();
     let mut offset = 0;
-    while bytes.len() - offset >= 16 {
-        // SAFETY: the loop proves [offset, offset + 16) is inside this slice;
-        // loadu accepts unaligned pointers and reads exactly those 16 bytes.
-        let input = unsafe { _mm_loadu_si128(bytes.as_ptr().add(offset).cast()) };
-        let low_index = _mm_and_si128(input, mask);
-        // The mask removes adjacent-byte bits introduced by the 16-bit shift.
-        let high_index = _mm_and_si128(_mm_srli_epi16::<4>(input), mask);
-        let bits = _mm_and_si128(
-            _mm_shuffle_epi8(low, low_index),
-            _mm_shuffle_epi8(high, high_index),
-        );
-        if _mm_movemask_epi8(_mm_cmpeq_epi8(bits, zero)) != 0 {
-            return false;
+    // SAFETY: the caller ensures SSSE3 support. Rust 1.85 requires an
+    // explicit unsafe block for the vector operations as well as the loads.
+    // Both lookup tables contain exactly 16 bytes and allow unaligned loads.
+    unsafe {
+        let low = _mm_loadu_si128(table.low.as_ptr().cast());
+        let high = _mm_loadu_si128(table.high.as_ptr().cast());
+        let mask = _mm_set1_epi8(15);
+        let zero = _mm_setzero_si128();
+        while bytes.len() - offset >= 16 {
+            // The loop proves [offset, offset + 16) is inside this slice;
+            // loadu accepts unaligned pointers and reads exactly those 16 bytes.
+            let input = _mm_loadu_si128(bytes.as_ptr().add(offset).cast());
+            let low_index = _mm_and_si128(input, mask);
+            // The mask removes adjacent-byte bits introduced by the 16-bit shift.
+            let high_index = _mm_and_si128(_mm_srli_epi16::<4>(input), mask);
+            let bits = _mm_and_si128(
+                _mm_shuffle_epi8(low, low_index),
+                _mm_shuffle_epi8(high, high_index),
+            );
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(bits, zero)) != 0 {
+                return false;
+            }
+            offset += 16;
         }
-        offset += 16;
     }
     scalar(&bytes[offset..], class)
 }
@@ -185,24 +188,27 @@ unsafe fn neon(bytes: &[u8], class: Class) -> bool {
     use std::arch::aarch64::*;
 
     let table = tables(class);
-    // SAFETY: each table is exactly 16 initialized bytes; vld1q_u8 allows unalignment.
-    let low = unsafe { vld1q_u8(table.low.as_ptr()) };
-    // SAFETY: each table is exactly 16 initialized bytes; vld1q_u8 allows unalignment.
-    let high = unsafe { vld1q_u8(table.high.as_ptr()) };
-    let mask = vdupq_n_u8(15);
     let mut offset = 0;
-    while bytes.len() - offset >= 16 {
-        // SAFETY: the loop proves [offset, offset + 16) is inside this slice;
-        // vld1q_u8 accepts unaligned pointers and reads exactly those 16 bytes.
-        let input = unsafe { vld1q_u8(bytes.as_ptr().add(offset)) };
-        let bits = vandq_u8(
-            vqtbl1q_u8(low, vandq_u8(input, mask)),
-            vqtbl1q_u8(high, vshrq_n_u8::<4>(input)),
-        );
-        if vminvq_u8(bits) == 0 {
-            return false;
+    // SAFETY: the caller ensures NEON support. Rust 1.85 requires an
+    // explicit unsafe block for the vector operations as well as the loads.
+    // Both lookup tables contain exactly 16 bytes and allow unaligned loads.
+    unsafe {
+        let low = vld1q_u8(table.low.as_ptr());
+        let high = vld1q_u8(table.high.as_ptr());
+        let mask = vdupq_n_u8(15);
+        while bytes.len() - offset >= 16 {
+            // The loop proves [offset, offset + 16) is inside this slice;
+            // vld1q_u8 accepts unaligned pointers and reads exactly those 16 bytes.
+            let input = vld1q_u8(bytes.as_ptr().add(offset));
+            let bits = vandq_u8(
+                vqtbl1q_u8(low, vandq_u8(input, mask)),
+                vqtbl1q_u8(high, vshrq_n_u8::<4>(input)),
+            );
+            if vminvq_u8(bits) == 0 {
+                return false;
+            }
+            offset += 16;
         }
-        offset += 16;
     }
     scalar(&bytes[offset..], class)
 }

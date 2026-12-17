@@ -963,6 +963,14 @@ fn duration_overflow_and_invalid_reset_do_not_change_pending_work() {
 }
 
 #[test]
+fn owner_exhaustion_never_wraps_even_after_a_caught_panic() {
+    let next = AtomicU64::new(u64::MAX - 1);
+    assert_eq!(allocate_owner(&next), u64::MAX - 1);
+    assert!(std::panic::catch_unwind(|| allocate_owner(&next)).is_err());
+    assert_eq!(next.load(Ordering::Relaxed), u64::MAX);
+}
+
+#[test]
 fn sequence_exhaustion_never_reuses_or_partially_inserts_an_id() {
     let mut wheel = TimingWheel::new(Instant::now());
     wheel.next_sequence = u64::MAX - 1;

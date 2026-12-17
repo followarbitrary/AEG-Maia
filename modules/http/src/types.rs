@@ -174,6 +174,12 @@ pub trait Exchange: Send {
         complete: bool,
     ) -> Result<ExchangePoll, u16>;
 
+    /// Use the upstream response timeout after upload completion and while
+    /// waiting for body data. Such waits do not measure client write speed.
+    fn uses_proxy_timeouts(&self) -> bool {
+        false
+    }
+
     /// The transport timed out while waiting for this exchange. This is
     /// distinct from a client disconnect or an admission limit.
     fn upstream_timeout(&mut self) {}

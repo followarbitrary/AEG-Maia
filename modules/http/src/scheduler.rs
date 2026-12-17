@@ -29,6 +29,65 @@ pub(crate) fn rate_deadline(
     ))
 }
 
+/// Only time with data available to send measures the client's write rate.
+/// Keep the original absolute deadline even across repeated file or upstream waits.
+#[derive(Default)]
+pub(crate) struct WriteProgress {
+    proxy: bool,
+    waiting_since: Option<Instant>,
+    paused: Duration,
+}
+
+impl WriteProgress {
+    pub(crate) fn for_exchange(exchange: &dyn crate::Exchange) -> Self {
+        Self {
+            proxy: exchange.uses_proxy_timeouts(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn wait_for_source(&mut self, now: Instant) {
+        // An unrelated wake or a partial chunk header cannot renew the gap.
+        self.waiting_since.get_or_insert(now);
+    }
+
+    pub(crate) fn resume(&mut self, now: Instant) -> bool {
+        let Some(start) = self.waiting_since.take() else {
+            return false;
+        };
+        self.paused += now.saturating_duration_since(start);
+        true
+    }
+
+    pub(crate) fn deadline(
+        &self,
+        config: &HttpConfig,
+        start: Instant,
+        sent: u64,
+        last_io: Option<Instant>,
+    ) -> Option<Instant> {
+        let absolute = start.checked_add(Duration::from_millis(config.write_timeout_ms));
+        if let Some(wait) = self.waiting_since {
+            let timeout = if self.proxy {
+                config.effective_proxy_response_timeout_ms()
+            } else {
+                config.idle_timeout_ms
+            };
+            let gap = wait.checked_add(Duration::from_millis(timeout));
+            return absolute.into_iter().chain(gap).min();
+        }
+        let idle = last_io
+            .and_then(|last| last.checked_add(Duration::from_millis(config.idle_timeout_ms)));
+        let rate = rate_deadline(
+            start + self.paused,
+            sent,
+            config.min_write_bytes_per_sec,
+            config.min_write_grace_ms,
+        );
+        absolute.into_iter().chain(idle).chain(rate).min()
+    }
+}
+
 type Ready = Arc<Mutex<VecDeque<u64>>>;
 
 struct Signal {

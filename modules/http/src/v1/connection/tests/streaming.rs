@@ -668,3 +668,79 @@ fn blocked_exchange_pauses_client_reads_and_the_rate_clock_but_not_the_upload_li
     assert_eq!(handler.0.load(Ordering::Relaxed), 2);
     assert!(io.input.is_empty());
 }
+
+#[test]
+fn proxy_response_timeout_allows_sparse_bytes_but_still_bounds_client_stalls() {
+    for (idle, proxy) in [(10_000, 3_000), (100, 4_000)] {
+        let value = toml::from_str(&format!(
+            "idle_timeout_ms = {idle}\nproxy_response_timeout_ms = {proxy}"
+        ))
+        .unwrap();
+        let cfg = HttpConfig::parse(Some(&value)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let app =
+            crate::ReverseProxyHandler::from_authority(&listener.local_addr().unwrap().to_string())
+                .unwrap();
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.exchanges = Some(Arc::new(ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &cfg,
+        )));
+        state.waker = Some(Waker::noop().clone());
+        let mut io = ScriptedIo::new(&request("/"));
+        let limit = Instant::now() + Duration::from_secs(3);
+        let mut peer = loop {
+            assert!(Instant::now() < limit);
+            assert!(tick(&mut state, &mut io, &cfg, &app, false, now).alive);
+            match listener.accept() {
+                Ok((peer, _)) => break peer,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => std::thread::yield_now(),
+                Err(e) => panic!("{e}"),
+            }
+        };
+        peer.set_nonblocking(false).unwrap();
+        let gap = Duration::from_millis(proxy);
+        while state.wake_at.is_some() {
+            assert!(Instant::now() < limit);
+            assert!(tick(&mut state, &mut io, &cfg, &app, false, now).alive);
+        }
+        assert_eq!(state.deadline(&cfg), Some(now + gap));
+        peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na")
+            .unwrap();
+        for (second, expected) in [(1, "a"), (2, "ab"), (4, "abc")] {
+            let at = now + Duration::from_secs(second);
+            while !text(&io).ends_with(expected) {
+                assert!(Instant::now() < limit);
+                assert!(tick(&mut state, &mut io, &cfg, &app, false, at).alive);
+            }
+            assert_eq!(state.deadline(&cfg), Some(at + gap));
+            // Spurious wakes cannot extend the idle gap.
+            assert!(
+                tick(
+                    &mut state,
+                    &mut io,
+                    &cfg,
+                    &app,
+                    false,
+                    at + Duration::from_millis(50)
+                )
+                .alive
+            );
+            assert_eq!(state.deadline(&cfg), Some(at + gap));
+            peer.write_all(&[b'a' + expected.len() as u8]).unwrap();
+        }
+        io.write_allowance = 0;
+        let stalled = now + Duration::from_secs(5);
+        while state.waiting {
+            assert!(Instant::now() < limit);
+            assert!(tick(&mut state, &mut io, &cfg, &app, false, stalled).alive);
+        }
+        let deadline = stalled + Duration::from_millis(idle.min(cfg.min_write_grace_ms));
+        assert_eq!(state.deadline(&cfg), Some(deadline));
+        assert!(!tick(&mut state, &mut io, &cfg, &app, false, deadline).alive);
+        assert!(text(&io).ends_with("abc"));
+    }
+}

@@ -193,7 +193,8 @@ listen = ["127.0.0.1:8080"]
 # Disable Nagle for accepted TCP connections in v1 and v2 (default true).
 # Set false to allow TCP to combine small writes while awaiting ACKs. v3 ignores this.
 tcp_nodelay = true
-# Code default ["*"] permits all hosts; this example restricts accepted authorities.
+# The default ["*"] accepts any valid Host and omits X-Forwarded-Host.
+# Use explicit authorities without "*" when an upstream needs the public Host.
 # Case-insensitive; domains may end in a dot. Omitted port permits any request port;
 # an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.
 # [] denies all hosts; '*' is the sole wildcard. Invalid Host returns 400; denied Host 403.
@@ -232,9 +233,13 @@ max_connections_per_ip = 64
 # Idle limit across all upstreams is 0..1024 (default 32). Oldest idle sockets
 # are evicted first. Use 0 to close each upstream socket after its response.
 proxy_pool_max_idle = 32
-# Upstream idle timeout in milliseconds, 1..86400000 (default 30000).
+# Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).
 # Client keep-alive settings are independent of the upstream pool.
 proxy_pool_idle_timeout_ms = 30000
+# After the upload, bound the wait for the complete final upstream head.
+# The same limit applies to each wait for more upstream body data.
+# Range 1..86400000 ms. Omit to inherit idle_timeout_ms (default 15000).
+# proxy_response_timeout_ms = 60000
 # Total retained HTTP input, parser and output buffers across all workers in bytes.
 # Excludes TLS library state, socket buffers and temporary allocations.
 # v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).
@@ -275,6 +280,10 @@ min_read_grace_ms = 2000
 # v2 also checks DATA progress on each stream. v3 limits response time per
 # stream and measures generated body bytes. A write timeout resets that stream.
 # Both minimum rates default to 128 bytes/s. Zero disables only the rate check.
+# Waiting for an asynchronous file or upstream read pauses the write rate
+# check. For SSE, size write_timeout_ms for the full response lifetime and
+# send heartbeats before proxy_response_timeout_ms expires. QUIC idle
+# timeouts at both ends can close a silent v3 connection earlier.
 write_timeout_ms = 30000
 min_write_bytes_per_sec = 128
 min_write_grace_ms = 2000
@@ -388,7 +397,10 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
 # Optional Unix file route. Create public/images/ under the startup working
 # directory and enable OPTIONAL STATIC. Each worker opens the route's
-# root at startup. Use only public files on local storage. No listings or symlinks.
+# root at startup. Use a public directory that untrusted users cannot modify.
+# No listings, symlinks or files with multiple hard links. Two file threads
+# per worker handle lookups and reads. Up to 128 active transfers or jobs
+# share the pool. New requests receive 503 at capacity.
 # The full path is preserved. GET /images/a.png reads public/images/a.png.
 # GET /images/ reads public/images/index.html. HEAD sends only the headers.
 # Requires GET or HEAD, status 200 and an empty body (all defaults).
@@ -421,11 +433,11 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Only fully consumed, persistent connections for the same authority and
 # a current address are reused.
 # An early final response ends the v1 connection or just the affected v2 or v3
-# stream. After a v3 upload finishes, the shorter of idle_timeout_ms and
-# write_timeout_ms limits the wait for upstream response headers.
+# stream. See proxy_response_timeout_ms above for the upstream wait limit.
 # Plain upstream sockets use one-shot readiness to avoid repeated wakes while blocked.
-# Maia handles Expect locally and rebuilds X-Forwarded-For, X-Forwarded-Proto
-# and X-Forwarded-Host from the incoming request. HTTP I/O deadlines still apply.
+# Maia handles Expect locally, strips client forwarding fields and rebuilds
+# X-Forwarded-For and X-Forwarded-Proto. It adds X-Forwarded-Host only when
+# the request Host matches an explicit allowed_hosts list without "*".
 # CONNECT tunnels and protocol upgrades are unsupported.
 # BEGIN OPTIONAL PROXY
 # [[modules.http.routes]]

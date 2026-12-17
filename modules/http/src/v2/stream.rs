@@ -3,7 +3,7 @@
 
 use super::{CHUNK, Fields, Turn, frame, hpack, message};
 use crate::admission::Lease;
-use crate::scheduler::rate_deadline;
+use crate::scheduler::{WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
 use crate::{
     AccessLog, BodyMode, ExchangePoll, HttpConfig, Reply, Request, StreamResponse, request_id,
@@ -57,6 +57,7 @@ struct Incoming {
 #[derive(Default)]
 struct Source {
     asynchronous: bool,
+    progress: WriteProgress,
     buffered: usize,
     timeout: Option<Arc<AtomicBool>>,
 }
@@ -142,6 +143,10 @@ impl Stream {
     }
 
     pub(super) fn partial_data(&mut self, bytes: usize, now: Instant) {
+        if self.ended {
+            // DATA after END_STREAM cannot refresh a pending response.
+            return;
+        }
         if let Phase::Request(input) = &mut self.phase {
             if bytes > input.partial {
                 input.partial = bytes;
@@ -345,6 +350,10 @@ impl Incoming {
     }
 
     fn deadline(&self, config: &HttpConfig) -> Instant {
+        if self.complete && matches!(&self.mode, BodyMode::Exchange(e) if e.uses_proxy_timeouts()) {
+            return self.last_progress
+                + Duration::from_millis(config.effective_proxy_response_timeout_ms());
+        }
         let mut end = self.last_progress + Duration::from_millis(config.idle_timeout_ms);
         if !self.complete {
             end = end.min(self.started + Duration::from_millis(config.body_timeout_ms));
@@ -397,6 +406,7 @@ impl Incoming {
                 } => {
                     let source = Source {
                         asynchronous: true,
+                        progress: WriteProgress::for_exchange(exchange.as_ref()),
                         buffered: buffered_bytes,
                         timeout: exchange.take_body_timeout(),
                     };
@@ -584,15 +594,10 @@ impl Incoming {
 
 impl Outgoing {
     fn deadline(&self, config: &HttpConfig) -> Instant {
-        let absolute = (self.started + Duration::from_millis(config.write_timeout_ms))
-            .min(self.last_progress + Duration::from_millis(config.idle_timeout_ms));
-        rate_deadline(
-            self.started,
-            self.sent,
-            config.min_write_bytes_per_sec,
-            config.min_write_grace_ms,
-        )
-        .map_or(absolute, |end| absolute.min(end))
+        self.source
+            .progress
+            .deadline(config, self.started, self.sent, Some(self.last_progress))
+            .expect("bounded HTTP/2 response timeout")
     }
 
     fn advance(&mut self, id: u32, turn: &Turn<'_>, out: &mut Vec<u8>, capacity: usize) -> Outcome {
@@ -628,7 +633,11 @@ impl Outgoing {
             }
             self.pending.resize(size, 0);
             self.offset = 0;
-            match self.reader.read(&mut self.pending) {
+            let result = self.reader.read(&mut self.pending);
+            if result.is_ok() && self.source.progress.resume(turn.now) {
+                self.last_progress = turn.now;
+            }
+            match result {
                 Ok(0) if self.remaining.is_none() => {
                     frame::push(out, frame::DATA, frame::END_STREAM, id, &[]);
                     return Outcome::Finished;
@@ -644,6 +653,9 @@ impl Outgoing {
                 Err(e) if e.kind() == ErrorKind::WouldBlock && self.source.asynchronous => {
                     self.pending.clear();
                     self.waiting = true;
+                    // Even an EOF lookahead can stall on its source. The
+                    // window matters once a block is actually ready to send.
+                    self.source.progress.wait_for_source(turn.now);
                     return Outcome::Pending;
                 }
                 _ => return Outcome::Reset(frame::INTERNAL_ERROR),

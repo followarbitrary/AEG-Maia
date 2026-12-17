@@ -106,6 +106,10 @@ impl ConnectionReactor {
     pub(super) fn fd(&mut self) -> io::Result<std::os::fd::RawFd> {
         Ok(self.backend()?.fd())
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn worker_waker(&mut self) -> io::Result<std::task::Waker> {
+        self.backend()?.worker_waker()
+    }
     /// Timeout/interest maintenance only. No socket reads or writes here.
     pub(super) fn service(&mut self, notifications: &mut Notifications) -> io::Result<()> {
         let mut changes =
@@ -230,10 +234,32 @@ impl ConnectionReactor {
 mod sys {
     use super::*;
     use std::{
+        fs::File,
+        io::{Read, Write},
         net::TcpStream,
         os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        task::{Wake, Waker},
     };
-    pub(super) struct Backend(OwnedFd);
+
+    // Connection tokens start at one. A single eventfd counter coalesces
+    // completions and keeps the outer worker epoll readable until dispatch.
+    const WAKE_TOKEN: u64 = 0;
+    struct Signal(File);
+
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            // A saturated nonblocking counter is already readable.
+            let _ = (&self.0).write_all(&1u64.to_ne_bytes());
+        }
+    }
+
+    pub(super) struct Backend {
+        epoll: OwnedFd,
+        signal: Option<Arc<Signal>>,
+    }
     impl Backend {
         pub(super) fn new() -> io::Result<Self> {
             // SAFETY: epoll_create1 takes no pointers; returned fd is newly owned.
@@ -241,10 +267,35 @@ mod sys {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+            Ok(Self {
+                epoll: unsafe { OwnedFd::from_raw_fd(fd) },
+                signal: None,
+            })
         }
         pub(super) fn fd(&self) -> RawFd {
-            self.0.as_raw_fd()
+            self.epoll.as_raw_fd()
+        }
+        pub(super) fn worker_waker(&mut self) -> io::Result<Waker> {
+            if let Some(signal) = &self.signal {
+                return Ok(signal.clone().into());
+            }
+            // SAFETY: eventfd takes no pointers and returns an owned descriptor.
+            let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the successful eventfd call transfers a fresh descriptor.
+            let signal = Arc::new(Signal(unsafe { File::from_raw_fd(fd) }));
+            let mut event = libc::epoll_event {
+                events: libc::EPOLLIN as u32,
+                u64: WAKE_TOKEN,
+            };
+            // SAFETY: both descriptors are live and event is initialized.
+            if unsafe { libc::epoll_ctl(self.fd(), libc::EPOLL_CTL_ADD, fd, &mut event) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.signal = Some(signal.clone());
+            Ok(signal.into())
         }
         pub(super) fn interest(
             &self,
@@ -283,7 +334,19 @@ mod sys {
                 }
                 return Err(e);
             }
-            Ok(events[..count as usize].iter().map(|e| e.u64).collect())
+            let mut tokens = Vec::with_capacity(count as usize);
+            for event in &events[..count as usize] {
+                if event.u64 == WAKE_TOKEN {
+                    // A read consumes all notifications up to this point.
+                    // The next module tick processes the published work.
+                    if let Some(signal) = &self.signal {
+                        (&signal.0).read_exact(&mut [0; 8])?;
+                    }
+                } else {
+                    tokens.push(event.u64);
+                }
+            }
+            Ok(tokens)
         }
     }
 }

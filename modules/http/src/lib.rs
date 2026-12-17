@@ -91,14 +91,16 @@ pub struct HttpModule {
     state: Mutex<Option<WorkerState>>,
 }
 
-/// Network services shared by exchanges on one worker. Create after fork,
+/// I/O services shared by exchanges on one worker. Create after fork,
 /// using the same connector and timer service that drive the worker loop.
 pub struct ExchangeContext {
     pub connector: Connector,
     pub resolver: Resolver,
+    forwarded_hosts: Arc<[types::Authority]>,
     upstreams: Arc<reverse_proxy::Pool>,
     checks: Mutex<reverse_proxy::Checks>,
     shared: Option<Arc<reverse_proxy::SharedWorker>>,
+    files: static_files::Files,
 }
 
 impl ExchangeContext {
@@ -106,9 +108,11 @@ impl ExchangeContext {
         Self {
             connector,
             resolver: Resolver::default(),
+            forwarded_hosts: router::forwarded_hosts(config),
             upstreams: reverse_proxy::Pool::new(timers, config),
             checks: Mutex::default(),
             shared: None,
+            files: static_files::Files::new(config),
         }
     }
 }

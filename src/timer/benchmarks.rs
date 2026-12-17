@@ -77,12 +77,9 @@ struct RbService {
 
 impl RbService {
     fn with_origin(origin: Instant) -> Self {
-        let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("timer service IDs exhausted");
         Self {
             inner: Arc::new(RbInner {
-                owner,
+                owner: allocate_owner(&NEXT_OWNER),
                 state: Mutex::new(RbState {
                     origin,
                     observed: 0,

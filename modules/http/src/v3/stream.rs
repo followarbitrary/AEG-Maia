@@ -5,7 +5,7 @@ use super::frame::{self, Error, Event};
 use super::headers;
 use super::{BODY_CHUNK, DATA_PREFIX};
 use crate::admission::Lease;
-use crate::scheduler::rate_deadline;
+use crate::scheduler::{WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
 use crate::{AccessLog, BodyMode, ExchangePoll, Reply, Request, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
@@ -27,9 +27,10 @@ pub(crate) struct Stream {
     complete: bool,
     paused: Option<Instant>,
     writing: Option<Instant>,
+    write_progress: WriteProgress,
     sent: u64,
     source: Option<StreamResponse>,
-    upstream: bool,
+    asynchronous: bool,
     waiting_reader: bool,
     source_bytes: usize,
     timeout: Option<Arc<AtomicBool>>,
@@ -51,9 +52,10 @@ impl Stream {
             complete: false,
             paused: None,
             writing: None,
+            write_progress: WriteProgress::default(),
             sent: 0,
             source: None,
-            upstream: false,
+            asynchronous: false,
             waiting_reader: false,
             source_bytes: 0,
             timeout: None,
@@ -113,32 +115,18 @@ impl Stream {
             }
         }
         if let Some(start) = self.writing {
-            let c = ctx.config;
-            let absolute = start + Duration::from_millis(c.write_timeout_ms);
-            let limit = if tx.finish && tx.data.is_empty() {
-                // Only acknowledgments remain, including for a HEAD response.
-                absolute
-            } else {
-                rate_deadline(
-                    start,
-                    self.sent,
-                    c.min_write_bytes_per_sec,
-                    c.min_write_grace_ms,
-                )
-                .map_or(absolute, |at| absolute.min(at))
-            };
-            if ctx.now >= limit {
-                if self.waiting_reader {
+            if ctx.now >= self.write_deadline(start, tx, ctx.config) {
+                if self.waiting_reader && max_body_read != 0 {
                     if let Some(flag) = &self.timeout {
                         flag.store(true, Ordering::Release);
                     }
                 }
                 self.reset = true;
             } else {
-                ctx.wake_at(limit);
                 if max_body_read != 0 && tx.data.is_empty() && !tx.finish {
                     self.produce(tx, ctx, max_body_read);
                 }
+                ctx.wake_at(self.write_deadline(start, tx, ctx.config));
             }
             if tx.finish || self.reset {
                 self.source = None;
@@ -148,6 +136,24 @@ impl Stream {
         Ok(())
     }
 
+    fn write_deadline(&self, start: Instant, tx: &Output, config: &crate::HttpConfig) -> Instant {
+        if tx.finish && tx.data.is_empty() {
+            // Only acknowledgments remain, including for a HEAD response.
+            return start + Duration::from_millis(config.write_timeout_ms);
+        }
+        self.write_progress
+            .deadline(config, start, self.sent, None)
+            .expect("bounded HTTP/3 response timeout")
+    }
+
+    fn response_wait_ms(&self, config: &crate::HttpConfig) -> u64 {
+        if matches!(&self.mode, Some(BodyMode::Exchange(e)) if e.uses_proxy_timeouts()) {
+            config.effective_proxy_response_timeout_ms()
+        } else {
+            config.idle_timeout_ms.min(config.write_timeout_ms)
+        }
+    }
+
     fn receive(
         &mut self,
         rx: &mut Input<'_>,
@@ -155,12 +161,11 @@ impl Stream {
         ctx: &mut Context<'_>,
     ) -> Result<Option<StreamResponse>, Error> {
         let c = ctx.config;
-        let upstream_wait_ms = c.idle_timeout_ms.min(c.write_timeout_ms);
         let absolute = self.started
             + Duration::from_millis(if self.request.is_none() {
                 c.header_timeout_ms
             } else if self.complete {
-                upstream_wait_ms
+                self.response_wait_ms(c)
             } else {
                 c.body_timeout_ms
             });
@@ -208,7 +213,8 @@ impl Stream {
                         buffered_bytes,
                     } => {
                         self.timeout = exchange.take_body_timeout();
-                        self.upstream = true;
+                        self.write_progress = WriteProgress::for_exchange(exchange.as_ref());
+                        self.asynchronous = true;
                         self.source_bytes = buffered_bytes;
                         return Ok(Some(response));
                     }
@@ -254,7 +260,7 @@ impl Stream {
                     Reply::Pending(exchange) => {
                         self.mode = Some(BodyMode::Exchange(exchange));
                         self.charge().map_err(Error::Http)?;
-                        ctx.wake_at(ctx.now + Duration::from_millis(upstream_wait_ms));
+                        ctx.wake_at(ctx.now + Duration::from_millis(self.response_wait_ms(c)));
                         continue;
                     }
                 }
@@ -451,15 +457,20 @@ impl Stream {
             .map_or(BODY_CHUNK as u64, |n| n - self.sent)
             .min(BODY_CHUNK.min(max_body_read) as u64) as usize;
         self.waiting_reader = false;
-        match source.reader.read(&mut chunk[..max]) {
+        let result = source.reader.read(&mut chunk[..max]);
+        if result.is_ok() {
+            self.write_progress.resume(ctx.now);
+        }
+        match result {
             Ok(0) if source.length.is_none() => tx.finish = true,
             Ok(n) if n > 0 && n <= max => {
                 frame::append_data(&mut tx.data, &chunk[..n]);
                 self.sent += n as u64;
                 tx.finish = source.length == Some(self.sent);
             }
-            Err(e) if self.upstream && e.kind() == io::ErrorKind::WouldBlock => {
-                self.waiting_reader = true
+            Err(e) if self.asynchronous && e.kind() == io::ErrorKind::WouldBlock => {
+                self.write_progress.wait_for_source(ctx.now);
+                self.waiting_reader = true;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => ctx.waker.wake_by_ref(),
             _ => self.reset = true,

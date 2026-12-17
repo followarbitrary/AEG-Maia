@@ -40,6 +40,19 @@ const READY: usize = LEVELS * SLOTS;
 const TICK: Duration = Duration::from_millis(1);
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
+// Only uniqueness matters. The checked CAS keeps exhaustion permanent without
+// relying on try_update, which is newer than the minimum supported Rust.
+fn allocate_owner(next: &AtomicU64) -> u64 {
+    let mut id = next.load(Ordering::Relaxed);
+    loop {
+        let successor = id.checked_add(1).expect("timer service IDs exhausted");
+        match next.compare_exchange_weak(id, successor, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return id,
+            Err(observed) => id = observed,
+        }
+    }
+}
+
 /// Pending-deadline index. Both backends share timer identities and dispatch semantics.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TimerBackend {
@@ -466,12 +479,9 @@ impl TimerService {
     }
 
     fn with_origin_backend(origin: Instant, backend: TimerBackend) -> Self {
-        let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-            .expect("timer service IDs exhausted");
         Self {
             inner: Arc::new(Inner {
-                owner,
+                owner: allocate_owner(&NEXT_OWNER),
                 state: Mutex::new(State {
                     wheel: match backend {
                         TimerBackend::Wheel => TimingWheel::new(origin),

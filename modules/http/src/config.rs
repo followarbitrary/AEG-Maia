@@ -52,6 +52,9 @@ pub struct HttpConfig {
     /// Zero closes each connection after its exchange.
     pub proxy_pool_max_idle: usize,
     pub proxy_pool_idle_timeout_ms: u64,
+    /// Wait for a complete upstream response head, then each body read.
+    /// Defaults to idle_timeout_ms, independently of idle pool expiry.
+    pub proxy_response_timeout_ms: Option<u64>,
     /// Concurrent TCP connections across HTTP listeners and workers of the same master.
     pub max_connections: usize,
     /// Maximum simultaneous HTTP/2 requests on a single connection.
@@ -111,6 +114,7 @@ impl Default for HttpConfig {
             upstreams: BTreeMap::new(),
             proxy_pool_max_idle: 32,
             proxy_pool_idle_timeout_ms: 30_000,
+            proxy_response_timeout_ms: None,
             max_connections: 1024,
             max_concurrent_streams: 64,
             max_frames_per_sec: 262_144,
@@ -241,6 +245,11 @@ impl HttpConfig {
         self.keep_alive_timeout_ms.unwrap_or(self.idle_timeout_ms)
     }
 
+    pub fn effective_proxy_response_timeout_ms(&self) -> u64 {
+        self.proxy_response_timeout_ms
+            .unwrap_or(self.idle_timeout_ms)
+    }
+
     /// Deserialize and validate a module TOML table without performing I/O.
     pub fn parse(value: Option<&toml::Value>) -> Result<Self, String> {
         let config = match value {
@@ -344,6 +353,10 @@ impl HttpConfig {
         }
         for (name, value) in [
             ("idle_timeout_ms", self.idle_timeout_ms),
+            (
+                "proxy_response_timeout_ms",
+                self.effective_proxy_response_timeout_ms(),
+            ),
             (
                 "proxy_pool_idle_timeout_ms",
                 self.proxy_pool_idle_timeout_ms,
@@ -579,6 +592,27 @@ mod tests {
 
     fn parse(text: &str) -> Result<HttpConfig, String> {
         HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
+    }
+
+    #[test]
+    fn proxy_response_timeout_is_bounded_and_independent_of_pool_expiry() {
+        assert_eq!(
+            parse("idle_timeout_ms = 123")
+                .unwrap()
+                .effective_proxy_response_timeout_ms(),
+            123
+        );
+        for ms in [1, 86400000] {
+            let config = parse(&format!(
+                "idle_timeout_ms = 50\nproxy_pool_idle_timeout_ms = 100\nproxy_response_timeout_ms = {ms}"
+            )).unwrap();
+            assert_eq!(config.effective_proxy_response_timeout_ms(), ms);
+            assert_eq!(config.proxy_pool_idle_timeout_ms, 100);
+            assert_eq!(config.idle_timeout_ms, 50);
+        }
+        for ms in [0, 86400001] {
+            assert!(parse(&format!("proxy_response_timeout_ms = {ms}")).is_err());
+        }
     }
 
     #[test]

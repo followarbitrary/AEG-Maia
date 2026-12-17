@@ -556,8 +556,9 @@ fn blocked_writes_and_short_readers_reset_only_the_failed_stream() {
 
 #[derive(Clone, Default)]
 struct Origin {
+    proxy: bool,
     blocked: Arc<AtomicBool>,
-    reject: Arc<AtomicBool>,
+    ready: Arc<AtomicBool>,
     received: Arc<AtomicUsize>,
     timed_out: Arc<AtomicBool>,
 }
@@ -573,6 +574,10 @@ impl Handler for Origin {
 }
 
 impl Exchange for Origin {
+    fn uses_proxy_timeouts(&self) -> bool {
+        self.proxy
+    }
+
     fn chunk(&mut self, data: &[u8]) -> Result<(), u16> {
         assert!(!self.blocked.load(Ordering::Acquire));
         self.received.fetch_add(data.len(), Ordering::Relaxed);
@@ -585,7 +590,13 @@ impl Exchange for Origin {
         _: &Waker,
         complete: bool,
     ) -> Result<ExchangePoll, u16> {
-        if self.reject.load(Ordering::Acquire) {
+        if self.proxy && self.ready.load(Ordering::Acquire) {
+            return Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, vec![], None, self.clone()),
+                buffered_bytes: 0,
+            });
+        }
+        if self.ready.load(Ordering::Acquire) {
             return Ok(ExchangePoll::Ready {
                 response: StreamResponse::new(413, vec![], Some(5), Cursor::new(b"early")),
                 buffered_bytes: 5,
@@ -602,8 +613,52 @@ impl Exchange for Origin {
         self.timed_out.store(true, Ordering::Release);
     }
 
+    fn take_body_timeout(&mut self) -> Option<Arc<AtomicBool>> {
+        Some(self.timed_out.clone())
+    }
+
     fn buffered_bytes(&self) -> usize {
         0
+    }
+}
+
+impl io::Read for Origin {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::WouldBlock.into())
+    }
+}
+
+#[test]
+fn proxy_response_timeout_covers_head_and_idle_body_gaps() {
+    let config = HttpConfig {
+        proxy_response_timeout_ms: Some(100),
+        idle_timeout_ms: 300,
+        min_write_grace_ms: 5,
+        ..Default::default()
+    };
+    let origin = Origin {
+        proxy: true,
+        ..Origin::default()
+    };
+    let mut session = Session::new(config, origin.clone());
+    let mut pending = session.open(&head(b"/", &[]), true);
+    pending.tick(&mut session, 0).unwrap();
+    pending.tick(&mut session, 99).unwrap();
+    assert!(pending.tx.data.is_empty());
+    pending.reply(&mut session, 100, 504);
+
+    origin.ready.store(true, Ordering::Release);
+    for grant in [0, 1] {
+        origin.timed_out.store(false, Ordering::Release);
+        let mut body = session.open(&head(b"/", &[]), true);
+        body.tick(&mut session, 0).unwrap();
+        assert!(!body.drain().is_empty());
+        body.tick(&mut session, 1).unwrap();
+        body.tick(&mut session, 100).unwrap();
+        assert!(!body.stream.reset);
+        body.tick_limited(&mut session, 101, grant).unwrap();
+        assert!(body.stream.reset);
+        assert_eq!(origin.timed_out.load(Ordering::Acquire), grant != 0);
     }
 }
 
@@ -635,7 +690,7 @@ fn upstream_can_reject_after_receive_without_another_client_fragment() {
     assert!(upload.tx.data.is_empty());
 
     // Only the upstream wakes the stream. No client DATA or FIN arrived.
-    origin.reject.store(true, Ordering::Release);
+    origin.ready.store(true, Ordering::Release);
     upload.tick_limited(&mut session, 1, 0).unwrap();
     assert!(upload.stream.sending());
     assert_eq!(

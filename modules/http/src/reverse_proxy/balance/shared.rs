@@ -154,7 +154,7 @@ impl SharedWorker {
         // head or streaming the body. Only reclaim an abandoned attempt after
         // all three bounded phases could have completed.
         let trial_timeout_ms = config.header_timeout_ms.max(config.body_timeout_ms)
-            + config.idle_timeout_ms
+            + config.effective_proxy_response_timeout_ms()
             + config.write_timeout_ms
             + 100;
         Ok(Arc::new(Self {
@@ -399,7 +399,9 @@ mod tests {
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
     #[test]
     fn contended_completions_keep_their_order_and_trial_leases_cover_long_transfers() {
-        let (memory, config) = setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
+        let (memory, mut config) =
+            setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
+        config.proxy_response_timeout_ms = Some(90_000);
         let a = make_group(&memory, &config, 0);
         let b = make_group(&memory, &config, 1);
         let worker = &a.shared.get().unwrap().worker;
@@ -420,7 +422,7 @@ mod tests {
         let due = now + std::time::Duration::from_secs(6);
         let trial = a.select(0, due).unwrap();
         assert!(
-            b.select(0, due + std::time::Duration::from_secs(31))
+            b.select(0, due + std::time::Duration::from_secs(120))
                 .is_none()
         );
         let later = due + std::time::Duration::from_millis(worker.trial_timeout_ms + 10);

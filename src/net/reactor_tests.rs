@@ -71,6 +71,26 @@ fn client_io(client: &mut tls::rustls::ClientConnection, peer: &mut TcpStream) {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
+    let connector = Connector::new();
+    let mut poller = crate::platform::Poller::new().unwrap();
+    poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+    let wake = connector.worker_waker().unwrap();
+    assert!(wake.will_wake(&connector.worker_waker().unwrap()));
+    assert!(poller.wait(0).unwrap().is_empty());
+    std::thread::spawn(move || {
+        wake.wake_by_ref();
+        wake.wake();
+    })
+    .join()
+    .unwrap();
+    assert_eq!(poller.wait(1000).unwrap(), [42]);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert!(poller.wait(0).unwrap().is_empty());
+}
+
+#[test]
 fn tcp_nodelay_changes_only_the_selected_accepted_socket() {
     let (connection, _peer) = pair();
     let (other, _other_peer) = pair();

@@ -1,6 +1,18 @@
 name: CI
 on: [push, pull_request]
 jobs:
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check all packages on the minimum supported Rust version
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml tools/maia-build/Cargo.toml; do
+            cargo +1.85.0 check --locked --manifest-path "$manifest" --all-targets --all-features
+          done
   test:
     strategy:
       matrix:

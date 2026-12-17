@@ -1,30 +1,45 @@
 //! Serve files under an open directory without following links.
 
-use crate::types::{BodyMode, Handler, Header, Reply, Request, Response, StreamResponse};
+mod pool;
+
+use crate::ExchangeContext;
+use crate::types::{
+    BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request, Response, StreamResponse,
+};
+use pool::{Pending, Pool, Slot};
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::task::Waker;
 
 #[cfg(unix)]
 use {
     std::ffi::{CStr, CString, OsStr},
     std::os::fd::{AsRawFd, FromRawFd},
-    std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    std::sync::Arc,
+    std::os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
 };
 
 /// Stream regular files for GET and HEAD using the complete normalized path.
 /// A trailing slash selects index.html. No directory listings, dot-prefixed
-/// components or symlinks are served. Use a dedicated public directory on
-/// local storage since file lookup and reads execute on the worker.
+/// components, symlinks or multiply linked files are served. Use a dedicated
+/// public directory that untrusted users cannot modify. Lookup and reads run
+/// in a bounded file pool shared by all static roots on the worker.
 #[derive(Debug, Clone)]
 pub struct StaticFileHandler {
     #[cfg(unix)]
     root: Arc<File>,
-    headers: Vec<Header>,
+    headers: Arc<[Header]>,
 }
 
 impl Handler for StaticFileHandler {
+    fn on_worker_start(&self, worker: &ExchangeContext) -> Result<(), String> {
+        file_pool(worker).map(|_| ())
+    }
+
     fn begin_body(&self, _request: &Request) -> Result<BodyMode, u16> {
         Ok(BodyMode::Discard)
     }
@@ -42,7 +57,12 @@ impl Handler for StaticFileHandler {
             .into();
         }
         match crate::matcher::normalize_path(request.path()) {
-            Some(path) => self.serve(&path).into(),
+            Some(path) => Reply::Pending(Box::new(Open {
+                handler: self.clone(),
+                path: path.into(),
+                head: request.method == "HEAD",
+                pending: None,
+            })),
             None => Response {
                 status: 400,
                 headers: vec![],
@@ -65,7 +85,7 @@ impl StaticFileHandler {
             .map_err(|error| format!("HTTP static_root {}: {error}", root.display()))?;
         Ok(Self {
             root: Arc::new(file),
-            headers: vec![],
+            headers: Arc::default(),
         })
     }
 
@@ -76,14 +96,11 @@ impl StaticFileHandler {
     }
 
     pub(crate) fn with_headers(mut self, headers: Vec<Header>) -> Self {
-        self.headers = headers;
+        self.headers = headers.into();
         self
     }
 
-    fn serve(&self, normalized_path: &str) -> StreamResponse {
-        let Some((file, length, mime)) = self.lookup(normalized_path) else {
-            return StreamResponse::new(404, vec![], Some(0), std::io::empty());
-        };
+    fn headers(&self, mime: &'static str) -> Vec<Header> {
         let mut headers = Vec::with_capacity(self.headers.len() + 2);
         headers.extend_from_slice(&self.headers);
         for (name, value) in [
@@ -100,16 +117,16 @@ impl StaticFileHandler {
                 });
             }
         }
-        StreamResponse::new(200, headers, Some(length), file.take(length))
+        headers
     }
 
     #[cfg(not(unix))]
-    fn lookup(&self, _path: &str) -> Option<(File, u64, &'static str)> {
+    fn lookup(&self, _path: &str) -> Option<Opened> {
         None
     }
 
     #[cfg(unix)]
-    fn lookup(&self, path: &str) -> Option<(File, u64, &'static str)> {
+    fn lookup(&self, path: &str) -> Option<Opened> {
         let mut parts = path.strip_prefix('/')?.split('/');
         let leaf = parts.next_back()?;
         let leaf = component(if leaf.is_empty() { "index.html" } else { leaf })?;
@@ -120,16 +137,169 @@ impl StaticFileHandler {
         }
         let file = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
         let meta = file.metadata().ok()?;
-        if !meta.is_file() {
+        // Inspect the opened descriptor, not a second path lookup. O_NOFOLLOW
+        // rejects symlinks but hard links are just additional directory entries.
+        if !meta.is_file() || meta.nlink() != 1 {
             return None;
         }
         Some((file, meta.len(), content_type(&leaf)))
     }
 }
 
+const BLOCK: usize = 8192;
+type Opened = (File, u64, &'static str);
+
+pub(super) struct Files {
+    pool: OnceLock<Result<Pool, String>>,
+    block_size: usize,
+}
+
+impl Files {
+    pub(super) fn new(config: &crate::HttpConfig) -> Self {
+        Self {
+            pool: OnceLock::new(),
+            // Leave at least half of even a small budget for transport I/O.
+            block_size: (config.max_buffer_bytes / 2).clamp(1, BLOCK),
+        }
+    }
+}
+
+fn file_pool(worker: &ExchangeContext) -> Result<&Pool, String> {
+    worker
+        .files
+        .pool
+        .get_or_init(|| Pool::start(worker).map_err(|e| format!("HTTP static file pool: {e}")))
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+struct Open {
+    handler: StaticFileHandler,
+    path: Arc<str>,
+    head: bool,
+    pending: Option<Pending<Option<Opened>>>,
+}
+
+impl Exchange for Open {
+    fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+        Err(500) // Static handlers discard the request body before respond.
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.path.len()
+    }
+
+    fn poll(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        _: bool,
+    ) -> Result<ExchangePoll, u16> {
+        let Some(task) = &self.pending else {
+            let slot = file_pool(worker).map_err(|_| 503u16)?.reserve()?;
+            let handler = self.handler.clone();
+            let path = self.path.clone();
+            self.pending = Some(
+                slot.submit(waker, move || handler.lookup(&path))
+                    .map_err(|_| 503u16)?,
+            );
+            return Ok(ExchangePoll::Wait(None));
+        };
+        let Some((slot, opened)) = task.take(waker) else {
+            return Ok(ExchangePoll::Wait(None));
+        };
+        let Some((file, length, mime)) = opened else {
+            return Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(404, vec![], Some(0), io::empty()),
+                buffered_bytes: 0,
+            });
+        };
+        let headers = self.handler.headers(mime);
+        if self.head || length == 0 {
+            return Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, headers, Some(length), io::empty()),
+                buffered_bytes: 0,
+            });
+        }
+        let block_size = length.min(worker.files.block_size as u64) as usize;
+        let reader = FileReader {
+            ready: Some((
+                slot,
+                Block {
+                    file,
+                    bytes: Vec::new(),
+                },
+            )),
+            pending: None,
+            remaining: length,
+            block_size,
+            offset: 0,
+            waker: waker.clone(),
+        };
+        Ok(ExchangePoll::Ready {
+            response: StreamResponse::new(200, headers, Some(length), reader),
+            buffered_bytes: block_size,
+        })
+    }
+}
+
+struct Block {
+    file: File,
+    bytes: Vec<u8>,
+}
+
+struct FileReader {
+    ready: Option<(Slot, Block)>,
+    pending: Option<Pending<io::Result<Block>>>,
+    remaining: u64,
+    block_size: usize,
+    offset: usize,
+    waker: Waker,
+}
+
+impl Read for FileReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || out.is_empty() {
+            return Ok(0);
+        }
+        if let Some(task) = &self.pending {
+            let (slot, block) = task.take(&self.waker).ok_or(io::ErrorKind::WouldBlock)?;
+            self.pending = None;
+            self.ready = Some((slot, block?));
+            self.offset = 0;
+        }
+        let (_, block) = self.ready.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        if self.offset == block.bytes.len() {
+            let (slot, mut block) = self.ready.take().unwrap();
+            let size = self.remaining.min(self.block_size as u64) as usize;
+            self.pending = Some(slot.submit(&self.waker, move || {
+                // Allocate once, after the transport has charged the block.
+                // A file that shrinks must not complete the advertised length.
+                if block.bytes.is_empty() {
+                    block.bytes = vec![0; size];
+                }
+                block.bytes.truncate(size);
+                block
+                    .file
+                    .read_exact(&mut block.bytes)
+                    .map_err(io::Error::other)?;
+                Ok(block)
+            })?);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        // A downstream flow-control window may be smaller than this block.
+        let bytes = &block.bytes[self.offset..];
+        let count = bytes.len().min(out.len());
+        out[..count].copy_from_slice(&bytes[..count]);
+        self.offset += count;
+        self.remaining -= count as u64;
+        Ok(count)
+    }
+}
+
 #[cfg(unix)]
 fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<File> {
-    // A FIFO must never stall the worker before we can check its file type.
+    // A FIFO must never stall the file pool before we can check its file type.
     let mut flags =
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
     if directory_only {
@@ -197,13 +367,18 @@ fn content_type(name: &CStr) -> &'static str {
 #[cfg(all(test, unix))]
 mod tests {
     use super::StaticFileHandler;
-    use crate::types::{BodyMode, Handler, Header, Reply, Request, Version};
+    use crate::types::{
+        BodyMode, ExchangePoll, Handler, Header, Reply, Request, StreamResponse, Version,
+    };
     use std::ffi::CString;
     use std::fs;
-    use std::io::Read;
+    use std::io::{self, Read};
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::task::{Wake, Waker};
+    use std::time::Duration;
 
     struct Fixture(PathBuf);
 
@@ -247,6 +422,199 @@ mod tests {
         }
     }
 
+    struct Signal(mpsc::Sender<()>);
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    struct Worker {
+        ctx: crate::ExchangeContext,
+        signal: Waker,
+        ready: mpsc::Receiver<()>,
+    }
+
+    impl Worker {
+        fn new() -> Self {
+            let (tx, ready) = mpsc::channel();
+            Self {
+                ctx: crate::ExchangeContext::new(
+                    aeg_maia::net::Connector::new(),
+                    aeg_maia::timer::TimerService::new(),
+                    &crate::HttpConfig::default(),
+                ),
+                signal: Arc::new(Signal(tx)).into(),
+                ready,
+            }
+        }
+
+        fn wait(&self) {
+            self.ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+
+        // Hold every file thread until the caller returns, without relying on
+        // disk speed or sleeping to infer which thread did a lookup or read.
+        fn while_stalled(&self, run: impl FnOnce()) {
+            let pool = super::file_pool(&self.ctx).unwrap();
+            let mut held = vec![];
+            for _ in 0..super::pool::THREADS {
+                let (started, ready) = mpsc::channel();
+                let (release, stop) = mpsc::channel::<()>();
+                let task = pool
+                    .reserve()
+                    .unwrap()
+                    .submit(Waker::noop(), move || {
+                        started.send(std::thread::current().id()).unwrap();
+                        let _ = stop.recv();
+                    })
+                    .unwrap();
+                held.push((release, task));
+                let thread = ready.recv_timeout(Duration::from_secs(3)).unwrap();
+                assert_ne!(thread, std::thread::current().id());
+            }
+            run();
+        }
+
+        fn body(&self, response: &mut StreamResponse) -> Vec<u8> {
+            let mut body = Vec::new();
+            let mut block = [0; 1024];
+            loop {
+                match response.reader.read(&mut block) {
+                    Ok(0) => return body,
+                    Ok(n) => body.extend_from_slice(&block[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(),
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+
+        fn serve(&self, handler: &dyn Handler, req: &Request) -> (StreamResponse, usize) {
+            handler.on_worker_start(&self.ctx).unwrap();
+            let Reply::Pending(mut open) = handler.respond(req) else {
+                panic!("file lookup must be deferred to the worker's file pool");
+            };
+            assert!(open.buffered_bytes() > 0);
+            assert!(matches!(
+                open.poll(&self.ctx, &self.signal, true).unwrap(),
+                ExchangePoll::Wait(None)
+            ));
+            self.wait();
+            let ExchangePoll::Ready {
+                response,
+                buffered_bytes,
+            } = open.poll(&self.ctx, &self.signal, true).unwrap()
+            else {
+                panic!("file lookup did not complete after wake");
+            };
+            (response, buffered_bytes)
+        }
+    }
+
+    #[test]
+    fn cancellation_releases_queued_payloads_even_when_the_pool_is_stalled() {
+        let worker = Worker::new();
+        let pool = super::file_pool(&worker.ctx).unwrap();
+        worker.while_stalled(|| {
+            let payload = Arc::new(vec![0u8; super::BLOCK]);
+            let weak = Arc::downgrade(&payload);
+            let task = pool
+                .reserve()
+                .unwrap()
+                .submit(&worker.signal, move || drop(payload))
+                .unwrap();
+            drop(task);
+            assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    fn stalled_file_threads_defer_both_lookup_and_read_without_blocking_the_worker() {
+        let dir = Fixture::new();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let worker = Worker::new();
+        let Reply::Pending(mut open) = handler.respond(&request("GET", "/file")) else {
+            panic!("expected a pending lookup");
+        };
+        let path = dir.root().join("file");
+        worker.while_stalled(|| {
+            assert!(matches!(
+                open.poll(&worker.ctx, &worker.signal, true).unwrap(),
+                ExchangePoll::Wait(None)
+            ));
+            fs::write(&path, b"old").unwrap();
+        });
+        worker.wait();
+        let ExchangePoll::Ready { mut response, .. } =
+            open.poll(&worker.ctx, &worker.signal, true).unwrap()
+        else {
+            panic!("expected successful lookup");
+        };
+        assert_eq!(response.status, 200);
+        worker.while_stalled(|| {
+            assert_eq!(
+                response.reader.read(&mut [0; 3]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            fs::write(&path, b"new").unwrap();
+        });
+        worker.wait();
+        assert_eq!(worker.body(&mut response), b"new");
+    }
+
+    #[test]
+    fn full_pool_rejects_new_lookups_before_headers_and_recovers_on_drop() {
+        let dir = Fixture::new();
+        fs::write(dir.root().join("file"), b"abc").unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let worker = Worker::new();
+        let request = request("GET", "/file");
+        let mut responses = Vec::new();
+        for _ in 0..super::pool::CAPACITY {
+            responses.push(worker.serve(&handler, &request).0);
+        }
+        let Reply::Pending(mut denied) = handler.respond(&request) else {
+            panic!("expected a pending lookup");
+        };
+        assert!(matches!(
+            denied.poll(&worker.ctx, &worker.signal, true),
+            Err(503)
+        ));
+        let mut reader = responses.pop().unwrap().reader;
+        let mut bytes = [0; 3];
+        assert_eq!(
+            reader.read(&mut bytes).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        worker.wait();
+        reader.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"abc");
+        drop(reader);
+        assert_eq!(worker.serve(&handler, &request).0.status, 200);
+    }
+
+    #[test]
+    fn lookup_and_each_file_block_wake_the_worker_and_bound_buffering() {
+        let dir = Fixture::new();
+        let bytes: Vec<_> = (0..131_091).map(|i| (i % 251) as u8).collect();
+        fs::write(dir.root().join("file"), &bytes).unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let worker = Worker::new();
+        let (mut response, charge) = worker.serve(&handler, &request("GET", "/file"));
+        assert_eq!(response.status, 200);
+        assert!((1..=8192).contains(&charge));
+        let mut block = [0; 1024];
+        assert_eq!(
+            response.reader.read(&mut block).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        worker.wait();
+        assert_eq!(worker.body(&mut response), bytes);
+        let (head, charge) = worker.serve(&handler, &request("HEAD", "/file"));
+        assert_eq!(head.length, Some(bytes.len() as u64));
+        assert_eq!(charge, 0);
+    }
+
     #[test]
     fn handler_accepts_get_and_head_with_full_normalized_path() {
         let dir = Fixture::new();
@@ -254,15 +622,14 @@ mod tests {
         fs::write(dir.root().join("assets/page.txt"), b"correct").unwrap();
         fs::write(dir.root().join("page.txt"), b"wrong").unwrap();
         let handler: Box<dyn Handler> = Box::new(StaticFileHandler::open(&dir.root()).unwrap());
+        let worker = Worker::new();
         for method in ["GET", "HEAD"] {
             let request = request(method, "//%61ssets//page.txt?download=yes");
             assert!(matches!(
                 handler.begin_body(&request),
                 Ok(BodyMode::Discard)
             ));
-            let Reply::Stream(response) = handler.respond(&request) else {
-                panic!("file lookup should return a stream");
-            };
+            let (response, _) = worker.serve(&*handler, &request);
             assert_eq!(response.status, 200);
             assert_eq!(response.length, Some(7));
         }
@@ -304,14 +671,11 @@ mod tests {
         let handler = StaticFileHandler::open(&dir.root())
             .unwrap()
             .with_headers(headers.clone());
-        let Reply::Stream(response) = handler.respond(&request("GET", "/page.txt")) else {
-            panic!("expected file");
-        };
+        let worker = Worker::new();
+        let (response, _) = worker.serve(&handler, &request("GET", "/page.txt"));
         assert_eq!(response.status, 200);
         assert_eq!(response.headers, headers);
-        let Reply::Stream(missing) = handler.respond(&request("GET", "/missing")) else {
-            panic!("expected 404");
-        };
+        let (missing, _) = worker.serve(&handler, &request("GET", "/missing"));
         assert_eq!(missing.status, 404);
         assert!(missing.headers.is_empty());
     }
@@ -327,12 +691,13 @@ mod tests {
         fs::write(dir.root().join("data"), b"\x00\xfe").unwrap();
         fs::rename(dir.root(), dir.0.join("old")).unwrap();
         fs::create_dir(dir.root()).unwrap();
+        let worker = Worker::new();
         for (path, mime, expected) in [
             ("/", "text/html; charset=utf-8", b"hello".as_slice()),
             ("/images/%E9%9B%AA%201.PNG", "image/png", bytes.as_slice()),
             ("/data", "application/octet-stream", b"\x00\xfe".as_slice()),
         ] {
-            let mut response = site.serve(path);
+            let (mut response, _) = worker.serve(&site, &request("GET", path));
             assert_eq!(response.status, 200, "{path}");
             assert_eq!(response.length, Some(expected.len() as u64));
             assert!(
@@ -341,9 +706,7 @@ mod tests {
                     .iter()
                     .any(|h| h.name.eq_ignore_ascii_case("content-type") && h.value == mime)
             );
-            let mut body = Vec::new();
-            response.reader.read_to_end(&mut body).unwrap();
-            assert_eq!(body, expected);
+            assert_eq!(worker.body(&mut response), expected);
         }
     }
 
@@ -370,17 +733,19 @@ mod tests {
         fs::create_dir(root.join("docs")).unwrap();
         fs::write(root.join("docs/index.html"), b"hello").unwrap();
         symlink("../secret", root.join("link")).unwrap();
+        fs::hard_link(dir.0.join("secret"), root.join("hardlink")).unwrap();
         symlink("..", root.join("outside")).unwrap();
         symlink("docs/index.html", root.join("index.html")).unwrap();
         let fifo = CString::new(root.join("fifo").as_os_str().as_bytes()).unwrap();
         // SAFETY: fifo is a valid NUL-terminated path in our test directory.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
-        assert_eq!(site.serve("/docs/").status, 200);
+        assert!(site.lookup("/docs/").is_some());
         for path in [
             "/",
             "/docs",
             "/missing",
             "/link",
+            "/hardlink",
             "/outside/secret",
             "/.env",
             "/%2Eenv",
@@ -391,7 +756,7 @@ mod tests {
             "/fifo",
             "/docs%00",
         ] {
-            assert_eq!(site.serve(path).status, 404, "{path}");
+            assert!(site.lookup(path).is_none(), "{path}");
         }
     }
 }

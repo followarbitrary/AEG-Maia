@@ -622,6 +622,31 @@ fn get_head_query_status_headers_and_utf8_body() {
 }
 
 #[test]
+fn reverse_proxy_omits_untrusted_forwarded_host_by_default() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let mut runtime = Runtime::start_configured("proxy-host", "root", &["*"], |text| {
+        text.replace("allowed_hosts = [\"*\"]\n", "")
+            + &format!(
+                "\n[[modules.http.routes]]\npath = '/api'\nproxy_pass = '{}'\n",
+                origin.local_addr().unwrap()
+            )
+    });
+    let mut client = runtime.connect();
+    client.send(concat!(
+        "GET /api HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n",
+        "X-Forwarded-Host: forged\r\nX_Forwarded_Host: forged\r\n\r\n",
+    ));
+    let (mut upstream, headers) = upstream_request(&origin, "GET /api");
+    assert!(!headers.contains_key("x-forwarded-host"), "{headers:?}");
+    assert!(!headers.contains_key("x_forwarded_host"), "{headers:?}");
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    upstream.send("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+    assert_eq!(client.response(false).status, 204);
+    runtime.stop();
+}
+
+#[test]
 fn reverse_proxy_preserves_targets_and_keeps_slow_requests_isolated() {
     let (mut runtime, origin) = reverse_proxy_runtime();
     let mut client = runtime.connect();
@@ -1041,7 +1066,7 @@ fn reverse_proxy_limits_pending_heads_and_cancels_on_timeout() {
             "{}\n[[modules.http.routes]]\npath = '/slow'\nproxy_pass = '{address}'\n",
             text.replace(
                 "idle_timeout_ms = 15000",
-                "idle_timeout_ms = 300\nmax_buffer_bytes = 4096"
+                "idle_timeout_ms = 15000\nproxy_response_timeout_ms = 300\nmax_buffer_bytes = 4096"
             )
         )
     });
@@ -1055,6 +1080,9 @@ fn reverse_proxy_limits_pending_heads_and_cancels_on_timeout() {
                 "HTTP/1.1 200 OK\r\nX-Oversize: {}",
                 "a".repeat(5000)
             ));
+        } else {
+            // The independent head deadline also covers an incomplete response.
+            upstream.send("HTTP/1.1 200 OK\r\n");
         }
         let reply = client.response(false);
         assert_eq!(reply.status, status);
@@ -1068,6 +1096,45 @@ fn reverse_proxy_limits_pending_heads_and_cancels_on_timeout() {
     );
     assert_eq!(refused.status, 502);
     runtime.stop();
+}
+
+#[test]
+fn proxy_response_timeout_allows_long_polling_and_sparse_body_data() {
+    for version in ["v1", "v2"] {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let mut runtime = Runtime::start_configured("proxy-sparse", "root", &["*"], |text| {
+            text.replace("version = \"v1\"", &format!("version = \"{version}\""))
+                .replace(
+                    "idle_timeout_ms = 15000",
+                    "idle_timeout_ms = 300\nproxy_response_timeout_ms = 1500\nmin_write_grace_ms = 100\nmin_write_bytes_per_sec = 8192",
+                )
+                + &format!(
+                    "\n[[modules.http.routes]]\npath = '/events'\nproxy_pass = '{}'\n",
+                    origin.local_addr().unwrap()
+                )
+        });
+        let send = || {
+            let (mut upstream, _) = upstream_request(&origin, "GET /events");
+            // Both pauses exceed the client idle and rate limits.
+            thread::sleep(Duration::from_millis(450));
+            upstream.send("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n");
+            thread::sleep(Duration::from_millis(450));
+            upstream.send("1\r\nb\r\n0\r\n\r\n");
+        };
+        if version == "v1" {
+            let mut client = runtime.connect();
+            client.send("GET /events HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+            send();
+            assert_eq!(client.response(false).body, b"ab");
+        } else {
+            let mut client = runtime.connect_h2();
+            client.request(1, "GET", "edge.test", "/events");
+            send();
+            assert_eq!(client.body(1), b"ab");
+        }
+        runtime.stop();
+    }
 }
 
 #[test]
@@ -1182,10 +1249,13 @@ fn static_files_stream_only_from_the_selected_route_root() {
         fs::write(site.join(path), "must not be served").unwrap();
     }
     std::os::unix::fs::symlink("../../http.toml", site.join("assets/link")).unwrap();
+    fs::write(directory.0.join("private"), b"secret").unwrap();
+    fs::hard_link(directory.0.join("private"), site.join("assets/hardlink")).unwrap();
     let mut runtime = Runtime::start_in(directory, "root", &["*"], |text| {
+        // Even the combined file and output blocks must fit this tight budget.
         let mut text = text.replace(
             "access_log = true",
-            "access_log = true\nmax_buffer_bytes = 32768",
+            "access_log = true\nmax_buffer_bytes = 4096",
         );
         text.push_str(
             r#"
@@ -1234,6 +1304,7 @@ method = "POST"
         ("/assets/private", 403),
         ("/assets/submit", 405),
         ("/assets/link", 404),
+        ("/assets/hardlink", 404),
     ] {
         let response = runtime.exchange(
             &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),

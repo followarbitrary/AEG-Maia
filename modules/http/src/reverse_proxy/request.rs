@@ -3,7 +3,7 @@
 
 use crate::byteclass::{Class, all};
 use crate::types::{
-    Header, MAX_HEADERS, Request, Version, is_token, parse_authority, valid_header_value,
+    Authority, Header, MAX_HEADERS, Request, Version, is_token, parse_authority, valid_header_value,
 };
 use std::io::Write;
 
@@ -97,7 +97,7 @@ pub(super) struct EncodedHead {
 pub(super) struct PreparedHead<'a> {
     request: &'a Request,
     bytes: usize,
-    host: Option<&'a str>,
+    host: Option<(&'a str, Authority)>,
     length: Option<usize>,
     chunked: bool,
     omit: [bool; MAX_HEADERS],
@@ -140,9 +140,10 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
         } else if name.eq_ignore_ascii_case("upgrade") {
             return Err(501);
         } else if name.eq_ignore_ascii_case("host") {
-            if host.replace(value.as_str()).is_some() || parse_authority(value).is_err() {
+            if host.is_some() {
                 return Err(400);
             }
+            host = Some((value.as_str(), parse_authority(value).map_err(|_| 400u16)?));
         } else if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(400);
@@ -183,7 +184,11 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
 }
 
 impl PreparedHead<'_> {
-    pub(super) fn encode(self, authority: &str) -> Result<EncodedHead, u16> {
+    pub(super) fn encode(
+        self,
+        authority: &str,
+        forwarded_hosts: &[Authority],
+    ) -> Result<EncodedHead, u16> {
         let Self {
             request,
             bytes,
@@ -217,7 +222,9 @@ impl PreparedHead<'_> {
             "http"
         };
         write!(output, "X-Forwarded-Proto: {proto}\r\n").expect("write to Vec");
-        if let Some(host) = host {
+        if let Some((host, _)) =
+            host.filter(|(_, parsed)| crate::router::matches_host(forwarded_hosts, parsed))
+        {
             write!(output, "X-Forwarded-Host: {host}\r\n").expect("write to Vec");
         }
         for (Header { name, value }, skip) in request.headers.iter().zip(omit) {
@@ -261,7 +268,10 @@ mod tests {
     fn head(request: &Request) -> Result<String, u16> {
         let address = "[2001:db8::a]:8080";
         prepare(request, false)?
-            .encode(address)
+            .encode(
+                address,
+                &[super::parse_authority("public.test:80").unwrap()],
+            )
             .map(|head| String::from_utf8(head.bytes).unwrap())
     }
 
@@ -331,7 +341,7 @@ mod tests {
         let encode = |request: &Request, streaming| {
             prepare(request, streaming)
                 .unwrap()
-                .encode("example.test")
+                .encode("example.test", &[])
                 .unwrap()
         };
         for version in [Version::Http2, Version::Http3] {

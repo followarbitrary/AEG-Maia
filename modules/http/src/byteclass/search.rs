@@ -41,20 +41,24 @@ fn scalar(bytes: &[u8], needle: u8) -> Option<usize> {
 unsafe fn sse2(bytes: &[u8], needle: u8) -> Option<usize> {
     use std::arch::x86_64::*;
 
-    let wanted = _mm_set1_epi8(needle as i8);
     let mut offset = 0;
-    while bytes.len() - offset >= 16 {
-        // SAFETY: offset starts at zero and advances only by complete vectors.
-        // The loop proves [offset, offset + 16) is in this initialized slice;
-        // loadu permits unaligned pointers and reads exactly these 16 bytes.
-        let input = unsafe { _mm_loadu_si128(bytes.as_ptr().add(offset).cast()) };
-        let matches = _mm_movemask_epi8(_mm_cmpeq_epi8(input, wanted)) as u32;
-        if matches != 0 {
-            // movemask bit zero represents the first byte, independently of
-            // alignment; trailing_zeros therefore selects the first match.
-            return Some(offset + matches.trailing_zeros() as usize);
+    // SAFETY: the caller ensures SSE2 support. Rust 1.85 requires an
+    // explicit unsafe block for the vector operations as well as the loads.
+    unsafe {
+        let wanted = _mm_set1_epi8(needle as i8);
+        while bytes.len() - offset >= 16 {
+            // Offset starts at zero and advances only by complete vectors.
+            // The loop proves [offset, offset + 16) is in this initialized slice;
+            // loadu permits unaligned pointers and reads exactly these 16 bytes.
+            let input = _mm_loadu_si128(bytes.as_ptr().add(offset).cast());
+            let matches = _mm_movemask_epi8(_mm_cmpeq_epi8(input, wanted)) as u32;
+            if matches != 0 {
+                // movemask bit zero represents the first byte, independently of
+                // alignment; trailing_zeros therefore selects the first match.
+                return Some(offset + matches.trailing_zeros() as usize);
+            }
+            offset += 16;
         }
-        offset += 16;
     }
     scalar(&bytes[offset..], needle).map(|lane| offset + lane)
 }
@@ -64,20 +68,24 @@ unsafe fn sse2(bytes: &[u8], needle: u8) -> Option<usize> {
 unsafe fn avx2(bytes: &[u8], needle: u8) -> Option<usize> {
     use std::arch::x86_64::*;
 
-    let wanted = _mm256_set1_epi8(needle as i8);
     let mut offset = 0;
-    while bytes.len() - offset >= 32 {
-        // SAFETY: offset starts at zero and advances only by complete vectors.
-        // The loop proves [offset, offset + 32) is in this initialized slice;
-        // loadu permits unaligned pointers and reads exactly these 32 bytes.
-        let input = unsafe { _mm256_loadu_si256(bytes.as_ptr().add(offset).cast()) };
-        let matches = _mm256_movemask_epi8(_mm256_cmpeq_epi8(input, wanted)) as u32;
-        if matches != 0 {
-            // Lane zero maps to bit zero; include bit 31 as unsigned so that
-            // a match in the last lane also gives its exact first position.
-            return Some(offset + matches.trailing_zeros() as usize);
+    // SAFETY: the caller ensures AVX2 support. Rust 1.85 requires an
+    // explicit unsafe block for the vector operations as well as the loads.
+    unsafe {
+        let wanted = _mm256_set1_epi8(needle as i8);
+        while bytes.len() - offset >= 32 {
+            // Offset starts at zero and advances only by complete vectors.
+            // The loop proves [offset, offset + 32) is in this initialized slice;
+            // loadu permits unaligned pointers and reads exactly these 32 bytes.
+            let input = _mm256_loadu_si256(bytes.as_ptr().add(offset).cast());
+            let matches = _mm256_movemask_epi8(_mm256_cmpeq_epi8(input, wanted)) as u32;
+            if matches != 0 {
+                // Lane zero maps to bit zero; include bit 31 as unsigned so that
+                // a match in the last lane also gives its exact first position.
+                return Some(offset + matches.trailing_zeros() as usize);
+            }
+            offset += 32;
         }
-        offset += 32;
     }
     // SAFETY: SSE2 is guaranteed on x86_64. offset <= bytes.len(), and only
     // the unscanned suffix is passed; the helper bounds-checks its own loads.
@@ -90,25 +98,28 @@ unsafe fn neon(bytes: &[u8], needle: u8) -> Option<usize> {
     use std::arch::aarch64::*;
 
     const INDICES: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-    // SAFETY: INDICES contains exactly 16 initialized bytes, and vld1q_u8
-    // permits an unaligned pointer. The caller establishes NEON support.
-    let indices = unsafe { vld1q_u8(INDICES.as_ptr()) };
-    let absent = vdupq_n_u8(255);
-    let wanted = vdupq_n_u8(needle);
     let mut offset = 0;
-    while bytes.len() - offset >= 16 {
-        // SAFETY: offset starts at zero and advances only by complete vectors.
-        // The loop proves [offset, offset + 16) is in this initialized slice;
-        // vld1q_u8 permits unaligned pointers and reads exactly these 16 bytes.
-        let input = unsafe { vld1q_u8(bytes.as_ptr().add(offset)) };
-        let matches = vceqq_u8(input, wanted);
-        if vmaxvq_u8(matches) != 0 {
-            // Matching lanes retain their byte indices; all others become 255.
-            // The minimum is the first matching lane, without re-scanning it.
-            let lane = vminvq_u8(vbslq_u8(matches, indices, absent));
-            return Some(offset + usize::from(lane));
+    // SAFETY: the caller ensures NEON support. Rust 1.85 requires an
+    // explicit unsafe block for the vector operations as well as the loads.
+    // INDICES contains 16 initialized bytes and vld1q_u8 allows unaligned loads.
+    unsafe {
+        let indices = vld1q_u8(INDICES.as_ptr());
+        let absent = vdupq_n_u8(255);
+        let wanted = vdupq_n_u8(needle);
+        while bytes.len() - offset >= 16 {
+            // Offset starts at zero and advances only by complete vectors.
+            // The loop proves [offset, offset + 16) is in this initialized slice;
+            // vld1q_u8 permits unaligned pointers and reads exactly these 16 bytes.
+            let input = vld1q_u8(bytes.as_ptr().add(offset));
+            let matches = vceqq_u8(input, wanted);
+            if vmaxvq_u8(matches) != 0 {
+                // Matching lanes retain their byte indices; all others become 255.
+                // The minimum is the first matching lane, without re-scanning it.
+                let lane = vminvq_u8(vbslq_u8(matches, indices, absent));
+                return Some(offset + usize::from(lane));
+            }
+            offset += 16;
         }
-        offset += 16;
     }
     scalar(&bytes[offset..], needle).map(|lane| offset + lane)
 }

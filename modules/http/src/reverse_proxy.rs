@@ -29,8 +29,8 @@ use pool::Socket;
 use response::Decoder;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
@@ -139,10 +139,13 @@ struct Origin {
 
 /// One worker's HTTP/1.1 upstreams. Clones share scheduling and health.
 /// TLS roots are loaded at construction. DNS and I/O run on the worker.
+/// Only a restrictive worker Host policy bound by `on_worker_start` enables
+/// forwarding matching authorities in X-Forwarded-Host.
 #[derive(Debug, Clone)]
 pub struct ReverseProxyHandler {
     group: Arc<Group>,
     region: Option<shared::Key>,
+    forwarded_hosts: OnceLock<Arc<[crate::types::Authority]>>,
 }
 
 fn route_nodes(route: &crate::RouteConfig) -> Result<std::borrow::Cow<'_, [ProxyBackend]>, String> {
@@ -209,6 +212,7 @@ impl ReverseProxyHandler {
         };
         Self {
             region: None,
+            forwarded_hosts: OnceLock::new(),
             group: Group::new(vec![origin], None),
         }
     }
@@ -276,6 +280,7 @@ impl ReverseProxyHandler {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             region: None,
+            forwarded_hosts: OnceLock::new(),
             group: Group::new(nodes, health),
         })
     }
@@ -291,7 +296,8 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
-        let head = prepared.encode(&origin.key.authority)?;
+        let hosts = self.forwarded_hosts.get().map_or(&[][..], Arc::as_ref);
+        let head = prepared.encode(&origin.key.authority, hosts)?;
         // Connection-bound authentication must not pass an identity to the
         // next client or inherit an existing upstream authentication context.
         let private = request.headers.iter().any(|header| {
@@ -337,6 +343,12 @@ impl ReverseProxyHandler {
 
 impl Handler for ReverseProxyHandler {
     fn on_worker_start(&self, worker: &ExchangeContext) -> Result<(), String> {
+        let hosts = self
+            .forwarded_hosts
+            .get_or_init(|| worker.forwarded_hosts.clone());
+        if hosts != &worker.forwarded_hosts {
+            return Err("cannot share a reverse proxy across different Host policies".into());
+        }
         if let (Some(shared), Some(name)) = (&worker.shared, &self.region) {
             self.group.bind(shared, name)?;
         }
@@ -409,6 +421,10 @@ fn gateway_error(error: io::Error) -> u16 {
 }
 
 impl Exchange for Relay {
+    fn uses_proxy_timeouts(&self) -> bool {
+        true
+    }
+
     fn buffered_bytes(&self) -> usize {
         self.output.capacity() + self.decoder.buffered_bytes()
     }
@@ -712,6 +728,51 @@ mod tests {
     use crate::Version;
     use crate::v1::parser::{ParseLimits, parse_request};
     use std::net::TcpListener;
+
+    #[test]
+    fn forwarded_host_requires_a_restrictive_worker_policy_and_a_matching_authority() {
+        let request = parse_request(
+            b"POST / HTTP/1.1\r\nHost: Public.test:8080\r\nX-Forwarded-Host: forged\r\nx_forwarded_host: forged\r\n\r\n",
+            ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request;
+        // A custom handler can delegate a different request to the proxy,
+        // so recheck the actual authority even after the router's admission.
+        for (hosts, expected) in [
+            (None, false),
+            (Some(vec!["*"]), false),
+            (Some(vec!["public.test", "*"]), false),
+            (Some(vec!["other.test"]), false),
+            (Some(vec!["public.test:8081"]), false),
+            (Some(vec!["public.test"]), true),
+            (Some(vec!["PUBLIC.test:8080"]), true),
+        ] {
+            let handler = ReverseProxyHandler::from_authority("origin.test:80").unwrap();
+            if let Some(hosts) = hosts {
+                let worker = ExchangeContext::new(
+                    aeg_maia::net::Connector::new(),
+                    aeg_maia::timer::TimerService::new(),
+                    &crate::HttpConfig {
+                        allowed_hosts: hosts.into_iter().map(String::from).collect(),
+                        ..Default::default()
+                    },
+                );
+                handler.on_worker_start(&worker).unwrap();
+            }
+            for streaming in [false, true] {
+                let relay = handler.start(&request, streaming).unwrap();
+                let wire = std::str::from_utf8(&relay.output).unwrap();
+                assert!(wire.contains("\r\nHost: origin.test:80\r\n"));
+                assert!(!wire.contains("forged"));
+                assert_eq!(wire.contains("Public.test:8080"), expected, "{wire}");
+            }
+        }
+    }
 
     #[test]
     fn scheme_defaults_and_verification_identity_determine_reuse() {

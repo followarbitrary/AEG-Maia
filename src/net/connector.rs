@@ -176,6 +176,17 @@ impl Connector {
         self.reactor.lock().unwrap_or_else(|p| p.into_inner()).fd()
     }
 
+    /// Notify the Linux worker loop after posting background work to a module's
+    /// own ready queue. All handles share one lazily registered eventfd. Waking
+    /// is nonblocking and does not itself schedule any module or connection.
+    #[cfg(target_os = "linux")]
+    pub fn worker_waker(&self) -> io::Result<std::task::Waker> {
+        self.reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .worker_waker()
+    }
+
     /// Initiate one numeric-address connection without waiting for the peer.
     pub fn connect(&self, request: ConnectRequest) -> io::Result<Connecting> {
         let deadline = Instant::now()

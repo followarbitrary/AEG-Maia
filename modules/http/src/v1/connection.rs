@@ -7,7 +7,7 @@ use super::response::{encode_response, encode_response_with_framing, encode_stre
 use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
-use crate::scheduler::{TickResult, rate_deadline};
+use crate::scheduler::{TickResult, WriteProgress, rate_deadline};
 use crate::types::{
     AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request,
     Response, Version,
@@ -205,6 +205,7 @@ struct State {
     // Plaintext consumed by Write, including any data still queued in rustls.
     written: usize,
     write_started: Option<Instant>,
+    write_progress: WriteProgress,
     transport_sent: u64,
     close_after_write: bool,
     eof: bool,
@@ -240,6 +241,7 @@ impl State {
             output: Vec::new(),
             written: 0,
             write_started: None,
+            write_progress: WriteProgress::default(),
             transport_sent: 0,
             close_after_write: false,
             eof: false,
@@ -293,20 +295,22 @@ impl State {
         absolute.into_iter().chain(rate).min()
     }
 
-    fn write_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        let start = self.write_started?;
-        let absolute = start.checked_add(Duration::from_millis(config.write_timeout_ms));
-        let rate = rate_deadline(
-            start,
-            self.transport_sent,
-            config.min_write_bytes_per_sec,
-            config.min_write_grace_ms,
-        );
-        absolute.into_iter().chain(rate).min()
-    }
-
-    fn idle_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        let idle = if !self.closed
+    fn io_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        if let Some(start) = self.write_started {
+            return self.write_progress.deadline(
+                config,
+                start,
+                self.transport_sent,
+                Some(self.last_activity),
+            );
+        }
+        let idle = if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.exchange.uses_proxy_timeouts())
+        {
+            config.effective_proxy_response_timeout_ms()
+        } else if !self.closed
             && self.output.is_empty()
             && self.pending.is_none()
             && self.requests_handled > 0
@@ -320,11 +324,10 @@ impl State {
     }
 
     fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        self.idle_deadline(config)
+        self.io_deadline(config)
             .into_iter()
             .chain(self.drain_deadline)
             .chain(self.wake_at)
-            .chain(self.write_deadline(config))
             .chain(
                 if !self.closed && (self.output.is_empty() || self.interim) {
                     self.read_deadline(config)
@@ -446,7 +449,7 @@ impl State {
                 }
                 return false;
             }
-        } else if !was_waiting && self.idle_deadline(config).is_some_and(|end| now >= end) {
+        } else if !was_waiting && self.io_deadline(config).is_some_and(|end| now >= end) {
             if self.request_started.is_none()
                 || !self.queue_error(408, config.access_log, next_id, logs)
             {
@@ -489,6 +492,9 @@ impl State {
                         attempts_left -= 1;
                         match body.read_next(&mut scratch, &mut self.output) {
                             Ok(block) => {
+                                if self.write_progress.resume(now) {
+                                    self.last_activity = now;
+                                }
                                 if !matches!(block, Block::More) {
                                     self.response_body = None;
                                 }
@@ -520,6 +526,7 @@ impl State {
                                         Err(_) => return false,
                                     }
                                 }
+                                self.write_progress.wait_for_source(now);
                                 self.waiting = true;
                                 return true;
                             }
@@ -556,6 +563,7 @@ impl State {
                         return false;
                     }
                     self.write_started = None;
+                    self.write_progress = WriteProgress::default();
                     self.transport_sent = 0;
                     continue;
                 }
@@ -678,6 +686,9 @@ impl State {
                         !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
                     if let Reply::Pending(exchange) = reply {
                         self.request_started = None;
+                        // The completed request gets one head deadline, including
+                        // any remaining setup. Partial upstream heads never renew it.
+                        self.last_activity = now;
                         self.pending = Some(Box::new(Pending { request, exchange }));
                         continue;
                     }
@@ -734,7 +745,7 @@ impl State {
                     // No additional client read is allowed until Receive.
                     if self.pending.is_some() || self.parser.exchange().is_some() {
                         let expired =
-                            was_waiting && self.idle_deadline(config).is_some_and(|end| now >= end);
+                            was_waiting && self.io_deadline(config).is_some_and(|end| now >= end);
                         match self.advance_exchange(config, now, expired, buffer_limit, logs) {
                             Step::Receive => {}
                             Step::Wait => return true,
@@ -868,15 +879,16 @@ impl State {
                 response,
                 buffered_bytes,
             }) => {
-                let timeout = match &mut self.pending {
-                    Some(pending) => pending.exchange.take_body_timeout(),
-                    None => self.parser.exchange().and_then(Exchange::take_body_timeout),
+                let exchange = match &mut self.pending {
+                    Some(pending) => pending.exchange.as_mut(),
+                    None => self.parser.exchange().expect("polled upload exchange"),
                 };
+                self.write_progress = WriteProgress::for_exchange(exchange);
                 (
                     Ok(Reply::Stream(response)),
                     Some(AsyncSource {
                         buffered_bytes,
-                        timeout,
+                        timeout: exchange.take_body_timeout(),
                     }),
                 )
             }

@@ -51,6 +51,21 @@ struct RequestPolicy {
     allowed_hosts: Vec<Authority>,
 }
 
+// A wildcard authorizes routing, but cannot vouch for a client-supplied
+// authority. Fail closed for unvalidated configurations from custom callers.
+pub(crate) fn forwarded_hosts(config: &HttpConfig) -> Arc<[Authority]> {
+    match RequestPolicy::new(config) {
+        Ok(policy) if !policy.any_host => policy.allowed_hosts.into(),
+        _ => Arc::default(),
+    }
+}
+
+pub(crate) fn matches_host(allowed_hosts: &[Authority], host: &Authority) -> bool {
+    allowed_hosts.iter().any(|allowed| {
+        allowed.host == host.host && (allowed.port.is_none() || allowed.port == host.port)
+    })
+}
+
 impl RequestPolicy {
     fn new(config: &HttpConfig) -> Result<Self, String> {
         let any_host = config.allowed_hosts.iter().any(|host| host == "*");
@@ -70,12 +85,7 @@ impl RequestPolicy {
         match request.host() {
             Some(raw_host) => {
                 let host = parse_authority(raw_host).map_err(|_| 400u16)?;
-                if !self.any_host
-                    && !self.allowed_hosts.iter().any(|allowed| {
-                        allowed.host == host.host
-                            && (allowed.port.is_none() || allowed.port == host.port)
-                    })
-                {
+                if !self.any_host && !matches_host(&self.allowed_hosts, &host) {
                     return Err(403);
                 }
             }

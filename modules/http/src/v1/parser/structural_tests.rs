@@ -44,7 +44,7 @@ fn missing_colon_and_folding_remain_errors_with_long_lines() {
     }
 }
 
-fn reference_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
+fn reference_request_line(line: &str) -> Result<(&str, RequestTarget<'_>, Version), ParseError> {
     let mut parts = line.split(' ');
     let method = parts.next().unwrap_or_default();
     let uri = parts.next().unwrap_or_default();
@@ -63,7 +63,14 @@ fn reference_request_line(line: &str) -> Result<(&str, &str, Version), ParseErro
         }
         _ => return Err(error(400, "Invalid request line")),
     };
-    Ok((method, uri, version))
+    Ok((
+        method,
+        RequestTarget {
+            authority: None,
+            path_query: uri,
+        },
+        version,
+    ))
 }
 
 #[test]

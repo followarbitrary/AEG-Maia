@@ -1,12 +1,12 @@
-//! Portable, bounded version-3 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-4 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is magic[4], version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 3 adds a timer backend byte (0=wheel, 1=rbtree)
-//! after logging and before modules in Init's configuration snapshot. Like version 2,
-//! it requires zero fd_count/flags/reserved, including metadata-only AddPeer. Versions
-//! 1 (AddPeer required a descriptor) and 2 (no timer backend) are incompatible and
-//! rejected, not negotiated. Header size and other payload layouts are unchanged.
+//! flags:u16, reserved:u32. Version 4 adds generation_shared_bytes (u64) after
+//! shared_bytes in Init's configuration snapshot. It retains the v3 timer backend
+//! byte before modules and requires zero fd_count/flags/reserved, including
+//! metadata-only AddPeer. Earlier versions are rejected. Header size and other
+//! payload layouts are unchanged.
 //! Message kinds 1..=9 follow `ControlMessage`
 //! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 3;
+pub const FRAME_VERSION: u16 = 4;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -394,6 +394,7 @@ impl Encoder {
         self.usize(config.memory.pool_max_cached_bytes)?;
         self.u64(config.memory.pool_idle_ms)?;
         self.usize(config.memory.shared_bytes)?;
+        self.usize(config.memory.generation_shared_bytes)?;
         self.path(&config.logging.directory)?;
         self.string(&config.logging.format)?;
         let outputs = &config.logging.outputs;
@@ -650,6 +651,7 @@ impl<'a> Decoder<'a> {
             pool_max_cached_bytes: self.usize()?,
             pool_idle_ms: self.u64()?,
             shared_bytes: self.usize()?,
+            generation_shared_bytes: self.usize()?,
         };
         let logging = LogConfig {
             directory: self.path()?,
@@ -796,6 +798,7 @@ mod tests {
             pool_max_cached_bytes: 1025,
             pool_idle_ms: 2001,
             shared_bytes: 16384,
+            generation_shared_bytes: 49152,
         };
         c.timer.backend = TimerBackend::RbTree;
         c.logging.directory = PathBuf::from("custom/logs");
@@ -863,6 +866,10 @@ mod tests {
             assert_eq!(decoded.config.logging.directory, config.logging.directory);
             assert_eq!(decoded.config.timer.backend, config.timer.backend);
             assert_eq!(
+                decoded.config.memory.generation_shared_bytes,
+                config.memory.generation_shared_bytes
+            );
+            assert_eq!(
                 decoded.config.logging.outputs.warn,
                 config.logging.outputs.warn
             );
@@ -876,7 +883,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 3, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -890,7 +897,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 3, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 4, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1020,7 +1027,7 @@ mod tests {
                 incarnation: 1,
             }),
         ] {
-            for version in [0, 1, 2, FRAME_VERSION + 1, u16::MAX] {
+            for version in [0, 1, 2, 3, FRAME_VERSION + 1, u16::MAX] {
                 let mut bytes = message.encode().unwrap();
                 bytes[4..6].copy_from_slice(&version.to_le_bytes());
                 assert_eq!(

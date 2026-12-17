@@ -111,12 +111,17 @@ pub(super) enum Exit {
     StartFailed(FailureFrame),
 }
 
+pub(super) struct SharedMappings {
+    pub(super) persistent: Arc<SharedMemory>,
+    pub(super) generation: Option<SharedMemory>,
+}
+
 pub(super) fn run(
     channel: &Channel,
     inherited_peers: Vec<PeerInfo>,
     peer_inbox: PeerInbox,
     listeners: Vec<(ListenerBinding, TcpListener)>,
-    shared: Arc<SharedMemory>,
+    mappings: SharedMappings,
     registry: &Registry,
     logger: Logger,
 ) -> Result<Exit> {
@@ -168,7 +173,8 @@ pub(super) fn run(
         // Construct a fresh queue after fork; no master timer state is inherited.
         timers: crate::timer::TimerService::with_backend(timer_backend),
         pool,
-        shared,
+        shared: mappings.persistent,
+        generation_shared: mappings.generation.map(Arc::new),
         // Worker-local outbound connections are created only after fork.
         connector: Connector::new(),
         accepting: AtomicBool::new(false),

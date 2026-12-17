@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Longest accepted finite timeout (24 hours), in milliseconds.
 pub const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
-/// Shared mappings smaller than one page are not useful to the runtime.
+/// Minimum configured size for the persistent shared mapping.
 pub const MIN_SHARED_BYTES: usize = 4 * 1_024;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -104,6 +104,9 @@ pub struct MemoryConfig {
     pub pool_max_cached_bytes: usize,
     pub pool_idle_ms: u64,
     pub shared_bytes: usize,
+    /// Separate limit per worker generation, including synchronization overhead.
+    /// An empty generation plan allocates nothing. Zero prohibits nonempty plans.
+    pub generation_shared_bytes: usize,
 }
 
 impl Default for MemoryConfig {
@@ -112,6 +115,7 @@ impl Default for MemoryConfig {
             pool_max_cached_bytes: 8 * 1_024 * 1_024,
             pool_idle_ms: 30_000,
             shared_bytes: 1_024 * 1_024,
+            generation_shared_bytes: 1_024 * 1_024,
         }
     }
 }
@@ -250,6 +254,9 @@ impl Config {
             return Err(format!(
                 "memory.shared_bytes must be between {MIN_SHARED_BYTES} and isize::MAX"
             ));
+        }
+        if self.memory.generation_shared_bytes > isize::MAX as usize {
+            return Err("memory.generation_shared_bytes must be between 0 and isize::MAX".into());
         }
         Ok(())
     }
@@ -392,6 +399,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.memory.pool_max_cached_bytes, 8 * 1_024 * 1_024);
         assert_eq!(config.memory.pool_idle_ms, 30_000);
         assert_eq!(config.memory.shared_bytes, 1_024 * 1_024);
+        assert_eq!(config.memory.generation_shared_bytes, 1_024 * 1_024);
         assert!(config.modules.is_empty());
     }
 
@@ -524,6 +532,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
             |c| c.memory.pool_idle_ms = u64::MAX,
             |c| c.memory.shared_bytes = MIN_SHARED_BYTES - 1,
             |c| c.memory.shared_bytes = usize::MAX,
+            |c| c.memory.generation_shared_bytes = usize::MAX,
         ];
         for (index, change) in cases.iter().enumerate() {
             let mut config = Config::default();
@@ -542,6 +551,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         config.process.restart.backoff_ms = 0;
         config.process.restart.max_backoff_ms = 0;
         config.memory.shared_bytes = MIN_SHARED_BYTES;
+        config.memory.generation_shared_bytes = 0;
         config.process.listen = vec!["[::1]:8080".into()];
         config.validate().unwrap();
     }

@@ -1,4 +1,4 @@
-//! Protocol-neutral, bounded nonblocking server-side TLS.
+//! Protocol-neutral, bounded nonblocking TLS for accepted and outbound connections.
 //! No sockets, threads, or process-global crypto provider are created.
 
 pub use rustls;
@@ -6,7 +6,7 @@ pub mod hello;
 pub mod session;
 pub use session::{SessionPolicy, configure_sessions};
 
-use rustls::ServerConnection;
+use rustls::pki_types::ServerName;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -90,7 +90,7 @@ fn read_pem(path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Server-side TLS over a caller-supplied **nonblocking** transport.
+/// TLS over a caller-supplied **nonblocking** transport.
 ///
 /// `poll_io` is the only network driver. Each call
 /// performs at most 16 rounds and reads/writes at most 64 KiB per direction.
@@ -100,7 +100,7 @@ fn read_pem(path: &str) -> Result<Vec<u8>, String> {
 /// There is deliberately no public raw-transport accessor or socket-specific API.
 pub struct TlsStream<S: Read + Write> {
     io: S,
-    connection: ServerConnection,
+    connection: rustls::Connection,
     started: Instant,
     timeout: Duration,
     transport_eof: bool,
@@ -109,19 +109,53 @@ pub struct TlsStream<S: Read + Write> {
     bytes_read: u64,
     bytes_written: u64,
     failure: Option<(io::ErrorKind, String)>,
-    capture: hello::ClientHelloCapture,
+    incoming: Incoming,
 }
 
 impl<S: Read + Write> TlsStream<S> {
+    /// Create an inbound server stream and capture its first ClientHello.
     pub fn new(io: S, config: Arc<rustls::ServerConfig>, timeout: Duration) -> io::Result<Self> {
+        let connection = rustls::ServerConnection::new(config)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Self::with_engine(
+            io,
+            rustls::Connection::Server(connection),
+            Incoming::Server(hello::ClientHelloCapture::new()),
+            timeout,
+        )
+    }
+
+    pub(super) fn new_client(
+        io: S,
+        config: Arc<rustls::ClientConfig>,
+        server_name: ServerName<'static>,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let connection = rustls::ClientConnection::new(config, server_name.clone())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        Self::with_engine(
+            io,
+            rustls::Connection::Client(connection),
+            Incoming::Client {
+                server_name,
+                records: RecordBoundary::default(),
+            },
+            timeout,
+        )
+    }
+
+    fn with_engine(
+        io: S,
+        mut connection: rustls::Connection,
+        incoming: Incoming,
+        timeout: Duration,
+    ) -> io::Result<Self> {
         if timeout.is_zero() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "TLS handshake timeout must be positive",
             ));
         }
-        let mut connection = ServerConnection::new(config)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         connection.set_buffer_limit(Some(BUFFER_LIMIT));
         Ok(Self {
             io,
@@ -134,7 +168,7 @@ impl<S: Read + Write> TlsStream<S> {
             bytes_read: 0,
             bytes_written: 0,
             failure: None,
-            capture: hello::ClientHelloCapture::new(),
+            incoming,
         })
     }
 
@@ -169,6 +203,19 @@ impl<S: Read + Write> TlsStream<S> {
             .is_ok_and(|chunk| !chunk.is_empty())
     }
 
+    /// A completed control record (such as a session ticket) need not prevent
+    /// reuse. A partial inbound record may still contain application data.
+    pub(super) fn idle_client(&mut self) -> bool {
+        matches!(&self.incoming, Incoming::Client { records, .. } if records.is_aligned())
+            && self.failure.is_none()
+            && !self.is_handshaking()
+            && !self.local_closed
+            && !self.peer_closed
+            && !self.transport_eof
+            && !self.connection.wants_write()
+            && !self.has_plaintext()
+    }
+
     /// Check the sticky error and handshake deadline without any transport I/O.
     pub fn check_timeout(&mut self) -> io::Result<()> {
         if let Some((kind, message)) = &self.failure {
@@ -200,9 +247,20 @@ impl<S: Read + Write> TlsStream<S> {
         self.connection.alpn_protocol()
     }
 
-    /// The DNS name parsed and validated by rustls, not raw ClientHello bytes.
+    /// Incoming SNI for servers or the configured DNS identity for clients.
+    /// IP address identities have no DNS name.
     pub fn server_name(&self) -> Option<&str> {
-        self.connection.server_name()
+        match (&self.connection, &self.incoming) {
+            (rustls::Connection::Server(server), _) => server.server_name(),
+            (
+                _,
+                Incoming::Client {
+                    server_name: ServerName::DnsName(name),
+                    ..
+                },
+            ) => Some(name.as_ref()),
+            _ => None,
+        }
     }
 
     pub fn protocol_version(&self) -> Option<u16> {
@@ -223,11 +281,17 @@ impl<S: Read + Write> TlsStream<S> {
     /// Available even if rustls subsequently rejects the handshake. The capture
     /// freezes after that first hello; a HelloRetryRequest second hello is ignored.
     pub fn client_hello(&self) -> Option<&hello::ClientHello> {
-        self.capture.client_hello()
+        match &self.incoming {
+            Incoming::Server(capture) => capture.client_hello(),
+            Incoming::Client { .. } => None,
+        }
     }
 
     pub(super) fn shared_client_hello(&self) -> Option<Arc<hello::ClientHello>> {
-        self.capture.shared_client_hello()
+        match &self.incoming {
+            Incoming::Server(capture) => capture.shared_client_hello(),
+            Incoming::Client { .. } => None,
+        }
     }
 
     // Only the core reactor may inspect its owned transport (e.g. descriptor).
@@ -281,7 +345,7 @@ impl<S: Read + Write> TlsStream<S> {
             {
                 let mut reader = ObservedReader {
                     io: &mut self.io,
-                    capture: &mut self.capture,
+                    incoming: &mut self.incoming,
                     remaining: read_budget,
                 };
                 match self.connection.read_tls(&mut reader) {
@@ -296,7 +360,7 @@ impl<S: Read + Write> TlsStream<S> {
                                 return self.fail(io::Error::new(io::ErrorKind::InvalidData, e));
                             }
                         }
-                        if self.transport_eof && self.is_handshaking() {
+                        if (self.transport_eof || self.peer_closed) && self.is_handshaking() {
                             return self.fail(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 "TLS transport closed during handshake",
@@ -370,11 +434,54 @@ fn would_block() -> io::Error {
     io::Error::from(io::ErrorKind::WouldBlock)
 }
 
+enum Incoming {
+    Server(hello::ClientHelloCapture),
+    Client {
+        server_name: ServerName<'static>,
+        records: RecordBoundary,
+    },
+}
+
+// rustls buffers partial records internally without exposing the byte count.
+// Track only the five-byte record header and the remaining ciphertext length.
+// rustls alone validates and interprets the contents.
+#[derive(Default)]
+struct RecordBoundary {
+    header: [u8; 5],
+    filled: usize,
+    remaining: usize,
+}
+
+impl RecordBoundary {
+    fn is_aligned(&self) -> bool {
+        self.filled == 0 && self.remaining == 0
+    }
+
+    fn observe(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            if self.remaining != 0 {
+                let n = self.remaining.min(bytes.len());
+                self.remaining -= n;
+                bytes = &bytes[n..];
+                continue;
+            }
+            let n = (self.header.len() - self.filled).min(bytes.len());
+            self.header[self.filled..self.filled + n].copy_from_slice(&bytes[..n]);
+            self.filled += n;
+            bytes = &bytes[n..];
+            if self.filled == self.header.len() {
+                self.remaining = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+                self.filled = 0;
+            }
+        }
+    }
+}
+
 // Observe each successful transport read before rustls receives those bytes.
 // A capture error prevents the bytes reaching rustls and becomes sticky.
 struct ObservedReader<'a, S> {
     io: &'a mut S,
-    capture: &'a mut hello::ClientHelloCapture,
+    incoming: &'a mut Incoming,
     remaining: usize,
 }
 
@@ -386,7 +493,10 @@ impl<S: Read> Read for ObservedReader<'_, S> {
         }
         let n = self.io.read(&mut bytes[..limit])?;
         self.remaining -= n;
-        self.capture.feed(&bytes[..n])?;
+        match &mut self.incoming {
+            Incoming::Server(capture) => capture.feed(&bytes[..n])?,
+            Incoming::Client { records, .. } => records.observe(&bytes[..n]),
+        }
         Ok(n)
     }
 }

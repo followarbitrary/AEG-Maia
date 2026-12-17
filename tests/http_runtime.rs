@@ -12,6 +12,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "http_runtime/shared_upstreams.rs"]
+mod shared_upstreams;
+#[path = "http_runtime/upstreams.rs"]
+mod upstreams;
+
 const WAIT: Duration = Duration::from_secs(10);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 static SUBREAPER: Once = Once::new();
@@ -269,7 +274,14 @@ impl Runtime {
         hosts: &[&str],
         configure: impl FnOnce(String) -> String,
     ) -> Self {
-        let directory = TempDirectory::new(label);
+        Self::start_in(TempDirectory::new(label), body, hosts, configure)
+    }
+    fn start_in(
+        directory: TempDirectory,
+        body: &str,
+        hosts: &[&str],
+        configure: impl FnOnce(String) -> String,
+    ) -> Self {
         let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = reservation.local_addr().unwrap();
         fs::write(
@@ -342,6 +354,9 @@ struct Client(BufReader<TcpStream>);
 impl Client {
     fn connect(address: SocketAddr) -> io::Result<Self> {
         let stream = TcpStream::connect_timeout(&address, Duration::from_millis(250))?;
+        Self::from_stream(stream)
+    }
+    fn from_stream(stream: TcpStream) -> io::Result<Self> {
         stream.set_read_timeout(Some(Duration::from_secs(2)))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         Ok(Self(BufReader::new(stream)))
@@ -349,15 +364,8 @@ impl Client {
     fn send(&mut self, text: &str) {
         self.0.get_mut().write_all(text.as_bytes()).unwrap();
     }
-    fn response(&mut self, head: bool) -> Response {
+    fn headers(&mut self) -> BTreeMap<String, String> {
         let mut line = String::new();
-        assert!(
-            self.0.read_line(&mut line).unwrap() > 0,
-            "EOF before HTTP status"
-        );
-        assert!(line.starts_with("HTTP/1."), "invalid status line: {line:?}");
-        let version = line.split_whitespace().next().unwrap().to_owned();
-        let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
         let mut headers = BTreeMap::new();
         loop {
             line.clear();
@@ -374,43 +382,61 @@ impl Client {
             );
             assert!(headers.len() < 100);
         }
+        headers
+    }
+    fn read_chunk(&mut self, body: &mut Vec<u8>, limit: usize) -> usize {
+        let mut line = String::new();
+        assert!(
+            self.0.read_line(&mut line).unwrap() > 0,
+            "EOF in chunk size"
+        );
+        assert!(line.ends_with("\r\n"), "invalid chunk size: {line:?}");
+        let size = line.trim_end_matches("\r\n").split(';').next().unwrap();
+        let size = usize::from_str_radix(size, 16).unwrap();
+        if size == 0 {
+            loop {
+                line.clear();
+                assert!(
+                    self.0.read_line(&mut line).unwrap() > 0,
+                    "EOF in chunk trailers"
+                );
+                if line == "\r\n" {
+                    return 0;
+                }
+                assert!(line.ends_with("\r\n") && line.contains(':'));
+            }
+        }
+        assert!(size <= limit - body.len(), "body too large");
+        let start = body.len();
+        body.resize(start + size, 0);
+        self.0.read_exact(&mut body[start..]).unwrap();
+        let mut ending = [0; 2];
+        self.0.read_exact(&mut ending).unwrap();
+        assert_eq!(&ending, b"\r\n");
+        size
+    }
+    fn response(&mut self, head: bool) -> Response {
+        let mut line = String::new();
+        assert!(
+            self.0.read_line(&mut line).unwrap() > 0,
+            "EOF before HTTP status"
+        );
+        assert!(line.starts_with("HTTP/1."), "invalid status line: {line:?}");
+        let version = line.split_whitespace().next().unwrap().to_owned();
+        let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let headers = self.headers();
         let mut body = Vec::new();
         let mut chunk_sizes = Vec::new();
-        if !head && !matches!(status, 204 | 304) {
+        if !head && !matches!(status, 100..=199 | 204 | 304) {
             if let Some(encoding) = headers.get("transfer-encoding") {
                 assert_eq!(encoding, "chunked");
                 assert!(!headers.contains_key("content-length"));
                 loop {
-                    line.clear();
-                    assert!(
-                        self.0.read_line(&mut line).unwrap() > 0,
-                        "EOF in chunk size"
-                    );
-                    assert!(line.ends_with("\r\n"), "invalid chunk size: {line:?}");
-                    let size = line.trim_end_matches("\r\n").split(';').next().unwrap();
-                    let size = usize::from_str_radix(size, 16).unwrap();
+                    let size = self.read_chunk(&mut body, 1024 * 1024);
                     if size == 0 {
-                        loop {
-                            line.clear();
-                            assert!(
-                                self.0.read_line(&mut line).unwrap() > 0,
-                                "EOF in chunk trailers"
-                            );
-                            if line == "\r\n" {
-                                break;
-                            }
-                            assert!(line.ends_with("\r\n") && line.contains(':'));
-                        }
                         break;
                     }
-                    assert!(size <= 1024 * 1024 - body.len(), "response too large");
                     chunk_sizes.push(size);
-                    let start = body.len();
-                    body.resize(start + size, 0);
-                    self.0.read_exact(&mut body[start..]).unwrap();
-                    let mut ending = [0; 2];
-                    self.0.read_exact(&mut ending).unwrap();
-                    assert_eq!(&ending, b"\r\n");
                 }
             } else {
                 let length: usize = headers
@@ -492,6 +518,654 @@ fn get_head_query_status_headers_and_utf8_body() {
     assert_eq!(json.header("x-route"), "json");
     pipeline.assert_closed();
     drop(pipeline);
+    runtime.stop();
+}
+
+#[test]
+fn reverse_proxy_preserves_targets_and_keeps_slow_requests_isolated() {
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    let mut client = runtime.connect();
+    client.send(concat!(
+        "GET /api/%61?name=a%20b&part=1 HTTP/1.1\r\nHost: edge.test:8080\r\n",
+        "Connection: keep-alive, X-Local\r\nX-Local: remove\r\nKeep-Alive: timeout=60\r\n",
+        "TE: trailers\r\nX-Public: keep\r\nX-Forwarded-For: 192.0.2.5\r\n",
+        "X-Forwarded-Proto: https\r\nX-Forwarded-Host: invalid.test\r\n\r\n",
+        "HEAD /api/page HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+    ));
+    let (mut upstream, headers) = upstream_request(&origin, "GET /api/%61?name=a%20b&part=1");
+    assert_eq!(headers["x-public"], "keep");
+    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(headers["x-forwarded-proto"], "http");
+    assert_eq!(headers["x-forwarded-host"], "edge.test:8080");
+    for name in ["x-local", "keep-alive", "te"] {
+        assert!(!headers.contains_key(name), "{headers:?}");
+    }
+
+    // Keep the origin silent while the same worker handles unrelated clients.
+    for (request, status) in [
+        ("GET /health", 200),
+        ("GET /outside", 404),
+        ("GET /api/private", 405),
+        ("DELETE /api/private", 403),
+    ] {
+        let response = runtime.exchange(
+            &format!("{request} HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, status, "{request}");
+    }
+    upstream.send(concat!(
+        "HTTP/1.1 201 Created\r\nConnection: close, X-Hop\r\nX-Hop: remove\r\n",
+        "X-Origin: keep\r\nContent-Length: 5\r\n\r\nhello",
+    ));
+    drop(upstream);
+    let created = client.response(false);
+    assert_eq!(created.status, 201);
+    assert_eq!(created.body, b"hello");
+    assert_eq!(created.header("x-origin"), "keep");
+    assert!(!created.headers.contains_key("x-hop"));
+    assert_ne!(
+        created.headers.get("connection").map(String::as_str),
+        Some("close")
+    );
+
+    let (mut upstream, _) = upstream_request(&origin, "HEAD /api/page");
+    upstream.send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 98765\r\n\r\n");
+    drop(upstream);
+    let head = client.response(true);
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), "98765");
+    assert_eq!(client.response(false).body, b"ok\n");
+    client.assert_closed();
+    runtime.stop();
+}
+
+fn reverse_proxy_runtime() -> (Runtime, TcpListener) {
+    reverse_proxy_runtime_for("127.0.0.1")
+}
+
+fn reverse_proxy_runtime_for(host: &str) -> (Runtime, TcpListener) {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let address = format!("{host}:{}", origin.local_addr().unwrap().port());
+    let runtime = Runtime::start_configured("reverse-proxy", "root", &["edge.test"], |text| {
+        let mut text = text.replace(
+            "max_body_bytes = 65536",
+            "max_body_bytes = 2097152\nmax_buffer_bytes = 65536",
+        );
+        for (method, path) in [("GET", "/api/"), ("POST", "/api/"), ("GET", "/files/")] {
+            text.push_str(&format!(
+                r#"
+[[modules.http.routes]]
+match_type = "prefix"
+path = "{path}"
+method = "{method}"
+proxy_pass = "{address}"
+"#
+            ));
+        }
+        text.push_str(
+            r#"
+[[modules.http.routes]]
+path = "/api/private"
+method = "DELETE"
+status = 403
+"#,
+        );
+        text
+    });
+    (runtime, origin)
+}
+
+fn accept_upstream(listener: &TcpListener) -> Client {
+    let stream = poll("upstream connection", || match listener.accept() {
+        Ok((stream, _)) => Some(stream),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => None,
+        Err(error) => panic!("accept upstream: {error}"),
+    });
+    Client::from_stream(stream).unwrap()
+}
+
+fn read_upstream_request(peer: &mut Client, target: &str, host: &str) -> BTreeMap<String, String> {
+    let mut line = String::new();
+    peer.0.read_line(&mut line).unwrap();
+    assert_eq!(line, format!("{target} HTTP/1.1\r\n"));
+    let headers = peer.headers();
+    assert_eq!(headers["host"], host);
+    assert!(
+        headers["connection"].eq_ignore_ascii_case("keep-alive"),
+        "{headers:?}"
+    );
+    headers
+}
+
+fn upstream_request(listener: &TcpListener, target: &str) -> (Client, BTreeMap<String, String>) {
+    let mut peer = accept_upstream(listener);
+    let headers = read_upstream_request(
+        &mut peer,
+        target,
+        &listener.local_addr().unwrap().to_string(),
+    );
+    (peer, headers)
+}
+
+#[test]
+fn reverse_proxy_reuses_one_origin_socket_across_clients_methods_and_routes() {
+    for host in ["127.0.0.1", "localhost"] {
+        let (mut runtime, origin) = reverse_proxy_runtime_for(host);
+        let authority = format!("{host}:{}", origin.local_addr().unwrap().port());
+        let mut accepted = None;
+        for (target, extra, reply, expected) in [
+            (
+                "GET /api/one?q=1",
+                "\r\n",
+                "Content-Length: 3\r\n\r\none",
+                "one",
+            ),
+            (
+                "POST /api/upload",
+                "Content-Length: 3\r\n\r\ntwo",
+                "Transfer-Encoding: chunked\r\n\r\n3\r\ntwo\r\n0\r\n\r\n",
+                "two",
+            ),
+            ("HEAD /files/page", "\r\n", "Content-Length: 99\r\n\r\n", ""),
+            (
+                "GET /files/page",
+                "\r\n",
+                "Content-Length: 4\r\n\r\nlast",
+                "last",
+            ),
+        ] {
+            let mut client = runtime.connect();
+            client.send(&format!(
+                "{target} HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n{extra}"
+            ));
+            // Only accept once. The origin must see all requests on this socket,
+            // despite clients closing, changing method or selecting another route.
+            let upstream = accepted.get_or_insert_with(|| accept_upstream(&origin));
+            let headers = read_upstream_request(upstream, target, &authority);
+            if target.starts_with("POST ") {
+                assert_eq!(headers["content-length"], "3");
+                let mut upload = [0; 3];
+                upstream.0.read_exact(&mut upload).unwrap();
+                assert_eq!(&upload, b"two");
+            }
+            upstream.send(&format!("HTTP/1.1 200 OK\r\n{reply}"));
+            let response = client.response(target.starts_with("HEAD "));
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, expected.as_bytes());
+            if target.starts_with("HEAD ") {
+                assert_eq!(response.header("content-length"), "99");
+            }
+            client.assert_closed();
+        }
+        assert_eq!(
+            origin.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        runtime.stop();
+    }
+}
+
+#[test]
+fn reverse_proxy_separates_virtual_hosts_and_evicts_the_oldest_idle_socket() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let port = origin.local_addr().unwrap().port();
+    let mut runtime = Runtime::start_configured("proxy-hosts", "root", &["*"], |text| {
+        let text = text.replace(
+            "max_body_bytes = 65536",
+            "max_body_bytes = 65536\nproxy_pool_max_idle = 1",
+        );
+        format!(
+            "{text}\n[[modules.http.routes]]\npath = '/numeric'\nproxy_pass = '127.0.0.1:{port}'\n\
+            [[modules.http.routes]]\npath = '/name'\nproxy_pass = 'LOCALHOST:{port}'\n"
+        )
+    });
+    let mut previous: Option<Client> = None;
+    for (path, host) in [("/numeric", "127.0.0.1"), ("/name", "localhost")] {
+        let mut client = runtime.connect();
+        client.send(&format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+        ));
+        let mut peer = accept_upstream(&origin);
+        read_upstream_request(&mut peer, &format!("GET {path}"), &format!("{host}:{port}"));
+        peer.send("HTTP/1.1 204 No Content\r\n\r\n");
+        assert_eq!(client.response(false).status, 204);
+        if let Some(mut older) = previous.replace(peer) {
+            older.assert_closed();
+        }
+    }
+    // The most recent origin remains available until worker shutdown.
+    let mut client = runtime.connect();
+    client.send("GET /name HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+    let mut peer = previous.unwrap();
+    read_upstream_request(&mut peer, "GET /name", &format!("localhost:{port}"));
+    peer.send("HTTP/1.1 204 No Content\r\n\r\n");
+    assert_eq!(client.response(false).status, 204);
+    runtime.stop();
+    peer.assert_closed();
+}
+
+#[test]
+fn reverse_proxy_retires_idle_sockets_without_a_followup_request() {
+    for (settings, stays_open) in [
+        ("proxy_pool_max_idle = 0", false),
+        ("proxy_pool_idle_timeout_ms = 500", true),
+    ] {
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let address = origin.local_addr().unwrap();
+        let mut runtime = Runtime::start_configured("proxy-expiry", "root", &["*"], |text| {
+            let text = text.replace(
+                "max_body_bytes = 65536",
+                &format!("max_body_bytes = 65536\n{settings}"),
+            );
+            format!("{text}\n[[modules.http.routes]]\npath = '/idle'\nproxy_pass = '{address}'\n")
+        });
+        let mut client = runtime.connect();
+        client.send("GET /idle HTTP/1.1\r\nHost: test\r\n\r\n");
+        let (mut peer, _) = upstream_request(&origin, "GET /idle");
+        peer.send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(client.response(false).status, 200);
+        if stays_open {
+            peer.assert_no_response_yet();
+        }
+        peer.assert_closed();
+        client.send("GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
+        assert_eq!(client.response(false).body, b"ok\n");
+        runtime.stop();
+    }
+}
+
+#[test]
+fn reverse_proxy_keeps_busy_origin_sockets_out_of_the_pool() {
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    let mut first = runtime.connect();
+    first.send("GET /api/slow HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+    let (mut slow, _) = upstream_request(&origin, "GET /api/slow");
+    slow.send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nsl");
+    assert_eq!(first.response(true).status, 200);
+    let mut half = [0; 2];
+    first.0.read_exact(&mut half).unwrap();
+    assert_eq!(&half, b"sl");
+
+    // While the first body is incomplete a second request to the same origin
+    // must use a second TCP connection and be able to finish independently.
+    let mut second = runtime.connect();
+    second.send("GET /api/fast HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+    let (mut fast, _) = upstream_request(&origin, "GET /api/fast");
+    fast.send("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfast");
+    assert_eq!(second.response(false).body, b"fast");
+    second.assert_closed();
+    slow.send("ow");
+    first.0.read_exact(&mut half).unwrap();
+    assert_eq!(&half, b"ow");
+    first.assert_closed();
+    runtime.stop();
+}
+
+fn assert_fresh_upstream(runtime: &Runtime, origin: &TcpListener) {
+    let mut client = runtime.connect();
+    client.send("GET /api/fresh HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+    let (mut upstream, _) = upstream_request(origin, "GET /api/fresh");
+    upstream.send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nfresh");
+    assert_eq!(client.response(false).body, b"fresh");
+    client.assert_closed();
+    upstream.assert_closed();
+}
+
+#[test]
+fn reverse_proxy_discards_closing_and_dirty_origin_sockets() {
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    for reply in [
+        "Connection: close\r\nContent-Length: 2\r\n\r\nok",
+        "Content-Length: 2\r\n\r\nokextra",
+        "Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\nextra",
+    ] {
+        let mut client = runtime.connect();
+        client.send("GET /api/first HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+        let (mut upstream, _) = upstream_request(&origin, "GET /api/first");
+        upstream.send(&format!("HTTP/1.1 200 OK\r\n{reply}"));
+        assert_eq!(client.response(false).body, b"ok");
+        client.assert_closed();
+        assert_fresh_upstream(&runtime, &origin);
+        upstream.assert_closed();
+    }
+    // A clean socket can also become unusable *after* it enters the pool.
+    for eof in [true, false] {
+        let mut client = runtime.connect();
+        client.send("GET /api/idle HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+        let (mut upstream, _) = upstream_request(&origin, "GET /api/idle");
+        upstream.send("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(client.response(false).body, b"ok");
+        client.assert_closed();
+        if eof {
+            upstream
+                .0
+                .get_mut()
+                .shutdown(std::net::Shutdown::Write)
+                .unwrap();
+        } else {
+            upstream.send("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale");
+        }
+        assert_fresh_upstream(&runtime, &origin);
+        upstream.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn reverse_proxy_streams_both_directions_before_the_message_is_complete() {
+    const BLOCK: usize = 64 * 1024;
+    const BLOCKS: u8 = 17;
+    // The first byte accompanies the head. Both ends must then make progress
+    // without the rest of the message. The proxy can choose new chunk boundaries.
+    fn relay(sender: &mut Client, receiver: &mut Client, chunked: bool) {
+        let mut actual = Vec::with_capacity(BLOCK);
+        for n in 0..=BLOCKS {
+            if n > 0 {
+                if chunked {
+                    sender.send(&format!("{BLOCK:x}\r\n"));
+                }
+                sender.0.get_mut().write_all(&[n; BLOCK]).unwrap();
+                if chunked {
+                    sender.send("\r\n");
+                }
+            }
+            let length = if n == 0 { 1 } else { BLOCK };
+            actual.clear();
+            if chunked {
+                while actual.len() < length {
+                    assert_ne!(receiver.read_chunk(&mut actual, length), 0);
+                }
+            } else {
+                actual.resize(length, 0);
+                receiver.0.read_exact(&mut actual).unwrap();
+            }
+            assert!(actual.iter().all(|&b| b == n), "corrupt block {n}");
+        }
+        if chunked {
+            sender.send("0\r\n\r\n");
+            assert_eq!(receiver.read_chunk(&mut Vec::new(), 0), 0);
+        }
+    }
+
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    let length = (BLOCK * usize::from(BLOCKS) + 1).to_string();
+    for chunked in [false, true] {
+        let (field, value, first) = if chunked {
+            ("transfer-encoding", "chunked", "1\r\n\0\r\n")
+        } else {
+            ("content-length", length.as_str(), "\0")
+        };
+        let mut client = runtime.connect();
+        client.send(&format!(
+            "POST /api/upload HTTP/1.1\r\nHost: edge.test\r\nExpect: 100-continue\r\n{field}: {value}\r\n\r\n"
+        ));
+        assert_eq!(client.response(false).status, 100);
+        client.send(first);
+        let (mut upstream, headers) = upstream_request(&origin, "POST /api/upload");
+        assert!(!headers.contains_key("expect"));
+        assert_eq!(headers[field], value);
+        assert_eq!(headers.contains_key("content-length"), !chunked);
+        assert_eq!(headers.contains_key("transfer-encoding"), chunked);
+        relay(&mut client, &mut upstream, chunked);
+        client.send("GET /health HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+        upstream.send(&format!(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n{field}: {value}\r\n\r\n{first}"
+        ));
+        // Read only the head so the client can consume each block before the
+        // origin writes the next one, even for responses larger than 1 MiB.
+        let response = client.response(true);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header(field), value);
+        assert_eq!(response.headers.contains_key("content-length"), !chunked);
+        assert_eq!(response.headers.contains_key("transfer-encoding"), chunked);
+        relay(&mut upstream, &mut client, chunked);
+        drop(upstream);
+        assert_eq!(client.response(false).body, b"ok\n");
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn reverse_proxy_limits_pending_heads_and_cancels_on_timeout() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let address = origin.local_addr().unwrap();
+    let mut runtime = Runtime::start_configured("proxy-limits", "root", &["*"], |text| {
+        format!(
+            "{}\n[[modules.http.routes]]\npath = '/slow'\nproxy_pass = '{address}'\n",
+            text.replace(
+                "idle_timeout_ms = 15000",
+                "idle_timeout_ms = 300\nmax_buffer_bytes = 4096"
+            )
+        )
+    });
+    for status in [503, 504] {
+        let mut client = runtime.connect();
+        client.send("GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+        let (mut upstream, _) = upstream_request(&origin, "GET /slow");
+        if status == 503 {
+            // The partial header grows between polls, while client reads are paused.
+            upstream.send(&format!(
+                "HTTP/1.1 200 OK\r\nX-Oversize: {}",
+                "a".repeat(5000)
+            ));
+        }
+        let reply = client.response(false);
+        assert_eq!(reply.status, status);
+        client.assert_closed();
+        upstream.assert_closed();
+    }
+    drop(origin);
+    let refused = runtime.exchange(
+        "GET /slow HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+        false,
+    );
+    assert_eq!(refused.status, 502);
+    runtime.stop();
+}
+
+#[test]
+fn reverse_proxy_reframes_eof_and_never_appends_a_second_status_after_truncation() {
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    let mut client = runtime.connect();
+    client.send("GET /api/legacy HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    let (mut upstream, _) = upstream_request(&origin, "GET /api/legacy");
+    upstream.send("HTTP/1.0 200 OK\r\n\r\nlegacy");
+    drop(upstream);
+    let legacy = client.response(false);
+    assert_eq!(legacy.header("transfer-encoding"), "chunked");
+    assert_eq!(legacy.body, b"legacy");
+    client.send(concat!(
+        "GET /api/truncated HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+        "GET /health HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n",
+    ));
+    let (mut upstream, _) = upstream_request(&origin, "GET /api/truncated");
+    upstream.send("HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nshort");
+    drop(upstream);
+    assert_eq!(client.response(true).status, 200);
+    let mut bytes = [0; 5];
+    client.0.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"short");
+    client.assert_closed();
+    assert_fresh_upstream(&runtime, &origin);
+    runtime.stop();
+}
+
+#[test]
+fn reverse_proxy_never_pools_partial_early_responses_or_connection_authentication() {
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    let mut client = runtime.connect();
+    client.send("POST /api/upload HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 2\r\n\r\na");
+    let (mut peer, _) = upstream_request(&origin, "POST /api/upload");
+    let mut byte = [0];
+    peer.0.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [b'a']);
+    // Even the start of an early final head makes the upstream unusable.
+    peer.send("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n");
+    client.assert_no_response_yet();
+    client.send("b");
+    peer.0.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [b'b']);
+    peer.send("\r\n");
+    assert_eq!(client.response(false).status, 413);
+    peer.assert_closed();
+
+    // A connection-scoped authentication context must never pass to another user.
+    client
+        .send("GET /api/auth HTTP/1.1\r\nHost: edge.test\r\nAuthorization: Negotiate test\r\n\r\n");
+    let (mut peer, _) = upstream_request(&origin, "GET /api/auth");
+    peer.send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(client.response(false).status, 200);
+    peer.assert_closed();
+    assert_fresh_upstream(&runtime, &origin);
+    runtime.stop();
+}
+
+#[test]
+fn reverse_proxy_relays_early_rejection_and_reports_bad_gateway() {
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    let mut client = runtime.connect();
+    client.send("POST /api/upload HTTP/1.1\r\nHost: edge.test\r\nContent-Length: 8192\r\n\r\nx");
+    let (mut upstream, _) = upstream_request(&origin, "POST /api/upload");
+    let mut first = [0];
+    upstream.0.read_exact(&mut first).unwrap();
+    assert_eq!(&first, b"x");
+    // The client will never send the rest of the upload.
+    upstream.send(
+        "HTTP/1.1 413 Content Too Large\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndenied",
+    );
+    drop(upstream);
+    let rejected = client.response(false);
+    assert_eq!(rejected.status, 413);
+    assert_eq!(rejected.body, b"denied");
+    assert_eq!(rejected.header("connection"), "close");
+    client.assert_closed();
+
+    for reply in [
+        "",
+        "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+    ] {
+        let mut client = runtime.connect();
+        client.send("GET /api/bad HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+        let (mut upstream, _) = upstream_request(&origin, "GET /api/bad");
+        upstream.send(reply);
+        drop(upstream);
+        assert_eq!(client.response(false).status, 502, "{reply:?}");
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
+fn static_files_stream_only_from_the_selected_route_root() {
+    let directory = TempDirectory::new("static-files");
+    let site = directory.0.join("site");
+    let docs = directory.0.join("docs/assets/docs");
+    fs::create_dir_all(site.join("assets/docs")).unwrap();
+    fs::create_dir_all(&docs).unwrap();
+    let data: Vec<_> = (0..256 * 1024 + 23).map(|i| (i % 251) as u8).collect();
+    fs::write(site.join("assets/data.bin"), &data).unwrap();
+    fs::write(docs.join("readme.txt"), "docs").unwrap();
+    for path in [
+        "unmatched",
+        "assets/docs/readme.txt",
+        "assets/docs/missing",
+        "assets/private",
+        "assets/submit",
+    ] {
+        fs::write(site.join(path), "must not be served").unwrap();
+    }
+    std::os::unix::fs::symlink("../../http.toml", site.join("assets/link")).unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["*"], |text| {
+        let mut text = text.replace(
+            "access_log = true",
+            "access_log = true\nmax_buffer_bytes = 32768",
+        );
+        text.push_str(
+            r#"
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/assets/"
+static_root = "site"
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/assets/docs/"
+static_root = "docs"
+headers = { "Content-Type" = "text/markdown" }
+[[modules.http.routes]]
+path = "/assets/private"
+status = 403
+[[modules.http.routes]]
+path = "/assets/submit"
+method = "POST"
+"#,
+        );
+        text
+    });
+    let mut client = runtime.connect();
+    client.send(concat!(
+        "HEAD /assets/data.bin HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /assets/data.bin?download=1 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        "GET /assets/docs/readme.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    ));
+    let head = client.response(true);
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), data.len().to_string());
+    let get = client.response(false);
+    assert_eq!(get.status, 200);
+    assert_eq!(get.header("content-length"), head.header("content-length"));
+    assert_eq!(get.header("content-type"), "application/octet-stream");
+    assert_eq!(get.body, data);
+    let doc = client.response(false);
+    assert_eq!(doc.status, 200);
+    assert_eq!(doc.header("content-type"), "text/markdown");
+    assert_eq!(doc.body, b"docs");
+    client.assert_closed();
+    // A miss or denial is final even when a broader root contains the file.
+    for (path, status) in [
+        ("/unmatched", 404),
+        ("/assets/docs/missing", 404),
+        ("/assets/private", 403),
+        ("/assets/submit", 405),
+        ("/assets/link", 404),
+    ] {
+        let response = runtime.exchange(
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, status, "{path}");
+        if status == 405 {
+            assert_eq!(response.header("allow"), "POST");
+        }
+    }
+    runtime.stop();
+}
+
+#[test]
+fn leading_crlf_absolute_form_and_server_options_keep_host_checks() {
+    let mut runtime = Runtime::start("targets", "root", &["example.test"]);
+    let mut client = runtime.connect();
+    client.send(concat!(
+        "\r\n\r\nGET http://example.test/health?q=1 HTTP/1.1\r\nHost: other.test\r\n\r\n",
+        "\r\nOPTIONS * HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        "OPTIONS * HTTP/1.1\r\nHost: other.test\r\n\r\n",
+        "GET http://other.test/health HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+    ));
+    assert_eq!(client.response(false).body, b"ok\n");
+    let options = client.response(false);
+    assert_eq!(options.status, 204);
+    let mut allow: Vec<_> = options.header("allow").split(',').map(str::trim).collect();
+    allow.sort_unstable();
+    assert_eq!(allow, ["GET", "HEAD", "OPTIONS", "POST"]);
+    assert_eq!(client.response(false).status, 403);
+    assert_eq!(client.response(false).status, 403);
+    client.assert_closed();
     runtime.stop();
 }
 
@@ -677,6 +1351,55 @@ fn route_type_longest_prefix_and_first_regex_group_are_resolved_before_methods()
             .collect::<Vec<_>>();
         allow.sort_unstable();
         assert_eq!(allow, expected_allow, "{method} {path}: {response:?}");
+    }
+    runtime.stop();
+}
+
+#[test]
+fn expect_continue_precedes_streamed_uploads_and_leaves_the_pipeline_intact() {
+    let mut runtime = Runtime::start_configured("continue", "root", &["localhost"], |text| {
+        text.replace(
+            "max_body_bytes = 65536",
+            "max_body_bytes = 1048577\nmax_buffer_bytes = 32768",
+        )
+    });
+    for (framing, prefix, suffix) in [
+        ("Content-Length: 1048577", "", "!"),
+        (
+            "Transfer-Encoding: chunked",
+            "100000\r\n",
+            "\r\n1\r\n!\r\n0\r\n\r\n",
+        ),
+    ] {
+        let mut client = runtime.connect();
+        client.send(&format!(
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nExpect: 100-Continue\r\n{framing}\r\n\r\n"
+        ));
+        // A waiting client sends no body until the server flushes the interim response.
+        let interim = client.response(false);
+        assert_eq!(interim.status, 100);
+        assert!(!interim.headers.contains_key("content-length"));
+        assert!(!interim.headers.contains_key("transfer-encoding"));
+        client.send(prefix);
+        client.send(&"x".repeat(1024 * 1024));
+        // No duplicate 100 or premature final response at the old size ceiling.
+        client.assert_no_response_yet();
+        client.send(&format!(
+            "{suffix}GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ));
+        let accepted = client.response(false);
+        assert_eq!(accepted.status, 202);
+        assert_eq!(accepted.body, b"accepted");
+        assert_eq!(client.response(false).body, b"ok\n");
+        client.assert_closed();
+    }
+    for (host, length, status) in [("other.test", 1, 403), ("localhost", 1048578, 413)] {
+        let mut client = runtime.connect();
+        client.send(&format!(
+            "POST /submit HTTP/1.1\r\nHost: {host}\r\nExpect: 100-continue\r\nContent-Length: {length}\r\n\r\n"
+        ));
+        assert_eq!(client.response(false).status, status);
+        client.assert_closed();
     }
     runtime.stop();
 }
@@ -1164,7 +1887,7 @@ fn malformed_hosts_and_smuggling_framing_are_rejected_and_connections_close() {
             501,
         ),
         (
-            "POST /submit HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx",
+            "POST /submit HTTP/1.1\r\nHost: localhost\r\nExpect: unsupported\r\nContent-Length: 1\r\n\r\nx",
             417,
         ),
         ("GET / HTTP/1.1\r\nHost : localhost\r\n\r\n", 400),
@@ -1195,7 +1918,7 @@ fn head_framing_errors_preserve_protocol_and_never_send_a_body_or_dispatch_pipel
     });
     let cases = [
         (
-            "Expect: 100-continue\r\nContent-Length: 1\r\n".to_owned(),
+            "Expect: unsupported\r\nContent-Length: 1\r\n".to_owned(),
             417,
         ),
         // HTTP/1.1 accepts chunked framing but not this malformed chunk size;
@@ -1246,7 +1969,7 @@ fn head_framing_errors_preserve_protocol_and_never_send_a_body_or_dispatch_pipel
     ] {
         let mut client = runtime.connect();
         client.send(&format!(
-            "{line}\r\nHost: localhost\r\nExpect: 100-continue\r\n\r\n"
+            "{line}\r\nHost: localhost\r\nExpect: unsupported\r\n\r\n"
         ));
         let response = client.response(false);
         assert!(
@@ -1920,13 +2643,14 @@ fn proxy_sockets_still_use_the_worker_limit_before_identification() {
 fn worker_buffer_budget_is_shared_and_released_by_keep_alive_connections() {
     let mut runtime = Runtime::start_configured("buffer-budget", "root", &["*"], |text| {
         text.replace(
-            "max_body_bytes = 65536",
-            "max_body_bytes = 65536\nmax_buffer_bytes = 102400",
+            "max_header_bytes = 16384",
+            "max_header_bytes = 65536\nmax_buffer_bytes = 102400",
         )
     });
     let mut first = runtime.connect();
+    // Incomplete heads must be retained even when request bodies are streamed.
     let fragment = format!(
-        "POST /submit HTTP/1.1\r\nHost: test\r\nContent-Length: 57345\r\n\r\n{}",
+        "POST /submit HTTP/1.1\r\nHost: test\r\nX-Pad: {}",
         "x".repeat(57344)
     );
     first.send(&fragment);
@@ -1935,11 +2659,11 @@ fn worker_buffer_budget_is_shared_and_released_by_keep_alive_connections() {
     second.send(&fragment);
     assert_eq!(second.response(false).status, 503);
     second.assert_closed();
-    first.send("!");
+    first.send("\r\n\r\n");
     assert_eq!(first.response(false).status, 202);
     let mut third = runtime.connect();
     third.send(&fragment);
-    third.send("!");
+    third.send("\r\n\r\n");
     assert_eq!(third.response(false).status, 202);
     first.send("GET /health HTTP/1.1\r\nHost: test\r\n\r\n");
     assert_eq!(first.response(false).status, 200);

@@ -163,7 +163,7 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 ### 必须遵守的 fork / 生命周期契约
 
-- 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`shared_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
+- 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`shared_regions`、`generation_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
 - `start` 在 fork 后初始化 worker 私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 在 fork 后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
 - 共享监听用 `ListenerSpec` 申报，core 创建监听资源并 accept 后交付安全 Connection；worker 主动外连用 `ctx.connector`。不绕过 core 自行 bind/connect/accept，也不在 master 初始化业务 socket。
@@ -185,9 +185,9 @@ pid_file = "aeg-maia-core.pid"
 
 `process.listen` 只是 Echo 主实例的兼容模板，core 不直接据此绑定端口；业务未编入时不要期待这一字段自动生成服务器。配置检查不打开日志文件，也不保证运行时资源可取得。
 
-运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。Linux `reload` 只发送 SIGHUP，master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、共享布局、排空与回滚限制仍遵循 [README](<../README.md#配置与换代>)，本次拆分不改变这些安全边界。
+运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。Linux `reload` 只发送 SIGHUP，master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。跨代共享区的布局在 master 生命周期内固定。[按代共享区](<../README.md#按代共享区>)通过 `generation_regions` 申报，可在 reload 时改变布局，同代补拉的 worker 继续通过 `ctx.generation_shared` 访问已有状态。
 
-`timer.backend` 是运行时后端选择，不是 Cargo feature 或业务装配选择；同 backend 可正常 reload，更换 backend 明确拒绝并要求完整重启 Master，不迁移任何现存队列。控制协议 v3 的配置快照仅传这个选择，独立 peer 业务数据协议不变。
+`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v4 的配置快照保留定时器后端标记，并新增 `memory.generation_shared_bytes`。peer 业务数据协议保持不变。
 
 ## 验证与交付
 

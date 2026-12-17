@@ -4,8 +4,8 @@
 //! mutex is process-local, not an interprocess synchronization primitive. The
 //! pool starts no threads; workers call [`BufferPool::reclaim_idle`] on ticks.
 //!
-//! Create [`SharedMemory`] once in a single-threaded Linux master, before worker
-//! generations fork. Its mapping holds only process-shared robust pthread
+//! Create each [`SharedMemory`] in a single-threaded Linux master, before the
+//! workers sharing it fork. Its mapping holds only process-shared robust pthread
 //! mutexes, named business bytes and native atomic slots. All Rust
 //! metadata (including region names and offsets) remains process-private.
 //! Never fork a process while it or its other threads hold a guard. Locks held
@@ -213,6 +213,9 @@ mod shared {
     struct Layout {
         accept: usize,
         regions: Vec<RegionLayout>,
+        // Keep declaration order for layout compatibility, but avoid a linear
+        // name scan on every acquisition when there are many upstream groups.
+        by_name: Vec<usize>,
         atomics: usize,
         slots: usize,
     }
@@ -251,17 +254,23 @@ mod shared {
             layouts
                 .try_reserve_exact(regions.len())
                 .map_err(io::Error::other)?;
-            for (index, region) in regions.iter().enumerate() {
+            let mut by_name = Vec::new();
+            by_name
+                .try_reserve_exact(regions.len())
+                .map_err(io::Error::other)?;
+            by_name.extend(0..regions.len());
+            by_name.sort_unstable_by_key(|&i| &regions[i].name);
+            if by_name
+                .windows(2)
+                .any(|pair| regions[pair[0]].name == regions[pair[1]].name)
+            {
+                return Err(invalid("duplicate shared region name"));
+            }
+            for region in regions {
                 if region.name.is_empty() || region.bytes == 0 {
                     return Err(invalid(
                         "shared regions require a nonempty name and positive bytes",
                     ));
-                }
-                if regions[..index]
-                    .iter()
-                    .any(|prior| prior.name == region.name)
-                {
-                    return Err(invalid("duplicate shared region name"));
                 }
                 let mutex = reserve(
                     &mut cursor,
@@ -290,6 +299,7 @@ mod shared {
             Ok(Self {
                 accept,
                 regions: layouts,
+                by_name,
                 atomics,
                 slots: (bytes - atomics) / size_of::<AtomicU64>(),
             })
@@ -315,9 +325,9 @@ mod shared {
     /// acquiring guards during fork too. A lock held by a DIFFERENT worker
     /// process does not prevent the master from forking a new generation. A child
     /// of a multithreaded parent must obey the usual async-signal-safety rules
-    /// until exec. Every generation must
-    /// inherit this same mapping and immutable plan; recreating produces unrelated
-    /// storage. The last process-local Arc owner unmaps only this process's view,
+    /// until exec. All workers sharing data must inherit the same mapping and
+    /// immutable plan. A generation-scoped mapping is independent of the
+    /// persistent one. The last process-local Arc owner unmaps only this process's view,
     /// and never destroys mutexes another process may still use. Each guard
     /// strongly retains that private mapping owner: forgetting a guard deliberately
     /// leaks its mapping rather than unmapping a mutex still linked into pthread
@@ -405,6 +415,14 @@ mod shared {
         /// mapping memory or initializing any pthread synchronization primitive.
         pub fn validate_layout(bytes: usize, regions: &[RegionSpec]) -> io::Result<()> {
             Layout::new(bytes, regions).map(|_| ())
+        }
+
+        /// Exact minimum mapping length including native locks, padding and
+        /// one counter slot. Does not allocate a mapping or initialize locks.
+        pub fn minimum_bytes(regions: &[RegionSpec]) -> io::Result<usize> {
+            let layout = Layout::new(isize::MAX as usize, regions)?;
+            // Layout::new already checked this sum against the supplied limit.
+            Ok(layout.atomics + size_of::<AtomicU64>())
         }
 
         pub fn create_with_regions(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
@@ -615,13 +633,12 @@ mod shared {
         /// owner_died(), repair/clear bytes, then call make_consistent(). Dropping
         /// without repair permanently poisons this region with ENOTRECOVERABLE.
         pub fn try_region(&self, name: &str) -> io::Result<Option<RegionGuard<'_>>> {
-            let index = self
-                .inner
-                .region_specs
-                .iter()
-                .position(|region| region.name == name)
-                .ok_or_else(|| invalid("unknown shared region name"))?;
-            let region = &self.inner.layout.regions[index];
+            let layout = &self.inner.layout;
+            let index = layout
+                .by_name
+                .binary_search_by(|&i| self.inner.region_specs[i].name.as_str().cmp(name))
+                .map_err(|_| invalid("unknown shared region name"))?;
+            let region = &layout.regions[layout.by_name[index]];
             let Some(lock) = self.try_mutex(region.mutex)? else {
                 return Ok(None);
             };
@@ -846,10 +863,26 @@ mod shared {
         }
 
         #[test]
+        fn region_lookup_preserves_unsorted_declaration_offsets() {
+            let specs = [spec("z", 1), spec("a", 2), spec("m", 3)];
+            let shared = SharedMemory::create_with_regions(4096, &specs).unwrap();
+            assert_eq!(shared.region_specs(), specs);
+            for spec in specs {
+                shared
+                    .try_region(&spec.name)
+                    .unwrap()
+                    .unwrap()
+                    .with_bytes(|data| assert_eq!(data.len(), spec.bytes));
+            }
+        }
+
+        #[test]
         fn regions_and_locks_are_disjoint_aligned_and_fit_exact_capacity() {
             // Odd lengths force padding between bytes, locks and atomic slots.
             let specs = [spec("first", 3), spec("second", 9)];
             let minimum = minimum_bytes(&specs);
+            assert_eq!(SharedMemory::minimum_bytes(&specs).unwrap(), minimum);
+            assert!(SharedMemory::minimum_bytes(&[spec("overflow", usize::MAX)]).is_err());
             assert!(SharedMemory::validate_layout(minimum - 1, &specs).is_err());
             let shared = SharedMemory::create_with_regions(minimum, &specs).unwrap();
             assert_eq!(shared.len(), 1);
@@ -1333,6 +1366,9 @@ mod shared {
         pub fn validate_layout(_bytes: usize, _regions: &[RegionSpec]) -> io::Result<()> {
             Err(unsupported())
         }
+        pub fn minimum_bytes(_regions: &[RegionSpec]) -> io::Result<usize> {
+            Err(unsupported())
+        }
         pub fn region_specs(&self) -> &[RegionSpec] {
             &[]
         }
@@ -1551,6 +1587,10 @@ mod tests {
             SharedMemory::validate_layout(512, &plan)
                 .unwrap_err()
                 .kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            SharedMemory::minimum_bytes(&plan).unwrap_err().kind(),
             std::io::ErrorKind::Unsupported
         );
     }

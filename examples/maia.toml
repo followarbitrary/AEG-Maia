@@ -10,7 +10,7 @@
 # Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.
 # Works with builds/default.toml and builds/http-only.toml (also builds/https.toml).
 # Build plans under builds/ select compiled modules; they are NOT runtime configs.
-# Optional Echo and HTTPS examples are included below, commented out deliberately.
+# Optional static file, reverse proxy, Echo and HTTPS examples are commented out below.
 # Do not add a [modules.NAME] table unless that module is compiled into the binary.
 # For core-only: remove ALL module tables and use the generic logging format below.
 #
@@ -60,10 +60,10 @@ max_backoff_ms = 5000
 # reload only sends SIGHUP; acceptance/failure is reported asynchronously in logs.
 # stop sends SIGQUIT and drains; restart waits for stop, then starts a NEW foreground master.
 # reload/stop do not read -c or discover pid_file from TOML: use -p for a custom path.
-# timer.backend, memory.shared_bytes, pid_file and shared-region layout require restart.
+# timer.backend, memory.shared_bytes, pid_file and the persistent layout require restart.
 
 # ============================================================================
-# 2. Worker-private memory pool and shared mapping
+# 2. Worker-private memory pool and shared mappings
 # ============================================================================
 [memory]
 # Private pool cache budget in bytes: 1..isize::MAX; default 8 MiB.
@@ -71,9 +71,16 @@ max_backoff_ms = 5000
 pool_max_cached_bytes = 8388608
 # Idle pooled-block retention: 1..86400000; default 30000 ms.
 pool_idle_ms = 30000
-# Shared mapping size: 4096..isize::MAX; default 1 MiB; changing it requires restart.
-# Must also fit the runtime/module layout; ordinary Rust heaps are never shared.
+# The persistent mapping spans reloads. It accepts 4096..isize::MAX bytes
+# and defaults to 1 MiB. It must fit the runtime and module regions.
 shared_bytes = 1048576
+# Each generation has a separate limit of 0..isize::MAX bytes, default 1 MiB.
+# Only the bytes needed by the generation plan and its locks are allocated.
+# An empty plan allocates nothing. Zero rejects any nonempty plan.
+# The limit and layout may change on reload. Replacement workers in the
+# same generation inherit its mapping. The optional upstream group below
+# uses it to coordinate scheduling and probes when workers > 1.
+# generation_shared_bytes = 1048576
 
 # ============================================================================
 # 3. Process-local timer queues
@@ -147,17 +154,26 @@ max_connections = 1024
 # TCP connections. Trusted proxies count active requests through response flush.
 # 0 disables the default quota.
 max_connections_per_ip = 64
-# Only list controlled proxies that overwrite X-Forwarded-For or append their TCP
-# source address. Empty by default. Accepts IPv4/IPv6 addresses and aligned CIDRs.
+# Only list controlled inbound proxies that overwrite X-Forwarded-For or append
+# their TCP source address. Empty by default. Accepts IP addresses and aligned CIDRs.
+# Use proxy_pass, proxy_backends or proxy_upstream on an HTTP or HTTPS proxy route.
 # trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
 # Exact client-IP quotas for shared NAT exits. These never grant proxy trust.
 # max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
+# All proxy routes and clients in this worker share one upstream idle pool.
+# Idle limit across all upstreams is 0..1024 (default 32). Oldest idle sockets
+# are evicted first. Use 0 to close each upstream socket after its response.
+proxy_pool_max_idle = 32
+# Upstream idle timeout in milliseconds, 1..86400000 (default 30000).
+# Client keep-alive settings are independent of the upstream pool.
+proxy_pool_idle_timeout_ms = 30000
 # Total retained HTTP input, parser and output buffers per worker, in bytes.
 # Excludes TLS, socket buffers, temporary allocations and other process memory.
 max_buffer_bytes = 67108864
 # Request-line + headers byte limit: 128..65536; default 16384; at most 64 header fields.
 max_header_bytes = 16384
-# Decoded request body byte limit: 0..1048576; default 65536. Chunk metadata is bounded too.
+# Total decoded request bytes, default 65536. Use e.g. 8388608 for an 8 MiB upload.
+# Streaming, proxy and discard modes use this limit. Buffered handlers also cap bodies at 1 MiB.
 max_body_bytes = 65536
 # No-I/O timeout during request receive/response send: 1..86400000; default 15000.
 idle_timeout_ms = 15000
@@ -182,8 +198,8 @@ keep_alive_timeout_ms = 15000
 # Requests per connection: 0..1000000; default 0 (unlimited). At the cap the response
 # says Connection: close, and remaining pipelined requests are not dispatched.
 keep_alive_max_requests = 0
-# Default false: Content-Length framing. true uses <=8KiB chunks for static HTTP/1.1 bodies;
-# HTTP/1.0 falls back to Content-Length. Not a streaming API or file-serving option.
+# The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
+# HTTP/1.0 falls back to Content-Length. Streamed responses select framing by length.
 # HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
 chunked_response = false
 # Emit per-request access records (including protocol errors) through the shared logger.
@@ -195,18 +211,31 @@ access_log_include_query = false
 
 # Request framing: Content-Length or one HTTP/1.1 Transfer-Encoding: chunked is supported.
 # Duplicate Host/Content-Length, TE+CL, HTTP/1.0 TE, obs-fold and malformed framing fail.
-# Safe trailers are checked, not merged into headers. Unknown TE: 501; Expect: 417.
-# No 100-continue, protocol upgrade, WebSocket, reverse proxy, HTTP/2 or HTTP/3 support.
+# Safe trailers are checked separately. Unknown transfer codings return 501.
+# HTTP/1.1 supports Expect: 100-continue. Other expectations return 417.
+# Accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
 
 # ============================================================================
-# 6. Static routes: every [[...]] adds one route; up to 1024 routes total
+# 6. HTTP routes (up to 1024)
 # ============================================================================
+# Router::new reuses a handler for all references to a named group in this worker.
+# In a custom worker factory, create one set of handlers with config.route_handlers().
+# Use Router::with_handler_factory to override selected routes and call
+# handlers.build(route) for the rest. See modules/http/examples/streaming.rs.
 # Route fields and defaults:
 #   match_type = exact | prefix | regex (default exact; old 'pattern' is rejected).
 #   path       = canonical path / full-path regex, at most 4096 bytes (default '/').
 #   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
 #   status     = final status, 200..599 (default 200).
-#   body       = static UTF-8 text, <=65536 bytes (default empty).
+#   body       = inline UTF-8 text, <=65536 bytes (default empty).
+#   static_root = optional Unix file root for this GET or HEAD route only.
+#   proxy_pass = host:port, http://host[:port] or https://host[:port].
+#   proxy_backends = weighted nodes for this route only.
+#   proxy_upstream = name of a group defined under modules.http.upstreams.
+# Choose exactly one of those three targets for each proxy route.
+# For proxy_pass and proxy_backends, the following policies are optional.
+#   proxy_health = health thresholds and optional periodic GET probes.
+#   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
 # Framing/hop-by-hop headers and X-Request-Id are managed by the runtime, not routes.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
@@ -220,7 +249,8 @@ access_log_include_query = false
 # Resolution: exact > longest prefix > first matching regex path group.
 # A group's first appearance determines regex order, even if its methods are nonadjacent.
 # Method lookup follows path selection; mismatch is 405 + Allow with NO group fallback.
-# No matching group is 404. No path/capture substitution, scripts, or file reads.
+# A path miss returns 404. A selected handler's 404 never triggers another lookup.
+# Inline bodies are sent verbatim, without path/capture substitution or scripts.
 
 [[modules.http.routes]]
 match_type = "exact"
@@ -260,6 +290,120 @@ path = '/items/[0-9]+'
 body = "matched a numeric item\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
+# Optional Unix file route. Create public/images/ under the startup working
+# directory and uncomment the four lines below. Each worker opens the route's
+# root at startup. Use only public files on local storage. No listings or symlinks.
+# The full path is preserved. GET /images/a.png reads public/images/a.png.
+# GET /images/ reads public/images/index.html. HEAD sends only the headers.
+# Requires GET or HEAD, status 200 and an empty body (all defaults).
+# Successful responses allow headers to override Content-Type and
+# X-Content-Type-Options (default nosniff). File routes allow up to 58 custom
+# headers, or 59 if X-Content-Type-Options is included in the table.
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/images/"
+# static_root = "public"
+
+# Optional reverse proxy. Start a plain HTTP service on localhost:9000 and
+# uncomment the routes below to forward GET, HEAD and POST requests under /api/.
+# Bare targets require a port. HTTP defaults to 80 and HTTPS to 443 when
+# a scheme is specified. Omit paths, user information and query strings.
+# To bypass DNS, use "127.0.0.1:9000" or "[::1]:9000" instead of "localhost:9000".
+# GET /api/items?id=42 keeps its full path and query. Host remains localhost:9000
+# when the configured hostname resolves to a loopback IP.
+# Omit static_root, status, body and headers on proxy routes.
+# The worker resolves names on demand. It caches successes for 60s and failures
+# for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
+# share a 5s deadline. Requests are never replayed after writing starts.
+# Maia sends Connection: keep-alive upstream. Only fully consumed, persistent
+# HTTP/1.1 connections for the same authority and a current address are reused.
+# Early final responses during upload also close the client connection.
+# Maia handles Expect locally and rebuilds X-Forwarded-For, X-Forwarded-Proto
+# and X-Forwarded-Host from the incoming request. HTTP I/O deadlines still apply.
+# CONNECT tunnels and protocol upgrades are unsupported.
+# BEGIN OPTIONAL PROXY
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/api/"
+# method = "GET"
+# proxy_pass = "localhost:9000"
+#
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/api/"
+# method = "POST"
+# proxy_pass = "localhost:9000"
+# END OPTIONAL PROXY
+
+# Optional named group. Start two HTTP services on ports 9001 and 9002
+# with GET /health returning 2xx. Uncomment the block to proxy GET, HEAD
+# and POST under /shared/. The group owns its health and TLS policies.
+# Never set proxy_health or proxy_tls on a route using proxy_upstream.
+# Up to 1024 groups are allowed. Names are case-sensitive, 1..64 ASCII
+# letters, digits, dots, underscores or hyphens. Quote names containing dots.
+# Routes using the same group share weighted rotation and health state across
+# all workers of a generation. One worker probes each node per interval.
+# Reload starts fresh. In a multi-worker deployment, a replacement worker
+# joins the current generation and keeps its scheduling and health state.
+# DNS, TLS sessions and idle sockets stay local to the worker.
+# BEGIN OPTIONAL UPSTREAM
+# [modules.http.upstreams.api]
+# backends = [
+#     { address = "127.0.0.1:9001", weight = 2 },
+#     { address = "localhost:9002" },
+# ]
+# health = { path = "/health", interval_ms = 300, timeout_ms = 150, fall = 1, rise = 1 }
+#
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/shared/"
+# proxy_upstream = "api"
+#
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/shared/"
+# method = "POST"
+# proxy_upstream = "api"
+# END OPTIONAL UPSTREAM
+
+# Inline groups have independent schedules per route, shared across workers
+# in the same generation. Smooth weighted round-robin uses 1..64 distinct nodes
+# of one protocol. The default weight is 1 (range 1..65535). Each node may
+# supply tls = { ... } to replace proxy_tls or the named group's tls in full.
+# Without a health path, failed nodes get a trial after interval_ms (5000).
+# With a path, independent GET probes expect 2xx within timeout_ms (2000).
+# The fall and rise thresholds default to 1. All nodes down returns 503.
+# Failover is possible only before the first request byte is accepted.
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/balanced/"
+# proxy_backends = [
+#     { address = "https://api-a.example.com", weight = 2 },
+#     { address = "https://api-b.example.com", weight = 1 },
+# ]
+# proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 2, rise = 2 }
+
+# HTTPS verifies the server against system trust roots by default. DNS names
+# supply SNI. IP targets require an IP SAN unless server_name is set.
+# server_name overrides SNI and certificate identity, keeping the HTTP Host.
+# Named HTTPS groups use [modules.http.upstreams.api.tls] with the same
+# fields as [modules.http.routes.proxy_tls] below. See docs/tls.md.
+# An explicit ca_file replaces system roots with a certificate-only PEM bundle.
+# Only enable client_cert and client_key together for mutual TLS.
+# verify = false skips server authentication and permits impersonation.
+# TLS connections are isolated by authority, verification, roots and client identity.
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/internal/"
+# proxy_pass = "https://10.0.0.8:8443"
+# [modules.http.routes.proxy_tls]
+# verify = true
+# server_name = "origin.example.com"
+# handshake_timeout_ms = 5000
+# ca_file = "certs/origin-ca.pem"
+# client_cert = "certs/client-chain.pem"
+# client_key = "certs/client-key.pem"
+
 # ============================================================================
 # 7. Optional Echo demo: enable ONLY in a binary assembled with modules/echo
 # ============================================================================
@@ -294,7 +438,8 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # 4) check, then run; curl --cacert certs/localhost.pem https://localhost:8443/health
 # Without [modules.http.tls], listeners are plain HTTP. With it, ALL HTTP listeners
 # use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
-# Supports TLS 1.2/1.3 and HTTP/1.1 ALPN; no HTTP/2/3, mTLS, client TLS or auto certificates.
+# The listener supports TLS 1.2/1.3 and HTTP/1.1 ALPN. Inbound mTLS is unsupported.
+# Configure outbound TLS and optional client authentication per proxy route above.
 # certificate/private_key: required nonempty paths, <=4096 bytes, no NUL.
 # Each PEM file is limited to 1 MiB; only X509 certificates or one supported key per file.
 # Supply PEM leaf-first certificate chain and matching UNENCRYPTED PEM private key.

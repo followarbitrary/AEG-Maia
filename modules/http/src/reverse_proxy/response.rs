@@ -1,0 +1,790 @@
+//! Decode one upstream exchange. The downstream encoder owns all framing.
+
+use super::request::hop_by_hop;
+use crate::Header;
+use crate::types::{is_token, valid_header_value};
+use crate::v1::parser::parse_parameters;
+use std::collections::BTreeSet;
+use std::io::{self, ErrorKind, Read};
+
+const BLOCK: usize = 8192;
+const MAX_HEAD: usize = 16 * 1024;
+const MAX_FIELDS: usize = 64;
+const READ_BUDGET: usize = 8;
+
+#[derive(Debug)]
+pub(super) struct Head {
+    pub(super) status: u16,
+    pub(super) headers: Vec<Header>,
+    pub(super) length: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Head,
+    Fixed(u64),
+    UntilClose,
+    Size,
+    Chunk(u64),
+    ChunkEnd,
+    Trailers,
+    Done,
+    Failed,
+}
+
+pub(super) struct Decoder {
+    head_request: bool,
+    persistent: bool,
+    phase: Phase,
+    interim: usize,
+    metadata: usize,
+    trailers: usize,
+    wire: Vec<u8>,
+    start: usize,
+    scanned: usize,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(ErrorKind::InvalidData, "invalid upstream HTTP response")
+}
+
+impl Decoder {
+    pub(super) fn new(head: bool) -> Self {
+        Self {
+            head_request: head,
+            persistent: true,
+            phase: Phase::Head,
+            interim: 0,
+            metadata: 0,
+            trailers: 0,
+            wire: Vec::new(),
+            start: 0,
+            scanned: 0,
+        }
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.wire.capacity()
+    }
+
+    pub(super) fn has_partial_head(&self) -> bool {
+        matches!(self.phase, Phase::Head) && self.start < self.wire.len()
+    }
+
+    pub(super) fn complete(&self) -> bool {
+        matches!(self.phase, Phase::Done)
+    }
+
+    /// The pool must separately check for unread bytes or EOF on the socket.
+    pub(super) fn reusable(&self) -> bool {
+        self.persistent && self.complete() && self.start == self.wire.len()
+    }
+
+    fn record_failure(&mut self, error: &io::Error) {
+        if !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
+            self.phase = Phase::Failed;
+        }
+    }
+
+    pub(super) fn read_head(&mut self, input: &mut impl Read) -> io::Result<Option<Head>> {
+        self.poll_head(input)
+            .inspect_err(|error| self.record_failure(error))
+    }
+
+    fn poll_head(&mut self, input: &mut impl Read) -> io::Result<Option<Head>> {
+        if !matches!(self.phase, Phase::Head) {
+            return Err(invalid());
+        }
+        let mut budget = READ_BUDGET;
+        loop {
+            let head_request = self.head_request;
+            let block = match self.frame(input, &mut budget, MAX_HEAD) {
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
+                result => result?,
+            };
+            let (head, phase, persistent) = parse_head(block, head_request)?;
+            // A final response cannot undo a close announced on a 1xx.
+            self.persistent &= persistent;
+            if head.status < 200 {
+                self.interim += 1;
+                if self.interim > 8 {
+                    return Err(invalid());
+                }
+                continue;
+            }
+            self.phase = phase;
+            // The transport charges capacity once when it takes the reader.
+            // Chunk lines may need the entire window even with a tiny head.
+            if self.wire.capacity() > BLOCK {
+                self.compact();
+                self.wire.shrink_to(BLOCK);
+            }
+            if matches!(phase, Phase::Size) {
+                self.wire.reserve_exact(BLOCK - self.wire.len());
+            } else if self.start == self.wire.len() {
+                self.wire = Vec::new();
+                self.start = 0;
+            }
+            return Ok(Some(head));
+        }
+    }
+
+    pub(super) fn read_body(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
+        self.poll_body(input, out)
+            .inspect_err(|error| self.record_failure(error))
+    }
+
+    fn poll_body(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut budget = READ_BUDGET;
+        loop {
+            match self.phase {
+                Phase::Head | Phase::Failed => return Err(invalid()),
+                Phase::Done => return Ok(0),
+                Phase::Fixed(_) | Phase::UntilClose | Phase::Chunk(_) => {
+                    let limit = match self.phase {
+                        Phase::Fixed(n) | Phase::Chunk(n) => n.min(BLOCK as u64) as usize,
+                        _ => BLOCK,
+                    }
+                    .min(out.len());
+                    let n = if self.start < self.wire.len() {
+                        let n = limit.min(self.wire.len() - self.start);
+                        out[..n].copy_from_slice(&self.wire[self.start..self.start + n]);
+                        self.start += n;
+                        n
+                    } else {
+                        read(input, &mut out[..limit], &mut budget)?
+                    };
+                    let count = n as u64;
+                    self.phase = match self.phase {
+                        Phase::UntilClose if n == 0 => Phase::Done,
+                        Phase::UntilClose => Phase::UntilClose,
+                        _ if n == 0 => return Err(ErrorKind::UnexpectedEof.into()),
+                        Phase::Fixed(left) if left == count => Phase::Done,
+                        Phase::Fixed(left) => Phase::Fixed(left - count),
+                        Phase::Chunk(left) if left == count => Phase::ChunkEnd,
+                        Phase::Chunk(left) => Phase::Chunk(left - count),
+                        _ => unreachable!(),
+                    };
+                    return Ok(n);
+                }
+                Phase::Size => {
+                    let line = self.frame(input, &mut budget, BLOCK)?;
+                    let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                    let size =
+                        u64::from_str_radix(text(&line[..digits])?, 16).map_err(|_| invalid())?;
+                    let mut end = digits;
+                    parse_parameters(line, &mut end, false).map_err(|_| invalid())?;
+                    if end != line.len() {
+                        return Err(invalid());
+                    }
+                    // Charge extensions and redundant zeroes, not ordinary
+                    // framing. Many well-formed chunks may make up a large file.
+                    let significant = size.max(1).ilog(16) as usize + 1;
+                    let extra = line.len() - significant;
+                    self.charge_metadata(extra)?;
+                    self.phase = if size == 0 {
+                        Phase::Trailers
+                    } else {
+                        Phase::Chunk(size)
+                    };
+                }
+                Phase::ChunkEnd => {
+                    self.frame(input, &mut budget, 2)?;
+                    self.phase = Phase::Size;
+                }
+                Phase::Trailers => {
+                    let line = self.frame(input, &mut budget, BLOCK)?;
+                    if line.is_empty() {
+                        self.phase = Phase::Done;
+                        return Ok(0);
+                    }
+                    let (name, _) = field(text(line)?)?;
+                    if forbidden_trailer(name) {
+                        return Err(invalid());
+                    }
+                    let bytes = line.len() + 2;
+                    self.trailers += 1;
+                    self.charge_metadata(bytes)?;
+                }
+            }
+        }
+    }
+
+    fn charge_metadata(&mut self, bytes: usize) -> io::Result<()> {
+        self.metadata += bytes;
+        if self.metadata > MAX_HEAD || self.trailers > MAX_FIELDS {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn compact(&mut self) {
+        self.wire.drain(..self.start);
+        self.start = 0;
+    }
+
+    /// A complete header section, or one CRLF-terminated chunk metadata line.
+    /// Save the scan cursor across fragmented reads and retain coalesced bytes.
+    fn frame(
+        &mut self,
+        input: &mut impl Read,
+        budget: &mut usize,
+        limit: usize,
+    ) -> io::Result<&[u8]> {
+        let head = matches!(self.phase, Phase::Head);
+        loop {
+            let bytes = &self.wire[self.start..];
+            while self.scanned < bytes.len().min(limit) {
+                let current = self.scanned;
+                match bytes[current] {
+                    b'\n' => return Err(invalid()),
+                    b'\r' if current + 1 == bytes.len() => break,
+                    b'\r' if bytes[current + 1] != b'\n' => return Err(invalid()),
+                    b'\r' => {
+                        self.scanned += 2;
+                        if self.scanned > limit {
+                            return Err(invalid());
+                        }
+                        if !head || bytes[..self.scanned].ends_with(b"\r\n\r\n") {
+                            let begin = self.start;
+                            self.start += self.scanned;
+                            self.scanned = 0;
+                            let end = self.start - if head { 4 } else { 2 };
+                            return Ok(&self.wire[begin..end]);
+                        }
+                    }
+                    _ => self.scanned += 1,
+                }
+            }
+            if bytes.len() >= limit {
+                return Err(invalid());
+            }
+            let available = if head { MAX_HEAD } else { BLOCK } - bytes.len();
+            let mut scratch = [0; BLOCK];
+            let n = read(input, &mut scratch[..available.min(BLOCK)], budget)?;
+            if n == 0 {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            self.compact();
+            let needed = self.wire.len() + n;
+            if self.wire.capacity() < needed {
+                self.wire
+                    .reserve_exact(needed.next_power_of_two() - self.wire.len());
+            }
+            self.wire.extend_from_slice(&scratch[..n]);
+        }
+    }
+}
+
+fn read(input: &mut impl Read, out: &mut [u8], budget: &mut usize) -> io::Result<usize> {
+    if *budget == 0 {
+        // A continuation is needed even if no new readiness arrives.
+        return Err(ErrorKind::Interrupted.into());
+    }
+    *budget -= 1;
+    input.read(out)
+}
+
+fn text(bytes: &[u8]) -> io::Result<&str> {
+    std::str::from_utf8(bytes).map_err(|_| invalid())
+}
+
+fn field(line: &str) -> io::Result<(&str, &str)> {
+    let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+    if !is_token(name) || !valid_header_value(value) {
+        return Err(invalid());
+    }
+    Ok((name, value.trim_matches([' ', '\t'])))
+}
+
+fn forbidden_trailer(name: &str) -> bool {
+    hop_by_hop(name)
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("host")
+}
+
+fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool)> {
+    let mut lines = text(bytes)?.split("\r\n");
+    let (version, rest) = lines
+        .next()
+        .unwrap_or_default()
+        .split_once(' ')
+        .ok_or_else(invalid)?;
+    let (code, reason) = rest.split_once(' ').ok_or_else(invalid)?;
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || code.len() != 3
+        || !code.bytes().all(|b| b.is_ascii_digit())
+        || !valid_header_value(reason)
+    {
+        return Err(invalid());
+    }
+    let status = code.parse::<u16>().map_err(|_| invalid())?;
+    if !(100..=599).contains(&status) || status == 101 {
+        return Err(invalid());
+    }
+    let mut headers = Vec::new();
+    let mut nominated = BTreeSet::new();
+    let mut length = None;
+    let mut chunked = false;
+    for (index, line) in lines.enumerate() {
+        if index >= MAX_FIELDS {
+            return Err(invalid());
+        }
+        let (name, value) = field(line)?;
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            length = Some(value.parse::<u64>().map_err(|_| invalid())?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if version != "HTTP/1.1" || chunked || !value.eq_ignore_ascii_case("chunked") {
+                return Err(invalid());
+            }
+            chunked = true;
+        } else if name.eq_ignore_ascii_case("connection")
+            || name.eq_ignore_ascii_case("proxy-connection")
+        {
+            for token in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+                if !is_token(token)
+                    || nominated.len() >= MAX_FIELDS
+                    || token.eq_ignore_ascii_case("upgrade")
+                    || token.eq_ignore_ascii_case("content-length")
+                    || token.eq_ignore_ascii_case("transfer-encoding")
+                {
+                    return Err(invalid());
+                }
+                nominated.insert(token.to_ascii_lowercase());
+            }
+        } else if name.eq_ignore_ascii_case("trailer") {
+            for token in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+                if !is_token(token) || forbidden_trailer(token) {
+                    return Err(invalid());
+                }
+            }
+        } else if !hop_by_hop(name) && !name.eq_ignore_ascii_case("x-request-id") {
+            headers.push(Header {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+    }
+    if (chunked && length.is_some())
+        || ((status < 200 || status == 204) && (chunked || length.is_some()))
+        || (status == 205 && (chunked || length.is_some_and(|n| n != 0)))
+    {
+        return Err(invalid());
+    }
+    headers.retain(|h| !nominated.contains(&h.name.to_ascii_lowercase()));
+    // Reserve the same five transport fields and bytes as configured routes.
+    let bytes: usize = headers
+        .iter()
+        .map(|h| h.name.len() + h.value.len() + 4)
+        .sum();
+    if headers.len() > MAX_FIELDS - 5 || bytes > MAX_HEAD - 512 {
+        return Err(invalid());
+    }
+    // A 205 has no content but, unlike 204 and 304, still needs an explicit
+    // zero length for persistence on non-HEAD requests.
+    let persistent = version == "HTTP/1.1"
+        && !nominated.contains("close")
+        && (head_request
+            || status < 200
+            || matches!(status, 204 | 304)
+            || length.is_some()
+            || chunked);
+    let phase = if status < 200 || matches!(status, 204 | 205 | 304) {
+        length = Some(0);
+        Phase::Done
+    } else if head_request || length == Some(0) {
+        Phase::Done
+    } else if let Some(n) = length {
+        Phase::Fixed(n)
+    } else if chunked {
+        Phase::Size
+    } else {
+        Phase::UntilClose
+    };
+    Ok((
+        Head {
+            status,
+            headers,
+            length,
+        },
+        phase,
+        persistent,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Read};
+
+    // Enforce the same nonblocking contract as a reactor socket. A ready turn
+    // may contain many bytes, a single byte or no data at all.
+    struct Fragments<'a> {
+        wire: &'a [u8],
+        quantum: usize,
+        blocked: bool,
+    }
+
+    impl Read for Fragments<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.blocked = !self.blocked;
+            if self.blocked {
+                Err(ErrorKind::WouldBlock.into())
+            } else {
+                let n = self.quantum.min(out.len());
+                self.wire.read(&mut out[..n])
+            }
+        }
+    }
+
+    fn decode(wire: &[u8], quantum: usize, head: bool) -> io::Result<(Head, Vec<u8>)> {
+        let mut input = Fragments {
+            wire,
+            quantum,
+            blocked: false,
+        };
+        let mut decoder = Decoder::new(head);
+        let head = loop {
+            match decoder.read_head(&mut input) {
+                Ok(Some(head)) => break head,
+                Ok(None) => assert!(input.blocked),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        };
+        let mut body = Vec::new();
+        let mut out = [0; 3];
+        loop {
+            assert!(decoder.buffered_bytes() <= 8192);
+            match decoder.read_body(&mut input, &mut out) {
+                Ok(0) => return Ok((head, body)),
+                Ok(n) => body.extend_from_slice(&out[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => assert!(input.blocked),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn reuse_requires_all_fixed_bytes_or_the_final_chunk_and_trailers() {
+        let mut fixed = Decoder::new(false);
+        assert!(!fixed.reusable());
+        let mut wire = &b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab"[..];
+        fixed.read_head(&mut wire).unwrap().unwrap();
+        assert!(!fixed.reusable());
+        let mut out = [0; 8];
+        assert_eq!(fixed.read_body(&mut wire, &mut out).unwrap(), 2);
+        assert!(!fixed.reusable());
+        assert_eq!(fixed.read_body(&mut &b"c"[..], &mut out).unwrap(), 1);
+        assert!(fixed.reusable());
+
+        let mut chunks = Decoder::new(false);
+        let mut input = Fragments {
+            wire: b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nX-Check: yes\r\n\r\n",
+            quantum: 1,
+            blocked: false,
+        };
+        while chunks.read_head(&mut input).unwrap().is_none() {
+            assert!(!chunks.reusable());
+        }
+        loop {
+            assert!(!chunks.reusable());
+            match chunks.read_body(&mut input, &mut out) {
+                Ok(0) => break,
+                Ok(1) => assert_eq!(out[0], b'x'),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                result => panic!("{result:?}"),
+            }
+        }
+        assert!(input.wire.is_empty());
+        assert!(chunks.reusable());
+    }
+
+    fn reusable_after(wire: &str, head: bool) -> bool {
+        let mut decoder = Decoder::new(head);
+        let mut input = wire.as_bytes();
+        decoder.read_head(&mut input).unwrap().unwrap();
+        while decoder.read_body(&mut input, &mut [0; 4]).unwrap() != 0 {}
+        decoder.reusable()
+    }
+
+    #[test]
+    fn reuse_rejects_coalesced_excess_including_bodyless_responses() {
+        for (head, message) in [
+            (true, "HTTP/1.1 200 OK\r\nContent-Length: 123\r\n\r\n"),
+            (true, "HTTP/1.1 200 OK\r\n\r\n"),
+            (false, "HTTP/1.1 204 No Content\r\n\r\n"),
+            (
+                false,
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 99\r\n\r\n",
+            ),
+            (
+                false,
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (false, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"),
+            (false, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+            (
+                false,
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            ),
+        ] {
+            assert!(reusable_after(message, head), "{message:?}");
+            assert!(!reusable_after(&format!("{message}x"), head), "{message:?}");
+        }
+    }
+
+    #[test]
+    fn reuse_honors_connection_options_version_and_delimitation_across_interims() {
+        for (expected, wire) in [
+            (
+                true,
+                "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
+            ),
+            (
+                false,
+                "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\nHTTP/1.1 204 OK\r\n\r\n",
+            ),
+            (
+                false,
+                "HTTP/1.1 204 OK\r\nConnection: keep-alive\r\nConnection: foo, ClOsE\r\n\r\n",
+            ),
+            (false, "HTTP/1.1 204 OK\r\nProxy-Connection: Close\r\n\r\n"),
+            (
+                false,
+                "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\nx",
+            ),
+            (
+                false,
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\n\r\nuntil eof",
+            ),
+            (false, "HTTP/1.1 205 Reset Content\r\n\r\n"),
+        ] {
+            assert_eq!(reusable_after(wire, false), expected, "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn reuse_is_permanently_disabled_after_errors() {
+        let mut decoder = Decoder::new(false);
+        let mut input = &b"HTTP/1.1 200 OK\r\nBad\r\n\r\nHTTP/1.1 204 OK\r\n\r\n"[..];
+        assert!(decoder.read_head(&mut input).is_err());
+        let _ = decoder.read_head(&mut input);
+        assert!(!decoder.reusable());
+        for wire in [
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nBad\r\n\r\n",
+        ] {
+            let mut decoder = Decoder::new(false);
+            let mut input = wire.as_bytes();
+            decoder.read_head(&mut input).unwrap().unwrap();
+            assert!(decoder.read_body(&mut input, &mut [0; 1]).is_err());
+            let _ = decoder.read_body(&mut &b"\r\n"[..], &mut [0; 1]);
+            assert!(!decoder.reusable(), "{wire:?}");
+        }
+    }
+
+    #[test]
+    fn skips_interim_responses_and_rebuilds_end_to_end_fields() {
+        let wire =
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: ignored\r\n\r\n\
+                     HTTP/1.1 201 Created\r\nX-Private: first\r\nSet-Cookie: a=1\r\n\
+                     Connection: close, x-PRIvate\r\nx-request-id: dropped\r\n\
+                     Keep-Alive: timeout=1\r\nProxy-Authenticate: Basic\r\nTE: trailers\r\n\
+                     Content-Length: 5\r\nSet-Cookie: b=2\r\n\r\nab\0\xffz";
+        for quantum in [1, 7, wire.len()] {
+            let (head, body) = decode(wire, quantum, false).unwrap();
+            assert_eq!(head.status, 201);
+            assert_eq!(head.length, Some(5));
+            assert_eq!(body, b"ab\0\xffz");
+            let fields: Vec<_> = head
+                .headers
+                .iter()
+                .map(|h| (h.name.as_str(), h.value.as_str()))
+                .collect();
+            assert_eq!(fields, [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2")]);
+        }
+    }
+
+    #[test]
+    fn fragmented_chunked_response_is_decoded_without_forwarding_trailers() {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nTrailer: X-Check\r\n\r\n\
+                     4;key=\"x;\\\"y\"\r\nWiki\r\n5\r\npedia\r\n0;done\r\nX-Check: yes\r\n\r\n";
+        for quantum in 1..=wire.len() {
+            let (head, body) = decode(wire, quantum, false).unwrap();
+            assert_eq!(head.length, None);
+            assert!(head.headers.is_empty());
+            assert_eq!(body, b"Wikipedia");
+        }
+    }
+
+    #[test]
+    fn continuous_short_reads_yield_without_waiting_for_new_readiness() {
+        struct Ready<'a>(&'a [u8]);
+        impl Read for Ready<'_> {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                self.0.read(&mut out[..1])
+            }
+        }
+        let mut input = Ready(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;a=123456789\r\nx\r\n0\r\n\r\n",
+        );
+        let mut decoder = Decoder::new(false);
+        let mut yields = 0;
+        loop {
+            match decoder.read_head(&mut input) {
+                Ok(Some(_)) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => yields += 1,
+                result => panic!("{result:?}"),
+            }
+        }
+        assert!(yields > 0);
+        let mut out = [0];
+        assert_eq!(
+            decoder.read_body(&mut input, &mut out).unwrap_err().kind(),
+            ErrorKind::Interrupted
+        );
+        assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 1);
+        assert_eq!(out, [b'x']);
+        assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 0);
+    }
+
+    #[test]
+    fn many_normal_chunks_do_not_exhaust_the_extension_budget() {
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Fill: {}\r\n\r\n{}0\r\n\r\n",
+            "x".repeat(12000),
+            "10\r\n0123456789abcdef\r\n".repeat(17000)
+        );
+        let (_, body) = decode(wire.as_bytes(), 4096, false).unwrap();
+        assert_eq!(body, b"0123456789abcdef".repeat(17000));
+    }
+
+    #[test]
+    fn body_never_grows_the_buffer_charged_at_handoff() {
+        let mut decoder = Decoder::new(false);
+        let mut head = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..];
+        decoder.read_head(&mut head).unwrap().unwrap();
+        let charged = decoder.buffered_bytes();
+        let wire = format!("1;foo={}\r\nx\r\n0\r\n\r\n", "a".repeat(7000));
+        let mut input = wire.as_bytes();
+        let mut out = [0];
+        assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 1);
+        assert_eq!(decoder.buffered_bytes(), charged);
+
+        let mut decoder = Decoder::new(false);
+        let mut head = &b"HTTP/1.1 200 OK\r\nContent-Length: 90000\r\n\r\n"[..];
+        decoder.read_head(&mut head).unwrap().unwrap();
+        assert_eq!(decoder.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn bodyless_and_close_delimited_responses_use_distinct_eof_rules() {
+        for (wire, length, head) in [
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 9000000000\r\n\r\n",
+                Some(9000000000),
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+                None,
+                true,
+            ),
+            ("HTTP/1.1 204 No Content\r\n\r\n", Some(0), false),
+            (
+                "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n",
+                Some(0),
+                false,
+            ),
+            (
+                "HTTP/1.1 304 Not Modified\r\nContent-Length: 1024\r\n\r\n",
+                Some(0),
+                false,
+            ),
+        ] {
+            let (head, body) = decode(wire.as_bytes(), 1, head).unwrap();
+            assert_eq!(head.length, length);
+            assert!(body.is_empty());
+        }
+        let (head, body) = decode(b"HTTP/1.0 200 OK\r\n\r\nclose", 1, false).unwrap();
+        assert_eq!(head.length, None);
+        assert_eq!(body, b"close");
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unsupported_heads_and_truncated_messages() {
+        for wire in [
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n\r\n",
+            "HTTP/2 200 OK\r\n\r\n",
+            "HTTP/1.1 600 bad\r\n\r\n",
+            "HTTP/1.1 2xx bad\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n Bad: folding\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nBad: value\nOther: x\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: x, ,y\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nConnection: transfer-encoding\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            "HTTP/1.1 204 No Content\r\nContent-Length: 1\r\n\r\nx",
+            "HTTP/1.1 205 Reset Content\r\nContent-Length: 1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1",
+        ] {
+            assert!(decode(wire.as_bytes(), 1, false).is_err(), "{wire:?}");
+        }
+        for body in [
+            "",
+            "-1\r\nx\r\n0\r\n\r\n",
+            "1;=x\r\nx\r\n0\r\n\r\n",
+            "10000000000000000\r\n",
+            "1\r\n",
+            "1\r\nx",
+            "1\r\nx\n0\r\n\r\n",
+            "0\r\n",
+            "0\r\nX\r\n\r\n",
+            "0\r\nContent-Length: 8\r\n\r\n",
+        ] {
+            let wire = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+            assert!(decode(wire.as_bytes(), 1, false).is_err(), "{body:?}");
+        }
+    }
+
+    #[test]
+    fn limits_metadata_and_reserves_downstream_framing_space() {
+        for wire in [
+            format!(
+                "{}HTTP/1.1 204 OK\r\n\r\n",
+                "HTTP/1.1 100 OK\r\n\r\n".repeat(20)
+            ),
+            format!("HTTP/1.1 200 OK\r\n{}\r\n", "X: y\r\n".repeat(60)),
+            format!("HTTP/1.1 200 OK\r\nX: {}\r\n\r\n", "x".repeat(16384)),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0;{}\r\n\r\n",
+                "x".repeat(8192)
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{}0\r\n\r\n",
+                "1;a=b\r\nx\r\n".repeat(5000)
+            ),
+            format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n{}\r\n",
+                "X: y\r\n".repeat(65)
+            ),
+        ] {
+            assert!(decode(wire.as_bytes(), 4096, false).is_err());
+        }
+    }
+}

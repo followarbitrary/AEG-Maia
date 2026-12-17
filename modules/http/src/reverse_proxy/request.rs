@@ -1,0 +1,398 @@
+//! Encode a single upstream HTTP/1.1 request head. The caller forwards the
+//! decoded entity using the same framing, with fresh chunk boundaries.
+
+use crate::byteclass::{Class, all};
+use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
+use std::io::Write;
+
+const MAX_HEADERS: usize = 64;
+pub(super) const MAX_HEAD_BYTES: usize = 64 * 1024;
+
+/// Direction-independent hop fields. Each direction also drops all fields
+/// nominated by its own Connection options.
+pub(super) fn hop_by_hop(name: &str) -> bool {
+    [
+        "connection",
+        "proxy-connection",
+        "keep-alive",
+        "proxy-authentication-info",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "http2-settings",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+fn replaced(name: &str) -> bool {
+    // Some upstream servers map hyphens and underscores to the same variable.
+    let alias;
+    let name = if name.contains('_') {
+        alias = name.replace('_', "-");
+        &alias
+    } else {
+        name
+    };
+    hop_by_hop(name)
+        || name
+            .get(..12)
+            .is_some_and(|s| s.eq_ignore_ascii_case("x-forwarded-"))
+        || [
+            "host",
+            "content-length",
+            "expect",
+            "proxy",
+            "forwarded",
+            "x-forwarded",
+            "x-real-ip",
+            "x-request-id",
+            "x-client-ip",
+            "client-ip",
+            "true-client-ip",
+            "cf-connecting-ip",
+            "x-original-url",
+            "x-rewrite-url",
+        ]
+        .iter()
+        .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+fn connection_options(
+    value: &str,
+    headers: &[Header],
+    omit: &mut [bool; MAX_HEADERS],
+) -> Result<(), u16> {
+    for option in value.split(',').map(|v| v.trim_matches([' ', '\t'])) {
+        if !is_token(option)
+            || option.eq_ignore_ascii_case("host")
+            || option.eq_ignore_ascii_case("content-length")
+            || option.eq_ignore_ascii_case("transfer-encoding")
+        {
+            return Err(400);
+        }
+        if option.eq_ignore_ascii_case("upgrade") {
+            return Err(501);
+        }
+        // Keep one bit of state per input header, even for long option lists.
+        for (field, drop) in headers.iter().zip(omit.iter_mut()) {
+            *drop |= field.name.eq_ignore_ascii_case(option);
+        }
+    }
+    Ok(())
+}
+
+// Carry the exact validated length into the relay, even for a request
+// supplied by a custom handler. None denotes chunked transfer coding.
+pub(super) struct EncodedHead {
+    pub(super) bytes: Vec<u8>,
+    pub(super) remaining: Option<usize>,
+    pub(super) host_offset: usize,
+}
+
+pub(super) struct PreparedHead<'a> {
+    request: &'a Request,
+    bytes: usize,
+    host: Option<&'a str>,
+    length: Option<usize>,
+    chunked: bool,
+    omit: [bool; MAX_HEADERS],
+}
+
+// Reject invalid forwarding directives before consuming a shared turn.
+pub(super) fn prepare(request: &Request) -> Result<PreparedHead<'_>, u16> {
+    if request.headers.len() > MAX_HEADERS {
+        return Err(431);
+    }
+    let mut bytes = request.method.len().saturating_add(request.uri.len());
+    for header in &request.headers {
+        bytes = bytes
+            .saturating_add(header.name.len())
+            .saturating_add(header.value.len());
+    }
+    if bytes > MAX_HEAD_BYTES {
+        return Err(431);
+    }
+    if request.method.eq_ignore_ascii_case("CONNECT") {
+        return Err(501);
+    }
+    if !is_token(&request.method)
+        || !(request.uri.starts_with('/') || (request.method == "OPTIONS" && request.uri == "*"))
+        || !all(request.uri.as_bytes(), Class::Uri)
+    {
+        return Err(400);
+    }
+
+    let mut omit = [false; MAX_HEADERS];
+    let mut host = None;
+    let mut length = None;
+    let mut chunked = false;
+    for Header { name, value } in &request.headers {
+        if !is_token(name) || !valid_header_value(value) {
+            return Err(400);
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            connection_options(value, &request.headers, &mut omit)?;
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            return Err(501);
+        } else if name.eq_ignore_ascii_case("host") {
+            if host.replace(value.as_str()).is_some() || parse_authority(value).is_err() {
+                return Err(400);
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(400);
+            }
+            length = Some(value.parse::<usize>().map_err(|_| 400u16)?);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked
+                || request.version != Version::Http11
+                || !value.eq_ignore_ascii_case("chunked")
+            {
+                return Err(400);
+            }
+            chunked = true;
+        }
+    }
+    if (request.version == Version::Http11 && host.is_none()) || (chunked && length.is_some()) {
+        return Err(400);
+    }
+
+    Ok(PreparedHead {
+        request,
+        bytes,
+        host,
+        length,
+        chunked,
+        omit,
+    })
+}
+
+impl PreparedHead<'_> {
+    pub(super) fn encode(self, authority: &str) -> Result<EncodedHead, u16> {
+        let Self {
+            request,
+            bytes,
+            host,
+            length,
+            chunked,
+            omit,
+        } = self;
+        // Reserve space for generated headers, the request line and separators.
+        // Only normalized origin-form (or OPTIONS *) goes on the upstream wire.
+        let mut output = Vec::with_capacity(bytes + 256 + request.headers.len() * 4);
+        write!(
+            output,
+            "{} {} HTTP/1.1\r\nHost: ",
+            request.method, request.uri
+        )
+        .expect("write to Vec");
+        let host_offset = output.len();
+        write!(output, "{authority}\r\nConnection: keep-alive\r\n").expect("write to Vec");
+        if let Some(length) = length {
+            write!(output, "Content-Length: {length}\r\n").expect("write to Vec");
+        } else if chunked {
+            output.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        if let Some(ip) = request.client_ip {
+            write!(output, "X-Forwarded-For: {ip}\r\n").expect("write to Vec");
+        }
+        let proto = if request.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        write!(output, "X-Forwarded-Proto: {proto}\r\n").expect("write to Vec");
+        if let Some(host) = host {
+            write!(output, "X-Forwarded-Host: {host}\r\n").expect("write to Vec");
+        }
+        for (Header { name, value }, skip) in request.headers.iter().zip(omit) {
+            if !skip && !replaced(name) {
+                write!(output, "{name}: {value}\r\n").expect("write to Vec");
+            }
+        }
+        output.extend_from_slice(b"\r\n");
+        if output.len() > MAX_HEAD_BYTES {
+            return Err(431);
+        }
+        Ok(EncodedHead {
+            bytes: output,
+            remaining: (!chunked).then_some(length.unwrap_or(0)),
+            host_offset,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{hop_by_hop, prepare};
+    use crate::v1::parser::{ParseLimits, parse_request};
+    use crate::{Header, Request};
+    use aeg_maia::net::TlsHandshakeInfo;
+    use std::sync::Arc;
+
+    fn parsed(wire: &str) -> Request {
+        parse_request(
+            wire.as_bytes(),
+            ParseLimits {
+                max_header_bytes: 65536,
+                max_body_bytes: 1024,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request
+    }
+
+    fn head(request: &Request) -> Result<String, u16> {
+        let address = "[2001:db8::a]:8080";
+        prepare(request)?
+            .encode(address)
+            .map(|head| String::from_utf8(head.bytes).unwrap())
+    }
+
+    #[test]
+    fn rebuilds_authority_framing_and_forwarding_preserving_end_to_end_fields() {
+        let mut request = parsed(concat!(
+            "POST http://Public.test:80/%61pi?foo=%23 HTTP/1.1\r\nHost: ignored\r\n",
+            "Cookie: a=1\r\nContent-Length: 003\r\nExpect: 100-continue\r\n",
+            "Connection: x-first, KEEP-Alive\r\nX-First: internal\r\n",
+            "X-Second: internal\r\nconnection: X-SECOND\r\nCookie: b=2\r\n",
+            "Proxy-Connection: keep-alive\r\nKeep-Alive: timeout=5\r\nTE: trailers\r\n",
+            "Proxy-Authorization: stripped\r\nAuthorization: Bearer ok\r\n",
+            "Forwarded: for=forged\r\nX-Forwarded-For: forged\r\nx-Forwarded-Port: 1\r\n",
+            "X-Forwarded-Host: forged\r\nX-Forwarded-Proto: forged\r\n",
+            "X-Real-IP: forged\r\nx-reQuest-Id: forged\r\n\r\nabc",
+        ));
+        request.client_ip = Some("2001:db8::1".parse().unwrap());
+        request.tls = Some(Arc::new(TlsHandshakeInfo {
+            server_name: None,
+            negotiated_alpn: None,
+            protocol_version: Some(0x0304),
+            cipher_suite: None,
+            resumed: false,
+            client_hello: None,
+        }));
+        let encoded = head(&request).unwrap();
+        assert!(encoded.starts_with("POST /%61pi?foo=%23 HTTP/1.1\r\n"));
+        assert!(encoded.ends_with("\r\n\r\n"));
+        let upstream = parsed(&(encoded + "abc"));
+        assert_eq!(upstream.body, b"abc");
+        assert_eq!(upstream.headers.len(), 9);
+        assert_eq!(upstream.host(), Some("[2001:db8::a]:8080"));
+        assert_eq!(upstream.header("connection"), Some("keep-alive"));
+        assert_eq!(upstream.header("content-length"), Some("3"));
+        assert_eq!(upstream.header("x-forwarded-for"), Some("2001:db8::1"));
+        assert_eq!(upstream.header("x-forwarded-host"), Some("Public.test:80"));
+        assert_eq!(upstream.header("x-forwarded-proto"), Some("https"));
+        assert_eq!(upstream.header("authorization"), Some("Bearer ok"));
+        assert_eq!(
+            upstream
+                .headers
+                .iter()
+                .filter(|h| h.name == "Cookie")
+                .map(|h| h.value.as_str())
+                .collect::<Vec<_>>(),
+            ["a=1", "b=2"]
+        );
+    }
+
+    #[test]
+    fn chunked_is_reframed_once_and_no_trailers_are_advertised() {
+        let request = parsed(concat!(
+            "PUT /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: CHUNKED\r\n",
+            "Trailer: Checksum\r\n\r\n1\r\na\r\n0\r\nChecksum: 1\r\n\r\n",
+        ));
+        let encoded = head(&request).unwrap();
+        let upstream = parsed(&(encoded + "1\r\na\r\n0\r\n\r\n"));
+        assert_eq!(upstream.header("transfer-encoding"), Some("chunked"));
+        assert!(upstream.header("trailer").is_none());
+        assert!(upstream.header("x-forwarded-for").is_none());
+        assert_eq!(upstream.header("x-forwarded-proto"), Some("http"));
+        assert_eq!(upstream.body, b"a");
+    }
+
+    #[test]
+    fn hostless_http10_upgrades_to_http11_without_inventing_forwarded_host() {
+        let request = parsed("GET / HTTP/1.0\r\n\r\n");
+        let encoded = head(&request).unwrap();
+        assert!(encoded.starts_with("GET / HTTP/1.1\r\n"));
+        assert!(parsed(&encoded).header("x-forwarded-host").is_none());
+        assert!(
+            head(&parsed("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n"))
+                .unwrap()
+                .starts_with("OPTIONS * HTTP/1.1\r\n")
+        );
+    }
+
+    #[test]
+    fn rejects_tunneling_and_unsafe_or_ambiguous_headers() {
+        let plain = parsed("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n");
+        for (name, value, status) in [
+            ("Connection", "keep-alive, Content-LENGTH", 400),
+            ("Connection", "transfer-encoding", 400),
+            ("Connection", "Host", 400),
+            ("Connection", "bad token", 400),
+            ("Connection", "Upgrade", 501),
+            ("Upgrade", "websocket", 501),
+            ("Host", "second", 400),
+            ("Content-Length", "1", 400),
+            ("Transfer-Encoding", "chunked", 400),
+            ("Bad Name", "data", 400),
+            ("User-Agent", "a\r\nX: injected", 400),
+        ] {
+            let mut request = plain.clone();
+            request.headers.push(Header {
+                name: name.into(),
+                value: value.into(),
+            });
+            assert_eq!(head(&request), Err(status), "{name}: {value}");
+        }
+        let mut request = plain.clone();
+        request.method = "CONNECT".into();
+        assert_eq!(head(&request), Err(501));
+        request.method = "GET / HTTP/1.0\r\n".into();
+        assert_eq!(head(&request), Err(400));
+        for path in ["*", "http://other/foo", "/x HTTP/1.0\r\n", "/#fragment"] {
+            let mut request = plain.clone();
+            request.uri = path.into();
+            assert_eq!(head(&request), Err(400));
+        }
+        let mut request = plain;
+        request.headers.push(Header {
+            name: "X".into(),
+            value: "a".repeat(65536),
+        });
+        assert_eq!(head(&request), Err(431));
+    }
+
+    #[test]
+    fn standard_hop_fields_are_shared_with_the_response_decoder() {
+        for name in [
+            "CONNECTION",
+            "Proxy-Connection",
+            "Keep-AlivE",
+            "Proxy-Authentication-Info",
+            "Proxy-Authenticate",
+            "Proxy-Authorization",
+            "TE",
+            "Trailer",
+            "Transfer-Encoding",
+            "Upgrade",
+            "HTTP2-Settings",
+        ] {
+            assert!(hop_by_hop(name), "{name}");
+        }
+        for name in [
+            "Content-Type",
+            "Content-Length",
+            "Authorization",
+            "Set-Cookie",
+        ] {
+            assert!(!hop_by_hop(name), "{name}");
+        }
+    }
+}

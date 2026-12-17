@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
 const MAX_ROUTES: usize = 1024;
+const MAX_UPSTREAMS: usize = 1024;
 const MAX_TRUSTED_PROXIES: usize = 256;
 const MAX_IP_OVERRIDES: usize = 256;
 // Reserve capacity for X-Request-Id, Date, Content-Type, Content-Length and
@@ -42,6 +43,12 @@ pub struct HttpConfig {
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
+    /// Named groups share scheduling and health across routes and workers of one generation.
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
+    /// Maximum idle upstream connections across all origins in one worker.
+    /// Zero closes each connection after its exchange.
+    pub proxy_pool_max_idle: usize,
+    pub proxy_pool_idle_timeout_ms: u64,
     pub max_connections: usize,
     /// Per-worker IP quota for direct connections and active requests via trusted
     /// proxies, counted together (zero disables the default quota).
@@ -85,6 +92,9 @@ impl Default for HttpConfig {
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
+            upstreams: BTreeMap::new(),
+            proxy_pool_max_idle: 32,
+            proxy_pool_idle_timeout_ms: 30_000,
             max_connections: 1024,
             max_connections_per_ip: 64,
             max_connections_per_ip_overrides: BTreeMap::new(),
@@ -110,12 +120,46 @@ impl Default for HttpConfig {
     }
 }
 
+/// A weighted set of origins with common TLS defaults and health policy.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamConfig {
+    pub backends: Vec<crate::ProxyBackend>,
+    pub tls: Option<crate::ProxyTlsConfig>,
+    pub health: Option<crate::ProxyHealthConfig>,
+}
+
+fn validate_upstream_name(name: &str) -> Result<(), String> {
+    if !(1..=64).contains(&name.len())
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(
+            "upstream name must contain 1 to 64 ASCII letters, digits, '.', '_' or '-'".into(),
+        );
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouteConfig {
     pub match_type: MatchType,
     pub path: String,
     pub method: String,
+    /// Serve the normalized path under this directory instead of an inline body.
+    pub static_root: Option<std::path::PathBuf>,
+    /// HTTP/1.1 origin, e.g. "localhost:9000" or "https://api.example.org".
+    pub proxy_pass: Option<String>,
+    /// A weighted group of origins instead of a single proxy_pass.
+    pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
+    /// Case-sensitive reference to a group in HttpConfig::upstreams.
+    pub proxy_upstream: Option<String>,
+    /// Passive health policy and optional active GET checks.
+    pub proxy_health: Option<crate::ProxyHealthConfig>,
+    /// Override the TLS defaults for HTTPS or enable TLS for a bare host:port.
+    pub proxy_tls: Option<crate::ProxyTlsConfig>,
     pub status: u16,
     pub body: String,
     pub headers: BTreeMap<String, String>,
@@ -127,6 +171,12 @@ impl Default for RouteConfig {
             match_type: MatchType::Exact,
             path: "/".into(),
             method: "GET".into(),
+            static_root: None,
+            proxy_pass: None,
+            proxy_backends: None,
+            proxy_upstream: None,
+            proxy_health: None,
+            proxy_tls: None,
             status: 200,
             body: String::new(),
             headers: BTreeMap::new(),
@@ -196,6 +246,9 @@ impl HttpConfig {
         if !(1..=65536).contains(&self.max_connections) {
             return Err("HTTP max_connections must be between 1 and 65536".into());
         }
+        if self.proxy_pool_max_idle > 1024 {
+            return Err("HTTP proxy_pool_max_idle must not exceed 1024".into());
+        }
         if self.max_connections_per_ip > 65536 {
             return Err("HTTP max_connections_per_ip must not exceed 65536".into());
         }
@@ -231,11 +284,12 @@ impl HttpConfig {
         if !(128..=65536).contains(&self.max_header_bytes) {
             return Err("HTTP max_header_bytes must be between 128 and 65536".into());
         }
-        if self.max_body_bytes > 1048576 {
-            return Err("HTTP max_body_bytes must not exceed 1048576".into());
-        }
         for (name, value) in [
             ("idle_timeout_ms", self.idle_timeout_ms),
+            (
+                "proxy_pool_idle_timeout_ms",
+                self.proxy_pool_idle_timeout_ms,
+            ),
             ("header_timeout_ms", self.header_timeout_ms),
             ("body_timeout_ms", self.body_timeout_ms),
             ("min_read_grace_ms", self.min_read_grace_ms),
@@ -278,6 +332,16 @@ impl HttpConfig {
                 })?;
             }
         }
+        if self.upstreams.len() > MAX_UPSTREAMS {
+            return Err(format!(
+                "HTTP upstreams must not contain more than {MAX_UPSTREAMS} entries"
+            ));
+        }
+        for (name, group) in &self.upstreams {
+            validate_upstream_name(name)
+                .and_then(|()| crate::ReverseProxyHandler::validate_group(group))
+                .map_err(|error| format!("HTTP upstreams[{name:?}]: {error}"))?;
+        }
         if self.routes.len() > MAX_ROUTES {
             return Err(format!(
                 "HTTP routes must not contain more than {MAX_ROUTES} entries"
@@ -289,6 +353,13 @@ impl HttpConfig {
             route
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+            if let Some(name) = &route.proxy_upstream {
+                if !self.upstreams.contains_key(name) {
+                    return Err(format!(
+                        "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
+                    ));
+                }
+            }
             if !routes.insert((route.match_type, &route.method, &route.path)) {
                 return Err(format!(
                     "HTTP routes contains duplicate {:?} {} {}",
@@ -321,6 +392,48 @@ impl RouteConfig {
                 "method must be an uppercase ASCII HTTP token of at most {MAX_METHOD_BYTES} bytes (reserved Allow response budget)"
             ));
         }
+        let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if inline_proxy || self.proxy_upstream.is_some() {
+            if let Some(name) = &self.proxy_upstream {
+                validate_upstream_name(name).map_err(|error| format!("proxy_upstream: {error}"))?;
+                if inline_proxy || self.proxy_tls.is_some() || self.proxy_health.is_some() {
+                    return Err(
+                        "proxy_upstream cannot be combined with proxy_pass, proxy_backends, proxy_tls or proxy_health".into()
+                    );
+                }
+            } else {
+                crate::ReverseProxyHandler::validate_route(self)?;
+            }
+            if self.static_root.is_some()
+                || self.status != 200
+                || !self.body.is_empty()
+                || !self.headers.is_empty()
+            {
+                return Err(
+                    "proxy routes cannot be combined with static_root or a configured response"
+                        .into(),
+                );
+            }
+            if self.method == "CONNECT" {
+                return Err("proxy routes do not support CONNECT tunnels".into());
+            }
+        } else if self.proxy_tls.is_some() || self.proxy_health.is_some() {
+            return Err("proxy_tls and proxy_health require proxy_pass or proxy_backends".into());
+        }
+        if let Some(root) = &self.static_root {
+            if root.as_os_str().is_empty() || root.as_os_str().as_encoded_bytes().contains(&0) {
+                return Err("HTTP static_root requires a nonempty directory path".into());
+            }
+            if !cfg!(unix) {
+                return Err("HTTP static_root requires Unix openat support".into());
+            }
+            if !matches!(self.method.as_str(), "GET" | "HEAD") {
+                return Err("static_root requires GET or HEAD".into());
+            }
+            if self.status != 200 || !self.body.is_empty() {
+                return Err("static_root cannot be combined with a custom status or body".into());
+            }
+        }
         if !(200..=599).contains(&self.status) {
             return Err("status must be between 200 and 599".into());
         }
@@ -336,6 +449,15 @@ impl RouteConfig {
             return Err(format!(
                 "headers must not contain more than {MAX_ROUTE_HEADERS} entries ({RESERVED_RESPONSE_HEADERS} headers reserved for the HTTP transport)"
             ));
+        }
+        if self.static_root.is_some()
+            && self.headers.len() == MAX_ROUTE_HEADERS
+            && !self
+                .headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("X-Content-Type-Options"))
+        {
+            return Err("static_root requires space for X-Content-Type-Options".into());
         }
         let mut header_bytes = 0usize;
         let mut names = BTreeSet::new();
@@ -413,6 +535,7 @@ mod tests {
             assert!(config.tls.is_none());
             assert_eq!(config.allowed_hosts, ["*"]);
             assert!(config.routes.is_empty());
+            assert!(config.upstreams.is_empty());
             assert_eq!(config.max_connections, 1024);
             assert_eq!(config.max_connections_per_ip, 64);
             assert!(config.max_connections_per_ip_overrides.is_empty());
@@ -441,6 +564,7 @@ mod tests {
         assert_eq!(route.match_type, MatchType::Exact);
         assert_eq!(route.path, "/");
         assert_eq!(route.method, "GET");
+        assert!(route.proxy_upstream.is_none());
         assert_eq!(route.status, 200);
         assert!(route.body.is_empty());
         assert!(route.headers.is_empty());
@@ -606,12 +730,246 @@ mod tests {
             "access_log = 1",
             "listen = \"127.0.0.1:80\"",
             "routes = [\"bad\"]",
+            "upstreams = []",
+            "[[routes]]\nproxy_upstream = 1",
+            "[upstreams.api]\nbackends = ['localhost:80']",
             "[[routes]]\nstatus = 70000",
             "[[routes]]\nstatus = -1",
         ] {
             assert!(parse(text).is_err(), "accepted {text:?}");
         }
         assert!(HttpConfig::parse(Some(&toml::Value::String("bad".into()))).is_err());
+    }
+
+    #[test]
+    fn upstream_pool_is_bounded_independently_of_client_keep_alive() {
+        assert!(parse("proxy_pool_max_idle = 0").is_ok());
+        assert!(parse("proxy_pool_max_idle = 1024\nproxy_pool_idle_timeout_ms = 1").is_ok());
+        assert!(parse("proxy_pool_max_idle = 1025").is_err());
+        assert!(parse("proxy_pool_idle_timeout_ms = 0").is_err());
+        assert!(parse("proxy_pool_idle_timeout_ms = 86400001").is_err());
+    }
+
+    #[test]
+    fn named_upstreams_can_be_shared_by_multiple_routes() {
+        for name in ["A", "api.v2_blue-1", &"x".repeat(64)] {
+            let text = format!(
+                r#"
+                [[routes]]
+                proxy_upstream = "{name}"
+                [[routes]]
+                method = "POST"
+                proxy_upstream = "{name}"
+                [upstreams."{name}"]
+                backends = [{{address="127.0.0.1:8001", weight=2}}, {{address="localhost:8002"}}]
+                tls = {{ca_file="missing/ca.pem", server_name="origin.test"}}
+                health = {{path="/health", interval_ms=300, timeout_ms=150, fall=1, rise=1}}
+                "#
+            );
+            let config = parse(&text).unwrap();
+            assert_eq!(config.upstreams.len(), 1);
+            let group = &config.upstreams[name];
+            assert_eq!(group.backends[0].weight, 2);
+            assert_eq!(group.backends[1].weight, 1);
+            assert_eq!(group.health.as_ref().unwrap().interval_ms, 300);
+            assert!(group.tls.is_some());
+            for route in config.routes {
+                assert_eq!(route.proxy_upstream.as_deref(), Some(name));
+            }
+        }
+    }
+
+    #[test]
+    fn named_upstream_count_is_bounded_even_without_routes() {
+        let mut config = parse("[upstreams.api]\nbackends = [{address='localhost:8001'}]").unwrap();
+        let group = config.upstreams["api"].clone();
+        for n in 1..1024 {
+            config.upstreams.insert(format!("api-{n}"), group.clone());
+        }
+        config.validate().unwrap();
+        config.upstreams.insert("overflow".into(), group);
+        let error = config.validate().unwrap_err();
+        assert!(
+            error.contains("upstreams") && error.contains("1024"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn named_upstreams_validate_unreferenced_groups() {
+        for fields in [
+            "health = {}",
+            "backends = []",
+            "backends = [{address='localhost:80'}]\nunknown = true",
+            "backends = [{address='localhost:80',weight=0}]",
+            "backends = [{address='localhost:80'}, {address='http://LOCALHOST'}]",
+            "backends = [{address='localhost:80'}]\nhealth = {path='relative'}",
+            "backends = [{address='localhost:80'}]\ntls = {client_key='k.pem'}",
+        ] {
+            assert!(
+                parse(&format!("[upstreams.api]\n{fields}")).is_err(),
+                "{fields}"
+            );
+        }
+        for name in ["", "a/b", "a b", "例子", &"x".repeat(65)] {
+            let group = format!("[upstreams.'{name}']\nbackends = [{{address='localhost:80'}}]");
+            assert!(parse(&group).is_err(), "{name:?}");
+            let route: RouteConfig = toml::from_str(&format!("proxy_upstream = '{name}'")).unwrap();
+            assert!(route.validate().is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn named_proxy_routes_require_one_existing_group_and_no_overrides() {
+        let group = "[upstreams.api]\nbackends = [{address='localhost:8001'}]";
+        let missing = parse(&format!("{group}\n[[routes]]\nproxy_upstream = 'API'")).unwrap_err();
+        assert!(
+            missing.contains("routes[0]") && missing.contains("API"),
+            "{missing}"
+        );
+        for extra in [
+            "proxy_pass = 'localhost:80'",
+            "proxy_backends = [{address='localhost:80'}]",
+            "proxy_tls = {}",
+            "proxy_health = {}",
+            "body = 'inline'",
+            "headers = {x='y'}",
+            "static_root = 'public'",
+            "status = 403",
+            "method = 'CONNECT'",
+        ] {
+            let route: RouteConfig =
+                toml::from_str(&format!("proxy_upstream = 'api'\n{extra}")).unwrap();
+            assert!(route.validate().is_err(), "{extra}");
+        }
+    }
+
+    #[test]
+    fn balanced_routes_validate_nodes_and_health_checks_before_loading_files() {
+        let group =
+            "proxy_backends = [{address='localhost:8001', weight=2}, {address='localhost:8002'}]";
+        for fields in [
+            group,
+            &format!(
+                "{group}\nproxy_health = {{ path='/ready', interval_ms=200, timeout_ms=120, fall=1, rise=2 }}"
+            ),
+            &format!("{group}\nproxy_tls = {{ca_file='missing.pem'}}"),
+            "proxy_pass = 'https://origin.test'\nproxy_tls = { verify = false }",
+            "proxy_backends = [{address='https://one.test',tls={client_cert='c.pem',client_key='k.pem'}}]",
+        ] {
+            parse(&format!("[[routes]]\n{fields}")).unwrap();
+        }
+        for fields in [
+            "proxy_backends = []",
+            "proxy_backends = [{address='localhost:9000', weight=0}]",
+            "proxy_backends = [{address='localhost:9000', weight=65536}]",
+            "proxy_backends = [{address='http://localhost'}, {address='LOCALHOST:80'}]",
+            "proxy_backends = [{address='https://secure.test'}, {address='plain.test:80'}]",
+            "proxy_backends = [{address='localhost:90', tls={client_key='key.pem'}}]",
+            "proxy_backends = [{address='invalid host:90'}]",
+            "proxy_health = {path='/ready'}",
+            &format!("{group}\nproxy_pass='other:80'"),
+            &format!("{group}\nbody='inline'"),
+            &format!("{group}\nstatic_root='static'"),
+            &format!("{group}\nproxy_health = {{ path='bad path' }}"),
+            &format!("{group}\nproxy_health = {{ path='/a%0D%0A' }}"),
+            &format!("{group}\nproxy_health = {{ interval_ms=0 }}"),
+            &format!("{group}\nproxy_health = {{ timeout_ms=0 }}"),
+            &format!("{group}\nproxy_health = {{ fall=0 }}"),
+            &format!("{group}\nproxy_health = {{ rise=0 }}"),
+        ] {
+            assert!(parse(&format!("[[routes]]\n{fields}")).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn upstream_tls_policy_is_checked_without_opening_files_or_resolving_dns() {
+        for fields in [
+            "proxy_pass = 'https://localhost:443'",
+            "proxy_pass = 'https://origin.example'",
+            "proxy_pass = 'https://[::1]:8443'",
+            "proxy_pass = 'http://origin.example'",
+            "proxy_pass = '127.0.0.1:443'\nproxy_tls = { server_name = 'origin.test', ca_file = 'missing/ca.pem' }",
+        ] {
+            parse(&format!("[[routes]]\n{fields}")).unwrap();
+        }
+        for fields in [
+            "proxy_tls = {}",
+            "proxy_pass = 'http://origin.test'\nproxy_tls = {}",
+            "proxy_pass = 'https://'",
+            "proxy_pass = 'https://origin.test:0'",
+            "proxy_pass = 'https://user@origin.test'",
+            "proxy_pass = 'https://origin.test/path'",
+            "proxy_pass = 'ftp://origin.test:21'",
+            "proxy_pass = 'https://origin.test'\nproxy_tls = { server_name = 'x:443' }",
+            "proxy_pass = 'https://origin.test'\nproxy_tls = { handshake_timeout_ms = 0 }",
+        ] {
+            assert!(parse(&format!("[[routes]]\n{fields}")).is_err(), "{fields}");
+        }
+    }
+
+    #[test]
+    fn proxy_routes_require_an_explicit_peer_and_one_content_source() {
+        for peer in [
+            "127.0.0.1:8080",
+            "[::1]:80",
+            "localhost:80",
+            "API.internal.invalid:9000",
+        ] {
+            let route = format!("[[routes]]\nmethod = 'POST'\nproxy_pass = '{peer}'\n");
+            assert!(parse(&route).is_ok(), "{peer}");
+            for field in [
+                "body = 'x'",
+                "status = 301",
+                "static_root = 'public'",
+                "headers = { x = 'y' }",
+            ] {
+                assert!(parse(&format!("{route}{field}")).is_err(), "{field}");
+            }
+        }
+        for peer in [
+            "",
+            "localhost",
+            "a..b:80",
+            "host:0",
+            "127.0.1:80",
+            "127.0.0.256:80",
+            "localhost:65536",
+            "edge@upstream:80",
+            "foo:80/path",
+            "a b:80",
+            "0.0.0.0:80",
+            "[::]:80",
+            "127.0.0.1:0",
+            "http://localhost/",
+            "127.0.0.1:80/path",
+        ] {
+            assert!(
+                parse(&format!("[[routes]]\nproxy_pass = '{peer}'")).is_err(),
+                "{peer}"
+            );
+        }
+        assert!(parse("proxy_pass = '127.0.0.1:8080'").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_content_is_selected_per_route_and_validation_never_opens_the_root() {
+        let text = "[[routes]]\nmatch_type = \"prefix\"\npath = \"/assets/\"\nstatic_root = \"missing/site\"\n";
+        assert!(parse(text).is_ok());
+        assert!(parse(&format!("{text}method = \"HEAD\"")).is_ok());
+        for extra in ["status = 403", "body = \"text\"", "method = \"POST\""] {
+            assert!(parse(&format!("{text}{extra}")).is_err(), "{extra}");
+        }
+        assert!(parse(&text.replace("missing/site", "")).is_err());
+        let mut route = parse(text).unwrap().routes.remove(0);
+        route.headers = (0..59).map(|i| (format!("X-{i}"), String::new())).collect();
+        assert!(route.validate().is_err());
+        route.headers.remove("X-0");
+        route
+            .headers
+            .insert("X-Content-Type-Options".into(), "nosniff".into());
+        assert!(route.validate().is_ok());
     }
 
     #[test]
@@ -640,7 +998,8 @@ mod tests {
             "min_read_grace_ms = 86400001",
             "max_header_bytes = 127",
             "max_header_bytes = 65537",
-            "max_body_bytes = 1048577",
+            "max_body_bytes = -1",
+            "static_root = \"public\"",
             "idle_timeout_ms = 0",
             "idle_timeout_ms = 86400001",
         ] {
@@ -664,6 +1023,7 @@ mod tests {
             "max_header_bytes = 65536",
             "max_body_bytes = 0",
             "max_body_bytes = 1048576",
+            "max_body_bytes = 1073741824",
             "idle_timeout_ms = 1",
             "idle_timeout_ms = 86400000",
             "access_log = false",

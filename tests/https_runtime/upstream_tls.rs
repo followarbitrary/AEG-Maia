@@ -1,0 +1,616 @@
+//! HTTPS client -> assembled proxy -> local HTTP/1.1 TLS origin.
+use super::*;
+use rcgen::{BasicConstraints, Certificate, CertificateParams, DnType, IsCa, KeyPair};
+use rustls::{
+    ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer,
+    server::WebPkiClientVerifier,
+};
+use std::sync::Arc;
+
+type Peer = BufReader<StreamOwned<ServerConnection, TcpStream>>;
+
+fn issue_ca(directory: &Path, file: &str) -> (Certificate, KeyPair) {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, file);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let key = KeyPair::generate().unwrap();
+    let ca = params.self_signed(&key).unwrap();
+    fs::write(directory.join(file), ca.pem()).unwrap();
+    (ca, key)
+}
+
+struct Origin {
+    listener: TcpListener,
+    tls: Arc<ServerConfig>,
+}
+
+fn install_routes(runtime: &mut Runtime, routes: &str) {
+    let mut config = configuration(&runtime.directory.0, runtime.address, "ok").replace(
+        "[modules.http]",
+        "[modules.http]\nmax_body_bytes = 2097152\nmax_buffer_bytes = 65536",
+    );
+    config.push_str(routes);
+    runtime.reload(&config);
+    runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
+}
+
+impl Origin {
+    fn signed(directory: &Path, client_ca: Option<&Certificate>) -> Self {
+        let (ca, ca_key) = issue_ca(directory, "ca.pem");
+        let key = KeyPair::generate().unwrap();
+        let leaf = CertificateParams::new(vec![
+            "localhost".into(),
+            "origin.test".into(),
+            "127.0.0.1".into(),
+        ])
+        .unwrap()
+        .signed_by(&key, &ca, &ca_key)
+        .unwrap();
+        Self::with_cert(&leaf, &key, client_ca)
+    }
+
+    fn with_cert(leaf: &Certificate, key: &KeyPair, client_ca: Option<&Certificate>) -> Self {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = if let Some(ca) = client_ca {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.add(ca.der().clone()).unwrap();
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+                .build()
+                .unwrap()
+        } else {
+            WebPkiClientVerifier::no_client_auth()
+        };
+        let mut tls = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![leaf.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .unwrap();
+        tls.alpn_protocols.push(b"http/1.1".to_vec());
+        // NewSessionTicket records must not invalidate an idle connection.
+        assert!(tls.send_tls13_tickets > 0);
+        Self::bind(Arc::new(tls))
+    }
+
+    fn bind(tls: Arc<ServerConfig>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self { listener, tls }
+    }
+
+    fn new(runtime: &mut Runtime) -> Self {
+        let origin = Self::signed(&runtime.directory.0, None);
+        issue_ca(&runtime.directory.0, "other.pem");
+        let port = origin.listener.local_addr().unwrap().port();
+        let mut routes = String::new();
+        for (method, path, host, name, ca, timeout) in [
+            ("GET", "/one", "127.0.0.1", "origin.test", "ca.pem", 5000),
+            ("GET", "/two", "127.0.0.1", "origin.test", "ca.pem", 5000),
+            (
+                "POST",
+                "/upload",
+                "127.0.0.1",
+                "origin.test",
+                "ca.pem",
+                5000,
+            ),
+            (
+                "GET",
+                "/wrong-name",
+                "127.0.0.1",
+                "wrong.test",
+                "ca.pem",
+                5000,
+            ),
+            (
+                "GET",
+                "/wrong-ca",
+                "127.0.0.1",
+                "origin.test",
+                "other.pem",
+                5000,
+            ),
+            ("GET", "/ip", "127.0.0.1", "", "ca.pem", 5000),
+            ("GET", "/dns", "localhost", "", "ca.pem", 5000),
+            ("GET", "/timeout", "127.0.0.1", "origin.test", "ca.pem", 250),
+        ] {
+            let override_name = if name.is_empty() {
+                String::new()
+            } else {
+                format!(", server_name = '{name}'")
+            };
+            routes.push_str(&format!(
+                "\n[[modules.http.routes]]\nmethod = '{method}'\npath = '{path}'\n\
+                 proxy_pass = 'https://{host}:{port}'\n\
+                 proxy_tls = {{ ca_file = '{ca}', handshake_timeout_ms = {timeout}{override_name} }}\n"
+            ));
+        }
+        routes.push_str(&format!(
+            "\n[[modules.http.routes]]\npath = '/plain'\nproxy_pass = '127.0.0.1:{port}'\n"
+        ));
+        install_routes(runtime, &routes);
+        origin
+    }
+
+    fn accept(&self) -> Peer {
+        let socket = accept_origin(&self.listener);
+        let tls = ServerConnection::new(self.tls.clone()).unwrap();
+        BufReader::new(StreamOwned::new(tls, socket))
+    }
+
+    fn expect_rejected_cert(&self, name: &str) {
+        let mut peer = self.accept();
+        match peer.read(&mut [0]) {
+            Ok(0) => {}
+            Err(error)
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) => {}
+            result => panic!("expected handshake rejection before HTTP data: {result:?}"),
+        }
+        assert_eq!(peer.get_ref().conn.server_name(), Some(name));
+        assert!(peer.get_ref().conn.is_handshaking());
+    }
+
+    fn serve(&self, peer: &mut Peer, path: &str, host: &str, sni: Option<&str>) {
+        let head = read_head(peer).to_ascii_lowercase();
+        let port = self.listener.local_addr().unwrap().port();
+        assert!(
+            head.starts_with(&format!("get {path} http/1.1\r\n")),
+            "{head}"
+        );
+        assert!(
+            head.contains(&format!("\r\nhost: {host}:{port}\r\n")),
+            "{head}"
+        );
+        assert!(head.contains("\r\nx-forwarded-proto: https\r\n"), "{head}");
+        let tls = peer.get_mut();
+        assert_eq!(tls.conn.server_name(), sni);
+        assert_eq!(tls.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        assert_eq!(
+            tls.conn.protocol_version(),
+            Some(rustls::ProtocolVersion::TLSv1_3)
+        );
+        tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin")
+            .unwrap();
+        tls.flush().unwrap();
+    }
+}
+
+fn request(runtime: &Runtime, path: &str) -> TlsClient {
+    let mut client = tls_client(runtime);
+    write!(
+        client,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    client.flush().unwrap();
+    client
+}
+
+fn expect_status(mut client: TlsClient, status: u16) {
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    if status == 200 {
+        assert!(response.ends_with("\r\n\r\norigin"), "{response}");
+    }
+}
+
+#[test]
+fn reverse_proxy_tls_reuses_only_matching_identity_and_ca() {
+    let mut runtime = Runtime::start();
+    let origin = Origin::new(&mut runtime);
+    let first = request(&runtime, "/one");
+    let mut pooled = origin.accept();
+    origin.serve(&mut pooled, "/one", "127.0.0.1", Some("origin.test"));
+    expect_status(first, 200);
+    let second = request(&runtime, "/two");
+    origin.serve(&mut pooled, "/two", "127.0.0.1", Some("origin.test"));
+    expect_status(second, 200);
+    assert_eq!(
+        origin.listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // Keep the authenticated connection open. A route changing just the name
+    // or just the trust anchor must perform its own handshake on the same port.
+    for (path, name) in [("/wrong-name", "wrong.test"), ("/wrong-ca", "origin.test")] {
+        let client = request(&runtime, path);
+        origin.expect_rejected_cert(name);
+        expect_status(client, 502);
+    }
+    for (path, host, sni) in [
+        ("/ip", "127.0.0.1", None),
+        ("/dns", "localhost", Some("localhost")),
+    ] {
+        let client = request(&runtime, path);
+        let mut peer = origin.accept();
+        origin.serve(&mut peer, path, host, sni);
+        expect_status(client, 200);
+    }
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn named_https_group_shares_weighted_turns_trust_and_pooled_connections() {
+    let mut runtime = Runtime::start();
+    let a = Origin::signed(&runtime.directory.0, None);
+    let b = Origin::bind(a.tls.clone());
+    let first = a.listener.local_addr().unwrap();
+    let second = b.listener.local_addr().unwrap();
+    install_routes(
+        &mut runtime,
+        &format!(
+            r#"
+[modules.http.upstreams.secure]
+tls = {{ ca_file = "ca.pem", server_name = "origin.test" }}
+backends = [
+  {{ address = "https://{first}", weight = 2 }},
+  {{ address = "https://{second}" }},
+]
+[[modules.http.routes]]
+path = "/a"
+proxy_upstream = "secure"
+[[modules.http.routes]]
+path = "/b"
+proxy_upstream = "secure"
+"#
+        ),
+    );
+    let client = request(&runtime, "/a");
+    let mut pooled = a.accept();
+    a.serve(&mut pooled, "/a", "127.0.0.1", Some("origin.test"));
+    expect_status(client, 200);
+    let client = request(&runtime, "/b");
+    let mut other = b.accept();
+    b.serve(&mut other, "/b", "127.0.0.1", Some("origin.test"));
+    expect_status(client, 200);
+    let client = request(&runtime, "/b");
+    a.serve(&mut pooled, "/b", "127.0.0.1", Some("origin.test"));
+    expect_status(client, 200);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_keeps_unverified_connections_out_of_verified_routes() {
+    let mut runtime = Runtime::start();
+    let key = KeyPair::generate().unwrap();
+    let leaf = CertificateParams::new(vec!["origin.test".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let origin = Origin::with_cert(&leaf, &key, None);
+    let address = origin.listener.local_addr().unwrap();
+    install_routes(
+        &mut runtime,
+        &format!(
+            r#"
+[[modules.http.routes]]
+path = "/unchecked"
+proxy_pass = "https://{address}"
+proxy_tls = {{ server_name = "wrong.test", verify = false }}
+[[modules.http.routes]]
+path = "/checked"
+proxy_pass = "https://{address}"
+proxy_tls = {{ server_name = "wrong.test" }}
+"#
+        ),
+    );
+
+    // Self-signed and the SAN does not cover the requested SNI. Change only
+    // verification policy while keeping the unchecked socket open.
+    let first = request(&runtime, "/unchecked");
+    let mut pooled = origin.accept();
+    origin.serve(&mut pooled, "/unchecked", "127.0.0.1", Some("wrong.test"));
+    expect_status(first, 200);
+    let checked = request(&runtime, "/checked");
+    origin.expect_rejected_cert("wrong.test");
+    expect_status(checked, 502);
+    let again = request(&runtime, "/unchecked");
+    origin.serve(&mut pooled, "/unchecked", "127.0.0.1", Some("wrong.test"));
+    expect_status(again, 200);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_requires_and_isolates_client_identity() {
+    let mut runtime = Runtime::start();
+    let directory = &runtime.directory.0;
+    let (ca, ca_key) = issue_ca(directory, "client-ca.pem");
+    let key = KeyPair::generate().unwrap();
+    let mut params = CertificateParams::new(vec!["proxy.test".into()]).unwrap();
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    let client_cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+    fs::write(directory.join("client.pem"), client_cert.pem()).unwrap();
+    fs::write(directory.join("client-key.pem"), key.serialize_pem()).unwrap();
+    let origin = Origin::signed(directory, Some(&ca));
+    let address = origin.listener.local_addr().unwrap();
+    install_routes(
+        &mut runtime,
+        &format!(
+            r#"
+[[modules.http.routes]]
+path = "/authenticated"
+proxy_pass = "https://{address}"
+proxy_tls = {{ ca_file = "ca.pem", server_name = "origin.test", client_cert = "client.pem", client_key = "client-key.pem" }}
+[[modules.http.routes]]
+path = "/anonymous"
+proxy_pass = "https://{address}"
+proxy_tls = {{ ca_file = "ca.pem", server_name = "origin.test" }}
+"#
+        ),
+    );
+
+    let first = request(&runtime, "/authenticated");
+    let mut pooled = origin.accept();
+    origin.serve(
+        &mut pooled,
+        "/authenticated",
+        "127.0.0.1",
+        Some("origin.test"),
+    );
+    assert_eq!(
+        pooled.get_ref().conn.peer_certificates().unwrap()[0],
+        *client_cert.der()
+    );
+    expect_status(first, 200);
+
+    let anonymous = request(&runtime, "/anonymous");
+    let mut rejected = origin.accept();
+    let error = rejected.read(&mut [0]).unwrap_err();
+    assert!(
+        matches!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>()),
+            Some(rustls::Error::NoCertificatesPresented)
+        ),
+        "unexpected TLS failure: {error:?}"
+    );
+    expect_status(anonymous, 502);
+    let again = request(&runtime, "/authenticated");
+    origin.serve(
+        &mut pooled,
+        "/authenticated",
+        "127.0.0.1",
+        Some("origin.test"),
+    );
+    expect_status(again, 200);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn system_trust_applies_to_active_probes_and_requests_and_is_replaced_by_private_ca() {
+    // Give only this child process a private system trust store. No route CA
+    // or client identity is needed for the first HTTPS backend.
+    let mut runtime = Runtime::start_with_env(&[("SSL_CERT_FILE", "ca.pem")]);
+    let origin = Origin::signed(&runtime.directory.0, None);
+    issue_ca(&runtime.directory.0, "other.pem");
+    let port = origin.listener.local_addr().unwrap().port();
+    install_routes(
+        &mut runtime,
+        &format!(
+            r#"
+[[modules.http.routes]]
+path = "/system"
+proxy_backends = [{{ address = "https://localhost:{port}" }}]
+proxy_health = {{ path = "/live", interval_ms = 60000, timeout_ms = 3000 }}
+[[modules.http.routes]]
+path = "/custom"
+proxy_pass = "https://localhost:{port}"
+proxy_tls = {{ ca_file = "other.pem" }}
+"#
+        ),
+    );
+
+    let mut probe = origin.accept();
+    let head = read_head(&mut probe).to_ascii_lowercase();
+    assert!(head.starts_with("get /live http/1.1\r\n"));
+    assert!(head.contains(&format!("host: localhost:{port}\r\n")));
+    assert_eq!(probe.get_ref().conn.server_name(), Some("localhost"));
+    assert!(head.contains("connection: close\r\n"));
+    probe
+        .get_mut()
+        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+        .unwrap();
+    probe.get_mut().flush().unwrap();
+
+    let client = request(&runtime, "/system");
+    let mut peer = origin.accept();
+    origin.serve(&mut peer, "/system", "localhost", Some("localhost"));
+    expect_status(client, 200);
+    let client = request(&runtime, "/custom");
+    origin.expect_rejected_cert("localhost");
+    expect_status(client, 502);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_fails_over_before_sending_http_to_untrusted_backend() {
+    let mut runtime = Runtime::start();
+    let first = Origin::signed(&runtime.directory.0, None);
+    let second = Origin::bind(first.tls.clone());
+    issue_ca(&runtime.directory.0, "other.pem");
+    let primary = first.listener.local_addr().unwrap();
+    let fallback = second.listener.local_addr().unwrap();
+    install_routes(
+        &mut runtime,
+        &format!(
+            r#"
+[[modules.http.routes]]
+path = "/failover"
+proxy_backends = [
+  {{ address = "https://{primary}", weight = 2, tls = {{ ca_file = "other.pem", server_name = "origin.test" }} }},
+  {{ address = "https://{fallback}", weight = 1, tls = {{ ca_file = "ca.pem", server_name = "origin.test" }} }},
+]
+"#
+        ),
+    );
+
+    let client = request(&runtime, "/failover?x=1");
+    first.expect_rejected_cert("origin.test");
+    let mut peer = second.accept();
+    second.serve(&mut peer, "/failover?x=1", "127.0.0.1", Some("origin.test"));
+    expect_status(client, 200);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_separates_plaintext_and_retires_dirty_idle_connections() {
+    let mut runtime = Runtime::start();
+    let origin = Origin::new(&mut runtime);
+    let first = request(&runtime, "/one");
+    let mut pooled = origin.accept();
+    origin.serve(&mut pooled, "/one", "127.0.0.1", Some("origin.test"));
+    expect_status(first, 200);
+
+    // Same IP and port, but the plaintext route needs a new socket.
+    let client = request(&runtime, "/plain");
+    let mut plain = BufReader::new(accept_origin(&origin.listener));
+    assert!(read_head(&mut plain).starts_with("GET /plain HTTP/1.1\r\n"));
+    plain
+        .get_mut()
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin")
+        .unwrap();
+    expect_status(client, 200);
+
+    for shutdown in [false, true] {
+        let stream = pooled.get_mut();
+        if shutdown {
+            stream.conn.send_close_notify();
+        } else {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\njunk")
+                .unwrap();
+        }
+        stream.flush().unwrap();
+        // The idle waker must evict the socket without a subsequent request.
+        assert_eq!(stream.sock.read(&mut [0]).unwrap(), 0);
+        let client = request(&runtime, "/two");
+        pooled = origin.accept();
+        origin.serve(&mut pooled, "/two", "127.0.0.1", Some("origin.test"));
+        expect_status(client, 200);
+    }
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_streams_upload_and_chunked_reply_then_reuses_connection() {
+    const BLOCK: usize = 32 * 1024;
+    const BLOCKS: u8 = 33;
+
+    // Allow the proxy to split an origin chunk at any byte boundary.
+    fn read_chunks(reader: &mut impl BufRead, mut remaining: &mut [u8]) {
+        while !remaining.is_empty() {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let size = usize::from_str_radix(line.strip_suffix("\r\n").unwrap(), 16).unwrap();
+            assert!((1..=remaining.len()).contains(&size), "chunk size {size}");
+            let (chunk, rest) = remaining.split_at_mut(size);
+            reader.read_exact(chunk).unwrap();
+            let mut crlf = [0; 2];
+            reader.read_exact(&mut crlf).unwrap();
+            assert_eq!(&crlf, b"\r\n");
+            remaining = rest;
+        }
+    }
+
+    let mut runtime = Runtime::start();
+    let origin = Origin::new(&mut runtime);
+    let mut client = tls_client(&runtime);
+    let length = 1 + BLOCK * usize::from(BLOCKS);
+    write!(
+        client,
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n!"
+    )
+    .unwrap();
+    client.flush().unwrap();
+    let mut peer = origin.accept();
+    let head = read_head(&mut peer).to_ascii_lowercase();
+    assert!(head.starts_with("post /upload http/1.1\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("\r\ncontent-length: {length}\r\n")),
+        "{head}"
+    );
+
+    // Both senders withhold the next block until the previous one has crossed
+    // both TLS connections, starting with a single byte alongside the head.
+    let mut received = [0; BLOCK];
+    peer.read_exact(&mut received[..1]).unwrap();
+    assert_eq!(received[0], b'!');
+    for n in 1..=BLOCKS {
+        client.write_all(&[n; BLOCK]).unwrap();
+        client.flush().unwrap();
+        peer.read_exact(&mut received).unwrap();
+        assert!(received.iter().all(|&b| b == n), "upload block {n}");
+    }
+
+    let mut client = BufReader::new(client);
+    let upstream = peer.get_mut();
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n!\r\n")
+        .unwrap();
+    upstream.flush().unwrap();
+    let head = read_head(&mut client).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert!(
+        head.contains("\r\ntransfer-encoding: chunked\r\n"),
+        "{head}"
+    );
+    read_chunks(&mut client, &mut received[..1]);
+    assert_eq!(received[0], b'!');
+    for n in 1..=BLOCKS {
+        write!(upstream, "{BLOCK:x}\r\n").unwrap();
+        upstream.write_all(&[n; BLOCK]).unwrap();
+        upstream.write_all(b"\r\n").unwrap();
+        upstream.flush().unwrap();
+        read_chunks(&mut client, &mut received);
+        assert!(received.iter().all(|&b| b == n), "download block {n}");
+    }
+    upstream.write_all(b"0\r\n\r\n").unwrap();
+    upstream.flush().unwrap();
+    let mut end = String::new();
+    client.read_to_string(&mut end).unwrap();
+    assert_eq!(end, "0\r\n\r\n");
+
+    let next = request(&runtime, "/one");
+    origin.serve(&mut peer, "/one", "127.0.0.1", Some("origin.test"));
+    expect_status(next, 200);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_handshake_deadline_returns_504() {
+    let mut runtime = Runtime::start();
+    let origin = Origin::new(&mut runtime);
+    let client = request(&runtime, "/timeout");
+    let mut stalled = accept_origin(&origin.listener);
+    let mut record_type = [0];
+    stalled.read_exact(&mut record_type).unwrap();
+    assert_eq!(record_type, [22], "expected a TLS handshake");
+    // TCP connected successfully. Withhold ServerHello beyond the 250 ms
+    // deadline, well before the 5 s HTTP idle timeout.
+    expect_status(client, 504);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}

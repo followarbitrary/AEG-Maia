@@ -267,6 +267,7 @@ impl Child {
 }
 struct Pending {
     generation: u64,
+    generation_shared: Option<SharedMemory>,
     logger: Logger,
     config: Arc<Config>,
     startup_timer: TimerId,
@@ -292,6 +293,9 @@ struct Master {
     signals: Signals,
     poller: Poller,
     shared: Arc<SharedMemory>,
+    // Only pending and active generations can spawn. Draining workers retain
+    // their mappings independently after the master releases its own view.
+    active_shared: Option<SharedMemory>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
     bindings: Arc<Vec<ListenerBinding>>,
     children: BTreeMap<usize, Child>,
@@ -344,6 +348,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         signals,
         poller,
         shared,
+        active_shared: None,
         listeners: BTreeMap::new(),
         bindings,
         children: BTreeMap::new(),
@@ -374,6 +379,10 @@ impl Master {
         if self.registry.shared_plan(&config)? != self.shared.region_specs() {
             return Err("shared region layout is immutable until master restart".into());
         }
+        let generation_shared = crate::generation_layout(&config, &self.registry)?
+            .map(|(bytes, plan)| SharedMemory::create_with_regions(bytes, &plan))
+            .transpose()
+            .map_err(|error| format!("generation shared memory: {error}"))?;
         // Encode the complete binary frame, including its header, before any fork.
         if Wire::Init(InitFrame {
             config: Box::new((*config).clone()),
@@ -446,6 +455,7 @@ impl Master {
         );
         self.pending = Some(Pending {
             generation,
+            generation_shared,
             logger: logger.with_context("master", None, None),
             config: config.clone(),
             startup_timer,
@@ -475,6 +485,30 @@ impl Master {
             ),
         );
         Ok(())
+    }
+
+    // Child only. _exit never drops the inherited Master, so explicitly take
+    // both generation mappings and immediately unmap the unselected one. An
+    // active worker may respawn while its successor is still starting.
+    fn take_worker_mappings(&mut self, generation: u64) -> worker::SharedMappings {
+        let active = self.active_shared.take();
+        let pending = self
+            .pending
+            .as_mut()
+            .and_then(|p| p.generation_shared.take());
+        let selected = if self.active == Some(generation) {
+            active
+        } else {
+            assert_eq!(
+                self.pending.as_ref().map(|p| p.generation),
+                Some(generation)
+            );
+            pending
+        };
+        worker::SharedMappings {
+            persistent: self.shared.clone(),
+            generation: selected,
+        }
     }
 
     fn spawn(
@@ -546,13 +580,14 @@ impl Master {
             }
             // Also contain unwinding during writer initialization or cleanup.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mappings = self.take_worker_mappings(generation);
                 run_worker(&child, worker_logger, |logger| {
                     worker::run(
                         &child,
                         peers,
                         peer_inbox,
                         inherited_listeners,
-                        self.shared.clone(),
+                        mappings,
                         &self.registry,
                         logger,
                     )
@@ -836,6 +871,7 @@ impl Master {
         let pending = self.pending.take().unwrap();
         self.timers.cancel(pending.startup_timer);
         let previous = self.active.replace(generation);
+        self.active_shared = pending.generation_shared;
         self.logger = pending.logger;
         self.config = pending.config;
         self.bindings = pending.bindings;
@@ -1480,6 +1516,7 @@ mod tests {
             signals,
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
+            active_shared: None,
             listeners: BTreeMap::new(),
             bindings: Arc::new(Vec::new()),
             children: BTreeMap::new(),
@@ -1650,6 +1687,7 @@ mod tests {
                 let current = future_event(master, SupervisorAction::PendingStartup(1));
                 master.pending = Some(Pending {
                     generation: 1,
+                    generation_shared: None,
                     logger: master.logger.clone(),
                     config: master.config.clone(),
                     startup_timer: current,
@@ -1910,6 +1948,37 @@ mod tests {
     }
 
     #[test]
+    fn child_selects_only_its_generation_even_during_an_active_respawn() {
+        if isolated_test("child_selects_only_its_generation_even_during_an_active_respawn") {
+            return;
+        }
+        for generation in [1, 2] {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let active = SharedMemory::create(4096).unwrap();
+                active.store(0, 1).unwrap();
+                master.active_shared = Some(active);
+                let candidate = SharedMemory::create(4096).unwrap();
+                candidate.store(0, 2).unwrap();
+                master.pending = Some(Pending {
+                    generation: 2,
+                    generation_shared: Some(candidate),
+                    logger: master.logger.clone(),
+                    config: master.config.clone(),
+                    startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
+                    startup_deadline: Instant::now() + Duration::from_secs(60),
+                    bindings: master.bindings.clone(),
+                    activating: false,
+                });
+                let mappings = master.take_worker_mappings(generation);
+                assert!(Arc::ptr_eq(&mappings.persistent, &master.shared));
+                assert_eq!(mappings.generation.unwrap().counter(), generation);
+                assert!(master.active_shared.is_none());
+                assert!(master.pending.as_ref().unwrap().generation_shared.is_none());
+            });
+        }
+    }
+
+    #[test]
     fn supervisor_generation_commit_cancels_pending_and_previous_restart_handles() {
         if isolated_test(
             "supervisor_generation_commit_cancels_pending_and_previous_restart_handles",
@@ -1927,8 +1996,13 @@ mod tests {
                 master.schedule_restart(source, master.config.clone(), master.bindings.clone());
                 let restart = master.restarts[&3].timer;
                 let startup = future_event(master, SupervisorAction::PendingStartup(2));
+                master.active_shared = Some(SharedMemory::create(4096).unwrap());
+                master.active_shared.as_ref().unwrap().store(0, 7).unwrap();
+                let candidate = SharedMemory::create(4096).unwrap();
+                candidate.store(0, 42).unwrap();
                 master.pending = Some(Pending {
                     generation: 2,
+                    generation_shared: Some(candidate),
                     logger: master.logger.clone(),
                     config: master.config.clone(),
                     startup_timer: startup,
@@ -1938,6 +2012,7 @@ mod tests {
                 });
                 master.progress_pending();
                 assert_eq!(master.active, Some(2));
+                assert_eq!(master.active_shared.as_ref().unwrap().counter(), 42);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
                 assert!(!master.timers.contains(restart));
@@ -1962,8 +2037,11 @@ mod tests {
                 // Simulate crossing the boundary after dispatch's clock sample,
                 // before its rounded timer callback is eligible/delivered.
                 let startup = future_event(master, SupervisorAction::PendingStartup(2));
+                master.active_shared = Some(SharedMemory::create(4096).unwrap());
+                master.active_shared.as_ref().unwrap().store(0, 7).unwrap();
                 master.pending = Some(Pending {
                     generation: 2,
+                    generation_shared: Some(SharedMemory::create(4096).unwrap()),
                     logger: master.logger.clone(),
                     config: master.config.clone(),
                     startup_timer: startup,
@@ -1974,6 +2052,7 @@ mod tests {
                 assert!(!master.dispatch_supervisor());
                 master.progress_pending();
                 assert_eq!(master.active, Some(1));
+                assert_eq!(master.active_shared.as_ref().unwrap().counter(), 7);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
                 wait_child_exit(master, 0);

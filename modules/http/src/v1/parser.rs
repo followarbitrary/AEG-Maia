@@ -1,10 +1,13 @@
 //! Bounded, incremental HTTP/1 framing; no routing or socket I/O.
 
-use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
+use crate::types::{
+    BodyMode, Header, Request, Version, is_token, parse_authority, valid_header_value,
+};
 use memchr::{memchr2_iter, memmem};
 use std::collections::BTreeSet;
 
 const MAX_HEADERS: usize = 64;
+const MAX_BUFFERED_BODY_BYTES: usize = 1024 * 1024;
 
 /// Lines from a UTF-8 head whose CRLF framing has already been validated.
 /// Structural byte searches share the architecture backend with validation.
@@ -77,8 +80,8 @@ pub(super) struct ParsedHead {
 }
 
 impl ParsedHead {
-    pub(super) fn request(&self) -> &Request {
-        &self.parsed.request
+    pub(super) fn request_mut(&mut self) -> &mut Request {
+        &mut self.parsed.request
     }
 
     /// Decide from framing alone, before touching any coalesced body.
@@ -96,14 +99,41 @@ pub(super) fn max_request_bytes(limits: ParseLimits) -> usize {
         .saturating_add(128)
 }
 
+/// Count decoded entity bytes independently of retained storage. The chunk
+/// size limit and read-rate checks must survive receive-buffer compaction.
+#[derive(Default)]
+struct Receiver {
+    mode: BodyMode,
+    decoded: usize,
+}
+
+impl Receiver {
+    fn push(&mut self, body: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ParseError> {
+        match &mut self.mode {
+            BodyMode::Buffer => body.extend_from_slice(bytes),
+            BodyMode::Discard => {}
+            BodyMode::Exchange(exchange) => exchange
+                .chunk(bytes)
+                .map_err(|status| error(status, "Upload rejected"))?,
+            BodyMode::Stream(sink) => sink
+                .chunk(bytes)
+                .map_err(|status| error(status, "Upload rejected"))?,
+        }
+        self.decoded += bytes.len();
+        Ok(())
+    }
+}
+
 /// Only the parser compacts the receive buffer. The driver appends new bytes
 /// until a request completes, then calls reset after consuming it.
 #[derive(Default)]
 pub(super) struct RequestParser {
     last_input_length: usize,
     head_scanned: usize,
+    request_line_start: usize,
     request_line_done: bool,
     head: Option<ParsedHead>,
+    receiver: Receiver,
     context: Option<RequestContext>,
     #[cfg(test)]
     pub parse_passes: usize,
@@ -119,9 +149,26 @@ impl RequestParser {
     pub fn reset(&mut self) {
         self.last_input_length = 0;
         self.head_scanned = 0;
+        self.request_line_start = 0;
         self.request_line_done = false;
         self.head = None;
+        self.receiver = Receiver::default();
         self.context = None;
+    }
+
+    pub(super) fn take_body_mode(&mut self) -> BodyMode {
+        std::mem::take(&mut self.receiver.mode)
+    }
+
+    pub(super) fn exchange(&mut self) -> Option<&mut (dyn crate::types::Exchange + 'static)> {
+        match &mut self.receiver.mode {
+            BodyMode::Exchange(exchange) => Some(exchange.as_mut()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn take_incomplete_request(&mut self) -> Option<Request> {
+        self.head.take().map(|head| head.parsed.request)
     }
 
     pub fn context(&self) -> RequestContext {
@@ -142,8 +189,8 @@ impl RequestParser {
     /// contribute to meeting the minimum transfer rate.
     pub(super) fn body_bytes(&self, input_len: usize) -> usize {
         self.head.as_ref().map_or(0, |head| {
-            if head.chunks.is_some() {
-                head.parsed.request.body.len()
+            if head.chunks.is_some() || !matches!(self.receiver.mode, BodyMode::Buffer) {
+                self.receiver.decoded
             } else {
                 input_len.saturating_sub(head.head_length)
             }
@@ -151,9 +198,13 @@ impl RequestParser {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.head.as_ref().map_or(0, |head| {
+        let extra = match &self.receiver.mode {
+            BodyMode::Exchange(exchange) => exchange.buffered_bytes(),
+            _ => 0,
+        };
+        extra.saturating_add(self.head.as_ref().map_or(0, |head| {
             head.header_capacity.unwrap_or(0) + head.parsed.request.body.capacity()
-        })
+        }))
     }
 
     /// The transport owns a mutable receive buffer. After incremental decoding,
@@ -164,9 +215,9 @@ impl RequestParser {
         &mut self,
         input: &mut Vec<u8>,
         limits: ParseLimits,
-        on_head: impl FnOnce(&ParsedHead) -> Result<(), ParseError>,
+        on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
     ) -> Result<Option<ParsedRequest>, ParseError> {
-        let result = self.parse_with_head(input, limits, on_head)?;
+        let result = self.parse_with_head(input, limits, MAX_BUFFERED_BODY_BYTES, on_head)?;
         if let Some(head) = self.head.as_mut() {
             head.header_capacity.get_or_insert_with(|| {
                 let request = &head.parsed.request;
@@ -194,6 +245,11 @@ impl RequestParser {
                     chunks.line_start = head.head_length;
                     self.last_input_length = input.len();
                 }
+            } else if !matches!(self.receiver.mode, BodyMode::Buffer) {
+                // All bytes after the head belong to the incomplete fixed body.
+                head.parsed.consumed -= input.len() - head.head_length;
+                input.truncate(head.head_length);
+                self.last_input_length = input.len();
             }
         }
         Ok(result)
@@ -204,14 +260,17 @@ impl RequestParser {
         input: &[u8],
         limits: ParseLimits,
     ) -> Result<Option<ParsedRequest>, ParseError> {
-        self.parse_with_head(input, limits, |_| Ok(()))
+        self.parse_with_head(input, limits, limits.max_body_bytes, |_, _| {
+            Ok(BodyMode::Buffer)
+        })
     }
 
     fn parse_with_head(
         &mut self,
         input: &[u8],
-        limits: ParseLimits,
-        on_head: impl FnOnce(&ParsedHead) -> Result<(), ParseError>,
+        mut limits: ParseLimits,
+        buffered_limit: usize,
+        on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
     ) -> Result<Option<ParsedRequest>, ParseError> {
         if input.len() == self.last_input_length {
             return Ok(None);
@@ -233,15 +292,26 @@ impl RequestParser {
             {
                 self.head_decodes += 1;
             }
-            let head = parse_head(&input[..end], limits)?;
-            on_head(&head)?;
+            let mut head = parse_head(&input[..end], self.request_line_start, limits)?;
+            self.receiver.mode = on_head(&mut head, &input[..end])?;
             self.head = Some(head);
         }
         let Some(head) = self.head.as_mut() else {
             return Ok(None);
         };
+        if matches!(self.receiver.mode, BodyMode::Buffer) {
+            limits.max_body_bytes = limits.max_body_bytes.min(buffered_limit);
+            if head.parsed.consumed - head.head_length > limits.max_body_bytes {
+                return Err(error(413, "Buffered request body too large"));
+            }
+        }
         if let Some(chunks) = head.chunks.as_mut() {
-            if !chunks.decode(input, &mut head.parsed.request.body, limits)? {
+            if !chunks.decode(
+                input,
+                &mut self.receiver,
+                &mut head.parsed.request.body,
+                limits,
+            )? {
                 return Ok(None);
             }
             head.parsed.consumed = chunks.cursor;
@@ -249,11 +319,16 @@ impl RequestParser {
                 self.head.take().expect("complete chunked request").parsed,
             ));
         }
-        if input.len() < head.parsed.consumed {
+        let complete = input.len() >= head.parsed.consumed;
+        let end = input.len().min(head.parsed.consumed);
+        if end > head.head_length && (complete || !matches!(self.receiver.mode, BodyMode::Buffer)) {
+            self.receiver
+                .push(&mut head.parsed.request.body, &input[head.head_length..end])?;
+        }
+        if !complete {
             return Ok(None);
         }
-        let mut head = self.head.take().expect("complete parsed head");
-        head.parsed.request.body = input[head.head_length..head.parsed.consumed].to_vec();
+        let head = self.head.take().expect("complete parsed head");
         Ok(Some(head.parsed))
     }
 
@@ -269,7 +344,19 @@ impl RequestParser {
         // The private driver appends input with fixed limits until reset().
         debug_assert!(self.head_scanned <= prefix.len());
         if !self.request_line_done {
-            let start = self.head_scanned.saturating_sub(1);
+            // Ignore leading CRLF only for delimiter searches. They still count
+            // toward the header budget and every wire offset (RFC 9112 §2.2).
+            while prefix[self.request_line_start..].starts_with(b"\r\n") {
+                self.request_line_start += 2;
+                #[cfg(test)]
+                {
+                    self.head_scan_bytes += 2;
+                }
+            }
+            let start = self
+                .head_scanned
+                .saturating_sub(1)
+                .max(self.request_line_start);
             #[cfg(test)]
             {
                 self.head_scan_bytes += prefix.len() - start;
@@ -278,7 +365,7 @@ impl RequestParser {
                 self.request_line_done = true;
                 // Cache error-response metadata only. Request-line errors must
                 // still wait for the full head's framing and UTF-8 validation.
-                self.context = std::str::from_utf8(&prefix[..start + end])
+                self.context = std::str::from_utf8(&prefix[self.request_line_start..start + end])
                     .ok()
                     .and_then(|line| parse_request_line(line).ok())
                     .map(|(method, _, version)| RequestContext {
@@ -287,7 +374,10 @@ impl RequestParser {
                     });
             }
         }
-        let start = self.head_scanned.saturating_sub(3);
+        let start = self
+            .head_scanned
+            .saturating_sub(3)
+            .max(self.request_line_start);
         #[cfg(test)]
         {
             self.head_scan_bytes += prefix.len() - start;
@@ -314,7 +404,8 @@ impl RequestParser {
     }
 }
 
-/// Parse one origin-form request. Incomplete input is not an error.
+/// Parse one origin-form, HTTP(S) absolute-form, or OPTIONS * request.
+/// Incomplete input is not an error.
 /// Unsupported framing fails at the complete head, without waiting for a body.
 pub fn parse_request(
     input: &[u8],
@@ -324,19 +415,23 @@ pub fn parse_request(
 }
 
 /// Decode an already delimited, CRLF-validated head exactly once.
-fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError> {
-    let text = std::str::from_utf8(&head[..head.len() - 4])
+fn parse_head(
+    head: &[u8],
+    request_line_start: usize,
+    limits: ParseLimits,
+) -> Result<ParsedHead, ParseError> {
+    let text = std::str::from_utf8(&head[request_line_start..head.len() - 4])
         .map_err(|_| error(400, "Invalid request headers"))?;
     let mut lines = HeadLines(Some(text));
     let request_line = lines.next().unwrap_or_default();
-    let (method, uri, version) = parse_request_line(request_line)?;
+    let (method, target, version) = parse_request_line(request_line)?;
     let mut headers = Vec::new();
     let mut host = false;
     let mut content_length = None;
     let mut transfer_encoding = None;
     let mut trailer_names = BTreeSet::new();
     let mut connection_names = BTreeSet::new();
-    let mut expect = false;
+    let mut unsupported_expect = false;
     let mut upgrade = false;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
@@ -353,7 +448,7 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
         if !is_token(name) {
             return Err(error(400, "Invalid header name"));
         }
-        let value = value.trim_matches([' ', '\t']);
+        let mut value = value.trim_matches([' ', '\t']);
         if !valid_header_value(value) {
             return Err(error(400, "Invalid header value"));
         }
@@ -362,6 +457,9 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
                 return Err(error(400, "Invalid Host header"));
             }
             host = true;
+            // Validate the wire Host but route and log the target authority
+            // for absolute-form requests (RFC 9112 §3.2.2).
+            value = target.authority.unwrap_or(value);
         } else if name.eq_ignore_ascii_case("content-length") {
             if content_length.is_some()
                 || value.is_empty()
@@ -385,7 +483,7 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
                 trailer_names.insert(token.to_ascii_lowercase());
             }
         } else if name.eq_ignore_ascii_case("expect") {
-            expect = true;
+            unsupported_expect |= !value.eq_ignore_ascii_case("100-continue");
         } else if name.eq_ignore_ascii_case("upgrade") {
             upgrade = true;
         } else if name.eq_ignore_ascii_case("connection") {
@@ -404,8 +502,19 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
             value: value.to_owned(),
         });
     }
-    if version == Version::Http11 && !host {
-        return Err(error(400, "Host header required"));
+    if !host {
+        if version == Version::Http11 {
+            return Err(error(400, "Host header required"));
+        }
+        if let Some(authority) = target.authority {
+            if headers.len() == MAX_HEADERS {
+                return Err(error(431, "Too many request headers"));
+            }
+            headers.push(Header {
+                name: "Host".into(),
+                value: authority.to_owned(),
+            });
+        }
     }
     if transfer_encoding.is_some() && content_length.is_some() {
         return Err(error(400, "Ambiguous request framing"));
@@ -421,8 +530,8 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
     {
         return Err(error(400, "Invalid Trailer declaration"));
     }
-    if expect {
-        return Err(error(417, "Expect is not supported"));
+    if unsupported_expect {
+        return Err(error(417, "Unsupported expectation"));
     }
     if upgrade {
         return Err(error(501, "Protocol upgrade is not supported"));
@@ -443,7 +552,7 @@ fn parse_head(head: &[u8], limits: ParseLimits) -> Result<ParsedHead, ParseError
                 client_ip: None,
                 tls: None,
                 method: method.to_owned(),
-                uri: uri.to_owned(),
+                uri: target.into_uri(),
                 version,
                 headers,
                 body: Vec::new(),
@@ -508,8 +617,10 @@ impl ChunkDecoder {
             if (byte == b'\n' && !previous_cr) || (previous_cr && byte != b'\n') {
                 return Err(error(400, "Chunk lines require CRLF"));
             }
+            let mut redundant_zero = false;
             if !trailer && !self.size_done {
                 if let Some(digit) = (byte as char).to_digit(16) {
+                    redundant_zero = self.size_digits != 0 && self.size_value == 0;
                     self.size_value = self
                         .size_value
                         .checked_mul(16)
@@ -526,9 +637,10 @@ impl ChunkDecoder {
                     self.size_done = true;
                 }
             }
-            // One size digit plus CRLF is covered by the six-byte-per-body-byte
-            // allowance; extra digits/extensions and all trailers share a budget.
-            if trailer || (self.cursor > self.line_start && byte != b'\r' && byte != b'\n') {
+            // Minimal hex sizes and frame delimiters fit the worst-case
+            // one-byte-chunk allowance. Only padding, extensions and trailers
+            // consume the shared metadata budget, regardless of upload size.
+            if trailer || redundant_zero || (self.size_done && !matches!(byte, b'\r' | b'\n')) {
                 self.metadata = self.metadata.saturating_add(1);
                 if self.metadata > budget {
                     return Err(error(431, "Chunk metadata too large"));
@@ -550,6 +662,7 @@ impl ChunkDecoder {
     fn decode(
         &mut self,
         input: &[u8],
+        receiver: &mut Receiver,
         body: &mut Vec<u8>,
         limits: ParseLimits,
     ) -> Result<bool, ParseError> {
@@ -560,7 +673,7 @@ impl ChunkDecoder {
                         input,
                         limits,
                         false,
-                        limits.max_body_bytes.saturating_sub(body.len()),
+                        limits.max_body_bytes.saturating_sub(receiver.decoded),
                     )?
                     else {
                         return Ok(false);
@@ -583,7 +696,7 @@ impl ChunkDecoder {
                     if count == 0 {
                         return Ok(false);
                     }
-                    body.extend_from_slice(&input[self.cursor..self.cursor + count]);
+                    receiver.push(body, &input[self.cursor..self.cursor + count])?;
                     self.cursor += count;
                     self.phase = if count == remaining {
                         ChunkPhase::DataCr
@@ -703,7 +816,11 @@ fn token_end(bytes: &[u8], pos: &mut usize) -> Result<(), ParseError> {
 }
 
 // Chunk extensions allow a bare name; transfer parameters require a value.
-fn parse_parameters(bytes: &[u8], pos: &mut usize, require_value: bool) -> Result<(), ParseError> {
+pub(crate) fn parse_parameters(
+    bytes: &[u8],
+    pos: &mut usize,
+    require_value: bool,
+) -> Result<(), ParseError> {
     loop {
         skip_ows(bytes, pos);
         if bytes.get(*pos) != Some(&b';') {
@@ -784,19 +901,18 @@ fn validate_transfer_encoding(value: &str) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn parse_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
+fn parse_request_line(line: &str) -> Result<(&str, RequestTarget<'_>, Version), ParseError> {
     let method_end = crate::byteclass::find(line.as_bytes(), b' ')
         .ok_or_else(|| error(400, "Invalid request line"))?;
     let rest = &line[method_end + 1..];
     let uri_end = crate::byteclass::find(rest.as_bytes(), b' ')
         .ok_or_else(|| error(400, "Invalid request line"))?;
     let (method, uri, version) = (&line[..method_end], &rest[..uri_end], &rest[uri_end + 1..]);
-    if crate::byteclass::find(version.as_bytes(), b' ').is_some()
-        || !is_token(method)
-        || !valid_uri(uri)
-    {
+    if crate::byteclass::find(version.as_bytes(), b' ').is_some() || !is_token(method) {
         return Err(error(400, "Invalid request line"));
     }
+    let target =
+        RequestTarget::parse(method, uri).ok_or_else(|| error(400, "Invalid request line"))?;
     let version = match version {
         "HTTP/1.0" => Version::Http10,
         "HTTP/1.1" => Version::Http11,
@@ -805,11 +921,46 @@ fn parse_request_line(line: &str) -> Result<(&str, &str, Version), ParseError> {
         }
         _ => return Err(error(400, "Invalid request line")),
     };
-    Ok((method, uri, version))
+    Ok((method, target, version))
 }
 
-fn valid_uri(uri: &str) -> bool {
-    uri.starts_with('/') && crate::byteclass::all(uri.as_bytes(), crate::byteclass::Class::Uri)
+#[derive(Debug, PartialEq, Eq)]
+struct RequestTarget<'a> {
+    authority: Option<&'a str>,
+    path_query: &'a str,
+}
+
+impl<'a> RequestTarget<'a> {
+    fn parse(method: &str, uri: &'a str) -> Option<Self> {
+        if !crate::byteclass::all(uri.as_bytes(), crate::byteclass::Class::Uri) {
+            return None;
+        }
+        if uri.starts_with('/') || (method == "OPTIONS" && uri == "*") {
+            return Some(Self {
+                authority: None,
+                path_query: uri,
+            });
+        }
+        let (scheme, rest) = uri.split_once("://")?;
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        let (authority, path_query) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        parse_authority(authority).ok()?;
+        Some(Self {
+            authority: Some(authority),
+            path_query,
+        })
+    }
+
+    fn into_uri(self) -> String {
+        // An HTTP(S) URI with an empty path denotes the root resource.
+        if self.path_query.is_empty() || self.path_query.starts_with('?') {
+            format!("/{}", self.path_query)
+        } else {
+            self.path_query.to_owned()
+        }
+    }
 }
 
 fn validate_line_endings(bytes: &[u8], start: usize) -> Result<(), ParseError> {
@@ -1203,14 +1354,14 @@ mod tests {
                 }
                 assert!(
                     parser
-                        .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                        .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
                         .unwrap()
                         .is_none()
                 );
                 let passes = parser.parse_passes;
                 assert!(
                     parser
-                        .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                        .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
                         .unwrap()
                         .is_none()
                 );
@@ -1223,7 +1374,7 @@ mod tests {
                 }
             }
             let result = parser
-                .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
                 .unwrap()
                 .unwrap();
             assert_eq!(result.request.body, b"a\0\xffbc");
@@ -1242,7 +1393,7 @@ mod tests {
             input.extend_from_slice(b"1;flag\r\nx\r\n");
             assert!(
                 parser
-                    .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+                    .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
                     .unwrap()
                     .is_none()
             );
@@ -1251,7 +1402,7 @@ mod tests {
         }
         input.extend_from_slice(b"0\r\n\r\n");
         let result = parser
-            .parse_buffered(&mut input, LIMITS, |_| Ok(()))
+            .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
             .unwrap()
             .unwrap();
         assert_eq!(result.request.body, vec![b'x'; 1024]);
@@ -1274,7 +1425,7 @@ mod tests {
                 input.extend_from_slice(b"1;abcdefg\r\nx\r\n");
                 assert!(
                     parser
-                        .parse_buffered(&mut input, limits, |_| Ok(()))
+                        .parse_buffered(&mut input, limits, |_, _| Ok(BodyMode::Buffer))
                         .unwrap()
                         .is_none()
                 );
@@ -1282,7 +1433,7 @@ mod tests {
             }
             input.extend_from_slice(b"1;abcdefg\r\nx\r\n");
             let err = parser
-                .parse_buffered(&mut input, limits, |_| Ok(()))
+                .parse_buffered(&mut input, limits, |_, _| Ok(BodyMode::Buffer))
                 .unwrap_err();
             assert_eq!(err.status, expected);
         }
@@ -1571,8 +1722,17 @@ mod tests {
     }
 
     #[test]
-    fn any_expect_fails_before_waiting_for_body() {
-        for value in ["100-continue", "other", ""] {
+    fn supported_expect_accepts_the_body_but_unknown_values_fail_early() {
+        let mut valid = request_with("Expect: 100-CoNtInUe\r\nContent-Length: 3\r\n");
+        assert!(parse_request(&valid, LIMITS).unwrap().is_none());
+        valid.extend_from_slice(b"abc");
+        assert_eq!(parsed(&valid).request.body, b"abc");
+        for value in [
+            "other",
+            "",
+            "100-continue, other",
+            "other\r\nExpect: 100-continue",
+        ] {
             let wire = request_with(&format!("Expect: {value}\r\nContent-Length: 64000\r\n"));
             assert_eq!(status(&wire, LIMITS), 417);
         }
@@ -1773,9 +1933,58 @@ mod tests {
     }
 
     #[test]
-    fn request_target_requires_ascii_origin_form_without_fragment() {
+    fn absolute_form_uses_target_authority_and_keeps_path_and_query() {
+        for (target, host, uri) in [
+            (
+                "http://Example.COM:80/a%20b?q=1",
+                "Example.COM:80",
+                "/a%20b?q=1",
+            ),
+            ("HTTPS://[::1]:8443?query=1", "[::1]:8443", "/?query=1"),
+            ("http://a", "a", "/"),
+            ("https://a//b?x=http://c", "a", "//b?x=http://c"),
+        ] {
+            let wire = format!("GET {target} HTTP/1.1\r\nhOsT: other.test\r\n\r\n");
+            let result = parsed(wire.as_bytes());
+            assert_eq!(result.consumed, wire.len());
+            assert_eq!(result.request.uri, uri);
+            assert_eq!(result.request.headers.len(), 1);
+            assert_eq!(result.request.host(), Some(host));
+        }
+        let request = parsed(b"GET http://a/ HTTP/1.0\r\n\r\n").request;
+        assert_eq!(request.host(), Some("a"));
+    }
+
+    #[test]
+    fn absolute_form_requires_one_valid_host_header_in_http11() {
+        for headers in ["", "Host: bad host\r\n", "Host: a\r\nHost: b\r\n"] {
+            let wire = format!("GET http://a/ HTTP/1.1\r\n{headers}\r\n");
+            assert_eq!(status(wire.as_bytes(), LIMITS), 400);
+        }
+    }
+
+    #[test]
+    fn only_options_allows_the_asterisk_target() {
+        let request = parsed(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n").request;
+        assert_eq!(request.method, "OPTIONS");
+        assert_eq!(request.path(), "*");
+        for line in ["OPTIONS *?", "options *", "GET *", "POST *"] {
+            let wire = format!("{line} HTTP/1.1\r\nHost: a\r\n\r\n");
+            assert_eq!(status(wire.as_bytes(), LIMITS), 400);
+        }
+    }
+
+    #[test]
+    fn request_target_requires_valid_ascii_form_without_fragment() {
         for uri in [
-            "http://a/path",
+            "ftp://a/path",
+            "http:///path",
+            "http://a/path#fragment",
+            "https://user@host/path",
+            "https://host:0/",
+            "http://[::1",
+            "http://a\\b/path",
+            "https://a/雪",
             "a:443",
             "*",
             "/bad#fragment",

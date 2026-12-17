@@ -3,7 +3,7 @@
 //! AEG_MAIA_TLS_TEST_BIN pointing to the binary built from builds/https.toml.
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,9 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[path = "https_runtime/upstream_tls.rs"]
+mod upstream_tls;
 
 const WAIT: Duration = Duration::from_secs(10);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -56,6 +59,16 @@ struct ManagedChild {
 }
 impl ManagedChild {
     fn spawn(directory: &Path, name: &str, program: impl AsRef<OsStr>, args: &[&str]) -> Self {
+        Self::spawn_with_env(directory, name, program, args, &[])
+    }
+
+    fn spawn_with_env(
+        directory: &Path,
+        name: &str,
+        program: impl AsRef<OsStr>,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Self {
         SUBREAPER.call_once(|| {
             // SAFETY: only changes orphan reaping policy for this test process.
             assert_eq!(
@@ -74,6 +87,7 @@ impl ManagedChild {
                 .unwrap()
         };
         let child = Command::new(program.as_ref())
+            .envs(env.iter().copied())
             .args(args)
             .current_dir(directory)
             .stdin(Stdio::null())
@@ -242,6 +256,10 @@ struct Runtime {
 }
 impl Runtime {
     fn start() -> Self {
+        Self::start_with_env(&[])
+    }
+
+    fn start_with_env(env: &[(&str, &str)]) -> Self {
         let directory = TempDirectory::new();
         certificates(&directory.0);
         let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -252,11 +270,12 @@ impl Runtime {
         )
         .unwrap();
         drop(reservation);
-        let master = ManagedChild::spawn(
+        let master = ManagedChild::spawn_with_env(
             &directory.0,
             "master",
             binary(),
             &["run", "-c", "https.toml"],
+            env,
         );
         let mut runtime = Self {
             master,
@@ -426,6 +445,146 @@ fn assert_closed(stream: &mut TcpStream) {
     }
 }
 
+type TlsClient = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+fn tls_client(runtime: &Runtime) -> TlsClient {
+    let certs = fs::read(runtime.directory.0.join("cert.pem")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_pemfile::certs(&mut certs.as_slice()) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    #[allow(deprecated)]
+    let provider = rustls::crypto::ring::default_provider();
+    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols.push(b"http/1.1".to_vec());
+    let client =
+        rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
+    rustls::StreamOwned::new(client, runtime.connect())
+}
+
+fn read_head(reader: &mut impl BufRead) -> String {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).unwrap() > 0, "EOF in head");
+        assert!(head.len() <= 16384);
+    }
+    head
+}
+
+fn proxied_tls_pipeline(
+    idle_ms: u64,
+    successor: &str,
+    padding: usize,
+) -> (Runtime, TlsClient, TcpStream) {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let mut runtime = Runtime::start();
+    let mut config = configuration(&runtime.directory.0, runtime.address, "ok").replace(
+        "idle_timeout_ms = 5000",
+        &format!("idle_timeout_ms = {idle_ms}"),
+    );
+    config.push_str(&format!(
+        "\n[[modules.http.routes]]\npath = \"/data\"\nproxy_pass = \"{}\"\n",
+        origin.local_addr().unwrap()
+    ));
+    runtime.reload(&config);
+    runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
+
+    let mut tls = tls_client(&runtime);
+    let pipeline = format!(
+        "GET /data HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-Proto: http\r\n\r\n\
+         GET {successor} HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\nConnection: close\r\n\r\n",
+        "a".repeat(padding)
+    );
+    tls.write_all(pipeline.as_bytes()).unwrap();
+    tls.flush().unwrap();
+    let upstream = accept_origin(&origin);
+    let request = read_head(&mut BufReader::new(&upstream)).to_ascii_lowercase();
+    assert!(request.starts_with("get /data http/1.1\r\n"));
+    assert!(request.contains(&format!("\r\nhost: {}\r\n", origin.local_addr().unwrap())));
+    assert!(
+        request.contains("\r\nconnection: keep-alive\r\n"),
+        "{request}"
+    );
+    assert_eq!(request.matches("x-forwarded-proto:").count(), 1);
+    assert!(request.contains("\r\nx-forwarded-proto: https\r\n"));
+    (runtime, tls, upstream)
+}
+
+fn accept_origin(origin: &TcpListener) -> TcpStream {
+    let deadline = Instant::now() + WAIT;
+    let upstream = loop {
+        match origin.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timeout accepting origin request"
+                );
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("accept: {error}"),
+        }
+    };
+    upstream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    upstream
+        .set_write_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    upstream
+}
+
+#[test]
+fn reverse_proxy_streams_http_origin_to_a_persistent_https_client() {
+    let (mut runtime, tls, mut upstream) = proxied_tls_pipeline(5000, "/data?again", 0);
+    upstream
+        .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 6\r\n\r\nori")
+        .unwrap();
+    // Withhold the suffix until the first bytes have crossed the TLS boundary.
+    let mut client = BufReader::new(tls);
+    assert!(read_head(&mut client).starts_with("HTTP/1.1 201 "));
+    let mut prefix = [0; 3];
+    client.read_exact(&mut prefix).unwrap();
+    assert_eq!(&prefix, b"ori");
+    upstream.write_all(b"gin").unwrap();
+    // The pipelined HTTPS request closes the client side only. The origin
+    // must receive it on this same connection, after the first response.
+    let next = read_head(&mut BufReader::new(&upstream)).to_ascii_lowercase();
+    assert!(next.starts_with("get /data?again http/1.1\r\n"), "{next}");
+    assert!(next.contains("\r\nconnection: keep-alive\r\n"), "{next}");
+    upstream
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        .unwrap();
+    drop(upstream);
+    let mut rest = String::new();
+    client.read_to_string(&mut rest).unwrap();
+    assert!(rest.starts_with("ginHTTP/1.1 200 "), "{rest}");
+    assert!(rest.ends_with("\r\n\r\nok"), "{rest}");
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_idle_timeout_is_not_extended_by_unread_tls_pipeline_bytes() {
+    // Both requests fit in one TLS record, but the second exceeds the HTTP
+    // read buffer. Pending plaintext must not count as new origin activity.
+    let (mut runtime, mut tls, mut upstream) = proxied_tls_pipeline(250, "/health", 10 * 1024);
+    let mut wire = String::new();
+    tls.read_to_string(&mut wire).unwrap();
+    assert!(wire.starts_with("HTTP/1.1 504 "), "{wire}");
+    assert!(wire.contains("\r\nConnection: close\r\n"), "{wire}");
+    assert_eq!(wire.matches("HTTP/1.1 ").count(), 1, "{wire}");
+    assert_closed(&mut upstream);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
 #[test]
 fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
     let mut runtime = Runtime::start();
@@ -442,24 +601,8 @@ fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
     runtime.wait_log("|master: active generation=2|");
     runtime.wait_log("master: reaped generation=1 ");
 
-    let certs = fs::read(runtime.directory.0.join("cert.pem")).unwrap();
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut certs.as_slice()) {
-        roots.add(cert.unwrap()).unwrap();
-    }
-    #[allow(deprecated)]
-    let provider = rustls::crypto::ring::default_provider();
-    let mut config = rustls::ClientConfig::builder_with_provider(provider.into())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    config.alpn_protocols.push(b"http/1.1".to_vec());
-    let socket = runtime.connect();
-    let local = socket.local_addr().unwrap();
-    let client =
-        rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
-    let mut tls = rustls::StreamOwned::new(client, socket);
+    let mut tls = tls_client(&runtime);
+    let local = tls.get_ref().local_addr().unwrap();
     tls.write_all(
         b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.7\r\n\r\n\
           HEAD / HTTP/1.1\r\nHost:",

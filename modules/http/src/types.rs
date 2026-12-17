@@ -3,7 +3,9 @@
 use aeg_maia::net::TlsHandshakeInfo;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
+/// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,13 +29,27 @@ pub struct Request {
     /// Immutable, connection-scoped handshake snapshot; absent on plaintext HTTP.
     pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub method: String,
+    /// Encoded path and query (also for absolute targets), or `*` for OPTIONS.
     pub uri: String,
     pub version: Version,
     pub headers: Vec<Header>,
+    /// Populated only in buffered mode after the complete message validates.
     pub body: Vec<u8>,
 }
 
 impl Request {
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.method.capacity()
+            + self.uri.capacity()
+            + self.body.capacity()
+            + self.headers.capacity() * size_of::<Header>()
+            + self
+                .headers
+                .iter()
+                .map(|h| h.name.capacity() + h.value.capacity())
+                .sum::<usize>()
+    }
+
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -41,11 +57,12 @@ impl Request {
             .map(|header| header.value.as_str())
     }
 
+    /// Effective Host, taken from the target authority for absolute-form requests.
     pub fn host(&self) -> Option<&str> {
         self.header("host")
     }
 
-    /// The origin-form path, preserving its encoding but excluding the query.
+    /// The encoded path without the query, or `*` for server-wide OPTIONS.
     pub fn path(&self) -> &str {
         uri_path(&self.uri)
     }
@@ -63,15 +80,162 @@ pub struct Response {
     pub body: Arc<[u8]>,
 }
 
+/// The worker pulls at most 8 KiB per read, only after earlier output drains.
+/// Sources must return promptly. EOF completes an unknown-length stream. A read
+/// error (including WouldBlock) or early EOF on a fixed-length body aborts it.
+/// Only a reader returned through [`ExchangePoll::Ready`] may wait for readiness.
+pub struct StreamResponse {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    /// None selects chunked HTTP/1.1 or connection-delimited HTTP/1.0.
+    pub length: Option<u64>,
+    pub reader: Box<dyn std::io::Read + Send>,
+}
+
+impl StreamResponse {
+    pub fn new(
+        status: u16,
+        headers: Vec<Header>,
+        length: Option<u64>,
+        reader: impl std::io::Read + Send + 'static,
+    ) -> Self {
+        Self {
+            status,
+            headers,
+            length,
+            reader: Box::new(reader),
+        }
+    }
+}
+
+/// A final handler result. The transport generates framing and request IDs.
+pub enum Reply {
+    Buffered(Response),
+    Stream(StreamResponse),
+    /// A bodyless or completed request whose handler still needs worker I/O.
+    Pending(Box<dyn Exchange>),
+}
+
+impl From<Response> for Reply {
+    fn from(response: Response) -> Self {
+        Self::Buffered(response)
+    }
+}
+
+impl From<StreamResponse> for Reply {
+    fn from(response: StreamResponse) -> Self {
+        Self::Stream(response)
+    }
+}
+
+/// Select how the current request consumes its framed body.
+#[derive(Default)]
+pub enum BodyMode {
+    /// Pass a complete body to respond, limited to 1 MiB and max_body_bytes.
+    #[default]
+    Buffer,
+    /// Validate framing and count bytes, then call respond with an empty body.
+    Discard,
+    /// Deliver decoded entity bytes incrementally, up to max_body_bytes.
+    Stream(Box<dyn BodySink>),
+    /// A nonblocking consumer which can suspend client reads between batches.
+    Exchange(Box<dyn Exchange>),
+}
+
+/// Per-request work driven on the owning worker. The parser delivers at most
+/// one receive batch between polls. Returning Wait applies backpressure to the
+/// client without blocking the worker. Drop cancels the operation.
+pub trait Exchange: Send {
+    /// Receive a nonempty, decoded upload fragment.
+    fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16>;
+
+    /// Progress once. `complete` becomes true after the last validated byte
+    /// (including any trailers). A response before then closes the client
+    /// connection after the reply, preventing reuse of unread request bytes.
+    fn poll(
+        &mut self,
+        worker: &crate::ExchangeContext,
+        waker: &std::task::Waker,
+        complete: bool,
+    ) -> Result<ExchangePoll, u16>;
+
+    /// The transport timed out while waiting for this exchange. This is
+    /// distinct from a client disconnect or an admission limit.
+    fn upstream_timeout(&mut self) {}
+
+    /// Immediately after accepting [`ExchangePoll::Ready`], the transport takes
+    /// this optional flag once. Share an initially false flag with the response
+    /// reader. Before dropping the reader, the transport sets it to true with
+    /// Release ordering only if a response deadline expired while waiting for
+    /// that reader. Client write stalls, cancellation and shutdown leave it false.
+    fn take_body_timeout(&mut self) -> Option<Arc<AtomicBool>> {
+        None
+    }
+
+    /// Heap buffer capacity to charge against the worker's HTTP budget.
+    fn buffered_bytes(&self) -> usize;
+}
+
+pub enum ExchangePoll {
+    /// All queued upload data has drained. Read another client batch.
+    Receive,
+    /// Registered for a network wake, or for a timer at the given instant.
+    Wait(Option<std::time::Instant>),
+    /// Made progress but exhausted this turn's work budget.
+    Yield,
+    /// A final response. Its nonblocking reader must arm the supplied waker
+    /// before returning WouldBlock. Report retained input buffer capacity.
+    Ready {
+        response: StreamResponse,
+        buffered_bytes: usize,
+    },
+}
+
+/// Per-upload state. Callbacks execute synchronously on the worker and must be
+/// bounded. A rejected, malformed or interrupted upload drops the sink without
+/// calling finish. Defer committing side effects until finish.
+pub trait BodySink: Send {
+    /// Accept one nonempty slice, or reject with a 4xx/5xx status and close.
+    fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16>;
+
+    /// Called once after successful framing, including trailer validation.
+    /// The request contains headers and transport metadata with an empty body.
+    fn finish(self: Box<Self>, request: &Request) -> Reply;
+}
+
 pub trait Handler: Send + Sync {
+    /// Register worker-local background work before the listener starts serving.
+    /// Composite handlers should forward this to their children.
+    fn on_worker_start(&self, _worker: &crate::ExchangeContext) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Check a syntactically valid request before receiving a framed body.
     /// The body and transport metadata are not available yet. Keep this check
-    /// side-effect free. Bodyless and standalone requests go straight to handle.
+    /// side-effect free. Bodyless requests go straight to respond.
     fn validate_head(&self, _request: &Request) -> Result<(), u16> {
         Ok(())
     }
 
-    fn handle(&self, request: &Request) -> Response;
+    /// Called after admission and validation, before any 100 Continue. Peer,
+    /// effective client and TLS metadata are available. Err rejects the upload.
+    fn begin_body(&self, _request: &Request) -> Result<BodyMode, u16> {
+        Ok(BodyMode::Buffer)
+    }
+
+    /// Override for a streamed response. A streaming upload uses BodySink::finish
+    /// instead. Existing bounded handlers can implement handle alone.
+    fn respond(&self, request: &Request) -> Reply {
+        self.handle(request).into()
+    }
+
+    fn handle(&self, _request: &Request) -> Response {
+        Response {
+            status: 404,
+            headers: Vec::new(),
+            body: Default::default(),
+        }
+    }
 }
 
 /// RFC HTTP token: nonempty ASCII tchar sequence.
@@ -244,6 +408,7 @@ fn log_target(uri: &str, include_query: bool) -> &str {
 }
 
 fn request_url(tls: bool, host: &str, uri: &str) -> String {
+    let uri = if uri == "*" { "" } else { uri };
     let prefix = if tls { "https://" } else { "http://" };
     let len = prefix.len() + host.len() + uri.len();
     let mut url = String::with_capacity(len.min(MAX_LOG_URI_BYTES));

@@ -1,0 +1,560 @@
+//! One smooth weighted round-robin schedule per upstream group.
+//! The lock protects only counters. DNS, TLS and network I/O run outside it.
+use super::{Origin, ProxyTlsConfig};
+use serde::Deserialize;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+pub(super) mod shared;
+use shared::{Access, Region, SharedWorker};
+use std::time::{Duration, Instant};
+
+pub(super) const MAX_NODES: usize = u64::BITS as usize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyBackend {
+    pub address: String,
+    #[serde(default = "default_weight")]
+    pub weight: u16,
+    /// Replace the route's TLS policy for this node.
+    pub tls: Option<ProxyTlsConfig>,
+}
+
+fn default_weight() -> u16 {
+    1
+}
+
+impl ProxyBackend {
+    pub fn new(address: impl Into<String>) -> Self {
+        Self {
+            address: address.into(),
+            weight: 1,
+            tls: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyHealthConfig {
+    /// When present, enable periodic GETs even when there are no clients.
+    pub path: Option<String>,
+    /// Probe interval or, without a path, cooldown before a trial request.
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub fall: u16,
+    pub rise: u16,
+}
+
+impl Default for ProxyHealthConfig {
+    fn default() -> Self {
+        Self {
+            path: None,
+            interval_ms: 5000,
+            timeout_ms: 2000,
+            fall: 1,
+            rise: 1,
+        }
+    }
+}
+
+impl ProxyHealthConfig {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if let Some(path) = &self.path {
+            if path.len() > 4096 || crate::matcher::normalize_path(path).as_deref() != Some(path) {
+                return Err(
+                    "proxy_health.path requires a canonical HTTP path of at most 4096 bytes".into(),
+                );
+            }
+        }
+        if !(50..=86_400_000).contains(&self.interval_ms)
+            || !(1..=300_000).contains(&self.timeout_ms)
+        {
+            return Err(
+                "proxy_health requires interval_ms in 50..86400000 and timeout_ms in 1..300000"
+                    .into(),
+            );
+        }
+        if self.fall == 0 || self.rise == 0 {
+            return Err("proxy_health fall and rise must be positive".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn interval(&self) -> Duration {
+        Duration::from_millis(self.interval_ms)
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    credit: i64,
+    failures: u16,
+    missed_probes: u16,
+    successes: u16,
+    down_since: u64,
+    trial_until: u64,
+    probe_at: u64,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct LocalState {
+    // Scratch space when attached to shared memory, authoritative otherwise.
+    nodes: Vec<State>,
+    pending: VecDeque<Report>,
+}
+
+#[derive(Debug)]
+pub(super) struct Group {
+    pub(super) nodes: Vec<Origin>,
+    pub(super) handshake_budget: Duration,
+    pub(super) policy: ProxyHealthConfig,
+    states: Option<Mutex<LocalState>>,
+    shared: OnceLock<Region>,
+    clock: (Instant, u64),
+}
+
+/// A single backend attempt. Old in-flight replies cannot resurrect a node
+/// taken out of rotation by a newer health transition.
+pub(super) struct Selection {
+    pub(super) group: Arc<Group>,
+    pub(super) index: usize,
+    pub(super) eligible: u32,
+    generation: u64,
+    trial: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    Request { generation: u64, ok: Option<bool> },
+    Probe { lease: ProbeLease, ok: Option<bool> },
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Report {
+    index: usize,
+    at: u64,
+    outcome: Outcome,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ProbeLease {
+    until: u64,
+    generation: u64,
+}
+
+pub(super) enum Claim {
+    Acquired(ProbeLease),
+    Later(Duration),
+}
+
+impl Group {
+    pub(super) fn new(nodes: Vec<Origin>, health: Option<&ProxyHealthConfig>) -> Arc<Self> {
+        // Preserve the single proxy_pass behaviour unless health was requested.
+        let states = (nodes.len() > 1 || health.is_some()).then(|| {
+            Mutex::new(LocalState {
+                nodes: nodes.iter().map(|_| State::default()).collect(),
+                pending: VecDeque::new(),
+            })
+        });
+        let handshake_budget = nodes
+            .iter()
+            .filter_map(|origin| origin.tls.as_ref().map(|tls| tls.timeout))
+            .max()
+            .unwrap_or_default();
+        Arc::new(Self {
+            nodes,
+            handshake_budget,
+            policy: health.cloned().unwrap_or_default(),
+            states,
+            shared: OnceLock::new(),
+            clock: shared::clock_origin(),
+        })
+    }
+
+    pub(super) fn bind(&self, worker: &Arc<SharedWorker>, name: &str) -> Result<(), String> {
+        if self.states.is_some() && self.shared.get().is_none() {
+            self.shared
+                .set(Region::new(worker, name, self.nodes.len())?)
+                .map_err(|_| "upstream already registered".to_string())?;
+        }
+        Ok(())
+    }
+
+    fn ticks(&self, now: Instant) -> u64 {
+        self.clock.1 + now.saturating_duration_since(self.clock.0).as_millis() as u64
+    }
+
+    fn with_states<R>(&self, update: impl FnOnce(&mut [State]) -> R) -> Result<R, Access> {
+        let mut states = self
+            .states
+            .as_ref()
+            .expect("managed group")
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        // Do not admit more attempts ahead of an earlier deferred result.
+        // This also bounds the queue by already outstanding requests/probes.
+        if !states.pending.is_empty() {
+            return Err(Access::Busy);
+        }
+        match self.shared.get() {
+            Some(region) => region.transact(&mut states.nodes, update),
+            None => Ok(update(&mut states.nodes)),
+        }
+    }
+
+    #[cfg(test)]
+    fn select(self: &Arc<Self>, tried: u64, now: Instant) -> Option<Selection> {
+        self.try_select(tried, now).unwrap()
+    }
+
+    pub(super) fn try_select(
+        self: &Arc<Self>,
+        tried: u64,
+        now: Instant,
+    ) -> Result<Option<Selection>, Access> {
+        if self.states.is_none() {
+            return Ok((tried == 0).then(|| Selection {
+                group: self.clone(),
+                index: 0,
+                eligible: 1,
+                generation: 0,
+                trial: false,
+            }));
+        }
+        let now = self.ticks(now);
+        self.with_states(|states| {
+            let mut best = None;
+            let mut highest = i64::MIN;
+            let mut total = 0;
+            let mut eligible = 0;
+            for (index, state) in states.iter_mut().enumerate() {
+                if tried & (1u64 << index) != 0 || now < state.trial_until {
+                    continue;
+                }
+                if state.down_since != 0
+                    && (self.policy.path.is_some()
+                        || now.saturating_sub(state.down_since) < self.policy.interval_ms)
+                {
+                    continue;
+                }
+                let weight = i64::from(self.nodes[index].weight);
+                state.credit += weight;
+                total += weight;
+                eligible += 1;
+                if state.credit > highest {
+                    highest = state.credit;
+                    best = Some(index);
+                }
+            }
+            let index = best?;
+            let state = &mut states[index];
+            state.credit -= total;
+            let trial = state.down_since != 0;
+            if trial {
+                // A killed worker must not own the only half-open attempt forever.
+                // Reject a late completion after another worker takes over.
+                state.generation = state.generation.wrapping_add(1);
+                state.trial_until = self
+                    .shared
+                    .get()
+                    .map_or(u64::MAX, |region| now + region.worker.trial_timeout_ms);
+            }
+            Some(Selection {
+                group: self.clone(),
+                index,
+                eligible,
+                generation: state.generation,
+                trial,
+            })
+        })
+    }
+
+    /// Only the worker that atomically advances probe_at may open a socket.
+    /// A missed deadline (including a worker exit) automatically allows takeover.
+    pub(super) fn claim(&self, index: usize, now: Instant) -> Result<Claim, Access> {
+        let now = self.ticks(now);
+        self.with_states(|states| {
+            let node = &mut states[index];
+            if now < node.probe_at {
+                return Claim::Later(Duration::from_millis(node.probe_at - now));
+            }
+            node.probe_at = now + self.policy.timeout_ms + 100;
+            Claim::Acquired(ProbeLease {
+                until: node.probe_at,
+                generation: node.generation,
+            })
+        })
+    }
+
+    pub(super) fn finish_probe(
+        self: &Arc<Self>,
+        index: usize,
+        lease: ProbeLease,
+        ok: Option<bool>,
+        now: Instant,
+    ) {
+        self.report(index, Outcome::Probe { lease, ok }, now)
+    }
+
+    fn report(self: &Arc<Self>, index: usize, outcome: Outcome, now: Instant) {
+        let Some(states) = &self.states else {
+            return;
+        };
+        let report = Report {
+            index,
+            outcome,
+            at: self.ticks(now),
+        };
+        let mut local = states.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(region) = self.shared.get() else {
+            self.apply(&mut local.nodes, report);
+            return;
+        };
+        if local.pending.is_empty() {
+            if region
+                .transact(&mut local.nodes, |nodes| self.apply(nodes, report))
+                .is_ok()
+            {
+                return;
+            }
+            region.worker.defer(self);
+        }
+        local.pending.push_back(report);
+    }
+
+    // A short batch per region preserves completion order without monopolizing
+    // the interprocess mutex. The worker retries any remainder on its next tick.
+    fn flush(&self) -> Result<bool, Access> {
+        let region = self.shared.get().expect("deferred shared group");
+        let mut local = self
+            .states
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let LocalState { nodes, pending } = &mut *local;
+        region.transact(nodes, |states| {
+            for report in pending.drain(..pending.len().min(16)) {
+                self.apply(states, report);
+            }
+            pending.is_empty()
+        })
+    }
+
+    fn apply(&self, states: &mut [State], report: Report) {
+        let now = report.at;
+        let state = &mut states[report.index];
+        let (passive, ok) = match report.outcome {
+            Outcome::Request { generation, ok } => {
+                if state.generation != generation {
+                    return;
+                }
+                state.trial_until = 0;
+                (true, ok)
+            }
+            Outcome::Probe { lease, ok } => {
+                if state.probe_at != lease.until || now >= lease.until {
+                    return;
+                }
+                state.probe_at = now + self.policy.interval_ms;
+                if state.generation != lease.generation {
+                    return;
+                }
+                (false, ok)
+            }
+        };
+        let Some(ok) = ok else {
+            return;
+        };
+        if state.down_since != 0 {
+            state.down_since = now;
+            state.successes = if ok { state.successes + 1 } else { 0 };
+            if state.successes < self.policy.rise {
+                return;
+            }
+            state.down_since = 0;
+        } else {
+            // A successful client response cannot break a sequence of failed
+            // active probes, and a successful probe cannot mask client errors.
+            let count = if passive {
+                &mut state.failures
+            } else {
+                &mut state.missed_probes
+            };
+            *count = if ok { 0 } else { *count + 1 };
+            if *count < self.policy.fall {
+                return;
+            }
+            state.down_since = now;
+        }
+        state.generation = state.generation.wrapping_add(1);
+        state.successes = 0;
+        state.failures = 0;
+        state.missed_probes = 0;
+        // Start a fresh round for the new membership.
+        for state in states.iter_mut() {
+            state.credit = 0;
+        }
+    }
+}
+
+impl Selection {
+    pub(super) fn managed(&self) -> bool {
+        self.group.states.is_some()
+    }
+
+    pub(super) fn report(mut self, ok: bool, now: Instant) {
+        self.group.report(
+            self.index,
+            Outcome::Request {
+                generation: self.generation,
+                ok: Some(ok),
+            },
+            now,
+        );
+        self.trial = false;
+    }
+}
+
+impl Drop for Selection {
+    fn drop(&mut self) {
+        // Client cancellation must neither penalize the origin nor permanently
+        // reserve the sole recovery attempt.
+        if self.trial {
+            self.group.report(
+                self.index,
+                Outcome::Request {
+                    generation: self.generation,
+                    ok: None,
+                },
+                Instant::now(),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReverseProxyHandler;
+
+    fn group(weights: &[u16], health: &ProxyHealthConfig) -> Arc<Group> {
+        let nodes: Vec<_> = weights
+            .iter()
+            .enumerate()
+            .map(|(i, &weight)| ProxyBackend {
+                address: format!("localhost:{}", 8080 + i),
+                weight,
+                tls: None,
+            })
+            .collect();
+        ReverseProxyHandler::from_backends(&nodes, None, Some(health))
+            .unwrap()
+            .group
+    }
+
+    #[test]
+    fn weights_keep_their_ratio_and_retries_exclude_every_attempted_node() {
+        let group = group(&[5, 1, 1], &ProxyHealthConfig::default());
+        let now = Instant::now();
+        for _ in 0..100 {
+            let picks = std::array::from_fn::<_, 7, _>(|_| group.select(0, now).unwrap().index);
+            assert_eq!(picks, [0, 0, 1, 0, 2, 0, 0]);
+        }
+        let mut mask = 0;
+        for count in (1..=3).rev() {
+            let next = group.select(mask, now).unwrap();
+            assert_eq!(next.eligible, count);
+            mask |= 1 << next.index;
+        }
+        assert!(group.select(mask, now).is_none());
+    }
+
+    #[test]
+    fn passive_cooldown_allows_one_trial_and_does_not_count_cancellation() {
+        let health = ProxyHealthConfig {
+            fall: 2,
+            rise: 2,
+            ..Default::default()
+        };
+        let group = group(&[1], &health);
+        let now = Instant::now();
+        for ok in [false, true, false, false] {
+            group.select(0, now).unwrap().report(ok, now);
+        }
+        let due = now + health.interval();
+        assert!(group.select(0, due - Duration::from_millis(1)).is_none());
+        let trial = group.select(0, due).unwrap();
+        assert!(group.select(0, due).is_none());
+        drop(trial);
+        group.select(0, due).unwrap().report(true, due);
+        assert!(group.select(0, due).is_none());
+        let due = due + health.interval();
+        group.select(0, due).unwrap().report(true, due);
+        let first = group.select(0, due).unwrap();
+        assert!(group.select(0, due).is_some());
+        drop(first);
+    }
+
+    #[test]
+    fn active_health_uses_consecutive_probes_and_ignores_old_exchanges() {
+        let health = ProxyHealthConfig {
+            path: Some("/ok".into()),
+            fall: 2,
+            rise: 2,
+            ..Default::default()
+        };
+        let group = group(&[1], &health);
+        let now = Instant::now();
+        let old = group.select(0, now).unwrap();
+        let check = |time: Instant, ok| {
+            let Claim::Acquired(lease) = group.claim(0, time).unwrap() else {
+                panic!("not due")
+            };
+            group.finish_probe(0, lease, Some(ok), time);
+        };
+        check(now, false);
+        group.select(0, now).unwrap().report(true, now);
+        check(now + health.interval(), false);
+        let mut later = now + health.interval() * 20;
+        assert!(group.select(0, later).is_none());
+        old.report(true, later);
+        for ok in [true, false, true] {
+            check(later, ok);
+            assert!(group.select(0, later).is_none());
+            later += health.interval();
+        }
+        check(later, true);
+        assert!(group.select(0, later).is_some());
+    }
+
+    #[test]
+    fn a_probe_cannot_undo_a_newer_passive_removal_or_supersede_its_successor() {
+        let health = ProxyHealthConfig {
+            path: Some("/ready".into()),
+            ..Default::default()
+        };
+        let group = group(&[1], &health);
+        let now = Instant::now();
+        let claim = |at| match group.claim(0, at).unwrap() {
+            Claim::Acquired(lease) => lease,
+            Claim::Later(_) => panic!("probe not due"),
+        };
+        let old = claim(now);
+        group.select(0, now).unwrap().report(false, now);
+        group.finish_probe(0, old, Some(true), now);
+        assert!(group.select(0, now).is_none());
+        let due = now + health.interval();
+        let abandoned = claim(due);
+        let takeover = due + Duration::from_millis(health.timeout_ms + 100);
+        let current = claim(takeover);
+        // A queued report can arrive after another worker takes the lease,
+        // even if its timestamp precedes the deadline.
+        group.finish_probe(0, abandoned, Some(true), due);
+        assert!(group.select(0, takeover).is_none());
+        group.finish_probe(0, current, Some(true), takeover);
+        assert!(group.select(0, takeover).is_some());
+    }
+}

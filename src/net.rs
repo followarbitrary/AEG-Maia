@@ -6,9 +6,11 @@
 
 mod connector;
 mod reactor;
+mod resolver;
 pub mod tls;
 
 pub use connector::{ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint};
+pub use resolver::Resolver;
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
@@ -54,9 +56,9 @@ pub enum ConnectionOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsHandshakeInfo {
     pub negotiated_alpn: Option<Vec<u8>>,
-    /// The immutable first ClientHello, shared with the transport and callbacks.
+    /// The immutable first incoming ClientHello, absent on outbound TLS.
     pub client_hello: Option<Arc<tls::hello::ClientHello>>,
-    /// DNS name parsed and validated by rustls, not the raw offered SNI bytes.
+    /// Incoming SNI or the outbound DNS name used for certificate verification.
     pub server_name: Option<String>,
     pub protocol_version: Option<u16>,
     pub cipher_suite: Option<u16>,
@@ -317,6 +319,31 @@ impl Connection {
         config: std::sync::Arc<tls::rustls::ServerConfig>,
         timeout: std::time::Duration,
     ) -> io::Result<()> {
+        self.start_tls(timeout, |socket| {
+            tls::TlsStream::new(socket, config, timeout)
+        })
+    }
+
+    /// Upgrade an outbound TCP connection before writing application data.
+    /// The connector already registered the socket. Its reactor sends the
+    /// ClientHello and validates the peer against the supplied name and config.
+    /// Use `watch_io` for notifications and `tls_ready` to check the result.
+    pub fn start_tls_client(
+        &mut self,
+        config: Arc<tls::rustls::ClientConfig>,
+        server_name: tls::rustls::pki_types::ServerName<'static>,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        self.start_tls(timeout, |socket| {
+            tls::TlsStream::new_client(socket, config, server_name, timeout)
+        })
+    }
+
+    fn start_tls(
+        &mut self,
+        timeout: std::time::Duration,
+        build: impl FnOnce(TcpStream) -> io::Result<tls::TlsStream<TcpStream>>,
+    ) -> io::Result<()> {
         let mut state = self.lock();
         if !matches!(state.transport, Some(Transport::Plain(_))) {
             return Err(io::Error::new(
@@ -334,7 +361,7 @@ impl Connection {
             unreachable!()
         };
         state.changed();
-        match tls::TlsStream::new(socket, config, timeout) {
+        match build(socket) {
             Ok(tls) => {
                 state.transport = Some(Transport::Tls(Box::new(tls)));
                 Ok(())
@@ -381,6 +408,40 @@ impl Connection {
         state.failure.is_none()
             && matches!(&state.transport, Some(Transport::Tls(s)) if s.is_handshaking())
     }
+    /// Return false while the handshake is pending, true on success, or the
+    /// sticky failure (including timeout). Plain TCP is an invalid input.
+    /// This checks the deadline without driving any network I/O.
+    pub fn tls_ready(&self) -> io::Result<bool> {
+        let mut state = self.lock();
+        state.check_failure()?;
+        match &mut state.transport {
+            Some(Transport::Tls(stream)) => {
+                stream.check_timeout()?;
+                Ok(!stream.is_handshaking())
+            }
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "connection is not TLS",
+            )),
+        }
+    }
+
+    /// Snapshot whether an outbound TLS client has no pending data, partial
+    /// records or shutdown. A single nonblocking peek checks for unread wire
+    /// bytes or EOF. The caller must also verify application framing and check
+    /// again before assigning an idle socket to a new exchange.
+    pub fn is_reusable_tls(&self) -> bool {
+        let mut state = self.lock();
+        if state.failure.is_some() {
+            return false;
+        }
+        let Some(Transport::Tls(stream)) = &mut state.transport else {
+            return false;
+        };
+        stream.idle_client()
+            && matches!(stream.get_ref().peek(&mut [0; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    }
+
     pub fn tls_info(&self) -> Option<TlsHandshakeInfo> {
         self.lock().info()
     }

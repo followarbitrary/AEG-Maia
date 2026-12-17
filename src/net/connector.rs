@@ -110,6 +110,7 @@ impl ConnectRequest {
 /// acceptor. Construction is resource-free; call `connect` only from worker
 /// start/tick callbacks, never from master/configuration callbacks. Each attempt
 /// owns its descriptor locally and must be polled by its worker on later ticks.
+/// Clones are handles to the same worker reactor. They do not duplicate sockets.
 ///
 /// ```no_run
 /// use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
@@ -122,7 +123,7 @@ impl ConnectRequest {
 /// }
 /// # Ok::<(), std::io::Error>(())
 /// ```
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Connector {
     pub(super) reactor: std::sync::Arc<std::sync::Mutex<ConnectionReactor>>,
 }

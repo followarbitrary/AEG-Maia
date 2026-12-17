@@ -63,6 +63,8 @@ fn padded_head(length: usize) -> Vec<u8> {
 #[test]
 fn every_head_prefix_split_matches_stateless_result() {
     for wire in [
+        b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n".as_slice(),
+        b"\r\n\r\nHEAD https://a/path HTTP/1.0\r\n\r\n",
         b"GET /a?q=1 HTTP/1.1\r\nHost: example.com\r\nX-One: first\r\nX-Two:\tsecond \t\r\n\r\n"
             .as_slice(),
         b"HEAD / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n",
@@ -80,6 +82,51 @@ fn every_head_prefix_split_matches_stateless_result() {
         }
         assert_same(&parser.parse(wire, LIMITS).unwrap().unwrap(), &expected);
     }
+}
+
+#[test]
+fn leading_empty_lines_count_towards_header_limit_and_wire_offsets() {
+    let mut wire = b"\r\n".repeat(2048);
+    wire.extend_from_slice(b"HEAD / HTTP/1.0\r\nContent-Length: 1\r\n\r\n");
+    let limits = ParseLimits {
+        max_header_bytes: wire.len(),
+        ..LIMITS
+    };
+    let mut parser = RequestParser::default();
+    for end in 1..=wire.len() {
+        assert!(parser.parse(&wire[..end], limits).unwrap().is_none());
+    }
+    assert!(parser.head_scan_bytes <= 10 * wire.len() + 128);
+    assert_eq!(parser.head_length(), Some(wire.len()));
+    assert_eq!(
+        parser.context(),
+        RequestContext {
+            version: Version::Http10,
+            head: true
+        }
+    );
+    wire.extend_from_slice(b"xGET /next HTTP/1.1\r\nHost: b\r\n\r\n");
+    let first = parser.parse(&wire, limits).unwrap().unwrap();
+    assert_eq!(first.request.body, b"x");
+    assert_eq!(first.consumed, limits.max_header_bytes + 1);
+    parser.reset();
+    let second = parser
+        .parse(&wire[first.consumed..], limits)
+        .unwrap()
+        .unwrap();
+    assert_eq!(second.request.path(), "/next");
+
+    let overflow = ParseLimits {
+        max_header_bytes: limits.max_header_bytes - 1,
+        ..limits
+    };
+    assert_eq!(parse_request(&wire, overflow).unwrap_err().status, 431);
+    assert_eq!(
+        parse_request(&b"\r\n".repeat(4096), limits)
+            .unwrap_err()
+            .status,
+        431
+    );
 }
 
 #[test]

@@ -1,15 +1,18 @@
-//! In-memory exact, prefix and regex static routing; no filesystem or templates.
+//! Select a handler by host policy, normalized path and method.
 
-use super::config::{HttpConfig, MatchType};
+use super::config::{HttpConfig, MatchType, RouteConfig};
 use super::matcher;
-use super::types::{Authority, Handler, Header, Request, Response, Version, parse_authority};
+use super::types::{
+    Authority, BodyMode, Handler, Header, Reply, Request, Response, Version, parse_authority,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
+use std::sync::Arc;
 
-type Methods = BTreeMap<String, Response>;
+type Methods = BTreeMap<String, Arc<dyn Handler>>;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct PrefixIndex {
     boundaries: BTreeMap<String, Option<usize>>,
     groups: Vec<Methods>,
@@ -43,18 +46,13 @@ impl PrefixIndex {
 }
 
 #[derive(Debug, Clone)]
-pub struct Router {
+struct RequestPolicy {
     any_host: bool,
     allowed_hosts: Vec<Authority>,
-    routes: BTreeMap<String, Methods>,
-    prefixes: PrefixIndex,
-    regexes: matcher::RegexGroups,
-    regex_methods: Vec<Methods>,
 }
 
-impl Router {
-    pub fn new(config: &HttpConfig) -> Result<Self, String> {
-        config.validate()?;
+impl RequestPolicy {
+    fn new(config: &HttpConfig) -> Result<Self, String> {
         let any_host = config.allowed_hosts.iter().any(|host| host == "*");
         let allowed_hosts = config
             .allowed_hosts
@@ -62,12 +60,127 @@ impl Router {
             .filter(|host| host.as_str() != "*")
             .map(|host| parse_authority(host))
             .collect::<Result<_, _>>()?;
+        Ok(Self {
+            any_host,
+            allowed_hosts,
+        })
+    }
+
+    fn checked_path<'a>(&self, request: &'a Request) -> Result<Cow<'a, str>, u16> {
+        match request.host() {
+            Some(raw_host) => {
+                let host = parse_authority(raw_host).map_err(|_| 400u16)?;
+                if !self.any_host
+                    && !self.allowed_hosts.iter().any(|allowed| {
+                        allowed.host == host.host
+                            && (allowed.port.is_none() || allowed.port == host.port)
+                    })
+                {
+                    return Err(403);
+                }
+            }
+            None if request.version == Version::Http11 => return Err(400),
+            None if !self.any_host => return Err(403),
+            None => {}
+        }
+        if request.method == "OPTIONS" && request.uri == "*" {
+            return Ok(Cow::Borrowed("*"));
+        }
+        matcher::normalize_path(request.path()).ok_or(400)
+    }
+}
+
+/// Custom dispatch preserves the same module-wide checks as the router.
+pub(crate) struct GuardedHandler {
+    policy: RequestPolicy,
+    inner: Arc<dyn Handler>,
+}
+
+impl GuardedHandler {
+    pub(crate) fn new(config: &HttpConfig, inner: Arc<dyn Handler>) -> Result<Self, String> {
+        Ok(Self {
+            policy: RequestPolicy::new(config)?,
+            inner,
+        })
+    }
+}
+
+impl Handler for GuardedHandler {
+    fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
+        self.inner.on_worker_start(worker)
+    }
+
+    fn validate_head(&self, request: &Request) -> Result<(), u16> {
+        self.policy.checked_path(request)?;
+        self.inner.validate_head(request)
+    }
+
+    fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
+        self.inner.begin_body(request)
+    }
+
+    fn respond(&self, request: &Request) -> Reply {
+        match self.policy.checked_path(request) {
+            Ok(_) => self.inner.respond(request),
+            Err(status) => Router::empty(status).into(),
+        }
+    }
+}
+
+enum Selection<'a> {
+    Handler(&'a dyn Handler),
+    NotFound,
+    MethodNotAllowed(&'a Methods),
+    ServerOptions,
+}
+
+/// A worker's immutable route table. Path and method select one handler
+/// regardless of the status or body that handler might produce.
+#[derive(Clone)]
+pub struct Router {
+    policy: RequestPolicy,
+    server_allow: Option<String>,
+    routes: BTreeMap<String, Methods>,
+    prefixes: PrefixIndex,
+    regexes: matcher::RegexGroups,
+    regex_methods: Vec<Methods>,
+}
+
+impl std::fmt::Debug for Router {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Router")
+            .field("policy", &self.policy)
+            .field("exact_paths", &self.routes.len())
+            .field("prefixes", &self.prefixes.groups.len())
+            .field("regexes", &self.regex_methods.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Router {
+    /// Bind each route to its configured handler at worker startup.
+    pub fn new(config: &HttpConfig) -> Result<Self, String> {
+        let mut handlers = config.route_handlers();
+        Self::with_handler_factory(config, |route| handlers.build(route))
+    }
+
+    /// Validate the table, then call the factory once per route in declaration
+    /// order. Requests are dispatched to the resulting handlers without running
+    /// the factory again.
+    pub fn with_handler_factory(
+        config: &HttpConfig,
+        mut build: impl FnMut(&RouteConfig) -> Result<Arc<dyn Handler>, String>,
+    ) -> Result<Self, String> {
+        config.validate()?;
+        let policy = RequestPolicy::new(config)?;
+        let mut allow = BTreeSet::from(["OPTIONS"]);
         let mut routes: BTreeMap<String, Methods> = BTreeMap::new();
         let mut prefixes: BTreeMap<String, Methods> = BTreeMap::new();
         let mut patterns = Vec::new();
         let mut regex_methods = Vec::new();
         let mut indices = BTreeMap::new();
-        for route in &config.routes {
+        for (index, route) in config.routes.iter().enumerate() {
+            allow.insert(&route.method);
             let methods = match route.match_type {
                 MatchType::Exact => routes.entry(route.path.clone()).or_default(),
                 MatchType::Prefix => prefixes.entry(route.path.clone()).or_default(),
@@ -81,23 +194,18 @@ impl Router {
                     &mut regex_methods[*index]
                 }
             };
-            let response = Response {
-                status: route.status,
-                headers: route
-                    .headers
-                    .iter()
-                    .map(|(name, value)| Header {
-                        name: name.clone(),
-                        value: value.clone(),
-                    })
-                    .collect(),
-                body: route.body.as_bytes().into(),
-            };
-            methods.insert(route.method.clone(), response);
+            let handler = build(route).map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+            methods.insert(route.method.clone(), handler);
         }
+        if allow.contains("GET") {
+            allow.insert("HEAD");
+        }
+        let allow = allow.into_iter().collect::<Vec<_>>().join(", ");
         Ok(Self {
-            any_host,
-            allowed_hosts,
+            policy,
+            // Allow is optional on OPTIONS. Omit an oversized union instead
+            // of emitting an invalid head or advertising a partial list.
+            server_allow: (allow.len() <= 8 * 1024).then_some(allow),
             routes,
             prefixes: PrefixIndex::new(prefixes),
             regexes: matcher::RegexGroups::new(&patterns)?,
@@ -131,71 +239,113 @@ impl Router {
         }
     }
 
-    fn checked_path<'a>(&self, request: &'a Request) -> Result<Cow<'a, str>, u16> {
-        match request.host() {
-            Some(raw_host) => {
-                let host = parse_authority(raw_host).map_err(|_| 400u16)?;
-                if !self.any_host
-                    && !self.allowed_hosts.iter().any(|allowed| {
-                        allowed.host == host.host
-                            && (allowed.port.is_none() || allowed.port == host.port)
-                    })
-                {
-                    return Err(403);
-                }
-            }
-            None if request.version == Version::Http11 => return Err(400),
-            None if !self.any_host => return Err(403),
-            None => {}
+    fn lookup(&self, request: &Request) -> Result<Selection<'_>, u16> {
+        let path = self.policy.checked_path(request)?;
+        if path == "*" {
+            return Ok(Selection::ServerOptions);
         }
-        matcher::normalize_path(request.path()).ok_or(400)
-    }
-}
-
-impl Handler for Router {
-    fn validate_head(&self, request: &Request) -> Result<(), u16> {
-        self.checked_path(request).map(|_| ())
-    }
-
-    fn handle(&self, request: &Request) -> Response {
-        let path = match self.checked_path(request) {
-            Ok(path) => path,
-            Err(status) => return Self::empty(status),
-        };
         let Some(methods) = self.methods_for_path(&path) else {
-            return Self::empty(404);
+            return Ok(Selection::NotFound);
         };
-        let route = methods.get(&request.method).or_else(|| {
+        let handler = methods.get(&request.method).or_else(|| {
             if request.method == "HEAD" {
                 methods.get("GET")
             } else {
                 None
             }
         });
-        let Some(route) = route else {
-            let mut allow: BTreeSet<&str> = methods.keys().map(String::as_str).collect();
-            if methods.contains_key("GET") {
-                allow.insert("HEAD");
+        Ok(match handler {
+            Some(handler) => Selection::Handler(handler.as_ref()),
+            None => Selection::MethodNotAllowed(methods),
+        })
+    }
+
+    /// Return the selected handler, or the router's own HTTP reply when no
+    /// handler applies. A handler's response is always final.
+    pub fn select(&self, request: &Request) -> Result<&dyn Handler, Response> {
+        match self.lookup(request).map_err(Self::empty)? {
+            Selection::Handler(handler) => Ok(handler),
+            Selection::NotFound => Err(Self::empty(404)),
+            Selection::ServerOptions => {
+                let mut response = Self::empty(204);
+                if let Some(value) = &self.server_allow {
+                    response.headers.push(Header {
+                        name: "Allow".into(),
+                        value: value.clone(),
+                    });
+                }
+                Err(response)
             }
-            return Response {
-                status: 405,
-                headers: vec![Header {
-                    name: "Allow".into(),
-                    value: allow.into_iter().collect::<Vec<_>>().join(", "),
-                }],
-                body: Default::default(),
-            };
-        };
-        // The transport can amend its own headers while sharing the body, even
-        // for HEAD where the encoder will only inspect its length.
-        route.clone()
+            Selection::MethodNotAllowed(methods) => {
+                let mut allow: BTreeSet<&str> = methods.keys().map(String::as_str).collect();
+                if methods.contains_key("GET") {
+                    allow.insert("HEAD");
+                }
+                Err(Response {
+                    status: 405,
+                    headers: vec![Header {
+                        name: "Allow".into(),
+                        value: allow.into_iter().collect::<Vec<_>>().join(", "),
+                    }],
+                    body: Default::default(),
+                })
+            }
+        }
+    }
+}
+
+impl Handler for Router {
+    fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
+        let mut seen = BTreeSet::new();
+        for methods in self
+            .routes
+            .values()
+            .chain(&self.prefixes.groups)
+            .chain(&self.regex_methods)
+        {
+            for handler in methods.values() {
+                if seen.insert(Arc::as_ptr(handler).cast::<()>()) {
+                    handler.on_worker_start(worker)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_head(&self, request: &Request) -> Result<(), u16> {
+        if let Selection::Handler(handler) = self.lookup(request)? {
+            handler.validate_head(request)?;
+        }
+        Ok(())
+    }
+
+    fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
+        match self.lookup(request)? {
+            Selection::Handler(handler) => handler.begin_body(request),
+            _ => Ok(BodyMode::Discard),
+        }
+    }
+
+    /// Compatibility entry point for bounded handlers. Use `respond` to
+    /// support both buffered and streaming handlers.
+    fn handle(&self, request: &Request) -> Response {
+        match self.select(request) {
+            Ok(handler) => handler.handle(request),
+            Err(response) => response,
+        }
+    }
+
+    fn respond(&self, request: &Request) -> Reply {
+        match self.select(request) {
+            Ok(handler) => handler.respond(request),
+            Err(response) => response.into(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::RouteConfig;
 
     fn request(method: &str, uri: &str, host: Option<&str>) -> Request {
         Request {
@@ -231,6 +381,81 @@ mod tests {
             }],
             ..HttpConfig::default()
         }
+    }
+
+    #[test]
+    fn selected_handler_owns_every_phase_and_its_result_is_final() {
+        struct App;
+        impl Handler for App {
+            fn validate_head(&self, request: &Request) -> Result<(), u16> {
+                if request.header("reject").is_some() {
+                    Err(409)
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+                Ok(BodyMode::Buffer)
+            }
+
+            fn respond(&self, request: &Request) -> Reply {
+                Response {
+                    status: 404,
+                    headers: vec![],
+                    body: request.body.clone().into(),
+                }
+                .into()
+            }
+        }
+
+        let mut cfg = config(&["allowed"]);
+        cfg.routes
+            .push(route(MatchType::Prefix, "/", "GET", "other"));
+        let mut built = 0;
+        let router = Router::with_handler_factory(&cfg, |route| {
+            built += 1;
+            if route.path == "/hello" {
+                Ok(Arc::new(App))
+            } else {
+                route.build_handler()
+            }
+        })
+        .unwrap();
+        assert_eq!(built, 2);
+        let mut req = request("GET", "/hello?query", Some("allowed"));
+        req.headers.push(Header {
+            name: "reject".into(),
+            value: "1".into(),
+        });
+        assert_eq!(router.validate_head(&req), Err(409));
+        req.headers.pop();
+        assert!(matches!(router.begin_body(&req), Ok(BodyMode::Buffer)));
+        req.body = b"from handler".to_vec();
+        let Reply::Buffered(reply) = router.respond(&req) else {
+            panic!()
+        };
+        assert_eq!(reply.status, 404);
+        assert_eq!(&*reply.body, b"from handler");
+        req.method = "HEAD".into();
+        let Reply::Buffered(reply) = router.respond(&req) else {
+            panic!()
+        };
+        assert_eq!(&*reply.body, b"from handler");
+        req.method = "POST".into();
+        let Reply::Buffered(reply) = router.respond(&req) else {
+            panic!()
+        };
+        assert_eq!(reply.status, 405);
+        let denied = request("GET", "/hello", Some("denied"));
+        assert_eq!(router.validate_head(&denied), Err(403));
+        assert!(matches!(router.begin_body(&denied), Err(403)));
+        assert_eq!(
+            &*router
+                .handle(&request("GET", "/other", Some("allowed")))
+                .body,
+            b"other"
+        );
     }
 
     #[test]
@@ -487,10 +712,12 @@ mod tests {
                     .copied()
                     .filter(|prefix| path.starts_with(prefix))
                     .max_by_key(|prefix| prefix.len());
-                let actual = router
-                    .methods_for_path(&path)
-                    .map(|methods| methods["GET"].body.as_ref());
-                assert_eq!(actual, expected.map(str::as_bytes), "{path}");
+                let actual = router.methods_for_path(&path).map(|methods| {
+                    methods["GET"]
+                        .handle(&request("GET", &path, Some("host")))
+                        .body
+                });
+                assert_eq!(actual.as_deref(), expected.map(str::as_bytes), "{path}");
             }
         }
     }
@@ -624,6 +851,21 @@ mod tests {
             request.version = Version::Http10;
             assert_eq!(router.handle(&request).status, expected);
         }
+    }
+
+    #[test]
+    fn server_options_obeys_host_policy_and_returns_supported_methods() {
+        let router = Router::new(&config(&["example.test"])).unwrap();
+        let options = router.handle(&request("OPTIONS", "*", Some("example.test")));
+        assert_eq!(options.status, 204);
+        assert_eq!(options.headers[0].name, "Allow");
+        assert_eq!(options.headers[0].value, "GET, HEAD, OPTIONS");
+        assert_eq!(
+            router
+                .handle(&request("OPTIONS", "*", Some("other.test")))
+                .status,
+            403
+        );
     }
 
     #[test]

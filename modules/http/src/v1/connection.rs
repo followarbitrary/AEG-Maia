@@ -3,13 +3,18 @@
 //! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
-use super::response::{encode_response, encode_response_with_framing};
+use super::response::{encode_response, encode_response_with_framing, encode_stream_head};
+use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
-use crate::types::{AccessFields, AccessLog, Handler, Header, Response, Version};
+use crate::types::{
+    AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request,
+    Response, Version,
+};
 use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
@@ -47,11 +52,17 @@ impl Connection {
     }
 
     pub(crate) fn watch_io(&mut self, waker: Waker) {
+        self.state.waker = Some(waker.clone());
         self.stream.watch_io(waker);
     }
 
     pub(crate) fn yielded(&self) -> bool {
         self.state.yielded
+    }
+
+    pub(crate) fn with_exchanges(mut self, exchanges: Arc<ExchangeContext>) -> Self {
+        self.state.exchanges = Some(exchanges);
+        self
     }
 
     pub(crate) fn with_limits(mut self, lease: Lease) -> Self {
@@ -107,11 +118,12 @@ impl Connection {
             if self.state.write_started.is_some() {
                 let delta = written.wrapping_sub(self.last_tls_written);
                 if delta != 0 {
-                    self.state.tls_sent = self.state.tls_sent.saturating_add(delta);
+                    self.state.transport_sent = self.state.transport_sent.saturating_add(delta);
                     self.state.last_activity = now;
                 }
-            } else if self.stream.has_tls_plaintext() {
-                // Partial TLS records cannot renew the HTTP read idle timer.
+            } else if !self.state.waiting && self.stream.has_tls_plaintext() {
+                // A paused exchange may have the same unread TLS plaintext
+                // across many timer wakes. It cannot renew a handler deadline.
                 self.state.last_activity = now;
             }
             self.last_tls_written = written;
@@ -135,7 +147,8 @@ impl Connection {
             .tick(&mut self.stream, config, handler, draining, next_id, now);
         if result.alive {
             let write = !self.state.output.is_empty();
-            self.stream.set_interest(!write, write);
+            self.stream
+                .set_interest(!write && !self.state.waiting, write && !self.state.waiting);
         }
         if self.state.tls.is_some() && !result.alive && self.state.output.is_empty() {
             // Retain the connection until the reactor flushes the close alert.
@@ -151,6 +164,28 @@ impl Connection {
     }
 }
 
+enum Step {
+    Receive,
+    Wait,
+    Replied,
+    Close,
+}
+
+// A complete request is held only until its final response head is available.
+// Synchronous handlers have no outstanding exchange and pay no request allocation.
+struct Pending {
+    request: Request,
+    exchange: Box<dyn Exchange>,
+}
+
+impl Pending {
+    fn retained_bytes(&self) -> usize {
+        self.request
+            .retained_bytes()
+            .saturating_add(self.exchange.buffered_bytes())
+    }
+}
+
 // Keeping the driver separate from the capability permits deterministic partial
 // I/O tests without exposing raw sockets, descriptors, or a second public API.
 struct State {
@@ -161,11 +196,21 @@ struct State {
     tls: Option<Arc<TlsHandshakeInfo>>,
     input: Vec<u8>,
     parser: RequestParser,
+    exchanges: Option<Arc<ExchangeContext>>,
+    waker: Option<Waker>,
+    pending: Option<Box<Pending>>,
+    // While waiting on a handler, disarm downstream read/write readiness.
+    waiting: bool,
+    wake_at: Option<Instant>,
+    upload_paused_at: Option<Instant>,
+    request_id: Option<String>,
+    interim: bool,
+    response_body: Option<OutgoingBody>,
     output: Vec<u8>,
     // Plaintext consumed by Write, including any data still queued in rustls.
     written: usize,
     write_started: Option<Instant>,
-    tls_sent: u64,
+    transport_sent: u64,
     close_after_write: bool,
     eof: bool,
     draining: bool,
@@ -188,10 +233,19 @@ impl State {
             tls: None,
             input: Vec::new(),
             parser: RequestParser::default(),
+            exchanges: None,
+            waker: None,
+            pending: None,
+            waiting: false,
+            wake_at: None,
+            upload_paused_at: None,
+            request_id: None,
+            interim: false,
+            response_body: None,
             output: Vec::new(),
             written: 0,
             write_started: None,
-            tls_sent: 0,
+            transport_sent: 0,
             close_after_write: false,
             eof: false,
             draining: false,
@@ -230,6 +284,11 @@ impl State {
             None => (config.header_timeout_ms, start, self.input.len()),
         };
         let absolute = start.checked_add(Duration::from_millis(timeout_ms));
+        // Keep the original absolute upload deadline. Time during which the
+        // handler stops client reads cannot count against the minimum rate.
+        if self.upload_paused_at.is_some() {
+            return absolute;
+        }
         let rate = rate_deadline(
             phase,
             bytes as u64,
@@ -242,14 +301,9 @@ impl State {
     fn write_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         let start = self.write_started?;
         let absolute = start.checked_add(Duration::from_millis(config.write_timeout_ms));
-        let sent = if self.tls.is_some() {
-            self.tls_sent
-        } else {
-            self.written as u64
-        };
         let rate = rate_deadline(
             start,
-            sent,
+            self.transport_sent,
             config.min_write_bytes_per_sec,
             config.min_write_grace_ms,
         );
@@ -259,6 +313,7 @@ impl State {
     fn idle_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         let idle = if !self.closed
             && self.output.is_empty()
+            && self.pending.is_none()
             && self.requests_handled > 0
             && self.input.is_empty()
         {
@@ -273,16 +328,35 @@ impl State {
         self.idle_deadline(config)
             .into_iter()
             .chain(self.drain_deadline)
-            .chain(if !self.closed && self.output.is_empty() {
-                self.read_deadline(config)
-            } else {
-                self.write_deadline(config)
-            })
+            .chain(self.wake_at)
+            .chain(self.write_deadline(config))
+            .chain(
+                if !self.closed && (self.output.is_empty() || self.interim) {
+                    self.read_deadline(config)
+                } else {
+                    None
+                },
+            )
             .min()
     }
 
+    fn request_storage(&self) -> usize {
+        self.parser
+            .retained_bytes()
+            .saturating_add(self.request_id.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.pending.as_deref().map_or(0, Pending::retained_bytes))
+    }
+
     fn retained_bytes(&self) -> usize {
-        self.input.capacity() + self.output.capacity() + self.parser.retained_bytes()
+        self.request_storage()
+            .saturating_add(self.input.capacity())
+            .saturating_add(self.output.capacity())
+            .saturating_add(
+                self.response_body
+                    .as_ref()
+                    .and_then(|body| body.source.as_ref())
+                    .map_or(0, |source| source.buffered_bytes),
+            )
     }
 
     fn append(&mut self, bytes: &[u8], limit: usize, growth_cap: usize) -> bool {
@@ -326,15 +400,26 @@ impl State {
         self.begin_drain(draining, config, now);
         let mut alive =
             !self.closed && self.drive(stream, config, handler, next_id, now, &mut logs);
-        if !alive {
-            // A TLS close alert can outlive the HTTP exchange.
-            self.input = Vec::new();
-            self.parser.reset();
-        }
         let retained = self.retained_bytes();
         if let Some(lease) = &mut self.lease {
             // A blocked error response might not fit. Never park an uncharged buffer.
             alive &= lease.retain(retained);
+        }
+        if !alive {
+            // A TLS close alert can outlive the HTTP exchange. This includes
+            // failure to charge a handler's buffers after the last callback.
+            self.response_body = None;
+            self.pending = None;
+            self.wake_at = None;
+            self.request_id = None;
+            self.input = Vec::new();
+            self.parser.reset();
+            if self.output.is_empty() {
+                self.output = Vec::new();
+                if let Some(lease) = &mut self.lease {
+                    lease.retain(0);
+                }
+            }
         }
         self.closed |= !alive;
         TickResult { alive, logs }
@@ -349,12 +434,24 @@ impl State {
         now: Instant,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
+        let was_waiting = std::mem::take(&mut self.waiting);
+        self.wake_at = None;
         // Never queue a second response on a timed-out or partially sent one.
         if !self.output.is_empty() {
-            if self.deadline(config).is_some_and(|end| now >= end) {
+            if let Some(end) = self.deadline(config).filter(|end| now >= *end) {
+                if was_waiting && self.drain_deadline != Some(end) {
+                    if let Some(flag) = self
+                        .response_body
+                        .as_ref()
+                        .and_then(|body| body.source.as_ref())
+                        .and_then(|source| source.timeout.as_ref())
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
                 return false;
             }
-        } else if self.idle_deadline(config).is_some_and(|end| now >= end) {
+        } else if !was_waiting && self.idle_deadline(config).is_some_and(|end| now >= end) {
             if self.request_started.is_none()
                 || !self.queue_error(408, config.access_log, next_id, logs)
             {
@@ -387,8 +484,56 @@ impl State {
                 self.write_started.get_or_insert(now);
                 // Headers already in flight cannot be rewritten, but the socket
                 // still closes after that response when draining begins.
-                self.close_after_write |= self.draining;
+                self.close_after_write |= self.draining && !self.interim;
                 if self.written == self.output.len() {
+                    if let Some(body) = &mut self.response_body {
+                        if io_left == 0 || attempts_left == 0 {
+                            self.yielded = true;
+                            return true;
+                        }
+                        attempts_left -= 1;
+                        match body.read_next(&mut scratch, &mut self.output) {
+                            Ok(block) => {
+                                if !matches!(block, Block::More) {
+                                    self.response_body = None;
+                                }
+                                if !matches!(block, Block::Eof) {
+                                    self.written = 0;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e)
+                                if body.source.is_some()
+                                    && e.kind() == io::ErrorKind::WouldBlock =>
+                            {
+                                // Only attribute a timeout to the source after
+                                // all queued client ciphertext has drained.
+                                if self.tls.is_some() {
+                                    if attempts_left == 0 {
+                                        self.yielded = true;
+                                        return true;
+                                    }
+                                    attempts_left -= 1;
+                                    match stream.flush() {
+                                        Ok(()) => {}
+                                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                            return true;
+                                        }
+                                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                            continue;
+                                        }
+                                        Err(_) => return false,
+                                    }
+                                }
+                                self.waiting = true;
+                                return true;
+                            }
+                            // A final status is already on the wire. Never write
+                            // an error response or process another request here.
+                            Err(_) => return false,
+                        }
+                        continue;
+                    }
                     // A TLS write only queues plaintext. Do not dispatch the next
                     // pipeline request or drop the final response until all its
                     // ciphertext has reached the underlying nonblocking stream.
@@ -403,16 +548,20 @@ impl State {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                         Err(_) => return false,
                     }
-                    if let Some(lease) = &mut self.lease {
-                        lease.finish_request();
-                    }
                     self.output = Vec::new();
                     self.written = 0;
+                    if self.interim {
+                        // Keep the parser, absolute read deadline and proxy slot
+                        // for the same exchange after flushing 100 Continue.
+                        self.interim = false;
+                    } else if let Some(lease) = &mut self.lease {
+                        lease.finish_request();
+                    }
                     if self.close_after_write {
                         return false;
                     }
                     self.write_started = None;
-                    self.tls_sent = 0;
+                    self.transport_sent = 0;
                     continue;
                 }
                 if io_left == 0 || attempts_left == 0 {
@@ -427,6 +576,7 @@ impl State {
                         self.written += count;
                         io_left -= count;
                         if self.tls.is_none() {
+                            self.transport_sent = self.transport_sent.saturating_add(count as u64);
                             self.last_activity = now;
                         }
                     }
@@ -441,31 +591,68 @@ impl State {
                 self.yielded = true;
                 return true;
             }
-            let parsed = self.parser.parse_buffered(&mut self.input, limits, |head| {
-                if let Some(lease) = &mut self.lease {
-                    lease
-                        .admit_head(config, &head.request().headers)
-                        .map_err(|status| ParseError {
+            let mut send_continue = false;
+            let mut entropy_failed = false;
+            let parsed = if self.pending.is_some() {
+                Ok(None)
+            } else {
+                self.parser
+                    .parse_buffered(&mut self.input, limits, |head, raw| {
+                        let has_body = head.has_body();
+                        let request = head.request_mut();
+                        if let Some(lease) = &mut self.lease {
+                            lease
+                                .admit_head(config, &request.headers)
+                                .map_err(|status| ParseError {
+                                    status,
+                                    message: "Client admission failed",
+                                })?;
+                        }
+                        if has_body {
+                            handler
+                                .validate_head(request)
+                                .map_err(|status| ParseError {
+                                    status,
+                                    message: "Request head rejected",
+                                })?;
+                            // A shorter body deadline also applies when the final
+                            // header fragment contains the whole body.
+                            if self.request_started.is_some_and(|start| {
+                                self.last_read.saturating_duration_since(start)
+                                    >= Duration::from_millis(config.body_timeout_ms)
+                            }) {
+                                return Err(ParseError {
+                                    status: 408,
+                                    message: "Request timeout",
+                                });
+                            }
+                        }
+                        // Generate once, before invoking any effectful upload callback.
+                        self.request_id = next_id(crate::request_id::header_data(raw));
+                        if self.request_id.is_none() {
+                            entropy_failed = true;
+                            return Err(ParseError {
+                                status: 500,
+                                message: "Request ID unavailable",
+                            });
+                        }
+                        request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
+                        request.client_ip = self.lease.as_ref().map(Lease::client_ip);
+                        request.tls = self.tls.clone();
+                        if !has_body {
+                            return Ok(BodyMode::Buffer);
+                        }
+                        send_continue = request.version == Version::Http11
+                            && request.header("expect").is_some();
+                        handler.begin_body(request).map_err(|status| ParseError {
                             status,
-                            message: if status == 400 {
-                                "Invalid X-Forwarded-For"
-                            } else {
-                                "Client connection limit reached"
-                            },
-                        })?;
-                }
-                // Bodyless requests are ready for dispatch immediately and
-                // may safely keep the connection alive even on denial.
-                if head.has_body() {
-                    handler
-                        .validate_head(head.request())
-                        .map_err(|status| ParseError {
-                            status,
-                            message: "Request head rejected",
-                        })?;
-                }
-                Ok(())
-            });
+                            message: "Upload rejected",
+                        })
+                    })
+            };
+            if entropy_failed {
+                return false;
+            }
             match parsed {
                 Ok(Some(parsed)) => {
                     // Guard the framing boundary even if a future parser has a
@@ -476,95 +663,33 @@ impl State {
                         }
                         continue;
                     }
-                    // The final header fragment may also carry an entire body
-                    // when the configured body deadline is the shorter one.
-                    // Use its arrival, not time spent writing an earlier response.
-                    if config.body_timeout_ms < config.header_timeout_ms
-                        && self.request_started.is_some_and(|start| {
-                            self.last_read.saturating_duration_since(start)
-                                >= Duration::from_millis(config.body_timeout_ms)
-                        })
-                        && (!parsed.request.body.is_empty()
-                            || parsed.request.header("transfer-encoding").is_some())
-                    {
-                        if !self.queue_error(408, config.access_log, next_id, logs) {
-                            return false;
-                        }
-                        continue;
-                    }
-                    // Only bounded protocol/header data, never a body or pipeline successor.
-                    // Obtain entropy before dispatching any business side effects.
-                    let Some(request_id) = next_id(crate::request_id::header_data(
-                        &self.input[..parsed.consumed],
-                    )) else {
-                        return false;
-                    };
                     self.input.drain(..parsed.consumed);
-                    if self.input.capacity() > READ_CHUNK {
+                    if self.input.capacity() > READ_CHUNK.min(buffer_limit / 2) {
                         self.input.shrink_to_fit();
                     }
                     self.request_started = (!self.input.is_empty()).then_some(self.last_read);
                     self.body_started = None;
                     // Buffered pipeline is new parser input even without socket
                     // activity; budget yields must not strand it on the next tick.
+                    let mode = self.parser.take_body_mode();
                     self.parser.reset();
-                    let mut request = parsed.request;
-                    request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
-                    request.client_ip = self.lease.as_mut().map(Lease::take_client_ip);
-                    request.tls = self.tls.clone();
-                    let head = request.method == "HEAD";
-                    let mut response = handler.handle(&request);
-                    // Exactly one authoritative transport-generated identifier.
-                    response
-                        .headers
-                        .retain(|header| !header.name.eq_ignore_ascii_case("x-request-id"));
-                    response.headers.push(Header {
-                        name: "X-Request-Id".into(),
-                        value: request_id.clone(),
-                    });
-                    self.requests_handled = self.requests_handled.saturating_add(1);
-                    self.close_after_write = !config.keep_alive
-                        || !parsed.keep_alive
-                        || self.draining
-                        || self.eof
-                        || (config.keep_alive_max_requests != 0
-                            && self.requests_handled >= config.keep_alive_max_requests);
-                    let mut status = match encode_response_with_framing(
-                        &response,
-                        request.version,
-                        head,
-                        self.close_after_write,
-                        config.chunked_response,
-                    ) {
-                        Ok(encoded) => {
-                            self.output = encoded;
-                            response.status
-                        }
-                        Err(_) => {
-                            // Business response formatting is fallible too: do not
-                            // propagate it into Module::tick or the worker loop.
-                            let (encoded, status) =
-                                error_response(500, request.version, head, Some(&request_id));
-                            self.output = encoded;
-                            self.close_after_write = true;
-                            status
-                        }
+                    let request = parsed.request;
+                    let reply = match mode {
+                        BodyMode::Stream(sink) => sink.finish(&request),
+                        BodyMode::Buffer | BodyMode::Discard => handler.respond(&request),
+                        BodyMode::Exchange(exchange) => Reply::Pending(exchange),
                     };
-                    if self.retained_bytes() > buffer_limit {
-                        self.input = Vec::new();
-                        self.close_after_write = true;
-                        (self.output, status) =
-                            error_response(503, request.version, head, Some(&request_id));
+                    self.close_after_write =
+                        !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
+                    if let Reply::Pending(exchange) = reply {
+                        self.request_started = None;
+                        self.pending = Some(Box::new(Pending { request, exchange }));
+                        continue;
+                    }
+                    if !self.finish_response(request, Ok(reply), None, config, logs, buffer_limit) {
+                        return false;
                     }
                     handled += 1;
-                    if config.access_log {
-                        logs.push(self.access_fields.capture(
-                            request,
-                            request_id,
-                            status,
-                            config.access_log_include_query,
-                        ));
-                    }
                 }
                 Err(error) => {
                     // Log the failure without fabricating validated request facts.
@@ -588,10 +713,42 @@ impl State {
                         continue;
                     }
                     if self.retained_bytes() > buffer_limit {
+                        // The first read may contain both the head and streamed
+                        // body. Release consumed bytes before rejecting it.
+                        self.input.shrink_to_fit();
+                    }
+                    if self.retained_bytes() > buffer_limit && self.pending.is_none() {
                         if !self.queue_error(503, config.access_log, next_id, logs) {
                             return false;
                         }
                         continue;
+                    }
+                    if send_continue {
+                        const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
+                        if buffer_limit - self.retained_bytes() < CONTINUE.len() {
+                            if !self.queue_error(503, config.access_log, next_id, logs) {
+                                return false;
+                            }
+                        } else {
+                            self.output = CONTINUE.to_vec();
+                            self.interim = true;
+                        }
+                        continue;
+                    }
+                    // Poll only after the parser has consumed the current batch.
+                    // No additional client read is allowed until Receive.
+                    if self.pending.is_some() || self.parser.exchange().is_some() {
+                        let expired =
+                            was_waiting && self.idle_deadline(config).is_some_and(|end| now >= end);
+                        match self.advance_exchange(config, now, expired, buffer_limit, logs) {
+                            Step::Receive => {}
+                            Step::Wait => return true,
+                            Step::Close => return false,
+                            Step::Replied => {
+                                handled += 1;
+                                continue;
+                            }
+                        }
                     }
                     if self.eof {
                         if self.input.is_empty() {
@@ -613,7 +770,13 @@ impl State {
                         }
                         continue;
                     }
-                    let count = remaining.min(io_left).min(scratch.len());
+                    let available = buffer_limit.saturating_sub(self.request_storage());
+                    // Fit a streamed fragment within the remaining budget. A
+                    // one-byte probe still distinguishes idle/EOF from overflow.
+                    let count = remaining
+                        .min(io_left)
+                        .min(scratch.len())
+                        .min(available.saturating_sub(self.input.len()).max(1));
                     attempts_left -= 1;
                     match stream.read(&mut scratch[..count]) {
                         Ok(0) => self.eof = true,
@@ -622,8 +785,6 @@ impl State {
                             self.last_activity = now;
                             self.last_read = now;
                             self.request_started.get_or_insert(now);
-                            let available =
-                                buffer_limit.saturating_sub(self.parser.retained_bytes());
                             if !self.append(
                                 &scratch[..count],
                                 available.min(input_limit),
@@ -647,6 +808,234 @@ impl State {
         }
     }
 
+    fn poll_exchange(&mut self) -> Result<ExchangePoll, u16> {
+        let worker = self.exchanges.as_deref().ok_or(500u16)?;
+        let waker = self.waker.as_ref().ok_or(500u16)?;
+        match &mut self.pending {
+            Some(pending) => pending.exchange.poll(worker, waker, true),
+            None => self
+                .parser
+                .exchange()
+                .ok_or(500u16)?
+                .poll(worker, waker, false),
+        }
+    }
+
+    fn advance_exchange(
+        &mut self,
+        config: &HttpConfig,
+        now: Instant,
+        expired: bool,
+        buffer_limit: usize,
+        logs: &mut Vec<AccessLog>,
+    ) -> Step {
+        let mut progress = if expired {
+            if let Some(pending) = &mut self.pending {
+                pending.exchange.upstream_timeout();
+            } else if let Some(exchange) = self.parser.exchange() {
+                exchange.upstream_timeout();
+            }
+            Err(504)
+        } else if self.retained_bytes() > buffer_limit {
+            Err(503)
+        } else {
+            self.poll_exchange()
+        };
+        // A poll can retain partial protocol data before it would block.
+        // Reject over-budget work here, while a final HTTP status is possible.
+        if self.retained_bytes() > buffer_limit {
+            progress = Err(503);
+        }
+        let (reply, source) = match progress {
+            Ok(ExchangePoll::Wait(_)) | Ok(ExchangePoll::Yield) => {
+                if let Ok(ExchangePoll::Wait(wake_at)) = progress {
+                    self.wake_at = wake_at;
+                } else {
+                    self.yielded = true;
+                }
+                if self.pending.is_none() {
+                    self.upload_paused_at.get_or_insert(now);
+                }
+                self.waiting = true;
+                return Step::Wait;
+            }
+            Ok(ExchangePoll::Receive) if self.pending.is_none() => {
+                if let Some(start) = self.upload_paused_at.take() {
+                    if let Some(body) = &mut self.body_started {
+                        *body += now.saturating_duration_since(start);
+                    }
+                    self.last_activity = now;
+                }
+                return Step::Receive;
+            }
+            Ok(ExchangePoll::Receive) => (Err(500), None),
+            Ok(ExchangePoll::Ready {
+                response,
+                buffered_bytes,
+            }) => {
+                let timeout = match &mut self.pending {
+                    Some(pending) => pending.exchange.take_body_timeout(),
+                    None => self.parser.exchange().and_then(Exchange::take_body_timeout),
+                };
+                (
+                    Ok(Reply::Stream(response)),
+                    Some(AsyncSource {
+                        buffered_bytes,
+                        timeout,
+                    }),
+                )
+            }
+            Err(status) => (Err(status), None),
+        };
+        let request = if let Some(pending) = self.pending.take() {
+            self.request_started = (!self.input.is_empty()).then_some(self.last_read);
+            pending.request
+        } else {
+            // An early final reply must never leave unconsumed upload bytes
+            // eligible for pipeline parsing.
+            self.close_after_write = true;
+            self.input = Vec::new();
+            let Some(request) = self.parser.take_incomplete_request() else {
+                return Step::Close;
+            };
+            self.parser.reset();
+            self.upload_paused_at = None;
+            self.body_started = None;
+            self.request_started = None;
+            request
+        };
+        self.last_activity = now;
+        if self.finish_response(request, reply, source, config, logs, buffer_limit) {
+            Step::Replied
+        } else {
+            Step::Close
+        }
+    }
+
+    fn finish_response(
+        &mut self,
+        request: Request,
+        reply: Result<Reply, u16>,
+        source: Option<AsyncSource>,
+        config: &HttpConfig,
+        logs: &mut Vec<AccessLog>,
+        buffer_limit: usize,
+    ) -> bool {
+        let Some(request_id) = self.request_id.take() else {
+            return false;
+        };
+        self.requests_handled = self.requests_handled.saturating_add(1);
+        self.close_after_write |= self.draining
+            || (config.keep_alive_max_requests != 0
+                && self.requests_handled >= config.keep_alive_max_requests);
+        let head = request.method == "HEAD";
+        let result = reply.and_then(|reply| {
+            self.queue_reply(
+                reply,
+                request.version,
+                head,
+                &request_id,
+                config.chunked_response,
+                buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
+            )
+            .map_err(|_| if source.is_some() { 502 } else { 500 })
+        });
+        let mut status = match result {
+            Ok(status) => {
+                if let Some(body) = &mut self.response_body {
+                    body.source = source;
+                }
+                status
+            }
+            Err(status) => {
+                let (encoded, status) =
+                    error_response(status, request.version, head, Some(&request_id));
+                self.output = encoded;
+                self.close_after_write = true;
+                status
+            }
+        };
+        if self.retained_bytes() > buffer_limit {
+            self.response_body = None;
+            self.input = Vec::new();
+            self.close_after_write = true;
+            (self.output, status) = error_response(503, request.version, head, Some(&request_id));
+        }
+        if config.access_log {
+            logs.push(self.access_fields.capture(
+                request,
+                request_id,
+                status,
+                config.access_log_include_query,
+            ));
+        }
+        true
+    }
+
+    fn queue_reply(
+        &mut self,
+        mut reply: Reply,
+        version: Version,
+        head: bool,
+        request_id: &str,
+        chunked: bool,
+        buffer_limit: usize,
+    ) -> Result<u16, String> {
+        let headers = match &mut reply {
+            Reply::Buffered(response) => &mut response.headers,
+            Reply::Stream(response) => &mut response.headers,
+            Reply::Pending(_) => return Err("expected a final response".into()),
+        };
+        headers.retain(|header| !header.name.eq_ignore_ascii_case("x-request-id"));
+        headers.push(Header {
+            name: "X-Request-Id".into(),
+            value: request_id.to_owned(),
+        });
+        match reply {
+            Reply::Pending(_) => unreachable!(),
+            Reply::Buffered(response) => {
+                self.output = encode_response_with_framing(
+                    &response,
+                    version,
+                    head,
+                    self.close_after_write,
+                    chunked,
+                )?;
+                Ok(response.status)
+            }
+            Reply::Stream(response) => {
+                let send_body = !head
+                    && !matches!(response.status, 204 | 205 | 304)
+                    && response.length != Some(0);
+                self.close_after_write |=
+                    send_body && response.length.is_none() && version == Version::Http10;
+                self.output = encode_stream_head(
+                    response.status,
+                    &response.headers,
+                    response.length,
+                    version,
+                    head,
+                    self.close_after_write,
+                )?;
+                if send_body {
+                    // Reuse the charged head buffer for each subsequent block.
+                    // Even a tight budget can stream with smaller reads.
+                    let available = buffer_limit.saturating_sub(self.input.capacity());
+                    let reserve = available.min(READ_CHUNK + CHUNK_OVERHEAD);
+                    self.output
+                        .reserve_exact(reserve.saturating_sub(self.output.len()));
+                    self.response_body = Some(OutgoingBody {
+                        reader: response.reader,
+                        source: None,
+                        remaining: response.length,
+                        chunked: response.length.is_none() && version == Version::Http11,
+                    });
+                }
+                Ok(response.status)
+            }
+        }
+    }
+
     fn queue_error(
         &mut self,
         status: u16,
@@ -655,8 +1044,13 @@ impl State {
         logs: &mut Vec<AccessLog>,
     ) -> bool {
         let context = self.parser.context();
+        self.pending = None;
         // Sample bounded protocol/header data before clearing malformed input.
-        let Some(request_id) = next_id(crate::request_id::header_data(&self.input)) else {
+        let Some(request_id) = self
+            .request_id
+            .take()
+            .or_else(|| next_id(crate::request_id::header_data(&self.input)))
+        else {
             return false;
         };
         self.input = Vec::new();
@@ -669,7 +1063,7 @@ impl State {
         if access_log {
             logs.push(AccessLog {
                 peer_addr: self.lease.as_ref().map(|lease| lease.peer_addr),
-                client_ip: self.lease.as_mut().map(Lease::take_client_ip),
+                client_ip: self.lease.as_ref().map(Lease::client_ip),
                 tls: self.tls.clone(),
                 http_host: None,
                 request_id,
@@ -682,6 +1076,63 @@ impl State {
         self.written = 0;
         self.close_after_write = true;
         true
+    }
+}
+
+// A block of at most 8192 bytes uses up to four hex digits and two CRLFs.
+const CHUNK_OVERHEAD: usize = 8;
+
+struct AsyncSource {
+    buffered_bytes: usize,
+    timeout: Option<Arc<AtomicBool>>,
+}
+
+struct OutgoingBody {
+    source: Option<AsyncSource>,
+    reader: Box<dyn Read + Send>,
+    remaining: Option<u64>,
+    chunked: bool,
+}
+
+enum Block {
+    More,
+    Last,
+    Eof,
+}
+
+impl OutgoingBody {
+    /// Refill only after the preceding block has been accepted by Write.
+    fn read_next(&mut self, scratch: &mut [u8], output: &mut Vec<u8>) -> io::Result<Block> {
+        let capacity = output
+            .capacity()
+            .saturating_sub(CHUNK_OVERHEAD)
+            .min(scratch.len());
+        let limit = self.remaining.unwrap_or(u64::MAX).min(capacity as u64) as usize;
+        let count = self.reader.read(&mut scratch[..limit])?;
+        if count > limit || (count == 0 && self.remaining.is_some()) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if count == 0 && !self.chunked {
+            // No terminator on HTTP/1.0. Keep the sent block in place until
+            // flush completes so the driver cannot resume request parsing.
+            return Ok(Block::Eof);
+        }
+        output.clear();
+        if self.chunked {
+            write!(output, "{count:x}\r\n")?;
+        }
+        output.extend_from_slice(&scratch[..count]);
+        if self.chunked {
+            output.extend_from_slice(b"\r\n");
+        }
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= count as u64;
+        }
+        Ok(if count == 0 || self.remaining == Some(0) {
+            Block::Last
+        } else {
+            Block::More
+        })
     }
 }
 
@@ -714,7 +1165,9 @@ fn error_response(
         414 => b"Request URI too long\n",
         431 => b"Request headers too large\n",
         501 => b"Not implemented\n",
+        502 => b"Bad gateway\n",
         503 => b"Service unavailable\n",
+        504 => b"Gateway timeout\n",
         505 => b"HTTP version not supported\n",
         500 => b"Internal server error\n",
         _ => b"HTTP request failed\n",
@@ -952,6 +1405,7 @@ mod tests {
     }
 
     mod limits;
+    mod streaming;
     mod write;
 
     #[test]
@@ -1657,7 +2111,7 @@ mod tests {
         assert!(connection.state.last_activity.elapsed() < Duration::from_millis(100));
         let write_started = connection.state.write_started.unwrap();
         let before_write = connection.stream.tls_write_progress();
-        assert_eq!(connection.state.tls_sent, 0);
+        assert_eq!(connection.state.transport_sent, 0);
         while !connection.closing {
             drive_client(&mut client, &mut peer);
             connector.dispatch_network_events().unwrap();
@@ -1669,9 +2123,9 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
-        assert!(connection.state.tls_sent > 0);
+        assert!(connection.state.transport_sent > 0);
         assert_eq!(
-            connection.state.tls_sent,
+            connection.state.transport_sent,
             connection.stream.tls_write_progress() - before_write
         );
         assert_eq!(connection.state.write_started, Some(write_started));
@@ -1782,10 +2236,7 @@ mod tests {
             ..HttpConfig::default()
         };
         let cases = [
-            (
-                "Expect: 100-continue\r\nContent-Length: 1\r\n".to_owned(),
-                417,
-            ),
+            ("Expect: other\r\nContent-Length: 1\r\n".to_owned(), 417),
             ("Transfer-Encoding: chunked, chunked\r\n".to_owned(), 400),
             (
                 "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n".to_owned(),

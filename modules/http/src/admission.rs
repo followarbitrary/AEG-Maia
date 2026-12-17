@@ -134,9 +134,8 @@ impl Lease {
 
     /// Before a valid head (including malformed pipelined requests), report
     /// only the socket address, never a prior request's forwarded identity.
-    pub(crate) fn take_client_ip(&mut self) -> IpAddr {
+    pub(crate) fn client_ip(&self) -> IpAddr {
         self.request_ip
-            .take()
             .unwrap_or_else(|| self.peer_addr.ip().to_canonical())
     }
 

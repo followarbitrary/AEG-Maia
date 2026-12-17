@@ -9,9 +9,9 @@ use std::{
 };
 
 #[allow(deprecated)]
-fn config() -> (
+fn configs() -> (
     Arc<tls::rustls::ServerConfig>,
-    tls::rustls::ClientConnection,
+    Arc<tls::rustls::ClientConfig>,
 ) {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let provider = Arc::new(tls::rustls::crypto::ring::default_provider());
@@ -33,10 +33,16 @@ fn config() -> (
         .with_root_certificates(roots)
         .with_no_client_auth();
     client.alpn_protocols = server.alpn_protocols.clone();
+    (Arc::new(server), Arc::new(client))
+}
+fn config() -> (
+    Arc<tls::rustls::ServerConfig>,
+    tls::rustls::ClientConnection,
+) {
+    let (server, client) = configs();
     (
-        Arc::new(server),
-        tls::rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
-            .unwrap(),
+        server,
+        tls::rustls::ClientConnection::new(client, "localhost".try_into().unwrap()).unwrap(),
     )
 }
 fn pair() -> (Connection, TcpStream) {
@@ -451,4 +457,266 @@ fn tls_timeout_without_network_readiness_wakes_the_consumer_once() {
     );
     connector.service_connections().unwrap();
     assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+}
+
+fn outbound_pair(connector: &Connector) -> (ConnectedConnection, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
+    let mut attempt = connector
+        .connect(ConnectRequest::new(endpoint, ConnectOptions::default()))
+        .unwrap();
+    let client = loop {
+        if let Some(client) = attempt.poll().unwrap() {
+            break client;
+        }
+        std::thread::yield_now();
+    };
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_nonblocking(true).unwrap();
+    (client, peer)
+}
+
+fn drive_until(connector: &Connector, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(Instant::now() < deadline, "TLS progress stalled");
+        connector.dispatch_network_events().unwrap();
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn tls_client_uses_registered_socket_and_only_writes_after_authentication() {
+    let connector = Connector::new();
+    let (mut client, peer) = outbound_pair(&connector);
+    let mut server = Connection::new(peer);
+    let (server_config, client_config) = configs();
+    let timeout = Duration::from_secs(5);
+    let name = tls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    assert_eq!(
+        client.tls_ready().unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!client.is_reusable_tls());
+    assert_eq!(
+        client
+            .start_tls_client(client_config.clone(), name.clone(), Duration::ZERO)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(!client.is_tls());
+    client
+        .start_tls_client(client_config.clone(), name.clone(), timeout)
+        .unwrap();
+    assert_eq!(
+        client
+            .start_tls_client(client_config, name, timeout)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    client.watch_io(ready.clone().into());
+    let observed = Arc::new(Mutex::new(None));
+    let saved = observed.clone();
+    client
+        .on_tls_handshake(move |result| {
+            *saved.lock().unwrap() = Some(result.unwrap());
+        })
+        .unwrap();
+    server.start_tls_server(server_config, timeout).unwrap();
+    connector.register_connection(&server).unwrap();
+    connector.service_connections().unwrap();
+    assert!(client.is_handshaking());
+    assert!(!client.tls_ready().unwrap());
+    assert!(!client.is_reusable_tls());
+    assert_eq!(
+        client.write(b"early").unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        client.flush().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(client.io_progress(), 0);
+    drive_until(&connector, || {
+        client.tls_ready().unwrap() && server.tls_ready().unwrap()
+    });
+    assert!(ready.0.load(Ordering::Relaxed) > 0);
+    let info = client.tls_info().unwrap();
+    assert_eq!(observed.lock().unwrap().as_ref(), Some(&info));
+    assert_eq!(
+        info.negotiated_alpn.as_deref(),
+        Some(b"http/1.1".as_slice())
+    );
+    assert_eq!(info.server_name.as_deref(), Some("localhost"));
+    assert!(info.client_hello.is_none());
+    assert!(client.client_hello().is_none());
+    assert!(server.client_hello().is_some());
+    assert_eq!(server.tls_info().unwrap().server_name, info.server_name);
+    client.write_all(b"request").unwrap();
+    assert!(!client.is_reusable_tls());
+    assert_eq!(
+        client.flush().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    drive_until(&connector, || server.has_tls_plaintext());
+    client.flush().unwrap();
+    let mut request = [0; 7];
+    server.read_exact(&mut request).unwrap();
+    assert_eq!(&request, b"request");
+    server.write_all(b"reply").unwrap();
+    drive_until(&connector, || client.has_tls_plaintext());
+    assert!(!client.is_reusable_tls());
+    let mut reply = [0; 5];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"reply");
+    assert!(client.is_reusable_tls());
+    server.send_close_notify();
+    drive_until(&connector, || match client.read(&mut [0]) {
+        Ok(0) => true,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+        result => panic!("expected close_notify, got {result:?}"),
+    });
+    assert!(!client.is_reusable_tls());
+}
+
+fn assert_client_failure(client: &mut Connection, kind: io::ErrorKind) {
+    assert!(!client.is_handshaking());
+    assert!(!client.is_reusable_tls());
+    assert!(client.tls_info().is_none());
+    assert!(client.client_hello().is_none());
+    assert_eq!(client.tls_ready().unwrap_err().kind(), kind);
+    assert_eq!(client.read(&mut [0]).unwrap_err().kind(), kind);
+    assert_eq!(client.write(b"request").unwrap_err().kind(), kind);
+    assert_eq!(client.flush().unwrap_err().kind(), kind);
+}
+
+#[test]
+fn tls_client_rejects_wrong_name_and_untrusted_certificate() {
+    let (server_config, trusted) = configs();
+    let (_, unrelated) = configs();
+    for (name, config) in [("other.test", trusted), ("localhost", unrelated)] {
+        let connector = Connector::new();
+        let (mut client, peer) = outbound_pair(&connector);
+        let mut server = Connection::new(peer);
+        let timeout = Duration::from_secs(5);
+        server
+            .start_tls_server(server_config.clone(), timeout)
+            .unwrap();
+        connector.register_connection(&server).unwrap();
+        client
+            .start_tls_client(config, name.try_into().unwrap(), timeout)
+            .unwrap();
+        drive_until(&connector, || !client.is_handshaking());
+        assert_client_failure(&mut client, io::ErrorKind::InvalidData);
+    }
+}
+
+#[test]
+fn tls_client_timeout_without_network_events_wakes_once() {
+    let connector = Connector::new();
+    let (mut client, _peer) = outbound_pair(&connector);
+    let (_, config) = configs();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    client.watch_io(ready.clone().into());
+    client
+        .start_tls_client(
+            config,
+            "localhost".try_into().unwrap(),
+            Duration::from_nanos(1),
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1));
+    assert_eq!(
+        client.tls_ready().unwrap_err().kind(),
+        io::ErrorKind::TimedOut
+    );
+    connector.service_connections().unwrap();
+    connector.service_connections().unwrap();
+    assert_eq!(client.io_progress(), 0);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+    assert_client_failure(&mut client, io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn tls_client_pool_probe_accepts_tickets_but_rejects_partial_records_and_fin() {
+    let connector = Connector::new();
+    let (mut client, mut peer) = outbound_pair(&connector);
+    let (server_config, client_config) = configs();
+    let mut server = tls::rustls::ServerConnection::new(server_config).unwrap();
+    client
+        .start_tls_client(
+            client_config,
+            "localhost".try_into().unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    // Keep the TLS 1.3 session tickets on the server until the client is idle.
+    drive_until(&connector, || {
+        if server.wants_read() {
+            match server.read_tls(&mut peer) {
+                Ok(_) => {
+                    server.process_new_packets().unwrap();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        if !server.is_handshaking() {
+            return true;
+        }
+        if server.wants_write() {
+            server.write_tls(&mut peer).unwrap();
+        }
+        false
+    });
+    assert!(client.is_reusable_tls());
+    assert!(server.wants_write());
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    client.watch_io(ready.clone().into());
+    let before = client.io_progress();
+    let mut tickets = 0;
+    while server.wants_write() {
+        tickets += server.write_tls(&mut peer).unwrap() as u64;
+    }
+    drive_until(&connector, || client.io_progress() == before + tickets);
+    assert!(ready.0.load(Ordering::Relaxed) > 0);
+    assert!(!client.has_tls_plaintext());
+    assert!(client.is_reusable_tls());
+
+    server.writer().write_all(b"late").unwrap();
+    let mut wire = Vec::new();
+    while server.wants_write() {
+        server.write_tls(&mut wire).unwrap();
+    }
+    let mut received = client.io_progress();
+    // First leave an incomplete header, then a partial ciphertext payload
+    // inside the TLS engine. Neither remains visible to TCP peek.
+    for fragment in [&wire[..3], &wire[3..7], &wire[7..]] {
+        peer.write_all(fragment).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(client.lock().socket().unwrap().peek(&mut [0]), Ok(1)) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(!client.is_reusable_tls(), "unread bytes on TCP socket");
+        received += fragment.len() as u64;
+        drive_until(&connector, || client.io_progress() == received);
+        assert!(
+            !client.is_reusable_tls(),
+            "partial record or unread plaintext"
+        );
+    }
+    let mut late = [0; 4];
+    client.read_exact(&mut late).unwrap();
+    assert_eq!(&late, b"late");
+    assert!(client.is_reusable_tls());
+    drop(peer);
+    drive_until(
+        &connector,
+        || matches!(client.read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof),
+    );
+    assert!(!client.is_reusable_tls());
 }

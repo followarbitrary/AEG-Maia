@@ -1,7 +1,7 @@
 //! Versioned HTTP service. Configuration and routing are shared; wire codecs live
 //! in `v1`, `v2`, and `v3`. Only HTTP/1 is implemented.
 //!
-//! The master only validates and declares shared listeners. Accepted connections,
+//! The master validates and declares shared listeners and regions. Accepted connections,
 //! parser buffers and access contexts belong to each worker. Request IDs use fresh
 //! OS randomness, timestamps and bounded HTTP header samples for each request.
 //! No business socket or request state is created while registering this module.
@@ -9,28 +9,38 @@
 mod admission;
 mod byteclass;
 pub mod config;
+mod handlers;
 mod matcher;
 mod proxy;
 mod request_id;
+mod reverse_proxy;
 pub mod router;
 mod scheduler;
+mod static_files;
 pub mod tls;
 pub mod types;
 pub mod v1;
 pub mod v2;
 pub mod v3;
 
-pub use config::{HttpConfig, MatchType, RouteConfig, TrustedProxy};
+pub use config::{HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig};
+pub use handlers::RouteHandlers;
+pub use reverse_proxy::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
 pub use router::Router;
+pub use static_files::StaticFileHandler;
 pub use tls::HttpTlsConfig;
-pub use types::{AccessLog, Handler, Header, Request, Response, Version};
+pub use types::{
+    AccessLog, BodyMode, BodySink, Exchange, ExchangePoll, Handler, Header, Reply, Request,
+    Response, StreamResponse, Version,
+};
 
 use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, WorkerContext};
 use aeg_maia::net::tls::rustls;
-use aeg_maia::net::{AcceptedConnection, ListenerSpec};
+use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
+use aeg_maia::timer::TimerService;
 use aeg_maia::variables::RegistryBuilder;
 use scheduler::Scheduler;
 use std::borrow::Cow;
@@ -66,18 +76,45 @@ pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String>
     registry.register(Arc::new(HttpModule::new()))
 }
 
+type HandlerFactory =
+    dyn Fn(&WorkerContext, &HttpConfig) -> Result<Arc<dyn Handler>, String> + Send + Sync;
+
 /// Without a `[modules.http]` listener this module remains inert. Variable
 /// definitions are available even when a record has no HTTP request context.
 #[derive(Default)]
 pub struct HttpModule {
+    handler_factory: Option<Box<HandlerFactory>>,
     state: Mutex<Option<WorkerState>>,
+}
+
+/// Network services shared by exchanges on one worker. Create after fork,
+/// using the same connector and timer service that drive the worker loop.
+pub struct ExchangeContext {
+    pub connector: Connector,
+    pub resolver: Resolver,
+    upstreams: Arc<reverse_proxy::Pool>,
+    checks: Mutex<reverse_proxy::Checks>,
+    shared: Option<Arc<reverse_proxy::SharedWorker>>,
+}
+
+impl ExchangeContext {
+    pub fn new(connector: Connector, timers: TimerService, config: &HttpConfig) -> Self {
+        Self {
+            connector,
+            resolver: Resolver::default(),
+            upstreams: reverse_proxy::Pool::new(timers, config),
+            checks: Mutex::default(),
+            shared: None,
+        }
+    }
 }
 
 struct WorkerState {
     config: HttpConfig,
     access_fields: types::AccessFields,
-    router: Arc<Router>,
+    handler: Arc<dyn Handler>,
     connections: Scheduler,
+    exchanges: Arc<ExchangeContext>,
     admission: Admission,
     draining: bool,
     tls: Option<(Arc<rustls::ServerConfig>, Duration)>,
@@ -87,6 +124,28 @@ impl HttpModule {
     /// Construct an inert module. Runtime state is created only by worker start.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Replace configured routing with a fork-safe handler. Module-wide host,
+    /// path, framing and admission checks still apply. Use with_handler_factory
+    /// to allocate resources after fork or delegate to the configured router.
+    pub fn with_handler(handler: Arc<dyn Handler>) -> Self {
+        Self::with_handler_factory(move |_, _| Ok(handler.clone()))
+    }
+
+    /// The factory runs once at worker start. The closure itself must be inert
+    /// in the master. Use [`Router::with_handler_factory`] for per-route handlers.
+    pub fn with_handler_factory<F>(factory: F) -> Self
+    where
+        F: Fn(&WorkerContext, &HttpConfig) -> Result<Arc<dyn Handler>, String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            handler_factory: Some(Box::new(factory)),
+            ..Self::default()
+        }
     }
 }
 
@@ -99,6 +158,33 @@ impl Module for HttpModule {
         let config = HttpConfig::parse(config)?;
         if let Some(tls) = &config.tls {
             tls.validate()?;
+        }
+        for (name, group) in &config.upstreams {
+            if let Some(tls) = &group.tls {
+                tls.validate_files()
+                    .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
+            }
+            for (index, node) in group.backends.iter().enumerate() {
+                if let Some(tls) = &node.tls {
+                    tls.validate_files()
+                        .map_err(|e| format!("HTTP upstreams[{name:?}].backends[{index}]: {e}"))?;
+                }
+            }
+        }
+        for (index, route) in config.routes.iter().enumerate() {
+            if let Some(tls) = &route.proxy_tls {
+                tls.validate_files()
+                    .map_err(|e| format!("HTTP routes[{index}]: {e}"))?;
+            }
+            if let Some(nodes) = &route.proxy_backends {
+                for (node, backend) in nodes.iter().enumerate() {
+                    if let Some(tls) = &backend.tls {
+                        tls.validate_files().map_err(|e| {
+                            format!("HTTP routes[{index}].proxy_backends[{node}]: {e}")
+                        })?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -191,13 +277,28 @@ impl Module for HttpModule {
             .collect()
     }
 
+    fn generation_regions(
+        &self,
+        config: &Config,
+    ) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
+        let http = HttpConfig::parse(config.modules.get(self.name()))?;
+        Ok(reverse_proxy::regions(&http, config.process.workers))
+    }
+
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut config = HttpConfig::parse(ctx.config.modules.get(self.name()))?;
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = !config.listen.is_empty();
-        let router = Arc::new(Router::new(&config)?);
-        // The router now owns the compiled routes and shared response bodies.
+        let handler: Arc<dyn Handler> = match &self.handler_factory {
+            Some(factory) => Arc::new(router::GuardedHandler::new(
+                &config,
+                factory(ctx, &config)?,
+            )?),
+            None => Arc::new(Router::new(&config)?),
+        };
+        // Compiled routes and shared response bodies now belong to the handler.
         config.routes = Vec::new();
+        config.upstreams.clear();
         // Certificate/key I/O and rustls state are worker-private, loaded once.
         let tls = config
             .tls
@@ -207,15 +308,27 @@ impl Module for HttpModule {
                 tls.load().map(|server| (server, timeout))
             })
             .transpose()?;
+        let mut exchanges =
+            ExchangeContext::new(ctx.connector.clone(), ctx.timers.clone(), &config);
+        if enabled && ctx.config.process.workers > 1 {
+            exchanges.shared = ctx
+                .generation_shared
+                .clone()
+                .map(|memory| reverse_proxy::SharedWorker::new(memory, &config));
+        }
         let state = WorkerState {
             admission: Admission::new(config.max_buffer_bytes),
             access_fields: types::AccessFields::for_logger(&ctx.logger),
+            exchanges: Arc::new(exchanges),
             config,
-            router,
+            handler,
             connections: Scheduler::new(ctx.timers.clone()),
             draining: false,
             tls,
         };
+        if enabled {
+            state.handler.on_worker_start(&state.exchanges)?;
+        }
         *self.state.lock().map_err(|_| "http state poisoned")? = Some(state);
         if enabled {
             let _ = ctx.logger.info(self.name(), "HTTP module started");
@@ -281,6 +394,7 @@ impl Module for HttpModule {
             .map_err(|error| error.to_string())?;
         state.connections.insert(
             v1::Connection::new(connection, now)
+                .with_exchanges(state.exchanges.clone())
                 .with_limits(lease)
                 .with_access_fields(state.access_fields),
             &state.config,
@@ -291,14 +405,20 @@ impl Module for HttpModule {
         let logs = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
+            if let Some(shared) = &state.exchanges.shared {
+                shared.flush()?;
+            }
+            if !state.draining && ctx.accepting.load(Ordering::Acquire) {
+                state.exchanges.poll_health_checks();
+            }
             let WorkerState {
                 config,
-                router,
+                handler,
                 connections,
                 draining,
                 ..
             } = state;
-            connections.tick(config, router.as_ref(), *draining)?
+            connections.tick(config, handler.as_ref(), *draining)?
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
         for access in logs {
@@ -324,6 +444,13 @@ impl Module for HttpModule {
             .map(|mut state| {
                 state.as_mut().is_some_and(|state| {
                     state.draining = true;
+                    state.exchanges.upstreams.close();
+                    state
+                        .exchanges
+                        .checks
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clear();
                     state.connections.wake_all();
                     !state.config.listen.is_empty()
                 })
@@ -366,6 +493,19 @@ mod tests {
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
+
+    #[test]
+    fn module_check_reports_unreadable_upstream_roots_before_worker_start() {
+        let config = toml::from_str(
+            "[[routes]]\nproxy_pass = 'https://example.test'\nproxy_tls = { ca_file = 'missing/roots.pem' }",
+        )
+        .unwrap();
+        let error = HttpModule::new().validate(Some(&config)).unwrap_err();
+        assert!(
+            error.contains("routes[0]") && error.contains("proxy_tls.ca_file"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn registration_adds_one_http_instance_without_worker_state() {

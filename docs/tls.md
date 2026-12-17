@@ -2,7 +2,7 @@
 
 ## 分层设计
 
-通用 TLS 属于 core 的 `aeg_maia::net::tls` 和统一 `Connection`，不注册独立 TLS 业务模块。HTTP 在内部封装 `[modules.http.tls]` 配置、证书校验和 HTTP/1.1 ALPN，不拥有 TLS 握手循环。后续 Stream 等模块也应在各自内部实现协议 TLS 适配与配置，直接调用核心接口，而不是共享 HTTP 的 TLS 配置或依赖额外业务模块。
+入站和出站 TLS 共享核心层的 `aeg_maia::net::tls` 和 `Connection`，握手与密文收发均由 reactor 驱动。HTTP 模块通过 `[modules.http.tls]` 为监听端选择服务端证书。出站 TLS 策略可以配置在代理路由、命名上游组或单个节点上。其他协议可以独立配置证书和 ALPN。
 
 ```text
 core socket / readiness reactor
@@ -13,9 +13,48 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-“替换连接读写函数”通过内部 transport 分派实现：`Connection::start_tls_server` 升级同一连接的 I/O，业务不需要另造 TLS wrapper，也不接触 raw fd。核心加载器默认 ALPN 为空，HTTP 适配层才选择 `http/1.1`。
+`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层选择 `http/1.1`。
 
-业务在 worker 接收连接后选择自己的 TLS 配置；升级后继续将原 `Connection` 交给协议解析器：
+## 出站 TLS
+
+`Connector` 完成 TCP 建连后已将连接注册到 reactor。[`ReverseProxyHandler`](../modules/http/src/reverse_proxy.rs) 调用 `start_tls_client` 传入 rustls 客户端配置、校验名称和握手期限，通过 `watch_io` 接收通知。`tls_ready()` 仅检查状态，等待期间返回 `Ok(false)`，校验成功返回 `Ok(true)`。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 `flush` 确认密文已发出再接收下一批正文。
+
+HTTP 模块按完整的请求和响应边界决定连接能否回池。核心的 `is_reusable_tls()` 在回收和取出时检查 TLS 记录边界、未读数据、待写密文、关闭状态及底层套接字。连接池还校验配置的上游地址、当前 DNS 候选、证书名称、校验开关、信任根策略和客户端证书身份。配置示例见 [上游 TLS](../README.md#上游-tls)。
+
+出站默认使用系统信任根并认证后端。`ca_file` 将信任范围限定为指定的 PEM 证书包。双向 TLS 还需设置 `client_cert` 与 `client_key`。`verify = false` 仍校验握手签名，但无法确认后端身份。
+
+使用 `proxy_pass` 或 `proxy_backends` 时，继续在路由上配置 `proxy_tls`。使用 `proxy_upstream` 时，在[命名上游组](../README.md#命名上游组)的 `tls` 表中设置相同字段，引用路由不能覆盖它。下例假定两个节点都持有覆盖 `api.example.com` 的服务端证书。HTTP Host 仍取选中节点的地址和端口。
+
+```toml
+[modules.http.upstreams.api]
+backends = [
+    { address = "https://10.0.0.8:8443", weight = 2 },
+    { address = "https://10.0.0.9:8443" },
+]
+health = { path = "/ready" }
+
+[modules.http.upstreams.api.tls]
+server_name = "api.example.com"
+handshake_timeout_ms = 5000
+# 使用私有 CA 时启用下一行
+# ca_file = "certs/origin-ca.pem"
+# 上游要求双向认证时成对启用
+# client_cert = "certs/client-chain.pem"
+# client_key = "certs/client-key.pem"
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/api/"
+proxy_upstream = "api"
+```
+
+节点的 `tls = { ... }` 会**完整替换**所在组或路由的策略。仅设置节点级 `server_name` 时，其余字段会采用默认值，包括系统信任根和不发送客户端证书。若仍需私有 CA 或双向认证，请在节点上重新指定相应文件。组内禁止混用明文和 TLS 节点。
+
+[主动健康检查](../README.md#负载均衡和健康检查)使用与业务请求相同的节点 TLS 策略。每代的每个组按节点协调探测，多条路由共用同一命名组时无需重复握手探测。连接池、TLS 连接和凭据仍留在各 worker 内。证书轮换后 reload，新代重新加载凭据并独立检查健康状态。
+
+## 入站 TLS
+
+worker 接收连接后按监听配置升级 TLS，继续将同一个 `Connection` 交给协议解析器。
 
 ```rust
 use aeg_maia::net::{Connection, Connector, tls};
@@ -90,7 +129,7 @@ See the optional TLS/session/SNI sections in the [unified configuration](<../exa
 
 HTTP 配置检查调用核心接口验证 PEM 和密钥匹配，不创建 socket/线程，不保留 master TLS 连接。worker fork 后加载私有配置，通过 `ctx.connector.register_connection` 将升级后的连接注册核心网络服务。缺少证书/私钥字段、错误证书、握手失败均不回退明文。
 
-不配置 `[modules.http.tls]` 时保持明文；配置后同一 HTTP 实例的全部监听使用该 TLS 配置，不支持在一个实例混合明文与 TLS。旧的 `tls_profile` 字段及独立 TLS 模块配置将明确拒绝，不做兼容映射。当前 HTTP 仅声明 HTTP/1.1 ALPN，支持下述精确 SNI 多证书选择；不宣称支持 HTTP/2、HTTP/3、mTLS、TLS 客户端或自动签证。
+不配置 `[modules.http.tls]` 时所有监听保持明文。配置后同一 HTTP 实例的全部监听使用该 TLS 配置，不支持在一个实例混合明文与 TLS 监听。上游 TLS 可按路由独立启用。旧的 `tls_profile` 字段及独立 TLS 模块配置将明确拒绝。当前 HTTP 仅声明 HTTP/1.1 ALPN，支持下述精确 SNI 多证书选择，尚不支持 HTTP/2、HTTP/3、入站 mTLS 或自动签证。
 
 ## Session 策略
 

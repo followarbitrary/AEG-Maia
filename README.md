@@ -59,7 +59,7 @@ master 是**单线程**，只做配置、监听资源、进程表与生命周期
 ### 模块生命周期
 
 ```text
-master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan
+master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan/generation_plan
          -> 注册core内置变量 -> register_variables(全部业务provider) -> freeze
          -> 统一验证Logging/业务consumer
          -> 准备日志/监听socket/共享映射
@@ -70,7 +70,7 @@ worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
         -> QUIT(移除监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，但这不等于 fork-safe。构造器、名称查询、validate、register_variables、validate_variables、listeners、shared_regions 是 master 侧纯声明操作，不能创建 socket/运行资源/后台线程，不得带着已持有的锁跨 fork。start 仅创建worker私有业务状态、事件订阅及必要线程，stop 必须释放资源并join模块线程。worker回调应有界、非阻塞；慢回调会阻塞该worker的控制处理。监听fd事件与accept统一由core epoll处理，HTTP 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
+模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`shared_regions` 和 `generation_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心 epoll 统一处理监听事件和 accept。HTTP 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
 
 ### 监听资源归属
 
@@ -80,9 +80,9 @@ worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移�
 
 WorkerContext、事件总线、定时器、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
 
-当前统一网络接口覆盖TCP共享监听、Acceptor接收连接以及Connector主动连接；UDP、Unix socket、worker私有监听与DNS尚未扩展，不应由业务自行创建来绕过资源所有权。示例里的process.listen仅作为主echo模块的兼容需求模板，core不直接读取它来绑定；允许空列表。各模块可使用自己的modules.<name>.listen。
+统一网络接口覆盖 TCP 共享监听、Acceptor 接收连接、Resolver 域名解析和 Connector 主动连接。UDP、Unix socket 和 worker 私有监听尚未扩展。示例中的 `process.listen` 仅作为主 Echo 模块的兼容监听模板，允许空列表。各模块可使用自己的 `modules.<name>.listen` 申报监听需求。
 
-### Connector：worker本地主动连接
+### Worker 的主动连接与域名解析
 
 Connector是核心网络能力，不依赖HTTP/Stream/Mail。模块在fork后的start、连接回调或tick中发起请求，保存Connecting并在后续有界tick中poll；不自己实现非阻塞socket/connect/SO_ERROR逻辑。master不会创建、传递或持有这些外连FD，取消/失败/超时/Drop由worker本地释放。
 
@@ -99,10 +99,14 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 // 失败后或成功交付后不可重新poll；pending.cancel()或Drop取消尚未完成的连接。
 ```
 
-- RemoteEndpoint、ConnectOptions、ConnectRequest封装地址/超时/选项，不直接暴露socket或raw FD。地址仅接受数字IP，拒绝未指定地址及port0，不做同步DNS。
+- `RemoteEndpoint` 只接受具体的数字 IP 和非零端口。使用域名时，先调用 [`Resolver::lookup(host, port)`](<src/net/resolver.rs>)，再将返回的候选地址交给 `Connector`。调用方负责安排后续轮询和超时。返回 `Ok(None)` 表示查询正在排队或执行，`Ok(Some(peers))` 包含至多 8 个去重后的 IPv4 或 IPv6 地址。
 - socket在connect之前设为nonblocking；poll只做零等待就绪探测，结合SO_ERROR与peer确认，不把SO_ERROR==0误判为已连接。超时使用单调时钟，默认5秒；回调不应循环忙等。
 - Connection统一Read/Write与地址查询；AcceptedConnection、ConnectedConnection是相同安全I/O能力的兼容别名，通过ConnectionOrigin区分来源，不允许提取/克隆底层socket。
-- 当前Connector尝试由模块tick驱动，不声称已自动接入核心epoll外连事件派发；完整业务协议读写/重试/连接池仍归模块。排空时停止发起新工作，并自行决定现有尝试取消或完成。
+- 模块在后续 tick 中调用 `Connecting::poll`。成功建立的连接随即注册到 worker 的网络事件循环，可以通过 `Connection::watch_io` 等待读写就绪。应用层协议、候选地址回退和连接池由各模块管理，HTTP 的实现见[反向代理](#反向代理)。
+
+同一 HTTP worker 内的请求共享一个 `Resolver`。构造时不启动线程，首次查询域名时才启动两个后台线程，通过 `ToSocketAddrs` 调用系统解析器。只在 fork 后的 worker 发起查询，配置检查不执行 DNS 查询。停止时丢弃尚未开始的任务，等待正在执行的系统查询结束后回收线程。系统查询无法中途取消，可能延迟 worker 退出。
+
+同一主机名的并发查询会合并，忽略 ASCII 大小写，不同端口共享解析结果。每个解析器最多排队 64 个查询，队列满时新名称返回 `WouldBlock`。缓存最多 256 项，包括正在解析的主机名。成功结果缓存 60 秒，失败缓存 5 秒。
 
 ## 定时器：进程私有双后端与公共接口
 
@@ -181,7 +185,7 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 HTTP 是独立 package `maia-module-http`，不是 `aeg_maia::http` 或 core feature。目录按版本划分：[共享配置](<modules/http/src/config.rs>)、[通用请求/响应和Handler接口](<modules/http/src/types.rs>)、[路由器](<modules/http/src/router.rs>) 与 [HTTP/1](<modules/http/src/v1/mod.rs>) 分开；[HTTP/2](<modules/http/src/v2/mod.rs>)/[HTTP/3](<modules/http/src/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule 经所选模块清单的注册入口加入应用，默认无监听。
 
-[统一运行配置](<examples/maia.toml>) 同时适用于默认构建和仅包含 HTTP 的构建。默认在 `127.0.0.1:8080` 提供明文 HTTP 服务。同一文件中还提供了 Echo、TLS、会话缓存和额外 SNI 证书的配置示例，取消相应注释后才会启用。以下命令用于单独构建、检查和运行 HTTP 服务。
+[统一运行配置](<examples/maia.toml>) 同时适用于默认构建和仅包含 HTTP 的构建。默认在 `127.0.0.1:8080` 提供明文 HTTP 服务。同一文件中还提供了静态文件、反向代理、Echo、TLS、会话缓存和额外 SNI 证书的配置示例，取消相应注释后才会启用。以下命令用于单独构建、检查和运行 HTTP 服务。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/http-only.toml --output-dir target/assembled/http-only --release
@@ -214,7 +218,7 @@ body = '{"ok":true}'
 headers = { "Content-Type" = "application/json" }
 ```
 
-在现有路由后还可添加 prefix / regex 路由，例如：
+在现有路由后可以继续添加前缀和正则路由。
 
 ```toml
 [[modules.http.routes]]
@@ -225,7 +229,7 @@ body = "matched users\n" # 静态文本，不会插入路径内容
 [[modules.http.routes]]
 match_type = "prefix"
 path = "/assets/"
-body = "matched assets\n" # 不是文件服务，不会读取磁盘
+body = "matched assets\n" # 匹配 /assets/ 前缀的请求都返回这段文本
 
 [[modules.http.routes]]
 match_type = "regex"
@@ -240,14 +244,18 @@ body = "matched a numeric item\n"
 - `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对规范化路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。每条 `path` 或正则表达式最多 4096 字节，默认区分大小写。
 - 三种路由都使用去掉 query 后的规范化路径。合并连续斜杠，解码百分号转义的字母、数字和 `-._~`，其余合法转义的十六进制字母统一大写。例如 `/%61dmin` 和 `//admin` 都按 `/admin` 路由，保留有意义的末尾斜杠。独立的 `.` 或 `..` 路径段（含编码形式）、反斜杠、残缺或非法转义、百分号编码的控制字符以及 `%2F`、`%5C`、`%3F`、`%23`、`%25` 返回 400。exact 和 prefix 配置必须使用规范形式，否则 check 和 reload 会拒绝配置。正则表达式直接匹配规范化结果。
 - `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，单条编译大小上限 256KiB、嵌套深度上限 64。前缀路由预先建立有序区间索引。正则组达到 8 个时尝试合并为上限 1 MiB 的 `RegexSet`，合并失败时按原顺序逐条匹配。
-- 路径组按 `exact > prefix > regex` 优先级选择；多个 `prefix` 匹配时选择**最长前缀**，不按配置顺序；`regex` 按 `(match_type, path)` **第一次出现的顺序**选择第一个匹配路径组。同一类型、同一 `path` 的多个 method 共享该组，即使配置项不相邻。选定路径组后才查 method / HEAD→GET：命中路径但方法不符直接返回 405 + Allow，**不尝试较短前缀、后续路径组或低优先级类型**；所有路径组都不匹配才返回 404。method 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式 method；HEAD 可显式配置，否则回退 GET，均不发送 body；使用 Content-Length 帧边界时保留表示长度，chunked 响应的 HEAD 规则见下文。
-- body 仍是静态 UTF-8 文本，可配 JSON 字符串和 Content-Type；路径内容与 regex 捕获组均不导出或插入 body，没有脚本执行、文件读取或变量插值。
-- 路由表通过 `Arc<[u8]>` 共享静态正文。HEAD 只读取表示长度，GET 编码时将正文写入输出缓冲。Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
+- 路由器先选路径组，再按方法选择处理器。同一 `(match_type, path)` 的各个方法属于同一组。匹配优先级为 `exact > prefix > regex`。多个前缀匹配时选择**最长前缀**。多个正则匹配时，按各组在配置中首次出现的顺序选择第一组。
+- 没有匹配的路径组时返回 404。选中的组不支持请求方法时返回 405 和 `Allow`。**每次请求只使用选定的处理器**，即使它返回 404，也不会继续尝试其他路由或目录。
+- `method` 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式方法。HEAD 优先使用显式 HEAD 路由，否则使用 GET 处理器。HEAD 只发送响应头，使用 Content-Length 时保留表示长度。
+- 内联响应处理器按原样发送 `body` 中的 UTF-8 文本，支持 JSON 字符串和自定义 Content-Type，不插入路径、正则捕获组或变量。要从磁盘读取文件，可在路由上配置 [`static_root`](#静态文件服务)。[反向代理](#反向代理)支持单个地址、路由内的节点列表和多条路由共用的命名上游组。
+- 内联响应通过 `Arc<[u8]>` 共享正文。HEAD 只读取表示长度，GET 编码时将正文写入输出缓冲。Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；trailers 仅验证，不合并到请求 headers。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
-- 拒绝重复Host/Content-Length、TE+CL（400）、obs-fold、非法头部、超限头/体等歧义；HTTP/1.0 携带 Transfer-Encoding 返回400，未知 Transfer-Encoding 返回501。Expect/100-continue 仍返回417，不发送100中间响应；可用内部 TLS 适配启用 HTTPS，暂不支持升级/h2c、WebSocket、反向代理及HTTP/2/3。
+- 拒绝重复 Host 或 Content-Length、TE 与 CL 并存、obs-fold、非法头部以及超限的头部或正文。HTTP/1.0 携带 Transfer-Encoding 返回 400，未知 Transfer-Encoding 返回 501。可用内部 TLS 适配启用 HTTPS。暂不支持协议升级、h2c、WebSocket、HTTP/2 和 HTTP/3。
+- HTTP/1.1 的 `Expect: 100-continue` 忽略大小写。请求通过帧边界、客户端限额、Host、路径和业务预检后，如果还需要读取正文，先发送一次 `100 Continue`。正文已完整到达、无正文或 HTTP/1.0 请求跳过中间响应。未知期望返回 417。中间响应不增加请求计数，不单独写访问日志，也不重置上传期限。
+- 请求行前允许完整 CRLF 空行，仍计入头部字节限制。HTTP(S) absolute-form 使用目标 URI 的主机和端口执行白名单检查、路由和日志记录，HTTP/1.1 仍要求一个合法的 Host 头。`Request.uri` 保留路径和查询，空路径补为 `/`。仅 `OPTIONS` 可使用 `*` 目标，内置路由器返回 204，并在方法集合不超过 8 KiB 时附上 `Allow`。
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
-- `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。这只是静态响应的传输编码选项，**不是流式业务接口，也不会读取文件**。
-- max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单路由响应body最多64KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
+- `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。该配置只影响缓冲响应。流式响应根据是否提供长度选择传输编码。
+- max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
 - 每个 worker 对所有 HTTP 监听统一计数。`max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。每个 worker 每秒最多写一条接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
 - `max_buffer_bytes` 默认 67108864（64 MiB），限制每个 worker 跨轮保留的 HTTP 输入、解析器和输出缓冲容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。未收完整的请求超时或速率过低时返回 408 并关闭，未开始请求的空闲连接到期直接关闭。
@@ -259,13 +267,246 @@ body = "matched a numeric item\n"
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
   解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
 - `access_log` 默认 `true`。日志变量 `{path}` 始终只保留原始编码的路径。`{uri}` 和 `{request_url}` 默认也省略查询串，后者包含协议和请求 Host。仅当 `[modules.http]` 显式设置 `access_log_include_query = true` 时，这两个字段才包含查询串，可能将令牌等敏感信息写入所有 info 输出。三个字段各自最多 1024 字节，按 UTF-8 边界截断，URL 的协议和 Host 也计入上限。建议像示例一样将状态码、请求 ID、方法放在路径等可变长度字段之前。
-- worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 `AccessLog::from_request` 始终使用默认策略。业务处理器仍可读取原始 `Request.uri`。
+- worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 `AccessLog::from_request` 始终使用默认策略。业务处理器可以读取含查询串的 `Request.uri`。
 - `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
 - `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
 
-### 反向代理与共享 NAT 出口
+### 自定义 Handler 和流式传输
 
-按部署需要将以下选项加入现有的 `[modules.http]` 段。示例地址需替换为实际地址。
+默认注册入口在每个 worker 启动时调用 `Router::new(config)`。路由器通过 [`RouteHandlers`](<modules/http/src/handlers.rs>) 绑定内联响应处理器、[`StaticFileHandler`](<modules/http/src/static_files.rs>) 或 [`ReverseProxyHandler`](<modules/http/src/reverse_proxy.rs>)。同一 worker 内引用同一个[命名上游组](#命名上游组)的路由共用一个代理处理器。内置和自定义处理器都实现 [`Handler`](<modules/http/src/types.rs>)，沿用模块的 Host 白名单、路径校验、请求 ID、连接限额和超时策略。
+
+自行装配应用时，一个应用只注册一个名为 `http` 的实例。可用 `HttpModule::with_handler(Arc::new(MyHandler))` 将整个 HTTP 实例交给可安全跨 fork 继承的处理器。需要在 worker 创建资源时，使用 `HttpModule::with_handler_factory`。工厂在每个 worker 启动时接收 `&WorkerContext` 和 `&HttpConfig`。
+
+要替换个别路由，在模块工厂内调用一次 `config.route_handlers()`，让 `Router::with_handler_factory` 的闭包复用这个工厂。下面的注册函数让配置中的 `GET /health` 返回当前 worker 的运行秒数。其余路由交给 `handlers.build(route)`，包括引用命名上游组的路由。
+
+```rust
+use aeg_maia::module::Registry;
+use maia_module_http::{Handler, HttpModule, MatchType, Request, Response, RouteConfig, Router};
+use std::{sync::Arc, time::Instant};
+
+struct Health(Instant);
+
+impl Handler for Health {
+    fn handle(&self, _request: &Request) -> Response {
+        Response {
+            status: 200,
+            headers: vec![],
+            body: format!("uptime={}s\n", self.0.elapsed().as_secs())
+                .into_bytes()
+                .into(),
+        }
+    }
+}
+
+pub fn register_http(registry: &mut Registry) -> Result<(), String> {
+    let module = HttpModule::with_handler_factory(|_ctx, config| {
+        let mut handlers = config.route_handlers();
+        let bind = |route: &RouteConfig| -> Result<Arc<dyn Handler>, String> {
+            if route.match_type == MatchType::Exact
+                && route.path == "/health"
+                && route.method == "GET"
+            {
+                return Ok(Arc::new(Health(Instant::now())));
+            }
+            handlers.build(route)
+        };
+        Ok(Arc::new(Router::with_handler_factory(config, bind)?))
+    });
+    registry.register(Arc::new(module))
+}
+```
+
+已有的 `route.build_handler()` 仍可单独构建内联响应、静态文件、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可按上例统一改用 `handlers.build(route)`。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定共享状态和注册探测。`Router` 会为每个不同的处理器实例调用一次该方法。
+
+| 业务场景 | 接口与行为 |
+| --- | --- |
+| 小请求 | 实现 `Handler::handle(&Request) -> Response`。默认使用 `BodyMode::Buffer`，缓冲请求体最多 1 MiB，缓冲响应体最多 64 KiB。 |
+| 流式上传 | 在 `begin_body` 返回 `BodyMode::Stream`。每个请求独享一个 `BodySink`，通过 `chunk` 接收解码后的字节。全部正文和 trailers 验证成功后只调用一次 `finish`，由它返回最终响应。取消、超时或格式错误时直接释放 sink，持久化操作应在 `finish` 中提交。 |
+| 忽略正文 | `BodyMode::Discard` 逐段校验和计数，完成后将空正文传给 `respond`。内联响应和静态文件处理器使用此模式。无正文请求直接进入 `respond`，默认调用 `handle`。 |
+| 流式下载 | 覆盖 `respond` 或通过 `BodySink::finish` 返回 `StreamResponse::new(status, headers, length, reader).into()`。给定长度时发送 Content-Length，未知长度时 HTTP/1.1 使用 chunked，HTTP/1.0 发送完关闭连接。HEAD 只发送头部。 |
+| 需要等待读写就绪的处理器 | 上传期间在 `begin_body` 返回 `BodyMode::Exchange`。无正文或已完成上传的请求可返回 `Reply::Pending`。worker 调用 `Exchange::poll`，根据网络事件或定时器唤醒并继续处理。该方法接收 `worker: &ExchangeContext`，可通过 `worker.connector` 和 `worker.resolver` 访问共享的连接器和解析器。 |
+
+`max_body_bytes` 默认 65536，限制解码后的总字节数。流式上传、反向代理和丢弃模式可显式调高到 1 MiB 以上。每次读写按连接预算推进，响应端每次按需读取最多 8 KiB，发送完上一块才读取下一块。
+
+普通 `BodySink` 在上传完成后返回最终响应。回调和 `Read` 数据源在 worker 上同步执行，应尽快返回。普通流式响应遇到读取错误（含 `WouldBlock`）或定长响应提前结束会关闭连接。只有通过 `ExchangePoll::Ready` 交付的非阻塞读取器可以在注册唤醒后返回 `WouldBlock`，等待下一次就绪事件。
+
+[完整流式示例](<modules/http/examples/streaming.rs>) 在 worker 工厂中追加两条路由，用 `Router::with_handler_factory` 绑定上传和下载处理器。`POST /count` 返回收到的字节数，`GET /bytes` 生成 2 MiB 正文。下列命令在 Linux 仓库根目录运行，将上传上限设为 8 MiB。
+
+```sh
+mkdir -p target
+sed 's/^max_body_bytes = 65536$/max_body_bytes = 8388608/' examples/maia.toml > target/streaming.toml
+cargo run --manifest-path modules/http/Cargo.toml --example streaming -- run -c target/streaming.toml
+# 在另一个终端运行
+head -c 2097152 /dev/zero | curl --http1.1 -H 'Expect: 100-continue' --data-binary @- http://localhost:8080/count
+curl -fsS http://localhost:8080/bytes | wc -c
+```
+
+### 静态文件服务
+
+只有在 `[[modules.http.routes]]` 中设置 `static_root` 的路由才启用文件服务。每条路由可指定独立目录。`[modules.http]` 顶层不接受此字段。要公开 `public/images/` 下的文件，请先创建该目录，然后加入以下路由。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/images/"
+static_root = "public"
+headers = { "Cache-Control" = "public, max-age=3600" }
+```
+
+- 文件处理器将**完整的规范化路径**拼接到根目录下，保留匹配前缀。`GET /images/a.png?v=1` 读取 `public/images/a.png`，`GET /images/` 读取 `public/images/index.html`。即使存在 `public/a.png`，这条路由也不会处理 `/a.png`。只有匹配到文件处理器时才查找文件，找不到时直接返回 404。
+- 只允许 `GET`（默认）和 `HEAD`，`status` 必须为 200，`body` 必须为空。可省略这三个字段。文件按打开时的长度流式发送，HEAD 保留 Content-Length 并省略正文。
+- 成功响应默认按扩展名设置 `Content-Type`，未知类型使用 `application/octet-stream`，并附上 `X-Content-Type-Options: nosniff`。路由的 `headers` 可以覆盖这两项。默认给 `X-Content-Type-Options` 预留一个位置，至多配置 58 个响应头。显式配置该头时，上限为 59 个。
+- 文件服务仅支持 Unix。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。
+- 请选择仅含公开内容的本地目录，避免放入私钥、配置或指向敏感数据的硬链接。文件查找与读取是同步操作，慢磁盘或网络文件系统会拖慢同一 worker 上的其他请求。
+
+### 反向代理
+
+在 `[[modules.http.routes]]` 中选择一种代理目标。已有的单节点和内联多节点配置可继续使用。
+
+| 路由字段 | 适用场景 | TLS 与健康策略 |
+| --- | --- | --- |
+| `proxy_pass` | 一个 HTTP 或 HTTPS 地址 | 路由的 `proxy_tls`、`proxy_health` |
+| `proxy_backends` | 一条路由独享一组节点 | 路由的 `proxy_tls`、`proxy_health` |
+| `proxy_upstream` | 多条路径或方法共用一个[命名上游组](#命名上游组) | 组的 `tls`、`health` |
+
+下面两条路由把 `/api/` 下的 GET、HEAD 和 POST 请求发往本机 9000 端口。仅配置 GET 时，HEAD 会复用该处理器，POST 则返回 405。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/api/"
+method = "GET"
+proxy_pass = "localhost:9000"
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/api/"
+method = "POST"
+proxy_pass = "localhost:9000"
+```
+
+`proxy_pass` 接受 ASCII 域名、IPv4 或带方括号的 IPv6 地址。可以写 `http://api.example.com` 或 `https://api.example.com`，默认端口分别为 80 和 443。省略协议时必须指定非零端口，例如 `localhost:9000`、`127.0.0.1:9000` 或 `[::1]:9000`，默认使用明文 HTTP。上游地址不接受路径、查询串或用户信息。同一条路由不能同时配置 `static_root`、自定义 `status`、`body` 或 `headers`。
+
+自定义路由工厂可用 `ReverseProxyHandler::from_authority("https://api.example.com")?` 创建处理器。需要指定证书名称或 CA 时调用 `ReverseProxyHandler::from_upstream(peer, Some(&policy))?`，其中 `policy` 为 [`ProxyTlsConfig`](<modules/http/src/reverse_proxy/tls.rs>)。已有 `RemoteEndpoint` 时可用 `ReverseProxyHandler::new(upstream)` 创建明文 HTTP 处理器。
+
+#### 命名上游组
+
+在 `[modules.http.upstreams.api]` 定义一次后端列表，再用 `proxy_upstream = "api"` 引用。下例让 GET、HEAD 和 POST 共用轮询进度与健康状态。两个后端都需提供 `GET /health`，正常时返回 2xx。
+
+```toml
+[modules.http.upstreams.api]
+backends = [
+    { address = "127.0.0.1:9001", weight = 2 },
+    { address = "localhost:9002" },
+]
+health = { path = "/health", interval_ms = 300, timeout_ms = 150, fall = 1, rise = 1 }
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/shared/"
+proxy_upstream = "api"
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/shared/"
+method = "POST"
+proxy_upstream = "api"
+```
+
+最多声明 1024 个组。组名区分大小写，限 1 到 64 个 ASCII 字母、数字、点、下划线或连字符。含点的名称要用引号，例如 `[modules.http.upstreams."api.v2"]`。`check` 检查所有组和引用，即使某个组尚未被路由使用。引用不存在的组，或在引用路由上再设置 `proxy_pass`、`proxy_backends`、`proxy_tls`、`proxy_health`，都会报错。
+
+同一组的路由共享平滑加权轮询进度、失败与恢复计数、摘除状态和探测时间。多 worker 部署在**同一代的所有 worker** 间共享这些状态，同代补拉的 worker 也会沿用。单 worker 部署使用进程内状态，进程退出后会重新初始化。reload 创建独立的新状态，即使组名不变也从头开始，旧代继续按原配置排空。不同组名分别调度和探测，即使地址列表相同。DNS 缓存、连接池和 TLS 连接仍由各 worker 独立维护。
+
+#### 负载均衡和健康检查
+
+单条路由可以直接使用 `proxy_backends`。下面的路由将 GET 和 HEAD 请求按 2∶1 分配给两个 HTTPS 后端。两个节点都使用系统信任根，无需配置证书文件。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/balanced/"
+proxy_backends = [
+    { address = "https://api-a.example.com", weight = 2 },
+    { address = "https://api-b.example.com", weight = 1 },
+]
+proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 2, rise = 2 }
+```
+
+命名组的 `backends` 和路由内的 `proxy_backends` 都支持 1 到 64 个不同的地址，`weight` 默认 1，范围 1 到 65535。组内所有节点使用相同的传输协议，避免 HTTPS 故障时降级到明文。代理先选择健康节点，再查找本 worker 的连接池。
+
+内联代理按路由区分状态。同一条路由的所有 worker 在一代内共享轮询和健康状态。上例两个节点都健康时，从初始状态依次选择 A、B、A、A、B、A。另一条路由即使写了相同的 `proxy_backends`，也有自己的轮询进度和探测计划。需要合并时请引用同一个命名组。
+
+多节点默认记录实际请求的失败。DNS 或连接错误、TLS 握手失败、上游超时、响应解析或读取错误及 HTTP 5xx 都计入被动健康检查。客户端中断不会使上游被摘除。单节点需要显式配置 `health` 或 `proxy_health` 才启用健康管理。
+
+| 组的 `health` 或路由的 `proxy_health` 字段 | 默认值 | 行为 |
+| --- | --- | --- |
+| `path` | 省略 | 指定规范化路径后，worker 激活时开始主动 GET 探测。收到合法的最终 2xx 响应头视为成功。探测沿用节点的 DNS、Host、SNI、证书和双向认证配置，使用独立连接。 |
+| `interval_ms` | 5000 | 50 到 86400000 毫秒。有主动探测时从上次探测结束开始计时。无主动探测时，故障节点在冷却期结束后可接受一个试探请求。 |
+| `timeout_ms` | 2000 | 单次主动探测的总时限，1 到 300000 毫秒，包含解析、连接、握手和等待响应头。 |
+| `fall` | 1 | 连续失败多少次后摘除节点。主动探测和业务请求分别计数，任一达到阈值即可摘除。 |
+| `rise` | 1 | 摘除后连续成功多少次才恢复。启用主动探测时只靠探测恢复，否则使用冷却后的试探请求。 |
+
+**同一代内，每组的每个节点每轮由一个 worker 发起探测。** 多条路由引用同一组不会重复探测。每次探测的租期为 `timeout_ms` 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。
+
+仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + idle_timeout_ms + write_timeout_ms + 100` 毫秒。
+
+**故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时更新 Host 并保留原始请求目标和正文。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限，客户端侧的超时仍然生效。
+
+多 worker 部署使用[按代共享区](#按代共享区)保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 [`RouteHandlers`](#自定义-handler-和流式传输) 绑定。直接在 worker 工厂中调用 `ReverseProxyHandler::from_backends(&nodes, tls, health)?` 创建的组仅在这个 worker 内共享状态。
+
+#### 上游 TLS
+
+配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
+
+- **默认开启校验**。`verify = true` 时验证证书链、有效期和目标名称。worker 从系统证书库加载信任根，系统没有可用根证书时会报告错误。普通单向 HTTPS 无需配置客户端证书和私钥。
+- **私有 CA**。仅在需要特定信任根时设置 `ca_file`，此时只信任该文件中的 CA。文件限 1 MiB，只包含一个或多个 PEM 证书和空白字符。
+- **双向 TLS**。仅当后端要求客户端认证时成对设置 `client_cert` 和 `client_key`。前者是 PEM 客户端证书链，后者是匹配的私钥。配置检查会拒绝缺项、文件无法读取或密钥不匹配的情况。证书更换后重新加载配置。
+- **关闭校验有风险**。`verify = false` 会跳过服务端证书链、有效期和身份校验，连接仍加密，但无法防止上游被冒充。握手签名仍须正确。仅建议临时调试时使用。
+- 默认使用节点域名发送 SNI 并校验证书。直连 IP 时省略 SNI，按证书 IP SAN 校验。`server_name` 可覆盖为精确的 ASCII 域名，仅影响握手。下例 TCP 目标和 HTTP Host 仍为 `10.0.0.8:8443`。
+- `handshake_timeout_ms` 默认 5000，范围 1 到 300000 毫秒。未能切换到其他节点时，握手超时返回 504，其他握手错误返回 502。握手失败时不发送 HTTP 请求。
+- 在无协议的 `host:port` 上设置 TLS 策略也会启用 TLS。显式 `http://` 与 TLS 策略互斥。内联路由使用 `proxy_tls`，命名组使用 [`[modules.http.upstreams.api.tls]`](docs/tls.md#出站-tls)。节点可用 `tls = { ... }` **完整替换**继承的策略。若该节点仍需私有 CA 或客户端证书，请在节点策略内一起写明。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/internal/"
+proxy_pass = "https://10.0.0.8:8443"
+
+[modules.http.routes.proxy_tls]
+server_name = "origin.example.com"
+ca_file = "certs/origin-ca.pem"
+# 仅在上游要求双向认证时启用以下两项
+# client_cert = "certs/client-chain.pem"
+# client_key = "certs/client-key.pem"
+```
+
+#### 请求与响应转发
+
+- 代理按规范化路径选路，转发时保留请求方法、**原始编码的完整路径和查询串**。访问 `http://localhost:8080/api/items?id=42` 时，上游收到 `GET /api/items?id=42 HTTP/1.1` 和 `Host: localhost:9000`。即使连接到了 `127.0.0.1`，Host 仍使用配置的上游主机名和端口。客户端的 Host 或 absolute-form 目标无法改变上游地址。
+- Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP、本次入站连接是否使用 TLS、有效请求 Host 分别生成 `X-Forwarded-For`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`。HTTP/1.0 请求缺少 Host 时省略最后一项。
+- 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
+- 客户端请求体按 Content-Length 转发或重新分块。上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O。上游写入受阻时暂停读取客户端正文，客户端写入受阻时暂停读取上游响应。
+- 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
+- 等待上游时，`idle_timeout_ms` 限制客户端上一次有效 I/O 到响应头完整到达的时间，零散的上游响应头不会续期。上传因上游写入受阻而暂停时，暂停时间不计入客户端最低读取速率，整个请求仍受 `body_timeout_ms` 限制。响应开始后沿用 HTTP 写入期限。向客户端发送最终响应头之前，解析失败、连接失败或响应格式错误返回 502，上游超时返回 504。发送最终响应头后若传输失败，直接关闭客户端连接。
+
+#### 上游连接池
+
+每个 worker 的所有代理路由和客户端共享一个上游连接池。只有规范化后的主机名或 IP、端口一致，且连接的对端地址仍在当前候选列表中，才会复用该连接。两个域名即使解析到同一 IP 也不会共用连接。明文和 TLS 连接分开复用。HTTPS 还要求校验开关、证书名称、信任根策略和客户端身份相同。自定义 CA 和客户端证书链按内容的 SHA-256 指纹区分。复用时无需重新建连或握手。以下字段放在 `[modules.http]` 中。
+
+| 字段 | 默认值 | 范围 | 行为 |
+| --- | --- | --- | --- |
+| `proxy_pool_max_idle` | 32 | 0 到 1024 | 每个 worker 的空闲上游连接总数上限。池满时淘汰最早进入空闲状态的连接。设为 0 时响应结束后直接关闭上游连接。 |
+| `proxy_pool_idle_timeout_ms` | 30000 | 1 到 86400000 | 上游连接的最长空闲时间，单位为毫秒。 |
+
+代理向上游发送 HTTP/1.1 和 `Connection: keep-alive`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，代理会尝试新建连接。
+
+共享连接适用于逐请求认证。带 `Authorization: NTLM` 或 `Authorization: Negotiate` 的请求会绕过共享池。代理不保证多轮认证期间的连接亲和性。
+
+客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 发送该响应后关闭客户端连接。当前不支持 CONNECT 隧道和协议升级。
+
+### 可信入口代理与共享 NAT 出口
+
+当其他代理位于 Maia 前方时，可在 `[modules.http]` 中指定可信来源并调整客户端限额。这些设置影响入站请求的地址识别。路由的 `proxy_pass`、`proxy_backends` 或 `proxy_upstream` 决定出站连接的目标。示例地址需替换为实际地址。
 
 ```toml
 [modules.http]
@@ -410,7 +651,8 @@ SIGHUP
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
 - 排空超时后 SIGTERM；从 SIGTERM 起等 kill_timeout_ms 后 SIGKILL。
 - 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 对最老的必要数量排空代发送 SIGKILL，**waitpid 确认退出后**才继续建立新代。强制策略可能丢连接。
-- 监听地址可增删；旧worker在QUIT时移除epoll并关闭监听fd，master收到Quiesced确认后释放不再使用的监听socket，不等待存量连接排空，避免已删除端口保持LISTEN却无人accept。shared_bytes、共享区域名称/大小/顺序和 pid_file 不允许热变更，需完整重启 master。每代保留独立的监听归属计划，因此路由变更不改变旧连接所属模块。
+- 监听地址可增删。旧 worker 在 QUIT 时移除 epoll 监听并关闭监听 fd。master 收到 Quiesced 确认后释放不再使用的监听 socket，无需等待存量连接排空。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
+- `pid_file`、`memory.shared_bytes` 和跨代共享区域的名称、大小、顺序只能在完整重启 master 时变更。[按代共享区](#按代共享区)的布局和 `memory.generation_shared_bytes` 上限可随 reload 调整。
 - Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux PDEATHSIG 防止 master 意外死亡后遗留 worker。
 
@@ -431,13 +673,15 @@ SIGHUP
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master-worker 使用非阻塞Unix SOCK_SEQPACKET socketpair + epoll，控制帧是显式二进制协议，外部配置仍为TOML。**控制协议 v3** 使用20字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与payload合计最多256KiB。固定宽度整数、布尔/枚举tag、长度前缀UTF-8字符串、路径以及有界递归TOML Value分别编码；模块配置不是内嵌JSON/TOML文本，整数/浮点/日期时间等类型保留，仍拒绝nan/inf。v3 配置快照新增 timer backend tag，仅表示队列选择，不传 timer 对象、TimerId、节点或回调。单集合最多4096项、整帧TOML节点8192个、嵌套深度32；超限报错而不截断。不是把Rust结构体的内存布局直接发出去，不依赖padding、指针或主机字长。SCM_RIGHTS是sendmsg辅助数据，不是信号。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v4](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `shared_bytes` 后新增一个小端 u64 字段 `generation_shared_bytes`，保留 v3 引入的定时器后端标记。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
-InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame及FrameHeader封装相关字段，业务代码不拼接raw字节。解码严格拒绝错误magic/version/type、非零保留位、长度/尾随字节/UTF-8/递归深度异常、重复键、错误FD声明；所有runtime控制消息（包括AddPeer）必须0个FD。Channel同时核验实际收到的FD数，解码/截断/数量错误均释放OwnedFd；v1 / v2 控制帧及旧JSON帧明确拒绝，不再兼容。
+协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
+
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。v1 到 v3 控制帧及旧 JSON 帧都会被拒绝。
 
 worker的初始peer目录由fork继承的`Vec<PeerInfo>`身份快照建立，不复制或持有其他worker的master端控制fd；已运行worker通过不带FD的AddPeer/RemovePeer更新目录。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory只提供身份元数据，直接业务消息由`WorkerContext::peer_transport`提供。每个worker独占一个非阻塞Unix datagram抽象地址邮箱，地址包含每master随机命名空间及slot/incarnation；master在fork前创建本次邮箱，fork后关闭自己的副本。发送方直接投递目标worker的邮箱，master不转发、不接收业务payload；worker将邮箱接入自己的epoll。它既不复用控制socket，也不建立两两FD网格，每worker只额外持有一个数据邮箱FD。控制帧出站遇到WouldBlock时仍排队重试；peer身份更新不携带FD，使用控制协议 v3。**peer 业务数据帧的独立协议不因本次控制帧升级而改变**。底层Channel仍保留通用SCM_RIGHTS能力。
+PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v4，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
@@ -456,13 +700,32 @@ BufferPool 在 fork 后创建，不在 master 建带锁缓存。2次幂分桶，
 
 ### 跨代共享区
 
-master在首次fork前创建MAP_SHARED|MAP_ANONYMOUS映射，所有代/补拉进程继承同一映射。共享区只含同步原语、原子和模块定义的业务字节，不放worker ctx、连接、Rust容器/指针或普通Rust Mutex。名称/偏移元数据也保存在进程私有句柄中。
+需要让计数器等数据跨 reload 保留时，模块通过 `Module::shared_regions` 声明 `RegionSpec { name, bytes }`，worker 通过 `WorkerContext::shared` 访问。master 在首次 fork 前创建 `MAP_SHARED | MAP_ANONYMOUS` 映射，所有代和补拉进程继承同一映射。完整重启 master 会清空数据。
 
-模块通过shared_regions声明RegionSpec{name,bytes}，Registry加上module::命名空间。总shared_bytes包括Accept Mutex、每区锁/业务字节、对齐及剩余AtomicU64槽；至少保留计数槽0。原子API提供SeqCst load/store/fetch_add，不能越过原子槽访问区域数据。
+`[memory]` 的 `shared_bytes` 指定这块映射的总大小，默认 1 MiB。它包括 Accept Mutex、每区锁和业务字节、对齐开销及剩余的 AtomicU64 槽，至少保留计数槽 0。原子 API 提供 SeqCst 的 load、store 和 fetch_add，不能越过原子槽访问区域数据。跨代布局必须固定，避免新旧代按不同偏移解释同一块数据。
+
+### 按代共享区
+
+需要在同一代的 worker 间协调、换代时重新初始化的状态，可通过 `Module::generation_regions(&self, config: &Config) -> Result<Vec<RegionSpec>, String>` 声明。worker 从 `WorkerContext::generation_shared` 取得 `Option<Arc<SharedMemory>>`。两个计划各自校验区域名，Registry 都会加上 `module::` 前缀。
+
+```toml
+[memory]
+shared_bytes = 1048576
+generation_shared_bytes = 1048576
+```
+
+- `generation_shared_bytes` 是**每一代单独的上限**，默认 1 MiB，可设为 0 到 `isize::MAX`。它独立于 `shared_bytes`。master 只按该代实际布局分配，锁、对齐等开销计入上限。没有模块声明按代区域时不分配，worker 得到 `None`。
+- 设为 0 时只允许空计划。Linux 的 `check`、启动和 reload 都会检查容量。计划超限时拒绝配置，reload 失败会保留原有活跃代。
+- 同代补拉进程继承现有状态。reload 时可变更上限、区域名称、大小和顺序。新代使用新映射，排空中的各代保留自己的映射，估算内存时要计入同时存活的各代。
+- 配置 HTTP 监听且有多个 worker 时，HTTP 为每个用到的多节点组或显式启用健康管理的单节点组申请一个区域。多条路由引用同一个[命名上游组](#命名上游组)只申请一次，内联代理按路由分别申请。未被引用的组、未启用健康管理的单节点和单 worker 部署无需为这些状态分配按代区域。
+
+### 共享区访问与恢复
+
+两类共享区都只存同步原语、原子和模块定义的业务字节。worker 上下文、连接、Rust 容器、指针、普通 Rust Mutex 和名称偏移元数据保留在各进程内。
 
 每业务区独立采用PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST：try_region在竞争时返回None；guard仅通过HRTB闭包with_bytes访问业务字节，借用不能逃逸闭包（不提供Deref或切片getter），避免robust持有线程死亡与泄漏guard组合产生安全Rust别名。业务schema/版本/编码由模块实现。持有者死亡后新guard的owner_died=true，模块修复或清零后必须make_consistent；不修复就释放会使该区域ENOTRECOVERABLE，核心不会擅自修复业务数据。每锁额外的共享原子终态标记保证poison后稳定报错，也规避部分glibc在重复trylock时返回Busy的缺陷。guard绑定获取线程，不能Send/Sync。pthread ownerdeath只覆盖未解锁的持锁线程实际死亡；Rust panic若先展开并正常解锁，不自动报告EOWNERDEAD，也不回滚半写数据。模块需自行用版本/提交标志保证业务一致性，锁不是事务。Accept Mutex不保护业务数据，因此owner死亡时core可直接恢复其一致性。
 
-master自己不获取这些锁。禁止持有guard的进程再fork，不能把master中的锁/guard带进子进程；但**其他worker持锁时master照常可以fork**，新worker继承同一同步对象。完整重启master重建映射；跨reload保持固定区域布局，防止新旧代以不同偏移解释业务数据。
+master 自己不获取这些锁。持有 guard 的进程不得 fork，也不能把 master 中的锁或 guard 带进子进程。**其他 worker 持锁时 master 照常可以 fork**，新 worker 继承跨代映射和所属代的映射。
 
 **当前不是通用消息队列或跨进程堆。** 多槽消息布局、通知、容量/满队列策略和崩溃一致性需要你按业务确定，模块可在这层基础上扩展。原子槽安全不代表多字段更新是事务；进程可能在两次 store 间崩溃。仅支持有64位原子的Linux目标。完整重启master会重建共享区，不持久化数据。
 

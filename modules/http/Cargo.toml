@@ -12,8 +12,13 @@ aeg-maia = { path = "../.." }
 memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 ring = "0.17"
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }

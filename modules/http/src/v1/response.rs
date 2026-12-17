@@ -33,28 +33,80 @@ pub fn encode_response_with_framing(
     close: bool,
     chunked: bool,
 ) -> Result<Vec<u8>, String> {
-    if !(200..=599).contains(&response.status) {
+    encode(
+        response.status,
+        &response.headers,
+        Body::Buffered {
+            bytes: &response.body,
+            chunked,
+        },
+        version,
+        head,
+        close,
+    )
+}
+
+/// Emit only the final response head. The connection owns the body reader and
+/// must close after an unknown-length HTTP/1.0 body.
+pub(super) fn encode_stream_head(
+    status: u16,
+    headers: &[Header],
+    length: Option<u64>,
+    version: Version,
+    head: bool,
+    close: bool,
+) -> Result<Vec<u8>, String> {
+    encode(
+        status,
+        headers,
+        Body::Stream { length },
+        version,
+        head,
+        close,
+    )
+}
+
+enum Body<'a> {
+    Buffered { bytes: &'a [u8], chunked: bool },
+    Stream { length: Option<u64> },
+}
+
+fn encode(
+    status: u16,
+    headers: &[Header],
+    body: Body<'_>,
+    version: Version,
+    head: bool,
+    close: bool,
+) -> Result<Vec<u8>, String> {
+    if !(200..=599).contains(&status) {
         return Err("response status must be a final status between 200 and 599".into());
     }
-    if response.body.len() > MAX_RESPONSE_BODY_BYTES {
-        return Err("response body exceeds 64 KiB".into());
-    }
-    if response.status == 205 && !response.body.is_empty() {
+    let (length, chunked, buffered) = match body {
+        Body::Buffered { bytes, chunked } => {
+            if bytes.len() > MAX_RESPONSE_BODY_BYTES {
+                return Err("response body exceeds 64 KiB".into());
+            }
+            (Some(bytes.len() as u64), chunked, Some(bytes))
+        }
+        Body::Stream { length } => (length, length.is_none(), None),
+    };
+    if status == 205 && length.is_some_and(|len| len != 0) {
         return Err("205 responses must have an empty body".into());
     }
-    if response.headers.len() > MAX_HEADERS {
+    if headers.len() > MAX_HEADERS {
         return Err("too many response headers".into());
     }
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
     };
-    let reason = reason(response.status);
+    let reason = reason(status);
     // The validated status has exactly three digits. Include the final empty line.
     let mut header_bytes = protocol.len() + " 000 \r\n\r\n".len() + reason.len();
     let mut content_type = false;
     let mut date = false;
-    for Header { name, value } in &response.headers {
+    for Header { name, value } in headers {
         header_bytes = add_header_size(header_bytes, name, value)?;
         if !is_token(name) || !valid_header_value(value) {
             return Err("invalid response header".into());
@@ -84,9 +136,16 @@ pub fn encode_response_with_framing(
             .as_secs();
         http_date(seconds)
     });
-    let no_body = response.status == 204 || response.status == 304;
-    let chunked = chunked && version == Version::Http11 && !no_body && response.status != 205;
-    let length = (!chunked && !no_body).then(|| response.body.len().to_string());
+    let no_body = matches!(status, 204 | 205 | 304);
+    let chunked = chunked && version == Version::Http11 && !no_body;
+    let close = close || (version == Version::Http10 && length.is_none() && !head && !no_body);
+    let length = match status {
+        204 | 304 => None,
+        205 => Some(0),
+        _ if chunked => None,
+        _ => length,
+    }
+    .map(|len| len.to_string());
     let generated = [
         date.as_deref().map(|value| ("Date", value)),
         (!content_type).then_some(("Content-Type", "text/plain; charset=utf-8")),
@@ -99,7 +158,7 @@ pub fn encode_response_with_framing(
         },
     ];
     for (index, (name, value)) in generated.iter().flatten().enumerate() {
-        if response.headers.len() + index >= MAX_HEADERS {
+        if headers.len() + index >= MAX_HEADERS {
             return Err("response headers exceed limits".into());
         }
         header_bytes = add_header_size(header_bytes, name, value)?;
@@ -107,37 +166,38 @@ pub fn encode_response_with_framing(
 
     // Retained capacity is charged to the worker. Size the wire buffer before
     // writing so the last CRLF or terminal chunk cannot double the allocation.
-    let body_bytes = if head || no_body {
-        0
-    } else if chunked {
-        let mut bytes = response.body.len() + b"0\r\n\r\n".len();
-        for chunk in response.body.chunks(RESPONSE_CHUNK_BYTES) {
-            // Nonempty chunk: hexadecimal size plus two CRLF pairs.
-            bytes += chunk.len().ilog(16) as usize + 1 + 4;
+    let buffered = buffered.filter(|_| !head && !no_body);
+    let body_bytes = match buffered {
+        None => 0,
+        Some(body) if chunked => {
+            let mut bytes = body.len() + b"0\r\n\r\n".len();
+            for chunk in body.chunks(RESPONSE_CHUNK_BYTES) {
+                // Nonempty chunk: hexadecimal size plus two CRLF pairs.
+                bytes += chunk.len().ilog(16) as usize + 1 + 4;
+            }
+            bytes
         }
-        bytes
-    } else {
-        response.body.len()
+        Some(body) => body.len(),
     };
     let mut output = Vec::with_capacity(header_bytes + body_bytes);
-    write!(output, "{protocol} {} {reason}\r\n", response.status).expect("write to Vec");
-    for Header { name, value } in &response.headers {
+    write!(output, "{protocol} {status} {reason}\r\n").expect("write to Vec");
+    for Header { name, value } in headers {
         append_header(&mut output, name, value);
     }
     for (name, value) in generated.into_iter().flatten() {
         append_header(&mut output, name, value);
     }
     output.extend_from_slice(b"\r\n");
-    if !head && !no_body {
+    if let Some(body) = buffered {
         if chunked {
-            for chunk in response.body.chunks(RESPONSE_CHUNK_BYTES) {
+            for chunk in body.chunks(RESPONSE_CHUNK_BYTES) {
                 write!(output, "{:x}\r\n", chunk.len()).expect("write to Vec");
                 output.extend_from_slice(chunk);
                 output.extend_from_slice(b"\r\n");
             }
             output.extend_from_slice(b"0\r\n\r\n");
         } else {
-            output.extend_from_slice(&response.body);
+            output.extend_from_slice(body);
         }
     }
     debug_assert_eq!(output.len(), header_bytes + body_bytes);
@@ -281,6 +341,71 @@ mod tests {
     fn split_wire(output: &[u8]) -> (&[u8], &[u8]) {
         let end = output.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         output.split_at(end)
+    }
+
+    #[test]
+    fn stream_head_declares_large_lengths_without_allocating_the_body() {
+        for version in [Version::Http10, Version::Http11] {
+            for head in [false, true] {
+                let output =
+                    encode_stream_head(200, &[], Some(u64::MAX), version, head, false).unwrap();
+                assert_eq!(output.capacity(), output.len());
+                let (headers, body) = split_wire(&output);
+                let headers = std::str::from_utf8(headers).unwrap();
+                assert!(headers.contains("Content-Length: 18446744073709551615\r\n"));
+                assert!(!headers.contains("Transfer-Encoding"));
+                assert!(body.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn stream_head_frames_unknown_lengths_by_version() {
+        for head in [false, true] {
+            for version in [Version::Http10, Version::Http11] {
+                let output = encode_stream_head(200, &[], None, version, head, false).unwrap();
+                let (headers, body) = split_wire(&output);
+                let headers = std::str::from_utf8(headers).unwrap();
+                assert!(body.is_empty());
+                assert!(!headers.contains("Content-Length"));
+                assert_eq!(
+                    headers.contains("Transfer-Encoding: chunked\r\n"),
+                    version == Version::Http11
+                );
+                assert_eq!(
+                    headers.contains("Connection: close\r\n"),
+                    version == Version::Http10 && !head
+                );
+                assert_eq!(
+                    headers.contains("Connection: keep-alive\r\n"),
+                    version == Version::Http10 && head
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stream_head_suppresses_bodyless_framing_and_checks_user_fields() {
+        for version in [Version::Http10, Version::Http11] {
+            for status in [204, 205, 304] {
+                let output = encode_stream_head(status, &[], None, version, false, false).unwrap();
+                let headers = std::str::from_utf8(&output).unwrap();
+                assert!(!headers.contains("Transfer-Encoding"));
+                assert!(!headers.contains("Connection: close"));
+                assert_eq!(headers.contains("Content-Length"), status == 205);
+                assert_eq!(headers.contains("Content-Length: 0\r\n"), status == 205);
+            }
+            assert!(encode_stream_head(205, &[], Some(1), version, true, false).is_err());
+            assert!(encode_stream_head(100, &[], None, version, false, false).is_err());
+            for field in [
+                header("Content-Length", "1"),
+                header("Transfer-Encoding", "chunked"),
+                header("X", "value\r\nBad: 1"),
+                header("X", &"x".repeat(MAX_HEADER_BYTES)),
+            ] {
+                assert!(encode_stream_head(200, &[field], None, version, false, false).is_err());
+            }
+        }
     }
 
     #[test]

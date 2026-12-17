@@ -467,7 +467,7 @@ impl TimerService {
 
     fn with_origin_backend(origin: Instant, backend: TimerBackend) -> Self {
         let owner = NEXT_OWNER
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("timer service IDs exhausted");
         Self {
             inner: Arc::new(Inner {

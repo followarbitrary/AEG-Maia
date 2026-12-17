@@ -1,0 +1,367 @@
+//! Worker-private access to the generation's admission table. No locks are
+//! held across callbacks, I/O, or a return to the event loop.
+use super::table::{self, Owner, Table};
+use crate::HttpConfig;
+use aeg_maia::memory::{RegionSpec, SharedMemory};
+use std::collections::BTreeMap;
+use std::hash::RandomState;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Instant;
+
+const NAME: &str = "http::admission";
+
+pub(crate) fn region(config: &HttpConfig, workers: usize) -> Option<RegionSpec> {
+    (workers > 1 && !config.listen.is_empty()).then(|| RegionSpec {
+        name: "admission".into(),
+        bytes: table::size(config.max_connections, workers),
+    })
+}
+
+// Contention can delay a refund but must never increase available credit.
+// Coalesce to one pending refund per still charged connection.
+#[derive(Default)]
+struct Refund {
+    close: bool,
+    finish: bool,
+    shrink: Option<usize>,
+}
+
+pub(super) struct Shared {
+    memory: Arc<SharedMemory>,
+    hash: RandomState,
+    owner: Owner,
+    capacity: usize,
+    budget: usize,
+    clock: (Instant, u64),
+    reaped: Arc<BTreeMap<usize, u64>>,
+    refunds: BTreeMap<usize, Refund>,
+    failed: bool,
+}
+
+impl Shared {
+    pub(super) fn new(
+        memory: Arc<SharedMemory>,
+        config: &HttpConfig,
+        workers: usize,
+        hash: RandomState,
+        slot: usize,
+        incarnation: u64,
+    ) -> Result<Self, String> {
+        if !memory.region_specs().iter().any(|spec| {
+            spec.name == NAME && spec.bytes == table::size(config.max_connections, workers)
+        }) {
+            return Err("missing or invalid HTTP admission region".into());
+        }
+        let mut shared = Self {
+            memory,
+            hash,
+            owner: Owner {
+                slot,
+                incarnation,
+                offset: 0,
+            },
+            capacity: config.max_connections,
+            budget: config.max_buffer_bytes,
+            clock: crate::clock::origin(),
+            reaped: Arc::default(),
+            refunds: BTreeMap::new(),
+            failed: false,
+        };
+        // Warm the free lists before activation. A busy region here simply
+        // means another worker is initializing it or using it on a respawn.
+        shared.access(|_| ());
+        if shared.failed {
+            return Err("HTTP admission region unavailable".into());
+        }
+        Ok(shared)
+    }
+
+    pub(super) fn acquire(&mut self, ip: IpAddr, limit: usize) -> Option<usize> {
+        let mut owner = self.owner;
+        let result = self.access(|table| table.acquire(&mut owner, ip, limit))?;
+        self.owner = owner;
+        result
+    }
+
+    // A short bounded retry absorbs overlapping counter updates. If the
+    // owner is descheduled, new reservations fail closed. Releases stay
+    // charged and are applied before any new operation on this worker.
+    fn access<T>(&mut self, update: impl FnOnce(&mut Table<'_>) -> T) -> Option<T> {
+        for attempt in 1..=64 {
+            let mut guard = match self.memory.try_region(NAME) {
+                Ok(Some(guard)) => guard,
+                Ok(None) => {
+                    if attempt % 16 == 0 {
+                        // Give a preempted holder a chance on busy hosts.
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    self.failed = true;
+                    return None;
+                }
+            };
+            let died = guard.owner_died();
+            let result = guard.with_bytes(|bytes| {
+                let mut table = Table::open(bytes, self.capacity, &self.hash, died);
+                for _ in 0..128 {
+                    let Some((id, refund)) = self.refunds.pop_first() else {
+                        break;
+                    };
+                    if refund.close || refund.finish {
+                        table.release(id, refund.close);
+                    }
+                    if !refund.close {
+                        if let Some(bytes) = refund.shrink {
+                            table.retain(id, self.budget, bytes);
+                        }
+                    }
+                }
+                self.refunds.is_empty().then(|| update(&mut table))
+            });
+            if died && guard.make_consistent().is_err() {
+                self.failed = true;
+                return None;
+            }
+            return result;
+        }
+        None
+    }
+
+    pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
+        self.access(|table| table.admit_head(id, ip, limit))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn available(&mut self, id: usize) -> usize {
+        let budget = self.budget;
+        // Do not synthesize a zero limit for an idle keep-alive during
+        // contention. Growth must still be committed by retain() this turn.
+        self.access(|table| table.available(id, budget))
+            .unwrap_or(budget)
+    }
+
+    pub(super) fn release(&mut self, id: usize, close: bool) {
+        if self.access(|table| table.release(id, close)).is_none() {
+            let refund = self.refunds.entry(id).or_default();
+            refund.close |= close;
+            refund.finish = true;
+        }
+    }
+
+    pub(super) fn retain(&mut self, id: usize, old: usize, bytes: usize) -> bool {
+        let budget = self.budget;
+        match self.access(|table| table.retain(id, budget, bytes)) {
+            Some(result) => result,
+            None if bytes < old => {
+                self.refunds.entry(id).or_default().shrink = Some(bytes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn warning(&mut self, now: Instant, count: u64) -> Option<Option<u64>> {
+        let ms = self.clock.1 + now.saturating_duration_since(self.clock.0).as_millis() as u64;
+        self.access(|table| table.warning(ms, count))
+    }
+
+    pub(super) fn flush(&mut self, reaped: Arc<BTreeMap<usize, u64>>) -> Result<(), String> {
+        if !Arc::ptr_eq(&self.reaped, &reaped)
+            && (reaped.is_empty() || self.access(|table| table.reap(&reaped)) == Some(true))
+        {
+            self.reaped = reaped;
+        }
+        if !self.refunds.is_empty() {
+            self.access(|_| ());
+        }
+        if self.failed {
+            return Err("HTTP admission region unavailable".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_has_atomic = "64"))]
+mod tests {
+    use super::*;
+    use crate::admission::Admission;
+    use std::time::Duration;
+
+    fn workers() -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
+        let config = HttpConfig {
+            listen: vec!["127.0.0.1:8080".into()],
+            max_connections: 4,
+            max_connections_per_ip: 1,
+            max_buffer_bytes: 1024,
+            trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+            ..Default::default()
+        };
+        let mut spec = region(&config, 2).unwrap();
+        spec.name = NAME.into();
+        let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
+        let hash = RandomState::new();
+        let worker = |slot| {
+            Admission::shared(
+                memory.clone(),
+                &config,
+                2,
+                hash.clone(),
+                slot,
+                slot as u64 + 1,
+            )
+            .unwrap()
+        };
+        let (first, second) = (worker(10), worker(11));
+        (memory, config, first, second)
+    }
+
+    #[test]
+    fn simultaneous_admissions_cannot_oversubscribe_the_last_slots_or_bytes() {
+        const N: usize = 8;
+        let config = HttpConfig {
+            listen: vec!["127.0.0.1:8080".into()],
+            max_connections: 5,
+            max_connections_per_ip: 2,
+            max_buffer_bytes: 1024,
+            ..Default::default()
+        };
+        let mut spec = region(&config, N).unwrap();
+        spec.name = NAME.into();
+        let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
+        let hash = RandomState::new();
+        let workers: Vec<_> = (0..N)
+            .map(|i| {
+                Admission::shared(memory.clone(), &config, N, hash.clone(), i, i as u64 + 1)
+                    .unwrap()
+            })
+            .collect();
+        let start = std::sync::Barrier::new(N);
+        // Return every successful lease to the test thread. None is released
+        // until all contenders have tried to reserve the same remaining credit.
+        let race = |same_ip| {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = workers
+                    .iter()
+                    .enumerate()
+                    .map(|(i, worker)| {
+                        let peer = if same_ip { 1 } else { i + 1 };
+                        let addr = format!("192.0.2.{peer}:80").parse().unwrap();
+                        let (config, start) = (&config, &start);
+                        scope.spawn(move || {
+                            start.wait();
+                            let mut lease = worker.acquire(addr, config)?;
+                            let charged = lease.retain(512);
+                            Some((lease, charged))
+                        })
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .filter_map(|job| job.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        for same_ip in [true, false] {
+            let cap = if same_ip { 2 } else { 5 };
+            let mut leases = race(same_ip);
+            assert!(!leases.is_empty() && leases.len() <= cap);
+            assert!(leases.iter().filter(|(_, charged)| *charged).count() <= 2);
+
+            // A descheduled lock holder can cause early rejection. Once
+            // quiescent, every remaining slot and byte must be usable exactly once.
+            for i in 0..=cap {
+                let ip = if same_ip { 1 } else { 100 + i };
+                let peer = format!("192.0.2.{ip}:80").parse().unwrap();
+                if let Some(lease) = workers[0].acquire(peer, &config) {
+                    leases.push((lease, false));
+                }
+            }
+            assert_eq!(leases.len(), cap);
+            for (lease, charged) in &mut leases {
+                if !*charged {
+                    *charged = lease.retain(512);
+                }
+            }
+            assert_eq!(leases.iter().filter(|(_, charged)| *charged).count(), 2);
+        }
+    }
+
+    #[test]
+    fn shared_warnings_and_direct_and_proxied_ip_charges_span_workers() {
+        let (_memory, config, mut first, mut second) = workers();
+        let now = Instant::now();
+        assert_eq!(first.rejection_warning(now), Some(1));
+        assert_eq!(
+            second.rejection_warning(now + Duration::from_millis(100)),
+            None
+        );
+        assert_eq!(
+            first.rejection_warning(now + Duration::from_secs(2)),
+            Some(2)
+        );
+        let client = "192.0.2.1:1234".parse().unwrap();
+        let direct = first.acquire(client, &config).unwrap();
+        let mut proxy = second
+            .acquire("10.0.0.1:8080".parse().unwrap(), &config)
+            .unwrap();
+        let headers = [crate::Header {
+            name: "X-Forwarded-For".into(),
+            value: "::ffff:192.0.2.1".into(),
+        }];
+        assert_eq!(proxy.admit_head(&config, &headers), Err(503));
+        drop(direct);
+        proxy.admit_head(&config, &headers).unwrap();
+        assert!(first.acquire(client, &config).is_none());
+        proxy.finish_request();
+        assert!(first.acquire(client, &config).is_some());
+    }
+
+    #[test]
+    fn contended_shrinks_and_drops_return_credit_without_closing_a_survivor() {
+        let (memory, config, first, second) = workers();
+        let peer = "192.0.2.1:1".parse().unwrap();
+        let mut a = first.acquire(peer, &config).unwrap();
+        let mut b = first
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(a.retain(768));
+        assert!(b.retain(256));
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(b.retain(128));
+        drop(a);
+        assert!(second.acquire(peer, &config).is_none());
+        drop(guard);
+        first.flush(Arc::default()).unwrap();
+        let c = second.acquire(peer, &config).unwrap();
+        assert_eq!(c.buffer_limit(), 896);
+        drop(b);
+        assert_eq!(c.buffer_limit(), 1024);
+    }
+
+    #[test]
+    fn robust_owner_death_preserves_existing_leases_and_rechecks_stale_hints() {
+        let (memory, config, first, second) = workers();
+        let peer = "192.0.2.1:1".parse().unwrap();
+        let mut a = first.acquire(peer, &config).unwrap();
+        let mut b = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert_eq!(b.buffer_limit(), 1024);
+        assert!(a.retain(768));
+        std::thread::spawn(move || {
+            let guard = memory.try_region(NAME).unwrap().unwrap();
+            std::mem::forget(guard);
+        })
+        .join()
+        .unwrap();
+        assert!(!b.retain(257));
+        assert!(b.retain(256));
+        assert!(second.acquire(peer, &config).is_none());
+        drop(a);
+        assert_eq!(b.buffer_limit(), 1024);
+    }
+}

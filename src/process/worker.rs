@@ -23,47 +23,82 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct PeerTable {
-    entries: Mutex<BTreeMap<usize, PeerInfo>>,
+#[derive(Default)]
+struct PeerState {
+    entries: BTreeMap<usize, PeerInfo>,
+    reaped: Arc<BTreeMap<usize, u64>>,
+}
+
+impl PeerState {
+    fn has_exited(&self, slot: usize, incarnation: u64) -> bool {
+        self.reaped
+            .get(&slot)
+            .is_some_and(|&last| incarnation <= last)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PeerTable {
+    state: Mutex<PeerState>,
 }
 impl PeerTable {
-    fn new(snapshot: Vec<PeerInfo>) -> Self {
+    pub(super) fn new(
+        snapshot: impl IntoIterator<Item = PeerInfo>,
+        reaped: BTreeMap<usize, u64>,
+    ) -> Self {
         Self {
-            entries: Mutex::new(snapshot.into_iter().map(|info| (info.slot, info)).collect()),
+            state: Mutex::new(PeerState {
+                entries: snapshot.into_iter().map(|info| (info.slot, info)).collect(),
+                reaped: Arc::new(reaped),
+            }),
         }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, PeerState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn add(&self, own_slot: usize, info: PeerInfo) {
         if info.slot == own_slot {
             return;
         }
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if entries
+        let mut state = self.state();
+        if state.has_exited(info.slot, info.incarnation) {
+            return;
+        }
+        if state
+            .entries
             .get(&info.slot)
             .is_none_or(|old| old.incarnation < info.incarnation)
         {
-            entries.insert(info.slot, info);
+            state.entries.insert(info.slot, info);
         }
     }
 
     fn remove(&self, peer: PeerKey) {
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if entries
+        let mut state = self.state();
+        // A failed channel is omitted from a child's live snapshot even
+        // though waitpid (and hence this removal) may still be pending.
+        if state.has_exited(peer.slot, peer.incarnation) {
+            return;
+        }
+        Arc::make_mut(&mut state.reaped).insert(peer.slot, peer.incarnation);
+        if state
+            .entries
             .get(&peer.slot)
-            .is_some_and(|info| info.incarnation == peer.incarnation)
+            .is_some_and(|info| info.incarnation <= peer.incarnation)
         {
-            entries.remove(&peer.slot);
+            state.entries.remove(&peer.slot);
         }
     }
 }
 impl PeerDirectory for PeerTable {
     fn peers(&self) -> Vec<PeerInfo> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .values()
-            .cloned()
-            .collect()
+        self.state().entries.values().cloned().collect()
+    }
+
+    fn reaped(&self) -> Arc<BTreeMap<usize, u64>> {
+        self.state().reaped.clone()
     }
 }
 
@@ -118,7 +153,7 @@ pub(super) struct SharedMappings {
 
 pub(super) fn run(
     channel: &Channel,
-    inherited_peers: Vec<PeerInfo>,
+    inherited_peers: PeerTable,
     peer_inbox: PeerInbox,
     listeners: Vec<(ListenerBinding, TcpListener)>,
     mappings: SharedMappings,
@@ -137,7 +172,7 @@ pub(super) fn run(
             },
     } = receive_init(channel, &mut poller)?;
     config.validate()?;
-    let peers = Arc::new(PeerTable::new(inherited_peers));
+    let peers = Arc::new(inherited_peers);
     let peer_socket = Arc::new(
         peer_inbox.into_transport(
             PeerInfo {
@@ -165,6 +200,7 @@ pub(super) fn run(
     let ctx = WorkerContext {
         slot,
         generation,
+        incarnation,
         config: Arc::from(config),
         // Reuse the master-prepared snapshot; never register getters again after fork.
         variables: logger.variables().clone(),
@@ -412,14 +448,43 @@ mod tests {
     fn peer_snapshots_contain_only_sorted_identity_metadata() {
         let first = peer(1, 2, 3);
         let second = peer(4, 1, 2);
-        let peers = PeerTable::new(vec![second.clone(), first.clone()]);
+        let peers = PeerTable::new([second.clone(), first.clone()], BTreeMap::new());
         assert_eq!(peers.peers(), vec![first, second]);
-        assert!(PeerTable::new(Vec::new()).peers().is_empty());
+        assert!(PeerTable::default().peers().is_empty());
+    }
+
+    #[test]
+    fn removal_without_a_prior_add_prevents_stale_peer_resurrection() {
+        let peers = PeerTable::default();
+        let before = peers.reaped();
+        peers.remove(PeerKey {
+            slot: 2,
+            incarnation: 10,
+        });
+        let after = peers.reaped();
+        assert!(before.is_empty());
+        assert_eq!(*after, BTreeMap::from([(2, 10)]));
+        peers.remove(PeerKey {
+            slot: 2,
+            incarnation: 9,
+        });
+        peers.add(0, peer(2, 1, 10));
+        assert!(peers.peers().is_empty());
+        let replacement = peer(2, 1, 11);
+        peers.add(0, replacement.clone());
+        assert_eq!(peers.peers(), vec![replacement]);
+        assert!(Arc::ptr_eq(&after, &peers.reaped()));
+        peers.remove(PeerKey {
+            slot: 2,
+            incarnation: 11,
+        });
+        assert_eq!(*peers.reaped(), BTreeMap::from([(2, 11)]));
+        assert_eq!(after[&2], 10);
     }
 
     #[test]
     fn queued_peer_add_remove_and_respawn_converge_in_control_channel_order() {
-        let peers = PeerTable::new(Vec::new());
+        let peers = PeerTable::default();
         // An observer can be paused while the master queues an entire lifetime.
         // No descriptor lookup is needed: FIFO delivery removes the dead identity
         // before the same slot is populated by a replacement incarnation.
@@ -436,7 +501,7 @@ mod tests {
     #[test]
     fn peer_updates_ignore_self_duplicates_and_stale_incarnations() {
         let original = peer(2, 1, 10);
-        let peers = PeerTable::new(vec![original.clone()]);
+        let peers = PeerTable::new([original.clone()], BTreeMap::new());
         peers.add(0, peer(0, 2, 40));
         peers.add(0, peer(2, 9, 9));
         peers.add(0, peer(2, 9, 10));

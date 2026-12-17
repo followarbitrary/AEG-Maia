@@ -299,6 +299,8 @@ struct Master {
     listeners: BTreeMap<SocketAddr, TcpListener>,
     bindings: Arc<Vec<ListenerBinding>>,
     children: BTreeMap<usize, Child>,
+    // One entry per reused slot, independent of the number of worker exits.
+    reaped: BTreeMap<usize, u64>,
     restarts: BTreeMap<usize, Restart>,
     failures: BTreeMap<usize, VecDeque<Instant>>,
     active: Option<u64>,
@@ -352,6 +354,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         listeners: BTreeMap::new(),
         bindings,
         children: BTreeMap::new(),
+        reaped: BTreeMap::new(),
         restarts: BTreeMap::new(),
         failures: BTreeMap::new(),
         active: None,
@@ -511,6 +514,16 @@ impl Master {
         }
     }
 
+    // Child only. The inherited table is a point-in-time fork snapshot.
+    fn take_worker_peers(&mut self) -> worker::PeerTable {
+        let live = self
+            .children
+            .values()
+            .filter(|child| !child.channel_closed)
+            .map(|child| child.info.clone());
+        worker::PeerTable::new(live, std::mem::take(&mut self.reaped))
+    }
+
     fn spawn(
         &mut self,
         slot: usize,
@@ -526,12 +539,6 @@ impl Master {
         // A distinct mailbox, not a duplicate of any supervisor control endpoint.
         // The parent closes its copy immediately after fork; payloads bypass master.
         let peer_inbox = self.peer_namespace.bind(slot, incarnation)?;
-        let peers = self
-            .children
-            .values()
-            .filter(|other| !other.channel_closed)
-            .map(|other| other.info.clone())
-            .collect();
         let mut inherited_listeners = Vec::new();
         for binding in bindings.iter() {
             inherited_listeners.push((
@@ -581,6 +588,7 @@ impl Master {
             // Also contain unwinding during writer initialization or cleanup.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mappings = self.take_worker_mappings(generation);
+                let peers = self.take_worker_peers();
                 run_worker(&child, worker_logger, |logger| {
                     worker::run(
                         &child,
@@ -599,7 +607,6 @@ impl Master {
             }
         }
         drop(child);
-        drop(peers);
         drop(peer_inbox);
         drop(inherited_listeners);
         let info = PeerInfo {
@@ -964,6 +971,9 @@ impl Master {
                 continue;
             }
             let mut child = self.children.remove(&slot).unwrap();
+            // A replacement can be the only survivor; it cannot rely on
+            // seeing the RemovePeer frame sent to already-running workers.
+            self.reaped.insert(slot, child.info.incarnation);
             child.cancel_timers(&self.timers);
             let _ = self.poller.delete(child.channel.as_raw_fd());
             self.logger.report(
@@ -1520,6 +1530,7 @@ mod tests {
             listeners: BTreeMap::new(),
             bindings: Arc::new(Vec::new()),
             children: BTreeMap::new(),
+            reaped: BTreeMap::new(),
             restarts: BTreeMap::new(),
             failures: BTreeMap::new(),
             active: Some(1),
@@ -1851,6 +1862,36 @@ mod tests {
                 assert!(master.timers.is_empty());
             });
         }
+    }
+
+    #[test]
+    fn worker_snapshot_inherits_confirmed_exits_even_without_restarts() {
+        if isolated_test("worker_snapshot_inherits_confirmed_exits_even_without_restarts") {
+            return;
+        }
+        use crate::module::PeerDirectory;
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            Arc::make_mut(&mut master.config)
+                .process
+                .restart
+                .max_retries = 0;
+            let _peer = insert_test_child(master, 7);
+            let child = master.children.get_mut(&7).unwrap();
+            let info = child.info.clone();
+            child.channel_closed = true;
+            master.reap();
+            let before = master.take_worker_peers();
+            assert!(before.peers().is_empty());
+            assert!(before.reaped().is_empty());
+            unsafe {
+                libc::kill(info.pid, libc::SIGKILL);
+            }
+            wait_child_exit(master, 7);
+            master.reap();
+            assert!(master.restarts.is_empty());
+            let after = master.take_worker_peers();
+            assert_eq!(*after.reaped(), BTreeMap::from([(7, info.incarnation)]));
+        });
     }
 
     #[test]

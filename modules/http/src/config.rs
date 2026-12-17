@@ -49,8 +49,9 @@ pub struct HttpConfig {
     /// Zero closes each connection after its exchange.
     pub proxy_pool_max_idle: usize,
     pub proxy_pool_idle_timeout_ms: u64,
+    /// Concurrent TCP connections across HTTP listeners and workers of one generation.
     pub max_connections: usize,
-    /// Per-worker IP quota for direct connections and active requests via trusted
+    /// Generation-wide IP quota for direct connections and active requests via trusted
     /// proxies, counted together (zero disables the default quota).
     pub max_connections_per_ip: usize,
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
@@ -58,7 +59,7 @@ pub struct HttpConfig {
     pub max_connections_per_ip_overrides: BTreeMap<IpAddr, usize>,
     /// Only these TCP peers and proxy hops may supply X-Forwarded-For addresses.
     pub trusted_proxies: Vec<TrustedProxy>,
-    /// Aggregate capacity of retained HTTP buffers in each worker.
+    /// Aggregate capacity of retained HTTP buffers across one generation.
     pub max_buffer_bytes: usize,
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,
@@ -206,7 +207,7 @@ fn deserialize_ip_limits<'de, D: Deserializer<'de>>(
 }
 
 impl HttpConfig {
-    /// Resolve a per-client exception, falling back to the worker's default quota.
+    /// Resolve a per-client exception, falling back to the default IP quota.
     pub fn connection_limit_for(&self, ip: IpAddr) -> usize {
         self.max_connections_per_ip_overrides
             .get(&ip.to_canonical())

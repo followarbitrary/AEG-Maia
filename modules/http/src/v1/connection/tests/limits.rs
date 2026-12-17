@@ -187,7 +187,7 @@ fn drain_deadline_bounds_progress_on_a_blocked_response() {
 }
 
 #[test]
-fn worker_budget_charges_only_the_encoded_static_response_and_retained_input() {
+fn http_budget_charges_only_the_encoded_static_response_and_retained_input() {
     let now = Instant::now();
     let peer: SocketAddr = "192.0.2.10:9876".parse().unwrap();
     for chunked_response in [true, false] {
@@ -232,7 +232,7 @@ fn worker_budget_charges_only_the_encoded_static_response_and_retained_input() {
 }
 
 #[test]
-fn worker_budget_accounts_for_decoded_chunks_and_returns_credit_after_the_exchange() {
+fn http_budget_accounts_for_decoded_chunks_and_returns_credit_after_the_exchange() {
     let now = Instant::now();
     let config = HttpConfig {
         max_buffer_bytes: 64 * 1024,

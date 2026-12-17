@@ -1,0 +1,477 @@
+//! Fixed-size, pointer-free accounting in a generation region. Indices start at
+//! one (zero is null). Live records, the worker identities and the IP keys they
+//! reference are authoritative. All other indices can be rebuilt after a crash.
+use std::hash::{BuildHasher, RandomState};
+use std::net::IpAddr;
+use std::sync::atomic::{Ordering, fence};
+
+// Header: initialized byte, free lists, retained bytes, rejection counters.
+const HEADER: usize = 40;
+const FREE: usize = 4;
+const FREE_IP: usize = 8;
+const USED: usize = 16;
+const REJECTED: usize = 24;
+const WARNED: usize = 32;
+
+// Connection: committed byte, owner offset, charge, IP or free link,
+// and the two links in its worker's list.
+const CONNECTION: usize = 28;
+const OWNER: usize = 4;
+const CHARGE: usize = 8;
+const IP: usize = 16;
+const PREV: usize = 20;
+const FOLLOWING: usize = 24;
+
+// Worker slots span multiple generations and need not be dense. Reserve
+// one list head per configured worker, with its actual slot and incarnation.
+const WORKER: usize = 16;
+const HEAD: usize = 0;
+const SLOT: usize = 4;
+const INCARNATION: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct Owner {
+    pub(super) slot: usize,
+    pub(super) incarnation: u64,
+    pub(super) offset: usize,
+}
+
+// IP: IPv6 key (IPv4 mapped), reference count, hash chain or free link.
+const ADDRESS: usize = 24;
+const COUNT: usize = 16;
+const NEXT: usize = 20;
+const BUCKET: usize = 4;
+
+pub(super) fn size(capacity: usize, workers: usize) -> usize {
+    // HttpConfig restricts capacity to 1..=65536.
+    HEADER + capacity * (CONNECTION + ADDRESS + BUCKET) + workers * WORKER
+}
+
+pub(super) struct Table<'a> {
+    bytes: &'a mut [u8],
+    capacity: usize,
+    hash: &'a RandomState,
+}
+
+impl<'a> Table<'a> {
+    pub(super) fn open(
+        bytes: &'a mut [u8],
+        capacity: usize,
+        hash: &'a RandomState,
+        owner_died: bool,
+    ) -> Self {
+        let mut table = Self {
+            bytes,
+            capacity,
+            hash,
+        };
+        if owner_died || table.bytes[0] == 0 {
+            table.rebuild();
+        }
+        table
+    }
+
+    fn index(&self, at: usize) -> usize {
+        u32::from_ne_bytes(self.bytes[at..at + 4].try_into().unwrap()) as usize
+    }
+
+    fn set_index(&mut self, at: usize, value: usize) {
+        self.bytes[at..at + 4].copy_from_slice(&(value as u32).to_ne_bytes());
+    }
+
+    fn read(&self, at: usize) -> u64 {
+        u64::from_ne_bytes(self.bytes[at..at + 8].try_into().unwrap())
+    }
+
+    fn write(&mut self, at: usize, value: u64) {
+        self.bytes[at..at + 8].copy_from_slice(&value.to_ne_bytes());
+    }
+
+    fn connection(&self, id: usize) -> usize {
+        HEADER + (id - 1) * CONNECTION
+    }
+
+    fn address(&self, id: usize) -> usize {
+        HEADER + self.capacity * CONNECTION + (id - 1) * ADDRESS
+    }
+
+    fn bucket(&self, key: &[u8]) -> usize {
+        let bucket = self.hash.hash_one(key) as usize % self.capacity;
+        self.bucket_start() + bucket * BUCKET
+    }
+
+    // A writer may only edit its own lease or one confirmed dead by waitpid.
+    // Invalidate that record before touching it. If killed mid-change, it can
+    // be discarded. A single byte publishes the fully written record last.
+    fn begin(&mut self, entry: usize) {
+        self.bytes[0] = 0;
+        self.bytes[entry] = 0;
+        fence(Ordering::Release);
+    }
+
+    fn publish(&mut self, entry: usize) {
+        fence(Ordering::Release);
+        self.bytes[entry] = 1;
+        self.bytes[0] = 1;
+    }
+
+    fn rebuild(&mut self) {
+        self.bytes[0] = 0;
+        self.set_index(FREE, 0);
+        self.set_index(FREE_IP, 0);
+        let buckets = self.bucket_start();
+        let workers = self.workers();
+        self.bytes[buckets..workers.start].fill(0);
+        for owner in workers.step_by(WORKER) {
+            self.set_index(owner + HEAD, 0);
+        }
+        for id in 1..=self.capacity {
+            self.set_index(self.address(id) + COUNT, 0);
+        }
+        let mut used = 0;
+        for id in (1..=self.capacity).rev() {
+            let entry = self.connection(id);
+            if self.bytes[entry] == 0 {
+                self.set_index(entry + IP, self.index(FREE));
+                self.set_index(FREE, id);
+                continue;
+            }
+            self.link(id, self.index(entry + OWNER));
+            used += self.read(entry + CHARGE);
+            let ip = self.index(entry + IP);
+            if ip != 0 {
+                let count = self.address(ip) + COUNT;
+                self.set_index(count, self.index(count) + 1);
+            }
+        }
+        self.write(USED, used);
+        for id in (1..=self.capacity).rev() {
+            let node = self.address(id);
+            let head = if self.index(node + COUNT) == 0 {
+                FREE_IP
+            } else {
+                self.bucket(&self.bytes[node..node + 16])
+            };
+            self.set_index(node + NEXT, self.index(head));
+            self.set_index(head, id);
+        }
+        fence(Ordering::Release);
+        self.bytes[0] = 1;
+    }
+
+    fn bucket_start(&self) -> usize {
+        HEADER + self.capacity * (CONNECTION + ADDRESS)
+    }
+
+    fn workers(&self) -> std::ops::Range<usize> {
+        self.bucket_start() + self.capacity * BUCKET..self.bytes.len()
+    }
+
+    fn owner(&mut self, worker: &mut Owner) -> Option<usize> {
+        let mut at = worker.offset;
+        if at == 0
+            || self.index(at + SLOT) != worker.slot
+            || self.read(at + INCARNATION) != worker.incarnation
+        {
+            // Only an empty list can be reused. The cached offset stays
+            // valid while this worker owns even one committed connection.
+            at = self
+                .workers()
+                .step_by(WORKER)
+                .find(|&i| self.index(i + HEAD) == 0)?;
+            self.set_index(at + SLOT, worker.slot);
+            self.write(at + INCARNATION, worker.incarnation);
+            worker.offset = at;
+        }
+        Some(at)
+    }
+
+    fn link(&mut self, id: usize, owner: usize) {
+        let entry = self.connection(id);
+        let next = self.index(owner + HEAD);
+        self.set_index(entry + PREV, 0);
+        self.set_index(entry + FOLLOWING, next);
+        if next != 0 {
+            self.set_index(self.connection(next) + PREV, id);
+        }
+        self.set_index(owner + HEAD, id);
+    }
+
+    fn unlink(&mut self, entry: usize) {
+        let prev = self.index(entry + PREV);
+        let next = self.index(entry + FOLLOWING);
+        if prev == 0 {
+            self.set_index(self.index(entry + OWNER) + HEAD, next);
+        } else {
+            self.set_index(self.connection(prev) + FOLLOWING, next);
+        }
+        if next != 0 {
+            self.set_index(self.connection(next) + PREV, prev);
+        }
+    }
+
+    // There is at most one IP per connection. A new distinct IP always
+    // fits when an unassigned connection is admitted, even at full capacity.
+    fn reserve_ip(&mut self, ip: IpAddr, limit: usize) -> Option<usize> {
+        if limit == 0 || limit >= self.capacity {
+            return Some(0);
+        }
+        let key = match ip {
+            IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+            IpAddr::V6(ip) => ip.octets(),
+        };
+        let bucket = self.bucket(&key);
+        let mut id = self.index(bucket);
+        while id != 0 {
+            let node = self.address(id);
+            if self.bytes[node..node + 16] == key {
+                let count = self.index(node + COUNT);
+                if count >= limit {
+                    return None;
+                }
+                self.set_index(node + COUNT, count + 1);
+                return Some(id);
+            }
+            id = self.index(node + NEXT);
+        }
+        let id = self.index(FREE_IP);
+        let node = self.address(id);
+        self.set_index(FREE_IP, self.index(node + NEXT));
+        self.bytes[node..node + 16].copy_from_slice(&key);
+        self.set_index(node + COUNT, 1);
+        self.set_index(node + NEXT, self.index(bucket));
+        self.set_index(bucket, id);
+        Some(id)
+    }
+
+    fn release_ip(&mut self, entry: usize) {
+        let id = self.index(entry + IP);
+        if id == 0 {
+            return;
+        }
+        let node = self.address(id);
+        let count = self.index(node + COUNT) - 1;
+        self.set_index(node + COUNT, count);
+        if count == 0 {
+            let mut link = self.bucket(&self.bytes[node..node + 16]);
+            while self.index(link) != id {
+                link = self.address(self.index(link)) + NEXT;
+            }
+            self.set_index(link, self.index(node + NEXT));
+            self.set_index(node + NEXT, self.index(FREE_IP));
+            self.set_index(FREE_IP, id);
+        }
+        self.set_index(entry + IP, 0);
+    }
+
+    pub(super) fn acquire(
+        &mut self,
+        worker: &mut Owner,
+        ip: IpAddr,
+        limit: usize,
+    ) -> Option<usize> {
+        let id = self.index(FREE);
+        if id == 0 {
+            return None;
+        }
+        let owner = self.owner(worker)?;
+        let ip = self.reserve_ip(ip, limit)?;
+        let entry = self.connection(id);
+        self.begin(entry);
+        self.set_index(FREE, self.index(entry + IP));
+        self.set_index(entry + OWNER, owner);
+        self.link(id, owner);
+        self.write(entry + CHARGE, 0);
+        self.set_index(entry + IP, ip);
+        self.publish(entry);
+        Some(id)
+    }
+
+    pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
+        let entry = self.connection(id);
+        debug_assert_eq!(self.index(entry + IP), 0);
+        let Some(ip) = self.reserve_ip(ip, limit) else {
+            return false;
+        };
+        self.begin(entry);
+        self.set_index(entry + IP, ip);
+        self.publish(entry);
+        true
+    }
+
+    pub(super) fn release(&mut self, id: usize, close: bool) {
+        let entry = self.connection(id);
+        self.begin(entry);
+        self.release_ip(entry);
+        if close {
+            self.unlink(entry);
+            self.write(USED, self.read(USED) - self.read(entry + CHARGE));
+            self.set_index(entry + IP, self.index(FREE));
+            self.set_index(FREE, id);
+            fence(Ordering::Release);
+            self.bytes[0] = 1;
+        } else {
+            self.publish(entry);
+        }
+    }
+
+    /// Bound recovery work per lock acquisition even if a single worker
+    /// held all connections. Other observers see the updated lists.
+    pub(super) fn reap(&mut self, deaths: &std::collections::BTreeMap<usize, u64>) -> bool {
+        let mut left = 128;
+        for owner in self.workers().step_by(WORKER) {
+            if self.index(owner + HEAD) == 0
+                || deaths
+                    .get(&self.index(owner + SLOT))
+                    .is_none_or(|&last| self.read(owner + INCARNATION) > last)
+            {
+                continue;
+            }
+            while self.index(owner + HEAD) != 0 {
+                if left == 0 {
+                    return false;
+                }
+                self.release(self.index(owner + HEAD), true);
+                left -= 1;
+            }
+        }
+        true
+    }
+
+    pub(super) fn available(&self, id: usize, budget: usize) -> usize {
+        budget - self.read(USED) as usize + self.read(self.connection(id) + CHARGE) as usize
+    }
+
+    pub(super) fn retain(&mut self, id: usize, budget: usize, bytes: usize) -> bool {
+        let Some(left) = self.available(id, budget).checked_sub(bytes) else {
+            return false;
+        };
+        let entry = self.connection(id);
+        self.begin(entry);
+        self.write(entry + CHARGE, bytes as u64);
+        self.write(USED, (budget - left) as u64);
+        self.publish(entry);
+        true
+    }
+
+    pub(super) fn warning(&mut self, now_ms: u64, count: u64) -> Option<u64> {
+        let total = self.read(REJECTED).saturating_add(count);
+        let last = self.read(WARNED);
+        if last != 0 && now_ms.saturating_sub(last) < 1000 {
+            self.write(REJECTED, total);
+            return None;
+        }
+        self.write(WARNED, now_ms);
+        self.write(REJECTED, 0);
+        Some(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn interrupted_reuse_of_an_empty_owner_list_cannot_reclaim_a_live_slot() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(3, 2)];
+        let mut first = Owner {
+            slot: 16,
+            incarnation: 17,
+            offset: 0,
+        };
+        let ip = "192.0.2.80".parse().unwrap();
+        let mut table = Table::open(&mut storage, 3, &hash, false);
+        let id = table.acquire(&mut first, ip, 1).unwrap();
+        table.release(id, true);
+        // The writer died after replacing the slot but before the incarnation.
+        table.set_index(first.offset + SLOT, 42);
+        let mut table = Table::open(&mut storage, 3, &hash, true);
+        table.acquire(&mut first, ip, 1).unwrap();
+        assert!(table.reap(&BTreeMap::from([(42, 18)])));
+        assert!(table.acquire(&mut first, ip, 1).is_none());
+    }
+
+    #[test]
+    fn rebuild_restores_counts_and_lists_after_an_interrupted_charge() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(4, 2)];
+        let mut first = Owner {
+            slot: 72,
+            incarnation: 92,
+            offset: 0,
+        };
+        let mut other = Owner {
+            slot: 75,
+            incarnation: 93,
+            offset: 0,
+        };
+        let ip = "192.0.2.80".parse().unwrap();
+        let mut table = Table::open(&mut storage, 4, &hash, false);
+        let good = table.acquire(&mut first, ip, 2).unwrap();
+        let interrupted = table.acquire(&mut other, ip, 2).unwrap();
+        assert!(table.retain(good, 1024, 100));
+        assert!(table.retain(interrupted, 1024, 300));
+        let entry = table.connection(interrupted);
+        table.begin(entry);
+        table.write(entry + CHARGE, u64::MAX);
+        table.write(USED, u64::MAX);
+        table.set_index(FREE, u32::MAX as usize);
+        let mut table = Table::open(&mut storage, 4, &hash, true);
+        let next = table.acquire(&mut first, ip, 2).unwrap();
+        assert_eq!(table.available(next, 1024), 924);
+        assert!(table.acquire(&mut first, ip, 2).is_none());
+        table.release(good, true);
+        assert_eq!(table.available(next, 1024), 1024);
+        table.release(next, true);
+        for _ in 0..4 {
+            table.acquire(&mut first, ip, 0).unwrap();
+        }
+        assert!(table.acquire(&mut first, ip, 0).is_none());
+    }
+
+    #[test]
+    fn reap_runs_in_bounded_batches_and_preserves_survivors_and_new_incarnations() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(512, 2)];
+        let mut table = Table::open(&mut storage, 512, &hash, false);
+        let mut alive = Owner {
+            slot: 41,
+            incarnation: 2,
+            offset: 0,
+        };
+        let mut doomed = Owner {
+            slot: 57,
+            incarnation: 3,
+            offset: 0,
+        };
+        let mut replacement = Owner {
+            slot: 57,
+            incarnation: 4,
+            offset: 0,
+        };
+        let ip = "192.0.2.1".parse().unwrap();
+        let survivor = table.acquire(&mut alive, ip, 301).unwrap();
+        assert!(table.retain(survivor, 500, 100));
+        for _ in 0..300 {
+            let id = table.acquire(&mut doomed, ip, 301).unwrap();
+            assert!(table.retain(id, 500, 1));
+        }
+        assert!(table.acquire(&mut alive, ip, 301).is_none());
+        let dead = BTreeMap::from([(57, 3)]);
+        assert!(!table.reap(&dead));
+        assert_eq!(table.available(survivor, 500), 328);
+        assert!(!table.reap(&dead));
+        assert!(table.reap(&dead));
+        assert_eq!(table.available(survivor, 500), 500);
+        let fresh = table.acquire(&mut replacement, ip, 301).unwrap();
+        assert!(table.retain(fresh, 500, 400));
+        table.reap(&dead);
+        assert_eq!(table.available(survivor, 500), 100);
+        for _ in 0..299 {
+            table.acquire(&mut alive, ip, 301).unwrap();
+        }
+        assert!(table.acquire(&mut replacement, ip, 301).is_none());
+    }
+}

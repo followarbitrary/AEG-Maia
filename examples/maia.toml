@@ -78,8 +78,9 @@ shared_bytes = 1048576
 # Only the bytes needed by the generation plan and its locks are allocated.
 # An empty plan allocates nothing. Zero rejects any nonempty plan.
 # The limit and layout may change on reload. Replacement workers in the
-# same generation inherit its mapping. The optional upstream group below
-# uses it to coordinate scheduling and probes when workers > 1.
+# same generation inherit its mapping. With HTTP listeners and workers > 1,
+# admission uses 40 + 56 * max_connections + 16 * workers bytes, plus locks
+# and alignment. Allow extra space for upstream scheduling and health checks.
 # generation_shared_bytes = 1048576
 
 # ============================================================================
@@ -148,10 +149,11 @@ tcp_nodelay = true
 # an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.
 # [] denies all hosts; '*' is the sole wildcard. Invalid Host returns 400; denied Host 403.
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
-# Per-worker concurrent connections: 1..65536; default 1024.
+# HTTP limits cover all listeners and workers of one generation.
+# Concurrent TCP connections range from 1 to 65536 (default 1024).
 max_connections = 1024
-# Shared per-IP quota per worker across all HTTP listeners. Direct peers count
-# TCP connections. Trusted proxies count active requests through response flush.
+# The per-IP quota combines direct TCP connections and active requests
+# from trusted proxies through response flush, across all workers.
 # 0 disables the default quota.
 max_connections_per_ip = 64
 # Only list controlled inbound proxies that overwrite X-Forwarded-For or append
@@ -167,7 +169,7 @@ proxy_pool_max_idle = 32
 # Upstream idle timeout in milliseconds, 1..86400000 (default 30000).
 # Client keep-alive settings are independent of the upstream pool.
 proxy_pool_idle_timeout_ms = 30000
-# Total retained HTTP input, parser and output buffers per worker, in bytes.
+# Total retained HTTP input, parser and output buffers per generation, in bytes.
 # Excludes TLS, socket buffers, temporary allocations and other process memory.
 max_buffer_bytes = 67108864
 # Request-line + headers byte limit: 128..65536; default 16384; at most 64 header fields.

@@ -172,7 +172,7 @@ pub trait Exchange: Send {
         None
     }
 
-    /// Heap buffer capacity to charge against the worker's HTTP budget.
+    /// Heap buffer capacity to charge against the shared HTTP buffer budget.
     fn buffered_bytes(&self) -> usize;
 }
 

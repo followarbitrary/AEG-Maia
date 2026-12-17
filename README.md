@@ -255,9 +255,10 @@ body = "matched a numeric item\n"
 - 请求行前允许完整 CRLF 空行，仍计入头部字节限制。HTTP(S) absolute-form 使用目标 URI 的主机和端口执行白名单检查、路由和日志记录，HTTP/1.1 仍要求一个合法的 Host 头。`Request.uri` 保留路径和查询，空路径补为 `/`。仅 `OPTIONS` 可使用 `*` 目标，内置路由器返回 204，并在方法集合不超过 8 KiB 时附上 `Allow`。
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
 - `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。该配置只影响缓冲响应。流式响应根据是否提供长度选择传输编码。
-- max_connections为每worker限制，默认1024；max_header_bytes默认16384、最多64头；max_body_bytes默认65536；idle_timeout_ms默认15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
-- 每个 worker 对所有 HTTP 监听统一计数。`max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。每个 worker 每秒最多写一条接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
-- `max_buffer_bytes` 默认 67108864（64 MiB），限制每个 worker 跨轮保留的 HTTP 输入、解析器和输出缓冲容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
+- **同一代所有 worker 和 HTTP 监听共用限额**。默认 `max_connections = 1024`，即使配置 4 个 worker，合计也只接纳 1024 条 TCP 连接。每个 worker 可按需使用空闲名额。升级时若曾按 worker 数拆分配置，请按整代目标重新设置总连接数、单 IP 限额和缓冲预算。成功 reload 时，新代独立计数，旧代按原限额排空，两代同时存活期间的总占用可能超过单代上限。
+- `max_header_bytes` 默认 16384，最多 64 个头字段。`max_body_bytes` 默认 65536，`idle_timeout_ms` 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
+- `max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。同一代每秒最多写一条接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
+- `max_buffer_bytes` 默认 67108864（64 MiB），限制整代跨轮保留的 HTTP 输入、解析器和输出缓冲总容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。未收完整的请求超时或速率过低时返回 408 并关闭，未开始请求的空闲连接到期直接关闭。
 - 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。发送超时或速率过低时直接关闭连接。部署时请根据响应大小和客户端网络条件调整。
 - HTTP 每轮最多处理 64 个就绪连接，每个连接最多 4 个请求、32 KiB I/O。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
@@ -519,9 +520,9 @@ max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 
 来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按 TCP 对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400 并关闭连接。
 
-每个 worker 对同一 IP 的直连 TCP 连接和可信代理转发的在途请求合并计数。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括流水请求和未携带 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限时返回 503 并关闭连接。响应发送完成（包括 TLS 刷写）或连接中断后释放名额。空闲的代理连接不占用客户端名额，仍受 `max_connections`、缓冲预算和超时约束。
+同一代所有 worker 合并计算同一 IP 的直连 TCP 连接和可信代理转发的在途请求。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括流水请求和未携带 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限时返回 503 并关闭连接。响应发送完成（包括 TLS 刷写）或连接中断后释放名额。空闲的代理连接不占用客户端名额，仍受 `max_connections`、缓冲预算和超时约束。
 
-在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在每个 worker 上同时保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高 worker 总连接上限。
+在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在同一代所有 worker 上合计保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高整代总连接上限。
 
 ## 日志系统
 
@@ -679,7 +680,7 @@ master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外
 
 InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。v1 到 v3 控制帧及旧 JSON 帧都会被拒绝。
 
-worker的初始peer目录由fork继承的`Vec<PeerInfo>`身份快照建立，不复制或持有其他worker的master端控制fd；已运行worker通过不带FD的AddPeer/RemovePeer更新目录。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
+worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。`WorkerContext::incarnation` 标识本次启动，`PeerDirectory::reaped()` 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
 PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v4，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
@@ -717,6 +718,8 @@ generation_shared_bytes = 1048576
 - `generation_shared_bytes` 是**每一代单独的上限**，默认 1 MiB，可设为 0 到 `isize::MAX`。它独立于 `shared_bytes`。master 只按该代实际布局分配，锁、对齐等开销计入上限。没有模块声明按代区域时不分配，worker 得到 `None`。
 - 设为 0 时只允许空计划。Linux 的 `check`、启动和 reload 都会检查容量。计划超限时拒绝配置，reload 失败会保留原有活跃代。
 - 同代补拉进程继承现有状态。reload 时可变更上限、区域名称、大小和顺序。新代使用新映射，排空中的各代保留自己的映射，估算内存时要计入同时存活的各代。
+- 配置 HTTP 监听且有多个 worker 时，`http::admission` 区域占用 `40 + 56 × max_connections + 16 × workers` 字节，另计锁和对齐。默认 2 个 worker、1024 条连接需要 57,416 字节。若将连接上限调到 65,536，可先把 `generation_shared_bytes` 调到 4 MiB（4194304），再按上游组等其他区域用量增加。单 worker 直接在进程内计数，无监听时不申请该区域。
+- 共享表记录连接归属、IP 引用计数、跨轮缓冲占用和拒绝告警计数。连接、缓冲内容和 TLS 会话仍保留在各自 worker。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，关闭自动重启时也能回收。锁竞争时只做有限次重试，仍无法登记的新占用会被拒绝，待归还的额度留到后续轮次处理。
 - 配置 HTTP 监听且有多个 worker 时，HTTP 为每个用到的多节点组或显式启用健康管理的单节点组申请一个区域。多条路由引用同一个[命名上游组](#命名上游组)只申请一次，内联代理按路由分别申请。未被引用的组、未启用健康管理的单节点和单 worker 部署无需为这些状态分配按代区域。
 
 ### 共享区访问与恢复

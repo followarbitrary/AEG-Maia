@@ -366,7 +366,7 @@ impl State {
         }
         if required > self.input.capacity() {
             // Double on demand, without reserving an entire advertised body or
-            // letting geometric growth exceed the worker or message budget.
+            // letting geometric growth exceed the HTTP or message budget.
             let target = self
                 .input
                 .capacity()

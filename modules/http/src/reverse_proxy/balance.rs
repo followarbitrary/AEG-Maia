@@ -169,7 +169,7 @@ impl Group {
             policy: health.cloned().unwrap_or_default(),
             states,
             shared: OnceLock::new(),
-            clock: shared::clock_origin(),
+            clock: crate::clock::origin(),
         })
     }
 

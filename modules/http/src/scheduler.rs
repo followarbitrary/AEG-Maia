@@ -108,6 +108,7 @@ impl Scheduler {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }

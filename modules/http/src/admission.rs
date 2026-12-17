@@ -1,6 +1,13 @@
-//! Worker-local limits shared by plaintext and TLS listeners.
+//! One set of limits across all HTTP listeners and workers of a generation.
+mod shared;
+mod table;
+
 use crate::{Header, HttpConfig};
-use std::collections::HashMap;
+use aeg_maia::memory::SharedMemory;
+use shared::Shared;
+pub(crate) use shared::region;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::RandomState;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,12 +18,30 @@ pub(crate) struct Admission {
     rejected: u64,
 }
 
-struct Usage {
+enum Usage {
+    Local(Local),
+    Shared(Shared),
+}
+
+struct Local {
+    connections: usize,
     by_ip: HashMap<IpAddr, usize>,
     remaining: usize,
 }
 
-impl Usage {
+impl Local {
+    fn reserve_ip(&mut self, ip: IpAddr, limit: usize) -> bool {
+        if limit == 0 {
+            return true;
+        }
+        let count = self.by_ip.entry(ip).or_default();
+        if *count >= limit {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
     fn release_ip(&mut self, ip: IpAddr) {
         if let Some(count) = self.by_ip.get_mut(&ip) {
             *count -= 1;
@@ -31,6 +56,8 @@ impl Usage {
 /// Every exit path (failed registration, timeout, drain, peer reset) releases it.
 pub(crate) struct Lease {
     usage: Arc<Mutex<Usage>>,
+    // One-based shared record index. Zero denotes a local lease.
+    id: usize,
     pub(crate) peer_addr: SocketAddr,
     trusted_proxy: bool,
     // Held for the TCP connection on direct peers, or a single HTTP exchange on proxies.
@@ -42,38 +69,79 @@ pub(crate) struct Lease {
 
 impl Admission {
     pub(crate) fn new(buffer_bytes: usize) -> Self {
+        Self::with_usage(Usage::Local(Local {
+            connections: 0,
+            by_ip: HashMap::new(),
+            remaining: buffer_bytes,
+        }))
+    }
+
+    pub(crate) fn shared(
+        memory: Arc<SharedMemory>,
+        config: &HttpConfig,
+        workers: usize,
+        hash: RandomState,
+        slot: usize,
+        incarnation: u64,
+    ) -> Result<Self, String> {
+        let shared = Shared::new(memory, config, workers, hash, slot, incarnation)?;
+        Ok(Self::with_usage(Usage::Shared(shared)))
+    }
+
+    fn with_usage(usage: Usage) -> Self {
         Self {
-            usage: Arc::new(Mutex::new(Usage {
-                by_ip: HashMap::new(),
-                remaining: buffer_bytes,
-            })),
+            usage: Arc::new(Mutex::new(usage)),
             last_warning: None,
             rejected: 0,
         }
     }
 
+    pub(crate) fn flush(&self, reaped: Arc<BTreeMap<usize, u64>>) -> Result<(), String> {
+        if let Usage::Shared(shared) = &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            shared.flush(reaped)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn acquire(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
         let ip = peer_addr.ip().to_canonical();
-        let mut lease = Lease {
+        // Pooled proxies reserve TCP capacity here and IP capacity at each head.
+        let trusted_proxy = config.is_trusted_proxy(ip);
+        let limit = if trusted_proxy {
+            0
+        } else {
+            config.connection_limit_for(ip)
+        };
+        let id = match &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            Usage::Local(local) => {
+                if local.connections >= config.max_connections || !local.reserve_ip(ip, limit) {
+                    return None;
+                }
+                local.connections += 1;
+                0
+            }
+            Usage::Shared(shared) => shared.acquire(ip, limit)?,
+        };
+        Some(Lease {
             usage: self.usage.clone(),
             peer_addr,
-            trusted_proxy: config.is_trusted_proxy(ip),
-            counted_ip: None,
+            id,
+            trusted_proxy,
+            counted_ip: (limit != 0).then_some(ip),
             request_ip: None,
             charged: 0,
-        };
-        // A trusted proxy can pool connections for many clients. The worker's
-        // global connection and buffer limits still apply before the first head.
-        if !lease.trusted_proxy && !lease.reserve_ip(ip, config) {
-            return None;
-        }
-        Some(lease)
+        })
     }
 
     /// The first rejection is visible immediately. Subsequent warnings aggregate
     /// all intervening rejections without formatting a message on the hot path.
     pub(crate) fn rejection_warning(&mut self, now: Instant) -> Option<u64> {
         self.rejected = self.rejected.saturating_add(1);
+        if let Usage::Shared(shared) = &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            let warning = shared.warning(now, self.rejected)?;
+            self.rejected = 0;
+            return warning;
+        }
         if self
             .last_warning
             .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
@@ -89,14 +157,15 @@ impl Lease {
     fn reserve_ip(&mut self, ip: IpAddr, config: &HttpConfig) -> bool {
         debug_assert!(self.counted_ip.is_none());
         let limit = config.connection_limit_for(ip);
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        let count = usage.by_ip.entry(ip).or_default();
-        if limit != 0 && *count >= limit {
-            return false;
+        if limit == 0 {
+            return true;
         }
-        *count += 1;
-        self.counted_ip = Some(ip);
-        true
+        let admitted = match &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            Usage::Local(local) => local.reserve_ip(ip, limit),
+            Usage::Shared(shared) => shared.admit_head(self.id, ip, limit),
+        };
+        self.counted_ip = admitted.then_some(ip);
+        admitted
     }
 
     /// Run exactly once per validated head, before accepting any body data.
@@ -127,8 +196,10 @@ impl Lease {
         }
         self.request_ip = None;
         if let Some(ip) = self.counted_ip.take() {
-            let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-            usage.release_ip(ip);
+            match &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+                Usage::Local(local) => local.release_ip(ip),
+                Usage::Shared(shared) => shared.release(self.id, false),
+            }
         }
     }
 
@@ -139,25 +210,32 @@ impl Lease {
             .unwrap_or_else(|| self.peer_addr.ip().to_canonical())
     }
 
-    /// The worker drives one connection at a time under the module state lock.
-    /// Reconcile actual retained capacities once per turn instead of per read.
+    /// A per-turn hint. Recheck the actual capacity atomically in retain()
+    /// before keeping any buffers across turns, even if another worker grew.
     pub(crate) fn buffer_limit(&self) -> usize {
-        self.usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remaining
-            + self.charged
+        match &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            Usage::Local(local) => local.remaining + self.charged,
+            Usage::Shared(shared) => shared.available(self.id),
+        }
     }
 
     pub(crate) fn retain(&mut self, bytes: usize) -> bool {
         if self.charged == bytes {
             return true;
         }
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(remaining) = (usage.remaining + self.charged).checked_sub(bytes) else {
-            return false;
-        };
-        usage.remaining = remaining;
+        match &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            Usage::Local(local) => {
+                let Some(remaining) = (local.remaining + self.charged).checked_sub(bytes) else {
+                    return false;
+                };
+                local.remaining = remaining;
+            }
+            Usage::Shared(shared) => {
+                if !shared.retain(self.id, self.charged, bytes) {
+                    return false;
+                }
+            }
+        }
         self.charged = bytes;
         true
     }
@@ -165,10 +243,15 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
-        usage.remaining += self.charged;
-        if let Some(ip) = self.counted_ip {
-            usage.release_ip(ip);
+        match &mut *self.usage.lock().unwrap_or_else(|e| e.into_inner()) {
+            Usage::Local(local) => {
+                local.remaining += self.charged;
+                local.connections -= 1;
+                if let Some(ip) = self.counted_ip {
+                    local.release_ip(ip);
+                }
+            }
+            Usage::Shared(shared) => shared.release(self.id, true),
         }
     }
 }
@@ -215,7 +298,9 @@ mod tests {
         assert_eq!(other.buffer_limit(), 1024);
         assert!(admission.acquire(a, &config).is_some());
         drop(other);
-        assert!(admission.usage.lock().unwrap().by_ip.is_empty());
+        assert!(
+            matches!(&*admission.usage.lock().unwrap(), Usage::Local(local) if local.by_ip.is_empty() && local.connections == 0)
+        );
     }
 
     #[test]

@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "http_runtime/shared_limits.rs"]
+mod shared_limits;
 #[path = "http_runtime/shared_upstreams.rs"]
 mod shared_upstreams;
 #[path = "http_runtime/upstreams.rs"]
@@ -491,6 +493,99 @@ impl Client {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
     }
+}
+
+fn two_workers(text: &str) -> String {
+    text.replace("workers = 1", "workers = 2")
+        .replace("LOG|{generation}", "LOG|{slot}|{pid}|{generation}")
+}
+
+fn wait_for_admission(runtime: &Runtime, description: &str) -> Client {
+    poll(description, || {
+        let mut client = runtime.connect();
+        let stream = client.0.get_ref();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        match stream.peek(&mut [0]) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                Some(client)
+            }
+            _ => {
+                assert_eq!(client.response(false).status, 503);
+                None
+            }
+        }
+    })
+}
+
+fn local_request(runtime: &Runtime) -> (Client, String) {
+    // A local response identifies the accepted socket without advancing the
+    // upstream scheduler. Keep the same socket for subsequent proxy requests.
+    let mut client = runtime.connect();
+    client.send("GET /health HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    let response = client.response(false);
+    assert_eq!(response.body, b"ok\n");
+    (client, format!("|id={}|", response.header("x-request-id")))
+}
+
+fn worker_id(runtime: &mut Runtime, id: &str) -> (usize, i32) {
+    let logs = runtime.wait_log(id);
+    let line = logs.lines().find(|line| line.contains(id)).unwrap();
+    let mut fields = line.split('|').skip(1);
+    let slot = fields.next().unwrap().parse().unwrap();
+    let pid = fields.next().unwrap().parse().unwrap();
+    (slot, pid)
+}
+
+fn signal_worker(runtime: &Runtime, pid: i32, signal: i32) {
+    assert!(pid > 1 && pid != runtime.master.group);
+    // SAFETY: only signal a known worker of this test's dedicated child group.
+    unsafe {
+        assert_eq!(libc::getpgid(pid), runtime.master.group);
+        assert_eq!(libc::kill(pid, signal), 0);
+    }
+}
+
+fn worker_clients(runtime: &mut Runtime) -> [Client; 2] {
+    let (first, id) = local_request(runtime);
+    let (slot, pid) = worker_id(runtime, &id);
+    // No other connection is arriving. The completed request and its access
+    // log are both outside the accept mutex. Resume before testing the group.
+    signal_worker(runtime, pid, libc::SIGSTOP);
+    poll("worker stopped", || {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status
+            .lines()
+            .any(|line| line.starts_with("State:\tT"))
+            .then_some(())
+    });
+    let (second, id) = local_request(runtime);
+    signal_worker(runtime, pid, libc::SIGCONT);
+    let (other_slot, other_pid) = worker_id(runtime, &id);
+    assert_ne!(slot, other_slot);
+    assert_ne!(pid, other_pid);
+    [first, second]
+}
+
+fn replace_worker(runtime: &mut Runtime, slot: usize, pid: i32) {
+    signal_worker(runtime, pid, libc::SIGKILL);
+    runtime.wait_log(&format!(" pid={pid} status={}|", libc::SIGKILL));
+    let marker = format!("master: spawned generation=1 slot={slot} ");
+    poll("same-generation worker replacement", || {
+        runtime.master.assert_running();
+        let logs = runtime.logs();
+        (logs.matches(&marker).count() == 2 && logs.matches("|HTTP module started|").count() == 3)
+            .then_some(())
+    });
 }
 
 #[test]
@@ -2419,30 +2514,7 @@ fn stalled_response_releases_the_worker_slot_before_idle_timeout() {
 
     // The worker rejects excess connections immediately, before any request.
     // The poll deadline (10 s) is shorter than the configured 15 s idle timeout.
-    let mut fresh = poll("stalled writer to release the worker slot", || {
-        let mut client = runtime.connect();
-        let stream = client.0.get_ref();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        match stream.peek(&mut [0]) {
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(2)))
-                    .unwrap();
-                Some(client)
-            }
-            _ => {
-                assert_eq!(client.response(false).status, 503);
-                None
-            }
-        }
-    });
+    let mut fresh = wait_for_admission(&runtime, "stalled writer to release the worker slot");
     fresh.send("GET /health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n");
     assert_eq!(fresh.response(false).status, 200);
     assert!(runtime.logs().matches("|uri=/|").count() < 256);

@@ -21,9 +21,7 @@ impl Origins {
             ""
         };
         let runtime = Runtime::start_configured("shared-origins", "root", &["edge.test"], |text| {
-            let text = text
-                .replace("workers = 1", "workers = 2")
-                .replace("LOG|{generation}", "LOG|{slot}|{pid}|{generation}");
+            let text = two_workers(&text);
             format!(
                 r#"{text}
 [modules.http.upstreams.api]
@@ -114,55 +112,6 @@ proxy_upstream = 'api'
     }
 }
 
-fn local_request(runtime: &Runtime) -> (Client, String) {
-    // A local response identifies the accepted socket without advancing the
-    // upstream scheduler. Keep the same socket for subsequent proxy requests.
-    let mut client = runtime.connect();
-    client.send("GET /health HTTP/1.1\r\nHost: edge.test\r\n\r\n");
-    let response = client.response(false);
-    assert_eq!(response.body, b"ok\n");
-    (client, format!("|id={}|", response.header("x-request-id")))
-}
-
-fn worker_id(runtime: &mut Runtime, id: &str) -> (usize, i32) {
-    let logs = runtime.wait_log(id);
-    let line = logs.lines().find(|line| line.contains(id)).unwrap();
-    let mut fields = line.split('|').skip(1);
-    let slot = fields.next().unwrap().parse().unwrap();
-    let pid = fields.next().unwrap().parse().unwrap();
-    (slot, pid)
-}
-
-fn signal_worker(runtime: &Runtime, pid: i32, signal: i32) {
-    assert!(pid > 1 && pid != runtime.master.group);
-    // SAFETY: only signal a known worker of this test's dedicated child group.
-    unsafe {
-        assert_eq!(libc::getpgid(pid), runtime.master.group);
-        assert_eq!(libc::kill(pid, signal), 0);
-    }
-}
-
-fn worker_clients(runtime: &mut Runtime) -> [Client; 2] {
-    let (first, id) = local_request(runtime);
-    let (slot, pid) = worker_id(runtime, &id);
-    // No other connection is arriving. The completed request and its access
-    // log are both outside the accept mutex. Resume before testing the group.
-    signal_worker(runtime, pid, libc::SIGSTOP);
-    poll("worker stopped", || {
-        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
-        status
-            .lines()
-            .any(|line| line.starts_with("State:\tT"))
-            .then_some(())
-    });
-    let (second, id) = local_request(runtime);
-    signal_worker(runtime, pid, libc::SIGCONT);
-    let (other_slot, other_pid) = worker_id(runtime, &id);
-    assert_ne!(slot, other_slot);
-    assert_ne!(pid, other_pid);
-    [first, second]
-}
-
 #[test]
 fn named_upstream_shares_weights_and_passive_failures_across_workers_and_routes() {
     let (mut runtime, mut origins) = Origins::start(None);
@@ -191,13 +140,7 @@ fn replacement_worker_inherits_the_schedule_and_shares_passive_removal() {
     let (mut client, id) = local_request(&runtime);
     let (slot, pid) = worker_id(&mut runtime, &id);
     assert_eq!(origins.route(&mut client, "/a", 200), 0);
-    signal_worker(&runtime, pid, libc::SIGKILL);
-    runtime.wait_log(&format!(" pid={pid} status={}|", libc::SIGKILL));
-    let marker = format!("master: spawned generation=1 slot={slot} ");
-    poll("same-generation worker replacement", || {
-        runtime.master.assert_running();
-        (runtime.logs().matches(&marker).count() == 2).then_some(())
-    });
+    replace_worker(&mut runtime, slot, pid);
     let [mut first, mut second] = worker_clients(&mut runtime);
     // Both slots have to participate in the remaining B, A, A, B turns.
     assert_eq!(origins.route(&mut first, "/b", 200), 1);
@@ -312,7 +255,7 @@ fn upstream_reload_preserves_live_progress_on_rejection_and_isolates_new_groups(
         .listeners
         .each_ref()
         .map(|l| l.local_addr().unwrap());
-    let text = original.replace("[memory]", "[memory]\ngeneration_shared_bytes = 4096");
+    let text = original.replace("[memory]", "[memory]\ngeneration_shared_bytes = 65536");
     runtime.write_config(&format!(
         r#"{text}
 [modules.http.upstreams.other]

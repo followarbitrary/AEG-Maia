@@ -8,6 +8,7 @@
 
 mod admission;
 mod byteclass;
+mod clock;
 pub mod config;
 mod handlers;
 mod matcher;
@@ -83,6 +84,9 @@ type HandlerFactory =
 /// definitions are available even when a record has no HTTP request context.
 #[derive(Default)]
 pub struct HttpModule {
+    // Inherited by direct fork, including on respawn. Every worker must
+    // hash an IP to the same bucket, with a private seed per master.
+    admission_hash: std::hash::RandomState,
     handler_factory: Option<Box<HandlerFactory>>,
     state: Mutex<Option<WorkerState>>,
 }
@@ -282,7 +286,9 @@ impl Module for HttpModule {
         config: &Config,
     ) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
         let http = HttpConfig::parse(config.modules.get(self.name()))?;
-        Ok(reverse_proxy::regions(&http, config.process.workers))
+        let mut regions = reverse_proxy::regions(&http, config.process.workers);
+        regions.extend(admission::region(&http, config.process.workers));
+        Ok(regions)
     }
 
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
@@ -310,14 +316,28 @@ impl Module for HttpModule {
             .transpose()?;
         let mut exchanges =
             ExchangeContext::new(ctx.connector.clone(), ctx.timers.clone(), &config);
-        if enabled && ctx.config.process.workers > 1 {
-            exchanges.shared = ctx
+        let admission = if enabled && ctx.config.process.workers > 1 {
+            let memory = ctx
                 .generation_shared
                 .clone()
-                .map(|memory| reverse_proxy::SharedWorker::new(memory, &config));
-        }
+                .ok_or("missing HTTP generation mapping")?;
+            exchanges.shared = Some(reverse_proxy::SharedWorker::new(memory.clone(), &config));
+            let admission = Admission::shared(
+                memory,
+                &config,
+                ctx.config.process.workers,
+                self.admission_hash.clone(),
+                ctx.slot,
+                ctx.incarnation,
+            )?;
+            // A replacement may be the first survivor to see a confirmed exit.
+            admission.flush(ctx.peers.reaped())?;
+            admission
+        } else {
+            Admission::new(config.max_buffer_bytes)
+        };
         let state = WorkerState {
-            admission: Admission::new(config.max_buffer_bytes),
+            admission,
             access_fields: types::AccessFields::for_logger(&ctx.logger),
             exchanges: Arc::new(exchanges),
             config,
@@ -346,10 +366,7 @@ impl Module for HttpModule {
         let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
         let state = guard.as_mut().ok_or("HTTP module has not started")?;
         let now = Instant::now();
-        let lease = if state.draining
-            || !ctx.accepting.load(Ordering::Acquire)
-            || state.connections.len() >= state.config.max_connections
-        {
+        let lease = if state.draining || !ctx.accepting.load(Ordering::Acquire) {
             None
         } else {
             connection
@@ -406,6 +423,7 @@ impl Module for HttpModule {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
             if let Some(shared) = &state.exchanges.shared {
+                state.admission.flush(ctx.peers.reaped())?;
                 shared.flush()?;
             }
             if !state.draining && ctx.accepting.load(Ordering::Acquire) {
@@ -493,6 +511,27 @@ mod tests {
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
+
+    #[test]
+    fn admission_only_needs_a_region_for_multiple_http_workers() {
+        let mut registry = Registry::new();
+        register(&mut registry).unwrap();
+        let mut config = Config::default();
+        config.process.workers = 2;
+        assert!(registry.generation_plan(&config).unwrap().is_empty());
+        config.modules.insert(
+            "http".into(),
+            toml::Value::Table(toml::toml! { listen = ["127.0.0.1:8080"] }),
+        );
+        let plan = registry.generation_plan(&config).unwrap();
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].name, "http::admission");
+        assert_eq!(plan[0].bytes, 57_416);
+        assert!(plan[0].bytes < config.memory.generation_shared_bytes);
+        assert!(registry.shared_plan(&config).unwrap().is_empty());
+        config.process.workers = 1;
+        assert!(registry.generation_plan(&config).unwrap().is_empty());
+    }
 
     #[test]
     fn module_check_reports_unreadable_upstream_roots_before_worker_start() {

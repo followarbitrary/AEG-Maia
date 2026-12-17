@@ -25,7 +25,7 @@ use crate::event::EventBus;
 use crate::memory::RegionSpec;
 use crate::net::{AcceptedConnection, ListenerBinding, ListenerSpec};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -45,6 +45,14 @@ pub struct PeerInfo {
 /// remains available for shared state. Neither uses supervisor control packets.
 pub trait PeerDirectory: Send + Sync {
     fn peers(&self) -> Vec<PeerInfo>;
+
+    /// Latest incarnation the master has confirmed exited in each slot.
+    /// A missing live peer alone does not prove exit. Only reclaim resources
+    /// whose owner incarnation is at most this value for the same slot.
+    /// On Linux this returns the same snapshot until a removal advances it.
+    fn reaped(&self) -> Arc<BTreeMap<usize, u64>> {
+        Arc::default()
+    }
 }
 
 /// Resources created for a worker after fork.
@@ -55,6 +63,8 @@ pub trait PeerDirectory: Send + Sync {
 pub struct WorkerContext {
     pub slot: usize,
     pub generation: u64,
+    /// Assigned by this master for each spawn, including same-slot restarts.
+    pub incarnation: u64,
     pub config: Arc<Config>,
     pub events: Arc<EventBus>,
     /// Worker-private timer queue using the configured wheel or red-black backend.

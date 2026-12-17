@@ -10,7 +10,10 @@
 # Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.
 # Works with builds/default.toml and builds/http-only.toml (also builds/https.toml).
 # Build plans under builds/ select compiled modules; they are NOT runtime configs.
-# Optional static file, reverse proxy, Echo and HTTPS examples are commented out below.
+# For HTTP/2 or HTTP/3, select a protocol in section 5. Configure TLS in section 8.
+# Sections 6 and 7 include optional static files, reverse proxies and Echo.
+# To enable an OPTIONAL block, remove the leading "# " from its settings only.
+# Leave the BEGIN and END markers commented.
 # Do not add a [modules.NAME] table unless that module is compiled into the binary.
 # For core-only: remove ALL module tables and use the generic logging format below.
 #
@@ -31,8 +34,9 @@ workers = 2
 # Code default is ["127.0.0.1:8080"]; [] prevents Echo from taking HTTP's port.
 # Numeric IP:port only, nonzero ports, no duplicates. Modules declare actual sockets.
 listen = []
-# PID/lock file; default "aeg-maia.pid". Parent directory must already exist.
-# It remains after exit. Do not delete a running master's PID file: the lock is identity.
+# The PID file defaults to "aeg-maia.pid". Its parent directory must exist.
+# Use a regular file. Linux rejects a symlink at the final path component.
+# The file remains after exit. Keep it in place while the master holds the lock.
 pid_file = "aeg-maia.pid"
 # Deadline for preparing a worker generation: 1..86400000; default 5000.
 startup_timeout_ms = 5000
@@ -43,7 +47,8 @@ drain_timeout_ms = 5000
 kill_timeout_ms = 5000
 # Maximum concurrently draining old generations: 1..256; default 2.
 max_draining_generations = 2
-# At capacity: "reject" (default) rejects reload; "terminate_oldest" SIGKILLs the oldest.
+# At capacity, "reject" (default) rejects the reload. "terminate_oldest" kills
+# and reaps as many of the oldest draining generations as needed to make room.
 draining_overflow = "reject"
 
 [process.restart]
@@ -73,10 +78,11 @@ pool_max_cached_bytes = 8388608
 # Idle pooled-block retention: 1..86400000; default 30000 ms.
 pool_idle_ms = 30000
 # One mapping spans all workers and reloads under the same master.
-# Its base size covers the accept mutex and atomic slots (minimum 4096 bytes).
+# The base size covers the accept mutex and atomic slots (4096..isize::MAX bytes).
 shared_bytes = 1048576
 # All modules share this additional budget for named regions, locks and padding.
-# The master allocates only the required extra space. Both defaults are 1 MiB.
+# Both budgets default to 1 MiB. region_bytes accepts 0..isize::MAX, but the
+# registered modules must fit. The master allocates only the space they need.
 # Use either region_bytes or its legacy alias generation_shared_bytes.
 # Registering HTTP reserves space for admission and upstream state even before
 # enabling listeners. The admission table holds C = min(floor(region_bytes / 128),
@@ -85,6 +91,8 @@ shared_bytes = 1048576
 # one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
+# Each registered Echo instance also needs 8 bytes for counters plus lock
+# and alignment space, even when it has no listeners.
 region_bytes = 1048576
 
 # ============================================================================
@@ -110,7 +118,8 @@ directory = "logs/maia"
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
-# Format <=4096 bytes, no literal controls/newlines; alignment widths are 1..128.
+# Formats allow up to 4096 bytes, no literal controls or newlines, and widths of 1..128.
+# Each rendered record fits in 4096 bytes including the final newline.
 # Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
 # Keep status, ID and method before variable-length request fields. {path} never includes a query.
 format = "{timestamp} [{level:<5}] [{target}] status={http_status} id={request_id} method={http_method} {message} client={client_ip} peer={peer_addr} host={http_host} path={path}"
@@ -132,21 +141,41 @@ error = ["console", "file:error.log"]
 # queues up to 1024 rendered records and batches writes on a private thread.
 # Full queues discard new records. On exit the worker waits up to 1s to drain.
 # run/reload create missing FILE parent directories; console/null do not create them.
-# check validates syntax/variables without opening files or creating directories.
-# Never use the PID file as a log destination.
+# check validates log settings without opening log files or creating directories.
+# It still reads configured certificates and keys. Use regular files for logs.
+# Keep logs separate from the PID file and configuration, including hard links.
 # Reload prepares new sinks before promotion; old workers retain their old logger.
 
 # ============================================================================
 # 5. HTTP service (the only active business configuration in this example)
 # ============================================================================
 [modules.http]
-# One protocol per instance. Use "v1" (default) for HTTP/1.0 and HTTP/1.1,
-# "v2" for HTTP/2, or "v3" for HTTP/3. No automatic fallback, h2c Upgrade, CONNECT, WebSocket,
-# or server push. With v2 and no TLS, use prior knowledge directly.
-# curl -i --http2-prior-knowledge http://localhost:8080/health
-# 启用 HTTP/3 时改为 "v3"，按第 8 节启用 TLS，保留 chunked_response = false。
-# v3 所有监听均使用 UDP。每个地址只有一个 worker 接收，重载后客户端需要重连。
+# All listeners in this instance use one protocol. The default is HTTP/1.0
+# and HTTP/1.1 over TCP. No listeners are configured unless you set listen.
+# Use unique numeric IPv4:port or [IPv6]:port addresses with nonzero ports.
+# Keep loopback for local testing. Wildcard addresses expose all interfaces.
 version = "v1"
+listen = ["127.0.0.1:8080"]
+
+# For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
+# Cleartext clients must use prior knowledge. Test the default address with
+#   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health
+# Maia does not support protocol fallback, h2c Upgrade, CONNECT, WebSocket or push.
+#
+# For HTTP/3, replace the two active lines above with the next two settings,
+# enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
+# version = "v3"
+# listen = ["127.0.0.1:8443"]
+#
+# All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
+# on the chosen port for remote clients. Each address has one receiving worker.
+# On a successful reload, clients must reconnect. Connections cannot migrate
+# to a new address or port. The largest accepted UDP payload is 1472 bytes.
+# Each connection allows 100 concurrent request streams and 8 unidirectional
+# streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED
+# while existing streams continue. QPACK supports static entries and literals.
+# The dynamic table capacity and blocked stream count are both zero.
+
 # v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
 # New streams above this cap or without a shared slot get REFUSED_STREAM.
 # max_concurrent_streams = 64
@@ -160,11 +189,9 @@ version = "v1"
 # max_hpack_bytes_per_sec = 16777216  # Compressed header fragments only.
 # Control also counts PING, PRIORITY, GOAWAY, CONTINUATION, unknown frames,
 # empty or padding-only DATA, and WINDOW_UPDATE increments below 4096.
-# No listeners by default. Numeric IPv4:port or [IPv6]:port; nonzero, unique addresses.
-# Loopback is deliberate; use 0.0.0.0 or [::] only if external exposure is intended.
-listen = ["127.0.0.1:8080"]
+# The v2 stream and frame limits above do not change QUIC or QPACK limits.
 # Disable Nagle for accepted TCP connections in v1 and v2 (default true).
-# Set false to allow TCP to combine small writes while awaiting ACKs.
+# Set false to allow TCP to combine small writes while awaiting ACKs. v3 ignores this.
 tcp_nodelay = true
 # Code default ["*"] permits all hosts; this example restricts accepted authorities.
 # Case-insensitive; domains may end in a dot. Omitted port permits any request port;
@@ -186,14 +213,20 @@ max_connections = 1024
 # (v1/v2), acknowledged (v3), or the stream or connection closes.
 # A finished v2 stream releases body buffers before its final socket flush.
 # Both share one per-IP quota across workers and generations.
-# Set 0 to disable the default quota. Existing clients still count if a later
-# reload enables the quota.
+# The default is 64 (range 0..65536). Zero disables the default IP quota.
+# Existing clients still count if a later reload enables it. At the connection
+# or direct IP limit, v3 discards new Initial packets before the TLS handshake.
 max_connections_per_ip = 64
 # Only list controlled inbound proxies that overwrite X-Forwarded-For or append
-# the observed client IP address. Empty by default. Accepts IP addresses and aligned CIDRs.
-# Use proxy_pass, proxy_backends or proxy_upstream on an HTTP or HTTPS proxy route.
+# the observed client IP address. The default empty list ignores this header.
+# Supply up to 256 IP addresses or aligned CIDR networks with nonzero prefixes.
+# Maia walks the chain from right to left, skipping trusted hops. A missing
+# header falls back to the peer IP. A malformed hop or more than 32 inspected
+# hops yields 400. For outbound proxy targets, see section 6.
 # trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
-# Exact client-IP quotas for shared NAT exits. These never grant proxy trust.
+# Set up to 256 exact IP overrides for shared NAT exits (empty by default).
+# Each value is 0..65536. Zero exempts that IP from the per-IP limit.
+# Use IPv4 keys for IPv4-mapped addresses. Overrides never grant proxy trust.
 # max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 # All proxy routes and clients in this worker share one upstream idle pool.
 # Idle limit across all upstreams is 0..1024 (default 32). Oldest idle sockets
@@ -212,27 +245,36 @@ proxy_pool_idle_timeout_ms = 30000
 # v3 includes QUIC reassembly, unacknowledged frames, handshake data,
 # the retained ClientHello and custom buffered replies.
 max_buffer_bytes = 67108864
-# Up to 65536 bytes (default 16384) and 64 regular header fields.
+# Up to 65536 bytes (default 16384) and 64 regular header fields. In v2 and
+# v3, a Host field synthesized from :authority uses one of those 64 slots.
 # Minimum 128 for v1 and v3, 166 for cleartext v2 or 167 for v2 over TLS.
 # v1 counts the request line and headers. v2 and v3 count decoded names and values
-# plus 32 bytes per field, including pseudo-headers.
+# plus 32 bytes per field, including pseudo-headers. v3 applies the limit to
+# headers and trailers separately. Leave room for all fields. The four
+# pseudo-headers alone for GET https://localhost:8443/health take 186 bytes.
 max_header_bytes = 16384
 # Total decoded request bytes, default 65536. Use e.g. 8388608 for an 8 MiB upload.
 # Streaming, proxy and discard modes use this limit. Buffered handlers also cap bodies at 1 MiB.
 max_body_bytes = 65536
 # No-I/O timeout during request receive/response send: 1..86400000; default 15000.
 idle_timeout_ms = 15000
-# Both deadlines start at the first byte of each request. I/O never extends them.
+# Both deadlines start at the first byte of each request. Time spent reading
+# headers counts toward body_timeout_ms. I/O never extends either deadline.
 # Each accepts 1..86400000 ms. v2 and v3 track deadlines independently for each stream.
 # A timed-out upload can receive a 408 while other streams continue.
 header_timeout_ms = 5000
 body_timeout_ms = 30000
-# v1 和 v2 分别检查头部和正文的平均读取速率，v3 只检查正文。
-# 速率设为 0 只停用速率检查，绝对期限仍生效。
+# After the grace period, v1 and v2 check average read rates separately for
+# headers and body. v3 checks the request body only. Setting the rate to 0
+# disables the rate check. Absolute deadlines still apply. Both read and
+# write grace periods accept 1..86400000 ms and default to 2000 ms.
 min_read_bytes_per_sec = 128
 min_read_grace_ms = 2000
-# v1 和 v2 写入期限含 TLS 刷写，速率按套接字写入量计。v2 还检查每流 DATA 进度。
-# v3 按流限制响应时间，速率按已生成的正文计。两个时间值均为 1..86400000 ms，速率设为 0 停用速率检查。
+# write_timeout_ms accepts 1..86400000 ms and defaults to 30000 ms.
+# v1 and v2 include TLS flushes in the deadline and measure socket writes.
+# v2 also checks DATA progress on each stream. v3 limits response time per
+# stream and measures generated body bytes. A write timeout resets that stream.
+# Both minimum rates default to 128 bytes/s. Zero disables only the rate check.
 write_timeout_ms = 30000
 min_write_bytes_per_sec = 128
 min_write_grace_ms = 2000
@@ -242,7 +284,7 @@ keep_alive = true
 keep_alive_timeout_ms = 15000
 # Requests per connection, 0..1000000 (default 0, unlimited). At the cap v1
 # sends Connection: close. v2 and v3 send GOAWAY and drain accepted streams.
-# v3 supports up to 100 concurrent request streams per QUIC connection.
+# This lifetime request limit is independent of the concurrent stream limit.
 keep_alive_max_requests = 0
 # The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
 # HTTP/1.0 falls back to Content-Length. HTTP/2 ignores this option and uses DATA
@@ -264,7 +306,8 @@ access_log_include_query = false
 # v1 accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
 # v2 checks :scheme against the transport. The host field is required only
 # when :authority is absent. If both are sent, the host and port must match.
-# v3 requires https and at least one of :authority or host.
+# v3 requires :scheme = https and either :authority or host. If a client
+# sends both, their values must match exactly, including the port.
 # HTTP/1.1, HTTP/2 and HTTP/3 support Expect: 100-continue. Other expectations return 417.
 
 # ============================================================================
@@ -290,7 +333,7 @@ access_log_include_query = false
 #   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
 # Framing/hop-by-hop headers and X-Request-Id are managed by the runtime.
-# v2 rejects HTTP2-Settings and response values with leading or trailing SP/HTAB.
+# v2 and v3 reject HTTP2-Settings and response values with leading or trailing SP/HTAB.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
 # At most 32 explicit methods per (match_type, path); duplicate triples are rejected.
 # All matchers ignore the query, merge repeated slashes, decode unreserved bytes
@@ -344,7 +387,7 @@ body = "matched a numeric item\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
 # Optional Unix file route. Create public/images/ under the startup working
-# directory and uncomment the four lines below. Each worker opens the route's
+# directory and enable OPTIONAL STATIC. Each worker opens the route's
 # root at startup. Use only public files on local storage. No listings or symlinks.
 # The full path is preserved. GET /images/a.png reads public/images/a.png.
 # GET /images/ reads public/images/index.html. HEAD sends only the headers.
@@ -352,10 +395,12 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Successful responses allow headers to override Content-Type and
 # X-Content-Type-Options (default nosniff). File routes allow up to 58 custom
 # headers, or 59 if X-Content-Type-Options is included in the table.
+# BEGIN OPTIONAL STATIC
 # [[modules.http.routes]]
 # match_type = "prefix"
 # path = "/images/"
 # static_root = "public"
+# END OPTIONAL STATIC
 
 # Optional reverse proxy. Start a plain HTTP service on localhost:9000 and
 # uncomment the routes below to forward GET, HEAD and POST requests under /api/.
@@ -368,13 +413,16 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # The worker resolves names on demand. It caches successes for 60s and failures
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
 # share a 5s deadline. Requests are never replayed after writing starts.
-# Maia always sends HTTP/1.1 and Connection: keep-alive upstream. A v2 upload
-# keeps its declared Content-Length. The last byte (the final header LF for
-# zero length) waits for END_STREAM and trailer validation. Unknown lengths
-# use chunked encoding and defer the terminating chunk until validation.
+# Maia sends HTTP/1.1 and Connection: keep-alive upstream. Streamed v2 and v3
+# uploads keep their declared Content-Length. Maia holds the last byte (the
+# final header LF for zero length) until it validates the trailers and receives
+# END_STREAM for v2 or QUIC FIN for v3. For unknown lengths, it uses chunked
+# encoding and holds the terminating chunk until the same checks pass.
 # Only fully consumed, persistent connections for the same authority and
 # a current address are reused.
-# Early final responses end the v1 connection or the corresponding v2 stream.
+# An early final response ends the v1 connection or just the affected v2 or v3
+# stream. After a v3 upload finishes, the shorter of idle_timeout_ms and
+# write_timeout_ms limits the wait for upstream response headers.
 # Plain upstream sockets use one-shot readiness to avoid repeated wakes while blocked.
 # Maia handles Expect locally and rebuilds X-Forwarded-For, X-Forwarded-Proto
 # and X-Forwarded-Host from the incoming request. HTTP I/O deadlines still apply.
@@ -429,10 +477,13 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Smooth weighted round-robin uses 1..64 distinct nodes
 # of one protocol. The default weight is 1 (range 1..65535). Each node may
 # supply tls = { ... } to replace proxy_tls or the named group's tls in full.
-# Without a health path, failed nodes get a trial after interval_ms (5000).
-# With a path, independent GET probes expect 2xx within timeout_ms (2000).
-# The fall and rise thresholds default to 1. All nodes down returns 503.
+# Without a health path, failed nodes get a trial after interval_ms
+# (50..86400000, default 5000). Set a canonical path of up to 4096 bytes
+# to probe with GET. Probes expect 2xx within timeout_ms (1..300000, default 2000).
+# fall and rise count failures and successes (1..65535 each, default 1).
+# When all nodes are down, the proxy returns 503.
 # Failover is possible only before the first request byte is accepted.
+# BEGIN OPTIONAL BALANCED
 # [[modules.http.routes]]
 # match_type = "prefix"
 # path = "/balanced/"
@@ -441,16 +492,40 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 #     { address = "https://api-b.example.com", weight = 1 },
 # ]
 # proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 2, rise = 2 }
+# END OPTIONAL BALANCED
 
 # HTTPS verifies the server against system trust roots by default. DNS names
 # supply SNI. IP targets require an IP SAN unless server_name is set.
 # server_name overrides SNI and certificate identity, keeping the HTTP Host.
-# Named HTTPS groups use [modules.http.upstreams.api.tls] with the same
-# fields as [modules.http.routes.proxy_tls] below. See docs/tls.md.
+# Upstream handshake_timeout_ms accepts 1..300000 ms and defaults to 5000 ms.
+# A named group's tls table accepts the same fields as a route's proxy_tls.
+# In this example the first node inherits the group policy. The second
+# replaces it with its own server name and timeout. Replace the example
+# addresses and names with your HTTPS origins before sending traffic.
+# BEGIN OPTIONAL SECURE UPSTREAM
+# [modules.http.upstreams.secure]
+# backends = [
+#     { address = "https://192.0.2.11:8443", weight = 2 },
+#     { address = "https://192.0.2.12:8443", tls = { server_name = "api-b.example.com", handshake_timeout_ms = 3000 } },
+# ]
+# [modules.http.upstreams.secure.tls]
+# verify = true
+# server_name = "api-a.example.com"
+# handshake_timeout_ms = 5000
+#
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/secure/"
+# proxy_upstream = "secure"
+# END OPTIONAL SECURE UPSTREAM
+
+# For an HTTPS route with a private CA and mutual TLS, prepare the three PEM
+# files below before enabling OPTIONAL PROXY TLS. See docs/tls.md.
 # An explicit ca_file replaces system roots with a certificate-only PEM bundle.
 # Only enable client_cert and client_key together for mutual TLS.
 # verify = false skips server authentication and permits impersonation.
 # TLS connections are isolated by authority, verification, roots and client identity.
+# BEGIN OPTIONAL PROXY TLS
 # [[modules.http.routes]]
 # match_type = "prefix"
 # path = "/internal/"
@@ -462,6 +537,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # ca_file = "certs/origin-ca.pem"
 # client_cert = "certs/client-chain.pem"
 # client_key = "certs/client-key.pem"
+# END OPTIONAL PROXY TLS
 
 # ============================================================================
 # 7. Optional Echo demo: enable ONLY in a binary assembled with modules/echo
@@ -469,9 +545,13 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # This is a newline TCP protocol, NOT HTTP. Test: printf 'ping\n' | nc 127.0.0.1 8081
 # The Echo registration group includes both echo and echo_secondary instances.
 # Omitted primary listen inherits process.listen; omitted secondary listen defaults [].
-# An explicit [] disables listeners for that instance. Choose ports distinct from HTTP.
-# max_connections: 1..65536, default 1024; max_line_bytes: 1..65536, default 16384.
-# startup_delay_ms: 0..60000, default 0; worker-only delay for startup/rollback demos.
+# An explicit [] disables listeners for that instance. Avoid overlapping TCP
+# addresses, including wildcards. Echo can share an IP and port with HTTP/3 over UDP.
+# max_connections applies per worker and Echo instance (1..65536, default 1024).
+# max_line_bytes excludes the final LF (1..65536, default 16384). Longer lines
+# close the connection. Each instance can delay worker startup for rollback
+# tests with startup_delay_ms (0..60000, default 0). The delays add up and
+# count toward process.startup_timeout_ms.
 # Do not uncomment these tables in an HTTP-only binary: unknown modules are rejected.
 # BEGIN OPTIONAL ECHO
 # [modules.echo]
@@ -488,13 +568,15 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # END OPTIONAL ECHO
 
 # ============================================================================
-# 8. HTTP/1 和 HTTP/2 可选 TLS，HTTP/3 必须启用 TLS
+# 8. TLS is optional for HTTP/1 and HTTP/2 and required for HTTP/3
 # ============================================================================
 # 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
-# 2) Change modules.http.listen ABOVE to ["127.0.0.1:8443"] if you want the conventional
-#    example TLS port. Do not append a second [modules.http] table here.
-# 3) Uncomment only the OPTIONAL TLS block. Keep OPTIONAL SNI commented unless needed.
-# 4) check, then run. Choose the command matching modules.http.version.
+# 2) In section 5, set version to "v1", "v2" or "v3" and set listen to
+#    ["127.0.0.1:8443"] for the commands below. Keep one [modules.http] table.
+# 3) Enable OPTIONAL TLS. Leave OPTIONAL SNI commented unless serving another name.
+# 4) Validate with aeg-maia check, then start the server with aeg-maia run
+#    as shown at the top. In a second terminal, use the command for the selected
+#    version. Expect status 200 and body "ok".
 # v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 # v3    curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health

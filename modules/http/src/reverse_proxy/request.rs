@@ -1,5 +1,5 @@
 //! Encode a single upstream HTTP/1.1 request head. The caller forwards the
-//! decoded entity using the same framing, with fresh chunk boundaries.
+//! decoded entity with explicit length or fresh chunk boundaries.
 
 use crate::byteclass::{Class, all};
 use crate::types::{
@@ -162,9 +162,9 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
         return Err(400);
     }
 
-    // HTTP/2 delimits an upload with END_STREAM, even without a declared
-    // length. An HTTP/1.1 origin needs explicit framing in that case.
-    if request.version == Version::Http2 && length.is_none() {
+    // HTTP/2 END_STREAM and HTTP/3 FIN delimit uploads even without a
+    // declared length. An HTTP/1.1 origin needs explicit framing instead.
+    if request.version.is_multiplexed() && length.is_none() {
         if streaming {
             chunked = true;
         } else if !request.body.is_empty() {
@@ -241,7 +241,7 @@ impl PreparedHead<'_> {
 mod tests {
     use super::{hop_by_hop, prepare};
     use crate::v1::parser::{ParseLimits, parse_request};
-    use crate::{Header, Request};
+    use crate::{Header, Request, Version};
     use aeg_maia::net::TlsHandshakeInfo;
     use std::sync::Arc;
 
@@ -327,40 +327,57 @@ mod tests {
     }
 
     #[test]
-    fn http2_only_chunks_an_upload_of_unknown_length() {
-        let mut request = parsed("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-        request.version = crate::Version::Http2;
-        let empty = head(&request).unwrap();
-        assert!(!empty.contains("Transfer-Encoding:"));
-        assert!(!empty.contains("Content-Length:"));
+    fn http2_and_http3_only_chunk_streaming_uploads_of_unknown_length() {
+        let encode = |request: &Request, streaming| {
+            prepare(request, streaming)
+                .unwrap()
+                .encode("example.test")
+                .unwrap()
+        };
+        for version in [Version::Http2, Version::Http3] {
+            let mut request = parsed("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+            request.version = version;
+            let empty = encode(&request, false);
+            assert_eq!(empty.remaining, Some(0));
+            let empty = parsed(&String::from_utf8(empty.bytes).unwrap());
+            assert!(empty.header("transfer-encoding").is_none());
+            assert!(empty.header("content-length").is_none());
 
-        request.method = "POST".into();
-        let upload = prepare(&request, true)
-            .unwrap()
-            .encode("example.test")
-            .unwrap();
-        assert_eq!(upload.remaining, None);
-        assert!(
-            String::from_utf8(upload.bytes)
-                .unwrap()
-                .contains("Transfer-Encoding: chunked\r\n")
-        );
-        request.body = b"abc".to_vec();
-        assert!(head(&request).unwrap().contains("Content-Length: 3\r\n"));
-        request.headers.push(Header {
-            name: "content-length".into(),
-            value: "3".into(),
-        });
-        let known = prepare(&request, true)
-            .unwrap()
-            .encode("example.test")
-            .unwrap();
-        assert_eq!(known.remaining, Some(3));
-        assert!(
-            !String::from_utf8(known.bytes)
-                .unwrap()
-                .contains("Transfer-Encoding:")
-        );
+            request.method = "POST".into();
+            let upload = encode(&request, true);
+            assert_eq!(upload.remaining, None);
+            let upstream =
+                parsed(&(String::from_utf8(upload.bytes).unwrap() + "1\r\na\r\n0\r\n\r\n"));
+            assert_eq!(upstream.header("transfer-encoding"), Some("chunked"));
+            assert_eq!(upstream.body, b"a");
+
+            request.body = b"abc".to_vec();
+            let buffered = encode(&request, false);
+            assert_eq!(buffered.remaining, Some(3));
+            let upstream = parsed(&(String::from_utf8(buffered.bytes).unwrap() + "abc"));
+            assert_eq!(upstream.header("content-length"), Some("3"));
+            assert_eq!(upstream.body, request.body);
+
+            request.body.clear();
+            request.headers.push(Header {
+                name: "content-length".into(),
+                value: "42".into(),
+            });
+            let known = encode(&request, true);
+            assert_eq!(known.remaining, Some(42));
+            let known = String::from_utf8(known.bytes).unwrap();
+            assert!(known.contains("Content-Length: 42\r\n"));
+            assert!(!known.contains("Transfer-Encoding:"));
+
+            request.headers.pop();
+            request.headers.push(Header {
+                name: "transfer-encoding".into(),
+                value: "chunked".into(),
+            });
+            assert_eq!(head(&request), Err(400));
+            request.headers.clear();
+            assert_eq!(head(&request), Err(400));
+        }
     }
 
     #[test]

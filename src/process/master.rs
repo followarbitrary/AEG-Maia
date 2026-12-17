@@ -15,8 +15,8 @@ use crate::{
     timer::{DispatchBudget, TimerId, TimerService},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
-    net::{SocketAddr, TcpListener},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    net::{SocketAddr, TcpListener, UdpSocket},
     os::{
         fd::{AsRawFd, RawFd},
         unix::fs::MetadataExt,
@@ -164,16 +164,43 @@ struct Queued {
     byte_len: usize,
 }
 
+/// Freeze UDP assignments alongside listener declarations. Supervisor slots
+/// span generations, so even the first worker may be far from slot zero.
+/// A replacement for the same slot always inherits the same assignments.
+#[derive(Default)]
+struct Bindings {
+    tcp: Vec<ListenerBinding>,
+    udp: BTreeMap<usize, Vec<ListenerBinding>>,
+}
+
+impl Bindings {
+    fn plan(registry: &Registry, config: &Config, slots: &[usize]) -> Result<Self> {
+        let mut udp = BTreeMap::<usize, Vec<ListenerBinding>>::new();
+        for (binding, slot) in registry
+            .udp_listener_plan(config)?
+            .into_iter()
+            .zip(slots.iter().cycle())
+        {
+            udp.entry(*slot).or_default().push(binding);
+        }
+        Ok(Self {
+            tcp: registry.listener_plan(config)?,
+            udp,
+        })
+    }
+}
+
 struct Child {
     info: PeerInfo,
     channel: Channel,
     outbox: VecDeque<Queued>,
     outbox_bytes: usize,
     config: Arc<Config>,
-    bindings: Arc<Vec<ListenerBinding>>,
+    bindings: Arc<Bindings>,
     ready: bool,
     activated: bool,
     quiesced: bool,
+    udp_granted: bool,
     startup_timer: Option<TimerId>,
     drain_timer: Option<TimerId>,
     kill_timer: Option<TimerId>,
@@ -273,14 +300,14 @@ struct Pending {
     // Final commit guard only: dispatch's clock snapshot (and wheel rounding)
     // must not let activation cross the aggregate hard startup boundary.
     startup_deadline: Instant,
-    bindings: Arc<Vec<ListenerBinding>>,
+    bindings: Arc<Bindings>,
     activating: bool,
 }
 struct Restart {
     source: PeerInfo,
     timer: TimerId,
     config: Arc<Config>,
-    bindings: Arc<Vec<ListenerBinding>>,
+    bindings: Arc<Bindings>,
 }
 struct Master {
     peer_namespace: PeerNamespace,
@@ -295,7 +322,10 @@ struct Master {
     // replacement workers all inherit this exact mapping.
     shared: Arc<SharedMemory>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
-    bindings: Arc<Vec<ListenerBinding>>,
+    udp_listeners: BTreeMap<SocketAddr, UdpSocket>,
+    // Re-evaluate address conflicts once per batch of ownership changes.
+    udp_changed: bool,
+    bindings: Arc<Bindings>,
     children: BTreeMap<usize, Child>,
     // One entry per reused slot, independent of the number of worker exits.
     reaped: BTreeMap<usize, u64>,
@@ -335,7 +365,6 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     poller.add(signals.as_raw_fd(), 0)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let shared = Arc::new(SharedMemory::create_with_regions(bytes, &regions)?);
-    let bindings = Arc::new(registry.listener_plan(&config)?);
     let mut master = Master {
         peer_namespace: PeerNamespace::new()?,
         path,
@@ -346,7 +375,9 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         poller,
         shared,
         listeners: BTreeMap::new(),
-        bindings,
+        udp_listeners: BTreeMap::new(),
+        udp_changed: false,
+        bindings: Arc::default(),
         children: BTreeMap::new(),
         reaped: BTreeMap::new(),
         restarts: BTreeMap::new(),
@@ -387,7 +418,11 @@ impl Master {
 
     fn begin_generation(&mut self, config: Arc<Config>, logger: Logger) -> Result<()> {
         self.check_shared_layout(&config)?;
-        let bindings = Arc::new(self.registry.listener_plan(&config)?);
+        let slots: Vec<_> = (0..)
+            .filter(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
+            .take(config.process.workers)
+            .collect();
+        let bindings = Arc::new(Bindings::plan(&self.registry, &config, &slots)?);
         // Encode the complete binary frame, including its header, before any fork.
         if Wire::Init(InitFrame {
             config: Box::new((*config).clone()),
@@ -405,7 +440,7 @@ impl Master {
         }
         // Bind new listener addresses transactionally. Existing descriptors remain open.
         let mut added = Vec::new();
-        for binding in bindings.iter() {
+        for binding in &bindings.tcp {
             let socket_address = binding.address;
             if !self.listeners.contains_key(&socket_address) {
                 let socket = socket2::Socket::new(
@@ -424,7 +459,15 @@ impl Master {
                 added.push((socket_address, listener));
             }
         }
-        self.listeners.extend(added);
+        let mut added_udp = Vec::new();
+        for binding in bindings.udp.values().flatten() {
+            let address = binding.address;
+            if !self.udp_listeners.contains_key(&address) {
+                let socket = crate::net::bind_udp_listener(address)
+                    .map_err(|error| format!("bind UDP {address}: {error}"))?;
+                added_udp.push((address, socket));
+            }
+        }
         // Both active and candidate log files are already open, so /proc/self/fd
         // includes their actual FD budget (do not count cloned Loggers again).
         // Also account for parent channels and temporary pre-fork listener
@@ -438,16 +481,25 @@ impl Master {
         let open = std::fs::read_dir("/proc/self/fd")?.count();
         let needed = open
             .saturating_add(config.process.workers.saturating_mul(2))
-            .saturating_add(bindings.len())
+            .saturating_add(bindings.tcp.len())
+            .saturating_add(
+                bindings
+                    .udp
+                    .values()
+                    .map(Vec::len)
+                    .max()
+                    .unwrap_or_default(),
+            )
             .saturating_add(8);
         if needed as u64 > limit.rlim_cur {
-            self.cleanup_listeners();
             return Err(format!(
                 "RLIMIT_NOFILE too low: need approximately {needed}, soft limit {}",
                 limit.rlim_cur
             )
             .into());
         }
+        self.listeners.extend(added);
+        self.udp_listeners.extend(added_udp);
         let generation = self.next_generation;
         self.next_generation += 1;
         let startup_deadline =
@@ -467,10 +519,7 @@ impl Master {
             bindings: bindings.clone(),
             activating: false,
         });
-        for _ in 0..config.process.workers {
-            let slot = (0..)
-                .find(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
-                .unwrap();
+        for slot in slots {
             self.failures.remove(&slot);
             let logger = self.pending.as_ref().unwrap().logger.clone();
             if let Err(error) =
@@ -506,7 +555,7 @@ impl Master {
         slot: usize,
         generation: u64,
         config: Arc<Config>,
-        bindings: Arc<Vec<ListenerBinding>>,
+        bindings: Arc<Bindings>,
         logger: Logger,
     ) -> Result<()> {
         require_single_thread()?;
@@ -516,11 +565,20 @@ impl Master {
         // A distinct mailbox, not a duplicate of any supervisor control endpoint.
         // The parent closes its copy immediately after fork; payloads bypass master.
         let peer_inbox = self.peer_namespace.bind(slot, incarnation)?;
-        let mut inherited_listeners = Vec::new();
-        for binding in bindings.iter() {
-            inherited_listeners.push((
+        let mut inherited_listeners = worker::Listeners {
+            tcp: Vec::with_capacity(bindings.tcp.len()),
+            udp: Vec::new(),
+        };
+        for binding in &bindings.tcp {
+            inherited_listeners.tcp.push((
                 binding.clone(),
                 self.listeners[&binding.address].try_clone()?,
+            ));
+        }
+        for binding in bindings.udp.get(&slot).into_iter().flatten() {
+            inherited_listeners.udp.push((
+                binding.clone(),
+                self.udp_listeners[&binding.address].try_clone()?,
             ));
         }
         // Capture every supervisor-owned descriptor that the child must not retain.
@@ -532,6 +590,7 @@ impl Master {
         ];
         close_fds.extend(self.children.values().map(|c| c.channel.as_raw_fd()));
         close_fds.extend(self.listeners.values().map(AsRawFd::as_raw_fd));
+        close_fds.extend(self.udp_listeners.values().map(AsRawFd::as_raw_fd));
         for supervisor_logger in std::iter::once(&self.logger)
             .chain(self.pending.as_ref().map(|pending| &pending.logger))
             .chain(self.deferred_reload.as_ref().map(|(_, logger)| logger))
@@ -613,6 +672,7 @@ impl Master {
                 ready: false,
                 activated: false,
                 quiesced: false,
+                udp_granted: false,
                 startup_timer,
                 drain_timer: None,
                 kill_timer: None,
@@ -688,12 +748,17 @@ impl Master {
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.activated = true;
                             cancel_timer(&self.timers, &mut c.startup_timer);
+                            // Same-generation replacement. Candidates are
+                            // considered together only after commit.
+                            self.udp_changed |= Some(c.info.generation) == self.active
+                                && c.bindings.udp.contains_key(&slot);
                         }
                     }
                     Wire::Quiesced => {
                         if let Some(c) = self.children.get_mut(&slot) {
                             if c.retiring.is_some() {
                                 c.quiesced = true;
+                                self.udp_changed |= c.udp_granted;
                                 self.logger.report(
                                     Level::Info,
                                     "master",
@@ -852,6 +917,7 @@ impl Master {
         self.logger = pending.logger;
         self.config = pending.config;
         self.bindings = pending.bindings;
+        self.udp_changed = !self.bindings.udp.is_empty();
         self.ever_active = true;
         if let Some(old) = previous {
             let now = Instant::now();
@@ -883,6 +949,41 @@ impl Master {
         );
     }
 
+    // Candidates may acknowledge Activate before the generation commits. Do
+    // not let them consume datagrams until rollback is impossible and each
+    // previous receiver for their addresses has acknowledged revocation or
+    // exited. A stalled worker must not block unrelated UDP listeners.
+    fn grant_udp(&mut self) {
+        if !std::mem::take(&mut self.udp_changed) || self.stopping || self.bindings.udp.is_empty() {
+            return;
+        }
+        // Addresses are unique within a plan. The master reuses exactly the
+        // same socket for matching addresses, even across multiple reloads.
+        let held: BTreeSet<_> = self
+            .children
+            .values()
+            .filter(|c| c.udp_granted && c.retiring.is_some() && !c.quiesced)
+            .flat_map(|c| &c.bindings.udp[&c.info.slot])
+            .map(|binding| binding.address)
+            .collect();
+        for (slot, assigned) in &self.bindings.udp {
+            if let Some(c) = self.children.get_mut(slot) {
+                if Some(c.info.generation) == self.active
+                    && c.activated
+                    && !c.udp_granted
+                    && !c.channel_closed
+                    && c.retiring.is_none()
+                    && !assigned
+                        .iter()
+                        .any(|binding| held.contains(&binding.address))
+                {
+                    c.udp_granted = true;
+                    c.queue(Wire::UdpOwnership(true), &self.poller, &self.logger);
+                }
+            }
+        }
+    }
+
     fn retire(&mut self, slot: usize, now: Instant) {
         if let Some(c) = self.children.get_mut(&slot) {
             if c.retiring.is_some() {
@@ -899,6 +1000,11 @@ impl Master {
                     now + Duration::from_millis(c.config.process.drain_timeout_ms),
                     SupervisorAction::Drain(c.info.clone()),
                 ));
+            }
+            // Preserve reads during final graceful shutdown, when there can
+            // be no successor waiting for the same datagrams.
+            if c.udp_granted && !self.stopping {
+                self.queue(slot, Wire::UdpOwnership(false));
             }
             self.queue(slot, Wire::Quit);
         }
@@ -944,6 +1050,7 @@ impl Master {
             // A replacement can be the only survivor; it cannot rely on
             // seeing the RemovePeer frame sent to already-running workers.
             self.reaped.insert(slot, child.info.incarnation);
+            self.udp_changed |= child.udp_granted && !child.quiesced;
             child.cancel_timers(&self.timers);
             let _ = self.poller.delete(child.channel.as_raw_fd());
             self.logger.report(
@@ -981,12 +1088,7 @@ impl Master {
         self.cleanup_listeners();
     }
 
-    fn schedule_restart(
-        &mut self,
-        source: PeerInfo,
-        config: Arc<Config>,
-        bindings: Arc<Vec<ListenerBinding>>,
-    ) {
+    fn schedule_restart(&mut self, source: PeerInfo, config: Arc<Config>, bindings: Arc<Bindings>) {
         let slot = source.slot;
         let generation = source.generation;
         let now = Instant::now();
@@ -1189,16 +1291,32 @@ impl Master {
     }
 
     fn cleanup_listeners(&mut self) {
+        let spawning = || {
+            std::iter::once(&self.bindings)
+                .filter(|_| !self.stopping)
+                .chain(self.pending.iter().map(|p| &p.bindings))
+        };
         self.listeners.retain(|address, _| {
-            (!self.stopping && self.bindings.iter().any(|b| &b.address == address))
-                || self
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| p.bindings.iter().any(|b| &b.address == address))
-                || self
-                    .children
-                    .values()
-                    .any(|c| !c.quiesced && c.bindings.iter().any(|b| &b.address == address))
+            spawning()
+                .chain(
+                    self.children
+                        .values()
+                        .filter(|c| !c.quiesced)
+                        .map(|c| &c.bindings),
+                )
+                .any(|plan| plan.tcp.iter().any(|b| b.address == *address))
+        });
+        // A quiesced UDP worker retains its socket for final sends. Keep a
+        // reusable master descriptor until the last such worker exits, even if
+        // a reload temporarily removes and then re-adds this address.
+        self.udp_listeners.retain(|address, _| {
+            spawning().any(|plan| plan.udp.values().flatten().any(|b| b.address == *address))
+                || self.children.values().any(|c| {
+                    c.bindings
+                        .udp
+                        .get(&c.info.slot)
+                        .is_some_and(|assigned| assigned.iter().any(|b| b.address == *address))
+                })
         });
     }
     fn stop(&mut self, fast: bool) {
@@ -1251,6 +1369,7 @@ impl Master {
             if !self.dispatch_supervisor() {
                 self.progress_pending();
             }
+            self.grant_udp();
             self.progress_deferred_reload();
             if self.stopping && self.children.is_empty() {
                 return Ok(());
@@ -1422,10 +1541,11 @@ mod tests {
             outbox: VecDeque::new(),
             outbox_bytes: 0,
             config: Arc::new(Config::default()),
-            bindings: Arc::new(Vec::new()),
+            bindings: Arc::default(),
             ready: true,
             activated: true,
             quiesced: false,
+            udp_granted: false,
             startup_timer: None,
             drain_timer: None,
             kill_timer: None,
@@ -1497,7 +1617,9 @@ mod tests {
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
             listeners: BTreeMap::new(),
-            bindings: Arc::new(Vec::new()),
+            udp_listeners: BTreeMap::new(),
+            udp_changed: false,
+            bindings: Arc::default(),
             children: BTreeMap::new(),
             reaped: BTreeMap::new(),
             restarts: BTreeMap::new(),
@@ -2052,7 +2174,7 @@ mod tests {
                     &child,
                     master.take_worker_peers(),
                     master.peer_namespace.bind(slot, incarnation).unwrap(),
-                    Vec::new(),
+                    worker::Listeners::default(),
                     master.shared.clone(),
                     &master.registry,
                     master.logger.clone(),
@@ -2060,6 +2182,229 @@ mod tests {
                 .unwrap();
                 assert!(matches!(exit, worker::Exit::Drained));
             }
+        });
+    }
+
+    struct TestDatagrams(Vec<SocketAddr>);
+
+    impl crate::module::Module for TestDatagrams {
+        fn name(&self) -> &str {
+            "datagrams"
+        }
+
+        fn udp_listeners(
+            &self,
+            _: &Config,
+        ) -> std::result::Result<Vec<crate::net::ListenerSpec>, String> {
+            Ok(self
+                .0
+                .iter()
+                .enumerate()
+                .map(|(index, &address)| crate::net::ListenerSpec {
+                    name: index.to_string(),
+                    address,
+                })
+                .collect())
+        }
+    }
+
+    #[test]
+    fn udp_listener_assignments_use_generation_local_worker_order() {
+        let mut registry = Registry::new();
+        let addresses = (8100..8105)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .collect();
+        registry
+            .register(Arc::new(TestDatagrams(addresses)))
+            .unwrap();
+        let bindings = Bindings::plan(&registry, &Config::default(), &[1, 3, 4]).unwrap();
+        assert!(bindings.tcp.is_empty());
+        assert_eq!(bindings.udp.len(), 3);
+        for (slot, expected) in [
+            (1, vec![8100, 8103]),
+            (3, vec![8101, 8104]),
+            (4, vec![8102]),
+        ] {
+            assert_eq!(
+                bindings.udp[&slot]
+                    .iter()
+                    .map(|b| b.address.port())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn udp_handoff_waits_for_old_owner_and_final_stop_preserves_reads() {
+        if isolated_test("udp_handoff_waits_for_old_owner_and_final_stop_preserves_reads") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            master
+                .registry
+                .register(Arc::new(TestDatagrams(vec![SocketAddr::from((
+                    [127, 0, 0, 1],
+                    8443,
+                ))])))
+                .unwrap();
+            master.bindings =
+                Arc::new(Bindings::plan(&master.registry, &master.config, &[0]).unwrap());
+            let old = insert_test_child(master, 0);
+            master.children.get_mut(&0).unwrap().bindings = master.bindings.clone();
+            old.send(&Wire::Activated, None).unwrap();
+            master.receive(0);
+            let next = insert_test_child(master, 1);
+            let candidate = master.children.get_mut(&1).unwrap();
+            candidate.info.generation = 2;
+            candidate.bindings =
+                Arc::new(Bindings::plan(&master.registry, &master.config, &[1]).unwrap());
+            master.grant_udp();
+            master.flush();
+            assert!(matches!(
+                old.recv::<Wire>().unwrap().unwrap().message,
+                Wire::UdpOwnership(true)
+            ));
+            assert!(next.recv::<Wire>().unwrap().is_none());
+
+            master.pending = Some(Pending {
+                generation: 2,
+                logger: master.logger.clone(),
+                config: master.config.clone(),
+                startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
+                startup_deadline: Instant::now() + Duration::from_secs(60),
+                bindings: master.children[&1].bindings.clone(),
+                activating: true,
+            });
+            master.progress_pending();
+            master.grant_udp();
+            master.flush();
+            assert!(matches!(
+                old.recv::<Wire>().unwrap().unwrap().message,
+                Wire::UdpOwnership(false)
+            ));
+            assert!(matches!(
+                old.recv::<Wire>().unwrap().unwrap().message,
+                Wire::Quit
+            ));
+            assert!(next.recv::<Wire>().unwrap().is_none());
+            old.send(&Wire::Quiesced, None).unwrap();
+            master.receive(0);
+            master.grant_udp();
+            master.grant_udp();
+            master.flush();
+            assert!(matches!(
+                next.recv::<Wire>().unwrap().unwrap().message,
+                Wire::UdpOwnership(true)
+            ));
+            assert!(next.recv::<Wire>().unwrap().is_none());
+
+            master.stop(false);
+            master.flush();
+            assert!(matches!(
+                next.recv::<Wire>().unwrap().unwrap().message,
+                Wire::Quit
+            ));
+            assert!(next.recv::<Wire>().unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn udp_handoff_only_waits_for_conflicting_receivers() {
+        if isolated_test("udp_handoff_only_waits_for_conflicting_receivers") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            // Same port, different IP addresses. One old receiver can remain
+            // stuck indefinitely when graceful drain has no timeout.
+            master
+                .registry
+                .register(Arc::new(TestDatagrams(vec![
+                    SocketAddr::from(([127, 0, 0, 1], 8443)),
+                    SocketAddr::from(([127, 0, 0, 2], 8443)),
+                ])))
+                .unwrap();
+            master.bindings =
+                Arc::new(Bindings::plan(&master.registry, &master.config, &[0, 1]).unwrap());
+            let old = [insert_test_child(master, 0), insert_test_child(master, 1)];
+            for (slot, peer) in old.iter().enumerate() {
+                master.children.get_mut(&slot).unwrap().bindings = master.bindings.clone();
+                peer.send(&Wire::Activated, None).unwrap();
+                master.receive(slot);
+            }
+            master.grant_udp();
+            for slot in 0..2 {
+                master.retire(slot, Instant::now());
+            }
+            master.active = Some(2);
+            master.bindings =
+                Arc::new(Bindings::plan(&master.registry, &master.config, &[2, 3]).unwrap());
+            let first = insert_test_child(master, 2);
+            let second = insert_test_child(master, 3);
+            for (slot, peer) in [(2, &first), (3, &second)] {
+                let child = master.children.get_mut(&slot).unwrap();
+                child.info.generation = 2;
+                child.bindings = master.bindings.clone();
+                peer.send(&Wire::Activated, None).unwrap();
+                master.receive(slot);
+            }
+            master.grant_udp();
+            master.flush();
+            assert!(first.recv::<Wire>().unwrap().is_none());
+            assert!(second.recv::<Wire>().unwrap().is_none());
+            old[0].send(&Wire::Quiesced, None).unwrap();
+            master.receive(0);
+            master.grant_udp();
+            master.flush();
+            assert!(matches!(
+                first.recv::<Wire>().unwrap().unwrap().message,
+                Wire::UdpOwnership(true)
+            ));
+            assert!(second.recv::<Wire>().unwrap().is_none());
+
+            old[1].send(&Wire::Quiesced, None).unwrap();
+            master.receive(1);
+            master.grant_udp();
+            master.flush();
+            assert!(first.recv::<Wire>().unwrap().is_none());
+            assert!(matches!(
+                second.recv::<Wire>().unwrap().unwrap().message,
+                Wire::UdpOwnership(true)
+            ));
+        });
+    }
+
+    #[test]
+    fn udp_bind_failure_keeps_active_sockets_and_rolls_back_new_ones() {
+        if isolated_test("udp_bind_failure_keeps_active_sockets_and_rolls_back_new_ones") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let active = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let occupied = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let new = UdpSocket::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            let active_addr = active.local_addr().unwrap();
+            master.udp_listeners.insert(active_addr, active);
+            master
+                .registry
+                .register(Arc::new(TestDatagrams(vec![
+                    active_addr,
+                    new,
+                    occupied.local_addr().unwrap(),
+                ])))
+                .unwrap();
+            let error = master
+                .begin_generation(master.config.clone(), master.logger.clone())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("bind UDP"), "{error}");
+            assert!(master.pending.is_none());
+            assert_eq!(master.udp_listeners.len(), 1);
+            assert!(master.udp_listeners.contains_key(&active_addr));
+            assert!(UdpSocket::bind(new).is_ok());
         });
     }
 

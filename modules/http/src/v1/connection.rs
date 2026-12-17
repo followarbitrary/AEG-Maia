@@ -1176,7 +1176,7 @@ fn error_response(
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
-        Version::Http2 => unreachable!("HTTP/1 parser cannot yield an HTTP/2 request"),
+        Version::Http2 | Version::Http3 => unreachable!("HTTP/1 parser only accepts HTTP/1.x"),
     };
     let mut encoded = format!(
         "{protocol} 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\n\r\n"

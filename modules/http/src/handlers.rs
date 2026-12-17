@@ -2,7 +2,7 @@
 
 use crate::{
     BodyMode, Handler, Header, Reply, Request, Response, ReverseProxyHandler, RouteConfig,
-    StaticFileHandler, StreamResponse, Version,
+    StaticFileHandler, StreamResponse,
 };
 use std::io::Cursor;
 use std::sync::Arc;
@@ -20,11 +20,11 @@ impl Handler for InlineHandler {
     }
 
     fn respond(&self, request: &Request) -> Reply {
-        if request.version != Version::Http2 {
+        if !request.version.is_multiplexed() {
             return self.handle(request).into();
         }
         // The configured body lives for the lifetime of the route. Only a
-        // stream's read buffer needs to be reserved for each HTTP/2 request.
+        // stream's read buffer needs to be reserved per HTTP/2 or HTTP/3 request.
         StreamResponse::new(
             self.0.status,
             self.0.headers.clone(),

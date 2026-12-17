@@ -1,0 +1,515 @@
+//! Server-side QUIC v1 state. Authentication precedes ACK processing, stream
+//! dispatch, receive credit and all address/accounting changes.
+use super::flows::Flows;
+use super::handshake::Handshake;
+use super::packet::{self, Header, Level, put, varint};
+use super::recovery::{Path, Space};
+use super::{Application, Cid, Config, Context, Route, Service};
+use rustls::quic::Keys;
+use std::io;
+use std::task::Waker;
+use std::time::{Duration, Instant};
+
+const LEVELS: [Level; 3] = [Level::Initial, Level::Handshake, Level::Application];
+const ENCODING: u64 = 7;
+const PROTOCOL: u64 = 10;
+const MAX_QUEUED: usize = 1024;
+
+fn number(input: &mut &[u8]) -> Result<u64, u64> {
+    varint(input).ok_or(ENCODING)
+}
+
+fn take<'a>(input: &mut &'a [u8], len: u64) -> Result<&'a [u8], u64> {
+    let (part, rest) = input
+        .split_at_checked(usize::try_from(len).map_err(|_| ENCODING)?)
+        .ok_or(ENCODING)?;
+    *input = rest;
+    Ok(part)
+}
+
+/// The peer must be able to distinguish a transport violation from an
+/// application close even when the two spaces use the same numeric code.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Close {
+    Transport(u64),
+    Application(u64),
+}
+
+impl From<u64> for Close {
+    fn from(code: u64) -> Self {
+        Self::Transport(code)
+    }
+}
+
+pub(super) struct Connection<A: Application> {
+    pub route: Route,
+    pub original: Vec<u8>,
+    local: Cid,
+    peer: Vec<u8>,
+    peer_sequence: u64,
+    lease: A::Budget,
+    handshake: Handshake,
+    spaces: [Space; 3],
+    path: Path,
+    flows: Flows<A>,
+    started: Instant,
+    activity: Instant,
+    received: usize,
+    sent: usize,
+    validated: bool,
+    closing: Option<Close>,
+    gone: bool,
+    drain_end: Option<Instant>,
+}
+
+impl<A: Application> Connection<A> {
+    pub fn new(
+        service: &Service<A>,
+        route: Route,
+        local: Cid,
+        header: &Header<'_>,
+        keys: Keys,
+        lease: A::Budget,
+        now: Instant,
+    ) -> Result<Self, u64> {
+        let config = &service.config;
+        let idle = config.idle_timeout_ms.max(config.keep_alive_timeout_ms);
+        let handshake = Handshake::new(
+            service.tls.clone(),
+            header.dcid,
+            &local,
+            header.scid,
+            idle,
+            keys,
+        )?;
+        Ok(Self {
+            route,
+            local,
+            original: header.dcid.to_vec(),
+            peer: header.scid.to_vec(),
+            peer_sequence: 0,
+            lease,
+            handshake,
+            spaces: Default::default(),
+            path: Default::default(),
+            flows: Default::default(),
+            started: now,
+            activity: now,
+            received: 0,
+            sent: 0,
+            validated: false,
+            closing: None,
+            gone: false,
+            drain_end: None,
+        })
+    }
+
+    // Timer delivery can lag a receive batch. Use the very same absolute
+    // deadlines before decrypting a packet and when the timer is dispatched.
+    pub fn deadline(&self, config: &Config) -> Instant {
+        let mut idle = if self.flows.idle() {
+            config.keep_alive_timeout_ms
+        } else {
+            config.idle_timeout_ms
+        };
+        if self.handshake.peer.idle_ms != 0 {
+            idle = idle.min(self.handshake.peer.idle_ms);
+        }
+        let mut next = self.activity + Duration::from_millis(idle);
+        if self.handshake.info.is_none() {
+            next = next.min(self.started + Duration::from_millis(config.handshake_timeout_ms));
+        }
+        next
+    }
+
+    pub fn open(&mut self, header: &Header<'_>) -> Option<(u64, Vec<u8>)> {
+        let level = header.level;
+        if level != Level::Application && header.scid != self.peer {
+            return None;
+        }
+        if level == Level::Application && self.handshake.info.is_none() {
+            return None;
+        }
+        let keys = self.handshake.keys[level as usize].as_mut()?;
+        let expected = self.spaces[level as usize].expected;
+        if level == Level::Application {
+            self.handshake.phase.as_mut()?.open(header, keys, expected)
+        } else {
+            packet::open(header, &keys.remote, expected)
+        }
+    }
+
+    pub fn receive(
+        &mut self,
+        level: Level,
+        pn: u64,
+        payload: &[u8],
+        credit: usize,
+        service: &Service<A>,
+        now: Instant,
+    ) {
+        if self.closing.is_some() || self.gone {
+            return;
+        }
+        self.received = self.received.saturating_add(credit);
+        if !self.spaces[level as usize].fresh(pn) {
+            return;
+        }
+        self.activity = now;
+        if level == Level::Handshake && !self.validated {
+            self.validated = true;
+            self.discard(Level::Initial);
+        }
+        if let Err(code) = self.frames(level, payload, service, now) {
+            self.closing = Some(code);
+        }
+        if self.handshake.info.is_some() && self.handshake.keys[1].is_some() {
+            self.discard(Level::Handshake);
+            let peer = &self.handshake.peer;
+            self.path.ack_exp = peer.ack_delay_exponent;
+            self.path.ack_max = Duration::from_millis(peer.max_ack_delay);
+            self.spaces[2].queue.push_back(vec![0x1e].into()); // HANDSHAKE_DONE
+            self.flows.start(peer, &service.app);
+        }
+        self.check_budget();
+    }
+
+    fn discard(&mut self, level: Level) {
+        self.handshake.keys[level as usize] = None;
+        self.spaces[level as usize].discard(&mut self.path);
+    }
+
+    fn check_budget(&mut self) {
+        let bytes = self.handshake.buffered_bytes()
+            + self.spaces.iter().map(Space::buffered).sum::<usize>();
+        if !self.flows.retain(&mut self.lease, bytes) {
+            self.closing = Some(Close::Transport(1));
+        }
+    }
+
+    fn frames(
+        &mut self,
+        level: Level,
+        mut input: &[u8],
+        service: &Service<A>,
+        now: Instant,
+    ) -> Result<(), Close> {
+        while !input.is_empty() {
+            let space = &mut self.spaces[level as usize];
+            // All supported frame types are one-byte integers. A QUIC frame
+            // type, unlike its payload integers, must use its shortest encoding.
+            let kind = input[0];
+            input = &input[1..];
+            if !matches!(kind, 0 | 2 | 3 | 0x1c | 0x1d) {
+                space.ack = true;
+            }
+            if level != Level::Application && !matches!(kind, 0..=3 | 6 | 0x1c) {
+                return Err(Close::Transport(PROTOCOL));
+            }
+            if space.queue.len() >= MAX_QUEUED {
+                return Err(Close::Transport(1));
+            }
+            match kind {
+                0 | 1 => {} // PADDING, PING
+                2 | 3 => {
+                    for (id, bytes) in space
+                        .on_ack(&mut input, kind == 3, &mut self.path, now, level)
+                        .ok_or(ENCODING)?
+                    {
+                        self.flows.acknowledge(id, bytes);
+                    }
+                }
+                4 | 5 => {
+                    let id = number(&mut input)?;
+                    let _error = number(&mut input)?;
+                    if id != 3 {
+                        self.flows.open(
+                            id,
+                            &self.handshake.peer,
+                            &self.lease,
+                            service,
+                            now,
+                            space,
+                        )?;
+                    }
+                    let size = if kind == 4 {
+                        Some(number(&mut input)?)
+                    } else {
+                        None
+                    };
+                    self.flows.cancel(space, id, size)?;
+                }
+                6 => {
+                    let offset = number(&mut input)?;
+                    let length = number(&mut input)?;
+                    let data = take(&mut input, length)?;
+                    let frames = self.handshake.crypto(level, offset, data)?;
+                    for (target, data) in frames {
+                        self.spaces[target as usize].queue.push_back(data.into());
+                    }
+                }
+                8..=15 => {
+                    let id = number(&mut input)?;
+                    let offset = if kind & 4 != 0 {
+                        number(&mut input)?
+                    } else {
+                        0
+                    };
+                    let length = if kind & 2 != 0 {
+                        number(&mut input)?
+                    } else {
+                        input.len() as u64
+                    };
+                    let bytes = take(&mut input, length)?;
+                    self.flows
+                        .open(id, &self.handshake.peer, &self.lease, service, now, space)?;
+                    self.flows.receive(id, offset, bytes, kind & 1 != 0)?;
+                }
+                0x10 => {
+                    self.handshake.peer.max_data =
+                        self.handshake.peer.max_data.max(number(&mut input)?);
+                }
+                0x11 => {
+                    let id = number(&mut input)?;
+                    let max = number(&mut input)?;
+                    if id % 4 == 0 {
+                        self.flows.open(
+                            id,
+                            &self.handshake.peer,
+                            &self.lease,
+                            service,
+                            now,
+                            space,
+                        )?;
+                    }
+                    self.flows.credit(id, max)?;
+                }
+                0x12 | 0x13 | 0x16 | 0x17 => {
+                    let limit = number(&mut input)?;
+                    if limit > 1 << 60 {
+                        return Err(Close::Transport(ENCODING));
+                    }
+                    if kind == 0x13 {
+                        self.handshake.peer.uni_streams =
+                            self.handshake.peer.uni_streams.max(limit);
+                    }
+                }
+                0x14 => {
+                    number(&mut input)?;
+                }
+                0x15 => {
+                    number(&mut input)?;
+                    number(&mut input)?;
+                }
+                0x18 => {
+                    let seq = number(&mut input)?;
+                    let retire = number(&mut input)?;
+                    let length = take(&mut input, 1)?[0];
+                    if !(1..=20).contains(&length) || retire > seq || self.peer.is_empty() {
+                        return Err(Close::Transport(ENCODING));
+                    }
+                    let cid = take(&mut input, length.into())?;
+                    take(&mut input, 16)?;
+                    // Migration is disabled. Retain the active peer CID until
+                    // the peer explicitly retires it.
+                    if retire > self.peer_sequence {
+                        let mut frame = vec![0x19];
+                        put(self.peer_sequence, &mut frame);
+                        space.queue.push_back(frame.into());
+                        self.peer_sequence = seq;
+                        self.peer = cid.to_vec();
+                    }
+                }
+                0x19 => return Err(Close::Transport(PROTOCOL)), // We issue only the current CID.
+                0x1a => {
+                    let mut frame = vec![0x1b];
+                    frame.extend(take(&mut input, 8)?);
+                    space.queue.push_back(frame.into());
+                }
+                0x1b => {
+                    take(&mut input, 8)?;
+                }
+                0x1c | 0x1d => {
+                    self.gone = true;
+                    return Ok(());
+                }
+                7 | 0x1e => return Err(Close::Transport(PROTOCOL)),
+                _ => return Err(Close::Transport(ENCODING)),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn drain(&mut self, handoff: bool, now: Instant, config: &Config) {
+        if handoff || self.handshake.info.is_none() {
+            self.closing = Some(Close::Application(A::NO_ERROR));
+        } else {
+            self.flows.drain();
+            self.drain_end = Some(now + Duration::from_millis(config.drain_timeout_ms));
+        }
+    }
+
+    pub fn drive(
+        &mut self,
+        service: &Service<A>,
+        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+        now: Instant,
+        waker: &Waker,
+        events: &mut Vec<A::Event>,
+    ) -> Option<Instant> {
+        if self.gone {
+            return None;
+        }
+        let config = &service.config;
+        let mut next = self.deadline(config);
+        if now >= next {
+            return None;
+        }
+        if self.closing.is_none() {
+            if let Some(info) = &self.handshake.info {
+                let mut ctx = Context::new(&service.app, info, events, now, waker, next);
+                if let Err(code) = self.flows.tick(
+                    &mut self.spaces[2],
+                    &self.handshake.peer,
+                    &mut ctx,
+                    &mut self.lease,
+                    self.handshake.buffered_bytes(),
+                    self.path.window(),
+                ) {
+                    self.closing = Some(code);
+                }
+                next = ctx.next;
+                if self.flows.idle() {
+                    next = next
+                        .min(self.activity + Duration::from_millis(config.keep_alive_timeout_ms));
+                }
+                if self.flows.draining {
+                    let end = *self.drain_end.get_or_insert_with(|| {
+                        now + Duration::from_millis(config.drain_timeout_ms)
+                    });
+                    if self.flows.drained() || now >= end {
+                        self.closing = Some(Close::Application(A::NO_ERROR));
+                    }
+                    next = next.min(end);
+                }
+            }
+            self.check_budget();
+        }
+        if let Some(reason) = self.closing.take() {
+            self.close(send, reason);
+            return None;
+        }
+        let mut budget = 32;
+        let mut ack = Vec::new();
+        for level in LEVELS {
+            let i = level as usize;
+            if self.handshake.keys[i].is_none() || (i == 2 && self.handshake.info.is_none()) {
+                continue;
+            }
+            self.spaces[i].recover(&mut self.path, now);
+            while budget > 0 {
+                let space = &self.spaces[i];
+                let with_frame =
+                    !space.queue.is_empty() && (space.probe_pending || self.path.writable());
+                if !space.ack && !with_frame {
+                    break;
+                }
+                ack.clear();
+                if space.ack {
+                    space.write_ack(&mut ack);
+                }
+                let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= 1110;
+                let pn = space.next;
+                let datagram = self.protect(level, &mut ack, with_frame)?;
+                if !self.validated && self.sent + datagram.len() > self.received.saturating_mul(3) {
+                    break;
+                }
+                if let Err(e) = send(&datagram) {
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) {
+                        next = next.min(now + Duration::from_millis(1));
+                        break;
+                    }
+                    return None;
+                }
+                self.sent += datagram.len();
+                budget -= 1;
+                let space = &mut self.spaces[i];
+                space.ack = false;
+                if with_frame {
+                    let frame = space.queue.pop_front()?;
+                    space.track(pn, frame, datagram.len(), now, &mut self.path);
+                }
+            }
+            if let Some(deadline) = self.spaces[i].deadline(&self.path) {
+                next = next.min(deadline);
+            }
+        }
+        if budget == 0 {
+            waker.wake_by_ref();
+        }
+        Some(next)
+    }
+
+    fn protect(&mut self, level: Level, prefix: &mut Vec<u8>, with_frame: bool) -> Option<Vec<u8>> {
+        let space = &mut self.spaces[level as usize];
+        let number = space.next;
+        // Never reuse an AEAD nonce, including after a failed UDP send.
+        space.next += 1;
+        // A data-only packet can encrypt straight from its retained frame.
+        // Only piggybacked ACKs need a contiguous scratch buffer.
+        let data = if with_frame && prefix.is_empty() {
+            space.queue[0].data.as_slice()
+        } else {
+            if with_frame {
+                prefix.extend_from_slice(&space.queue[0].data);
+            }
+            prefix.as_slice()
+        };
+        let keys = &self.handshake.keys[level as usize].as_ref()?.local;
+        if level == Level::Application {
+            self.handshake
+                .phase
+                .as_mut()?
+                .seal(&self.peer, number, data, keys)
+        } else {
+            packet::seal(level, &self.peer, &self.local, number, data, keys)
+        }
+    }
+
+    fn close(&mut self, mut send: impl FnMut(&[u8]) -> io::Result<usize>, reason: Close) {
+        let level = if self.handshake.info.is_some() {
+            Level::Application
+        } else if self.handshake.keys[1].is_some() {
+            Level::Handshake
+        } else {
+            Level::Initial
+        };
+        let mut frame = Vec::new();
+        match reason {
+            Close::Application(code) if level == Level::Application => {
+                frame.push(0x1d);
+                put(code, &mut frame);
+            }
+            reason => {
+                frame.push(0x1c);
+                put(
+                    match reason {
+                        Close::Transport(code) => code,
+                        Close::Application(_) => 12,
+                    },
+                    &mut frame,
+                );
+                frame.push(0);
+            }
+        }
+        frame.push(0);
+        if let Some(packet) = self.protect(level, &mut frame, false) {
+            if self.validated || self.sent + packet.len() <= self.received.saturating_mul(3) {
+                let _ = send(&packet);
+            }
+        }
+    }
+}

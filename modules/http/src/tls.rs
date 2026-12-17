@@ -207,12 +207,18 @@ impl HttpTlsConfig {
         };
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let quic_versions = [&rustls::version::TLS13];
         let mut server = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(if version == "v3" {
+                &quic_versions
+            } else {
+                rustls::DEFAULT_VERSIONS
+            })
             .map_err(|e| format!("HTTP TLS versions: {e}"))?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
         server.alpn_protocols = vec![match version {
+            "v3" => b"h3".to_vec(),
             "v2" => b"h2".to_vec(),
             "v1" => b"http/1.1".to_vec(),
             _ => return Err(format!("unsupported HTTP TLS version {version}")),

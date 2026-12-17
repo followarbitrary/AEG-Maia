@@ -1,0 +1,162 @@
+//! Linux UDP destination and reply-source selection for wildcard sockets.
+//! Concrete binds need no ancillary data and use std's recv_from/send_to.
+
+use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::ptr;
+
+pub(crate) fn bind_udp_listener(address: SocketAddr) -> io::Result<UdpSocket> {
+    // No SO_REUSEPORT or SO_REUSEADDR: an independent socket could silently
+    // intercept traffic for an existing stateful UDP flow.
+    let socket = Socket::new(
+        Domain::for_address(address),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    if address.ip().is_unspecified() {
+        let (level, option) = if address.is_ipv4() {
+            (libc::IPPROTO_IP, libc::IP_PKTINFO)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO)
+        };
+        let on: libc::c_int = 1;
+        // SAFETY: socket is live, with a correctly sized integer option.
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                ptr::from_ref(&on).cast(),
+                size_of_val(&on) as _,
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    Ok(socket.into())
+}
+
+// Only packet information is enabled. IPv6 needs the larger control buffer;
+// usize provides the alignment required by cmsghdr on Linux.
+const V4: u32 = size_of::<libc::in_pktinfo>() as u32;
+const V6: u32 = size_of::<libc::in6_pktinfo>() as u32;
+// SAFETY: both packet-information sizes fit in the CMSG length type.
+const WORDS: usize = (unsafe { libc::CMSG_SPACE(V6) } as usize).div_ceil(size_of::<usize>());
+
+pub(super) fn receive(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+    let mut iov = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    let mut control = [0usize; WORDS];
+    let mut peer = SockAddrStorage::zeroed();
+    // SAFETY: zero is valid for msghdr; all socket output storage is writable
+    // and remains live through recvmsg. Only inspect on success.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_name = ptr::from_mut(&mut peer).cast();
+    message.msg_namelen = peer.size_of();
+    message.msg_iov = ptr::from_mut(&mut iov);
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = size_of_val(&control) as _;
+    let len = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, libc::MSG_DONTWAIT) };
+    if len < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: recvmsg filled the peer address and length on an IP socket.
+    let peer = unsafe { SockAddr::new(peer, message.msg_namelen) }
+        .as_socket()
+        .ok_or(io::ErrorKind::InvalidData)?;
+    // SAFETY: control is aligned for cmsghdr, sized for either address family,
+    // and populated by recvmsg. Validate the tag and length before each read.
+    #[allow(clippy::unnecessary_cast)] // cmsg_len is u32 on musl and usize on glibc.
+    let local = unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&message);
+        if cmsg.is_null() || message.msg_flags & libc::MSG_CTRUNC != 0 {
+            None
+        } else {
+            match ((*cmsg).cmsg_level, (*cmsg).cmsg_type) {
+                (libc::IPPROTO_IP, libc::IP_PKTINFO)
+                    if (*cmsg).cmsg_len as usize == libc::CMSG_LEN(V4) as usize =>
+                {
+                    let info =
+                        ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>());
+                    Some(IpAddr::from(info.ipi_addr.s_addr.to_ne_bytes()))
+                }
+                (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO)
+                    if (*cmsg).cmsg_len as usize == libc::CMSG_LEN(V6) as usize =>
+                {
+                    let info =
+                        ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<libc::in6_pktinfo>());
+                    Some(IpAddr::from(info.ipi6_addr.s6_addr))
+                }
+                _ => None,
+            }
+        }
+    };
+    Ok((len as usize, peer, local))
+}
+
+pub(super) fn send(
+    socket: &UdpSocket,
+    buffer: &[u8],
+    source: IpAddr,
+    peer: SocketAddr,
+) -> io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: buffer.as_ptr().cast_mut().cast(),
+        iov_len: buffer.len(),
+    };
+    let mut control = [0usize; WORDS];
+    let peer = SockAddr::from(peer);
+    // SAFETY: zero is valid for msghdr; sendmsg only reads the input buffers.
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_name = peer.as_ptr().cast_mut().cast();
+    message.msg_namelen = peer.len();
+    message.msg_iov = ptr::from_mut(&mut iov);
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    // SAFETY: control is aligned and holds at least CMSG_SPACE(size). The
+    // packet information structs accept zero in every field, including the
+    // interface index, leaving interface selection to the IP stack.
+    let sent = unsafe {
+        let size = if source.is_ipv4() { V4 } else { V6 };
+        message.msg_controllen = libc::CMSG_SPACE(size) as _;
+        let cmsg = libc::CMSG_FIRSTHDR(&message);
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size) as _;
+        match source {
+            IpAddr::V4(ip) => {
+                (*cmsg).cmsg_level = libc::IPPROTO_IP;
+                (*cmsg).cmsg_type = libc::IP_PKTINFO;
+                let info = libc::CMSG_DATA(cmsg).cast::<libc::in_pktinfo>();
+                (*info).ipi_spec_dst.s_addr = u32::from_ne_bytes(ip.octets());
+            }
+            IpAddr::V6(ip) => {
+                (*cmsg).cmsg_level = libc::IPPROTO_IPV6;
+                (*cmsg).cmsg_type = libc::IPV6_PKTINFO;
+                let info = libc::CMSG_DATA(cmsg).cast::<libc::in6_pktinfo>();
+                (*info).ipi6_addr.s6_addr = ip.octets();
+            }
+        }
+        libc::sendmsg(
+            socket.as_raw_fd(),
+            &message,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sent as usize)
+}

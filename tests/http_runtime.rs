@@ -2215,7 +2215,7 @@ fn access_log_query_opt_in_preserves_path_privacy() {
 }
 
 #[test]
-fn check_validates_both_http_versions_without_binding_or_creating_logs_and_rejects_v3() {
+fn check_validates_tcp_versions_and_rejects_plaintext_v3_without_binding() {
     let directory = TempDirectory::new("check");
     // Keep the port occupied throughout check. Any attempt to bind would fail.
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2228,7 +2228,12 @@ fn check_validates_both_http_versions_without_binding_or_creating_logs_and_rejec
         .unwrap();
         let mut check = ManagedChild::spawn(&directory.0, version, &["check", "-c", "http.toml"]);
         if version == "v3" {
-            assert!(!check.wait().success(), "v3 unexpectedly implemented");
+            assert!(!check.wait().success(), "plaintext HTTP/3 must be rejected");
+            assert!(
+                check.logs().contains("requires [modules.http.tls]"),
+                "{}",
+                check.logs()
+            );
         } else {
             assert!(check.wait().success(), "{version}: {}", check.logs());
             assert_eq!(fs::read_to_string(&check.stdout).unwrap(), "ok\n");

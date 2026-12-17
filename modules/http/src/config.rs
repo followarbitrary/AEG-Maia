@@ -4,7 +4,7 @@ pub use super::proxy::TrustedProxy;
 use super::tls::HttpTlsConfig;
 use super::types::{
     MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, is_token, parse_authority,
-    valid_header_value, valid_http2_field,
+    valid_h2_h3_field, valid_header_value,
 };
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,7 +72,7 @@ pub struct HttpConfig {
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
     #[serde(deserialize_with = "deserialize_ip_limits")]
     pub max_connections_per_ip_overrides: BTreeMap<IpAddr, usize>,
-    /// Only these TCP peers and proxy hops may supply X-Forwarded-For addresses.
+    /// Only these transport peers and proxy hops may supply X-Forwarded-For addresses.
     pub trusted_proxies: Vec<TrustedProxy>,
     /// Aggregate capacity of retained HTTP buffers across all workers.
     pub max_buffer_bytes: usize,
@@ -172,7 +172,7 @@ pub struct RouteConfig {
     pub method: String,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
-    /// HTTP/1.1 origin, e.g. "localhost:9000" or "https://api.example.org".
+    /// HTTP/1.1 origin, e.g. `localhost:9000` or `https://api.example.org`.
     pub proxy_pass: Option<String>,
     /// A weighted group of origins instead of a single proxy_pass.
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
@@ -256,11 +256,14 @@ impl HttpConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         match self.version.as_str() {
-            "v1" | "v2" => {}
-            "v3" => return Err(format!("HTTP {} is not implemented", self.version)),
+            "v3" if self.tls.is_none() => return Err("HTTP v3 requires [modules.http.tls]".into()),
+            "v3" if self.chunked_response => {
+                return Err("HTTP v3 does not support chunked_response".into());
+            }
+            "v1" | "v2" | "v3" => {}
             _ => {
                 return Err(format!(
-                    "unsupported HTTP version {:?}; expected v1 or v2",
+                    "unsupported HTTP version {:?}; expected v1, v2 or v3",
                     self.version
                 ));
             }
@@ -408,11 +411,12 @@ impl HttpConfig {
             route
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
-            if self.version == "v2" {
+            if matches!(self.version.as_str(), "v2" | "v3") {
                 for (name, value) in &route.headers {
-                    if !valid_http2_field(name, value) {
+                    if !valid_h2_h3_field(name, value) {
                         return Err(format!(
-                            "HTTP routes[{index}]: invalid HTTP/2 response header {name:?}"
+                            "HTTP routes[{index}]: invalid HTTP/{} response header {name:?}",
+                            &self.version[1..]
                         ));
                     }
                 }
@@ -1058,11 +1062,11 @@ mod tests {
     #[test]
     fn version_and_numeric_limits_are_validated() {
         assert_eq!(parse("version = 'v2'").unwrap().version, "v2");
-        assert!(
-            parse("version = 'v3'")
-                .unwrap_err()
-                .contains("not implemented")
-        );
+        assert!(parse("version = 'v3'").unwrap_err().contains("tls"));
+        let v3 = "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}";
+        assert!(parse(v3).is_ok());
+        assert!(parse(&format!("{v3}\nchunked_response = true")).is_err());
+        assert!(parse(&format!("{v3}\n[[routes]]\nheaders = {{ x = ' a' }}")).is_err());
         assert!(parse("version = 'v2'\nmax_concurrent_streams = 0").is_err());
         assert!(parse("version = 'v2'\nmax_concurrent_streams = 1025").is_err());
         assert!(parse("version = 'v2'\nmax_concurrent_streams = 8").is_ok());

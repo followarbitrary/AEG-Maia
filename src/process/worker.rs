@@ -14,7 +14,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     os::fd::AsRawFd,
     sync::{
         Arc, Mutex,
@@ -146,11 +146,17 @@ pub(super) enum Exit {
     StartFailed(FailureFrame),
 }
 
+#[derive(Default)]
+pub(super) struct Listeners {
+    pub(super) tcp: Vec<(ListenerBinding, TcpListener)>,
+    pub(super) udp: Vec<(ListenerBinding, UdpSocket)>,
+}
+
 pub(super) fn run(
     channel: &Channel,
     inherited_peers: PeerTable,
     peer_inbox: PeerInbox,
-    listeners: Vec<(ListenerBinding, TcpListener)>,
+    listeners: Listeners,
     shared: Arc<SharedMemory>,
     registry: &Registry,
     logger: Logger,
@@ -186,7 +192,7 @@ pub(super) fn run(
     );
     const PEER_TOKEN: u64 = u64::MAX;
     poller.add(peer_socket.as_raw_fd(), PEER_TOKEN)?;
-    let mut acceptor = Acceptor::new(listeners, registry)?;
+    let mut acceptor = Acceptor::new(listeners.tcp, registry)?;
     let pool = BufferPool::new(
         config.memory.pool_max_cached_bytes,
         Duration::from_millis(config.memory.pool_idle_ms),
@@ -206,7 +212,7 @@ pub(super) fn run(
         pool,
         shared,
         // Worker-local outbound connections are created only after fork.
-        connector: Connector::new(),
+        connector: Connector::new().with_udp_listeners(listeners.udp),
         accepting: AtomicBool::new(false),
         peers: peers.clone(),
         peer_transport: peer_socket.clone(),
@@ -222,7 +228,13 @@ pub(super) fn run(
     let _timers = TimerShutdown(&ctx.timers);
     // Construct the nested readiness descriptor only in the worker, after fork.
     const NETWORK_TOKEN: u64 = u64::MAX - 1;
+    // Datagram readiness only needs to wake this loop; modules poll the
+    // assigned sockets during tick. Never route these events to the acceptor.
+    const UDP_TOKEN: u64 = u64::MAX - 2;
     poller.add(ctx.connector.reactor_fd()?, NETWORK_TOKEN)?;
+    // Reserve UDP watches before Ready. Registration failures must leave the
+    // active generation intact. Only a later ownership grant enables EPOLLIN.
+    ctx.connector.register_udp(&poller, UDP_TOKEN)?;
     for (started, module) in registry.modules().iter().enumerate() {
         if let Err(error) = module.start(&ctx) {
             module.stop(&ctx);
@@ -249,6 +261,12 @@ pub(super) fn run(
                         acceptor.activate(&poller)?;
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
+                    }
+                    Wire::UdpOwnership(enabled)
+                        if !draining && ctx.accepting.load(Ordering::Acquire) =>
+                    {
+                        ctx.connector
+                            .set_udp_ownership(enabled, &poller, UDP_TOKEN)?;
                     }
                     Wire::Quit if !draining => {
                         draining = true;
@@ -309,7 +327,7 @@ pub(super) fn run(
             if ready_tokens.contains(&NETWORK_TOKEN) {
                 ctx.connector.dispatch_network_events()?;
             }
-            ready_tokens.retain(|token| *token != PEER_TOKEN && *token != NETWORK_TOKEN);
+            ready_tokens.retain(|token| *token < UDP_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
                 acceptor.dispatch(&ready_tokens, &ctx.shared, registry, &ctx, &poller)?;
             }

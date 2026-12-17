@@ -81,8 +81,8 @@ shared_bytes = 1048576
 # Registering HTTP reserves space for admission and upstream state even before
 # enabling listeners. The admission table holds C = min(floor(region_bytes / 128),
 # 131072) records and uses 48 + 72 * C bytes, plus locks and alignment.
-# Each TCP connection and each in-flight v2 stream uses one record. The table
-# reserves max_connections records for TCP, leaving C - max_connections for
+# Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
+# one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
 region_bytes = 1048576
@@ -104,8 +104,8 @@ backend = "wheel"
 directory = "logs/maia"
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
-# client_ip / remote_addr (effective client IP), remote_port (TCP peer port),
-# peer_addr (original TCP peer IP and port, even behind a proxy),
+# client_ip / remote_addr (effective client IP), remote_port (TCP or QUIC peer port),
+# peer_addr (original TCP or QUIC peer IP and port, even behind a proxy),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
@@ -141,9 +141,11 @@ error = ["console", "file:error.log"]
 # ============================================================================
 [modules.http]
 # One protocol per instance. Use "v1" (default) for HTTP/1.0 and HTTP/1.1,
-# or "v2" for HTTP/2. No automatic fallback, h2c Upgrade, CONNECT, WebSocket,
-# server push or HTTP/3. With v2 and no TLS, use prior knowledge directly.
+# "v2" for HTTP/2, or "v3" for HTTP/3. No automatic fallback, h2c Upgrade, CONNECT, WebSocket,
+# or server push. With v2 and no TLS, use prior knowledge directly.
 # curl -i --http2-prior-knowledge http://localhost:8080/health
+# 启用 HTTP/3 时改为 "v3"，按第 8 节启用 TLS，保留 chunked_response = false。
+# v3 所有监听均使用 UDP。每个地址只有一个 worker 接收，重载后客户端需要重连。
 version = "v1"
 # v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
 # New streams above this cap or without a shared slot get REFUSED_STREAM.
@@ -161,7 +163,7 @@ version = "v1"
 # No listeners by default. Numeric IPv4:port or [IPv6]:port; nonzero, unique addresses.
 # Loopback is deliberate; use 0.0.0.0 or [::] only if external exposure is intended.
 listen = ["127.0.0.1:8080"]
-# Disable Nagle for accepted HTTP and HTTPS sockets (default true).
+# Disable Nagle for accepted TCP connections in v1 and v2 (default true).
 # Set false to allow TCP to combine small writes while awaiting ACKs.
 tcp_nodelay = true
 # Code default ["*"] permits all hosts; this example restricts accepted authorities.
@@ -169,23 +171,26 @@ tcp_nodelay = true
 # an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.
 # [] denies all hosts; '*' is the sole wildcard. Invalid Host returns 400; denied Host 403.
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
-# TCP, IP and buffer limits span all listeners and workers under one master,
+# Connection, IP and buffer limits span all listeners and workers under one master,
 # including draining generations.
 # On reload, new workers apply the new limits to the combined usage.
-# Lowering a limit lets in-flight requests finish under their original settings.
+# Lowering a limit leaves in-flight TCP requests under their original settings.
+# A successful reload closes old QUIC connections.
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
 # check requires max_connections <= C for v1, or max_connections +
-# max_concurrent_streams <= C for v2. Without listeners these checks are skipped.
+# max_concurrent_streams <= C for v2, or max_connections + 100 <= C for v3.
+# Without listeners these checks are skipped.
 max_connections = 1024
-# Each direct TCP connection counts once regardless of multiplexing. Trusted
-# proxies count each active request or stream through response flush or cancellation.
+# Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted
+# proxies count each active request or stream until the response is flushed
+# (v1/v2), acknowledged (v3), or the stream or connection closes.
 # A finished v2 stream releases body buffers before its final socket flush.
 # Both share one per-IP quota across workers and generations.
 # Set 0 to disable the default quota. Existing clients still count if a later
 # reload enables the quota.
 max_connections_per_ip = 64
 # Only list controlled inbound proxies that overwrite X-Forwarded-For or append
-# their TCP source address. Empty by default. Accepts IP addresses and aligned CIDRs.
+# the observed client IP address. Empty by default. Accepts IP addresses and aligned CIDRs.
 # Use proxy_pass, proxy_backends or proxy_upstream on an HTTP or HTTPS proxy route.
 # trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
 # Exact client-IP quotas for shared NAT exits. These never grant proxy trust.
@@ -198,16 +203,18 @@ proxy_pool_max_idle = 32
 # Client keep-alive settings are independent of the upstream pool.
 proxy_pool_idle_timeout_ms = 30000
 # Total retained HTTP input, parser and output buffers across all workers in bytes.
-# Excludes TLS, socket buffers, temporary allocations and other process memory.
+# Excludes TLS library state, socket buffers and temporary allocations.
 # v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).
 # Input, header fragments, queued DATA and extra output use actual capacity.
 # Buffered handler replies count the entire body. Built-in inline bodies are shared.
 # check requires at least 107016 + max(max_header_bytes, 16384) bytes for v2
 # (123400 by default), including room for a receive window and a small response.
+# v3 includes QUIC reassembly, unacknowledged frames, handshake data,
+# the retained ClientHello and custom buffered replies.
 max_buffer_bytes = 67108864
 # Up to 65536 bytes (default 16384) and 64 regular header fields.
-# Minimum 128 for v1, 166 for cleartext v2 or 167 for v2 over TLS.
-# v1 counts the request line and headers. v2 counts decoded names and values
+# Minimum 128 for v1 and v3, 166 for cleartext v2 or 167 for v2 over TLS.
+# v1 counts the request line and headers. v2 and v3 count decoded names and values
 # plus 32 bytes per field, including pseudo-headers.
 max_header_bytes = 16384
 # Total decoded request bytes, default 65536. Use e.g. 8388608 for an 8 MiB upload.
@@ -216,17 +223,16 @@ max_body_bytes = 65536
 # No-I/O timeout during request receive/response send: 1..86400000; default 15000.
 idle_timeout_ms = 15000
 # Both deadlines start at the first byte of each request. I/O never extends them.
-# Each accepts 1..86400000 ms. v2 tracks deadlines independently for each stream.
+# Each accepts 1..86400000 ms. v2 and v3 track deadlines independently for each stream.
 # A timed-out upload can receive a 408 while other streams continue.
 header_timeout_ms = 5000
 body_timeout_ms = 30000
-# Check average header and decoded body rates separately after a grace period
-# for each phase. Set the rate to 0 to disable this check. Deadlines still apply.
+# v1 和 v2 分别检查头部和正文的平均读取速率，v3 只检查正文。
+# 速率设为 0 只停用速率检查，绝对期限仍生效。
 min_read_bytes_per_sec = 128
 min_read_grace_ms = 2000
-# Each response has an absolute deadline through the final TLS flush.
-# Count bytes written to the socket, including TLS framing. A rate of 0
-# disables only the minimum rate check. Both durations accept 1..86400000 ms.
+# v1 和 v2 写入期限含 TLS 刷写，速率按套接字写入量计。v2 还检查每流 DATA 进度。
+# v3 按流限制响应时间，速率按已生成的正文计。两个时间值均为 1..86400000 ms，速率设为 0 停用速率检查。
 write_timeout_ms = 30000
 min_write_bytes_per_sec = 128
 min_write_grace_ms = 2000
@@ -235,15 +241,17 @@ keep_alive = true
 # Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.
 keep_alive_timeout_ms = 15000
 # Requests per connection, 0..1000000 (default 0, unlimited). At the cap v1
-# sends Connection: close. v2 sends GOAWAY and drains accepted streams.
+# sends Connection: close. v2 and v3 send GOAWAY and drain accepted streams.
+# v3 supports up to 100 concurrent request streams per QUIC connection.
 keep_alive_max_requests = 0
 # The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
 # HTTP/1.0 falls back to Content-Length. HTTP/2 ignores this option and uses DATA
-# and END_STREAM for both buffered and streamed responses.
+# and END_STREAM for both buffered and streamed responses. HTTP/3 requires false.
 # HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
 chunked_response = false
 # Log handled requests including error responses. A v2 stream reset before
-# a final response does not generate an access record.
+# a final response does not generate an access record. Dropped QUIC
+# packets do not generate HTTP access records.
 # Default true. Records describe handled/queued outcomes, not proof of client delivery.
 access_log = true
 # {uri} and {request_url} omit the query by default. Enabling it may expose tokens
@@ -256,7 +264,8 @@ access_log_include_query = false
 # v1 accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
 # v2 checks :scheme against the transport. The host field is required only
 # when :authority is absent. If both are sent, the host and port must match.
-# HTTP/1.1 and HTTP/2 support Expect: 100-continue. Other expectations return 417.
+# v3 requires https and at least one of :authority or host.
+# HTTP/1.1, HTTP/2 and HTTP/3 support Expect: 100-continue. Other expectations return 417.
 
 # ============================================================================
 # 6. HTTP routes (up to 1024)
@@ -479,7 +488,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # END OPTIONAL ECHO
 
 # ============================================================================
-# 8. Optional HTTPS: use the SAME HTTP module and routes, not a separate module
+# 8. HTTP/1 和 HTTP/2 可选 TLS，HTTP/3 必须启用 TLS
 # ============================================================================
 # 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
 # 2) Change modules.http.listen ABOVE to ["127.0.0.1:8443"] if you want the conventional
@@ -488,9 +497,11 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # 4) check, then run. Choose the command matching modules.http.version.
 # v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
-# Without [modules.http.tls], listeners are plain HTTP. With it, ALL HTTP listeners
+# v3    curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
+# Without [modules.http.tls], v1 and v2 are plain HTTP. With it, ALL HTTP listeners
 # use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
-# TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.
+# v1 and v2 support TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.
+# v3 requires TLS 1.3 and ALPN h3 over UDP. Check that curl -V includes HTTP3.
 # Inbound mTLS is unsupported.
 # Configure outbound TLS and optional client authentication per proxy route above.
 # certificate/private_key: required nonempty paths, <=4096 bytes, no NUL.

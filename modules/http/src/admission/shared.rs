@@ -21,12 +21,12 @@ pub(crate) fn capacity(bytes: usize) -> usize {
 
 pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, String> {
     let capacity = capacity(bytes);
-    // The layout survives reloads, including v1 <-> v2 switches. Keep
-    // enough spare records to fill one connection at the advertised limit.
-    let streams = if config.version == "v2" {
-        config.max_concurrent_streams as usize
-    } else {
-        0
+    // Keep the layout stable across protocol switches. Reserve room for
+    // one fully multiplexed connection in addition to connection records.
+    let streams = match config.version.as_str() {
+        "v2" => config.max_concurrent_streams as usize,
+        "v3" => aeg_maia::net::quic::MAX_CONCURRENT_BIDI_STREAMS,
+        _ => 0,
     };
     let required = config.max_connections + streams;
     if !config.listen.is_empty() && required > capacity {
@@ -285,7 +285,7 @@ mod layout_tests {
     use super::*;
 
     #[test]
-    fn http2_reserves_tcp_slots_and_keeps_the_layout_stable_across_reload() {
+    fn multiplexed_versions_reserve_stream_slots_and_keep_layout_stable_across_reload() {
         let mut c = HttpConfig {
             listen: vec!["127.0.0.1:1234".into()],
             ..Default::default()
@@ -308,6 +308,15 @@ mod layout_tests {
         c.max_connections = 65536;
         c.max_concurrent_streams = 1024;
         assert!(region(&c, (65536 + 1024) * BYTES_PER_SLOT).is_ok());
+        c.version = "v3".into();
+        c.max_connections = 8192 - aeg_maia::net::quic::MAX_CONCURRENT_BIDI_STREAMS;
+        assert_eq!(region(&c, budget).unwrap(), layout);
+        c.max_connections += 1;
+        assert!(
+            region(&c, budget)
+                .unwrap_err()
+                .contains("memory.region_bytes")
+        );
         assert_eq!(capacity(usize::MAX), 131072);
     }
 }

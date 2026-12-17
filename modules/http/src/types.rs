@@ -19,6 +19,13 @@ pub enum Version {
     Http10,
     Http11,
     Http2,
+    Http3,
+}
+
+impl Version {
+    pub(crate) fn is_multiplexed(self) -> bool {
+        matches!(self, Self::Http2 | Self::Http3)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,7 +36,7 @@ pub struct Header {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// TCP peer supplied by the transport, absent for standalone parsed messages.
+    /// Transport peer, absent for standalone parsed messages.
     pub peer_addr: Option<SocketAddr>,
     /// Effective client used for admission, including trusted proxy resolution.
     pub client_ip: Option<IpAddr>,
@@ -94,7 +101,8 @@ pub struct Response {
 pub struct StreamResponse {
     pub status: u16,
     pub headers: Vec<Header>,
-    /// None selects END_STREAM in HTTP/2, chunked HTTP/1.1 or connection-delimited HTTP/1.0.
+    /// None selects connection-delimited HTTP/1.0, chunked HTTP/1.1,
+    /// HTTP/2 END_STREAM or HTTP/3 stream FIN.
     pub length: Option<u64>,
     pub reader: Box<dyn std::io::Read + Send>,
 }
@@ -158,7 +166,7 @@ pub trait Exchange: Send {
 
     /// Progress once. `complete` becomes true after the last validated byte
     /// (including any trailers). After an early reply HTTP/1 closes the
-    /// connection and HTTP/2 cancels any remaining upload on this stream.
+    /// connection. HTTP/2 and HTTP/3 cancel the remaining upload on this stream.
     fn poll(
         &mut self,
         worker: &crate::ExchangeContext,
@@ -255,9 +263,9 @@ pub fn valid_header_value(value: &str) -> bool {
     crate::byteclass::all(value.as_bytes(), crate::byteclass::Class::HeaderValue)
 }
 
-// HTTP2-Settings is specific to HTTP/1 upgrades. HTTP/2 fields cannot
+// HTTP2-Settings is specific to HTTP/1 upgrades. HTTP/2 and HTTP/3 fields cannot
 // include leading or trailing whitespace (RFC 9113 §8.2.1).
-pub(crate) fn valid_http2_field(name: &str, value: &str) -> bool {
+pub(crate) fn valid_h2_h3_field(name: &str, value: &str) -> bool {
     !name.eq_ignore_ascii_case("http2-settings")
         && !value.starts_with([' ', '\t'])
         && !value.ends_with([' ', '\t'])
@@ -444,7 +452,7 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
 pub struct AccessLog {
     /// Original socket address, including for failures before HTTP headers validate.
     pub peer_addr: Option<SocketAddr>,
-    /// Effective IP for this request, falling back to the TCP peer before a valid head.
+    /// Effective IP for this request, falling back to the peer before a valid head.
     pub client_ip: Option<IpAddr>,
     pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub http_host: Option<String>,

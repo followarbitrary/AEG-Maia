@@ -213,7 +213,7 @@ impl ReverseProxyHandler {
         }
     }
 
-    /// Accept host:port, http://host[:port] or https://host[:port].
+    /// Accept `host:port`, `http://host[:port]` or `https://host[:port]`.
     pub fn from_authority(value: &str) -> Result<Self, String> {
         Self::from_upstream(value, None)
     }
@@ -328,7 +328,7 @@ impl ReverseProxyHandler {
             output: head.bytes,
             sent: 0,
             remaining: head.remaining,
-            defer_end: streaming && request.version == crate::Version::Http2,
+            defer_end: streaming && request.version.is_multiplexed(),
             poolable: !private,
             ended: false,
         }))
@@ -592,9 +592,9 @@ impl Relay {
                 response: StreamResponse::new(head.status, head.headers, head.length, body),
             });
         }
-        // HTTP/2 can still deliver trailers after the declared length. Until
-        // END_STREAM validates them, withhold the byte that completes the
-        // HTTP/1 request (the final header LF for a zero-length upload).
+        // HTTP/2 and HTTP/3 can deliver trailers after the declared length.
+        // Until the stream ends and they validate, withhold the byte that
+        // completes the HTTP/1 request (the final header LF for an empty body).
         // Chunked requests already defer the terminating chunk until complete.
         let hold = self.defer_end && !self.ended && self.remaining == Some(0);
         let end = self.output.len() - usize::from(hold);
@@ -709,6 +709,7 @@ impl Drop for UpstreamBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Version;
     use crate::v1::parser::{ParseLimits, parse_request};
     use std::net::TcpListener;
 
@@ -744,7 +745,7 @@ mod tests {
     }
 
     #[test]
-    fn http2_upload_without_length_can_be_streamed_or_delegated_after_buffering() {
+    fn http2_and_http3_uploads_without_length_can_be_streamed_or_delegated_after_buffering() {
         let handler = ReverseProxyHandler::from_authority("localhost:80").unwrap();
         let mut request = parse_request(
             b"POST / HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -756,19 +757,20 @@ mod tests {
         .unwrap()
         .unwrap()
         .request;
-        request.version = crate::Version::Http2;
-        let BodyMode::Exchange(mut relay) = handler.begin_body(&request).unwrap() else {
-            panic!()
-        };
-        relay.chunk(b"abc").unwrap();
-        request.body = b"abc".to_vec();
-        assert!(matches!(handler.respond(&request), Reply::Pending(_)));
+        for version in [Version::Http2, Version::Http3] {
+            request.version = version;
+            request.body.clear();
+            let BodyMode::Exchange(mut relay) = handler.begin_body(&request).unwrap() else {
+                panic!("missing relay")
+            };
+            relay.chunk(b"abc").unwrap();
+            request.body = b"abc".to_vec();
+            assert!(matches!(handler.respond(&request), Reply::Pending(_)));
+        }
     }
 
     #[test]
-    fn fixed_length_http2_relays_defer_only_the_last_byte_until_validation() {
-        use crate::Version;
-
+    fn fixed_length_http2_and_http3_relays_defer_only_the_last_byte_until_validation() {
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         origin.set_nonblocking(true).unwrap();
         let handler =
@@ -832,9 +834,11 @@ mod tests {
             let full = send(&request, false);
             assert!(full.contains(&format!("Content-Length: {}\r\n", body.len())));
             assert!(full.ends_with(&format!("\r\n\r\n{body}")));
-            request.version = Version::Http2;
-            assert_eq!(send(&request, false), &full[..full.len() - 1]);
-            assert_eq!(send(&request, true), full);
+            for version in [Version::Http2, Version::Http3] {
+                request.version = version;
+                assert_eq!(send(&request, false), &full[..full.len() - 1]);
+                assert_eq!(send(&request, true), full);
+            }
         }
     }
 

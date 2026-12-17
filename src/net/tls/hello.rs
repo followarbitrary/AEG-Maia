@@ -31,6 +31,19 @@ pub struct ClientHello {
 }
 
 impl ClientHello {
+    /// Parse one complete, record-free TLS handshake message, as carried in
+    /// QUIC CRYPTO frames. The returned metadata preserves the wire bytes.
+    pub fn from_handshake(raw: Vec<u8>) -> io::Result<Self> {
+        if !(4..=MAX_CAPTURE_BYTES).contains(&raw.len()) || raw[0] != 1 {
+            return Err(invalid("expected a bounded ClientHello handshake"));
+        }
+        let len = u32::from_be_bytes([0, raw[1], raw[2], raw[3]]) as usize;
+        if len != raw.len() - 4 {
+            return Err(invalid("ClientHello handshake length mismatch"));
+        }
+        parse_client_hello(raw)
+    }
+
     /// The first extension with this ID, without changing wire order or GREASE.
     pub fn extension(&self, id: u16) -> Option<&[u8]> {
         self.extensions
@@ -448,6 +461,24 @@ mod tests {
         let mut capture = ClientHelloCapture::new();
         capture.feed(wire).unwrap();
         capture.client_hello().unwrap().clone()
+    }
+
+    #[test]
+    fn record_free_client_hello_requires_one_complete_handshake() {
+        let bytes = example_hello();
+        let expected = capture(&records(&bytes, 7));
+        assert_eq!(
+            ClientHello::from_handshake(bytes.clone()).unwrap(),
+            expected
+        );
+        for end in 0..bytes.len() {
+            assert!(ClientHello::from_handshake(bytes[..end].to_vec()).is_err());
+        }
+        let mut wrong = bytes.clone();
+        wrong[0] = 2;
+        assert!(ClientHello::from_handshake(wrong).is_err());
+        assert!(ClientHello::from_handshake([bytes.as_slice(), &bytes].concat()).is_err());
+        assert!(ClientHello::from_handshake(handshake(&vec![0; MAX_CAPTURE_BYTES])).is_err());
     }
 
     fn assert_invalid(wire: &[u8]) {

@@ -1,0 +1,630 @@
+use super::super::handshake::tests::{ALPN, endpoints};
+use super::super::{Action, Application, Budget, Config, Context, Input, Output, Service, varint};
+use super::*;
+use crate::net::TlsHandshakeInfo;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::task::{Wake, Waker};
+use std::time::{Duration, Instant};
+
+// The transport and each upload hold independent reservations in one pool.
+struct Reservation {
+    free: Rc<Cell<usize>>,
+    held: usize,
+}
+
+impl Reservation {
+    fn new(limit: usize) -> Self {
+        Self {
+            free: Rc::new(Cell::new(limit)),
+            held: 0,
+        }
+    }
+
+    fn child(&self) -> Self {
+        Self {
+            free: self.free.clone(),
+            held: 0,
+        }
+    }
+}
+
+impl Budget for Reservation {
+    fn buffer_limit(&self) -> usize {
+        self.free.get() + self.held
+    }
+
+    fn retain(&mut self, bytes: usize) -> bool {
+        let Some(free) = self.buffer_limit().checked_sub(bytes) else {
+            return false;
+        };
+        self.free.set(free);
+        self.held = bytes;
+        true
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.free.set(self.buffer_limit());
+    }
+}
+
+// A one-byte command either uploads a byte string or starts a long download.
+// A one-byte reply precedes download batches so the initial turn exercises
+// the same queue and credit checks as later application writes.
+const UPLOAD: u8 = b'U';
+const PAUSING_UPLOAD: u8 = b'P';
+const DOWNLOAD: u8 = b'D';
+const CONTROL_STOPPED: u64 = 42;
+const READ_QUANTUM: usize = 6400;
+struct TestApp;
+
+struct Transfer {
+    id: u64,
+    command: Option<u8>,
+    budget: Reservation,
+    upload: Vec<u8>,
+    remaining: usize,
+}
+
+impl Application for TestApp {
+    type Budget = Reservation;
+    type Event = (u64, usize);
+    type Session = ();
+    type Uni = ();
+    type Bidi = Transfer;
+
+    fn start(&self, _: &mut ()) -> Option<Vec<u8>> {
+        Some(vec![b'C'])
+    }
+
+    fn reset_uni(stream: Option<&()>) -> Result<(), u64> {
+        stream.copied().ok_or(CONTROL_STOPPED)
+    }
+
+    fn open(&self, budget: &Reservation, id: u64, _: Instant) -> Option<Transfer> {
+        if budget.free.get() == 0 {
+            return None;
+        }
+        Some(Transfer {
+            id,
+            command: None,
+            budget: budget.child(),
+            upload: Vec::new(),
+            remaining: 0,
+        })
+    }
+
+    fn wants_write(stream: &Transfer) -> bool {
+        stream.remaining > 0
+    }
+
+    fn poll(
+        _: &mut (),
+        stream: &mut Transfer,
+        input: &mut Input<'_>,
+        output: &mut Output,
+        ctx: &mut Context<'_, Self>,
+    ) -> Result<Action, u64> {
+        if output.finish && stream.command != Some(UPLOAD) {
+            return Ok(Action::Continue);
+        }
+        if stream.command.is_none() {
+            let Some(&command) = input.available().first() else {
+                return Ok(Action::Continue);
+            };
+            input.consume(1);
+            stream.command = Some(command);
+            if command == DOWNLOAD {
+                stream.remaining = 1 << 20;
+                output.data.push_back(b'K');
+                return Ok(Action::Continue);
+            }
+            assert!(matches!(command, UPLOAD | PAUSING_UPLOAD));
+        }
+        if stream.command == Some(DOWNLOAD) {
+            if ctx.allowance > 0 {
+                assert!(output.data.is_empty());
+                let n = ctx.allowance.min(stream.remaining);
+                output.data.resize(n, 7);
+                stream.remaining -= n;
+                output.finish = stream.remaining == 0;
+            }
+        } else {
+            let n = if stream.command == Some(PAUSING_UPLOAD) {
+                input.available().len().min(READ_QUANTUM)
+            } else {
+                input.available().len()
+            };
+            stream.upload.reserve_exact(n);
+            stream.upload.extend_from_slice(&input.available()[..n]);
+            input.consume(n);
+            assert!(stream.budget.retain(stream.upload.capacity()));
+            if input.finished() {
+                ctx.events.push((stream.id, stream.upload.len()));
+                stream.upload = Vec::new();
+                assert!(stream.budget.retain(0));
+                if !output.finish {
+                    output.data.push_back(b'K');
+                    output.finish = true;
+                }
+            } else if !input.available().is_empty() {
+                ctx.waker.wake_by_ref();
+            }
+        }
+        Ok(Action::Continue)
+    }
+}
+
+fn service() -> Service<TestApp> {
+    Service {
+        config: Config {
+            max_connections: 16,
+            handshake_timeout_ms: 5000,
+            idle_timeout_ms: 15000,
+            keep_alive_timeout_ms: 15000,
+            drain_timeout_ms: 30000,
+            max_bidi_total: 0,
+        },
+        app: TestApp,
+        tls: endpoints(ALPN, b"").0,
+    }
+}
+
+fn request() -> (Flows<TestApp>, Space) {
+    let mut flows = Flows::default();
+    let mut space = Space::default();
+    flows
+        .open(
+            0,
+            &Peer::default(),
+            &Reservation::new(1 << 20),
+            &service(),
+            Instant::now(),
+            &mut space,
+        )
+        .unwrap();
+    (flows, space)
+}
+
+#[test]
+fn stream_history_only_retains_skipped_ordinals() {
+    let mut ids = StreamIds::default();
+    assert!(ids.first_use(99));
+    for i in 100..100_000 {
+        assert!(ids.first_use(i));
+    }
+    assert_eq!(ids.holes.len(), 99);
+    for i in (0..99).rev() {
+        assert!(ids.first_use(i));
+        assert!(!ids.first_use(i));
+    }
+    assert!(ids.holes.is_empty());
+    assert!(!ids.first_use(9999));
+}
+
+#[test]
+fn stop_sending_releases_gaps_and_waits_for_final_size_before_granting_credit() {
+    let (mut flows, mut space) = request();
+    flows.receive(0, 42, b"hello", false).unwrap();
+    flows.cancel(&mut space, 0, None).unwrap();
+    assert_eq!(flows.buffered, 0);
+    assert_eq!(
+        (flows.consumed, flows.rx_total, flows.max_bidi),
+        (47, 47, 100)
+    );
+    flows.receive(0, 50, b"world", false).unwrap();
+    flows.receive(0, 42, b"hello", false).unwrap();
+    assert_eq!((flows.consumed, flows.rx_total), (55, 55));
+    assert_eq!(
+        flows.cancel(&mut space, 0, Some(54)),
+        Err(Close::Transport(6))
+    );
+    flows.cancel(&mut space, 0, Some(60)).unwrap();
+    assert_eq!(
+        (flows.consumed, flows.rx_total, flows.max_bidi),
+        (60, 60, 101)
+    );
+    assert!(flows.open.is_empty());
+}
+
+#[test]
+fn reset_after_early_reply_does_not_cancel_response() {
+    let (mut flows, mut space) = request();
+    let flow = flows.open.get_mut(&0).unwrap();
+    flow.stopped = true;
+    flow.tx.output.data.extend(b"response");
+    flows.buffered += flow.tx.output.data.capacity();
+    flows.cancel(&mut space, 0, Some(12)).unwrap();
+    assert_eq!(flows.open[&0].tx.output.data.len(), 8);
+    assert_eq!(flows.consumed, 12);
+    assert!(space.queue.is_empty());
+    flows.retire(&mut space, 0);
+    assert_eq!(flows.consumed, 12);
+    assert_eq!(flows.max_bidi, 101);
+}
+
+#[test]
+fn invalid_sender_direction_and_flow_limit_errors_are_distinct() {
+    let (mut flows, mut space) = request();
+    assert_eq!(flows.credit(2, 1), Err(5));
+    assert_eq!(flows.credit(1, 1), Err(5));
+    assert_eq!(flows.cancel(&mut space, 3, None), Err(Close::Transport(5)));
+    flows.start(&Peer::default(), &TestApp);
+    assert_eq!(
+        flows.cancel(&mut space, 3, None),
+        Err(Close::Application(CONTROL_STOPPED))
+    );
+    assert_eq!(
+        flows.cancel(&mut space, 3, Some(0)),
+        Err(Close::Transport(5))
+    );
+    assert_eq!(flows.cancel(&mut space, 2, None), Err(Close::Transport(5)));
+    assert_eq!(flows.receive(0, WINDOW, b"x", false), Err(3));
+    assert_eq!(
+        flows.cancel(&mut space, 0, Some(WINDOW + 1)),
+        Err(Close::Transport(3))
+    );
+    flows.rx_limit = 20;
+    assert_eq!(flows.receive(0, 20, b"x", false), Err(3));
+}
+
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Session {
+    flows: Flows<TestApp>,
+    space: Space,
+    peer: Peer,
+    service: Service<TestApp>,
+    lease: Reservation,
+    start: Instant,
+    uploads: Vec<(u64, usize)>,
+    next_wake: Option<Instant>,
+    window: usize,
+}
+
+impl Session {
+    fn new(budget: usize) -> Self {
+        let service = service();
+        let peer = Peer {
+            max_data: 1 << 24,
+            bidi_data: 1 << 20,
+            uni_data: 4096,
+            uni_streams: 3,
+            ..Default::default()
+        };
+        let mut flows = Flows::default();
+        flows.start(&peer, &service.app);
+        Self {
+            flows,
+            space: Space::default(),
+            peer,
+            service,
+            lease: Reservation::new(budget),
+            start: Instant::now(),
+            uploads: vec![],
+            next_wake: None,
+            window: 256 * 1024,
+        }
+    }
+
+    fn begin(&mut self, id: u64, command: u8) -> u64 {
+        self.flows
+            .open(
+                id,
+                &self.peer,
+                &self.lease,
+                &self.service,
+                self.start,
+                &mut self.space,
+            )
+            .unwrap();
+        self.flows
+            .receive(id, 0, &[command], command == DOWNLOAD)
+            .unwrap();
+        self.check_budget();
+        1
+    }
+
+    fn check_budget(&mut self) {
+        let actual = self.flows.open.values().map(Flow::buffered).sum::<usize>();
+        assert_eq!(actual, self.flows.buffered, "incremental stream capacity");
+        let total = actual + self.space.buffered();
+        assert!(
+            self.flows.retain(&mut self.lease, self.space.buffered()),
+            "{total} transport bytes exceed worker budget"
+        );
+        assert_eq!(self.lease.held, self.flows.buffered + self.space.buffered());
+        assert_eq!(
+            self.flows.buffered,
+            self.flows.open.values().map(Flow::buffered).sum::<usize>()
+        );
+    }
+
+    fn tick(&mut self, ms: u64) -> usize {
+        let wakes = Arc::new(Wakes::default());
+        let now = self.start + Duration::from_millis(ms);
+        let mut ctx = Context {
+            app: &self.service.app,
+            allowance: 0,
+            tls: &Arc::new(TlsHandshakeInfo {
+                server_name: None,
+                negotiated_alpn: Some(ALPN.to_vec()),
+                client_hello: None,
+                protocol_version: Some(0x304),
+                cipher_suite: Some(0x1301),
+                resumed: false,
+            }),
+            events: &mut self.uploads,
+            now,
+            next: now + Duration::from_secs(60),
+            waker: &Waker::from(wakes.clone()),
+        };
+        self.flows
+            .tick(
+                &mut self.space,
+                &self.peer,
+                &mut ctx,
+                &mut self.lease,
+                0,
+                self.window,
+            )
+            .unwrap();
+        self.next_wake = Some(ctx.next);
+        self.check_budget();
+        wakes.0.load(Ordering::Relaxed)
+    }
+
+    // Model immediate delivery without a network, retaining actual STREAM frame sizes.
+    fn delivered(&mut self) -> Vec<(u64, usize)> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.space.queue.pop_front() {
+            if let Some(id) = frame.stream {
+                let mut input = &frame.data[1..];
+                assert_eq!(varint(&mut input), Some(id));
+                varint(&mut input).unwrap();
+                assert_eq!(varint(&mut input).unwrap() as usize, input.len());
+                frames.push((id, input.len()));
+                self.flows.acknowledge(id, frame.data.len());
+            }
+        }
+        self.check_budget();
+        frames
+    }
+}
+
+#[test]
+fn upload_budget_is_independent_of_packet_batching() {
+    for batch in [1, 8] {
+        let mut s = Session::new(12500);
+        let mut offset = s.begin(0, UPLOAD);
+        s.tick(0);
+        s.delivered();
+        for i in 1..=8 {
+            let data = [1; 1000];
+            s.flows.receive(0, offset, &data, i == 8).unwrap();
+            offset += data.len() as u64;
+            s.check_budget();
+            if i % batch == 0 {
+                s.tick(i);
+            }
+        }
+        assert_eq!(s.uploads, [(0, 8000)], "batch={batch}");
+    }
+}
+
+#[test]
+fn round_robin_shares_limited_credit_and_prioritizes_control() {
+    let mut s = Session::new(1 << 20);
+    s.peer.max_data = 4096;
+    for id in [0, 4, 8, 12] {
+        s.begin(id, DOWNLOAD);
+    }
+    s.tick(0);
+    let heads = s.delivered();
+    let mut totals = [0; 4];
+    for ms in 1..=64 {
+        s.tick(ms);
+        for (id, len) in s.delivered() {
+            totals[id as usize / 4] += len;
+        }
+        s.peer.max_data += 1024;
+    }
+    let header_bytes: usize = heads.iter().map(|(_, len)| len).sum();
+    assert_eq!(
+        totals.iter().sum::<usize>() + header_bytes,
+        4096 + 63 * 1024
+    );
+    let spread = totals.iter().max().unwrap() - totals.iter().min().unwrap();
+    assert!(spread <= 4096, "unfair delivery: {totals:?}");
+    assert_eq!(
+        heads[0].0, 3,
+        "control stream must not wait for request credit"
+    );
+}
+
+#[test]
+fn full_write_quantum_requeues_without_an_ack_or_partial_frame() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    for ms in 1..=4 {
+        assert!(s.tick(ms) > 0, "reader should be woken for the next batch");
+        assert_eq!(s.delivered(), vec![(0, 1024); 8]);
+    }
+}
+
+#[test]
+fn window_expands_past_32_frames_but_remains_bounded_without_acknowledgments() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.window = 12_000;
+    for ms in 1..=8 {
+        s.tick(ms);
+    }
+    assert!((10..=12).contains(&s.space.queue.len()));
+    s.window = 96 * 1024;
+    for ms in 9..=40 {
+        s.tick(ms);
+    }
+    assert!((90..=96).contains(&s.space.queue.len()));
+    assert_eq!(s.tick(41), 0, "no busy loop at the byte limit");
+    s.delivered();
+    assert!(s.tick(42) > 0);
+}
+
+#[test]
+fn twelve_kib_budget_keeps_streaming_without_retaining_the_drained_scratch_buffer() {
+    let mut s = Session::new(12288);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.tick(1);
+    assert_eq!(s.delivered(), vec![(0, 1024); 8]);
+    assert_eq!(s.flows.open[&0].tx.output.data.capacity(), 0);
+}
+
+#[test]
+fn partially_consumed_upload_returns_capacity_before_yielding() {
+    let mut s = Session::new(12_500);
+    let mut offset = s.begin(0, PAUSING_UPLOAD);
+    s.tick(0);
+    s.delivered();
+    // The upload yields with the last 1600 bytes still in the same receive run.
+    for i in 1..=40 {
+        let data = [7; 200];
+        s.flows.receive(0, offset, &data, i == 40).unwrap();
+        offset += data.len() as u64;
+        s.check_budget();
+    }
+    assert!(s.tick(1) > 0);
+    assert!(s.uploads.is_empty());
+    assert_eq!(s.flows.consumed, 1 + READ_QUANTUM as u64);
+    assert_eq!(s.lease.buffer_limit(), 12_500 - READ_QUANTUM);
+    s.tick(2);
+    assert_eq!(s.uploads, [(0, 8000)]);
+    assert_eq!(s.lease.buffer_limit(), 12_500);
+}
+
+#[test]
+fn exhausted_credit_does_not_prefetch_or_advance_the_cursor() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, DOWNLOAD);
+    s.begin(4, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.peer.max_data = s.flows.tx_total;
+    let cursor = s.flows.next_send;
+    for ms in 1..=4 {
+        assert_eq!(s.tick(ms), 0);
+        assert_eq!(s.flows.next_send, cursor);
+        assert_eq!(s.flows.buffered, 0);
+        assert!(s.space.queue.is_empty());
+    }
+    s.peer.max_data += 1024;
+    s.tick(5);
+    assert_eq!(s.delivered(), vec![(0, 1024)]);
+    s.tick(6);
+    s.peer.max_data += 1024;
+    s.tick(7);
+    assert_eq!(s.delivered(), vec![(4, 1024)]);
+}
+
+#[test]
+fn pressure_limits_each_download_batch_and_resumes_after_delivery() {
+    let mut s = Session::new(4096);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    for batch in 0..3 {
+        s.tick(1 + 2 * batch);
+        assert_eq!(s.space.buffered(), 4096);
+        assert_eq!(
+            s.tick(2 + 2 * batch),
+            0,
+            "no immediate self-wake under pressure"
+        );
+        assert_eq!(
+            s.next_wake,
+            Some(s.start + Duration::from_millis(12 + 2 * batch))
+        );
+        let delivered = s.delivered();
+        assert_eq!(delivered.len(), 4);
+        assert_eq!(
+            delivered.iter().map(|(_, n)| n).sum::<usize>(),
+            4096 - 4 * FRAME_OVERHEAD
+        );
+    }
+}
+
+#[test]
+fn acknowledged_local_fin_preserves_incoming_bytes_until_peer_fin() {
+    let mut s = Session::new(12_500);
+    let offset = s.begin(0, UPLOAD);
+    s.tick(0);
+    s.delivered();
+    // End only the sending direction. The application still wants input.
+    s.flows.open.get_mut(&0).unwrap().tx.output.finish = true;
+    s.tick(1);
+    assert_eq!(s.delivered(), vec![(0, 0)]);
+    s.tick(2);
+    s.flows.receive(0, offset + 3, b"def", true).unwrap();
+    s.tick(3);
+    assert!(s.uploads.is_empty(), "a gap before FIN is not EOF");
+    s.flows.receive(0, offset, b"abc", false).unwrap();
+    s.tick(4);
+    assert_eq!(s.uploads, vec![(0, 6)]);
+    assert!(s.delivered().is_empty(), "no second FIN");
+    assert!(!s.flows.open.contains_key(&0));
+}
+
+#[test]
+fn rejected_stream_keeps_flow_credit_but_does_not_block_existing_or_later_streams() {
+    let mut s = Session::new(12_500);
+    let offset = s.begin(0, UPLOAD);
+    s.tick(0);
+    s.delivered();
+    let mut other = s.lease.child();
+    assert!(other.retain(other.buffer_limit()));
+    for _ in 0..2 {
+        s.flows
+            .open(4, &s.peer, &s.lease, &s.service, s.start, &mut s.space)
+            .unwrap();
+    }
+    assert!(matches!(s.flows.open[&4].role, Role::Discard));
+    assert_eq!(
+        s.space.queue.len(),
+        2,
+        "one RESET_STREAM and one STOP_SENDING"
+    );
+    assert_eq!(s.space.queue[0].data, [4, 4, TestApp::REJECTED as u8, 0]);
+    assert_eq!(s.space.queue[1].data, [5, 4, TestApp::REJECTED as u8]);
+    drop(other);
+    let total = s.flows.rx_total;
+    s.flows.receive(4, 10, b"abc", false).unwrap();
+    assert_eq!(s.flows.rx_total, total + 13);
+    assert_eq!(s.flows.open[&4].buffered(), 0);
+    s.flows.cancel(&mut s.space, 4, Some(20)).unwrap();
+    assert_eq!(s.flows.rx_total, total + 20);
+    assert_eq!(s.flows.max_bidi, 101);
+    s.flows.receive(0, offset, b"one", true).unwrap();
+    let offset = s.begin(8, UPLOAD);
+    s.flows.receive(8, offset, b"more", true).unwrap();
+    s.tick(1);
+    s.uploads.sort_unstable();
+    assert_eq!(s.uploads, [(0, 3), (8, 4)]);
+}

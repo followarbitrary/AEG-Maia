@@ -1,0 +1,381 @@
+//! Worker-local QUIC v1 server over core-owned UDP listeners.
+//!
+//! [Server] authenticates datagrams, manages connections and schedules
+//! reliable streams. [Application] defines the protocol carried by them.
+//! Supply a TLS 1.3 server configuration with the intended ALPN identifiers.
+//! The worker calls [Server::tick] and forwards readiness and drain signals.
+mod application;
+mod connection;
+mod flows;
+mod handshake;
+mod packet;
+mod params;
+mod reassembly;
+mod recovery;
+#[cfg(test)]
+mod wire_tests;
+
+pub use application::{Action, Application, Budget, Context, Input, Output};
+pub use flows::WRITE_QUANTUM;
+pub use packet::{put, varint};
+
+use super::{Connector, DatagramSocket};
+use crate::timer::{TimerId, TimerService};
+use connection::Connection;
+use packet::Level;
+use std::collections::{HashMap, VecDeque};
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::{Wake, Waker};
+use std::time::Instant;
+
+type Cid = [u8; 8];
+type Ready = Arc<Mutex<VecDeque<Cid>>>;
+const BATCH: usize = 64;
+
+/// Concurrent peer-initiated bidirectional streams advertised per connection.
+pub const MAX_CONCURRENT_BIDI_STREAMS: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Route {
+    socket: usize,
+    peer: SocketAddr,
+    local: Option<IpAddr>,
+}
+
+/// Limits for a set of listeners driven by the same worker. Timeouts are
+/// expressed in milliseconds. A zero stream count allows unlimited reuse.
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub max_connections: usize,
+    pub handshake_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub keep_alive_timeout_ms: u64,
+    pub drain_timeout_ms: u64,
+    pub max_bidi_total: usize,
+}
+
+struct Service<A> {
+    config: Config,
+    app: A,
+    tls: Arc<rustls::ServerConfig>,
+}
+
+struct Signal {
+    id: Cid,
+    ready: Ready,
+    queued: AtomicBool,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            self.ready.lock().unwrap().push_back(self.id);
+        }
+    }
+}
+
+struct Entry<A: Application> {
+    conn: Connection<A>,
+    signal: Arc<Signal>,
+    timer: Option<TimerId>,
+}
+
+/// A worker's UDP dispatch table, connection state and deadline queue.
+pub struct Server<A: Application> {
+    service: Service<A>,
+    sockets: Vec<DatagramSocket>,
+    cursor: usize,
+    timers: TimerService,
+    ready: Ready,
+    connections: HashMap<Cid, Entry<A>>,
+    // Client-chosen Initial CIDs are meaningful only on their original path.
+    initial: HashMap<(Route, Vec<u8>), Cid>,
+    draining: bool,
+    more: bool,
+}
+
+impl Connector {
+    /// Drive all UDP listeners assigned to this module and worker as one
+    /// QUIC endpoint. Modules with mixed UDP protocols can instead select
+    /// individual sockets with [Connector::udp_listener] and use [Server::new].
+    pub fn quic_server<A: Application>(
+        &self,
+        module: &str,
+        config: Config,
+        tls: Arc<rustls::ServerConfig>,
+        app: A,
+        timers: TimerService,
+    ) -> Server<A> {
+        let sockets = self
+            .udp
+            .iter()
+            .filter(|(binding, _)| binding.module == module)
+            .map(|(_, socket)| socket.clone())
+            .collect();
+        Server::new(config, tls, app, sockets, timers)
+    }
+}
+
+impl<A: Application> Server<A> {
+    /// Attach listeners assigned to this worker. A worker with no sockets
+    /// stays inert and can participate in lifecycle callbacks normally.
+    pub fn new(
+        config: Config,
+        tls: Arc<rustls::ServerConfig>,
+        app: A,
+        sockets: Vec<DatagramSocket>,
+        timers: TimerService,
+    ) -> Self {
+        Self {
+            service: Service { config, tls, app },
+            sockets,
+            cursor: 0,
+            timers,
+            ready: Ready::default(),
+            connections: HashMap::new(),
+            initial: HashMap::new(),
+            draining: false,
+            more: false,
+        }
+    }
+
+    fn receive(
+        &mut self,
+        admit: &mut impl FnMut(SocketAddr) -> Option<A::Budget>,
+        route: Route,
+        mut data: &[u8],
+        now: Instant,
+    ) {
+        let datagram_size = data.len();
+        let mut destination = None;
+        let mut credit = datagram_size;
+        while let Some(header) = packet::parse(data, size_of::<Cid>()) {
+            // A coalesced datagram belongs to one connection. Count the
+            // complete UDP payload once, after authenticating a packet.
+            if *destination.get_or_insert(header.dcid) != header.dcid {
+                return;
+            }
+            data = &data[header.len..];
+            let initial = header.level == Level::Initial;
+            if initial && (datagram_size < 1200 || !header.token.is_empty()) {
+                return;
+            }
+            let existing = self
+                .connections
+                .get_key_value(header.dcid)
+                .map(|(cid, _)| *cid)
+                .or_else(|| {
+                    if initial {
+                        self.initial.get(&(route, header.dcid.to_vec())).copied()
+                    } else {
+                        None
+                    }
+                });
+            let config = &self.service.config;
+            let (entry, decoded) = if let Some(cid) = existing {
+                let Some(entry) = self.connections.get_mut(&cid) else {
+                    return;
+                };
+                if entry.conn.route != route {
+                    return;
+                }
+                if now >= entry.conn.deadline(config) {
+                    entry.signal.wake_by_ref();
+                    return;
+                }
+                let Some(decoded) = entry.conn.open(&header) else {
+                    continue;
+                };
+                (entry, decoded)
+            } else {
+                if !initial
+                    || self.draining
+                    || header.dcid.len() < 8
+                    || self.connections.len() >= config.max_connections
+                {
+                    return;
+                }
+                let keys = packet::initial(header.dcid);
+                let Some(decoded) = packet::open(&header, &keys.remote, 0) else {
+                    return;
+                };
+                let Some(lease) = admit(route.peer) else {
+                    return;
+                };
+                let mut id = Cid::default();
+                if self
+                    .service
+                    .tls
+                    .crypto_provider()
+                    .secure_random
+                    .fill(&mut id)
+                    .is_err()
+                    || self.connections.contains_key(&id)
+                {
+                    return;
+                }
+                let Ok(conn) = Connection::new(&self.service, route, id, &header, keys, lease, now)
+                else {
+                    return;
+                };
+                let signal = Arc::new(Signal {
+                    id,
+                    ready: self.ready.clone(),
+                    queued: AtomicBool::new(false),
+                });
+                self.initial.insert((route, conn.original.clone()), id);
+                (
+                    self.connections.entry(id).or_insert(Entry {
+                        conn,
+                        signal,
+                        timer: None,
+                    }),
+                    decoded,
+                )
+            };
+            entry.conn.receive(
+                header.level,
+                decoded.0,
+                &decoded.1,
+                std::mem::take(&mut credit),
+                &self.service,
+                now,
+            );
+            entry.signal.wake_by_ref();
+        }
+    }
+
+    /// Process a bounded batch. Only a new authenticated Initial can
+    /// request admission. Returning None silently drops that attempt.
+    pub fn tick(
+        &mut self,
+        mut admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
+    ) -> Result<Vec<A::Event>, String> {
+        let mut buf = [0u8; 1473];
+        let mut budget = BATCH;
+        let start = self.cursor;
+        for offset in 0..self.sockets.len() {
+            let index = (start + offset) % self.sockets.len();
+            self.cursor = (index + 1) % self.sockets.len();
+            while budget != 0 {
+                match self.sockets[index].recv_from_local(&mut buf) {
+                    Ok((n, peer, local)) => {
+                        budget -= 1;
+                        if n < buf.len() {
+                            if let Some(reply) = packet::negotiate(&buf[..n]) {
+                                if !self.draining {
+                                    let _ = self.sockets[index].send_from_to(&reply, local, peer);
+                                }
+                                continue;
+                            }
+                            self.receive(
+                                &mut admit,
+                                Route {
+                                    socket: index,
+                                    peer,
+                                    local,
+                                },
+                                &buf[..n],
+                                Instant::now(),
+                            );
+                        }
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::WouldBlock
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(format!("QUIC UDP receive: {e}")),
+                }
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        self.more = budget == 0;
+        let ids: Vec<_> = {
+            let mut ready = self.ready.lock().unwrap();
+            let n = ready.len().min(BATCH);
+            ready.drain(..n).collect()
+        };
+        let mut events = Vec::new();
+        for id in ids {
+            let Some(entry) = self.connections.get_mut(&id) else {
+                continue;
+            };
+            entry.signal.queued.store(false, Ordering::Release);
+            let waker = Waker::from(entry.signal.clone());
+            let route = entry.conn.route;
+            let socket = &self.sockets[route.socket];
+            let now = Instant::now();
+            let next = entry.conn.drive(
+                &self.service,
+                |packet| socket.send_from_to(packet, route.local, route.peer),
+                now,
+                &waker,
+                &mut events,
+            );
+            if let Some(timer) = entry.timer.take() {
+                self.timers.cancel(timer);
+            }
+            match next {
+                Some(at) if at <= now => waker.wake(),
+                Some(at) => {
+                    let timer = self
+                        .timers
+                        .schedule_at(at, move |_| waker.wake_by_ref())
+                        .map_err(|e| format!("QUIC timer: {e}"))?;
+                    entry.timer = Some(timer);
+                }
+                None => {
+                    let entry = self.connections.remove(&id).unwrap();
+                    self.initial
+                        .remove(&(entry.conn.route, entry.conn.original));
+                }
+            }
+        }
+        Ok(events)
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        self.more || !self.ready.lock().unwrap().is_empty()
+    }
+
+    pub fn quiesce(&mut self) {
+        self.draining = true;
+        let now = Instant::now();
+        for entry in self.connections.values_mut() {
+            let handoff = !self.sockets[entry.conn.route.socket].is_receiving();
+            entry.conn.drain(handoff, now, &self.service.config);
+            entry.signal.wake_by_ref();
+        }
+    }
+
+    pub fn is_drained(&self) -> bool {
+        self.connections.is_empty()
+    }
+}
+
+impl<A: Application> Drop for Server<A> {
+    fn drop(&mut self) {
+        for entry in self.connections.values() {
+            if let Some(timer) = entry.timer {
+                self.timers.cancel(timer);
+            }
+        }
+    }
+}

@@ -5,7 +5,7 @@ use crate::byteclass::{Class, all};
 use crate::config::MAX_METHOD_BYTES;
 use crate::types::{
     MAX_HEADERS, MAX_RESPONSE_HEADER_BYTES, current_http_date, forbidden_response_header,
-    forbidden_trailer, is_token, parse_authority, valid_http2_field,
+    forbidden_trailer, is_token, parse_authority, valid_h2_h3_field,
 };
 use crate::{Header, HttpConfig, Request, Version};
 
@@ -63,7 +63,7 @@ fn decode_fields(
         }
         let value =
             String::from_utf8(value).map_err(|_| if special { PROTOCOL_ERROR } else { 400 })?;
-        if !valid_http2_field(&name, &value) {
+        if !valid_h2_h3_field(&name, &value) {
             return Err(PROTOCOL_ERROR);
         }
         if special {
@@ -283,7 +283,7 @@ pub(super) fn response(
         if bytes > MAX_RESPONSE_HEADER_BYTES
             || fields.len() >= MAX_HEADERS
             || !is_token(name)
-            || !valid_http2_field(name, value)
+            || !valid_h2_h3_field(name, value)
         {
             return Err(500);
         }

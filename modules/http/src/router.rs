@@ -847,9 +847,10 @@ mod tests {
         for (hosts, expected) in [(vec!["*"], 200), (vec!["example.com"], 403), (vec![], 403)] {
             let router = Router::new(&config(&hosts)).unwrap();
             let mut request = request("GET", "/hello", None);
-            assert_eq!(router.handle(&request).status, 400);
-            request.version = Version::Http2;
-            assert_eq!(router.handle(&request).status, 400);
+            for version in [Version::Http11, Version::Http2, Version::Http3] {
+                request.version = version;
+                assert_eq!(router.handle(&request).status, 400);
+            }
             request.version = Version::Http10;
             assert_eq!(router.handle(&request).status, expected);
         }

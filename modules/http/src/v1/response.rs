@@ -99,6 +99,7 @@ fn encode(
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
         Version::Http2 => return Err("cannot encode HTTP/2 as HTTP/1".into()),
+        Version::Http3 => return Err("HTTP/3 requires a QUIC stream".into()),
     };
     let reason = reason(status);
     // The validated status has exactly three digits. Include the final empty line.
@@ -297,8 +298,11 @@ mod tests {
     }
 
     #[test]
-    fn http2_cannot_be_serialized_as_http1() {
-        assert!(encode_response(&response(200, b"ok"), Version::Http2, false, false).is_err());
+    fn http2_and_http3_cannot_be_serialized_as_http1() {
+        for version in [Version::Http2, Version::Http3] {
+            assert!(encode_response(&response(200, b"ok"), version, false, false).is_err());
+            assert!(encode_stream_head(200, &[], None, version, false, false).is_err());
+        }
     }
 
     #[test]

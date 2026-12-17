@@ -113,6 +113,7 @@ pub struct Server<A: Application> {
     initial: HashMap<(Route, Vec<u8>), Cid>,
     draining: bool,
     more: bool,
+    capacity_rejections: u64,
 }
 
 impl Connector {
@@ -157,6 +158,7 @@ impl<A: Application> Server<A> {
             initial: HashMap::new(),
             draining: false,
             more: false,
+            capacity_rejections: 0,
         }
     }
 
@@ -209,11 +211,11 @@ impl<A: Application> Server<A> {
                 };
                 (entry, decoded)
             } else {
-                if !initial
-                    || self.draining
-                    || header.dcid.len() < 8
-                    || self.connections.len() >= config.max_connections
-                {
+                if !initial || self.draining || header.dcid.len() < 8 {
+                    return;
+                }
+                if self.connections.len() >= config.max_connections {
+                    self.capacity_rejections = self.capacity_rejections.saturating_add(1);
                     return;
                 }
                 let keys = packet::initial(header.dcid);
@@ -221,6 +223,7 @@ impl<A: Application> Server<A> {
                     return;
                 };
                 let Some(lease) = admit(route.peer) else {
+                    self.capacity_rejections = self.capacity_rejections.saturating_add(1);
                     return;
                 };
                 let mut id = Cid::default();
@@ -364,6 +367,13 @@ impl<A: Application> Server<A> {
 
     pub fn has_pending_work(&self) -> bool {
         self.more || !self.ready.lock().unwrap().is_empty()
+    }
+
+    /// Drain the number of Initial attempts dropped at the local cap or by
+    /// admission. The local cap is checked before packet decryption. Retries
+    /// count as new attempts, not as distinct clients.
+    pub fn take_capacity_rejections(&mut self) -> u64 {
+        std::mem::take(&mut self.capacity_rejections)
     }
 
     pub fn quiesce(&mut self) {

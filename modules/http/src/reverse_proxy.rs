@@ -2,6 +2,7 @@
 //! checking its connection pool. Each socket serves one exchange at a time.
 
 mod balance;
+mod capacity;
 mod dial;
 mod health;
 mod pool;
@@ -9,12 +10,15 @@ mod request;
 mod response;
 mod tls;
 
+use crate::config::{default_group_limit, validate_proxy_limit};
 pub(crate) use balance::shared::{SharedWorker, regions};
 use balance::{
     Group, Selection,
     shared::{self, Access},
 };
 pub use balance::{ProxyBackend, ProxyHealthConfig};
+pub(crate) use capacity::WorkerLimit;
+use capacity::{Limit, Permit};
 use dial::Dial;
 pub(crate) use health::Checks;
 pub use tls::ProxyTlsConfig;
@@ -107,7 +111,7 @@ impl Upstream {
         }
     }
 
-    fn build(self, weight: u16) -> Result<Origin, String> {
+    fn build(self, weight: u16, max_in_flight: usize) -> Result<Origin, String> {
         let authority = self.authority();
         let tls = self.tls.map(|policy| policy.load(&self.host)).transpose()?;
         let target = match self.peer {
@@ -125,6 +129,7 @@ impl Upstream {
             target,
             tls: tls.map(Arc::new),
             weight,
+            limit: Limit::new(max_in_flight),
         })
     }
 }
@@ -135,6 +140,7 @@ struct Origin {
     target: Target,
     tls: Option<Arc<tls::ClientTls>>,
     weight: u16,
+    limit: Arc<Limit>,
 }
 
 /// One worker's HTTP/1.1 upstreams. Clones share scheduling and health.
@@ -146,12 +152,19 @@ pub struct ReverseProxyHandler {
     group: Arc<Group>,
     region: Option<shared::Key>,
     forwarded_hosts: OnceLock<Arc<[crate::types::Authority]>>,
+    worker_limit: OnceLock<Arc<WorkerLimit>>,
 }
 
 fn route_nodes(route: &crate::RouteConfig) -> Result<std::borrow::Cow<'_, [ProxyBackend]>, String> {
     use std::borrow::Cow;
     match (&route.proxy_pass, &route.proxy_backends) {
-        (Some(address), None) => Ok(Cow::Owned(vec![ProxyBackend::new(address)])),
+        (Some(address), None) => {
+            let mut backend = ProxyBackend::new(address);
+            backend.max_in_flight = route
+                .proxy_max_in_flight
+                .unwrap_or_else(default_group_limit);
+            Ok(Cow::Owned(vec![backend]))
+        }
         (None, Some(nodes)) => Ok(Cow::Borrowed(nodes)),
         _ => Err("configure exactly one of proxy_pass and proxy_backends".into()),
     }
@@ -179,6 +192,7 @@ fn parse_nodes(
             if backend.weight == 0 {
                 return Err("weight must be positive".into());
             }
+            validate_proxy_limit("max_in_flight", backend.max_in_flight)?;
             let upstream = Upstream::parse(&backend.address, backend.tls.as_ref().or(options))?;
             if let Some(tls) = &upstream.tls {
                 tls.identity(&upstream.host)?;
@@ -208,12 +222,14 @@ impl ReverseProxyHandler {
             }),
             target: Target::Fixed(Arc::from([upstream])),
             weight: 1,
+            limit: Limit::new(default_group_limit()),
             tls: None,
         };
         Self {
             region: None,
             forwarded_hosts: OnceLock::new(),
-            group: Group::new(vec![origin], None),
+            worker_limit: OnceLock::new(),
+            group: Group::new(vec![origin], None, default_group_limit()),
         }
     }
 
@@ -225,15 +241,24 @@ impl ReverseProxyHandler {
     /// HTTPS uses system trust roots by default. Supplying a policy also
     /// enables TLS for a bare host:port, including IP literals.
     pub fn from_upstream(value: &str, options: Option<&ProxyTlsConfig>) -> Result<Self, String> {
-        Self::from_backends(&[ProxyBackend::new(value)], options, None)
+        let mut backend = ProxyBackend::new(value);
+        backend.max_in_flight = default_group_limit();
+        Self::from_backends(&[backend], options, None)
     }
 
     pub(crate) fn validate_group(group: &crate::UpstreamConfig) -> Result<(), String> {
+        validate_proxy_limit("max_in_flight", group.max_in_flight)?;
         parse_nodes(&group.backends, group.tls.as_ref(), group.health.as_ref())?;
         Ok(())
     }
 
     pub(crate) fn validate_route(route: &crate::RouteConfig) -> Result<(), String> {
+        validate_proxy_limit(
+            "proxy_max_in_flight",
+            route
+                .proxy_max_in_flight
+                .unwrap_or_else(default_group_limit),
+        )?;
         parse_nodes(
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
@@ -243,20 +268,24 @@ impl ReverseProxyHandler {
     }
 
     pub(crate) fn from_named(name: &str, config: &crate::UpstreamConfig) -> Result<Self, String> {
-        let mut proxy = Self::from_backends(
+        let mut proxy = Self::from_backends_with_limit(
             &config.backends,
             config.tls.as_ref(),
             config.health.as_ref(),
+            config.max_in_flight,
         )?;
         proxy.region = Some(shared::named(name, config));
         Ok(proxy)
     }
 
     pub(crate) fn from_route(route: &crate::RouteConfig) -> Result<Self, String> {
-        let mut proxy = Self::from_backends(
+        let mut proxy = Self::from_backends_with_limit(
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
             route.proxy_health.as_ref(),
+            route
+                .proxy_max_in_flight
+                .unwrap_or_else(default_group_limit),
         )?;
         proxy.region = Some(shared::inline(route));
         Ok(proxy)
@@ -269,28 +298,47 @@ impl ReverseProxyHandler {
         options: Option<&ProxyTlsConfig>,
         health: Option<&ProxyHealthConfig>,
     ) -> Result<Self, String> {
+        Self::from_backends_with_limit(backends, options, health, default_group_limit())
+    }
+
+    /// As `from_backends`, with an explicit per-worker group capacity.
+    pub fn from_backends_with_limit(
+        backends: &[ProxyBackend],
+        options: Option<&ProxyTlsConfig>,
+        health: Option<&ProxyHealthConfig>,
+        max_in_flight: usize,
+    ) -> Result<Self, String> {
+        validate_proxy_limit("max_in_flight", max_in_flight)?;
         let nodes = parse_nodes(backends, options, health)?
             .into_iter()
             .zip(backends)
             .enumerate()
             .map(|(index, (node, backend))| {
-                node.build(backend.weight)
+                node.build(backend.weight, backend.max_in_flight)
                     .map_err(|e| format!("proxy backend [{index}]: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             region: None,
             forwarded_hosts: OnceLock::new(),
-            group: Group::new(nodes, health),
+            worker_limit: OnceLock::new(),
+            group: Group::new(nodes, health, max_in_flight),
         })
     }
 
     fn start(&self, request: &Request, streaming: bool) -> Result<Box<Relay>, u16> {
         let now = Instant::now();
         let prepared = request::prepare(request, streaming)?;
+        let bound = self.worker_limit.get();
+        let worker_slot = bound.map(|limit| limit.acquire()).transpose()?;
+        // The request keeps its group slot while waiting for shared state
+        // and between attempts. Only the backend slot changes on failover.
+        let reject = || bound.map_or(503, |limit| limit.reject());
+        let group_slot = self.group.acquire().ok_or_else(reject)?;
         let (selected, pending) = match self.group.try_select(0, now) {
             Ok(Some(selected)) => (Some(selected), None),
             Ok(None) | Err(Access::Failed) => return Err(503),
+            Err(Access::Full) => return Err(reject()),
             // No request bytes can leave until the initial selection succeeds.
             Err(Access::Busy) => (None, Some((self.group.clone(), 503))),
         };
@@ -323,6 +371,8 @@ impl ReverseProxyHandler {
             dial,
             tried: if selected.is_some() { 1u64 << index } else { 0 },
             selected,
+            worker_slot,
+            group_slot: Some(group_slot),
             body_timeout: None,
             pending,
             setup_deadline,
@@ -348,6 +398,10 @@ impl Handler for ReverseProxyHandler {
             .get_or_init(|| worker.forwarded_hosts.clone());
         if hosts != &worker.forwarded_hosts {
             return Err("cannot share a reverse proxy across different Host policies".into());
+        }
+        let limit = self.worker_limit.get_or_init(|| worker.proxy_limit.clone());
+        if !Arc::ptr_eq(limit, &worker.proxy_limit) {
+            return Err("cannot share a reverse proxy across different worker contexts".into());
         }
         if let (Some(shared), Some(name)) = (&worker.shared, &self.region) {
             self.group.bind(shared, name)?;
@@ -393,6 +447,8 @@ impl Handler for ReverseProxyHandler {
 struct Relay {
     origin: Origin,
     selected: Option<Selection>,
+    worker_slot: Option<Permit>,
+    group_slot: Option<Permit>,
     body_timeout: Option<Arc<AtomicBool>>,
     pending: Option<(Arc<Group>, u16)>,
     tried: u64,
@@ -476,10 +532,17 @@ impl Exchange for Relay {
         waker: &Waker,
         complete: bool,
     ) -> Result<ExchangePoll, u16> {
-        match self.poll_once(worker, waker, complete) {
-            Err(status @ 502..=504) => self.on_failure(status),
-            result => result,
-        }
+        self.poll_request(worker, waker, complete, None)
+    }
+
+    fn poll_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+        hint: &mut Option<crate::Http1BodyHint>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll_request(worker, waker, complete, Some(hint))
     }
 
     fn upstream_timeout(&mut self) {
@@ -494,6 +557,24 @@ impl Exchange for Relay {
 }
 
 impl Relay {
+    fn poll_request(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+        hint: Option<&mut Option<crate::Http1BodyHint>>,
+    ) -> Result<ExchangePoll, u16> {
+        // Custom handlers may delegate without forwarding on_worker_start.
+        // Health probes call poll_once directly and have their own limit.
+        if self.worker_slot.is_none() {
+            self.worker_slot = Some(worker.proxy_limit.acquire()?);
+        }
+        match self.poll_once(worker, waker, complete, hint) {
+            Err(status @ 502..=504) => self.on_failure(status),
+            result => result,
+        }
+    }
+
     fn on_failure(&mut self, status: u16) -> Result<ExchangePoll, u16> {
         let Some(selected) = self.selected.take() else {
             return Err(status);
@@ -512,12 +593,14 @@ impl Relay {
             return Err(status);
         }
         self.socket = None;
+        self.dial.cancel();
         self.pending = Some((group, status));
         Ok(ExchangePoll::Yield)
     }
 
     fn select_pending(
         &mut self,
+        worker: &ExchangeContext,
         group: Arc<Group>,
         status: u16,
     ) -> Result<Option<ExchangePoll>, u16> {
@@ -529,6 +612,7 @@ impl Relay {
             Ok(Some(selected)) => selected,
             Ok(None) => return Err(status),
             Err(Access::Failed) => return Err(503),
+            Err(Access::Full) => return Err(worker.proxy_limit.reject()),
             Err(Access::Busy) => {
                 self.pending = Some((group, status));
                 return Ok(Some(ExchangePoll::Wait(Some(
@@ -561,6 +645,7 @@ impl Relay {
         worker: &ExchangeContext,
         waker: &Waker,
         complete: bool,
+        hint: Option<&mut Option<crate::Http1BodyHint>>,
     ) -> Result<ExchangePoll, u16> {
         if complete && !self.ended {
             match self.remaining {
@@ -571,7 +656,7 @@ impl Relay {
             self.ended = true;
         }
         if let Some((group, status)) = self.pending.take() {
-            if let Some(wait) = self.select_pending(group, status)? {
+            if let Some(wait) = self.select_pending(worker, group, status)? {
                 return Ok(wait);
             }
         }
@@ -616,15 +701,22 @@ impl Relay {
             socket.set_interest(false, false);
             let mut selected = self.selected.take();
             if head.status >= 500 {
-                if let Some(attempt) = selected.take() {
-                    attempt.report(false, Instant::now());
+                if let Some(attempt) = &mut selected {
+                    attempt.record(false, Instant::now());
                 }
             }
-            self.body_timeout = (selected.as_ref().is_some_and(Selection::managed)
+            self.body_timeout = (head.status < 500
+                && selected.as_ref().is_some_and(Selection::managed)
                 && !self.decoder.complete())
             .then(Arc::default);
+            let body_hint = self.decoder.prepare_reader(hint.is_some());
+            if let Some(out) = hint {
+                *out = body_hint;
+            }
             let body = UpstreamBody {
                 selected,
+                _worker_slot: self.worker_slot.take(),
+                _group_slot: self.group_slot.take(),
                 timeout: self.body_timeout.clone(),
                 socket: self.socket.take(),
                 return_to: (self.poolable && sent_all)
@@ -699,6 +791,8 @@ impl Relay {
 
 struct UpstreamBody {
     selected: Option<Selection>,
+    _worker_slot: Option<Permit>,
+    _group_slot: Option<Permit>,
     timeout: Option<Arc<AtomicBool>>,
     socket: Option<Socket>,
     return_to: Option<(Arc<Pool>, Arc<PoolKey>)>,
@@ -758,6 +852,228 @@ mod tests {
     use crate::Version;
     use crate::v1::parser::{ParseLimits, parse_request};
     use std::net::TcpListener;
+
+    pub(super) fn test_request() -> Request {
+        parse_request(
+            b"GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+            ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request
+    }
+
+    #[test]
+    fn plain_poll_reserves_full_chunk_buffer_for_legacy_http1_wrappers() {
+        // A decorator forwarding only Exchange::poll cannot negotiate a
+        // larger charge when a long chunk extension arrives after the head.
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(origin.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let Reply::Pending(mut exchange) = handler.respond(&test_request()) else {
+            panic!("expected proxy exchange")
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut peer = None;
+        loop {
+            assert!(Instant::now() < deadline);
+            match exchange.poll(&worker, Waker::noop(), true).unwrap() {
+                ExchangePoll::Wait(None) if peer.is_none() => {
+                    let (mut socket, _) = origin.accept().unwrap();
+                    socket.set_nonblocking(false).unwrap();
+                    socket
+                        .set_write_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                        .unwrap();
+                    peer = Some(socket);
+                }
+                ExchangePoll::Ready { buffered_bytes, .. } => {
+                    assert_eq!(buffered_bytes, 8192);
+                    break;
+                }
+                ExchangePoll::Wait(_) => std::thread::sleep(Duration::from_millis(1)),
+                ExchangePoll::Yield => continue,
+                _ => panic!("unexpected relay state"),
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_concurrency_skips_full_backends_and_refunds_on_cancel() {
+        let config: crate::HttpConfig = toml::from_str(
+            r#"
+            proxy_max_in_flight = 3
+            [upstreams.api]
+            max_in_flight = 2
+            backends = [
+                {address='127.0.0.1:8001', weight=100, max_in_flight=1},
+                {address='127.0.0.1:8002', max_in_flight=2}
+            ]
+        "#,
+        )
+        .unwrap();
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &config,
+        );
+        let handler = ReverseProxyHandler::from_named("api", &config.upstreams["api"]).unwrap();
+        let other = ReverseProxyHandler::from_authority("localhost:80").unwrap();
+        handler.on_worker_start(&worker).unwrap();
+        other.on_worker_start(&worker).unwrap();
+        let request = test_request();
+        let first = handler.start(&request, false).unwrap();
+        let second = handler.start(&request, false).unwrap();
+        assert_eq!(first.selected.as_ref().unwrap().index, 0);
+        assert_eq!(second.selected.as_ref().unwrap().index, 1);
+        assert!(matches!(handler.start(&request, false), Err(503)));
+        let third = other.start(&request, false).unwrap();
+        assert!(matches!(other.start(&request, false), Err(503)));
+        drop(first);
+        let retry = handler.start(&request, false).unwrap();
+        assert_eq!(retry.selected.as_ref().unwrap().index, 0);
+        drop((retry, second, third));
+        let fresh = handler.start(&request, false).unwrap();
+        assert_eq!(fresh.selected.as_ref().unwrap().eligible, 2);
+        assert_eq!(worker.proxy_overload_rejections(), 2);
+    }
+
+    #[test]
+    fn proxy_concurrency_keeps_slots_through_error_bodies_and_pool_reuse() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut node = ProxyBackend::new(listener.local_addr().unwrap().to_string());
+        node.max_in_flight = 1;
+        let handler = ReverseProxyHandler::from_backends(
+            &[node],
+            None,
+            Some(&ProxyHealthConfig {
+                fall: 2,
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        handler.on_worker_start(&worker).unwrap();
+        let request = test_request();
+        let send = || {
+            let mut relay = handler.start(&request, false).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < deadline);
+                match relay.poll(&worker, Waker::noop(), true).unwrap() {
+                    ExchangePoll::Wait(None) => return relay,
+                    ExchangePoll::Wait(Some(_)) => std::thread::sleep(Duration::from_millis(1)),
+                    _ => panic!("expected a connection or a write"),
+                }
+            }
+        };
+        let mut first = send();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        peer.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 1\r\n\r\nx")
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut response = loop {
+            assert!(Instant::now() < deadline);
+            if let ExchangePoll::Ready { response, .. } =
+                first.poll(&worker, Waker::noop(), true).unwrap()
+            {
+                break response;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        drop(first);
+        assert_eq!(response.status, 503);
+        assert!(matches!(handler.start(&request, false), Err(503)));
+        assert_eq!(worker.proxy_overload_rejections(), 1);
+        let mut body = [0; 1];
+        loop {
+            assert!(Instant::now() < deadline);
+            match response.reader.read(&mut body) {
+                Ok(1) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                _ => panic!("expected one response byte"),
+            }
+        }
+        assert_eq!(&body, b"x");
+        drop(response);
+        // A 503 head records exactly one failure. Finishing its body does
+        // not record a success. The second independent failure removes it.
+        let mut second = send();
+        assert!(second.dial.reused);
+        assert!(matches!(handler.start(&request, false), Err(503)));
+        second.upstream_timeout();
+        drop(second);
+        assert!(matches!(handler.start(&request, false), Err(503)));
+        assert_eq!(worker.proxy_overload_rejections(), 2);
+    }
+
+    #[test]
+    fn proxy_concurrency_failover_keeps_worker_and_group_slots_and_releases_the_old_node() {
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig {
+                proxy_max_in_flight: 2,
+                ..Default::default()
+            },
+        );
+        let mut first = ProxyBackend::new("127.0.0.1:80");
+        first.max_in_flight = 1;
+        let handler = ReverseProxyHandler::from_backends_with_limit(
+            &[first, ProxyBackend::new("127.0.0.1:81")],
+            None,
+            None,
+            1,
+        )
+        .unwrap();
+        handler.on_worker_start(&worker).unwrap();
+        let other = ReverseProxyHandler::from_authority("127.0.0.1:82").unwrap();
+        other.on_worker_start(&worker).unwrap();
+        let request = test_request();
+        let mut relay = handler.start(&request, false).unwrap();
+        assert!(handler.group.nodes[0].limit.full());
+        assert!(matches!(relay.on_failure(502), Ok(ExchangePoll::Yield)));
+        assert!(!handler.group.nodes[0].limit.full());
+        // The worker still has room, but this group's retry owns its only slot.
+        assert!(matches!(handler.start(&request, false), Err(503)));
+        let active = other.start(&request, false).unwrap();
+        assert!(matches!(other.start(&request, false), Err(503)));
+        let (group, status) = relay.pending.take().unwrap();
+        assert!(
+            relay
+                .select_pending(&worker, group, status)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(relay.selected.as_ref().unwrap().index, 1);
+        assert!(matches!(relay.on_failure(503), Err(503)));
+        drop(relay);
+        let replacement = handler.start(&request, false).unwrap();
+        assert_eq!(replacement.selected.as_ref().unwrap().index, 1);
+        assert_eq!(worker.proxy_overload_rejections(), 2);
+        drop(active);
+    }
 
     #[test]
     fn local_pressure_does_not_retry_or_mark_a_backend_down() {

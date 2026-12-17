@@ -1,6 +1,6 @@
 //! Server-side QUIC v1 state. Authentication precedes ACK processing, stream
 //! dispatch, receive credit and all address/accounting changes.
-use super::flows::Flows;
+use super::flows::{Flows, PathLimits};
 use super::handshake::Handshake;
 use super::packet::{self, Header, Level, put, varint};
 use super::recovery::{Path, Space};
@@ -212,7 +212,7 @@ impl<A: Application> Connection<A> {
             if level != Level::Application && !matches!(kind, 0..=3 | 6 | 0x1c) {
                 return Err(Close::Transport(PROTOCOL));
             }
-            if space.queue.len() >= MAX_QUEUED {
+            if space.queue.pending_len() >= MAX_QUEUED {
                 return Err(Close::Transport(1));
             }
             match kind {
@@ -388,7 +388,10 @@ impl<A: Application> Connection<A> {
                     &mut ctx,
                     &mut self.lease,
                     self.handshake.buffered_bytes(),
-                    self.path.window(),
+                    PathLimits {
+                        send: self.path.window(),
+                        rtt: self.path.measured_rtt(),
+                    },
                 ) {
                     self.closing = Some(code);
                 }
@@ -420,7 +423,7 @@ impl<A: Application> Connection<A> {
             while budget > 0 {
                 let space = &self.spaces[i];
                 let with_frame =
-                    !space.queue.is_empty() && (space.probe_pending || self.path.writable());
+                    !space.queue.is_empty() && (space.probe_pending || space.writable(&self.path));
                 if !space.ack && !with_frame {
                     break;
                 }

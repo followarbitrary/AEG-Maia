@@ -232,6 +232,14 @@ impl Session {
             .receive_window
             .checked_sub(len)
             .ok_or(FLOW_CONTROL_ERROR)?;
+        if len > 0 {
+            // A peer using credit has already received our update, even if
+            // TLS still has unrelated records queued for transport.
+            self.streams.resume_rates(turn.now);
+        }
+        if self.receive_window == 0 {
+            self.streams.pause_rates(turn.now);
+        }
         let Some(stream) = self.streams.get_mut(frame.id) else {
             if !self.resets.contains(&frame.id) {
                 self.reset(frame.id, STREAM_CLOSED);
@@ -319,6 +327,7 @@ impl Session {
             return Ok(());
         };
         self.last_accepted = id;
+        turn.rate_now = self.streams.rate_now(turn.now);
         let stream = match Stream::new(id, fields, end, started, self.initial_window, lease, turn) {
             Ok(stream) => stream,
             Err(code) => {
@@ -459,6 +468,10 @@ impl Session {
         }
     }
 
+    pub(super) fn credit_needs_flush(&self) -> bool {
+        self.receive_window != 0 && self.streams.rates_paused()
+    }
+
     pub(super) fn in_headers(&self) -> bool {
         self.block.is_some()
     }
@@ -485,11 +498,15 @@ impl Session {
                 self.stream_error(id, CANCEL);
                 continue;
             }
+            let rate_now = self.streams.rate_now(turn.now);
+            let coalesce = !blocked && !self.streams.has_senders();
             let (stream, waker) = self.streams.poll(id, turn);
             let before = stream.queued();
             let start = self.output.len();
             let mut local = Turn {
                 write_blocked: blocked,
+                rate_now,
+                coalesce,
                 waker: waker.unwrap_or(turn.waker),
                 logs: &mut *turn.logs,
                 reset_encoder: &mut *turn.reset_encoder,

@@ -1,13 +1,16 @@
 //! Decode one upstream exchange. The downstream encoder owns all framing.
 
 use super::request::hop_by_hop;
-use crate::Header;
 use crate::types::{is_token, valid_header_value};
 use crate::v1::parser::parse_parameters;
+use crate::{Header, Http1BodyHint};
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const BLOCK: usize = 8192;
+const INITIAL_CHUNK_BUFFER: usize = 1024;
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_FIELDS: usize = 64;
 const READ_BUDGET: usize = 8;
@@ -40,6 +43,7 @@ pub(super) struct Decoder {
     metadata: usize,
     trailers: usize,
     wire: Vec<u8>,
+    growth: Option<Arc<AtomicUsize>>,
     start: usize,
     scanned: usize,
 }
@@ -58,6 +62,7 @@ impl Decoder {
             metadata: 0,
             trailers: 0,
             wire: Vec::new(),
+            growth: None,
             start: 0,
             scanned: 0,
         }
@@ -113,20 +118,39 @@ impl Decoder {
                 continue;
             }
             self.phase = phase;
-            // The transport charges capacity once when it takes the reader.
-            // Chunk lines may need the entire window even with a tiny head.
             if self.wire.capacity() > BLOCK {
                 self.compact();
                 self.wire.shrink_to(BLOCK);
             }
-            if matches!(phase, Phase::Size) {
-                self.wire.reserve_exact(BLOCK - self.wire.len());
-            } else if self.start == self.wire.len() {
+            if self.start == self.wire.len() {
                 self.wire = Vec::new();
                 self.start = 0;
             }
             return Ok(Some(head));
         }
+    }
+
+    /// Only HTTP/1 can renegotiate the retained charge while reading. Preserve
+    /// bytes received with the head and bound every later read by that charge.
+    pub(super) fn prepare_reader(&mut self, http1: bool) -> Option<Http1BodyHint> {
+        if let Phase::Fixed(remaining) = self.phase {
+            let available = (self.wire.len() - self.start) as u64;
+            return (http1 && remaining <= available).then_some(Http1BodyHint::Complete);
+        }
+        if !matches!(self.phase, Phase::Size) {
+            return None;
+        }
+        let initial = if http1 { INITIAL_CHUNK_BUFFER } else { BLOCK };
+        if self.wire.capacity() > initial {
+            self.compact();
+            self.wire.shrink_to(initial);
+        } else {
+            self.wire.reserve_exact(initial - self.wire.len());
+        }
+        if http1 && self.wire.capacity() < BLOCK {
+            self.growth = Some(Arc::new(AtomicUsize::new(self.wire.capacity())));
+        }
+        self.growth.clone().map(Http1BodyHint::Grow)
     }
 
     pub(super) fn read_body(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
@@ -262,7 +286,22 @@ impl Decoder {
             if bytes.len() >= limit {
                 return Err(invalid());
             }
-            let available = if head { MAX_HEAD } else { BLOCK } - bytes.len();
+            let mut available = if head { MAX_HEAD } else { BLOCK } - bytes.len();
+            if let Some(request) = &self.growth {
+                let used = bytes.len();
+                let capacity = self.wire.capacity();
+                if used == capacity {
+                    let granted = request.load(Ordering::Relaxed);
+                    if granted == capacity {
+                        // Yield before allocating. A retry means the HTTP/1
+                        // driver has reserved the new high-water mark.
+                        request.store((capacity * 2).min(BLOCK), Ordering::Relaxed);
+                        return Err(ErrorKind::Interrupted.into());
+                    }
+                    self.wire.reserve_exact(granted - used);
+                }
+                available = available.min(self.wire.capacity() - used);
+            }
             let mut scratch = [0; BLOCK];
             let n = read(input, &mut scratch[..available.min(BLOCK)], budget)?;
             if n == 0 {
@@ -669,10 +708,88 @@ mod tests {
     }
 
     #[test]
+    fn only_fixed_complete_replies_can_skip_a_separate_body_turn() {
+        for (http1, head, body, ready) in [
+            (true, false, "ok", true),
+            (true, false, "o", false),
+            (false, false, "ok", false),
+            (true, true, "ok", false),
+        ] {
+            let mut decoder = Decoder::new(head);
+            let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{body}");
+            decoder.read_head(&mut wire.as_bytes()).unwrap().unwrap();
+            assert_eq!(
+                matches!(decoder.prepare_reader(http1), Some(Http1BodyHint::Complete)),
+                ready
+            );
+        }
+    }
+
+    #[test]
+    fn http1_chunked_reader_releases_a_large_consumed_head() {
+        let mut decoder = Decoder::new(false);
+        let wire = format!(
+            "HTTP/1.1 200 OK\r\nX-Test: {}\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+            "a".repeat(5000)
+        );
+        let mut input = wire.as_bytes();
+        decoder.read_head(&mut input).unwrap().unwrap();
+        assert!(decoder.prepare_reader(true).is_some());
+        assert_eq!(decoder.buffered_bytes(), INITIAL_CHUNK_BUFFER);
+        let mut out = [0];
+        assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 1);
+        assert_eq!(out, [b'x']);
+        assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 0);
+        assert!(decoder.reusable());
+    }
+
+    #[test]
+    fn http1_fragmented_metadata_requests_a_charge_before_growing() {
+        let mut decoder = Decoder::new(false);
+        let mut head = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..];
+        decoder.read_head(&mut head).unwrap().unwrap();
+        let Http1BodyHint::Grow(growth) = decoder.prepare_reader(true).unwrap() else {
+            panic!("expected a growable chunk buffer")
+        };
+        let mut charged = decoder.buffered_bytes();
+        assert!(charged <= 1024);
+        let wire = format!(
+            "1;foo={}\r\nx\r\n0\r\nX-Test: tail\r\n\r\n",
+            "a".repeat(7000)
+        );
+        let mut input = Fragments {
+            wire: wire.as_bytes(),
+            quantum: 300,
+            blocked: false,
+        };
+        let mut body = vec![];
+        let mut out = [0];
+        for _ in 0..128 {
+            let read = decoder.read_body(&mut input, &mut out);
+            assert!(decoder.buffered_bytes() <= charged);
+            match read {
+                Ok(0) => break,
+                Ok(1) => body.push(out[0]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    let requested = growth.load(Ordering::Relaxed);
+                    assert!(requested > charged && requested <= BLOCK);
+                    charged = requested;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(decoder.reusable());
+        assert_eq!(charged, BLOCK);
+        assert_eq!(body, b"x");
+    }
+
+    #[test]
     fn body_never_grows_the_buffer_charged_at_handoff() {
         let mut decoder = Decoder::new(false);
         let mut head = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"[..];
         decoder.read_head(&mut head).unwrap().unwrap();
+        assert!(decoder.prepare_reader(false).is_none());
         let charged = decoder.buffered_bytes();
         let wire = format!("1;foo={}\r\nx\r\n0\r\n\r\n", "a".repeat(7000));
         let mut input = wire.as_bytes();

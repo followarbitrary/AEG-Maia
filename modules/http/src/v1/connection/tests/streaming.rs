@@ -794,3 +794,142 @@ fn proxy_response_timeout_allows_sparse_bytes_but_still_bounds_client_stalls() {
         assert!(text(&io).ends_with("abc"));
     }
 }
+
+#[test]
+fn fixed_stream_reserves_only_one_bounded_body_block_without_chunk_framing() {
+    for n in [1_usize, 2, 8191, 8192, 8193] {
+        let mut state = State::new(Instant::now());
+        let handler = Generator {
+            length: Some(n as u64),
+            reads: Arc::default(),
+        };
+        let mut io = ScriptedIo::new(&request("/"));
+        io.write_allowance = 0;
+        let result = tick(
+            &mut state,
+            &mut io,
+            &HttpConfig::default(),
+            &handler,
+            false,
+            Instant::now(),
+        );
+        assert!(result.alive);
+        let reserve = state.output.capacity();
+        assert!(reserve >= n.min(READ_CHUNK));
+        assert!(
+            reserve <= n.clamp(1024, READ_CHUNK),
+            "length {n}, reserved {reserve}"
+        );
+        assert_eq!(handler.reads.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
+    let cfg = HttpConfig {
+        max_buffer_bytes: 4096,
+        ..Default::default()
+    };
+    let admission = Admission::new(cfg.max_buffer_bytes);
+    let mut state = State::new(Instant::now());
+    state.lease = admission.acquire("192.0.2.1:90".parse().unwrap(), &cfg);
+    let other = admission
+        .acquire("192.0.2.2:90".parse().unwrap(), &cfg)
+        .unwrap();
+    let growth = Arc::new(AtomicUsize::new(2048));
+    state.output = vec![0; 3072];
+    state.written = state.output.len();
+    state.response_body = Some(OutgoingBody {
+        reader: Box::new(io::empty()),
+        chunked: true,
+        remaining: None,
+        source: Some(AsyncSource {
+            buffered_bytes: 1024,
+            hint: Some(crate::Http1BodyHint::Grow(growth.clone())),
+            timeout: None,
+        }),
+    });
+    assert!(state.reserve_reader_growth(cfg.max_buffer_bytes));
+    assert_eq!(state.output.capacity(), 2048);
+    assert_eq!(other.buffer_limit(), 0);
+    assert_eq!(state.written, state.output.len());
+    assert!(!state.output.is_empty());
+    growth.store(4096, Ordering::Relaxed);
+    assert!(!state.reserve_reader_growth(cfg.max_buffer_bytes));
+    drop(state);
+    assert_eq!(other.buffer_limit(), 4096);
+}
+
+#[test]
+fn only_a_complete_short_async_body_shares_the_header_write() {
+    for (ready, bytes, expected, status) in [
+        (true, &b"ok"[..], 1, 200),
+        (false, &b"ok"[..], 2, 200),
+        (true, &b"x"[..], 1, 502),
+    ] {
+        let cfg = HttpConfig {
+            chunked_response: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.request_id = Some("ready".to_owned());
+        let req = crate::v1::parser::parse_request(
+            &request("/"),
+            ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request;
+        let source = AsyncSource {
+            buffered_bytes: bytes.len(),
+            timeout: None,
+            hint: ready.then_some(crate::Http1BodyHint::Complete),
+        };
+        let mut logs = vec![];
+        assert!(state.finish_response(
+            req,
+            Ok(StreamResponse::new(200, vec![], Some(2), bytes).into()),
+            Some(source),
+            &cfg,
+            &mut logs,
+            cfg.max_buffer_bytes
+        ));
+        let mut io = ScriptedIo::new(b"");
+        tick(&mut state, &mut io, &cfg, &TestHandler::new(), false, now);
+        assert_eq!(io.write_calls, expected);
+        assert_eq!(logs[0].status, status);
+        if status == 200 {
+            assert!(text(&io).contains("Content-Length: 2\r\n"));
+            assert!(text(&io).ends_with("\r\n\r\nok"));
+        }
+    }
+}
+
+#[test]
+fn complete_proxy_reader_is_released_on_first_write_even_if_client_stalls() {
+    let now = Instant::now();
+    let mut state = State::new(now);
+    let cfg = HttpConfig::default();
+    state.output = b"head".to_vec();
+    state.response_body = Some(OutgoingBody {
+        reader: Box::new(&b"ok"[..]),
+        remaining: Some(2),
+        source: None,
+        chunked: false,
+    });
+    state.append_complete_body().unwrap();
+    assert_eq!(state.output, b"headok");
+    assert!(state.response_body.is_some());
+    let mut io = ScriptedIo::new(b"");
+    io.write_allowance = 0;
+    assert!(tick(&mut state, &mut io, &cfg, &TestHandler::new(), false, now).alive);
+    assert_eq!(io.write_calls, 1);
+    assert!(state.response_body.is_none());
+    io.write_allowance = usize::MAX;
+    assert!(tick(&mut state, &mut io, &cfg, &TestHandler::new(), false, now).alive);
+    assert_eq!(io.output, b"headok");
+}

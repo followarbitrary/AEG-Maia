@@ -34,8 +34,8 @@ pub use router::Router;
 pub use static_files::StaticFileHandler;
 pub use tls::HttpTlsConfig;
 pub use types::{
-    AccessLog, BodyMode, BodySink, Exchange, ExchangePoll, Handler, Header, Reply, Request,
-    Response, StreamResponse, Version,
+    AccessLog, BodyMode, BodySink, Exchange, ExchangePoll, Handler, Header, Http1BodyHint, Reply,
+    Request, Response, StreamResponse, Version,
 };
 
 use admission::Admission;
@@ -101,6 +101,7 @@ pub struct ExchangeContext {
     pub resolver: Resolver,
     forwarded_hosts: Arc<[types::Authority]>,
     upstreams: Arc<reverse_proxy::Pool>,
+    proxy_limit: Arc<reverse_proxy::WorkerLimit>,
     checks: Mutex<reverse_proxy::Checks>,
     shared: Option<Arc<reverse_proxy::SharedWorker>>,
     files: static_files::Files,
@@ -113,10 +114,17 @@ impl ExchangeContext {
             resolver: Resolver::default(),
             forwarded_hosts: router::forwarded_hosts(config),
             upstreams: reverse_proxy::Pool::new(timers, config),
+            proxy_limit: reverse_proxy::WorkerLimit::new(config.proxy_max_in_flight),
             checks: Mutex::default(),
             shared: None,
             files: static_files::Files::new(config),
         }
+    }
+
+    /// Cumulative worker-local refusals due to proxy concurrency and socket
+    /// budgets. Upstream HTTP statuses and health failures are not counted.
+    pub fn proxy_overload_rejections(&self) -> usize {
+        self.proxy_limit.rejected()
     }
 }
 
@@ -457,6 +465,7 @@ impl Module for HttpModule {
     }
 
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
+        let mut warning = None;
         let logs = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
@@ -468,7 +477,12 @@ impl Module for HttpModule {
                 state.exchanges.poll_health_checks();
             }
             if let Some(quic) = &mut state.quic {
-                quic.tick(|peer| state.admission.acquire(peer, &state.config))?
+                let logs = quic.tick(|peer| state.admission.acquire(peer, &state.config))?;
+                let rejected = quic.take_capacity_rejections();
+                if rejected > 0 {
+                    warning = state.admission.rejection_batch(Instant::now(), rejected);
+                }
+                logs
             } else {
                 state
                     .connections
@@ -476,6 +490,12 @@ impl Module for HttpModule {
             }
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
+        if let Some(count) = warning {
+            let _ = ctx.logger.warn(
+                self.name(),
+                format_args!("HTTP/3 connection attempts rejected: capacity (count={count})"),
+            );
+        }
         for access in logs {
             let _ = ctx
                 .logger
@@ -527,6 +547,11 @@ impl Module for HttpModule {
                 state.as_ref().is_none_or(|state| {
                     state.connections.is_empty()
                         && state.quic.as_ref().is_none_or(v3::Server::is_drained)
+                        && state
+                            .exchanges
+                            .shared
+                            .as_ref()
+                            .is_none_or(|shared| shared.is_drained(Instant::now()))
                 })
             })
             .unwrap_or(false)

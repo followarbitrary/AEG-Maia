@@ -6,7 +6,8 @@ use crate::admission::Lease;
 use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
 use crate::{
-    AccessLog, BodyMode, ExchangePoll, HttpConfig, Reply, Request, StreamResponse, request_id,
+    AccessLog, BodyMode, ExchangePoll, Handler, HttpConfig, Reply, Request, StreamResponse,
+    request_id,
 };
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
@@ -39,6 +40,7 @@ enum Phase {
 
 struct Incoming {
     request: Option<Request>,
+    upload_handler: Option<Arc<dyn Handler>>,
     head_bytes: usize,
     request_id: String,
     mode: BodyMode,
@@ -76,6 +78,10 @@ struct Outgoing {
 
 type Final = (StreamResponse, Source);
 
+fn read_limit(remaining: Option<u64>) -> usize {
+    remaining.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize
+}
+
 impl Stream {
     pub(super) fn new(
         id: u32,
@@ -98,6 +104,7 @@ impl Stream {
         let request_id = request_id::generate(sample).ok_or(frame::INTERNAL_ERROR)?;
         let mut incoming = Incoming {
             request: None,
+            upload_handler: None,
             head_bytes: 0,
             request_id,
             mode: BodyMode::Buffer,
@@ -109,7 +116,7 @@ impl Stream {
             complete: end,
             started,
             last_progress: turn.now,
-            rate_start: turn.now,
+            rate_start: turn.rate_now,
             paused: None,
             wake_at: None,
         };
@@ -123,6 +130,7 @@ impl Stream {
             // An early rejection can wait behind another stream's output.
             // Release any exchange and keep log fields only if they fit.
             incoming.mode = BodyMode::Discard;
+            incoming.upload_handler = None;
             if incoming.charge(&mut lease).is_err() {
                 incoming.request = None;
                 incoming.head_bytes = 0;
@@ -229,6 +237,13 @@ impl Stream {
         }
     }
 
+    pub(super) fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        match &self.phase {
+            Phase::Request(input) => input.rate_deadline(config),
+            Phase::Response(_) => None,
+        }
+    }
+
     pub(super) fn wants_window(&self) -> bool {
         matches!(&self.phase, Phase::Response(output)
             if !output.source.progress.waiting()
@@ -245,27 +260,26 @@ impl Stream {
         out: &mut Vec<u8>,
         conn_window: &mut i64,
     ) -> Outcome {
-        let input = match &mut self.phase {
-            Phase::Response(output) => {
-                let capacity = self.window.min(*conn_window).max(0) as usize;
-                let before = output.sent;
-                let result = output.advance(self.id, turn, out, capacity);
-                let sent = (output.sent - before) as i64;
-                self.window -= sent;
-                *conn_window -= sent;
-                return result;
-            }
-            Phase::Request(input) => input,
-        };
-        let reply = match input.progress(turn, &mut self.lease, self.ended) {
-            Ok(Poll::Pending) => return Outcome::Pending,
-            Ok(Poll::Ready(None)) => return Outcome::Progress,
-            Ok(Poll::Ready(Some(reply))) => Ok(reply),
-            Err(status) => Err(status),
-        };
-        let (block, body) = input.reply(reply, turn, &mut self.lease);
-        turn.send_headers(out, self.id, body.is_none(), block);
-        if let Some((response, source)) = body {
+        let capacity = self.window.min(*conn_window).max(0) as usize;
+        if let Phase::Request(input) = &mut self.phase {
+            let reply = match input.progress(turn, &mut self.lease, self.ended) {
+                Ok(Poll::Pending) => return Outcome::Pending,
+                Ok(Poll::Ready(None)) => return Outcome::Progress,
+                Ok(Poll::Ready(Some(reply))) => Ok(reply),
+                Err(status) => Err(status),
+            };
+            let (block, body) = input.reply(reply, turn, &mut self.lease);
+            turn.send_headers(out, self.id, body.is_none(), block);
+            let Some((response, source)) = body else {
+                return Outcome::Finished;
+            };
+            // Stay inside the connection's reserved block. A finished
+            // stream returns its own read charge before this batch drains.
+            let coalesce = turn.coalesce
+                && !source.asynchronous
+                && response.length.is_some_and(|n| {
+                    n <= capacity.min(CHUNK) as u64 && out.len() + 9 + n as usize <= CHUNK
+                });
             self.phase = Phase::Response(Outgoing {
                 reader: response.reader,
                 remaining: response.length,
@@ -276,10 +290,19 @@ impl Stream {
                 last_progress: turn.now,
                 sent: 0,
             });
-            Outcome::Progress
-        } else {
-            Outcome::Finished
+            if !coalesce {
+                return Outcome::Progress;
+            }
         }
+        let Phase::Response(output) = &mut self.phase else {
+            unreachable!()
+        };
+        let before = output.sent;
+        let result = output.advance(self.id, turn, out, capacity);
+        let sent = (output.sent - before) as i64;
+        self.window -= sent;
+        *conn_window -= sent;
+        result
     }
 
     pub(super) fn absolute_write_deadline(&self, turn: &Turn<'_>) -> Instant {
@@ -309,13 +332,14 @@ impl Incoming {
             .admit_head(turn.config, &request.headers)
             .and_then(|()| {
                 if !self.complete {
-                    turn.handler.validate_head(&request)?;
+                    let upload = turn.handler.prepare_upload(&request)?;
                     if turn.now >= self.started + Duration::from_millis(turn.config.body_timeout_ms)
                     {
                         return Err(408);
                     }
+                    return Ok(upload);
                 }
-                Ok(())
+                Ok(None)
             });
         // Match HTTP/1's callback contract. Only begin_body and subsequent
         // callbacks see transport metadata. Rejections still log it.
@@ -325,11 +349,17 @@ impl Incoming {
         // The upload can grow the body but cannot mutate the request head.
         self.head_bytes = request.retained_bytes() - request.body.capacity();
         self.request = Some(request);
-        validation?;
+        let upload = validation?;
         self.charge(lease)?;
         if !self.complete {
             let request = self.request.as_ref().unwrap();
-            self.mode = turn.handler.begin_body(request)?;
+            self.mode = upload
+                .as_deref()
+                .unwrap_or(turn.handler)
+                .begin_body(request)?;
+            if matches!(self.mode, BodyMode::Buffer | BodyMode::Discard) {
+                self.upload_handler = upload;
+            }
             if matches!(self.mode, BodyMode::Buffer)
                 && length.is_some_and(|n| n > MAX_BUFFERED_BODY_BYTES)
             {
@@ -362,17 +392,19 @@ impl Incoming {
         if !self.complete {
             end = end.min(self.started + Duration::from_millis(config.body_timeout_ms));
         }
-        if !self.complete && self.paused.is_none() {
-            if let Some(rate) = rate_deadline(
-                self.rate_start,
-                (self.received + self.data.len() + self.partial) as u64,
-                config.min_read_bytes_per_sec,
-                config.min_read_grace_ms,
-            ) {
-                end = end.min(rate);
-            }
-        }
         end
+    }
+
+    fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        if self.complete || self.paused.is_some() {
+            return None;
+        }
+        rate_deadline(
+            self.rate_start,
+            (self.received + self.data.len() + self.partial) as u64,
+            config.min_read_bytes_per_sec,
+            config.min_read_grace_ms,
+        )
     }
 
     // Ready(None) made bounded progress and needs a continuation. Pending
@@ -387,7 +419,11 @@ impl Incoming {
             return Err(status);
         }
         self.wake_at = None;
-        if self.deadline(turn.config) <= turn.now {
+        if self.deadline(turn.config) <= turn.now
+            || self
+                .rate_deadline(turn.config)
+                .is_some_and(|at| at <= turn.rate_now)
+        {
             if self.complete
                 || (self.paused.is_some()
                     && turn.now < self.started + Duration::from_millis(turn.config.body_timeout_ms))
@@ -419,14 +455,14 @@ impl Incoming {
                 ExchangePoll::Receive if self.complete => return Err(500),
                 ExchangePoll::Receive => {
                     if let Some(start) = self.paused.take() {
-                        self.rate_start += turn.now.saturating_duration_since(start);
+                        self.rate_start += turn.rate_now.saturating_duration_since(start);
                         self.last_progress = turn.now;
                     }
                     self.charge(lease)?;
                 }
                 ExchangePoll::Wait(_) | ExchangePoll::Yield => {
                     self.charge(lease)?;
-                    self.paused.get_or_insert(turn.now);
+                    self.paused.get_or_insert(turn.rate_now);
                     if let ExchangePoll::Wait(wake) = outcome {
                         self.wake_at = wake;
                         return Ok(Poll::Pending);
@@ -453,7 +489,12 @@ impl Incoming {
         let request = self.request.as_ref().unwrap();
         let reply = match std::mem::take(&mut self.mode) {
             BodyMode::Stream(sink) => sink.finish(request),
-            BodyMode::Buffer | BodyMode::Discard => turn.handler.respond(request),
+            BodyMode::Buffer | BodyMode::Discard => self
+                .upload_handler
+                .take()
+                .as_deref()
+                .unwrap_or(turn.handler)
+                .respond(request),
             BodyMode::Exchange(_) => unreachable!(),
         };
         let mut source = Source::default();
@@ -549,7 +590,7 @@ impl Incoming {
             .map_err(|_| if source.asynchronous { 502u16 } else { 500u16 })?;
             let block = hpack::encode(response.status, &headers);
             let charge = if body {
-                source.buffered.saturating_add(CHUNK)
+                source.buffered.saturating_add(read_limit(response.length))
             } else {
                 0
             };
@@ -627,7 +668,7 @@ impl Outgoing {
             if self.remaining.is_some() && capacity == 0 && !self.source.progress.waiting() {
                 return Outcome::Pending;
             }
-            let limit = self.remaining.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize;
+            let limit = read_limit(self.remaining);
             // Match this grant so a one-byte remainder cannot consume the
             // next scheduling turn. Zero credit permits only the lookahead above.
             let size = if capacity == 0 {

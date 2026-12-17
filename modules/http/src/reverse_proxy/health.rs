@@ -47,8 +47,8 @@ impl Probe {
         let policy = &job.group.policy;
         let path = policy.path.as_deref().expect("active health policy");
         let deadline = now + Duration::from_millis(policy.timeout_ms);
-        // An isolated request checks the live listener, DNS, certificate and
-        // application without disturbing real request credits or idle sockets.
+        // Probe the live listener without charging request slots or reusing
+        // an idle connection. Fresh sockets share the worker's FD budget.
         let output = format!(
             "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
             origin.key.authority
@@ -57,6 +57,8 @@ impl Probe {
         let relay = Relay {
             origin,
             selected: None,
+            worker_slot: None,
+            group_slot: None,
             body_timeout: None,
             pending: None,
             tried: 0,
@@ -93,7 +95,7 @@ impl Probe {
             return Pending;
         }
         let waker = self.ready.clone().into();
-        let result = self.relay.poll_once(worker, &waker, true);
+        let result = self.relay.poll_once(worker, &waker, true, None);
         self.observe(result, now)
     }
 
@@ -165,7 +167,7 @@ impl Checks {
                 }
                 Ok(Claim::Later(delay)) => delay.min(job.group.policy.interval()),
                 Err(Access::Busy) => Duration::from_millis(2),
-                Err(Access::Failed) => job.group.policy.interval(),
+                Err(Access::Failed | Access::Full) => job.group.policy.interval(),
             };
             self.due.insert((now + delay, job.id), job);
         }

@@ -41,12 +41,17 @@ pub struct HttpConfig {
     pub listen: Vec<String>,
     /// Disable Nagle's algorithm for HTTP and HTTPS connections.
     pub tcp_nodelay: bool,
+    /// Send tiny synchronous HTTP/3 replies in the same turn as HEADERS.
+    /// Opt in after measuring the target client's tail latency.
+    pub http3_coalesce_small_responses: bool,
     /// Inline server TLS configuration; applies to all HTTP listeners when present.
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
     /// Named groups share scheduling and health across routes and workers of the same master.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
+    /// Maximum simultaneous proxy exchanges in this worker.
+    pub proxy_max_in_flight: usize,
     /// Maximum idle upstream connections across all origins in one worker.
     /// Zero closes each connection after its exchange.
     pub proxy_pool_max_idle: usize,
@@ -109,10 +114,12 @@ impl Default for HttpConfig {
             version: "v1".into(),
             listen: Vec::new(),
             tcp_nodelay: true,
+            http3_coalesce_small_responses: false,
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
             upstreams: BTreeMap::new(),
+            proxy_max_in_flight: 1024,
             proxy_pool_max_idle: 32,
             proxy_pool_idle_timeout_ms: 30_000,
             proxy_response_timeout_ms: None,
@@ -153,8 +160,22 @@ impl Default for HttpConfig {
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub backends: Vec<crate::ProxyBackend>,
+    /// Shared by every route referencing this group within the worker.
+    #[serde(default = "default_group_limit")]
+    pub max_in_flight: usize,
     pub tls: Option<crate::ProxyTlsConfig>,
     pub health: Option<crate::ProxyHealthConfig>,
+}
+
+pub(crate) fn default_group_limit() -> usize {
+    512
+}
+
+pub(crate) fn validate_proxy_limit(name: &str, limit: usize) -> Result<(), String> {
+    if !(1..=65536).contains(&limit) {
+        return Err(format!("{name} must be between 1 and 65536"));
+    }
+    Ok(())
 }
 
 fn validate_upstream_name(name: &str) -> Result<(), String> {
@@ -184,6 +205,8 @@ pub struct RouteConfig {
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
     /// Case-sensitive reference to a group in HttpConfig::upstreams.
     pub proxy_upstream: Option<String>,
+    /// Per-worker group limit for proxy_pass or proxy_backends.
+    pub proxy_max_in_flight: Option<usize>,
     /// Passive health policy and optional active GET checks.
     pub proxy_health: Option<crate::ProxyHealthConfig>,
     /// Override the TLS defaults for HTTPS or enable TLS for a bare host:port.
@@ -203,6 +226,7 @@ impl Default for RouteConfig {
             proxy_pass: None,
             proxy_backends: None,
             proxy_upstream: None,
+            proxy_max_in_flight: None,
             proxy_health: None,
             proxy_tls: None,
             status: 200,
@@ -300,6 +324,7 @@ impl HttpConfig {
         if !(1..=65536).contains(&self.max_connections) {
             return Err("HTTP max_connections must be between 1 and 65536".into());
         }
+        validate_proxy_limit("HTTP proxy_max_in_flight", self.proxy_max_in_flight)?;
         if self.proxy_pool_max_idle > 1024 {
             return Err("HTTP proxy_pool_max_idle must not exceed 1024".into());
         }
@@ -480,6 +505,9 @@ impl RouteConfig {
             ));
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.proxy_max_in_flight.is_some() && !inline_proxy {
+            return Err("proxy_max_in_flight requires proxy_pass or proxy_backends".into());
+        }
         if inline_proxy || self.proxy_upstream.is_some() {
             if let Some(name) = &self.proxy_upstream {
                 validate_upstream_name(name).map_err(|error| format!("proxy_upstream: {error}"))?;
@@ -856,6 +884,30 @@ mod tests {
         assert!(parse("proxy_pool_max_idle = 1025").is_err());
         assert!(parse("proxy_pool_idle_timeout_ms = 0").is_err());
         assert!(parse("proxy_pool_idle_timeout_ms = 86400001").is_err());
+    }
+
+    #[test]
+    fn proxy_concurrency_limits_are_independent_of_idle_pool_size() {
+        for value in [1, 65536, 0, 65537] {
+            for settings in [
+                format!("proxy_max_in_flight = {value}"),
+                format!("[[routes]]\nproxy_pass='localhost:80'\nproxy_max_in_flight = {value}"),
+                format!(
+                    "[upstreams.api]\nbackends=[{{address='localhost:80'}}]\nmax_in_flight = {value}"
+                ),
+                format!(
+                    "[[routes]]\nproxy_backends=[{{address='localhost:80',max_in_flight={value}}}]"
+                ),
+            ] {
+                assert_eq!(
+                    parse(&settings).is_ok(),
+                    (1..=65536).contains(&value),
+                    "{settings}"
+                );
+            }
+        }
+        assert!(parse("[[routes]]\nproxy_max_in_flight = 1").is_err());
+        assert!(parse("[[routes]]\nproxy_upstream='api'\nproxy_max_in_flight=1\n[upstreams.api]\nbackends=[{address='localhost:80'}]").is_err());
     }
 
     #[test]

@@ -24,6 +24,68 @@ pub const WRITE_QUANTUM: usize = FRAME_BYTES * BATCH;
 const MAX_PENDING: usize = 128;
 const BUFFER_RETRY: Duration = Duration::from_millis(10);
 
+pub(super) struct PathLimits {
+    pub send: usize,
+    pub rtt: Duration,
+}
+
+// Advertised offsets never decrease. Only bytes actually consumed by the
+// application qualify for growth, excluding gaps, resets and discarded data.
+struct ReceiveWindow<const INITIAL: u64, const MAX: u64> {
+    size: u64,
+    delivered: u64,
+    previous: Option<Instant>,
+}
+
+impl<const INITIAL: u64, const MAX: u64> Default for ReceiveWindow<INITIAL, MAX> {
+    fn default() -> Self {
+        Self {
+            size: INITIAL,
+            delivered: 0,
+            previous: None,
+        }
+    }
+}
+
+impl<const INITIAL: u64, const MAX: u64> ReceiveWindow<INITIAL, MAX> {
+    fn advance(
+        &mut self,
+        limit: &mut u64,
+        consumed: u64,
+        now: Instant,
+        rtt: Duration,
+        free: impl FnOnce() -> usize,
+    ) -> bool {
+        if consumed + self.size / 2 < *limit {
+            return false;
+        }
+        let active = self.delivered >= self.size / 2;
+        let rapid = active
+            && !rtt.is_zero()
+            && self
+                .previous
+                .is_some_and(|then| now.saturating_duration_since(then) <= rtt.saturating_mul(2));
+        self.previous = active.then_some(now);
+        self.delivered = 0;
+        if rapid || self.size > INITIAL {
+            // Leave room for reassembly growth and other streams. This is
+            // only a hint; actual storage must still pass Budget::retain.
+            let available = free() as u64 / 2;
+            if available < self.size {
+                self.size = INITIAL.max(self.size / 2);
+            } else if rapid && self.size < MAX && available >= 2 * self.size {
+                self.size *= 2;
+            }
+        }
+        let next = (consumed + self.size).min((1 << 62) - 1);
+        if next <= *limit {
+            return false;
+        }
+        *limit = next;
+        true
+    }
+}
+
 #[derive(Default)]
 struct Queued {
     progress: bool,
@@ -156,6 +218,7 @@ enum Role<A: Application> {
 struct Flow<A: Application> {
     rx: Recv,
     limit: u64,
+    window: ReceiveWindow<WINDOW, { 1 << 20 }>,
     tx: SendBuffer,
     role: Role<A>,
     stopped: bool,
@@ -168,6 +231,7 @@ impl<A: Application> Flow<A> {
         Self {
             rx: Recv::default(),
             limit: WINDOW,
+            window: Default::default(),
             role,
             stopped: false,
             waker: None,
@@ -229,6 +293,7 @@ pub(super) struct Flows<A: Application> {
     pub(super) session: A::Session,
     rx_total: u64,
     rx_limit: u64,
+    rx_window: ReceiveWindow<CONNECTION_WINDOW, { 2 << 20 }>,
     consumed: u64,
     tx_total: u64,
     max_bidi: u64,
@@ -250,6 +315,7 @@ impl<A: Application> Default for Flows<A> {
             session: Default::default(),
             rx_total: 0,
             rx_limit: CONNECTION_WINDOW,
+            rx_window: Default::default(),
             consumed: 0,
             tx_total: 0,
             max_bidi: super::MAX_CONCURRENT_BIDI_STREAMS as u64,
@@ -510,7 +576,7 @@ impl<A: Application> Flows<A> {
         ctx: &mut Context<'_, A>,
         lease: &mut A::Budget,
         base: usize,
-        window: usize,
+        path: PathLimits,
     ) -> Result<(), Close> {
         let mut finished = Vec::new();
         let mut reset = Vec::new();
@@ -603,7 +669,7 @@ impl<A: Application> Flows<A> {
                 }
             }
         }
-        let share = window.div_ceil(writers.max(1)).max(FRAME_BYTES);
+        let share = path.send.div_ceil(writers.max(1)).max(FRAME_BYTES);
         candidates.sort_unstable();
         let start = candidates.partition_point(|id| *id < self.next_send);
         for &id in candidates[start..].iter().chain(&candidates[..start]) {
@@ -640,6 +706,17 @@ impl<A: Application> Flows<A> {
                     continue;
                 }
                 grant
+            } else if ctx.app.wants_initial_write()
+                && tx.output.data.is_empty()
+                && credit > 0
+                && flow.rx.has_final_size()
+            {
+                // Let a first response combine its headers and a tiny body.
+                // Wait for FIN to avoid a shared budget lookup per upload
+                // fragment. The application rechecks its new reservation.
+                let used = base + space.buffered() + self.buffered;
+                let free = lease.buffer_limit().saturating_sub(used + FRAME_OVERHEAD);
+                credit.min(FRAME_BYTES).min(free)
             } else {
                 0
             };
@@ -691,6 +768,8 @@ impl<A: Application> Flows<A> {
             let consumed = before - input.available().len();
             flow.rx.consume(consumed);
             self.consumed += consumed as u64;
+            flow.window.delivered += consumed as u64;
+            self.rx_window.delivered += consumed as u64;
             if action == Action::Reset {
                 reset.push(id);
             } else {
@@ -701,8 +780,23 @@ impl<A: Application> Flows<A> {
                         command(space, &[5, id, A::NO_ERROR]);
                     }
                 }
-                if flow.rx.consumed() + WINDOW / 2 >= flow.limit && !flow.stopped {
-                    flow.limit = flow.rx.consumed() + WINDOW;
+                if !flow.stopped
+                    && !flow.rx.has_final_size()
+                    && flow.window.advance(
+                        &mut flow.limit,
+                        flow.rx.consumed(),
+                        ctx.now,
+                        path.rtt,
+                        || {
+                            lease.buffer_limit().saturating_sub(
+                                base + space.buffered()
+                                    + self.buffered
+                                    + flow.rx.buffered_bytes()
+                                    + tx.output.data.capacity(),
+                            )
+                        },
+                    )
+                {
                     command(space, &[0x11, id, flow.limit]);
                 }
                 let queued = if slots != 0 && tx.pending() {
@@ -760,8 +854,14 @@ impl<A: Application> Flows<A> {
         if let Some(&(at, _)) = self.ready.deadlines.first() {
             ctx.wake_at(at);
         }
-        if self.consumed + CONNECTION_WINDOW / 2 >= self.rx_limit {
-            self.rx_limit = self.consumed + CONNECTION_WINDOW;
+        if self
+            .rx_window
+            .advance(&mut self.rx_limit, self.consumed, ctx.now, path.rtt, || {
+                lease
+                    .buffer_limit()
+                    .saturating_sub(base + space.buffered() + self.buffered)
+            })
+        {
             command(space, &[0x10, self.rx_limit]);
         }
         Ok(())

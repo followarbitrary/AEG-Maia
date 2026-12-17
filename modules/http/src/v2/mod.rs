@@ -49,7 +49,9 @@ pub(crate) fn minimum_buffer_bytes(config: &HttpConfig) -> usize {
 
 struct Turn<'a> {
     now: Instant,
+    rate_now: Instant,
     write_blocked: bool,
+    coalesce: bool,
     config: &'a HttpConfig,
     handler: &'a dyn Handler,
     worker: &'a ExchangeContext,
@@ -196,7 +198,9 @@ impl Connection {
         if !self.close_notify {
             let mut turn = Turn {
                 now,
+                rate_now: now,
                 write_blocked: false,
+                coalesce: false,
                 config,
                 handler,
                 worker: &self.exchanges,
@@ -325,7 +329,7 @@ impl Transport {
         let mut reads = IO_BUDGET;
         let mut calls = FRAME_BUDGET;
         let mut scratch = [0; CHUNK];
-        let mut resume = false;
+        let mut resume_read = false;
         while !session.closing && !self.eof && session.output.len() < IO_BUDGET {
             let mut offset = 0;
             while offset < self.input.len() && !session.closing {
@@ -333,7 +337,7 @@ impl Transport {
                     || accepted == ACCEPT_BUDGET
                     || session.output.len() >= IO_BUDGET
                 {
-                    resume = true;
+                    resume_read = true;
                     break;
                 }
                 let bytes = &self.input[offset..];
@@ -380,11 +384,11 @@ impl Transport {
                 }
             }
             self.input.drain(..offset);
-            if resume || session.closing {
+            if resume_read || session.closing {
                 break;
             }
             if reads == 0 || calls == 0 {
-                resume = true;
+                resume_read = true;
                 break;
             }
             let amount = reads
@@ -412,15 +416,13 @@ impl Transport {
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {
-                    resume = true;
+                    resume_read = true;
                     break;
                 }
                 Err(_) => return false,
             }
         }
-        if !session.closing {
-            resume |= session.progress(turn);
-        }
+        let resume_streams = !session.closing && session.progress(turn);
         if !blocked {
             session.queue_credit();
         }
@@ -430,7 +432,12 @@ impl Transport {
                     Ok(done) => !done,
                     Err(()) => return false,
                 });
-        if resume && !session.closing && session.output.len() < 2 * CHUNK {
+        // Buffered control frames still need a turn after we exhaust a read
+        // budget, even when ordinary application work is backpressured.
+        if !session.closing
+            && ((resume_read && session.output.len() < IO_BUDGET)
+                || (resume_streams && session.output.len() < 2 * CHUNK))
+        {
             turn.waker.wake_by_ref();
         }
         if self.input.is_empty() && self.input.capacity() > CHUNK {
@@ -451,11 +458,13 @@ impl Transport {
         if session.lease.retain(base + extra) {
             return true;
         }
-        // A reusable allocation must not turn a successful flush into an
-        // admission failure under pressure from other connections.
-        if extra > 0 && session.output.is_empty() {
-            session.output = Vec::new();
-            return session.lease.retain(base);
+        // Geometric growth can leave substantial slack even in a pending
+        // batch. Compact only under pressure and charge the actual capacity.
+        if extra > 0 && session.output.len() < session.output.capacity() {
+            session.output.shrink_to_fit();
+            return session
+                .lease
+                .retain(base + session.output.capacity().saturating_sub(CHUNK));
         }
         false
     }
@@ -469,9 +478,18 @@ impl Transport {
     ) -> Result<bool, ()> {
         self.writing.get_or_insert(turn.now);
         for _ in 0..64 {
-            if self.written == session.output.len() {
+            // A TLS write may only have queued plaintext. Observe delivery
+            // of the window update before appending a later write batch.
+            let credit = session.credit_needs_flush();
+            if self.written == session.output.len() || credit {
                 match socket.flush() {
                     Ok(()) => {
+                        if credit {
+                            session.streams.resume_rates(turn.now);
+                            if self.written < session.output.len() {
+                                continue;
+                            }
+                        }
                         self.written = 0;
                         self.writing = None;
                         self.sent = 0;

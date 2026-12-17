@@ -510,7 +510,11 @@ impl State {
                                     self.written = 0;
                                 }
                             }
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                                if !self.reserve_reader_growth(buffer_limit) {
+                                    return false;
+                                }
+                            }
                             Err(e)
                                 if body.source.is_some()
                                     && e.kind() == io::ErrorKind::WouldBlock =>
@@ -575,6 +579,9 @@ impl State {
                     self.transport_sent = 0;
                     continue;
                 }
+                // Hand off the bytes before returning a completed upstream to
+                // its pool. A stalled client must never hold that socket.
+                let _completed = self.response_body.take_if(|b| b.remaining == Some(0));
                 if io_left == 0 || attempts_left == 0 {
                     self.yielded = true;
                     return true;
@@ -840,16 +847,51 @@ impl State {
         }
     }
 
-    fn poll_exchange(&mut self) -> Result<ExchangePoll, u16> {
+    fn reserve_reader_growth(&mut self, buffer_limit: usize) -> bool {
+        let Some(source) = self.response_body.as_mut().and_then(|b| b.source.as_mut()) else {
+            return true;
+        };
+        let Some(crate::Http1BodyHint::Grow(request)) = &source.hint else {
+            return true;
+        };
+        let requested = request.load(Ordering::Relaxed);
+        if requested <= source.buffered_bytes {
+            return true;
+        }
+        source.buffered_bytes = requested;
+        // The previous output is fully written. Trade its unused capacity
+        // for metadata space, keeping a nonempty sent block for the driver.
+        let excess = self.retained_bytes().saturating_sub(buffer_limit);
+        if excess > 0 {
+            let target = self.output.capacity().saturating_sub(excess);
+            if target <= CHUNK_OVERHEAD {
+                return false;
+            }
+            self.output.truncate(1);
+            self.written = self.output.len();
+            self.output.shrink_to(target);
+        }
+        let retained = self.retained_bytes();
+        retained <= buffer_limit
+            && self
+                .lease
+                .as_mut()
+                .is_none_or(|lease| lease.retain(retained))
+    }
+
+    fn poll_exchange(
+        &mut self,
+        hint: &mut Option<crate::Http1BodyHint>,
+    ) -> Result<ExchangePoll, u16> {
         let worker = self.exchanges.as_deref().ok_or(500u16)?;
         let waker = self.waker.as_ref().ok_or(500u16)?;
         match &mut self.pending {
-            Some(pending) => pending.exchange.poll(worker, waker, true),
+            Some(pending) => pending.exchange.poll_http1(worker, waker, true, hint),
             None => self
                 .parser
                 .exchange()
                 .ok_or(500u16)?
-                .poll(worker, waker, false),
+                .poll_http1(worker, waker, false, hint),
         }
     }
 
@@ -861,6 +903,7 @@ impl State {
         buffer_limit: usize,
         logs: &mut Vec<AccessLog>,
     ) -> Step {
+        let mut hint = None;
         let mut progress = if expired {
             if let Some(pending) = &mut self.pending {
                 pending.exchange.upstream_timeout();
@@ -871,7 +914,7 @@ impl State {
         } else if self.retained_bytes() > buffer_limit {
             Err(503)
         } else {
-            self.poll_exchange()
+            self.poll_exchange(&mut hint)
         };
         // A poll can retain partial protocol data before it would block.
         // Reject over-budget work here, while a final HTTP status is possible.
@@ -915,6 +958,7 @@ impl State {
                     Some(AsyncSource {
                         buffered_bytes,
                         timeout: exchange.take_body_timeout(),
+                        hint,
                     }),
                 )
             }
@@ -963,15 +1007,23 @@ impl State {
                 && self.requests_handled >= config.keep_alive_max_requests);
         let head = request.method == "HEAD";
         let result = reply.and_then(|reply| {
-            self.queue_reply(
-                reply,
-                request.version,
-                head,
-                &request_id,
-                config.chunked_response,
-                buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
-            )
-            .map_err(|_| if source.is_some() { 502 } else { 500 })
+            let status = self
+                .queue_reply(
+                    reply,
+                    request.version,
+                    head,
+                    &request_id,
+                    config.chunked_response,
+                    buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
+                )
+                .map_err(|_| if source.is_some() { 502u16 } else { 500 })?;
+            if matches!(
+                source.as_ref().and_then(|s| s.hint.as_ref()),
+                Some(crate::Http1BodyHint::Complete)
+            ) {
+                self.append_complete_body()?;
+            }
+            Ok(status)
         });
         let mut status = match result {
             Ok(status) => {
@@ -988,7 +1040,18 @@ impl State {
                 status
             }
         };
-        if self.retained_bytes() > buffer_limit {
+        let mut retained = self.retained_bytes();
+        if retained > buffer_limit
+            && self
+                .response_body
+                .take_if(|b| b.remaining == Some(0))
+                .is_some()
+        {
+            // The wire buffer already owns these bytes. Release the reader
+            // early if counting both copies would reject a valid response.
+            retained = self.retained_bytes();
+        }
+        if retained > buffer_limit {
             self.response_body = None;
             self.input = Vec::new();
             self.close_after_write = true;
@@ -1003,6 +1066,29 @@ impl State {
             ));
         }
         true
+    }
+
+    // Only a fully buffered reader can run before the first downstream
+    // write. Consume it once, preserving the stream's Content-Length framing.
+    fn append_complete_body(&mut self) -> Result<(), u16> {
+        let Some(length @ 1..=1024) = self.response_body.as_ref().and_then(|b| b.remaining) else {
+            return Ok(());
+        };
+        let body = self.response_body.as_mut().expect("checked fixed body");
+        let length = length as usize;
+        let head = self.output.len();
+        self.output.reserve_exact(length);
+        self.output.resize(head + length, 0);
+        match body.reader.read(&mut self.output[head..]) {
+            Ok(n) if n == length => {
+                body.remaining = Some(0);
+                Ok(())
+            }
+            _ => {
+                self.response_body = None;
+                Err(502)
+            }
+        }
     }
 
     fn queue_reply(
@@ -1054,14 +1140,16 @@ impl State {
                     // Reuse the charged head buffer for each subsequent block.
                     // Even a tight budget can stream with smaller reads.
                     let available = buffer_limit.saturating_sub(self.input.capacity());
-                    let reserve = available.min(READ_CHUNK + CHUNK_OVERHEAD);
+                    let chunked = response.length.is_none() && version == Version::Http11;
+                    let bytes = response.length.unwrap_or(u64::MAX).min(READ_CHUNK as u64) as usize;
+                    let reserve = available.min(bytes + if chunked { CHUNK_OVERHEAD } else { 0 });
                     self.output
                         .reserve_exact(reserve.saturating_sub(self.output.len()));
                     self.response_body = Some(OutgoingBody {
                         reader: response.reader,
                         source: None,
                         remaining: response.length,
-                        chunked: response.length.is_none() && version == Version::Http11,
+                        chunked,
                     });
                 }
                 Ok(response.status)
@@ -1118,6 +1206,7 @@ const CHUNK_OVERHEAD: usize = 8;
 
 struct AsyncSource {
     buffered_bytes: usize,
+    hint: Option<crate::Http1BodyHint>,
     timeout: Option<Arc<AtomicBool>>,
 }
 
@@ -1139,7 +1228,7 @@ impl OutgoingBody {
     fn read_next(&mut self, scratch: &mut [u8], output: &mut Vec<u8>) -> io::Result<Block> {
         let capacity = output
             .capacity()
-            .saturating_sub(CHUNK_OVERHEAD)
+            .saturating_sub(if self.chunked { CHUNK_OVERHEAD } else { 0 })
             .min(scratch.len());
         let limit = self.remaining.unwrap_or(u64::MAX).min(capacity as u64) as usize;
         let count = self.reader.read(&mut scratch[..limit])?;

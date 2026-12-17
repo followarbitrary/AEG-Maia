@@ -58,6 +58,7 @@ impl Drop for Reservation {
 // A one-byte reply precedes download batches so the initial turn exercises
 // the same queue and credit checks as later application writes.
 const UPLOAD: u8 = b'U';
+const SINK: u8 = b'S';
 const PAUSING_UPLOAD: u8 = b'P';
 const DOWNLOAD: u8 = b'D';
 const CONTROL_STOPPED: u64 = 42;
@@ -74,6 +75,7 @@ struct Transfer {
     wake: Option<Waker>,
     deadline: Option<Instant>,
     waiting: bool,
+    first_grant: usize,
 }
 
 impl Application for TestApp {
@@ -105,7 +107,12 @@ impl Application for TestApp {
             wake: None,
             deadline: None,
             waiting: false,
+            first_grant: 0,
         })
+    }
+
+    fn wants_initial_write(&self) -> bool {
+        true
     }
 
     fn wants_write(stream: &Transfer) -> bool {
@@ -120,6 +127,9 @@ impl Application for TestApp {
         ctx: &mut Context<'_, Self>,
     ) -> Result<Action, u64> {
         stream.polls += 1;
+        if stream.polls == 1 {
+            stream.first_grant = ctx.allowance;
+        }
         stream.wake = Some(ctx.waker.clone());
         if let Some(at) = stream.deadline {
             ctx.wake_at(at);
@@ -141,9 +151,11 @@ impl Application for TestApp {
                 output.data.push_back(b'K');
                 return Ok(Action::Continue);
             }
-            assert!(matches!(command, UPLOAD | PAUSING_UPLOAD));
+            assert!(matches!(command, UPLOAD | PAUSING_UPLOAD | SINK));
         }
-        if stream.command == Some(DOWNLOAD) {
+        if stream.command == Some(SINK) {
+            input.consume(input.available().len());
+        } else if stream.command == Some(DOWNLOAD) {
             if ctx.allowance > 0 {
                 assert!(output.data.is_empty());
                 let n = ctx.allowance.min(stream.remaining);
@@ -398,7 +410,10 @@ impl Session {
                 &mut ctx,
                 &mut self.lease,
                 0,
-                self.window,
+                PathLimits {
+                    send: self.window,
+                    rtt: Duration::from_millis(50),
+                },
             )
             .unwrap();
         self.next_wake = ctx.next;
@@ -442,6 +457,100 @@ fn upload_budget_is_independent_of_packet_batching() {
         }
         assert_eq!(s.uploads, [(0, 8000)], "batch={batch}");
     }
+}
+
+#[test]
+fn initial_reply_gets_at_most_one_frame_of_available_credit() {
+    for (credit, expected) in [(0, 0), (210, 210), (5000, FRAME_BYTES)] {
+        let mut s = Session::new(1 << 20);
+        s.peer.max_data = credit + 1; // control consumes a byte first
+        s.begin(0, DOWNLOAD);
+        s.tick(0);
+        assert_eq!(s.transfer(0).first_grant, expected);
+    }
+    let mut s = Session::new(512);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    assert!(s.transfer(0).first_grant <= 512 - FRAME_OVERHEAD);
+}
+
+#[test]
+fn fast_consumption_grows_receive_credit_only_with_memory_headroom() {
+    for (budget, interval, grow) in [
+        (16 << 20, 1, true),
+        (230 << 10, 1, false),
+        (16 << 20, 500, false),
+    ] {
+        let mut s = Session::new(budget);
+        let mut offset = s.begin(0, UPLOAD);
+        for i in 1..=2 {
+            let chunk = [7; WINDOW as usize / 2];
+            s.flows.receive(0, offset, &chunk, false).unwrap();
+            offset += chunk.len() as u64;
+            s.check_budget();
+            s.tick(i * interval);
+            s.delivered();
+        }
+        assert_eq!(
+            s.flows.open[&0].limit - offset,
+            if grow { 2 * WINDOW } else { WINDOW }
+        );
+    }
+}
+
+#[test]
+fn sustained_upload_grows_both_receive_windows_but_never_grants_unbounded_credit() {
+    let mut s = Session::new(32 << 20);
+    let mut offset = s.begin(0, SINK);
+    for i in 1..=160 {
+        let chunk = [7; WINDOW as usize / 2];
+        s.flows.receive(0, offset, &chunk, false).unwrap();
+        offset += chunk.len() as u64;
+        s.check_budget();
+        s.tick(i);
+        s.delivered();
+        assert!(s.flows.open[&0].limit - offset <= 1 << 20);
+        assert!(s.flows.rx_limit - offset <= 2 << 20);
+    }
+    assert_eq!(s.flows.open[&0].limit - offset, 1 << 20);
+    assert_eq!(s.flows.rx_limit - offset, 2 << 20);
+}
+
+#[test]
+fn four_uploads_share_one_receive_window_and_tightening_memory_slows_refills() {
+    let mut s = Session::new(16 << 20);
+    let ids = [0, 4, 8, 12];
+    for id in ids {
+        s.begin(id, SINK);
+    }
+    let mut other = s.lease.child();
+    let mut offset = 1;
+    for i in 1..=48 {
+        if i == 17 {
+            // Four 1 MiB grants remain subject to a single 2 MiB MAX_DATA.
+            for id in ids {
+                assert_eq!(s.flows.open[&id].limit - offset, 1 << 20);
+            }
+            assert_eq!(s.flows.rx_limit - s.flows.consumed, 2 << 20);
+            assert!(other.retain(other.buffer_limit() - (200 << 10)));
+        }
+        let previous = s.flows.rx_limit;
+        let chunk = [7; WINDOW as usize / 2];
+        for id in ids {
+            s.flows.receive(id, offset, &chunk, false).unwrap();
+            s.check_budget();
+        }
+        offset += chunk.len() as u64;
+        s.tick(i);
+        s.delivered();
+        assert!(s.flows.rx_limit >= previous);
+        assert!(s.flows.rx_limit - s.flows.consumed <= 2 << 20);
+        assert_eq!(s.lease.held, 0, "window grants must not preallocate memory");
+    }
+    for id in ids {
+        assert_eq!(s.flows.open[&id].limit - offset, WINDOW);
+    }
+    assert_eq!(s.flows.rx_limit - s.flows.consumed, CONNECTION_WINDOW);
 }
 
 #[test]

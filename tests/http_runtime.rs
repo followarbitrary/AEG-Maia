@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "http_runtime/capacity.rs"]
+mod capacity;
 #[path = "http_runtime/h2_client.rs"]
 mod h2_client;
 #[path = "http_runtime/shared_limits.rs"]
@@ -1239,6 +1241,8 @@ fn static_files_stream_only_from_the_selected_route_root() {
     let data: Vec<_> = (0..256 * 1024 + 23).map(|i| (i % 251) as u8).collect();
     fs::write(site.join("assets/data.bin"), &data).unwrap();
     fs::write(docs.join("readme.txt"), "docs").unwrap();
+    fs::create_dir_all(site.join("assets/pub:one")).unwrap();
+    fs::write(site.join("assets/pub:one/index.html"), "public index").unwrap();
     for path in [
         "unmatched",
         "assets/docs/readme.txt",
@@ -1297,6 +1301,16 @@ method = "POST"
     assert_eq!(doc.header("content-type"), "text/markdown");
     assert_eq!(doc.body, b"docs");
     client.assert_closed();
+    // Directory indexes and escaped punctuation can name the same public
+    // resource. Keep private data outside this root regardless of routing.
+    for alias in ["/assets/pub:one/", "/assets/pub%3Aone/index.html"] {
+        let response = runtime.exchange(
+            &format!("GET {alias} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),
+            false,
+        );
+        assert_eq!(response.status, 200, "{alias}");
+        assert_eq!(response.body, b"public index");
+    }
     // A miss or denial is final even when a broader root contains the file.
     for (path, status) in [
         ("/unmatched", 404),
@@ -1305,6 +1319,8 @@ method = "POST"
         ("/assets/submit", 405),
         ("/assets/link", 404),
         ("/assets/hardlink", 404),
+        ("/assets/%68ardlink", 404),
+        ("/assets/%6cink", 404),
     ] {
         let response = runtime.exchange(
             &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"),

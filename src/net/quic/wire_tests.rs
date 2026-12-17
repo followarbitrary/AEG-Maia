@@ -275,6 +275,32 @@ fn assert_expired(server: &mut Server<Echo>, now: Instant) {
 }
 
 #[test]
+fn capacity_rejections_count_local_and_shared_drops_once_per_batch() {
+    let Flight {
+        mut server,
+        route,
+        now,
+        ..
+    } = flight();
+    let other = b"other-cid";
+    let initial = packet::initial(other);
+    let data = packet::seal(Level::Initial, other, CLIENT, 0, &[1], &initial.remote).unwrap();
+    server.receive(
+        &mut |_| panic!("full server consulted admission"),
+        route,
+        &data,
+        now,
+    );
+    server.service.config.max_connections = 2;
+    server.receive(&mut |_| None, route, &data, now);
+    server.receive(&mut |_| None, route, &data[..1199], now);
+    server.draining = true;
+    server.receive(&mut |_| None, route, &data, now);
+    assert_eq!(server.take_capacity_rejections(), 2);
+    assert_eq!(server.take_capacity_rejections(), 0);
+}
+
+#[test]
 fn late_finished_cannot_bypass_the_handshake_deadline() {
     let Flight {
         mut server,

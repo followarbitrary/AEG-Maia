@@ -139,9 +139,11 @@ fn cancelling_a_response_awaiting_flush_releases_its_proxy_quota() {
         .unwrap();
     assert!(lease.retain(connection_reserve()));
     client.session.lease = lease;
+    push(&mut client.peer.input, SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]);
     headers(&mut client.peer.input, 1, true, POST);
     assert!(client.tick(0));
     client.peer.blocked = true;
+    credit(&mut client.peer.input, 1, 2);
     assert!(client.tick(1));
     assert_eq!(client.session.flushing.len(), 1);
     reset(&mut client.peer.input, 1, CANCEL);
@@ -264,4 +266,291 @@ fn a_ready_upstream_does_not_repeatedly_wake_a_window_blocked_stream() {
     tick(&mut client);
     assert_eq!(delivered(&client.peer.wire), [2, 0]);
     assert!(client.session.streams.is_empty());
+}
+
+struct PausedUpload;
+
+impl Handler for PausedUpload {
+    fn begin_body(&self, _: &Request) -> Result<crate::BodyMode, u16> {
+        Ok(crate::BodyMode::Exchange(Box::new(PausedUpload)))
+    }
+}
+
+impl crate::Exchange for PausedUpload {
+    fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+        panic!("paused upload must not consume any credit")
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        0
+    }
+
+    fn poll(
+        &mut self,
+        _: &ExchangeContext,
+        _: &Waker,
+        _: bool,
+    ) -> Result<crate::ExchangePoll, u16> {
+        Ok(crate::ExchangePoll::Wait(None))
+    }
+}
+
+fn stall_receive_window(client: &mut Client) {
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick_with(0, &PausedUpload));
+    headers(&mut client.peer.input, 3, false, POST);
+    assert!(client.tick(0));
+    for n in [MAX_FRAME, MAX_FRAME, MAX_FRAME, MAX_FRAME - 1] {
+        push(&mut client.peer.input, DATA, 0, 1, &vec![1; n]);
+        assert!(client.tick(300));
+    }
+    assert_eq!(
+        client.session.streams.get_mut(1).unwrap().queued(),
+        INITIAL_WINDOW as usize
+    );
+}
+
+#[test]
+fn connection_credit_pauses_only_the_unavailable_part_of_the_upload_rate_window() {
+    let mut client = Client::new();
+    stall_receive_window(&mut client);
+    // Stream 3 already spent 300 ms of grace. Stream 5 opens during the stall.
+    headers(&mut client.peer.input, 5, false, POST);
+    assert!(client.tick(700));
+    assert!(client.tick(1700));
+    assert!(client.logs.is_empty());
+
+    // An incomplete WINDOW_UPDATE gives the peer no usable credit.
+    client.peer.write_limit = Some(12);
+    reset(&mut client.peer.input, 1, CANCEL);
+    assert!(client.tick(2000));
+    assert_eq!(client.session.output.len(), 13);
+    assert_eq!(client.io.written, 12);
+    assert!(client.tick(3000));
+    assert!(client.logs.is_empty());
+
+    client.peer.write_limit = None;
+    assert!(client.tick(3100));
+    assert_eq!(
+        client.session.streams.deadline(false),
+        Some(client.start + Duration::from_millis(3800))
+    );
+    assert!(client.tick(3800));
+    assert_eq!(client.logs.len(), 1);
+    assert_eq!(client.logs[0].status, 408);
+    assert!(client.session.streams.get_mut(5).is_some());
+    push(&mut client.peer.input, DATA, END_STREAM, 5, b"ok");
+    assert!(client.tick(4000));
+    assert!(client.tick(4001));
+    assert_eq!(client.logs[1].status, 200);
+}
+
+#[test]
+fn connection_credit_never_extends_the_absolute_upload_deadline() {
+    let mut client = Client::new();
+    client.cfg.body_timeout_ms = 3000;
+    stall_receive_window(&mut client);
+    assert!(client.tick(2999));
+    assert!(client.logs.is_empty());
+    assert!(client.tick(3000));
+    assert_eq!(client.logs.len(), 2);
+    assert!(client.logs.iter().all(|entry| entry.status == 408));
+}
+
+#[test]
+fn a_buffered_reset_gets_another_read_turn_under_write_backpressure() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::Wake;
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, false, POST);
+    push(&mut client.peer.input, DATA, 0, 1, &[0; 4096]);
+    assert!(client.tick_with(0, &PausedUpload));
+    for id in [3, 5] {
+        headers(&mut client.peer.input, id, true, POST);
+    }
+    assert!(client.tick_with(0, &Download));
+    client.peer.blocked = true;
+    assert!(client.tick_with(0, &Download));
+    assert_eq!(client.session.output.len(), 2 * (CHUNK + 9));
+    for id in [7, 9, 11, 13] {
+        headers(&mut client.peer.input, id, true, POST);
+    }
+    reset(&mut client.peer.input, 1, CANCEL);
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(wakes.clone());
+    assert!(client.tick_watched(1, &App, &waker));
+    assert_eq!(client.io.input.len(), 13);
+    assert!(client.peer.input.is_empty());
+    assert_eq!(wakes.0.swap(0, Ordering::Relaxed), 1);
+    let before = client.session.lease.buffer_limit();
+    assert!(client.tick_watched(2, &App, &waker));
+    assert!(client.session.streams.get_mut(1).is_none());
+    assert!(client.session.lease.buffer_limit() >= before + 4096);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    // A partial frame alone must not keep the connection runnable.
+    client.peer.input.push(0);
+    assert!(client.tick_watched(3, &App, &waker));
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn upload_dispatch_preserves_the_selected_route_through_completion() {
+    let mut client = Client::new();
+    client.cfg.routes.push(crate::RouteConfig {
+        method: "POST".into(),
+        status: 201,
+        body: "ok".into(),
+        ..Default::default()
+    });
+    let router = crate::Router::new(&client.cfg).unwrap();
+    crate::router::POLICY_CHECKS.set(0);
+    headers(&mut client.peer.input, 1, false, POST);
+    push(&mut client.peer.input, DATA, END_STREAM, 1, b"sample");
+    for ms in 0..3 {
+        assert!(client.tick_with(ms, &router));
+    }
+    assert_eq!(client.logs[0].status, 201);
+    assert_eq!(crate::router::POLICY_CHECKS.get(), 1);
+}
+
+#[test]
+fn small_inline_replies_fit_the_shared_budget_with_closed_stream_windows() {
+    let mut client = Client::with_budget(128 * 1024);
+    let handler = crate::RouteConfig {
+        body: "ok".into(),
+        ..Default::default()
+    }
+    .build_handler()
+    .unwrap();
+    push(&mut client.peer.input, SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]);
+    for id in (1..=35).step_by(2) {
+        headers(&mut client.peer.input, id, true, POST);
+    }
+    for ms in 0..6 {
+        assert!(client.tick_with(ms, handler.as_ref()));
+    }
+    assert_eq!(client.logs.len(), 18);
+    assert!(client.logs.iter().all(|entry| entry.status == 200));
+    assert_eq!(client.session.streams.len(), 18);
+    for id in (1..=35).step_by(2) {
+        credit(&mut client.peer.input, id, 2);
+    }
+    for ms in 6..10 {
+        assert!(client.tick_with(ms, handler.as_ref()));
+    }
+    assert!(client.session.streams.is_empty());
+}
+
+#[test]
+fn coalescing_does_not_disconnect_a_stalled_writer_under_buffer_pressure() {
+    struct Fixed;
+    impl Handler for Fixed {
+        fn respond(&self, _: &Request) -> crate::Reply {
+            crate::StreamResponse::new(200, vec![], Some(5 * 1024), io::repeat(1)).into()
+        }
+    }
+
+    // A batch of three bodies fits within the write high-water mark. With
+    // 9 KiB spare only the Vec's excess capacity would exceed the budget.
+    // With 6 KiB spare even the encoded frames would exceed it.
+    for spare in [9 * 1024, 6 * 1024] {
+        let mut client = Client::with_budget(minimum_buffer_bytes(&HttpConfig::default()));
+        assert!(client.tick(0));
+        client.peer.wire.clear();
+        let mut held = client.session.lease.for_stream().unwrap();
+        assert!(held.retain(client.cfg.max_buffer_bytes - connection_reserve() - CHUNK - spare));
+        client.peer.flush_blocked = true;
+        for id in [1, 3, 5] {
+            headers(&mut client.peer.input, id, true, POST);
+        }
+        assert!(client.tick_with(1, &Fixed), "spare={spare}");
+        assert!(client.session.output.len() <= CHUNK);
+        assert_eq!(client.session.streams.len(), 1);
+        // The deferred sender can still use the ordinary write queue.
+        assert!(client.tick_with(2, &Fixed), "spare={spare}");
+        assert!(client.session.output.len() > CHUNK);
+        assert!(client.session.output.capacity() <= CHUNK + spare);
+        client.peer.flush_blocked = false;
+        assert!(client.tick_with(3, &Fixed));
+        assert!(client.session.streams.is_empty());
+        assert!(client.session.flushing.is_empty());
+        let statuses: Vec<_> = client.logs.iter().map(|log| log.status).collect();
+        assert_eq!(statuses, [200, 200, 503]);
+        assert_eq!(delivered(&client.peer.wire), [5 * 1024; 2]);
+    }
+}
+
+#[test]
+fn short_response_uses_one_write_without_overtaking_an_older_sender() {
+    let mut client = Client::new();
+    assert!(client.tick(0));
+    client.peer.wire.clear();
+    let writes = client.peer.writes;
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick(1));
+    assert_eq!(delivered(&client.peer.wire), [2, 0]);
+    assert_eq!(client.peer.writes, writes + 1);
+    assert!(client.session.streams.is_empty());
+
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, true, POST);
+    for ms in 0..9 {
+        assert!(client.tick_with(ms, &Download));
+    }
+    client.peer.wire.clear();
+    headers(&mut client.peer.input, 3, true, POST);
+    credit(&mut client.peer.input, 1, 1);
+    credit(&mut client.peer.input, 0, 2);
+    assert!(client.tick(10));
+    assert_eq!(delivered(&client.peer.wire)[0], 1);
+}
+
+#[test]
+fn queued_plaintext_credit_does_not_resume_minimum_rate_before_transport_flush() {
+    let mut client = Client::new();
+    stall_receive_window(&mut client);
+    // Model TLS accepting plaintext while the ciphertext cannot drain yet.
+    client.peer.flush_blocked = true;
+    reset(&mut client.peer.input, 1, CANCEL);
+    assert!(client.tick(400));
+    assert_eq!(client.io.written, 13);
+    push(&mut client.peer.input, PING, 0, 0, &[1; 8]);
+    assert!(client.tick(1400));
+    assert!(client.logs.is_empty());
+    client.peer.flush_blocked = false;
+    assert!(client.tick(1600));
+    assert_eq!(
+        client.session.streams.deadline(false),
+        Some(client.start + Duration::from_millis(2300))
+    );
+}
+
+#[test]
+fn a_short_synchronous_read_yields_and_an_early_eof_resets_only_its_stream() {
+    struct Truncated;
+    impl Handler for Truncated {
+        fn respond(&self, _: &Request) -> crate::Reply {
+            crate::StreamResponse::new(200, vec![], Some(2), io::Cursor::new(b"x")).into()
+        }
+    }
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick_with(0, &Truncated));
+    assert_eq!(delivered(&client.peer.wire), [1, 0]);
+    client.peer.wire.clear();
+    headers(&mut client.peer.input, 3, true, POST);
+    assert!(client.tick(1));
+    let rst = parse(&client.peer.wire).unwrap().unwrap();
+    assert_eq!(
+        (rst.kind, rst.id, number(rst.payload)),
+        (RST_STREAM, 1, INTERNAL_ERROR)
+    );
+    assert_eq!(delivered(&client.peer.wire), [0, 2]);
 }

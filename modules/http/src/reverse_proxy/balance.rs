@@ -1,5 +1,6 @@
 //! One smooth weighted round-robin schedule per upstream group.
 //! The lock protects only counters. DNS, TLS and network I/O run outside it.
+use super::capacity::{Limit, Permit};
 use super::{Origin, ProxyTlsConfig};
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -16,6 +17,9 @@ pub struct ProxyBackend {
     pub address: String,
     #[serde(default = "default_weight")]
     pub weight: u16,
+    /// Simultaneous exchanges for this backend within one worker and group.
+    #[serde(default = "default_backend_limit")]
+    pub max_in_flight: usize,
     /// Replace the route's TLS policy for this node.
     pub tls: Option<ProxyTlsConfig>,
 }
@@ -24,11 +28,16 @@ fn default_weight() -> u16 {
     1
 }
 
+fn default_backend_limit() -> usize {
+    256
+}
+
 impl ProxyBackend {
     pub fn new(address: impl Into<String>) -> Self {
         Self {
             address: address.into(),
             weight: 1,
+            max_in_flight: default_backend_limit(),
             tls: None,
         }
     }
@@ -113,6 +122,7 @@ pub(super) struct Group {
     states: Option<Mutex<LocalState>>,
     shared: OnceLock<Region>,
     clock: (Instant, u64),
+    limit: Arc<Limit>,
 }
 
 /// A single backend attempt. Old in-flight replies cannot resurrect a node
@@ -123,6 +133,8 @@ pub(super) struct Selection {
     pub(super) eligible: u32,
     generation: u64,
     trial: bool,
+    reported: bool,
+    _backend_slot: Permit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -150,7 +162,11 @@ pub(super) enum Claim {
 }
 
 impl Group {
-    pub(super) fn new(nodes: Vec<Origin>, health: Option<&ProxyHealthConfig>) -> Arc<Self> {
+    pub(super) fn new(
+        nodes: Vec<Origin>,
+        health: Option<&ProxyHealthConfig>,
+        max_in_flight: usize,
+    ) -> Arc<Self> {
         // Preserve the single proxy_pass behaviour unless health was requested.
         let states = (nodes.len() > 1 || health.is_some()).then(|| {
             Mutex::new(LocalState {
@@ -170,6 +186,7 @@ impl Group {
             states,
             shared: OnceLock::new(),
             clock: crate::clock::origin(),
+            limit: Limit::new(max_in_flight),
         })
     }
 
@@ -209,18 +226,28 @@ impl Group {
         self.try_select(tried, now).unwrap()
     }
 
+    pub(super) fn acquire(&self) -> Option<Permit> {
+        self.limit.acquire()
+    }
+
+    /// Select a backend for an already admitted request.
     pub(super) fn try_select(
         self: &Arc<Self>,
         tried: u64,
         now: Instant,
     ) -> Result<Option<Selection>, Access> {
+        if self.states.is_none() && tried != 0 {
+            return Ok(None);
+        }
         if self.states.is_none() {
-            return Ok((tried == 0).then(|| Selection {
+            return Ok(Some(Selection {
                 group: self.clone(),
                 index: 0,
                 eligible: 1,
                 generation: 0,
                 trial: false,
+                reported: false,
+                _backend_slot: self.nodes[0].limit.acquire().ok_or(Access::Full)?,
             }));
         }
         let now = self.ticks(now);
@@ -229,6 +256,7 @@ impl Group {
             let mut highest = i64::MIN;
             let mut total = 0;
             let mut eligible = 0;
+            let mut full = false;
             for (index, state) in states.iter_mut().enumerate() {
                 if tried & (1u64 << index) != 0 || now < state.trial_until {
                     continue;
@@ -237,6 +265,10 @@ impl Group {
                     && (self.policy.path.is_some()
                         || now.saturating_sub(state.down_since) < self.policy.interval_ms)
                 {
+                    continue;
+                }
+                if self.nodes[index].limit.full() {
+                    full = true;
                     continue;
                 }
                 let weight = i64::from(self.nodes[index].weight);
@@ -248,7 +280,13 @@ impl Group {
                     best = Some(index);
                 }
             }
-            let index = best?;
+            let Some(index) = best else {
+                return if full { Err(Access::Full) } else { Ok(None) };
+            };
+            // All selections for a managed group pass through this local
+            // lock. Between checking the limit and acquiring a slot only
+            // releases can change the count.
+            let backend_slot = self.nodes[index].limit.acquire().ok_or(Access::Full)?;
             let state = &mut states[index];
             state.credit -= total;
             let trial = state.down_since != 0;
@@ -261,14 +299,16 @@ impl Group {
                     .get()
                     .map_or(u64::MAX, |region| now + region.worker.trial_timeout_ms);
             }
-            Some(Selection {
+            Ok(Some(Selection {
                 group: self.clone(),
                 index,
                 eligible,
                 generation: state.generation,
                 trial,
-            })
-        })
+                reported: false,
+                _backend_slot: backend_slot,
+            }))
+        })?
     }
 
     /// Only the worker that atomically advances probe_at may open a socket.
@@ -313,10 +353,7 @@ impl Group {
             return;
         };
         if local.pending.is_empty() {
-            if region
-                .transact(&mut local.nodes, |nodes| self.apply(nodes, report))
-                .is_ok()
-            {
+            if region.report(self, &mut local.nodes, report).is_ok() {
                 return;
             }
             region.worker.defer(self);
@@ -335,6 +372,11 @@ impl Group {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let LocalState { nodes, pending } = &mut *local;
+        if pending.len() == 1 {
+            region.report(self, nodes, pending[0])?;
+            pending.pop_front();
+            return Ok(true);
+        }
         region.transact(nodes, |states| {
             for report in pending.drain(..pending.len().min(16)) {
                 self.apply(states, report);
@@ -406,6 +448,16 @@ impl Selection {
     }
 
     pub(super) fn report(mut self, ok: bool, now: Instant) {
+        self.record(ok, now);
+    }
+
+    /// A 5xx head is a definitive verdict, but the body still owns a socket
+    /// and must keep the backend permit until completion or cancellation.
+    pub(super) fn record(&mut self, ok: bool, now: Instant) {
+        if self.reported {
+            return;
+        }
+        self.reported = true;
         self.group.report(
             self.index,
             Outcome::Request {
@@ -447,12 +499,68 @@ mod tests {
             .map(|(i, &weight)| ProxyBackend {
                 address: format!("localhost:{}", 8080 + i),
                 weight,
+                max_in_flight: default_backend_limit(),
                 tls: None,
             })
             .collect();
         ReverseProxyHandler::from_backends(&nodes, None, Some(health))
             .unwrap()
             .group
+    }
+
+    #[test]
+    fn proxy_concurrency_pending_selection_reserves_capacity_for_other_groups() {
+        use crate::reverse_proxy::tests::test_request;
+        use crate::{ExchangeContext, Handler, HttpConfig};
+
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &HttpConfig {
+                proxy_max_in_flight: 2,
+                ..Default::default()
+            },
+        );
+        let busy = ReverseProxyHandler::from_backends_with_limit(
+            &[ProxyBackend::new("127.0.0.1:80")],
+            None,
+            Some(&ProxyHealthConfig::default()),
+            1,
+        )
+        .unwrap();
+        let other = ReverseProxyHandler::from_authority("127.0.0.1:81").unwrap();
+        busy.on_worker_start(&worker).unwrap();
+        other.on_worker_start(&worker).unwrap();
+
+        // A deferred health report blocks selection until the next flush.
+        let states = busy.group.states.as_ref().unwrap();
+        states.lock().unwrap().pending.push_back(Report {
+            index: 0,
+            at: busy.group.ticks(Instant::now()),
+            outcome: Outcome::Request {
+                generation: 0,
+                ok: Some(true),
+            },
+        });
+        let request = test_request();
+        let pending = busy.start(&request, false).unwrap();
+        assert!(pending.pending.is_some());
+        assert!(matches!(busy.start(&request, false), Err(503)));
+        let active = other.start(&request, false).unwrap();
+        assert_eq!(worker.proxy_overload_rejections(), 1);
+
+        drop(pending);
+        let mut retry = busy.start(&request, false).unwrap();
+        let (group, status) = retry.pending.take().unwrap();
+        states.lock().unwrap().pending.clear();
+        assert!(
+            retry
+                .select_pending(&worker, group, status)
+                .unwrap()
+                .is_none()
+        );
+        assert!(retry.selected.is_some());
+        drop(active);
     }
 
     #[test]

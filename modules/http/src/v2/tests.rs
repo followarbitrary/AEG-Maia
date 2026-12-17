@@ -22,7 +22,10 @@ struct Peer {
     wire: Vec<u8>,
     input: Vec<u8>,
     blocked: bool,
+    flush_blocked: bool,
     eof: bool,
+    write_limit: Option<usize>,
+    writes: usize,
 }
 
 impl Read for Peer {
@@ -39,14 +42,21 @@ impl Read for Peer {
 
 impl Write for Peer {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.blocked {
-            Err(ErrorKind::WouldBlock.into())
-        } else {
-            self.wire.extend_from_slice(bytes);
-            Ok(bytes.len())
+        if self.blocked || self.write_limit == Some(0) {
+            return Err(ErrorKind::WouldBlock.into());
         }
+        let n = bytes.len().min(self.write_limit.unwrap_or(usize::MAX));
+        if let Some(left) = &mut self.write_limit {
+            *left -= n;
+        }
+        self.writes += 1;
+        self.wire.extend_from_slice(&bytes[..n]);
+        Ok(n)
     }
     fn flush(&mut self) -> io::Result<()> {
+        if self.flush_blocked {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         Ok(())
     }
 }
@@ -104,8 +114,14 @@ impl Client {
     }
 
     fn tick_with(&mut self, ms: u64, handler: &dyn Handler) -> bool {
+        self.tick_watched(ms, handler, Waker::noop())
+    }
+
+    fn tick_watched(&mut self, ms: u64, handler: &dyn Handler, waker: &Waker) -> bool {
         let mut turn = Turn {
             write_blocked: false,
+            rate_now: self.start + Duration::from_millis(ms),
+            coalesce: false,
             now: self.start + Duration::from_millis(ms),
             config: &self.cfg,
             handler,
@@ -113,7 +129,7 @@ impl Client {
             tls: &None,
             fields: AccessFields::ALL,
             logs: &mut self.logs,
-            waker: Waker::noop(),
+            waker,
             reset_encoder: &mut false,
         };
         self.io
@@ -153,9 +169,12 @@ fn blocked_write_does_not_hide_peer_cancellation() {
 #[test]
 fn stalled_final_data_keeps_the_original_write_deadline() {
     let mut client = Client::new();
+    // Defer DATA independently of whether a short body can be coalesced.
+    push(&mut client.peer.input, SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]);
     headers(&mut client.peer.input, 1, true, POST);
     assert!(client.tick(0));
     client.peer.blocked = true;
+    credit(&mut client.peer.input, 1, 2);
     assert!(client.tick(4000));
     assert!(client.session.streams.is_empty());
     assert_eq!(
@@ -184,9 +203,19 @@ fn a_half_close_after_a_complete_request_still_allows_the_reply() {
     let mut client = Client::new();
     headers(&mut client.peer.input, 1, true, POST);
     client.peer.eof = true;
-    assert!(client.tick(0));
+    assert!(!client.tick(0));
     assert_eq!(client.logs[0].status, 200);
-    assert!(!client.tick(1));
+    let mut wire = client.peer.wire.as_slice();
+    while !wire.is_empty() {
+        let frame = parse(wire).unwrap().unwrap();
+        if frame.kind == DATA {
+            assert_eq!(frame.flags, END_STREAM);
+            assert_eq!(frame.payload, b"ok");
+            return;
+        }
+        wire = &wire[9 + frame.payload.len()..];
+    }
+    panic!("missing reply after half-close");
 }
 
 #[test]
@@ -557,6 +586,8 @@ fn partial_transport_writes_refresh_the_rate_deadline_until_flush() {
         slow.1 = if ms == 0 { 32 } else { 512 };
         let mut turn = Turn {
             write_blocked: false,
+            rate_now: client.start + Duration::from_millis(ms),
+            coalesce: false,
             now: client.start + Duration::from_millis(ms),
             config: &client.cfg,
             handler: &Content,

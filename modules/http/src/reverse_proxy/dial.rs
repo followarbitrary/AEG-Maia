@@ -1,4 +1,5 @@
 //! Resolve a selected origin and acquire a pooled or newly connected socket.
+use super::capacity::Permit;
 use super::{ExchangeContext, Origin, Socket, Target, gateway_error, local_pressure};
 use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint, ResolveWatch};
 use std::io;
@@ -16,6 +17,7 @@ pub(super) struct Dial {
     resolving: Option<ResolveWatch>,
     index: usize,
     attempt: Option<Connecting>,
+    descriptor: Option<Permit>,
     pub(super) reused: bool,
 }
 
@@ -33,8 +35,17 @@ impl Dial {
             resolving: None,
             index: 0,
             attempt: None,
+            descriptor: None,
             reused: false,
         }
+    }
+
+    /// A retry can wait for a shared selector. Release this attempt's
+    /// resources before yielding, even on a DNS or TCP timeout.
+    pub(super) fn cancel(&mut self) {
+        self.resolving = None;
+        self.attempt = None;
+        self.descriptor = None;
     }
 
     pub(super) fn poll(
@@ -77,6 +88,14 @@ impl Dial {
             }
         }
         let peers = self.peers.as_ref().expect("resolved candidates");
+        if self.descriptor.is_none() {
+            self.descriptor = Some(
+                worker
+                    .upstreams
+                    .reserve_socket()
+                    .ok_or_else(|| worker.proxy_limit.reject())?,
+            );
+        }
         // The resolver bounds the candidate list. Each pending TCP attempt
         // is polled just once per callback; immediate refusals can fall through.
         while let Some(&endpoint) = peers.get(self.index) {
@@ -127,6 +146,10 @@ impl Dial {
                     return Ok(Some(Socket {
                         connection,
                         endpoint,
+                        _descriptor: self
+                            .descriptor
+                            .take()
+                            .expect("connect reserved a descriptor"),
                     }));
                 }
                 Err(error) => {
@@ -142,5 +165,30 @@ impl Dial {
             }
         }
         Err(502)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Limit, ProxyBackend, ReverseProxyHandler, tests::test_request};
+
+    #[test]
+    fn proxy_concurrency_retry_does_not_pin_a_failed_connect_permit() {
+        let handler = ReverseProxyHandler::from_backends(
+            &[
+                ProxyBackend::new("127.0.0.1:80"),
+                ProxyBackend::new("127.0.0.1:81"),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut relay = handler.start(&test_request(), false).unwrap();
+        let descriptors = Limit::new(1);
+        relay.dial.descriptor = descriptors.acquire();
+        assert!(descriptors.full());
+        assert!(relay.on_failure(504).is_ok());
+        assert!(relay.pending.is_some());
+        assert!(!descriptors.full());
     }
 }

@@ -165,6 +165,8 @@ listen = ["127.0.0.1:8080"]
 # For HTTP/3, replace the two active lines above with the next two settings,
 # enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
 # version = "v3"
+# Measure tail latency with your client before enabling response coalescing.
+# http3_coalesce_small_responses = false
 # listen = ["127.0.0.1:8443"]
 #
 # All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
@@ -233,6 +235,9 @@ max_connections_per_ip = 64
 # Use IPv4 keys for IPv4-mapped addresses. Overrides never grant proxy trust.
 # max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 # All proxy routes and clients in this worker share one upstream idle pool.
+# In-flight proxy requests per worker, including reused sockets (1..65536).
+# Groups and backend entries below can set tighter limits.
+proxy_max_in_flight = 1024
 # Idle limit across all upstreams is 0..1024 (default 32). Oldest idle sockets
 # are evicted first. Use 0 to close each upstream socket after its response.
 proxy_pool_max_idle = 32
@@ -341,6 +346,7 @@ access_log_include_query = false
 #   proxy_upstream = name of a group defined under modules.http.upstreams.
 # Choose exactly one of those three targets for each proxy route.
 # For proxy_pass and proxy_backends, the following policies are optional.
+#   proxy_max_in_flight = 512 limits this route per worker (1..65536).
 #   proxy_health = health thresholds and optional periodic GET probes.
 #   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
@@ -464,13 +470,14 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # letters, digits, dots, underscores or hyphens. Quote names containing dots.
 # All workers share weighted rotation and health state. One worker probes
 # each node per interval. Replacement workers and new generations reuse state
-# when the group name, ordered backends, weights, TLS and health policies match.
+# when the group name, ordered backends, weights, in-flight limits, TLS and health policies match.
 # Allow room for both versions of a changed group while old workers drain.
 # DNS, TLS sessions and idle sockets stay local to the worker.
 # BEGIN OPTIONAL UPSTREAM
 # [modules.http.upstreams.api]
+# max_in_flight = 512
 # backends = [
-#     { address = "127.0.0.1:9001", weight = 2 },
+#     { address = "127.0.0.1:9001", weight = 2, max_in_flight = 256 },
 #     { address = "localhost:9002" },
 # ]
 # health = { path = "/health", interval_ms = 300, timeout_ms = 150, fall = 1, rise = 1 }

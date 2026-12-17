@@ -76,6 +76,7 @@ struct Context<'a> {
     fields: AccessFields,
     tls: &'a Arc<TlsHandshakeInfo>,
     max_section: u64,
+    reply_credit: usize,
     limits: &'a mut frame::Limits,
     logs: &'a mut Vec<AccessLog>,
     now: Instant,
@@ -168,6 +169,10 @@ impl quic::Application for Http3 {
         Some(stream::Stream::new(lease.for_stream()?, now))
     }
 
+    fn wants_initial_write(&self) -> bool {
+        self.config.http3_coalesce_small_responses
+    }
+
     fn wants_write(stream: &Self::Bidi) -> bool {
         stream.sending()
     }
@@ -186,6 +191,11 @@ impl quic::Application for Http3 {
             fields: turn.app.fields,
             tls: turn.tls,
             max_section: control.max_field_section_size,
+            reply_credit: if turn.app.wants_initial_write() {
+                turn.allowance
+            } else {
+                0
+            },
             limits: &mut control.limits,
             logs: turn.events,
             now: turn.now,

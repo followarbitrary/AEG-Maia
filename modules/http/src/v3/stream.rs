@@ -7,7 +7,9 @@ use super::{BODY_CHUNK, DATA_PREFIX};
 use crate::admission::Lease;
 use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
-use crate::{AccessLog, BodyMode, ExchangePoll, Reply, Request, StreamResponse, request_id};
+use crate::{
+    AccessLog, BodyMode, ExchangePoll, Handler, Reply, Request, StreamResponse, request_id,
+};
 use aeg_maia::net::quic::{Input, Output};
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -18,6 +20,7 @@ pub(crate) struct Stream {
     decoder: frame::RequestStream,
     lease: Lease,
     request: Option<Request>,
+    upload_handler: Option<Arc<dyn Handler>>,
     head_bytes: usize,
     id: Option<String>,
     mode: Option<BodyMode>,
@@ -45,6 +48,7 @@ impl Stream {
             lease,
             started: now,
             request: None,
+            upload_handler: None,
             head_bytes: 0,
             id: None,
             mode: None,
@@ -248,7 +252,11 @@ impl Stream {
                 let reply = match self.mode.take() {
                     Some(BodyMode::Exchange(exchange)) => Reply::Pending(exchange),
                     Some(BodyMode::Stream(sink)) => sink.finish(req),
-                    _ => ctx.handler.respond(req),
+                    _ => self
+                        .upload_handler
+                        .as_deref()
+                        .unwrap_or(ctx.handler)
+                        .respond(req),
                 };
                 match reply {
                     Reply::Buffered(res) => {
@@ -290,11 +298,10 @@ impl Stream {
                     // finish() still rejects a promised but missing body.
                     let at_end = rx.finished();
                     let checked = self.lease.admit_head(c, &req.headers).and_then(|()| {
-                        if at_end {
-                            Ok(())
-                        } else {
-                            ctx.handler.validate_head(&req)
+                        if !at_end {
+                            self.upload_handler = ctx.handler.prepare_upload(&req)?;
                         }
+                        Ok(())
                     });
                     req.peer_addr = Some(self.lease.peer_addr);
                     req.client_ip = Some(self.lease.client_ip());
@@ -383,7 +390,11 @@ impl Stream {
 
     fn begin(&mut self, ctx: &Context<'_>, length: Option<u64>) -> Result<(), u16> {
         let req = self.request.as_ref().ok_or(400u16)?;
-        let mode = ctx.handler.begin_body(req)?;
+        let mode = self
+            .upload_handler
+            .as_deref()
+            .unwrap_or(ctx.handler)
+            .begin_body(req)?;
         if matches!(mode, BodyMode::Buffer)
             && length.is_some_and(|n| n > MAX_BUFFERED_BODY_BYTES as u64)
         {
@@ -414,6 +425,7 @@ impl Stream {
         )
         .map_err(|_| 500u16)?;
         self.mode = None;
+        self.upload_handler = None;
         // The flow hands its receive/send reservation to this tick. The new
         // source and HEADERS (possibly following 100 Continue) must both fit
         // before committing a status, a log or another large allocation.
@@ -425,12 +437,22 @@ impl Stream {
             0
         };
         let needed = tx.data.capacity().max(head) + first_data;
-        if source_bytes.saturating_add(needed) > self.lease.buffer_limit()
-            || !self.lease.retain(source_bytes)
-        {
+        let limit = self.lease.buffer_limit();
+        if source_bytes.saturating_add(needed) > limit || !self.lease.retain(source_bytes) {
             return Err(503);
         }
-        tx.data.reserve_exact(bytes.len());
+        // Reserve the combined block once for small synchronous replies.
+        // Never pull a new asynchronous reader into the HEADERS turn.
+        let credit = ctx.reply_credit.min(1024);
+        let inline = res.length.filter(|&n| {
+            if !body || self.asynchronous || n > credit as u64 {
+                return false;
+            }
+            let total = tx.data.len() + bytes.len() + frame::data_size(n as usize);
+            total <= credit && source_bytes.saturating_add(Output::queued_capacity(total)) <= limit
+        });
+        tx.data
+            .reserve_exact(bytes.len() + inline.map_or(0, |n| frame::data_size(n as usize)));
         let request = self.request.take();
         self.head_bytes = 0;
         let id = self.id.take().unwrap();
@@ -458,6 +480,9 @@ impl Stream {
         tx.data.extend(bytes);
         tx.finish = !body;
         self.source = body.then_some(res);
+        if let Some(n) = inline {
+            self.produce(tx, ctx, n as usize);
+        }
         Ok(())
     }
 
@@ -470,12 +495,16 @@ impl Stream {
                 self.lookahead = None;
                 frame::append_data(&mut tx.data, &[byte]);
                 self.sent += 1;
+                tx.finish = source.length == Some(self.sent);
             }
             return;
         }
         // A zero-byte FIN is legal even when the last DATA used all credit.
         // Probe unknown lengths once, keeping a real byte until credit returns.
-        if max_body_read == 0 && source.length.is_some() {
+        // A known-length reader that previously returned WouldBlock can wake
+        // while a sibling has consumed the connection window. Probe one byte
+        // to end the upstream wait without starting a fresh blocked read.
+        if max_body_read == 0 && source.length.is_some() && !self.write_progress.waiting() {
             return;
         }
         let mut chunk = [0; BODY_CHUNK];

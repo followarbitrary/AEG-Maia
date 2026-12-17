@@ -665,6 +665,7 @@ fn blocked_writes_and_short_readers_reset_only_the_failed_stream() {
 #[derive(Clone, Default)]
 struct Origin {
     proxy: bool,
+    fixed: bool,
     blocked: Arc<AtomicBool>,
     yielding: bool,
     ready: Arc<AtomicBool>,
@@ -701,7 +702,7 @@ impl Exchange for Origin {
     ) -> Result<ExchangePoll, u16> {
         if self.proxy && self.ready.load(Ordering::Acquire) {
             return Ok(ExchangePoll::Ready {
-                response: StreamResponse::new(200, vec![], None, self.clone()),
+                response: StreamResponse::new(200, vec![], self.fixed.then_some(1), self.clone()),
                 buffered_bytes: 0,
             });
         }
@@ -735,9 +736,114 @@ impl Exchange for Origin {
 }
 
 impl io::Read for Origin {
-    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.fixed && !self.blocked.load(Ordering::Acquire) {
+            assert_eq!(out.len(), 1);
+            assert_eq!(self.received.fetch_add(1, Ordering::Relaxed), 0);
+            out[0] = b'x';
+            return Ok(1);
+        }
         Err(io::ErrorKind::WouldBlock.into())
     }
+}
+
+#[test]
+fn fixed_reader_wake_at_zero_credit_ends_the_source_wait_and_finishes_once() {
+    let origin = Origin {
+        proxy: true,
+        fixed: true,
+        ..Origin::default()
+    };
+    origin.ready.store(true, Ordering::Release);
+    origin.blocked.store(true, Ordering::Release);
+    let mut s = Session::new(
+        HttpConfig {
+            proxy_response_timeout_ms: Some(10),
+            write_timeout_ms: 200,
+            ..Default::default()
+        },
+        origin.clone(),
+    );
+    let mut ch = s.open(&head(b"/", &[]), true);
+    ch.tick(&mut s, 0).unwrap();
+    ch.drain();
+    ch.tick(&mut s, 1).unwrap();
+    origin.blocked.store(false, Ordering::Release);
+    for ms in [2, 11, 12] {
+        ch.tick_limited(&mut s, ms, 0).unwrap();
+        assert!(!ch.stream.reset && ch.tx.data.is_empty() && !ch.tx.finish);
+    }
+    assert_eq!(origin.received.load(Ordering::Acquire), 1);
+    ch.tick_limited(&mut s, 13, 1).unwrap();
+    assert_eq!(ch.drain(), frame::data(b"x"));
+    assert!(ch.tx.finish && !ch.stream.reset && !origin.timed_out.load(Ordering::Acquire));
+}
+
+#[test]
+fn upload_pins_the_prepared_handler_through_data_and_fin() {
+    struct Dispatch;
+    impl Handler for Dispatch {
+        fn prepare_upload(&self, req: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
+            assert!(req.client_ip.is_none());
+            Ok(Some(Arc::new(Echo)))
+        }
+
+        fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+            Err(409)
+        }
+    }
+    let mut session = Session::new(HttpConfig::default(), Dispatch);
+    for fields in [
+        vec![],
+        vec![(b"content-length".as_slice(), b"3".as_slice())],
+    ] {
+        crate::router::POLICY_CHECKS.set(0);
+        let mut upload = session.open(&head(b"/", &fields), false);
+        upload.tick(&mut session, 0).unwrap();
+        upload.append(&frame::data(b"abc"), true);
+        assert_eq!(upload.reply(&mut session, 1, 200), b"abc");
+        assert_eq!(crate::router::POLICY_CHECKS.get(), 1);
+    }
+}
+
+#[test]
+fn small_synchronous_body_shares_the_headers_turn_only_when_it_fits() {
+    let mut session = Session::new(HttpConfig::default(), Buffered(b"ok".as_slice().into()));
+    let request = method_head(b"GET", b"/", &[]);
+    let mut standard = session.open(&request, true);
+    standard.tick(&mut session, 0).unwrap();
+    assert!(standard.stream.sending());
+    let bytes = standard.drain();
+    let mut wire = bytes.as_slice();
+    assert_eq!(response_fields(&mut wire)[0].1, b"200");
+    assert!(wire.is_empty());
+    standard.tick(&mut session, 1).unwrap();
+    assert_eq!(standard.drain(), frame::data(b"ok"));
+    drop(standard);
+
+    session.app.config.http3_coalesce_small_responses = true;
+    let mut fast = session.open(&request, true);
+    fast.tick(&mut session, 0).unwrap();
+    assert!(fast.tx.finish && !fast.stream.sending());
+    let bytes = fast.drain();
+    let mut wire = bytes.as_slice();
+    assert_eq!(response_fields(&mut wire)[0].1, b"200");
+    assert_eq!(wire, frame::data(b"ok"));
+    assert_eq!(
+        session.lease.buffer_limit(),
+        session.app.config.max_buffer_bytes
+    );
+
+    let mut limited = session.open(&request, true);
+    limited.tick_limited(&mut session, 0, 1).unwrap();
+    assert!(!limited.tx.finish && limited.stream.sending());
+    let bytes = limited.drain();
+    let mut wire = bytes.as_slice();
+    assert_eq!(response_fields(&mut wire)[0].1, b"200");
+    assert!(wire.is_empty());
+    limited.tick_limited(&mut session, 1, 2).unwrap();
+    assert_eq!(limited.drain(), frame::data(b"ok"));
+    assert!(limited.tx.finish);
 }
 
 #[test]

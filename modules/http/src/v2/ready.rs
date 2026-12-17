@@ -6,7 +6,7 @@ use super::{HttpConfig, Turn};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Wake, Waker};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Ticket = (u64, u32);
 
@@ -52,6 +52,7 @@ impl Wake for Signal {
 struct Slot {
     stream: Stream,
     timeout: Instant,
+    rate: Option<Instant>,
     wake: Option<Instant>,
     ticket: Option<(u64, bool)>,
     waker: Option<Waker>,
@@ -65,6 +66,11 @@ pub(super) struct Streams {
     // Same ticket order as ready, but requires connection-level credit.
     senders: BTreeSet<Ticket>,
     timeouts: BTreeSet<(Instant, u32)>,
+    // Rate deadlines use time with positive connection receive credit.
+    // Shift this clock once per stall instead of walking all active streams.
+    rates: BTreeSet<(Instant, u32)>,
+    paused_at: Option<Instant>,
+    paused_for: Duration,
     timers: BTreeSet<(Instant, u32)>,
     inbox: Option<Arc<Mutex<Inbox>>>,
 }
@@ -76,6 +82,40 @@ impl Streams {
     pub(super) fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    pub(super) fn has_senders(&self) -> bool {
+        !self.senders.is_empty()
+    }
+
+    pub(super) fn pause_rates(&mut self, now: Instant) {
+        self.paused_at.get_or_insert(now);
+    }
+
+    pub(super) fn rates_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    pub(super) fn resume_rates(&mut self, now: Instant) {
+        if let Some(start) = self.paused_at.take() {
+            self.paused_for += now.saturating_duration_since(start);
+        }
+    }
+
+    pub(super) fn rate_now(&self, now: Instant) -> Instant {
+        self.paused_at.unwrap_or(now) - self.paused_for
+    }
+
+    fn first_timeout(&self) -> Option<(Instant, u32)> {
+        let rate = self.rates.first().and_then(|&(at, id)| {
+            let wall = at.checked_add(self.paused_for)?;
+            // A stall cannot postpone a rate deadline already due.
+            self.paused_at
+                .is_none_or(|start| wall <= start)
+                .then_some((wall, id))
+        });
+        self.timeouts.first().copied().into_iter().chain(rate).min()
+    }
+
     pub(super) fn get_mut(&mut self, id: u32) -> Option<&mut Stream> {
         self.entries.get_mut(&id).map(|slot| &mut slot.stream)
     }
@@ -91,11 +131,16 @@ impl Streams {
         let id = stream.id;
         let timeout = stream.timeout_deadline(config);
         self.timeouts.insert((timeout, id));
+        let rate = stream.rate_deadline(config);
+        if let Some(at) = rate {
+            self.rates.insert((at, id));
+        }
         self.entries.insert(
             id,
             Slot {
                 stream,
                 timeout,
+                rate,
                 wake: None,
                 ticket: None,
                 waker: None,
@@ -114,6 +159,9 @@ impl Streams {
             }
         }
         self.timeouts.remove(&(slot.timeout, id));
+        if let Some(at) = slot.rate {
+            self.rates.remove(&(at, id));
+        }
         if let Some(wake) = slot.wake {
             self.timers.remove(&(wake, id));
         }
@@ -147,6 +195,16 @@ impl Streams {
             self.timeouts.insert((timeout, id));
             slot.timeout = timeout;
         }
+        let rate = slot.stream.rate_deadline(config);
+        if slot.rate != rate {
+            if let Some(old) = slot.rate {
+                self.rates.remove(&(old, id));
+            }
+            if let Some(at) = rate {
+                self.rates.insert((at, id));
+            }
+            slot.rate = rate;
+        }
         let deadline = slot.stream.deadline(config);
         let wake = (deadline < timeout).then_some(deadline);
         if slot.wake != wake {
@@ -161,7 +219,7 @@ impl Streams {
     }
 
     pub(super) fn deadline(&self, blocked: bool) -> Option<Instant> {
-        let hard = self.timeouts.first().map(|x| x.0);
+        let hard = self.first_timeout().map(|x| x.0);
         if blocked {
             return hard;
         }
@@ -266,7 +324,7 @@ impl Streams {
         cutoff: u64,
         blocked: bool,
     ) -> Option<u32> {
-        let id = if let Some(&(_, id)) = self.timeouts.first().filter(|x| x.0 <= now) {
+        let id = if let Some((_, id)) = self.first_timeout().filter(|x| x.0 <= now) {
             id
         } else {
             if blocked {

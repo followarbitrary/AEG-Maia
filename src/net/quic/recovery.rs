@@ -6,6 +6,11 @@ use std::time::{Duration, Instant};
 const MSS: usize = 1200;
 const MAX_HISTORY: usize = 512;
 const MAX_ACK_RANGES: usize = 32;
+const BASE_WINDOW_CAP: usize = 256 * 1024;
+const MAX_WINDOW: usize = 2 * 1024 * 1024;
+// Stop ordinary sends independently of cwnd when frames are tiny. A PTO
+// probe may cross this threshold and remains tracked until ACK or loss.
+const MAX_IN_FLIGHT_PACKETS: usize = 4096;
 
 struct AckRange {
     low: u64,
@@ -93,6 +98,9 @@ impl From<Vec<u8>> for Frame {
 pub(super) struct Queue {
     frames: VecDeque<Frame>,
     bytes: usize,
+    // Loss and PTO move already-accounted packets to the front. Keep this
+    // prefix separate from commands generated while processing fresh input.
+    recovered: usize,
 }
 
 impl std::ops::Deref for Queue {
@@ -104,6 +112,10 @@ impl std::ops::Deref for Queue {
 }
 
 impl Queue {
+    pub(super) fn pending_len(&self) -> usize {
+        self.frames.len() - self.recovered
+    }
+
     pub(super) fn push_back(&mut self, frame: Frame) {
         self.bytes += frame.data.capacity();
         self.frames.push_back(frame);
@@ -111,19 +123,25 @@ impl Queue {
 
     fn push_front(&mut self, frame: Frame) {
         self.bytes += frame.data.capacity();
+        self.recovered += 1;
         self.frames.push_front(frame);
     }
 
     pub(super) fn pop_front(&mut self) -> Option<Frame> {
         let frame = self.frames.pop_front()?;
+        self.recovered = self.recovered.saturating_sub(1);
         self.bytes -= frame.data.capacity();
         Some(frame)
     }
 
     fn cancel(&mut self, id: u64) {
+        let mut remaining = self.recovered;
         self.frames.retain(|f| {
+            let recovered = remaining != 0;
+            remaining = remaining.saturating_sub(1);
             if f.stream == Some(id) {
                 self.bytes -= f.data.capacity();
+                self.recovered -= usize::from(recovered);
                 return false;
             }
             true
@@ -182,6 +200,10 @@ pub(super) struct Space {
 }
 
 impl Space {
+    pub(super) fn writable(&self, path: &Path) -> bool {
+        self.sent.len() < MAX_IN_FLIGHT_PACKETS && path.writable()
+    }
+
     pub(super) fn fresh(&mut self, number: u64) -> bool {
         if !self.seen.insert(number) {
             self.ack = true;
@@ -442,6 +464,7 @@ pub(super) struct Path {
     in_flight: usize,
     window: usize,
     threshold: usize,
+    growth_remainder: usize,
     recovery: Option<Instant>,
     smoothed: Duration,
     latest: Duration,
@@ -457,6 +480,7 @@ impl Default for Path {
             in_flight: 0,
             window: 10 * MSS,
             threshold: usize::MAX,
+            growth_remainder: 0,
             recovery: None,
             smoothed: Duration::from_millis(333),
             latest: Duration::ZERO,
@@ -470,6 +494,10 @@ impl Default for Path {
 }
 
 impl Path {
+    pub(super) fn measured_rtt(&self) -> Duration {
+        self.minimum.map_or(Duration::ZERO, |_| self.smoothed)
+    }
+
     pub(super) fn window(&self) -> usize {
         self.window
     }
@@ -499,21 +527,39 @@ impl Path {
     }
 
     fn ack(&mut self, packet: &Sent) {
+        let busy = self.in_flight >= self.window / 2;
         self.in_flight -= packet.size;
         if self.recovery.is_some_and(|start| packet.at <= start) {
+            return;
+        }
+        // Keep the old ceiling for short links and application-limited
+        // senders. Only ACKs for a busy path can raise it towards a bounded
+        // bandwidth-delay product (32 KiB/ms). This never grants cwnd by
+        // itself and never shrinks an existing cwnd on a shorter RTT sample.
+        let cap = if busy && self.window + packet.size > BASE_WINDOW_CAP {
+            let ms = self.measured_rtt().as_millis().min(64) as usize;
+            (ms * 32 * 1024).clamp(BASE_WINDOW_CAP, MAX_WINDOW)
+        } else {
+            BASE_WINDOW_CAP
+        };
+        if self.window >= cap {
             return;
         }
         let increase = if self.window < self.threshold {
             packet.size
         } else {
-            MSS * packet.size / self.window
+            // Large windows can earn less than one byte per ACK.
+            let credit = self.growth_remainder + MSS * packet.size;
+            self.growth_remainder = credit % self.window;
+            credit / self.window
         };
-        self.window = (self.window + increase).min(256 * 1024);
+        self.window = (self.window + increase).min(cap);
     }
 
     fn loss(&mut self, at: Instant, now: Instant) {
         if self.recovery.is_none_or(|start| at > start) {
             self.window = (self.window / 2).max(2 * MSS);
+            self.growth_remainder = 0;
             self.threshold = self.window;
             self.recovery = Some(now);
         }
@@ -535,6 +581,136 @@ mod tests {
 
     fn ms(value: u64) -> Duration {
         Duration::from_millis(value)
+    }
+
+    #[test]
+    fn long_rtt_sustained_sends_grow_beyond_the_old_cap_and_still_back_off() {
+        let now = Instant::now();
+        let mut path = Path::default();
+        path.sample(ms(80), 0);
+        let mut packet = Sent {
+            at: now,
+            size: 1024,
+            payload: Payload::Empty,
+        };
+        for _ in 0..4096 {
+            path.in_flight = path.window();
+            path.ack(&packet);
+        }
+        assert_eq!(path.window(), 2 << 20);
+        path.loss(now, now);
+        assert_eq!(path.window(), 1 << 20);
+        packet.at += ms(5);
+        packet.size = 400;
+        for _ in 0..3000 {
+            path.in_flight = path.window();
+            path.ack(&packet);
+        }
+        assert!((1 << 20..(1 << 20) + 2 * MSS).contains(&path.window()));
+        assert!(
+            path.window() > 1 << 20,
+            "congestion avoidance must preserve fractional growth"
+        );
+    }
+
+    #[test]
+    fn fifty_ms_ack_rounds_raise_the_busy_path_ceiling_to_1600_kib() {
+        let mut space = Space::default();
+        let mut path = Path::default();
+        let mut at = Instant::now();
+        for _ in 0..24 {
+            let start = space.next;
+            while space.writable(&path) {
+                let pn = space.next;
+                space.next += 1;
+                space.track(pn, frame(0), MSS, at, &mut path);
+            }
+            let end = space.next - 1;
+            let mut body = Vec::new();
+            for n in [end, 0, 0, end - start] {
+                put(n, &mut body);
+            }
+            at += ms(50);
+            ack(&mut space, &mut path, at, &body);
+            assert_eq!(path.in_flight, 0);
+            assert!(path.window() <= 1600 * 1024);
+        }
+        assert_eq!(path.measured_rtt(), ms(50));
+        assert_eq!(path.window(), 1600 * 1024);
+    }
+
+    #[test]
+    fn idle_and_short_rtt_paths_do_not_expand_beyond_the_base_cap() {
+        for (rtt, busy) in [(1, true), (100, false)] {
+            let mut path = Path::default();
+            path.sample(ms(rtt), 0);
+            let packet = Sent {
+                at: Instant::now(),
+                size: 1024,
+                payload: Payload::Empty,
+            };
+            for _ in 0..4096 {
+                path.in_flight = if busy { path.window() } else { packet.size };
+                path.ack(&packet);
+            }
+            assert_eq!(path.window(), 256 << 10);
+        }
+    }
+
+    #[test]
+    fn packet_limit_stalls_ordinary_sends_but_allows_probe_and_ack_recovery() {
+        let now = Instant::now();
+        let mut path = Path {
+            window: MAX_WINDOW,
+            ..Default::default()
+        };
+        let mut space = Space::default();
+        for _ in 0..MAX_IN_FLIGHT_PACKETS {
+            assert!(space.writable(&path));
+            let pn = space.next;
+            space.next += 1;
+            space.track(pn, frame(pn * 4), 48, now, &mut path);
+        }
+        assert!(!space.writable(&path));
+        let at = space.deadline(&path).unwrap();
+        space.recover(&mut path, at);
+        assert!(space.probe_pending);
+        send(&mut space, &mut path, at);
+        assert!(!space.writable(&path));
+        // Acknowledge both the original and the probe. Each frame must
+        // complete once and all in-flight bytes must be released.
+        let mut fields = Vec::new();
+        for value in [space.next - 1, 0, 0, space.next - 1] {
+            put(value, &mut fields);
+        }
+        let delivered = ack(&mut space, &mut path, at + ms(5), &fields);
+        assert_eq!(delivered.len(), MAX_IN_FLIGHT_PACKETS);
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.buffered(), 0);
+        assert!(space.writable(&path));
+    }
+
+    #[test]
+    fn recovered_frames_do_not_consume_the_new_command_limit() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(1500, now);
+        space.queue.push_back(frame(999_999));
+        let mut fields = vec![];
+        for n in [1499, 0, 0, 0] {
+            put(n, &mut fields);
+        }
+        ack(&mut space, &mut path, now + ms(20), &fields);
+        assert!(space.queue.len() > 1024);
+        assert_eq!(space.queue.pending_len(), 1);
+        space.cancel(4);
+        assert_eq!(space.queue.pending_len(), 1);
+        while space.queue.len() > 1 {
+            space.queue.pop_front().unwrap();
+        }
+        assert_eq!(space.queue.pending_len(), 1);
+        space.cancel(999_999);
+        assert_eq!(space.queue.pending_len(), 0);
+        assert_accounting(&space);
     }
 
     fn frame(id: u64) -> Frame {

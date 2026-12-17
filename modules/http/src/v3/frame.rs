@@ -56,12 +56,16 @@ pub(super) fn goaway(stream_id: u64) -> Vec<u8> {
     frame(GOAWAY, &payload)
 }
 
+pub(super) fn data_size(len: usize) -> usize {
+    len + 2 + usize::from(len >= 64)
+}
+
 /// Write a bounded body read directly into the stream buffer.
 /// Its length always fits in a one- or two-byte QUIC integer.
 pub(super) fn append_data(out: &mut VecDeque<u8>, bytes: &[u8]) {
     let len = bytes.len();
     assert!(len <= DATA_BATCH);
-    out.reserve_exact(len + 2 + usize::from(len >= 64));
+    out.reserve_exact(data_size(len));
     out.push_back(DATA as u8);
     if len < 64 {
         out.push_back(len as u8);

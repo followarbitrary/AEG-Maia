@@ -179,6 +179,11 @@ pub trait Application: Sized {
     /// Allocate application state for one incoming bidirectional stream.
     /// Returning None rejects only this stream, without invoking poll.
     fn open(&self, budget: &Self::Budget, id: u64, now: Instant) -> Option<Self::Bidi>;
+    /// Request a bounded first write allowance when FIN is available, before
+    /// the application has indicated that a response is ready.
+    fn wants_initial_write(&self) -> bool {
+        false
+    }
     fn wants_write(stream: &Self::Bidi) -> bool;
     fn poll(
         session: &mut Self::Session,

@@ -20,6 +20,8 @@ fn with_stream(
         .unwrap();
     let mut turn = Turn {
         now: Instant::now(),
+        rate_now: Instant::now(),
+        coalesce: false,
         write_blocked: false,
         config: &config,
         handler,
@@ -338,5 +340,23 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
                 assert_eq!(origin.timed_out.load(Ordering::Acquire), !blocked);
             });
         }
+    }
+}
+
+#[test]
+fn fixed_length_replies_charge_only_their_maximum_read_size() {
+    struct Body(Option<u64>);
+    impl Handler for Body {
+        fn respond(&self, _: &Request) -> Reply {
+            StreamResponse::new(200, vec![], self.0, std::io::repeat(1)).into()
+        }
+    }
+    for length in [Some(0), Some(1), Some(8191), Some(8192), Some(8193), None] {
+        with_stream(&Body(length), true, CHUNK, |stream, turn, conn| {
+            stream.advance(turn, &mut vec![], &mut 0);
+            assert_eq!(turn.logs[0].status, 200);
+            let reserve = length.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize;
+            assert_eq!(conn.buffer_limit(), CHUNK - reserve, "{length:?}");
+        });
     }
 }

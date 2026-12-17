@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "http_runtime/h2_client.rs"]
 mod h2_client;
+#[path = "https_runtime/performance.rs"]
+mod performance;
 #[path = "https_runtime/upstream_tls.rs"]
 mod upstream_tls;
 

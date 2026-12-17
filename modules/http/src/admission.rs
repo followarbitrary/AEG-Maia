@@ -93,7 +93,14 @@ impl Admission {
     /// The first rejection is visible immediately. Subsequent warnings aggregate
     /// all intervening rejections without formatting a message on the hot path.
     pub(crate) fn rejection_warning(&mut self, now: Instant) -> Option<u64> {
-        self.rejected = self.rejected.saturating_add(1);
+        self.rejection_batch(now, 1)
+    }
+
+    pub(crate) fn rejection_batch(&mut self, now: Instant, count: u64) -> Option<u64> {
+        if count == 0 {
+            return None;
+        }
+        self.rejected = self.rejected.saturating_add(count);
         let warning = self
             .usage
             .lock()
@@ -318,6 +325,19 @@ mod tests {
         assert_eq!(tcp.buffer_limit(), 1024);
         drop(tcp);
         assert!(admission.acquire(peer, &config).is_some());
+    }
+
+    #[test]
+    fn quic_rejection_batches_share_the_tcp_warning_interval() {
+        let mut admission = Admission::new(1024);
+        let now = Instant::now();
+        assert_eq!(admission.rejection_batch(now, 0), None);
+        assert_eq!(admission.rejection_batch(now, 7), Some(7));
+        assert_eq!(admission.rejection_warning(now), None);
+        assert_eq!(admission.rejection_batch(now, 9), None);
+        let next = now + Duration::from_secs(1);
+        assert_eq!(admission.rejection_batch(next, 0), None);
+        assert_eq!(admission.rejection_batch(next, 3), Some(13));
     }
 
     #[test]

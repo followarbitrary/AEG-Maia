@@ -3,7 +3,7 @@
 use aeg_maia::net::TlsHandshakeInfo;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
@@ -96,7 +96,9 @@ pub struct Response {
     pub body: Arc<[u8]>,
 }
 
-/// The worker pulls at most 8 KiB per read, only after earlier output drains.
+/// The worker pulls at most 8 KiB per read. Short synchronous replies and
+/// [already buffered HTTP/1 bodies](Http1BodyHint::Complete) can share the
+/// header write. Subsequent reads wait for the preceding block to drain.
 /// Sources must return promptly. EOF completes an unknown-length stream. A read
 /// error (including WouldBlock) or early EOF on a fixed-length body aborts it.
 /// Only a reader returned through [`ExchangePoll::Ready`] may wait for readiness.
@@ -195,8 +197,32 @@ pub trait Exchange: Send {
         None
     }
 
+    /// Like [`Exchange::poll`], with an optional hint for the HTTP/1 reader
+    /// returned by [`ExchangePoll::Ready`]. Forward this call and its hint
+    /// together. Wrappers forwarding only `poll` keep a fixed buffer charge.
+    fn poll_http1(
+        &mut self,
+        worker: &crate::ExchangeContext,
+        waker: &std::task::Waker,
+        complete: bool,
+        _hint: &mut Option<Http1BodyHint>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll(worker, waker, complete)
+    }
+
     /// Heap buffer capacity to charge against the shared HTTP buffer budget.
     fn buffered_bytes(&self) -> usize;
+}
+
+/// Optional HTTP/1 scheduling and accounting for an asynchronous reader.
+pub enum Http1BodyHint {
+    /// The complete fixed-length body is already buffered. The transport
+    /// may read it in one call before sending the head. A short read fails.
+    Complete,
+    /// Before growing, store the new total retained capacity in this cell
+    /// and return Interrupted. The next read grants the requested capacity.
+    /// If the reservation fails the transport drops the reader instead.
+    Grow(Arc<AtomicUsize>),
 }
 
 pub enum ExchangePoll {
@@ -233,7 +259,7 @@ pub trait Handler: Send + Sync {
         Ok(())
     }
 
-    /// Validate an HTTP/1 upload and optionally pin its handler until the
+    /// Validate an upload and optionally pin its handler until the
     /// message is complete. The default preserves the current handler and
     /// callback order. A dispatcher may return its already validated child.
     fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {

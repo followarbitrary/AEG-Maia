@@ -1,13 +1,13 @@
 //! Persistent upstream state shared by active, starting and draining workers.
 //! Only fixed-width records go in the mapping. All Rust objects stay private.
 mod pool;
-use super::{Group, State};
+use super::{Group, Outcome, Report, State};
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use aeg_maia::module::WorkerContext;
 use pool::{BLOCK, Binding, Owner};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Mutex, OnceLock, Weak,
     atomic::{Ordering, fence},
 };
 use std::time::{Duration, Instant};
@@ -31,14 +31,17 @@ pub(in crate::reverse_proxy) fn named(name: &str, group: &crate::UpstreamConfig)
 
 pub(in crate::reverse_proxy) fn inline(route: &crate::RouteConfig) -> Key {
     key(format!(
-        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         route.match_type,
         route.method,
         route.path,
         route.proxy_pass,
         route.proxy_backends,
         route.proxy_tls,
-        route.proxy_health
+        route.proxy_health,
+        route
+            .proxy_max_in_flight
+            .unwrap_or_else(crate::config::default_group_limit)
     ))
 }
 
@@ -97,6 +100,7 @@ pub(crate) struct SharedWorker {
     // Completion and cancellation can run in Drop, so enqueue when another
     // worker holds the region. Weak groups prevent a reference cycle.
     deferred: Mutex<VecDeque<Weak<Group>>>,
+    final_flush: OnceLock<Instant>,
 }
 
 impl SharedWorker {
@@ -162,6 +166,7 @@ impl SharedWorker {
             bindings,
             trial_timeout_ms,
             deferred: Mutex::default(),
+            final_flush: OnceLock::new(),
         }))
     }
 
@@ -170,6 +175,18 @@ impl SharedWorker {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push_back(Arc::downgrade(group));
+    }
+
+    /// Called only after the last connection has drained. A final request
+    /// can enqueue a result *after* this turn's flush. Let ordinary module
+    /// ticks retry without keeping the poller awake on a contended region.
+    pub(crate) fn is_drained(&self, now: Instant) -> bool {
+        self.deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+            || now.saturating_duration_since(*self.final_flush.get_or_init(|| now))
+                >= Duration::from_millis(100)
     }
 
     pub(crate) fn flush(&self) -> Result<(), String> {
@@ -184,7 +201,7 @@ impl SharedWorker {
                 match group.flush() {
                     Ok(true) => {}
                     Ok(false) | Err(Access::Busy) => queue().push_back(weak),
-                    Err(Access::Failed) => {
+                    Err(Access::Failed | Access::Full) => {
                         return Err("HTTP upstream shared region unavailable".into());
                     }
                 }
@@ -204,6 +221,7 @@ pub(super) struct Region {
 pub(in crate::reverse_proxy) enum Access {
     Busy,
     Failed,
+    Full,
 }
 
 impl Region {
@@ -224,34 +242,67 @@ impl Region {
         states: &mut [State],
         update: impl FnOnce(&mut [State]) -> R,
     ) -> Result<R, Access> {
+        self.with_region(|bytes, published| self.commit(bytes, published, states, update))
+    }
+
+    pub(super) fn report(
+        &self,
+        group: &Group,
+        states: &mut [State],
+        report: Report,
+    ) -> Result<(), Access> {
+        self.with_region(|bytes, published| {
+            // A success on an already healthy node usually changes nothing.
+            // Read the published state under the same lock as a full update:
+            // a failure recorded by another worker must still be cleared.
+            if let Outcome::Request { ok: Some(true), .. } = report.outcome {
+                let offset = self.binding.nodes[report.index] + published;
+                let node = decode(&bytes[offset..][..NODE_BYTES]);
+                if node.down_since == 0 && node.trial_until == 0 && node.failures == 0 {
+                    return;
+                }
+            }
+            self.commit(bytes, published, states, |nodes| group.apply(nodes, report));
+        })
+    }
+
+    fn with_region<R>(&self, op: impl FnOnce(&mut [u8], usize) -> R) -> Result<R, Access> {
         let mut guard = self
             .worker
             .memory
             .try_region(POOL)
             .map_err(|_| Access::Failed)?
             .ok_or(Access::Busy)?;
-        // The published copy is never overwritten in place. Even if a worker
-        // dies halfway through an update, the selected copy remains complete.
         let result = guard.with_bytes(|bytes| {
-            let selector = self.binding.selector;
-            let published = bytes[selector] as usize * NODE_BYTES;
-            let next = NODE_BYTES - published;
-            for (node, &offset) in states.iter_mut().zip(&self.binding.nodes) {
-                *node = decode(&bytes[offset + published..][..NODE_BYTES]);
-            }
-            let result = update(states);
-            for (node, &offset) in states.iter().zip(&self.binding.nodes) {
-                encode(node, &mut bytes[offset + next..][..NODE_BYTES]);
-            }
-            // Publish all nodes together only after every snapshot store.
-            fence(Ordering::Release);
-            bytes[selector] ^= 1;
-            result
+            let published = bytes[self.binding.selector] as usize * NODE_BYTES;
+            op(bytes, published)
         });
         if guard.owner_died() {
             guard.make_consistent().map_err(|_| Access::Failed)?;
         }
         Ok(result)
+    }
+
+    // Never overwrite the published copy. If a worker dies halfway through
+    // an update, the selected copy remains complete.
+    fn commit<R>(
+        &self,
+        bytes: &mut [u8],
+        published: usize,
+        states: &mut [State],
+        update: impl FnOnce(&mut [State]) -> R,
+    ) -> R {
+        let next = NODE_BYTES - published;
+        for (node, &offset) in states.iter_mut().zip(&self.binding.nodes) {
+            *node = decode(&bytes[offset + published..][..NODE_BYTES]);
+        }
+        let result = update(states);
+        for (node, &offset) in states.iter().zip(&self.binding.nodes) {
+            encode(node, &mut bytes[offset + next..][..NODE_BYTES]);
+        }
+        fence(Ordering::Release);
+        bytes[self.binding.selector] ^= 1;
+        result
     }
 }
 
@@ -333,6 +384,7 @@ mod tests {
     #[test]
     fn identity_includes_backend_order_and_health_and_tls_configuration() {
         let mut group = crate::UpstreamConfig {
+            max_in_flight: crate::config::default_group_limit(),
             backends: vec![
                 crate::ProxyBackend::new("localhost:8081"),
                 crate::ProxyBackend::new("localhost:8082"),
@@ -398,6 +450,134 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
     #[test]
+    #[ignore = "shared-region contention measurement, run in release mode on an idle Linux host"]
+    fn upstream_contention_benchmark() {
+        // One thread per independently attached worker. Exercise the real
+        // shared region without socket I/O, process startup or the HTTP 1 ms
+        // retry timer. A sample covers selection through committed success.
+        const REQUESTS: usize = 50_000;
+        for nodes in [2, 16] {
+            let backends = (0..nodes)
+                .map(|i| format!("{{address='127.0.0.1:{}'}}", 8000 + i))
+                .collect::<Vec<_>>()
+                .join(",");
+            for workers in [1, 4] {
+                let (memory, config) = setup(&format!("backends = [{backends}]"));
+                let start = Arc::new(std::sync::Barrier::new(workers));
+                let threads: Vec<_> = (0..workers)
+                    .map(|slot| {
+                        let group = make_group(&memory, &config, slot);
+                        let start = start.clone();
+                        std::thread::spawn(move || {
+                            let worker = &group.shared.get().unwrap().worker;
+                            let mut samples = Vec::with_capacity(REQUESTS);
+                            let mut busy = 0;
+                            let mut deferred = 0;
+                            start.wait();
+                            let begin = Instant::now();
+                            for _ in 0..REQUESTS {
+                                let now = Instant::now();
+                                let slot = group.acquire().unwrap();
+                                loop {
+                                    match group.try_select(0, now) {
+                                        Ok(Some(pick)) => {
+                                            pick.report(true, Instant::now());
+                                            break;
+                                        }
+                                        Err(Access::Busy) => {
+                                            busy += 1;
+                                            std::thread::yield_now();
+                                        }
+                                        _ => panic!("healthy group became unavailable"),
+                                    }
+                                }
+                                drop(slot);
+                                if !worker.deferred.lock().unwrap().is_empty() {
+                                    deferred += 1;
+                                    loop {
+                                        worker.flush().unwrap();
+                                        if worker.deferred.lock().unwrap().is_empty() {
+                                            break;
+                                        }
+                                        std::thread::yield_now();
+                                    }
+                                }
+                                samples.push(now.elapsed().as_nanos() as u64);
+                            }
+                            (samples, busy, deferred, begin.elapsed())
+                        })
+                    })
+                    .collect();
+                let mut times = Vec::with_capacity(REQUESTS * workers);
+                let mut busy = 0;
+                let mut deferred = 0;
+                let mut elapsed = Duration::ZERO;
+                for thread in threads {
+                    let (samples, retries, queued, wall) = thread.join().unwrap();
+                    times.extend(samples);
+                    busy += retries;
+                    deferred += queued;
+                    elapsed = elapsed.max(wall);
+                }
+                times.sort_unstable();
+                let count = times.len();
+                println!(
+                    "workers={workers} nodes={nodes} requests={count} select_busy={:.2}% deferred={:.2}% p50_ns={} p99_ns={} exchanges_per_sec={:.0}",
+                    busy as f64 * 100.0 / (count + busy) as f64,
+                    deferred as f64 * 100.0 / count as f64,
+                    times[count / 2],
+                    times[count * 99 / 100],
+                    count as f64 / elapsed.as_secs_f64()
+                );
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[test]
+    fn successful_request_only_publishes_when_passive_state_changes() {
+        let (memory, config) = setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
+        let group = make_group(&memory, &config, 0);
+        let selector = group.shared.get().unwrap().binding.selector;
+        let current = || {
+            memory
+                .try_region(POOL)
+                .unwrap()
+                .unwrap()
+                .with_bytes(|b| b[selector])
+        };
+        let now = Instant::now();
+        let first = group.select(0, now).unwrap();
+        let old = current();
+        first.report(true, now);
+        assert_eq!(current(), old, "a healthy success needs no new snapshot");
+        group.select(0, now).unwrap().report(false, now);
+        let next = group.select(0, now).unwrap();
+        let old = current();
+        next.report(true, now);
+        assert_ne!(current(), old, "an earlier failure must be cleared");
+        group.select(0, now).unwrap().report(false, now);
+        assert!(group.select(0, now).is_some());
+    }
+
+    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[test]
+    fn proxy_concurrency_final_flush_is_bounded_even_if_the_lock_stays_busy() {
+        let (memory, config) = setup("backends = [{address='localhost:8081'}]\nhealth = {fall=1}");
+        let group = make_group(&memory, &config, 0);
+        let worker = &group.shared.get().unwrap().worker;
+        let now = Instant::now();
+        let last = group.select(0, now).unwrap();
+        let _guard = memory.try_region(POOL).unwrap().unwrap();
+        last.report(false, now);
+        assert!(!worker.is_drained(now));
+        worker.flush().unwrap();
+        assert!(!worker.is_drained(now + Duration::from_millis(99)));
+        assert!(worker.is_drained(now + Duration::from_millis(100)));
+    }
+
+    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[test]
     fn contended_completions_keep_their_order_and_trial_leases_cover_long_transfers() {
         let (memory, mut config) =
             setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
@@ -411,10 +591,13 @@ mod tests {
         let guard = memory.try_region(POOL).unwrap().unwrap();
         assert!(matches!(b.try_select(0, now), Err(Access::Busy)));
         first.report(false, now);
+        assert!(!worker.is_drained(now));
         worker.flush().unwrap();
+        assert!(!worker.is_drained(now + Duration::from_millis(50)));
         drop(guard);
         second.report(true, now);
         worker.flush().unwrap();
+        assert!(worker.is_drained(now + Duration::from_millis(60)));
         b.select(0, now).unwrap().report(false, now);
         a.select(0, now).unwrap().report(false, now);
         assert!(b.select(0, now).is_none());

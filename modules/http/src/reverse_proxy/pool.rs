@@ -2,6 +2,7 @@
 //! single owner and is completely absent from this pool until response EOF.
 
 use super::PoolKey;
+use super::capacity::{self, Limit, Permit};
 use crate::HttpConfig;
 use aeg_maia::net::{ConnectedConnection, RemoteEndpoint};
 use aeg_maia::timer::{TimerId, TimerService};
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Socket {
     pub(super) connection: ConnectedConnection,
     pub(super) endpoint: RemoteEndpoint,
+    pub(super) _descriptor: Permit,
 }
 
 struct Idle {
@@ -27,6 +29,7 @@ pub(crate) struct Pool {
     timers: TimerService,
     limit: usize,
     timeout: Duration,
+    descriptors: Arc<Limit>,
     // Newest last. None permanently disables returns when the worker drains.
     idle: Mutex<Option<VecDeque<Idle>>>,
 }
@@ -37,8 +40,26 @@ impl Pool {
             timers,
             limit: config.proxy_pool_max_idle,
             timeout: Duration::from_millis(config.proxy_pool_idle_timeout_ms),
+            descriptors: capacity::socket_limit(),
             idle: Mutex::new((config.proxy_pool_max_idle != 0).then(VecDeque::new)),
         })
+    }
+
+    /// A pool hit keeps its existing permit. For a new connection prefer
+    /// discarding the oldest idle socket over rejecting a live exchange.
+    pub(super) fn reserve_socket(&self) -> Option<Permit> {
+        if let Some(slot) = self.descriptors.acquire() {
+            return Some(slot);
+        }
+        let oldest = self
+            .idle
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()?
+            .pop_front()?;
+        self.timers.cancel(oldest.timer);
+        drop(oldest);
+        self.descriptors.acquire()
     }
 
     pub(super) fn checkout(

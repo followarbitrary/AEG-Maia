@@ -1,6 +1,6 @@
 //! Worker-private HTTP scheduling. Network notifications, timers and budget
 //! continuations all enqueue the same non-reused connection ID.
-use crate::{AccessLog, CONNECTIONS_PER_TICK, Handler, HttpConfig, request_id, v1};
+use crate::{AccessLog, CONNECTIONS_PER_TICK, Handler, HttpConfig, request_id, v1, v2};
 use aeg_maia::timer::{TimerError, TimerId, TimerService};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
@@ -8,7 +8,26 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::task::Wake;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+pub(crate) struct TickResult {
+    pub alive: bool,
+    /// HTTP outcomes (including parse failures), not proof of delivery to the peer.
+    pub logs: Vec<AccessLog>,
+}
+
+/// First whole millisecond at which the average falls below the minimum.
+pub(crate) fn rate_deadline(
+    start: Instant,
+    bytes: u64,
+    minimum: u64,
+    grace_ms: u64,
+) -> Option<Instant> {
+    let rate_ms = bytes.saturating_mul(1000).checked_div(minimum)?;
+    start.checked_add(Duration::from_millis(
+        grace_ms.max(rate_ms.saturating_add(1)),
+    ))
+}
 
 type Ready = Arc<Mutex<VecDeque<u64>>>;
 
@@ -33,8 +52,36 @@ impl Wake for Signal {
     }
 }
 
+// Keep both transports inline to avoid an allocation on every accepted socket.
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Connection {
+    Http1(v1::Connection),
+    Http2(v2::Connection),
+}
+
+impl From<v1::Connection> for Connection {
+    fn from(connection: v1::Connection) -> Self {
+        Self::Http1(connection)
+    }
+}
+
+impl From<v2::Connection> for Connection {
+    fn from(connection: v2::Connection) -> Self {
+        Self::Http2(connection)
+    }
+}
+
+impl Connection {
+    fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        match self {
+            Self::Http1(c) => c.deadline(config),
+            Self::Http2(c) => c.deadline(config),
+        }
+    }
+}
+
 struct Entry {
-    connection: v1::Connection,
+    connection: Connection,
     signal: Arc<Signal>,
     timer: Option<TimerId>,
 }
@@ -82,7 +129,7 @@ impl Scheduler {
 
     pub(super) fn insert(
         &mut self,
-        mut connection: v1::Connection,
+        connection: impl Into<Connection>,
         config: &HttpConfig,
     ) -> Result<(), String> {
         self.next_id = self
@@ -94,7 +141,11 @@ impl Scheduler {
             queued: AtomicBool::new(false),
             ready: self.ready.clone(),
         });
-        connection.watch_io(signal.clone().into());
+        let mut connection = connection.into();
+        match &mut connection {
+            Connection::Http1(c) => c.watch_io(signal.clone().into()),
+            Connection::Http2(c) => c.watch_io(signal.clone().into()),
+        }
         let deadline = connection.deadline(config);
         let mut entry = Entry {
             connection,
@@ -155,12 +206,15 @@ impl Scheduler {
                 continue;
             };
             entry.signal.queued.store(false, Ordering::Release);
-            let v1::TickResult {
+            let TickResult {
                 alive,
                 logs: outcomes,
-            } = entry
-                .connection
-                .tick(config, handler, draining, &mut request_id::generate);
+            } = match &mut entry.connection {
+                Connection::Http1(c) => {
+                    c.tick(config, handler, draining, &mut request_id::generate)
+                }
+                Connection::Http2(c) => c.tick(config, handler, draining),
+            };
             logs.extend(outcomes);
             if !alive {
                 entry.cancel(&self.timers);
@@ -170,7 +224,7 @@ impl Scheduler {
             entry
                 .arm(&self.timers, entry.connection.deadline(config))
                 .map_err(|e| e.to_string())?;
-            if entry.connection.yielded() {
+            if matches!(&entry.connection, Connection::Http1(c) if c.yielded()) {
                 entry.signal.wake_by_ref();
             }
         }

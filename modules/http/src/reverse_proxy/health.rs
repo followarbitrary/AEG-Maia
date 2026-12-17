@@ -68,6 +68,7 @@ impl Probe {
             output,
             sent: 0,
             remaining: Some(0),
+            defer_end: false,
             poolable: false,
             ended: false,
             host_offset: 0,

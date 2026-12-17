@@ -4,4 +4,4 @@ mod connection;
 pub mod parser;
 pub mod response;
 
-pub(crate) use connection::{Connection, TickResult};
+pub(crate) use connection::Connection;

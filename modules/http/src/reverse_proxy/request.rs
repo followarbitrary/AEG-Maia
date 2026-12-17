@@ -2,10 +2,11 @@
 //! decoded entity using the same framing, with fresh chunk boundaries.
 
 use crate::byteclass::{Class, all};
-use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
+use crate::types::{
+    Header, MAX_HEADERS, Request, Version, is_token, parse_authority, valid_header_value,
+};
 use std::io::Write;
 
-const MAX_HEADERS: usize = 64;
 pub(super) const MAX_HEAD_BYTES: usize = 64 * 1024;
 
 /// Direction-independent hop fields. Each direction also drops all fields
@@ -103,7 +104,7 @@ pub(super) struct PreparedHead<'a> {
 }
 
 // Reject invalid forwarding directives before consuming a shared turn.
-pub(super) fn prepare(request: &Request) -> Result<PreparedHead<'_>, u16> {
+pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead<'_>, u16> {
     if request.headers.len() > MAX_HEADERS {
         return Err(431);
     }
@@ -157,8 +158,18 @@ pub(super) fn prepare(request: &Request) -> Result<PreparedHead<'_>, u16> {
             chunked = true;
         }
     }
-    if (request.version == Version::Http11 && host.is_none()) || (chunked && length.is_some()) {
+    if (request.version != Version::Http10 && host.is_none()) || (chunked && length.is_some()) {
         return Err(400);
+    }
+
+    // HTTP/2 delimits an upload with END_STREAM, even without a declared
+    // length. An HTTP/1.1 origin needs explicit framing in that case.
+    if request.version == Version::Http2 && length.is_none() {
+        if streaming {
+            chunked = true;
+        } else if !request.body.is_empty() {
+            length = Some(request.body.len());
+        }
     }
 
     Ok(PreparedHead {
@@ -249,7 +260,7 @@ mod tests {
 
     fn head(request: &Request) -> Result<String, u16> {
         let address = "[2001:db8::a]:8080";
-        prepare(request)?
+        prepare(request, false)?
             .encode(address)
             .map(|head| String::from_utf8(head.bytes).unwrap())
     }
@@ -313,6 +324,43 @@ mod tests {
         assert!(upstream.header("x-forwarded-for").is_none());
         assert_eq!(upstream.header("x-forwarded-proto"), Some("http"));
         assert_eq!(upstream.body, b"a");
+    }
+
+    #[test]
+    fn http2_only_chunks_an_upload_of_unknown_length() {
+        let mut request = parsed("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        request.version = crate::Version::Http2;
+        let empty = head(&request).unwrap();
+        assert!(!empty.contains("Transfer-Encoding:"));
+        assert!(!empty.contains("Content-Length:"));
+
+        request.method = "POST".into();
+        let upload = prepare(&request, true)
+            .unwrap()
+            .encode("example.test")
+            .unwrap();
+        assert_eq!(upload.remaining, None);
+        assert!(
+            String::from_utf8(upload.bytes)
+                .unwrap()
+                .contains("Transfer-Encoding: chunked\r\n")
+        );
+        request.body = b"abc".to_vec();
+        assert!(head(&request).unwrap().contains("Content-Length: 3\r\n"));
+        request.headers.push(Header {
+            name: "content-length".into(),
+            value: "3".into(),
+        });
+        let known = prepare(&request, true)
+            .unwrap()
+            .encode("example.test")
+            .unwrap();
+        assert_eq!(known.remaining, Some(3));
+        assert!(
+            !String::from_utf8(known.bytes)
+                .unwrap()
+                .contains("Transfer-Encoding:")
+        );
     }
 
     #[test]

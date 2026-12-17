@@ -67,6 +67,100 @@ fn proxy_clients_share_a_quota_until_the_final_response() {
     runtime.stop();
 }
 
+fn h2_limited_runtime(settings: &str) -> Runtime {
+    Runtime::start_configured("h2-shared-limits", "root", &["edge.test"], |text| {
+        http2_config(two_workers(&text)).replace("max_connections = 128", settings)
+    })
+}
+
+// The first access log identifies the worker after it released the accept
+// mutex. Keep it stopped only while the second worker accepts a new socket.
+fn on_other_worker<T>(runtime: &Runtime, pid: i32, operation: impl FnOnce(&Runtime) -> T) -> T {
+    signal_worker(runtime, pid, libc::SIGSTOP);
+    poll("HTTP/2 worker stopped", || {
+        let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+        status
+            .lines()
+            .any(|line| line.starts_with("State:\tT"))
+            .then_some(())
+    });
+    let result = operation(runtime);
+    signal_worker(runtime, pid, libc::SIGCONT);
+    result
+}
+
+#[test]
+fn http2_one_shared_tcp_slot_allows_multiple_streams_but_no_second_socket() {
+    let mut runtime = h2_limited_runtime("max_connections = 1\nmax_connections_per_ip = 0");
+    let mut client = runtime.connect_h2();
+    client.request(1, "POST", "edge.test", "/submit");
+    client.request(3, "GET", "edge.test", "/health");
+    assert_eq!(client.body(3), b"ok\n");
+    let (_, pid) = worker_id(&mut runtime, "|uri=/health|");
+    // A rejected HTTP/2 socket must close without a plaintext HTTP/1 503.
+    on_other_worker(&runtime, pid, |runtime| runtime.connect().assert_closed());
+    client.frame(0, 1, 1, b"done");
+    assert_eq!(client.body(1), b"accepted");
+    client.request(5, "GET", "edge.test", "/");
+    assert_eq!(client.body(5), b"root");
+    runtime.connect().assert_closed(); // stream completion keeps the TCP charge
+    drop(client);
+    runtime.stop();
+}
+
+// POST /submit with Expect: 100-continue and a mapped address, followed
+// by GET / from the same canonical IPv4 client or an unrelated client.
+const H2_UPLOAD: &[u8] = b"\x83\x86\x01\x09edge.test\x04\x07/submit\x0f\x14\x0c100-continue\x00\x0fx-forwarded-for\x10::ffff:192.0.2.1";
+const H2_SAME_IP: &[u8] = b"\x82\x86\x01\x09edge.test\x84\x00\x0fx-forwarded-for\x09192.0.2.1";
+const H2_OTHER_IP: &[u8] = b"\x82\x86\x01\x09edge.test\x84\x00\x0fx-forwarded-for\x09192.0.2.2";
+
+#[test]
+fn http2_forwarded_client_quota_spans_workers_until_response_flush_or_reset() {
+    let mut runtime = h2_limited_runtime(
+        "max_connections = 2\nmax_connections_per_ip = 1\ntrusted_proxies = ['127.0.0.1']",
+    );
+    let mut first = runtime.connect_h2();
+    first.request(1, "GET", "edge.test", "/health");
+    assert_eq!(first.body(1), b"ok\n");
+    let (slot, pid) = worker_id(&mut runtime, "|uri=/health|");
+    let mut second = on_other_worker(&runtime, pid, Runtime::connect_h2);
+    second.request(1, "GET", "edge.test", "/");
+    assert_eq!(second.body(1), b"root");
+    let (other_slot, other_pid) = worker_id(&mut runtime, "|uri=/|");
+    assert_ne!(slot, other_slot);
+    assert_ne!(pid, other_pid);
+
+    for (upload_id, get_id, reset) in [(3, 3, false), (5, 9, true)] {
+        first.frame(1, 4, upload_id, H2_UPLOAD);
+        assert_eq!(first.expect_frame(1, 4, upload_id), b"\x08\x03100");
+        second.frame(1, 5, get_id, H2_OTHER_IP);
+        assert_eq!(second.body(get_id), b"root");
+        second.frame(1, 5, get_id + 2, H2_SAME_IP);
+        assert!(
+            second
+                .expect_frame(1, 5, get_id + 2)
+                .starts_with(b"\x08\x03503")
+        );
+
+        if reset {
+            first.frame(3, 0, upload_id, &8_u32.to_be_bytes());
+        } else {
+            first.frame(0, 1, upload_id, b"done");
+            assert_eq!(first.body(upload_id), b"accepted");
+        }
+        // Wait until the first worker has processed the reset or flushed DATA.
+        first.frame(6, 0, 0, b"released");
+        assert_eq!(first.expect_frame(6, 1, 0), b"released");
+        second.frame(1, 5, get_id + 4, H2_SAME_IP);
+        assert_eq!(second.body(get_id + 4), b"root");
+        // Wait for the second worker to release the IP before the next upload.
+        second.frame(6, 0, 0, b"released");
+        assert_eq!(second.expect_frame(6, 1, 0), b"released");
+    }
+    drop((first, second));
+    runtime.stop();
+}
+
 fn buffered_runtime(restart: bool) -> Runtime {
     Runtime::start_configured("shared-buffers", "root", &["edge.test"], |text| {
         let config = two_workers(&text)
@@ -251,6 +345,47 @@ fn draining_worker_reads_an_ip_charge_created_after_reload() {
     old.assert_closed();
     new.send("x");
     assert_eq!(new.response(false).status, 202);
+    runtime.stop();
+}
+
+#[test]
+fn http2_reload_counts_a_draining_proxy_stream_until_its_reset() {
+    let mut runtime = h2_limited_runtime(
+        "max_connections = 8\nmax_connections_per_ip = 1\ntrusted_proxies = ['127.0.0.1']\nmin_read_bytes_per_sec = 0",
+    );
+    let mut old = runtime.connect_h2();
+    // Keep stream 1 alive to distinguish releasing stream 3's IP from
+    // cleaning up a closed connection or a reaped worker.
+    old.request(1, "POST", "edge.test", "/submit");
+    old.frame(1, 4, 3, H2_UPLOAD);
+    assert_eq!(old.expect_frame(1, 4, 3), b"\x08\x03100");
+    let original = fs::read_to_string(runtime.directory.0.join("http.toml")).unwrap();
+    reload(
+        &mut runtime,
+        &original.replace("workers = 2", "workers = 1"),
+    );
+    assert_eq!(
+        old.expect_frame(7, 0, 0)[..4],
+        0x7fff_ffff_u32.to_be_bytes()
+    );
+    let ping = old.expect_frame(6, 0, 0);
+    old.frame(6, 1, 0, &ping);
+    assert_eq!(old.expect_frame(7, 0, 0)[..4], 3_u32.to_be_bytes());
+
+    let mut new = runtime.connect_h2();
+    new.frame(1, 5, 1, H2_SAME_IP);
+    assert!(new.expect_frame(1, 5, 1).starts_with(b"\x08\x03503"));
+    new.frame(1, 5, 3, H2_OTHER_IP);
+    assert_eq!(new.body(3), b"root");
+
+    old.frame(3, 0, 3, &8_u32.to_be_bytes());
+    old.frame(6, 0, 0, b"released");
+    assert_eq!(old.expect_frame(6, 1, 0), b"released");
+    new.frame(1, 5, 5, H2_SAME_IP);
+    assert_eq!(new.body(5), b"root");
+    old.frame(0, 1, 1, b"done");
+    assert_eq!(old.body(1), b"accepted");
+    drop((old, new));
     runtime.stop();
 }
 

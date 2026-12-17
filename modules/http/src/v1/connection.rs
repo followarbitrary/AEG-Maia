@@ -7,6 +7,7 @@ use super::response::{encode_response, encode_response_with_framing, encode_stre
 use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
+use crate::scheduler::{TickResult, rate_deadline};
 use crate::types::{
     AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request,
     Response, Version,
@@ -22,12 +23,6 @@ const IO_BUDGET: usize = 32 * 1024;
 const REQUEST_BUDGET: usize = 4;
 const IO_ATTEMPT_BUDGET: usize = 64;
 const READ_CHUNK: usize = 8192;
-
-pub(crate) struct TickResult {
-    pub alive: bool,
-    /// HTTP outcomes (including parse failures), not proof of delivery to the peer.
-    pub logs: Vec<AccessLog>,
-}
 
 pub(crate) struct Connection {
     stream: CoreConnection,
@@ -1136,14 +1131,6 @@ impl OutgoingBody {
     }
 }
 
-/// First whole millisecond at which the average falls below the minimum.
-fn rate_deadline(start: Instant, bytes: u64, minimum: u64, grace_ms: u64) -> Option<Instant> {
-    let rate_ms = bytes.saturating_mul(1000).checked_div(minimum)?;
-    start.checked_add(Duration::from_millis(
-        grace_ms.max(rate_ms.saturating_add(1)),
-    ))
-}
-
 /// Produce only trusted headers/body and never recurse if an encoder rejects an
 /// invalid caller-provided request id. The last-resort response is static ASCII.
 fn error_response(
@@ -1189,6 +1176,7 @@ fn error_response(
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
+        Version::Http2 => unreachable!("HTTP/1 parser cannot yield an HTTP/2 request"),
     };
     let mut encoded = format!(
         "{protocol} 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\n\r\n"

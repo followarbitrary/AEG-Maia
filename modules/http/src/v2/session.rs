@@ -1,0 +1,540 @@
+//! Connection-scoped protocol state. Inbound header blocks are decoded in
+//! wire order, even for refused streams, to preserve the HPACK dynamic table.
+
+use super::frame::*;
+use super::stream::{Outcome, Stream};
+use super::{CHUNK, Turn};
+use super::{hpack, limits::Limits, ready::Streams};
+use crate::HttpConfig;
+use crate::admission::Lease;
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+const SHUTDOWN_PING: &[u8; 8] = b"MaiaQuit";
+
+struct Block {
+    id: u32,
+    end: bool,
+    self_dependency: bool,
+    fragments: usize,
+    bytes: Vec<u8>,
+    started: Instant,
+}
+
+pub(super) struct Session {
+    pub(super) lease: Lease,
+    pub(super) streams: Streams,
+    limits: Limits,
+    pub(super) output: Vec<u8>,
+    pub(super) flushing: HashMap<u32, Lease>,
+    pub(super) output_deadline: Option<Instant>,
+    // Trailers already in flight at a local reset still affect HPACK.
+    resets: VecDeque<u32>,
+    pub(super) last: u32,
+    pub(super) closing: bool,
+    pub(super) drain_until: Option<Instant>,
+    pub(super) settings_deadline: Option<Instant>,
+    pub(super) initial_settings: bool,
+    decoder: hpack::Decoder,
+    block: Option<Block>,
+    last_accepted: u32,
+    requests: usize,
+    final_goaway: bool,
+    window: i64,
+    initial_window: i64,
+    // The connection and every stream start with the same receive
+    // window. Stream credit always goes out before the matching connection
+    // credit, so no stream can have less remaining credit than the connection.
+    receive_window: usize,
+    released: usize,
+    credit_in_flight: Option<(usize, usize)>,
+}
+
+impl Session {
+    pub(super) fn new(lease: Lease) -> Self {
+        Self {
+            lease,
+            streams: Streams::default(),
+            limits: Limits::default(),
+            output: Vec::new(),
+            flushing: HashMap::new(),
+            output_deadline: None,
+            resets: VecDeque::new(),
+            last: 0,
+            closing: false,
+            drain_until: None,
+            settings_deadline: None,
+            initial_settings: true,
+            decoder: hpack::Decoder::default(),
+            block: None,
+            last_accepted: 0,
+            requests: 0,
+            final_goaway: false,
+            window: INITIAL_WINDOW.into(),
+            initial_window: INITIAL_WINDOW.into(),
+            receive_window: INITIAL_WINDOW as usize,
+            released: 0,
+            credit_in_flight: None,
+        }
+    }
+
+    pub(super) fn start(&mut self, config: &HttpConfig, now: Instant) {
+        let mut settings = [0; 12];
+        settings[1] = 3;
+        settings[2..6].copy_from_slice(&config.max_concurrent_streams.to_be_bytes());
+        settings[7] = 6;
+        settings[8..].copy_from_slice(&(config.max_header_bytes as u32).to_be_bytes());
+        push(&mut self.output, SETTINGS, 0, 0, &settings);
+        self.settings_deadline = now.checked_add(Duration::from_millis(config.idle_timeout_ms));
+    }
+
+    pub(super) fn error(&mut self, code: u32) {
+        goaway(&mut self.output, self.last_accepted, code);
+        self.closing = true;
+        self.settings_deadline = None;
+        self.streams = Streams::default();
+    }
+
+    pub(super) fn drain(&mut self, turn: &Turn<'_>) {
+        if self.drain_until.is_some() || self.closing {
+            return;
+        }
+        if self.streams.is_empty() {
+            self.error(NO_ERROR);
+            return;
+        }
+        let timeout = turn
+            .config
+            .write_timeout_ms
+            .max(turn.config.body_timeout_ms);
+        self.drain_until = turn.now.checked_add(Duration::from_millis(timeout));
+        goaway(&mut self.output, MAX_WINDOW, NO_ERROR);
+        push(&mut self.output, PING, 0, 0, SHUTDOWN_PING);
+    }
+
+    fn finish_drain(&mut self) {
+        if !self.final_goaway {
+            goaway(&mut self.output, self.last_accepted, NO_ERROR);
+            self.final_goaway = true;
+        }
+        self.closing = self.streams.is_empty();
+    }
+
+    fn settings(&mut self, frame: &Frame<'_>, turn: &mut Turn<'_>) -> Result<(), u32> {
+        if frame.flags & ACK != 0 {
+            if self.settings_deadline.take().is_none() {
+                return Err(PROTOCOL_ERROR);
+            }
+            return Ok(());
+        }
+        let mut window = self.initial_window;
+        let mut peak = window;
+        for entry in frame.payload.chunks_exact(6) {
+            let id = u16::from_be_bytes([entry[0], entry[1]]);
+            let value = number(&entry[2..]);
+            match id {
+                // The encoder never indexes literals. A smaller peer table
+                // still needs an explicit size change at the next block.
+                1 if value < 4096 => *turn.reset_encoder = true,
+                2 | 8 | 9 if value > 1 => return Err(PROTOCOL_ERROR),
+                4 if value > MAX_WINDOW => return Err(FLOW_CONTROL_ERROR),
+                4 => {
+                    window = value.into();
+                    peak = peak.max(window);
+                }
+                5 if !(16_384..=16_777_215).contains(&value) => return Err(PROTOCOL_ERROR),
+                // No push. Our outbound frames never exceed 16 KiB. Unknown
+                // settings and advisory header limits are ignored.
+                _ => {}
+            }
+        }
+        // Check intermediate overflows as well, without scanning every
+        // stream for each repetition of INITIAL_WINDOW_SIZE.
+        if window != self.initial_window || peak > self.initial_window {
+            self.streams
+                .update_windows(window - self.initial_window, peak - self.initial_window)?;
+            self.initial_window = window;
+        }
+        self.initial_settings = false;
+        push(&mut self.output, SETTINGS, ACK, 0, &[]);
+        Ok(())
+    }
+
+    pub(super) fn partial_data(&mut self, id: u32, bytes: usize, turn: &Turn<'_>) {
+        if let Some(stream) = self.streams.get_mut(id) {
+            stream.partial_data(bytes, turn.now);
+            self.streams.refresh(id, turn.config);
+        }
+    }
+
+    pub(super) fn read_closed(&mut self) {
+        // A peer that shut down its write side may still read replies.
+        for id in self.streams.open_uploads() {
+            self.discard(id);
+        }
+        self.settings_deadline = None;
+        self.final_goaway = true;
+        self.closing = self.streams.is_empty();
+    }
+
+    fn reset(&mut self, id: u32, code: u32) {
+        if self.resets.len() == 128 {
+            self.resets.pop_front();
+        }
+        self.resets.push_back(id);
+        reset(&mut self.output, id, code);
+    }
+
+    fn discard(&mut self, id: u32) {
+        if let Some(stream) = self.streams.remove(id) {
+            self.released += stream.queued();
+        }
+        // Cancellation also releases the proxy identity of a finished
+        // response that is still waiting for the batch's socket flush.
+        self.flushing.remove(&id);
+    }
+
+    fn stream_error(&mut self, id: u32, code: u32) {
+        self.reset(id, code);
+        self.discard(id);
+    }
+
+    fn update_window(&mut self, frame: &Frame<'_>) -> Result<(), u32> {
+        let add = i64::from(number(frame.payload) & MAX_WINDOW);
+        if frame.id == 0 {
+            if add == 0 {
+                return Err(PROTOCOL_ERROR);
+            }
+            if self.window + add > i64::from(MAX_WINDOW) {
+                return Err(FLOW_CONTROL_ERROR);
+            }
+            self.window += add;
+        } else if let Some(stream) = self.streams.get_mut(frame.id) {
+            if add == 0 {
+                self.stream_error(frame.id, PROTOCOL_ERROR);
+            } else if stream.window + add > i64::from(MAX_WINDOW) {
+                self.stream_error(frame.id, FLOW_CONTROL_ERROR);
+            } else {
+                let old = stream.window;
+                stream.window += add;
+                if old <= 0 && stream.window > 0 && stream.wants_window() {
+                    self.streams.schedule(frame.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn data(&mut self, frame: &Frame<'_>, turn: &Turn<'_>) -> Result<(), u32> {
+        let (bytes, _) = frame.fragment()?;
+        let len = frame.payload.len();
+        self.receive_window = self
+            .receive_window
+            .checked_sub(len)
+            .ok_or(FLOW_CONTROL_ERROR)?;
+        let Some(stream) = self.streams.get_mut(frame.id) else {
+            if !self.resets.contains(&frame.id) {
+                self.reset(frame.id, STREAM_CLOSED);
+            }
+            self.released += len;
+            return Ok(());
+        };
+        let before = stream.queued();
+        if let Err(code) = stream.data(bytes, frame.flags & END_STREAM != 0, turn) {
+            self.stream_error(frame.id, code);
+            self.released += len;
+            return Ok(());
+        }
+        let held = stream.queued() - before;
+        // Padding uses flow credit but is never handed to the application.
+        self.released += len - held;
+        if !stream.ended {
+            credit(&mut self.output, stream.id, len - held);
+        }
+        self.streams.refresh(frame.id, turn.config);
+        self.streams.schedule(frame.id);
+        Ok(())
+    }
+
+    fn field_block(
+        &mut self,
+        id: u32,
+        end: bool,
+        self_dependency: bool,
+        started: Instant,
+        bytes: &[u8],
+        turn: &mut Turn<'_>,
+    ) -> Result<(), u32> {
+        let active = self.streams.get_mut(id).is_some();
+        let reject = self.drain_until.is_some()
+            || self.final_goaway
+            || self.streams.len() >= turn.config.max_concurrent_streams as usize;
+        // Preserve connection-wide compression state but avoid materializing
+        // an application header list when the stream cannot be dispatched.
+        let retain = !self_dependency
+            && if active {
+                end
+            } else {
+                id > self.last && !reject
+            };
+        let fields = self
+            .decoder
+            .decode(
+                bytes,
+                if retain {
+                    turn.config.max_header_bytes
+                } else {
+                    0
+                },
+            )
+            .map_err(|_| COMPRESSION_ERROR)?;
+        if let Some(stream) = self.streams.get_mut(id) {
+            if self_dependency || !end {
+                self.stream_error(id, PROTOCOL_ERROR);
+            } else if let Err(code) = stream.trailers(fields, turn) {
+                self.stream_error(id, code);
+            } else {
+                self.streams.refresh(id, turn.config);
+                self.streams.schedule(id);
+            }
+            return Ok(());
+        }
+        if id <= self.last {
+            if self.resets.contains(&id) {
+                return Ok(());
+            }
+            return Err(PROTOCOL_ERROR);
+        }
+        self.last = id;
+        if self_dependency {
+            self.reset(id, PROTOCOL_ERROR);
+            return Ok(());
+        }
+        if reject {
+            self.reset(id, REFUSED_STREAM);
+            return Ok(());
+        }
+        let Some(lease) = self.lease.for_stream() else {
+            self.reset(id, REFUSED_STREAM);
+            return Ok(());
+        };
+        self.last_accepted = id;
+        let stream = match Stream::new(id, fields, end, started, self.initial_window, lease, turn) {
+            Ok(stream) => stream,
+            Err(code) => {
+                self.reset(id, code);
+                return Ok(());
+            }
+        };
+        if stream.expects_continue() {
+            turn.send_headers(&mut self.output, id, false, hpack::encode(100, &[]));
+        }
+        self.streams.insert(stream, turn.config);
+        self.requests = self.requests.saturating_add(1);
+        let max = turn.config.keep_alive_max_requests;
+        if !turn.config.keep_alive || (max != 0 && self.requests >= max) {
+            self.drain(turn);
+        }
+        Ok(())
+    }
+
+    pub(super) fn frame(
+        &mut self,
+        frame: Frame<'_>,
+        started: Instant,
+        turn: &mut Turn<'_>,
+    ) -> Result<(), u32> {
+        let id = frame.id;
+        self.limits.check(&frame, turn.now, turn.config)?;
+        if self.initial_settings && (frame.kind != SETTINGS || frame.flags & ACK != 0) {
+            return Err(PROTOCOL_ERROR);
+        }
+        if let Some(mut block) = self.block.take() {
+            if frame.kind != CONTINUATION || block.id != id {
+                return Err(PROTOCOL_ERROR);
+            }
+            block.fragments += 1;
+            if block.fragments > 64
+                || block.bytes.len() + frame.payload.len()
+                    > turn.config.max_header_bytes.max(MAX_FRAME)
+            {
+                return Err(ENHANCE_YOUR_CALM);
+            }
+            // Reserve geometrically up to the advertised field-block cap.
+            let len = block.bytes.len() + frame.payload.len();
+            if len > block.bytes.capacity() {
+                let target = len
+                    .max(2 * block.bytes.capacity())
+                    .min(turn.config.max_header_bytes.max(MAX_FRAME));
+                block.bytes.reserve_exact(target - block.bytes.len());
+            }
+            block.bytes.extend_from_slice(frame.payload);
+            if frame.flags & END_HEADERS != 0 {
+                self.field_block(
+                    id,
+                    block.end,
+                    block.self_dependency,
+                    block.started,
+                    &block.bytes,
+                    turn,
+                )?;
+            } else {
+                self.block = Some(block);
+            }
+            return Ok(());
+        }
+        // No server-initiated streams exist. Only PRIORITY can reference an
+        // idle stream without opening it.
+        if matches!(frame.kind, RST_STREAM | DATA | WINDOW_UPDATE)
+            && id != 0
+            && (id % 2 == 0 || id > self.last)
+        {
+            return Err(PROTOCOL_ERROR);
+        }
+        match frame.kind {
+            SETTINGS => self.settings(&frame, turn)?,
+            HEADERS => {
+                if id % 2 == 0 {
+                    return Err(PROTOCOL_ERROR);
+                }
+                let (fragment, self_dependency) = frame.fragment()?;
+                let end = frame.flags & END_STREAM != 0;
+                if frame.flags & END_HEADERS == 0 {
+                    self.block = Some(Block {
+                        id,
+                        end,
+                        started,
+                        self_dependency,
+                        fragments: 1,
+                        bytes: fragment.to_vec(),
+                    });
+                } else {
+                    self.field_block(id, end, self_dependency, started, fragment, turn)?;
+                }
+            }
+            CONTINUATION => return Err(PROTOCOL_ERROR),
+            DATA => self.data(&frame, turn)?,
+            WINDOW_UPDATE => self.update_window(&frame)?,
+            RST_STREAM => self.discard(id),
+            PRIORITY => {
+                let error = if frame.payload.len() != 5 {
+                    Some(FRAME_SIZE_ERROR)
+                } else if number(frame.payload) & MAX_WINDOW == id {
+                    Some(PROTOCOL_ERROR)
+                } else {
+                    None
+                };
+                if let Some(code) = error {
+                    self.discard(id);
+                    self.reset(id, code);
+                }
+            }
+            PING if frame.flags & ACK == 0 => push(&mut self.output, PING, ACK, 0, frame.payload),
+            PING if self.drain_until.is_some() && frame.payload == SHUTDOWN_PING => {
+                self.finish_drain()
+            }
+            GOAWAY => self.finish_drain(),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Coalesce connection updates per write batch. Only bytes accepted
+    /// by the transport can increase the peer's available window.
+    pub(super) fn queue_credit(&mut self) {
+        if self.released != 0 && !self.closing {
+            debug_assert!(self.credit_in_flight.is_none());
+            let amount = std::mem::take(&mut self.released);
+            credit(&mut self.output, 0, amount);
+            self.credit_in_flight = Some((self.output.len(), amount));
+        }
+    }
+
+    pub(super) fn written(&mut self, offset: usize) {
+        if let Some((end, amount)) = self.credit_in_flight {
+            if end <= offset {
+                self.receive_window += amount;
+                self.credit_in_flight = None;
+            }
+        }
+    }
+
+    pub(super) fn in_headers(&self) -> bool {
+        self.block.is_some()
+    }
+
+    pub(super) fn block_capacity(&self) -> usize {
+        self.block.as_ref().map_or(0, |b| b.bytes.capacity())
+    }
+
+    /// Charge attempts (including Pending) to the turn budget. Senders keep
+    /// their place across connection window stalls. Requeue work at the tail.
+    pub(super) fn progress(&mut self, turn: &mut Turn<'_>) -> bool {
+        const BUDGET: usize = 8;
+        let cutoff = self.streams.begin_turn(turn.now, BUDGET);
+        for _ in 0..BUDGET {
+            let blocked = self.output.len() >= 2 * CHUNK;
+            let Some(id) = self.streams.next(turn.now, self.window, cutoff, blocked) else {
+                break;
+            };
+            // Expirations run even above the normal write high-water mark.
+            // Bound the space occupied by timeout responses on a stalled link.
+            if self.output.len() >= super::IO_BUDGET {
+                // Stop ordinary frame intake at this threshold. There can
+                // be at most one additional reset per remaining stream.
+                self.stream_error(id, CANCEL);
+                continue;
+            }
+            let (stream, waker) = self.streams.poll(id, turn);
+            let before = stream.queued();
+            let start = self.output.len();
+            let mut local = Turn {
+                write_blocked: blocked,
+                waker: waker.unwrap_or(turn.waker),
+                logs: &mut *turn.logs,
+                reset_encoder: &mut *turn.reset_encoder,
+                ..*turn
+            };
+            let outcome = stream.advance(&mut local, &mut self.output, &mut self.window);
+            if start != self.output.len() {
+                let deadline = stream.write_deadline(turn);
+                self.output_deadline = Some(
+                    self.output_deadline
+                        .map_or(deadline, |old| old.min(deadline)),
+                );
+            }
+            let active = matches!(outcome, Outcome::Progress | Outcome::Pending);
+            let released = before - if active { stream.queued() } else { 0 };
+            self.released += released;
+            if active && !stream.ended {
+                credit(&mut self.output, id, released);
+            }
+            if active {
+                // A successful lookahead can return Pending when credit is
+                // zero. Keep those bytes in the ordered sender queue.
+                let runnable = matches!(outcome, Outcome::Progress) || stream.wants_window();
+                self.streams.refresh(id, turn.config);
+                if runnable {
+                    self.streams.schedule(id);
+                }
+            } else {
+                let mut stream = self.streams.remove(id).unwrap();
+                if let Outcome::Reset(code) = outcome {
+                    self.reset(id, code);
+                } else {
+                    if !stream.ended {
+                        self.reset(id, NO_ERROR);
+                    }
+                    // The body and exchange are dropped here. Only the IP
+                    // quota remains held through the final downstream flush.
+                    stream.lease.retain(0);
+                    self.flushing.insert(id, stream.lease);
+                }
+            }
+        }
+        if self.final_goaway && self.streams.is_empty() {
+            self.closing = true;
+        }
+        self.streams.has_work(self.window)
+    }
+}

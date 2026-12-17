@@ -13,7 +13,7 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层选择 `http/1.1`。
+`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 选择入站 ALPN。反向代理到上游始终使用 HTTP/1.1，出站 TLS 只提供 `http/1.1`。
 
 ## 出站 TLS
 
@@ -100,23 +100,27 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 从仓库根目录执行：
 
-HTTPS assembles only HTTP. Older `target/assembled/https` output may belong to a different module selection, so the commands below use `target/assembled/http-tls`. The only runtime example is now `examples/maia.toml`: after generating the PEM files, uncomment its OPTIONAL TLS block and change `modules.http.listen` to `["127.0.0.1:8443"]`. Leave OPTIONAL ECHO and OPTIONAL SNI disabled unless their modules/resources are available. Merely choosing port 8443 or the HTTPS build plan does not enable TLS.
+[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令用 `target/assembled/http-tls` 避开旧的 `target/assembled/https` 产物。生成证书后，在[统一配置](<../examples/maia.toml>)中启用 OPTIONAL TLS 段并将 `modules.http.listen` 改为 `["127.0.0.1:8443"]`。默认 `version = "v1"`，要启用 HTTP/2 请改成 `"v2"`。无需启用 OPTIONAL ECHO 和 OPTIONAL SNI。只改端口或构建计划不会启用 TLS。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
 mkdir -p certs
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.pem -out certs/localhost.pem -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
-# Edit examples/maia.toml as described above before checking/running.
+# 按上文编辑 examples/maia.toml，再检查并启动服务。
 ./target/assembled/http-tls/target/release/aeg-maia check -c examples/maia.toml
 ./target/assembled/http-tls/target/release/aeg-maia run -c examples/maia.toml
-# In another terminal: validate the certificate; do not use -k.
-curl --cacert certs/localhost.pem https://localhost:8443/health
+# 在另一终端按版本选择一条命令，使用示例证书校验服务端。
+# v1
+curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
+# v2，curl -V 应列出 HTTP2，响应状态行应为 HTTP/2 200。
+curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
 示例证书仅供开发；生产使用受信任 CA 签发的证书链（叶证书在前），私钥为未加密 PEM，限制文件权限，不提交真实私钥。Windows 可构建并运行 `check`（程序名 `aeg-maia.exe`），不支持进程运行；需自行准备 OpenSSL。
 
 ```toml
 [modules.http]
+version = "v2"
 listen = ["127.0.0.1:8443"]
 
 [modules.http.tls]
@@ -125,11 +129,15 @@ private_key = "certs/localhost-key.pem"
 handshake_timeout_ms = 10000
 ```
 
-See the optional TLS/session/SNI sections in the [unified configuration](<../examples/maia.toml>). Relative certificate and PID paths use the startup working directory, not the TOML directory. HTTPS and HTTP-only select the same HTTP module; the default assembly also supports its TLS adapter.
+证书和 PID 文件的相对路径以启动工作目录为基准。HTTPS 和 HTTP-only 构建使用同一个 HTTP 模块，默认构建也支持 TLS。
 
 HTTP 配置检查调用核心接口验证 PEM 和密钥匹配，不创建 socket/线程，不保留 master TLS 连接。worker fork 后加载私有配置，通过 `ctx.connector.register_connection` 将升级后的连接注册核心网络服务。缺少证书/私钥字段、错误证书、握手失败均不回退明文。
 
-不配置 `[modules.http.tls]` 时所有监听保持明文。配置后同一 HTTP 实例的全部监听使用该 TLS 配置，不支持在一个实例混合明文与 TLS 监听。上游 TLS 可按路由独立启用。旧的 `tls_profile` 字段及独立 TLS 模块配置将明确拒绝。当前 HTTP 仅声明 HTTP/1.1 ALPN，支持下述精确 SNI 多证书选择，尚不支持 HTTP/2、HTTP/3、入站 mTLS 或自动签证。
+不配置 `[modules.http.tls]` 时所有监听保持明文。配置后同一 HTTP 实例的全部监听使用该 TLS 配置，不支持在一个实例混合明文与 TLS 监听。上游 TLS 可按路由独立启用。旧的 `tls_profile` 字段及独立 TLS 模块配置将明确拒绝。尚不支持 HTTP/3、入站 mTLS 或自动签证。
+
+- `version = "v1"` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
+- `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../README.md#启用-http2>)，不支持 HTTP/1.1 升级。
+- SNI 在握手时选择证书。`allowed_hosts` 在握手后按各请求的 Host 或 HTTP/2 `:authority` 独立校验。
 
 ## Session 策略
 
@@ -175,11 +183,11 @@ private_key = "certs/api-key.pem"
 
 核心 `TlsHandshakeInfo` 包含验证后的 SNI、协商 ALPN、TLS 版本、cipher suite、是否恢复，以及原始 ClientHello。`TlsHandshakeInfo.client_hello` 和 `Connection::client_hello()` 的类型为 `Option<Arc<ClientHello>>`。采集器、握手结果、回调和 HTTP 快照共享同一份原始字节和扩展。可以用 `.as_deref()` 借用解析结果，握手失败后仍可读取已经完整采集的首条 ClientHello。TLS 采集内存仍独立于 HTTP 的 `max_buffer_bytes`。
 
-HTTP 在握手完成后保存 `Arc<TlsHandshakeInfo>`，通过 `Request.tls` 交给 `Handler`，并在 `AccessLog.tls` 中携带。同连接 keep-alive / pipeline 请求共享快照，明文请求为 `None`。
+HTTP 在握手完成后保存 `Arc<TlsHandshakeInfo>`，通过 `Request.tls` 交给 `Handler`，并在 `AccessLog.tls` 中携带。同一连接的握手快照由所有 HTTP/1 请求或 HTTP/2 并发流共享，明文请求为 `None`。
 
 HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`。无 TLS/业务上下文时显示 `-`；TLS 版本显示如 `TLSv1.3`，cipher 显示 `0x1301`，恢复状态显示 `true` / `false`。HTTP URL scheme 在构造访问上下文时即使用 HTTPS，不仅在最终日志字符串上替换。
 
-TLS 已完成但 HTTP 解析失败时也产生访问记录，缺少的 host、URI、method 保持空缺，不伪造请求字段。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
+TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
 证书不自动热监控。替换文件后显式 reload：候选校验失败保留旧代；成功后新 worker 加载新证书，旧连接在旧代排空。检查与 worker 加载之间文件变化仍可能导致新 worker 启动失败，应原子替换文件并保留回退版本。
 

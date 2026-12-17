@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "http_runtime/h2_client.rs"]
+mod h2_client;
 #[path = "https_runtime/upstream_tls.rs"]
 mod upstream_tls;
 
@@ -448,6 +450,10 @@ fn assert_closed(stream: &mut TcpStream) {
 type TlsClient = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 fn tls_client(runtime: &Runtime) -> TlsClient {
+    tls_client_with_alpn(runtime, &[b"http/1.1"])
+}
+
+fn tls_client_with_alpn(runtime: &Runtime, alpn: &[&[u8]]) -> TlsClient {
     let certs = fs::read(runtime.directory.0.join("cert.pem")).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_pemfile::certs(&mut certs.as_slice()) {
@@ -460,10 +466,56 @@ fn tls_client(runtime: &Runtime) -> TlsClient {
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
-    config.alpn_protocols.push(b"http/1.1".to_vec());
+    config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     let client =
         rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
     rustls::StreamOwned::new(client, runtime.connect())
+}
+
+#[test]
+fn http2_reload_requires_h2_alpn_before_serving_tls_requests() {
+    let mut runtime = Runtime::start();
+    runtime.health("initial\n");
+    runtime.reload(
+        &configuration(&runtime.directory.0, runtime.address, "h2-health\n")
+            .replace("version = \"v1\"", "version = \"v2\""),
+    );
+    runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
+
+    // An HTTP/1-only offer should fail negotiation. A missing offer can
+    // complete TLS but must be rejected before any application data is sent.
+    for alpn in [&[b"http/1.1".as_slice()][..], &[]] {
+        let mut tls = tls_client_with_alpn(&runtime, alpn);
+        let result = tls
+            .write_all(h2_client::PREFACE)
+            .and_then(|()| tls.flush())
+            .and_then(|()| tls.read(&mut [0]));
+        match result {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData
+                        | io::ErrorKind::UnexpectedEof
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                ) => {}
+            result => panic!("expected rejection for ALPN {alpn:?}, got {result:?}"),
+        }
+    }
+
+    let mut tls = tls_client_with_alpn(&runtime, &[b"http/1.1", b"h2"]);
+    {
+        let mut client = h2_client::H2Client::new(&mut tls, true);
+        client.request(1, "GET", "localhost", "/health");
+        assert_eq!(client.body(1), b"h2-health\n");
+    }
+    assert_eq!(tls.conn.alpn_protocol(), Some(b"h2".as_slice()));
+    runtime.wait_log("|uri=/health|status=200|TLS|sni=localhost|alpn=h2|");
+    drop(tls);
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
 }
 
 fn read_head(reader: &mut impl BufRead) -> String {

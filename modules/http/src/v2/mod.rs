@@ -1,3 +1,496 @@
-//! HTTP/2 extension boundary. Wire framing, HPACK and multiplexing are not implemented.
-//! Shared configuration, routing and Handler types live in the parent module.
-//! Selecting version = "v2" is rejected during configuration validation.
+//! HTTP/2 prior knowledge and TLS h2. The worker owns each connection.
+//! The wire codec, HPACK, flow control and stream dispatch use only std
+//! and the existing core transport. No second reactor or executor.
+
+mod frame;
+mod hpack;
+mod limits;
+mod message;
+mod ready;
+mod session;
+mod stream;
+
+use crate::admission::Lease;
+use crate::scheduler::{TickResult, rate_deadline};
+use crate::types::AccessFields;
+use crate::{AccessLog, ExchangeContext, Handler, HttpConfig};
+use aeg_maia::net::{Connection as Socket, TlsHandshakeInfo};
+use session::Session;
+use std::io::{ErrorKind, Read, Write};
+use std::sync::Arc;
+use std::task::Waker;
+use std::time::{Duration, Instant};
+
+type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+const CHUNK: usize = 8192;
+const IO_BUDGET: usize = 32 * 1024;
+const FRAME_BUDGET: usize = 64;
+const ACCEPT_BUDGET: usize = 4;
+
+fn connection_reserve() -> usize {
+    // Charge actual retained input, header fragments and queued DATA
+    // separately. Idle peers need no dedicated receive window allocation.
+    hpack::DECODER_RESERVE + CHUNK
+}
+
+pub(crate) fn minimum_buffer_bytes(config: &HttpConfig) -> usize {
+    // Keep enough headroom to receive a full window on one connection.
+    connection_reserve()
+        + frame::INITIAL_WINDOW as usize
+        + config.max_header_bytes.max(frame::MAX_FRAME)
+        + frame::MAX_FRAME
+        + 9
+        + CHUNK
+        + 512
+}
+
+struct Turn<'a> {
+    now: Instant,
+    write_blocked: bool,
+    config: &'a HttpConfig,
+    handler: &'a dyn Handler,
+    worker: &'a ExchangeContext,
+    tls: &'a Option<Arc<TlsHandshakeInfo>>,
+    fields: AccessFields,
+    logs: &'a mut Vec<AccessLog>,
+    waker: &'a Waker,
+    reset_encoder: &'a mut bool,
+}
+
+impl Turn<'_> {
+    fn send_headers(&mut self, out: &mut Vec<u8>, id: u32, end: bool, mut block: Vec<u8>) {
+        if std::mem::take(self.reset_encoder) {
+            block.insert(0, 0x20); // HPACK dynamic table size update to zero.
+        }
+        frame::headers(out, id, end, &block);
+    }
+}
+
+pub(crate) struct Connection {
+    socket: Socket,
+    tls: Option<Arc<TlsHandshakeInfo>>,
+    waker: Waker,
+    exchanges: Arc<ExchangeContext>,
+    fields: AccessFields,
+    session: Session,
+    io: Transport,
+    reset_encoder: bool,
+    started: bool,
+    close_notify: bool,
+}
+
+struct Transport {
+    input: Vec<u8>,
+    preface: bool,
+    eof: bool,
+    reading: Option<Instant>,
+    read_size: u64,
+    last_activity: Instant,
+    written: usize,
+    writing: Option<Instant>,
+    sent: u64,
+    tls_written: u64,
+}
+
+impl Connection {
+    pub(crate) fn new(
+        socket: Socket,
+        now: Instant,
+        lease: Lease,
+        exchanges: Arc<ExchangeContext>,
+        fields: AccessFields,
+    ) -> Self {
+        Self {
+            socket,
+            tls: None,
+            waker: Waker::noop().clone(),
+            exchanges,
+            fields,
+            session: Session::new(lease),
+            io: Transport::new(now),
+            reset_encoder: false,
+            started: false,
+            close_notify: false,
+        }
+    }
+
+    pub(crate) fn watch_io(&mut self, waker: Waker) {
+        self.socket.watch_io(waker.clone());
+        self.waker = waker;
+        // A prior-knowledge peer may wait for our SETTINGS before sending.
+        self.waker.wake_by_ref();
+    }
+
+    pub(crate) fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        if !self.started && self.socket.is_handshaking() {
+            return None;
+        }
+        let transport = self.io.deadline(&self.session, config);
+        if self.close_notify {
+            return transport;
+        }
+        transport
+            .into_iter()
+            .chain(self.session.settings_deadline)
+            .chain(
+                self.session
+                    .streams
+                    .deadline(self.session.output.len() >= 2 * CHUNK),
+            )
+            .min()
+    }
+
+    pub(crate) fn tick(
+        &mut self,
+        config: &HttpConfig,
+        handler: &dyn Handler,
+        draining: bool,
+    ) -> TickResult {
+        let mut logs = Vec::new();
+        let now = Instant::now();
+        if !self.started {
+            if self.socket.is_handshaking() || draining {
+                return TickResult {
+                    alive: !draining,
+                    logs,
+                };
+            }
+            self.tls = self.socket.tls_info().map(Arc::new);
+            if config.tls.is_some()
+                && self
+                    .tls
+                    .as_ref()
+                    .and_then(|tls| tls.negotiated_alpn.as_deref())
+                    != Some(b"h2")
+            {
+                return TickResult { alive: false, logs };
+            }
+            if !self.session.lease.retain(connection_reserve()) {
+                return TickResult { alive: false, logs };
+            }
+            self.io.last_activity = now;
+            self.io.tls_written = self.socket.tls_write_progress();
+            self.session.start(config, now);
+            self.started = true;
+        }
+        if self.tls.is_some() {
+            let written = self.socket.tls_write_progress();
+            let delta = written.wrapping_sub(self.io.tls_written);
+            if delta != 0 && self.io.writing.is_some() {
+                self.io.sent = self.io.sent.saturating_add(delta);
+                self.io.last_activity = now;
+            }
+            self.io.tls_written = written;
+        }
+        if self
+            .io
+            .deadline(&self.session, config)
+            .is_some_and(|end| now >= end)
+        {
+            return TickResult { alive: false, logs };
+        }
+        let mut alive = false;
+        if !self.close_notify {
+            let mut turn = Turn {
+                now,
+                write_blocked: false,
+                config,
+                handler,
+                worker: &self.exchanges,
+                fields: self.fields,
+                tls: &self.tls,
+                logs: &mut logs,
+                waker: &self.waker,
+                reset_encoder: &mut self.reset_encoder,
+            };
+            alive = self
+                .io
+                .drive(&mut self.socket, &mut self.session, &mut turn, draining);
+            if alive {
+                let writing = self.io.writing.is_some();
+                let reading =
+                    !self.io.eof && !self.session.closing && self.session.output.len() < IO_BUDGET;
+                self.socket.set_interest(reading, writing);
+            } else if self.tls.is_some() && self.session.output.is_empty() {
+                self.socket.send_close_notify();
+                self.io.writing = Some(now);
+                self.io.last_activity = now;
+                self.close_notify = true;
+            }
+        }
+        if self.close_notify {
+            alive = matches!(self.socket.flush(), Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted));
+        }
+        TickResult { alive, logs }
+    }
+}
+
+impl Transport {
+    fn new(now: Instant) -> Self {
+        Self {
+            input: Vec::new(),
+            preface: true,
+            eof: false,
+            reading: None,
+            read_size: 0,
+            last_activity: now,
+            written: 0,
+            writing: None,
+            sent: 0,
+            tls_written: 0,
+        }
+    }
+
+    fn deadline(&self, session: &Session, config: &HttpConfig) -> Option<Instant> {
+        let mut end = session.drain_until;
+        let mut bound = |at: Instant| end = Some(end.map_or(at, |earlier| earlier.min(at)));
+        if session.streams.is_empty() || self.writing.is_some() {
+            let idle = if session.last != 0 && self.writing.is_none() && self.reading.is_none() {
+                config.effective_keep_alive_timeout_ms()
+            } else {
+                config.idle_timeout_ms
+            };
+            bound(self.last_activity + Duration::from_millis(idle));
+        }
+        if let Some(start) = self.writing {
+            if let Some(deadline) = session.output_deadline {
+                bound(deadline);
+            }
+            bound(start + Duration::from_millis(config.write_timeout_ms));
+            if let Some(rate) = rate_deadline(
+                start,
+                self.sent,
+                config.min_write_bytes_per_sec,
+                config.min_write_grace_ms,
+            ) {
+                bound(rate);
+            }
+        }
+        if let Some(start) = self.reading {
+            let partial_data = !self.preface
+                && !session.initial_settings
+                && !session.in_headers()
+                && self.input.len() >= 9
+                && self.input[3] == frame::DATA;
+            let timeout = if partial_data {
+                config.body_timeout_ms
+            } else {
+                config.header_timeout_ms
+            };
+            bound(start + Duration::from_millis(timeout));
+            if let Some(rate) = rate_deadline(
+                start,
+                self.read_size.saturating_add(self.input.len() as u64),
+                config.min_read_bytes_per_sec,
+                config.min_read_grace_ms,
+            ) {
+                bound(rate);
+            }
+        }
+        end
+    }
+
+    fn drive<S: Read + Write>(
+        &mut self,
+        socket: &mut S,
+        session: &mut Session,
+        turn: &mut Turn<'_>,
+        draining: bool,
+    ) -> bool {
+        let mut writes = IO_BUDGET;
+        // A blocked writer can still receive CANCEL and WINDOW_UPDATE.
+        // Backpressure both the codec and handler at bounded high-water marks.
+        let blocked = !session.output.is_empty()
+            && match self.flush(socket, session, turn, &mut writes) {
+                Ok(done) => !done,
+                Err(()) => return false,
+            };
+        if session.closing {
+            return blocked;
+        }
+        if draining {
+            session.drain(turn);
+        }
+        if session
+            .settings_deadline
+            .is_some_and(|deadline| turn.now >= deadline)
+        {
+            session.error(frame::SETTINGS_TIMEOUT);
+        }
+        let mut frames = 0;
+        let mut accepted = 0;
+        let mut reads = IO_BUDGET;
+        let mut calls = FRAME_BUDGET;
+        let mut scratch = [0; CHUNK];
+        let mut resume = false;
+        while !session.closing && !self.eof && session.output.len() < IO_BUDGET {
+            let mut offset = 0;
+            while offset < self.input.len() && !session.closing {
+                if frames == FRAME_BUDGET
+                    || accepted == ACCEPT_BUDGET
+                    || session.output.len() >= IO_BUDGET
+                {
+                    resume = true;
+                    break;
+                }
+                let bytes = &self.input[offset..];
+                let started = *self.reading.get_or_insert(turn.now);
+                if self.preface {
+                    if !bytes.starts_with(&frame::PREFACE[..bytes.len().min(frame::PREFACE.len())])
+                    {
+                        return false;
+                    }
+                    if bytes.len() < frame::PREFACE.len() {
+                        break;
+                    }
+                    self.preface = false;
+                    offset += frame::PREFACE.len();
+                    self.read_size += frame::PREFACE.len() as u64;
+                    continue;
+                }
+                let frame = match frame::parse(bytes) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => {
+                        if let Some((id, bytes)) = frame::partial_data(bytes) {
+                            session.partial_data(id, bytes, turn);
+                        }
+                        break;
+                    }
+                    Err(code) => {
+                        session.error(code);
+                        break;
+                    }
+                };
+                let len = 9 + frame.payload.len();
+                offset += len;
+                frames += 1;
+                accepted += usize::from(frame.kind == frame::HEADERS);
+                if let Err(code) = session.frame(frame, started, turn) {
+                    session.error(code);
+                    break;
+                }
+                if session.in_headers() {
+                    self.read_size += len as u64;
+                } else {
+                    self.reading = None;
+                    self.read_size = 0;
+                }
+            }
+            self.input.drain(..offset);
+            if resume || session.closing {
+                break;
+            }
+            if reads == 0 || calls == 0 {
+                resume = true;
+                break;
+            }
+            let amount = reads
+                .min(CHUNK)
+                .min(frame::MAX_FRAME + 9 - self.input.len());
+            calls -= 1;
+            match socket.read(&mut scratch[..amount]) {
+                Ok(0) => {
+                    self.eof = true;
+                    self.reading = None;
+                    session.read_closed();
+                }
+                Ok(n) => {
+                    reads -= n;
+                    if self.input.capacity() < self.input.len() + n {
+                        let target = if self.input.len() + n <= CHUNK {
+                            CHUNK
+                        } else {
+                            frame::MAX_FRAME + 9
+                        };
+                        self.input.reserve_exact(target - self.input.len());
+                    }
+                    self.input.extend_from_slice(&scratch[..n]);
+                    self.last_activity = turn.now;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                    resume = true;
+                    break;
+                }
+                Err(_) => return false,
+            }
+        }
+        if !session.closing {
+            resume |= session.progress(turn);
+        }
+        if !blocked {
+            session.queue_credit();
+        }
+        let pending = blocked
+            || (!session.output.is_empty()
+                && match self.flush(socket, session, turn, &mut writes) {
+                    Ok(done) => !done,
+                    Err(()) => return false,
+                });
+        if resume && !session.closing && session.output.len() < 2 * CHUNK {
+            turn.waker.wake_by_ref();
+        }
+        if self.input.is_empty() && self.input.capacity() > CHUNK {
+            self.input = Vec::new();
+        }
+        let extra = session.output.capacity().saturating_sub(CHUNK)
+            + self.input.capacity()
+            + session.block_capacity();
+        (pending || !session.closing) && session.lease.retain(connection_reserve() + extra)
+    }
+
+    fn flush<S: Write>(
+        &mut self,
+        socket: &mut S,
+        session: &mut Session,
+        turn: &Turn<'_>,
+        left: &mut usize,
+    ) -> Result<bool, ()> {
+        self.writing.get_or_insert(turn.now);
+        for _ in 0..64 {
+            if self.written == session.output.len() {
+                match socket.flush() {
+                    Ok(()) => {
+                        self.written = 0;
+                        self.writing = None;
+                        self.sent = 0;
+                        session.output_deadline = None;
+                        session.output.clear();
+                        if session.output.capacity() > CHUNK {
+                            session.output = Vec::new();
+                        }
+                        session.flushing.clear();
+                        return Ok(true);
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => return Err(()),
+                }
+            }
+            if *left == 0 {
+                break;
+            }
+            let end = session.output.len().min(self.written + *left);
+            match socket.write(&session.output[self.written..end]) {
+                Ok(0) => return Err(()),
+                Ok(n) => {
+                    self.written += n;
+                    session.written(self.written);
+                    *left -= n;
+                    if turn.tls.is_none() {
+                        self.last_activity = turn.now;
+                        self.sent = self.sent.saturating_add(n as u64);
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(false),
+                Err(_) => return Err(()),
+            }
+        }
+        turn.waker.wake_by_ref();
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests;

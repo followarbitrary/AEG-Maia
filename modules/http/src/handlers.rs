@@ -1,9 +1,10 @@
 //! Bind a validated route to its content handler at worker startup.
 
 use crate::{
-    BodyMode, Handler, Header, Request, Response, ReverseProxyHandler, RouteConfig,
-    StaticFileHandler,
+    BodyMode, Handler, Header, Reply, Request, Response, ReverseProxyHandler, RouteConfig,
+    StaticFileHandler, StreamResponse, Version,
 };
+use std::io::Cursor;
 use std::sync::Arc;
 
 struct InlineHandler(Response);
@@ -16,6 +17,21 @@ impl Handler for InlineHandler {
     fn handle(&self, _request: &Request) -> Response {
         // Share the immutable body but let the transport amend its own headers.
         self.0.clone()
+    }
+
+    fn respond(&self, request: &Request) -> Reply {
+        if request.version != Version::Http2 {
+            return self.handle(request).into();
+        }
+        // The configured body lives for the lifetime of the route. Only a
+        // stream's read buffer needs to be reserved for each HTTP/2 request.
+        StreamResponse::new(
+            self.0.status,
+            self.0.headers.clone(),
+            Some(self.0.body.len() as u64),
+            Cursor::new(self.0.body.clone()),
+        )
+        .into()
     }
 }
 

@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "http_runtime/h2_client.rs"]
+mod h2_client;
 #[path = "http_runtime/shared_limits.rs"]
 mod shared_limits;
 #[path = "http_runtime/shared_upstreams.rs"]
@@ -320,6 +322,9 @@ impl Runtime {
     }
     fn connect(&self) -> Client {
         Client::connect(self.address).unwrap()
+    }
+    fn connect_h2(&self) -> h2_client::H2Client<TcpStream> {
+        h2_client::H2Client::new(self.connect().0.into_inner(), false)
     }
     fn exchange(&self, request: &str, head: bool) -> Response {
         let mut client = self.connect();
@@ -2210,31 +2215,535 @@ fn access_log_query_opt_in_preserves_path_privacy() {
 }
 
 #[test]
-fn check_validates_http_without_binding_or_creating_logs_and_rejects_unimplemented_versions() {
+fn check_validates_both_http_versions_without_binding_or_creating_logs_and_rejects_v3() {
     let directory = TempDirectory::new("check");
     // Keep the port occupied throughout check. Any attempt to bind would fail.
     let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
     let text = configuration(reservation.local_addr().unwrap(), "check", &["*"]);
-    fs::write(directory.0.join("http.toml"), &text).unwrap();
-    let mut check = ManagedChild::spawn(&directory.0, "valid", &["check", "-c", "http.toml"]);
-    assert!(check.wait().success(), "{}", check.logs());
-    assert_eq!(fs::read_to_string(&check.stdout).unwrap(), "ok\n");
-    assert!(!directory.0.join("runtime-logs").exists());
-    assert!(!directory.0.join("http.pid").exists());
-    for version in ["v2", "v3"] {
+    for version in ["v1", "v2", "v3"] {
         fs::write(
             directory.0.join("http.toml"),
             text.replace("version = \"v1\"", &format!("version = \"{version}\"")),
         )
         .unwrap();
         let mut check = ManagedChild::spawn(&directory.0, version, &["check", "-c", "http.toml"]);
-        assert!(
-            !check.wait().success(),
-            "{version} unexpectedly implemented"
-        );
+        if version == "v3" {
+            assert!(!check.wait().success(), "v3 unexpectedly implemented");
+        } else {
+            assert!(check.wait().success(), "{version}: {}", check.logs());
+            assert_eq!(fs::read_to_string(&check.stdout).unwrap(), "ok\n");
+        }
         assert!(!directory.0.join("runtime-logs").exists());
         assert!(!directory.0.join("http.pid").exists());
     }
+}
+
+fn http2_config(text: String) -> String {
+    text.replace("version = \"v1\"", "version = \"v2\"")
+}
+
+#[test]
+fn http2_plaintext_does_not_dispatch_http1_or_upgrade_requests() {
+    let mut runtime = Runtime::start_configured("h2-preface", "root", &["*"], http2_config);
+    for extra in [
+        "Connection: close\r\n",
+        "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n",
+    ] {
+        let mut client = runtime.connect();
+        client.send(&format!("GET / HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n"));
+        // The binary SETTINGS preface may have been sent before the server
+        // discovered the protocol mismatch.
+        let mut bytes = vec![];
+        let result = client.0.take(32_768).read_to_end(&mut bytes);
+        if let Err(error) = result {
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        }
+        assert!(bytes.len() < 32_768);
+        assert!(!bytes.starts_with(b"HTTP/1."), "{bytes:?}");
+    }
+    let mut client = runtime.connect_h2();
+    client.request(1, "GET", "localhost", "/health");
+    assert_eq!(client.body(1), b"ok\n");
+    let logs = runtime.wait_log("|status=200|");
+    assert!(!logs.contains("|uri=/|"), "{logs}");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_zero_initial_window_allows_headers_and_ping_but_stalls_data_until_credit() {
+    let mut runtime = Runtime::start_configured("h2-window", "root", &["*"], http2_config);
+    // SETTINGS_INITIAL_WINDOW_SIZE = 0. The connection window still has room.
+    let mut client = h2_client::H2Client::with_settings(
+        runtime.connect().0.into_inner(),
+        false,
+        &[0, 4, 0, 0, 0, 0],
+    );
+    client.request(1, "GET", "localhost", "/health");
+    // A complete HEADERS block with indexed :status 200, without END_STREAM.
+    assert_eq!(client.expect_frame(1, 4, 1)[0], 0x88);
+    // Use a round trip instead of sleeping to prove the worker did not send DATA.
+    client.frame(6, 0, 0, b"\0ping!\xff\x80");
+    assert_eq!(client.expect_frame(6, 1, 0), b"\0ping!\xff\x80");
+    client.frame(8, 0, 1, &3_u32.to_be_bytes());
+    assert_eq!(client.read_body(1, true), b"ok\n");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_continuations_reassemble_huffman_and_preserve_the_dynamic_table() {
+    let mut runtime =
+        Runtime::start_configured("h2-split", "root", &["www.example.com"], http2_config);
+    let mut client = runtime.connect_h2();
+    // Split inside the indexed Huffman :authority from RFC 7541 C.4.1
+    // and again inside the literal :path. END_STREAM belongs to HEADERS.
+    client.frame(1, 1, 1, b"\x82\x86\x41\x8c\xf1\xe3\xc2");
+    client.frame(9, 0, 1, b"\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff\x04\x07/he");
+    client.frame(9, 4, 1, b"alth");
+    assert_eq!(client.body(1), b"ok\n");
+    // Dynamic index 62 is now the previous :authority.
+    client.frame(1, 5, 3, b"\x82\x86\xbe\x84");
+    assert_eq!(client.body(3), b"root");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_bad_first_frame_interleaving_and_invalid_hpack_send_connection_errors() {
+    let mut runtime = Runtime::start_configured("h2-errors", "root", &["*"], http2_config);
+    let mut client = h2_client::H2Client::preface(runtime.connect().0.into_inner(), false);
+    client.frame(6, 0, 0, b"badfirst"); // PING instead of SETTINGS
+    let mut first = client.read_frame();
+    if first.0 == 4 {
+        assert_eq!((first.1, first.2), (0, 0));
+        first = client.read_frame();
+    }
+    assert_eq!((first.0, first.1, first.2), (7, 0, 0));
+    assert_eq!(first.3[4..8], 1_u32.to_be_bytes()); // PROTOCOL_ERROR
+    drop(client);
+
+    for (split, kind, flags, id, payload, code) in [
+        (true, 6, 0, 0, b"badframe".as_slice(), 1_u32), // interleaved PING
+        (true, 9, 4, 3, b"\x84", 1),                    // wrong CONTINUATION stream
+        (false, 9, 4, 1, b"\x84", 1),                   // unexpected CONTINUATION
+        (false, 1, 5, 1, b"\x80", 9),                   // HPACK index 0: COMPRESSION_ERROR
+        (false, 1, 5, 1, b"\x01\x81\x00", 9),           // invalid Huffman padding
+        (false, 6, 0, 0, b"short", 6),                  // PING: FRAME_SIZE_ERROR
+        (false, 4, 1, 0, &[0; 6], 6),                   // nonempty SETTINGS ACK
+        (false, 4, 0, 0, &[0, 4, 128, 0, 0, 0], 3),     // invalid initial window
+        (false, 8, 0, 0, &[0; 4], 1),                   // connection window increment of zero
+    ] {
+        let mut client = runtime.connect_h2();
+        if split {
+            client.frame(1, 1, 1, b"\x82\x86");
+        }
+        client.frame(kind, flags, id, payload);
+        let goaway = client.expect_frame(7, 0, 0);
+        assert_eq!(
+            goaway[4..8],
+            code.to_be_bytes(),
+            "frame {kind}, stream {id}"
+        );
+    }
+    runtime.stop();
+}
+
+#[test]
+fn http2_header_rate_budget_is_applied_across_a_complete_field_block() {
+    let mut runtime = Runtime::start_configured("h2-quota", "root", &["*"], |text| {
+        http2_config(text).replace("max_connections = 128", "max_hpack_bytes_per_sec = 10")
+    });
+    let mut client = runtime.connect_h2();
+    client.request(1, "GET", "localhost", "/health");
+    let goaway = client.expect_frame(7, 0, 0);
+    assert_eq!(goaway[..4], 0_u32.to_be_bytes());
+    assert_eq!(goaway[4..8], 11_u32.to_be_bytes()); // ENHANCE_YOUR_CALM
+    let mut other = runtime.connect_h2();
+    other.frame(1, 5, 1, b"\x82\x86\x84\x01\x01a");
+    assert_eq!(other.body(1), b"root");
+    drop(other);
+    runtime.stop();
+}
+
+#[test]
+fn http2_invalid_stream_window_increments_reset_only_the_affected_upload() {
+    let mut runtime = Runtime::start_configured("h2-rst", "root", &["*"], http2_config);
+    let mut client = runtime.connect_h2();
+    // Zero is a protocol error. Adding 2^31-1 to a positive window overflows
+    // it and must produce a stream-level FLOW_CONTROL_ERROR.
+    for (id, increment, code) in [(1, 0_u32, 1_u32), (3, 0x7fff_ffff, 3)] {
+        client.request(id, "POST", "localhost", "/submit");
+        client.frame(8, 0, id, &increment.to_be_bytes());
+        assert_eq!(client.expect_frame(3, 0, id), code.to_be_bytes());
+    }
+    client.request(5, "GET", "localhost", "/health");
+    assert_eq!(client.body(5), b"ok\n");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_refused_stream_keeps_hpack_state_and_releases_capacity_after_upload() {
+    let mut runtime = Runtime::start_configured("h2-concurrency", "root", &["*"], |text| {
+        http2_config(text).replace("max_connections = 128", "max_concurrent_streams = 1")
+    });
+    let mut client = h2_client::H2Client::preface(runtime.connect().0.into_inner(), false);
+    let settings = client.exchange_settings(&[]);
+    assert!(settings.chunks_exact(6).any(|s| s == [0, 3, 0, 0, 0, 1]));
+    client.request(1, "POST", "localhost", "/submit");
+    // The refused stream inserts :authority into the dynamic table.
+    client.frame(1, 5, 3, b"\x82\x86\x41\x09localhost\x84");
+    assert_eq!(client.expect_frame(3, 0, 3), 7_u32.to_be_bytes()); // REFUSED_STREAM
+    client.frame(0, 1, 1, b"done");
+    assert_eq!(client.body(1), b"accepted");
+    client.frame(1, 5, 5, b"\x82\x86\xbe\x04\x07/health"); // index 62
+    assert_eq!(client.body(5), b"ok\n");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_continue_and_window_updates_allow_an_upload_larger_than_two_windows() {
+    let mut runtime = Runtime::start_configured("h2-upload", "root", &["*"], |text| {
+        http2_config(text).replace("max_body_bytes = 65536", "max_body_bytes = 131071")
+    });
+    let mut client = runtime.connect_h2();
+    // Literal fields with indexed names content-length (28) and expect (35).
+    client.frame(
+        1,
+        4,
+        1,
+        b"\x83\x86\x01\x09localhost\x04\x07/submit\x0f\x0d\x06131071\x0f\x14\x0c100-continue",
+    );
+    assert_eq!(client.expect_frame(1, 4, 1), b"\x08\x03100");
+
+    // Send only within both advertised windows, stopping until the worker
+    // returns credit at the connection (0) and stream (1) levels.
+    let mut windows = [65_535_usize; 2];
+    let mut remaining = 131_071;
+    let chunk = [b'x'; 16_384];
+    while remaining > 0 {
+        let n = remaining.min(chunk.len()).min(windows[0]).min(windows[1]);
+        if n == 0 {
+            let (kind, flags, id, bytes) = client.read_frame();
+            assert_eq!((kind, flags, bytes.len()), (8, 0, 4));
+            assert!(id <= 1);
+            let credit = u32::from_be_bytes(bytes.try_into().unwrap()) & 0x7fff_ffff;
+            assert!(credit > 0);
+            windows[id as usize] += credit as usize;
+            assert!(windows[id as usize] <= 65_535);
+            continue;
+        }
+        remaining -= n;
+        client.frame(0, u8::from(remaining == 0), 1, &chunk[..n]);
+        windows[0] -= n;
+        windows[1] -= n;
+    }
+    assert_eq!(client.body(1), b"accepted");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_rejects_bad_pseudo_fields_and_trailers_without_losing_later_streams() {
+    let mut runtime = Runtime::start_configured("h2-trailers", "root", &["*"], http2_config);
+    let mut client = runtime.connect_h2();
+    // Two :method fields in the initial block, then :path in a trailer.
+    client.frame(1, 5, 1, b"\x82\x83\x86\x01\x09localhost\x84");
+    assert_eq!(client.expect_frame(3, 0, 1), 1_u32.to_be_bytes());
+    client.request(3, "POST", "localhost", "/submit");
+    client.frame(1, 5, 3, b"\x84");
+    assert_eq!(client.expect_frame(3, 0, 3), 1_u32.to_be_bytes());
+
+    client.request(5, "POST", "localhost", "/submit");
+    client.frame(1, 5, 5, b"\x0f\x0d\x010"); // forbidden content-length trailer
+    assert_eq!(client.expect_frame(1, 5, 5)[0], 0x8c); // indexed :status 400
+    client.request(7, "POST", "localhost", "/submit");
+    client.frame(0, 0, 7, b"body");
+    client.frame(1, 5, 7, b"\x00\x08x-digest\x02ok");
+    assert_eq!(client.body(7), b"accepted");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_prior_knowledge_multiplexes_requests_and_enforces_limits_per_stream() {
+    let mut runtime = Runtime::start_configured("h2", "root", &["site.test"], |text| {
+        http2_config(text).replace("max_body_bytes = 65536", "max_body_bytes = 4")
+    });
+    let mut client = runtime.connect_h2();
+    // An unfinished upload must not prevent a later stream from completing.
+    client.request(1, "POST", "site.test", "/submit");
+    client.frame(0, 0, 1, b"ab");
+    client.request(3, "GET", "site.test", "/health?secret=hidden");
+    assert_eq!(client.body(3), b"ok\n");
+    client.frame(0, 1, 1, b"cd");
+    assert_eq!(client.body(1), b"accepted");
+    runtime.wait_log("|uri=/submit|url=http://site.test/submit|method=POST|status=202|");
+    let logs = runtime.wait_log("|uri=/health|url=http://site.test/health|method=GET|status=200|");
+    assert!(!logs.contains("secret=hidden"), "{logs}");
+
+    client.request(5, "GET", "blocked.test", "/health");
+    assert_ne!(client.body(5), b"ok\n");
+    runtime.wait_log("|status=403|");
+    client.request(7, "POST", "site.test", "/submit");
+    client.frame(0, 1, 7, b"12345");
+    assert_ne!(client.body(7), b"accepted");
+    runtime.wait_log("|status=413|");
+
+    // Neither rejection closes the connection or contaminates later streams.
+    client.request(9, "HEAD", "site.test", "/");
+    assert!(client.body(9).is_empty());
+    client.request(11, "GET", "site.test", "/");
+    assert_eq!(client.body(11), b"root");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_request_limit_sends_goaway_and_finishes_the_last_upload() {
+    let mut runtime = Runtime::start_configured("h2-goaway", "root", &["*"], |text| {
+        http2_config(text).replace(
+            "access_log = true",
+            "access_log = true\nkeep_alive_max_requests = 2",
+        )
+    });
+    let mut transport = runtime.connect();
+    {
+        let mut client = h2_client::H2Client::new(transport.0.get_mut(), false);
+        client.request(1, "GET", "localhost", "/health");
+        assert_eq!(client.body(1), b"ok\n");
+        client.request(3, "POST", "localhost", "/submit");
+
+        // Allow one round trip between announcing shutdown and sending
+        // the definitive last stream ID. Keep the last request open for both.
+        for last in [0x7fff_ffff_u32, 3] {
+            let payload = client.expect_frame(7, 0, 0);
+            assert_eq!(payload[..4], last.to_be_bytes());
+            assert_eq!(payload[4..8], [0; 4]); // NO_ERROR
+            if last != 3 {
+                let ping = client.expect_frame(6, 0, 0);
+                assert_eq!(ping.len(), 8);
+                client.frame(6, 1, 0, &ping);
+            }
+        }
+        client.frame(0, 1, 3, b"done");
+        assert_eq!(client.body(3), b"accepted");
+    }
+    transport.assert_closed();
+    runtime.stop();
+}
+
+#[test]
+fn http2_upload_timeout_and_client_reset_are_isolated_to_their_streams() {
+    let mut runtime = Runtime::start_configured("h2-timeout", "root", &["*"], |text| {
+        http2_config(text).replace(
+            "idle_timeout_ms = 15000",
+            "idle_timeout_ms = 15000\nbody_timeout_ms = 750\nmin_read_bytes_per_sec = 0",
+        )
+    });
+    let mut client = runtime.connect_h2();
+    client.request(1, "POST", "localhost", "/submit");
+    client.frame(0, 0, 1, b"partial");
+    // No further socket activity to wake the worker before the body deadline.
+    assert_ne!(client.body(1), b"accepted");
+    runtime.wait_log("|uri=/submit|url=http://localhost/submit|method=POST|status=408|");
+
+    // The GET proves both new uploads have reached the worker before reset.
+    client.request(3, "POST", "localhost", "/submit");
+    client.request(5, "POST", "localhost", "/submit");
+    client.request(7, "GET", "localhost", "/health");
+    assert_eq!(client.body(7), b"ok\n");
+    client.frame(3, 0, 3, &8_u32.to_be_bytes()); // RST_STREAM(CANCEL)
+    client.frame(0, 1, 5, b"done");
+    assert_eq!(client.body(5), b"accepted");
+    client.request(9, "GET", "localhost", "/");
+    assert_eq!(client.body(9), b"root");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_trusted_proxy_quota_is_held_only_for_the_inflight_stream() {
+    let mut runtime = Runtime::start_configured("h2-limit", "root", &["*"], |text| {
+        http2_config(text).replace(
+            "max_connections = 128",
+            "max_connections_per_ip = 1\ntrusted_proxies = [\"127.0.0.1\"]",
+        )
+    });
+    // Without X-Forwarded-For both streams are charged to the proxy itself.
+    let mut client = runtime.connect_h2();
+    client.request(1, "POST", "localhost", "/submit");
+    client.request(3, "GET", "localhost", "/health");
+    assert_ne!(client.body(3), b"ok\n");
+    runtime.wait_log("|status=503|");
+    client.frame(0, 1, 1, b"done");
+    assert_eq!(client.body(1), b"accepted");
+    client.request(5, "GET", "localhost", "/health");
+    assert_eq!(client.body(5), b"ok\n");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_reset_returns_the_proxy_slot_before_admitting_the_next_stream() {
+    let mut runtime = Runtime::start_configured("h2-reset", "root", &["*"], |text| {
+        http2_config(text).replace(
+            "max_connections = 128",
+            "max_connections_per_ip = 1\ntrusted_proxies = ['127.0.0.1']",
+        )
+    });
+    let mut wire = runtime.connect().0.into_inner();
+    let mut client = h2_client::H2Client::new(wire.try_clone().unwrap(), false);
+    client.request(1, "POST", "localhost", "/submit");
+    client.request(3, "GET", "localhost", "/health");
+    assert!(client.body(3).is_empty());
+    runtime.wait_log("|status=503|");
+    // A single write carries RST_STREAM(CANCEL) and the next HEADERS.
+    let mut batch = b"\0\0\x04\x03\0\0\0\0\x01\0\0\0\x08".to_vec();
+    let block = b"\x82\x86\x01\x09localhost\x04\x07/health";
+    batch.extend_from_slice(&[0, 0, block.len() as u8, 1, 5, 0, 0, 0, 5]);
+    batch.extend_from_slice(block);
+    wire.write_all(&batch).unwrap();
+    assert_eq!(client.body(5), b"ok\n");
+    drop((client, wire));
+    runtime.stop();
+}
+
+#[test]
+fn http2_proxy_frames_an_upload_for_an_http1_origin_and_keeps_other_streams_live() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let mut runtime = Runtime::start_configured("h2-proxy", "root", &["edge.test"], |text| {
+        http2_config(text)
+            + &format!(
+                "\n[[modules.http.routes]]\npath = \"/api\"\nmethod = \"POST\"\nproxy_pass = \"{}\"\n",
+                origin.local_addr().unwrap()
+            )
+    });
+    let mut client = runtime.connect_h2();
+    client.request(1, "POST", "edge.test", "/api?q=one");
+    client.frame(0, 1, 1, b"upload");
+    let (mut upstream, headers) = upstream_request(&origin, "POST /api?q=one");
+    assert_eq!(headers["x-forwarded-host"], "edge.test");
+    assert_eq!(headers["transfer-encoding"], "chunked");
+    assert!(!headers.contains_key("content-length"));
+    let mut body = vec![];
+    while upstream.read_chunk(&mut body, 1024) > 0 {}
+    assert_eq!(body, b"upload");
+    // Split the origin head and wait for separate body reads. The relay
+    // must rearm the origin after each incomplete read.
+    upstream.send("HTTP/1.1 201 Created\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n");
+    client.request(3, "GET", "edge.test", "/health");
+    assert_eq!(client.body(3), b"ok\n");
+    upstream.send("\r\n");
+    assert!(!client.expect_frame(1, 4, 1).is_empty());
+    upstream.send("1\r\no\r\n");
+    assert_eq!(client.expect_frame(0, 0, 1), b"o");
+    upstream.send("5\r\nrigin\r\n0\r\n\r\n");
+    drop(upstream);
+    assert_eq!(client.read_body(1, true), b"rigin");
+    runtime.wait_log("|uri=/api|url=http://edge.test/api|method=POST|status=201|");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_proxy_completes_fixed_uploads_only_after_valid_trailers() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let mut runtime = Runtime::start_configured("h2-fixed", "root", &["edge.test"], |text| {
+        http2_config(text)
+            + &format!(
+                "\n[[modules.http.routes]]\npath = '/api'\nmethod = 'POST'\nproxy_pass = '{}'\n",
+                origin.local_addr().unwrap()
+            )
+    });
+    let mut client = runtime.connect_h2();
+    for id in [1, 3, 5] {
+        // POST with Content-Length: 3, leaving the upload open for trailers.
+        client.frame(
+            1,
+            4,
+            id,
+            b"\x83\x86\x01\x09edge.test\x04\x04/api\x0f\x0d\x013",
+        );
+        client.frame(0, 0, id, b"abc");
+        let (mut peer, headers) = upstream_request(&origin, "POST /api");
+        assert_eq!(headers["content-length"], "3");
+        assert!(!headers.contains_key("transfer-encoding"));
+        let mut prefix = [0; 2];
+        peer.0.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"ab");
+        match id {
+            1 => {
+                client.frame(1, 5, id, b"\x00\x08x-digest\x02ok");
+                let mut last = [0];
+                peer.0.read_exact(&mut last).unwrap();
+                assert_eq!(&last, b"c");
+                peer.send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
+                assert_eq!(client.body(id), b"ok");
+            }
+            3 => {
+                // A forbidden trailer cancels the relay before completion.
+                client.frame(1, 5, id, b"\x0f\x0d\x013");
+                assert!(client.body(id).is_empty());
+                runtime.wait_log("|method=POST|status=400|");
+            }
+            _ => {
+                // An early origin rejection must not wait for END_STREAM.
+                peer.send("HTTP/1.1 413 Too Large\r\nContent-Length: 6\r\n\r\ndenied");
+                assert_eq!(client.body(id), b"denied");
+            }
+        }
+        peer.assert_closed();
+    }
+    client.request(7, "GET", "edge.test", "/health");
+    assert_eq!(client.body(7), b"ok\n");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_proxy_idle_timeout_returns_504_without_losing_the_connection() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let mut runtime = Runtime::start_configured("h2-idle", "root", &["*"], |text| {
+        http2_config(text).replace("idle_timeout_ms = 15000", "idle_timeout_ms = 400")
+            + &format!(
+                "\n[[modules.http.routes]]\npath = '/slow'\nproxy_pass = '{}'\n",
+                origin.local_addr().unwrap()
+            )
+    });
+    let mut client = runtime.connect_h2();
+    client.request(1, "GET", "localhost", "/slow");
+    let (mut upstream, _) = upstream_request(&origin, "GET /slow");
+    assert!(client.body(1).is_empty());
+    client.request(3, "GET", "localhost", "/health");
+    assert_eq!(client.body(3), b"ok\n");
+    upstream.assert_closed();
+    runtime.wait_log("|uri=/slow|url=http://localhost/slow|method=GET|status=504|");
+    drop(client);
+    runtime.stop();
+}
+
+#[test]
+fn http2_streams_static_files_beyond_the_initial_flow_control_window() {
+    let directory = TempDirectory::new("h2-files");
+    let site = directory.0.join("site");
+    fs::create_dir(&site).unwrap();
+    let data: Vec<_> = (0..192 * 1024 + 23).map(|i| (i % 251) as u8).collect();
+    fs::write(site.join("data.bin"), &data).unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["*"], |text| {
+        http2_config(text)
+            + "\n[[modules.http.routes]]\npath = \"/data.bin\"\nstatic_root = \"site\"\n"
+    });
+    let mut client = runtime.connect_h2();
+    client.request(1, "GET", "localhost", "/data.bin");
+    assert_eq!(client.body(1), data);
+    drop(client);
+    runtime.stop();
 }
 
 #[test]
@@ -2350,7 +2859,7 @@ fn invalid_http_reload_keeps_the_old_generation_and_does_not_open_candidate_logs
     old.send("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     assert_eq!(old.response(false).body, b"still-active");
     let invalid = configuration(runtime.address, "not-promoted", &["*"])
-        .replace("version = \"v1\"", "version = \"v2\"")
+        .replace("version = \"v1\"", "version = \"v3\"")
         .replace("runtime-logs", "candidate-must-not-exist/nested");
     runtime.write_config(&invalid);
     runtime.master.signal(libc::SIGHUP);

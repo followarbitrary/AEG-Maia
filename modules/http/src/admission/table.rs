@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{Ordering, fence};
 
 // Header: initialized byte, free lists, retained bytes, rejection counters.
-const HEADER: usize = 44;
+const HEADER: usize = 48;
 const FREE: usize = 4;
 const FREE_IP: usize = 8;
 const ACTIVE: usize = 12;
@@ -16,10 +16,13 @@ const WARNED: usize = 32;
 // Only scan the prefix used by actual owners during normal exit processing.
 // At most one list per worker has ever been live at once, even at a large cap.
 const OWNER_END: usize = 40;
+const STREAMS: usize = 44;
 
-// Connection: committed byte, owner offset, charge, IP or free link,
-// and the two links in its worker's list.
+// Lease: committed byte, kind, owner offset, charge, IP or free link,
+// and the two links in its worker's list. The kind survives updates and
+// determines which count to repair if the owner dies holding the lock.
 const CONNECTION: usize = 28;
+const IS_STREAM: usize = 1;
 const OWNER: usize = 4;
 const CHARGE: usize = 8;
 const IP: usize = 16;
@@ -28,7 +31,7 @@ const FOLLOWING: usize = 24;
 
 // Worker slots span multiple generations and need not be dense. Reserve
 // one list head per possible lease holder. Even across arbitrary reloads,
-// the number of nonempty lists cannot exceed the physical connection capacity.
+// the number of nonempty lists cannot exceed the physical lease capacity.
 const WORKER: usize = 16;
 const HEAD: usize = 0;
 const SLOT: usize = 4;
@@ -136,6 +139,7 @@ impl<'a> Table<'a> {
         }
         let mut used = 0;
         let mut active = 0;
+        let mut streams = 0;
         for id in (1..=self.capacity).rev() {
             let entry = self.connection(id);
             if self.bytes[entry] == 0 {
@@ -144,7 +148,11 @@ impl<'a> Table<'a> {
                 continue;
             }
             self.link(id, self.index(entry + OWNER));
-            active += 1;
+            if self.bytes[entry + IS_STREAM] != 0 {
+                streams += 1;
+            } else {
+                active += 1;
+            }
             used += self.read(entry + CHARGE);
             let ip = self.index(entry + IP);
             if ip != 0 {
@@ -154,6 +162,7 @@ impl<'a> Table<'a> {
         }
         self.write(USED, used);
         self.set_index(ACTIVE, active);
+        self.set_index(STREAMS, streams);
         for id in (1..=self.capacity).rev() {
             let node = self.address(id);
             let head = if self.index(node + COUNT) == 0 {
@@ -222,8 +231,8 @@ impl<'a> Table<'a> {
         }
     }
 
-    // There is at most one IP per connection. A new distinct IP always
-    // fits when an unassigned connection is admitted, even at full capacity.
+    // At most one IP per lease. A new distinct IP always fits when an
+    // unassigned lease is admitted, even at full capacity.
     fn reserve_ip(&mut self, ip: IpAddr, limit: usize) -> Option<usize> {
         // Record even unlimited clients: the next reload can tighten their limit
         // while these connections or proxy requests are still in flight.
@@ -291,16 +300,37 @@ impl<'a> Table<'a> {
             Some(ip) => self.reserve_ip(ip, limit)?,
             None => 0, // Trusted proxy: the client is identified at request head.
         };
+        self.allocate(id, owner, ip, false);
+        Some(id)
+    }
+
+    pub(super) fn stream(&mut self, parent: usize, limit: usize) -> Option<usize> {
+        let id = self.index(FREE);
+        if id == 0 || self.index(STREAMS) >= limit || !(1..=self.capacity).contains(&parent) {
+            return None;
+        }
+        let tcp = self.connection(parent);
+        if self.bytes[tcp] == 0 || self.bytes[tcp + IS_STREAM] != 0 {
+            return None;
+        }
+        // A child belongs to the same worker incarnation. It has its own
+        // charge and, for trusted proxies, its own client address.
+        self.allocate(id, self.index(tcp + OWNER), 0, true);
+        Some(id)
+    }
+
+    fn allocate(&mut self, id: usize, owner: usize, ip: usize, stream: bool) {
         let entry = self.connection(id);
         self.begin(entry);
         self.set_index(FREE, self.index(entry + IP));
-        self.set_index(ACTIVE, self.index(ACTIVE) + 1);
+        self.bytes[entry + IS_STREAM] = u8::from(stream);
+        let counter = if stream { STREAMS } else { ACTIVE };
+        self.set_index(counter, self.index(counter) + 1);
         self.set_index(entry + OWNER, owner);
         self.link(id, owner);
         self.write(entry + CHARGE, 0);
         self.set_index(entry + IP, ip);
         self.publish(entry);
-        Some(id)
     }
 
     pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
@@ -321,7 +351,12 @@ impl<'a> Table<'a> {
         self.release_ip(entry);
         if close {
             self.unlink(entry);
-            self.set_index(ACTIVE, self.index(ACTIVE) - 1);
+            let counter = if self.bytes[entry + IS_STREAM] != 0 {
+                STREAMS
+            } else {
+                ACTIVE
+            };
+            self.set_index(counter, self.index(counter) - 1);
             self.write(USED, self.read(USED) - self.read(entry + CHARGE));
             self.set_index(entry + IP, self.index(FREE));
             self.set_index(FREE, id);
@@ -395,6 +430,67 @@ impl<'a> Table<'a> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn rebuild_and_reap_preserve_separate_tcp_and_stream_limits() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(5)];
+        let mut table = Table::open(&mut storage, 5, &hash, false);
+        let mut proxy = Owner {
+            slot: 10,
+            incarnation: 15,
+            offset: 0,
+        };
+        let mut direct = Owner {
+            slot: 11,
+            incarnation: 16,
+            offset: 0,
+        };
+        let ip = "192.0.2.80".parse().unwrap();
+        let first = table.acquire(&mut proxy, None, 0, 2).unwrap();
+        let a = table.stream(first, 3).unwrap();
+        let b = table.stream(first, 3).unwrap();
+        assert!(table.stream(a, 3).is_none());
+        // A successor that reserves more TCP slots sees the old stream usage.
+        assert!(table.stream(first, 2).is_none());
+        assert!(table.admit_head(a, ip, 2));
+        let second = table.acquire(&mut direct, Some(ip), 2, 2).unwrap();
+        assert!(!table.admit_head(b, ip, 2));
+        assert!(table.acquire(&mut direct, Some(ip), 0, 2).is_none());
+        let survivor = table.stream(second, 3).unwrap();
+        assert!(table.stream(second, 3).is_none());
+        assert!(table.retain(first, 1024, 100));
+        assert!(table.retain(a, 1024, 500));
+        assert!(table.retain(b, 1024, 200));
+        assert!(table.retain(survivor, 1024, 224));
+        assert_eq!(table.available(second, 1024), 0);
+        // An interrupted stream mutation cannot turn a stream slot into TCP.
+        table.begin(table.connection(b));
+        let mut table = Table::open(&mut storage, 5, &hash, true);
+        assert_eq!(table.available(second, 1024), 200);
+        assert!(table.acquire(&mut direct, Some(ip), 0, 2).is_none());
+        let recycled = table.stream(first, 3).unwrap();
+        assert!(!table.admit_head(recycled, ip, 2));
+        table.release(recycled, true);
+        assert!(table.acquire(&mut direct, Some(ip), 0, 2).is_none());
+        assert!(table.reap(&BTreeMap::from([(10, 15)])));
+        assert_eq!(table.available(second, 1024), 800);
+        let mut replacement = Owner {
+            slot: 10,
+            incarnation: 17,
+            offset: 0,
+        };
+        let fresh = table.acquire(&mut replacement, Some(ip), 2, 2).unwrap();
+        let fresh_stream = table.stream(fresh, 3).unwrap();
+        assert!(!table.admit_head(fresh_stream, ip, 2));
+        assert!(table.reap(&BTreeMap::from([(10, 15)])));
+        assert!(table.stream(second, 3).is_some());
+        assert!(table.stream(second, 3).is_none());
+        assert!(table.acquire(&mut direct, Some(ip), 0, 2).is_none());
+        table.release(fresh, true);
+        assert!(table.stream(second, 3).is_none());
+        assert!(table.acquire(&mut replacement, Some(ip), 2, 2).is_some());
+    }
 
     #[test]
     fn interrupted_reuse_of_an_empty_owner_list_cannot_reclaim_a_live_slot() {

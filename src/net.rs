@@ -119,6 +119,7 @@ pub(super) struct ConnectionState {
     registration: Option<reactor::Registration>,
     waker: Option<Arc<Waker>>,
     plain_interest: (bool, bool),
+    plain_once: bool,
     callback: Option<HandshakeCallback>,
     outcome: Option<Result<TlsHandshakeInfo, TlsFailure>>,
     failure: Option<TlsFailure>,
@@ -168,6 +169,10 @@ impl ConnectionState {
     fn advance(&mut self, ready: bool, notifications: &mut Notifications) {
         if self.cancelled {
             return;
+        }
+        // The reactor reconciles interests before delivering notifications.
+        if ready && self.plain_once {
+            self.plain_interest = (false, false);
         }
         let mut notify = ready;
         if self.failure.is_none() {
@@ -245,6 +250,7 @@ impl Connection {
                 registration: None,
                 waker: None,
                 plain_interest: (false, false),
+                plain_once: false,
                 callback: None,
                 outcome: None,
                 failure: None,
@@ -275,6 +281,7 @@ impl Connection {
         let mut state = self.lock();
         let previous = state.waker.replace(Arc::new(waker));
         state.plain_interest = (true, false);
+        state.plain_once = false;
         state.changed();
         drop(state);
         drop(previous);
@@ -284,10 +291,24 @@ impl Connection {
     /// on a write, since a socket with send space is continuously writable.
     /// TLS ciphertext interests remain under reactor control.
     pub fn set_interest(&mut self, readable: bool, writable: bool) {
+        self.set_plain_interest(readable, writable, false);
+    }
+
+    /// Disarm the plaintext socket on the first readiness notification.
+    /// Use when a consumer may be paused by another socket's backpressure.
+    /// Rearm after retrying I/O. TLS keeps its engine-driven interests.
+    pub fn set_interest_once(&mut self, readable: bool, writable: bool) {
+        self.set_plain_interest(readable, writable, true);
+    }
+
+    fn set_plain_interest(&mut self, readable: bool, writable: bool, once: bool) {
         let mut state = self.lock();
+        if !matches!(state.transport, Some(Transport::Plain(_))) {
+            return;
+        }
+        state.plain_once = once;
         let interest = (readable, writable);
-        if state.plain_interest != interest && matches!(state.transport, Some(Transport::Plain(_)))
-        {
+        if state.plain_interest != interest {
             state.plain_interest = interest;
             state.changed();
         }

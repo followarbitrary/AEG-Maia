@@ -16,16 +16,24 @@ const NAME: &str = "http::admission";
 const BYTES_PER_SLOT: usize = 128;
 
 pub(crate) fn capacity(bytes: usize) -> usize {
-    (bytes / BYTES_PER_SLOT).min(65536)
+    (bytes / BYTES_PER_SLOT).min(131_072)
 }
 
 pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, String> {
     let capacity = capacity(bytes);
-    if !config.listen.is_empty() && config.max_connections > capacity {
+    // The layout survives reloads, including v1 <-> v2 switches. Keep
+    // enough spare records to fill one connection at the advertised limit.
+    let streams = if config.version == "v2" {
+        config.max_concurrent_streams as usize
+    } else {
+        0
+    };
+    let required = config.max_connections + streams;
+    if !config.listen.is_empty() && required > capacity {
         return Err(format!(
-            "HTTP max_connections = {} exceeds shared capacity {capacity}, set memory.region_bytes to at least {}",
+            "HTTP max_connections = {} plus {streams} stream records exceeds shared capacity {capacity}, set memory.region_bytes to at least {}",
             config.max_connections,
-            config.max_connections * BYTES_PER_SLOT
+            required * BYTES_PER_SLOT
         ));
     }
     Ok(RegionSpec {
@@ -42,7 +50,7 @@ enum Storage {
 }
 
 // Contention can delay a refund but must never increase available credit.
-// Coalesce to one pending refund per still charged connection.
+// Coalesce to one pending refund per still charged lease.
 #[derive(Default)]
 struct Refund {
     close: bool,
@@ -55,6 +63,7 @@ pub(super) struct Shared {
     hash: RandomState,
     owner: Owner,
     capacity: usize,
+    stream_limit: usize,
     budget: usize,
     clock: (Instant, u64),
     reaped: Arc<BTreeMap<usize, u64>>,
@@ -81,7 +90,7 @@ impl Shared {
         let mut shared = Self::open(
             Storage::Mapping(memory),
             capacity,
-            config.max_buffer_bytes,
+            config,
             hash,
             slot,
             incarnation,
@@ -98,7 +107,7 @@ impl Shared {
     fn open(
         storage: Storage,
         capacity: usize,
-        budget: usize,
+        config: &HttpConfig,
         hash: RandomState,
         slot: usize,
         incarnation: u64,
@@ -112,7 +121,8 @@ impl Shared {
                 offset: 0,
             },
             capacity,
-            budget,
+            stream_limit: capacity.saturating_sub(config.max_connections),
+            budget: config.max_buffer_bytes,
             clock: crate::clock::origin(),
             reaped: Arc::default(),
             refunds: BTreeMap::new(),
@@ -122,11 +132,15 @@ impl Shared {
 
     #[cfg(test)]
     pub(super) fn fixture(budget: usize) -> Self {
-        let capacity = HttpConfig::default().max_connections;
+        let config = HttpConfig {
+            max_buffer_bytes: budget,
+            ..Default::default()
+        };
+        let capacity = config.max_connections + 1024;
         Self::open(
             Storage::Fixture(vec![0; table::size(capacity)]),
             capacity,
-            budget,
+            &config,
             RandomState::new(),
             0,
             1,
@@ -143,6 +157,11 @@ impl Shared {
         let result = self.access(|table| table.acquire(&mut owner, ip, limit, max_connections))?;
         self.owner = owner;
         result
+    }
+
+    pub(super) fn stream(&mut self, parent: usize) -> Option<usize> {
+        let limit = self.stream_limit;
+        self.access(|table| table.stream(parent, limit))?
     }
 
     // A short bounded retry absorbs overlapping counter updates. If the
@@ -261,14 +280,48 @@ impl Shared {
     }
 }
 
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn http2_reserves_tcp_slots_and_keeps_the_layout_stable_across_reload() {
+        let mut c = HttpConfig {
+            listen: vec!["127.0.0.1:1234".into()],
+            ..Default::default()
+        };
+        let budget = 1 << 20;
+        let layout = region(&c, budget).unwrap();
+        assert_eq!(layout.bytes, 48 + 72 * 8192);
+        c.version = "v2".into();
+        c.max_connections = 8192 - c.max_concurrent_streams as usize;
+        assert_eq!(region(&c, budget).unwrap(), layout);
+        c.max_connections += 1;
+        assert!(
+            region(&c, budget)
+                .unwrap_err()
+                .contains("memory.region_bytes")
+        );
+        c.listen.clear();
+        assert_eq!(region(&c, budget).unwrap(), layout);
+        c.listen.push("127.0.0.1:1234".into());
+        c.max_connections = 65536;
+        c.max_concurrent_streams = 1024;
+        assert!(region(&c, (65536 + 1024) * BYTES_PER_SLOT).is_ok());
+        assert_eq!(capacity(usize::MAX), 131072);
+    }
+}
+
 #[cfg(all(test, target_os = "linux", target_has_atomic = "64"))]
 mod tests {
     use super::*;
     use crate::admission::Admission;
     use std::time::Duration;
 
-    fn workers() -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
+    fn workers(version: &str) -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
         let config = HttpConfig {
+            version: version.into(),
+            max_concurrent_streams: 2,
             listen: vec!["127.0.0.1:8080".into()],
             max_connections: 4,
             max_connections_per_ip: 1,
@@ -276,7 +329,8 @@ mod tests {
             trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
             ..Default::default()
         };
-        let mut spec = region(&config, 4 * BYTES_PER_SLOT).unwrap();
+        let slots = if version == "v2" { 6 } else { 4 };
+        let mut spec = region(&config, slots * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
         let hash = RandomState::new();
@@ -284,7 +338,7 @@ mod tests {
             Admission::shared(
                 memory.clone(),
                 &config,
-                4,
+                slots,
                 hash.clone(),
                 slot,
                 slot as u64 + 1,
@@ -366,8 +420,38 @@ mod tests {
     }
 
     #[test]
+    fn contended_stream_refunds_return_ip_and_bytes_but_not_tcp_slots() {
+        let (memory, config, first, second) = workers("v2");
+        let peer = "10.0.0.1:8080".parse().unwrap();
+        let tcp_a = first.acquire(peer, &config).unwrap();
+        let tcp_b = second.acquire(peer, &config).unwrap();
+        let mut a = tcp_a.for_stream().unwrap();
+        let mut b = tcp_b.for_stream().unwrap();
+        assert!(tcp_a.for_stream().is_none());
+        let _third = first.acquire(peer, &config).unwrap();
+        let _fourth = second.acquire(peer, &config).unwrap();
+        let headers = [crate::Header {
+            name: "X-Forwarded-For".into(),
+            value: "192.0.2.8".into(),
+        }];
+        a.admit_head(&config, &headers).unwrap();
+        assert_eq!(b.admit_head(&config, &headers), Err(503));
+        assert!(a.retain(768));
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        drop(a);
+        drop(guard);
+        assert_eq!(b.admit_head(&config, &headers), Err(503));
+        assert_eq!(b.buffer_limit(), 256);
+        first.flush(Arc::default()).unwrap();
+        b.admit_head(&config, &headers).unwrap();
+        assert_eq!(b.buffer_limit(), 1024);
+        assert!(second.acquire(peer, &config).is_none());
+        assert!(tcp_b.for_stream().is_some());
+    }
+
+    #[test]
     fn shared_warnings_and_direct_and_proxied_ip_charges_span_workers() {
-        let (_memory, config, mut first, mut second) = workers();
+        let (_memory, config, mut first, mut second) = workers("v1");
         let now = Instant::now();
         assert_eq!(first.rejection_warning(now), Some(1));
         assert_eq!(
@@ -397,7 +481,7 @@ mod tests {
 
     #[test]
     fn contended_shrinks_and_drops_return_credit_without_closing_a_survivor() {
-        let (memory, config, first, second) = workers();
+        let (memory, config, first, second) = workers("v1");
         let peer = "192.0.2.1:1".parse().unwrap();
         let mut a = first.acquire(peer, &config).unwrap();
         let mut b = first
@@ -419,7 +503,7 @@ mod tests {
 
     #[test]
     fn robust_owner_death_preserves_existing_leases_and_rechecks_stale_hints() {
-        let (memory, config, first, second) = workers();
+        let (memory, config, first, second) = workers("v1");
         let peer = "192.0.2.1:1".parse().unwrap();
         let mut a = first.acquire(peer, &config).unwrap();
         let mut b = second

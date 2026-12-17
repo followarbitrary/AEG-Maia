@@ -8,6 +8,7 @@ use crate::types::{
 };
 
 const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
+pub(super) const MAX_COALESCED_BODY: u64 = 1024;
 
 /// Encode a final response. Caller headers cannot override transport framing.
 /// HEAD preserves the representation's byte length without emitting its body.
@@ -41,53 +42,42 @@ pub fn encode_response_with_framing(
         version,
         head,
         close,
+        None,
     )
 }
 
-/// Emit only the final response head. The connection owns the body reader and
-/// must close after an unknown-length HTTP/1.0 body.
-pub(super) fn encode_stream_head(
-    status: u16,
-    headers: &[Header],
-    length: Option<u64>,
-    version: Version,
-    head: bool,
-    close: bool,
-) -> Result<Vec<u8>, String> {
-    encode(
-        status,
-        headers,
-        Body::Stream { length },
-        version,
-        head,
-        close,
-    )
-}
-
-enum Body<'a> {
+pub(super) enum Body<'a> {
     Buffered { bytes: &'a [u8], chunked: bool },
-    Stream { length: Option<u64> },
+    Stream { length: Option<u64>, complete: bool },
 }
 
-fn encode(
+pub(super) fn encode(
     status: u16,
     headers: &[Header],
     body: Body<'_>,
     version: Version,
     head: bool,
     close: bool,
+    request_id: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     if !(200..=599).contains(&status) {
         return Err("response status must be a final status between 200 and 599".into());
     }
-    let (length, chunked, buffered) = match body {
+    let (length, chunked, buffered, reserve) = match body {
         Body::Buffered { bytes, chunked } => {
             if bytes.len() > MAX_RESPONSE_BODY_BYTES {
                 return Err("response body exceeds 64 KiB".into());
             }
-            (Some(bytes.len() as u64), chunked, Some(bytes))
+            (Some(bytes.len() as u64), chunked, Some(bytes), 0)
         }
-        Body::Stream { length } => (length, length.is_none(), None),
+        Body::Stream { length, complete } => {
+            // Leave room for a single read into the end of the wire buffer.
+            let reserve = match length {
+                Some(n @ 1..=MAX_COALESCED_BODY) if complete => n as usize,
+                _ => 0,
+            };
+            (length, length.is_none(), None, reserve)
+        }
     };
     if status == 205 && length.is_some_and(|len| len != 0) {
         return Err("205 responses must have an empty body".into());
@@ -117,6 +107,9 @@ fn encode(
         content_type |= name.eq_ignore_ascii_case("content-type");
         date |= name.eq_ignore_ascii_case("date");
     }
+    if request_id.is_some_and(|id| id.len() > MAX_HEADER_BYTES || !valid_header_value(id)) {
+        return Err("invalid response header".into());
+    }
     let date = (!date).then(current_http_date);
     let no_body = matches!(status, 204 | 205 | 304);
     let chunked = chunked && version == Version::Http11 && !no_body;
@@ -129,6 +122,7 @@ fn encode(
     }
     .map(|len| len.to_string());
     let generated = [
+        request_id.map(|id| ("X-Request-Id", id)),
         date.as_deref().map(|value| ("Date", value)),
         (!content_type).then_some(("Content-Type", "text/plain; charset=utf-8")),
         chunked.then_some(("Transfer-Encoding", "chunked")),
@@ -161,7 +155,8 @@ fn encode(
         }
         Some(body) => body.len(),
     };
-    let mut output = Vec::with_capacity(header_bytes + body_bytes);
+    let reserve = if head || no_body { 0 } else { reserve };
+    let mut output = Vec::with_capacity(header_bytes + body_bytes + reserve);
     write!(output, "{protocol} {status} {reason}\r\n").expect("write to Vec");
     for Header { name, value } in headers {
         append_header(&mut output, name, value);
@@ -295,6 +290,88 @@ mod tests {
     fn split_wire(output: &[u8]) -> (&[u8], &[u8]) {
         let end = output.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         output.split_at(end)
+    }
+
+    fn encode_stream_head(
+        status: u16,
+        headers: &[Header],
+        length: Option<u64>,
+        version: Version,
+        head: bool,
+        close: bool,
+    ) -> Result<Vec<u8>, String> {
+        encode(
+            status,
+            headers,
+            Body::Stream {
+                length,
+                complete: false,
+            },
+            version,
+            head,
+            close,
+            None,
+        )
+    }
+
+    #[test]
+    fn only_a_complete_short_stream_reserves_space_after_the_head() {
+        for (status, head, complete, length, extra) in [
+            (200, false, true, Some(2), 2),
+            (200, false, true, Some(1024), 1024),
+            (200, false, true, Some(1025), 0),
+            (200, false, false, Some(2), 0),
+            (200, false, true, None, 0),
+            (200, true, true, Some(2), 0),
+            (204, false, true, Some(2), 0),
+            (205, false, true, Some(0), 0),
+            (304, false, true, Some(2), 0),
+        ] {
+            let wire = encode(
+                status,
+                &[],
+                Body::Stream { length, complete },
+                Version::Http11,
+                head,
+                false,
+                Some("transport"),
+            )
+            .unwrap();
+            assert_eq!(wire.capacity(), wire.len() + extra);
+            assert!(wire.ends_with(b"\r\n\r\n"));
+        }
+    }
+
+    #[test]
+    fn borrowed_request_id_shares_the_header_count_and_byte_limits() {
+        let encode_head = |headers: &[Header], id: &str| {
+            encode(
+                200,
+                headers,
+                Body::Stream {
+                    length: Some(2),
+                    complete: true,
+                },
+                Version::Http11,
+                false,
+                false,
+                Some(id),
+            )
+        };
+        assert!(encode_head(&[], "id\r\nX-Forged: 1").is_err());
+        // The encoder also emits Date, Content-Type and Content-Length.
+        let mut fields = vec![header("X", "v"); MAX_HEADERS - 4];
+        assert!(encode_head(&fields, "id").is_ok());
+        fields.push(header("X", "v"));
+        assert!(encode_head(&fields, "id").is_err());
+
+        let fixed = encode_head(&[], "").unwrap().len();
+        let mut id = "x".repeat(MAX_HEADER_BYTES - fixed);
+        let wire = encode_head(&[], &id).unwrap();
+        assert_eq!(wire.len(), MAX_HEADER_BYTES);
+        assert_eq!(wire.capacity(), MAX_HEADER_BYTES + 2);
+        id.push('x');
+        assert!(encode_head(&[], &id).is_err());
     }
 
     #[test]

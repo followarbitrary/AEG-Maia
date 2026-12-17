@@ -58,6 +58,10 @@ fn small_h3_round_trips() {
         let prefix = if i == 0 { "ok 3 200 1 " } else { "ok 3 200 0 " };
         let seconds: f64 = line.strip_prefix(prefix).expect(line).parse().unwrap();
         if i >= 100 {
+            if seconds >= 0.001 {
+                // Match this transfer to the corresponding client qlog stream.
+                println!("slow,H3,{},{:.0}", i + 1, seconds * 1e6);
+            }
             samples.push((seconds * 1e9).round() as u64);
         }
     }

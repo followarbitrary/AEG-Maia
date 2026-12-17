@@ -272,7 +272,7 @@ fn reset_after_early_reply_does_not_cancel_response() {
     assert_eq!(flows.open[&0].tx.output.data.len(), 8);
     assert_eq!(flows.consumed, 12);
     assert!(space.queue.is_empty());
-    flows.retire(&mut space, 0);
+    flows.retire(&mut space, 0, None);
     assert_eq!(flows.consumed, 12);
     assert_eq!(flows.max_bidi, 101);
 }
@@ -368,7 +368,12 @@ impl Session {
     }
 
     fn check_budget(&mut self) {
-        let actual = self.flows.open.values().map(Flow::buffered).sum::<usize>();
+        let pending = self
+            .flows
+            .pending_bidi
+            .as_ref()
+            .map_or(0, |c| c.frame.capacity());
+        let actual = self.flows.open.values().map(Flow::buffered).sum::<usize>() + pending;
         assert_eq!(actual, self.flows.buffered, "incremental stream capacity");
         let total = actual + self.space.buffered();
         assert!(
@@ -378,7 +383,7 @@ impl Session {
         assert_eq!(self.lease.held, self.flows.buffered + self.space.buffered());
         assert_eq!(
             self.flows.buffered,
-            self.flows.open.values().map(Flow::buffered).sum::<usize>()
+            self.flows.open.values().map(Flow::buffered).sum::<usize>() + pending
         );
     }
 
@@ -460,18 +465,142 @@ fn upload_budget_is_independent_of_packet_batching() {
 }
 
 #[test]
-fn initial_reply_gets_at_most_one_frame_of_available_credit() {
-    for (credit, expected) in [(0, 0), (210, 210), (5000, FRAME_BYTES)] {
-        let mut s = Session::new(1 << 20);
-        s.peer.max_data = credit + 1; // control consumes a byte first
-        s.begin(0, DOWNLOAD);
+fn coalescing_waits_for_an_earned_credit_and_batches_it_until_the_first_deadline() {
+    let mut s = Session::new(1 << 20);
+    let deadline = s.start + Duration::from_micros(1300);
+    for id in [0, 4, 8] {
+        let offset = s.begin(id, UPLOAD);
+        s.flows.receive(id, offset, &[], true).unwrap();
         s.tick(0);
-        assert_eq!(s.transfer(0).first_grant, expected);
+        let grant = s.transfer(id).first_grant;
+        assert_eq!(grant > 0, id != 0);
+        assert!(s.space.queue.iter().all(|frame| frame.data[0] != 0x12));
+        s.delivered();
+        s.start += Duration::from_micros(300);
     }
-    let mut s = Session::new(512);
-    s.begin(0, DOWNLOAD);
     s.tick(0);
-    assert!(s.transfer(0).first_grant <= 512 - FRAME_OVERHEAD);
+    assert_eq!(s.flows.max_bidi, 100);
+    assert_eq!(s.next_wake, Some(deadline));
+    assert_eq!(
+        s.flows
+            .open(400, &s.peer, &s.lease, &s.service, s.start, &mut s.space),
+        Err(Close::Transport(4))
+    );
+    // With no further peer input a single cumulative MAX_STREAMS still
+    // goes out. The timer is not postponed by the second and third ACK.
+    s.tick(1);
+    assert_eq!(s.space.queue.len(), 1);
+    let mut data = &s.space.queue[0].data[..];
+    assert_eq!(varint(&mut data), Some(0x12));
+    assert_eq!(varint(&mut data), Some(103));
+    assert!(data.is_empty());
+    assert_eq!(s.flows.max_bidi, 103);
+    s.delivered();
+    s.tick(2);
+    assert!(s.space.queue.is_empty());
+    assert!(s.flows.pending_bidi.is_none());
+    s.begin(400, DOWNLOAD);
+}
+
+#[test]
+fn pending_stream_credit_fits_even_when_another_download_fills_the_budget() {
+    let mut s = Session::new(512);
+    let offset = s.begin(0, UPLOAD);
+    s.flows.receive(0, offset, &[], true).unwrap();
+    s.tick(0);
+    s.delivered();
+
+    // The download can fill the remaining space before the update is due.
+    // Keep its frames unacknowledged across the credit deadline.
+    s.begin(4, DOWNLOAD);
+    s.tick(0);
+    s.tick(0);
+    assert!(s.flows.pending_bidi.is_some());
+    assert!(s.space.queue.iter().any(|f| f.stream == Some(4)));
+    assert_eq!(s.lease.held, 512);
+    s.tick(1);
+    assert_eq!(s.flows.max_bidi, 101);
+    assert!(s.space.queue.iter().any(|f| f.data[0] == 0x12));
+    assert_eq!(s.lease.held, 512);
+    s.delivered();
+    assert_eq!(s.lease.held, 0);
+}
+
+#[test]
+fn scarce_stream_credit_is_replenished_without_waiting_for_a_timer() {
+    let mut s = Session::new(1 << 20);
+    let offset = s.begin(396, UPLOAD);
+    s.flows.receive(396, offset, &[], true).unwrap();
+    s.tick(0);
+    s.delivered();
+    s.tick(0);
+    assert_eq!(s.flows.max_bidi, 101);
+    assert_eq!(s.space.queue.len(), 1);
+    assert_eq!(s.space.queue[0].data[0], 0x12);
+    assert!(s.flows.pending_bidi.is_none());
+}
+
+#[test]
+fn reset_publishes_pending_credit_once_even_when_the_old_timer_fires() {
+    let mut s = Session::new(1 << 20);
+    let offset = s.begin(0, UPLOAD);
+    s.flows.receive(0, offset, &[], true).unwrap();
+    s.tick(0);
+    s.delivered();
+    s.tick(0);
+    assert!(s.flows.pending_bidi.is_some());
+
+    let offset = s.begin(4, UPLOAD);
+    s.flows.cancel(&mut s.space, 4, Some(offset)).unwrap();
+    assert!(s.flows.pending_bidi.is_none());
+    assert_eq!(s.flows.max_bidi, 102);
+    let mut grants = s.space.queue.iter().filter(|f| f.data[0] == 0x12);
+    let mut data = &grants.next().unwrap().data[1..];
+    assert_eq!(varint(&mut data), Some(102));
+    assert!(grants.next().is_none());
+    s.delivered();
+    s.tick(1);
+    assert_eq!(s.flows.max_bidi, 102);
+    assert!(s.space.queue.iter().all(|frame| frame.data[0] != 0x12));
+}
+
+#[test]
+fn draining_cancels_a_deferred_stream_grant() {
+    let mut s = Session::new(1 << 20);
+    let offset = s.begin(0, UPLOAD);
+    s.flows.receive(0, offset, &[], true).unwrap();
+    s.tick(0);
+    s.delivered();
+    s.tick(0);
+    assert!(s.flows.pending_bidi.is_some());
+    s.flows.drain();
+    s.tick(1);
+    assert_eq!(s.flows.max_bidi, 100);
+    assert!(s.flows.pending_bidi.is_none());
+    assert!(s.space.queue.iter().all(|frame| frame.data[0] != 0x12));
+}
+
+#[test]
+fn initial_reply_gets_at_most_one_frame_of_available_credit() {
+    let prepared = |budget| {
+        let mut s = Session::new(budget);
+        let offset = s.begin(0, UPLOAD);
+        s.flows.receive(0, offset, &[], true).unwrap();
+        s.tick(0);
+        s.delivered();
+        s
+    };
+    for (credit, expected) in [(0, 0), (210, 210), (5000, FRAME_BYTES)] {
+        let mut s = prepared(1 << 20);
+        s.peer.max_data = credit + s.flows.tx_total;
+        s.begin(4, DOWNLOAD);
+        s.tick(0);
+        assert_eq!(s.transfer(4).first_grant, expected);
+    }
+    let mut s = prepared(512);
+    s.begin(4, DOWNLOAD);
+    s.tick(0);
+    assert!(s.transfer(4).first_grant <= 512 - FRAME_OVERHEAD);
 }
 
 #[test]

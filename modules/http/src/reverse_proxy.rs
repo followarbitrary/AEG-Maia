@@ -17,8 +17,10 @@ use balance::{
     shared::{self, Access},
 };
 pub use balance::{ProxyBackend, ProxyHealthConfig};
+#[cfg(test)]
+use capacity::Limit;
+use capacity::Permit;
 pub(crate) use capacity::WorkerLimit;
-use capacity::{Limit, Permit};
 use dial::Dial;
 pub(crate) use health::Checks;
 pub use tls::ProxyTlsConfig;
@@ -129,18 +131,18 @@ impl Upstream {
             target,
             tls: tls.map(Arc::new),
             weight,
-            limit: Limit::new(max_in_flight),
+            max_in_flight,
         })
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct Origin {
     key: Arc<PoolKey>,
     target: Target,
     tls: Option<Arc<tls::ClientTls>>,
     weight: u16,
-    limit: Arc<Limit>,
+    max_in_flight: usize,
 }
 
 /// One worker's HTTP/1.1 upstreams. Clones share scheduling and health.
@@ -222,7 +224,7 @@ impl ReverseProxyHandler {
             }),
             target: Target::Fixed(Arc::from([upstream])),
             weight: 1,
-            limit: Limit::new(default_group_limit()),
+            max_in_flight: default_group_limit(),
             tls: None,
         };
         Self {
@@ -445,7 +447,7 @@ impl Handler for ReverseProxyHandler {
 }
 
 struct Relay {
-    origin: Origin,
+    origin: Arc<Origin>,
     selected: Option<Selection>,
     worker_slot: Option<Permit>,
     group_slot: Option<Permit>,
@@ -589,7 +591,9 @@ impl Relay {
         selected.report(false, now);
         // Even one accepted byte (including a queued TLS write) commits the
         // request. Never replay an upload or an operation with side effects.
-        if self.started || now >= self.setup_deadline {
+        // A sole backend has no retry target. Finish now so another request
+        // can acquire its slot without waiting for a redundant scheduling turn.
+        if self.started || now >= self.setup_deadline || group.nodes.len() == 1 {
             return Err(status);
         }
         self.socket = None;
@@ -777,9 +781,14 @@ impl Relay {
                 Err(e) => return Err(gateway_error(e)),
             }
         }
-        // A slow downstream may temporarily prevent the worker from polling
-        // this exchange. Rearm on each wait, including fragmented heads.
-        socket.set_interest_once(true, false);
+        // Once an HTTP/1 upload is complete the worker polls each head
+        // notification. Keep the read watch through fragmented heads and
+        // pool handoff. Other waits can be stalled by downstream pressure.
+        if complete && hint.is_some() {
+            socket.set_interest(true, false);
+        } else {
+            socket.set_interest_once(true, false);
+        }
         if complete {
             self.output = Vec::new();
             Ok(ExchangePoll::Wait(None))
@@ -867,6 +876,89 @@ mod tests {
     }
 
     #[test]
+    fn http1_response_head_stays_readable_but_body_waits_are_one_shot() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Default)]
+        struct Counter(AtomicUsize);
+        impl std::task::Wake for Counter {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let counter = Arc::new(Counter::default());
+        let waker = Waker::from(counter.clone());
+        let mut relay = handler.start(&test_request(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let dispatch = || worker.connector.dispatch_network_events().unwrap();
+        let wait_ready = || {
+            let before = counter.0.load(Ordering::Relaxed);
+            while dispatch() == 0 {
+                assert!(Instant::now() < deadline, "missing upstream notification");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(counter.0.load(Ordering::Relaxed), before + 1);
+        };
+        let mut poll = || relay.poll_http1(&worker, &waker, true, &mut None).unwrap();
+        loop {
+            match poll() {
+                ExchangePoll::Wait(Some(_)) => wait_ready(),
+                ExchangePoll::Wait(None) => break,
+                _ => panic!("expected a TCP connect or response head wait"),
+            }
+        }
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(false).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        peer.set_nodelay(true).unwrap();
+
+        // Before the response head is complete, unread data stays ready.
+        peer.write_all(b"H").unwrap();
+        wait_ready();
+        let before = counter.0.load(Ordering::Relaxed);
+        assert_eq!(dispatch(), 1);
+        assert_eq!(counter.0.load(Ordering::Relaxed), before + 1);
+        assert!(matches!(poll(), ExchangePoll::Wait(None)));
+        assert_eq!(dispatch(), 0);
+        peer.write_all(b"TTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")
+            .unwrap();
+        let mut response = loop {
+            wait_ready();
+            match poll() {
+                ExchangePoll::Ready { response, .. } => break response,
+                ExchangePoll::Wait(None) => assert!(Instant::now() < deadline),
+                _ => panic!("expected a fragmented response head"),
+            }
+        };
+        assert_eq!(response.status, 200);
+
+        // Each WouldBlock rearms one wake. Simulate downstream backpressure
+        // by leaving the newly delivered byte unread across another dispatch.
+        for byte in *b"ok" {
+            let mut out = [0];
+            let error = response.reader.read(&mut out).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            peer.write_all(&[byte]).unwrap();
+            wait_ready();
+            assert_eq!(dispatch(), 0);
+            assert_eq!(response.reader.read(&mut out).unwrap(), 1);
+            assert_eq!(out, [byte]);
+        }
+        assert_eq!(response.reader.read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
     fn plain_poll_reserves_full_chunk_buffer_for_legacy_http1_wrappers() {
         // A decorator forwarding only Exchange::poll cannot negotiate a
         // larger charge when a long chunk extension arrives after the head.
@@ -906,6 +998,65 @@ mod tests {
                 ExchangePoll::Yield => continue,
                 _ => panic!("unexpected relay state"),
             }
+        }
+    }
+
+    #[test]
+    fn failed_single_backend_does_not_hold_the_only_slot_for_a_retry() {
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let mut node = ProxyBackend::new("127.0.0.1:80");
+        node.max_in_flight = 1;
+        let handler =
+            ReverseProxyHandler::from_backends_with_limit(&[node], None, None, 2).unwrap();
+        handler.on_worker_start(&worker).unwrap();
+        let request = test_request();
+        let mut relay = handler.start(&request, false).unwrap();
+        assert!(matches!(relay.on_failure(502), Err(502)));
+        assert!(relay.pending.is_none());
+        drop(relay);
+        assert!(handler.start(&request, false).is_ok());
+        assert_eq!(worker.proxy_overload_rejections(), 0);
+    }
+
+    #[test]
+    fn proxy_concurrency_unmanaged_single_backend_uses_one_slot_for_both_limits() {
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig {
+                proxy_max_in_flight: 2,
+                ..Default::default()
+            },
+        );
+        let other = ReverseProxyHandler::from_authority("localhost:81").unwrap();
+        other.on_worker_start(&worker).unwrap();
+        let request = test_request();
+        for (group_max, node_max) in [(1, 2), (2, 1), (1, 1)] {
+            let mut node = ProxyBackend::new("127.0.0.1:80");
+            node.max_in_flight = node_max;
+            let handler =
+                ReverseProxyHandler::from_backends_with_limit(&[node], None, None, group_max)
+                    .unwrap();
+            handler.on_worker_start(&worker).unwrap();
+            let before = worker.proxy_overload_rejections();
+            let key = &handler.group.nodes[0].key;
+            let references = Arc::strong_count(key);
+            let first = handler.start(&request, false).unwrap();
+            assert!(!first.selected.as_ref().unwrap().managed());
+            // Cloning the immutable origin must not touch each of its Arcs.
+            assert_eq!(Arc::strong_count(key), references);
+            assert!(handler.group.acquire().is_none());
+            assert!(matches!(handler.start(&request, false), Err(503)));
+            let active = other.start(&request, false).unwrap();
+            assert!(matches!(other.start(&request, false), Err(503)));
+            drop(first);
+            let fresh = handler.start(&request, false).unwrap();
+            assert_eq!(worker.proxy_overload_rejections(), before + 2);
+            drop((fresh, active));
         }
     }
 
@@ -951,19 +1102,20 @@ mod tests {
 
     #[test]
     fn proxy_concurrency_keeps_slots_through_error_bodies_and_pool_reuse() {
+        check_error_body_and_reuse(None);
+        check_error_body_and_reuse(Some(&ProxyHealthConfig {
+            fall: 2,
+            ..Default::default()
+        }));
+    }
+
+    fn check_error_body_and_reuse(health: Option<&ProxyHealthConfig>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut node = ProxyBackend::new(listener.local_addr().unwrap().to_string());
         node.max_in_flight = 1;
-        let handler = ReverseProxyHandler::from_backends(
-            &[node],
-            None,
-            Some(&ProxyHealthConfig {
-                fall: 2,
-                ..Default::default()
-            }),
-        )
-        .unwrap();
+        let handler =
+            ReverseProxyHandler::from_backends_with_limit(&[node], None, health, 2).unwrap();
         let worker = ExchangeContext::new(
             aeg_maia::net::Connector::new(),
             aeg_maia::timer::TimerService::new(),
@@ -1017,14 +1169,19 @@ mod tests {
         }
         assert_eq!(&body, b"x");
         drop(response);
-        // A 503 head records exactly one failure. Finishing its body does
-        // not record a success. The second independent failure removes it.
+        // With health enabled a 503 head records exactly one failure.
+        // Finishing its body does not record a success.
         let mut second = send();
         assert!(second.dial.reused);
         assert!(matches!(handler.start(&request, false), Err(503)));
         second.upstream_timeout();
         drop(second);
-        assert!(matches!(handler.start(&request, false), Err(503)));
+        // Only a managed backend goes down after two independent failures.
+        if health.is_some() {
+            assert!(matches!(handler.start(&request, false), Err(503)));
+        } else {
+            assert!(handler.start(&request, false).is_ok());
+        }
         assert_eq!(worker.proxy_overload_rejections(), 2);
     }
 
@@ -1052,9 +1209,9 @@ mod tests {
         other.on_worker_start(&worker).unwrap();
         let request = test_request();
         let mut relay = handler.start(&request, false).unwrap();
-        assert!(handler.group.nodes[0].limit.full());
+        assert!(handler.group.backend_limits[0].full());
         assert!(matches!(relay.on_failure(502), Ok(ExchangePoll::Yield)));
-        assert!(!handler.group.nodes[0].limit.full());
+        assert!(!handler.group.backend_limits[0].full());
         // The worker still has room, but this group's retry owns its only slot.
         assert!(matches!(handler.start(&request, false), Err(503)));
         let active = other.start(&request, false).unwrap();

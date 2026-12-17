@@ -226,7 +226,10 @@ fn chunk_metadata_can_grow_after_the_head_only_with_sufficient_budget() {
 #[ignore = "loopback measurement, run on an idle Linux host with a release server"]
 fn small_proxy_round_trips() {
     const WARMUP: usize = 100;
-    const REQUESTS: usize = 1000;
+    let requests = std::env::var("AEG_MAIA_BENCH_PROXY_REQUESTS")
+        .map(|s| s.parse::<usize>().unwrap())
+        .unwrap_or(1000);
+    assert!((100..=100_000).contains(&requests));
     for (kind, response) in [
         ("H1-fixed", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
         (
@@ -245,20 +248,49 @@ fn small_proxy_round_trips() {
         });
         let mut client = runtime.connect();
         client.0.get_ref().set_nodelay(true).unwrap();
+        // Sample only the main thread of this single worker. No procfs
+        // accesses in the timed loop. Some kernels disable scheduler stats.
+        let master = runtime.master.child.id();
+        let worker = fs::read_to_string(format!("/proc/{master}/task/{master}/children"))
+            .ok()
+            .and_then(|children| children.trim().parse::<u32>().ok());
+        let cpu_ns = || {
+            fs::read_to_string(format!("/proc/{}/schedstat", worker?))
+                .ok()?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        };
+        let minor_faults = || {
+            let pid = worker?;
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/stat"))
+                .ok()?
+                .rsplit_once(") ")?
+                .1
+                .split_whitespace()
+                .nth(7)? // minflt is field 10, following PID and (comm).
+                .parse::<u64>()
+                .ok()
+        };
         thread::scope(|scope| {
             scope.spawn(|| {
                 let mut peer = accept_upstream(&origin);
                 peer.0.get_ref().set_nodelay(true).unwrap();
                 let host = address.to_string();
-                for _ in 0..WARMUP + REQUESTS {
+                for _ in 0..WARMUP + requests {
                     read_upstream_request(&mut peer, "GET /bench", &host);
                     peer.send(response);
                 }
             });
-            let mut latency = Vec::with_capacity(REQUESTS);
+            let mut latency = Vec::with_capacity(requests);
             let mut start = Instant::now();
-            for i in 0..WARMUP + REQUESTS {
+            let mut cpu = None;
+            let mut faults = None;
+            for i in 0..WARMUP + requests {
                 if i == WARMUP {
+                    faults = minor_faults();
+                    cpu = cpu_ns();
                     start = Instant::now();
                 }
                 let now = Instant::now();
@@ -270,7 +302,14 @@ fn small_proxy_round_trips() {
                     latency.push(now.elapsed().as_nanos());
                 }
             }
-            report(kind, start.elapsed(), latency);
+            let elapsed = start.elapsed();
+            if let Some((from, to)) = cpu.zip(cpu_ns()).filter(|(a, b)| a < b) {
+                println!("worker_ns,{kind},{}", (to - from) / requests as u64);
+            }
+            if let Some((from, to)) = faults.zip(minor_faults()) {
+                println!("minor_faults,{kind},{}", to.saturating_sub(from));
+            }
+            report(kind, elapsed, latency);
         });
         drop(client);
         runtime.stop();
@@ -283,7 +322,7 @@ fn report(label: &str, elapsed: Duration, mut latency: Vec<u128>) {
     println!(
         "sample,{label},{count},{:.0},{},{}",
         count as f64 / elapsed.as_secs_f64(),
-        latency[count / 2 - 1],
-        latency[count * 99 / 100 - 1]
+        latency[count.div_ceil(2) - 1],
+        latency[(count * 99).div_ceil(100) - 1]
     );
 }

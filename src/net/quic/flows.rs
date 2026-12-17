@@ -23,6 +23,9 @@ const BATCH: usize = 8;
 pub const WRITE_QUANTUM: usize = FRAME_BYTES * BATCH;
 const MAX_PENDING: usize = 128;
 const BUFFER_RETRY: Duration = Duration::from_millis(10);
+// Batch cumulative MAX_STREAMS updates for at most one timer tick while
+// the peer has ample credit. This deadline is independent of peer ACKs.
+const STREAM_CREDIT_DELAY: Duration = Duration::from_millis(1);
 
 pub(super) struct PathLimits {
     pub send: usize,
@@ -285,6 +288,14 @@ impl StreamIds {
     }
 }
 
+struct PendingCredit {
+    deadline: Instant,
+    limit: u64,
+    // Other writers can fill the shared budget before the deadline. Charge
+    // the frame now and transfer the same allocation to the reliable queue.
+    frame: Vec<u8>,
+}
+
 pub(super) struct Flows<A: Application> {
     open: BTreeMap<u64, Flow<A>>,
     ready: Ready,
@@ -297,6 +308,9 @@ pub(super) struct Flows<A: Application> {
     consumed: u64,
     tx_total: u64,
     max_bidi: u64,
+    // Only max_bidi is advertised. Pending credit is never permission to
+    // open a new stream early.
+    pending_bidi: Option<PendingCredit>,
     max_uni: u64,
     bidi_count: usize,
     next_bidi: u64,
@@ -319,6 +333,7 @@ impl<A: Application> Default for Flows<A> {
             consumed: 0,
             tx_total: 0,
             max_bidi: super::MAX_CONCURRENT_BIDI_STREAMS as u64,
+            pending_bidi: None,
             max_uni: 8,
             bidi_count: 0,
             next_bidi: 0,
@@ -351,6 +366,7 @@ impl<A: Application> Flows<A> {
     pub fn drain(&mut self) {
         if !self.draining {
             self.draining = true;
+            self.take_credit();
             if let Some(control) = self.open.get_mut(&3) {
                 let previous = control.tx.output.data.capacity();
                 control
@@ -457,12 +473,12 @@ impl<A: Application> Flows<A> {
                     command(space, &[5, id, A::CANCELLED]);
                 }
             }
-            self.retire(space, id);
+            self.retire(space, id, None);
         }
         Ok(())
     }
 
-    fn retire(&mut self, space: &mut Space, id: u64) {
+    fn retire(&mut self, space: &mut Space, id: u64, batch: Option<Instant>) {
         let mut flow = self.open.remove(&id).expect("retiring an open stream");
         self.buffered -= flow.buffered();
         self.consumed += flow.rx.discard();
@@ -475,14 +491,59 @@ impl<A: Application> Flows<A> {
             self.open.insert(id, flow);
             return;
         }
-        let (kind, limit) = if id % 4 == 0 {
-            (0x12, &mut self.max_bidi)
-        } else {
-            (0x13, &mut self.max_uni)
+        if self.draining {
+            return;
+        }
+        if id % 4 != 0 {
+            if self.max_uni < MAX_STREAMS {
+                self.max_uni += 1;
+                command(space, &[0x13, self.max_uni]);
+            }
+        } else if self.max_bidi < MAX_STREAMS {
+            if let Some(now) = batch {
+                let credit = self.pending_bidi.get_or_insert_with(|| {
+                    // One-byte type and up to eight bytes for the final limit.
+                    let frame = Vec::with_capacity(9);
+                    self.buffered += frame.capacity();
+                    PendingCredit {
+                        deadline: now + STREAM_CREDIT_DELAY,
+                        limit: self.max_bidi,
+                        frame,
+                    }
+                });
+                credit.limit = (credit.limit + 1).min(MAX_STREAMS);
+            } else {
+                self.send_credit(space, 1);
+            }
+        }
+    }
+
+    fn take_credit(&mut self) -> Option<PendingCredit> {
+        let credit = self.pending_bidi.take()?;
+        self.buffered -= credit.frame.capacity();
+        Some(credit)
+    }
+
+    fn send_credit(&mut self, space: &mut Space, additional: u64) {
+        let (limit, mut frame) = match self.take_credit() {
+            Some(credit) => (credit.limit, credit.frame),
+            None => (self.max_bidi, Vec::new()),
         };
-        if *limit < MAX_STREAMS && !self.draining {
-            *limit += 1;
-            command(space, &[kind, *limit]);
+        self.max_bidi = (limit + additional).min(MAX_STREAMS);
+        put(0x12, &mut frame);
+        put(self.max_bidi, &mut frame);
+        space.queue.push_back(frame.into());
+    }
+
+    fn publish_credit(&mut self, space: &mut Space, ctx: &mut Context<'_, A>) {
+        let Some(credit) = &self.pending_bidi else {
+            return;
+        };
+        let remaining = self.max_bidi - self.opened[0].next;
+        if remaining > super::MAX_CONCURRENT_BIDI_STREAMS as u64 / 2 && ctx.now < credit.deadline {
+            ctx.wake_at(credit.deadline);
+        } else {
+            self.send_credit(space, 0);
         }
     }
 
@@ -628,13 +689,15 @@ impl<A: Application> Flows<A> {
                 command(space, &[0x11, id, flow.limit]);
             }
         }
+        let initial_write = ctx.app.wants_initial_write();
         for id in finished.drain(..) {
             ready.remove(&id);
-            self.retire(space, id);
+            self.retire(space, id, initial_write.then_some(ctx.now));
         }
         if A::draining(&self.session) {
             self.drain();
         }
+        self.publish_credit(space, ctx);
         // Prioritize the server unidirectional stream over new data.
         if peer.uni_streams > 0 {
             if let Some(control) = self.open.get_mut(&3) {
@@ -706,12 +769,15 @@ impl<A: Application> Flows<A> {
                     continue;
                 }
                 grant
-            } else if ctx.app.wants_initial_write()
+            } else if initial_write
+                && self.pending_bidi.is_some()
                 && tx.output.data.is_empty()
                 && credit > 0
                 && flow.rx.has_final_size()
             {
-                // Let a first response combine its headers and a tiny body.
+                // A peer may consume a lone STREAM+FIN in its QUIC engine
+                // and wait for a delayed ACK timer before polling HTTP again.
+                // Only combine when a real credit update is due independently.
                 // Wait for FIN to avoid a shared budget lookup per upload
                 // fragment. The application rechecks its new reservation.
                 let used = base + space.buffered() + self.buffered;
@@ -846,7 +912,7 @@ impl<A: Application> Flows<A> {
             self.buffered += flow.buffered();
         }
         for id in finished {
-            self.retire(space, id);
+            self.retire(space, id, None);
         }
         for id in reset {
             self.cancel(space, id, None)?;

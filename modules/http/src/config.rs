@@ -41,7 +41,8 @@ pub struct HttpConfig {
     pub listen: Vec<String>,
     /// Disable Nagle's algorithm for HTTP and HTTPS connections.
     pub tcp_nodelay: bool,
-    /// Send tiny synchronous HTTP/3 replies in the same turn as HEADERS.
+    /// Batch earned MAX_STREAMS credit and allow tiny synchronous HTTP/3
+    /// replies to share a turn with HEADERS while an update is pending.
     /// Opt in after measuring the target client's tail latency.
     pub http3_coalesce_small_responses: bool,
     /// Inline server TLS configuration; applies to all HTTP listeners when present.

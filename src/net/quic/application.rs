@@ -180,7 +180,9 @@ pub trait Application: Sized {
     /// Returning None rejects only this stream, without invoking poll.
     fn open(&self, budget: &Self::Budget, id: u64, now: Instant) -> Option<Self::Bidi>;
     /// Request a bounded first write allowance when FIN is available, before
-    /// the application has indicated that a response is ready.
+    /// the application has indicated that a response is ready. Opting in
+    /// batches earned bidi stream credit and allows this early write only
+    /// while a separate MAX_STREAMS update is pending.
     fn wants_initial_write(&self) -> bool {
         false
     }

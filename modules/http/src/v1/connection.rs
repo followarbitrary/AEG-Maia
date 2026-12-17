@@ -3,14 +3,13 @@
 //! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
-use super::response::{encode_response, encode_response_with_framing, encode_stream_head};
+use super::response::{Body, MAX_COALESCED_BODY, encode};
 use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
 use crate::scheduler::{TickResult, WriteProgress, rate_deadline};
 use crate::types::{
-    AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request,
-    Response, Version,
+    AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Reply, Request, Version,
 };
 use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
@@ -1007,20 +1006,21 @@ impl State {
                 && self.requests_handled >= config.keep_alive_max_requests);
         let head = request.method == "HEAD";
         let result = reply.and_then(|reply| {
+            let complete = matches!(
+                source.as_ref().and_then(|s| s.hint.as_ref()),
+                Some(crate::Http1BodyHint::Complete)
+            );
             let status = self
                 .queue_reply(
                     reply,
-                    request.version,
-                    head,
+                    &request,
                     &request_id,
                     config.chunked_response,
+                    complete,
                     buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
                 )
                 .map_err(|_| if source.is_some() { 502u16 } else { 500 })?;
-            if matches!(
-                source.as_ref().and_then(|s| s.hint.as_ref()),
-                Some(crate::Http1BodyHint::Complete)
-            ) {
+            if complete {
                 self.append_complete_body()?;
             }
             Ok(status)
@@ -1071,13 +1071,14 @@ impl State {
     // Only a fully buffered reader can run before the first downstream
     // write. Consume it once, preserving the stream's Content-Length framing.
     fn append_complete_body(&mut self) -> Result<(), u16> {
-        let Some(length @ 1..=1024) = self.response_body.as_ref().and_then(|b| b.remaining) else {
+        let Some(length @ 1..=MAX_COALESCED_BODY) =
+            self.response_body.as_ref().and_then(|b| b.remaining)
+        else {
             return Ok(());
         };
         let body = self.response_body.as_mut().expect("checked fixed body");
         let length = length as usize;
         let head = self.output.len();
-        self.output.reserve_exact(length);
         self.output.resize(head + length, 0);
         match body.reader.read(&mut self.output[head..]) {
             Ok(n) if n == length => {
@@ -1094,31 +1095,34 @@ impl State {
     fn queue_reply(
         &mut self,
         mut reply: Reply,
-        version: Version,
-        head: bool,
+        request: &Request,
         request_id: &str,
         chunked: bool,
+        complete: bool,
         buffer_limit: usize,
     ) -> Result<u16, String> {
+        let version = request.version;
+        let head = request.method == "HEAD";
         let headers = match &mut reply {
             Reply::Buffered(response) => &mut response.headers,
             Reply::Stream(response) => &mut response.headers,
             Reply::Pending(_) => return Err("expected a final response".into()),
         };
         headers.retain(|header| !header.name.eq_ignore_ascii_case("x-request-id"));
-        headers.push(Header {
-            name: "X-Request-Id".into(),
-            value: request_id.to_owned(),
-        });
         match reply {
             Reply::Pending(_) => unreachable!(),
             Reply::Buffered(response) => {
-                self.output = encode_response_with_framing(
-                    &response,
+                self.output = encode(
+                    response.status,
+                    &response.headers,
+                    Body::Buffered {
+                        bytes: &response.body,
+                        chunked,
+                    },
                     version,
                     head,
                     self.close_after_write,
-                    chunked,
+                    Some(request_id),
                 )?;
                 Ok(response.status)
             }
@@ -1128,13 +1132,17 @@ impl State {
                     && response.length != Some(0);
                 self.close_after_write |=
                     send_body && response.length.is_none() && version == Version::Http10;
-                self.output = encode_stream_head(
+                self.output = encode(
                     response.status,
                     &response.headers,
-                    response.length,
+                    Body::Stream {
+                        length: response.length,
+                        complete,
+                    },
                     version,
                     head,
                     self.close_after_write,
+                    Some(request_id),
                 )?;
                 if send_body {
                     // Reuse the charged head buffer for each subsequent block.
@@ -1287,18 +1295,11 @@ fn error_response(
         500 => b"Internal server error\n",
         _ => b"HTTP request failed\n",
     };
-    let response = Response {
-        status,
-        headers: request_id
-            .map(|id| Header {
-                name: "X-Request-Id".into(),
-                value: id.into(),
-            })
-            .into_iter()
-            .collect(),
-        body: message.into(),
+    let body = Body::Buffered {
+        bytes: message,
+        chunked: false,
     };
-    if let Ok(encoded) = encode_response(&response, version, head, true) {
+    if let Ok(encoded) = encode(status, &[], body, version, head, true, request_id) {
         return (encoded, status);
     }
     let protocol = match version {
@@ -1319,7 +1320,7 @@ fn error_response(
 mod tests {
     use super::*;
     use crate::scheduler::Scheduler;
-    use crate::types::Request;
+    use crate::types::{Header, Request, Response};
     use aeg_maia::net::tls::rustls;
     use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
     use aeg_maia::timer::{TimerBackend, TimerService};

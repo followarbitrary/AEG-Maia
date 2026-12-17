@@ -910,6 +910,55 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
 }
 
 #[test]
+fn complete_stream_replaces_spoofed_ids_and_fits_the_exact_wire_budget() {
+    let cfg = HttpConfig::default();
+    let mut state = State::new(Instant::now());
+    state.request_id = Some("transport".to_owned());
+    let req = crate::v1::parser::parse_request(
+        &request("/"),
+        ParseLimits {
+            max_header_bytes: 1024,
+            max_body_bytes: 0,
+        },
+    )
+    .unwrap()
+    .unwrap()
+    .request;
+    let fields = ["x-request-id", "X-ReQuEsT-Id"].map(|name| Header {
+        name: name.into(),
+        value: "spoofed".into(),
+    });
+    let response = StreamResponse::new(200, fields.into(), Some(2), &b"ok"[..]);
+    let source = AsyncSource {
+        buffered_bytes: 64,
+        timeout: None,
+        hint: Some(crate::Http1BodyHint::Complete),
+    };
+    let size = concat!(
+        "HTTP/1.1 200 OK\r\nX-Request-Id: transport\r\n",
+        "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Length: 2\r\n\r\nok",
+    )
+    .len();
+    assert!(state.finish_response(
+        req,
+        Ok(response.into()),
+        Some(source),
+        &cfg,
+        &mut vec![],
+        size
+    ));
+    let wire = std::str::from_utf8(&state.output).unwrap();
+    assert_eq!(wire.len(), size);
+    assert!(wire.starts_with("HTTP/1.1 200 OK\r\nX-Request-Id: transport\r\n"));
+    assert!(!wire.contains("spoofed"));
+    assert!(wire.ends_with("\r\n\r\nok"));
+    assert_eq!(state.retained_bytes(), size);
+    assert!(state.response_body.is_none());
+}
+
+#[test]
 fn complete_proxy_reader_is_released_on_first_write_even_if_client_stalls() {
     let now = Instant::now();
     let mut state = State::new(now);

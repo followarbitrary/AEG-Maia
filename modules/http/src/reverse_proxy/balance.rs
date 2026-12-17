@@ -116,7 +116,8 @@ struct LocalState {
 
 #[derive(Debug)]
 pub(super) struct Group {
-    pub(super) nodes: Vec<Origin>,
+    pub(super) nodes: Vec<Arc<Origin>>,
+    pub(super) backend_limits: Vec<Arc<Limit>>,
     pub(super) handshake_budget: Duration,
     pub(super) policy: ProxyHealthConfig,
     states: Option<Mutex<LocalState>>,
@@ -134,7 +135,7 @@ pub(super) struct Selection {
     generation: u64,
     trial: bool,
     reported: bool,
-    _backend_slot: Permit,
+    _backend_slot: Option<Permit>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,14 +180,29 @@ impl Group {
             .filter_map(|origin| origin.tls.as_ref().map(|tls| tls.timeout))
             .max()
             .unwrap_or_default();
+        // Without scheduling or health checks the sole backend owns each
+        // exchange for exactly as long as its group. One permit enforces both
+        // limits, including while the response reader owns the socket.
+        let (limit, backend_limits) = if states.is_none() {
+            (max_in_flight.min(nodes[0].max_in_flight), Vec::new())
+        } else {
+            (
+                max_in_flight,
+                nodes
+                    .iter()
+                    .map(|node| Limit::new(node.max_in_flight))
+                    .collect(),
+            )
+        };
         Arc::new(Self {
-            nodes,
+            nodes: nodes.into_iter().map(Arc::new).collect(),
+            backend_limits,
             handshake_budget,
             policy: health.cloned().unwrap_or_default(),
             states,
             shared: OnceLock::new(),
             clock: crate::clock::origin(),
-            limit: Limit::new(max_in_flight),
+            limit: Limit::new(limit),
         })
     }
 
@@ -247,7 +263,7 @@ impl Group {
                 generation: 0,
                 trial: false,
                 reported: false,
-                _backend_slot: self.nodes[0].limit.acquire().ok_or(Access::Full)?,
+                _backend_slot: None,
             }));
         }
         let now = self.ticks(now);
@@ -267,7 +283,7 @@ impl Group {
                 {
                     continue;
                 }
-                if self.nodes[index].limit.full() {
+                if self.backend_limits[index].full() {
                     full = true;
                     continue;
                 }
@@ -286,7 +302,7 @@ impl Group {
             // All selections for a managed group pass through this local
             // lock. Between checking the limit and acquiring a slot only
             // releases can change the count.
-            let backend_slot = self.nodes[index].limit.acquire().ok_or(Access::Full)?;
+            let backend_slot = self.backend_limits[index].acquire().ok_or(Access::Full)?;
             let state = &mut states[index];
             state.credit -= total;
             let trial = state.down_since != 0;
@@ -306,7 +322,7 @@ impl Group {
                 generation: state.generation,
                 trial,
                 reported: false,
-                _backend_slot: backend_slot,
+                _backend_slot: Some(backend_slot),
             }))
         })?
     }

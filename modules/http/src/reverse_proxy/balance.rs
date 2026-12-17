@@ -173,10 +173,10 @@ impl Group {
         })
     }
 
-    pub(super) fn bind(&self, worker: &Arc<SharedWorker>, name: &str) -> Result<(), String> {
+    pub(super) fn bind(&self, worker: &Arc<SharedWorker>, key: &shared::Key) -> Result<(), String> {
         if self.states.is_some() && self.shared.get().is_none() {
             self.shared
-                .set(Region::new(worker, name, self.nodes.len())?)
+                .set(Region::new(worker, key, self.nodes.len())?)
                 .map_err(|_| "upstream already registered".to_string())?;
         }
         Ok(())

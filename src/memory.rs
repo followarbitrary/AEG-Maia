@@ -326,8 +326,8 @@ mod shared {
     /// process does not prevent the master from forking a new generation. A child
     /// of a multithreaded parent must obey the usual async-signal-safety rules
     /// until exec. All workers sharing data must inherit the same mapping and
-    /// immutable plan. A generation-scoped mapping is independent of the
-    /// persistent one. The last process-local Arc owner unmaps only this process's view,
+    /// immutable plan, including workers draining across reloads.
+    /// The last process-local Arc owner unmaps only this process's view,
     /// and never destroys mutexes another process may still use. Each guard
     /// strongly retains that private mapping owner: forgetting a guard deliberately
     /// leaks its mapping rather than unmapping a mutex still linked into pthread

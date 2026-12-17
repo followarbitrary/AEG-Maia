@@ -1,4 +1,4 @@
-//! Worker-private access to the generation's admission table. No locks are
+//! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
 use super::table::{self, Owner, Table};
 use crate::HttpConfig;
@@ -11,11 +11,34 @@ use std::time::Instant;
 
 const NAME: &str = "http::admission";
 
-pub(crate) fn region(config: &HttpConfig, workers: usize) -> Option<RegionSpec> {
-    (workers > 1 && !config.listen.is_empty()).then(|| RegionSpec {
+// Reserve 72 bytes of every 128 bytes for connection, IP and owner records.
+// The rest leaves space for the upstream pool, region locks and other modules.
+const BYTES_PER_SLOT: usize = 128;
+
+pub(crate) fn capacity(bytes: usize) -> usize {
+    (bytes / BYTES_PER_SLOT).min(65536)
+}
+
+pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, String> {
+    let capacity = capacity(bytes);
+    if !config.listen.is_empty() && config.max_connections > capacity {
+        return Err(format!(
+            "HTTP max_connections = {} exceeds shared capacity {capacity}, set memory.region_bytes to at least {}",
+            config.max_connections,
+            config.max_connections * BYTES_PER_SLOT
+        ));
+    }
+    Ok(RegionSpec {
         name: "admission".into(),
-        bytes: table::size(config.max_connections, workers),
+        bytes: table::size(capacity),
     })
+}
+
+enum Storage {
+    Mapping(Arc<SharedMemory>),
+    // Test the same accounting without requiring a Linux process backend.
+    #[cfg(test)]
+    Fixture(Vec<u8>),
 }
 
 // Contention can delay a refund but must never increase available credit.
@@ -28,7 +51,7 @@ struct Refund {
 }
 
 pub(super) struct Shared {
-    memory: Arc<SharedMemory>,
+    storage: Storage,
     hash: RandomState,
     owner: Owner,
     capacity: usize,
@@ -43,31 +66,26 @@ impl Shared {
     pub(super) fn new(
         memory: Arc<SharedMemory>,
         config: &HttpConfig,
-        workers: usize,
+        capacity: usize,
         hash: RandomState,
         slot: usize,
         incarnation: u64,
     ) -> Result<Self, String> {
-        if !memory.region_specs().iter().any(|spec| {
-            spec.name == NAME && spec.bytes == table::size(config.max_connections, workers)
-        }) {
+        if !memory
+            .region_specs()
+            .iter()
+            .any(|spec| spec.name == NAME && spec.bytes == table::size(capacity))
+        {
             return Err("missing or invalid HTTP admission region".into());
         }
-        let mut shared = Self {
-            memory,
+        let mut shared = Self::open(
+            Storage::Mapping(memory),
+            capacity,
+            config.max_buffer_bytes,
             hash,
-            owner: Owner {
-                slot,
-                incarnation,
-                offset: 0,
-            },
-            capacity: config.max_connections,
-            budget: config.max_buffer_bytes,
-            clock: crate::clock::origin(),
-            reaped: Arc::default(),
-            refunds: BTreeMap::new(),
-            failed: false,
-        };
+            slot,
+            incarnation,
+        );
         // Warm the free lists before activation. A busy region here simply
         // means another worker is initializing it or using it on a respawn.
         shared.access(|_| ());
@@ -77,9 +95,52 @@ impl Shared {
         Ok(shared)
     }
 
-    pub(super) fn acquire(&mut self, ip: IpAddr, limit: usize) -> Option<usize> {
+    fn open(
+        storage: Storage,
+        capacity: usize,
+        budget: usize,
+        hash: RandomState,
+        slot: usize,
+        incarnation: u64,
+    ) -> Self {
+        Self {
+            storage,
+            hash,
+            owner: Owner {
+                slot,
+                incarnation,
+                offset: 0,
+            },
+            capacity,
+            budget,
+            clock: crate::clock::origin(),
+            reaped: Arc::default(),
+            refunds: BTreeMap::new(),
+            failed: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(budget: usize) -> Self {
+        let capacity = HttpConfig::default().max_connections;
+        Self::open(
+            Storage::Fixture(vec![0; table::size(capacity)]),
+            capacity,
+            budget,
+            RandomState::new(),
+            0,
+            1,
+        )
+    }
+
+    pub(super) fn acquire(
+        &mut self,
+        ip: Option<IpAddr>,
+        limit: usize,
+        max_connections: usize,
+    ) -> Option<usize> {
         let mut owner = self.owner;
-        let result = self.access(|table| table.acquire(&mut owner, ip, limit))?;
+        let result = self.access(|table| table.acquire(&mut owner, ip, limit, max_connections))?;
         self.owner = owner;
         result
     }
@@ -88,8 +149,22 @@ impl Shared {
     // owner is descheduled, new reservations fail closed. Releases stay
     // charged and are applied before any new operation on this worker.
     fn access<T>(&mut self, update: impl FnOnce(&mut Table<'_>) -> T) -> Option<T> {
+        #[cfg(not(test))]
+        let Storage::Mapping(memory) = &self.storage;
+        #[cfg(test)]
+        let memory = match &mut self.storage {
+            Storage::Mapping(memory) => memory,
+            Storage::Fixture(bytes) => {
+                return Some(update(&mut Table::open(
+                    bytes,
+                    self.capacity,
+                    &self.hash,
+                    false,
+                )));
+            }
+        };
         for attempt in 1..=64 {
-            let mut guard = match self.memory.try_region(NAME) {
+            let mut guard = match memory.try_region(NAME) {
                 Ok(Some(guard)) => guard,
                 Ok(None) => {
                     if attempt % 16 == 0 {
@@ -201,7 +276,7 @@ mod tests {
             trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
             ..Default::default()
         };
-        let mut spec = region(&config, 2).unwrap();
+        let mut spec = region(&config, 4 * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
         let hash = RandomState::new();
@@ -209,7 +284,7 @@ mod tests {
             Admission::shared(
                 memory.clone(),
                 &config,
-                2,
+                4,
                 hash.clone(),
                 slot,
                 slot as u64 + 1,
@@ -230,7 +305,7 @@ mod tests {
             max_buffer_bytes: 1024,
             ..Default::default()
         };
-        let mut spec = region(&config, N).unwrap();
+        let mut spec = region(&config, N * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
         let hash = RandomState::new();

@@ -32,36 +32,36 @@ pub fn check_with_variables(
     let config = Config::load(path)?;
     let variables = registry.validate_with_variables(&config)?;
     #[cfg(target_os = "linux")]
-    {
-        memory::SharedMemory::validate_layout(
-            config.memory.shared_bytes,
-            &registry.shared_plan(&config)?,
-        )
-        .map_err(|error| format!("shared memory layout: {error}"))?;
-        generation_layout(&config, registry)?;
-    }
+    shared_layout(&config, registry)?;
     Ok((config, variables))
 }
 
 /// Preflight and allocation must use exactly the same native layout and limit.
 #[cfg(target_os = "linux")]
-fn generation_layout(
+fn shared_layout(
     config: &Config,
     registry: &Registry,
-) -> Result<Option<(usize, Vec<memory::RegionSpec>)>, String> {
-    let plan = registry.generation_plan(config)?;
-    if plan.is_empty() {
-        return Ok(None);
-    }
-    let bytes = memory::SharedMemory::minimum_bytes(&plan)
-        .map_err(|error| format!("generation shared memory layout: {error}"))?;
-    let limit = config.memory.generation_shared_bytes;
-    if bytes > limit {
+) -> Result<(usize, Vec<memory::RegionSpec>), String> {
+    use memory::SharedMemory;
+    let plan = registry.shared_plan(config)?;
+    let layout_error = |error| format!("shared memory layout: {error}");
+    // Keep the full base counter capacity, charging only additional locks,
+    // padding and payloads against the named-region budget.
+    let extra = SharedMemory::minimum_bytes(&plan).map_err(layout_error)?
+        - SharedMemory::minimum_bytes(&[]).map_err(layout_error)?;
+    let limit = config.memory.region_bytes;
+    if extra > limit {
         return Err(format!(
-            "generation regions require {bytes} bytes, exceeding memory.generation_shared_bytes = {limit}"
+            "shared regions require {extra} bytes, exceeding memory.region_bytes = {limit}"
         ));
     }
-    Ok(Some((bytes, plan)))
+    let bytes = config
+        .memory
+        .shared_bytes
+        .checked_add(extra)
+        .ok_or("shared memory layout: size overflow")?;
+    SharedMemory::validate_layout(bytes, &plan).map_err(layout_error)?;
+    Ok((bytes, plan))
 }
 
 /// Run the foreground master. Modules must not start threads or acquire locks in
@@ -85,13 +85,13 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
     #[test]
-    fn generation_budget_is_separate_and_charged_only_for_requested_layout() {
+    fn named_regions_preserve_base_counters_and_charge_only_their_layout() {
         struct WithRegion;
         impl module::Module for WithRegion {
             fn name(&self) -> &str {
                 "test"
             }
-            fn generation_regions(&self, _: &Config) -> Result<Vec<memory::RegionSpec>, String> {
+            fn shared_regions(&self, _: &Config) -> Result<Vec<memory::RegionSpec>, String> {
                 Ok(vec![memory::RegionSpec {
                     name: "state".into(),
                     bytes: 19,
@@ -100,29 +100,32 @@ mod tests {
         }
         let mut config = Config::default();
         let mut registry = Registry::new();
-        config.memory.generation_shared_bytes = 0;
-        assert!(generation_layout(&config, &registry).unwrap().is_none());
+        config.memory.region_bytes = 0;
+        config.memory.shared_bytes = 4096;
+        assert_eq!(shared_layout(&config, &registry).unwrap(), (4096, vec![]));
         registry.register(std::sync::Arc::new(WithRegion)).unwrap();
-        assert!(registry.shared_plan(&config).unwrap().is_empty());
         assert!(
-            generation_layout(&config, &registry)
+            shared_layout(&config, &registry)
                 .unwrap_err()
-                .contains("generation_shared_bytes")
+                .contains("region_bytes")
         );
-        config.memory.generation_shared_bytes = 4096;
-        let (bytes, plan) = generation_layout(&config, &registry).unwrap().unwrap();
-        assert!(bytes < 4096);
+        config.memory.region_bytes = 4096;
+        let (bytes, plan) = shared_layout(&config, &registry).unwrap();
+        assert!((4096 + 19..8192).contains(&bytes));
         assert_eq!(plan[0].name, "test::state");
         assert_eq!(
             memory::SharedMemory::create_with_regions(bytes, &plan)
                 .unwrap()
                 .len(),
-            1
+            memory::SharedMemory::create(4096).unwrap().len()
         );
-        config.memory.generation_shared_bytes = bytes;
-        assert!(generation_layout(&config, &registry).is_ok());
-        config.memory.generation_shared_bytes -= 1;
-        assert!(generation_layout(&config, &registry).is_err());
+        config.memory.region_bytes = bytes - 4096;
+        assert!(shared_layout(&config, &registry).is_ok());
+        config.memory.region_bytes -= 1;
+        assert!(shared_layout(&config, &registry).is_err());
+        config.memory.region_bytes = 4096;
+        config.memory.shared_bytes = isize::MAX as usize;
+        assert!(shared_layout(&config, &registry).is_err());
     }
 
     #[test]

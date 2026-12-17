@@ -267,7 +267,6 @@ impl Child {
 }
 struct Pending {
     generation: u64,
-    generation_shared: Option<SharedMemory>,
     logger: Logger,
     config: Arc<Config>,
     startup_timer: TimerId,
@@ -292,10 +291,9 @@ struct Master {
     // PidFile is explicitly last: no new master until all workers are reaped.
     signals: Signals,
     poller: Poller,
+    // Allocated once before the first fork. Pending, active, draining and
+    // replacement workers all inherit this exact mapping.
     shared: Arc<SharedMemory>,
-    // Only pending and active generations can spawn. Draining workers retain
-    // their mappings independently after the master releases its own view.
-    active_shared: Option<SharedMemory>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
     bindings: Arc<Vec<ListenerBinding>>,
     children: BTreeMap<usize, Child>,
@@ -335,11 +333,8 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     validate_log_fds(logger.file_fds(), &pid_file, &path)?;
     let poller = Poller::new()?;
     poller.add(signals.as_raw_fd(), 0)?;
-    let regions = registry.shared_plan(&config)?;
-    let shared = Arc::new(SharedMemory::create_with_regions(
-        config.memory.shared_bytes,
-        &regions,
-    )?);
+    let (bytes, regions) = crate::shared_layout(&config, &registry)?;
+    let shared = Arc::new(SharedMemory::create_with_regions(bytes, &regions)?);
     let bindings = Arc::new(registry.listener_plan(&config)?);
     let mut master = Master {
         peer_namespace: PeerNamespace::new()?,
@@ -350,7 +345,6 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         signals,
         poller,
         shared,
-        active_shared: None,
         listeners: BTreeMap::new(),
         bindings,
         children: BTreeMap::new(),
@@ -377,15 +371,23 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
 }
 
 impl Master {
-    fn begin_generation(&mut self, config: Arc<Config>, logger: Logger) -> Result<()> {
-        let bindings = Arc::new(self.registry.listener_plan(&config)?);
-        if self.registry.shared_plan(&config)? != self.shared.region_specs() {
+    fn check_shared_layout(&self, candidate: &Config) -> Result<()> {
+        if candidate.memory.shared_bytes != self.config.memory.shared_bytes {
+            return Err("shared_bytes is immutable until master restart".into());
+        }
+        if candidate.memory.region_bytes != self.config.memory.region_bytes {
+            return Err("region_bytes is immutable until master restart".into());
+        }
+        let (_, regions) = crate::shared_layout(candidate, &self.registry)?;
+        if regions != self.shared.region_specs() {
             return Err("shared region layout is immutable until master restart".into());
         }
-        let generation_shared = crate::generation_layout(&config, &self.registry)?
-            .map(|(bytes, plan)| SharedMemory::create_with_regions(bytes, &plan))
-            .transpose()
-            .map_err(|error| format!("generation shared memory: {error}"))?;
+        Ok(())
+    }
+
+    fn begin_generation(&mut self, config: Arc<Config>, logger: Logger) -> Result<()> {
+        self.check_shared_layout(&config)?;
+        let bindings = Arc::new(self.registry.listener_plan(&config)?);
         // Encode the complete binary frame, including its header, before any fork.
         if Wire::Init(InitFrame {
             config: Box::new((*config).clone()),
@@ -458,7 +460,6 @@ impl Master {
         );
         self.pending = Some(Pending {
             generation,
-            generation_shared,
             logger: logger.with_context("master", None, None),
             config: config.clone(),
             startup_timer,
@@ -488,30 +489,6 @@ impl Master {
             ),
         );
         Ok(())
-    }
-
-    // Child only. _exit never drops the inherited Master, so explicitly take
-    // both generation mappings and immediately unmap the unselected one. An
-    // active worker may respawn while its successor is still starting.
-    fn take_worker_mappings(&mut self, generation: u64) -> worker::SharedMappings {
-        let active = self.active_shared.take();
-        let pending = self
-            .pending
-            .as_mut()
-            .and_then(|p| p.generation_shared.take());
-        let selected = if self.active == Some(generation) {
-            active
-        } else {
-            assert_eq!(
-                self.pending.as_ref().map(|p| p.generation),
-                Some(generation)
-            );
-            pending
-        };
-        worker::SharedMappings {
-            persistent: self.shared.clone(),
-            generation: selected,
-        }
     }
 
     // Child only. The inherited table is a point-in-time fork snapshot.
@@ -587,7 +564,6 @@ impl Master {
             }
             // Also contain unwinding during writer initialization or cleanup.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mappings = self.take_worker_mappings(generation);
                 let peers = self.take_worker_peers();
                 run_worker(&child, worker_logger, |logger| {
                     worker::run(
@@ -595,7 +571,7 @@ impl Master {
                         peers,
                         peer_inbox,
                         inherited_listeners,
-                        mappings,
+                        self.shared.clone(),
                         &self.registry,
                         logger,
                     )
@@ -788,12 +764,7 @@ impl Master {
             if candidate.timer.backend != self.config.timer.backend {
                 return Err("timer.backend is immutable until master restart".into());
             }
-            if self.registry.shared_plan(&candidate)? != self.shared.region_specs() {
-                return Err("shared region layout is immutable until master restart".into());
-            }
-            if candidate.memory.shared_bytes != self.config.memory.shared_bytes {
-                return Err("shared_bytes is immutable until master restart".into());
-            }
+            self.check_shared_layout(&candidate)?;
             if candidate.process.pid_file != self.config.process.pid_file {
                 return Err("pid_file is immutable until master restart".into());
             }
@@ -878,7 +849,6 @@ impl Master {
         let pending = self.pending.take().unwrap();
         self.timers.cancel(pending.startup_timer);
         let previous = self.active.replace(generation);
-        self.active_shared = pending.generation_shared;
         self.logger = pending.logger;
         self.config = pending.config;
         self.bindings = pending.bindings;
@@ -1526,7 +1496,6 @@ mod tests {
             signals,
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
-            active_shared: None,
             listeners: BTreeMap::new(),
             bindings: Arc::new(Vec::new()),
             children: BTreeMap::new(),
@@ -1698,7 +1667,6 @@ mod tests {
                 let current = future_event(master, SupervisorAction::PendingStartup(1));
                 master.pending = Some(Pending {
                     generation: 1,
-                    generation_shared: None,
                     logger: master.logger.clone(),
                     config: master.config.clone(),
                     startup_timer: current,
@@ -1989,34 +1957,110 @@ mod tests {
     }
 
     #[test]
-    fn child_selects_only_its_generation_even_during_an_active_respawn() {
-        if isolated_test("child_selects_only_its_generation_even_during_an_active_respawn") {
+    fn generation_preflight_rejects_a_changed_shared_budget_before_spawning() {
+        if isolated_test("generation_preflight_rejects_a_changed_shared_budget_before_spawning") {
             return;
         }
-        for generation in [1, 2] {
-            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
-                let active = SharedMemory::create(4096).unwrap();
-                active.store(0, 1).unwrap();
-                master.active_shared = Some(active);
-                let candidate = SharedMemory::create(4096).unwrap();
-                candidate.store(0, 2).unwrap();
-                master.pending = Some(Pending {
-                    generation: 2,
-                    generation_shared: Some(candidate),
-                    logger: master.logger.clone(),
-                    config: master.config.clone(),
-                    startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
-                    startup_deadline: Instant::now() + Duration::from_secs(60),
-                    bindings: master.bindings.clone(),
-                    activating: false,
-                });
-                let mappings = master.take_worker_mappings(generation);
-                assert!(Arc::ptr_eq(&mappings.persistent, &master.shared));
-                assert_eq!(mappings.generation.unwrap().counter(), generation);
-                assert!(master.active_shared.is_none());
-                assert!(master.pending.as_ref().unwrap().generation_shared.is_none());
-            });
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            master.shared.store(0, 7).unwrap();
+            let mut changed_shared = (*master.config).clone();
+            changed_shared.memory.shared_bytes += 4096;
+            let mut changed_regions = (*master.config).clone();
+            changed_regions.memory.region_bytes += 4096;
+            for (candidate, setting) in [
+                (changed_shared, "shared_bytes"),
+                (changed_regions, "region_bytes"),
+            ] {
+                let error = master
+                    .begin_generation(Arc::new(candidate), master.logger.clone())
+                    .unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("{setting} is immutable")),
+                    "{error}"
+                );
+            }
+            assert!(master.pending.is_none());
+            assert_eq!(master.next_generation, 2);
+            assert_eq!(master.shared.counter(), 7);
+        });
+    }
+
+    #[test]
+    fn candidate_and_respawned_workers_update_the_same_named_region() {
+        if isolated_test("candidate_and_respawned_workers_update_the_same_named_region") {
+            return;
         }
+        use crate::{
+            memory::RegionSpec,
+            module::{Module, WorkerContext},
+        };
+        struct Probe;
+        impl Module for Probe {
+            fn name(&self) -> &str {
+                "probe"
+            }
+            fn shared_regions(
+                &self,
+                config: &Config,
+            ) -> std::result::Result<Vec<RegionSpec>, String> {
+                Ok(vec![RegionSpec {
+                    name: "state".into(),
+                    bytes: config.process.workers,
+                }])
+            }
+            fn start(&self, ctx: &WorkerContext) -> std::result::Result<(), String> {
+                let mut guard = ctx.shared.try_region("probe::state").unwrap().unwrap();
+                guard.with_bytes(|bytes| {
+                    bytes[0] += 1;
+                    assert_eq!(u64::from(bytes[0]), ctx.incarnation);
+                });
+                Ok(())
+            }
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            master.registry.register(Arc::new(Probe)).unwrap();
+            let (bytes, plan) = crate::shared_layout(&master.config, &master.registry).unwrap();
+            master.shared = Arc::new(SharedMemory::create_with_regions(bytes, &plan).unwrap());
+            master.check_shared_layout(&master.config).unwrap();
+            let mut incompatible = (*master.config).clone();
+            incompatible.process.workers += 1;
+            assert!(
+                master
+                    .check_shared_layout(&incompatible)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("shared region layout")
+            );
+
+            // Run the normal worker initialization and stop hooks without
+            // forking the multithreaded test harness.
+            for (slot, generation, incarnation) in [(0, 1, 1), (1, 2, 2), (0, 1, 3)] {
+                let (parent, child) = Channel::pair().unwrap();
+                let init = Wire::Init(InitFrame {
+                    config: Box::new((*master.config).clone()),
+                    worker: WorkerIdentity {
+                        slot,
+                        generation,
+                        incarnation,
+                    },
+                });
+                parent.send(&init, None).unwrap();
+                parent.send(&Wire::Quit, None).unwrap();
+                let exit = worker::run(
+                    &child,
+                    master.take_worker_peers(),
+                    master.peer_namespace.bind(slot, incarnation).unwrap(),
+                    Vec::new(),
+                    master.shared.clone(),
+                    &master.registry,
+                    master.logger.clone(),
+                )
+                .unwrap();
+                assert!(matches!(exit, worker::Exit::Drained));
+            }
+        });
     }
 
     #[test]
@@ -2037,13 +2081,10 @@ mod tests {
                 master.schedule_restart(source, master.config.clone(), master.bindings.clone());
                 let restart = master.restarts[&3].timer;
                 let startup = future_event(master, SupervisorAction::PendingStartup(2));
-                master.active_shared = Some(SharedMemory::create(4096).unwrap());
-                master.active_shared.as_ref().unwrap().store(0, 7).unwrap();
-                let candidate = SharedMemory::create(4096).unwrap();
-                candidate.store(0, 42).unwrap();
+                let original = master.shared.clone();
+                original.store(0, 7).unwrap();
                 master.pending = Some(Pending {
                     generation: 2,
-                    generation_shared: Some(candidate),
                     logger: master.logger.clone(),
                     config: master.config.clone(),
                     startup_timer: startup,
@@ -2053,7 +2094,8 @@ mod tests {
                 });
                 master.progress_pending();
                 assert_eq!(master.active, Some(2));
-                assert_eq!(master.active_shared.as_ref().unwrap().counter(), 42);
+                assert!(Arc::ptr_eq(&master.shared, &original));
+                assert_eq!(master.shared.counter(), 7);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
                 assert!(!master.timers.contains(restart));
@@ -2078,11 +2120,10 @@ mod tests {
                 // Simulate crossing the boundary after dispatch's clock sample,
                 // before its rounded timer callback is eligible/delivered.
                 let startup = future_event(master, SupervisorAction::PendingStartup(2));
-                master.active_shared = Some(SharedMemory::create(4096).unwrap());
-                master.active_shared.as_ref().unwrap().store(0, 7).unwrap();
+                let original = master.shared.clone();
+                original.store(0, 7).unwrap();
                 master.pending = Some(Pending {
                     generation: 2,
-                    generation_shared: Some(SharedMemory::create(4096).unwrap()),
                     logger: master.logger.clone(),
                     config: master.config.clone(),
                     startup_timer: startup,
@@ -2093,7 +2134,8 @@ mod tests {
                 assert!(!master.dispatch_supervisor());
                 master.progress_pending();
                 assert_eq!(master.active, Some(1));
-                assert_eq!(master.active_shared.as_ref().unwrap().counter(), 7);
+                assert!(Arc::ptr_eq(&master.shared, &original));
+                assert_eq!(master.shared.counter(), 7);
                 assert!(master.pending.is_none());
                 assert!(!master.timers.contains(startup));
                 wait_child_exit(master, 0);

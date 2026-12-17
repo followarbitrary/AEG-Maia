@@ -59,7 +59,7 @@ master 是**单线程**，只做配置、监听资源、进程表与生命周期
 ### 模块生命周期
 
 ```text
-master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan/generation_plan
+master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan
          -> 注册core内置变量 -> register_variables(全部业务provider) -> freeze
          -> 统一验证Logging/业务consumer
          -> 准备日志/监听socket/共享映射
@@ -70,7 +70,7 @@ worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
         -> QUIT(移除监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`shared_regions` 和 `generation_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心 epoll 统一处理监听事件和 accept。HTTP 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
+模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners` 和 `shared_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心 epoll 统一处理监听事件和 accept。HTTP 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
 
 ### 监听资源归属
 
@@ -255,10 +255,11 @@ body = "matched a numeric item\n"
 - 请求行前允许完整 CRLF 空行，仍计入头部字节限制。HTTP(S) absolute-form 使用目标 URI 的主机和端口执行白名单检查、路由和日志记录，HTTP/1.1 仍要求一个合法的 Host 头。`Request.uri` 保留路径和查询，空路径补为 `/`。仅 `OPTIONS` 可使用 `*` 目标，内置路由器返回 204，并在方法集合不超过 8 KiB 时附上 `Allow`。
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
 - `chunked_response` 默认 `false`。设为 `true` 时 HTTP/1.1 普通响应以每块最多8KiB编码已有静态 body，使用 `Transfer-Encoding: chunked` 而不发送 Content-Length；HTTP/1.0 回退 Content-Length。HEAD 不发送任何数据块，也不发送零长度终止块；204/304 不使用 chunked，205 使用 `Content-Length: 0`；错误响应仍可使用 Content-Length。该配置只影响缓冲响应。流式响应根据是否提供长度选择传输编码。
-- **同一代所有 worker 和 HTTP 监听共用限额**。默认 `max_connections = 1024`，即使配置 4 个 worker，合计也只接纳 1024 条 TCP 连接。每个 worker 可按需使用空闲名额。升级时若曾按 worker 数拆分配置，请按整代目标重新设置总连接数、单 IP 限额和缓冲预算。成功 reload 时，新代独立计数，旧代按原限额排空，两代同时存活期间的总占用可能超过单代上限。
+- **同一 master 下的所有 HTTP 监听和 worker 共用限额**，包括补拉进程和正在排空的旧代。默认 `max_connections = 1024`，配置 4 个 worker 也只接纳 1024 条 TCP 连接。任何 worker 都可使用空闲名额。曾按 worker 数拆分限额的部署，请按整个实例的目标配置总连接数、单 IP 限额和缓冲预算。
+- reload 可调整上述限额和 worker 数量。新 worker 按新配置检查所有代的实际占用，旧 worker 按原配置完成在途请求。下调限额不会强制断开在途连接。比如旧代还占用 80 条连接时将上限调到 64，新代要等总数降到 63 才能再接纳一条。提高 `max_connections` 前请核对[共享区容量](#跨代共享区)。
 - `max_header_bytes` 默认 16384，最多 64 个头字段。`max_body_bytes` 默认 65536，`idle_timeout_ms` 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统生成Content-Length或Transfer-Encoding、Connection和X-Request-Id，配置不得覆写帧边界或跳跃头。
-- `max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。同一代每秒最多写一条接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
-- `max_buffer_bytes` 默认 67108864（64 MiB），限制整代跨轮保留的 HTTP 输入、解析器和输出缓冲总容量。超预算时尽力返回 503 并关闭，连接释放后归还额度。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
+- `max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，明文连接尝试一次非阻塞 503 后关闭，TLS 握手前直接关闭。同一 master 下每秒最多写一条 HTTP 接入拒绝告警，后续拒绝计数合并到下一条告警。可信反向代理和共享 NAT 出口的配置见下文。
+- `max_buffer_bytes` 默认 67108864（64 MiB），限制所有 worker 在事件循环各轮之间保留的 HTTP 输入、解析器和输出缓冲总容量。缓冲缩小或释放时归还额度。若旧代占用已超过新预算，新代可用额度为 0。超预算时尽力返回 503 并关闭。已解码的 chunk 数据和帧元数据会从输入缓冲移除，完成大请求后释放过大的缓冲。预算不覆盖内核套接字、TLS 状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。未收完整的请求超时或速率过低时返回 408 并关闭，未开始请求的空闲连接到期直接关闭。
 - 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。发送超时或速率过低时直接关闭连接。部署时请根据响应大小和客户端网络条件调整。
 - HTTP 每轮最多处理 64 个就绪连接，每个连接最多 4 个请求、32 KiB I/O。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
@@ -416,7 +417,7 @@ proxy_upstream = "api"
 
 最多声明 1024 个组。组名区分大小写，限 1 到 64 个 ASCII 字母、数字、点、下划线或连字符。含点的名称要用引号，例如 `[modules.http.upstreams."api.v2"]`。`check` 检查所有组和引用，即使某个组尚未被路由使用。引用不存在的组，或在引用路由上再设置 `proxy_pass`、`proxy_backends`、`proxy_tls`、`proxy_health`，都会报错。
 
-同一组的路由共享平滑加权轮询进度、失败与恢复计数、摘除状态和探测时间。多 worker 部署在**同一代的所有 worker** 间共享这些状态，同代补拉的 worker 也会沿用。单 worker 部署使用进程内状态，进程退出后会重新初始化。reload 创建独立的新状态，即使组名不变也从头开始，旧代继续按原配置排空。不同组名分别调度和探测，即使地址列表相同。DNS 缓存、连接池和 TLS 连接仍由各 worker 独立维护。
+同一组的路由共享平滑加权轮询进度、失败与恢复计数、摘除状态和探测时间。**只要组名和上游配置一致，reload 和 worker 补拉都会沿用这些状态**，单 worker 部署也一样。上游配置包括按顺序排列的后端地址和权重、TLS 配置及健康检查策略。更改组名、节点顺序、权重或策略会使用独立状态，旧代在途请求仍按原配置处理。DNS 缓存、连接池和 TLS 连接由各 worker 独立维护。
 
 #### 负载均衡和健康检查
 
@@ -435,7 +436,7 @@ proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 
 
 命名组的 `backends` 和路由内的 `proxy_backends` 都支持 1 到 64 个不同的地址，`weight` 默认 1，范围 1 到 65535。组内所有节点使用相同的传输协议，避免 HTTPS 故障时降级到明文。代理先选择健康节点，再查找本 worker 的连接池。
 
-内联代理按路由区分状态。同一条路由的所有 worker 在一代内共享轮询和健康状态。上例两个节点都健康时，从初始状态依次选择 A、B、A、A、B、A。另一条路由即使写了相同的 `proxy_backends`，也有自己的轮询进度和探测计划。需要合并时请引用同一个命名组。
+内联代理用匹配类型、方法和路径标识路由。只要这些字段和上游配置保持不变，所有代的 worker 就共用轮询和健康状态。上例两个节点都健康时，从初始状态依次选择 A、B、A、A、B、A。另一条路由即使写了相同的 `proxy_backends`，也有自己的轮询进度和探测计划。需要合并时请引用同一个命名组。
 
 多节点默认记录实际请求的失败。DNS 或连接错误、TLS 握手失败、上游超时、响应解析或读取错误及 HTTP 5xx 都计入被动健康检查。客户端中断不会使上游被摘除。单节点需要显式配置 `health` 或 `proxy_health` 才启用健康管理。
 
@@ -447,13 +448,13 @@ proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 
 | `fall` | 1 | 连续失败多少次后摘除节点。主动探测和业务请求分别计数，任一达到阈值即可摘除。 |
 | `rise` | 1 | 摘除后连续成功多少次才恢复。启用主动探测时只靠探测恢复，否则使用冷却后的试探请求。 |
 
-**同一代内，每组的每个节点每轮由一个 worker 发起探测。** 多条路由引用同一组不会重复探测。每次探测的租期为 `timeout_ms` 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。
+**每组的每个节点每轮由一个 worker 发起探测。** 同组的多条路由和新旧 worker 共用探测计划。每次探测的租期为 `timeout_ms` 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。
 
 仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + idle_timeout_ms + write_timeout_ms + 100` 毫秒。
 
 **故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时更新 Host 并保留原始请求目标和正文。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限，客户端侧的超时仍然生效。
 
-多 worker 部署使用[按代共享区](#按代共享区)保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 [`RouteHandlers`](#自定义-handler-和流式传输) 绑定。直接在 worker 工厂中调用 `ReverseProxyHandler::from_backends(&nodes, tls, health)?` 创建的组仅在这个 worker 内共享状态。
+HTTP 使用[跨代共享区](#跨代共享区)保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 [`RouteHandlers`](#自定义-handler-和流式传输) 绑定。直接在 worker 工厂中调用 `ReverseProxyHandler::from_backends(&nodes, tls, health)?` 创建的组仅在这个 worker 内共享状态。
 
 #### 上游 TLS
 
@@ -520,9 +521,9 @@ max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 
 来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按 TCP 对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400 并关闭连接。
 
-同一代所有 worker 合并计算同一 IP 的直连 TCP 连接和可信代理转发的在途请求。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括流水请求和未携带 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限时返回 503 并关闭连接。响应发送完成（包括 TLS 刷写）或连接中断后释放名额。空闲的代理连接不占用客户端名额，仍受 `max_connections`、缓冲预算和超时约束。
+同一 master 下的所有 worker 合并计算同一 IP 的直连 TCP 连接和可信代理转发的在途请求。即使此前对该 IP 未设限，reload 启用或收紧限额时也会计入旧代的现有占用。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括流水请求和未携带 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限时返回 503 并关闭连接。响应发送完成（包括 TLS 刷写）或连接中断后释放名额。空闲的代理连接不占用客户端名额，仍受 `max_connections`、缓冲预算和超时约束。
 
-在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在同一代所有 worker 上合计保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高整代总连接上限。
+在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在所有代的 worker 上合计保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高实例总连接上限。
 
 ## 日志系统
 
@@ -653,7 +654,7 @@ SIGHUP
 - 排空超时后 SIGTERM；从 SIGTERM 起等 kill_timeout_ms 后 SIGKILL。
 - 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 对最老的必要数量排空代发送 SIGKILL，**waitpid 确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 epoll 监听并关闭监听 fd。master 收到 Quiesced 确认后释放不再使用的监听 socket，无需等待存量连接排空。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
-- `pid_file`、`memory.shared_bytes` 和跨代共享区域的名称、大小、顺序只能在完整重启 master 时变更。[按代共享区](#按代共享区)的布局和 `memory.generation_shared_bytes` 上限可随 reload 调整。
+- 更改 `pid_file`、`memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需完整重启 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
 - Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux PDEATHSIG 防止 master 意外死亡后遗留 worker。
 
@@ -674,7 +675,7 @@ SIGHUP
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v4](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `shared_bytes` 后新增一个小端 u64 字段 `generation_shared_bytes`，保留 v3 引入的定时器后端标记。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v4](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照保留 v3 引入的定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
@@ -701,34 +702,40 @@ BufferPool 在 fork 后创建，不在 master 建带锁缓存。2次幂分桶，
 
 ### 跨代共享区
 
-需要让计数器等数据跨 reload 保留时，模块通过 `Module::shared_regions` 声明 `RegionSpec { name, bytes }`，worker 通过 `WorkerContext::shared` 访问。master 在首次 fork 前创建 `MAP_SHARED | MAP_ANONYMOUS` 映射，所有代和补拉进程继承同一映射。完整重启 master 会清空数据。
+master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。**所有 worker 继承同一块映射**，包括只有一个 worker 的部署、补拉进程、reload 创建的新代和正在排空的旧代。完整重启 master 会重建映射并清空数据。
 
-`[memory]` 的 `shared_bytes` 指定这块映射的总大小，默认 1 MiB。它包括 Accept Mutex、每区锁和业务字节、对齐开销及剩余的 AtomicU64 槽，至少保留计数槽 0。原子 API 提供 SeqCst 的 load、store 和 fetch_add，不能越过原子槽访问区域数据。跨代布局必须固定，避免新旧代按不同偏移解释同一块数据。
-
-### 按代共享区
-
-需要在同一代的 worker 间协调、换代时重新初始化的状态，可通过 `Module::generation_regions(&self, config: &Config) -> Result<Vec<RegionSpec>, String>` 声明。worker 从 `WorkerContext::generation_shared` 取得 `Option<Arc<SharedMemory>>`。两个计划各自校验区域名，Registry 都会加上 `module::` 前缀。
+模块通过 `Module::shared_regions` 声明 `RegionSpec { name, bytes }`，Registry 为名称添加 `module::` 前缀。worker 通过 `ctx.shared` 访问这些区域。名称、大小和顺序在 master 生命周期内固定，各代可按相同偏移读写数据。
 
 ```toml
 [memory]
 shared_bytes = 1048576
-generation_shared_bytes = 1048576
+region_bytes = 1048576
 ```
 
-- `generation_shared_bytes` 是**每一代单独的上限**，默认 1 MiB，可设为 0 到 `isize::MAX`。它独立于 `shared_bytes`。master 只按该代实际布局分配，锁、对齐等开销计入上限。没有模块声明按代区域时不分配，worker 得到 `None`。
-- 设为 0 时只允许空计划。Linux 的 `check`、启动和 reload 都会检查容量。计划超限时拒绝配置，reload 失败会保留原有活跃代。
-- 同代补拉进程继承现有状态。reload 时可变更上限、区域名称、大小和顺序。新代使用新映射，排空中的各代保留自己的映射，估算内存时要计入同时存活的各代。
-- 配置 HTTP 监听且有多个 worker 时，`http::admission` 区域占用 `40 + 56 × max_connections + 16 × workers` 字节，另计锁和对齐。默认 2 个 worker、1024 条连接需要 57,416 字节。若将连接上限调到 65,536，可先把 `generation_shared_bytes` 调到 4 MiB（4194304），再按上游组等其他区域用量增加。单 worker 直接在进程内计数，无监听时不申请该区域。
-- 共享表记录连接归属、IP 引用计数、跨轮缓冲占用和拒绝告警计数。连接、缓冲内容和 TLS 会话仍保留在各自 worker。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，关闭自动重启时也能回收。锁竞争时只做有限次重试，仍无法登记的新占用会被拒绝，待归还的额度留到后续轮次处理。
-- 配置 HTTP 监听且有多个 worker 时，HTTP 为每个用到的多节点组或显式启用健康管理的单节点组申请一个区域。多条路由引用同一个[命名上游组](#命名上游组)只申请一次，内联代理按路由分别申请。未被引用的组、未启用健康管理的单节点和单 worker 部署无需为这些状态分配按代区域。
+| 参数 | 默认值 | 用途 |
+| --- | --- | --- |
+| `shared_bytes` | 1 MiB | 映射的基础空间，至少 4096 字节，包括 Accept Mutex 和原子计数槽。 |
+| `region_bytes` | 1 MiB | 所有模块的具名区域共用的额外预算，包括区域锁及对齐开销。只在没有具名区域时才可设为 0。 |
+
+映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 的 `check`、启动和 reload 都会检查布局。任一参数变更都需完整重启 master。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
+
+#### HTTP 容量规划
+
+注册 HTTP 模块时就预留准入表和上游状态池。即使最初没有 HTTP 监听，也可以在 reload 时启用。两者与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
+
+- `http::admission` 最多跟踪 `min(floor(region_bytes / 128), 65536)` 条连接。表占 `44 + 72 × 容量` 字节，另计锁和对齐开销。默认预算可跟踪 8192 条，默认接入上限仍为 1024。启用 HTTP 监听时，若 `max_connections` 超出表容量，配置检查会失败。若计划接纳 65536 条连接，可在启动前设置 `region_bytes = 8388608`（8 MiB），再按其他模块的占用增加预算。
+- `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
+- reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。
+
+准入表记录连接归属、IP 计数、保留的缓冲容量和拒绝告警计数。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，禁用自动补拉时也能回收。锁竞争时只做有限次重试，仍无法登记的新占用会被拒绝，待归还的额度留到后续轮次处理。
 
 ### 共享区访问与恢复
 
-两类共享区都只存同步原语、原子和模块定义的业务字节。worker 上下文、连接、Rust 容器、指针、普通 Rust Mutex 和名称偏移元数据保留在各进程内。
+共享区只存同步原语、原子和模块定义的业务字节。原子槽支持顺序一致的 `load`、`store` 和 `fetch_add`，至少保留计数槽 0。worker 上下文、连接、Rust 容器、指针、普通 Rust Mutex 和名称偏移元数据保留在各进程内。
 
 每业务区独立采用PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST：try_region在竞争时返回None；guard仅通过HRTB闭包with_bytes访问业务字节，借用不能逃逸闭包（不提供Deref或切片getter），避免robust持有线程死亡与泄漏guard组合产生安全Rust别名。业务schema/版本/编码由模块实现。持有者死亡后新guard的owner_died=true，模块修复或清零后必须make_consistent；不修复就释放会使该区域ENOTRECOVERABLE，核心不会擅自修复业务数据。每锁额外的共享原子终态标记保证poison后稳定报错，也规避部分glibc在重复trylock时返回Busy的缺陷。guard绑定获取线程，不能Send/Sync。pthread ownerdeath只覆盖未解锁的持锁线程实际死亡；Rust panic若先展开并正常解锁，不自动报告EOWNERDEAD，也不回滚半写数据。模块需自行用版本/提交标志保证业务一致性，锁不是事务。Accept Mutex不保护业务数据，因此owner死亡时core可直接恢复其一致性。
 
-master 自己不获取这些锁。持有 guard 的进程不得 fork，也不能把 master 中的锁或 guard 带进子进程。**其他 worker 持锁时 master 照常可以 fork**，新 worker 继承跨代映射和所属代的映射。
+master 自己不获取这些锁。持有 guard 的进程不得 fork，也不能把 master 中的锁或 guard 带进子进程。**其他 worker 持锁时 master 照常可以 fork**，新 worker 继承其他 worker 正在使用的同一块映射。
 
 **当前不是通用消息队列或跨进程堆。** 多槽消息布局、通知、容量/满队列策略和崩溃一致性需要你按业务确定，模块可在这层基础上扩展。原子槽安全不代表多字段更新是事务；进程可能在两次 store 间崩溃。仅支持有64位原子的Linux目标。完整重启master会重建共享区，不持久化数据。
 

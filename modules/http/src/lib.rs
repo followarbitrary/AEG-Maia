@@ -80,7 +80,7 @@ pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String>
 type HandlerFactory =
     dyn Fn(&WorkerContext, &HttpConfig) -> Result<Arc<dyn Handler>, String> + Send + Sync;
 
-/// Without a `[modules.http]` listener this module remains inert. Variable
+/// Shared storage is reserved even before the first listener is enabled. Variable
 /// definitions are available even when a record has no HTTP request context.
 #[derive(Default)]
 pub struct HttpModule {
@@ -281,13 +281,14 @@ impl Module for HttpModule {
             .collect()
     }
 
-    fn generation_regions(
-        &self,
-        config: &Config,
-    ) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
+    fn shared_regions(&self, config: &Config) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
         let http = HttpConfig::parse(config.modules.get(self.name()))?;
-        let mut regions = reverse_proxy::regions(&http, config.process.workers);
-        regions.extend(admission::region(&http, config.process.workers));
+        // Keep one immutable layout across changes to listeners, routing,
+        // worker counts and live limits. Older workers may still be draining.
+        let bytes = config.memory.region_bytes;
+        let admission = admission::region(&http, bytes)?;
+        let mut regions = reverse_proxy::regions(&http, bytes / 8 * 3, config.process.workers)?;
+        regions.push(admission);
         Ok(regions)
     }
 
@@ -302,9 +303,6 @@ impl Module for HttpModule {
             )?),
             None => Arc::new(Router::new(&config)?),
         };
-        // Compiled routes and shared response bodies now belong to the handler.
-        config.routes = Vec::new();
-        config.upstreams.clear();
         // Certificate/key I/O and rustls state are worker-private, loaded once.
         let tls = config
             .tls
@@ -316,26 +314,25 @@ impl Module for HttpModule {
             .transpose()?;
         let mut exchanges =
             ExchangeContext::new(ctx.connector.clone(), ctx.timers.clone(), &config);
-        let admission = if enabled && ctx.config.process.workers > 1 {
-            let memory = ctx
-                .generation_shared
-                .clone()
-                .ok_or("missing HTTP generation mapping")?;
-            exchanges.shared = Some(reverse_proxy::SharedWorker::new(memory.clone(), &config));
-            let admission = Admission::shared(
-                memory,
-                &config,
-                ctx.config.process.workers,
-                self.admission_hash.clone(),
-                ctx.slot,
-                ctx.incarnation,
-            )?;
-            // A replacement may be the first survivor to see a confirmed exit.
-            admission.flush(ctx.peers.reaped())?;
-            admission
-        } else {
-            Admission::new(config.max_buffer_bytes)
-        };
+        let memory = ctx.shared.clone();
+        exchanges.shared = Some(reverse_proxy::SharedWorker::new(
+            memory.clone(),
+            &config,
+            ctx,
+        )?);
+        // Compiled routes and shared response bodies now belong to the handler.
+        config.routes = Vec::new();
+        config.upstreams.clear();
+        let admission = Admission::shared(
+            memory,
+            &config,
+            admission::capacity(ctx.config.memory.region_bytes),
+            self.admission_hash.clone(),
+            ctx.slot,
+            ctx.incarnation,
+        )?;
+        // A replacement may be the first survivor to see a confirmed exit.
+        admission.flush(ctx.peers.reaped())?;
         let state = WorkerState {
             admission,
             access_fields: types::AccessFields::for_logger(&ctx.logger),
@@ -422,8 +419,8 @@ impl Module for HttpModule {
         let logs = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
+            state.admission.flush(ctx.peers.reaped())?;
             if let Some(shared) = &state.exchanges.shared {
-                state.admission.flush(ctx.peers.reaped())?;
                 shared.flush()?;
             }
             if !state.draining && ctx.accepting.load(Ordering::Acquire) {
@@ -513,24 +510,37 @@ mod tests {
     use aeg_maia::variables::Scope;
 
     #[test]
-    fn admission_only_needs_a_region_for_multiple_http_workers() {
+    fn shared_layout_is_stable_across_enablement_scaling_and_limit_changes() {
         let mut registry = Registry::new();
         register(&mut registry).unwrap();
         let mut config = Config::default();
-        config.process.workers = 2;
-        assert!(registry.generation_plan(&config).unwrap().is_empty());
-        config.modules.insert(
-            "http".into(),
-            toml::Value::Table(toml::toml! { listen = ["127.0.0.1:8080"] }),
-        );
-        let plan = registry.generation_plan(&config).unwrap();
-        assert_eq!(plan.len(), 1);
-        assert_eq!(plan[0].name, "http::admission");
-        assert_eq!(plan[0].bytes, 57_416);
-        assert!(plan[0].bytes < config.memory.generation_shared_bytes);
-        assert!(registry.shared_plan(&config).unwrap().is_empty());
-        config.process.workers = 1;
-        assert!(registry.generation_plan(&config).unwrap().is_empty());
+        let plan = registry.shared_plan(&config).unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].name, "http::upstream_pool");
+        assert_eq!(plan[1].name, "http::admission");
+        assert!(plan.iter().map(|s| s.bytes).sum::<usize>() < config.memory.region_bytes);
+        for (workers, limit) in [(1, 1), (2, 1024), (8, 8192), (1, 8193), (2, 65536)] {
+            config.process.workers = workers;
+            config.modules.insert(
+                "http".into(),
+                toml::from_str(&format!(
+                    "listen = ['127.0.0.1:8080']\nmax_connections = {limit}"
+                ))
+                .unwrap(),
+            );
+            if limit <= 8192 {
+                assert_eq!(registry.shared_plan(&config).unwrap(), plan);
+            } else {
+                assert!(
+                    registry
+                        .shared_plan(&config)
+                        .unwrap_err()
+                        .contains("memory.region_bytes")
+                );
+            }
+        }
+        config.memory.region_bytes = 8 * 1024 * 1024;
+        assert!(registry.shared_plan(&config).is_ok());
     }
 
     #[test]

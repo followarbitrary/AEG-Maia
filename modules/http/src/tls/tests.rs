@@ -173,7 +173,10 @@ fn http_only_registry_accepts_inline_tls_without_retaining_resources() {
     assert_eq!(registry.modules().len(), 1);
     assert_eq!(registry.modules()[0].name(), "http");
     assert!(registry.modules()[0].is_drained());
-    assert!(registry.shared_plan(&config).unwrap().is_empty());
+    assert_eq!(
+        registry.shared_plan(&config).unwrap(),
+        registry.shared_plan(&Config::default()).unwrap()
+    );
     assert_eq!(registry.listener_plan(&config).unwrap().len(), 1);
     assert_eq!(
         std::fs::read(&fixture.tls.certificate).unwrap(),

@@ -43,15 +43,15 @@ pub struct HttpConfig {
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
-    /// Named groups share scheduling and health across routes and workers of one generation.
+    /// Named groups share scheduling and health across routes and workers of the same master.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     /// Maximum idle upstream connections across all origins in one worker.
     /// Zero closes each connection after its exchange.
     pub proxy_pool_max_idle: usize,
     pub proxy_pool_idle_timeout_ms: u64,
-    /// Concurrent TCP connections across HTTP listeners and workers of one generation.
+    /// Concurrent TCP connections across HTTP listeners and workers of the same master.
     pub max_connections: usize,
-    /// Generation-wide IP quota for direct connections and active requests via trusted
+    /// Master-wide IP quota for direct connections and active requests via trusted
     /// proxies, counted together (zero disables the default quota).
     pub max_connections_per_ip: usize,
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
@@ -59,7 +59,7 @@ pub struct HttpConfig {
     pub max_connections_per_ip_overrides: BTreeMap<IpAddr, usize>,
     /// Only these TCP peers and proxy hops may supply X-Forwarded-For addresses.
     pub trusted_proxies: Vec<TrustedProxy>,
-    /// Aggregate capacity of retained HTTP buffers across one generation.
+    /// Aggregate capacity of retained HTTP buffers across all workers.
     pub max_buffer_bytes: usize,
     pub max_header_bytes: usize,
     pub max_body_bytes: usize,

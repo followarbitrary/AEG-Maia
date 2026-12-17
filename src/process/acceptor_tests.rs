@@ -115,7 +115,6 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         timers: crate::timer::TimerService::new(),
         pool: BufferPool::new(4096, Duration::from_secs(1)),
         shared: shared.clone(),
-        generation_shared: None,
         connector: Connector::new(),
         accepting: AtomicBool::new(true),
         peers: Arc::new(NoPeers),

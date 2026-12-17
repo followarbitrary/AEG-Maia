@@ -235,41 +235,72 @@ fn named_upstream_reclaims_the_probe_after_its_worker_dies() {
 }
 
 #[test]
-fn upstream_reload_preserves_live_progress_on_rejection_and_isolates_new_groups() {
+fn upstream_reload_preserves_unchanged_groups_and_isolates_new_or_modified_groups() {
     let (mut runtime, mut origins) = Origins::start(None);
     let mut client = runtime.connect();
     assert_eq!(origins.route(&mut client, "/a", 200), 0);
     let original = fs::read_to_string(runtime.directory.0.join("http.toml")).unwrap();
-    runtime.write_config(&original.replace("[memory]", "[memory]\ngeneration_shared_bytes = 1"));
+    runtime.write_config(&original.replace("max_connections = 128", "max_connections = 0"));
     runtime.master.signal(libc::SIGHUP);
     let logs = runtime.wait_log("master: reload rejected:");
-    assert!(logs.contains("memory.generation_shared_bytes"), "{logs}");
+    assert!(logs.contains("max_connections"), "{logs}");
     assert_eq!(origins.route(&mut client, "/b", 200), 1);
     assert_eq!(origins.route(&mut client, "/a", 200), 0);
     assert_eq!(origins.route(&mut client, "/a", 200), 0);
     drop(client);
 
-    // A new group changes the mapping layout. Both groups must start fresh,
-    // even when they have exactly the same backend addresses and weights.
+    // The old group is due to serve B. The new name and inline route must
+    // each start on A, even with identical addresses and weights.
     let [first, second] = origins
         .listeners
         .each_ref()
         .map(|l| l.local_addr().unwrap());
-    let text = original.replace("[memory]", "[memory]\ngeneration_shared_bytes = 65536");
-    runtime.write_config(&format!(
-        r#"{text}
+    let updated = format!(
+        r#"{original}
 [modules.http.upstreams.other]
 backends = [{{address='{first}', weight=2}}, {{address='{second}'}}]
 [[modules.http.routes]]
 path = '/c'
 proxy_upstream = 'other'
+[[modules.http.routes]]
+path = '/inline'
+proxy_backends = [{{address='{first}', weight=2}}, {{address='{second}'}}]
 "#
-    ));
+    );
+    runtime.write_config(&updated);
     runtime.master.signal(libc::SIGHUP);
     runtime.wait_generation(2);
     let mut client = runtime.connect();
-    for (path, index) in [("/a", 0), ("/c", 0), ("/b", 1), ("/c", 1)] {
+    for (path, index) in [("/a", 1), ("/c", 0), ("/b", 0), ("/inline", 0)] {
         assert_eq!(origins.route(&mut client, path, 200), index);
     }
+    assert_eq!(origins.route(&mut client, "/b", 503), 0);
+    drop(client);
+
+    // Changing the weight must shed the failed node's old health, while
+    // both unchanged groups continue their schedules with a single worker.
+    let changed = updated
+        .replacen("weight=2", "weight=3", 1)
+        .replace("workers = 2", "workers = 1");
+    runtime.write_config(&changed);
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(3);
+    let mut client = runtime.connect();
+    for (path, index) in [("/a", 0), ("/c", 1), ("/inline", 1)] {
+        assert_eq!(origins.route(&mut client, path, 200), index);
+    }
+    runtime.stop();
+}
+
+#[test]
+fn upstream_preserves_passive_removal_across_reload() {
+    let (mut runtime, mut origins) = Origins::start(None);
+    let mut client = runtime.connect();
+    assert_eq!(origins.route(&mut client, "/a", 503), 0);
+    drop(client);
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    let mut client = runtime.connect();
+    assert_eq!(origins.route(&mut client, "/b", 200), 1);
     runtime.stop();
 }

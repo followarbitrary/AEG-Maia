@@ -5,7 +5,7 @@
 //! Module objects are constructed and registered in the single-threaded master,
 //! then inherited by direct `fork`. Constructors, `name`, registration,
 //! `validate`, `register_variables`, `validate_variables`, `listeners`,
-//! `shared_regions`, and `generation_regions` are pure/inert master-side
+//! and `shared_regions` are pure/inert master-side
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
@@ -87,9 +87,6 @@ pub struct WorkerContext {
     pub pool: crate::memory::BufferPool,
     /// Persistent mapping inherited by every generation of this master.
     pub shared: Arc<crate::memory::SharedMemory>,
-    /// Private to this generation, shared with its replacement workers.
-    /// Absent when no module declared generation regions.
-    pub generation_shared: Option<Arc<crate::memory::SharedMemory>>,
     /// Read-only lifecycle observation for modules, not permission to call accept.
     /// The core sets this false before activation and when draining starts;
     /// modules must not change it and should continue draining existing work.
@@ -136,15 +133,9 @@ pub trait Module: Send + Sync {
     }
 
     /// Declare shared data regions in the master without acquiring resources.
+    /// Layout must stay stable across reloads. All workers inherit the same mapping.
     /// Names are module-local; the registry adds the `module::` namespace prefix.
     fn shared_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
-        Ok(vec![])
-    }
-
-    /// Declare separately mapped, zero-initialized regions for one generation.
-    /// Names use the same module namespace as persistent regions. The layout
-    /// may change on reload and is retained across same-generation respawns.
-    fn generation_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
         Ok(vec![])
     }
 
@@ -260,7 +251,6 @@ impl Registry {
         }
         self.listener_plan(config)?;
         self.shared_plan(config)?;
-        self.generation_plan(config)?;
         self.variable_plan(config)
     }
 
@@ -350,52 +340,38 @@ impl Registry {
     /// Validate shared region declarations and qualify each local name as `module::name`.
     /// This is pure planning: allocation and capacity validation belong to SharedMemory.
     pub fn shared_plan(&self, config: &Config) -> Result<Vec<RegionSpec>, String> {
-        self.region_plan("shared", |module| module.shared_regions(config))
-    }
-
-    /// Validate and qualify the independent, reloadable generation plan.
-    pub fn generation_plan(&self, config: &Config) -> Result<Vec<RegionSpec>, String> {
-        self.region_plan("generation shared", |module| {
-            module.generation_regions(config)
-        })
-    }
-
-    fn region_plan(
-        &self,
-        scope: &str,
-        declarations: impl Fn(&dyn Module) -> Result<Vec<RegionSpec>, String>,
-    ) -> Result<Vec<RegionSpec>, String> {
         let mut plan = Vec::new();
         let mut global_names = BTreeSet::new();
         for module in &self.modules {
             let mut names = BTreeSet::new();
-            let specs = declarations(module.as_ref())
-                .map_err(|error| format!("module {:?} {scope} regions: {error}", module.name()))?;
+            let specs = module
+                .shared_regions(config)
+                .map_err(|error| format!("module {:?} shared regions: {error}", module.name()))?;
             for spec in specs {
                 if spec.name.is_empty() || spec.name.contains("::") {
                     return Err(format!(
-                        "module {:?}: {scope} region name {:?} must be nonempty and must not contain ::",
+                        "module {:?}: shared region name {:?} must be nonempty and must not contain ::",
                         module.name(),
                         spec.name
                     ));
                 }
                 if !names.insert(spec.name.clone()) {
                     return Err(format!(
-                        "module {:?}: duplicate {scope} region name {:?}",
+                        "module {:?}: duplicate shared region name {:?}",
                         module.name(),
                         spec.name
                     ));
                 }
                 if spec.bytes == 0 {
                     return Err(format!(
-                        "module {:?} {scope} region {:?}: bytes must be greater than zero",
+                        "module {:?} shared region {:?}: bytes must be greater than zero",
                         module.name(),
                         spec.name
                     ));
                 }
                 let name = format!("{}::{}", module.name(), spec.name);
                 if !global_names.insert(name.clone()) {
-                    return Err(format!("duplicate {scope} region name {name:?}"));
+                    return Err(format!("duplicate shared region name {name:?}"));
                 }
                 plan.push(RegionSpec {
                     name,
@@ -780,10 +756,6 @@ mod tests {
         fn shared_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
             Ok(self.regions.clone())
         }
-
-        fn generation_regions(&self, _config: &Config) -> Result<Vec<RegionSpec>, String> {
-            Ok(self.regions.clone())
-        }
     }
 
     fn listener(name: &str, address: &str) -> ListenerSpec {
@@ -822,7 +794,6 @@ mod tests {
         registry.register(Arc::new(module)).unwrap();
         assert!(registry.listener_plan(&config).unwrap().is_empty());
         assert!(registry.shared_plan(&config).unwrap().is_empty());
-        assert!(registry.generation_plan(&config).unwrap().is_empty());
         registry.validate(&config).unwrap();
     }
 
@@ -995,7 +966,6 @@ mod tests {
             }))
             .unwrap();
         let plan = registry.shared_plan(&Config::default()).unwrap();
-        assert_eq!(registry.generation_plan(&Config::default()).unwrap(), plan);
         assert_eq!(
             plan,
             vec![
@@ -1019,9 +989,6 @@ mod tests {
             let registry = requirements_registry(vec![], regions);
             let error = registry.shared_plan(&Config::default()).unwrap_err();
             assert!(error.contains(expected), "{error}");
-            let error = registry.generation_plan(&Config::default()).unwrap_err();
-            assert!(error.contains("generation shared region"), "{error}");
-            assert!(error.contains(expected), "{error}");
             assert!(
                 registry
                     .validate(&Config::default())
@@ -1029,25 +996,6 @@ mod tests {
                     .contains(expected)
             );
         }
-    }
-
-    #[test]
-    fn generation_declaration_errors_also_fail_module_validation() {
-        struct BadGeneration;
-        impl Module for BadGeneration {
-            fn name(&self) -> &str {
-                "unstable"
-            }
-            fn generation_regions(&self, _: &Config) -> Result<Vec<RegionSpec>, String> {
-                Err("bad layout".into())
-            }
-        }
-        let mut registry = Registry::new();
-        registry.register(Arc::new(BadGeneration)).unwrap();
-        let config = Config::default();
-        assert!(registry.shared_plan(&config).unwrap().is_empty());
-        let error = registry.validate(&config).unwrap_err();
-        assert!(error.contains("unstable") && error.contains("bad layout"));
     }
 
     struct FailingRequirements;

@@ -1,4 +1,4 @@
-//! Fixed-size, pointer-free accounting in a generation region. Indices start at
+//! Fixed-size, pointer-free accounting across the entire master. Indices start at
 //! one (zero is null). Live records, the worker identities and the IP keys they
 //! reference are authoritative. All other indices can be rebuilt after a crash.
 use std::hash::{BuildHasher, RandomState};
@@ -6,12 +6,16 @@ use std::net::IpAddr;
 use std::sync::atomic::{Ordering, fence};
 
 // Header: initialized byte, free lists, retained bytes, rejection counters.
-const HEADER: usize = 40;
+const HEADER: usize = 44;
 const FREE: usize = 4;
 const FREE_IP: usize = 8;
+const ACTIVE: usize = 12;
 const USED: usize = 16;
 const REJECTED: usize = 24;
 const WARNED: usize = 32;
+// Only scan the prefix used by actual owners during normal exit processing.
+// At most one list per worker has ever been live at once, even at a large cap.
+const OWNER_END: usize = 40;
 
 // Connection: committed byte, owner offset, charge, IP or free link,
 // and the two links in its worker's list.
@@ -23,7 +27,8 @@ const PREV: usize = 20;
 const FOLLOWING: usize = 24;
 
 // Worker slots span multiple generations and need not be dense. Reserve
-// one list head per configured worker, with its actual slot and incarnation.
+// one list head per possible lease holder. Even across arbitrary reloads,
+// the number of nonempty lists cannot exceed the physical connection capacity.
 const WORKER: usize = 16;
 const HEAD: usize = 0;
 const SLOT: usize = 4;
@@ -42,9 +47,9 @@ const COUNT: usize = 16;
 const NEXT: usize = 20;
 const BUCKET: usize = 4;
 
-pub(super) fn size(capacity: usize, workers: usize) -> usize {
-    // HttpConfig restricts capacity to 1..=65536.
-    HEADER + capacity * (CONNECTION + ADDRESS + BUCKET) + workers * WORKER
+pub(super) fn size(capacity: usize) -> usize {
+    // Physical capacity is bounded independently of the active configuration.
+    HEADER + capacity * (CONNECTION + ADDRESS + BUCKET + WORKER)
 }
 
 pub(super) struct Table<'a> {
@@ -121,6 +126,7 @@ impl<'a> Table<'a> {
         self.set_index(FREE_IP, 0);
         let buckets = self.bucket_start();
         let workers = self.workers();
+        self.set_index(OWNER_END, workers.start);
         self.bytes[buckets..workers.start].fill(0);
         for owner in workers.step_by(WORKER) {
             self.set_index(owner + HEAD, 0);
@@ -129,6 +135,7 @@ impl<'a> Table<'a> {
             self.set_index(self.address(id) + COUNT, 0);
         }
         let mut used = 0;
+        let mut active = 0;
         for id in (1..=self.capacity).rev() {
             let entry = self.connection(id);
             if self.bytes[entry] == 0 {
@@ -137,6 +144,7 @@ impl<'a> Table<'a> {
                 continue;
             }
             self.link(id, self.index(entry + OWNER));
+            active += 1;
             used += self.read(entry + CHARGE);
             let ip = self.index(entry + IP);
             if ip != 0 {
@@ -145,6 +153,7 @@ impl<'a> Table<'a> {
             }
         }
         self.write(USED, used);
+        self.set_index(ACTIVE, active);
         for id in (1..=self.capacity).rev() {
             let node = self.address(id);
             let head = if self.index(node + COUNT) == 0 {
@@ -189,6 +198,9 @@ impl<'a> Table<'a> {
     fn link(&mut self, id: usize, owner: usize) {
         let entry = self.connection(id);
         let next = self.index(owner + HEAD);
+        if next == 0 && owner >= self.index(OWNER_END) {
+            self.set_index(OWNER_END, owner + WORKER);
+        }
         self.set_index(entry + PREV, 0);
         self.set_index(entry + FOLLOWING, next);
         if next != 0 {
@@ -213,9 +225,8 @@ impl<'a> Table<'a> {
     // There is at most one IP per connection. A new distinct IP always
     // fits when an unassigned connection is admitted, even at full capacity.
     fn reserve_ip(&mut self, ip: IpAddr, limit: usize) -> Option<usize> {
-        if limit == 0 || limit >= self.capacity {
-            return Some(0);
-        }
+        // Record even unlimited clients: the next reload can tighten their limit
+        // while these connections or proxy requests are still in flight.
         let key = match ip {
             IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
             IpAddr::V6(ip) => ip.octets(),
@@ -226,7 +237,7 @@ impl<'a> Table<'a> {
             let node = self.address(id);
             if self.bytes[node..node + 16] == key {
                 let count = self.index(node + COUNT);
-                if count >= limit {
+                if limit != 0 && count >= limit {
                     return None;
                 }
                 self.set_index(node + COUNT, count + 1);
@@ -267,18 +278,23 @@ impl<'a> Table<'a> {
     pub(super) fn acquire(
         &mut self,
         worker: &mut Owner,
-        ip: IpAddr,
+        ip: Option<IpAddr>,
         limit: usize,
+        max_connections: usize,
     ) -> Option<usize> {
         let id = self.index(FREE);
-        if id == 0 {
+        if id == 0 || self.index(ACTIVE) >= max_connections {
             return None;
         }
         let owner = self.owner(worker)?;
-        let ip = self.reserve_ip(ip, limit)?;
+        let ip = match ip {
+            Some(ip) => self.reserve_ip(ip, limit)?,
+            None => 0, // Trusted proxy: the client is identified at request head.
+        };
         let entry = self.connection(id);
         self.begin(entry);
         self.set_index(FREE, self.index(entry + IP));
+        self.set_index(ACTIVE, self.index(ACTIVE) + 1);
         self.set_index(entry + OWNER, owner);
         self.link(id, owner);
         self.write(entry + CHARGE, 0);
@@ -305,6 +321,7 @@ impl<'a> Table<'a> {
         self.release_ip(entry);
         if close {
             self.unlink(entry);
+            self.set_index(ACTIVE, self.index(ACTIVE) - 1);
             self.write(USED, self.read(USED) - self.read(entry + CHARGE));
             self.set_index(entry + IP, self.index(FREE));
             self.set_index(FREE, id);
@@ -319,7 +336,7 @@ impl<'a> Table<'a> {
     /// held all connections. Other observers see the updated lists.
     pub(super) fn reap(&mut self, deaths: &std::collections::BTreeMap<usize, u64>) -> bool {
         let mut left = 128;
-        for owner in self.workers().step_by(WORKER) {
+        for owner in (self.workers().start..self.index(OWNER_END)).step_by(WORKER) {
             if self.index(owner + HEAD) == 0
                 || deaths
                     .get(&self.index(owner + SLOT))
@@ -339,17 +356,24 @@ impl<'a> Table<'a> {
     }
 
     pub(super) fn available(&self, id: usize, budget: usize) -> usize {
-        budget - self.read(USED) as usize + self.read(self.connection(id) + CHARGE) as usize
+        // A reload can put total usage over the new budget. Existing bytes
+        // remain usable, but no growth is allowed until enough space returns.
+        budget.saturating_sub(self.read(USED) as usize)
+            + self.read(self.connection(id) + CHARGE) as usize
     }
 
     pub(super) fn retain(&mut self, id: usize, budget: usize, bytes: usize) -> bool {
-        let Some(left) = self.available(id, budget).checked_sub(bytes) else {
+        let entry = self.connection(id);
+        let old = self.read(entry + CHARGE) as usize;
+        let Some(total) = (self.read(USED) as usize - old).checked_add(bytes) else {
             return false;
         };
-        let entry = self.connection(id);
+        if bytes > old && total > budget {
+            return false;
+        }
         self.begin(entry);
         self.write(entry + CHARGE, bytes as u64);
-        self.write(USED, (budget - left) as u64);
+        self.write(USED, total as u64);
         self.publish(entry);
         true
     }
@@ -375,7 +399,7 @@ mod tests {
     #[test]
     fn interrupted_reuse_of_an_empty_owner_list_cannot_reclaim_a_live_slot() {
         let hash = RandomState::new();
-        let mut storage = vec![0; size(3, 2)];
+        let mut storage = vec![0; size(3)];
         let mut first = Owner {
             slot: 16,
             incarnation: 17,
@@ -383,20 +407,20 @@ mod tests {
         };
         let ip = "192.0.2.80".parse().unwrap();
         let mut table = Table::open(&mut storage, 3, &hash, false);
-        let id = table.acquire(&mut first, ip, 1).unwrap();
+        let id = table.acquire(&mut first, Some(ip), 1, usize::MAX).unwrap();
         table.release(id, true);
         // The writer died after replacing the slot but before the incarnation.
         table.set_index(first.offset + SLOT, 42);
         let mut table = Table::open(&mut storage, 3, &hash, true);
-        table.acquire(&mut first, ip, 1).unwrap();
+        table.acquire(&mut first, Some(ip), 1, usize::MAX).unwrap();
         assert!(table.reap(&BTreeMap::from([(42, 18)])));
-        assert!(table.acquire(&mut first, ip, 1).is_none());
+        assert!(table.acquire(&mut first, Some(ip), 1, usize::MAX).is_none());
     }
 
     #[test]
     fn rebuild_restores_counts_and_lists_after_an_interrupted_charge() {
         let hash = RandomState::new();
-        let mut storage = vec![0; size(4, 2)];
+        let mut storage = vec![0; size(4)];
         let mut first = Owner {
             slot: 72,
             incarnation: 92,
@@ -409,8 +433,8 @@ mod tests {
         };
         let ip = "192.0.2.80".parse().unwrap();
         let mut table = Table::open(&mut storage, 4, &hash, false);
-        let good = table.acquire(&mut first, ip, 2).unwrap();
-        let interrupted = table.acquire(&mut other, ip, 2).unwrap();
+        let good = table.acquire(&mut first, Some(ip), 2, usize::MAX).unwrap();
+        let interrupted = table.acquire(&mut other, Some(ip), 2, usize::MAX).unwrap();
         assert!(table.retain(good, 1024, 100));
         assert!(table.retain(interrupted, 1024, 300));
         let entry = table.connection(interrupted);
@@ -418,23 +442,53 @@ mod tests {
         table.write(entry + CHARGE, u64::MAX);
         table.write(USED, u64::MAX);
         table.set_index(FREE, u32::MAX as usize);
+        table.set_index(ACTIVE, u32::MAX as usize);
         let mut table = Table::open(&mut storage, 4, &hash, true);
-        let next = table.acquire(&mut first, ip, 2).unwrap();
+        assert!(table.acquire(&mut first, None, 0, 1).is_none());
+        let next = table.acquire(&mut first, Some(ip), 2, 2).unwrap();
         assert_eq!(table.available(next, 1024), 924);
-        assert!(table.acquire(&mut first, ip, 2).is_none());
+        assert!(table.acquire(&mut first, Some(ip), 2, usize::MAX).is_none());
         table.release(good, true);
         assert_eq!(table.available(next, 1024), 1024);
         table.release(next, true);
         for _ in 0..4 {
-            table.acquire(&mut first, ip, 0).unwrap();
+            table.acquire(&mut first, Some(ip), 0, usize::MAX).unwrap();
         }
-        assert!(table.acquire(&mut first, ip, 0).is_none());
+        assert!(table.acquire(&mut first, Some(ip), 0, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn lower_limits_apply_to_existing_usage_without_preventing_shrinks() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(3)];
+        let mut table = Table::open(&mut storage, 3, &hash, false);
+        let mut owner = Owner {
+            slot: 1,
+            incarnation: 1,
+            offset: 0,
+        };
+        let ip = "192.0.2.20".parse().unwrap();
+        let a = table.acquire(&mut owner, Some(ip), 0, 3).unwrap();
+        let b = table.acquire(&mut owner, None, 0, 3).unwrap();
+        assert!(!table.admit_head(b, ip, 1));
+        assert!(table.admit_head(b, ip, 0));
+        assert!(table.acquire(&mut owner, Some(ip), 2, 3).is_none());
+        assert!(table.retain(a, 100, 70));
+        assert!(table.retain(b, 100, 30));
+        assert_eq!(table.available(b, 40), 30);
+        assert!(!table.retain(b, 40, 31));
+        assert!(table.retain(b, 40, 15));
+        assert_eq!(table.available(a, 100), 85);
+        assert!(!table.retain(b, usize::MAX, usize::MAX));
+        table.release(a, true);
+        assert_eq!(table.available(b, 40), 40);
+        assert!(table.retain(b, 40, 40));
     }
 
     #[test]
     fn reap_runs_in_bounded_batches_and_preserves_survivors_and_new_incarnations() {
         let hash = RandomState::new();
-        let mut storage = vec![0; size(512, 2)];
+        let mut storage = vec![0; size(512)];
         let mut table = Table::open(&mut storage, 512, &hash, false);
         let mut alive = Owner {
             slot: 41,
@@ -452,26 +506,42 @@ mod tests {
             offset: 0,
         };
         let ip = "192.0.2.1".parse().unwrap();
-        let survivor = table.acquire(&mut alive, ip, 301).unwrap();
+        let survivor = table
+            .acquire(&mut alive, Some(ip), 301, usize::MAX)
+            .unwrap();
         assert!(table.retain(survivor, 500, 100));
         for _ in 0..300 {
-            let id = table.acquire(&mut doomed, ip, 301).unwrap();
+            let id = table
+                .acquire(&mut doomed, Some(ip), 301, usize::MAX)
+                .unwrap();
             assert!(table.retain(id, 500, 1));
         }
-        assert!(table.acquire(&mut alive, ip, 301).is_none());
+        assert!(
+            table
+                .acquire(&mut alive, Some(ip), 301, usize::MAX)
+                .is_none()
+        );
         let dead = BTreeMap::from([(57, 3)]);
         assert!(!table.reap(&dead));
         assert_eq!(table.available(survivor, 500), 328);
         assert!(!table.reap(&dead));
         assert!(table.reap(&dead));
         assert_eq!(table.available(survivor, 500), 500);
-        let fresh = table.acquire(&mut replacement, ip, 301).unwrap();
+        let fresh = table
+            .acquire(&mut replacement, Some(ip), 301, usize::MAX)
+            .unwrap();
         assert!(table.retain(fresh, 500, 400));
         table.reap(&dead);
         assert_eq!(table.available(survivor, 500), 100);
         for _ in 0..299 {
-            table.acquire(&mut alive, ip, 301).unwrap();
+            table
+                .acquire(&mut alive, Some(ip), 301, usize::MAX)
+                .unwrap();
         }
-        assert!(table.acquire(&mut replacement, ip, 301).is_none());
+        assert!(
+            table
+                .acquire(&mut replacement, Some(ip), 301, usize::MAX)
+                .is_none()
+        );
     }
 }

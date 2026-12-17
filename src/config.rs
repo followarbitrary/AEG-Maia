@@ -104,9 +104,10 @@ pub struct MemoryConfig {
     pub pool_max_cached_bytes: usize,
     pub pool_idle_ms: u64,
     pub shared_bytes: usize,
-    /// Separate limit per worker generation, including synchronization overhead.
-    /// An empty generation plan allocates nothing. Zero prohibits nonempty plans.
-    pub generation_shared_bytes: usize,
+    /// Extra space for all named regions, including locks and alignment.
+    /// Only the declared layout is allocated, once for the master's lifetime.
+    #[serde(alias = "generation_shared_bytes")]
+    pub region_bytes: usize,
 }
 
 impl Default for MemoryConfig {
@@ -115,7 +116,7 @@ impl Default for MemoryConfig {
             pool_max_cached_bytes: 8 * 1_024 * 1_024,
             pool_idle_ms: 30_000,
             shared_bytes: 1_024 * 1_024,
-            generation_shared_bytes: 1_024 * 1_024,
+            region_bytes: 1_024 * 1_024,
         }
     }
 }
@@ -255,8 +256,8 @@ impl Config {
                 "memory.shared_bytes must be between {MIN_SHARED_BYTES} and isize::MAX"
             ));
         }
-        if self.memory.generation_shared_bytes > isize::MAX as usize {
-            return Err("memory.generation_shared_bytes must be between 0 and isize::MAX".into());
+        if self.memory.region_bytes > isize::MAX as usize {
+            return Err("memory.region_bytes must be between 0 and isize::MAX".into());
         }
         Ok(())
     }
@@ -399,8 +400,19 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.memory.pool_max_cached_bytes, 8 * 1_024 * 1_024);
         assert_eq!(config.memory.pool_idle_ms, 30_000);
         assert_eq!(config.memory.shared_bytes, 1_024 * 1_024);
-        assert_eq!(config.memory.generation_shared_bytes, 1_024 * 1_024);
+        assert_eq!(config.memory.region_bytes, 1_024 * 1_024);
         assert!(config.modules.is_empty());
+    }
+
+    #[test]
+    fn legacy_region_budget_deserializes_to_the_single_shared_plan() {
+        let config: Config = toml::from_str("[memory]\ngeneration_shared_bytes = 4096").unwrap();
+        assert_eq!(config.memory.region_bytes, 4096);
+        assert!(
+            toml::to_string(&config)
+                .unwrap()
+                .contains("region_bytes = 4096")
+        );
     }
 
     #[test]
@@ -532,7 +544,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
             |c| c.memory.pool_idle_ms = u64::MAX,
             |c| c.memory.shared_bytes = MIN_SHARED_BYTES - 1,
             |c| c.memory.shared_bytes = usize::MAX,
-            |c| c.memory.generation_shared_bytes = usize::MAX,
+            |c| c.memory.region_bytes = usize::MAX,
         ];
         for (index, change) in cases.iter().enumerate() {
             let mut config = Config::default();
@@ -551,7 +563,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         config.process.restart.backoff_ms = 0;
         config.process.restart.max_backoff_ms = 0;
         config.memory.shared_bytes = MIN_SHARED_BYTES;
-        config.memory.generation_shared_bytes = 0;
+        config.memory.region_bytes = 0;
         config.process.listen = vec!["[::1]:8080".into()];
         config.validate().unwrap();
     }

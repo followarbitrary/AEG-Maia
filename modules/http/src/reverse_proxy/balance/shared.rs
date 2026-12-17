@@ -1,72 +1,98 @@
-//! Fixed-size snapshots in generation-scoped, process-shared robust regions.
-//! All Rust values, including queues, clocks and group handles, remain private.
+//! Persistent upstream state shared by active, starting and draining workers.
+//! Only fixed-width records go in the mapping. All Rust objects stay private.
+mod pool;
 use super::{Group, State};
 use aeg_maia::memory::{RegionSpec, SharedMemory};
-use std::collections::{BTreeSet, VecDeque};
+use aeg_maia::module::WorkerContext;
+use pool::{BLOCK, Binding, Owner};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{
     Arc, Mutex, Weak,
     atomic::{Ordering, fence},
 };
-#[cfg(all(test, target_os = "linux", target_has_atomic = "64"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const NODE_BYTES: usize = 48;
+const POOL: &str = "http::upstream_pool";
+pub(in crate::reverse_proxy) type Key = [u8; 32];
 
-fn size(nodes: usize) -> usize {
-    1 + 2 * NODE_BYTES * nodes
+// The mapping never outlives this binary. Hash parsed configuration (including
+// defaults and ordered backends), not TOML spelling, generation or route index.
+fn key(description: String) -> Key {
+    ring::digest::digest(&ring::digest::SHA256, description.as_bytes())
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 length")
 }
 
-pub(in crate::reverse_proxy) fn named(name: &str) -> String {
-    format!("upstream.{name}")
+pub(in crate::reverse_proxy) fn named(name: &str, group: &crate::UpstreamConfig) -> Key {
+    key(format!("upstream {name:?} {group:?}"))
 }
 
-pub(in crate::reverse_proxy) fn inline(route: &crate::RouteConfig) -> String {
-    // A route's match kind, method, and path uniquely identify it. No route
-    // index is needed, so custom factories may reorder or skip routes.
-    let id = format!("{:?} {} {}", route.match_type, route.method, route.path);
-    let digest = ring::digest::digest(&ring::digest::SHA256, id.as_bytes());
-    let mut key = String::from("route.");
-    for byte in digest.as_ref() {
-        use std::fmt::Write;
-        write!(key, "{byte:02x}").expect("write to String");
+pub(in crate::reverse_proxy) fn inline(route: &crate::RouteConfig) -> Key {
+    key(format!(
+        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        route.match_type,
+        route.method,
+        route.path,
+        route.proxy_pass,
+        route.proxy_backends,
+        route.proxy_tls,
+        route.proxy_health
+    ))
+}
+
+fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, usize> {
+    let mut groups = BTreeMap::new();
+    if config.listen.is_empty() {
+        return groups;
     }
-    key
-}
-
-pub(crate) fn regions(config: &crate::HttpConfig, workers: usize) -> Vec<RegionSpec> {
-    if workers < 2 || config.listen.is_empty() {
-        return vec![];
-    }
-    let mut regions = Vec::new();
     let mut used = BTreeSet::new();
     for route in &config.routes {
         if let Some(name) = &route.proxy_upstream {
             if used.insert(name) {
-                let config = &config.upstreams[name];
-                let nodes = config.backends.len();
-                if nodes > 1 || config.health.is_some() {
-                    regions.push(RegionSpec {
-                        name: named(name),
-                        bytes: size(nodes),
-                    });
+                let group = &config.upstreams[name];
+                if group.backends.len() > 1 || group.health.is_some() {
+                    groups.insert(named(name, group), group.backends.len());
                 }
             }
         } else {
             let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
             if nodes > 1 || route.proxy_health.is_some() {
-                regions.push(RegionSpec {
-                    name: inline(route),
-                    bytes: size(nodes),
-                });
+                groups.insert(inline(route), nodes);
             }
         }
     }
-    regions
+    groups
+}
+
+pub(crate) fn regions(
+    config: &crate::HttpConfig,
+    bytes: usize,
+    workers: usize,
+) -> Result<Vec<RegionSpec>, String> {
+    let groups = requested(config);
+    let blocks = if groups.is_empty() {
+        0
+    } else {
+        workers + groups.len() + groups.values().sum::<usize>()
+    };
+    if blocks > bytes / BLOCK || bytes / BLOCK > u32::MAX as usize {
+        return Err(format!(
+            "HTTP upstream pool requires {} bytes, allocated {bytes}",
+            blocks * BLOCK
+        ));
+    }
+    Ok(vec![RegionSpec {
+        name: "upstream_pool".into(),
+        bytes,
+    }])
 }
 
 #[derive(Debug)]
 pub(crate) struct SharedWorker {
     memory: Arc<SharedMemory>,
+    bindings: BTreeMap<Key, Binding>,
     pub(super) trial_timeout_ms: u64,
     // Completion and cancellation can run in Drop, so enqueue when another
     // worker holds the region. Weak groups prevent a reference cycle.
@@ -74,7 +100,56 @@ pub(crate) struct SharedWorker {
 }
 
 impl SharedWorker {
-    pub(crate) fn new(memory: Arc<SharedMemory>, config: &crate::HttpConfig) -> Arc<Self> {
+    pub(crate) fn new(
+        memory: Arc<SharedMemory>,
+        config: &crate::HttpConfig,
+        ctx: &WorkerContext,
+    ) -> Result<Arc<Self>, String> {
+        let owner = Owner {
+            slot: ctx.slot,
+            incarnation: ctx.incarnation,
+        };
+        Self::attach(
+            memory,
+            config,
+            owner,
+            &ctx.peers.reaped(),
+            Duration::from_millis(ctx.config.process.startup_timeout_ms),
+        )
+    }
+
+    fn attach(
+        memory: Arc<SharedMemory>,
+        config: &crate::HttpConfig,
+        owner: Owner,
+        reaped: &BTreeMap<usize, u64>,
+        timeout: Duration,
+    ) -> Result<Arc<Self>, String> {
+        let groups = requested(config);
+        let bindings = if groups.is_empty() {
+            BTreeMap::new()
+        } else {
+            // Only startup may yield to another worker registering its groups.
+            // The runtime path below always uses a single nonblocking attempt.
+            let deadline = Instant::now() + timeout;
+            let mut guard = loop {
+                match memory
+                    .try_region(POOL)
+                    .map_err(|e| format!("HTTP upstream pool: {e}"))?
+                {
+                    Some(guard) => break guard,
+                    None if Instant::now() < deadline => std::thread::yield_now(),
+                    None => return Err("HTTP upstream pool busy during startup".into()),
+                }
+            };
+            let bindings = guard.with_bytes(|bytes| pool::bind(bytes, &groups, owner, reaped));
+            if guard.owner_died() {
+                guard
+                    .make_consistent()
+                    .map_err(|e| format!("HTTP upstream pool: {e}"))?;
+            }
+            bindings?
+        };
         // A passive trial may still be uploading, waiting for the response
         // head or streaming the body. Only reclaim an abandoned attempt after
         // all three bounded phases could have completed.
@@ -82,11 +157,12 @@ impl SharedWorker {
             + config.idle_timeout_ms
             + config.write_timeout_ms
             + 100;
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             memory,
+            bindings,
             trial_timeout_ms,
             deferred: Mutex::default(),
-        })
+        }))
     }
 
     pub(super) fn defer(&self, group: &Arc<Group>) {
@@ -121,7 +197,7 @@ impl SharedWorker {
 #[derive(Debug)]
 pub(super) struct Region {
     pub(super) worker: Arc<SharedWorker>,
-    name: String,
+    binding: Binding,
 }
 
 #[derive(Debug)]
@@ -131,23 +207,15 @@ pub(in crate::reverse_proxy) enum Access {
 }
 
 impl Region {
-    pub(super) fn new(
-        worker: &Arc<SharedWorker>,
-        name: &str,
-        nodes: usize,
-    ) -> Result<Self, String> {
-        let name = format!("http::{name}");
-        if !worker
-            .memory
-            .region_specs()
-            .iter()
-            .any(|spec| spec.name == name && spec.bytes == size(nodes))
-        {
-            return Err(format!("missing or invalid HTTP upstream region {name:?}"));
-        }
+    pub(super) fn new(worker: &Arc<SharedWorker>, key: &Key, nodes: usize) -> Result<Self, String> {
+        let binding = worker
+            .bindings
+            .get(key)
+            .filter(|binding| binding.nodes.len() == nodes)
+            .ok_or("missing or invalid HTTP upstream binding")?;
         Ok(Self {
             worker: worker.clone(),
-            name,
+            binding: binding.clone(),
         })
     }
 
@@ -159,29 +227,25 @@ impl Region {
         let mut guard = self
             .worker
             .memory
-            .try_region(&self.name)
+            .try_region(POOL)
             .map_err(|_| Access::Failed)?
             .ok_or(Access::Busy)?;
         // The published copy is never overwritten in place. Even if a worker
         // dies halfway through an update, the selected copy remains complete.
         let result = guard.with_bytes(|bytes| {
-            let (selector, storage) = bytes.split_first_mut().expect("layout checked");
-            let (left, right) = storage.split_at_mut(NODE_BYTES * states.len());
-            let (published, next) = if *selector == 0 {
-                (left, right)
-            } else {
-                (right, left)
-            };
-            for (node, chunk) in states.iter_mut().zip(published.chunks_exact(NODE_BYTES)) {
-                *node = decode(chunk);
+            let selector = self.binding.selector;
+            let published = bytes[selector] as usize * NODE_BYTES;
+            let next = NODE_BYTES - published;
+            for (node, &offset) in states.iter_mut().zip(&self.binding.nodes) {
+                *node = decode(&bytes[offset + published..][..NODE_BYTES]);
             }
             let result = update(states);
-            for (node, chunk) in states.iter().zip(next.chunks_exact_mut(NODE_BYTES)) {
-                encode(node, chunk);
+            for (node, &offset) in states.iter().zip(&self.binding.nodes) {
+                encode(node, &mut bytes[offset + next..][..NODE_BYTES]);
             }
-            // Publish with one byte only after every snapshot store.
+            // Publish all nodes together only after every snapshot store.
             fence(Ordering::Release);
-            *selector ^= 1;
+            bytes[selector] ^= 1;
             result
         });
         if guard.owner_died() {
@@ -221,7 +285,7 @@ mod tests {
     use crate::HttpConfig;
 
     #[test]
-    fn only_referenced_managed_groups_and_inline_routes_need_a_region() {
+    fn pool_layout_is_fixed_and_only_referenced_managed_groups_need_blocks() {
         let value = toml::from_str(
             r#"
             listen = ["127.0.0.1:8080"]
@@ -251,52 +315,98 @@ mod tests {
         )
         .unwrap();
         let mut config = HttpConfig::parse(Some(&value)).unwrap();
-        assert!(regions(&config, 1).is_empty());
-        let plan = regions(&config, 2);
-        assert_eq!(plan.len(), 3);
-        assert_eq!(plan[0].name, named("api"));
-        assert_eq!(plan[0].bytes, size(2));
-        assert_eq!(plan[1].bytes, size(1));
-        assert_ne!(plan[1].name, plan[2].name);
+        let groups = requested(&config);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[&named("api", &config.upstreams["api"])], 2);
+        assert_eq!(groups[&inline(&config.routes[3])], 1);
+        assert_eq!(groups[&inline(&config.routes[4])], 2);
+        // Three groups, five nodes and two workers.
+        let bytes = BLOCK * 10;
+        let plan = regions(&config, bytes, 2).unwrap();
+        assert_eq!(regions(&config, bytes, 1).unwrap(), plan);
+        assert!(regions(&config, bytes - 1, 2).is_err());
         config.listen.clear();
-        assert!(regions(&config, 2).is_empty());
+        assert!(requested(&config).is_empty());
+        assert_eq!(regions(&config, bytes, 2).unwrap(), plan);
+    }
+
+    #[test]
+    fn identity_includes_backend_order_and_health_and_tls_configuration() {
+        let mut group = crate::UpstreamConfig {
+            backends: vec![
+                crate::ProxyBackend::new("localhost:8081"),
+                crate::ProxyBackend::new("localhost:8082"),
+            ],
+            health: None,
+            tls: None,
+        };
+        let key = named("api", &group);
+        assert_ne!(named("other", &group), key);
+        group.backends.reverse();
+        assert_ne!(named("api", &group), key);
+        group.backends.reverse();
+        group.backends[0].weight += 1;
+        assert_ne!(named("api", &group), key);
+        group.backends[0].weight -= 1;
+        group.health = Some(crate::ProxyHealthConfig::default());
+        assert_ne!(named("api", &group), key);
+        group.health = None;
+        group.tls = Some(crate::ProxyTlsConfig::default());
+        assert_ne!(named("api", &group), key);
+    }
+
+    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    fn setup(backend: &str) -> (Arc<SharedMemory>, HttpConfig) {
+        let spec = RegionSpec {
+            name: POOL.into(),
+            bytes: BLOCK * 24,
+        };
+        let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
+        let value = toml::from_str(&format!(
+            r#"
+            listen = ["127.0.0.1:8080"]
+            write_timeout_ms = 60000
+            [upstreams.api]
+            {backend}
+            [[routes]]
+            proxy_upstream = "api"
+        "#
+        ))
+        .unwrap();
+        (memory, HttpConfig::parse(Some(&value)).unwrap())
+    }
+
+    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    fn make_group(memory: &Arc<SharedMemory>, config: &HttpConfig, slot: usize) -> Arc<Group> {
+        let owner = Owner {
+            slot,
+            incarnation: slot as u64 + 1,
+        };
+        let worker = SharedWorker::attach(
+            memory.clone(),
+            config,
+            owner,
+            &BTreeMap::new(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let proxy =
+            crate::ReverseProxyHandler::from_named("api", &config.upstreams["api"]).unwrap();
+        proxy.group.bind(&worker, &proxy.region.unwrap()).unwrap();
+        proxy.group
     }
 
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
     #[test]
     fn contended_completions_keep_their_order_and_trial_leases_cover_long_transfers() {
-        use crate::{ProxyBackend, ProxyHealthConfig, ReverseProxyHandler};
-        let spec = RegionSpec {
-            name: "http::upstream.api".into(),
-            bytes: size(1),
-        };
-        let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
-        let config = HttpConfig {
-            write_timeout_ms: 60_000,
-            ..Default::default()
-        };
-        let worker = SharedWorker::new(memory.clone(), &config);
-        let make_group = |worker: &Arc<SharedWorker>| {
-            let health = ProxyHealthConfig {
-                fall: 2,
-                ..Default::default()
-            };
-            let group = ReverseProxyHandler::from_backends(
-                &[ProxyBackend::new("localhost:8081")],
-                None,
-                Some(&health),
-            )
-            .unwrap()
-            .group;
-            group.bind(worker, "upstream.api").unwrap();
-            group
-        };
-        let a = make_group(&worker);
-        let b = make_group(&SharedWorker::new(memory.clone(), &config));
+        let (memory, config) = setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let worker = &a.shared.get().unwrap().worker;
         let now = Instant::now();
         let first = a.select(0, now).unwrap();
         let second = a.select(0, now).unwrap();
-        let guard = memory.try_region("http::upstream.api").unwrap().unwrap();
+        let guard = memory.try_region(POOL).unwrap().unwrap();
         assert!(matches!(b.try_select(0, now), Err(Access::Busy)));
         first.report(false, now);
         worker.flush().unwrap();
@@ -324,36 +434,22 @@ mod tests {
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
     #[test]
     fn concurrent_schedulers_recover_only_the_published_snapshot_after_owner_death() {
-        use crate::{ProxyBackend, ReverseProxyHandler};
-        let spec = RegionSpec {
-            name: "http::upstream.api".into(),
-            bytes: size(2),
-        };
-        let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
-        let make_group = || {
-            let worker = SharedWorker::new(memory.clone(), &HttpConfig::default());
-            let mut nodes = [
-                ProxyBackend::new("localhost:8081"),
-                ProxyBackend::new("localhost:8082"),
-            ];
-            nodes[0].weight = 2;
-            let group = ReverseProxyHandler::from_backends(&nodes, None, None)
-                .unwrap()
-                .group;
-            group.bind(&worker, "upstream.api").unwrap();
-            group
-        };
-        let first = make_group();
+        let (memory, config) =
+            setup("backends = [{address='localhost:8081',weight=2}, {address='localhost:8082'}]");
+        let first = make_group(&memory, &config, 0);
         assert_eq!(first.select(0, Instant::now()).unwrap().index, 0);
+        let binding = first.shared.get().unwrap().binding.clone();
         let interrupted = memory.clone();
         std::thread::spawn(move || {
-            let mut guard = interrupted
-                .try_region("http::upstream.api")
-                .unwrap()
-                .unwrap();
+            let mut guard = interrupted.try_region(POOL).unwrap().unwrap();
             guard.with_bytes(|bytes| {
                 // Simulate death during the next snapshot, before publication.
-                let offset = if bytes[0] == 0 { 1 + 2 * NODE_BYTES } else { 1 };
+                let offset = binding.nodes[0]
+                    + if bytes[binding.selector] == 0 {
+                        NODE_BYTES
+                    } else {
+                        0
+                    };
                 bytes[offset..offset + NODE_BYTES].fill(0xff);
             });
             // Trigger robust mutex recovery without forking the test harness.
@@ -361,11 +457,19 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert_eq!(make_group().select(0, Instant::now()).unwrap().index, 1);
+        assert_eq!(
+            make_group(&memory, &config, 1)
+                .select(0, Instant::now())
+                .unwrap()
+                .index,
+            1
+        );
         let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let group = make_group();
+            .map(|i| {
+                let memory = memory.clone();
+                let config = config.clone();
                 std::thread::spawn(move || {
+                    let group = make_group(&memory, &config, 2 + i);
                     let mut counts = [0; 2];
                     for _ in 0..300 {
                         loop {

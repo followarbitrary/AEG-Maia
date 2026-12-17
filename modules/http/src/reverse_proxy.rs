@@ -142,7 +142,7 @@ struct Origin {
 #[derive(Debug, Clone)]
 pub struct ReverseProxyHandler {
     group: Arc<Group>,
-    region: Option<String>,
+    region: Option<shared::Key>,
 }
 
 fn route_nodes(route: &crate::RouteConfig) -> Result<std::borrow::Cow<'_, [ProxyBackend]>, String> {
@@ -244,7 +244,7 @@ impl ReverseProxyHandler {
             config.tls.as_ref(),
             config.health.as_ref(),
         )?;
-        proxy.region = Some(shared::named(name));
+        proxy.region = Some(shared::named(name, config));
         Ok(proxy)
     }
 

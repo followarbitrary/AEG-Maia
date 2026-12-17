@@ -2,7 +2,7 @@
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is magic[4], version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 4 adds generation_shared_bytes (u64) after
+//! flags:u16, reserved:u32. Version 4 adds region_bytes (u64) after
 //! shared_bytes in Init's configuration snapshot. It retains the v3 timer backend
 //! byte before modules and requires zero fd_count/flags/reserved, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
@@ -394,7 +394,7 @@ impl Encoder {
         self.usize(config.memory.pool_max_cached_bytes)?;
         self.u64(config.memory.pool_idle_ms)?;
         self.usize(config.memory.shared_bytes)?;
-        self.usize(config.memory.generation_shared_bytes)?;
+        self.usize(config.memory.region_bytes)?;
         self.path(&config.logging.directory)?;
         self.string(&config.logging.format)?;
         let outputs = &config.logging.outputs;
@@ -651,7 +651,7 @@ impl<'a> Decoder<'a> {
             pool_max_cached_bytes: self.usize()?,
             pool_idle_ms: self.u64()?,
             shared_bytes: self.usize()?,
-            generation_shared_bytes: self.usize()?,
+            region_bytes: self.usize()?,
         };
         let logging = LogConfig {
             directory: self.path()?,
@@ -798,7 +798,7 @@ mod tests {
             pool_max_cached_bytes: 1025,
             pool_idle_ms: 2001,
             shared_bytes: 16384,
-            generation_shared_bytes: 49152,
+            region_bytes: 49152,
         };
         c.timer.backend = TimerBackend::RbTree;
         c.logging.directory = PathBuf::from("custom/logs");
@@ -866,8 +866,8 @@ mod tests {
             assert_eq!(decoded.config.logging.directory, config.logging.directory);
             assert_eq!(decoded.config.timer.backend, config.timer.backend);
             assert_eq!(
-                decoded.config.memory.generation_shared_bytes,
-                config.memory.generation_shared_bytes
+                decoded.config.memory.region_bytes,
+                config.memory.region_bytes
             );
             assert_eq!(
                 decoded.config.logging.outputs.warn,

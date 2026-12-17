@@ -108,9 +108,9 @@ Wheel 部分桶保留可取消 / 重置的链接，处理游标不越过未完�
 
 ## 6. Reload 与控制协议
 
-同 backend 的配置更新沿用正常建代、Ready / Activate、promotion / 回滚流程；新旧 Worker 仍各用自己的配置 / 业务状态。**不同 `timer.backend` 的 reload 在生效前明确拒绝，保留当前服务与活跃代，必须完整重启 Master**。不迁移 live timers，不在旧 Worker 中改树，也不允许 Master 监督队列悄悄使用另一后端。省略 backend 等于 Wheel，故当前运行 RbTree 时删除该配置也属于后端变更。
+同 backend 的配置更新沿用正常建代、Ready / Activate、promotion / 回滚流程。新旧 Worker 各自保留配置快照和定时器队列，同时访问同一块[跨代共享区](<../README.md#跨代共享区>)。**不同 `timer.backend` 的 reload 在生效前明确拒绝，保留当前服务与活跃代，必须完整重启 Master**。不迁移 live timers，不在旧 Worker 中改树，也不允许 Master 监督队列悄悄使用另一后端。省略 backend 等于 Wheel，故当前运行 RbTree 时删除该配置也属于后端变更。
 
-[控制帧](<../src/ipc.rs>)和[进程协议](<../src/process/protocol.rs>)使用 **v4**，拒绝 v1 到 v3 控制帧及旧 JSON 帧。配置快照保留 v3 引入的定时器后端标记，并在 `shared_bytes` 后新增 `generation_shared_bytes`。后端标记按枚举校验，定时器对象和回调保留在各进程中。原有帧头、长度、FD、保留位及配置边界检查继续生效。[peer 业务数据帧](<../src/peer.rs>)使用独立协议，格式保持不变。
+[控制帧](<../src/ipc.rs>)和[进程协议](<../src/process/protocol.rs>)使用 **v4**，拒绝 v1 到 v3 控制帧及旧 JSON 帧。配置快照保留 v3 引入的定时器后端标记，并依次编码 `shared_bytes` 和 `region_bytes`。后端标记按枚举校验，定时器对象和回调保留在各进程中。原有帧头、长度、FD、保留位及配置边界检查继续生效。[peer 业务数据帧](<../src/peer.rs>)使用独立协议，格式保持不变。
 
 ## 7. 验证方法与结果边界
 

@@ -2,7 +2,6 @@
 //! semantics and policy. It never reads a datagram or handles packet keys.
 mod frame;
 mod headers;
-mod huffman;
 mod qpack;
 mod stream;
 #[cfg(test)]
@@ -59,6 +58,9 @@ pub(super) fn start(
 }
 
 impl quic::Budget for Lease {
+    fn validated(&mut self) {
+        self.address_validated();
+    }
     fn buffer_limit(&self) -> usize {
         self.buffer_limit()
     }
@@ -74,6 +76,7 @@ struct Context<'a> {
     fields: AccessFields,
     tls: &'a Arc<TlsHandshakeInfo>,
     max_section: u64,
+    limits: &'a mut frame::Limits,
     logs: &'a mut Vec<AccessLog>,
     now: Instant,
     next: Option<Instant>,
@@ -125,13 +128,29 @@ impl quic::Application for Http3 {
         control.goaway.is_some()
     }
 
-    fn receive_uni(
+    fn on_stream(&self, control: &mut Self::Session, now: Instant) -> Result<(), u64> {
+        control
+            .limits
+            .streams
+            .charge(now, self.config.max_streams_per_sec, 1, Self::OVERLOADED)
+    }
+
+    fn on_reset(&self, control: &mut Self::Session, now: Instant) -> Result<(), u64> {
+        control
+            .limits
+            .resets
+            .charge(now, self.config.max_resets_per_sec, 1, Self::OVERLOADED)
+    }
+
+    fn receive_uni_at(
+        &self,
         control: &mut Self::Session,
         parser: &mut Self::Uni,
         bytes: &[u8],
         fin: bool,
+        now: Instant,
     ) -> Result<(), u64> {
-        parser.feed(bytes, fin, control)
+        parser.feed_at(bytes, fin, control, &self.config, now)
     }
 
     fn uni_buffered(parser: &Self::Uni) -> usize {
@@ -167,6 +186,7 @@ impl quic::Application for Http3 {
             fields: turn.app.fields,
             tls: turn.tls,
             max_section: control.max_field_section_size,
+            limits: &mut control.limits,
             logs: turn.events,
             now: turn.now,
             next: None,

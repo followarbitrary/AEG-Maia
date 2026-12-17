@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 
 type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 const CHUNK: usize = 8192;
+// Keep up to two full DATA frames, including their nine-byte headers,
+// while streams are active. Capacity above CHUNK is charged to the lease.
+const REUSE_LIMIT: usize = 2 * (CHUNK + 9);
 const IO_BUDGET: usize = 32 * 1024;
 const FRAME_BUDGET: usize = 64;
 const ACCEPT_BUDGET: usize = 4;
@@ -433,10 +436,28 @@ impl Transport {
         if self.input.is_empty() && self.input.capacity() > CHUNK {
             self.input = Vec::new();
         }
-        let extra = session.output.capacity().saturating_sub(CHUNK)
-            + self.input.capacity()
-            + session.block_capacity();
-        (pending || !session.closing) && session.lease.retain(connection_reserve() + extra)
+        if !pending && session.closing {
+            return false;
+        }
+        // A peer reset can retire the final stream without another flush.
+        if session.output.is_empty()
+            && session.streams.is_empty()
+            && session.output.capacity() > CHUNK
+        {
+            session.output = Vec::new();
+        }
+        let base = connection_reserve() + self.input.capacity() + session.block_capacity();
+        let extra = session.output.capacity().saturating_sub(CHUNK);
+        if session.lease.retain(base + extra) {
+            return true;
+        }
+        // A reusable allocation must not turn a successful flush into an
+        // admission failure under pressure from other connections.
+        if extra > 0 && session.output.is_empty() {
+            session.output = Vec::new();
+            return session.lease.retain(base);
+        }
+        false
     }
 
     fn flush<S: Write>(
@@ -456,7 +477,7 @@ impl Transport {
                         self.sent = 0;
                         session.output_deadline = None;
                         session.output.clear();
-                        if session.output.capacity() > CHUNK {
+                        if session.output.capacity() > REUSE_LIMIT {
                             session.output = Vec::new();
                         }
                         session.flushing.clear();

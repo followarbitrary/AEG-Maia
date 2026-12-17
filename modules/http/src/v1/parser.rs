@@ -875,6 +875,9 @@ fn parse_request_line(line: &str) -> Result<(&str, RequestTarget<'_>, Version), 
     if crate::byteclass::find(version.as_bytes(), b' ').is_some() || !is_token(method) {
         return Err(error(400, "Invalid request line"));
     }
+    if method.len() > crate::types::MAX_METHOD_BYTES {
+        return Err(error(501, "Method too long"));
+    }
     let target =
         RequestTarget::parse(method, uri).ok_or_else(|| error(400, "Invalid request line"))?;
     let version = match version {
@@ -949,6 +952,17 @@ mod structural_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn limits_extension_method_length() {
+        assert!(parse_request_line(&format!("{} / HTTP/1.1", "M".repeat(32))).is_ok());
+        assert_eq!(
+            parse_request_line(&format!("{} / HTTP/1.1", "M".repeat(33)))
+                .unwrap_err()
+                .status,
+            501
+        );
+    }
+
     use super::*;
 
     const LIMITS: ParseLimits = ParseLimits {

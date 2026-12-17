@@ -11,9 +11,13 @@ const PARAMS: &[u8] = b"\x0f\x06client\x09\x01\x03\x04\x02\x60\x00\x05\x02\x60\x
 
 const MESSAGE: &[u8] = b"\x00\xffping";
 
-struct TestBudget;
+use std::sync::atomic::AtomicUsize;
+struct TestBudget(Arc<AtomicUsize>);
 
 impl Budget for TestBudget {
+    fn validated(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
     fn buffer_limit(&self) -> usize {
         1 << 20
     }
@@ -23,7 +27,13 @@ impl Budget for TestBudget {
     }
 }
 
-struct Echo;
+#[derive(Default)]
+struct Echo {
+    validations: Arc<AtomicUsize>,
+    streams: AtomicUsize,
+    resets: AtomicUsize,
+    uni_time: Mutex<Option<Instant>>,
+}
 
 impl Application for Echo {
     type Budget = TestBudget;
@@ -34,6 +44,28 @@ impl Application for Echo {
 
     fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
+    }
+
+    fn on_stream(&self, _: &mut bool, _: Instant) -> Result<(), u64> {
+        self.streams.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn on_reset(&self, _: &mut bool, _: Instant) -> Result<(), u64> {
+        self.resets.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn receive_uni_at(
+        &self,
+        ready: &mut bool,
+        parser: &mut (),
+        bytes: &[u8],
+        fin: bool,
+        now: Instant,
+    ) -> Result<(), u64> {
+        *self.uni_time.lock().unwrap() = Some(now);
+        Self::receive_uni(ready, parser, bytes, fin)
     }
 
     fn receive_uni(ready: &mut bool, _: &mut (), bytes: &[u8], _: bool) -> Result<(), u64> {
@@ -130,7 +162,13 @@ fn flight() -> Flight {
         drain_timeout_ms: 1000,
         max_bidi_total: 0,
     };
-    let mut server = Server::new(config, tls, Echo, Vec::new(), TimerService::new());
+    let mut server = Server::new(
+        config,
+        tls,
+        Echo::default(),
+        Vec::new(),
+        TimerService::new(),
+    );
     let route = Route {
         socket: 0,
         peer: "127.0.0.1:29000".parse().unwrap(),
@@ -149,11 +187,12 @@ fn flight() -> Flight {
         &initial.remote,
     )
     .unwrap();
+    let validations = server.service.app.validations.clone();
     let mut admissions = 0;
     let mut admit = |peer| {
         assert_eq!(peer, route.peer);
         admissions += 1;
-        Some(TestBudget)
+        Some(TestBudget(validations.clone()))
     };
     server.receive(&mut admit, route, &wire[..1199], now);
     wire[100] ^= 1;
@@ -264,7 +303,7 @@ fn authenticated_packet_cannot_revive_an_expired_connection() {
     assert_eq!(events, [0]);
     let id = server.connections.keys().next().unwrap();
     let ping = packet::seal(Level::Application, id, CLIENT, 1, &[1], &app.local).unwrap();
-    let late = now + Duration::from_millis(server.service.config.idle_timeout_ms);
+    let late = now + Duration::from_secs(4);
     server.receive(&mut |_| None, route, &ping, late);
     assert_expired(&mut server, late);
 }
@@ -348,8 +387,13 @@ fn connector_only_attaches_the_named_modules_assigned_listeners() {
         ("beta", vec!["udp-1"]),
         ("idle", vec![]),
     ] {
-        let mut server =
-            connector.quic_server(module, config, tls.clone(), Echo, TimerService::new());
+        let mut server = connector.quic_server(
+            module,
+            config,
+            tls.clone(),
+            Echo::default(),
+            TimerService::new(),
+        );
         assert_eq!(server.sockets.len(), names.len());
         for (socket, name) in server.sockets.iter().zip(names) {
             let owned = connector.udp_listener(module, name).unwrap();
@@ -365,4 +409,174 @@ fn connector_only_attaches_the_named_modules_assigned_listeners() {
         server.quiesce();
         assert!(server.is_drained());
     }
+}
+
+#[test]
+fn first_ack_eliciting_send_restarts_idle_but_probes_do_not() {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        ..
+    } = flight();
+    server.service.config.idle_timeout_ms = 15000;
+    server.service.config.keep_alive_timeout_ms = 15000;
+    let mut events = Vec::new();
+    server.receive(&mut |_| None, route, &datagram, now);
+    let sent_at = now + Duration::from_millis(14900);
+    let replies = drive(&mut server, &mut events, sent_at);
+    assert_eq!(events, [0]);
+    assert!(!replies.is_empty());
+    let conn = &server.connections.values().next().unwrap().conn;
+    let end = conn.deadline(&server.service.config);
+    assert!(
+        end >= sent_at + Duration::from_secs(15),
+        "only {:?} left after first send",
+        end - sent_at
+    );
+    let probe_at = sent_at + Duration::from_secs(2);
+    assert!(!drive(&mut server, &mut events, probe_at).is_empty());
+    let conn = &server.connections.values().next().unwrap().conn;
+    assert_eq!(conn.deadline(&server.service.config), end);
+}
+
+#[test]
+fn transport_idle_allows_three_probes_without_extending_handshake_timeout() {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        ..
+    } = flight();
+    let config = &server.service.config;
+    assert_eq!(
+        server
+            .connections
+            .values()
+            .next()
+            .unwrap()
+            .conn
+            .deadline(config),
+        now + Duration::from_millis(config.handshake_timeout_ms)
+    );
+    server.receive(&mut |_| None, route, &datagram, now);
+    let conn = &server.connections.values().next().unwrap().conn;
+    // Initial smoothed RTT 333ms + four times 166.5ms + 25ms ACK delay.
+    assert_eq!(
+        conn.deadline(&server.service.config),
+        now + Duration::from_millis(3072)
+    );
+}
+
+#[test]
+fn address_validation_refunds_once_and_stream_events_preserve_transport_time() {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        app,
+    } = flight();
+    assert_eq!(server.service.app.validations.load(Ordering::Relaxed), 0);
+    server.receive(&mut |_| None, route, &datagram, now);
+    server.receive(&mut |_| None, route, &datagram, now);
+    assert_eq!(server.service.app.validations.load(Ordering::Relaxed), 1);
+    drive(&mut server, &mut Vec::new(), now);
+    assert_eq!(server.service.app.streams.load(Ordering::Relaxed), 2);
+    assert_eq!(*server.service.app.uni_time.lock().unwrap(), Some(now));
+    let id = server.connections.keys().next().unwrap();
+    // Stream 4 was first seen in RESET_STREAM. STOP_SENDING still
+    // counts toward the reset budget but does not open another stream.
+    let reset = packet::seal(
+        Level::Application,
+        id,
+        CLIENT,
+        1,
+        &[4, 4, 0, 0, 5, 4, 0],
+        &app.local,
+    )
+    .unwrap();
+    server.receive(&mut |_| None, route, &reset, now);
+    assert_eq!(server.service.app.streams.load(Ordering::Relaxed), 3);
+    assert_eq!(server.service.app.resets.load(Ordering::Relaxed), 2);
+    assert_eq!(server.service.app.validations.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn rearming_reuses_pending_timer_and_replaces_expired_registration() {
+    let Flight {
+        mut server, now, ..
+    } = flight();
+    let entry = server.connections.values_mut().next().unwrap();
+    let timers = &server.timers;
+    entry.arm(timers, now + Duration::from_secs(3)).unwrap();
+    let first = entry.timer.unwrap();
+    entry.arm(timers, now + Duration::from_secs(5)).unwrap();
+    assert_eq!(entry.timer, Some(first));
+    assert!(timers.cancel(first));
+    entry.arm(timers, now + Duration::from_secs(6)).unwrap();
+    assert_ne!(entry.timer, Some(first));
+    assert_eq!(timers.len(), 1);
+}
+
+#[test]
+fn only_successful_ack_eliciting_sends_refresh_transport_idle() {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        app,
+    } = flight();
+    server.service.config.idle_timeout_ms = 15000;
+    server.service.config.keep_alive_timeout_ms = 15000;
+    server.receive(&mut |_| None, route, &datagram, now);
+    let mut events = Vec::new();
+    let conn = &mut server.connections.values_mut().next().unwrap().conn;
+    let attempted = now + Duration::from_millis(100);
+    let wake = conn.drive(
+        &server.service,
+        |_| Err(io::ErrorKind::WouldBlock.into()),
+        attempted,
+        Waker::noop(),
+        &mut events,
+    );
+    assert_eq!(wake, Some(attempted + Duration::from_millis(1)));
+    assert_eq!(
+        conn.deadline(&server.service.config),
+        now + Duration::from_secs(15)
+    );
+    let sent = attempted + Duration::from_millis(1);
+    let packets = drive(&mut server, &mut events, sent);
+    assert_eq!(events, [0]);
+    let first = packet::parse(&packets[0], CLIENT.len()).unwrap();
+    assert_eq!(
+        packet::open(&first, &app.remote, 0).unwrap().0,
+        1,
+        "blocked send skipped a packet number"
+    );
+    let (id, entry) = server.connections.iter().next().unwrap();
+    assert_eq!(
+        entry.conn.deadline(&server.service.config),
+        sent + Duration::from_secs(15)
+    );
+
+    let ping = packet::seal(Level::Application, id, CLIENT, 1, &[1], &app.local).unwrap();
+    let received = sent + Duration::from_millis(20);
+    server.receive(&mut |_| None, route, &ping, received);
+    let replies = drive(
+        &mut server,
+        &mut events,
+        received + Duration::from_millis(10),
+    );
+    assert_eq!(replies.len(), 1);
+    let ack = packet::parse(&replies[0], CLIENT.len()).unwrap();
+    assert_eq!(packet::open(&ack, &app.remote, 0).unwrap().1[0], 2);
+    let conn = &server.connections.values().next().unwrap().conn;
+    assert_eq!(
+        conn.deadline(&server.service.config),
+        received + Duration::from_secs(15)
+    );
 }

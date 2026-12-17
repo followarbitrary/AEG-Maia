@@ -456,8 +456,8 @@ fn tls_client(runtime: &Runtime) -> TlsClient {
 fn tls_client_with_alpn(runtime: &Runtime, alpn: &[&[u8]]) -> TlsClient {
     let certs = fs::read(runtime.directory.0.join("cert.pem")).unwrap();
     let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_pemfile::certs(&mut certs.as_slice()) {
-        roots.add(cert.unwrap()).unwrap();
+    for cert in aeg_maia::net::tls::parse_certificates(&certs).unwrap() {
+        roots.add(cert).unwrap();
     }
     #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();

@@ -10,7 +10,70 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 
-type Methods = BTreeMap<String, Arc<dyn Handler>>;
+type Handlers = BTreeMap<String, Arc<dyn Handler>>;
+
+// Unmatched requests still consume and validate their framed body. Keep the
+// immutable replies in the route table, including Allow for each method group.
+struct Fallback(Response);
+
+impl Fallback {
+    fn reply(status: u16, allow: Option<String>) -> Arc<dyn Handler> {
+        let mut response = Router::empty(status);
+        if let Some(value) = allow {
+            response.headers.push(Header {
+                name: "Allow".into(),
+                value,
+            });
+        }
+        Arc::new(Self(response))
+    }
+}
+
+impl Handler for Fallback {
+    fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+        Ok(BodyMode::Discard)
+    }
+
+    fn handle(&self, _: &Request) -> Response {
+        self.0.clone()
+    }
+}
+
+#[derive(Clone)]
+struct Methods {
+    handlers: Handlers,
+    not_allowed: Arc<dyn Handler>,
+}
+
+impl Methods {
+    fn new(handlers: Handlers) -> Self {
+        let mut allow: BTreeSet<&str> = handlers.keys().map(String::as_str).collect();
+        if handlers.contains_key("GET") {
+            allow.insert("HEAD");
+        }
+        let allow = allow.into_iter().collect::<Vec<_>>().join(", ");
+        Self {
+            handlers,
+            not_allowed: Fallback::reply(405, Some(allow)),
+        }
+    }
+}
+
+fn prepare_child(
+    child: &Arc<dyn Handler>,
+    request: &Request,
+) -> Result<Option<Arc<dyn Handler>>, u16> {
+    Ok(Some(
+        child
+            .prepare_upload(request)?
+            .unwrap_or_else(|| child.clone()),
+    ))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static POLICY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Default)]
 struct PrefixIndex {
@@ -19,7 +82,7 @@ struct PrefixIndex {
 }
 
 impl PrefixIndex {
-    fn new(prefixes: BTreeMap<String, Methods>) -> Self {
+    fn new(prefixes: BTreeMap<String, Handlers>) -> Self {
         let mut index = Self::default();
         // Prefixes form nested or disjoint intervals in lexical order. Visit
         // parents first, restoring their group at each child's exclusive end.
@@ -32,7 +95,7 @@ impl PrefixIndex {
             end.push(char::from(last as u8 + 1));
             index.boundaries.insert(prefix, Some(index.groups.len()));
             index.boundaries.insert(end, parent);
-            index.groups.push(methods);
+            index.groups.push(Methods::new(methods));
         }
         index
     }
@@ -82,6 +145,8 @@ impl RequestPolicy {
     }
 
     fn checked_path<'a>(&self, request: &'a Request) -> Result<Cow<'a, str>, u16> {
+        #[cfg(test)]
+        POLICY_CHECKS.set(POLICY_CHECKS.get() + 1);
         match request.host() {
             Some(raw_host) => {
                 let host = parse_authority(raw_host).map_err(|_| 400u16)?;
@@ -120,6 +185,11 @@ impl Handler for GuardedHandler {
         self.inner.on_worker_start(worker)
     }
 
+    fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
+        self.policy.checked_path(request)?;
+        prepare_child(&self.inner, request)
+    }
+
     fn validate_head(&self, request: &Request) -> Result<(), u16> {
         self.policy.checked_path(request)?;
         self.inner.validate_head(request)
@@ -138,10 +208,8 @@ impl Handler for GuardedHandler {
 }
 
 enum Selection<'a> {
-    Handler(&'a dyn Handler),
-    NotFound,
-    MethodNotAllowed(&'a Methods),
-    ServerOptions,
+    Handler(&'a Arc<dyn Handler>),
+    Fallback(&'a Arc<dyn Handler>),
 }
 
 /// A worker's immutable route table. Path and method select one handler
@@ -149,7 +217,8 @@ enum Selection<'a> {
 #[derive(Clone)]
 pub struct Router {
     policy: RequestPolicy,
-    server_allow: Option<String>,
+    server_options: Arc<dyn Handler>,
+    not_found: Arc<dyn Handler>,
     routes: BTreeMap<String, Methods>,
     prefixes: PrefixIndex,
     regexes: matcher::RegexGroups,
@@ -184,8 +253,8 @@ impl Router {
         config.validate()?;
         let policy = RequestPolicy::new(config)?;
         let mut allow = BTreeSet::from(["OPTIONS"]);
-        let mut routes: BTreeMap<String, Methods> = BTreeMap::new();
-        let mut prefixes: BTreeMap<String, Methods> = BTreeMap::new();
+        let mut routes: BTreeMap<String, Handlers> = BTreeMap::new();
+        let mut prefixes: BTreeMap<String, Handlers> = BTreeMap::new();
         let mut patterns = Vec::new();
         let mut regex_methods = Vec::new();
         let mut indices = BTreeMap::new();
@@ -198,7 +267,7 @@ impl Router {
                     let index = indices.entry(route.path.as_str()).or_insert_with(|| {
                         let index = patterns.len();
                         patterns.push(route.path.as_str());
-                        regex_methods.push(Methods::new());
+                        regex_methods.push(Handlers::new());
                         index
                     });
                     &mut regex_methods[*index]
@@ -215,11 +284,15 @@ impl Router {
             policy,
             // Allow is optional on OPTIONS. Omit an oversized union instead
             // of emitting an invalid head or advertising a partial list.
-            server_allow: (allow.len() <= 8 * 1024).then_some(allow),
-            routes,
+            server_options: Fallback::reply(204, (allow.len() <= 8 * 1024).then_some(allow)),
+            not_found: Fallback::reply(404, None),
+            routes: routes
+                .into_iter()
+                .map(|(path, methods)| (path, Methods::new(methods)))
+                .collect(),
             prefixes: PrefixIndex::new(prefixes),
             regexes: matcher::RegexGroups::new(&patterns)?,
-            regex_methods,
+            regex_methods: regex_methods.into_iter().map(Methods::new).collect(),
         })
     }
 
@@ -252,21 +325,21 @@ impl Router {
     fn lookup(&self, request: &Request) -> Result<Selection<'_>, u16> {
         let path = self.policy.checked_path(request)?;
         if path == "*" {
-            return Ok(Selection::ServerOptions);
+            return Ok(Selection::Fallback(&self.server_options));
         }
         let Some(methods) = self.methods_for_path(&path) else {
-            return Ok(Selection::NotFound);
+            return Ok(Selection::Fallback(&self.not_found));
         };
-        let handler = methods.get(&request.method).or_else(|| {
+        let handler = methods.handlers.get(&request.method).or_else(|| {
             if request.method == "HEAD" {
-                methods.get("GET")
+                methods.handlers.get("GET")
             } else {
                 None
             }
         });
         Ok(match handler {
-            Some(handler) => Selection::Handler(handler.as_ref()),
-            None => Selection::MethodNotAllowed(methods),
+            Some(handler) => Selection::Handler(handler),
+            None => Selection::Fallback(&methods.not_allowed),
         })
     }
 
@@ -274,32 +347,8 @@ impl Router {
     /// handler applies. A handler's response is always final.
     pub fn select(&self, request: &Request) -> Result<&dyn Handler, Response> {
         match self.lookup(request).map_err(Self::empty)? {
-            Selection::Handler(handler) => Ok(handler),
-            Selection::NotFound => Err(Self::empty(404)),
-            Selection::ServerOptions => {
-                let mut response = Self::empty(204);
-                if let Some(value) = &self.server_allow {
-                    response.headers.push(Header {
-                        name: "Allow".into(),
-                        value: value.clone(),
-                    });
-                }
-                Err(response)
-            }
-            Selection::MethodNotAllowed(methods) => {
-                let mut allow: BTreeSet<&str> = methods.keys().map(String::as_str).collect();
-                if methods.contains_key("GET") {
-                    allow.insert("HEAD");
-                }
-                Err(Response {
-                    status: 405,
-                    headers: vec![Header {
-                        name: "Allow".into(),
-                        value: allow.into_iter().collect::<Vec<_>>().join(", "),
-                    }],
-                    body: Default::default(),
-                })
-            }
+            Selection::Handler(handler) => Ok(handler.as_ref()),
+            Selection::Fallback(handler) => Err(handler.handle(request)),
         }
     }
 }
@@ -313,13 +362,20 @@ impl Handler for Router {
             .chain(&self.prefixes.groups)
             .chain(&self.regex_methods)
         {
-            for handler in methods.values() {
+            for handler in methods.handlers.values() {
                 if seen.insert(Arc::as_ptr(handler).cast::<()>()) {
                     handler.on_worker_start(worker)?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
+        match self.lookup(request)? {
+            Selection::Handler(handler) => prepare_child(handler, request),
+            Selection::Fallback(handler) => Ok(Some(handler.clone())),
+        }
     }
 
     fn validate_head(&self, request: &Request) -> Result<(), u16> {
@@ -723,7 +779,7 @@ mod tests {
                     .filter(|prefix| path.starts_with(prefix))
                     .max_by_key(|prefix| prefix.len());
                 let actual = router.methods_for_path(&path).map(|methods| {
-                    methods["GET"]
+                    methods.handlers["GET"]
                         .handle(&request("GET", &path, Some("host")))
                         .body
                 });

@@ -139,7 +139,7 @@ handshake_timeout_ms = 10000
 
 证书和 PID 文件的相对路径以启动工作目录为基准。HTTPS 和 HTTP-only 构建使用同一个 HTTP 模块，默认构建也支持 TLS。
 
-`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。worker 在 fork 后加载私有配置。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
+`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 在 fork 后加载私有配置。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
 `[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。尚不支持入站 mTLS 或自动签证。
 

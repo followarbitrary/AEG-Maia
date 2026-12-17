@@ -2,10 +2,12 @@
 //! stream fragments. Neither DATA nor unknown frame payloads are retained.
 
 use super::{headers, qpack};
+use crate::rate::Bucket;
 use crate::{HttpConfig, Request};
 use aeg_maia::net::quic::{put, varint};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
+use std::time::Instant;
 
 const STREAM_CREATION_ERROR: u64 = 0x103;
 pub(super) const CLOSED_CRITICAL_STREAM: u64 = 0x104;
@@ -188,14 +190,40 @@ impl RequestStream {
     /// Supply the previously returned head to check a possible trailer
     /// section. Stop after each application event so uploads can back off.
     /// DATA borrows the input until the caller consumes its receive buffer.
-    pub(super) fn next<'a>(
+    #[cfg(test)]
+    fn next<'a>(
         &mut self,
         input: &mut &'a [u8],
         config: &HttpConfig,
         request: Option<&Request>,
     ) -> Result<Option<Event<'a>>, Error> {
+        self.next_at(
+            input,
+            config,
+            request,
+            &mut Limits::default(),
+            Instant::now(),
+        )
+    }
+
+    pub(super) fn next_at<'a>(
+        &mut self,
+        input: &mut &'a [u8],
+        config: &HttpConfig,
+        request: Option<&Request>,
+        limits: &mut Limits,
+        now: Instant,
+    ) -> Result<Option<Event<'a>>, Error> {
         use Error::{Connection, Http};
-        while let Some((kind, left)) = self.frames.header(input) {
+        // An empty DATA or ignored extension still consumes a scheduling slot.
+        for _ in 0..32 {
+            let new = self.frames.remaining == 0;
+            let Some((kind, left)) = self.frames.header(input) else {
+                break;
+            };
+            if new {
+                limits.frame(now, config, kind, left).map_err(Connection)?;
+            }
             match kind {
                 DATA if self.phase == Phase::Body => {
                     let total = self.received.checked_add(left).ok_or(Http(413))?;
@@ -220,6 +248,11 @@ impl RequestStream {
                     if left > limit {
                         return Err(Http(431));
                     }
+                    // Charge actual fragments once, even when the header is
+                    // split or the complete payload has not arrived yet.
+                    limits
+                        .compressed(now, config, input.len().min(left as usize))
+                        .map_err(Connection)?;
                     let Some(block) = self.frames.collect(input) else {
                         return Ok(None);
                     };
@@ -264,8 +297,40 @@ impl RequestStream {
     }
 }
 
+// One burst per connection, independent of UDP batch size or stream churn.
+#[derive(Default)]
+pub(super) struct Limits {
+    pub(super) streams: Bucket,
+    pub(super) resets: Bucket,
+    frames: Bucket,
+    control: Bucket,
+    qpack: Bucket,
+}
+
+impl Limits {
+    fn frame(&mut self, now: Instant, c: &HttpConfig, kind: u64, len: u64) -> Result<(), u64> {
+        self.frames
+            .charge(now, c.max_frames_per_sec, 1, EXCESSIVE_LOAD)?;
+        if kind != HEADERS && (kind != DATA || len == 0) {
+            self.control
+                .charge(now, c.max_control_frames_per_sec, 1, EXCESSIVE_LOAD)?;
+        }
+        Ok(())
+    }
+
+    fn compressed(&mut self, now: Instant, c: &HttpConfig, len: usize) -> Result<(), u64> {
+        self.qpack.charge(
+            now,
+            c.max_qpack_bytes_per_sec,
+            u32::try_from(len).map_err(|_| EXCESSIVE_LOAD)?,
+            EXCESSIVE_LOAD,
+        )
+    }
+}
+
 /// Connection-wide state shared by all incoming unidirectional streams.
 pub(crate) struct Control {
+    pub(super) limits: Limits,
     critical: [bool; 4],
     settings: bool,
     max_push_id: Option<u64>,
@@ -276,6 +341,7 @@ pub(crate) struct Control {
 impl Default for Control {
     fn default() -> Self {
         Self {
+            limits: Limits::default(),
             critical: [false; 4],
             settings: false,
             max_push_id: None,
@@ -286,10 +352,25 @@ impl Default for Control {
 }
 
 impl Control {
-    fn apply(&mut self, kind: u64, mut payload: &[u8]) -> Result<(), u64> {
+    fn apply(
+        &mut self,
+        kind: u64,
+        mut payload: &[u8],
+        config: &HttpConfig,
+        now: Instant,
+    ) -> Result<(), u64> {
         if kind == SETTINGS {
             let mut seen = BTreeSet::new();
             while !payload.is_empty() {
+                // The frame already paid for one entry (or empty SETTINGS).
+                if !seen.is_empty() {
+                    self.limits.control.charge(
+                        now,
+                        config.max_control_frames_per_sec,
+                        1,
+                        EXCESSIVE_LOAD,
+                    )?;
+                }
                 let id = varint(&mut payload).ok_or(FRAME_ERROR)?;
                 let value = varint(&mut payload).ok_or(FRAME_ERROR)?;
                 if !seen.insert(id) || matches!(id, 0 | 2..=5) {
@@ -333,11 +414,18 @@ impl UniStream {
         matches!(self.kind, Some(0 | 2 | 3))
     }
 
-    pub(super) fn feed(
+    #[cfg(test)]
+    fn feed(&mut self, input: &[u8], fin: bool, control: &mut Control) -> Result<(), u64> {
+        self.feed_at(input, fin, control, &HttpConfig::default(), Instant::now())
+    }
+
+    pub(super) fn feed_at(
         &mut self,
         mut input: &[u8],
         fin: bool,
         control: &mut Control,
+        config: &HttpConfig,
+        now: Instant,
     ) -> Result<(), u64> {
         if self.kind.is_none() {
             let Some(kind) = self.frames.number(&mut input) else {
@@ -353,20 +441,36 @@ impl UniStream {
             }
         }
         match self.kind {
-            Some(0) => self.control(input, control)?,
+            Some(0) => self.control(input, control, config, now)?,
             Some(2) => {
+                control.limits.compressed(now, config, input.len())?;
+                control.limits.control.charge(
+                    now,
+                    config.max_control_frames_per_sec,
+                    input.len() as u32,
+                    EXCESSIVE_LOAD,
+                )?;
                 // Capacity zero permits only Set Dynamic Table Capacity(0).
                 if input.iter().any(|&byte| byte != 0x20) {
                     return Err(QPACK_ENCODER_STREAM_ERROR);
                 }
             }
             Some(3) => {
+                control.limits.compressed(now, config, input.len())?;
                 // No dynamic references can be acknowledged or incremented.
                 // A peer can still cancel a stream (RFC 9204 §4.4.2).
                 for &byte in input {
                     let instruction = &mut self.frames.block;
                     if instruction.is_empty() && byte & 0xc0 != 0x40 {
                         return Err(QPACK_DECODER_STREAM_ERROR);
+                    }
+                    if instruction.is_empty() {
+                        control.limits.control.charge(
+                            now,
+                            config.max_control_frames_per_sec,
+                            1,
+                            EXCESSIVE_LOAD,
+                        )?;
                     }
                     instruction.push(byte);
                     if qpack::prefixed(instruction, 6)
@@ -385,11 +489,21 @@ impl UniStream {
         Ok(())
     }
 
-    fn control(&mut self, mut input: &[u8], control: &mut Control) -> Result<(), u64> {
+    fn control(
+        &mut self,
+        mut input: &[u8],
+        control: &mut Control,
+        config: &HttpConfig,
+        now: Instant,
+    ) -> Result<(), u64> {
         while !input.is_empty() {
+            let new = self.frames.remaining == 0;
             let Some((kind, left)) = self.frames.header(&mut input) else {
                 break;
             };
+            if new {
+                control.limits.frame(now, config, kind, left)?;
+            }
             if !control.settings && kind != SETTINGS {
                 return Err(MISSING_SETTINGS);
             }
@@ -399,7 +513,7 @@ impl UniStream {
                 CANCEL_PUSH | GOAWAY | MAX_PUSH_ID if left > 8 => return Err(FRAME_ERROR),
                 SETTINGS | CANCEL_PUSH | GOAWAY | MAX_PUSH_ID => {
                     if let Some(payload) = self.frames.collect(&mut input) {
-                        control.apply(kind, &payload)?;
+                        control.apply(kind, &payload, config, now)?;
                     }
                 }
                 DATA | HEADERS | PUSH_PROMISE | 2 | 6 | 8 | 9 => return Err(FRAME_UNEXPECTED),

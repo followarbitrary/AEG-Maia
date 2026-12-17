@@ -17,7 +17,7 @@ pub mod tls;
 
 pub use connector::{ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint};
 pub use datagram::DatagramSocket;
-pub use resolver::Resolver;
+pub use resolver::{ResolveWatch, Resolver};
 
 use serde::{Deserialize, Serialize};
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
@@ -84,12 +84,27 @@ impl std::fmt::Display for TlsFailure {
 impl std::error::Error for TlsFailure {}
 impl From<io::Error> for TlsFailure {
     fn from(e: io::Error) -> Self {
+        Self::from(&e)
+    }
+}
+impl From<&io::Error> for TlsFailure {
+    fn from(e: &io::Error) -> Self {
         Self {
             kind: e.kind(),
             message: e.to_string(),
         }
     }
 }
+
+// Repeated observations of a terminal transport error must still distinguish
+// resource pressure (e.g. ENOBUFS) from a peer failure of the same ErrorKind.
+fn copy_io_error(error: &io::Error) -> io::Error {
+    error
+        .raw_os_error()
+        .map(io::Error::from_raw_os_error)
+        .unwrap_or_else(|| io::Error::new(error.kind(), error.to_string()))
+}
+
 type HandshakeCallback = Box<dyn FnOnce(Result<TlsHandshakeInfo, TlsFailure>) + Send + 'static>;
 type Completion = (
     Arc<AtomicBool>,
@@ -129,7 +144,7 @@ pub(super) struct ConnectionState {
     plain_once: bool,
     callback: Option<HandshakeCallback>,
     outcome: Option<Result<TlsHandshakeInfo, TlsFailure>>,
-    failure: Option<TlsFailure>,
+    failure: Option<io::Error>,
     callback_registered: bool,
     cancelled: bool,
     cancellation: Arc<AtomicBool>,
@@ -154,7 +169,7 @@ impl ConnectionState {
     }
     fn check_failure(&self) -> io::Result<()> {
         match &self.failure {
-            Some(e) => Err(io::Error::new(e.kind, e.message.clone())),
+            Some(e) => Err(copy_io_error(e)),
             None => Ok(()),
         }
     }
@@ -192,14 +207,14 @@ impl ConnectionState {
                 if let Err(error) = result {
                     // Stop the failed transport immediately but retain TLS/ClientHello metadata.
                     let _ = tls.get_ref().shutdown(std::net::Shutdown::Both);
-                    self.failure = Some(error.into());
+                    self.failure = Some(error);
                     notify = true;
                 }
             }
         }
         if self.outcome.is_none() {
             if let Some(error) = &self.failure {
-                self.outcome = Some(Err(error.clone()));
+                self.outcome = Some(Err(error.into()));
             } else if let Some(info) = self.info() {
                 self.outcome = Some(Ok(info));
             }
@@ -395,10 +410,7 @@ impl Connection {
                 Ok(())
             }
             Err(error) => {
-                state.failure = Some(TlsFailure {
-                    kind: error.kind(),
-                    message: error.to_string(),
-                });
+                state.failure = Some(copy_io_error(&error));
                 Err(error)
             }
         }

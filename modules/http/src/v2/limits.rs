@@ -3,7 +3,10 @@
 
 use super::frame::*;
 use crate::HttpConfig;
-use std::time::{Duration, Instant};
+use crate::rate::Bucket;
+#[cfg(test)]
+use std::time::Duration;
+use std::time::Instant;
 
 #[derive(Default)]
 pub(super) struct Limits {
@@ -14,33 +17,6 @@ pub(super) struct Limits {
     hpack: Bucket,
 }
 
-#[derive(Default)]
-struct Bucket {
-    updated: Option<Instant>,
-    debt: u64,
-}
-
-impl Bucket {
-    // Keep fractional credit in billionths of a token. A full bucket's
-    // debt plus even a u32::MAX charge fits in u64 without rounding.
-    fn charge(&mut self, now: Instant, rate: u32, cost: u32) -> Result<(), u32> {
-        const SCALE: u64 = 1_000_000_000;
-        let rate = u64::from(rate);
-        let last = self.updated.get_or_insert(now);
-        if now > *last {
-            let elapsed = (now - *last).min(Duration::from_secs(1)).as_nanos() as u64;
-            self.debt = self.debt.saturating_sub(elapsed * rate);
-            *last = now;
-        }
-        let debt = self.debt + u64::from(cost) * SCALE;
-        if debt > rate * SCALE {
-            return Err(ENHANCE_YOUR_CALM);
-        }
-        self.debt = debt;
-        Ok(())
-    }
-}
-
 impl Limits {
     pub(super) fn check(
         &mut self,
@@ -48,33 +24,47 @@ impl Limits {
         now: Instant,
         config: &HttpConfig,
     ) -> Result<(), u32> {
-        self.frames.charge(now, config.max_frames_per_sec, 1)?;
+        self.frames
+            .charge(now, config.max_frames_per_sec, 1, ENHANCE_YOUR_CALM)?;
         let weight = match frame.kind {
             // Ordinary transfers and substantial flow-control credits use
             // only the total frame rate, keeping large downloads practical.
             DATA if !frame.fragment()?.0.is_empty() => return Ok(()),
             WINDOW_UPDATE if number(frame.payload) & MAX_WINDOW >= 4096 => return Ok(()),
-            RST_STREAM => return self.resets.charge(now, config.max_resets_per_sec, 1),
-            HEADERS => {
-                self.streams.charge(now, config.max_streams_per_sec, 1)?;
-                let (bytes, _) = frame.fragment()?;
+            RST_STREAM => {
                 return self
-                    .hpack
-                    .charge(now, config.max_hpack_bytes_per_sec, bytes.len() as u32);
+                    .resets
+                    .charge(now, config.max_resets_per_sec, 1, ENHANCE_YOUR_CALM);
+            }
+            HEADERS => {
+                self.streams
+                    .charge(now, config.max_streams_per_sec, 1, ENHANCE_YOUR_CALM)?;
+                let (bytes, _) = frame.fragment()?;
+                return self.hpack.charge(
+                    now,
+                    config.max_hpack_bytes_per_sec,
+                    bytes.len() as u32,
+                    ENHANCE_YOUR_CALM,
+                );
             }
             CONTINUATION => {
                 self.hpack.charge(
                     now,
                     config.max_hpack_bytes_per_sec,
                     frame.payload.len() as u32,
+                    ENHANCE_YOUR_CALM,
                 )?;
                 1
             }
             SETTINGS => (frame.payload.len() as u32 / 6).max(1),
             _ => 1,
         };
-        self.control
-            .charge(now, config.max_control_frames_per_sec, weight)
+        self.control.charge(
+            now,
+            config.max_control_frames_per_sec,
+            weight,
+            ENHANCE_YOUR_CALM,
+        )
     }
 }
 
@@ -95,18 +85,27 @@ mod tests {
     fn fractional_refills_survive_multiple_turns_and_idle_credit_is_capped() {
         let now = Instant::now();
         let mut bucket = Bucket::default();
-        assert_eq!(bucket.charge(now, 3, 3), Ok(()));
+        assert_eq!(bucket.charge(now, 3, 3, ENHANCE_YOUR_CALM), Ok(()));
         let step = Duration::from_nanos(333_333_334);
-        assert_eq!(bucket.charge(now + step, 3, 1), Ok(()));
-        assert_eq!(bucket.charge(now + step * 2, 3, 1), Ok(()));
-        assert_eq!(bucket.charge(now + Duration::from_secs(1), 3, 1), Ok(()));
+        assert_eq!(bucket.charge(now + step, 3, 1, ENHANCE_YOUR_CALM), Ok(()));
         assert_eq!(
-            bucket.charge(now + Duration::from_secs(1), 3, 1),
+            bucket.charge(now + step * 2, 3, 1, ENHANCE_YOUR_CALM),
+            Ok(())
+        );
+        assert_eq!(
+            bucket.charge(now + Duration::from_secs(1), 3, 1, ENHANCE_YOUR_CALM),
+            Ok(())
+        );
+        assert_eq!(
+            bucket.charge(now + Duration::from_secs(1), 3, 1, ENHANCE_YOUR_CALM),
             Err(ENHANCE_YOUR_CALM)
         );
         let later = now + Duration::from_secs(86_400);
-        assert_eq!(bucket.charge(later, 3, 3), Ok(()));
-        assert_eq!(bucket.charge(later, 3, 1), Err(ENHANCE_YOUR_CALM));
+        assert_eq!(bucket.charge(later, 3, 3, ENHANCE_YOUR_CALM), Ok(()));
+        assert_eq!(
+            bucket.charge(later, 3, 1, ENHANCE_YOUR_CALM),
+            Err(ENHANCE_YOUR_CALM)
+        );
     }
 
     #[test]
@@ -114,14 +113,25 @@ mod tests {
         let now = Instant::now();
         let later = now + Duration::from_secs(1);
         let mut bucket = Bucket::default();
-        assert_eq!(bucket.charge(later, u32::MAX, u32::MAX), Ok(()));
         assert_eq!(
-            bucket.charge(now, u32::MAX, u32::MAX),
+            bucket.charge(later, u32::MAX, u32::MAX, ENHANCE_YOUR_CALM),
+            Ok(())
+        );
+        assert_eq!(
+            bucket.charge(now, u32::MAX, u32::MAX, ENHANCE_YOUR_CALM),
             Err(ENHANCE_YOUR_CALM)
         );
-        assert_eq!(bucket.charge(later, u32::MAX, 1), Err(ENHANCE_YOUR_CALM));
         assert_eq!(
-            bucket.charge(later + Duration::from_secs(10), u32::MAX, u32::MAX),
+            bucket.charge(later, u32::MAX, 1, ENHANCE_YOUR_CALM),
+            Err(ENHANCE_YOUR_CALM)
+        );
+        assert_eq!(
+            bucket.charge(
+                later + Duration::from_secs(10),
+                u32::MAX,
+                u32::MAX,
+                ENHANCE_YOUR_CALM
+            ),
             Ok(())
         );
     }

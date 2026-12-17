@@ -109,7 +109,8 @@ impl ConnectRequest {
 /// Worker-private UDP handles and active TCP connections, distinct from the passive
 /// acceptor. Construction is resource-free; call `connect` only from worker
 /// start/tick callbacks, never from master/configuration callbacks. Each attempt
-/// owns its descriptor locally and must be polled by its worker on later ticks.
+/// owns its descriptor locally. After a pending poll, use [`Connecting::watch_io`]
+/// to wait for a readiness event and arm the returned deadline.
 /// Clones are handles to the same worker reactor. They do not duplicate sockets.
 ///
 /// ```no_run
@@ -212,7 +213,7 @@ impl Connector {
             Err(error) => return Err(error), // RAII closes every failed socket.
         }
         Ok(Connecting {
-            stream: Some(socket.into()),
+            stream: Some(Connection::connected(socket.into())),
             deadline,
             reactor: self.reactor.clone(),
         })
@@ -226,12 +227,28 @@ impl Connector {
 #[derive(Debug)]
 #[must_use = "poll the attempt on worker ticks or drop/cancel it"]
 pub struct Connecting {
-    stream: Option<TcpStream>,
+    // A pending socket shares the normal one-shot readiness path. Only a
+    // successful peer and SO_ERROR check can transfer the I/O capability.
+    stream: Option<Connection>,
     deadline: Instant,
     pub(super) reactor: std::sync::Arc<std::sync::Mutex<ConnectionReactor>>,
 }
 
 impl Connecting {
+    /// Subscribe to writability or a socket error once. Arm a timer at the
+    /// returned deadline too. Poll on either notification and rearm if still
+    /// pending. Cancellation drops the registration with the descriptor.
+    pub fn watch_io(&mut self, waker: std::task::Waker) -> io::Result<Instant> {
+        let connection = self.stream.as_mut().ok_or(io::ErrorKind::NotConnected)?;
+        self.reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register(connection)?;
+        connection.watch_io(waker);
+        connection.set_interest_once(false, true);
+        Ok(self.deadline)
+    }
+
     /// Check progress once, without sleeping, spinning, or waiting for readiness.
     pub fn poll(&mut self) -> io::Result<Option<ConnectedConnection>> {
         self.poll_at(Instant::now())
@@ -246,18 +263,27 @@ impl Connecting {
         let stream = self.stream.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "connect attempt is terminal")
         })?;
-        let result = if now >= self.deadline {
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "TCP connect timed out",
-            ))
-        } else {
-            check_connected(stream)
+        let result = {
+            let state = stream.lock();
+            // The reactor installs a watch after the poll that requested it.
+            // A failed registration must survive both readiness and timeout.
+            if let Err(error) = state.check_failure() {
+                Err(error)
+            } else if now >= self.deadline {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "TCP connect timed out",
+                ))
+            } else {
+                check_connected(state.socket().expect("active TCP attempt"))
+            }
         };
         match result {
             Ok(false) => Ok(None),
             Ok(true) => {
-                let connection = ConnectedConnection::connected(self.stream.take().unwrap());
+                let mut connection = self.stream.take().unwrap();
+                // A caller can also poll before its one-shot signal arrives.
+                connection.set_interest(false, false);
                 self.reactor
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())

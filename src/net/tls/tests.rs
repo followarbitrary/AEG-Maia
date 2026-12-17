@@ -182,6 +182,68 @@ fn handshake(
 }
 
 #[test]
+#[cfg(unix)]
+fn sticky_tls_error_retains_the_io_code() {
+    let fixture = Fixture::new();
+    let (io, _peer) = pair(64);
+    let mut stream =
+        TlsStream::new(io, fixture.profile.load().unwrap(), Duration::from_secs(5)).unwrap();
+    let _ = stream.fail::<()>(io::Error::from_raw_os_error(libc::ENOBUFS));
+    assert_eq!(
+        stream.check_timeout().unwrap_err().raw_os_error(),
+        Some(libc::ENOBUFS)
+    );
+}
+
+#[test]
+fn pem_supports_the_three_unencrypted_key_encodings_and_crlf() {
+    for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"] {
+        let pem = format!(" \r\n-----BEGIN {label}-----\r\nAQID\r\n-----END {label}-----");
+        let keys = parse_pem::<PrivateKeyDer<'static>>(pem.as_bytes()).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].secret_der(), &[1, 2, 3]);
+    }
+}
+
+#[test]
+fn pem_rejects_unknown_mixed_or_trailing_material_in_both_files() {
+    let fixture = Fixture::new();
+    let cert = std::fs::read_to_string(&fixture.profile.certificate).unwrap();
+    let key = std::fs::read_to_string(&fixture.profile.private_key).unwrap();
+    for (path, original, wrong, field) in [
+        (&fixture.profile.certificate, &cert, &key, "certificate PEM"),
+        (&fixture.profile.private_key, &key, &cert, "private_key PEM"),
+    ] {
+        for extra in [
+            "-----BEGIN UNKNOWN-----\nAAAA\n-----END UNKNOWN-----",
+            "trailing data",
+            wrong.as_str(),
+        ] {
+            std::fs::write(path, format!("{original}\n{extra}")).unwrap();
+            assert!(fixture.profile.load().unwrap_err().contains(field));
+        }
+        for invalid in [
+            format!("-----BEGIN UNKNOWN-----\n{original}"),
+            format!("{}junk", original.trim_end()),
+        ] {
+            std::fs::write(path, invalid).unwrap();
+            assert!(fixture.profile.load().unwrap_err().contains(field));
+        }
+        std::fs::write(path, original).unwrap();
+    }
+    std::fs::write(&fixture.profile.certificate, format!("{cert}\n{cert}")).unwrap();
+    fixture.profile.load().unwrap();
+    std::fs::write(&fixture.profile.private_key, format!("{key}\n{key}")).unwrap();
+    assert!(
+        fixture
+            .profile
+            .load()
+            .unwrap_err()
+            .contains("exactly one key")
+    );
+}
+
+#[test]
 fn load_checks_pem_key_match_and_alpn_without_global_provider() {
     let fixture = Fixture::new();
     assert!(rustls::crypto::CryptoProvider::get_default().is_none());

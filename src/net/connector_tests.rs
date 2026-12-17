@@ -248,6 +248,72 @@ fn pending_cancel_and_drop_close_the_socket() {
 }
 
 #[test]
+#[cfg(unix)]
+fn deferred_watch_failure_terminates_a_pending_attempt_even_if_the_peer_connected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connector = Connector::new();
+    let mut attempt = connector
+        .connect(request(listener.local_addr().unwrap()))
+        .unwrap();
+    let _peer = accept(&listener);
+    attempt.watch_io(std::task::Waker::noop().clone()).unwrap();
+    connector.reactor.lock().unwrap().next_interest_error =
+        Some(io::Error::from_raw_os_error(libc::ENOSPC));
+    connector.service_connections().unwrap();
+    assert_eq!(
+        attempt.poll().unwrap_err().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    assert_terminal(&mut attempt);
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
+fn watched_attempts_wake_once_and_cancel_without_leaking_interest() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    struct Ready(AtomicUsize);
+    impl std::task::Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connector = Connector::new();
+    let ready = Arc::new(Ready(AtomicUsize::new(0)));
+    for cancel in [true, false] {
+        let mut attempt = connector
+            .connect(request(listener.local_addr().unwrap()))
+            .unwrap();
+        let _peer = accept(&listener);
+        assert_eq!(
+            attempt.watch_io(ready.clone().into()).unwrap(),
+            attempt.deadline
+        );
+        connector.service_connections().unwrap();
+        if cancel {
+            attempt.cancel();
+            assert_terminal(&mut attempt);
+            assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+            assert!(connector.reactor.lock().unwrap().no_registrations());
+        } else {
+            while ready.0.load(Ordering::Relaxed) == 0 {
+                assert!(Instant::now() < attempt.deadline);
+                connector.dispatch_network_events().unwrap();
+            }
+            assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+            assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+            let connection = attempt.poll().unwrap().unwrap();
+            assert!(!connection.wants_write());
+            assert_terminal(&mut attempt);
+        }
+    }
+}
+
+#[test]
 fn zero_so_error_on_unconnected_socket_is_not_success() {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     socket.set_nonblocking(true).unwrap();
@@ -257,7 +323,7 @@ fn zero_so_error_on_unconnected_socket_is_not_success() {
     // still reject it, even though SO_ERROR is zero.
     assert!(!matches!(check_connected(&stream), Ok(true)));
     let mut attempt = Connecting {
-        stream: Some(stream),
+        stream: Some(Connection::connected(stream)),
         deadline: Instant::now() + Duration::from_secs(5),
         reactor: Default::default(),
     };
@@ -287,7 +353,7 @@ fn a_nonready_socket_stays_pending_until_cancelled() {
         // the only readiness probe. If it transfers ownership, the original
         // handle lets us continue filling the same socket.
         let mut probe = Connecting {
-            stream: Some(stream.try_clone().unwrap()),
+            stream: Some(Connection::connected(stream.try_clone().unwrap())),
             deadline,
             reactor: Default::default(),
         };
@@ -308,7 +374,14 @@ fn outbound_socket_is_cloexec_and_nonblocking() {
     let attempt = Connector::new()
         .connect(request(listener.local_addr().unwrap()))
         .unwrap();
-    let fd = attempt.stream.as_ref().unwrap().as_raw_fd();
+    let fd = attempt
+        .stream
+        .as_ref()
+        .unwrap()
+        .lock()
+        .socket()
+        .unwrap()
+        .as_raw_fd();
     // SAFETY: the stream owns a valid descriptor for both nonmutating queries.
     assert_ne!(
         unsafe { libc::fcntl(fd, libc::F_GETFD) } & libc::FD_CLOEXEC,

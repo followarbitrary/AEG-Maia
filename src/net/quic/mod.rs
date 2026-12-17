@@ -88,6 +88,19 @@ struct Entry<A: Application> {
     timer: Option<TimerId>,
 }
 
+impl<A: Application> Entry<A> {
+    fn arm(&mut self, timers: &TimerService, at: Instant) -> Result<(), crate::timer::TimerError> {
+        if let Some(timer) = self.timer {
+            if timers.reset_at(timer, at)? {
+                return Ok(());
+            }
+        }
+        let signal = self.signal.clone();
+        self.timer = Some(timers.schedule_at(at, move |_| signal.wake_by_ref())?);
+        Ok(())
+    }
+}
+
 /// A worker's UDP dispatch table, connection state and deadline queue.
 pub struct Server<A: Application> {
     service: Service<A>,
@@ -329,23 +342,21 @@ impl<A: Application> Server<A> {
                 &waker,
                 &mut events,
             );
+            if let Some(at) = next.filter(|at| *at > now) {
+                entry
+                    .arm(&self.timers, at)
+                    .map_err(|e| format!("QUIC timer: {e}"))?;
+                continue;
+            }
             if let Some(timer) = entry.timer.take() {
                 self.timers.cancel(timer);
             }
-            match next {
-                Some(at) if at <= now => waker.wake(),
-                Some(at) => {
-                    let timer = self
-                        .timers
-                        .schedule_at(at, move |_| waker.wake_by_ref())
-                        .map_err(|e| format!("QUIC timer: {e}"))?;
-                    entry.timer = Some(timer);
-                }
-                None => {
-                    let entry = self.connections.remove(&id).unwrap();
-                    self.initial
-                        .remove(&(entry.conn.route, entry.conn.original));
-                }
+            if next.is_some() {
+                waker.wake();
+            } else {
+                let entry = self.connections.remove(&id).unwrap();
+                self.initial
+                    .remove(&(entry.conn.route, entry.conn.original));
             }
         }
         Ok(events)

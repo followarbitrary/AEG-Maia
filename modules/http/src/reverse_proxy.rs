@@ -412,8 +412,34 @@ struct Relay {
     ended: bool,
 }
 
+fn local_pressure(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::OutOfMemory {
+        return true;
+    }
+    #[cfg(unix)]
+    return matches!(
+        error.raw_os_error(),
+        Some(
+            libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOBUFS
+                | libc::ENOMEM
+                | libc::EAGAIN
+                | libc::ENOSPC
+                // A TCP connect with no local bind can exhaust ephemeral ports.
+                | libc::EADDRNOTAVAIL
+        )
+    );
+    #[cfg(windows)]
+    return matches!(error.raw_os_error(), Some(10024 | 10049 | 10055)); // WSAEMFILE, WSAEADDRNOTAVAIL, WSAENOBUFS
+    #[cfg(not(any(unix, windows)))]
+    false
+}
+
 fn gateway_error(error: io::Error) -> u16 {
-    if error.kind() == io::ErrorKind::TimedOut {
+    if local_pressure(&error) {
+        503
+    } else if error.kind() == io::ErrorKind::TimedOut {
         504
     } else {
         502
@@ -474,10 +500,12 @@ impl Relay {
         };
         let now = Instant::now();
         let group = selected.group.clone();
-        // Local resolver queue saturation is not a backend failure.
-        if status != 503 {
-            selected.report(false, now);
+        // Retrying another origin consumes the same scarce local resources.
+        // Drop also returns a half-open trial without a health verdict.
+        if status == 503 {
+            return Err(status);
         }
+        selected.report(false, now);
         // Even one accepted byte (including a queued TLS write) commits the
         // request. Never replay an upload or an operation with side effects.
         if self.started || now >= self.setup_deadline {
@@ -550,9 +578,9 @@ impl Relay {
         if self.socket.is_none() {
             self.socket = self.dial.poll(&self.origin, self.poolable, worker, waker)?;
             if self.socket.is_none() {
-                // DNS results and incomplete connects have no reactor socket.
-                let wake = (Instant::now() + Duration::from_millis(5)).min(self.dial.deadline);
-                return Ok(ExchangePoll::Wait(Some(wake)));
+                // DNS publication and TCP readiness wake the exchange. The
+                // timer bounds the current attempt, including address fallback.
+                return Ok(ExchangePoll::Wait(Some(self.dial.wake_at)));
             }
         }
         let socket = &mut self.socket.as_mut().expect("connected").connection;
@@ -625,6 +653,7 @@ impl Relay {
                     socket.set_interest_once(true, true);
                     return Ok(ExchangePoll::Wait(None));
                 }
+                Err(e) if local_pressure(&e) => return Err(503),
                 // The peer can close between the pool probe and our write.
                 // Reconnect once only if the kernel accepted zero bytes.
                 _ if self.dial.reused && !self.started => {
@@ -684,7 +713,8 @@ impl Read for UpstreamBody {
             if !matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
+            ) && !local_pressure(error)
+            {
                 if let Some(attempt) = self.selected.take() {
                     attempt.report(false, Instant::now());
                 }
@@ -728,6 +758,93 @@ mod tests {
     use crate::Version;
     use crate::v1::parser::{ParseLimits, parse_request};
     use std::net::TcpListener;
+
+    #[test]
+    fn local_pressure_does_not_retry_or_mark_a_backend_down() {
+        let request = parse_request(
+            b"GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+            ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request;
+        let handler = ReverseProxyHandler::from_backends(
+            &[
+                ProxyBackend::new("127.0.0.1:80"),
+                ProxyBackend::new("127.0.0.1:81"),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        let mut exchange = handler.start(&request, false).unwrap();
+        assert!(matches!(exchange.on_failure(503), Err(503)));
+        assert!(exchange.pending.is_none());
+        assert_eq!(
+            handler
+                .start(&request, false)
+                .unwrap()
+                .selected
+                .unwrap()
+                .eligible,
+            2
+        );
+        assert_eq!(gateway_error(io::ErrorKind::OutOfMemory.into()), 503);
+        #[cfg(unix)]
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EADDRNOTAVAIL,
+            libc::ENOSPC,
+        ] {
+            assert_eq!(gateway_error(io::Error::from_raw_os_error(code)), 503);
+        }
+        #[cfg(windows)]
+        assert_eq!(gateway_error(io::Error::from_raw_os_error(10049)), 503);
+        assert_eq!(gateway_error(io::ErrorKind::AddrNotAvailable.into()), 502);
+        assert_eq!(gateway_error(io::ErrorKind::ConnectionRefused.into()), 502);
+        assert_eq!(gateway_error(io::ErrorKind::TimedOut.into()), 504);
+    }
+
+    #[test]
+    fn cold_dns_wakes_the_relay_without_a_repeating_timer() {
+        struct Notify(std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                let _ = self.0.send(());
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(Notify(tx)));
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let handler = ReverseProxyHandler::from_authority("localhost:80").unwrap();
+        let request = parse_request(
+            b"GET / HTTP/1.1\r\nHost: edge.test\r\n\r\n",
+            ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 0,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request;
+        let mut exchange = handler.start(&request, false).unwrap();
+        let ExchangePoll::Wait(Some(wake)) = exchange.poll(&worker, &waker, true).unwrap() else {
+            panic!("expected a pending lookup");
+        };
+        assert_eq!(wake, exchange.dial.deadline);
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(worker.resolver.lookup("localhost", 80).unwrap().is_some());
+    }
 
     #[test]
     fn forwarded_host_requires_a_restrictive_worker_policy_and_a_matching_authority() {

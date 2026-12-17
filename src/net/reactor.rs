@@ -34,6 +34,8 @@ pub(super) struct ConnectionReactor {
     handshakes: BTreeSet<(Instant, u64)>,
     entries: BTreeMap<u64, Entry>,
     backend: Option<sys::Backend>,
+    #[cfg(test)]
+    pub(super) next_interest_error: Option<io::Error>,
     #[cfg(not(target_os = "linux"))]
     cursor: u64,
 }
@@ -42,6 +44,17 @@ struct Entry {
     interest: (bool, bool),
     deadline: Option<Instant>,
 }
+
+fn registration_pressure(error: &io::Error) -> bool {
+    // epoll_ctl(ADD) can exhaust max_user_watches. ENOMEM can also
+    // affect a single interest change. Keep invalid reactor errors fatal.
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOSPC) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::OutOfMemory
+}
+
 impl std::fmt::Debug for ConnectionReactor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConnectionReactor")
@@ -150,9 +163,42 @@ impl ConnectionReactor {
             return Ok(false);
         }
         state.advance(ready, notifications);
-        let deadline = state.handshake_deadline();
         let old = entry.interest;
-        let new = state.interest();
+        let previous_deadline = entry.deadline;
+        let mut new = state.interest();
+        if new != old {
+            if let Some(socket) = state.socket() {
+                #[cfg(test)]
+                let injected = self.next_interest_error.take();
+                #[cfg(not(test))]
+                let injected = None;
+                let backend = self.backend()?;
+                let result =
+                    injected.map_or_else(|| backend.interest(socket, token, old, new), Err);
+                if let Err(error) = result {
+                    let disabled = (false, false);
+                    if new == disabled || !registration_pressure(&error) {
+                        return Err(error);
+                    }
+                    // A failed MOD leaves the old watch live. Failing to
+                    // remove it is fatal: stale readiness could spin the loop.
+                    if old != disabled {
+                        backend.interest(socket, token, old, disabled)?;
+                    }
+                    state.failure = Some(error);
+                    new = disabled;
+                    // The sticky error prevents further I/O. Finish any TLS
+                    // callback and wake once if the ready path did not already.
+                    state.advance(!ready, notifications);
+                }
+            }
+        }
+        let deadline = state.handshake_deadline();
+        if old == new && deadline == previous_deadline {
+            return Ok(true);
+        }
+        let entry = self.entries.get_mut(&token).unwrap();
+        entry.interest = new;
         if deadline != entry.deadline {
             if let Some(previous) = entry.deadline {
                 self.handshakes.remove(&(previous, token));
@@ -160,13 +206,7 @@ impl ConnectionReactor {
             if let Some(deadline) = deadline {
                 self.handshakes.insert((deadline, token));
             }
-            self.entries.get_mut(&token).unwrap().deadline = deadline;
-        }
-        if new != old {
-            if let Some(socket) = state.socket() {
-                self.backend()?.interest(socket, token, old, new)?;
-            }
-            self.entries.get_mut(&token).unwrap().interest = new;
+            entry.deadline = deadline;
         }
         Ok(true)
     }

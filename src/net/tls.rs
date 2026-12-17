@@ -6,7 +6,8 @@ pub mod hello;
 pub mod session;
 pub use session::{SessionPolicy, configure_sessions};
 
-use rustls::pki_types::ServerName;
+use rustls::pki_types::pem::{self, PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -46,26 +47,17 @@ pub fn load_certified_key(
 ) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
     let cert_bytes = read_pem(cert_path)?;
     let key_bytes = read_pem(key_path)?;
-    let mut certificates = Vec::new();
-    for item in rustls_pemfile::read_all(&mut cert_bytes.as_slice()) {
-        match item.map_err(|e| format!("certificate PEM: {e}"))? {
-            rustls_pemfile::Item::X509Certificate(cert) => certificates.push(cert),
-            _ => return Err("certificate PEM must contain only X509 certificates".into()),
-        }
-    }
+    let certificates = parse_certificates(&cert_bytes).map_err(|e| match e {
+        pem::Error::NoItemsFound => "certificate PEM must contain only X509 certificates".into(),
+        _ => format!("certificate PEM: {e}"),
+    })?;
     if certificates.is_empty() {
         return Err("certificate PEM has no certificates".into());
     }
-    let mut keys = Vec::new();
-    for item in rustls_pemfile::read_all(&mut key_bytes.as_slice()) {
-        let key = match item.map_err(|e| format!("private_key PEM: {e}"))? {
-            rustls_pemfile::Item::Pkcs1Key(key) => key.into(),
-            rustls_pemfile::Item::Pkcs8Key(key) => key.into(),
-            rustls_pemfile::Item::Sec1Key(key) => key.into(),
-            _ => return Err("private_key PEM must contain only a private key".into()),
-        };
-        keys.push(key);
-    }
+    let mut keys = parse_pem::<PrivateKeyDer<'static>>(&key_bytes).map_err(|e| match e {
+        pem::Error::NoItemsFound => "private_key PEM must contain only a private key".into(),
+        _ => format!("private_key PEM: {e}"),
+    })?;
     if keys.len() != 1 {
         return Err("private_key PEM must contain exactly one key".into());
     }
@@ -76,6 +68,45 @@ pub fn load_certified_key(
         rustls::sign::CertifiedKey::from_der(certificates, keys.remove(0), &provider)
             .map_err(|e| format!("TLS certificate/private_key: {e}"))?;
     Ok(Arc::new(certified_key))
+}
+
+/// Parse every X.509 section, rejecting unrelated material. Whitespace alone
+/// yields an empty chain, which callers must reject when certificates are required.
+pub fn parse_certificates(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
+    parse_pem(bytes)
+}
+
+// Typed PEM iterators silently skip other sections and surrounding text. Give
+// rustls one complete section at a time and reject everything it would skip.
+fn parse_pem<T: PemObject>(mut bytes: &[u8]) -> Result<Vec<T>, pem::Error> {
+    let mut items = Vec::new();
+    bytes = bytes.trim_ascii_start();
+    while !bytes.is_empty() {
+        let mut lines = bytes.split_inclusive(|b| matches!(b, b'\r' | b'\n'));
+        let begin = lines.next().unwrap();
+        let label = begin
+            .trim_ascii_end()
+            .strip_prefix(b"-----BEGIN ")
+            .and_then(|line| line.strip_suffix(b"-----"))
+            .ok_or(pem::Error::NoItemsFound)?;
+        let mut len = begin.len();
+        for line in lines {
+            len += line.len();
+            if line.starts_with(b"-----") {
+                let end = line
+                    .trim_ascii_end()
+                    .strip_prefix(b"-----END ")
+                    .and_then(|line| line.strip_suffix(b"-----"));
+                if end != Some(label) {
+                    return Err(pem::Error::NoItemsFound);
+                }
+                break;
+            }
+        }
+        items.push(T::from_pem_slice(&bytes[..len])?);
+        bytes = bytes[len..].trim_ascii_start();
+    }
+    Ok(items)
 }
 
 fn read_pem(path: &str) -> Result<Vec<u8>, String> {
@@ -108,7 +139,7 @@ pub struct TlsStream<S: Read + Write> {
     local_closed: bool,
     bytes_read: u64,
     bytes_written: u64,
-    failure: Option<(io::ErrorKind, String)>,
+    failure: Option<io::Error>,
     incoming: Incoming,
 }
 
@@ -218,8 +249,8 @@ impl<S: Read + Write> TlsStream<S> {
 
     /// Check the sticky error and handshake deadline without any transport I/O.
     pub fn check_timeout(&mut self) -> io::Result<()> {
-        if let Some((kind, message)) = &self.failure {
-            return Err(io::Error::new(*kind, message.clone()));
+        if let Some(error) = &self.failure {
+            return Err(super::copy_io_error(error));
         }
         if self.is_handshaking() && self.started.elapsed() >= self.timeout {
             return self.fail(io::Error::new(
@@ -300,7 +331,7 @@ impl<S: Read + Write> TlsStream<S> {
     }
 
     fn fail<T>(&mut self, error: io::Error) -> io::Result<T> {
-        self.failure = Some((error.kind(), error.to_string()));
+        self.failure = Some(super::copy_io_error(&error));
         Err(error)
     }
 

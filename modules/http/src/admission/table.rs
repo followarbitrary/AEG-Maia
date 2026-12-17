@@ -7,6 +7,9 @@ use std::sync::atomic::{Ordering, fence};
 
 // Header: initialized byte, free lists, retained bytes, rejection counters.
 const HEADER: usize = 48;
+// Bytes 2..4 were reserved. Half of max_connections (at most 65,536)
+// fits in u16 without changing the layout shared across reloads.
+const UNVERIFIED: usize = 2;
 const FREE: usize = 4;
 const FREE_IP: usize = 8;
 const ACTIVE: usize = 12;
@@ -23,6 +26,7 @@ const STREAMS: usize = 44;
 // determines which count to repair if the owner dies holding the lock.
 const CONNECTION: usize = 28;
 const IS_STREAM: usize = 1;
+const HANDSHAKE: usize = 2;
 const OWNER: usize = 4;
 const CHARGE: usize = 8;
 const IP: usize = 16;
@@ -77,6 +81,14 @@ impl<'a> Table<'a> {
             table.rebuild();
         }
         table
+    }
+
+    fn handshakes(&self) -> usize {
+        u16::from_ne_bytes(self.bytes[UNVERIFIED..FREE].try_into().unwrap()) as usize
+    }
+
+    fn set_handshakes(&mut self, count: usize) {
+        self.bytes[UNVERIFIED..FREE].copy_from_slice(&(count as u16).to_ne_bytes());
     }
 
     fn index(&self, at: usize) -> usize {
@@ -140,6 +152,7 @@ impl<'a> Table<'a> {
         let mut used = 0;
         let mut active = 0;
         let mut streams = 0;
+        let mut handshakes = 0;
         for id in (1..=self.capacity).rev() {
             let entry = self.connection(id);
             if self.bytes[entry] == 0 {
@@ -153,6 +166,7 @@ impl<'a> Table<'a> {
             } else {
                 active += 1;
             }
+            handshakes += usize::from(self.bytes[entry + HANDSHAKE]);
             used += self.read(entry + CHARGE);
             let ip = self.index(entry + IP);
             if ip != 0 {
@@ -163,6 +177,7 @@ impl<'a> Table<'a> {
         self.write(USED, used);
         self.set_index(ACTIVE, active);
         self.set_index(STREAMS, streams);
+        self.set_handshakes(handshakes);
         for id in (1..=self.capacity).rev() {
             let node = self.address(id);
             let head = if self.index(node + COUNT) == 0 {
@@ -304,6 +319,36 @@ impl<'a> Table<'a> {
         Some(id)
     }
 
+    // Check and charge both limits under the same shared region lock.
+    pub(super) fn acquire_handshake(
+        &mut self,
+        worker: &mut Owner,
+        ip: Option<IpAddr>,
+        limit: usize,
+        max_connections: usize,
+    ) -> Option<usize> {
+        if self.handshakes() >= max_connections.div_ceil(2) {
+            return None;
+        }
+        let id = self.acquire(worker, ip, limit, max_connections)?;
+        let entry = self.connection(id);
+        self.begin(entry);
+        self.bytes[entry + HANDSHAKE] = 1;
+        self.set_handshakes(self.handshakes() + 1);
+        self.publish(entry);
+        Some(id)
+    }
+
+    pub(super) fn validated(&mut self, id: usize) {
+        let entry = self.connection(id);
+        if self.bytes[entry + HANDSHAKE] != 0 {
+            self.begin(entry);
+            self.bytes[entry + HANDSHAKE] = 0;
+            self.set_handshakes(self.handshakes() - 1);
+            self.publish(entry);
+        }
+    }
+
     pub(super) fn stream(&mut self, parent: usize, limit: usize) -> Option<usize> {
         let id = self.index(FREE);
         if id == 0 || self.index(STREAMS) >= limit || !(1..=self.capacity).contains(&parent) {
@@ -324,6 +369,7 @@ impl<'a> Table<'a> {
         self.begin(entry);
         self.set_index(FREE, self.index(entry + IP));
         self.bytes[entry + IS_STREAM] = u8::from(stream);
+        self.bytes[entry + HANDSHAKE] = 0;
         let counter = if stream { STREAMS } else { ACTIVE };
         self.set_index(counter, self.index(counter) + 1);
         self.set_index(entry + OWNER, owner);
@@ -351,6 +397,9 @@ impl<'a> Table<'a> {
         self.release_ip(entry);
         if close {
             self.unlink(entry);
+            if self.bytes[entry + HANDSHAKE] != 0 {
+                self.set_handshakes(self.handshakes() - 1);
+            }
             let counter = if self.bytes[entry + IS_STREAM] != 0 {
                 STREAMS
             } else {
@@ -430,6 +479,74 @@ impl<'a> Table<'a> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn handshake_subquota_survives_validation_owner_death_and_slot_reuse() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(8)];
+        let mut table = Table::open(&mut storage, 8, &hash, false);
+        let mut alive = Owner {
+            slot: 1,
+            incarnation: 10,
+            offset: 0,
+        };
+        let mut dying = Owner {
+            slot: 2,
+            incarnation: 11,
+            offset: 0,
+        };
+        let ip = "192.0.2.80".parse().unwrap();
+        let verified = table.acquire_handshake(&mut alive, Some(ip), 1, 5).unwrap();
+        let pending = table.acquire_handshake(&mut alive, None, 0, 5).unwrap();
+        let abandoned = table.acquire_handshake(&mut dying, None, 0, 5).unwrap();
+        assert!(table.acquire_handshake(&mut dying, None, 0, 5).is_none());
+        table.validated(verified);
+        table.validated(verified);
+        assert_eq!(table.handshakes(), 2);
+        // Validation refunds only the pending-address reservation.
+        assert!(
+            table
+                .acquire_handshake(&mut dying, Some(ip), 1, 5)
+                .is_none()
+        );
+        assert!(table.retain(abandoned, 1024, 64));
+        let interrupted = table.acquire_handshake(&mut dying, None, 0, 5).unwrap();
+        table.begin(table.connection(interrupted));
+        table.set_handshakes(0);
+
+        let mut table = Table::open(&mut storage, 8, &hash, true);
+        assert_eq!(table.handshakes(), 2);
+        assert_eq!(table.index(ACTIVE), 3);
+        // A new generation sees the surviving claims under a lower limit.
+        assert!(table.acquire_handshake(&mut alive, None, 0, 4).is_none());
+        let dead = BTreeMap::from([(2, 11)]);
+        assert!(table.reap(&dead));
+        assert_eq!(table.handshakes(), 1);
+        assert_eq!(table.available(verified, 1024), 1024);
+        let mut replacement = Owner {
+            slot: 2,
+            incarnation: 12,
+            offset: 0,
+        };
+        let fresh = table
+            .acquire_handshake(&mut replacement, None, 0, 4)
+            .unwrap();
+        assert!(table.reap(&dead));
+        assert_eq!(table.handshakes(), 2);
+        table.release(verified, true);
+        table.release(pending, true);
+        assert_eq!(table.handshakes(), 1);
+        let tcp = table.acquire(&mut alive, Some(ip), 1, 4).unwrap();
+        let stream = table.stream(tcp, 1).unwrap();
+        table.rebuild();
+        assert_eq!(table.handshakes(), 1);
+        table.validated(fresh);
+        table.release(fresh, true);
+        table.release(stream, true);
+        table.release(tcp, true);
+        assert_eq!(table.handshakes(), 0);
+        assert_eq!(table.index(ACTIVE), 0);
+    }
 
     #[test]
     fn rebuild_and_reap_preserve_separate_tcp_and_stream_limits() {

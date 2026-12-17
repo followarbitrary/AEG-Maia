@@ -8,6 +8,9 @@ use std::time::Instant;
 /// Per-connection reservation. A worker may share one pool with other
 /// connections and with the application data held on each stream.
 pub trait Budget {
+    /// Return any pending-address reservation once a Handshake packet
+    /// verifies this path. Dropping an unvalidated lease must also refund it.
+    fn validated(&mut self) {}
     /// Total available to this reservation, including its current charge.
     fn buffer_limit(&self) -> usize;
     /// Replace the charge atomically. On failure leave it unchanged.
@@ -75,7 +78,7 @@ pub struct Context<'a, A: Application> {
     /// Suggested upper bound for the next batch of stream data. A zero
     /// allowance still permits parsing, deadlines and bounded reply headers.
     pub allowance: usize,
-    pub(super) next: Instant,
+    pub(super) next: Option<Instant>,
 }
 
 impl<'a, A: Application> Context<'a, A> {
@@ -96,12 +99,12 @@ impl<'a, A: Application> Context<'a, A> {
             now,
             waker,
             allowance: 0,
-            next: deadline,
+            next: Some(deadline),
         }
     }
 
     pub fn wake_at(&mut self, at: Instant) {
-        self.next = self.next.min(at);
+        self.next = Some(self.next.map_or(at, |old| old.min(at)));
     }
 }
 
@@ -135,6 +138,15 @@ pub trait Application: Sized {
     fn draining(_session: &Self::Session) -> bool {
         false
     }
+    /// One event per newly observed peer stream, including one first seen
+    /// in a reset or rejected before allocating application state.
+    fn on_stream(&self, _session: &mut Self::Session, _now: Instant) -> Result<(), u64> {
+        Ok(())
+    }
+    /// Received RESET_STREAM or STOP_SENDING. Local cancellations are exempt.
+    fn on_reset(&self, _session: &mut Self::Session, _now: Instant) -> Result<(), u64> {
+        Ok(())
+    }
     /// Called before polling bidirectional streams in the same turn.
     fn receive_uni(
         _session: &mut Self::Session,
@@ -143,6 +155,18 @@ pub trait Application: Sized {
         _fin: bool,
     ) -> Result<(), u64> {
         Ok(())
+    }
+    /// As above, with the worker timestamp and application configuration
+    /// for protocols which meter unidirectional control traffic.
+    fn receive_uni_at(
+        &self,
+        session: &mut Self::Session,
+        stream: &mut Self::Uni,
+        bytes: &[u8],
+        fin: bool,
+        _now: Instant,
+    ) -> Result<(), u64> {
+        Self::receive_uni(session, stream, bytes, fin)
     }
     fn uni_buffered(_stream: &Self::Uni) -> usize {
         0

@@ -199,6 +199,7 @@ struct State {
     wake_at: Option<Instant>,
     upload_paused_at: Option<Instant>,
     request_id: Option<String>,
+    upload_handler: Option<Arc<dyn Handler>>,
     interim: bool,
     response_body: Option<OutgoingBody>,
     output: Vec<u8>,
@@ -236,6 +237,7 @@ impl State {
             wake_at: None,
             upload_paused_at: None,
             request_id: None,
+            upload_handler: None,
             interim: false,
             response_body: None,
             output: Vec::new(),
@@ -410,6 +412,7 @@ impl State {
             self.pending = None;
             self.wake_at = None;
             self.request_id = None;
+            self.upload_handler = None;
             self.input = Vec::new();
             self.parser.reset();
             if self.output.is_empty() {
@@ -437,7 +440,12 @@ impl State {
         // Never queue a second response on a timed-out or partially sent one.
         if !self.output.is_empty() {
             if let Some(end) = self.deadline(config).filter(|end| now >= *end) {
-                if was_waiting && self.drain_deadline != Some(end) {
+                if was_waiting
+                    && self.drain_deadline != Some(end)
+                    && self.write_started.is_some_and(|start| {
+                        self.write_progress.source_timed_out(config, start, now)
+                    })
+                {
                     if let Some(flag) = self
                         .response_body
                         .as_ref()
@@ -611,13 +619,14 @@ impl State {
                                     message: "Client admission failed",
                                 })?;
                         }
-                        if has_body {
-                            handler
-                                .validate_head(request)
-                                .map_err(|status| ParseError {
-                                    status,
-                                    message: "Request head rejected",
-                                })?;
+                        let upload = if has_body {
+                            let upload =
+                                handler
+                                    .prepare_upload(request)
+                                    .map_err(|status| ParseError {
+                                        status,
+                                        message: "Request head rejected",
+                                    })?;
                             // A shorter body deadline also applies when the final
                             // header fragment contains the whole body.
                             if self.request_started.is_some_and(|start| {
@@ -629,7 +638,10 @@ impl State {
                                     message: "Request timeout",
                                 });
                             }
-                        }
+                            upload
+                        } else {
+                            None
+                        };
                         // Generate once, before invoking any effectful upload callback.
                         self.request_id = next_id(crate::request_id::header_data(raw));
                         if self.request_id.is_none() {
@@ -647,10 +659,19 @@ impl State {
                         }
                         send_continue = request.version == Version::Http11
                             && request.header("expect").is_some();
-                        handler.begin_body(request).map_err(|status| ParseError {
-                            status,
-                            message: "Upload rejected",
-                        })
+                        let mode = upload
+                            .as_deref()
+                            .unwrap_or(handler)
+                            .begin_body(request)
+                            .map_err(|status| ParseError {
+                                status,
+                                message: "Upload rejected",
+                            })?;
+                        // Sinks and exchanges own the remainder of their upload.
+                        if matches!(mode, BodyMode::Buffer | BodyMode::Discard) {
+                            self.upload_handler = upload;
+                        }
+                        Ok(mode)
                     })
             };
             if entropy_failed {
@@ -679,7 +700,12 @@ impl State {
                     let request = parsed.request;
                     let reply = match mode {
                         BodyMode::Stream(sink) => sink.finish(&request),
-                        BodyMode::Buffer | BodyMode::Discard => handler.respond(&request),
+                        BodyMode::Buffer | BodyMode::Discard => self
+                            .upload_handler
+                            .take()
+                            .as_deref()
+                            .unwrap_or(handler)
+                            .respond(&request),
                         BodyMode::Exchange(exchange) => Reply::Pending(exchange),
                     };
                     self.close_after_write =
@@ -1051,6 +1077,7 @@ impl State {
         logs: &mut Vec<AccessLog>,
     ) -> bool {
         let context = self.parser.context();
+        self.upload_handler = None;
         self.pending = None;
         // Sample bounded protocol/header data before clearing malformed input.
         let Some(request_id) = self

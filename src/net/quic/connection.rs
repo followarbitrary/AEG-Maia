@@ -4,7 +4,7 @@ use super::flows::Flows;
 use super::handshake::Handshake;
 use super::packet::{self, Header, Level, put, varint};
 use super::recovery::{Path, Space};
-use super::{Application, Cid, Config, Context, Route, Service};
+use super::{Application, Budget, Cid, Config, Context, Route, Service};
 use rustls::quic::Keys;
 use std::io;
 use std::task::Waker;
@@ -54,6 +54,7 @@ pub(super) struct Connection<A: Application> {
     flows: Flows<A>,
     started: Instant,
     activity: Instant,
+    sent_since_receive: bool,
     received: usize,
     sent: usize,
     validated: bool,
@@ -95,6 +96,7 @@ impl<A: Application> Connection<A> {
             flows: Default::default(),
             started: now,
             activity: now,
+            sent_since_receive: false,
             received: 0,
             sent: 0,
             validated: false,
@@ -115,7 +117,9 @@ impl<A: Application> Connection<A> {
         if self.handshake.peer.idle_ms != 0 {
             idle = idle.min(self.handshake.peer.idle_ms);
         }
-        let mut next = self.activity + Duration::from_millis(idle);
+        // QUIC transport idle must leave room for loss recovery (RFC 9000
+        // §10.1). Application and TLS deadlines remain independent.
+        let mut next = self.activity + Duration::from_millis(idle).max(3 * self.path.pto());
         if self.handshake.info.is_none() {
             next = next.min(self.started + Duration::from_millis(config.handshake_timeout_ms));
         }
@@ -156,8 +160,10 @@ impl<A: Application> Connection<A> {
             return;
         }
         self.activity = now;
+        self.sent_since_receive = false;
         if level == Level::Handshake && !self.validated {
             self.validated = true;
+            self.lease.validated();
             self.discard(Level::Initial);
         }
         if let Err(code) = self.frames(level, payload, service, now) {
@@ -222,6 +228,10 @@ impl<A: Application> Connection<A> {
                 4 | 5 => {
                     let id = number(&mut input)?;
                     let _error = number(&mut input)?;
+                    service
+                        .app
+                        .on_reset(&mut self.flows.session, now)
+                        .map_err(Close::Application)?;
                     if id != 3 {
                         self.flows.open(
                             id,
@@ -361,10 +371,14 @@ impl<A: Application> Connection<A> {
             return None;
         }
         let config = &service.config;
-        let mut next = self.deadline(config);
-        if now >= next {
+        if now >= self.deadline(config) {
             return None;
         }
+        // The first successful send can restart idle in this turn. Recompute
+        // its actual deadline after sending, preserving earlier app deadlines.
+        let mut next = now
+            + Duration::from_millis(config.idle_timeout_ms.max(config.keep_alive_timeout_ms))
+                .max(3 * self.path.pto());
         if self.closing.is_none() {
             if let Some(info) = &self.handshake.info {
                 let mut ctx = Context::new(&service.app, info, events, now, waker, next);
@@ -378,11 +392,7 @@ impl<A: Application> Connection<A> {
                 ) {
                     self.closing = Some(code);
                 }
-                next = ctx.next;
-                if self.flows.idle() {
-                    next = next
-                        .min(self.activity + Duration::from_millis(config.keep_alive_timeout_ms));
-                }
+                next = ctx.next.unwrap_or(next);
                 if self.flows.draining {
                     let end = *self.drain_end.get_or_insert_with(|| {
                         now + Duration::from_millis(config.drain_timeout_ms)
@@ -439,6 +449,10 @@ impl<A: Application> Connection<A> {
                 let space = &mut self.spaces[i];
                 space.ack = false;
                 if with_frame {
+                    if !self.sent_since_receive {
+                        self.sent_since_receive = true;
+                        self.activity = now;
+                    }
                     let frame = space.queue.pop_front()?;
                     space.track(pn, frame, datagram.len(), now, &mut self.path);
                 }
@@ -450,7 +464,7 @@ impl<A: Application> Connection<A> {
         if budget == 0 {
             waker.wake_by_ref();
         }
-        Some(next)
+        Some(next.min(self.deadline(config)))
     }
 
     fn protect(&mut self, level: Level, prefix: &mut Vec<u8>, with_frame: bool) -> Option<Vec<u8>> {
@@ -468,14 +482,14 @@ impl<A: Application> Connection<A> {
             }
             prefix.as_slice()
         };
-        let keys = &self.handshake.keys[level as usize].as_ref()?.local;
+        let keys = self.handshake.keys[level as usize].as_mut()?;
         if level == Level::Application {
             self.handshake
                 .phase
                 .as_mut()?
-                .seal(&self.peer, number, data, keys)
+                .seal(&self.peer, number, data, keys, space.acknowledged)
         } else {
-            packet::seal(level, &self.peer, &self.local, number, data, keys)
+            packet::seal(level, &self.peer, &self.local, number, data, &keys.local)
         }
     }
 

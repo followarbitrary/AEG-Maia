@@ -321,13 +321,17 @@ fn encrypt(
     Some(out)
 }
 
-/// Peer-initiated 1-RTT key updates. Keep the next keys ready so unauthenticated
+/// 1-RTT key updates. Keep the next keys ready so unauthenticated
 /// packets never trigger a key derivation. Header keys remain unchanged.
 pub(super) struct KeyPhase {
     phase: bool,
     secrets: Secrets,
     next: PacketKeySet,
     sent: u64,
+    first_sent: Option<u64>,
+    // Until the peer confirms our local update the opposite bit still
+    // denotes the previous keys. No further update is permitted meanwhile.
+    previous: Option<Box<dyn PacketKey>>,
     failed: u64,
 }
 
@@ -339,6 +343,8 @@ impl KeyPhase {
             secrets,
             next,
             sent: 0,
+            first_sent: None,
+            previous: None,
             failed: 0,
         }
     }
@@ -358,12 +364,25 @@ impl KeyPhase {
             &keys.remote,
             expected,
             self.phase,
-            Some(self.next.remote.as_ref()),
+            Some(
+                self.previous
+                    .as_deref()
+                    .unwrap_or(self.next.remote.as_ref()),
+            ),
         ) else {
             self.failed += 1;
             return None;
         };
-        if changed {
+        if self.previous.is_some() {
+            // Keep receiving in-flight packets protected before our update.
+            // The first authenticated new-phase packet confirms the change.
+            if !changed {
+                if number < expected {
+                    return None;
+                }
+                self.previous = None;
+            }
+        } else if changed {
             // No rollback to late packets from an earlier phase. Switch both
             // directions together before the caller acknowledges this packet.
             if number < expected {
@@ -376,12 +395,13 @@ impl KeyPhase {
 
     /// Install both directions together. A locally initiated update requires
     /// handshake confirmation and an ACK from the current phase (RFC 9001 §6.1).
-    pub(super) fn advance(&mut self, keys: &mut Keys) {
+    pub(super) fn advance(&mut self, keys: &mut Keys) -> Box<dyn PacketKey> {
         let update = std::mem::replace(&mut self.next, self.secrets.next_packet_keys());
         keys.local.packet = update.local;
-        keys.remote.packet = update.remote;
         self.phase = !self.phase;
         self.sent = 0;
+        self.first_sent = None;
+        std::mem::replace(&mut keys.remote.packet, update.remote)
     }
 
     pub(super) fn seal(
@@ -389,11 +409,26 @@ impl KeyPhase {
         dcid: &[u8],
         number: u64,
         frames: &[u8],
-        keys: &DirectionalKeys,
+        keys: &mut Keys,
+        acknowledged: Option<u64>,
     ) -> Option<Vec<u8>> {
-        if self.sent >= keys.packet.confidentiality_limit()
-            || self.failed >= keys.packet.integrity_limit()
+        if self.failed >= keys.local.packet.integrity_limit() {
+            return None;
+        }
+        // Only confirmed 1-RTT connections reach this path. Start early,
+        // leaving a margin for pending ACKs. Never exceed the hard limit
+        // even when no current-phase packet has been acknowledged.
+        let limit = keys.local.packet.confidentiality_limit();
+        if self.sent >= limit.saturating_sub(1024)
+            && self.previous.is_none()
+            && self
+                .first_sent
+                .zip(acknowledged)
+                .is_some_and(|(first, ack)| ack >= first)
         {
+            self.previous = Some(self.advance(keys));
+        }
+        if self.sent >= limit {
             return None;
         }
         let packet = encrypt(
@@ -402,9 +437,10 @@ impl KeyPhase {
             &[],
             number,
             frames,
-            keys,
+            &keys.local,
             self.phase,
         )?;
+        self.first_sent.get_or_insert(number);
         self.sent += 1;
         Some(packet)
     }
@@ -413,6 +449,92 @@ impl KeyPhase {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_update_needs_a_current_phase_ack_and_preserves_in_flight_packets() {
+        let (mut server, mut keys, mut client, mut peer) =
+            super::super::handshake::tests::confirmed_pair();
+        let limit = keys.local.packet.confidentiality_limit();
+        server.sent = limit - 1;
+        let old = client.seal(b"id", 0, &[1], &mut peer, None).unwrap();
+        server.seal(b"id", 4, &[1], &mut keys, None).unwrap();
+        assert!(!server.phase);
+        assert!(server.seal(b"id", 5, &[1], &mut keys, Some(3)).is_none());
+        // Once packet 4 was acknowledged, the next send needs fresh keys.
+        let new = server
+            .seal(b"id", 5, &[1], &mut keys, Some(4))
+            .expect("advance before exhausting the send key");
+        let header = parse(&new, 2).unwrap();
+        assert_eq!(client.open(&header, &mut peer, 5), Some((5, vec![1])));
+        assert!(client.phase);
+        assert_eq!(server.sent, 1);
+        assert_eq!(
+            server.open(&parse(&old, 2).unwrap(), &mut keys, 0),
+            Some((0, vec![1]))
+        );
+        assert!(server.phase);
+        let reply = client.seal(b"id", 1, &[1], &mut peer, None).unwrap();
+        assert!(
+            server
+                .open(&parse(&reply, 2).unwrap(), &mut keys, 1)
+                .is_some()
+        );
+        assert!(server.previous.is_none());
+        server.sent = limit - 1;
+        server.seal(b"id", 6, &[1], &mut keys, Some(4)).unwrap();
+        assert!(
+            server.phase,
+            "acknowledging an earlier phase must not authorize a second update"
+        );
+        server.seal(b"id", 7, &[1], &mut keys, Some(5)).unwrap();
+        assert!(!server.phase);
+    }
+
+    #[test]
+    fn lost_first_update_does_not_roll_back_or_discard_the_pending_receive_key() {
+        let (mut server, mut keys, mut client, mut peer) =
+            super::super::handshake::tests::confirmed_pair();
+        let limit = keys.local.packet.confidentiality_limit();
+        server.seal(b"id", 10, &[1], &mut keys, None).unwrap();
+        server.sent = limit - 1024;
+        let _lost = server.seal(b"id", 11, &[1], &mut keys, Some(10)).unwrap();
+        assert!(server.phase);
+        let old = client.seal(b"id", 2, &[1], &mut peer, None).unwrap();
+        assert!(
+            server
+                .open(&parse(&old, 2).unwrap(), &mut keys, 0)
+                .is_some()
+        );
+        let resent = server.seal(b"id", 12, &[1], &mut keys, Some(10)).unwrap();
+        assert!(
+            client
+                .open(&parse(&resent, 2).unwrap(), &mut peer, 11)
+                .is_some()
+        );
+        // A new phase cannot begin below an already authenticated old-phase
+        // number, nor can a corrupt packet confirm our update.
+        let mut bad = client.seal(b"id", 1, &[1], &mut peer, None).unwrap();
+        assert!(
+            server
+                .open(&parse(&bad, 2).unwrap(), &mut keys, 3)
+                .is_none()
+        );
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(
+            server
+                .open(&parse(&bad, 2).unwrap(), &mut keys, 3)
+                .is_none()
+        );
+        assert!(server.previous.is_some());
+        assert_eq!(server.sent, 2);
+        let next = client.seal(b"id", 3, &[1], &mut peer, None).unwrap();
+        assert!(
+            server
+                .open(&parse(&next, 2).unwrap(), &mut keys, 3)
+                .is_some()
+        );
+        assert!(server.previous.is_none());
+    }
 
     #[test]
     fn version_negotiation_swaps_ids_and_advertises_only_v1() {

@@ -8,8 +8,11 @@ use aeg_maia::net::{AcceptedConnection, ListenerSpec};
 use aeg_maia::variables::{self, Scope};
 use serde::Deserialize;
 use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Wake;
 
 /// Register both instances in callback-routing order without starting workers.
 pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String> {
@@ -20,6 +23,7 @@ pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String>
 // Each response is one line followed by the request bytes.
 const MAX_PENDING_BYTES: usize = 256 * 1024;
 const IO_BUDGET: usize = 64 * 1024;
+const CONNECTIONS_PER_TICK: usize = 64;
 
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -74,16 +78,51 @@ struct EchoLogContext {
     listener: String,
 }
 
+type Ready = Arc<Mutex<VecDeque<u64>>>;
+
+struct Signal {
+    id: u64,
+    ready: Ready,
+    queued: AtomicBool,
+}
+
+impl Signal {
+    fn new(id: u64, ready: Ready) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            ready,
+            queued: AtomicBool::new(false),
+        })
+    }
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.queued.swap(true, Ordering::AcqRel) {
+            self.ready
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push_back(self.id);
+        }
+    }
+}
+
 struct EchoState {
     settings: EchoSettings,
-    connections: Vec<Connection>,
+    connections: HashMap<u64, Connection>,
+    next_id: u64,
+    ready: Ready,
 }
 struct Connection {
     stream: AcceptedConnection,
+    signal: Arc<Signal>,
     listener: String,
     input: Vec<u8>,
-    output: Vec<u8>,
-    written: usize,
+    output: VecDeque<u8>,
     eof: bool,
 }
 
@@ -156,7 +195,9 @@ impl Module for Echo {
         }
         *self.state.lock().map_err(|_| "echo state poisoned")? = Some(EchoState {
             settings,
-            connections: Vec::new(),
+            connections: HashMap::new(),
+            next_id: 0,
+            ready: Ready::default(),
         });
         // Release the private state mutex before resolving log variables.
         let _ = ctx.logger.info(self.name(), format_args!("module started"));
@@ -165,7 +206,7 @@ impl Module for Echo {
     fn on_connection(
         &self,
         listener: &str,
-        connection: AcceptedConnection,
+        mut connection: AcceptedConnection,
         ctx: &WorkerContext,
     ) -> Result<(), String> {
         let admitted = {
@@ -174,14 +215,26 @@ impl Module for Echo {
             if state.connections.len() >= state.settings.max_connections {
                 false
             } else {
-                state.connections.push(Connection {
-                    stream: connection,
-                    listener: listener.to_owned(),
-                    input: Vec::new(),
-                    output: Vec::new(),
-                    written: 0,
-                    eof: false,
-                });
+                state.next_id = state
+                    .next_id
+                    .checked_add(1)
+                    .ok_or("Echo connection ID exhausted")?;
+                let signal = Signal::new(state.next_id, state.ready.clone());
+                ctx.connector
+                    .register_connection(&connection)
+                    .map_err(|error| error.to_string())?;
+                connection.watch_io(signal.clone().into());
+                state.connections.insert(
+                    state.next_id,
+                    Connection {
+                        stream: connection,
+                        signal,
+                        listener: listener.to_owned(),
+                        input: Vec::new(),
+                        output: VecDeque::new(),
+                        eof: false,
+                    },
+                );
                 true
             }
         };
@@ -214,12 +267,41 @@ impl Module for Echo {
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut state = self.state.lock().map_err(|_| "echo state poisoned")?;
         let state = state.as_mut().ok_or("echo has not started")?;
+        // Snapshot before running callbacks so a hot connection gets one turn.
+        let mut batch = [0; CONNECTIONS_PER_TICK];
+        let count = {
+            let mut ready = state.ready.lock().unwrap_or_else(|p| p.into_inner());
+            let count = ready.len().min(batch.len());
+            for (slot, id) in batch.iter_mut().zip(ready.drain(..count)) {
+                *slot = id;
+            }
+            count
+        };
+        if count == 0 {
+            return Ok(());
+        }
         let mut scratch = ctx.pool.acquire(8192);
-        let max_line_bytes = state.settings.max_line_bytes;
-        state
-            .connections
-            .retain_mut(|connection| connection.tick(ctx, self.name, &mut scratch, max_line_bytes));
+        for id in &batch[..count] {
+            let Some(connection) = state.connections.get_mut(id) else {
+                continue;
+            };
+            connection.signal.queued.store(false, Ordering::Release);
+            if !connection.tick(ctx, self.name, &mut scratch, state.settings.max_line_bytes) {
+                state.connections.remove(id);
+            }
+        }
         Ok(())
+    }
+    fn has_pending_work(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state.as_ref().is_some_and(|state| {
+                !state
+                    .ready
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .is_empty()
+            })
+        })
     }
     fn quiesce(&self, ctx: &WorkerContext) {
         // Core has already removed listen fds from epoll. Keep existing streams
@@ -270,6 +352,36 @@ fn increment_business_stat(ctx: &WorkerContext, module: &str) -> Option<u64> {
     Some(value)
 }
 
+fn feed_lines(
+    pending: &mut Vec<u8>,
+    bytes: &[u8],
+    max_line_bytes: usize,
+    mut emit: impl FnMut(&[u8]) -> bool,
+) -> bool {
+    // Each byte is scanned only on arrival. Complete lines can borrow the
+    // current read directly. Only a line crossing a read boundary needs a copy.
+    for part in bytes.split_inclusive(|&byte| byte == b'\n') {
+        let complete = part.ends_with(b"\n");
+        if pending.len() + part.len() > max_line_bytes + usize::from(complete) {
+            return false;
+        }
+        if complete && pending.is_empty() {
+            if !emit(part) {
+                return false;
+            }
+        } else {
+            pending.extend_from_slice(part);
+            if complete {
+                if !emit(pending) {
+                    return false;
+                }
+                pending.clear();
+            }
+        }
+    }
+    true
+}
+
 impl Connection {
     fn tick(
         &mut self,
@@ -289,11 +401,7 @@ impl Connection {
                 }
                 Ok(count) => {
                     received += count;
-                    self.input.extend_from_slice(&scratch[..count]);
-                    while let Some(end) = self.input.iter().position(|byte| *byte == b'\n') {
-                        if end > max_line_bytes {
-                            return false;
-                        }
+                    if !feed_lines(&mut self.input, &scratch[..count], max_line_bytes, |line| {
                         let shared = ctx.shared.increment_counter();
                         // Zero denotes a skipped (contended/unavailable) optional statistic.
                         let module_shared = increment_business_stat(ctx, module).unwrap_or(0);
@@ -308,13 +416,13 @@ impl Connection {
                             self.listener,
                             module_shared
                         );
-                        if self.output.len() + prefix.len() + end + 1 > MAX_PENDING_BYTES {
+                        if self.output.len() + prefix.len() + line.len() > MAX_PENDING_BYTES {
                             return false;
                         }
-                        self.output.extend_from_slice(prefix.as_bytes());
-                        self.output.extend(self.input.drain(..=end));
-                    }
-                    if self.input.len() > max_line_bytes {
+                        self.output.extend(prefix.as_bytes());
+                        self.output.extend(line);
+                        true
+                    }) {
                         return false;
                     }
                 }
@@ -324,12 +432,13 @@ impl Connection {
             }
         }
         let mut sent = 0;
-        while self.written < self.output.len() && sent < IO_BUDGET {
-            let end = self.output.len().min(self.written + IO_BUDGET - sent);
-            match self.stream.write(&self.output[self.written..end]) {
+        while !self.output.is_empty() && sent < IO_BUDGET {
+            let head = self.output.as_slices().0;
+            let end = head.len().min(IO_BUDGET - sent);
+            match self.stream.write(&head[..end]) {
                 Ok(0) => return false,
                 Ok(count) => {
-                    self.written += count;
+                    self.output.drain(..count);
                     sent += count;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
@@ -337,15 +446,12 @@ impl Connection {
                 Err(_) => return false,
             }
         }
-        if self.written == self.output.len() {
-            self.output.clear();
-            self.written = 0;
-        }
-        // Compact partial output, otherwise already-sent bytes count against the cap.
-        else if self.written > 0 {
-            self.output.drain(..self.written);
-            self.written = 0;
-        }
+        // Readiness is level-triggered. A budget yield will wake again if
+        // the kernel has more data or room for queued output.
+        self.stream.set_interest(
+            !self.eof && self.output.len() < MAX_PENDING_BYTES / 2,
+            !self.output.is_empty(),
+        );
         !(self.eof && self.output.is_empty())
     }
 }
@@ -354,6 +460,48 @@ impl Connection {
 mod tests {
     use super::*;
     use aeg_maia::module::Registry;
+
+    #[test]
+    fn repeated_readiness_enqueues_each_connection_once() {
+        let ready = Ready::default();
+        let first = Signal::new(1, ready.clone());
+        let second = Signal::new(2, ready.clone());
+        for _ in 0..64 {
+            first.wake_by_ref();
+        }
+        second.wake_by_ref();
+        assert_eq!(*ready.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn complete_lines_are_borrowed_and_only_unfinished_lines_are_buffered() {
+        let mut pending = Vec::new();
+        let mut count = 0;
+        assert!(feed_lines(&mut pending, &b"x\n".repeat(4096), 1, |line| {
+            assert_eq!(line, b"x\n");
+            count += 1;
+            true
+        }));
+        assert_eq!(count, 4096);
+        assert_eq!(pending.capacity(), 0);
+        let mut output = Vec::new();
+        for bytes in [b"ab".as_slice(), b"cd", b"\n\na\r\nb"] {
+            assert!(feed_lines(&mut pending, bytes, 4, |line| {
+                output.extend_from_slice(line);
+                true
+            }));
+        }
+        assert_eq!(output, b"abcd\n\na\r\n");
+        assert_eq!(pending, b"b");
+        assert!(!feed_lines(&mut pending, b"cdef", 4, |_| panic!()));
+        assert!(!feed_lines(&mut Vec::new(), b"abcde\n", 4, |_| panic!()));
+        let mut calls = 0;
+        assert!(!feed_lines(&mut Vec::new(), b"a\nb\n", 4, |_| {
+            calls += 1;
+            false
+        }));
+        assert_eq!(calls, 1);
+    }
 
     #[test]
     fn registration_preserves_instance_order_and_primary_only_provider() {

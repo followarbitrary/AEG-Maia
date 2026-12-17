@@ -1033,7 +1033,13 @@ mod linux {
     fn process_status(pid: i32) -> Option<String> {
         match fs::read_to_string(format!("/proc/{pid}/status")) {
             Ok(status) => Some(status),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            // The worker can be reaped between opening and reading procfs.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                None
+            }
             Err(error) => panic!("read worker {pid} status: {error}"),
         }
     }

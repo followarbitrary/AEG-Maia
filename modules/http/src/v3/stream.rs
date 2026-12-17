@@ -5,7 +5,7 @@ use super::frame::{self, Error, Event};
 use super::headers;
 use super::{BODY_CHUNK, DATA_PREFIX};
 use crate::admission::Lease;
-use crate::scheduler::{WriteProgress, rate_deadline};
+use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
 use crate::{AccessLog, BodyMode, ExchangePoll, Reply, Request, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
@@ -31,7 +31,8 @@ pub(crate) struct Stream {
     sent: u64,
     source: Option<StreamResponse>,
     asynchronous: bool,
-    waiting_reader: bool,
+    // Inline, so an EOF probe requires no heap reservation or send credit.
+    lookahead: Option<u8>,
     source_bytes: usize,
     timeout: Option<Arc<AtomicBool>>,
     pub reset: bool,
@@ -56,7 +57,7 @@ impl Stream {
             sent: 0,
             source: None,
             asynchronous: false,
-            waiting_reader: false,
+            lookahead: None,
             source_bytes: 0,
             timeout: None,
             reset: false,
@@ -116,14 +117,18 @@ impl Stream {
         }
         if let Some(start) = self.writing {
             if ctx.now >= self.write_deadline(start, tx, ctx.config) {
-                if self.waiting_reader && max_body_read != 0 {
+                if max_body_read != 0
+                    && self
+                        .write_progress
+                        .source_timed_out(ctx.config, start, ctx.now)
+                {
                     if let Some(flag) = &self.timeout {
                         flag.store(true, Ordering::Release);
                     }
                 }
                 self.reset = true;
             } else {
-                if max_body_read != 0 && tx.data.is_empty() && !tx.finish {
+                if tx.data.is_empty() && !tx.finish {
                     self.produce(tx, ctx, max_body_read);
                 }
                 ctx.wake_at(self.write_deadline(start, tx, ctx.config));
@@ -170,13 +175,15 @@ impl Stream {
                 c.body_timeout_ms
             });
         if ctx.now >= absolute {
-            if self.complete || self.paused.is_some() {
+            if self.complete {
                 if let Some(BodyMode::Exchange(e)) = &mut self.mode {
                     e.upstream_timeout();
                 }
                 return Err(Error::Http(504));
             }
-            return Err(Error::Http(408));
+            // An upload deadline includes time spent reading the client.
+            // A pending exchange may even have yielded for local scheduling.
+            return Err(Error::Http(if self.paused.is_some() { 504 } else { 408 }));
         }
         ctx.wake_at(absolute);
         for _ in 0..32 {
@@ -270,7 +277,9 @@ impl Stream {
             }
             let mut input = rx.available();
             let before = input.len();
-            let event = self.decoder.next(&mut input, c, self.request.as_ref())?;
+            let event =
+                self.decoder
+                    .next_at(&mut input, c, self.request.as_ref(), ctx.limits, ctx.now)?;
             let consumed = before - input.len();
             match event {
                 Some(Event::Head(mut req, length)) => {
@@ -359,6 +368,11 @@ impl Stream {
                     }
                     rx.consume(consumed);
                     self.charge().map_err(Error::Http)?;
+                }
+                None if !input.is_empty() => {
+                    rx.consume(consumed);
+                    ctx.waker.wake_by_ref();
+                    return Ok(None);
                 }
                 Some(Event::Trailers) | None => rx.consume(consumed),
             }
@@ -451,29 +465,41 @@ impl Stream {
         let Some(source) = self.source.as_mut() else {
             return;
         };
+        if let Some(byte) = self.lookahead {
+            if max_body_read != 0 {
+                self.lookahead = None;
+                frame::append_data(&mut tx.data, &[byte]);
+                self.sent += 1;
+            }
+            return;
+        }
+        // A zero-byte FIN is legal even when the last DATA used all credit.
+        // Probe unknown lengths once, keeping a real byte until credit returns.
+        if max_body_read == 0 && source.length.is_some() {
+            return;
+        }
         let mut chunk = [0; BODY_CHUNK];
         let max = source
             .length
             .map_or(BODY_CHUNK as u64, |n| n - self.sent)
-            .min(BODY_CHUNK.min(max_body_read) as u64) as usize;
-        self.waiting_reader = false;
-        let result = source.reader.read(&mut chunk[..max]);
-        if result.is_ok() {
-            self.write_progress.resume(ctx.now);
-        }
-        match result {
-            Ok(0) if source.length.is_none() => tx.finish = true,
-            Ok(n) if n > 0 && n <= max => {
+            .min(max_body_read.clamp(1, BODY_CHUNK) as u64) as usize;
+        match self.write_progress.read_body(
+            source.reader.as_mut(),
+            &mut chunk[..max],
+            source.length.is_some(),
+            self.asynchronous,
+            ctx.now,
+        ) {
+            BodyRead::Eof => tx.finish = true,
+            BodyRead::Data(_) if max_body_read == 0 => self.lookahead = Some(chunk[0]),
+            BodyRead::Data(n) => {
                 frame::append_data(&mut tx.data, &chunk[..n]);
                 self.sent += n as u64;
                 tx.finish = source.length == Some(self.sent);
             }
-            Err(e) if self.asynchronous && e.kind() == io::ErrorKind::WouldBlock => {
-                self.write_progress.wait_for_source(ctx.now);
-                self.waiting_reader = true;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => ctx.waker.wake_by_ref(),
-            _ => self.reset = true,
+            BodyRead::Pending => {}
+            BodyRead::Interrupted => ctx.waker.wake_by_ref(),
+            BodyRead::Failed => self.reset = true,
         }
     }
 }

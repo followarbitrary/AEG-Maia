@@ -1,240 +1,37 @@
-//! HTTP/3 field semantics (RFC 9114 §§4.1–4.3). Validate ordered field
-//! sections before exposing a normalized request to routing and proxying.
-
+//! Map decoded QPACK fields to HTTP/3 messages and enforce the peer limit.
 use super::{frame, qpack::Fields};
-use crate::byteclass::{Class, all};
-use crate::types::{
-    self, MAX_HEADERS, MAX_RESPONSE_HEADER_BYTES, current_http_date, forbidden_response_header,
-    is_token, parse_authority, valid_h2_h3_field,
-};
-use crate::{Header, HttpConfig, Request, Version};
+use crate::fields::{self, Protocol};
+use crate::{Header, HttpConfig, Request};
 
-fn connection_specific(name: &str) -> bool {
-    matches!(
-        name,
-        "connection"
-            | "proxy-connection"
-            | "keep-alive"
-            | "transfer-encoding"
-            | "upgrade"
-            | "http2-settings"
-    )
-}
-
-fn trailer_names(text: &str) -> impl Iterator<Item = &str> {
-    text.split(',').map(|name| name.trim_matches([' ', '\t']))
-}
-
-fn forbidden_trailer(name: &str) -> bool {
-    types::forbidden_trailer(name) || name.eq_ignore_ascii_case("http2-settings")
-}
-
-fn field(name: Vec<u8>, value: Vec<u8>) -> Result<Header, u16> {
-    let name = String::from_utf8(name).map_err(|_| 400u16)?;
-    let value = String::from_utf8(value).map_err(|_| 400u16)?;
-    if (!name.starts_with(':') && !is_token(&name))
-        || name.bytes().any(|b| b.is_ascii_uppercase())
-        || !valid_h2_h3_field(&name, &value)
-    {
-        return Err(400);
+fn failure(error: fields::Error) -> u16 {
+    match error {
+        fields::Error::Malformed => 400,
+        fields::Error::Status(status) => status,
     }
-    Ok(Header { name, value })
 }
 
-/// QPACK has already charged decompressed bytes including all pseudo-fields.
-/// Count regular fields before joining cookies or synthesizing the Host field.
 pub(super) fn request(fields: Fields, config: &HttpConfig) -> Result<(Request, Option<u64>), u16> {
-    let mut method = None;
-    let mut scheme = None;
-    let mut path = None;
-    let mut authority = None;
-    let mut host = None;
-    let mut length = None;
-    let mut regular = 0;
-    let mut cookie: Option<usize> = None;
-    let mut headers: Vec<Header> = Vec::with_capacity(fields.len().min(MAX_HEADERS));
-
-    for (name, value) in fields {
-        let Header { name, value } = field(name, value)?;
-        if name.starts_with(':') {
-            let target = match name.as_str() {
-                ":method" => &mut method,
-                ":scheme" => &mut scheme,
-                ":path" => &mut path,
-                ":authority" => &mut authority,
-                _ => return Err(400),
-            };
-            if regular != 0 || target.replace(value).is_some() {
-                return Err(400);
-            }
-            continue;
-        }
-        regular += 1;
-        if regular > MAX_HEADERS {
-            return Err(431);
-        }
-        match name.as_str() {
-            "host" => {
-                if host.replace(value).is_some() {
-                    return Err(400);
-                }
-                continue;
-            }
-            "content-length" => {
-                if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(400);
-                }
-                let n = value.parse::<u64>().map_err(|_| 400u16)?;
-                if n > config.max_body_bytes as u64 {
-                    return Err(413);
-                }
-                length = Some(n);
-            }
-            "expect" if !value.eq_ignore_ascii_case("100-continue") => return Err(417),
-            "te" if !value.eq_ignore_ascii_case("trailers") => return Err(400),
-            "trailer"
-                if trailer_names(&value).any(|name| !is_token(name) || forbidden_trailer(name)) =>
-            {
-                return Err(400);
-            }
-            "cookie" => {
-                if let Some(index) = cookie {
-                    headers[index].value.push_str("; ");
-                    headers[index].value.push_str(&value);
-                    continue;
-                }
-                cookie = Some(headers.len());
-            }
-            _ if connection_specific(&name) => return Err(400),
-            _ => {}
-        }
-        headers.push(Header { name, value });
-    }
-    let method = method.ok_or(400u16)?;
-    if !is_token(&method) {
-        return Err(400);
-    }
-    if method == "CONNECT" {
-        return Err(501);
-    }
-    let uri = path.ok_or(400u16)?;
-    if scheme.as_deref() != Some("https")
-        || !(uri.starts_with('/') || (uri == "*" && method == "OPTIONS"))
-        || !all(uri.as_bytes(), Class::Uri)
-    {
-        return Err(400);
-    }
-    if host.is_none() && regular == MAX_HEADERS {
-        return Err(431);
-    }
-    if host.is_some() && authority.is_some() && host != authority {
-        return Err(400);
-    }
-    let value = authority.or(host).ok_or(400u16)?;
-    parse_authority(&value).map_err(|_| 400u16)?;
-    headers.push(Header {
-        name: "host".into(),
-        value,
-    });
-    let request = Request {
-        peer_addr: None,
-        client_ip: None,
-        tls: None,
-        method,
-        uri,
-        version: Version::Http3,
-        headers,
-        body: Vec::new(),
-    };
-    Ok((request, length))
+    let (request, len) = fields::request(fields, Protocol::H3, config).map_err(failure)?;
+    Ok((request, len.map(|v| v as u64)))
 }
 
-/// Trailers are discarded. They cannot replace the fields used for admission
-/// and routing or introduce pseudo-fields after the request head.
 pub(super) fn trailers(fields: Fields, request: &Request) -> Result<(), u16> {
-    if fields.len() > MAX_HEADERS {
-        return Err(431);
-    }
-    let declared = request.header("trailer").is_some();
-    for (name, value) in fields {
-        let Header { name, .. } = field(name, value)?;
-        if name.starts_with(':') || forbidden_trailer(&name) {
-            return Err(400);
-        }
-        if declared
-            && !request
-                .headers
-                .iter()
-                .filter(|field| field.name == "trailer")
-                .flat_map(|field| trailer_names(&field.value))
-                .any(|declared| name.eq_ignore_ascii_case(declared))
-        {
-            return Err(400);
-        }
-    }
-    Ok(())
+    // QPACK already enforces the decompressed limit for this section.
+    fields::trailers(fields, request, usize::MAX).map_err(failure)
 }
 
 /// Return a HEADERS frame and whether DATA should follow. QUIC FIN delimits
 /// an unknown-length representation, including a streamed response.
 pub(super) fn response(
     status: u16,
-    mut headers: Vec<Header>,
+    headers: Vec<Header>,
     length: Option<u64>,
     head_only: bool,
     request_id: &str,
     max_field_section_size: u64,
 ) -> Result<(Vec<u8>, bool), String> {
-    if !(200..=599).contains(&status) || (status == 205 && length.is_some_and(|n| n != 0)) {
-        return Err("invalid final HTTP/3 response status or length".into());
-    }
-    if headers.len() > MAX_HEADERS {
-        return Err("too many response headers".into());
-    }
-    headers.retain(|h| !h.name.eq_ignore_ascii_case("x-request-id"));
-    for Header { name, value } in &mut headers {
-        name.make_ascii_lowercase();
-        if !is_token(name) || !valid_h2_h3_field(name, value) || forbidden_response_header(name) {
-            return Err("invalid HTTP/3 response header".into());
-        }
-    }
-    if !headers.iter().any(|h| h.name == "date") {
-        headers.push(Header {
-            name: "date".into(),
-            value: current_http_date(),
-        });
-    }
-    if !headers.iter().any(|h| h.name == "content-type") {
-        headers.push(Header {
-            name: "content-type".into(),
-            value: "text/plain; charset=utf-8".into(),
-        });
-    }
-    let length = match status {
-        204 | 304 => None,
-        205 => Some(0),
-        _ => length,
-    };
-    if let Some(n) = length {
-        headers.push(Header {
-            name: "content-length".into(),
-            value: n.to_string(),
-        });
-    }
-    headers.push(Header {
-        name: "x-request-id".into(),
-        value: request_id.into(),
-    });
-
-    // Preserve the configured serialized-header limit and separately enforce
-    // the peer's advertised decompressed QPACK budget, including :status.
-    let bytes: usize = headers
-        .iter()
-        .map(|h| h.name.len() + h.value.len() + 4)
-        .sum();
-    if headers.len() > MAX_HEADERS || bytes > MAX_RESPONSE_HEADER_BYTES {
-        return Err("response headers exceed limits".into());
-    }
+    let (headers, send_body) = fields::response(status, headers, length, head_only, request_id)
+        .map_err(|_| "invalid HTTP/3 response headers")?;
     let status_text = status.to_string();
     let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len() + 1);
     fields.push((b":status", status_text.as_bytes()));
@@ -245,7 +42,6 @@ pub(super) fn response(
     if size as u64 > max_field_section_size {
         return Err("HTTP/3 response exceeds peer field section limit".into());
     }
-    let send_body = !head_only && !matches!(status, 204 | 205 | 304) && length != Some(0);
     Ok((frame::headers(&fields), send_body))
 }
 
@@ -253,6 +49,10 @@ pub(super) fn response(
 mod tests {
     use super::super::qpack;
     use super::*;
+    use crate::{
+        Version,
+        types::{MAX_HEADERS, MAX_RESPONSE_HEADER_BYTES},
+    };
     use aeg_maia::net::quic::varint;
 
     fn fields(values: &[(&str, &str)]) -> Fields {
@@ -273,6 +73,32 @@ mod tests {
 
     fn parse(fields: Fields) -> Result<(Request, Option<u64>), u16> {
         request(fields, &HttpConfig::default())
+    }
+
+    #[test]
+    fn limits_extension_method_length() {
+        let mut fields = head();
+        fields.iter_mut().find(|f| f.0 == b":method").unwrap().1 = vec![b'M'; 33];
+        assert_eq!(parse(fields), Err(501));
+    }
+
+    #[test]
+    fn strict_authority_matching_and_large_trailer_declarations() {
+        let mut fields = head();
+        fields.extend(self::fields(&[("host", "example.test:8443")]));
+        assert_eq!(parse(fields), Err(400));
+        let names = (0..256).map(|n| format!("x-{n}")).collect::<Vec<_>>();
+        let mut input = head();
+        input.extend(self::fields(&[("trailer", &names.join(", "))]));
+        let (request, _) = parse(input).unwrap();
+        let mut actual: Fields = names
+            .iter()
+            .step_by(4)
+            .map(|n| (n.as_bytes().to_vec(), vec![]))
+            .collect();
+        assert_eq!(trailers(actual.clone(), &request), Ok(()));
+        actual[62].0 = b"x-missing".to_vec();
+        assert_eq!(trailers(actual, &request), Err(400));
     }
 
     #[test]
@@ -421,7 +247,10 @@ mod tests {
         qpack::decode(bytes, 65536)
             .unwrap()
             .into_iter()
-            .map(|(name, value)| field(name, value).unwrap())
+            .map(|(name, value)| Header {
+                name: String::from_utf8(name).unwrap(),
+                value: String::from_utf8(value).unwrap(),
+            })
             .collect()
     }
 

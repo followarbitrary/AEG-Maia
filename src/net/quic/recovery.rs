@@ -172,6 +172,9 @@ pub(super) struct Space {
     sent: BTreeMap<u64, Sent>,
     sent_bytes: usize,
     largest_ack: Option<u64>,
+    // Only transmitted, tracked packets can authorize a key change.
+    // A packet number may have been skipped after a blocked UDP send.
+    pub(super) acknowledged: Option<u64>,
     probes: u32,
     // Allow just the next queued packet past cwnd, even across a blocked send.
     pub(super) probe_pending: bool,
@@ -320,6 +323,7 @@ impl Space {
         }
         for n in ids {
             let sent = self.sent.remove(&n)?;
+            self.acknowledged = Some(self.acknowledged.unwrap_or(0).max(n));
             if n == largest {
                 let delay = if level == Level::Application {
                     delay
@@ -519,7 +523,7 @@ impl Path {
         (self.smoothed.max(self.latest) * 9 / 8).max(Duration::from_millis(1))
     }
 
-    fn pto(&self) -> Duration {
+    pub(super) fn pto(&self) -> Duration {
         self.smoothed + (self.variance * 4).max(Duration::from_millis(1)) + self.ack_max
     }
 }
@@ -582,6 +586,21 @@ mod tests {
         assert!(input.is_empty());
         assert_accounting(space);
         streams
+    }
+
+    #[test]
+    fn a_skipped_packet_number_cannot_confirm_a_key_phase() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(1, now);
+        space.next += 1; // local UDP send returned WouldBlock
+        assert!(ack(&mut space, &mut path, now, &[1, 0, 0, 0]).is_empty());
+        assert_eq!(space.acknowledged, None);
+        assert_eq!(ack(&mut space, &mut path, now, &[1, 0, 0, 1]).len(), 1);
+        assert_eq!(space.acknowledged, Some(0));
+        space.queue.push_back(frame(4));
+        send(&mut space, &mut path, now);
+        assert_eq!(ack(&mut space, &mut path, now, &[2, 0, 0, 0]).len(), 1);
+        assert_eq!(space.acknowledged, Some(2));
     }
 
     #[test]

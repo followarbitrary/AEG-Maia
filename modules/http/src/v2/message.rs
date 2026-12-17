@@ -1,114 +1,15 @@
-//! Interpret an ordered list of fields decoded by HPACK. All HTTP/2 syntax
-//! checks run before handing the message to a handler or an HTTP/1 origin.
+//! Map HPACK field errors to HTTP/2 stream errors or HTTP statuses.
+use crate::fields::{self, Field, Protocol};
+use crate::{HttpConfig, Request};
 
-use crate::byteclass::{Class, all};
-use crate::config::MAX_METHOD_BYTES;
-use crate::types::{
-    MAX_HEADERS, MAX_RESPONSE_HEADER_BYTES, current_http_date, forbidden_response_header,
-    forbidden_trailer, is_token, parse_authority, valid_h2_h3_field,
-};
-use crate::{Header, HttpConfig, Request, Version};
-
-type Field = (Vec<u8>, Vec<u8>);
-
-/// Internal sentinel for a malformed message. Reset only this stream with
-/// PROTOCOL_ERROR, never send this value as an HTTP status.
+/// Internal sentinel for RST_STREAM(PROTOCOL_ERROR), never an HTTP status.
 pub(super) const PROTOCOL_ERROR: u16 = 0;
 
-#[derive(Default)]
-struct Pseudo {
-    method: Option<String>,
-    scheme: Option<String>,
-    authority: Option<String>,
-    path: Option<String>,
-}
-
-impl Pseudo {
-    fn insert(&mut self, name: &str, value: String) -> Result<(), u16> {
-        let slot = match name {
-            ":method" => &mut self.method,
-            ":scheme" => &mut self.scheme,
-            ":authority" => &mut self.authority,
-            ":path" => &mut self.path,
-            _ => return Err(PROTOCOL_ERROR),
-        };
-        if slot.is_some() || value.is_empty() {
-            return Err(PROTOCOL_ERROR);
-        }
-        *slot = Some(value);
-        Ok(())
+fn failure(error: fields::Error) -> u16 {
+    match error {
+        fields::Error::Malformed => PROTOCOL_ERROR,
+        fields::Error::Status(status) => status,
     }
-}
-
-// Count the decoded fields *before* merging cookies or replacing Host.
-// HPACK's per-field overhead is 32 bytes (RFC 9113 §6.5.2).
-fn decode_fields(
-    fields: Vec<Field>,
-    max_bytes: usize,
-    mut pseudo: Option<&mut Pseudo>,
-) -> Result<Vec<Header>, u16> {
-    let mut remaining = max_bytes;
-    let mut count = 0;
-    let mut headers: Vec<Header> = Vec::with_capacity(fields.len().min(MAX_HEADERS));
-    let mut cookie: Option<usize> = None;
-    let mut seen_host = false;
-    for (name, value) in fields {
-        remaining = remaining
-            .checked_sub(32 + name.len() + value.len())
-            .ok_or(431u16)?;
-        let name = String::from_utf8(name).map_err(|_| PROTOCOL_ERROR)?;
-        let special = name.starts_with(':');
-        if !special && (!is_token(&name) || name.bytes().any(|b| b.is_ascii_uppercase())) {
-            return Err(PROTOCOL_ERROR);
-        }
-        let value =
-            String::from_utf8(value).map_err(|_| if special { PROTOCOL_ERROR } else { 400 })?;
-        if !valid_h2_h3_field(&name, &value) {
-            return Err(PROTOCOL_ERROR);
-        }
-        if special {
-            if count != 0 {
-                return Err(PROTOCOL_ERROR);
-            }
-            pseudo
-                .as_deref_mut()
-                .ok_or(PROTOCOL_ERROR)?
-                .insert(&name, value)?;
-            continue;
-        }
-        count += 1;
-        if count > MAX_HEADERS {
-            return Err(431);
-        }
-        match name.as_str() {
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {
-                return Err(PROTOCOL_ERROR);
-            }
-            "te" if pseudo.is_none() || !value.eq_ignore_ascii_case("trailers") => {
-                return Err(PROTOCOL_ERROR);
-            }
-            "host" => seen_host = true,
-            "cookie" => {
-                // Reassemble split cookies in wire order before dispatch.
-                if let Some(index) = cookie {
-                    headers[index].value.push_str("; ");
-                    headers[index].value.push_str(&value);
-                    continue;
-                }
-                cookie = Some(headers.len());
-            }
-            _ => {}
-        }
-        headers.push(Header { name, value });
-    }
-    if !seen_host && count == MAX_HEADERS && pseudo.is_some_and(|p| p.authority.is_some()) {
-        return Err(431);
-    }
-    Ok(headers)
-}
-
-fn trailer_names(value: &str) -> impl Iterator<Item = &str> {
-    value.split(',').map(|v| v.trim_matches([' ', '\t']))
 }
 
 pub(super) fn request(
@@ -116,215 +17,30 @@ pub(super) fn request(
     tls: bool,
     config: &HttpConfig,
 ) -> Result<(Request, Option<usize>), u16> {
-    let mut pseudo = Pseudo::default();
-    let mut headers = decode_fields(fields, config.max_header_bytes, Some(&mut pseudo))?;
-    let method = pseudo.method.ok_or(PROTOCOL_ERROR)?;
-    if !is_token(&method) {
-        return Err(PROTOCOL_ERROR);
-    }
-    let authority = pseudo
-        .authority
-        .as_deref()
-        .map(parse_authority)
-        .transpose()
-        .map_err(|_| PROTOCOL_ERROR)?;
-    if method == "CONNECT" {
-        if pseudo.scheme.is_some()
-            || pseudo.path.is_some()
-            || authority.and_then(|a| a.port).is_none()
-        {
-            return Err(PROTOCOL_ERROR);
-        }
-        return Err(501);
-    }
-    let scheme = pseudo.scheme.ok_or(PROTOCOL_ERROR)?;
-    let uri = pseudo.path.ok_or(PROTOCOL_ERROR)?;
-    if !scheme.as_bytes()[0].is_ascii_alphabetic()
-        || !scheme
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-        || !(uri.starts_with('/') || (method == "OPTIONS" && uri == "*"))
-        || !all(uri.as_bytes(), Class::Uri)
-    {
-        return Err(PROTOCOL_ERROR);
-    }
-    if !scheme.eq_ignore_ascii_case(if tls { "https" } else { "http" }) {
-        return Err(400);
-    }
-    if method.eq_ignore_ascii_case("CONNECT") || method.len() > MAX_METHOD_BYTES {
-        return Err(501);
-    }
-    let mut host = None;
-    let mut length = None;
-    for Header { name, value } in &mut headers {
-        match name.as_str() {
-            "host" => {
-                if host.is_some() {
-                    return Err(400);
-                }
-                let parsed = parse_authority(value).map_err(|_| 400u16)?;
-                if let Some(authority) = &authority {
-                    let default = if tls { 443 } else { 80 };
-                    if parsed.host != authority.host
-                        || parsed.port.unwrap_or(default) != authority.port.unwrap_or(default)
-                    {
-                        return Err(400);
-                    }
-                }
-                host = Some(value);
-            }
-            "content-length" => {
-                if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(400);
-                }
-                length = Some(value.parse::<usize>().map_err(|_| 400u16)?);
-            }
-            "expect" if !value.eq_ignore_ascii_case("100-continue") => return Err(417),
-            "trailer" if trailer_names(value).any(|n| !is_token(n) || forbidden_trailer(n)) => {
-                return Err(400);
-            }
-            _ => {}
-        }
-    }
-    // Host alone is valid for a translated request. If both fields were
-    // present, always route, log and forward the actual :authority.
-    match (pseudo.authority, host) {
-        (Some(authority), Some(value)) => *value = authority,
-        (Some(authority), None) => headers.push(Header {
-            name: "host".into(),
-            value: authority,
-        }),
-        (None, None) => return Err(400),
-        (None, Some(_)) => {}
-    }
-    if length.is_some_and(|len| len > config.max_body_bytes) {
-        return Err(413);
-    }
-    Ok((
-        Request {
-            peer_addr: None,
-            client_ip: None,
-            tls: None,
-            method,
-            uri,
-            version: Version::Http2,
-            headers,
-            body: Vec::new(),
-        },
-        length,
-    ))
+    fields::request(fields, Protocol::H2 { tls }, config).map_err(failure)
 }
 
-/// Trailers are validated before finishing the upload and never change the
-/// headers used for admission, routing or proxying.
 pub(super) fn trailers(
     fields: Vec<Field>,
     request: &Request,
     config: &HttpConfig,
 ) -> Result<(), u16> {
-    let mut actual = decode_fields(fields, config.max_header_bytes, None)?;
-    if actual.iter().any(|h| forbidden_trailer(&h.name)) {
-        return Err(400);
-    }
-    if actual.is_empty() || request.header("trailer").is_none() {
-        return Ok(());
-    }
-    // Only actual fields are bounded by MAX_HEADERS. Scan the potentially
-    // much longer list of declarations once, without allocating per token.
-    actual.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-    actual.dedup_by(|a, b| a.name == b.name);
-    let mut matched = [false; MAX_HEADERS];
-    let mut remaining = actual.len();
-    for name in request
-        .headers
-        .iter()
-        .filter(|h| h.name == "trailer")
-        .flat_map(|h| trailer_names(&h.value))
-    {
-        if let Ok(index) = actual.binary_search_by(|h| {
-            h.name
-                .bytes()
-                .cmp(name.bytes().map(|b| b.to_ascii_lowercase()))
-        }) {
-            if matched[index] {
-                continue;
-            }
-            matched[index] = true;
-            remaining -= 1;
-            if remaining == 0 {
-                return Ok(());
-            }
-        }
-    }
-    Err(400)
-}
-
-/// The HPACK encoder emits :status first. Return only ordinary fields.
-pub(super) fn response(
-    status: u16,
-    headers: &[Header],
-    length: Option<u64>,
-    request_id: &str,
-) -> Result<Vec<Header>, u16> {
-    if !(200..=599).contains(&status)
-        || (status == 205 && length.is_some_and(|n| n != 0))
-        || headers.len() > MAX_HEADERS
-    {
-        return Err(500);
-    }
-    let mut fields = Vec::with_capacity((headers.len() + 4).min(MAX_HEADERS));
-    // Match the shared 16 KiB limit for responses, including generated fields.
-    let mut bytes = ":status: 000\r\n".len();
-    let mut append = |name: &str, value: &str| -> Result<(), u16> {
-        bytes = bytes
-            .saturating_add(name.len())
-            .saturating_add(value.len())
-            .saturating_add(4);
-        if bytes > MAX_RESPONSE_HEADER_BYTES
-            || fields.len() >= MAX_HEADERS
-            || !is_token(name)
-            || !valid_h2_h3_field(name, value)
-        {
-            return Err(500);
-        }
-        fields.push(Header {
-            name: name.to_ascii_lowercase(),
-            value: value.to_owned(),
-        });
-        Ok(())
-    };
-    let mut date = false;
-    let mut content_type = false;
-    for Header { name, value } in headers {
-        if name.eq_ignore_ascii_case("x-request-id") {
-            continue;
-        }
-        if forbidden_response_header(name) {
-            return Err(500);
-        }
-        append(name, value)?;
-        date |= name.eq_ignore_ascii_case("date");
-        content_type |= name.eq_ignore_ascii_case("content-type");
-    }
-    append("x-request-id", request_id)?;
-    if !date {
-        append("date", &current_http_date())?;
-    }
-    if !content_type {
-        append("content-type", "text/plain; charset=utf-8")?;
-    }
-    match (status, length) {
-        (204 | 304, _) => {}
-        (205, _) => append("content-length", "0")?,
-        (_, Some(len)) => append("content-length", &len.to_string())?,
-        (_, None) => {}
-    }
-    Ok(fields)
+    fields::trailers(fields, request, config.max_header_bytes).map_err(failure)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Header, Version, types::MAX_HEADERS};
+
+    fn response(
+        status: u16,
+        headers: &[Header],
+        length: Option<u64>,
+        id: &str,
+    ) -> Result<Vec<Header>, u16> {
+        fields::response(status, headers.to_vec(), length, false, id).map(|(fields, _)| fields)
+    }
 
     const HEAD: [(&str, &str); 4] = [
         (":method", "POST"),
@@ -368,6 +84,11 @@ mod tests {
         assert_eq!(req.header("expect"), Some("100-continue"));
         assert_eq!(req.headers.len(), 5);
         assert!(req.body.is_empty());
+    }
+
+    #[test]
+    fn forbids_upgrade_metadata_in_trailer_declarations() {
+        assert_eq!(decode(&[("trailer", "HTTP2-Settings")]), Err(400));
     }
 
     #[test]

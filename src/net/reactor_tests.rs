@@ -71,6 +71,23 @@ fn client_io(client: &mut tls::rustls::ClientConnection, peer: &mut TcpStream) {
 }
 
 #[test]
+#[cfg(unix)]
+fn tls_failure_preserves_local_transport_errno_across_reactor_turns() {
+    let (mut connection, _peer) = pair();
+    let (server, _) = config();
+    connection
+        .start_tls_server(server, Duration::from_secs(5))
+        .unwrap();
+    connection.lock().failure = Some(io::Error::from_raw_os_error(libc::ENOBUFS));
+    for _ in 0..2 {
+        assert_eq!(
+            connection.tls_ready().unwrap_err().raw_os_error(),
+            Some(libc::ENOBUFS)
+        );
+    }
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
     let connector = Connector::new();
@@ -395,6 +412,103 @@ impl std::task::Wake for ReadyCounter {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn deferred_registration_pressure_wakes_tls_and_preserves_other_connections() {
+    let connector = Connector::new();
+    let (mut failed, _peer) = pair();
+    let (server, _) = config();
+    failed
+        .start_tls_server(server, Duration::from_secs(5))
+        .unwrap();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    failed
+        .on_tls_handshake(move |result| {
+            assert!(result.is_err());
+            count.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    connector.register_connection(&failed).unwrap();
+    failed.watch_io(ready.clone().into());
+    let (mut healthy, _other_peer) = pair();
+    let other = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&healthy).unwrap();
+    healthy.watch_io(other.clone().into());
+    healthy.set_interest_once(false, true);
+    connector.reactor.lock().unwrap().next_interest_error =
+        Some(io::Error::from_raw_os_error(libc::ENOSPC));
+    connector.service_connections().unwrap();
+    assert_eq!(
+        failed.tls_ready().unwrap_err().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    assert!(!failed.is_handshaking());
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+    assert_eq!(other.0.load(Ordering::Relaxed), 1);
+    drop((failed, healthy));
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
+#[cfg(unix)]
+fn failed_rearm_disarms_old_interest_and_cancellation_suppresses_queued_wakes() {
+    let connector = Connector::new();
+    let (mut connection, mut peer) = pair();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&connection).unwrap();
+    connection.watch_io(ready.clone().into());
+    connector.service_connections().unwrap();
+    connection.set_interest(false, true);
+    let mut notifications = Notifications::default();
+    {
+        let mut reactor = connector.reactor.lock().unwrap();
+        reactor.next_interest_error = Some(io::Error::from_raw_os_error(libc::ENOMEM));
+        reactor.service(&mut notifications).unwrap();
+    }
+    assert_eq!(notifications.ready.len(), 1);
+    assert_eq!(
+        connection.write(b"x").unwrap_err().raw_os_error(),
+        Some(libc::ENOMEM)
+    );
+    peer.write_all(b"y").unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        let mut poller = crate::platform::Poller::new().unwrap();
+        poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+        assert!(
+            poller.wait(0).unwrap().is_empty(),
+            "stale watch would spin the worker"
+        );
+    }
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    drop(connection);
+    notifications.deliver();
+    connector.service_connections().unwrap();
+    assert_eq!(ready.0.load(Ordering::Relaxed), 0);
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
+#[cfg(unix)]
+fn invalid_reactor_interest_errors_still_propagate() {
+    let connector = Connector::new();
+    let (mut connection, _peer) = pair();
+    connector.register_connection(&connection).unwrap();
+    connection.watch_io(Waker::noop().clone());
+    connector.reactor.lock().unwrap().next_interest_error =
+        Some(io::Error::from_raw_os_error(libc::EBADF));
+    assert_eq!(
+        connector.service_connections().unwrap_err().raw_os_error(),
+        Some(libc::EBADF)
+    );
 }
 
 #[test]

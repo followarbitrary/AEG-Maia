@@ -10,6 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 /// BodyMode::Buffer retains at most this many decoded upload bytes.
 pub const MAX_BUFFERED_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum method length accepted by all HTTP versions and the router.
+pub const MAX_METHOD_BYTES: usize = 32;
 /// Maximum fields in a request, response or trailer section.
 pub const MAX_HEADERS: usize = 64;
 pub(crate) const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
@@ -229,6 +231,14 @@ pub trait Handler: Send + Sync {
     /// Composite handlers should forward this to their children.
     fn on_worker_start(&self, _worker: &crate::ExchangeContext) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Validate an HTTP/1 upload and optionally pin its handler until the
+    /// message is complete. The default preserves the current handler and
+    /// callback order. A dispatcher may return its already validated child.
+    fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
+        self.validate_head(request)?;
+        Ok(None)
     }
 
     /// Check a syntactically valid request before receiving a framed body.
@@ -485,7 +495,9 @@ impl AccessLog {
     /// Snapshot a borrowed request using the default log policy. The worker
     /// can instead move selected fields out of a completed request.
     pub fn from_request(request: &Request, request_id: String, status: u16) -> Self {
-        let http_host = request.host().map(str::to_owned);
+        let http_host = request
+            .host()
+            .map(|v| bounded_field(v.to_owned(), MAX_LOG_HOST_BYTES));
         let uri = log_target(&request.uri, false);
         let request_url = http_host
             .as_ref()
@@ -498,7 +510,7 @@ impl AccessLog {
             request_id,
             uri: Some(uri.to_owned()),
             request_url,
-            method: Some(request.method.clone()),
+            method: Some(bounded_field(request.method.clone(), MAX_METHOD_BYTES)),
             status,
         }
     }
@@ -506,6 +518,16 @@ impl AccessLog {
 
 // Keep room for other fields within the logger's 4096-byte line limit.
 const MAX_LOG_URI_BYTES: usize = 1024;
+const MAX_LOG_HOST_BYTES: usize = 512;
+
+fn bounded_field(mut value: String, limit: usize) -> String {
+    if value.len() > limit {
+        value.truncate(log_prefix(&value, limit - 3).len());
+        value.push_str("...");
+        value.shrink_to_fit();
+    }
+    value
+}
 
 fn log_prefix(value: &str, limit: usize) -> &str {
     let mut end = value.len().min(limit);
@@ -588,7 +610,7 @@ impl AccessFields {
                 .headers
                 .into_iter()
                 .find(|header| header.name.eq_ignore_ascii_case("host"))
-                .map(|header| header.value)
+                .map(|header| bounded_field(header.value, MAX_LOG_HOST_BYTES))
         } else {
             None
         };
@@ -614,7 +636,9 @@ impl AccessFields {
             request_id,
             uri: (self.path || self.uri).then_some(uri),
             request_url,
-            method: self.method.then_some(request.method),
+            method: self
+                .method
+                .then(|| bounded_field(request.method, MAX_METHOD_BYTES)),
             status,
         }
     }
@@ -763,6 +787,21 @@ mod tests {
         assert_eq!(request.header("unknown"), None);
         assert_eq!(request.path(), "/a%20b");
         assert_eq!(request.uri, "/a%20b?key=value?more");
+    }
+
+    #[test]
+    fn logs_bound_method_and_host_before_rendering() {
+        let mut req = request(Some(&"a".repeat(5000)));
+        req.method = "M".repeat(5000);
+        for record in [
+            AccessLog::from_request(&req, "id".into(), 200),
+            AccessFields::ALL.capture(req, "id".into(), 200, false),
+        ] {
+            let host = record.http_host.unwrap();
+            let method = record.method.unwrap();
+            assert!(host.len() <= 512 && host.ends_with("..."));
+            assert!(method.len() <= 32 && method.ends_with("..."));
+        }
     }
 
     #[test]

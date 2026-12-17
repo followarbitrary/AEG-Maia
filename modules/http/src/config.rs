@@ -3,8 +3,8 @@
 pub use super::proxy::TrustedProxy;
 use super::tls::HttpTlsConfig;
 use super::types::{
-    MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, is_token, parse_authority,
-    valid_h2_h3_field, valid_header_value,
+    MAX_HEADERS, MAX_METHOD_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, is_token,
+    parse_authority, valid_h2_h3_field, valid_header_value,
 };
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,7 +20,6 @@ const RESERVED_RESPONSE_HEADERS: usize = 5;
 const RESERVED_RESPONSE_HEADER_BYTES: usize = 512;
 const MAX_ROUTE_HEADERS: usize = MAX_HEADERS - RESERVED_RESPONSE_HEADERS;
 const MAX_ROUTE_HEADER_BYTES: usize = MAX_RESPONSE_HEADER_BYTES - RESERVED_RESPONSE_HEADER_BYTES;
-pub(crate) const MAX_METHOD_BYTES: usize = 32;
 // This also bounds the generated Allow field, including an implicit HEAD, to
 // fewer than 33 * (32 + 2) bytes, well below the encoder header byte budget.
 const MAX_METHODS_PER_PATH: usize = 32;
@@ -59,16 +58,18 @@ pub struct HttpConfig {
     pub max_connections: usize,
     /// Maximum simultaneous HTTP/2 requests on a single connection.
     pub max_concurrent_streams: u32,
-    /// All inbound HTTP/2 frames per second, per connection.
+    /// All inbound HTTP/2 or HTTP/3 frames per second, per connection.
     pub max_frames_per_sec: u32,
-    /// Weighted HTTP/2 control frames per second, per connection.
+    /// Weighted HTTP/2 or HTTP/3 control frames per second, per connection.
     pub max_control_frames_per_sec: u32,
-    /// HTTP/2 HEADERS per second, including refused streams and trailers.
+    /// HTTP/2 HEADERS or new peer QUIC streams per second, including refusals.
     pub max_streams_per_sec: u32,
-    /// Client HTTP/2 RST_STREAM frames per second, per connection.
+    /// Client RST_STREAM or QUIC RESET_STREAM / STOP_SENDING frames per second, per connection.
     pub max_resets_per_sec: u32,
     /// Compressed HTTP/2 field-block octets per second, per connection.
     pub max_hpack_bytes_per_sec: u32,
+    /// Encoded HTTP/3 field sections and QPACK instructions per second.
+    pub max_qpack_bytes_per_sec: u32,
     /// Master-wide IP quota for direct connections and active requests via trusted
     /// proxies, counted together (zero disables the default quota).
     pub max_connections_per_ip: usize,
@@ -122,6 +123,7 @@ impl Default for HttpConfig {
             max_streams_per_sec: 16_384,
             max_resets_per_sec: 1_024,
             max_hpack_bytes_per_sec: 16 * 1024 * 1024,
+            max_qpack_bytes_per_sec: 16 * 1024 * 1024,
             max_connections_per_ip: 64,
             max_connections_per_ip_overrides: BTreeMap::new(),
             trusted_proxies: Vec::new(),
@@ -289,6 +291,7 @@ impl HttpConfig {
             ("max_streams_per_sec", self.max_streams_per_sec),
             ("max_resets_per_sec", self.max_resets_per_sec),
             ("max_hpack_bytes_per_sec", self.max_hpack_bytes_per_sec),
+            ("max_qpack_bytes_per_sec", self.max_qpack_bytes_per_sec),
         ] {
             if rate == 0 {
                 return Err(format!("HTTP {name} must be positive"));
@@ -335,15 +338,18 @@ impl HttpConfig {
         if !(128..=65536).contains(&self.max_header_bytes) {
             return Err("HTTP max_header_bytes must be between 128 and 65536".into());
         }
-        if self.version == "v2" {
+        if matches!(self.version.as_str(), "v2" | "v3") {
             // Allow at least GET / with a one-byte :authority, including
             // 32 bytes per pseudo-field and the extra 's' in https.
             let minimum_head = 166 + usize::from(self.tls.is_some());
             if self.max_header_bytes < minimum_head {
                 return Err(format!(
-                    "HTTP v2 max_header_bytes must be at least {minimum_head} for a request"
+                    "HTTP {} max_header_bytes must be at least {minimum_head} for a request",
+                    self.version
                 ));
             }
+        }
+        if self.version == "v2" {
             let minimum = crate::v2::minimum_buffer_bytes(self);
             if self.max_buffer_bytes < minimum {
                 return Err(format!(
@@ -1082,6 +1088,7 @@ mod tests {
             "max_streams_per_sec",
             "max_resets_per_sec",
             "max_hpack_bytes_per_sec",
+            "max_qpack_bytes_per_sec",
         ] {
             for value in ["-1", "0", "4294967296"] {
                 let error = parse(&format!("version = 'v2'\n{name} = {value}")).unwrap_err();

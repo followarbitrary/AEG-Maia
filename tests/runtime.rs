@@ -1626,6 +1626,8 @@ fn removed_listener_closes_before_old_connections_drain_and_stop_still_drains() 
     );
     drop(current_client);
     assert!(runtime.master.wait().success(), "{}", runtime.master.logs());
+    let logs = runtime.master.logs();
+    assert!(!logs.contains("master: channel failure"), "{logs}");
     assert!(!aeg_maia::process::is_master_running(&runtime.pidfile()));
 }
 

@@ -1,7 +1,7 @@
 //! RFC 9204 field sections. Both directions use a dynamic table capacity
 //! of zero, so no request can block on another stream's insertions.
 
-use super::huffman;
+use crate::huffman;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Error {
@@ -70,7 +70,10 @@ fn literal(input: &mut &[u8], bits: u8, left: &mut usize) -> Result<Vec<u8>, Err
     if !compressed {
         return copy_field(data, left);
     }
-    let decoded = huffman::decode(data, *left)?;
+    let decoded = huffman::decode(data, *left, huffman::Overflow::Stop).map_err(|e| match e {
+        huffman::Error::Invalid => Error::Invalid,
+        huffman::Error::TooLarge => Error::TooLarge,
+    })?;
     *left -= decoded.len();
     Ok(decoded)
 }
@@ -87,6 +90,10 @@ pub(super) fn decode(mut block: &[u8], max_bytes: usize) -> Result<Fields, Error
     let mut fields = Vec::new();
     let mut left = max_bytes;
     while let Some(&tag) = block.first() {
+        // At most four pseudo-fields in addition to the regular fields.
+        if fields.len() >= crate::types::MAX_HEADERS + 4 {
+            return Err(Error::TooLarge);
+        }
         left = left.checked_sub(32).ok_or(Error::TooLarge)?;
         let field = match tag {
             0xc0..=0xff => {
@@ -133,10 +140,7 @@ fn put_integer(out: &mut Vec<u8>, tag: u8, bits: u8, mut value: u64) {
 pub(super) fn encode(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut out = vec![0, 0]; // Required Insert Count and Delta Base
     'field: for &(name, value) in fields {
-        let sensitive = matches!(
-            name,
-            b"cookie" | b"set-cookie" | b"authorization" | b"proxy-authorization"
-        );
+        let sensitive = crate::fields::sensitive(name);
         let mut name_index = None;
         for (index, &(key, data)) in STATIC.iter().enumerate() {
             if key != name {
@@ -330,6 +334,12 @@ mod tests {
         for truncated in 3..bytes.len() {
             assert_eq!(decode(&bytes[..truncated], 48), Err(Error::Invalid));
         }
+    }
+
+    #[test]
+    fn bounds_the_number_of_materialized_fields() {
+        let fields = vec![(&b"x"[..], &b"a"[..]); crate::types::MAX_HEADERS + 5];
+        assert_eq!(decode(&encode(&fields), 65536), Err(Error::TooLarge));
     }
 
     #[test]

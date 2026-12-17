@@ -70,6 +70,10 @@ struct Transfer {
     budget: Reservation,
     upload: Vec<u8>,
     remaining: usize,
+    polls: usize,
+    wake: Option<Waker>,
+    deadline: Option<Instant>,
+    waiting: bool,
 }
 
 impl Application for TestApp {
@@ -97,6 +101,10 @@ impl Application for TestApp {
             budget: budget.child(),
             upload: Vec::new(),
             remaining: 0,
+            polls: 0,
+            wake: None,
+            deadline: None,
+            waiting: false,
         })
     }
 
@@ -111,6 +119,14 @@ impl Application for TestApp {
         output: &mut Output,
         ctx: &mut Context<'_, Self>,
     ) -> Result<Action, u64> {
+        stream.polls += 1;
+        stream.wake = Some(ctx.waker.clone());
+        if let Some(at) = stream.deadline {
+            ctx.wake_at(at);
+        }
+        if stream.waiting {
+            return Ok(Action::Continue);
+        }
         if output.finish && stream.command != Some(UPLOAD) {
             return Ok(Action::Continue);
         }
@@ -292,6 +308,7 @@ struct Session {
     uploads: Vec<(u64, usize)>,
     next_wake: Option<Instant>,
     window: usize,
+    wakes: Arc<Wakes>,
 }
 
 impl Session {
@@ -316,6 +333,7 @@ impl Session {
             uploads: vec![],
             next_wake: None,
             window: 256 * 1024,
+            wakes: Arc::default(),
         }
     }
 
@@ -353,7 +371,9 @@ impl Session {
     }
 
     fn tick(&mut self, ms: u64) -> usize {
-        let wakes = Arc::new(Wakes::default());
+        // A connection has one stable worker signal for the lifetime of
+        // its stream registrations. Count notifications from this turn.
+        self.wakes.0.store(0, Ordering::Relaxed);
         let now = self.start + Duration::from_millis(ms);
         let mut ctx = Context {
             app: &self.service.app,
@@ -368,8 +388,8 @@ impl Session {
             }),
             events: &mut self.uploads,
             now,
-            next: now + Duration::from_secs(60),
-            waker: &Waker::from(wakes.clone()),
+            next: Some(now + Duration::from_secs(60)),
+            waker: &Waker::from(self.wakes.clone()),
         };
         self.flows
             .tick(
@@ -381,9 +401,9 @@ impl Session {
                 self.window,
             )
             .unwrap();
-        self.next_wake = Some(ctx.next);
+        self.next_wake = ctx.next;
         self.check_budget();
-        wakes.0.load(Ordering::Relaxed)
+        self.wakes.0.load(Ordering::Relaxed)
     }
 
     // Model immediate delivery without a network, retaining actual STREAM frame sizes.
@@ -562,6 +582,11 @@ fn pressure_limits_each_download_batch_and_resumes_after_delivery() {
             s.next_wake,
             Some(s.start + Duration::from_millis(12 + 2 * batch))
         );
+        // An unrelated connection turn while the same frames are still
+        // queued must not poll the reader again without available memory.
+        let polls = s.transfer(0).polls;
+        assert_eq!(s.tick(2 + 2 * batch), 0);
+        assert_eq!(s.transfer(0).polls, polls);
         let delivered = s.delivered();
         assert_eq!(delivered.len(), 4);
         assert_eq!(
@@ -572,6 +597,80 @@ fn pressure_limits_each_download_batch_and_resumes_after_delivery() {
 }
 
 #[test]
+fn pure_fin_waits_for_frame_memory_then_sends_without_peer_credit() {
+    let mut s = Session::new(4096);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.tick(1);
+    assert_eq!(s.space.buffered(), 4096);
+    s.peer.max_data = s.flows.tx_total;
+    // The EOF probe succeeds after the last batch used both budgets.
+    s.transfer(0).remaining = 0;
+    s.flows.open.get_mut(&0).unwrap().tx.output.finish = true;
+    assert_eq!(s.tick(2), 0);
+    assert_eq!(s.next_wake, Some(s.start + Duration::from_millis(12)));
+    assert!(!s.flows.open[&0].tx.fin_queued);
+    let polls = s.transfer(0).polls;
+    assert_eq!(s.tick(2), 0);
+    assert_eq!(s.transfer(0).polls, polls);
+    assert_eq!(s.delivered().len(), 4);
+    s.tick(3);
+    assert_eq!(s.delivered(), [(0, 0)]);
+    s.tick(4);
+    assert!(!s.flows.open.contains_key(&0));
+}
+
+// A response already held by the transport, with room for exactly one
+// reliable STREAM envelope in addition to the payload itself.
+fn buffered_reply(bytes: usize) -> Session {
+    let mut s = Session::new(4096);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.transfer(0).remaining = 0;
+    let tx = &mut s.flows.open.get_mut(&0).unwrap().tx;
+    tx.output.data = vec![7; bytes].into();
+    tx.output.finish = true;
+    s.flows.buffered += tx.output.data.capacity();
+    assert!(s.transfer(0).budget.retain(4096 - bytes - FRAME_OVERHEAD));
+    s.check_budget();
+    s
+}
+
+#[test]
+fn split_data_prefix_bills_the_unsent_tail_and_each_stream_envelope() {
+    let mut s = buffered_reply(3);
+    s.peer.max_data = s.flows.tx_total + 1;
+    s.tick(1);
+    assert_eq!(s.flows.open[&0].tx.output.data.len(), 2);
+    s.peer.max_data += 1;
+    assert_eq!(s.tick(2), 0);
+    assert_eq!(s.next_wake, Some(s.start + Duration::from_millis(12)));
+    assert_eq!(s.flows.open[&0].tx.output.data.len(), 2);
+    assert_eq!(s.delivered(), [(0, 1)]);
+    s.tick(3);
+    assert_eq!(s.delivered(), [(0, 1)]);
+    s.peer.max_data += 1;
+    s.tick(4);
+    assert!(s.flows.open[&0].tx.fin_queued);
+    assert_eq!(s.delivered(), [(0, 1)]);
+}
+
+#[test]
+fn partially_queued_batch_waits_for_memory_instead_of_self_waking() {
+    let mut s = buffered_reply(2 * FRAME_BYTES);
+    assert_eq!(s.tick(1), 0);
+    assert_eq!(s.next_wake, Some(s.start + Duration::from_millis(11)));
+    assert_eq!(s.space.queue.len(), 1);
+    assert_eq!(s.flows.open[&0].tx.output.data.len(), FRAME_BYTES);
+    // Memory can return through another reservation without a local ACK.
+    assert!(s.transfer(0).budget.retain(0));
+    s.tick(11);
+    assert_eq!(s.delivered(), [(0, FRAME_BYTES), (0, FRAME_BYTES)]);
+}
+
+#[test]
 fn acknowledged_local_fin_preserves_incoming_bytes_until_peer_fin() {
     let mut s = Session::new(12_500);
     let offset = s.begin(0, UPLOAD);
@@ -579,6 +678,7 @@ fn acknowledged_local_fin_preserves_incoming_bytes_until_peer_fin() {
     s.delivered();
     // End only the sending direction. The application still wants input.
     s.flows.open.get_mut(&0).unwrap().tx.output.finish = true;
+    s.transfer(0).wake.as_ref().unwrap().wake_by_ref();
     s.tick(1);
     assert_eq!(s.delivered(), vec![(0, 0)]);
     s.tick(2);
@@ -627,4 +727,148 @@ fn rejected_stream_keeps_flow_credit_but_does_not_block_existing_or_later_stream
     s.tick(1);
     s.uploads.sort_unstable();
     assert_eq!(s.uploads, [(0, 3), (8, 4)]);
+}
+
+impl Session {
+    fn transfer(&mut self, id: u64) -> &mut Transfer {
+        let Role::Bidi(stream) = &mut self.flows.open.get_mut(&id).unwrap().role else {
+            panic!("expected a request stream");
+        };
+        stream
+    }
+}
+
+#[test]
+fn only_ready_streams_poll_and_deadlines_survive_sibling_turns() {
+    let mut s = Session::new(1 << 20);
+    for id in (0..400).step_by(4) {
+        s.begin(id, UPLOAD);
+    }
+    let at = s.start + Duration::from_millis(99);
+    s.transfer(4).deadline = Some(at);
+    s.tick(0);
+    let wake = s.transfer(8).wake.clone().unwrap();
+    wake.wake_by_ref();
+    wake.wake_by_ref();
+    s.flows.receive(12, 1, b"abc", false).unwrap();
+    s.tick(1);
+    assert_eq!(s.next_wake, Some(at));
+    for id in (0..400).step_by(4) {
+        assert_eq!(
+            s.transfer(id).polls,
+            if id == 8 || id == 12 { 2 } else { 1 }
+        );
+    }
+    s.flows.cancel(&mut s.space, 8, Some(1)).unwrap();
+    wake.wake_by_ref();
+    s.tick(99);
+    assert_eq!(s.transfer(4).polls, 2);
+    assert_eq!(s.transfer(12).polls, 2);
+    assert_eq!(s.transfer(0).polls, 1);
+}
+
+#[test]
+fn an_exhausted_send_grant_still_wakes_the_source_once_to_check_for_eof() {
+    let mut s = Session::new(1 << 20);
+    s.peer.max_data = 2; // one control byte plus one response byte
+    s.begin(0, DOWNLOAD);
+    assert_ne!(s.tick(0), 0);
+    assert_eq!(s.tick(1), 0);
+    assert_eq!(s.transfer(0).polls, 2);
+    s.tick(2);
+    assert_eq!(s.transfer(0).polls, 2);
+    let wake = s.transfer(0).wake.clone().unwrap();
+    wake.wake();
+    s.tick(3);
+    assert_eq!(s.transfer(0).polls, 3, "EOF wake at zero credit");
+    s.peer.max_data += 4;
+    s.tick(4);
+    assert_eq!(s.transfer(0).polls, 4);
+}
+
+#[test]
+fn blocked_reader_is_polled_again_only_on_its_own_notification() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.transfer(0).waiting = true;
+    s.tick(1);
+    let wake = s.transfer(0).wake.clone().unwrap();
+    s.begin(4, DOWNLOAD);
+    for i in 2..6 {
+        s.tick(i);
+        s.delivered();
+    }
+    assert_eq!(s.transfer(0).polls, 2);
+    s.transfer(0).waiting = false;
+    wake.wake_by_ref();
+    s.tick(6);
+    assert_eq!(s.transfer(0).polls, 3);
+}
+
+#[test]
+fn readers_woken_together_share_the_window_on_the_first_resumed_turn() {
+    let mut s = Session::new(1 << 20);
+    s.window = 4096;
+    for id in [0, 4] {
+        s.begin(id, DOWNLOAD);
+    }
+    s.tick(0);
+    s.delivered();
+    for id in [0, 4] {
+        s.transfer(id).waiting = true;
+    }
+    s.tick(1);
+    assert!(s.delivered().is_empty());
+    for id in [0, 4] {
+        let reader = s.transfer(id);
+        reader.waiting = false;
+        reader.wake.as_ref().unwrap().wake_by_ref();
+    }
+    s.tick(2);
+    assert_eq!(s.delivered(), [(0, 1024), (0, 1024), (4, 1024), (4, 1024)]);
+}
+
+#[test]
+fn duplicate_fin_does_not_poll_a_waiting_reader_again() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, DOWNLOAD);
+    s.tick(0);
+    s.delivered();
+    s.transfer(0).waiting = true;
+    s.tick(1);
+    s.flows.receive(0, 0, &[DOWNLOAD], true).unwrap();
+    s.tick(2);
+    assert_eq!(s.transfer(0).polls, 2);
+}
+
+#[test]
+fn a_single_stream_window_update_and_a_blocked_sibling_deadline_are_independent() {
+    let mut s = Session::new(1 << 20);
+    s.peer.bidi_data = 1;
+    for id in [0, 4, 8] {
+        s.begin(id, DOWNLOAD);
+    }
+    let expires = s.start + Duration::from_millis(5);
+    s.transfer(0).deadline = Some(expires);
+    s.tick(0);
+    s.delivered();
+    s.tick(1); // last-byte EOF check
+    s.flows.credit(4, 33).unwrap();
+    s.tick(2);
+    assert_eq!(s.delivered(), [(4, 32)]);
+    assert_eq!(s.next_wake, Some(expires));
+    assert_eq!(s.transfer(0).polls, 2);
+    assert_eq!(s.transfer(8).polls, 2);
+    s.tick(5);
+    assert_eq!(s.transfer(0).polls, 3);
+    assert_eq!(s.transfer(8).polls, 2);
+    let removed = s.transfer(0).wake.clone().unwrap();
+    s.flows.cancel(&mut s.space, 0, None).unwrap();
+    s.wakes.0.store(0, Ordering::Relaxed);
+    removed.wake();
+    assert_eq!(s.wakes.0.load(Ordering::Relaxed), 0);
+    s.tick(6);
+    assert!(s.next_wake.unwrap() > expires);
 }

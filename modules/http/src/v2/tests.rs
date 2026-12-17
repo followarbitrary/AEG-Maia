@@ -288,7 +288,7 @@ fn streaming_handler_sees_metadata_after_validation_and_finishes_after_trailers(
 }
 
 #[test]
-fn an_exhausted_client_window_does_not_mark_an_upstream_reader_as_failed() {
+fn only_expired_source_waits_with_client_credit_mark_the_reader_failed() {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Origin(Arc<AtomicBool>);
     impl Handler for Origin {
@@ -323,8 +323,9 @@ fn an_exhausted_client_window_does_not_mark_an_upstream_reader_as_failed() {
             })
         }
     }
-    for stall_client in [false, true] {
+    for (stall_client, gap_ms) in [(false, 100), (true, 100), (false, 10_000)] {
         let mut client = Client::new();
+        client.cfg.idle_timeout_ms = gap_ms;
         let app = Origin(Arc::default());
         headers(&mut client.peer.input, 1, true, POST);
         for ms in 0..3 {
@@ -335,7 +336,10 @@ fn an_exhausted_client_window_does_not_mark_an_upstream_reader_as_failed() {
         }
         assert!(client.tick_with(3, &app));
         assert!(client.tick_with(5002, &app));
-        assert_eq!(app.0.load(Ordering::Acquire), !stall_client);
+        assert_eq!(
+            app.0.load(Ordering::Acquire),
+            !stall_client && gap_ms == 100
+        );
     }
 }
 
@@ -507,4 +511,105 @@ fn expired_stream_at_the_hard_write_limit_leaves_its_peers_alive() {
         assert!(client.tick(now));
     }
     assert_eq!(client.logs.last().unwrap().status, 200);
+}
+
+#[test]
+fn partial_transport_writes_refresh_the_rate_deadline_until_flush() {
+    struct Content;
+    impl Handler for Content {
+        fn handle(&self, _: &Request) -> Response {
+            Response {
+                status: 200,
+                headers: vec![crate::Header {
+                    name: "x-notes".into(),
+                    value: "a".repeat(4096),
+                }],
+                body: vec![42; 8192].into(),
+            }
+        }
+    }
+    struct Slow(Peer, usize);
+    impl Read for Slow {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Slow {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.1 == 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            let n = buf.len().min(self.1);
+            self.1 -= n;
+            self.0.write(&buf[..n])
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut client = Client::new();
+    client.cfg.min_write_bytes_per_sec = 128;
+    client.cfg.write_timeout_ms = 30000;
+    assert!(client.tick(0));
+    let mut slow = Slow(std::mem::take(&mut client.peer), 0);
+    headers(&mut slow.0.input, 1, true, POST);
+    for ms in [0, 500, 1000, 1500] {
+        slow.1 = if ms == 0 { 32 } else { 512 };
+        let mut turn = Turn {
+            write_blocked: false,
+            now: client.start + Duration::from_millis(ms),
+            config: &client.cfg,
+            handler: &Content,
+            worker: &client.worker,
+            tls: &None,
+            fields: AccessFields::ALL,
+            logs: &mut client.logs,
+            waker: Waker::noop(),
+            reset_encoder: &mut false,
+        };
+        assert!(
+            client
+                .io
+                .drive(&mut slow, &mut client.session, &mut turn, false)
+        );
+    }
+    // The large header is still in the same batch, but transport progress
+    // already exceeds the minimum of 128 bytes/s by a wide margin.
+    assert!(client.io.sent >= 1500);
+    let end = client.io.deadline(&client.session, &client.cfg).unwrap();
+    assert!(
+        end > client.start + Duration::from_secs(2),
+        "deadline frozen at {:?}",
+        end - client.start
+    );
+}
+
+#[test]
+fn full_data_frames_reuse_the_output_buffer_until_the_download_finishes() {
+    struct Download;
+    impl Handler for Download {
+        fn respond(&self, _: &Request) -> crate::Reply {
+            crate::StreamResponse::new(200, vec![], Some((3 * CHUNK) as u64), io::repeat(42)).into()
+        }
+    }
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick_with(0, &Download));
+    assert!(client.tick_with(1, &Download));
+    assert!(client.session.output.capacity() >= CHUNK + 9);
+    let buffer = client.session.output.as_ptr();
+    assert!(client.tick_with(2, &Download));
+    assert_eq!(client.session.output.as_ptr(), buffer);
+    assert!(client.tick_with(3, &Download));
+    assert!(client.session.output.capacity() <= CHUNK);
+
+    // RST_STREAM can remove the final stream without producing another flush.
+    headers(&mut client.peer.input, 3, true, POST);
+    assert!(client.tick_with(4, &Download));
+    assert!(client.tick_with(5, &Download));
+    assert!(client.session.output.capacity() >= CHUNK + 9);
+    reset(&mut client.peer.input, 3, CANCEL);
+    assert!(client.tick_with(6, &Download));
+    assert!(client.session.streams.is_empty());
+    assert!(client.session.output.capacity() <= CHUNK);
 }

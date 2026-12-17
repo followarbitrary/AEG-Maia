@@ -1,11 +1,12 @@
 //! Worker-local name resolution. Only the resolver threads call the system
 //! resolver, and they never hold a queue or cache lock during that call.
 
-use super::RemoteEndpoint;
+use super::{Connector, RemoteEndpoint};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::task::Waker;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,38 @@ impl Resolver {
     /// A full queue rejects new names with WouldBlock. Cached answers and
     /// in-flight work are shared across ports and ASCII case variants.
     pub fn lookup(&self, host: &str, port: u16) -> io::Result<Option<Arc<[RemoteEndpoint]>>> {
+        self.lookup_inner(host, port, None)
+    }
+
+    /// As [`Self::lookup`], registering a one-shot notification when the
+    /// result is pending. Keep `watch` until the next poll or cancellation.
+    /// The completion thread enqueues the task before waking the Linux worker.
+    pub fn lookup_watched(
+        &self,
+        host: &str,
+        port: u16,
+        connector: &Connector,
+        waker: &Waker,
+        watch: &mut Option<ResolveWatch>,
+    ) -> io::Result<Option<Arc<[RemoteEndpoint]>>> {
+        *watch = None;
+        self.lookup_inner(
+            host,
+            port,
+            Some(Subscription {
+                connector,
+                waker,
+                watch,
+            }),
+        )
+    }
+
+    fn lookup_inner(
+        &self,
+        host: &str,
+        port: u16,
+        subscription: Option<Subscription<'_>>,
+    ) -> io::Result<Option<Arc<[RemoteEndpoint]>>> {
         if host.is_empty()
             || host.len() > 254
             || !host.bytes().all(|b| b.is_ascii_graphic())
@@ -51,11 +84,48 @@ impl Resolver {
         }
         let shared = &pool.as_ref().expect("initialized resolver").shared;
         if host.bytes().any(|b| b.is_ascii_uppercase()) {
-            shared.lookup(&host.to_ascii_lowercase(), port)
+            shared.lookup(&host.to_ascii_lowercase(), port, subscription)
         } else {
-            shared.lookup(host, port)
+            shared.lookup(host, port, subscription)
         }
     }
+}
+
+/// Drops the subscription to an in-flight lookup. The lookup itself is
+/// shared, and cancellation cannot interrupt a system resolver call.
+#[derive(Debug)]
+pub struct ResolveWatch {
+    shared: Weak<Shared>,
+    host: Arc<str>,
+    id: u64,
+}
+
+impl Drop for ResolveWatch {
+    fn drop(&mut self) {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        let mut state = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+        let removed = match state.entries.get_mut(&self.host) {
+            Some(Entry::Pending(waiters)) => waiters.remove(&self.id),
+            _ => None,
+        };
+        drop(state);
+        drop(removed);
+    }
+}
+
+struct Subscription<'a> {
+    connector: &'a Connector,
+    waker: &'a Waker,
+    watch: &'a mut Option<ResolveWatch>,
+}
+
+#[derive(Debug)]
+struct Waiter {
+    task: Waker,
+    #[cfg(target_os = "linux")]
+    worker: Waker,
 }
 
 // Threads own only Shared. The resolver owns the handles, so dropping the
@@ -107,24 +177,34 @@ struct State {
     queue: VecDeque<(Arc<str>, u16)>,
     entries: HashMap<Arc<str>, Entry>,
     stopping: bool,
+    next_id: u64,
 }
 
 #[derive(Debug)]
 enum Entry {
-    Pending,
+    Pending(HashMap<u64, Waiter>),
     Ready {
         until: Instant,
-        result: Result<Arc<[RemoteEndpoint]>, io::ErrorKind>,
+        result: io::Result<Arc<[RemoteEndpoint]>>,
     },
 }
 
 impl Shared {
-    fn lookup(&self, host: &str, port: u16) -> io::Result<Option<Arc<[RemoteEndpoint]>>> {
+    fn lookup(
+        self: &Arc<Self>,
+        host: &str,
+        port: u16,
+        subscription: Option<Subscription<'_>>,
+    ) -> io::Result<Option<Arc<[RemoteEndpoint]>>> {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match state.entries.get(host) {
-            Some(Entry::Pending) => return Ok(None),
-            Some(Entry::Ready { until, result }) if Instant::now() < *until => {
-                let peers = result.as_ref().map_err(|kind| io::Error::from(*kind))?;
+        match state.entries.get_key_value(host) {
+            Some((name, Entry::Pending(_))) => {
+                let name = name.clone();
+                self.subscribe(&mut state, name, subscription)?;
+                return Ok(None);
+            }
+            Some((_, Entry::Ready { until, result })) if Instant::now() < *until => {
+                let peers = result.as_ref().map_err(super::copy_io_error)?;
                 if peers[0].address().port() == port {
                     return Ok(Some(Arc::clone(peers)));
                 }
@@ -153,7 +233,7 @@ impl Shared {
                 .entries
                 .iter()
                 .filter_map(|(key, entry)| match entry {
-                    Entry::Pending => None,
+                    Entry::Pending(_) => None,
                     Entry::Ready { until, .. } => Some((*until, key)),
                 })
                 .min_by_key(|(until, _)| *until)
@@ -163,11 +243,56 @@ impl Shared {
             state.entries.remove(&victim);
         }
         let host: Arc<str> = Arc::from(host);
-        state.entries.insert(Arc::clone(&host), Entry::Pending);
-        state.queue.push_back((host, port));
+        state
+            .entries
+            .insert(Arc::clone(&host), Entry::Pending(HashMap::new()));
+        state.queue.push_back((host.clone(), port));
+        let registered = self.subscribe(&mut state, host, subscription);
         drop(state);
         self.ready.notify_one();
+        registered?;
         Ok(None)
+    }
+
+    // Check the cache and subscribe under one lock so a fast completion
+    // cannot slip between the two. Each caller owns at most one registration.
+    fn subscribe(
+        self: &Arc<Self>,
+        state: &mut State,
+        host: Arc<str>,
+        subscription: Option<Subscription<'_>>,
+    ) -> io::Result<()> {
+        let Some(Subscription {
+            connector,
+            waker,
+            watch,
+        }) = subscription
+        else {
+            return Ok(());
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = connector;
+        let id = state.next_id;
+        state.next_id = id
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("resolver subscription IDs exhausted"))?;
+        let Some(Entry::Pending(waiters)) = state.entries.get_mut(&host) else {
+            unreachable!()
+        };
+        waiters.insert(
+            id,
+            Waiter {
+                #[cfg(target_os = "linux")]
+                worker: connector.worker_waker()?,
+                task: waker.clone(),
+            },
+        );
+        *watch = Some(ResolveWatch {
+            shared: Arc::downgrade(self),
+            host,
+            id,
+        });
+        Ok(())
     }
 
     fn run(&self) {
@@ -181,23 +306,44 @@ impl Shared {
                 state.queue.pop_front()
             };
             let Some((host, port)) = job else { return };
-            let result = (host.as_ref(), port)
-                .to_socket_addrs()
-                .and_then(endpoints)
-                .map_err(|error| error.kind());
-            let ttl = if result.is_ok() {
-                SUCCESS_TTL
-            } else {
-                FAILURE_TTL
-            };
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.entries.insert(
-                host,
-                Entry::Ready {
-                    until: Instant::now() + ttl,
-                    result,
-                },
-            );
+            let result = (host.as_ref(), port).to_socket_addrs().and_then(endpoints);
+            self.complete(host, result);
+        }
+    }
+
+    fn complete(&self, host: Arc<str>, result: io::Result<Arc<[RemoteEndpoint]>>) {
+        let ttl = if result.is_ok() {
+            SUCCESS_TTL
+        } else {
+            FAILURE_TTL
+        };
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let pending = state.entries.insert(
+            host,
+            Entry::Ready {
+                until: Instant::now() + ttl,
+                result,
+            },
+        );
+        drop(state);
+        if let Some(Entry::Pending(waiters)) = pending {
+            // Wake outside the lock. All HTTP streams in a worker share
+            // one eventfd, so notify it once after publishing the batch.
+            #[cfg(target_os = "linux")]
+            let mut worker: Option<Waker> = None;
+            for waiter in waiters.into_values() {
+                waiter.task.wake();
+                #[cfg(target_os = "linux")]
+                if !worker.as_ref().is_some_and(|w| w.will_wake(&waiter.worker)) {
+                    if let Some(prev) = worker.replace(waiter.worker) {
+                        prev.wake();
+                    }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(worker) = worker {
+                worker.wake();
+            }
         }
     }
 }
@@ -234,11 +380,64 @@ mod tests {
     use std::sync::Barrier;
 
     #[test]
+    fn coalesced_watchers_wake_on_failure_and_cancel_independently() {
+        struct Notify(std::sync::mpsc::Sender<u8>, u8);
+        impl std::task::Wake for Notify {
+            fn wake(self: Arc<Self>) {
+                self.0.send(self.1).unwrap();
+            }
+        }
+        // Hold the pending answer until every subscription has been installed.
+        let pool = Pool::default();
+        let shared = pool.shared.clone();
+        let resolver = Resolver {
+            pool: Mutex::new(Some(pool)),
+        };
+        let connector = crate::net::Connector::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut watches = [None, None, None];
+        for (index, watch) in watches.iter_mut().enumerate() {
+            let waker = Arc::new(Notify(tx.clone(), index as u8)).into();
+            for _ in 0..3 {
+                assert!(
+                    resolver
+                        .lookup_watched("LOCALHOST", 80 + index as u16, &connector, &waker, watch)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+        drop(watches[1].take());
+        assert_eq!(shared.state.lock().unwrap().queue.len(), 1);
+        #[cfg(target_os = "linux")]
+        let mut poller = {
+            let mut poller = crate::platform::Poller::new().unwrap();
+            poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+            assert!(poller.wait(0).unwrap().is_empty());
+            poller
+        };
+        shared.complete("localhost".into(), Err(io::Error::from_raw_os_error(24)));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(poller.wait(1000).unwrap(), [42]);
+            assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+            assert!(poller.wait(0).unwrap().is_empty());
+        }
+        let mut signals = rx.try_iter().collect::<Vec<_>>();
+        signals.sort_unstable();
+        assert_eq!(signals, [0, 2]);
+        assert_eq!(
+            resolver.lookup("localhost", 80).unwrap_err().raw_os_error(),
+            Some(24)
+        );
+    }
+
+    #[test]
     fn successful_and_failed_answers_expire_and_pending_jobs_are_not_evicted() {
-        let shared = Shared::default();
+        let shared = Arc::new(Shared::default());
         let now = Instant::now();
         let future = now + SUCCESS_TTL;
-        assert!(shared.lookup("pending.test", 80).unwrap().is_none());
+        assert!(shared.lookup("pending.test", 80, None).unwrap().is_none());
         let peers = endpoints(["127.0.0.1:80".parse().unwrap()]).unwrap();
         {
             let mut state = shared.state.lock().unwrap();
@@ -252,7 +451,7 @@ mod tests {
                 );
             }
         }
-        assert!(shared.lookup("new.test", 80).unwrap().is_none());
+        assert!(shared.lookup("new.test", 80, None).unwrap().is_none());
         {
             let mut state = shared.state.lock().unwrap();
             assert_eq!(state.entries.len(), MAX_ENTRIES);
@@ -262,22 +461,22 @@ mod tests {
                 Arc::from("host2"),
                 Entry::Ready {
                     until: future,
-                    result: Err(io::ErrorKind::AddrNotAvailable),
+                    result: Err(io::ErrorKind::AddrNotAvailable.into()),
                 },
             );
         }
         assert_eq!(
-            shared.lookup("host2", 80).unwrap_err().kind(),
+            shared.lookup("host2", 80, None).unwrap_err().kind(),
             io::ErrorKind::AddrNotAvailable
         );
-        assert!(shared.lookup("host3", 80).unwrap().is_some());
+        assert!(shared.lookup("host3", 80, None).unwrap().is_some());
         for host in ["host2", "host3"] {
             if let Entry::Ready { until, .. } =
                 shared.state.lock().unwrap().entries.get_mut(host).unwrap()
             {
                 *until = now;
             }
-            assert!(shared.lookup(host, 80).unwrap().is_none());
+            assert!(shared.lookup(host, 80, None).unwrap().is_none());
         }
     }
 
@@ -373,7 +572,7 @@ mod tests {
             for port in [80, 443] {
                 assert!(
                     shared
-                        .lookup(&format!("site{i}.test"), port)
+                        .lookup(&format!("site{i}.test"), port, None)
                         .unwrap()
                         .is_none()
                 );
@@ -381,7 +580,7 @@ mod tests {
         }
         assert_eq!(shared.state.lock().unwrap().queue.len(), MAX_QUEUE);
         assert_eq!(
-            shared.lookup("full.test", 80).unwrap_err().kind(),
+            shared.lookup("full.test", 80, None).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
         drop(pool);

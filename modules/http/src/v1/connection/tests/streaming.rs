@@ -3,6 +3,52 @@ use crate::admission::Admission;
 use crate::{BodySink, StreamResponse};
 
 #[test]
+fn fragmented_uploads_resolve_each_policy_once_and_never_reuse_a_pipeline_route() {
+    use crate::router::{GuardedHandler, POLICY_CHECKS};
+    let cfg = HttpConfig {
+        allowed_hosts: vec!["test".into()],
+        routes: vec![crate::RouteConfig {
+            method: "POST".into(),
+            path: "/upload".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    for guarded in [false, true] {
+        let app = Arc::new(TestHandler::new());
+        let router = crate::Router::with_handler_factory(&cfg, |_| Ok(app.clone())).unwrap();
+        let handler: Arc<dyn Handler> = if guarded {
+            Arc::new(GuardedHandler::new(&cfg, Arc::new(router)).unwrap())
+        } else {
+            Arc::new(router)
+        };
+        let now = Instant::now();
+        let mut state = State::new(now);
+        let mut io =
+            ScriptedIo::new(b"POST /%75pload HTTP/1.1\r\nHost: test\r\nContent-Length: 3\r\n\r\na");
+        POLICY_CHECKS.set(0);
+        let waiting = tick(&mut state, &mut io, &cfg, handler.as_ref(), false, now);
+        assert!(waiting.alive && waiting.logs.is_empty());
+        io.input
+            .extend(b"bcGET /upload HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\nx");
+        io.input
+            .extend(b"POST /other HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\ny");
+        io.input
+            .extend(b"POST /upload HTTP/1.1\r\nHost: denied\r\nContent-Length: 1\r\n\r\nz");
+        let result = tick(&mut state, &mut io, &cfg, handler.as_ref(), false, now);
+        assert_eq!(
+            result.logs.iter().map(|log| log.status).collect::<Vec<_>>(),
+            [200, 405, 404, 403]
+        );
+        assert_eq!(app.count(), 1);
+        assert!(text(&io).contains("abcHTTP/1.1 405 "));
+        assert!(text(&io).contains("Allow: POST\r\n"));
+        // The outer guard rejects the denied host before the inner router.
+        assert_eq!(POLICY_CHECKS.get(), if guarded { 7 } else { 4 });
+    }
+}
+
+#[test]
 fn continue_is_flushed_once_before_upload_and_keeps_the_proxy_lease() {
     let now = Instant::now();
     let cfg = HttpConfig {
@@ -503,7 +549,11 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
         )
         .unwrap();
         let cfg = HttpConfig {
-            idle_timeout_ms: if stop == Stop::Idle { 50 } else { 500 },
+            idle_timeout_ms: if matches!(stop, Stop::Idle | Stop::EarlyReply) {
+                50
+            } else {
+                500
+            },
             write_timeout_ms: 100,
             ..Default::default()
         };
@@ -594,7 +644,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
                 handler.respond(&next),
                 Reply::Buffered(Response { status: 503, .. })
             ),
-            matches!(stop, Stop::Idle | Stop::Write | Stop::EarlyReply),
+            matches!(stop, Stop::Idle | Stop::EarlyReply),
             "{stop:?}"
         );
     }

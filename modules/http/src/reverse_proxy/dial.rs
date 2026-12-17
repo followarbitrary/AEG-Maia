@@ -1,6 +1,6 @@
 //! Resolve a selected origin and acquire a pooled or newly connected socket.
-use super::{ExchangeContext, Origin, Socket, Target, gateway_error};
-use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint};
+use super::{ExchangeContext, Origin, Socket, Target, gateway_error, local_pressure};
+use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint, ResolveWatch};
 use std::io;
 use std::sync::Arc;
 use std::task::Waker;
@@ -10,8 +10,10 @@ use std::time::Instant;
 // addresses only before any request byte has been handed to a TCP socket.
 pub(super) struct Dial {
     pub(super) deadline: Instant,
+    pub(super) wake_at: Instant,
     setup_deadline: Instant,
     peers: Option<Arc<[RemoteEndpoint]>>,
+    resolving: Option<ResolveWatch>,
     index: usize,
     attempt: Option<Connecting>,
     pub(super) reused: bool,
@@ -22,10 +24,13 @@ impl Dial {
         // Reserve time for the other currently healthy origins. A stalled
         // DNS lookup, TCP connection or handshake cannot consume their share.
         let setup_deadline = now + end.saturating_duration_since(now) / eligible;
+        let deadline = setup_deadline.min(now + ConnectOptions::default().timeout());
         Self {
-            deadline: setup_deadline.min(now + ConnectOptions::default().timeout()),
+            deadline,
+            wake_at: deadline,
             setup_deadline,
             peers: None,
+            resolving: None,
             index: 0,
             attempt: None,
             reused: false,
@@ -45,7 +50,13 @@ impl Dial {
         if self.peers.is_none() {
             let candidates = match &origin.target {
                 Target::Fixed(peers) => peers.clone(),
-                Target::Name { host, port } => match worker.resolver.lookup(host, *port) {
+                Target::Name { host, port } => match worker.resolver.lookup_watched(
+                    host,
+                    *port,
+                    &worker.connector,
+                    waker,
+                    &mut self.resolving,
+                ) {
                     Ok(None) => return Ok(None),
                     Ok(Some(peers)) => peers,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(503),
@@ -90,7 +101,14 @@ impl Dial {
                 }
             };
             match result {
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    let attempt = self.attempt.as_mut().expect("pending TCP attempt");
+                    self.wake_at = attempt
+                        .watch_io(waker.clone())
+                        .map_err(gateway_error)?
+                        .min(self.deadline);
+                    return Ok(None);
+                }
                 Ok(Some(mut connection)) => {
                     self.attempt = None;
                     if let Some(tls) = &origin.tls {
@@ -113,6 +131,9 @@ impl Dial {
                 }
                 Err(error) => {
                     self.attempt = None;
+                    if local_pressure(&error) {
+                        return Err(503);
+                    }
                     self.index += 1;
                     if self.index == peers.len() {
                         return Err(gateway_error(error));

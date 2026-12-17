@@ -93,14 +93,24 @@ impl Probe {
             return Pending;
         }
         let waker = self.ready.clone().into();
+        let result = self.relay.poll_once(worker, &waker, true);
+        self.observe(result, now)
+    }
+
+    fn observe(
+        &mut self,
+        result: Result<ExchangePoll, u16>,
+        now: Instant,
+    ) -> std::task::Poll<Option<bool>> {
+        use std::task::Poll::{Pending, Ready};
         // A valid final 2xx header is sufficient. Never buffer a probe body.
-        match self.relay.poll_once(worker, &waker, true) {
+        match result {
             Ok(ExchangePoll::Ready { response, .. }) => {
                 return Ready(Some((200..300).contains(&response.status)));
             }
             Ok(ExchangePoll::Wait(wake)) => self.poll_at = wake.unwrap_or(self.deadline),
             Ok(ExchangePoll::Yield) => self.poll_at = now,
-            // Admission pressure in our resolver says nothing about the node.
+            // Local resource pressure says nothing about the node.
             Err(503) => return Ready(None),
             Ok(ExchangePoll::Receive) | Err(_) => return Ready(Some(false)),
         }
@@ -177,5 +187,48 @@ impl ExchangeContext {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .tick(self, Instant::now());
+    }
+}
+
+#[test]
+fn active_checks_ignore_local_pressure_but_count_upstream_503() {
+    use super::{
+        ProxyBackend, ProxyHealthConfig, ReverseProxyHandler, StreamResponse, gateway_error,
+    };
+    use std::task::Poll::Ready;
+    let group = ReverseProxyHandler::from_backends(
+        &[ProxyBackend::new("127.0.0.1:80")],
+        None,
+        Some(&ProxyHealthConfig {
+            path: Some("/health".into()),
+            ..Default::default()
+        }),
+    )
+    .unwrap()
+    .group;
+    let now = Instant::now();
+    let local = Err(gateway_error(std::io::ErrorKind::OutOfMemory.into()));
+    let upstream = Ok(ExchangePoll::Ready {
+        response: StreamResponse::new(503, Vec::new(), Some(0), std::io::empty()),
+        buffered_bytes: 0,
+    });
+    for (at, result, healthy) in [
+        (now, local, true),
+        (now + group.policy.interval(), upstream, false),
+    ] {
+        let Claim::Acquired(lease) = group.claim(0, at).unwrap() else {
+            panic!("probe was due");
+        };
+        let job = Job {
+            id: 0,
+            group: group.clone(),
+            index: 0,
+        };
+        let mut probe = Probe::new(job, lease, at);
+        let Ready(verdict) = probe.observe(result, at) else {
+            panic!("probe must have finished");
+        };
+        group.finish_probe(0, lease, verdict, at);
+        assert_eq!(group.try_select(0, at).unwrap().is_some(), healthy);
     }
 }

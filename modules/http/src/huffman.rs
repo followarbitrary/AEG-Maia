@@ -1,6 +1,18 @@
-//! Decode QPACK string literals using the canonical code in RFC 7541, Appendix B.
+//! Decode HPACK and QPACK string literals using the canonical code in RFC 7541, Appendix B.
 
-use super::qpack::Error;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Error {
+    Invalid,
+    TooLarge,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Overflow {
+    // Dynamic HPACK state requires checking the rest of the string even
+    // when we can no longer retain it. QPACK here has no dynamic table.
+    Validate,
+    Stop,
+}
 
 // Bit lengths in symbol order (0..=255, then EOS). Among codes of the same
 // length the RFC assigns consecutive integers in increasing symbol order.
@@ -54,9 +66,10 @@ static TREE: [[u16; 2]; 256] = {
     tree
 };
 
-pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode(input: &[u8], limit: usize, policy: Overflow) -> Result<Vec<u8>, Error> {
     // Each output octet consumes at least five bits.
     let mut output = Vec::with_capacity(limit.min(input.len().saturating_mul(8) / 5));
+    let mut overflow = false;
     let mut branch = 0usize;
     let mut trailing = 0;
     for &byte in input {
@@ -68,10 +81,13 @@ pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
                     trailing += 1;
                 }
                 256..=511 => {
-                    if output.len() == limit {
+                    if output.len() < limit {
+                        output.push((edge - 256) as u8);
+                    } else if matches!(policy, Overflow::Stop) {
                         return Err(Error::TooLarge);
+                    } else {
+                        overflow = true;
                     }
-                    output.push((edge - 256) as u8);
                     branch = 0;
                     trailing = 0;
                 }
@@ -88,12 +104,33 @@ pub(super) fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
     if input.last().is_some_and(|byte| byte & mask != mask) {
         return Err(Error::Invalid);
     }
-    Ok(output)
+    if overflow {
+        Err(Error::TooLarge)
+    } else {
+        Ok(output)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn decode(input: &[u8], limit: usize) -> Result<Vec<u8>, Error> {
+        super::decode(input, limit, Overflow::Stop)
+    }
+
+    #[test]
+    fn dynamic_decoder_validates_padding_even_after_overflow() {
+        assert_eq!(
+            super::decode(&[6], 0, Overflow::Validate),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            super::decode(&[7], 0, Overflow::Validate),
+            Err(Error::TooLarge)
+        );
+        assert_eq!(super::decode(&[6], 0, Overflow::Stop), Err(Error::TooLarge));
+    }
 
     #[test]
     fn rfc_7541_appendix_c_literals() {

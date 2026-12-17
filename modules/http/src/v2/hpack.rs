@@ -80,93 +80,13 @@ const STATIC: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),
 ];
 
-// RFC 7541, Appendix B. Code lengths in symbol order, ending with EOS.
-// The canonical codes are assigned in order of length, then symbol.
-#[rustfmt::skip]
-const LENGTHS: [u8; 257] = [
-    13, 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
-    28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
-     6, 10, 10, 12, 13,  6,  8, 11, 10, 10,  8, 11,  8,  6,  6,  6,
-     5,  5,  5,  6,  6,  6,  6,  6,  6,  6,  7,  8, 15,  6, 12, 10,
-    13,  6,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,  7,
-     7,  7,  7,  7,  7,  7,  7,  7,  8,  7,  8, 13, 19, 13, 14,  6,
-    15,  5,  6,  5,  6,  5,  6,  6,  6,  5,  7,  7,  6,  6,  6,  5,
-     6,  7,  6,  5,  5,  6,  7,  7,  7,  7,  7, 15, 11, 14, 13, 28,
-    20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
-    24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
-    22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
-    21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
-    26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
-    19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
-    20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
-    26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
-    30,
-];
-
-// Build the full binary tree once at compile time. Internal nodes are
-// numbered 0..256, leaves are 256 + symbol. No run-time initialization.
-static TREE: [[u16; 2]; 256] = {
-    let mut tree = [[0u16; 2]; 256];
-    let mut next = 1;
-    let mut code = 0u32;
-    let mut width = 1;
-    while width <= 30 {
-        code <<= 1;
-        let mut symbol = 0;
-        while symbol < LENGTHS.len() {
-            if LENGTHS[symbol] == width {
-                let mut node = 0;
-                let mut shift = width;
-                while shift > 1 {
-                    shift -= 1;
-                    let bit = ((code >> shift) & 1) as usize;
-                    if tree[node][bit] == 0 {
-                        tree[node][bit] = next;
-                        next += 1;
-                    }
-                    node = tree[node][bit] as usize;
-                }
-                tree[node][(code & 1) as usize] = 256 + symbol as u16;
-                code += 1;
-            }
-            symbol += 1;
-        }
-        width += 1;
-    }
-    assert!(next == 256 && code == 1 << 30);
-    tree
-};
-
 fn huffman(bytes: &[u8], limit: usize) -> Result<Option<Vec<u8>>, ()> {
-    // The shortest code is five bits. Stop retaining output on overflow,
-    // while still checking the whole string for EOS and invalid padding.
-    let mut out = Vec::with_capacity(limit.min(bytes.len().saturating_mul(8) / 5));
-    let mut overflow = false;
-    let mut node = 0;
-    let mut tail = 0;
-    for &byte in bytes {
-        for bit in (0..8).rev() {
-            node = TREE[node][((byte >> bit) & 1) as usize] as usize;
-            tail += 1;
-            if node >= 256 {
-                if node == 512 {
-                    return Err(());
-                }
-                if out.len() < limit {
-                    out.push((node - 256) as u8);
-                } else {
-                    overflow = true;
-                }
-                node = 0;
-                tail = 0;
-            }
-        }
+    use crate::huffman::{Error, Overflow, decode};
+    match decode(bytes, limit, Overflow::Validate) {
+        Ok(value) => Ok(Some(value)),
+        Err(Error::TooLarge) => Ok(None),
+        Err(Error::Invalid) => Err(()),
     }
-    // Padding must be a prefix of the all-ones EOS code, at most seven bits.
-    if tail > 7 || bytes.last().is_some_and(|b| b.trailing_ones() < tail) {
-        return Err(());
-    }
-    Ok((!overflow).then_some(out))
 }
 
 fn octet(input: &mut &[u8]) -> Result<u8, ()> {
@@ -383,6 +303,7 @@ pub(super) fn encode(status: u16, headers: &[Header]) -> Vec<u8> {
     }
     for header in headers {
         let name = header.name.as_bytes();
+        let first = out.len();
         if let Some(i) = STATIC
             .iter()
             .position(|&(n, _)| n.eq_ignore_ascii_case(name))
@@ -392,6 +313,11 @@ pub(super) fn encode(status: u16, headers: &[Header]) -> Vec<u8> {
             out.push(0);
             put_integer(&mut out, name.len(), 7);
             out.extend(name.iter().map(u8::to_ascii_lowercase));
+        }
+        if crate::fields::sensitive(name) {
+            // RFC 7541 §6.2.3 uses the same four-bit prefix as an ordinary
+            // literal but requires intermediaries to preserve this property.
+            out[first] |= 0x10;
         }
         put_value(&mut out, header.value.as_bytes());
     }
@@ -588,6 +514,27 @@ mod tests {
             ]))
         );
         assert_eq!(d.decode(&[0xbe], 1024), Err(()));
+    }
+
+    #[test]
+    fn never_index_credentials_on_subsequent_hops() {
+        for name in [
+            "Set-Cookie",
+            "cookie",
+            "authorization",
+            "proxy-authorization",
+        ] {
+            let header = Header {
+                name: name.into(),
+                value: "opaque".into(),
+            };
+            let block = encode(200, &[header]);
+            assert_eq!(block[1] & 0xf0, 0x10);
+            assert_eq!(
+                Decoder::default().decode(&block, 1024).unwrap().unwrap()[1],
+                pair(&name.to_ascii_lowercase(), "opaque")
+            );
+        }
     }
 
     #[test]

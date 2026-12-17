@@ -3,13 +3,13 @@
 
 use super::{CHUNK, Fields, Turn, frame, hpack, message};
 use crate::admission::Lease;
-use crate::scheduler::{WriteProgress, rate_deadline};
+use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
 use crate::{
     AccessLog, BodyMode, ExchangePoll, HttpConfig, Reply, Request, StreamResponse, request_id,
 };
 use std::collections::VecDeque;
-use std::io::{Cursor, ErrorKind, Read};
+use std::io::{Cursor, Read};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -39,6 +39,7 @@ enum Phase {
 
 struct Incoming {
     request: Option<Request>,
+    head_bytes: usize,
     request_id: String,
     mode: BodyMode,
     error: Option<u16>,
@@ -68,7 +69,6 @@ struct Outgoing {
     pending: Vec<u8>,
     offset: usize,
     source: Source,
-    waiting: bool,
     started: Instant,
     last_progress: Instant,
     sent: u64,
@@ -98,6 +98,7 @@ impl Stream {
         let request_id = request_id::generate(sample).ok_or(frame::INTERNAL_ERROR)?;
         let mut incoming = Incoming {
             request: None,
+            head_bytes: 0,
             request_id,
             mode: BodyMode::Buffer,
             error: None,
@@ -124,6 +125,7 @@ impl Stream {
             incoming.mode = BodyMode::Discard;
             if incoming.charge(&mut lease).is_err() {
                 incoming.request = None;
+                incoming.head_bytes = 0;
             }
         }
         Ok(Self {
@@ -229,7 +231,8 @@ impl Stream {
 
     pub(super) fn wants_window(&self) -> bool {
         matches!(&self.phase, Phase::Response(output)
-            if !output.waiting && (output.remaining.is_some() || output.offset < output.pending.len()))
+            if !output.source.progress.waiting()
+                && (output.remaining.is_some() || output.offset < output.pending.len()))
     }
 
     pub(super) fn is_exchange(&self) -> bool {
@@ -269,7 +272,6 @@ impl Stream {
                 pending: Vec::new(),
                 offset: 0,
                 source,
-                waiting: false,
                 started: turn.now,
                 last_progress: turn.now,
                 sent: 0,
@@ -280,11 +282,12 @@ impl Stream {
         }
     }
 
-    pub(super) fn write_deadline(&self, turn: &Turn<'_>) -> Instant {
-        match &self.phase {
-            Phase::Response(response) => response.deadline(turn.config),
-            Phase::Request(_) => turn.now + Duration::from_millis(turn.config.write_timeout_ms),
-        }
+    pub(super) fn absolute_write_deadline(&self, turn: &Turn<'_>) -> Instant {
+        let start = match &self.phase {
+            Phase::Response(response) => response.started,
+            Phase::Request(_) => turn.now,
+        };
+        start + Duration::from_millis(turn.config.write_timeout_ms)
     }
 
     pub(super) fn expects_continue(&self) -> bool {
@@ -319,6 +322,8 @@ impl Incoming {
         request.peer_addr = Some(lease.peer_addr);
         request.client_ip = Some(lease.client_ip());
         request.tls = turn.tls.clone();
+        // The upload can grow the body but cannot mutate the request head.
+        self.head_bytes = request.retained_bytes() - request.body.capacity();
         self.request = Some(request);
         validation?;
         self.charge(lease)?;
@@ -337,9 +342,8 @@ impl Incoming {
 
     fn charge(&self, lease: &mut Lease) -> Result<(), u16> {
         let bytes = self
-            .request
-            .as_ref()
-            .map_or(0, Request::retained_bytes)
+            .head_bytes
+            .saturating_add(self.request.as_ref().map_or(0, |r| r.body.capacity()))
             .saturating_add(self.request_id.capacity())
             .saturating_add(self.data.capacity())
             .saturating_add(match &self.mode {
@@ -491,8 +495,7 @@ impl Incoming {
                 if len > MAX_BUFFERED_BODY_BYTES {
                     return Err(413);
                 }
-                let overhead =
-                    request.retained_bytes() - request.body.capacity() + self.request_id.capacity();
+                let overhead = self.head_bytes + self.request_id.capacity();
                 let available = lease
                     .buffer_limit()
                     .saturating_sub(overhead)
@@ -535,16 +538,15 @@ impl Incoming {
         lease: &mut Lease,
     ) -> (Vec<u8>, Option<Final>) {
         let head = self.request.as_ref().is_some_and(|r| r.method == "HEAD");
-        let result = reply.and_then(|(response, source)| {
-            let headers = message::response(
+        let result = reply.and_then(|(mut response, source)| {
+            let (headers, body) = crate::fields::response(
                 response.status,
-                &response.headers,
+                std::mem::take(&mut response.headers),
                 response.length,
+                head,
                 &self.request_id,
             )
             .map_err(|_| if source.asynchronous { 502u16 } else { 500u16 })?;
-            let body =
-                !head && !matches!(response.status, 204 | 205 | 304) && response.length != Some(0);
             let block = hpack::encode(response.status, &headers);
             let charge = if body {
                 source.buffered.saturating_add(CHUNK)
@@ -563,8 +565,9 @@ impl Incoming {
             } else {
                 500
             };
-            let headers = message::response(status, &[], Some(0), &self.request_id)
-                .expect("validated internal error");
+            let (headers, _) =
+                crate::fields::response(status, Vec::new(), Some(0), false, &self.request_id)
+                    .expect("validated internal error");
             (status, hpack::encode(status, &headers), None)
         });
         if turn.config.access_log {
@@ -602,7 +605,13 @@ impl Outgoing {
 
     fn advance(&mut self, id: u32, turn: &Turn<'_>, out: &mut Vec<u8>, capacity: usize) -> Outcome {
         if self.deadline(turn.config) <= turn.now {
-            if self.waiting && capacity != 0 && !turn.write_blocked {
+            if capacity != 0
+                && !turn.write_blocked
+                && self
+                    .source
+                    .progress
+                    .source_timed_out(turn.config, self.started, turn.now)
+            {
                 if let Some(flag) = &self.source.timeout {
                     flag.store(true, Ordering::Release);
                 }
@@ -615,7 +624,7 @@ impl Outgoing {
             // A previous WouldBlock armed an upstream reader.
             // Let its wake fill one already charged block even if the peer
             // reduced the window in the meantime. Do not start a fresh read.
-            if self.remaining.is_some() && capacity == 0 && !self.waiting {
+            if self.remaining.is_some() && capacity == 0 && !self.source.progress.waiting() {
                 return Outcome::Pending;
             }
             let limit = self.remaining.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize;
@@ -633,32 +642,30 @@ impl Outgoing {
             }
             self.pending.resize(size, 0);
             self.offset = 0;
-            let result = self.reader.read(&mut self.pending);
-            if result.is_ok() && self.source.progress.resume(turn.now) {
-                self.last_progress = turn.now;
-            }
-            match result {
-                Ok(0) if self.remaining.is_none() => {
+            match self.source.progress.read_body(
+                self.reader.as_mut(),
+                &mut self.pending,
+                self.remaining.is_some(),
+                self.source.asynchronous,
+                turn.now,
+            ) {
+                BodyRead::Eof => {
                     frame::push(out, frame::DATA, frame::END_STREAM, id, &[]);
                     return Outcome::Finished;
                 }
-                Ok(n) if n > 0 && n <= size => {
+                BodyRead::Data(n) => {
                     self.pending.truncate(n);
-                    self.waiting = false;
+                    self.last_progress = turn.now;
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => {
+                BodyRead::Interrupted => {
                     self.pending.clear();
                     return Outcome::Progress;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock && self.source.asynchronous => {
+                BodyRead::Pending => {
                     self.pending.clear();
-                    self.waiting = true;
-                    // Even an EOF lookahead can stall on its source. The
-                    // window matters once a block is actually ready to send.
-                    self.source.progress.wait_for_source(turn.now);
                     return Outcome::Pending;
                 }
-                _ => return Outcome::Reset(frame::INTERNAL_ERROR),
+                BodyRead::Failed => return Outcome::Reset(frame::INTERNAL_ERROR),
             }
         }
         if capacity == 0 {

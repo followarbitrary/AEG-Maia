@@ -3,6 +3,7 @@
 use crate::{AccessLog, CONNECTIONS_PER_TICK, Handler, HttpConfig, request_id, v1, v2};
 use aeg_maia::timer::{TimerError, TimerId, TimerService};
 use std::collections::{HashMap, VecDeque};
+use std::io::{ErrorKind, Read};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -38,6 +39,16 @@ pub(crate) struct WriteProgress {
     paused: Duration,
 }
 
+/// Shared HTTP/2 and HTTP/3 reader outcomes. A source never owns the
+/// transport window or decides how the final data is framed.
+pub(crate) enum BodyRead {
+    Data(usize),
+    Eof,
+    Pending,
+    Interrupted,
+    Failed,
+}
+
 impl WriteProgress {
     pub(crate) fn for_exchange(exchange: &dyn crate::Exchange) -> Self {
         Self {
@@ -59,6 +70,63 @@ impl WriteProgress {
         true
     }
 
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting_since.is_some()
+    }
+
+    pub(crate) fn read_body(
+        &mut self,
+        reader: &mut dyn Read,
+        buf: &mut [u8],
+        known_length: bool,
+        asynchronous: bool,
+        now: Instant,
+    ) -> BodyRead {
+        debug_assert!(!buf.is_empty());
+        match reader.read(buf) {
+            Ok(n) if n <= buf.len() && (n != 0 || !known_length) => {
+                self.resume(now);
+                if n == 0 {
+                    BodyRead::Eof
+                } else {
+                    BodyRead::Data(n)
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => BodyRead::Interrupted,
+            Err(e) if asynchronous && e.kind() == ErrorKind::WouldBlock => {
+                self.wait_for_source(now);
+                BodyRead::Pending
+            }
+            _ => BodyRead::Failed,
+        }
+    }
+
+    fn source_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        let timeout = if self.proxy {
+            config.effective_proxy_response_timeout_ms()
+        } else {
+            config.idle_timeout_ms
+        };
+        self.waiting_since?
+            .checked_add(Duration::from_millis(timeout))
+    }
+
+    /// A delayed timer can observe both deadlines expired. Only attribute
+    /// the failure to the reader if its own wait expired first.
+    pub(crate) fn source_timed_out(
+        &self,
+        config: &HttpConfig,
+        start: Instant,
+        now: Instant,
+    ) -> bool {
+        self.source_deadline(config).is_some_and(|gap| {
+            gap <= now
+                && start
+                    .checked_add(Duration::from_millis(config.write_timeout_ms))
+                    .is_none_or(|absolute| gap <= absolute)
+        })
+    }
+
     pub(crate) fn deadline(
         &self,
         config: &HttpConfig,
@@ -67,14 +135,11 @@ impl WriteProgress {
         last_io: Option<Instant>,
     ) -> Option<Instant> {
         let absolute = start.checked_add(Duration::from_millis(config.write_timeout_ms));
-        if let Some(wait) = self.waiting_since {
-            let timeout = if self.proxy {
-                config.effective_proxy_response_timeout_ms()
-            } else {
-                config.idle_timeout_ms
-            };
-            let gap = wait.checked_add(Duration::from_millis(timeout));
-            return absolute.into_iter().chain(gap).min();
+        if self.waiting() {
+            return absolute
+                .into_iter()
+                .chain(self.source_deadline(config))
+                .min();
         }
         let idle = last_io
             .and_then(|last| last.checked_add(Duration::from_millis(config.idle_timeout_ms)));

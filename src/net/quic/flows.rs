@@ -1,11 +1,14 @@
 //! QUIC stream lifecycle, flow control, scheduling and bounded buffering.
+mod ready;
 use super::connection::Close;
 use super::packet::put;
 use super::params::Peer;
 use super::reassembly::Recv;
 use super::recovery::{Frame, Space};
 use super::{Action, Application, Budget, Context, Output, Service};
+use ready::Ready;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 const WINDOW: u64 = 65536;
@@ -19,6 +22,13 @@ const BATCH: usize = 8;
 /// flow-control and memory limits.
 pub const WRITE_QUANTUM: usize = FRAME_BYTES * BATCH;
 const MAX_PENDING: usize = 128;
+const BUFFER_RETRY: Duration = Duration::from_millis(10);
+
+#[derive(Default)]
+struct Queued {
+    progress: bool,
+    waiting_for_memory: bool,
+}
 
 #[derive(Default)]
 struct SendBuffer {
@@ -48,7 +58,7 @@ impl SendBuffer {
         if fits < A::MIN_WRITE {
             // Other connections can free shared capacity without delivering
             // a packet on this connection. Don't busy-poll the source.
-            ctx.wake_at(ctx.now + Duration::from_millis(10));
+            ctx.wake_at(ctx.now + BUFFER_RETRY);
             return 0;
         }
         credit.min(fits)
@@ -69,8 +79,19 @@ impl SendBuffer {
             .min(MAX_PENDING.saturating_sub(space.queue.len()))
     }
 
+    fn pending(&self) -> bool {
+        !self.output.data.is_empty() || (self.output.finish && !self.fin_queued)
+    }
+
+    // Moving n bytes into a STREAM frame leaves len - n bytes in the
+    // deque. Each split needs one additional envelope.
+    fn minimum_buffer(&self) -> usize {
+        self.output.data.len() + FRAME_OVERHEAD
+    }
+
     /// Queue one scheduling quantum. The path congestion controller still
-    /// governs actual UDP sends. A zero-length FIN needs no byte credit.
+    /// governs actual UDP sends. The available memory covers both the
+    /// retained tail and new reliable frames, including a zero-byte FIN.
     fn queue(
         &mut self,
         id: u64,
@@ -78,13 +99,18 @@ impl SendBuffer {
         sent: &mut u64,
         peer: &Peer,
         slots: usize,
-    ) -> bool {
-        let before = self.outstanding;
+        mut available: usize,
+    ) -> Queued {
+        let mut queued = Queued::default();
         for _ in 0..slots {
             let n = (self.credit(peer, *sent).min(FRAME_BYTES as u64) as usize)
                 .min(self.output.data.len());
             let fin = self.output.finish && n == self.output.data.len() && !self.fin_queued;
             if n == 0 && !fin {
+                break;
+            }
+            if available < self.minimum_buffer() {
+                queued.waiting_for_memory = true;
                 break;
             }
             let mut data = Vec::with_capacity(n + FRAME_OVERHEAD);
@@ -97,6 +123,8 @@ impl SendBuffer {
             self.offset += n as u64;
             self.fin_queued |= fin;
             self.outstanding += data.len();
+            available -= data.capacity();
+            queued.progress = true;
             space.queue.push_back(Frame {
                 data,
                 stream: Some(id),
@@ -108,7 +136,12 @@ impl SendBuffer {
                 break;
             }
         }
-        self.outstanding != before
+        // Draining a prefix does not reduce VecDeque capacity. Only pay
+        // the cost of shrinking when the new frame needs that space.
+        if self.output.data.capacity() > available {
+            self.output.data.shrink_to_fit();
+        }
+        queued
     }
 }
 
@@ -126,6 +159,8 @@ struct Flow<A: Application> {
     tx: SendBuffer,
     role: Role<A>,
     stopped: bool,
+    waker: Option<Waker>,
+    deadline: Option<Instant>,
 }
 
 impl<A: Application> Flow<A> {
@@ -135,6 +170,8 @@ impl<A: Application> Flow<A> {
             limit: WINDOW,
             role,
             stopped: false,
+            waker: None,
+            deadline: None,
             tx: SendBuffer {
                 limit,
                 ..Default::default()
@@ -186,9 +223,10 @@ impl StreamIds {
 
 pub(super) struct Flows<A: Application> {
     open: BTreeMap<u64, Flow<A>>,
+    ready: Ready,
     // A late retransmission must never dispatch a completed request again.
     opened: [StreamIds; 2],
-    session: A::Session,
+    pub(super) session: A::Session,
     rx_total: u64,
     rx_limit: u64,
     consumed: u64,
@@ -207,6 +245,7 @@ impl<A: Application> Default for Flows<A> {
     fn default() -> Self {
         Self {
             open: BTreeMap::new(),
+            ready: Ready::default(),
             opened: Default::default(),
             session: Default::default(),
             rx_total: 0,
@@ -286,6 +325,9 @@ impl<A: Application> Flows<A> {
     pub fn acknowledge(&mut self, id: u64, bytes: usize) {
         if let Some(flow) = self.open.get_mut(&id) {
             flow.tx.outstanding -= bytes;
+            if flow.complete() {
+                self.ready.pending.insert(id);
+            }
         }
     }
 
@@ -358,6 +400,8 @@ impl<A: Application> Flows<A> {
         let mut flow = self.open.remove(&id).expect("retiring an open stream");
         self.buffered -= flow.buffered();
         self.consumed += flow.rx.discard();
+        self.ready.remove(id, flow.deadline.take());
+        flow.waker = None;
         if !flow.rx.has_final_size() {
             flow.role = Role::Discard;
             flow.tx = SendBuffer::default();
@@ -384,17 +428,22 @@ impl<A: Application> Flows<A> {
         service: &Service<A>,
         now: Instant,
         space: &mut Space,
-    ) -> Result<(), u64> {
+    ) -> Result<(), Close> {
         if id & 1 != 0 {
-            return Err(5);
+            return Err(Close::Transport(5));
         }
         let uni = id & 2 != 0;
         if id / 4 >= if uni { self.max_uni } else { self.max_bidi } {
-            return Err(4);
+            return Err(Close::Transport(4));
         }
         if !self.opened[usize::from(uni)].first_use(id / 4) {
             return Ok(());
         }
+        service
+            .app
+            .on_stream(&mut self.session, now)
+            .map_err(Close::Application)?;
+        self.ready.pending.insert(id);
         if uni {
             self.open
                 .insert(id, Flow::new(Role::Uni(Default::default()), 0));
@@ -432,6 +481,8 @@ impl<A: Application> Flows<A> {
                 return Err(3);
             }
             let before = flow.rx.buffered_bytes();
+            let available = flow.rx.available().len();
+            let new_fin = fin && !flow.rx.has_final_size();
             self.rx_total += if flow.stopped {
                 let delta = flow.rx.insert(offset + bytes.len() as u64, &[], fin)?;
                 self.consumed += flow.rx.discard();
@@ -440,6 +491,11 @@ impl<A: Application> Flows<A> {
                 flow.rx.insert(offset, bytes, fin)?
             };
             self.buffered = self.buffered - before + flow.rx.buffered_bytes();
+            // A retransmission does not wake a parked application. A new
+            // FIN still matters when its payload was delivered earlier.
+            if new_fin || flow.rx.available().len() > available {
+                self.ready.pending.insert(id);
+            }
             if self.rx_total > self.rx_limit {
                 return Err(3);
             }
@@ -458,10 +514,12 @@ impl<A: Application> Flows<A> {
     ) -> Result<(), Close> {
         let mut finished = Vec::new();
         let mut reset = Vec::new();
-        let mut writers = 0;
-        // Process unidirectional streams first. Count only streams
-        // competing for send credit, excluding unrelated pending input.
-        for (&id, flow) in &mut self.open {
+        let mut ready = self.ready.take(ctx.now);
+        // Deliver control before request callbacks in the same turn.
+        for &id in &ready {
+            let Some(flow) = self.open.get_mut(&id) else {
+                continue;
+            };
             if flow.complete() {
                 finished.push(id);
                 continue;
@@ -471,24 +529,31 @@ impl<A: Application> Flows<A> {
                     let before = flow.rx.buffered_bytes() + A::uni_buffered(parser);
                     while !flow.rx.available().is_empty() {
                         let size = flow.rx.available().len();
-                        A::receive_uni(&mut self.session, parser, flow.rx.available(), false)
+                        ctx.app
+                            .receive_uni_at(
+                                &mut self.session,
+                                parser,
+                                flow.rx.available(),
+                                false,
+                                ctx.now,
+                            )
                             .map_err(Close::Application)?;
                         flow.rx.consume(size);
                         self.consumed += size as u64;
                     }
                     if flow.rx.finished() {
-                        A::receive_uni(&mut self.session, parser, &[], true)
+                        ctx.app
+                            .receive_uni_at(&mut self.session, parser, &[], true, ctx.now)
                             .map_err(Close::Application)?;
                         finished.push(id);
                     }
                     self.buffered = self.buffered - before + flow.buffered();
                 }
                 Role::Discard if flow.rx.has_final_size() => finished.push(id),
-                Role::Bidi(stream)
-                    if flow.tx.offset < flow.tx.limit
-                        && (A::wants_write(stream) || !flow.tx.output.data.is_empty()) =>
-                {
-                    writers += 1
+                Role::Bidi(stream) if A::wants_write(stream) => {
+                    // Count resumed readers in the same turn, before sharing
+                    // the congestion window among eligible senders.
+                    self.ready.writers.insert(id);
                 }
                 _ => {}
             }
@@ -498,6 +563,7 @@ impl<A: Application> Flows<A> {
             }
         }
         for id in finished.drain(..) {
+            ready.remove(&id);
             self.retire(space, id);
         }
         if A::draining(&self.session) {
@@ -506,100 +572,193 @@ impl<A: Application> Flows<A> {
         // Prioritize the server unidirectional stream over new data.
         if peer.uni_streams > 0 {
             if let Some(control) = self.open.get_mut(&3) {
-                let before = control.tx.output.data.capacity();
-                control.tx.queue(3, space, &mut self.tx_total, peer, BATCH);
-                self.buffered -= before - control.tx.output.data.capacity();
+                if control.tx.pending() {
+                    let before = control.tx.output.data.capacity();
+                    let available = lease
+                        .buffer_limit()
+                        .saturating_sub(base + space.buffered() + self.buffered - before);
+                    let queued =
+                        control
+                            .tx
+                            .queue(3, space, &mut self.tx_total, peer, BATCH, available);
+                    if queued.waiting_for_memory {
+                        ctx.wake_at(ctx.now + BUFFER_RETRY);
+                    }
+                    self.buffered -= before - control.tx.output.data.capacity();
+                }
             }
         }
 
         // Round-robin starts *after the last stream actually served*. A turn
         // with no credit must not advance the cursor. Always drive deadlines
         // and receive-side work, including on streams without send credit.
-        let share = window.div_ceil(writers.max(1)).max(FRAME_BYTES);
-        let start = self.next_send;
-        for range in [start..u64::MAX, 0..start] {
-            for (&id, flow) in self.open.range_mut(range) {
-                let Role::Bidi(stream) = &mut flow.role else {
-                    continue;
-                };
-                let tx = &mut flow.tx;
-                let slots = tx.slots(space, share);
-                let credit = tx
-                    .credit(peer, self.tx_total)
-                    .min((slots * FRAME_BYTES) as u64) as usize;
-                ctx.allowance = if A::wants_write(stream) && tx.output.data.is_empty() && credit > 0
-                {
-                    let used = base + space.buffered() + self.buffered;
-                    let free = lease.buffer_limit().saturating_sub(used);
-                    SendBuffer::allowance(free, credit, ctx)
-                } else {
-                    0
-                };
-
-                // Only one stream is executing on the worker. Temporarily
-                // lend its own rx/tx capacity back while it transfers bytes
-                // into the request or the reliable queue. Siblings stay billed.
-                let others = self.buffered - flow.rx.buffered_bytes() - tx.output.data.capacity();
-                if !lease.retain(base + others + space.buffered()) {
-                    return Err(Close::Application(A::OVERLOADED));
+        let mut candidates: Vec<_> = ready.iter().copied().collect();
+        let mut writers = 0;
+        for &id in &self.ready.writers {
+            let tx = &self.open[&id].tx;
+            if tx.offset < tx.limit || (tx.output.finish && tx.output.data.is_empty()) {
+                writers += 1;
+                if !ready.contains(&id) {
+                    candidates.push(id);
                 }
-                self.buffered = others;
-                let mut input = flow.rx.input();
-                let before = input.available().len();
-                let action =
-                    match A::poll(&mut self.session, stream, &mut input, &mut tx.output, ctx) {
-                        Ok(action) => action,
-                        Err(code) => {
-                            self.buffered += flow.buffered();
-                            return Err(Close::Application(code));
-                        }
-                    };
-                let consumed = before - input.available().len();
-                flow.rx.consume(consumed);
-                self.consumed += consumed as u64;
-                if action == Action::Reset {
-                    reset.push(id);
-                } else {
-                    if action == Action::StopReceiving && !flow.rx.finished() && !flow.stopped {
-                        flow.stopped = true;
-                        self.consumed += flow.rx.discard();
-                        if !flow.rx.has_final_size() {
-                            command(space, &[5, id, A::NO_ERROR]);
-                        }
-                    }
-                    if flow.rx.consumed() + WINDOW / 2 >= flow.limit && !flow.stopped {
-                        flow.limit = flow.rx.consumed() + WINDOW;
-                        command(space, &[0x11, id, flow.limit]);
-                    }
-                    if tx.queue(id, space, &mut self.tx_total, peer, slots) {
-                        self.next_send = id + 4;
-                        if (!tx.output.data.is_empty() || A::wants_write(stream))
-                            && tx.credit(peer, self.tx_total) != 0
-                            && tx.slots(space, share) > 0
-                        {
-                            ctx.waker.wake_by_ref();
-                        }
-                    }
-                }
-                if action != Action::Reset && flow.complete() {
-                    finished.push(id);
-                }
-                // A parser yield can leave a short unread tail in the same
-                // allocation as the bytes just transferred to the handler.
-                let held = flow.buffered();
-                if held != 0
-                    && base + self.buffered + space.buffered() + held > lease.buffer_limit()
-                {
-                    flow.compact();
-                }
-                self.buffered += flow.buffered();
             }
+        }
+        let share = window.div_ceil(writers.max(1)).max(FRAME_BYTES);
+        candidates.sort_unstable();
+        let start = candidates.partition_point(|id| *id < self.next_send);
+        for &id in candidates[start..].iter().chain(&candidates[..start]) {
+            let Some(flow) = self.open.get_mut(&id) else {
+                continue;
+            };
+            let Role::Bidi(stream) = &mut flow.role else {
+                continue;
+            };
+            let tx = &mut flow.tx;
+            let slots = tx.slots(space, share);
+            let credit = tx
+                .credit(peer, self.tx_total)
+                .min((slots * FRAME_BYTES) as u64) as usize;
+            let fin_only = tx.output.finish && tx.output.data.is_empty() && slots > 0;
+            let notified = ready.contains(&id);
+            if !notified && credit == 0 && !fin_only {
+                continue;
+            }
+            if !notified && tx.pending() {
+                let used = base + space.buffered() + self.buffered - tx.output.data.capacity();
+                if lease.buffer_limit().saturating_sub(used) < tx.minimum_buffer() {
+                    ctx.wake_at(ctx.now + BUFFER_RETRY);
+                    continue;
+                }
+            }
+            let allowance = if A::wants_write(stream) && tx.output.data.is_empty() && credit > 0 {
+                let used = base + space.buffered() + self.buffered;
+                let free = lease.buffer_limit().saturating_sub(used);
+                let grant = SendBuffer::allowance(free, credit, ctx);
+                // A memory retry is armed. Only actual input, an application
+                // wake or a deadline needs a turn with zero allowance.
+                if grant == 0 && !notified && !fin_only {
+                    continue;
+                }
+                grant
+            } else {
+                0
+            };
+
+            // Only one stream is executing on the worker. Temporarily
+            // lend its own rx/tx capacity back while it transfers bytes
+            // into the request or the reliable queue. Siblings stay billed.
+            let others = self.buffered - flow.rx.buffered_bytes() - tx.output.data.capacity();
+            if !lease.retain(base + others + space.buffered()) {
+                return Err(Close::Application(A::OVERLOADED));
+            }
+            self.buffered = others;
+            let mut input = flow.rx.input();
+            let before = input.available().len();
+            let waker = flow
+                .waker
+                .get_or_insert_with(|| self.ready.register(id, ctx.waker));
+            let mut turn = Context {
+                app: ctx.app,
+                tls: ctx.tls,
+                events: ctx.events,
+                now: ctx.now,
+                waker,
+                allowance,
+                next: None,
+            };
+            let action = match A::poll(
+                &mut self.session,
+                stream,
+                &mut input,
+                &mut tx.output,
+                &mut turn,
+            ) {
+                Ok(action) => action,
+                Err(code) => {
+                    self.buffered += flow.buffered();
+                    return Err(Close::Application(code));
+                }
+            };
+            if flow.deadline != turn.next || flow.deadline.is_some_and(|at| at <= ctx.now) {
+                if let Some(at) = flow.deadline.take() {
+                    self.ready.deadlines.remove(&(at, id));
+                }
+                if let Some(at) = turn.next {
+                    self.ready.deadlines.insert((at, id));
+                    flow.deadline = Some(at);
+                }
+            }
+            let consumed = before - input.available().len();
+            flow.rx.consume(consumed);
+            self.consumed += consumed as u64;
+            if action == Action::Reset {
+                reset.push(id);
+            } else {
+                if action == Action::StopReceiving && !flow.rx.finished() && !flow.stopped {
+                    flow.stopped = true;
+                    self.consumed += flow.rx.discard();
+                    if !flow.rx.has_final_size() {
+                        command(space, &[5, id, A::NO_ERROR]);
+                    }
+                }
+                if flow.rx.consumed() + WINDOW / 2 >= flow.limit && !flow.stopped {
+                    flow.limit = flow.rx.consumed() + WINDOW;
+                    command(space, &[0x11, id, flow.limit]);
+                }
+                let queued = if slots != 0 && tx.pending() {
+                    let used = base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
+                    let available = lease.buffer_limit().saturating_sub(used);
+                    tx.queue(id, space, &mut self.tx_total, peer, slots, available)
+                } else {
+                    Queued::default()
+                };
+                if queued.waiting_for_memory {
+                    ctx.wake_at(ctx.now + BUFFER_RETRY);
+                }
+                // A reader given a positive allowance that produced no
+                // output must rearm its waker or register a deadline.
+                let source = A::wants_write(stream) && (allowance == 0 || queued.progress);
+                let pending = tx.pending();
+                if pending || source {
+                    self.ready.writers.insert(id);
+                } else {
+                    self.ready.writers.remove(&id);
+                }
+                if queued.progress {
+                    self.next_send = id + 4;
+                    if source && tx.output.data.is_empty() {
+                        // A zero-length FIN can follow the last available
+                        // byte of credit. Give the reader one EOF check.
+                        self.ready.pending.insert(id);
+                        ctx.waker.wake_by_ref();
+                    } else if pending
+                        && !queued.waiting_for_memory
+                        && tx.credit(peer, self.tx_total) != 0
+                        && tx.slots(space, share) > 0
+                    {
+                        ctx.waker.wake_by_ref();
+                    }
+                }
+            }
+            if action != Action::Reset && flow.complete() {
+                finished.push(id);
+            }
+            // A parser yield can leave a short unread tail in the same
+            // allocation as the bytes just transferred to the handler.
+            let held = flow.buffered();
+            if held != 0 && base + self.buffered + space.buffered() + held > lease.buffer_limit() {
+                flow.compact();
+            }
+            self.buffered += flow.buffered();
         }
         for id in finished {
             self.retire(space, id);
         }
         for id in reset {
             self.cancel(space, id, None)?;
+        }
+        if let Some(&(at, _)) = self.ready.deadlines.first() {
+            ctx.wake_at(at);
         }
         if self.consumed + CONNECTION_WINDOW / 2 >= self.rx_limit {
             self.rx_limit = self.consumed + CONNECTION_WINDOW;

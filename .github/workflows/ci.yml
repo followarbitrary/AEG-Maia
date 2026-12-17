@@ -6,12 +6,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
-      - name: Check all packages on the minimum supported Rust version
+      - name: Check production targets on the minimum supported Rust version
         env:
           RUSTFLAGS: -Dwarnings
         run: |
           for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml tools/maia-build/Cargo.toml; do
-            cargo +1.85.0 check --locked --manifest-path "$manifest" --all-targets --all-features
+            cargo +1.85.0 check --locked --manifest-path "$manifest" --all-features
+          done
+      - uses: dtolnay/rust-toolchain@1.88.0
+      - name: Check test and benchmark targets with the certificate generator
+        env:
+          RUSTFLAGS: -Dwarnings
+        run: |
+          for manifest in Cargo.toml modules/http/Cargo.toml modules/echo/Cargo.toml tools/maia-build/Cargo.toml; do
+            cargo +1.88.0 check --locked --manifest-path "$manifest" --all-targets --all-features
           done
   test:
     strategy:
@@ -51,3 +59,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --features runtime-tests --all-targets -- -D warnings
           exit $LASTEXITCODE
+  http3:
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install HTTP/3 client and build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl git openssl
+          curl --version | grep -w HTTP3
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify HTTP/3 over QUIC without TCP fallback
+        run: |
+          cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls
+          export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/debug/aeg-maia"
+          cargo test --locked --features runtime-tests --test https_runtime -- --ignored --exact http3_verified_reload_and_udp_only_listener

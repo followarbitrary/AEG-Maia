@@ -1,6 +1,6 @@
 //! HTTP/1.1 client TLS for a configured upstream.
 
-use aeg_maia::net::tls::{load_certified_key, rustls};
+use aeg_maia::net::tls::{load_certified_key, parse_certificates, rustls};
 use ring::digest::{Context, SHA256, digest};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, DnsName, ServerName, UnixTime};
@@ -281,25 +281,17 @@ fn load_roots(path: &str, roots: &mut rustls::RootCertStore) -> Result<[u8; 32],
     if pem.len() as u64 > MAX_CA_BYTES {
         return Err("PEM file exceeds 1 MiB".into());
     }
-    // The PEM iterator normally skips unrelated sections and leading junk.
-    // Require each non-whitespace section to be an X.509 certificate.
-    let mut rest = pem.trim_ascii_start();
-    while !rest.is_empty() {
-        if !rest.starts_with(b"-----BEGIN CERTIFICATE-----") {
-            return Err("expected only PEM certificates".into());
-        }
-        let Some((rustls_pemfile::Item::X509Certificate(cert), tail)) =
-            rustls_pemfile::read_one_from_slice(rest).map_err(|_| "invalid certificate PEM")?
-        else {
-            return Err("invalid certificate PEM".into());
-        };
+    let certificates = parse_certificates(&pem).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => "expected only PEM certificates",
+        _ => "invalid certificate PEM",
+    })?;
+    if certificates.is_empty() {
+        return Err("PEM file contains no certificates".into());
+    }
+    for cert in certificates {
         roots
             .add(cert)
             .map_err(|e| format!("invalid trust anchor: {e}"))?;
-        rest = tail.trim_ascii_start();
-    }
-    if roots.is_empty() {
-        return Err("PEM file contains no certificates".into());
     }
     Ok(digest(&SHA256, &pem)
         .as_ref()
@@ -438,6 +430,24 @@ mod tests {
             let policy = dir.policy("roots", bytes);
             assert!(policy.validate_files().is_err());
             assert!(policy.load("up.test").is_err());
+        }
+    }
+
+    #[test]
+    fn ca_errors_distinguish_empty_mixed_and_malformed_sections() {
+        let dir = Fixture::new();
+        for (pem, expected) in [
+            (" ", "PEM file contains no certificates"),
+            ("not PEM", "expected only PEM certificates"),
+            (
+                "-----BEGIN CERTIFICATE-----\n???",
+                "invalid certificate PEM",
+            ),
+        ] {
+            let policy = dir.policy("roots", pem);
+            let message = policy.validate_files().unwrap_err();
+            assert!(message.starts_with("proxy_tls.ca_file "));
+            assert!(message.ends_with(expected), "{message}");
         }
     }
 

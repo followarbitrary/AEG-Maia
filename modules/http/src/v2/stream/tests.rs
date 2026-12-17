@@ -1,6 +1,7 @@
 use super::*;
 use crate::types::AccessFields;
 use crate::{Admission, Connector, ExchangeContext, Handler, Response, RouteConfig, TimerService};
+use std::io::ErrorKind;
 use std::task::Waker;
 
 fn with_stream(
@@ -123,7 +124,6 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
                 asynchronous: true,
                 ..Default::default()
             },
-            waiting: false,
             started: turn.now,
             last_progress: turn.now,
             sent: 0,
@@ -202,6 +202,36 @@ fn a_scheduled_wake_is_not_an_upload_timeout() {
             assert!(timeout > turn.now);
         },
     );
+}
+
+#[test]
+fn late_timer_does_not_blame_the_source_when_the_write_deadline_expired_first() {
+    let app = Buffered(Arc::from(&b"x"[..]));
+    with_stream(&app, true, 2 * CHUNK, |stream, turn, _| {
+        let mut wire = vec![];
+        stream.window = 1;
+        assert!(matches!(
+            stream.advance(turn, &mut wire, &mut 1),
+            Outcome::Progress
+        ));
+        let Phase::Response(body) = &mut stream.phase else {
+            unreachable!()
+        };
+        let timed_out = Arc::new(AtomicBool::new(false));
+        body.source.timeout = Some(timed_out.clone());
+        // The reader starts waiting one second before the absolute deadline.
+        // By the time the worker wakes both the write and gap timers are due.
+        let absolute = turn.now + Duration::from_millis(turn.config.write_timeout_ms);
+        body.source
+            .progress
+            .wait_for_source(absolute - Duration::from_secs(1));
+        turn.now = absolute + Duration::from_millis(turn.config.idle_timeout_ms);
+        assert!(matches!(
+            stream.advance(turn, &mut wire, &mut 1),
+            Outcome::Reset(frame::CANCEL)
+        ));
+        assert!(!timed_out.load(Ordering::Acquire));
+    });
 }
 
 #[test]

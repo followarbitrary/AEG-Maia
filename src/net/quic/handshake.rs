@@ -309,8 +309,7 @@ pub(super) mod tests {
         data
     }
 
-    #[test]
-    fn custom_alpn_fragmented_hello_finished_and_authenticated_key_update() {
+    pub(in crate::net::quic) fn confirmed_pair() -> (KeyPhase, quic::Keys, KeyPhase, quic::Keys) {
         let (mut server, mut client) = pair(ALPN, PARAMETERS);
         let mut hello = Vec::new();
         assert!(client.write_hs(&mut hello).is_none());
@@ -335,8 +334,7 @@ pub(super) mod tests {
         client
             .read_hs_in_space(&handshake, quic::Space::Handshake)
             .unwrap();
-        let Some(quic::KeyChange::OneRtt { mut keys, next }) = client.write_hs(&mut finished)
-        else {
+        let Some(quic::KeyChange::OneRtt { keys, next }) = client.write_hs(&mut finished) else {
             panic!("missing application keys");
         };
         assert!(!finished.is_empty());
@@ -366,19 +364,28 @@ pub(super) mod tests {
         assert!(!info.resumed);
         assert_eq!(server.peer.uni_streams, 3);
 
+        (
+            server.phase.take().unwrap(),
+            server.keys[Level::Application as usize].take().unwrap(),
+            KeyPhase::new(next),
+            keys,
+        )
+    }
+
+    #[test]
+    fn custom_alpn_fragmented_hello_finished_and_authenticated_key_update() {
         // A forged update cannot rotate the receive keys. A verified update
         // rotates both directions, and late packets cannot roll them back.
-        let mut client_phase = KeyPhase::new(next);
-        let server_phase = server.phase.as_mut().unwrap();
-        let server_keys = server.keys[Level::Application as usize].as_mut().unwrap();
-        let first = client_phase.seal(SERVER, 0, &[1], &keys.local).unwrap();
+        let (mut server_phase, mut server_keys, mut client_phase, mut keys) = confirmed_pair();
+        let server_keys = &mut server_keys;
+        let first = client_phase.seal(SERVER, 0, &[1], &mut keys, None).unwrap();
         let header = packet::parse(&first, SERVER.len()).unwrap();
         assert_eq!(
             server_phase.open(&header, server_keys, 0),
             Some((0, vec![1]))
         );
         client_phase.advance(&mut keys);
-        let second = client_phase.seal(SERVER, 1, &[1], &keys.local).unwrap();
+        let second = client_phase.seal(SERVER, 1, &[1], &mut keys, None).unwrap();
         let mut invalid = second.clone();
         *invalid.last_mut().unwrap() ^= 1;
         let bad = packet::parse(&invalid, SERVER.len()).unwrap();
@@ -391,7 +398,7 @@ pub(super) mod tests {
         );
         assert!(server_phase.open(&header, server_keys, 2).is_none());
         let response = server_phase
-            .seal(CLIENT, 0, &[1], &server_keys.local)
+            .seal(CLIENT, 0, &[1], server_keys, None)
             .unwrap();
         let reply = packet::parse(&response, CLIENT.len()).unwrap();
         assert_eq!(client_phase.open(&reply, &mut keys, 0), Some((0, vec![1])));

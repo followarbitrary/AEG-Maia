@@ -77,6 +77,7 @@ impl Admission {
                 (!trusted_proxy).then_some(ip),
                 config.connection_limit_for(ip),
                 config.max_connections,
+                config.version == "v3",
             )?;
         Some(Lease {
             usage: self.usage.clone(),
@@ -104,6 +105,13 @@ impl Admission {
 }
 
 impl Lease {
+    pub(crate) fn address_validated(&mut self) {
+        self.usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .validated(self.id);
+    }
+
     /// Direct clients hold their IP charge on the connection. A proxy can
     /// hold several independent client IPs concurrently on the same socket.
     pub(crate) fn for_stream(&self) -> Option<Self> {
@@ -209,6 +217,28 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn unvalidated_quic_handshakes_share_a_subquota_until_verified_or_dropped() {
+        use aeg_maia::net::quic::Budget;
+        let admission = Admission::new(1024);
+        let mut config = HttpConfig {
+            version: "v3".into(),
+            max_connections: 2,
+            ..Default::default()
+        };
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let mut first = admission.acquire(peer, &config).unwrap();
+        assert!(admission.acquire(peer, &config).is_none());
+        first.validated();
+        let pending = admission.acquire(peer, &config).unwrap();
+        assert!(admission.acquire(peer, &config).is_none());
+        drop(pending);
+        assert!(admission.acquire(peer, &config).is_some());
+        drop(first);
+        config.max_connections = 1;
+        assert!(admission.acquire(peer, &config).is_some());
+    }
 
     #[test]
     fn admission_counts_ips_without_ports_and_returns_all_resources_on_drop() {

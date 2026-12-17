@@ -42,6 +42,7 @@ fn response_fields(wire: &mut &[u8]) -> qpack::Fields {
 }
 
 struct Session {
+    control: frame::Control,
     start: Instant,
     app: Http3,
     lease: Lease,
@@ -53,6 +54,7 @@ impl Session {
     fn new(config: HttpConfig, handler: impl Handler + 'static) -> Self {
         let admission = Admission::new(config.max_buffer_bytes);
         Self {
+            control: frame::Control::default(),
             start: Instant::now(),
             lease: admission
                 .acquire("10.0.0.1:4433".parse().unwrap(), &config)
@@ -89,6 +91,112 @@ impl Session {
         ch.append(bytes, fin);
         ch
     }
+}
+
+#[test]
+fn enforces_connection_work_limits_across_streams_and_resets() {
+    let cfg = HttpConfig {
+        max_streams_per_sec: 1,
+        max_resets_per_sec: 1,
+        max_frames_per_sec: 2,
+        max_control_frames_per_sec: 1,
+        ..Default::default()
+    };
+    let mut session = Session::new(cfg, Echo);
+    let mut control = frame::Control::default();
+    let now = session.start;
+    let app = &session.app;
+    app.on_stream(&mut control, now).unwrap();
+    assert_eq!(app.on_stream(&mut control, now), Err(Http3::OVERLOADED));
+    app.on_reset(&mut control, now).unwrap();
+    assert_eq!(app.on_reset(&mut control, now), Err(Http3::OVERLOADED));
+    app.on_stream(&mut control, now + Duration::from_secs(1))
+        .unwrap();
+    let mut ch = session.open(&[head(b"/", &[]), vec![0, 0, 0, 0]].concat(), true);
+    assert_eq!(ch.tick(&mut session, 0), Err(Http3::OVERLOADED));
+}
+
+#[test]
+fn control_budget_counts_each_setting_even_across_fragments() {
+    let session = Session::new(
+        HttpConfig {
+            max_control_frames_per_sec: 1,
+            ..Default::default()
+        },
+        Echo,
+    );
+    let mut control = frame::Control::default();
+    let mut stream = frame::UniStream::default();
+    let mut feed = |bytes: &[u8]| {
+        session
+            .app
+            .receive_uni_at(&mut control, &mut stream, bytes, false, session.start)
+    };
+    feed(&[0, 4, 4, 1, 0]).unwrap();
+    assert_eq!(feed(&[6, 12]), Err(Http3::OVERLOADED));
+}
+
+#[test]
+fn ignored_frames_yield_before_consuming_an_unbounded_batch() {
+    let mut session = Session::new(HttpConfig::default(), Echo);
+    let frames = [[33, 0].repeat(64), head(b"/", &[])].concat();
+    let mut ch = session.open(&frames, true);
+    ch.tick(&mut session, 0).unwrap();
+    assert_eq!(ch.rx.len(), frames.len() - 64);
+    assert!(session.logs.is_empty());
+    ch.tick(&mut session, 1).unwrap();
+    ch.tick(&mut session, 2).unwrap();
+    assert_eq!(session.logs[0].status, 200);
+}
+
+#[test]
+fn control_frames_and_qpack_instructions_are_metered() {
+    let cfg = HttpConfig {
+        max_control_frames_per_sec: 1,
+        ..Default::default()
+    };
+    let session = Session::new(cfg, Echo);
+    let mut control = frame::Control::default();
+    let mut stream = frame::UniStream::default();
+    let mut feed = |bytes: &[u8]| {
+        session
+            .app
+            .receive_uni_at(&mut control, &mut stream, bytes, false, session.start)
+    };
+    feed(&[0, 4]).unwrap();
+    feed(&[0]).unwrap();
+    assert_eq!(feed(&[33, 0]), Err(Http3::OVERLOADED));
+    let mut control = frame::Control::default();
+    assert_eq!(
+        session.app.receive_uni_at(
+            &mut control,
+            &mut frame::UniStream::default(),
+            &[2, 0x20, 0x20],
+            false,
+            session.start
+        ),
+        Err(Http3::OVERLOADED)
+    );
+}
+
+#[test]
+fn qpack_budget_spans_fragmented_sections_and_cannot_reset_on_new_stream() {
+    let bytes = head(b"/", &[]);
+    let mut frame = bytes.as_slice();
+    assert_eq!(varint(&mut frame), Some(1));
+    let size = varint(&mut frame).unwrap() as u32;
+    let cfg = HttpConfig {
+        max_qpack_bytes_per_sec: size,
+        ..Default::default()
+    };
+    let mut session = Session::new(cfg, Echo);
+    let mut ch = session.open(&bytes[..3], false);
+    ch.tick(&mut session, 0).unwrap();
+    ch.append(&bytes[3..], true);
+    ch.tick(&mut session, 0).unwrap();
+    assert_eq!(session.logs[0].status, 200);
+    let mut other = session.open(&bytes, true);
+    assert_eq!(other.tick(&mut session, 0), Err(Http3::OVERLOADED));
 }
 
 struct Channel {
@@ -132,7 +240,7 @@ impl Channel {
         };
         let mut input = Input::new(&self.rx, self.fin);
         let result = Http3::poll(
-            &mut frame::Control::default(),
+            &mut session.control,
             &mut self.stream,
             &mut input,
             &mut self.tx,
@@ -558,6 +666,7 @@ fn blocked_writes_and_short_readers_reset_only_the_failed_stream() {
 struct Origin {
     proxy: bool,
     blocked: Arc<AtomicBool>,
+    yielding: bool,
     ready: Arc<AtomicBool>,
     received: Arc<AtomicUsize>,
     timed_out: Arc<AtomicBool>,
@@ -601,6 +710,9 @@ impl Exchange for Origin {
                 response: StreamResponse::new(413, vec![], Some(5), Cursor::new(b"early")),
                 buffered_bytes: 5,
             });
+        }
+        if self.yielding {
+            return Ok(ExchangePoll::Yield);
         }
         if self.blocked.load(Ordering::Acquire) || complete {
             Ok(ExchangePoll::Wait(None))
@@ -737,12 +849,17 @@ fn upload_backpressure_pauses_rate_checks_and_response_wait_starts_at_fin() {
 
 #[test]
 fn upload_deadline_distinguishes_waiting_for_client_and_for_upstream() {
-    for (blocked, status) in [(false, 408), (true, 504)] {
+    for (blocked, yielding, status) in [(false, false, 408), (true, false, 504), (false, true, 504)]
+    {
         let config = HttpConfig {
             body_timeout_ms: 20,
             ..Default::default()
         };
-        let origin = Origin::default();
+        let origin = Origin {
+            proxy: true,
+            yielding,
+            ..Default::default()
+        };
         origin.blocked.store(blocked, Ordering::Release);
         let mut session = Session::new(config, origin.clone());
         let mut upload = session.open(&head(b"/", &[(b"content-length", b"3")]), false);
@@ -750,7 +867,9 @@ fn upload_deadline_distinguishes_waiting_for_client_and_for_upstream() {
         upload.tick(&mut session, 19).unwrap();
         assert!(upload.tx.data.is_empty());
         upload.reply(&mut session, 20, status);
-        assert_eq!(origin.timed_out.load(Ordering::Acquire), blocked);
+        // The absolute upload budget also includes time spent receiving the
+        // request. Neither backpressure nor a cooperative yield proves failure.
+        assert!(!origin.timed_out.load(Ordering::Acquire));
     }
 }
 
@@ -817,14 +936,24 @@ fn control_stream_and_shutdown_codes_belong_to_http3() {
     );
     assert_eq!(Http3::reset_uni(None), Err(frame::CLOSED_CRITICAL_STREAM));
     assert!(Http3::reset_uni(Some(&uni)).is_ok());
-    Http3::receive_uni(&mut control, &mut uni, &frame::settings(1024), false).unwrap();
+    s.app
+        .receive_uni_at(
+            &mut control,
+            &mut uni,
+            &frame::settings(1024),
+            false,
+            s.start,
+        )
+        .unwrap();
     assert_eq!(control.max_field_section_size, 1024);
     assert_eq!(
         Http3::reset_uni(Some(&uni)),
         Err(frame::CLOSED_CRITICAL_STREAM)
     );
     assert!(!Http3::draining(&control));
-    Http3::receive_uni(&mut control, &mut uni, &frame::goaway(0), false).unwrap();
+    s.app
+        .receive_uni_at(&mut control, &mut uni, &frame::goaway(0), false, s.start)
+        .unwrap();
     assert!(Http3::draining(&control));
     assert_eq!(Http3::drain(&mut control, 8), frame::goaway(8));
 }
@@ -892,4 +1021,105 @@ fn exhausted_shared_stream_records_do_not_cancel_an_existing_http3_request() {
     assert_eq!(first.reply(&mut session, 1, 200), b"one");
     reservations.pop();
     assert!(session.app.open(&session.lease, 8, session.start).is_some());
+}
+
+#[test]
+fn unknown_length_eof_needs_no_credit_after_the_last_data_frame() {
+    let mut session = Session::new(HttpConfig::default(), Echo);
+    let mut ch = session.open(&head(b"/stream", &[]), true);
+    ch.tick(&mut session, 0).unwrap();
+    ch.drain();
+    for size in [8189, 8189, 622] {
+        ch.tick_limited(&mut session, 0, size).unwrap();
+        assert_eq!(ch.drain().len(), size + 3);
+    }
+    ch.tick_limited(&mut session, 1, 0).unwrap();
+    // A final STREAM with an empty payload needs no extra byte credit.
+    assert!(ch.tx.finish && !ch.stream.reset);
+}
+
+#[test]
+fn zero_credit_reads_at_most_one_byte_and_sends_it_when_credit_returns() {
+    struct Source(Arc<AtomicUsize>);
+    impl Handler for Source {
+        fn respond(&self, _: &Request) -> Reply {
+            StreamResponse::new(200, vec![], None, Source(self.0.clone())).into()
+        }
+    }
+    impl io::Read for Source {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+                assert_eq!(out.len(), 1);
+                out[0] = b'x';
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut session = Session::new(Default::default(), Source(reads.clone()));
+    let mut ch = session.open(&head(b"/", &[]), true);
+    ch.tick(&mut session, 0).unwrap();
+    ch.drain();
+    for ms in 1..=3 {
+        ch.tick_limited(&mut session, ms, 0).unwrap();
+        assert!(ch.tx.data.is_empty() && !ch.tx.finish);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+    ch.tick_limited(&mut session, 4, 1).unwrap();
+    assert_eq!(ch.drain(), frame::data(b"x"));
+    ch.tick_limited(&mut session, 5, 0).unwrap();
+    assert!(ch.tx.finish && !ch.stream.reset);
+    assert_eq!(reads.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn absolute_write_deadline_does_not_mark_a_short_source_wait_as_failed() {
+    let config = HttpConfig {
+        proxy_response_timeout_ms: Some(1000),
+        write_timeout_ms: 200,
+        ..Default::default()
+    };
+    let origin = Origin {
+        proxy: true,
+        ..Origin::default()
+    };
+    origin.ready.store(true, Ordering::Release);
+    let mut session = Session::new(config, origin.clone());
+    let mut body = session.open(&head(b"/", &[]), true);
+    body.tick(&mut session, 0).unwrap();
+    assert!(!body.drain().is_empty());
+    body.tick(&mut session, 175).unwrap();
+    body.tick(&mut session, 200).unwrap();
+    assert!(body.stream.reset);
+    assert!(
+        !origin.timed_out.load(Ordering::Acquire),
+        "marked upstream failed after only 25ms of waiting"
+    );
+}
+
+#[test]
+fn minimum_header_size_must_accommodate_a_basic_https_request() {
+    let parse = |size: usize| {
+        let text = format!(
+            "version = 'v3'\nmax_header_bytes={size}\ntls = {{certificate='cert.pem', private_key='key.pem'}}"
+        );
+        HttpConfig::parse(Some(&toml::from_str(&text).unwrap()))
+    };
+    let cfg = parse(167).unwrap();
+    let mut session = Session::new(cfg, Echo);
+    let fields: Vec<(&[u8], &[u8])> = vec![
+        (b":method", b"GET"),
+        (b":path", b"/"),
+        (b":scheme", b"https"),
+        (b":authority", b"a"),
+    ];
+    let mut ch = session.open(&frame::headers(&fields), true);
+    ch.tick(&mut session, 0).unwrap();
+    assert_eq!(session.logs[0].status, 200);
+    assert!(
+        parse(128).is_err(),
+        "configuration must reject a limit that cannot hold the required request fields"
+    );
 }

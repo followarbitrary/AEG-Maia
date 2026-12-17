@@ -497,7 +497,9 @@ impl Session {
             };
             let outcome = stream.advance(&mut local, &mut self.output, &mut self.window);
             if start != self.output.len() {
-                let deadline = stream.write_deadline(turn);
+                // Only the absolute bound survives after a stream finishes.
+                // Rate and idle deadlines use live stream and socket progress.
+                let deadline = stream.absolute_write_deadline(turn);
                 self.output_deadline = Some(
                     self.output_deadline
                         .map_or(deadline, |old| old.min(deadline)),

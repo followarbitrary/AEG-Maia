@@ -122,7 +122,7 @@ directory = "logs/maia"
 # Each rendered record fits in 4096 bytes including the final newline.
 # Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
 # Keep status, ID and method before variable-length request fields. {path} never includes a query.
-format = "{timestamp} [{level:<5}] [{target}] status={http_status} id={request_id} method={http_method} {message} client={client_ip} peer={peer_addr} host={http_host} path={path}"
+format = "{timestamp} [{level:<5}] [{target}] status={http_status} id={request_id} client={client_ip} peer={peer_addr} method={http_method} host={http_host} path={path} {message}"
 
 [logging.outputs]
 # Each level is routed separately; [] disables it. To capture all levels in one file,
@@ -179,17 +179,20 @@ listen = ["127.0.0.1:8080"]
 # v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
 # New streams above this cap or without a shared slot get REFUSED_STREAM.
 # max_concurrent_streams = 64
-# v2 inbound rates per TCP connection. Each bucket refills continuously up to
+# v2 and v3 inbound rates per connection. Each bucket refills continuously up to
 # one second of credit. Rates must be 1..4294967295, never zero. Exceeding
-# any limit closes the connection with GOAWAY (ENHANCE_YOUR_CALM).
+# any limit closes v2 with ENHANCE_YOUR_CALM or v3 with H3_EXCESSIVE_LOAD.
 # max_frames_per_sec = 262144         # All frames, including DATA.
 # max_control_frames_per_sec = 16384  # SETTINGS counts each entry, at least one.
-# max_streams_per_sec = 16384         # All HEADERS, including refusals and trailers.
-# max_resets_per_sec = 1024           # Inbound RST_STREAM frames.
-# max_hpack_bytes_per_sec = 16777216  # Compressed header fragments only.
-# Control also counts PING, PRIORITY, GOAWAY, CONTINUATION, unknown frames,
+# max_streams_per_sec = 16384         # v2 HEADERS or new v3 peer streams, including refusals.
+# max_resets_per_sec = 1024           # v2 RST_STREAM or v3 RESET_STREAM and STOP_SENDING.
+# max_hpack_bytes_per_sec = 16777216  # v2 compressed header fragments.
+# max_qpack_bytes_per_sec = 16777216  # v3 field sections and QPACK instructions.
+# v3 counts each HTTP frame once. Control includes empty DATA, unknown
+# frames, SETTINGS entries and QPACK instructions.
+# v2 control also counts PING, PRIORITY, GOAWAY, CONTINUATION, unknown frames,
 # empty or padding-only DATA, and WINDOW_UPDATE increments below 4096.
-# The v2 stream and frame limits above do not change QUIC or QPACK limits.
+# Before address validation, v3 handshakes share ceil(max_connections / 2) slots.
 # Disable Nagle for accepted TCP connections in v1 and v2 (default true).
 # Set false to allow TCP to combine small writes while awaiting ACKs. v3 ignores this.
 tcp_nodelay = true
@@ -252,7 +255,7 @@ proxy_pool_idle_timeout_ms = 30000
 max_buffer_bytes = 67108864
 # Up to 65536 bytes (default 16384) and 64 regular header fields. In v2 and
 # v3, a Host field synthesized from :authority uses one of those 64 slots.
-# Minimum 128 for v1 and v3, 166 for cleartext v2 or 167 for v2 over TLS.
+# Minimum 128 for v1, 166 for cleartext v2 or 167 for v2 over TLS and v3.
 # v1 counts the request line and headers. v2 and v3 count decoded names and values
 # plus 32 bytes per field, including pseudo-headers. v3 applies the limit to
 # headers and trailers separately. Leave room for all fields. The four

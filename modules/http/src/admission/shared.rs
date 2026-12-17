@@ -55,6 +55,7 @@ enum Storage {
 struct Refund {
     close: bool,
     finish: bool,
+    validated: bool,
     shrink: Option<usize>,
 }
 
@@ -152,9 +153,16 @@ impl Shared {
         ip: Option<IpAddr>,
         limit: usize,
         max_connections: usize,
+        unverified: bool,
     ) -> Option<usize> {
         let mut owner = self.owner;
-        let result = self.access(|table| table.acquire(&mut owner, ip, limit, max_connections))?;
+        let result = self.access(|table| {
+            if unverified {
+                table.acquire_handshake(&mut owner, ip, limit, max_connections)
+            } else {
+                table.acquire(&mut owner, ip, limit, max_connections)
+            }
+        })?;
         self.owner = owner;
         result
     }
@@ -210,6 +218,9 @@ impl Shared {
                         table.release(id, refund.close);
                     }
                     if !refund.close {
+                        if refund.validated {
+                            table.validated(id);
+                        }
                         if let Some(bytes) = refund.shrink {
                             table.retain(id, self.budget, bytes);
                         }
@@ -237,6 +248,12 @@ impl Shared {
         // contention. Growth must still be committed by retain() this turn.
         self.access(|table| table.available(id, budget))
             .unwrap_or(budget)
+    }
+
+    pub(super) fn validated(&mut self, id: usize) {
+        if self.access(|table| table.validated(id)).is_none() {
+            self.refunds.entry(id).or_default().validated = true;
+        }
     }
 
     pub(super) fn release(&mut self, id: usize, close: bool) {

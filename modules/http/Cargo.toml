@@ -13,7 +13,6 @@ memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 ring = "0.17"
 rustls-native-certs = "0.8"
-rustls-pemfile = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
@@ -22,8 +21,8 @@ libc = "0.2"
 
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
-# Keep the certificate generator compatible with Rust 1.85.
-time = "=0.3.36"
+# Test certificates only. 0.3.47 fixes RUSTSEC-2026-0009 and needs Rust 1.88.
+time = "=0.3.47"
 
 [[bench]]
 name = "parser"

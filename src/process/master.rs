@@ -206,9 +206,14 @@ struct Child {
     kill_timer: Option<TimerId>,
     retiring: Option<Instant>,
     terminated: Option<Instant>,
-    channel_closed: bool,
+    channel_failed: bool,
+    awaiting_exit: bool,
 }
 impl Child {
+    fn accepts_control(&self) -> bool {
+        !self.channel_failed && !self.awaiting_exit
+    }
+
     fn cancel_timers(&mut self, timers: &TimerService) {
         cancel_timer(timers, &mut self.startup_timer);
         cancel_timer(timers, &mut self.drain_timer);
@@ -216,7 +221,7 @@ impl Child {
     }
 
     fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) {
-        if self.channel_closed {
+        if !self.accepts_control() {
             return;
         }
         let byte_len = match message.encode() {
@@ -237,7 +242,7 @@ impl Child {
             // the event loop's regular flush. Only evict when an actual send
             // attempt cannot free enough budget, preserving FIFO and accounting.
             self.flush(poller, logger);
-            if self.channel_closed {
+            if self.channel_failed {
                 return;
             }
         }
@@ -254,7 +259,7 @@ impl Child {
     }
 
     fn flush(&mut self, poller: &Poller, logger: &Logger) {
-        if self.channel_closed {
+        if !self.accepts_control() {
             return;
         }
         while let Some(queued) = self.outbox.front() {
@@ -272,14 +277,18 @@ impl Child {
         }
     }
 
-    fn fail_channel(&mut self, poller: &Poller, logger: &Logger, reason: impl std::fmt::Display) {
-        if self.channel_closed {
-            return;
-        }
-        self.channel_closed = true;
+    fn detach_control(&mut self, poller: &Poller) {
         self.outbox.clear();
         self.outbox_bytes = 0;
         let _ = poller.delete(self.channel.as_raw_fd());
+    }
+
+    fn fail_channel(&mut self, poller: &Poller, logger: &Logger, reason: impl std::fmt::Display) {
+        if self.channel_failed {
+            return;
+        }
+        self.channel_failed = true;
+        self.detach_control(poller);
         logger.report(
             Level::Error,
             "master",
@@ -545,7 +554,7 @@ impl Master {
         let live = self
             .children
             .values()
-            .filter(|child| !child.channel_closed)
+            .filter(|child| child.accepts_control())
             .map(|child| child.info.clone());
         worker::PeerTable::new(live, std::mem::take(&mut self.reaped))
     }
@@ -678,7 +687,8 @@ impl Master {
                 kill_timer: None,
                 retiring: None,
                 terminated: None,
-                channel_closed: false,
+                channel_failed: false,
+                awaiting_exit: false,
             },
         );
         // The table owns the child immediately, even if epoll registration later fails.
@@ -714,7 +724,7 @@ impl Master {
     fn queue(&mut self, slot: usize, message: Wire) {
         if let Some(child) = self.children.get_mut(&slot) {
             child.queue(message, &self.poller, &self.logger);
-            if child.channel_closed {
+            if child.channel_failed {
                 child.cancel_timers(&self.timers);
             }
         }
@@ -722,7 +732,7 @@ impl Master {
     fn flush(&mut self) {
         for child in self.children.values_mut() {
             child.flush(&self.poller, &self.logger);
-            if child.channel_closed {
+            if child.channel_failed {
                 child.cancel_timers(&self.timers);
             }
         }
@@ -731,7 +741,7 @@ impl Master {
     fn receive(&mut self, slot: usize) {
         loop {
             let packet = match self.children.get(&slot) {
-                Some(c) if !c.channel_closed => c.channel.recv::<Wire>(),
+                Some(c) if c.accepts_control() => c.channel.recv::<Wire>(),
                 _ => return,
             };
             match packet {
@@ -792,8 +802,27 @@ impl Master {
                 Ok(None) => return,
                 Err(error) => {
                     if let Some(c) = self.children.get_mut(&slot) {
-                        // SIGCHLD/waitpid is authoritative for process lifetime;
-                        // a broken control channel is fatal regardless of exit status.
+                        // Linux closes the child's control socket in _exit before
+                        // waitpid necessarily sees a zombie. A retiring worker has
+                        // already acknowledged Quit. Let waitpid report its status,
+                        // retaining a bounded fallback even for unlimited drains.
+                        if error.kind() == std::io::ErrorKind::UnexpectedEof
+                            && c.retiring.is_some()
+                            && c.quiesced
+                        {
+                            c.awaiting_exit = true;
+                            c.detach_control(&self.poller);
+                            if c.kill_timer.is_none() {
+                                c.kill_timer = Some(schedule_supervisor(
+                                    &self.timers,
+                                    &self.supervisor_inbox,
+                                    Instant::now()
+                                        + Duration::from_millis(c.config.process.kill_timeout_ms),
+                                    SupervisorAction::Kill(c.info.clone()),
+                                ));
+                            }
+                            return;
+                        }
                         c.fail_channel(&self.poller, &self.logger, error);
                         c.cancel_timers(&self.timers);
                     }
@@ -971,7 +1000,7 @@ impl Master {
                 if Some(c.info.generation) == self.active
                     && c.activated
                     && !c.udp_granted
-                    && !c.channel_closed
+                    && !c.channel_failed
                     && c.retiring.is_none()
                     && !assigned
                         .iter()
@@ -1054,7 +1083,11 @@ impl Master {
             child.cancel_timers(&self.timers);
             let _ = self.poller.delete(child.channel.as_raw_fd());
             self.logger.report(
-                Level::Info,
+                if child.awaiting_exit && status != 0 {
+                    Level::Error
+                } else {
+                    Level::Info
+                },
                 "master",
                 format_args!(
                     "master: reaped generation={} slot={slot} pid={pid} status={status}",
@@ -1175,7 +1208,7 @@ impl Master {
                         && !self.stopping
                         && !c.activated
                         && c.retiring.is_none()
-                        && !c.channel_closed
+                        && !c.channel_failed
                     {
                         c.cancel_timers(&self.timers);
                         unsafe {
@@ -1191,7 +1224,7 @@ impl Master {
                         && c.retiring.is_some()
                         && c.terminated.is_none()
                         && c.config.process.drain_timeout_ms > 0
-                        && !c.channel_closed
+                        && !c.channel_failed
                 }) {
                     self.terminate(info.slot, Instant::now());
                 }
@@ -1201,10 +1234,18 @@ impl Master {
                     if c.info == info
                         && c.kill_timer == Some(timer)
                         && c.retiring.is_some()
-                        && c.terminated.is_some()
-                        && !c.channel_closed
+                        && (c.terminated.is_some() || c.awaiting_exit)
+                        && !c.channel_failed
                     {
                         c.cancel_timers(&self.timers);
+                        if c.awaiting_exit {
+                            c.fail_channel(
+                                &self.poller,
+                                &self.logger,
+                                "worker did not exit after control EOF",
+                            );
+                            return;
+                        }
                         unsafe {
                             libc::kill(c.info.pid, libc::SIGKILL);
                         }
@@ -1551,7 +1592,8 @@ mod tests {
             kill_timer: None,
             retiring: None,
             terminated: None,
-            channel_closed: false,
+            channel_failed: false,
+            awaiting_exit: false,
         };
         (child, peer, process)
     }
@@ -1819,6 +1861,41 @@ mod tests {
     }
 
     #[test]
+    fn quiesced_eof_waits_for_reap_but_active_eof_is_fatal() {
+        if isolated_test("quiesced_eof_waits_for_reap_but_active_eof_is_fatal") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let peer = insert_test_child(master, 0);
+            master.retire(0, Instant::now());
+            peer.send(&Wire::Quiesced, None).unwrap();
+            drop(peer);
+            master.receive(0);
+            assert!(master.children[&0].quiesced);
+            assert!(!master.children[&0].channel_failed);
+            master.flush();
+            master.reap();
+            assert_child_running(master, 0);
+            let child = &master.children[&0];
+            assert!(!child.accepts_control());
+            assert!(child.outbox.is_empty());
+            let event = SupervisorEvent {
+                timer: child.kill_timer.unwrap(),
+                action: SupervisorAction::Kill(child.info.clone()),
+            };
+            master.process_supervisor_event(event);
+            assert!(master.children[&0].channel_failed);
+            wait_child_exit(master, 0);
+
+            // A live worker that has not quiesced cannot detach from supervision.
+            drop(insert_test_child(master, 1));
+            master.receive(1);
+            assert!(master.children[&1].channel_failed);
+            wait_child_exit(master, 1);
+        });
+    }
+
+    #[test]
     fn supervisor_activation_cancels_startup_even_after_callback_queued() {
         if isolated_test("supervisor_activation_cancels_startup_even_after_callback_queued") {
             return;
@@ -1968,7 +2045,7 @@ mod tests {
             let _peer = insert_test_child(master, 7);
             let child = master.children.get_mut(&7).unwrap();
             let info = child.info.clone();
-            child.channel_closed = true;
+            child.channel_failed = true;
             master.reap();
             let before = master.take_worker_peers();
             assert!(before.peers().is_empty());
@@ -2645,7 +2722,7 @@ mod tests {
         child.queue(Wire::Quit, &poller, &logger);
         let charged = expected.iter().map(Vec::len).sum::<usize>();
         child.flush(&poller, &logger);
-        assert!(!child.channel_closed);
+        assert!(!child.channel_failed);
         assert_eq!(child.outbox.len(), expected.len());
         assert_eq!(child.outbox_bytes, charged);
         for _ in 0..filled {
@@ -2722,7 +2799,7 @@ mod tests {
             for message in messages {
                 child.queue(message, &poller, &logger);
             }
-            assert!(!child.channel_closed);
+            assert!(!child.channel_failed);
             assert!(child.outbox.len() < expected.len());
             assert!(child.outbox.len() <= MAX_OUTBOX_FRAMES);
             assert!(child.outbox_bytes <= MAX_OUTBOX_BYTES);
@@ -2736,7 +2813,7 @@ mod tests {
                 }
                 let before = child.outbox_bytes;
                 child.flush(&poller, &logger);
-                assert!(!child.channel_closed);
+                assert!(!child.channel_failed);
                 assert!(child.outbox_bytes < before);
                 assert_eq!(
                     child.outbox_bytes,
@@ -2770,13 +2847,13 @@ mod tests {
             stalled.queue(Wire::Activate, &poller, &logger);
         }
         stalled.flush(&poller, &logger);
-        assert!(!stalled.channel_closed);
+        assert!(!stalled.channel_failed);
         assert_eq!(stalled.outbox.len(), MAX_OUTBOX_FRAMES);
         // Make the fd readable to prove failure removes it from epoll.
         stalled_peer.send(&Wire::Activated, None).unwrap();
         assert_eq!(poller.wait(0).unwrap(), vec![1]);
         stalled.queue(Wire::Quit, &poller, &logger);
-        assert!(stalled.channel_closed);
+        assert!(stalled.channel_failed);
         assert!(stalled.outbox.is_empty());
         assert_eq!(stalled.outbox_bytes, 0);
         assert!(poller.wait(0).unwrap().is_empty());
@@ -2796,7 +2873,7 @@ mod tests {
             healthy_peer.recv::<Wire>().unwrap().unwrap().message,
             Wire::Activate
         ));
-        assert!(!healthy.channel_closed);
+        assert!(!healthy.channel_failed);
         assert_eq!(
             unsafe { libc::waitpid(healthy_process.0, std::ptr::null_mut(), libc::WNOHANG) },
             0
@@ -2836,7 +2913,7 @@ mod tests {
                     );
                 }
                 assert_eq!(child.outbox_bytes, MAX_OUTBOX_BYTES);
-                assert!(!child.channel_closed);
+                assert!(!child.channel_failed);
                 assert!(child.outbox.len() < MAX_OUTBOX_FRAMES);
                 child.queue(Wire::Quit, &poller, &logger);
             } else if failure == "encode" {
@@ -2853,7 +2930,7 @@ mod tests {
                 drop(peer);
                 child.flush(&poller, &logger);
             }
-            assert!(child.channel_closed, "{failure}");
+            assert!(child.channel_failed, "{failure}");
             assert!(child.outbox.is_empty(), "{failure}");
             assert_eq!(child.outbox_bytes, 0, "{failure}");
             process.assert_killed();

@@ -79,7 +79,7 @@ impl RequestPolicy {
                     return Err(403);
                 }
             }
-            None if request.version == Version::Http11 => return Err(400),
+            None if request.version != Version::Http10 => return Err(400),
             None if !self.any_host => return Err(403),
             None => {}
         }
@@ -843,10 +843,12 @@ mod tests {
     }
 
     #[test]
-    fn hostless_http10_requires_explicit_wildcard_and_http11_requires_host() {
+    fn only_http10_allows_an_absent_host_with_an_explicit_wildcard() {
         for (hosts, expected) in [(vec!["*"], 200), (vec!["example.com"], 403), (vec![], 403)] {
             let router = Router::new(&config(&hosts)).unwrap();
             let mut request = request("GET", "/hello", None);
+            assert_eq!(router.handle(&request).status, 400);
+            request.version = Version::Http2;
             assert_eq!(router.handle(&request).status, 400);
             request.version = Version::Http10;
             assert_eq!(router.handle(&request).status, expected);

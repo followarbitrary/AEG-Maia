@@ -79,8 +79,11 @@ shared_bytes = 1048576
 # The master allocates only the required extra space. Both defaults are 1 MiB.
 # Use either region_bytes or its legacy alias generation_shared_bytes.
 # Registering HTTP reserves space for admission and upstream state even before
-# enabling listeners. HTTP can track min(floor(region_bytes / 128), 65536)
-# connections, or 8192 at the default. Use at least 8388608 bytes for 65536.
+# enabling listeners. The admission table holds C = min(floor(region_bytes / 128),
+# 131072) records and uses 48 + 72 * C bytes, plus locks and alignment.
+# Each TCP connection and each in-flight v2 stream uses one record. The table
+# reserves max_connections records for TCP, leaving C - max_connections for
+# streams (8192 - 1024 = 7168 by default), including draining generations.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
 region_bytes = 1048576
 
@@ -134,11 +137,27 @@ error = ["console", "file:error.log"]
 # Reload prepares new sinks before promotion; old workers retain their old logger.
 
 # ============================================================================
-# 5. HTTP/1 service (the only active business configuration in this example)
+# 5. HTTP service (the only active business configuration in this example)
 # ============================================================================
 [modules.http]
-# Only "v1" is implemented (HTTP/1.0 and HTTP/1.1); v2/v3 are rejected, not downgraded.
+# One protocol per instance. Use "v1" (default) for HTTP/1.0 and HTTP/1.1,
+# or "v2" for HTTP/2. No automatic fallback, h2c Upgrade, CONNECT, WebSocket,
+# server push or HTTP/3. With v2 and no TLS, use prior knowledge directly.
+# curl -i --http2-prior-knowledge http://localhost:8080/health
 version = "v1"
+# v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
+# New streams above this cap or without a shared slot get REFUSED_STREAM.
+# max_concurrent_streams = 64
+# v2 inbound rates per TCP connection. Each bucket refills continuously up to
+# one second of credit. Rates must be 1..4294967295, never zero. Exceeding
+# any limit closes the connection with GOAWAY (ENHANCE_YOUR_CALM).
+# max_frames_per_sec = 262144         # All frames, including DATA.
+# max_control_frames_per_sec = 16384  # SETTINGS counts each entry, at least one.
+# max_streams_per_sec = 16384         # All HEADERS, including refusals and trailers.
+# max_resets_per_sec = 1024           # Inbound RST_STREAM frames.
+# max_hpack_bytes_per_sec = 16777216  # Compressed header fragments only.
+# Control also counts PING, PRIORITY, GOAWAY, CONTINUATION, unknown frames,
+# empty or padding-only DATA, and WINDOW_UPDATE increments below 4096.
 # No listeners by default. Numeric IPv4:port or [IPv6]:port; nonzero, unique addresses.
 # Loopback is deliberate; use 0.0.0.0 or [::] only if external exposure is intended.
 listen = ["127.0.0.1:8080"]
@@ -150,13 +169,18 @@ tcp_nodelay = true
 # an explicit port must match. IPv6 is a STRING with brackets. No DNS/IDNA/wildcard suffixes.
 # [] denies all hosts; '*' is the sole wildcard. Invalid Host returns 400; denied Host 403.
 allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
-# HTTP limits count all listeners and workers, including draining generations.
+# TCP, IP and buffer limits span all listeners and workers under one master,
+# including draining generations.
 # On reload, new workers apply the new limits to the combined usage.
 # Lowering a limit lets in-flight requests finish under their original settings.
-# max_connections defaults to 1024. Set it between 1 and the table capacity.
+# max_connections accepts 1..65536 (default 1024). With listeners enabled,
+# check requires max_connections <= C for v1, or max_connections +
+# max_concurrent_streams <= C for v2. Without listeners these checks are skipped.
 max_connections = 1024
-# The per-IP quota combines direct TCP connections and active requests
-# from trusted proxies through response flush, across all workers.
+# Each direct TCP connection counts once regardless of multiplexing. Trusted
+# proxies count each active request or stream through response flush or cancellation.
+# A finished v2 stream releases body buffers before its final socket flush.
+# Both share one per-IP quota across workers and generations.
 # Set 0 to disable the default quota. Existing clients still count if a later
 # reload enables the quota.
 max_connections_per_ip = 64
@@ -175,8 +199,16 @@ proxy_pool_max_idle = 32
 proxy_pool_idle_timeout_ms = 30000
 # Total retained HTTP input, parser and output buffers across all workers in bytes.
 # Excludes TLS, socket buffers, temporary allocations and other process memory.
+# v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).
+# Input, header fragments, queued DATA and extra output use actual capacity.
+# Buffered handler replies count the entire body. Built-in inline bodies are shared.
+# check requires at least 107016 + max(max_header_bytes, 16384) bytes for v2
+# (123400 by default), including room for a receive window and a small response.
 max_buffer_bytes = 67108864
-# Request-line + headers byte limit: 128..65536; default 16384; at most 64 header fields.
+# Up to 65536 bytes (default 16384) and 64 regular header fields.
+# Minimum 128 for v1, 166 for cleartext v2 or 167 for v2 over TLS.
+# v1 counts the request line and headers. v2 counts decoded names and values
+# plus 32 bytes per field, including pseudo-headers.
 max_header_bytes = 16384
 # Total decoded request bytes, default 65536. Use e.g. 8388608 for an 8 MiB upload.
 # Streaming, proxy and discard modes use this limit. Buffered handlers also cap bodies at 1 MiB.
@@ -184,7 +216,8 @@ max_body_bytes = 65536
 # No-I/O timeout during request receive/response send: 1..86400000; default 15000.
 idle_timeout_ms = 15000
 # Both deadlines start at the first byte of each request. I/O never extends them.
-# Each accepts 1..86400000 ms. An unfinished request times out with 408 and closes.
+# Each accepts 1..86400000 ms. v2 tracks deadlines independently for each stream.
+# A timed-out upload can receive a 408 while other streams continue.
 header_timeout_ms = 5000
 body_timeout_ms = 30000
 # Check average header and decoded body rates separately after a grace period
@@ -201,25 +234,29 @@ min_write_grace_ms = 2000
 keep_alive = true
 # Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.
 keep_alive_timeout_ms = 15000
-# Requests per connection: 0..1000000; default 0 (unlimited). At the cap the response
-# says Connection: close, and remaining pipelined requests are not dispatched.
+# Requests per connection, 0..1000000 (default 0, unlimited). At the cap v1
+# sends Connection: close. v2 sends GOAWAY and drains accepted streams.
 keep_alive_max_requests = 0
 # The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
-# HTTP/1.0 falls back to Content-Length. Streamed responses select framing by length.
+# HTTP/1.0 falls back to Content-Length. HTTP/2 ignores this option and uses DATA
+# and END_STREAM for both buffered and streamed responses.
 # HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
 chunked_response = false
-# Emit per-request access records (including protocol errors) through the shared logger.
+# Log handled requests including error responses. A v2 stream reset before
+# a final response does not generate an access record.
 # Default true. Records describe handled/queued outcomes, not proof of client delivery.
 access_log = true
 # {uri} and {request_url} omit the query by default. Enabling it may expose tokens
 # to every configured info sink. {path}, {uri} and {request_url} each allow up to 1024 bytes.
 access_log_include_query = false
 
-# Request framing: Content-Length or one HTTP/1.1 Transfer-Encoding: chunked is supported.
+# v1 accepts Content-Length or one HTTP/1.1 Transfer-Encoding: chunked.
 # Duplicate Host/Content-Length, TE+CL, HTTP/1.0 TE, obs-fold and malformed framing fail.
 # Safe trailers are checked separately. Unknown transfer codings return 501.
-# HTTP/1.1 supports Expect: 100-continue. Other expectations return 417.
-# Accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
+# v1 accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
+# v2 checks :scheme against the transport. The host field is required only
+# when :authority is absent. If both are sent, the host and port must match.
+# HTTP/1.1 and HTTP/2 support Expect: 100-continue. Other expectations return 417.
 
 # ============================================================================
 # 6. HTTP routes (up to 1024)
@@ -243,7 +280,8 @@ access_log_include_query = false
 #   proxy_health = health thresholds and optional periodic GET probes.
 #   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
-# Framing/hop-by-hop headers and X-Request-Id are managed by the runtime, not routes.
+# Framing/hop-by-hop headers and X-Request-Id are managed by the runtime.
+# v2 rejects HTTP2-Settings and response values with leading or trailing SP/HTAB.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
 # At most 32 explicit methods per (match_type, path); duplicate triples are rejected.
 # All matchers ignore the query, merge repeated slashes, decode unreserved bytes
@@ -321,9 +359,14 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # The worker resolves names on demand. It caches successes for 60s and failures
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
 # share a 5s deadline. Requests are never replayed after writing starts.
-# Maia sends Connection: keep-alive upstream. Only fully consumed, persistent
-# HTTP/1.1 connections for the same authority and a current address are reused.
-# Early final responses during upload also close the client connection.
+# Maia always sends HTTP/1.1 and Connection: keep-alive upstream. A v2 upload
+# keeps its declared Content-Length. The last byte (the final header LF for
+# zero length) waits for END_STREAM and trailer validation. Unknown lengths
+# use chunked encoding and defer the terminating chunk until validation.
+# Only fully consumed, persistent connections for the same authority and
+# a current address are reused.
+# Early final responses end the v1 connection or the corresponding v2 stream.
+# Plain upstream sockets use one-shot readiness to avoid repeated wakes while blocked.
 # Maia handles Expect locally and rebuilds X-Forwarded-For, X-Forwarded-Proto
 # and X-Forwarded-Host from the incoming request. HTTP I/O deadlines still apply.
 # CONNECT tunnels and protocol upgrades are unsupported.
@@ -442,10 +485,13 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # 2) Change modules.http.listen ABOVE to ["127.0.0.1:8443"] if you want the conventional
 #    example TLS port. Do not append a second [modules.http] table here.
 # 3) Uncomment only the OPTIONAL TLS block. Keep OPTIONAL SNI commented unless needed.
-# 4) check, then run; curl --cacert certs/localhost.pem https://localhost:8443/health
+# 4) check, then run. Choose the command matching modules.http.version.
+# v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
+# v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 # Without [modules.http.tls], listeners are plain HTTP. With it, ALL HTTP listeners
 # use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
-# The listener supports TLS 1.2/1.3 and HTTP/1.1 ALPN. Inbound mTLS is unsupported.
+# TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.
+# Inbound mTLS is unsupported.
 # Configure outbound TLS and optional client authentication per proxy route above.
 # certificate/private_key: required nonempty paths, <=4096 bytes, no NUL.
 # Each PEM file is limited to 1 MiB; only X509 certificates or one supported key per file.

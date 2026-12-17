@@ -1,0 +1,510 @@
+//! Deterministic worker turns with a synthetic clock and a nonblocking peer.
+use super::*;
+use crate::{Admission, Connector, Request, Response, TimerService};
+use frame::*;
+use std::io;
+
+const POST: &[u8] = b"\x83\x86\x84\x01\x01a";
+
+struct App;
+impl Handler for App {
+    fn handle(&self, _: &Request) -> Response {
+        Response {
+            status: 200,
+            headers: vec![],
+            body: Arc::from(&b"ok"[..]),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Peer {
+    wire: Vec<u8>,
+    input: Vec<u8>,
+    blocked: bool,
+    eof: bool,
+}
+
+impl Read for Peer {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if self.input.is_empty() && !self.eof {
+            return Err(ErrorKind::WouldBlock.into());
+        }
+        let n = bytes.len().min(self.input.len());
+        bytes[..n].copy_from_slice(&self.input[..n]);
+        self.input.drain(..n);
+        Ok(n)
+    }
+}
+
+impl Write for Peer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.blocked {
+            Err(ErrorKind::WouldBlock.into())
+        } else {
+            self.wire.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Client {
+    start: Instant,
+    cfg: HttpConfig,
+    io: Transport,
+    session: Session,
+    peer: Peer,
+    worker: ExchangeContext,
+    logs: Vec<AccessLog>,
+}
+
+impl Client {
+    fn new() -> Self {
+        Self::with_budget(HttpConfig::default().max_buffer_bytes)
+    }
+    fn with_budget(max_buffer_bytes: usize) -> Self {
+        let start = Instant::now();
+        let cfg = HttpConfig {
+            version: "v2".into(),
+            max_buffer_bytes,
+            access_log: true,
+            min_read_bytes_per_sec: 1024,
+            min_read_grace_ms: 1000,
+            min_write_bytes_per_sec: 0,
+            write_timeout_ms: 5000,
+            idle_timeout_ms: 10000,
+            ..HttpConfig::default()
+        };
+        let mut lease = Admission::new(cfg.max_buffer_bytes)
+            .acquire("127.0.0.1:1".parse().unwrap(), &cfg)
+            .unwrap();
+        assert!(lease.retain(connection_reserve()));
+        let mut session = Session::new(lease);
+        session.start(&cfg, start);
+        let mut peer = Peer::default();
+        peer.input.extend_from_slice(PREFACE);
+        push(&mut peer.input, SETTINGS, 0, 0, &[]);
+        push(&mut peer.input, SETTINGS, ACK, 0, &[]);
+        let worker = ExchangeContext::new(Connector::new(), TimerService::new(), &cfg);
+        Self {
+            start,
+            cfg,
+            io: Transport::new(start),
+            session,
+            peer,
+            worker,
+            logs: vec![],
+        }
+    }
+    fn tick(&mut self, ms: u64) -> bool {
+        self.tick_with(ms, &App)
+    }
+
+    fn tick_with(&mut self, ms: u64, handler: &dyn Handler) -> bool {
+        let mut turn = Turn {
+            write_blocked: false,
+            now: self.start + Duration::from_millis(ms),
+            config: &self.cfg,
+            handler,
+            worker: &self.worker,
+            tls: &None,
+            fields: AccessFields::ALL,
+            logs: &mut self.logs,
+            waker: Waker::noop(),
+            reset_encoder: &mut false,
+        };
+        self.io
+            .drive(&mut self.peer, &mut self.session, &mut turn, false)
+    }
+}
+
+#[test]
+fn partial_data_counts_towards_both_frame_and_upload_rates() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, false, POST);
+    push(&mut client.peer.input, DATA, END_STREAM, 1, &[0; 4096]);
+    let tail = client.peer.input.split_off(client.peer.input.len() - 1024);
+    assert!(client.tick(0));
+    let now = client.start + Duration::from_secs(2);
+    assert!(client.io.deadline(&client.session, &client.cfg).unwrap() > now);
+    assert!(client.session.streams.deadline(false).unwrap() > now);
+    client.peer.input = tail;
+    assert!(client.tick(2000));
+    assert!(client.tick(2001));
+    assert_eq!(client.logs[0].status, 200);
+}
+
+#[test]
+fn blocked_write_does_not_hide_peer_cancellation() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick(0));
+    client.peer.blocked = true;
+    push(&mut client.peer.input, PING, 0, 0, &[1; 8]);
+    assert!(client.tick(1));
+    reset(&mut client.peer.input, 1, CANCEL);
+    assert!(client.tick(2));
+    assert!(client.session.streams.is_empty());
+}
+
+#[test]
+fn stalled_final_data_keeps_the_original_write_deadline() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick(0));
+    client.peer.blocked = true;
+    assert!(client.tick(4000));
+    assert!(client.session.streams.is_empty());
+    assert_eq!(
+        client.io.deadline(&client.session, &client.cfg),
+        Some(client.start + Duration::from_secs(5))
+    );
+}
+
+#[test]
+fn late_trailers_after_reset_update_the_table_without_closing_other_streams() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, false, b"\x83\x83");
+    headers(&mut client.peer.input, 1, true, b"\x40\x01x\x01y");
+    headers(
+        &mut client.peer.input,
+        3,
+        true,
+        b"\x83\x86\x84\x01\x01a\xbe",
+    );
+    assert!(client.tick(0));
+    assert_eq!(client.logs[0].status, 200);
+}
+
+#[test]
+fn a_half_close_after_a_complete_request_still_allows_the_reply() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, true, POST);
+    client.peer.eof = true;
+    assert!(client.tick(0));
+    assert_eq!(client.logs[0].status, 200);
+    assert!(!client.tick(1));
+}
+
+#[test]
+fn a_queued_window_update_does_not_grant_credit_to_a_blocked_peer() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick(0));
+    client.peer.blocked = true;
+    // The application consumes data on every turn, but none of the
+    // WINDOW_UPDATE frames reach the client. Byte 65,536 is over budget.
+    for _ in 0..4 {
+        push(&mut client.peer.input, DATA, 0, 1, &[0; MAX_FRAME]);
+        assert!(client.tick(1));
+    }
+    assert!(client.session.closing);
+    let mut output = &client.session.output[..];
+    while let Some(frame) = parse(output).unwrap() {
+        if frame.kind == GOAWAY {
+            assert_eq!(number(&frame.payload[4..]), FLOW_CONTROL_ERROR);
+            return;
+        }
+        output = &output[9 + frame.payload.len()..];
+    }
+    panic!("missing GOAWAY");
+}
+
+#[test]
+fn a_blocked_output_queue_cannot_bypass_the_shared_byte_budget() {
+    let mut client = Client::with_budget(minimum_buffer_bytes(&HttpConfig::default()));
+    assert!(client.tick(0));
+    // Other connections have already reserved the rest of the budget.
+    let mut held = client.session.lease.for_stream().unwrap();
+    assert!(held.retain(client.cfg.max_buffer_bytes - connection_reserve() - 2 * CHUNK));
+    client.peer.blocked = true;
+    for _ in 0..20 {
+        for _ in 0..FRAME_BUDGET {
+            push(&mut client.peer.input, PING, 0, 0, &[0; 8]);
+        }
+        if !client.tick(1) {
+            return;
+        }
+    }
+    panic!(
+        "unaccounted output capacity {}",
+        client.session.output.capacity()
+    );
+}
+
+#[test]
+fn the_minimum_connection_budget_serves_a_small_request() {
+    let mut client = Client::with_budget(minimum_buffer_bytes(&HttpConfig::default()));
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick(0));
+    assert!(client.tick(1));
+    assert_eq!(client.logs[0].status, 200);
+    assert_eq!(
+        client.session.lease.buffer_limit(),
+        client.cfg.max_buffer_bytes
+    );
+}
+
+#[test]
+fn streaming_handler_sees_metadata_after_validation_and_finishes_after_trailers() {
+    struct Upload(Vec<u8>);
+    impl Handler for Upload {
+        fn validate_head(&self, req: &Request) -> Result<(), u16> {
+            assert_eq!(req.version, crate::Version::Http2);
+            assert!(req.peer_addr.is_none() && req.client_ip.is_none());
+            Ok(())
+        }
+        fn begin_body(&self, req: &Request) -> Result<crate::BodyMode, u16> {
+            assert_eq!(req.client_ip, Some(req.peer_addr.unwrap().ip()));
+            Ok(crate::BodyMode::Stream(Box::new(Upload(vec![]))))
+        }
+    }
+    impl crate::BodySink for Upload {
+        fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+            self.0.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn finish(self: Box<Self>, req: &Request) -> crate::Reply {
+            assert_eq!(self.0, b"payload");
+            assert!(req.body.is_empty());
+            assert!(req.header("x").is_none());
+            App.respond(req)
+        }
+    }
+    let mut client = Client::new();
+    let app = Upload(vec![]);
+    headers(&mut client.peer.input, 1, false, POST);
+    push(&mut client.peer.input, DATA, 0, 1, b"pay");
+    assert!(client.tick_with(0, &app));
+    push(&mut client.peer.input, DATA, 0, 1, b"load");
+    assert!(client.tick_with(1, &app));
+    assert!(client.logs.is_empty());
+    headers(&mut client.peer.input, 1, true, b"\x00\x01x\x01y");
+    assert!(client.tick_with(2, &app));
+    assert_eq!(client.logs[0].status, 200);
+}
+
+#[test]
+fn an_exhausted_client_window_does_not_mark_an_upstream_reader_as_failed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Origin(Arc<AtomicBool>);
+    impl Handler for Origin {
+        fn respond(&self, _: &Request) -> crate::Reply {
+            crate::Reply::Pending(Box::new(Origin(self.0.clone())))
+        }
+    }
+    impl Read for Origin {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl crate::Exchange for Origin {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        fn take_body_timeout(&mut self) -> Option<Arc<AtomicBool>> {
+            Some(self.0.clone())
+        }
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            _: &Waker,
+            _: bool,
+        ) -> Result<crate::ExchangePoll, u16> {
+            Ok(crate::ExchangePoll::Ready {
+                response: crate::StreamResponse::new(200, vec![], Some(10), Origin(self.0.clone())),
+                buffered_bytes: 0,
+            })
+        }
+    }
+    for stall_client in [false, true] {
+        let mut client = Client::new();
+        let app = Origin(Arc::default());
+        headers(&mut client.peer.input, 1, true, POST);
+        for ms in 0..3 {
+            assert!(client.tick_with(ms, &app));
+        }
+        if stall_client {
+            push(&mut client.peer.input, SETTINGS, 0, 0, &[0, 4, 0, 0, 0, 0]);
+        }
+        assert!(client.tick_with(3, &app));
+        assert!(client.tick_with(5002, &app));
+        assert_eq!(app.0.load(Ordering::Acquire), !stall_client);
+    }
+}
+
+#[test]
+fn an_expired_upload_never_starts_the_handler_or_sends_continue() {
+    struct Unused;
+    impl Handler for Unused {
+        fn begin_body(&self, _: &Request) -> Result<crate::BodyMode, u16> {
+            panic!("expired uploads cannot start a body handler")
+        }
+    }
+    let mut client = Client::new();
+    client.cfg.body_timeout_ms = 500;
+    push(&mut client.peer.input, HEADERS, 0, 1, POST);
+    assert!(client.tick_with(0, &Unused));
+    push(
+        &mut client.peer.input,
+        CONTINUATION,
+        END_HEADERS,
+        1,
+        b"\x0f\x14\x0c100-continue",
+    );
+    client.peer.blocked = true;
+    assert!(client.tick_with(501, &Unused));
+    assert_eq!(client.logs[0].status, 408);
+    let response = parse(&client.session.output).unwrap().unwrap();
+    assert_eq!(response.kind, HEADERS);
+    assert!(response.payload.starts_with(b"\x08\x03408"));
+}
+
+#[test]
+fn waiting_exchanges_only_poll_when_their_own_waker_fires() {
+    use std::sync::Mutex;
+    #[derive(Clone, Default)]
+    struct Waiting(Arc<Mutex<Vec<Waker>>>);
+    impl Handler for Waiting {
+        fn respond(&self, _: &Request) -> crate::Reply {
+            crate::Reply::Pending(Box::new(self.clone()))
+        }
+    }
+    impl crate::Exchange for Waiting {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            waker: &Waker,
+            _: bool,
+        ) -> Result<crate::ExchangePoll, u16> {
+            self.0.lock().unwrap().push(waker.clone());
+            Ok(crate::ExchangePoll::Wait(None))
+        }
+    }
+    let mut c = Client::new();
+    let app = Waiting::default();
+    for id in (1..=63).step_by(2) {
+        headers(&mut c.peer.input, id, true, POST);
+    }
+    for ms in 0..20 {
+        assert!(c.tick_with(ms, &app));
+    }
+    let signals = std::mem::take(&mut *app.0.lock().unwrap());
+    assert_eq!(signals.len(), 32);
+    for w in &signals {
+        w.wake_by_ref();
+        w.wake_by_ref();
+    }
+    assert!(c.tick_with(21, &app));
+    assert_eq!(app.0.lock().unwrap().len(), 8);
+    for ms in 22..27 {
+        assert!(c.tick_with(ms, &app));
+    }
+    assert_eq!(app.0.lock().unwrap().len(), 32);
+    for id in (1..=63).step_by(2) {
+        reset(&mut c.peer.input, id, CANCEL);
+    }
+    assert!(c.tick_with(28, &app));
+    for w in signals {
+        w.wake();
+    }
+    assert!(c.tick_with(29, &app));
+    assert_eq!(app.0.lock().unwrap().len(), 32);
+}
+
+#[test]
+fn idle_connections_fit_the_default_connection_limit_without_reserving_unreceived_data() {
+    let mut c = Client::new();
+    assert!(c.tick(0));
+    let allowance = c.cfg.max_buffer_bytes / c.cfg.max_connections;
+    assert!(connection_reserve() + c.io.input.capacity() <= allowance);
+}
+
+mod regression;
+
+#[test]
+fn header_quota_survives_turns_and_limits_only_the_offending_connection() {
+    let mut client = Client::new();
+    client.cfg.max_streams_per_sec = 1;
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick(0));
+    assert!(client.tick(1));
+    client.peer.wire.clear();
+    headers(&mut client.peer.input, 3, true, POST);
+    assert!(!client.tick(10));
+    let end = parse(&client.peer.wire).unwrap().unwrap();
+    assert_eq!(end.kind, GOAWAY);
+    assert_eq!(number(end.payload), 1);
+    assert_eq!(number(&end.payload[4..]), ENHANCE_YOUR_CALM);
+    assert_eq!(client.logs.len(), 1);
+
+    let mut other = Client::new();
+    other.cfg.max_streams_per_sec = 1;
+    for (id, at) in [(1, 0), (3, 1000)] {
+        headers(&mut other.peer.input, id, true, POST);
+        assert!(other.tick(at));
+        assert!(other.tick(at + 1));
+    }
+    assert_eq!(other.logs.len(), 2);
+}
+
+#[test]
+fn a_fragmented_field_block_is_charged_even_when_the_stream_will_be_refused() {
+    let mut client = Client::new();
+    client.cfg.max_concurrent_streams = 1;
+    client.cfg.max_hpack_bytes_per_sec = (POST.len() * 2 - 1) as u32;
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick(0));
+    client.peer.wire.clear();
+    push(&mut client.peer.input, HEADERS, END_STREAM, 3, &POST[..3]);
+    assert!(client.tick(1));
+    push(
+        &mut client.peer.input,
+        CONTINUATION,
+        END_HEADERS,
+        3,
+        &POST[3..],
+    );
+    assert!(!client.tick(2));
+    let end = parse(&client.peer.wire).unwrap().unwrap();
+    assert_eq!(end.kind, GOAWAY);
+    assert_eq!(number(&end.payload[4..]), ENHANCE_YOUR_CALM);
+}
+
+#[test]
+fn expired_stream_at_the_hard_write_limit_leaves_its_peers_alive() {
+    let mut client = Client::new();
+    client.cfg.body_timeout_ms = 50;
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick(0));
+    headers(&mut client.peer.input, 3, false, POST);
+    assert!(client.tick(25));
+    client.peer.blocked = true;
+    while client.session.output.len() < IO_BUDGET {
+        push(&mut client.session.output, PING, ACK, 0, &[0; 8]);
+    }
+    let before = client.session.output.len();
+    assert!(client.tick(50));
+    assert_eq!(client.session.streams.len(), 1);
+    let end = parse(&client.session.output[before..]).unwrap().unwrap();
+    assert_eq!((end.kind, end.id), (RST_STREAM, 1));
+    assert_eq!(number(end.payload), CANCEL);
+    client.peer.blocked = false;
+    push(&mut client.peer.input, DATA, END_STREAM, 3, &[]);
+    for now in 51..55 {
+        assert!(client.tick(now));
+    }
+    assert_eq!(client.logs.last().unwrap().status, 200);
+}

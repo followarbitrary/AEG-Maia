@@ -4,14 +4,21 @@ use aeg_maia::net::TlsHandshakeInfo;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
+/// BodyMode::Buffer retains at most this many decoded upload bytes.
+pub const MAX_BUFFERED_BODY_BYTES: usize = 1024 * 1024;
+/// Maximum fields in a request, response or trailer section.
+pub const MAX_HEADERS: usize = 64;
+pub(crate) const MAX_RESPONSE_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Version {
     Http10,
     Http11,
+    Http2,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +94,7 @@ pub struct Response {
 pub struct StreamResponse {
     pub status: u16,
     pub headers: Vec<Header>,
-    /// None selects chunked HTTP/1.1 or connection-delimited HTTP/1.0.
+    /// None selects END_STREAM in HTTP/2, chunked HTTP/1.1 or connection-delimited HTTP/1.0.
     pub length: Option<u64>,
     pub reader: Box<dyn std::io::Read + Send>,
 }
@@ -150,8 +157,8 @@ pub trait Exchange: Send {
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16>;
 
     /// Progress once. `complete` becomes true after the last validated byte
-    /// (including any trailers). A response before then closes the client
-    /// connection after the reply, preventing reuse of unread request bytes.
+    /// (including any trailers). After an early reply HTTP/1 closes the
+    /// connection and HTTP/2 cancels any remaining upload on this stream.
     fn poll(
         &mut self,
         worker: &crate::ExchangeContext,
@@ -246,6 +253,102 @@ pub fn is_token(value: &str) -> bool {
 /// Empty and UTF-8 values are permitted, as is horizontal tab (HTTP field OWS).
 pub fn valid_header_value(value: &str) -> bool {
     crate::byteclass::all(value.as_bytes(), crate::byteclass::Class::HeaderValue)
+}
+
+// HTTP2-Settings is specific to HTTP/1 upgrades. HTTP/2 fields cannot
+// include leading or trailing whitespace (RFC 9113 §8.2.1).
+pub(crate) fn valid_http2_field(name: &str, value: &str) -> bool {
+    !name.eq_ignore_ascii_case("http2-settings")
+        && !value.starts_with([' ', '\t'])
+        && !value.ends_with([' ', '\t'])
+        && valid_header_value(value)
+}
+
+/// Exclude routing, framing, authentication and content metadata from trailers.
+pub fn forbidden_trailer(name: &str) -> bool {
+    ["content-", "proxy-", "x-forwarded-"].iter().any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    }) || [
+        "host",
+        "connection",
+        "transfer-encoding",
+        "trailer",
+        "te",
+        "upgrade",
+        "keep-alive",
+        "expect",
+        "authorization",
+        "www-authenticate",
+        "authentication-info",
+        "cookie",
+        "set-cookie",
+        "cache-control",
+        "range",
+        "if-range",
+        "max-forwards",
+        "forwarded",
+        "origin",
+        "referer",
+        "if-match",
+        "if-none-match",
+        "if-modified-since",
+        "if-unmodified-since",
+    ]
+    .iter()
+    .any(|field| name.eq_ignore_ascii_case(field))
+}
+
+pub(crate) fn forbidden_response_header(name: &str) -> bool {
+    [
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "upgrade",
+        "keep-alive",
+        "proxy-connection",
+        "trailer",
+        "te",
+    ]
+    .iter()
+    .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
+}
+
+pub(crate) fn current_http_date() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    http_date(seconds)
+}
+
+// Gregorian civil date conversion: no libc/local timezone, locks, or I/O.
+pub(crate) fn http_date(seconds: u64) -> String {
+    let seconds = seconds.min(253_402_300_799); // Last second of year 9999.
+    let days = (seconds / 86_400) as i64;
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let mut year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let hour = (seconds % 86_400) / 3600;
+    let minute = (seconds % 3600) / 60;
+    let second = seconds % 60;
+    format!(
+        "{}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} GMT",
+        weekdays[((days + 4) % 7) as usize],
+        months[(month - 1) as usize]
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

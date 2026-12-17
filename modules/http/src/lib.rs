@@ -1,5 +1,5 @@
 //! Versioned HTTP service. Configuration and routing are shared; wire codecs live
-//! in `v1`, `v2`, and `v3`. Only HTTP/1 is implemented.
+//! in `v1`, `v2`, and `v3`. HTTP/1 and HTTP/2 are implemented.
 //!
 //! The master validates and declares shared listeners and regions. Accepted connections,
 //! parser buffers and access contexts belong to each worker. Request IDs use fresh
@@ -309,7 +309,8 @@ impl Module for HttpModule {
             .as_ref()
             .map(|tls| {
                 let timeout = Duration::from_millis(tls.handshake_timeout_ms);
-                tls.load().map(|server| (server, timeout))
+                tls.load_for_version(&config.version)
+                    .map(|server| (server, timeout))
             })
             .transpose()?;
         let mut exchanges =
@@ -373,9 +374,9 @@ impl Module for HttpModule {
         };
         let Some(lease) = lease else {
             let warning = state.admission.rejection_warning(now);
-            let plaintext = state.tls.is_none();
+            let plaintext_v1 = state.tls.is_none() && state.config.version == "v1";
             drop(guard);
-            if plaintext {
+            if plaintext_v1 {
                 // Discard one pending fragment to avoid a TCP reset on close.
                 // Neither wait on a slow peer nor send plaintext on a TLS port.
                 let _ = connection.read(&mut [0; 1024]);
@@ -406,13 +407,26 @@ impl Module for HttpModule {
         ctx.connector
             .register_connection(&connection)
             .map_err(|error| error.to_string())?;
-        state.connections.insert(
-            v1::Connection::new(connection, now)
-                .with_exchanges(state.exchanges.clone())
-                .with_limits(lease)
-                .with_access_fields(state.access_fields),
-            &state.config,
-        )
+        if state.config.version == "v2" {
+            state.connections.insert(
+                v2::Connection::new(
+                    connection,
+                    now,
+                    lease,
+                    state.exchanges.clone(),
+                    state.access_fields,
+                ),
+                &state.config,
+            )
+        } else {
+            state.connections.insert(
+                v1::Connection::new(connection, now)
+                    .with_exchanges(state.exchanges.clone())
+                    .with_limits(lease)
+                    .with_access_fields(state.access_fields),
+                &state.config,
+            )
+        }
     }
 
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
@@ -758,12 +772,19 @@ mod tests {
     }
 
     #[test]
-    fn protocol_versions_two_and_three_are_explicitly_unimplemented() {
+    fn v2_listeners_use_the_shared_module_and_v3_is_rejected() {
         let http = HttpModule::new();
-        for version in ["v2", "v3"] {
-            let config: toml::Value = format!("version = {version:?}").parse().unwrap();
-            assert!(http.validate(Some(&config)).is_err());
-        }
+        let v2 = "version = 'v2'\nlisten = ['127.0.0.1:8080']"
+            .parse()
+            .unwrap();
+        http.validate(Some(&v2)).unwrap();
+        let mut config = Config::default();
+        config.modules.insert("http".into(), v2);
+        assert_eq!(http.listeners(&config).unwrap().len(), 1);
+        assert!(
+            http.validate(Some(&"version = 'v3'".parse().unwrap()))
+                .is_err()
+        );
     }
 
     #[test]

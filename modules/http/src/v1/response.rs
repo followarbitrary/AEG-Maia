@@ -1,14 +1,12 @@
 //! HTTP/1 response encoding with authoritative framing and bounded output.
 
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::types::{
-    Header, MAX_RESPONSE_BODY_BYTES, Response, Version, is_token, valid_header_value,
+    Header, MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES as MAX_HEADER_BYTES,
+    Response, Version, current_http_date, forbidden_response_header, is_token, valid_header_value,
 };
 
-const MAX_HEADER_BYTES: usize = 16 * 1024;
-const MAX_HEADERS: usize = 64;
 const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Encode a final response. Caller headers cannot override transport framing.
@@ -100,6 +98,7 @@ fn encode(
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
+        Version::Http2 => return Err("cannot encode HTTP/2 as HTTP/1".into()),
     };
     let reason = reason(status);
     // The validated status has exactly three digits. Include the final empty line.
@@ -111,31 +110,13 @@ fn encode(
         if !is_token(name) || !valid_header_value(value) {
             return Err("invalid response header".into());
         }
-        if [
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "upgrade",
-            "keep-alive",
-            "proxy-connection",
-            "trailer",
-            "te",
-        ]
-        .iter()
-        .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
-        {
+        if forbidden_response_header(name) {
             return Err("response framing headers are managed by HTTP/1".into());
         }
         content_type |= name.eq_ignore_ascii_case("content-type");
         date |= name.eq_ignore_ascii_case("date");
     }
-    let date = (!date).then(|| {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        http_date(seconds)
-    });
+    let date = (!date).then(current_http_date);
     let no_body = matches!(status, 204 | 205 | 304);
     let chunked = chunked && version == Version::Http11 && !no_body;
     let close = close || (version == Version::Http10 && length.is_none() && !head && !no_body);
@@ -222,35 +203,6 @@ fn append_header(output: &mut Vec<u8>, name: &str, value: &str) {
     output.extend_from_slice(b"\r\n");
 }
 
-// Gregorian civil date conversion: no libc/local timezone, locks, or I/O.
-fn http_date(seconds: u64) -> String {
-    let seconds = seconds.min(253_402_300_799); // Last second of year 9999.
-    let days = (seconds / 86_400) as i64;
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let day_of_era = z - era * 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let mut year = year_of_era + era * 400;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_prime = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
-    let month = month_prime + if month_prime < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    let weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    let months = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let hour = (seconds % 86_400) / 3600;
-    let minute = (seconds % 3600) / 60;
-    let second = seconds % 60;
-    format!(
-        "{}, {day:02} {} {year:04} {hour:02}:{minute:02}:{second:02} GMT",
-        weekdays[((days + 4) % 7) as usize],
-        months[(month - 1) as usize]
-    )
-}
-
 fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -318,6 +270,7 @@ fn reason(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::http_date;
 
     fn response(status: u16, body: &[u8]) -> Response {
         Response {
@@ -341,6 +294,11 @@ mod tests {
     fn split_wire(output: &[u8]) -> (&[u8], &[u8]) {
         let end = output.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         output.split_at(end)
+    }
+
+    #[test]
+    fn http2_cannot_be_serialized_as_http1() {
+        assert!(encode_response(&response(200, b"ok"), Version::Http2, false, false).is_err());
     }
 
     #[test]

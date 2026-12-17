@@ -720,3 +720,26 @@ fn tls_client_pool_probe_accepts_tickets_but_rejects_partial_records_and_fin() {
     );
     assert!(!client.is_reusable_tls());
 }
+
+#[test]
+fn one_shot_plain_interest_waits_for_rearm_even_if_socket_stays_ready() {
+    let connector = Connector::new();
+    let (mut conn, mut peer) = pair();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&conn).unwrap();
+    conn.watch_io(ready.clone().into());
+    conn.set_interest_once(true, false);
+    peer.write_all(b"ok").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while connector.dispatch_network_events().unwrap() == 0 {
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    conn.set_interest_once(true, false);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    conn.watch_io(ready.clone().into());
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 4);
+}

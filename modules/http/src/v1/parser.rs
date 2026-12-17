@@ -1,13 +1,11 @@
 //! Bounded, incremental HTTP/1 framing; no routing or socket I/O.
 
 use crate::types::{
-    BodyMode, Header, Request, Version, is_token, parse_authority, valid_header_value,
+    BodyMode, Header, MAX_BUFFERED_BODY_BYTES, MAX_HEADERS, Request, Version, forbidden_trailer,
+    is_token, parse_authority, valid_header_value,
 };
 use memchr::{memchr2_iter, memmem};
 use std::collections::BTreeSet;
-
-const MAX_HEADERS: usize = 64;
-const MAX_BUFFERED_BODY_BYTES: usize = 1024 * 1024;
 
 /// Lines from a UTF-8 head whose CRLF framing has already been validated.
 /// Structural byte searches share the architecture backend with validation.
@@ -758,40 +756,6 @@ impl ChunkDecoder {
             }
         }
     }
-}
-
-fn forbidden_trailer(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("content-")
-        || name.starts_with("proxy-")
-        || name.starts_with("x-forwarded-")
-        || matches!(
-            name.as_str(),
-            "host"
-                | "connection"
-                | "transfer-encoding"
-                | "trailer"
-                | "te"
-                | "upgrade"
-                | "keep-alive"
-                | "expect"
-                | "authorization"
-                | "www-authenticate"
-                | "authentication-info"
-                | "cookie"
-                | "set-cookie"
-                | "cache-control"
-                | "range"
-                | "if-range"
-                | "max-forwards"
-                | "forwarded"
-                | "origin"
-                | "referer"
-                | "if-match"
-                | "if-none-match"
-                | "if-modified-since"
-                | "if-unmodified-since"
-        )
 }
 
 fn token_byte(byte: u8) -> bool {

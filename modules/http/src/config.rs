@@ -2,7 +2,10 @@
 
 pub use super::proxy::TrustedProxy;
 use super::tls::HttpTlsConfig;
-use super::types::{MAX_RESPONSE_BODY_BYTES, is_token, parse_authority, valid_header_value};
+use super::types::{
+    MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, is_token, parse_authority,
+    valid_header_value, valid_http2_field,
+};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -15,9 +18,9 @@ const MAX_IP_OVERRIDES: usize = 256;
 // Connection, plus the status line and terminating CRLF in the byte budget.
 const RESERVED_RESPONSE_HEADERS: usize = 5;
 const RESERVED_RESPONSE_HEADER_BYTES: usize = 512;
-const MAX_ROUTE_HEADERS: usize = 64 - RESERVED_RESPONSE_HEADERS;
-const MAX_ROUTE_HEADER_BYTES: usize = 16 * 1024 - RESERVED_RESPONSE_HEADER_BYTES;
-const MAX_METHOD_BYTES: usize = 32;
+const MAX_ROUTE_HEADERS: usize = MAX_HEADERS - RESERVED_RESPONSE_HEADERS;
+const MAX_ROUTE_HEADER_BYTES: usize = MAX_RESPONSE_HEADER_BYTES - RESERVED_RESPONSE_HEADER_BYTES;
+pub(crate) const MAX_METHOD_BYTES: usize = 32;
 // This also bounds the generated Allow field, including an implicit HEAD, to
 // fewer than 33 * (32 + 2) bytes, well below the encoder header byte budget.
 const MAX_METHODS_PER_PATH: usize = 32;
@@ -51,6 +54,18 @@ pub struct HttpConfig {
     pub proxy_pool_idle_timeout_ms: u64,
     /// Concurrent TCP connections across HTTP listeners and workers of the same master.
     pub max_connections: usize,
+    /// Maximum simultaneous HTTP/2 requests on a single connection.
+    pub max_concurrent_streams: u32,
+    /// All inbound HTTP/2 frames per second, per connection.
+    pub max_frames_per_sec: u32,
+    /// Weighted HTTP/2 control frames per second, per connection.
+    pub max_control_frames_per_sec: u32,
+    /// HTTP/2 HEADERS per second, including refused streams and trailers.
+    pub max_streams_per_sec: u32,
+    /// Client HTTP/2 RST_STREAM frames per second, per connection.
+    pub max_resets_per_sec: u32,
+    /// Compressed HTTP/2 field-block octets per second, per connection.
+    pub max_hpack_bytes_per_sec: u32,
     /// Master-wide IP quota for direct connections and active requests via trusted
     /// proxies, counted together (zero disables the default quota).
     pub max_connections_per_ip: usize,
@@ -97,6 +112,12 @@ impl Default for HttpConfig {
             proxy_pool_max_idle: 32,
             proxy_pool_idle_timeout_ms: 30_000,
             max_connections: 1024,
+            max_concurrent_streams: 64,
+            max_frames_per_sec: 262_144,
+            max_control_frames_per_sec: 16_384,
+            max_streams_per_sec: 16_384,
+            max_resets_per_sec: 1_024,
+            max_hpack_bytes_per_sec: 16 * 1024 * 1024,
             max_connections_per_ip: 64,
             max_connections_per_ip_overrides: BTreeMap::new(),
             trusted_proxies: Vec::new(),
@@ -235,13 +256,30 @@ impl HttpConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         match self.version.as_str() {
-            "v1" => {}
-            "v2" | "v3" => return Err(format!("HTTP {} is not implemented", self.version)),
+            "v1" | "v2" => {}
+            "v3" => return Err(format!("HTTP {} is not implemented", self.version)),
             _ => {
                 return Err(format!(
-                    "unsupported HTTP version {:?}; expected v1",
+                    "unsupported HTTP version {:?}; expected v1 or v2",
                     self.version
                 ));
+            }
+        }
+        if !(1..=1024).contains(&self.max_concurrent_streams) {
+            return Err("HTTP max_concurrent_streams must be between 1 and 1024".into());
+        }
+        for (name, rate) in [
+            ("max_frames_per_sec", self.max_frames_per_sec),
+            (
+                "max_control_frames_per_sec",
+                self.max_control_frames_per_sec,
+            ),
+            ("max_streams_per_sec", self.max_streams_per_sec),
+            ("max_resets_per_sec", self.max_resets_per_sec),
+            ("max_hpack_bytes_per_sec", self.max_hpack_bytes_per_sec),
+        ] {
+            if rate == 0 {
+                return Err(format!("HTTP {name} must be positive"));
             }
         }
         if !(1..=65536).contains(&self.max_connections) {
@@ -284,6 +322,22 @@ impl HttpConfig {
         }
         if !(128..=65536).contains(&self.max_header_bytes) {
             return Err("HTTP max_header_bytes must be between 128 and 65536".into());
+        }
+        if self.version == "v2" {
+            // Allow at least GET / with a one-byte :authority, including
+            // 32 bytes per pseudo-field and the extra 's' in https.
+            let minimum_head = 166 + usize::from(self.tls.is_some());
+            if self.max_header_bytes < minimum_head {
+                return Err(format!(
+                    "HTTP v2 max_header_bytes must be at least {minimum_head} for a request"
+                ));
+            }
+            let minimum = crate::v2::minimum_buffer_bytes(self);
+            if self.max_buffer_bytes < minimum {
+                return Err(format!(
+                    "HTTP v2 max_buffer_bytes must be at least {minimum} for one connection and response"
+                ));
+            }
         }
         for (name, value) in [
             ("idle_timeout_ms", self.idle_timeout_ms),
@@ -354,6 +408,15 @@ impl HttpConfig {
             route
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+            if self.version == "v2" {
+                for (name, value) in &route.headers {
+                    if !valid_http2_field(name, value) {
+                        return Err(format!(
+                            "HTTP routes[{index}]: invalid HTTP/2 response header {name:?}"
+                        ));
+                    }
+                }
+            }
             if let Some(name) = &route.proxy_upstream {
                 if !self.upstreams.contains_key(name) {
                     return Err(format!(
@@ -974,11 +1037,37 @@ mod tests {
     }
 
     #[test]
-    fn version_and_numeric_limits_are_validated() {
-        for version in ["v2", "v3"] {
-            let error = parse(&format!("version = {version:?}")).unwrap_err();
-            assert!(error.contains("not implemented"), "{error}");
+    fn http2_frame_rates_are_positive_and_configurable() {
+        for name in [
+            "max_frames_per_sec",
+            "max_control_frames_per_sec",
+            "max_streams_per_sec",
+            "max_resets_per_sec",
+            "max_hpack_bytes_per_sec",
+        ] {
+            for value in ["-1", "0", "4294967296"] {
+                let error = parse(&format!("version = 'v2'\n{name} = {value}")).unwrap_err();
+                assert!(error.contains(name), "{error}");
+            }
+            for value in [1, u32::MAX] {
+                parse(&format!("version = 'v2'\n{name} = {value}")).unwrap();
+            }
         }
+    }
+
+    #[test]
+    fn version_and_numeric_limits_are_validated() {
+        assert_eq!(parse("version = 'v2'").unwrap().version, "v2");
+        assert!(
+            parse("version = 'v3'")
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(parse("version = 'v2'\nmax_concurrent_streams = 0").is_err());
+        assert!(parse("version = 'v2'\nmax_concurrent_streams = 1025").is_err());
+        assert!(parse("version = 'v2'\nmax_concurrent_streams = 8").is_ok());
+        assert!(parse("version = 'v2'\nmax_header_bytes = 128").is_err());
+        assert!(parse("version = 'v2'\nmax_header_bytes = 166").is_ok());
         assert!(parse("version = \"HTTP/1.1\"").is_err());
         for text in [
             "max_connections = 0",
@@ -1226,6 +1315,27 @@ mod tests {
                 "body status {status}"
             );
         }
+    }
+
+    #[test]
+    fn http2_rejects_a_budget_too_small_to_open_one_connection() {
+        assert!(parse("version = 'v2'\nmax_buffer_bytes = 65535").is_err());
+        assert!(parse("version = 'v1'\nmax_buffer_bytes = 65535").is_ok());
+        assert!(parse("version = 'v2'\nmax_buffer_bytes = 131072").is_ok());
+    }
+
+    #[test]
+    fn http2_config_rejects_unsupported_response_fields_before_start() {
+        for (name, value) in [("HTTP2-Settings", "A"), ("X", " a"), ("Y", "a ")] {
+            let route = format!("[[routes]]\nheaders = {{ {name} = {value:?} }}");
+            assert!(parse(&route).is_ok());
+            let error = parse(&format!("version = 'v2'\n{route}")).unwrap_err();
+            assert!(
+                error.contains("routes[0]") && error.contains(name),
+                "{error}"
+            );
+        }
+        assert!(parse("version = 'v2'\n[[routes]]\nheaders = { x = 'a b' }").is_ok());
     }
 
     #[test]

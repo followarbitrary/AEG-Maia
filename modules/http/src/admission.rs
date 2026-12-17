@@ -17,7 +17,8 @@ pub(crate) struct Admission {
     rejected: u64,
 }
 
-/// Owned by the HTTP connection, including during TLS setup and shutdown.
+/// Owned by a TCP connection (including TLS setup and shutdown), or by
+/// one HTTP/2 stream through the final downstream flush.
 /// Every exit path (failed registration, timeout, drain, peer reset) releases it.
 pub(crate) struct Lease {
     usage: Arc<Mutex<Shared>>,
@@ -103,6 +104,25 @@ impl Admission {
 }
 
 impl Lease {
+    /// Direct clients hold their IP charge on the connection. A proxy can
+    /// hold several independent client IPs concurrently on the same socket.
+    pub(crate) fn for_stream(&self) -> Option<Self> {
+        let id = self
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stream(self.id)?;
+        Some(Self {
+            usage: self.usage.clone(),
+            peer_addr: self.peer_addr,
+            id,
+            trusted_proxy: self.trusted_proxy,
+            admitted_head: false,
+            request_ip: None,
+            charged: 0,
+        })
+    }
+
     /// Run exactly once per validated head, before accepting any body data.
     pub(crate) fn admit_head(
         &mut self,
@@ -233,6 +253,41 @@ mod tests {
             ..config
         };
         assert!(admission.acquire(a, &one).is_some());
+    }
+
+    #[test]
+    fn streams_charge_independent_ip_and_buffer_leases_without_returning_tcp_slots() {
+        let admission = Admission::new(1024);
+        let config = HttpConfig {
+            version: "v2".into(),
+            max_connections: 1,
+            max_connections_per_ip: 1,
+            trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+            ..HttpConfig::default()
+        };
+        let peer = "10.0.0.1:80".parse().unwrap();
+        let headers = [Header {
+            name: "X-Forwarded-For".into(),
+            value: "192.0.2.1".into(),
+        }];
+        let mut tcp = admission.acquire(peer, &config).unwrap();
+        let mut a = tcp.for_stream().unwrap();
+        let mut b = tcp.for_stream().unwrap();
+        assert!(a.for_stream().is_none());
+        a.admit_head(&config, &headers).unwrap();
+        assert_eq!(b.admit_head(&config, &headers), Err(503));
+        assert!(tcp.retain(128));
+        assert!(a.retain(768));
+        assert!(!b.retain(129));
+        assert!(b.retain(128));
+        drop(a);
+        b.admit_head(&config, &headers).unwrap();
+        assert_eq!(b.buffer_limit(), 896);
+        drop(b);
+        assert!(admission.acquire(peer, &config).is_none());
+        assert_eq!(tcp.buffer_limit(), 1024);
+        drop(tcp);
+        assert!(admission.acquire(peer, &config).is_some());
     }
 
     #[test]

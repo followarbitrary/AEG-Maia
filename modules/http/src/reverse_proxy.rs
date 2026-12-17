@@ -280,9 +280,9 @@ impl ReverseProxyHandler {
         })
     }
 
-    fn start(&self, request: &Request) -> Result<Box<Relay>, u16> {
+    fn start(&self, request: &Request, streaming: bool) -> Result<Box<Relay>, u16> {
         let now = Instant::now();
-        let prepared = request::prepare(request)?;
+        let prepared = request::prepare(request, streaming)?;
         let (selected, pending) = match self.group.try_select(0, now) {
             Ok(Some(selected)) => (Some(selected), None),
             Ok(None) | Err(Access::Failed) => return Err(503),
@@ -328,6 +328,7 @@ impl ReverseProxyHandler {
             output: head.bytes,
             sent: 0,
             remaining: head.remaining,
+            defer_end: streaming && request.version == crate::Version::Http2,
             poolable: !private,
             ended: false,
         }))
@@ -350,13 +351,13 @@ impl Handler for ReverseProxyHandler {
     }
 
     fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
-        Ok(BodyMode::Exchange(self.start(request)?))
+        Ok(BodyMode::Exchange(self.start(request, true)?))
     }
 
     fn respond(&self, request: &Request) -> Reply {
         // Usually bodyless. A wrapping handler may also delegate here after
         // buffering a complete body. Never emit framing for bytes we lack.
-        let pending = self.start(request).and_then(|mut exchange| {
+        let pending = self.start(request, false).and_then(|mut exchange| {
             if exchange.remaining.is_some_and(|n| n != request.body.len()) {
                 return Err(400);
             }
@@ -394,6 +395,7 @@ struct Relay {
     output: Vec<u8>,
     sent: usize,
     remaining: Option<usize>,
+    defer_end: bool,
     poolable: bool,
     ended: bool,
 }
@@ -590,15 +592,21 @@ impl Relay {
                 response: StreamResponse::new(head.status, head.headers, head.length, body),
             });
         }
-        if self.sent < self.output.len() {
-            match socket.write(&self.output[self.sent..]) {
+        // HTTP/2 can still deliver trailers after the declared length. Until
+        // END_STREAM validates them, withhold the byte that completes the
+        // HTTP/1 request (the final header LF for a zero-length upload).
+        // Chunked requests already defer the terminating chunk until complete.
+        let hold = self.defer_end && !self.ended && self.remaining == Some(0);
+        let end = self.output.len() - usize::from(hold);
+        if self.sent < end {
+            match socket.write(&self.output[self.sent..end]) {
                 Ok(n) if n > 0 => {
                     self.started = true;
                     self.sent += n;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(ExchangePoll::Yield),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    socket.set_interest(true, true);
+                    socket.set_interest_once(true, true);
                     return Ok(ExchangePoll::Wait(None));
                 }
                 // The peer can close between the pool probe and our write.
@@ -611,12 +619,14 @@ impl Relay {
                 Ok(_) => return Err(502),
                 Err(e) => return Err(gateway_error(e)),
             }
-            if self.sent < self.output.len() {
-                socket.set_interest(true, true);
+            if self.sent < end {
+                socket.set_interest_once(true, true);
                 return Ok(ExchangePoll::Wait(None));
             }
-            self.output.clear();
-            self.sent = 0;
+            if !hold {
+                self.output.clear();
+                self.sent = 0;
+            }
         }
         // A successful TLS write only queues plaintext. Drain ciphertext
         // before pulling another batch from the downstream request body.
@@ -630,7 +640,9 @@ impl Relay {
                 Err(e) => return Err(gateway_error(e)),
             }
         }
-        socket.set_interest(true, false);
+        // A slow downstream may temporarily prevent the worker from polling
+        // this exchange. Rearm on each wait, including fragmented heads.
+        socket.set_interest_once(true, false);
         if complete {
             self.output = Vec::new();
             Ok(ExchangePoll::Wait(None))
@@ -662,9 +674,8 @@ impl Read for UpstreamBody {
                 }
             }
         }
-        // Disarm while the client drains this batch. Both sockets use the same
-        // worker signal, so leaving a readable origin armed would spin.
-        socket.set_interest(
+        // One wake suffices even if client flow control delays the next read.
+        socket.set_interest_once(
             matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
             false,
         );
@@ -730,6 +741,101 @@ mod tests {
             absolute.group.nodes[0].key.tls,
             https.group.nodes[0].key.tls
         );
+    }
+
+    #[test]
+    fn http2_upload_without_length_can_be_streamed_or_delegated_after_buffering() {
+        let handler = ReverseProxyHandler::from_authority("localhost:80").unwrap();
+        let mut request = parse_request(
+            b"POST / HTTP/1.1\r\nHost: a\r\n\r\n",
+            ParseLimits {
+                max_header_bytes: 1024,
+                max_body_bytes: 3,
+            },
+        )
+        .unwrap()
+        .unwrap()
+        .request;
+        request.version = crate::Version::Http2;
+        let BodyMode::Exchange(mut relay) = handler.begin_body(&request).unwrap() else {
+            panic!()
+        };
+        relay.chunk(b"abc").unwrap();
+        request.body = b"abc".to_vec();
+        assert!(matches!(handler.respond(&request), Reply::Pending(_)));
+    }
+
+    #[test]
+    fn fixed_length_http2_relays_defer_only_the_last_byte_until_validation() {
+        use crate::Version;
+
+        let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(origin.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let drive = |relay: &mut dyn Exchange, complete| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                assert!(Instant::now() < deadline);
+                match relay.poll(&worker, Waker::noop(), complete).unwrap() {
+                    ExchangePoll::Receive if !complete => break,
+                    ExchangePoll::Wait(None) if complete => break,
+                    ExchangePoll::Wait(_) => std::thread::sleep(Duration::from_millis(1)),
+                    ExchangePoll::Yield => continue,
+                    _ => panic!("unexpected relay state"),
+                }
+            }
+        };
+        for body in ["", "a", "abc"] {
+            let wire = format!(
+                "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut request = parse_request(
+                wire.as_bytes(),
+                ParseLimits {
+                    max_header_bytes: 1024,
+                    max_body_bytes: 3,
+                },
+            )
+            .unwrap()
+            .unwrap()
+            .request;
+            request.body.clear();
+            let send = |request: &Request, complete| {
+                let BodyMode::Exchange(mut relay) = handler.begin_body(request).unwrap() else {
+                    panic!("missing relay")
+                };
+                drive(&mut *relay, false);
+                for byte in body.as_bytes().chunks(1) {
+                    relay.chunk(byte).unwrap();
+                    drive(&mut *relay, false);
+                }
+                // Repeat the poll while waiting for a possible trailer block.
+                drive(&mut *relay, false);
+                if complete {
+                    drive(&mut *relay, true);
+                }
+                drop(relay);
+                let (mut peer, _) = origin.accept().unwrap();
+                peer.set_nonblocking(false).unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let mut received = String::new();
+                peer.read_to_string(&mut received).unwrap();
+                received
+            };
+            let full = send(&request, false);
+            assert!(full.contains(&format!("Content-Length: {}\r\n", body.len())));
+            assert!(full.ends_with(&format!("\r\n\r\n{body}")));
+            request.version = Version::Http2;
+            assert_eq!(send(&request, false), &full[..full.len() - 1]);
+            assert_eq!(send(&request, true), full);
+        }
     }
 
     #[test]

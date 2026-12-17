@@ -1,13 +1,13 @@
-//! Process-local buffer pools and fork-inherited, robustly locked shared bytes.
+//! Process-local buffer pools and robustly locked shared bytes.
 //!
-//! Create each [`BufferPool`] **after** forking its worker: its ordinary Rust
+//! Create each [`BufferPool`] inside its worker: its ordinary Rust
 //! mutex is process-local, not an interprocess synchronization primitive. The
 //! pool starts no threads; workers call [`BufferPool::reclaim_idle`] on ticks.
 //!
-//! Create each [`SharedMemory`] in a single-threaded Linux master, before the
-//! workers sharing it fork. Its mapping holds only process-shared robust pthread
-//! mutexes, named business bytes and native atomic slots. All Rust
-//! metadata (including region names and offsets) remains process-private.
+//! Create [`SharedMemory`] in the master before spawning workers. On Linux they
+//! inherit the mapping through fork. Windows workers open the same page-file
+//! mapping and kernel mutexes by name. All Rust metadata (including region names
+//! and offsets) remains process-private.
 //! Never fork a process while it or its other threads hold a guard. Locks held
 //! in other worker processes do not prevent master-side fork. Modules must
 //! repair owner-dead business state explicitly; this is not a reliable queue.
@@ -176,29 +176,44 @@ impl Drop for PooledBuffer {
 }
 
 /// A named, independently locked byte region in a shared mapping.
-/// Names and layout metadata stay process-private and are inherited on fork.
+/// Names and layout metadata stay process-private in each process.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionSpec {
     pub name: String,
     pub bytes: usize,
 }
 
-#[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+#[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
 mod shared {
     use super::RegionSpec;
     use std::io;
     use std::marker::PhantomData;
-    use std::mem::{MaybeUninit, align_of, size_of};
+    #[cfg(target_os = "linux")]
+    use std::mem::MaybeUninit;
+    use std::mem::{align_of, size_of};
     use std::ptr::NonNull;
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    // Only a native shared lock and terminal synchronization state are mapped.
+    #[cfg(windows)]
+    mod windows;
+    #[cfg(windows)]
+    use windows::MutexGuard;
+
+    // Only the synchronization state is mapped.
     // No Rust owner, Arc counter, name, pointer or business schema lives here.
+    // Keep the accept lock's tail padding in the base budget. A short Windows
+    // region must never fit into that padding without paying region_bytes.
+    #[cfg_attr(windows, repr(align(8)))]
     #[repr(C)]
     struct SharedMutex {
+        #[cfg(target_os = "linux")]
         raw: libc::pthread_mutex_t,
+        // Win32 mutexes are recursive. Share a held bit across *all* views to
+        // prevent a second exclusive byte borrow on the same thread.
+        #[cfg(windows)]
+        held: AtomicBool,
         poisoned: AtomicBool,
     }
 
@@ -306,20 +321,20 @@ mod shared {
         }
     }
 
-    /// A fixed-capacity anonymous Linux mapping inherited across direct fork.
+    /// A fixed-capacity mapping shared by workers of one master.
     ///
-    /// The requested bytes are the TOTAL budget: global accept mutex,
-    /// per-region mutexes and their atomic terminal-poison flags, region bytes,
-    /// padding, then remaining atomic slots. At least slot zero (counter) must
-    /// fit. Regions start zero-filled; len() counts only application AtomicU64
-    /// slots, not lock poison flags, bytes or named regions.
+    /// The mapping budget covers lock state, region bytes, padding, then the
+    /// remaining atomic slots. Windows keeps the mutex handles outside the
+    /// mapping. At least slot zero (counter) must fit. Regions start zero-filled
+    /// and len() counts only application AtomicU64 slots.
     ///
-    /// Only byte storage, native atomics and process-shared robust pthread mutexes
+    /// Only byte storage, native atomics and synchronization state
     /// inhabit the mapping. Names, Vecs, offsets and owner pointers live in this
     /// process-private struct. Never put contexts, process tables, Arcs, application
     /// pointers, ordinary Rust Mutexes, or other Rust-owned values in region bytes.
     ///
-    /// Create once in a single-threaded master before forking worker generations.
+    /// Windows workers reopen the master's mapping and mutexes at startup.
+    /// On Linux create once in a single-threaded master before forking workers.
     /// **Never fork a process while that process holds an accept or region
     /// guard**, including in any of its other threads; prevent those threads
     /// acquiring guards during fork too. A lock held by a DIFFERENT worker
@@ -327,44 +342,48 @@ mod shared {
     /// of a multithreaded parent must obey the usual async-signal-safety rules
     /// until exec. All workers sharing data must inherit the same mapping and
     /// immutable plan, including workers draining across reloads.
-    /// The last process-local Arc owner unmaps only this process's view,
-    /// and never destroys mutexes another process may still use. Each guard
-    /// strongly retains that private mapping owner: forgetting a guard deliberately
-    /// leaks its mapping rather than unmapping a mutex still linked into pthread
-    /// robust-list state. All Arc bookkeeping is process-private, not MAP_SHARED.
+    /// The last process-local Arc owner unmaps only this process's view.
+    /// Each guard strongly retains that private mapping owner. Forgetting a
+    /// guard deliberately leaks its mapping so the OS can still recover the
+    /// lock when the owning thread exits.
     #[derive(Debug)]
     pub struct SharedMemory {
         inner: Arc<Mapping>,
     }
 
     // Every pointer, Vec, Arc counter and layout field is process-private.
-    // Only the allocation referenced by mapping is MAP_SHARED.
+    // Only the allocation referenced by mapping is shared.
     #[derive(Debug)]
     struct Mapping {
         mapping: NonNull<u8>,
+        #[cfg(target_os = "linux")]
         mapped_bytes: usize,
+        #[cfg(windows)]
+        native: windows::Handles,
         layout: Layout,
         region_specs: Vec<RegionSpec>,
     }
 
-    // SAFETY: Layout checks all additions, alignment and bounds before mmap.
+    // SAFETY: Layout checks all additions, alignment and bounds before mapping.
     // Accept lock, each region lock/data interval and atomic area are
-    // pairwise disjoint. Page-aligned base is checked for both native alignments.
+    // pairwise disjoint. The page-aligned base satisfies both native alignments.
     // Every slot/lock/poison flag is initialized before publication. AtomicU64
     // references touch only their slots; AtomicBool references only their own
     // disjoint lock fields. Bytes are borrowed only inside an HRTB closure under
     // their nonrecursive robust lock. No byte reference escapes even a leaked
     // guard whose thread later dies (robust recovery could otherwise alias it).
     // Guards are !Send/!Sync, so unlock runs on the acquiring thread. Private
-    // metadata is immutable; MAP_SHARED permits cache-coherent native atomics.
+    // metadata is immutable. Both platforms provide cache-coherent shared views.
     unsafe impl Send for Mapping {}
     // SAFETY: same disjointness/locking argument for &Self. Every acquired guard
     // retains a strong private Arc, even if forgotten, so a robust-list entry
     // cannot outlive its mapped mutex. Another process's munmap cannot invalidate us.
     unsafe impl Sync for Mapping {}
 
+    #[cfg(target_os = "linux")]
     struct MutexAttributes(libc::pthread_mutexattr_t);
 
+    #[cfg(target_os = "linux")]
     impl MutexAttributes {
         fn new() -> io::Result<Self> {
             let mut attributes = MaybeUninit::uninit();
@@ -399,6 +418,7 @@ mod shared {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for MutexAttributes {
         fn drop(&mut self) {
             // SAFETY: destroys only this initialized process-local attribute.
@@ -412,7 +432,7 @@ mod shared {
         }
 
         /// Check names, all offsets/alignment/overflow and total capacity without
-        /// mapping memory or initializing any pthread synchronization primitive.
+        /// mapping memory or creating synchronization primitives.
         pub fn validate_layout(bytes: usize, regions: &[RegionSpec]) -> io::Result<()> {
             Layout::new(bytes, regions).map(|_| ())
         }
@@ -425,6 +445,7 @@ mod shared {
             Ok(layout.atomics + size_of::<AtomicU64>())
         }
 
+        #[cfg(target_os = "linux")]
         pub fn create_with_regions(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
             let layout = Layout::new(bytes, regions)?;
             let attributes = MutexAttributes::new()?;
@@ -505,7 +526,7 @@ mod shared {
             self.inner.layout.slots
         }
 
-        /// A successfully created Linux mapping always has at least slot zero.
+        /// A successfully created mapping always has at least slot zero.
         pub fn is_empty(&self) -> bool {
             self.len() == 0
         }
@@ -515,6 +536,7 @@ mod shared {
             unsafe { self.inner.mapping.as_ptr().add(offset).cast() }
         }
 
+        #[cfg(target_os = "linux")]
         fn mutex(&self, offset: usize) -> *mut libc::pthread_mutex_t {
             // SAFETY: repr(C) places raw first; no reference to the surrounding
             // storage is created while pthread mutates its own field.
@@ -569,6 +591,7 @@ mod shared {
             unsafe { &*self.atomics() }.load(Ordering::SeqCst)
         }
 
+        #[cfg(target_os = "linux")]
         fn try_mutex(&self, offset: usize) -> io::Result<Option<MutexGuard<'_>>> {
             let poisoned = self.poisoned(offset);
             if poisoned.load(Ordering::Acquire) {
@@ -629,9 +652,9 @@ mod shared {
 
         /// Borrow named bytes exclusively without blocking a worker.
         /// Busy (including recursion) returns None; an unknown name is InvalidInput.
-        /// EOWNERDEAD grants ownership, but does NOT repair bytes: inspect
+        /// Owner death grants ownership without repairing bytes. Inspect
         /// owner_died(), repair/clear bytes, then call make_consistent(). Dropping
-        /// without repair permanently poisons this region with ENOTRECOVERABLE.
+        /// without repair permanently poisons this region.
         pub fn try_region(&self, name: &str) -> io::Result<Option<RegionGuard<'_>>> {
             let layout = &self.inner.layout;
             let index = layout
@@ -651,6 +674,7 @@ mod shared {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[derive(Debug)]
     struct MutexGuard<'a> {
         mutex: *mut libc::pthread_mutex_t,
@@ -664,6 +688,7 @@ mod shared {
         _not_send_sync: PhantomData<Rc<()>>,
     }
 
+    #[cfg(target_os = "linux")]
     impl MutexGuard<'_> {
         fn make_consistent(&mut self) -> io::Result<()> {
             if self.needs_consistent {
@@ -678,6 +703,7 @@ mod shared {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for MutexGuard<'_> {
         fn drop(&mut self) {
             // SAFETY: !Send/!Sync keeps unlock on the owning thread; _mapping
@@ -706,13 +732,13 @@ mod shared {
     /// Exclusive bytes protected by one process-shared robust mutex.
     /// Never fork while holding this guard. Neither Send nor Sync.
     /// After owner death, repair/clear business data then call make_consistent().
-    /// Dropping without doing so makes future acquisitions ENOTRECOVERABLE.
+    /// Dropping without doing so makes future acquisitions fail permanently.
     ///
     /// Owner death means the owning thread died WITHOUT unlocking. Ordinary Rust
     /// panic unwinding runs Drop and unlocks normally, so it does not set
     /// owner_died() or detect partially written data. Modules needing transactional
     /// consistency must define their own commit/version/dirty protocol, including
-    /// panic handling; pthread robustness alone is not a business transaction.
+    /// panic handling.
     #[derive(Debug)]
     pub struct RegionGuard<'a> {
         lock: MutexGuard<'a>,
@@ -760,6 +786,7 @@ mod shared {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for Mapping {
         fn drop(&mut self) {
             // SAFETY: original mapping/length; no references or guard Arcs remain.
@@ -891,9 +918,12 @@ mod shared {
             let mut end = size_of::<SharedMutex>();
             for region in &shared.inner.layout.regions {
                 assert!(!shared.poisoned(region.mutex).load(Ordering::Acquire));
-                let raw = shared.mutex(region.mutex) as usize;
+                let raw = shared.mutex_storage(region.mutex) as usize;
                 let poison = shared.poisoned(region.mutex) as *const AtomicBool as usize;
+                #[cfg(target_os = "linux")]
                 assert!(poison >= raw + size_of::<libc::pthread_mutex_t>());
+                #[cfg(windows)]
+                assert!(poison >= raw + size_of::<AtomicBool>());
                 assert!(poison + size_of::<AtomicBool>() <= raw + size_of::<SharedMutex>());
                 assert_eq!(region.mutex % align_of::<SharedMutex>(), 0);
                 assert!(region.mutex >= end);
@@ -1034,6 +1064,7 @@ mod shared {
         // destructors. All state/pointers and pthread mutexes predate fork. Only
         // native atomic/raw byte access, existing pthread trylock/unlock, POSIX
         // descriptor/signal calls and _exit execute in the child.
+        #[cfg(target_os = "linux")]
         fn wait_child(pid: libc::pid_t) -> i32 {
             let mut status = 0;
             loop {
@@ -1049,6 +1080,7 @@ mod shared {
             }
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn forked_worker_generations_share_regions_and_atomics() {
             let shared = SharedMemory::create_with_regions(512, &[spec("generation", 1)]).unwrap();
@@ -1094,6 +1126,7 @@ mod shared {
             }
         }
 
+        #[cfg(target_os = "linux")]
         fn kill_child_holding(shared: &SharedMemory, offset: usize, data: *mut u8) {
             let mutex = shared.mutex(offset);
             let mut pipe = [-1; 2];
@@ -1239,6 +1272,7 @@ mod shared {
             assert!(!shared.try_region("state").unwrap().unwrap().owner_died());
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn sigkilled_accept_owner_is_automatically_recovered() {
             let shared = SharedMemory::create(512).unwrap();
@@ -1250,6 +1284,7 @@ mod shared {
             assert!(shared.try_accept_lock().unwrap().is_some());
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn sigkilled_region_owner_requires_explicit_business_repair() {
             let shared = SharedMemory::create_with_regions(512, &[spec("state", 4)]).unwrap();
@@ -1271,6 +1306,7 @@ mod shared {
             guard.with_bytes(|bytes| assert_eq!(bytes, &[0; 4]));
         }
 
+        #[cfg(target_os = "linux")]
         #[test]
         fn unrepaired_owner_dead_drop_poisons_only_that_region() {
             let shared =
@@ -1327,14 +1363,14 @@ mod shared {
     }
 }
 
-#[cfg(not(all(target_os = "linux", target_has_atomic = "64")))]
+#[cfg(not(all(any(target_os = "linux", windows), target_has_atomic = "64")))]
 mod shared {
     use super::RegionSpec;
     use std::io;
     use std::marker::PhantomData;
     use std::rc::Rc;
 
-    /// Linux-only mapping. All fallible APIs return Unsupported here.
+    /// All fallible APIs return Unsupported here.
     #[derive(Debug)]
     pub struct SharedMemory {
         _private: (),
@@ -1353,7 +1389,7 @@ mod shared {
     fn unsupported() -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "shared memory requires Linux and native 64-bit atomics",
+            "shared memory requires Linux or Windows and native 64-bit atomics",
         )
     }
     impl SharedMemory {
@@ -1568,7 +1604,7 @@ mod tests {
         let _ = pool.acquire(usize::MAX);
     }
 
-    #[cfg(not(all(target_os = "linux", target_has_atomic = "64")))]
+    #[cfg(not(all(any(target_os = "linux", windows), target_has_atomic = "64")))]
     #[test]
     fn shared_memory_is_explicitly_unsupported_on_other_platforms() {
         let error = SharedMemory::create(64).unwrap_err();

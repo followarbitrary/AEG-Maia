@@ -177,10 +177,10 @@ impl Connector {
         self.reactor.lock().unwrap_or_else(|p| p.into_inner()).fd()
     }
 
-    /// Notify the Linux worker loop after posting background work to a module's
-    /// own ready queue. All handles share one lazily registered eventfd. Waking
+    /// Notify the worker loop after posting background work to a module's
+    /// own ready queue. All handles share a single wakeup source. Waking
     /// is nonblocking and does not itself schedule any module or connection.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub fn worker_waker(&self) -> io::Result<std::task::Waker> {
         self.reactor
             .lock()
@@ -299,10 +299,7 @@ impl Connecting {
 }
 
 fn connect_pending(error: &io::Error) -> bool {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-    ) {
+    if error.kind() == io::ErrorKind::WouldBlock || super::socket_interrupted(error) {
         return true;
     }
     #[cfg(unix)]
@@ -331,7 +328,7 @@ fn check_connected(stream: &TcpStream) -> io::Result<bool> {
     let readiness = match sys::readiness(stream) {
         Ok(None) => return Ok(false),
         Ok(Some(readiness)) => readiness,
-        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+        Err(error) if super::socket_interrupted(&error) => return Ok(false),
         Err(error) => return Err(error),
     };
     // SO_ERROR alone is insufficient: it can be zero before connect completes,
@@ -386,31 +383,14 @@ mod sys {
 #[cfg(windows)]
 mod sys {
     use super::*;
-    use std::os::windows::io::{AsRawSocket, RawSocket};
-
-    // Winsock ABI, kept local so neither modules nor public capabilities expose
-    // a SOCKET. WSAPoll is available on every supported Windows version.
-    #[repr(C)]
-    struct WsaPollFd {
-        fd: RawSocket,
-        events: i16,
-        revents: i16,
-    }
-
-    #[link(name = "Ws2_32")]
-    unsafe extern "system" {
-        fn WSAPoll(descriptors: *mut WsaPollFd, count: u32, timeout: i32) -> i32;
-        fn WSAGetLastError() -> i32;
-    }
-
-    const POLLWRNORM: i16 = 0x0010;
-    const POLLERR: i16 = 0x0001;
-    const POLLHUP: i16 = 0x0002;
-    const POLLNVAL: i16 = 0x0004;
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, WSAENOTSOCK, WSAGetLastError, WSAPOLLFD, WSAPoll,
+    };
 
     pub(super) fn readiness(stream: &TcpStream) -> io::Result<Option<Readiness>> {
-        let mut descriptor = WsaPollFd {
-            fd: stream.as_raw_socket(),
+        let mut descriptor = WSAPOLLFD {
+            fd: stream.as_raw_socket() as _,
             events: POLLWRNORM,
             revents: 0,
         };
@@ -422,7 +402,7 @@ mod sys {
             return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
         if descriptor.revents & POLLNVAL != 0 {
-            return Err(io::Error::from_raw_os_error(10038)); // WSAENOTSOCK
+            return Err(io::Error::from_raw_os_error(WSAENOTSOCK));
         }
         Ok((result > 0).then_some(Readiness {
             closed: descriptor.revents & (POLLERR | POLLHUP) != 0,

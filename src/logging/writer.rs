@@ -6,7 +6,7 @@ use std::{
     io,
     sync::{
         Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{SyncSender, TrySendError},
     },
 };
@@ -14,7 +14,7 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Route {
     Level(Level),
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     Emergency,
 }
 
@@ -22,15 +22,19 @@ type Record = (Route, String);
 
 #[derive(Debug)]
 pub(super) struct Queue {
-    // The worker guard owns the only persistent strong reference. Dropping it
-    // closes admission even if a module has retained a clone of its logger.
+    // Producers hold transient strong references while submitting. They must
+    // not let other producers extend the channel lifetime during shutdown.
     sender: Weak<SyncSender<Record>>,
+    closed: AtomicBool,
     dropped: AtomicU64,
     failed: AtomicU64,
 }
 
 impl Queue {
     pub(super) fn submit(&self, route: Route, record: String) -> io::Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         let Some(sender) = self.sender.upgrade() else {
             return Err(io::ErrorKind::BrokenPipe.into());
         };
@@ -62,7 +66,7 @@ impl Logger {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 mod runtime {
     use super::*;
     use crate::logging::{MAX_RECORD_BYTES, console_write, write_record};
@@ -81,15 +85,23 @@ mod runtime {
 
     pub(crate) struct WorkerWriter {
         sender: Option<Arc<SyncSender<Record>>>,
+        queue: Arc<Queue>,
         done: Receiver<()>,
         thread: Option<JoinHandle<()>>,
     }
 
+    impl WorkerWriter {
+        fn close(&mut self) {
+            self.queue.closed.store(true, Ordering::Release);
+            drop(self.sender.take());
+        }
+    }
+
     impl Drop for WorkerWriter {
         fn drop(&mut self) {
-            drop(self.sender.take());
-            // Workers use _exit. Drain and join before returning there, but a
-            // wedged console or disk must not keep a retiring worker alive.
+            self.close();
+            // Drain and join before the worker exits. A wedged console or
+            // disk must not keep a retiring worker alive.
             if !matches!(
                 self.done.recv_timeout(DRAIN_TIMEOUT),
                 Err(RecvTimeoutError::Timeout)
@@ -108,10 +120,12 @@ mod runtime {
             let sender = Arc::new(sender);
             let queue = Arc::new(Queue {
                 sender: Arc::downgrade(&sender),
+                closed: AtomicBool::new(false),
                 dropped: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
             });
             self.queue = Some(queue.clone());
+            let guard_queue = queue.clone();
             let inner = self.inner.clone();
             let (finished, done) = sync_channel(1);
             let thread = thread::Builder::new()
@@ -142,11 +156,27 @@ mod runtime {
                 self,
                 Some(WorkerWriter {
                     sender: Some(sender),
+                    queue: guard_queue,
                     done,
                     thread: Some(thread),
                 }),
             ))
         }
+    }
+
+    #[test]
+    fn retained_producer_cannot_keep_admission_open_while_draining() {
+        let (logger, writer) = Logger::default().with_worker_writer().unwrap();
+        let mut writer = writer.unwrap();
+        // Model a producer preempted after upgrading the weak sender. Closing
+        // must reject other clones before that producer resumes.
+        let in_flight = logger.queue.as_ref().unwrap().sender.upgrade().unwrap();
+        writer.close();
+        assert_eq!(
+            logger.clone().info("test", "late").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        drop(in_flight);
     }
 
     // Coalesce consecutive records with identical routing, preserving FIFO.
@@ -218,6 +248,7 @@ mod runtime {
         let sender = Arc::new(sender);
         logger.queue = Some(Arc::new(Queue {
             sender: Arc::downgrade(&sender),
+            closed: AtomicBool::new(false),
             dropped: AtomicU64::new(0),
             failed: AtomicU64::new(0),
         }));

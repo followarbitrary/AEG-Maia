@@ -3,24 +3,31 @@ use super::{
     acceptor::Acceptor,
     protocol::{FailureFrame, InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
 };
+#[cfg(windows)]
+use crate::platform::windows::Channel;
 use crate::{
     event::EventBus,
     logging::{Level, Logger},
     memory::{BufferPool, SharedMemory},
     module::{PeerDirectory, PeerInfo, Registry, WorkerContext},
     net::{Connector, ListenerBinding},
-    peer::linux::PeerInbox,
-    platform::{Channel, Poller},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     net::{TcpListener, UdpSocket},
-    os::fd::AsRawFd,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
+};
+#[cfg(target_os = "linux")]
+use {
+    crate::{
+        peer::linux::PeerInbox,
+        platform::{Channel, Poller},
+    },
+    std::os::fd::AsRawFd,
 };
 
 #[derive(Default)]
@@ -104,6 +111,7 @@ impl PeerDirectory for PeerTable {
 
 const CONTROL_TOKEN: u64 = 0;
 
+#[cfg(target_os = "linux")]
 fn receive_init(channel: &Channel, poller: &mut Poller) -> Result<InitFrame> {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -155,14 +163,22 @@ pub(super) struct Listeners {
 pub(super) fn run(
     channel: &Channel,
     inherited_peers: PeerTable,
-    peer_inbox: PeerInbox,
+    #[cfg(target_os = "linux")] peer_inbox: PeerInbox,
+    #[cfg(windows)] bootstrap: super::WorkerStart,
     listeners: Listeners,
     shared: Arc<SharedMemory>,
     registry: &Registry,
     logger: Logger,
 ) -> Result<Exit> {
-    let mut poller = Poller::new()?;
-    poller.add(channel.as_raw_fd(), CONTROL_TOKEN)?;
+    #[cfg(target_os = "linux")]
+    let (mut poller, init) = {
+        let mut poller = Poller::new()?;
+        poller.add(channel.as_raw_fd(), CONTROL_TOKEN)?;
+        let init = receive_init(channel, &mut poller)?;
+        (poller, init)
+    };
+    #[cfg(windows)]
+    let init = bootstrap.init;
     let InitFrame {
         config,
         worker:
@@ -171,26 +187,31 @@ pub(super) fn run(
                 generation,
                 incarnation,
             },
-    } = receive_init(channel, &mut poller)?;
+    } = init;
     config.validate()?;
     let peers = Arc::new(inherited_peers);
-    let peer_socket = Arc::new(
-        peer_inbox.into_transport(
-            PeerInfo {
-                slot,
-                pid: std::process::id() as i32,
-                generation,
-                incarnation,
-            },
-            peers.clone(),
-            registry
-                .modules()
-                .iter()
-                .map(|m| m.name().to_owned())
-                .collect(),
-        ),
-    );
+    let identity = PeerInfo {
+        slot,
+        pid: std::process::id() as i32,
+        generation,
+        incarnation,
+    };
+    let modules = registry
+        .modules()
+        .iter()
+        .map(|m| m.name().to_owned())
+        .collect();
+    #[cfg(target_os = "linux")]
+    let peer_socket = Arc::new(peer_inbox.into_transport(identity, peers.clone(), modules));
+    #[cfg(windows)]
+    let peer_socket = Arc::new(crate::peer::windows::PeerSocket::bind(
+        &bootstrap.namespace,
+        identity,
+        peers.clone(),
+        modules,
+    )?);
     const PEER_TOKEN: u64 = u64::MAX;
+    #[cfg(target_os = "linux")]
     poller.add(peer_socket.as_raw_fd(), PEER_TOKEN)?;
     let mut acceptor = Acceptor::new(listeners.tcp, registry)?;
     let pool = BufferPool::new(
@@ -231,9 +252,11 @@ pub(super) fn run(
     // Datagram readiness only needs to wake this loop; modules poll the
     // assigned sockets during tick. Never route these events to the acceptor.
     const UDP_TOKEN: u64 = u64::MAX - 2;
+    #[cfg(target_os = "linux")]
     poller.add(ctx.connector.reactor_fd()?, NETWORK_TOKEN)?;
     // Reserve UDP watches before Ready. Registration failures must leave the
     // active generation intact. Only a later ownership grant enables EPOLLIN.
+    #[cfg(target_os = "linux")]
     ctx.connector.register_udp(&poller, UDP_TOKEN)?;
     for (started, module) in registry.modules().iter().enumerate() {
         if let Err(error) = module.start(&ctx) {
@@ -252,26 +275,38 @@ pub(super) fn run(
         let mut outgoing = VecDeque::from([Wire::Ready]);
         let mut draining = false;
         // Master may already have queued peer updates behind Init.
+        #[cfg(target_os = "linux")]
         let mut ready_tokens = poller.wait(0)?;
+        #[cfg(windows)]
+        let mut ready_tokens = vec![CONTROL_TOKEN, PEER_TOKEN, NETWORK_TOKEN];
         let mut last_reclaim = Instant::now();
         loop {
             drain_control(channel, &ready_tokens, |message| {
                 match message {
                     Wire::Activate if !draining => {
-                        acceptor.activate(&poller)?;
+                        acceptor.activate(
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                        )?;
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
                     Wire::UdpOwnership(enabled)
                         if !draining && ctx.accepting.load(Ordering::Acquire) =>
                     {
+                        #[cfg(windows)]
+                        ctx.connector.set_windows_udp_ownership(enabled)?;
+                        #[cfg(target_os = "linux")]
                         ctx.connector
                             .set_udp_ownership(enabled, &poller, UDP_TOKEN)?;
                     }
                     Wire::Quit if !draining => {
                         draining = true;
                         ctx.accepting.store(false, Ordering::Release);
-                        acceptor.quiesce(&poller)?;
+                        acceptor.quiesce(
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                        )?;
                         outgoing.push_back(Wire::Quiesced);
                         for module in registry.modules().iter().rev() {
                             module.quiesce(&ctx);
@@ -329,7 +364,14 @@ pub(super) fn run(
             }
             ready_tokens.retain(|token| *token < UDP_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
-                acceptor.dispatch(&ready_tokens, &ctx.shared, registry, &ctx, &poller)?;
+                acceptor.dispatch(
+                    &ready_tokens,
+                    &ctx.shared,
+                    registry,
+                    &ctx,
+                    #[cfg(target_os = "linux")]
+                    &poller,
+                )?;
             }
             ready_tokens.clear();
             // Bound both cascades (256 node moves) and callbacks (64), plus a soft
@@ -357,6 +399,13 @@ pub(super) fn run(
                 ctx.timers.next_timeout(Duration::from_millis(10))
             };
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
+            #[cfg(windows)]
+            {
+                ready_tokens = acceptor.wait_windows(&ctx.connector, timeout_ms)?;
+                // Both pipe transports are checked once per bounded network turn.
+                ready_tokens.extend([CONTROL_TOKEN, PEER_TOKEN, NETWORK_TOKEN]);
+            }
+            #[cfg(target_os = "linux")]
             match poller.wait(timeout_ms) {
                 Ok(tokens) => ready_tokens = tokens,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -384,6 +433,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn startup_consumes_only_init_and_control_reports_eof() {
         let (master, worker) = Channel::pair().unwrap();
@@ -425,6 +475,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn control_reads_only_on_readiness_and_resumes_backlog_next_turn() {
         let (master, worker) = Channel::pair().unwrap();

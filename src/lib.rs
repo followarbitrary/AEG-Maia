@@ -1,5 +1,5 @@
 //! Thin modular runtime. Linux uses a single-threaded master and direct fork.
-//! Windows process/IPC backend is intentionally not implemented yet.
+//! Windows starts the same executable with a private worker bootstrap channel.
 pub mod cli;
 pub mod config;
 pub mod event;
@@ -11,6 +11,9 @@ pub mod net;
 pub mod peer;
 pub mod platform;
 #[cfg(target_os = "linux")]
+pub mod process;
+#[cfg(windows)]
+#[path = "process/windows.rs"]
 pub mod process;
 pub mod timer;
 pub mod variables;
@@ -24,20 +27,21 @@ pub fn check(path: impl AsRef<Path>, registry: &Registry) -> Result<Config, Stri
 }
 
 /// Validate and retain the exact immutable variable plan for this configuration.
-/// Registration runs once in the master; workers inherit this snapshot, never callbacks over IPC.
+/// Linux workers inherit this plan. Windows workers repeat registration from
+/// the validated configuration. No callbacks travel over IPC.
 pub fn check_with_variables(
     path: impl AsRef<Path>,
     registry: &Registry,
 ) -> Result<(Config, variables::Registry), String> {
     let config = Config::load(path)?;
     let variables = registry.validate_with_variables(&config)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     shared_layout(&config, registry)?;
     Ok((config, variables))
 }
 
 /// Preflight and allocation must use exactly the same native layout and limit.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn shared_layout(
     config: &Config,
     registry: &Registry,
@@ -66,16 +70,17 @@ fn shared_layout(
 
 /// Run the foreground master. Modules must not start threads or acquire locks in
 /// registration/configuration callbacks: resources belong in worker `start`.
+/// On Windows the executable must re-enter this function with an equivalent registry.
 /// The Linux backend verifies the master is single-threaded before every fork.
 pub fn run(path: impl AsRef<Path>, registry: Registry) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         process::run(path.as_ref(), registry)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (path, registry);
-        Err("process backend unavailable: Linux is implemented; Windows is pending".into())
+        Err("process backend unavailable: requires Linux or Windows".into())
     }
 }
 
@@ -83,7 +88,7 @@ pub fn run(path: impl AsRef<Path>, registry: Registry) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
     fn named_regions_preserve_base_counters_and_charge_only_their_layout() {
         struct WithRegion;

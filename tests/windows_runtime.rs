@@ -1,0 +1,475 @@
+//! Native Windows supervision, listener sharing and application regressions.
+#![cfg(windows)]
+
+#[path = "windows_runtime/limits.rs"]
+mod limits;
+#[path = "windows_runtime/tls.rs"]
+mod tls;
+#[path = "common/windows.rs"]
+mod windows;
+
+use aeg_maia::process::{is_alive, is_master_running};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn binary() -> PathBuf {
+    std::env::var_os("AEG_MAIA_TEST_BIN")
+        .expect("set AEG_MAIA_TEST_BIN to the assembled default executable")
+        .into()
+}
+fn address() -> SocketAddr {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+struct Runtime {
+    dir: PathBuf,
+    child: Option<Child>,
+}
+
+impl Runtime {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "Maia 原生 {}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        Self { dir, child: None }
+    }
+    fn command(&self) -> Command {
+        let mut c = Command::new(binary());
+        c.current_dir(&self.dir).stdin(Stdio::null());
+        c
+    }
+    fn write(&self, config: &str) {
+        fs::write(self.dir.join("maia.toml"), config).unwrap();
+    }
+    fn launch(&self, args: &[&str]) -> Child {
+        let log = fs::File::create(self.dir.join("stderr.log")).unwrap();
+        self.command().args(args).stderr(log).spawn().unwrap()
+    }
+    fn start(&mut self, config: &str) {
+        self.write(config);
+        self.child = Some(self.launch(&["run"]));
+        self.wait_log("master: active generation=1");
+    }
+    fn logs(&self) -> String {
+        fs::read_to_string(self.dir.join("stderr.log")).unwrap_or_default()
+    }
+    fn wait_for(&self, what: &str, mut condition: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !condition() {
+            assert!(
+                Instant::now() < end,
+                "timeout waiting for {what}\n{}",
+                self.logs()
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    fn wait_log(&self, text: &str) {
+        self.wait_for(text, || self.logs().contains(text));
+    }
+    fn control(&self, action: &str) {
+        let result = self.command().args(["-s", action]).output().unwrap();
+        assert!(result.status.success(), "{result:?}\n{}", self.logs());
+    }
+    fn reload(&self, config: &str) {
+        self.write(config);
+        self.control("reload");
+    }
+    fn wait_exit(&mut self) {
+        let child = self.child.take().unwrap();
+        self.wait_child_exit(child);
+    }
+    fn wait_child_exit(&self, mut child: Child) {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "{status}\n{}", self.logs());
+                break;
+            }
+            if Instant::now() >= end {
+                windows::cleanup(&mut child);
+                panic!("master failed to exit\n{}", self.logs());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    fn stop(&mut self) {
+        self.control("stop");
+        self.wait_exit();
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            windows::cleanup(child);
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn connect(addr: SocketAddr) -> TcpStream {
+    let socket = TcpStream::connect_timeout(&addr, Duration::from_secs(4)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+}
+fn echo(socket: &mut TcpStream) -> String {
+    socket.write_all(b"hello\n").unwrap();
+    let mut line = String::new();
+    BufReader::new(socket).read_line(&mut line).unwrap();
+    assert!(line.ends_with("request=hello\n"), "{line:?}");
+    line
+}
+fn echo_pid(line: &str) -> i32 {
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("pid="))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+fn fetch(addr: SocketAddr, path: &str) -> String {
+    let mut s = connect(addr);
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut response = String::new();
+    s.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+    response.split_once("\r\n\r\n").unwrap().1.to_string()
+}
+
+#[test]
+fn windows_rejects_conflicts_rolls_back_and_drains_across_reload() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    let config = format!("[process]\nworkers=2\nlisten=['{addr}']\ndrain_timeout_ms=5000\n");
+    rt.start(&config);
+    let pid = rt.dir.join("aeg-maia.pid");
+    assert!(is_master_running(&pid));
+    let published = fs::read(&pid).unwrap();
+    assert!(fs::write(&pid, b"1\n").is_err());
+    assert_eq!(fs::read(&pid).unwrap(), published);
+    assert!(!rt.command().arg("run").output().unwrap().status.success());
+    let mut old = connect(addr);
+    let line = echo(&mut old);
+    assert!(
+        line.contains("generation=1") && line.contains("shared=1 "),
+        "{line}"
+    );
+    rt.reload("not = 'valid'");
+    rt.wait_log("master: reload rejected");
+    assert!(echo(&mut connect(addr)).contains("generation=1"));
+    rt.reload(&format!(
+        "{config}startup_timeout_ms=300\n[modules.echo]\nstartup_delay_ms=1500\n"
+    ));
+    rt.wait_log("master: rollback generation=2");
+    rt.wait_for("failed candidates reaped", || {
+        rt.logs().matches("master: reaped generation=2").count() == 2
+    });
+    assert!(echo(&mut old).contains("generation=1"));
+    rt.reload(&config.replace("workers=2", "workers=1"));
+    rt.wait_log("master: active generation=3");
+    rt.wait_for("both old workers quiescent", || {
+        rt.logs().matches("master: quiesced generation=1").count() == 2
+    });
+    let fresh = echo(&mut connect(addr));
+    assert!(
+        fresh.contains("generation=3") && fresh.contains("shared=4 "),
+        "{fresh}"
+    );
+    assert!(echo(&mut old).contains("generation=1"));
+    drop(old);
+    rt.stop();
+    assert!(!is_master_running(&pid));
+    assert!(
+        !rt.command()
+            .args(["-s", "stop"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(!rt.logs().contains("channel failure"), "{}", rt.logs());
+}
+
+#[test]
+fn windows_stops_launching_workers_at_the_generation_deadline() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\n");
+    rt.start(&config);
+    rt.reload(&format!(
+        "{}startup_timeout_ms=1\n",
+        config.replace("workers=1", "workers=12")
+    ));
+    rt.wait_log("master: rollback generation=2: startup timeout");
+    assert!(rt.logs().matches("master: spawned generation=2").count() < 12);
+    assert!(echo(&mut connect(addr)).contains("generation=1"));
+    rt.stop();
+}
+
+#[test]
+fn windows_restart_reenters_worker_and_job_closes_on_master_death() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    rt.start(&format!("[process]\nworkers=1\nlisten=['{addr}']"));
+    assert!(echo(&mut connect(addr)).contains("shared=1 "));
+    let replacement = rt
+        .command()
+        .args(["-s", "restart"])
+        .stderr(fs::File::create(rt.dir.join("new.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let old = rt.child.replace(replacement).unwrap();
+    rt.wait_child_exit(old);
+    rt.wait_for("restart", || {
+        fs::read_to_string(rt.dir.join("new.log"))
+            .unwrap_or_default()
+            .contains("active generation=1")
+    });
+    let line = echo(&mut connect(addr));
+    assert!(line.contains("shared=1 "), "{line}");
+    let worker = echo_pid(&line);
+    assert!(is_alive(worker));
+    windows::cleanup(rt.child.as_mut().unwrap());
+    rt.wait_for("job cleanup", || !is_alive(worker));
+}
+
+#[test]
+fn windows_console_break_drains_through_the_master() {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::{
+        Console::{CTRL_BREAK_EVENT, GenerateConsoleCtrlEvent, GetConsoleProcessList},
+        Threading::CREATE_NEW_PROCESS_GROUP,
+    };
+    let mut id = 0;
+    // SAFETY: the one-element buffer is writable. Detached test runners
+    // cannot send console events. Their stop path uses named events.
+    if unsafe { GetConsoleProcessList(&mut id, 1) } == 0 {
+        eprintln!("no console attached, skipping Ctrl+Break");
+        return;
+    }
+    let mut rt = Runtime::new();
+    let addr = address();
+    rt.write(&format!("[process]\nworkers=1\nlisten=['{addr}']"));
+    let child = rt
+        .command()
+        .arg("run")
+        .creation_flags(CREATE_NEW_PROCESS_GROUP)
+        .stderr(fs::File::create(rt.dir.join("stderr.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let master = child.id();
+    rt.child = Some(child);
+    rt.wait_log("master: active generation=1");
+    let mut client = connect(addr);
+    let worker = echo_pid(&echo(&mut client)) as u32;
+    for group in [worker, master] {
+        assert!(group > 1);
+        // SAFETY: target only these two test-owned process groups.
+        assert_ne!(
+            unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, group) },
+            0
+        );
+    }
+    rt.wait_log("master: quiesced generation=1");
+    assert_eq!(echo_pid(&echo(&mut client)) as u32, worker);
+    drop(client);
+    rt.wait_exit();
+    assert!(!rt.logs().contains("restart scheduled"));
+}
+
+#[test]
+fn windows_pid_alias_does_not_overwrite_the_configuration() {
+    let rt = Runtime::new();
+    let config = "[process]\nlisten=[]\n";
+    rt.write(config);
+    let path = rt.dir.join("maia.toml");
+    fs::hard_link(&path, rt.dir.join("aeg-maia.pid")).unwrap();
+    let out = rt.command().arg("run").output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(path).unwrap(), config);
+}
+
+#[test]
+fn windows_logs_reject_aliases_and_follow_the_worker_generation() {
+    let mut rt = Runtime::new();
+    let config = |log: &str| {
+        format!(
+            r#"[process]
+workers=1
+listen=[]
+[logging]
+directory="."
+format="{{message}}"
+[logging.outputs]
+info=["console", "file:{log}"]
+"#
+        )
+    };
+    let pid = rt.dir.join("aeg-maia.pid");
+    fs::write(&pid, "prior log").unwrap();
+    fs::hard_link(&pid, rt.dir.join("alias.log")).unwrap();
+    rt.write(&config("alias.log"));
+    let out = rt.command().arg("run").output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(fs::read_to_string(&pid).unwrap(), "prior log");
+    fs::remove_file(rt.dir.join("alias.log")).unwrap();
+    rt.start(&config("first.log"));
+    fs::hard_link(rt.dir.join("maia.toml"), rt.dir.join("invalid.log")).unwrap();
+    let invalid = config("invalid.log");
+    rt.reload(&invalid);
+    rt.wait_log("master: reload rejected");
+    assert_eq!(
+        fs::read_to_string(rt.dir.join("maia.toml")).unwrap(),
+        invalid
+    );
+    rt.reload(&config("second.log"));
+    rt.wait_log("master: active generation=2");
+    rt.wait_log("master: reaped generation=1");
+    rt.stop();
+    for (generation, name) in [(1, "first.log"), (2, "second.log")] {
+        let contents = fs::read_to_string(rt.dir.join(name)).unwrap();
+        assert!(contents.contains("module started"), "{contents}");
+        assert!(contents.contains("module stopped"), "{contents}");
+        assert!(
+            contents.contains(&format!("worker: draining generation={generation} slot=")),
+            "{contents}"
+        );
+        assert_eq!(contents.matches("worker: draining generation=").count(), 1);
+    }
+}
+
+#[test]
+fn windows_respawn_keeps_the_open_log_until_reload() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    let config = format!(
+        r#"[process]
+workers=1
+listen=['{addr}']
+[process.restart]
+max_retries=1
+[logging]
+directory="."
+[logging.outputs]
+info=["console", "file:current.log"]
+error=["console", "file:current.log"]
+"#
+    );
+    rt.start(&config);
+    let pid = echo_pid(&echo(&mut connect(addr)));
+    let current = rt.dir.join("current.log");
+    let archive = rt.dir.join("archive.log");
+    fs::rename(&current, &archive).unwrap();
+    windows::crash_worker(pid);
+    rt.wait_for("replacement started on the original log", || {
+        fs::read_to_string(&archive)
+            .unwrap_or_default()
+            .matches("[echo] module started")
+            .count()
+            >= 2
+    });
+    assert!(echo(&mut connect(addr)).contains("generation=1"));
+    assert!(!current.exists());
+    rt.reload(&config);
+    rt.wait_log("master: active generation=2");
+    rt.stop();
+    assert!(
+        fs::read_to_string(current)
+            .unwrap()
+            .contains("[echo] module started")
+    );
+    assert!(!rt.logs().contains("restart limit exhausted"));
+}
+
+#[test]
+fn windows_http_proxy_static_and_live_route_update() {
+    let mut rt = Runtime::new();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let upstream = origin.local_addr().unwrap();
+    let addr = address();
+    fs::create_dir_all(rt.dir.join("public/files")).unwrap();
+    fs::write(rt.dir.join("public/files/index.html"), "served").unwrap();
+    let config = format!(
+        r#"[process]
+workers=2
+listen=[]
+[modules.http]
+listen=["{addr}"]
+[[modules.http.routes]]
+path="/"
+body="first"
+[[modules.http.routes]]
+path="/files/"
+match_type="prefix"
+static_root="public"
+[[modules.http.routes]]
+path="/api"
+proxy_pass="{upstream}"
+"#
+    );
+    rt.start(&config);
+    assert_eq!(fetch(addr, "/"), "first");
+    assert_eq!(fetch(addr, "/files/index.html"), "served");
+    let client = std::thread::spawn(move || fetch(addr, "/api"));
+    let mut accepted = None;
+    rt.wait_for("upstream connection", || match origin.accept() {
+        Ok((socket, _)) => {
+            accepted = Some(socket);
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(e) => panic!("upstream accept failed: {e}"),
+    });
+    let mut socket = accepted.unwrap();
+    // Winsock inherits nonblocking mode from the listener. The request may
+    // arrive after accept returns, so read_line needs a blocking socket.
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let mut request = String::new();
+    let mut reader = BufReader::new(&socket);
+    while !request.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut request).unwrap() > 0);
+    }
+    assert!(request.starts_with("GET /api HTTP/1.1"));
+    socket
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\norigin")
+        .unwrap();
+    assert_eq!(client.join().unwrap(), "origin");
+    rt.reload(&config.replace("first", "second"));
+    rt.wait_log("master: quiesced generation=1");
+    rt.wait_for("old HTTP workers", || {
+        rt.logs().matches("master: quiesced generation=1").count() == 2
+    });
+    assert_eq!(fetch(addr, "/"), "second");
+    rt.stop();
+}

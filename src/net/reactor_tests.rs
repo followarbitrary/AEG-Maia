@@ -108,6 +108,72 @@ fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
 }
 
 #[test]
+#[cfg(windows)]
+fn windows_wait_separates_accepts_from_connection_readiness() {
+    let connector = Connector::new();
+    let idle = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listeners = [&idle, &live];
+    let mut peer = TcpStream::connect(live.local_addr().unwrap()).unwrap();
+    assert_eq!(connector.wait_windows(&listeners, 1000).unwrap(), [1]);
+    let socket = live.accept().unwrap().0;
+    socket.set_nonblocking(true).unwrap();
+    let mut conn = Connection::new(socket);
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&conn).unwrap();
+    conn.watch_io(ready.clone().into());
+    conn.set_interest_once(true, false);
+    connector.service_connections().unwrap();
+    peer.write_all(b"ok").unwrap();
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert!(connector.wait_windows(&listeners, 1000).unwrap().is_empty());
+    assert_eq!(ready.0.load(Ordering::Relaxed), 0);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+    conn.set_interest_once(true, false);
+    connector.service_connections().unwrap();
+    connector.wait_windows(&listeners, 1000).unwrap();
+    drop(conn);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+#[cfg(windows)]
+fn windows_poll_allows_concurrent_cancel_and_releases_socket_pins() {
+    let connector = Connector::new();
+    let (mut conn, _peer) = pair();
+    let socket = Arc::downgrade(&conn.lock().socket().unwrap().0);
+    connector.register_connection(&conn).unwrap();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    conn.watch_io(ready.clone().into());
+    connector.service_connections().unwrap();
+    let wake = connector.worker_waker().unwrap();
+    std::thread::scope(|scope| {
+        let wait = scope.spawn(|| connector.wait_windows(&[], 5000));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        // Observe the in-flight poll directly, without assuming how quickly
+        // the worker gets scheduled. Neither mutex can span the blocking wait.
+        while socket.strong_count() < 2 || connector.reactor.try_lock().is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "poll is holding the reactor lock"
+            );
+            std::thread::yield_now();
+        }
+        assert!(conn.state.try_lock().is_ok());
+        drop(conn);
+        assert_eq!(socket.strong_count(), 1);
+        wake.wake();
+        assert!(wait.join().unwrap().unwrap().is_empty());
+    });
+    assert_eq!(socket.strong_count(), 0);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 0);
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
 fn tcp_nodelay_changes_only_the_selected_accepted_socket() {
     let (connection, _peer) = pair();
     let (other, _other_peer) = pair();
@@ -360,6 +426,8 @@ fn bounded_dispatch_resumes_all_ready_connections_and_nested_epoll_stays_ready()
             vec![42],
             "nested LT epoll lost ready work after a bounded dispatch"
         );
+        #[cfg(windows)]
+        connector.wait_windows(&[], 100).unwrap();
         let dispatched = connector.dispatch_network_events().unwrap();
         assert!(dispatched <= 64);
         assert!(Instant::now() < deadline, "ready connections starved");

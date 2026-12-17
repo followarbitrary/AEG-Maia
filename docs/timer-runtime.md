@@ -35,34 +35,34 @@ fn main() -> Result<(), aeg_maia::timer::TimerError> {
 | 角色 | 队列建立与所有权 | 定时工作 | 驱动位置 |
 | --- | --- | --- | --- |
 | Master | 按启动配置建立唯一的本进程私有服务 | 建代 startup、补生 startup、drain、kill、restart backoff | Master 主循环 |
-| 每个 Worker | fork 后按收到的配置快照建立全新私有服务 | 本进程模块的单次 / 周期业务任务 | 本 Worker 主循环 |
+| 每个 Worker | 启动后按收到的配置快照建立全新私有服务 | 本进程模块的单次 / 周期业务任务 | 本 Worker 主循环 |
 
-没有跨进程的 timer 服务，也没有 Master 替 Worker 派发业务回调。fork 的地址空间复制不等于共享队列：子进程不使用或驱动继承的监督器状态，而是创建自己的 `TimerService`。WorkerContext、TimerId、TimerEvent、链接、回调及监督 action inbox 都是私有 Rust 对象，**不进入共享内存或 IPC**。不同 Worker、新旧代及 Master 的计时原点、任务与取消操作互不影响。
+没有跨进程的 timer 服务，也没有 Master 替 Worker 派发业务回调。Linux 上 fork 的地址空间复制不等于共享队列：子进程不使用或驱动继承的监督器状态，而是创建自己的 `TimerService`。WorkerContext、TimerId、TimerEvent、链接、回调及监督 action inbox 都是私有 Rust 对象，**不进入共享内存或 IPC**。不同 Worker、新旧代及 Master 的计时原点、任务与取消操作互不影响。
 
-配置快照经过既有 Master–Worker 控制通道传后端选择；Ready / Activate / QUIT / peer 身份更新等仍是既有进程管理 IPC，TERM / KILL 仍是进程信号。没有新增 timer IPC、timer FD 传递或共享内存队列，也没有定时线程、异步运行时或墙钟依赖。Master 必须保持单线程，并在 timer 派发结束、所有相关锁释放后才允许 fork。业务构造器 / 声明阶段不创建活动资源，见[生命周期契约](<module-assembly.md#必须遵守的-fork--生命周期契约>)。
+配置快照经过既有 Master–Worker 控制通道传后端选择；Ready / Activate / QUIT / peer 身份更新等仍是既有进程管理 IPC，Linux 使用 TERM / KILL 信号，Windows 在有限排空期限耗尽时通过进程句柄终止 worker，然后等待系统确认退出。没有新增 timer IPC、timer FD 传递或共享内存队列，也没有定时线程、异步运行时或墙钟依赖。Master 必须保持单线程，并在 timer 派发结束、所有相关锁释放后才允许 fork。业务构造器 / 声明阶段不创建活动资源，见[生命周期契约](<module-assembly.md#必须遵守的-fork--生命周期契约>)。
 
 ### Master 监督事件
 
 | 事件 | 注册 / 终止条件 | 到期动作 |
 | --- | --- | --- |
 | Pending 代 startup | 每个候选代一个总握手截止时间；成功 promotion 或 abort 时取消 | 握手未完成则清理候选代，保留原活跃代 |
-| 活跃代补生 startup | 补生 worker 从启动到 Ready / Activated；成功、退役或退出时取消 | 核对仍是当前补生身份后终止失败进程，由原有 waitpid / 补拉策略收敛 |
-| drain | 退役且 `drain_timeout_ms > 0` 时注册；提前退出 / 升级终止时取消 | 仍在排空则发 TERM，开始 kill 倒计时 |
-| kill | 从发送 TERM 起计算 `kill_timeout_ms`；退出时取消 | 身份仍匹配且尚未退出则发 KILL |
-| restart backoff | waitpid 确认意外退出后，沿用每 slot 失败窗口与退避预算 | 仍属活跃代、未停止且 slot 空闲时重新 fork |
+| 活跃代补生 startup | 补生 worker 启动后计时，退役时保留，收到 Activated、Quiesced 或确认退出时取消 | 核对身份后终止超时进程，确认退出后仅活跃代按策略补拉 |
+| drain | 退役且 `drain_timeout_ms > 0` 时注册；提前退出 / 升级终止时取消 | 仍在排空则请求终止，开始 kill 倒计时 |
+| kill | 从请求终止起计算 `kill_timeout_ms`；退出时取消 | 身份仍匹配且尚未退出则强制终止 |
+| restart backoff | 确认意外退出后，沿用每 slot 失败窗口与退避预算 | 仍属活跃代、未停止且 slot 空闲时重新启动 worker |
 
 `drain_timeout_ms = 0` 保留**无限排空**契约：正常优雅退役不建立 drain timer，不自动 TERM，也不因此开始 kill timer。显式快速停止、通道失败等已有强制策略仍独立生效；timer 重构不把它们变成无限等待。退役代不补生，停止阶段取消待补生，不因遗留事件重新创建 Worker。
 
 监督回调只向本地 `SupervisorInbox` 投递 action，**不在回调内发信号、fork 或修改进程表**。`dispatch_with_budget` 返回后，主循环取出 inbox 的一批事件并释放 inbox 锁，再执行动作；此时也不持 timer 队列锁。子进程相关事件携带完整 `slot + generation + incarnation + pid` 身份和触发的 `TimerId`；Pending 事件携带 generation 与 `TimerId`。消费时同时核对现存状态、身份和当前 timer，不能只看 slot 或 deadline。
 
-取消 timer 不能撤回已经进入 inbox 的事件，因此消费侧核验不可省略：旧代退出 / 回滚、slot 补生、重装同类 timer、停止等都可能使已投递 action 陈旧。waitpid 仍是进程退出确认的依据，控制通道 EOF 不能代替它。
+取消 timer 不能撤回已经进入 inbox 的事件，因此消费侧核验不可省略：旧代退出 / 回滚、slot 补生、重装同类 timer、停止等都可能使已投递 action 陈旧。Linux 通过 waitpid、Windows 通过进程句柄确认退出，控制通道 EOF 不能代替退出确认。
 
 Pending 还保留 `startup_deadline`，仅作提交前 O(1) 硬边界 guard，防止超时 timer 因派发预算暂未处理而错误 promotion。若到期 timer 仍有积压，先暂缓提交并续跑派发；实际超时处理仍由 TimerService 投递监督事件驱动。这不是恢复 child / restart 截止时间全表扫描，也不意味着完全没有 deadline 比较。
 
 ### 各自主循环等待
 
 - Worker 先处理控制 / 网络事件，再有界推进业务 timer，随后运行模块 tick；`next_timeout(10ms)` 保留正常 10ms 等待上限。业务只注册 / 取消 / 重置，不自行派发 `ctx.timers`。
-- Master 处理信号、控制消息和回收，推进监督 timer 并在派发后处理 action；使用 `next_timeout(20ms)`，即既有 20ms 上限与下一个 timer 边界的较小值，并向上取整到 epoll 毫秒，不逐轮全表扫描 child / restart 超时。
+- Master 处理信号、控制消息和回收，推进监督 timer 并在派发后处理 action；使用 `next_timeout(20ms)`，即既有 20ms 上限与下一个 timer 边界的较小值，并向上取整到毫秒，不逐轮全表扫描 child / restart 超时。
 - 两者有到期维护或 READY 积压时下一轮零等待。Wheel 可能为粗层级联边界提前唤醒，这不等于提前执行回调。跨线程注册不会主动唤醒 poller，额外延迟仍受宿主循环正常最大等待和负载影响。
 
 ## 3. Intrusive 在这里的准确含义
@@ -119,18 +119,18 @@ Wheel 部分桶保留可取消 / 重置的链接，处理游标不越过未完�
 1. **配置 / IPC**：缺省与 Wheel / RbTree 解析、序列化 / 配置快照往返；非法 backend / tag 和未知字段拒绝；v1 / v2 控制头拒绝；peer 数据协议不变。
 2. **公共服务语义**：两后端运行相同的 no-early、ceil 1ms、cancel、reset、周期合并、READY 积压、独立 / 零预算、重入 / panic、shutdown / 捕获析构回归，核对每个 ID 而非仅总数。
 3. **结构不变量**：[后端回归](<../src/timer/backend_tests.rs>)对 RB 核对根黑、无相邻红、左右黑高相等、BST 顺序、parent / child / minimum 与 entries / READY 一致；混合插入 / 删除 / 重置 / 派发与独立模型比较。Wheel 核对占用位图、分层 / 桶链接、部分维护续跑与时间跳跃。
-4. **真实进程**：[timer_runtime](<../tests/timer_runtime.rs>)在 Linux 对两个 backend 分别验证 Worker 主线程派发、启动失败清理、新旧代隔离、stop 后 shutdown、维护 / 回调积压期间 tick 进度，以及 Master startup、drain → TERM → KILL、restart backoff、后端切换 reload 拒绝和同 backend 换代。陈旧监督事件需另由确定性回归核对身份 / TimerId 拦截；不把进程测试的超时容差说成硬实时保证。
+4. **真实进程**：[timer_runtime](<../tests/timer_runtime.rs>)在 Linux 和 Windows 上对两个 backend 分别验证 Worker 主线程派发、启动失败清理、新旧代隔离、stop 后 shutdown、维护 / 回调积压期间 tick 进度，以及 Master startup、排空超时与终止、restart backoff、后端切换 reload 拒绝和同 backend 换代。陈旧监督事件需另由确定性回归核对身份 / TimerId 拦截；不把进程测试的超时容差说成硬实时保证。
 
 ```sh
-# core / 配置 / 控制协议 / 结构回归；Windows 可运行便携部分
+# core / 配置 / 控制协议 / 结构回归
 cargo test --locked --lib
 cargo test --locked --doc
-# Linux 真实 Master / Worker：自带 Probe，无需业务装配产物
+# Linux 和 Windows 真实 Master / Worker：自带 Probe，无需业务装配产物
 cargo test --locked --test timer_runtime
 # 其余进程、业务装配与跨平台边界见项目验证说明
 ```
 
-Windows 或非 Linux 上进程目标的明确跳过不算 Linux 通过；交叉检查 / 构建不算实际执行。完整装配 / HTTP / Echo 的准备和 `runtime-tests` 方法见 [README 验证](<../README.md#验证>)，各独立 crate 仍要单独测试。
+真实进程测试需在各自的目标系统运行。交叉检查或构建仅验证编译。完整装配 / HTTP / Echo 的准备和 `runtime-tests` 方法见 [README 验证](<../README.md#验证>)，各独立 crate 仍要单独测试。
 
 ### 微基准必须区分生产 RB 与历史 LLRB
 

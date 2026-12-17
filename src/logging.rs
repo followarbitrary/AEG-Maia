@@ -1,7 +1,7 @@
-//! Process-private logging for a single-threaded, directly-forked master.
+//! Process-private logging for the master and its workers.
 //!
 //! Master and standalone loggers write synchronously. Only workers start a bounded
-//! writer after fork. Each record (including its final
+//! writer at startup. Each record (including its final
 //! LF) is at most 4096 UTF-8 bytes. Literal controls (including tabs and newlines)
 //! are forbidden in templates; dynamic controls and backslashes are escaped. Width
 //! counts Unicode scalar values, not terminal columns, and is a minimum, not a cap.
@@ -26,7 +26,7 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", windows, test))]
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -230,11 +230,17 @@ impl LogConfig {
         if self.directory.as_os_str().as_encoded_bytes().contains(&0) {
             return Err("log directory contains NUL".into());
         }
+        #[cfg(windows)]
+        crate::platform::windows::validate_file_path(&self.directory, "log directory")?;
         parse_template(&self.format)?;
         for (index, outputs) in self.outputs.levels().iter().enumerate() {
             let mut seen = BTreeSet::new();
             for output in *outputs {
                 let sink = Output::parse(output)?;
+                #[cfg(windows)]
+                if let Output::File(path) = sink {
+                    crate::platform::windows::validate_file_path(Path::new(path), "log")?;
+                }
                 let key = match sink {
                     Output::Null => "null",
                     _ => output.as_str(),
@@ -459,6 +465,43 @@ impl Logger {
     /// Prepare immutable routes and a per-generation variable snapshot. All
     /// template names are checked before any mkdir or file open is attempted.
     pub fn open_with_variables(config: &LogConfig, vars: variables::Registry) -> io::Result<Self> {
+        Self::open_with_files(config, vars, |path| {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(parent).map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("create log directory {parent:?}: {error}"),
+                    )
+                })?;
+            }
+            let mut options = OpenOptions::new();
+            options.append(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+            }
+            let file = options.open(path).map_err(|error| {
+                io::Error::new(error.kind(), format!("open log file {path:?}: {error}"))
+            })?;
+            Ok(file)
+        })
+    }
+
+    /// Resolve one file per distinct path, in first-use order. A Windows
+    /// worker duplicates the generation's open files without touching paths.
+    pub(crate) fn open_with_files(
+        config: &LogConfig,
+        vars: variables::Registry,
+        mut open: impl FnMut(&Path) -> io::Result<File>,
+    ) -> io::Result<Self> {
         config.validate_registered(&vars).map_err(invalid_input)?;
         let parts = parse_template(&config.format).map_err(invalid_input)?;
         let mut files = BTreeMap::<PathBuf, Arc<File>>::new();
@@ -473,36 +516,7 @@ impl Logger {
                         let file = if let Some(file) = files.get(&path) {
                             Arc::clone(file)
                         } else {
-                            if let Some(parent) =
-                                path.parent().filter(|p| !p.as_os_str().is_empty())
-                            {
-                                let mut builder = std::fs::DirBuilder::new();
-                                builder.recursive(true);
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::DirBuilderExt;
-                                    builder.mode(0o700);
-                                }
-                                builder.create(parent).map_err(|error| {
-                                    io::Error::new(
-                                        error.kind(),
-                                        format!("create log directory {parent:?}: {error}"),
-                                    )
-                                })?;
-                            }
-                            let mut options = OpenOptions::new();
-                            options.append(true).create(true);
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::OpenOptionsExt;
-                                options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
-                            }
-                            let file = options.open(&path).map_err(|error| {
-                                io::Error::new(
-                                    error.kind(),
-                                    format!("open log file {path:?}: {error}"),
-                                )
-                            })?;
+                            let file = open(&path)?;
                             if !file.metadata()?.is_file() {
                                 return Err(invalid_input(format!(
                                     "log output is not a regular file: {}",
@@ -778,7 +792,7 @@ impl Logger {
 
     /// Core-only best effort. Emergency diagnostics bypass the failing template
     /// and use the same worker writer, or synchronous stderr in the master.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn report(&self, level: Level, target: &str, message: impl fmt::Display) {
         if let Err(error) = self.log(level, target, message) {
             // Never turn worker overload into a blocking emergency write.
@@ -807,6 +821,20 @@ impl Logger {
                 let _ = write_record(emergency.text.as_bytes(), console_write);
             }
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn files(&self) -> impl Iterator<Item = &File> {
+        let mut seen = BTreeSet::new();
+        self.inner
+            .routes
+            .iter()
+            .flatten()
+            .filter_map(|sink| match sink {
+                Sink::File(file) => Some(file.as_ref()),
+                Sink::Console => None,
+            })
+            .filter(move |file| seen.insert(std::ptr::from_ref(*file)))
     }
 
     /// Unique owned descriptors, for child-side closure of other generations
@@ -1765,6 +1793,47 @@ mod tests {
             cfg.validate().unwrap();
         }
         assert!(!dir.path("absent").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validates_windows_log_paths_before_creating_directories() {
+        let dir = TestDir::new();
+        let mut cfg = file_config("{message}", Path::new("nested/log.txt"));
+        for path in [
+            r"C:relative",
+            r"\rooted",
+            "/rooted",
+            "log.txt:stream",
+            "log.txt::$DATA",
+            r"\\?\pipe\log",
+            r"\\server\pipe\log",
+            "logs/con.log",
+            "COM2.txt",
+            "Lpt²",
+            "CONOUT$",
+        ] {
+            cfg.directory = PathBuf::from(path);
+            assert!(cfg.validate().is_err(), "{path}");
+            let mut invalid = file_config("{message}", Path::new(path));
+            invalid.directory = dir.path("absent");
+            assert!(invalid.validate().is_err(), "{path}");
+            assert!(!invalid.directory.exists());
+        }
+        for path in [
+            r"C:\logs\app",
+            r"\\?\C:\logs\app",
+            r"\\server\logs\app",
+            r"\\?\UNC\server\logs\app",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\app",
+            "logs/console.log",
+            "com10.txt",
+            "logs/app",
+        ] {
+            file_config("{message}", Path::new(path))
+                .validate()
+                .unwrap();
+        }
     }
 
     #[cfg(unix)]
@@ -2863,6 +2932,48 @@ mod tests {
             for record in 0..100 {
                 assert!(lines.contains(format!("{slot}|{record}:{}", "猫".repeat(100)).as_str()));
             }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_uses_unique_files_in_first_use_order_without_reopening_paths() {
+        let dir = TestDir::new();
+        let mut cfg = silent_config("{message}");
+        cfg.directory = dir.0.clone();
+        cfg.outputs.trace = vec!["file:z.log".into()];
+        cfg.outputs.info = vec!["file:a.log".into(), "file:z.log".into()];
+        cfg.outputs.error = vec!["file:m.log".into(), "file:a.log".into()];
+        let master = Logger::open(&cfg).unwrap();
+
+        // Supply independent handles in exactly the order sent by the master.
+        // A worker must never recreate a missing directory or open new files.
+        cfg.directory = dir.path("absent");
+        let mut files = master.files();
+        let mut requested = Vec::new();
+        let worker = Logger::open_with_files(&cfg, builtin_variables(), |path| {
+            requested.push(path.to_owned());
+            files.next().expect("missing master log handle").try_clone()
+        })
+        .unwrap();
+        assert_eq!(
+            requested,
+            ["z.log", "a.log", "m.log"].map(|name| cfg.directory.join(name))
+        );
+        assert!(files.next().is_none());
+        drop(files);
+        drop(master);
+        assert_eq!(worker.files().count(), 3);
+        worker.trace("test", "trace").unwrap();
+        worker.info("test", "info").unwrap();
+        worker.error("test", "error").unwrap();
+        assert!(!cfg.directory.exists());
+        for (name, expected) in [
+            ("z.log", "trace\ninfo\n"),
+            ("a.log", "info\nerror\n"),
+            ("m.log", "error\n"),
+        ] {
+            assert_eq!(std::fs::read_to_string(dir.path(name)).unwrap(), expected);
         }
     }
 

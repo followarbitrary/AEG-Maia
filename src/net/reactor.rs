@@ -41,6 +41,8 @@ pub(super) struct ConnectionReactor {
 }
 struct Entry {
     state: Weak<Mutex<ConnectionState>>,
+    #[cfg(windows)]
+    socket: Weak<std::net::TcpStream>,
     interest: (bool, bool),
     deadline: Option<Instant>,
 }
@@ -98,6 +100,11 @@ impl ConnectionReactor {
             self.next_token,
             Entry {
                 state: Arc::downgrade(&connection.state),
+                #[cfg(windows)]
+                socket: state
+                    .socket()
+                    .map(|s| Arc::downgrade(&s.0))
+                    .unwrap_or_default(),
                 interest: (false, false),
                 deadline: None,
             },
@@ -119,7 +126,7 @@ impl ConnectionReactor {
     pub(super) fn fd(&mut self) -> io::Result<std::os::fd::RawFd> {
         Ok(self.backend()?.fd())
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn worker_waker(&mut self) -> io::Result<std::task::Waker> {
         self.backend()?.worker_waker()
     }
@@ -227,7 +234,9 @@ impl ConnectionReactor {
         } else {
             Vec::new()
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let ready = self.windows_ready()?;
+        #[cfg(not(any(target_os = "linux", windows)))]
         let ready = {
             let mut ready = Vec::new();
             // Start after the last dispatched token so a busy socket cannot starve others.
@@ -390,7 +399,10 @@ mod sys {
         }
     }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "reactor_windows.rs"]
+mod sys;
+#[cfg(not(any(target_os = "linux", windows)))]
 mod sys {
     use super::*;
     use std::net::TcpStream;
@@ -422,32 +434,6 @@ mod sys {
         let result = unsafe { libc::poll(&mut fd, 1, 0) };
         if result < 0 {
             return Err(io::Error::last_os_error());
-        }
-        Ok(result > 0)
-    }
-    #[cfg(windows)]
-    pub(super) fn ready(socket: &TcpStream, interest: (bool, bool)) -> io::Result<bool> {
-        use std::os::windows::io::{AsRawSocket, RawSocket};
-        #[repr(C)]
-        struct PollFd {
-            fd: RawSocket,
-            events: i16,
-            revents: i16,
-        }
-        #[link(name = "Ws2_32")]
-        unsafe extern "system" {
-            fn WSAPoll(fds: *mut PollFd, count: u32, timeout: i32) -> i32;
-            fn WSAGetLastError() -> i32;
-        }
-        let mut fd = PollFd {
-            fd: socket.as_raw_socket(),
-            events: (if interest.0 { 0x0100 } else { 0 }) | (if interest.1 { 0x0010 } else { 0 }),
-            revents: 0,
-        };
-        // SAFETY: one initialized Winsock pollfd; zero timeout cannot block.
-        let result = unsafe { WSAPoll(&mut fd, 1, 0) };
-        if result < 0 {
-            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
         }
         Ok(result > 0)
     }

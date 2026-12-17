@@ -14,6 +14,8 @@ pub struct DatagramSocket(Arc<Datagram>);
 #[derive(Debug)]
 struct Datagram {
     socket: UdpSocket,
+    #[cfg(windows)]
+    packet_reader: super::packet_info::PacketReader,
     local_ip: IpAddr,
     // Serialize revocation with recv_from, even on module-created threads.
     // The old worker acknowledges handoff only after the final receive returns.
@@ -44,6 +46,10 @@ impl DatagramSocket {
         buffer: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
         let _receiving = self.require_ownership()?;
+        #[cfg(windows)]
+        if self.0.local_ip.is_unspecified() {
+            return self.0.packet_reader.receive(&self.0.socket, buffer);
+        }
         #[cfg(target_os = "linux")]
         if self.0.local_ip.is_unspecified() {
             return super::packet_info::receive(&self.0.socket, buffer);
@@ -86,9 +92,11 @@ impl DatagramSocket {
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        #[cfg(windows)]
+        return self.0.packet_reader.send(&self.0.socket, buffer, ip, peer);
         #[cfg(target_os = "linux")]
         return super::packet_info::send(&self.0.socket, buffer, ip, peer);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -104,7 +112,7 @@ impl Connector {
             .map(|(_, socket)| socket.clone())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(crate) fn with_udp_listeners(
         mut self,
         sockets: Vec<(super::ListenerBinding, UdpSocket)>,
@@ -117,6 +125,8 @@ impl Connector {
                     binding,
                     DatagramSocket(Arc::new(Datagram {
                         socket,
+                        #[cfg(windows)]
+                        packet_reader: Default::default(),
                         local_ip,
                         receiving: Mutex::new(false),
                     })),
@@ -124,6 +134,26 @@ impl Connector {
             })
             .collect();
         self
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_windows_udp_ownership(&self, enabled: bool) -> io::Result<()> {
+        for (_, handle) in self.udp.iter() {
+            *handle
+                .0
+                .receiving
+                .lock()
+                .map_err(|_| io::Error::other("UDP receiver poisoned"))? = enabled;
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn windows_udp_receivers(&self) -> impl Iterator<Item = &UdpSocket> {
+        self.udp
+            .iter()
+            .filter(|(_, handle)| handle.is_receiving())
+            .map(|(_, handle)| &handle.0.socket)
     }
 
     #[cfg(target_os = "linux")]
@@ -158,15 +188,19 @@ impl Connector {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
-    use crate::{net::ListenerBinding, platform::Poller};
+    use crate::net::ListenerBinding;
+    #[cfg(target_os = "linux")]
+    use crate::platform::Poller;
 
     #[test]
     fn wildcard_udp_replies_use_the_incoming_destination_ip() {
         for (wildcard, source, destination) in [
             ("0.0.0.0:0", "127.0.0.1:0", "127.0.0.2"),
+            #[cfg(windows)]
+            ("0.0.0.0:0", "127.0.0.1:0", "127.0.0.1"),
             ("[::]:0", "[::1]:0", "::1"),
         ] {
             let client = match UdpSocket::bind(source) {
@@ -174,7 +208,8 @@ mod tests {
                 Err(e)
                     if source.starts_with('[')
                         && (e.kind() == io::ErrorKind::AddrNotAvailable
-                            || e.raw_os_error() == Some(libc::EAFNOSUPPORT)) =>
+                            || e.kind() == io::ErrorKind::Unsupported
+                            || e.raw_os_error() == Some(address_family_unsupported())) =>
                 {
                     continue;
                 }
@@ -192,12 +227,21 @@ mod tests {
             };
             let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
             let handle = connector.udp_listener("demo", "one").unwrap();
-            let mut poller = Poller::new().unwrap();
-            connector.register_udp(&poller, 42).unwrap();
-            connector.set_udp_ownership(true, &poller, 42).unwrap();
+            #[cfg(target_os = "linux")]
+            let mut poller = {
+                let poller = Poller::new().unwrap();
+                connector.register_udp(&poller, 42).unwrap();
+                connector.set_udp_ownership(true, &poller, 42).unwrap();
+                poller
+            };
+            #[cfg(windows)]
+            connector.set_windows_udp_ownership(true).unwrap();
             let destination = SocketAddr::new(destination.parse().unwrap(), address.port());
             client.send_to(b"ping", destination).unwrap();
+            #[cfg(target_os = "linux")]
             assert_eq!(poller.wait(1000).unwrap(), [42]);
+            #[cfg(windows)]
+            connector.wait_windows(&[], 1000).unwrap();
             let mut buffer = [0; 8];
             let (len, peer, local) = handle.recv_from_local(&mut buffer).unwrap();
             assert_eq!(&buffer[..len], b"ping");
@@ -209,6 +253,14 @@ mod tests {
         }
     }
 
+    fn address_family_unsupported() -> i32 {
+        #[cfg(target_os = "linux")]
+        return libc::EAFNOSUPPORT;
+        #[cfg(windows)]
+        return windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT;
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn udp_watch_registration_fails_before_reads_are_granted() {
         use std::os::fd::AsRawFd;
@@ -246,8 +298,12 @@ mod tests {
         assert_eq!(handle.local_addr().unwrap(), address);
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = client.local_addr().unwrap();
-        let mut poller = Poller::new().unwrap();
-        connector.register_udp(&poller, 42).unwrap();
+        #[cfg(target_os = "linux")]
+        let mut poller = {
+            let poller = Poller::new().unwrap();
+            connector.register_udp(&poller, 42).unwrap();
+            poller
+        };
         let mut buffer = [0; 8];
         for _ in 0..2 {
             client.send_to(b"ping", address).unwrap();
@@ -256,9 +312,19 @@ mod tests {
                 handle.recv_from(&mut buffer).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
-            assert!(poller.wait(0).unwrap().is_empty());
-            connector.set_udp_ownership(true, &poller, 42).unwrap();
-            assert_eq!(poller.wait(1000).unwrap(), [42]);
+            #[cfg(target_os = "linux")]
+            {
+                assert!(poller.wait(0).unwrap().is_empty());
+                connector.set_udp_ownership(true, &poller, 42).unwrap();
+                assert_eq!(poller.wait(1000).unwrap(), [42]);
+            }
+            #[cfg(windows)]
+            {
+                assert_eq!(connector.windows_udp_receivers().count(), 0);
+                connector.set_windows_udp_ownership(true).unwrap();
+                assert_eq!(connector.windows_udp_receivers().count(), 1);
+                connector.wait_windows(&[], 1000).unwrap();
+            }
             assert!(handle.is_receiving());
             assert_eq!(handle.recv_from(&mut buffer).unwrap(), (4, peer));
             assert_eq!(&buffer[..4], b"ping");
@@ -266,7 +332,10 @@ mod tests {
                 handle.recv_from(&mut buffer).unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
+            #[cfg(target_os = "linux")]
             connector.set_udp_ownership(false, &poller, 42).unwrap();
+            #[cfg(windows)]
+            connector.set_windows_udp_ownership(false).unwrap();
             assert_eq!(handle.send_to(b"close", peer).unwrap(), 5);
         }
     }

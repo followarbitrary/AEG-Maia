@@ -540,8 +540,8 @@ impl RouteConfig {
             if root.as_os_str().is_empty() || root.as_os_str().as_encoded_bytes().contains(&0) {
                 return Err("HTTP static_root requires a nonempty directory path".into());
             }
-            if !cfg!(unix) {
-                return Err("HTTP static_root requires Unix openat support".into());
+            if !cfg!(any(unix, windows)) {
+                return Err("HTTP static_root requires Unix or Windows".into());
             }
             if !matches!(self.method.as_str(), "GET" | "HEAD") {
                 return Err("static_root requires GET or HEAD".into());
@@ -1113,7 +1113,7 @@ mod tests {
         assert!(parse("proxy_pass = '127.0.0.1:8080'").is_err());
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn static_content_is_selected_per_route_and_validation_never_opens_the_root() {
         let text = "[[routes]]\nmatch_type = \"prefix\"\npath = \"/assets/\"\nstatic_root = \"missing/site\"\n";

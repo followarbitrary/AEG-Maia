@@ -379,7 +379,7 @@ fn encrypted_initial_to_echo_and_duplicate_suppression() {
     assert_eq!(payload, [2, 0, 0, 0, 0]);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[test]
 fn connector_only_attaches_the_named_modules_assigned_listeners() {
     use crate::net::ListenerBinding;
@@ -434,6 +434,61 @@ fn connector_only_attaches_the_named_modules_assigned_listeners() {
         assert!(!server.has_pending_work());
         server.quiesce();
         assert!(server.is_drained());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_quic_survives_transient_errors_and_discards_oversize_datagrams() {
+    use crate::net::{ListenerBinding, bind_udp_listener};
+    use std::net::UdpSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAEINTR, WSAENETRESET, WSAENOBUFS, WSAENOTSOCK,
+    };
+
+    for error in [WSAEINTR, WSAENETRESET, WSAENOBUFS] {
+        assert!(retry_datagram(&io::Error::from_raw_os_error(error)));
+    }
+    assert!(!retry_datagram(&io::Error::from_raw_os_error(WSAENOTSOCK)));
+    let (tls, _) = endpoints(ALPN, PARAMS);
+    for bind in ["127.0.0.1:0", "0.0.0.0:0"] {
+        let socket = bind_udp_listener(bind.parse().unwrap()).unwrap();
+        let binding = ListenerBinding {
+            address: socket.local_addr().unwrap(),
+            module: "demo".to_owned(),
+            name: "h3".to_owned(),
+        };
+        let destination = std::net::SocketAddr::from(([127, 0, 0, 1], binding.address.port()));
+        let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
+        connector.set_windows_udp_ownership(true).unwrap();
+        let mut server = connector.quic_server(
+            "demo",
+            Config {
+                max_connections: 1,
+                handshake_timeout_ms: 20,
+                idle_timeout_ms: 1000,
+                keep_alive_timeout_ms: 1000,
+                drain_timeout_ms: 1000,
+                max_bidi_total: 0,
+            },
+            tls.clone(),
+            Echo::default(),
+            TimerService::new(),
+        );
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        client.send_to(&[0; 2048], destination).unwrap();
+        let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+        probe.resize(1200, 0);
+        client.send_to(&probe, destination).unwrap();
+        connector.wait_windows(&[], 1000).unwrap();
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+        let mut buf = [0; 128];
+        let (n, peer) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(peer, destination);
+        assert_eq!(&buf[..n], packet::negotiate(&probe).unwrap());
     }
 }
 

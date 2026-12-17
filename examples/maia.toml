@@ -22,7 +22,7 @@
 # All documented numeric ranges include both endpoints.
 # Values below are example choices; comments distinguish them from code defaults.
 # Unknown keys, unassembled module tables, unregistered log variables and duplicate keys fail.
-# Windows supports check/help; Linux is required for run and process control.
+# Linux and Windows support check, run and process control. On Windows use the same login session.
 
 # ============================================================================
 # 1. Process lifecycle and worker supervision
@@ -35,7 +35,7 @@ workers = 2
 # Numeric IP:port only, nonzero ports, no duplicates. Modules declare actual sockets.
 listen = []
 # The PID file defaults to "aeg-maia.pid". Its parent directory must exist.
-# Use a regular file. Linux rejects a symlink at the final path component.
+# Use a regular file. Linux rejects final symlinks and Windows rejects final reparse points.
 # The file remains after exit. Keep it in place while the master holds the lock.
 pid_file = "aeg-maia.pid"
 # Deadline for preparing a worker generation: 1..86400000; default 5000.
@@ -44,6 +44,7 @@ startup_timeout_ms = 5000
 # This example chooses 5000 so old long-lived clients cannot hold shutdown forever.
 drain_timeout_ms = 5000
 # Wait after termination before forced killing: 1..86400000; default 5000.
+# Windows terminates workers at the drain deadline and checks for exit during this wait.
 kill_timeout_ms = 5000
 # Maximum concurrently draining old generations: 1..256; default 2.
 max_draining_generations = 2
@@ -62,8 +63,8 @@ backoff_ms = 100
 # Retry delay cap: 0..86400000; default 5000; must be >= backoff_ms.
 max_backoff_ms = 5000
 
-# reload only sends SIGHUP; acceptance/failure is reported asynchronously in logs.
-# stop sends SIGQUIT and drains; restart waits for stop, then starts a NEW foreground master.
+# reload sends SIGHUP on Linux or signals an event on Windows. Check logs for the result.
+# stop requests a graceful drain. restart waits for stop, then starts a NEW foreground master.
 # reload/stop do not read -c or discover pid_file from TOML: use -p for a custom path.
 # Changing timer.backend, pid_file, memory.shared_bytes, memory.region_bytes
 # or the shared region layout requires a full master restart.
@@ -86,7 +87,8 @@ shared_bytes = 1048576
 # Use either region_bytes or its legacy alias generation_shared_bytes.
 # Registering HTTP reserves space for admission and upstream state even before
 # enabling listeners. The admission table holds C = min(floor(region_bytes / 128),
-# 131072) records and uses 48 + 72 * C bytes, plus locks and alignment.
+# 131072) records. Budget 72 * C bytes plus 48 bytes on Linux or 56 bytes
+# on Windows, plus locks and alignment.
 # Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
 # one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
@@ -340,7 +342,7 @@ access_log_include_query = false
 #   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
 #   status     = final status, 200..599 (default 200).
 #   body       = inline UTF-8 text, <=65536 bytes (default empty).
-#   static_root = optional Unix file root for this GET or HEAD route only.
+#   static_root = optional file root for this GET or HEAD route only.
 #   proxy_pass = host:port, http://host[:port] or https://host[:port].
 #   proxy_backends = weighted nodes for this route only.
 #   proxy_upstream = name of a group defined under modules.http.upstreams.
@@ -404,7 +406,7 @@ path = '/items/[0-9]+'
 body = "matched a numeric item\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
 
-# Optional Unix file route. Create public/images/ under the startup working
+# Optional file route. Create public/images/ under the startup working
 # directory and enable OPTIONAL STATIC. Each worker opens the route's
 # root at startup. Use a public directory that untrusted users cannot modify.
 # No listings, symlinks or files with multiple hard links. Two file threads

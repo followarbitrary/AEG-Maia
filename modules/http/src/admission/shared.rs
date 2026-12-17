@@ -309,7 +309,10 @@ mod layout_tests {
         };
         let budget = 1 << 20;
         let layout = region(&c, budget).unwrap();
-        assert_eq!(layout.bytes, 48 + 72 * 8192);
+        assert_eq!(
+            layout.bytes,
+            if cfg!(windows) { 56 } else { 48 } + 72 * 8192
+        );
         c.version = "v2".into();
         c.max_connections = 8192 - c.max_concurrent_streams as usize;
         assert_eq!(region(&c, budget).unwrap(), layout);
@@ -338,7 +341,7 @@ mod layout_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_has_atomic = "64"))]
+#[cfg(all(test, any(target_os = "linux", windows), target_has_atomic = "64"))]
 mod tests {
     use super::*;
     use crate::admission::Admission;
@@ -359,8 +362,11 @@ mod tests {
         let mut spec = region(&config, slots * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
+        #[cfg(not(windows))]
         let hash = RandomState::new();
         let worker = |slot| {
+            #[cfg(windows)]
+            let hash = RandomState::new();
             Admission::shared(
                 memory.clone(),
                 &config,

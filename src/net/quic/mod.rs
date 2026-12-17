@@ -37,6 +37,19 @@ type Cid = [u8; 8];
 type Ready = Arc<Mutex<VecDeque<Cid>>>;
 const BATCH: usize = 64;
 
+fn retry_datagram(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAENETRESET, WSAENOBUFS};
+        // Winsock can report a prior datagram's ICMP failure on a later
+        // operation. That or temporary buffer pressure must not kill a worker.
+        if matches!(error.raw_os_error(), Some(WSAENETRESET | WSAENOBUFS)) {
+            return true;
+        }
+    }
+    error.kind() == io::ErrorKind::WouldBlock || super::socket_interrupted(error)
+}
+
 /// Concurrent peer-initiated bidirectional streams advertised per connection.
 pub const MAX_CONCURRENT_BIDI_STREAMS: usize = 100;
 
@@ -305,15 +318,22 @@ impl<A: Application> Server<A> {
                         }
                     }
                     Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::Interrupted
-                                | io::ErrorKind::WouldBlock
-                                | io::ErrorKind::ConnectionRefused
-                                | io::ErrorKind::ConnectionReset
-                        ) =>
+                        if retry_datagram(&e)
+                            || matches!(
+                                e.kind(),
+                                io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                            ) =>
                     {
                         break;
+                    }
+                    // Winsock discards the remainder of an oversized datagram
+                    // and reports WSAEMSGSIZE instead of a truncated success.
+                    #[cfg(windows)]
+                    Err(e)
+                        if e.raw_os_error()
+                            == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
+                    {
+                        budget -= 1;
                     }
                     Err(e) => return Err(format!("QUIC UDP receive: {e}")),
                 }

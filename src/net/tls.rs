@@ -365,7 +365,7 @@ impl<S: Read + Write> TlsStream<S> {
                     }
                     Err(e)
                         if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::Interrupted => {}
+                            || super::socket_interrupted(&e) => {}
                     Err(e) => return self.fail(e),
                 }
             }
@@ -400,7 +400,7 @@ impl<S: Read + Write> TlsStream<S> {
                     }
                     Err(e)
                         if e.kind() == io::ErrorKind::WouldBlock
-                            || e.kind() == io::ErrorKind::Interrupted => {}
+                            || super::socket_interrupted(&e) => {}
                     Err(e) => return self.fail(e),
                 }
             }

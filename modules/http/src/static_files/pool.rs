@@ -25,13 +25,13 @@ impl Pool {
             threads: vec![],
         };
         let rx = Arc::new(Mutex::new(rx));
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         let wake = worker.connector.worker_waker()?;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = worker; // Standalone transports drive their own event loop.
         for _ in 0..THREADS {
             let rx = rx.clone();
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             let wake = wake.clone();
             let handle = thread::Builder::new()
                 .name("maia-static".into())
@@ -42,7 +42,7 @@ impl Pool {
                         let job = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
                         let Ok(job) = job else { break };
                         job();
-                        #[cfg(target_os = "linux")]
+                        #[cfg(any(target_os = "linux", windows))]
                         wake.wake_by_ref();
                     }
                 })?;

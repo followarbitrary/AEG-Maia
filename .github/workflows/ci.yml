@@ -2,7 +2,13 @@ name: CI
 on: [push, pull_request]
 jobs:
   msrv:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -58,6 +64,17 @@ jobs:
           cargo test --locked --features runtime-tests --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy --locked --features runtime-tests --all-targets -- -D warnings
+          exit $LASTEXITCODE
+      - name: Verify native Windows HTTP/3 with MsQuic
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if ($PSVersionTable.PSVersion -lt [version]"7.4" -or ![System.Net.Quic.QuicConnection]::IsSupported) {
+            Write-Output "::warning::Skipping the HTTP/3 client test because PowerShell 7.4+ or MsQuic is unavailable"
+            exit 0
+          }
+          $env:AEG_MAIA_TEST_BIN = Join-Path $PWD "target/assembled/default/target/debug/aeg-maia.exe"
+          cargo test --locked --features runtime-tests --test windows_runtime -- --ignored --exact tls::verified_http3_get_over_msquic_before_and_after_reload
           exit $LASTEXITCODE
   http3:
     runs-on: ubuntu-latest

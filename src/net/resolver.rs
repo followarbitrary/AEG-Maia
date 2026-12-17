@@ -41,7 +41,7 @@ impl Resolver {
 
     /// As [`Self::lookup`], registering a one-shot notification when the
     /// result is pending. Keep `watch` until the next poll or cancellation.
-    /// The completion thread enqueues the task before waking the Linux worker.
+    /// The completion thread enqueues the task before waking the worker.
     pub fn lookup_watched(
         &self,
         host: &str,
@@ -124,7 +124,7 @@ struct Subscription<'a> {
 #[derive(Debug)]
 struct Waiter {
     task: Waker,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     worker: Waker,
 }
 
@@ -161,7 +161,11 @@ impl Drop for Pool {
         }
         self.shared.ready.notify_all();
         for handle in self.threads.drain(..) {
-            let _ = handle.join();
+            // A completion waker may own the last resolver reference. Its
+            // thread will observe stopping on the next loop and exit itself.
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -270,7 +274,7 @@ impl Shared {
         else {
             return Ok(());
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = connector;
         let id = state.next_id;
         state.next_id = id
@@ -282,7 +286,7 @@ impl Shared {
         waiters.insert(
             id,
             Waiter {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 worker: connector.worker_waker()?,
                 task: waker.clone(),
             },
@@ -328,19 +332,19 @@ impl Shared {
         drop(state);
         if let Some(Entry::Pending(waiters)) = pending {
             // Wake outside the lock. All HTTP streams in a worker share
-            // one eventfd, so notify it once after publishing the batch.
-            #[cfg(target_os = "linux")]
+            // one wakeup source, so notify it once after publishing the batch.
+            #[cfg(any(target_os = "linux", windows))]
             let mut worker: Option<Waker> = None;
             for waiter in waiters.into_values() {
                 waiter.task.wake();
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", windows))]
                 if !worker.as_ref().is_some_and(|w| w.will_wake(&waiter.worker)) {
                     if let Some(prev) = worker.replace(waiter.worker) {
                         prev.wake();
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             if let Some(worker) = worker {
                 worker.wake();
             }
@@ -378,6 +382,38 @@ fn endpoints(addresses: impl IntoIterator<Item = SocketAddr>) -> io::Result<Arc<
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn completion_can_release_the_last_resolver_reference() {
+        struct Release(Mutex<Option<Arc<Resolver>>>, std::sync::mpsc::Sender<()>);
+        impl std::task::Wake for Release {
+            fn wake(self: Arc<Self>) {
+                drop(self.0.lock().unwrap().take());
+                self.1.send(()).unwrap();
+            }
+        }
+        let resolver = Arc::new(Resolver::new());
+        let connector = Connector::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let release = Arc::new(Release(Mutex::new(Some(resolver.clone())), tx));
+        let gate = release.0.lock().unwrap();
+        let mut watch = None;
+        assert!(
+            resolver
+                .lookup_watched(
+                    "localhost",
+                    80,
+                    &connector,
+                    &release.clone().into(),
+                    &mut watch
+                )
+                .unwrap()
+                .is_none()
+        );
+        drop(resolver);
+        drop(gate);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
 
     #[test]
     fn coalesced_watchers_wake_on_failure_and_cancel_independently() {

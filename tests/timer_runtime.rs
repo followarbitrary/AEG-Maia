@@ -1,22 +1,27 @@
 //! Standalone executable: a libtest worker thread must never fork the master.
 //! Run with `cargo test --test timer_runtime`; the probe opens no business sockets.
 //! Backlog fairness checks worker turns, not HTTP latency or an isolated coarse cascade.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "common/windows.rs"]
+mod windows;
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
-    println!("timer_runtime: Linux-only real-process tests skipped");
+    println!("timer_runtime: real-process tests require Linux or Windows");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() {
-    linux::main();
+    runtime::main();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", windows))]
+mod runtime {
     use aeg_maia::module::{Module, Registry, WorkerContext};
     use aeg_maia::timer::{TimerBackend, TimerError, TimerId, TimerService};
     use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
+    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -36,7 +41,35 @@ mod linux {
     const SUPERVISOR_KILL_MS: u64 = 750;
     static SERIAL: AtomicU64 = AtomicU64::new(0);
 
+    #[cfg(windows)]
+    static ENTRY_THREAD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+
+    fn worker_thread() -> u32 {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: gettid has no arguments or memory-safety preconditions.
+            let tid = unsafe { libc::gettid() } as u32;
+            assert_eq!(tid, std::process::id(), "expected worker main thread");
+            tid
+        }
+        #[cfg(windows)]
+        {
+            // Windows assigns distinct PID and TID values. Remember the
+            // executable's entry thread before the runtime creates any threads.
+            // SAFETY: GetCurrentThreadId has no arguments.
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            assert_eq!(
+                tid,
+                *ENTRY_THREAD.get_or_init(|| tid),
+                "expected worker main thread"
+            );
+            tid
+        }
+    }
+
     pub fn main() {
+        #[cfg(windows)]
+        worker_thread();
         let args: Vec<_> = std::env::args_os().collect();
         if args.get(1).is_some_and(|arg| {
             arg == "--timer-child"
@@ -71,6 +104,7 @@ mod linux {
             return;
         }
         // SAFETY: only changes this standalone parent's orphan-reaping policy.
+        #[cfg(target_os = "linux")]
         assert_eq!(
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
             0
@@ -83,6 +117,7 @@ mod linux {
             supervisor_startup_timeout(backend);
             supervisor_reload_and_kill(backend);
             supervisor_respawn(backend);
+            supervisor_stop_during_respawn(backend);
         }
         println!("timer_runtime: both backends passed all worker and Master timer scenarios");
     }
@@ -114,17 +149,28 @@ mod linux {
         stopped: AtomicBool,
     }
     impl Audit {
+        fn new(ctx: &WorkerContext, directory: &Path) -> Arc<Self> {
+            // Windows can reuse a PID within one test. Each replacement needs
+            // a distinct audit stream even when its slot and PID both match.
+            let pid = std::process::id();
+            Arc::new(Self {
+                path: directory.join(format!(
+                    "g{}-p{pid}-i{}.events",
+                    ctx.generation, ctx.incarnation
+                )),
+                release: directory.join(format!("release-g{}", ctx.generation)),
+                origin: Instant::now(),
+                pid,
+                stopped: AtomicBool::new(false),
+            })
+        }
         fn record(&self, kind: &str, value: u128) {
-            // SAFETY: gettid has no arguments or memory-safety preconditions.
-            let tid = unsafe { libc::gettid() } as u32;
+            let tid = worker_thread();
             assert_eq!(std::process::id(), self.pid);
-            assert_eq!(
-                tid, self.pid,
-                "callbacks must run on the worker main thread"
-            );
             let line = format!(
-                "{kind} {} {tid} {value}\n",
-                self.origin.elapsed().as_nanos()
+                "{kind} {} {tid} {value} {}\n",
+                self.origin.elapsed().as_nanos(),
+                self.pid
             );
             OpenOptions::new()
                 .create(true)
@@ -182,17 +228,7 @@ mod linux {
         }
         fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
             let directory = std::env::current_dir().unwrap();
-            let audit = Arc::new(Audit {
-                path: directory.join(format!(
-                    "g{}-p{}.events",
-                    ctx.generation,
-                    std::process::id()
-                )),
-                release: directory.join(format!("release-g{}", ctx.generation)),
-                origin: Instant::now(),
-                pid: std::process::id(),
-                stopped: AtomicBool::new(false),
-            });
+            let audit = Audit::new(ctx, &directory);
             audit.record("start", ctx.generation as u128);
             audit_backend(ctx, &audit);
 
@@ -333,7 +369,6 @@ mod linux {
         calls: AtomicUsize,
         dropped: AtomicUsize,
         seen: Box<[AtomicBool]>,
-        pid: u32,
     }
     struct BudgetCapture {
         counters: Arc<BudgetCounters>,
@@ -341,8 +376,7 @@ mod linux {
     }
     impl BudgetCapture {
         fn fire(&self) {
-            // SAFETY: gettid has no arguments or memory-safety preconditions.
-            assert_eq!(unsafe { libc::gettid() } as u32, self.counters.pid);
+            worker_thread();
             assert!(
                 !self.counters.seen[self.index].swap(true, Ordering::Relaxed),
                 "duplicate backlog callback"
@@ -370,24 +404,13 @@ mod linux {
         }
         fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
             let directory = std::env::current_dir().unwrap();
-            let audit = Arc::new(Audit {
-                path: directory.join(format!(
-                    "g{}-p{}.events",
-                    ctx.generation,
-                    std::process::id()
-                )),
-                release: directory.join(format!("release-g{}", ctx.generation)),
-                origin: Instant::now(),
-                pid: std::process::id(),
-                stopped: AtomicBool::new(false),
-            });
+            let audit = Audit::new(ctx, &directory);
             audit.record("start", ctx.generation as u128);
             audit_backend(ctx, &audit);
             let counters = Arc::new(BudgetCounters {
                 calls: AtomicUsize::new(0),
                 dropped: AtomicUsize::new(0),
                 seen: (0..BACKLOG).map(|_| AtomicBool::new(false)).collect(),
-                pid: std::process::id(),
             });
             // This deadline is strictly beyond origin + 1ms. With no dispatch in
             // start, the wheel cursor is still zero: all timers occupy one wheel
@@ -482,17 +505,7 @@ mod linux {
         }
         fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
             let directory = std::env::current_dir().unwrap();
-            let audit = Arc::new(Audit {
-                path: directory.join(format!(
-                    "g{}-p{}.events",
-                    ctx.generation,
-                    std::process::id()
-                )),
-                release: directory.join(format!("release-g{}", ctx.generation)),
-                origin: Instant::now(),
-                pid: std::process::id(),
-                stopped: AtomicBool::new(false),
-            });
+            let audit = Audit::new(ctx, &directory);
             audit.record("start", ctx.generation as u128);
             audit_backend(ctx, &audit);
             audit.record("slot", ctx.slot as u128);
@@ -508,6 +521,16 @@ mod linux {
                 .unwrap();
             *self.state.lock().unwrap() = Some(audit.clone());
             let hold = directory.join(format!("hold-start-slot{}", ctx.slot));
+            // Windows has no process-group SIGSTOP. Claim a one-use gate before
+            // publishing "start-blocked", so the next incarnation starts freely.
+            #[cfg(windows)]
+            let hold = {
+                let claimed = directory.join(format!("held-{}", ctx.incarnation));
+                if hold.exists() {
+                    fs::rename(hold, &claimed).unwrap();
+                }
+                claimed
+            };
             if self.block_start || hold.exists() {
                 audit.record("start-blocked", 0);
                 while (self.block_start && !directory.join("release-start").exists())
@@ -568,6 +591,7 @@ mod linux {
     // Same standalone-exec/process-group/subreaper cleanup pattern as peer_runtime.
     struct ManagedChild {
         child: Child,
+        #[cfg(target_os = "linux")]
         group: i32,
         log: PathBuf,
     }
@@ -579,17 +603,19 @@ mod linux {
                 .append(true)
                 .open(&log)
                 .unwrap();
-            let child = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .arg(mode)
                 .arg(directory.join("maia.toml"))
                 .current_dir(directory)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(output.try_clone().unwrap()))
-                .stderr(Stdio::from(output))
-                .process_group(0)
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::from(output));
+            #[cfg(target_os = "linux")]
+            command.process_group(0);
+            let child = command.spawn().unwrap();
             Self {
+                #[cfg(target_os = "linux")]
                 group: child.id() as i32,
                 child,
                 log,
@@ -610,6 +636,7 @@ mod linux {
             assert!(status.success(), "master failed: {status}: {}", self.logs());
         }
     }
+    #[cfg(target_os = "linux")]
     impl Drop for ManagedChild {
         fn drop(&mut self) {
             // SAFETY: only this child's dedicated process group is signalled.
@@ -636,6 +663,17 @@ mod linux {
         }
     }
 
+    #[cfg(windows)]
+    impl Drop for ManagedChild {
+        fn drop(&mut self) {
+            crate::windows::cleanup(&mut self.child);
+            if thread::panicking() {
+                eprintln!("timer runtime child log:\n{}", self.logs());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn signal(pid: i32, signal: i32) {
         // SAFETY: PID belongs to this runtime's dedicated process group.
         assert_eq!(
@@ -645,6 +683,13 @@ mod linux {
             io::Error::last_os_error()
         );
     }
+
+    #[cfg(target_os = "linux")]
+    fn crash_worker(pid: i32) {
+        signal(pid, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    use crate::windows::crash_worker;
     fn poll<T>(description: &str, mut operation: impl FnMut() -> Option<T>) -> T {
         let deadline = Instant::now() + WAIT;
         loop {
@@ -665,6 +710,7 @@ mod linux {
         elapsed: u128,
         tid: u32,
         value: u128,
+        pid: u32,
     }
     fn events(path: &Path) -> Vec<Event> {
         let text = fs::read_to_string(path).unwrap_or_default();
@@ -674,12 +720,13 @@ mod linux {
             .lines()
             .map(|line| {
                 let words: Vec<_> = line.split_whitespace().collect();
-                assert_eq!(words.len(), 4, "malformed probe record: {line}");
+                assert_eq!(words.len(), 5, "malformed probe record: {line}");
                 Event {
                     kind: words[0].into(),
                     elapsed: words[1].parse().unwrap(),
                     tid: words[2].parse().unwrap(),
                     value: words[3].parse().unwrap(),
+                    pid: words[4].parse().unwrap(),
                 }
             })
             .collect()
@@ -754,6 +801,26 @@ mod linux {
         settings: Settings,
     }
     impl Runtime {
+        fn stop(&self) {
+            #[cfg(target_os = "linux")]
+            signal(self.master.group, libc::SIGQUIT);
+            #[cfg(windows)]
+            crate::windows::command(
+                &self.directory.0,
+                aeg_maia::process::Control::Stop,
+                &self.master.child,
+            );
+        }
+        fn reload(&self) {
+            #[cfg(target_os = "linux")]
+            signal(self.master.group, libc::SIGHUP);
+            #[cfg(windows)]
+            crate::windows::command(
+                &self.directory.0,
+                aeg_maia::process::Control::Reload,
+                &self.master.child,
+            );
+        }
         fn start(backend: TimerBackend) -> Self {
             let mut runtime = Self::spawn(backend, false);
             runtime.wait_active(1);
@@ -942,7 +1009,7 @@ mod linux {
         runtime.wait_active(1);
         let path = runtime.worker_file(1);
         runtime.wait_count(&path, "budget-complete", 1);
-        signal(runtime.master.group, libc::SIGQUIT);
+        runtime.stop();
         runtime.master.wait_success();
 
         let records = events(&path);
@@ -1027,9 +1094,10 @@ mod linux {
             .iter()
             .find(|event| event.kind == "start")
             .unwrap()
-            .tid as i32
+            .pid as i32
     }
 
+    #[cfg(target_os = "linux")]
     fn process_status(pid: i32) -> Option<String> {
         match fs::read_to_string(format!("/proc/{pid}/status")) {
             Ok(status) => Some(status),
@@ -1044,6 +1112,7 @@ mod linux {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn is_stopped(status: &str) -> bool {
         status.lines().any(|line| {
             line.strip_prefix("State:")
@@ -1051,6 +1120,7 @@ mod linux {
         })
     }
 
+    #[cfg(target_os = "linux")]
     fn assert_live(pid: i32) {
         let status = process_status(pid).unwrap_or_else(|| panic!("worker {pid} disappeared"));
         assert!(
@@ -1064,6 +1134,7 @@ mod linux {
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
     }
 
+    #[cfg(target_os = "linux")]
     fn wait_reaped(pid: i32) {
         // A zombie retains /proc and answers kill(0); require actual Master reap.
         poll("worker exit and reap, not merely a zombie", || {
@@ -1074,6 +1145,18 @@ mod linux {
             assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
             assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
             Some(())
+        });
+    }
+
+    #[cfg(windows)]
+    fn assert_live(pid: i32) {
+        assert!(aeg_maia::process::is_alive(pid), "worker {pid} disappeared");
+    }
+
+    #[cfg(windows)]
+    fn wait_reaped(pid: i32) {
+        poll("worker process exit", || {
+            (!aeg_maia::process::is_alive(pid)).then_some(())
         });
     }
 
@@ -1135,7 +1218,7 @@ mod linux {
         const REJECTED: &str =
             "master: reload rejected: timer.backend is immutable until master restart";
         let previous_rejections = runtime.master.logs().matches(REJECTED).count();
-        signal(runtime.master.group, libc::SIGHUP);
+        runtime.reload();
         poll("backend-changing reload rejection", || {
             runtime.master.assert_running();
             (runtime.master.logs().matches(REJECTED).count() > previous_rejections).then_some(())
@@ -1154,7 +1237,7 @@ mod linux {
         );
 
         runtime.settings.write(&runtime.directory.0);
-        signal(runtime.master.group, libc::SIGHUP);
+        runtime.reload();
         runtime.wait_active(2);
         let new = runtime.worker_file(2);
         runtime.wait_count(&old, "quiesce", 1);
@@ -1166,31 +1249,35 @@ mod linux {
         // Stop only the old worker after the drain handshake. TERM must queue in
         // the kernel, then the Master must use hard KILL without our resuming it.
         let new_beats = count(&new, "heartbeat");
-        signal(old_pid, libc::SIGSTOP);
-        poll("old worker SIGSTOP delivery", || {
-            runtime.master.assert_running();
-            let status = process_status(old_pid).expect("old worker exited before SIGSTOP");
-            is_stopped(&status).then_some(())
-        });
-        poll("Master TERM queued after drain deadline", || {
-            runtime.master.assert_running();
-            let status =
-                process_status(old_pid).expect("old worker killed before observable TERM stage");
-            assert!(
-                is_stopped(&status),
-                "old worker unexpectedly resumed: {status}"
-            );
-            let mask = |name: &str| {
-                status
-                    .lines()
-                    .find_map(|line| line.strip_prefix(name))
-                    .map(|value| u64::from_str_radix(value.trim(), 16).unwrap())
-                    .unwrap()
-            };
-            ((mask("SigPnd:") | mask("ShdPnd:")) & (1_u64 << (libc::SIGTERM - 1)) != 0)
-                .then_some(())
-        });
+        #[cfg(target_os = "linux")]
+        {
+            signal(old_pid, libc::SIGSTOP);
+            poll("old worker SIGSTOP delivery", || {
+                runtime.master.assert_running();
+                let status = process_status(old_pid).expect("old worker exited before SIGSTOP");
+                is_stopped(&status).then_some(())
+            });
+            poll("Master TERM queued after drain deadline", || {
+                runtime.master.assert_running();
+                let status = process_status(old_pid)
+                    .expect("old worker killed before observable TERM stage");
+                assert!(
+                    is_stopped(&status),
+                    "old worker unexpectedly resumed: {status}"
+                );
+                let mask = |name: &str| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix(name))
+                        .map(|value| u64::from_str_radix(value.trim(), 16).unwrap())
+                        .unwrap()
+                };
+                ((mask("SigPnd:") | mask("ShdPnd:")) & (1_u64 << (libc::SIGTERM - 1)) != 0)
+                    .then_some(())
+            });
+        }
         runtime.wait_count(&new, "heartbeat", new_beats + 2);
+        #[cfg(target_os = "linux")]
         let old_snapshot = fs::read(&old).unwrap();
         wait_reaped(old_pid);
         assert_eq!(
@@ -1198,7 +1285,11 @@ mod linux {
             0,
             "stopped worker ran graceful stop rather than hard KILL"
         );
+        #[cfg(target_os = "linux")]
         assert_eq!(fs::read(&old).unwrap(), old_snapshot);
+        // Windows forcibly terminates the unreleased worker at the drain deadline.
+        #[cfg(windows)]
+        assert!(runtime.master.logs().contains("master: terminate slot="));
         runtime.wait_heartbeat_after(
             &new,
             Duration::from_millis(SUPERVISOR_STARTUP_MS + SUPERVISOR_DRAIN_MS + SUPERVISOR_KILL_MS),
@@ -1206,12 +1297,12 @@ mod linux {
         assert_live(worker_pid(&new));
         assert_eq!(count(&new, "quiesce"), 0);
         runtime.release(2);
-        signal(runtime.master.group, libc::SIGQUIT);
+        runtime.stop();
         runtime.master.wait_success();
         assert_eq!(count(&new, "stop"), 1);
         wait_reaped(worker_pid(&new));
         println!(
-            "timer_runtime: backend-changing reload rejected with live heartbeats; same-backend reload TERM->KILL reaped stopped old worker, new generation survived"
+            "timer_runtime: backend-changing reload rejected with live heartbeats; same-backend reload reaped an undrained worker, new generation survived"
         );
     }
 
@@ -1257,6 +1348,31 @@ mod linux {
         paths
     }
 
+    fn supervisor_stop_during_respawn(backend: TimerBackend) {
+        let mut runtime = Runtime::spawn_settings(
+            "--timer-supervisor-child",
+            Settings {
+                startup_ms: 1_000,
+                retries: 2,
+                drain_ms: 0,
+                ..Settings::regular(backend)
+            },
+        );
+        runtime.wait_active(1);
+        let initial = runtime.worker_file(1);
+        fs::write(runtime.directory.0.join("hold-start-slot0"), b"hold").unwrap();
+        crash_worker(worker_pid(&initial));
+        let blocked = replacement_workers(&mut runtime, &[initial], "start-blocked");
+        runtime.stop();
+        runtime.master.wait_success();
+        wait_reaped(worker_pid(&blocked[0]));
+        assert_eq!(count(&blocked[0], "heartbeat"), 0);
+        assert_eq!(runtime.worker_files(1).len(), 2);
+        println!(
+            "timer_runtime: stop retained the blocked replacement's startup deadline with unlimited drain"
+        );
+    }
+
     fn supervisor_respawn(backend: TimerBackend) {
         const WORKERS: usize = 4;
         let mut runtime = Runtime::spawn_settings(
@@ -1279,7 +1395,7 @@ mod linux {
         }
         let backoff_started = Instant::now();
         for path in &active {
-            signal(worker_pid(path), libc::SIGKILL);
+            crash_worker(worker_pid(path));
         }
         retired.append(&mut active);
         let mut blocked = replacement_workers(&mut runtime, &retired, "start-blocked");
@@ -1293,18 +1409,22 @@ mod linux {
         }
         // Keep the Master stopped only across this exact gate transition: it
         // cannot fork another replacement until every hold file is removed.
+        #[cfg(target_os = "linux")]
         signal(runtime.master.group, libc::SIGSTOP);
+        #[cfg(target_os = "linux")]
         poll(
             "Master stopped for deterministic respawn gate transition",
             || is_stopped(&process_status(runtime.master.group).unwrap()).then_some(()),
         );
         for path in &blocked {
-            signal(worker_pid(path), libc::SIGKILL);
+            crash_worker(worker_pid(path));
         }
+        #[cfg(target_os = "linux")]
         for slot in 0..WORKERS {
             fs::remove_file(runtime.directory.0.join(format!("hold-start-slot{slot}"))).unwrap();
         }
         retired.append(&mut blocked);
+        #[cfg(target_os = "linux")]
         signal(runtime.master.group, libc::SIGCONT);
         active = replacement_workers(&mut runtime, &retired, "heartbeat");
         for path in &retired {
@@ -1316,7 +1436,7 @@ mod linux {
             runtime.wait_heartbeat_after(path, Duration::from_millis(SUPERVISOR_STARTUP_MS + 150));
         }
         for path in &active {
-            signal(worker_pid(path), libc::SIGKILL);
+            crash_worker(worker_pid(path));
         }
         retired.append(&mut active);
         active = replacement_workers(&mut runtime, &retired, "heartbeat");
@@ -1332,7 +1452,7 @@ mod linux {
             "unexpected timeout or extra respawn"
         );
         runtime.release(1);
-        signal(runtime.master.group, libc::SIGQUIT);
+        runtime.stop();
         runtime.master.wait_success();
         for path in &active {
             assert_eq!(count(path, "stop"), 1);
@@ -1352,7 +1472,7 @@ mod linux {
             "timer_runtime: start once, nested schedule, periodic reset/self-cancel on main thread"
         );
 
-        signal(runtime.master.group, libc::SIGHUP);
+        runtime.reload();
         runtime.wait_active(2);
         let new = runtime.worker_file(2);
         runtime.wait_count(&old, "drain-ready", 1);
@@ -1389,7 +1509,7 @@ mod linux {
             "timer_runtime: old stop cancels interval; core shutdown releases captures, new timers continue"
         );
 
-        signal(runtime.master.group, libc::SIGQUIT);
+        runtime.stop();
         runtime.wait_count(&new, "drain-ready", 1);
         assert_eq!(count(&new, "stop"), 0);
         runtime.release(2);

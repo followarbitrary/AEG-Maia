@@ -50,7 +50,7 @@ fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
 mod codec {
     use super::*;
 
@@ -165,6 +165,67 @@ mod codec {
         })
     }
 }
+
+/// Both transports check the complete directory snapshot and the kernel PID.
+/// A slot can be reused even within a generation.
+#[cfg(any(target_os = "linux", windows))]
+fn outgoing(
+    own: &PeerInfo,
+    peers: &dyn crate::module::PeerDirectory,
+    modules: &std::collections::BTreeSet<String>,
+    target: &PeerInfo,
+    module: &str,
+    payload: &[u8],
+) -> io::Result<Vec<u8>> {
+    if target == own {
+        return Err(invalid_input("cannot send a peer message to self"));
+    }
+    if module.is_empty() || module.len() > MAX_MODULE_BYTES || !modules.contains(module) {
+        return Err(invalid_input("unknown or invalid peer module"));
+    }
+    if payload.len() > MAX_PEER_PAYLOAD {
+        return Err(invalid_input("peer payload exceeds 16 KiB"));
+    }
+    if !peers.peers().contains(target) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "unknown or stale peer identity",
+        ));
+    }
+    codec::encode(own, target, module, payload)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn incoming(
+    own: &PeerInfo,
+    peers: &dyn crate::module::PeerDirectory,
+    modules: &std::collections::BTreeSet<String>,
+    pid: i32,
+    bytes: &[u8],
+) -> io::Result<(String, PeerMessage)> {
+    let frame = codec::decode(bytes)?;
+    if &frame.destination != own {
+        return Err(invalid_data("peer destination identity mismatch"));
+    }
+    if frame.sender.pid != pid || &frame.sender == own || !peers.peers().contains(&frame.sender) {
+        return Err(invalid_data(
+            "unauthenticated or stale peer sender identity",
+        ));
+    }
+    if !modules.contains(frame.module) {
+        return Err(invalid_data("unknown peer module"));
+    }
+    Ok((
+        frame.module.to_owned(),
+        PeerMessage {
+            sender: frame.sender,
+            payload: frame.payload.to_vec(),
+        },
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) mod windows;
 
 /// Linux abstract AF_UNIX inbox implementation; one descriptor per worker.
 #[cfg(target_os = "linux")]
@@ -320,25 +381,14 @@ pub(crate) mod linux {
 
     impl PeerTransport for PeerSocket {
         fn try_send(&self, target: &PeerInfo, module: &str, payload: &[u8]) -> io::Result<()> {
-            if target == &self.own {
-                return Err(invalid_input("cannot send a peer message to self"));
-            }
-            if module.is_empty()
-                || module.len() > MAX_MODULE_BYTES
-                || !self.modules.contains(module)
-            {
-                return Err(invalid_input("unknown or invalid peer module"));
-            }
-            if payload.len() > MAX_PEER_PAYLOAD {
-                return Err(invalid_input("peer payload exceeds 16 KiB"));
-            }
-            if !self.peers.peers().iter().any(|peer| peer == target) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "unknown or stale peer identity",
-                ));
-            }
-            let bytes = codec::encode(&self.own, target, module, payload)?;
+            let bytes = outgoing(
+                &self.own,
+                self.peers.as_ref(),
+                &self.modules,
+                target,
+                module,
+                payload,
+            )?;
             let (address, length) = address(&self.namespace, target.slot, target.incarnation)?;
             // SAFETY: bytes and address are initialized and valid for their exact lengths.
             let count = unsafe {
@@ -418,28 +468,7 @@ pub(crate) mod linux {
             let bytes = bytes
                 .get(..length)
                 .ok_or_else(|| invalid_data("oversized peer datagram"))?;
-            let frame = codec::decode(bytes)?;
-            if frame.destination != self.own {
-                return Err(invalid_data("peer destination identity mismatch"));
-            }
-            if frame.sender.pid != pid
-                || frame.sender == self.own
-                || !self.peers.peers().iter().any(|peer| peer == &frame.sender)
-            {
-                return Err(invalid_data(
-                    "unauthenticated or stale peer sender identity",
-                ));
-            }
-            if !self.modules.contains(frame.module) {
-                return Err(invalid_data("unknown peer module"));
-            }
-            Ok(Some((
-                frame.module.to_owned(),
-                PeerMessage {
-                    sender: frame.sender,
-                    payload: frame.payload.to_vec(),
-                },
-            )))
+            incoming(&self.own, self.peers.as_ref(), &self.modules, pid, bytes).map(Some)
         }
     }
 

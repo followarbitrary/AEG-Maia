@@ -407,7 +407,7 @@ mod tests {
         assert_ne!(named("api", &group), key);
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     fn setup(backend: &str) -> (Arc<SharedMemory>, HttpConfig) {
         let spec = RegionSpec {
             name: POOL.into(),
@@ -428,7 +428,7 @@ mod tests {
         (memory, HttpConfig::parse(Some(&value)).unwrap())
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     fn make_group(memory: &Arc<SharedMemory>, config: &HttpConfig, slot: usize) -> Arc<Group> {
         let owner = Owner {
             slot,
@@ -533,7 +533,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
     fn successful_request_only_publishes_when_passive_state_changes() {
         let (memory, config) = setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
@@ -560,7 +560,7 @@ mod tests {
         assert!(group.select(0, now).is_some());
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
     fn proxy_concurrency_final_flush_is_bounded_even_if_the_lock_stays_busy() {
         let (memory, config) = setup("backends = [{address='localhost:8081'}]\nhealth = {fall=1}");
@@ -576,7 +576,7 @@ mod tests {
         assert!(worker.is_drained(now + Duration::from_millis(100)));
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
     fn contended_completions_keep_their_order_and_trial_leases_cover_long_transfers() {
         let (memory, mut config) =
@@ -616,7 +616,7 @@ mod tests {
         assert!(a.select(0, later).is_some());
     }
 
-    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
     fn concurrent_schedulers_recover_only_the_published_snapshot_after_owner_death() {
         let (memory, config) =

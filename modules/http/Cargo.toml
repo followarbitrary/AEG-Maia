@@ -19,6 +19,12 @@ toml = "0.8"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_Security",
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_System_Performance",
+] }
+
 [dev-dependencies]
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 # Test certificates only. 0.3.47 fixes RUSTSEC-2026-0009 and needs Rust 1.88.

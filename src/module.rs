@@ -1,18 +1,20 @@
 //! Module lifecycle and peer messaging contracts.
 //!
-//! # Direct-fork safety contract
+//! # Worker startup and direct-fork safety contract
 //!
 //! Module objects are constructed and registered in the single-threaded master,
-//! then inherited by direct `fork`. Constructors, `name`, registration,
+//! then inherited by direct `fork` on Linux. On Windows the same executable
+//! builds an equivalent registry in every worker and repeats validation and
+//! shared layout planning from the master's snapshot. Constructors, `name`, registration,
 //! `validate`, `register_variables`, `validate_variables`, `listeners`,
-//! `udp_listeners`, and `shared_regions` are pure/inert master-side
+//! `udp_listeners`, and `shared_regions` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
 //! Names and declarations must remain stable for a given configuration.
 //!
-//! Create business state and other worker-local resources only in `start`, after
-//! fork. Global listeners are declared for master ownership; passive business
+//! Create business state and other worker-local resources only in `start`.
+//! Global listeners are declared for master ownership; passive business
 //! connections arrive through `on_connection`. Worker-local outbound sockets are
 //! created through `WorkerContext::connector`, never in configuration hooks. Never reuse
 //! master-held locks or thread-owned resources in a child. Private module state
@@ -49,13 +51,13 @@ pub trait PeerDirectory: Send + Sync {
     /// Latest incarnation the master has confirmed exited in each slot.
     /// A missing live peer alone does not prove exit. Only reclaim resources
     /// whose owner incarnation is at most this value for the same slot.
-    /// On Linux this returns the same snapshot until a removal advances it.
+    /// The runtime returns the same snapshot until a removal advances it.
     fn reaped(&self) -> Arc<BTreeMap<usize, u64>> {
         Arc::default()
     }
 }
 
-/// Resources created for a worker after fork.
+/// Resources created for a worker at startup.
 ///
 /// The core owns all listener descriptors. Workers dispatch accepted TCP
 /// connections to [`Module::on_connection`] and provide assigned UDP handles
@@ -103,12 +105,12 @@ pub struct WorkerContext {
 pub trait Module: Send + Sync {
     fn name(&self) -> &str;
 
-    /// Called in the master, before fork; do not start threads or acquire resources.
+    /// Called during configuration validation. Do not start threads or acquire resources.
     fn validate(&self, _config: Option<&toml::Value>) -> Result<(), String> {
         Ok(())
     }
 
-    /// Declare variable names and inert dynamic resolvers during configuration, before fork.
+    /// Declare variable names and inert dynamic resolvers during configuration.
     /// Do not call resolvers, acquire runtime resources, or capture live request/worker state.
     fn register_variables(
         &self,
@@ -148,7 +150,7 @@ pub trait Module: Send + Sync {
         Ok(vec![])
     }
 
-    /// Create private business state after fork; active TCP uses `ctx.connector`.
+    /// Create private business state in the worker; active TCP uses `ctx.connector`.
     /// Do not bind global listeners or issue raw socket/connect/accept syscalls.
     fn start(&self, _ctx: &WorkerContext) -> Result<(), String> {
         Ok(())
@@ -202,7 +204,7 @@ pub trait Module: Send + Sync {
     fn stop(&self, _ctx: &WorkerContext) {}
 }
 
-/// Insertion-ordered business modules built in the master before any worker is forked.
+/// Insertion-ordered business modules built before worker startup.
 /// Core logging is always present and is not stored in this collection.
 #[derive(Default)]
 pub struct Registry {

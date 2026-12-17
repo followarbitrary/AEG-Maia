@@ -131,7 +131,7 @@ instances = ["hello"]
 
 `entry` 是库根部导出的单个 ASCII Rust 函数标识符，不是 `module::path`、关键字或表达式。`instances` 描述注册函数实际新增的实例；工具拒绝重复或保留的 `logging` 名称，生成的 factory 在调用注册函数后检查新增实例与声明一致。一个组的元数据与注册实现应共同维护；不要依赖声明来让工具重新排列函数内部行为。
 
-`modules/hello/src/lib.rs`：最小的无监听业务模块。资源只能在 fork 后的 worker 生命周期里创建。
+`modules/hello/src/lib.rs`：最小的无监听业务模块。资源只能在 worker 生命周期里创建。
 
 ```rust
 use aeg_maia::module::{Module, Registry, WorkerContext};
@@ -163,9 +163,11 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 ### 必须遵守的 fork / 生命周期契约
 
+Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执行文件和命令行参数启动各个 worker，装配工具生成的入口会自动处理。自定义入口必须能再次进入 `aeg_maia::run` 并构造等价的注册表。Windows worker 从控制管道接收配置快照，再执行模块校验、变量注册与共享区规划。声明结果必须在各进程间一致，启动时不要覆盖核心保留的 `AEG_MAIA_WORKER_BOOTSTRAP` 环境变量。
+
 - 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
-- `start` 在 fork 后初始化 worker 私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
-- 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 在 fork 后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
+- `start` 在 worker 内初始化私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
+- 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 启动后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
 - TCP 通过 `listeners` 申报 `ListenerSpec`，core 负责监听和 accept，并将连接交给 `on_connection`。worker 主动外连用 `ctx.connector`。模块不自行 bind、connect 或 accept。
 - UDP 通过 `fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String>` 申报。core 单独校验 UDP 名称和地址，master 绑定后按本代 worker 顺序轮流分配，每个地址仅有一个接收方。
 - 在 `start` 中调用 `ctx.connector.udp_listener(self.name(), name)` 获取 [`DatagramSocket`](../src/net/datagram.rs)。未分配给本 worker 的监听返回 `None`。在 `tick` 中有界调用 `recv_from`、`send_to`。通配地址监听可用 `recv_from_local` 取得目的 IP，再用 `send_from_to` 从该 IP 回复。
@@ -188,7 +190,7 @@ pid_file = "aeg-maia-core.pid"
 
 `process.listen` 只是 Echo 主实例的兼容模板，core 不直接据此绑定端口；业务未编入时不要期待这一字段自动生成服务器。配置检查不打开日志文件，也不保证运行时资源可取得。
 
-运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。Linux `reload` 只发送 SIGHUP，master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
+运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。`reload` 在 Linux 上发送 SIGHUP，在 Windows 上触发同一会话内的命名事件。master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
 
 UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回旧代接收权。新 worker 在其所有冲突地址的旧接收方确认 `Quiesced` 或退出后开始接收。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
 
@@ -221,7 +223,7 @@ cargo test --locked --features runtime-tests --all-targets
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```
 
-`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径；不要依赖根工程不存在的 Cargo binary。Windows 设置 PowerShell `$env:AEG_MAIA_TEST_BIN` 指向 Windows `.exe` 后，可运行便携 CLI 检查；Linux 专有进程测试在 Windows 明确跳过，不能报告成 Linux 通过。交叉目标构建、目标程序 `check`、实际多进程集成是不同验证层级，应分别记录。
+`AEG_MAIA_TEST_BIN` 必须是被测环境中的绝对路径；不要依赖根工程不存在的 Cargo binary。Windows 上将 PowerShell 的 `$env:AEG_MAIA_TEST_BIN` 指向默认装配的 `.exe`，运行 `cargo test --locked --features runtime-tests --all-targets` 即可验证 CLI、真实多进程、IPC、网络和重载。额外的 MsQuic 验证见 [README](<../README.md#验证>)。交叉目标构建、目标程序 `check`、实际多进程集成是不同验证层级，应分别记录。
 
 跨宿主执行便携 `assembled_cli` 回归时，还可设置 `AEG_MAIA_TEST_ROOT` 为**运行环境的仓库根目录**，用于定位示例配置；通常本机执行无需设置。此变量不替代被测程序路径，也不会把宿主路径自动映射到容器/WSL。
 

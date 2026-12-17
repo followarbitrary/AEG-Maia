@@ -2,7 +2,7 @@
 
 AEG Maia 是采用 Rust 2024 版的薄核心模块系统，生产构建支持 **Rust 1.85 及以上版本**，不使用 Tokio。核心和 HTTP 的测试证书生成依赖需要 Rust 1.88 及以上版本。根 package `aeg-maia` **只提供 library crate `aeg_maia`**（含公共 `cli::main(registry_factory)`），不内置业务模块或应用 binary。独立业务 crate 由前置工具按显式清单组装成 `aeg-maia` 可执行程序；Logging 是 core 内置服务，不参与业务模块选择。
 
-> 当前实现 Linux 后端。Windows 可编译配置、事件、模块抽象和私有内存池，并执行 check；进程运行、共享映射和控制命令明确返回不支持，不伪装为已实现。
+> Linux 和 Windows 均支持原生多进程运行。Linux 从单线程 master 直接 `fork`，Windows 由 master 启动同一可执行文件的独立 worker 进程。两个平台共用进程监督、模块生命周期和换代策略。
 
 ## 构建与运行
 
@@ -12,14 +12,29 @@ AEG Maia 是采用 Rust 2024 版的薄核心模块系统，生产构建支持 **
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
 ./target/assembled/default/target/release/aeg-maia check -c examples/maia.toml
 ./target/assembled/default/target/release/aeg-maia run -c examples/maia.toml
-# 另一个终端；reload只发送SIGHUP，不读取候选配置
+# 在另一个终端请求重载，配置由 master 读取
 ./target/assembled/default/target/release/aeg-maia -s reload
 ./target/assembled/default/target/release/aeg-maia -s stop
 # 完整停止master并等待，再在当前前台启动，不是平滑reload
 ./target/assembled/default/target/release/aeg-maia -s restart -c examples/maia.toml
 ```
 
-Windows 对应程序名为 `aeg-maia.exe`，支持 `check` / `--help`；不支持的进程运行与控制命令明确报错，不要把编译成功或跳过的 Linux 测试当作运行期验证。上例 `--release` 位于 `--` 后，选择的是**组装应用**的构建模式。
+Windows 上可以从仓库根目录用 PowerShell 启动。示例监听 `127.0.0.1:8080`。构建命令中 `--` 后面的 `--release` 选择组装应用的构建模式。
+
+```powershell
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+$maia = ".\target\assembled\default\target\release\aeg-maia.exe"
+& $maia check -c examples/maia.toml
+& $maia run -c examples/maia.toml
+
+# 在同一工作目录的另一个 PowerShell 终端中运行
+$maia = ".\target\assembled\default\target\release\aeg-maia.exe"
+Invoke-RestMethod http://127.0.0.1:8080/health
+& $maia -s reload
+& $maia -s stop
+```
+
+Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID 文件和命名事件。完整重启用 `& $maia -s restart -c examples/maia.toml`，该命令会等待旧 master 退出并在前台接管服务。
 
 | 构建计划 | 有序业务注册组 |
 | --- | --- |
@@ -31,10 +46,19 @@ Windows 对应程序名为 `aeg-maia.exe`，支持 `check` / `--help`；不支�
 工具不默认选择业务模块，也不按名称排序、补依赖模块或由 core 限制业务组合。业务注册组顺序完全来自计划或重复 `--module` 参数；Echo 两实例是一个注册组，编译者不能据此控制组内实例顺序。模块的 Rust 依赖写在自己的 Cargo 清单中，业务依赖不会反向加入 core。**构建计划决定编译进哪些模块；运行配置只配置已有模块，reload 不能增删编译模块。**
 
 前台运行，不自行 daemonize；可由 systemd / 容器管理。默认配置路径为 `maia.toml`。相对 PID 路径以**启动时工作目录**为基准，不是配置所在目录；控制命令用 `-p PATH` 选择 PID 文件。
-多个实例必须使用不同 PID 文件和监听地址。PID 文件采用独占 flock，子进程关闭继承锁 fd。**PID 文件退出后保留，不手动删除运行中的 PID 文件**；未锁的陈旧文件不能用于发送信号，restart 通过锁是否释放判断退出，避免 PID 僵尸与复用问题。
-master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 reload 不会触发 SIGHUP 的默认终止动作；PID 可见仍不代表 worker 已就绪，正在建代时的 reload 按后文规则处理。
+多个实例必须使用不同 PID 文件和监听地址。Linux 使用独占 flock 并由子进程关闭继承的锁 fd。Windows 使用 `LockFileEx` 锁住 PID 正文外的一个字节，worker 不继承锁。持锁期间控制端可以读取 PID，其他进程不能写入或替换 PID 文件。**PID 文件退出后保留，不手动删除运行中的 PID 文件**；未锁的陈旧文件不能用于发送信号，restart 通过锁是否释放判断退出，避免 PID 僵尸与复用问题。
+Linux master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 reload 不会触发 SIGHUP 的默认终止动作；PID 可见仍不代表 worker 已就绪，正在建代时的 reload 按后文规则处理。
 
 [Echo crate](<modules/echo/Cargo.toml>) 提供有界非阻塞 TCP 行协议演示模块，只有选择其注册组的应用才包含它。向监听端口发送一行文本，可观察响应中的 generation、slot、pid、shared，便于验证换代和共享计数器。现有连接在 QUIT 后继续处理，客户端关闭后排空；因此无限排空时长连接可以让旧进程一直存活。
+
+## Windows 运行方式
+
+- [Windows 进程入口](src/process/windows.rs)为每次启动创建独立的本机消息管道，双方检查内核报告的对端 PID。master 把 worker 加入带 `KILL_ON_JOB_CLOSE` 的 Job Object 后才发送启动数据，master 异常退出时由系统清理已加入的进程。宿主需要允许创建子进程并加入该作业。
+- Windows worker 以相同参数重新进入程序，按传入的 v4 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。即使日志被改名，补拉进程仍写入本代原文件，成功 reload 后才切换到新路径。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
+- [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，UDP 每个地址只有一个接收方。
+- [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。worker 每轮先处理控制管道和 [peer 消息管道](src/peer/windows.rs)，网络等待上限 10 ms。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。上述值是等待参数，实际响应时间还受系统调度和回调影响。
+- [共享区](src/memory/shared/windows.rs)由分页文件支持，master 在换代期间保留映射与互斥量。Windows 用 `WAIT_ABANDONED` 识别持锁线程异常终止，业务区仍需修复后调用 `make_consistent`。每个 worker 的直连邮箱有 8 个本机管道实例，忙时发送方收到 `WouldBlock`。
+- `-s stop`、前台 Ctrl+C 和 Ctrl+Break 都由 master 协调优雅排空。Windows 在有限排空期限耗尽后调用 `TerminateProcess`，`kill_timeout_ms` 仍用于确认退出的兜底。正常重载保留旧代的在途 TCP 请求，HTTP/3 客户端需要重连。
 
 ## 边界与结构
 
@@ -48,13 +72,14 @@ master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 r
 - [日志](<src/logging.rs>) 是 core 内置服务，按等级路由到 console、file 或 null。master 同步写入，worker 使用进程私有的有界队列批量写入。
 - [网络接口](<src/net.rs>)提供 TCP 共享监听和[连接接收](<src/process/acceptor.rs>)、[UDP 收发](<src/net/datagram.rs>)、[QUIC v1 服务端](src/net/quic/mod.rs)、域名解析和主动连接。
 - [二进制控制帧](<src/ipc.rs>)：版本头、类型化payload、显式定长数值/有界变长数据编解码。
+- [Windows 后端](src/platform/windows.rs)提供 Job Object、命名管道和套接字复制。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
 - [公共 CLI](<src/cli.rs>)：参数解析及 `cli::main(registry_factory)`，不引用具体业务模块。
 - [前置装配工具](<tools/maia-build/Cargo.toml>)：Cargo 解析应用依赖图前生成独立 workspace、应用 Cargo 清单、入口和有序装配记录；不改根清单。
 - [HTTP crate](<modules/http/Cargo.toml>) / [Echo crate](<modules/echo/Cargo.toml>)：各自拥有 Cargo 清单、模块元数据与业务依赖。
 
-master 是**单线程**，只做配置、监听资源、进程表与生命周期协调；每个 worker 加载相同的注册模块。master 直接 `fork` 后进入 worker Rust 逻辑，**不 exec、不启动另一个 binary，也不用线程冒充 worker**。每次 fork 前检查 `/proc/self/task`，需要 Linux procfs。
+master 是**单线程**，只做配置、监听资源、进程表与生命周期协调；每个 worker 加载相同的注册模块。Linux master 直接 `fork` 后进入 worker Rust 逻辑，**不 exec、不启动另一个 binary，也不用线程冒充 worker**。每次 fork 前检查 `/proc/self/task`，需要 Linux procfs。
 
 ### 模块生命周期
 
@@ -64,20 +89,20 @@ master: 按装配顺序注册业务模块 -> validate -> listener_plan/udp_liste
          -> 统一验证Logging/业务consumer
          -> 准备日志/监听socket/共享映射
          -> 私有timers监督startup / drain / kill / restart backoff
-worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
+worker: 创建独立timers -> start -> Ready -> Activate(启用监听)
         -> TCP 就绪 -> Accept Mutex -> accept -> 释放锁 -> on_connection
         -> 获得 UDP 接收权 -> UDP 就绪 -> 模块在 tick 中处理数据报或驱动 QUIC 服务端
         -> timers(到期回调) -> tick(存量业务)
         -> QUIT(移除 TCP 监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`udp_listeners` 和 `shared_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心 epoll 统一处理监听事件和 accept。HTTP/1 和 HTTP/2 的明文及 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
+模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`udp_listeners` 和 `shared_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心通过 epoll 或 WSAPoll 统一处理监听事件和 accept。HTTP/1 和 HTTP/2 的明文及 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
 
 ### 监听资源归属
 
 模块通过 `listeners` 申报 TCP 监听，通过 `udp_listeners` 申报 UDP 监听。两者都返回 `Result<Vec<ListenerSpec>, String>`，由 master 统一绑定和跨代复用。`check` 按协议分别检查地址，同协议下重复绑定或同端口、同 IP 族的通配地址重叠会被拒绝。TCP 和 UDP 可以使用相同的 IP 与端口号。IPv6 监听设置 `v6only`。
 
-worker 继承 TCP 监听 fd，在 Activate 后注册 epoll 并接收连接。QUIT 先移除监听事件，再调用 `quiesce`。Accept Mutex 跨 worker 和代共享，仅覆盖每批最多 16 次 accept，**业务回调前释放**，锁内不做日志 I/O。遇到 fd 或内存压力时，当前 worker 对相应监听暂停 100 ms 再重试。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管非阻塞连接，通过 `ctx.connector` 主动连接。业务层无法提取底层 socket。单连接回调拒绝只记录日志并关闭连接。
+worker 获得 TCP 监听套接字，在 Activate 后开始接收连接。QUIT 先移除监听事件，再调用 `quiesce`。Accept Mutex 跨 worker 和代共享，仅覆盖每批最多 16 次 accept，**业务回调前释放**，锁内不做日志 I/O。遇到 fd 或内存压力时，当前 worker 对相应监听暂停 100 ms 再重试。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管非阻塞连接，通过 `ctx.connector` 主动连接。业务层无法提取底层 socket。单连接回调拒绝只记录日志并关闭连接。
 
 WorkerContext、事件总线、定时器、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
 
@@ -87,7 +112,7 @@ master 绑定 UDP 监听地址并按本代 worker 顺序轮流分配，换代时
 
 ### Worker 的主动连接与域名解析
 
-Connector是核心网络能力，不依赖HTTP/Stream/Mail。模块在fork后的start、连接回调或tick中发起请求，保存Connecting并在后续有界tick中poll；不自己实现非阻塞socket/connect/SO_ERROR逻辑。master不会创建、传递或持有这些外连FD，取消/失败/超时/Drop由worker本地释放。
+Connector是核心网络能力，不依赖HTTP/Stream/Mail。模块在 worker 的 start、连接回调或 tick 中发起请求，保存Connecting并在后续有界tick中poll；不自己实现非阻塞socket/connect/SO_ERROR逻辑。master不会创建、传递或持有这些外连FD，取消/失败/超时/Drop由worker本地释放。
 
 ```rust
 use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint};
@@ -107,22 +132,22 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 - Connection统一Read/Write与地址查询；AcceptedConnection、ConnectedConnection是相同安全I/O能力的兼容别名，通过ConnectionOrigin区分来源，不允许提取/克隆底层socket。
 - 模块在后续 tick 中调用 `Connecting::poll`。成功建立的连接随即注册到 worker 的网络事件循环，可以通过 `Connection::watch_io` 等待读写就绪。应用层协议、候选地址回退和连接池由各模块管理，HTTP 的实现见[反向代理](#反向代理)。
 
-反向代理使用 `Resolver::lookup_watched` 等待解析结果，持有 `ResolveWatch` 直到再次查询或取消。Linux 下解析完成后会唤醒 worker。建连期间若 `Connecting::poll` 返回 `Ok(None)`，可调用 `Connecting::watch_io` 注册一次性通知，并用返回的截止时间安排超时检查。在通知或期限到达时再次检查连接，仍处于等待状态时重新订阅。
+反向代理使用 `Resolver::lookup_watched` 等待解析结果，持有 `ResolveWatch` 直到再次查询或取消。在 Linux 和 Windows 上，解析完成后都会唤醒 worker。建连期间若 `Connecting::poll` 返回 `Ok(None)`，可调用 `Connecting::watch_io` 注册一次性通知，并用返回的截止时间安排超时检查。在通知或期限到达时再次检查连接，仍处于等待状态时重新订阅。
 
-同一 HTTP worker 内的请求共享一个 `Resolver`。构造时不启动线程，首次查询域名时才启动两个后台线程，通过 `ToSocketAddrs` 调用系统解析器。只在 fork 后的 worker 发起查询，配置检查不执行 DNS 查询。停止时丢弃尚未开始的任务，等待正在执行的系统查询结束后回收线程。系统查询无法中途取消，可能延迟 worker 退出。
+同一 HTTP worker 内的请求共享一个 `Resolver`。构造时不启动线程，首次查询域名时才启动两个后台线程，通过 `ToSocketAddrs` 调用系统解析器。只在 worker 内发起查询，配置检查不执行 DNS 查询。停止时丢弃尚未开始的任务，等待正在执行的系统查询结束后回收线程。系统查询无法中途取消，可能延迟 worker 退出。
 
 同一主机名的并发查询会合并，忽略 ASCII 大小写，不同端口共享解析结果。每个解析器最多排队 64 个查询，队列满时新名称返回 `WouldBlock`。缓存最多 256 项，包括正在解析的主机名。成功结果缓存 60 秒，失败缓存 5 秒。
 
 ## 定时器：进程私有双后端与公共接口
 
-core 公开 `aeg_maia::timer::{TimerBackend, TimerService, TimerId, TimerError, DispatchBudget, DispatchStats}`。`TimerBackend::{Wheel, RbTree}` 是两种**生产后端**：`TimerService::new()` / `default()` 选择 Wheel，`TimerService::with_backend(backend)` 显式选择，`backend()` 查询构造时的选择。模块直接使用 `ctx.timers`，不需注册定时器模块或创建线程。Windows 可独立使用和测试两种队列；Master / Worker 进程运行仍只支持 Linux。
+core 公开 `aeg_maia::timer::{TimerBackend, TimerService, TimerId, TimerError, DispatchBudget, DispatchStats}`。`TimerBackend::{Wheel, RbTree}` 是两种**生产后端**：`TimerService::new()` / `default()` 选择 Wheel，`TimerService::with_backend(backend)` 显式选择，`backend()` 查询构造时的选择。模块直接使用 `ctx.timers`，不需注册定时器模块或创建线程。Linux 和 Windows 的 master 及各 worker 均独立驱动所选队列。
 
 ```toml
 [timer]
 backend = "wheel" # 默认；改为 "rbtree" 选择生产红黑树
 ```
 
-该顶层配置对应 `Config.timer.backend`，不是 `[modules.timer]`；只接受小写 `wheel` / `rbtree`。Master 创建私有服务，仅监督 Pending 代 startup、活跃代补生 worker startup、非零 drain 超时、TERM 后 kill 超时及 restart backoff。每个 Worker 在 fork 后按配置快照创建全新服务，仅处理本进程业务定时器；新旧代、不同 worker 与 Master 互不驱动对方队列。**TimerId、节点、回调与 action inbox 不通过 IPC 或共享内存传递**；配置快照只传后端选择，进程管理仍用既有控制 IPC / 信号。切换后端必须完整重启 Master；不同 backend 的 reload 明确拒绝且保留活跃代，不迁移 live timers。同 backend 正常 reload。完整职责与测试方法见[定时器运行时设计](<docs/timer-runtime.md>)。
+该顶层配置对应 `Config.timer.backend`，不是 `[modules.timer]`；只接受小写 `wheel` / `rbtree`。Master 创建私有服务，仅监督 Pending 代 startup、活跃代补生 worker startup、非零 drain 超时、终止后的强制退出超时及 restart backoff。每个 Worker 在启动后按配置快照创建全新服务，仅处理本进程业务定时器；新旧代、不同 worker 与 Master 互不驱动对方队列。**TimerId、节点、回调与 action inbox 不通过 IPC 或共享内存传递**；配置快照只传后端选择，进程管理仍用既有控制 IPC / 信号。切换后端必须完整重启 Master；不同 backend 的 reload 明确拒绝且保留活跃代，不迁移 live timers。同 backend 正常 reload。完整职责与测试方法见[定时器运行时设计](<docs/timer-runtime.md>)。
 
 ```rust
 use aeg_maia::module::WorkerContext;
@@ -156,12 +181,12 @@ fn arm(ctx: &WorkerContext) -> Result<TimerId, TimerError> {
 - **共同精度与 intrusive 存储**：两种后端统一按单调时钟将绝对截止时间向上量化到 1ms，不提前触发；亚毫秒周期向上取整至 1ms，超出 u64 毫秒或 `Instant` 可表示范围返回 `OutOfRange`。`TimerEvent` 直接内嵌 wheel 双链 / RB 链接，`entries` 保存同一事件；链接以稳定 u64 ID 索引，不是裸指针，没有另外 Box 分配的树包装节点。reset 复用同一节点，cancel 无墓碑残留。业务对象仍保存 `TimerId` 负责取消与生命周期，不暴露内部链接供业务修改。
 - **算法取舍**：Wheel 是 8 层 × 256 槽、底层 1ms 的时间轮；HashMap 索引配合 intrusive 桶链使插入 / 取消 / 重置为期望 O(1)。位图按占用桶跳跃，不逐毫秒扫描空时间；粗层边界可能产生级联工作。RbTree 是带旋转、颜色与黑高约束的真实红黑树，键为 `(deadline_tick, stable_id)`，缓存最小节点；注册 / 取消 / 重置为 O(log N) 树操作（ID 查找期望 O(1)），最早截止查询 O(1)，没有级联。它不是旧基准里的 Box LLRB，也不是 BTreeMap。复杂度不能代替实际负载与内存测量。
 - **双预算与续跑**：Worker core 先处理控制/连接，再以每轮最多 **256 个节点维护单位 + 64 次回调**、**1ms 软总耗时**推进服务，随后运行模块 tick。Wheel 每次降层或到期入 READY 计 1 次维护，同一节点可多次计数；RB 每个 due 节点摘树并入 READY 计 1 次维护，其 O(log N) 删除 / 修复是这个单位内部的工作，不按每次旋转计数。因此二者维护数不能直接当 CPU 加速比。未完成节点保留链接 / 索引，可在轮间取消 / 重置；Wheel 游标不越过未完成维护。两种后端都用已观察时间截点合并周期，避免滞后处理造成追赶。维护与回调预算独立，允许任一计数为 0；`max_duration = Duration::ZERO` 不执行维护 / 回调。
-- **派发与延迟**：到期维护、回调或模块可立即继续的工作使下一次 poll 零等待，让业务tick与定时器分轮推进。正常等待保留既有10ms上限，并向上取整为epoll毫秒。软耗时在每次迁移/回调前检查，无法抢占正在执行的回调、析构、锁等待或OS调度；既不保证整次派发硬性小于1ms，也不保证HTTP尾延迟。预算降低连续占用，但会增加定时器过载时的触发延迟和总处理轮数。
+- **派发与延迟**：到期维护、回调或模块可立即继续的工作使下一次 poll 零等待，让业务tick与定时器分轮推进。正常等待保留既有10ms上限，并向上取整到毫秒。软耗时在每次迁移/回调前检查，无法抢占正在执行的回调、析构、锁等待或OS调度；既不保证整次派发硬性小于1ms，也不保证HTTP尾延迟。预算降低连续占用，但会增加定时器过载时的触发延迟和总处理轮数。
 - **周期和重入**：自动错过的多个周期合并为一次，下一次排到本轮时间截点之后，避免追赶风暴。下次任务在回调前安装，因此回调可用自身ID取消/重置。显式reset到已到期时间或新增立即任务可在本轮再次执行，但总数仍受budget限制。同截止时间顺序不保证。
-- **并发与异常**：可clone到模块线程注册/取消，但不会主动唤醒epoll，跨线程新任务最多另受 Worker 正常10ms等待影响。回调在派发线程同步执行，不持队列锁；回调和捕获对象析构可重入注册/取消等接口。递归/并发dispatch返回0，不并发运行回调。panic向调用者传播，不毒化队列锁，周期的下次任务仍已安排。
+- **并发与异常**：可clone到模块线程注册/取消，但不会主动唤醒事件循环，跨线程新任务最多另受 Worker 正常10ms等待影响。回调在派发线程同步执行，不持队列锁；回调和捕获对象析构可重入注册/取消等接口。递归/并发dispatch返回0，不并发运行回调。panic向调用者传播，不毒化队列锁，周期的下次任务仍已安排。
 - **生命周期**：QUIT期间继续派发以帮助在途业务排空，定时器本身不延长`is_drained`判定；模块应在quiesce停止周期性新工作，在stop取消自己的定时器。启动失败、运行失败及正常退出均在stop后shutdown；析构也有关闭兜底。丢弃ID不取消任务，丢弃一个service clone不关闭其他clone；回调捕获service强clone形成的引用环需cancel/shutdown解除。
 
-Master 同样使用有界派发，但回调只投递本地 action inbox；dispatch 返回、队列锁与 inbox 锁释放后，主循环才执行发信号 / fork 等生命周期动作。子进程事件核对完整 slot / generation / incarnation（及 pid）与 `TimerId`，Pending 事件核对 generation 与 `TimerId`，防止陈旧事件作用于新身份。Master 的 poll 等待为 `timers.next_timeout(20ms)`，即既有 20ms 上限与下一定时边界取较小值，并向上取整到 epoll 毫秒；有到期积压则零等待，不再逐轮全表扫描 child / restart 超时。Pending 提交前仍保留 O(1) `startup_deadline` 硬边界核对，到期 timer 积压未完成时暂缓提交，避免预算使超时建代被误提交。`drain_timeout_ms = 0` 仍表示无限排空，正常优雅退役不建立自动 TERM / KILL 倒计时。
+Master 同样使用有界派发，但回调只投递本地 action inbox；dispatch 返回、队列锁与 inbox 锁释放后，主循环才执行启动或终止 worker 等生命周期动作。子进程事件核对完整 slot / generation / incarnation（及 pid）与 `TimerId`，Pending 事件核对 generation 与 `TimerId`，防止陈旧事件作用于新身份。Master 的 poll 等待为 `timers.next_timeout(20ms)`，即既有 20ms 上限与下一定时边界取较小值，并向上取整到毫秒；有到期积压则零等待，不再逐轮全表扫描 child / restart 超时。Pending 提交前仍保留 O(1) `startup_deadline` 硬边界核对，到期 timer 积压未完成时暂缓提交，避免预算使超时建代被误提交。`drain_timeout_ms = 0` 仍表示无限排空，正常优雅退役不建立自动 TERM / KILL 倒计时。
 
 独立事件循环可以显式选择预算；worker业务只使用注册/取消等接口，不自行调用派发：
 
@@ -353,8 +378,8 @@ body = "matched a numeric item\n"
 - HTTP/2 的 `check` 为一条连接、完整接收窗口、头部块、帧和小响应留出空间，要求 `max_buffer_bytes` 至少为 `107016 + max(max_header_bytes, 16384)` 字节。默认头部上限下最低为 123,400 字节。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。HTTP/1 和 HTTP/2 的头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。HTTP/3 只检查正文读取速率。HTTP/1 请求未收完就超时或速率过低时返回 408 并关闭。HTTP/2 每个流独立计时。连接接收窗口耗尽时暂停正文最低读速率计时，窗口更新刷出或对端已使用新额度时恢复。空闲和绝对期限仍生效。上传超时可单独向该流返回 408，连接前言、帧或头部块接收超时会关闭连接。
 - 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。HTTP/3 按流检查生成的正文速率。HTTP/1 和 HTTP/2 按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。HTTP/2 还按流检查 DATA 发送进度，单流超时可重置该流。连接写入超时或速率过低时直接关闭连接。异步读取器在等待上游或磁盘数据时暂停最低写速率计时。客户端写阻塞、TLS 刷写和等待流控窗口期间已有数据可发送时仍检查写速率。详见[上游响应超时](#上游响应超时)。
-- HTTP/1 和 HTTP/2 每轮最多处理 64 个就绪连接，每条连接按 32 KiB 的 I/O 预算推进。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮 epoll 零等待，已缓冲的流水请求无需额外网络事件。
-- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 和 HTTP/3 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。SIGHUP 重载成功后新 worker 使用新路由，旧 TCP 连接按旧快照排空，旧 QUIC 连接关闭。
+- HTTP/1 和 HTTP/2 每轮最多处理 64 个就绪连接，每条连接按 32 KiB 的 I/O 预算推进。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮网络轮询零等待，已缓冲的流水请求无需额外网络事件。
+- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 和 HTTP/3 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 连接按旧快照排空，旧 QUIC 连接关闭。
 - HTTP/1 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
   token / URI / header value 字节校验另有显式架构实现：x86_64 使用 SSSE3 `_mm_shuffle_epi8` 双 nibble 查表，AArch64 使用 NEON `vqtbl1q_u8` / `vandq_u8`；运行时检测特性，短输入、尾部及不支持的 CPU 走标量，不越界读取。
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
@@ -456,7 +481,7 @@ headers = { "Cache-Control" = "public, max-age=3600" }
 - 文件处理器将**完整的规范化路径**拼接到根目录下，保留匹配前缀。`GET /images/a.png?v=1` 读取 `public/images/a.png`，`GET /images/` 读取 `public/images/index.html`。即使存在 `public/a.png`，这条路由也不会处理 `/a.png`。只有匹配到文件处理器时才查找文件，找不到时直接返回 404。
 - 只允许 `GET`（默认）和 `HEAD`，`status` 必须为 200，`body` 必须为空。可省略这三个字段。文件按打开时的长度流式发送，HEAD 保留 Content-Length 并省略正文。
 - 成功响应默认按扩展名设置 `Content-Type`，未知类型使用 `application/octet-stream`，并附上 `X-Content-Type-Options: nosniff`。路由的 `headers` 可以覆盖这两项。默认给 `X-Content-Type-Options` 预留一个位置，至多配置 58 个响应头。显式配置该头时，上限为 59 个。
-- 文件服务仅支持 Unix。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。打开后检查文件描述符，硬链接计数不为 1 的文件返回 404。
+- 文件服务支持 Unix 和 Windows。Windows 从打开的根目录句柄逐段查找，拒绝重解析点、备用数据流及短文件名别名。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。打开后检查文件描述符，硬链接计数不为 1 的文件返回 404。
 - 每个启用文件服务的 worker 都有两个文件线程，供该 worker 上的所有静态路由共享。文件线程负责查找文件、读取元数据和分块读取正文。`StaticFileHandler::respond` 对合法路径返回 `Reply::Pending`。最多同时保留 128 个文件任务或正在发送的文件流，名额耗尽时新请求返回 503。每个 GET 额外计入一个不超过 8 KiB、且至多为 `max_buffer_bytes` 一半的读取块。HEAD 不读正文。
 - 使用仅含公开文件的本地目录，禁止不可信用户写入。目录索引和编码别名可能指向同一文件，例如 `/pub:one/` 与 `/pub%3Aone/index.html`。精确路由仅约束匹配的 URI，受限资源应移出公开根目录，并在最终资源上统一授权。链接计数检查不能替代目录权限。取消请求可以释放排队的读取数据，已经进入内核的文件操作需要等待返回。慢存储可能占满文件线程或延长停机时间。
 
@@ -674,7 +699,9 @@ warn = ["file:warn.log"]
 error = ["console", "file:error.log"]
 ```
 
-每个等级是**精确路由**，不隐含继承到其他等级的输出；数组支持同时输出到多处。空数组也会静音，null、/dev/null、dev/null均表示直接丢弃（不真正打开设备文件，Windows也适用）。缺省字段保留默认值。file:PATH以追加方式打开，不截断已有文件；file只能指向普通文件，不能与PID或当前配置文件指向同一inode。
+每个等级是**精确路由**，不隐含继承到其他等级的输出；数组支持同时输出到多处。空数组也会静音，null、/dev/null、dev/null均表示直接丢弃（不真正打开设备文件，Windows也适用）。缺省字段保留默认值。file:PATH以追加方式打开，不截断已有文件；file只能指向普通文件，不能与PID或当前配置文件指向同一个文件。
+
+Windows 的 PID 和日志路径使用普通相对路径或完整绝对路径，拒绝盘符相对路径、无盘符根路径、设备命名空间、命名管道、保留设备名（如 `NUL.log`）和备用数据流。
 
 文件日志的默认目录为std::env::temp_dir()/maia（例如Linux通常为/tmp/maia，Windows通常为%TEMP%\maia）。logging.directory可显式覆盖此目录；相对directory以**启动工作目录**为基准，directory="."可保留原先按工作目录解析文件名的行为。file:后的相对路径以directory为基准，绝对路径直接使用、不受directory影响。比如file:nested/app.log默认写入系统临时目录下maia/nested/app.log，directory="logs"时则写入启动工作目录下logs/nested/app.log。master打开文件前会**自动递归创建父目录**；仅console/null或空路由不会创建日志目录。Unix上新目录使用0700再受umask约束，不改变既有目录权限；目录创建/文件打开失败会报错，不会悄悄改写到另一个目录。
 
@@ -684,7 +711,7 @@ format支持{timestamp}（UTC ISO 8601毫秒）、{unix_ms}、{level}、{pid}、
 
 Logging 是 core 内置服务，不是可选业务 crate，无需在计划、模块元数据或 Registry 中显式注册，也不依赖 HTTP/Echo。所有字段（包括timestamp、level、pid等日志元数据）都在同一个variables::Registry中登记并由同一个resolve接口求值，不再使用任意占位符或日志私有的变量定义/求值旁路；绑定值仅是运行期上下文数据。
 
-配置阶段先注册 core 内置变量，再按业务顺序调用全部 `register_variables` 注册名字/动态 getter；**冻结同一份变量快照之后**，统一验证 Logging 模板和各业务模块的 `validate_variables` 消费者。业务 provider 可以晚于 consumer 注册，不需为了日志调整装配顺序。check和SIGHUP均拒绝未知变量、重名或非法名字，但**不调用getter、不创建日志目录或文件**。check_with_variables保留这次校验得到的同一份不可变快照，master用它准备logger；worker直接继承选中代的注册表和句柄，不重新注册，不通过IPC传函数或请求数据。
+配置阶段先注册 core 内置变量，再按业务顺序调用全部 `register_variables` 注册名字/动态 getter；**冻结同一份变量快照之后**，统一验证 Logging 模板和各业务模块的 `validate_variables` 消费者。业务 provider 可以晚于 consumer 注册，不需为了日志调整装配顺序。check 和 reload 校验均拒绝未知变量、重名或非法名字，但**不调用getter、不创建日志目录或文件**。check_with_variables保留这次校验得到的同一份不可变快照，master用它准备logger；Linux worker 继承选中代的注册表和句柄。Windows worker 根据配置快照重新注册变量，复制 master 的日志句柄并核对文件身份。两者均不通过 IPC 传函数或请求数据。
 
 业务模块变量机制示意（这里只展示声明，不是HTTP协议实现；实际HTTP服务由 `maia_module_http::register` 注册，不要再同时注册下面的同名示例模块）：
 
@@ -749,13 +776,13 @@ let _ = ctx.logger.warn(self.name(), "connection limit reached");
 // 方法返回io::Result<()>，模块可自行处理输出错误，不必忽略。
 ```
 
-Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用的等级构造消息。配置和句柄由进程私有，master 在 fork 前打开文件，worker 继承对应代的句柄。master 和独立创建的 Logger 同步写入，尝试全部目标并返回首个写入错误。慢设备仍会阻塞这些同步调用。
+Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用的等级构造消息。配置和句柄由进程私有，master 在创建 worker 前打开文件，Linux worker 继承对应代的句柄，Windows worker 复制对应代的句柄。master 和独立创建的 Logger 同步写入，尝试全部目标并返回首个写入错误。慢设备仍会阻塞这些同步调用。
 
 启用输出的 worker 在 fork 后启动一个写入线程。调用线程在锁外求值变量并渲染单条记录，队列只接收已渲染的文本。每个 worker 最多排队 1024 条，写入线程按 FIFO 每次取最多 64 条，不等待凑满。连续同等级记录合并写入，每次写入不超过 4096 字节。
 
 **队列满时丢弃新记录并返回 `WouldBlock`**。入队成功不代表写入成功。`Logger::dropped_records()` 统计满队列丢弃条数，`failed_batches()` 统计至少一个目标写入失败的批次数。worker 正常退出时最多等待 1 秒排空，超时或强制退出可能丢失未写完的记录。不保证跨进程或跨文件顺序、网络文件系统上的记录原子性或 fsync 持久性。
 
-手动SIGHUP reload同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。新worker会关闭不属于自身日志快照的继承fd，避免多次换代积累无用日志句柄。check校验语法/模板及变量注册关系，不求值getter、不创建日志文件或目录，因此不保证输出路径在运行时可打开。失败换代可能留下已创建的日志目录/空文件，不会删除它们以免误删其他进程的数据。当前不自动轮转/压缩，不提供独立reopen信号。
+手动 reload 同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。Linux 新 worker 会关闭不属于自身日志快照的继承 fd，避免多次换代积累无用日志句柄。check校验语法/模板及变量注册关系，不求值getter、不创建日志文件或目录，因此不保证输出路径在运行时可打开。失败换代可能留下已创建的日志目录/空文件，不会删除它们以免误删其他进程的数据。当前不自动轮转/压缩，不提供独立reopen信号。
 
 ## 配置与换代
 
@@ -763,10 +790,10 @@ Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用�
 配置入口保存为基于启动工作目录的绝对路径，不固定启动时的软链接目标；每次 reload 重新打开该入口，因此可以原子切换配置文件或配置目录软链接。PID 文件的相对路径仍以启动工作目录解析，不改为相对配置文件目录。
 
 ```text
-SIGHUP
+Linux SIGHUP / Windows reload 事件
   -> master重新加载/校验TOML和模块配置
   -> 检查排空代数限制，准备监听资源
-  -> 为新worker创建socketpair并直接fork
+  -> 建立新 worker 的控制通道并启动进程
   -> master通过channel发送配置快照，worker不读配置文件
   -> 全部Ready，发送Activate
   -> 全部确认 Activated（新 worker 已能接收 TCP 连接）
@@ -777,33 +804,35 @@ SIGHUP
 
 同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按 worker 交接接收权。同一 worker 分到的地址一起等待所有冲突地址释放，其他 worker 可独立接收。交接时不会迁移 QUIC 连接状态。
 
-- **reload 成功仅表示 SIGHUP 已发送**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号可能合并；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
+- **reload 成功仅表示已发出重载请求**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号和 Windows 自动重置事件都可能合并重复请求；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
 - reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
 - `timer.backend` 只能在完整启动时选择；同值可正常 reload，不同值明确拒绝，需完整重启 master，不对 Master 或任何 Worker 迁移 live timers。
-- startup_timeout_ms 限制模块启动及 Ready/Activated 握手。
+- startup_timeout_ms 限制模块启动及 Ready/Activated 握手。即使 drain_timeout_ms 为 0，退役时仍在启动的补拉进程也受原启动期限约束，直到确认激活或停止接收。
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
-- 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。已确认停止接收新连接的退役 worker 关闭控制通道后，master 以 waitpid 的退出状态为准，并保留 `kill_timeout_ms` 兜底。活跃 worker 的控制通道异常关闭仍立即按故障处理。
-- 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 对最老的必要数量排空代发送 SIGKILL，**waitpid 确认退出后**才继续建立新代。强制策略可能丢连接。
+- Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。已确认停止接收新连接的退役 worker 关闭控制通道后，master 以 waitpid 的退出状态为准，并保留 `kill_timeout_ms` 兜底。活跃 worker 的控制通道异常关闭仍立即按故障处理。
+- 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 强制终止最老的必要数量排空代，**确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以发送最后的数据报，直至退出。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
 - 更改 `pid_file`、`memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需完整重启 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
-- Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
-- master 正常结束回收所有直属 worker；Linux PDEATHSIG 防止 master 意外死亡后遗留 worker。
+- Linux 上 Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
+- master 正常结束回收所有直属 worker；Linux 使用 PDEATHSIG，Windows 使用 Job Object 清理 master 异常退出时遗留的 worker。
 
 ### 进程表与补拉
 
 表项身份为 `slot + generation + incarnation + pid`。活跃代 worker 意外退出时：
 
-1. SIGCHLD/waitpid 确认退出，通知其他 worker 删除旧 incarnation 的 peer 身份元数据；控制 socket EOF 不替代 waitpid 的生命周期确认。
+1. 通过 Linux waitpid 或 Windows 进程句柄确认退出，通知其他 worker 删除旧 incarnation 的 peer 身份元数据；控制通道 EOF 不能单独作为退出依据。
 2. slot 的滑动时间窗口记录失败次数，指数退避：默认100ms起、上限5000ms、60秒窗口最多5次补拉。
-3. 新建 socketpair、fork，复用原 slot、保持原 generation，提升 incarnation。
+3. 创建控制通道并启动新 worker，复用原 slot、保持原 generation，提升 incarnation。
 4. 向其他 worker 发送不带 FD 的 AddPeer 更新身份元数据；补拉进程也完成 Ready/Activate。
 
-超过上限后 slot 停用并记日志，不无上限重试；人工 reload 可新建完整一代。max_retries=0 禁用补拉；fork/启动失败同样消耗预算；主动排空代不补拉。
+超过上限后 slot 停用并记日志，不无上限重试；人工 reload 可新建完整一代。max_retries=0 禁用补拉；启动失败同样消耗预算；主动排空代不补拉。
 
 ## IPC 与内存
 
 ### 通信 fd
+
+本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端使用相同的 v4 控制帧和 peer 数据格式。
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
@@ -830,11 +859,11 @@ peer回调在排空期间仍可执行，模块应停止发起不必要的新请�
 
 ### 私有内存池
 
-BufferPool 在 fork 后创建，不在 master 建带锁缓存。2次幂分桶，RAII 归还时清零整个桶，限制**空闲缓存字节**并周期清理过期项。默认8MiB缓存、30秒 idle；缓存不是内存预算，不限制业务分配及正在使用的缓冲。回收将内存归还分配器，但分配器可能保留页，**不保证 RSS 立即下降**。
+BufferPool 在 worker 启动后创建，不在 master 建带锁缓存。2次幂分桶，RAII 归还时清零整个桶，限制**空闲缓存字节**并周期清理过期项。默认8MiB缓存、30秒 idle；缓存不是内存预算，不限制业务分配及正在使用的缓冲。回收将内存归还分配器，但分配器可能保留页，**不保证 RSS 立即下降**。
 
 ### 跨代共享区
 
-master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。**所有 worker 继承同一块映射**，包括只有一个 worker 的部署、补拉进程、reload 创建的新代和正在排空的旧代。完整重启 master 会重建映射并清空数据。
+Linux master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。Windows master 创建命名文件映射，worker 启动时通过名称打开。**所有 worker 使用同一块映射**，包括只有一个 worker 的部署、补拉进程、reload 创建的新代和正在排空的旧代。完整重启 master 会重建映射并清空数据。
 
 模块通过 `Module::shared_regions` 声明 `RegionSpec { name, bytes }`，Registry 为名称添加 `module::` 前缀。worker 通过 `ctx.shared` 访问这些区域。名称、大小和顺序在 master 生命周期内固定，各代可按相同偏移读写数据。
 
@@ -849,13 +878,13 @@ region_bytes = 1048576
 | `shared_bytes` | 1 MiB | 映射的基础空间，至少 4096 字节，包括 Accept Mutex 和原子计数槽。 |
 | `region_bytes` | 1 MiB | 所有模块的具名区域共用的额外预算，包括区域锁及对齐开销。只在没有具名区域时才可设为 0。 |
 
-映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 的 `check`、启动和 reload 都会检查布局。任一参数变更都需完整重启 master。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
+映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 和 Windows 的 `check`、启动和 reload 都会检查布局。任一参数变更都需完整重启 master。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
 
 #### HTTP 容量规划
 
 注册 HTTP 模块时就预留准入表和上游状态池。即使最初没有 HTTP 监听，也可以在 reload 时启用。两者与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
 
-- `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表占 `48 + 72 × C` 字节，另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
+- `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表在 Linux 占 `48 + 72 × C` 字节，在 Windows 占 `56 + 72 × C` 字节（含共享 IP 哈希种子），另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
 - 启用 HTTP 监听时，`check` 要求 HTTP/1 满足 `max_connections ≤ C`，HTTP/2 满足 `max_connections + max_concurrent_streams ≤ C`，HTTP/3 满足 `max_connections + 100 ≤ C`。无监听时仍预留共享区，跳过容量检查。
 - 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，最多容纳 7168 个在途请求流。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。每条连接的请求流并发上限在 HTTP/2 中由 `max_concurrent_streams` 配置，在 HTTP/3 中固定为 100。
 - `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
@@ -867,15 +896,15 @@ region_bytes = 1048576
 
 共享区只存同步原语、原子和模块定义的业务字节。原子槽支持顺序一致的 `load`、`store` 和 `fetch_add`，至少保留计数槽 0。worker 上下文、连接、Rust 容器、指针、普通 Rust Mutex 和名称偏移元数据保留在各进程内。
 
-每业务区独立采用PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST：try_region在竞争时返回None；guard仅通过HRTB闭包with_bytes访问业务字节，借用不能逃逸闭包（不提供Deref或切片getter），避免robust持有线程死亡与泄漏guard组合产生安全Rust别名。业务schema/版本/编码由模块实现。持有者死亡后新guard的owner_died=true，模块修复或清零后必须make_consistent；不修复就释放会使该区域ENOTRECOVERABLE，核心不会擅自修复业务数据。每锁额外的共享原子终态标记保证poison后稳定报错，也规避部分glibc在重复trylock时返回Busy的缺陷。guard绑定获取线程，不能Send/Sync。pthread ownerdeath只覆盖未解锁的持锁线程实际死亡；Rust panic若先展开并正常解锁，不自动报告EOWNERDEAD，也不回滚半写数据。模块需自行用版本/提交标志保证业务一致性，锁不是事务。Accept Mutex不保护业务数据，因此owner死亡时core可直接恢复其一致性。
+Linux 上每个业务区独立采用 PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST：try_region在竞争时返回None；guard仅通过HRTB闭包with_bytes访问业务字节，借用不能逃逸闭包（不提供Deref或切片getter），避免robust持有线程死亡与泄漏guard组合产生安全Rust别名。业务schema/版本/编码由模块实现。持有者死亡后新guard的owner_died=true，模块修复或清零后必须make_consistent；不修复就释放会使该区域ENOTRECOVERABLE，核心不会擅自修复业务数据。每锁额外的共享原子终态标记保证poison后稳定报错，也规避部分glibc在重复trylock时返回Busy的缺陷。guard绑定获取线程，不能Send/Sync。pthread ownerdeath只覆盖未解锁的持锁线程实际死亡；Rust panic若先展开并正常解锁，不自动报告EOWNERDEAD，也不回滚半写数据。模块需自行用版本/提交标志保证业务一致性，锁不是事务。Accept Mutex不保护业务数据，因此owner死亡时core可直接恢复其一致性。
 
 master 自己不获取这些锁。持有 guard 的进程不得 fork，也不能把 master 中的锁或 guard 带进子进程。**其他 worker 持锁时 master 照常可以 fork**，新 worker 继承其他 worker 正在使用的同一块映射。
 
-**当前不是通用消息队列或跨进程堆。** 多槽消息布局、通知、容量/满队列策略和崩溃一致性需要你按业务确定，模块可在这层基础上扩展。原子槽安全不代表多字段更新是事务；进程可能在两次 store 间崩溃。仅支持有64位原子的Linux目标。完整重启master会重建共享区，不持久化数据。
+**当前不是通用消息队列或跨进程堆。** 多槽消息布局、通知、容量/满队列策略和崩溃一致性需要你按业务确定，模块可在这层基础上扩展。原子槽安全不代表多字段更新是事务；进程可能在两次 store 间崩溃。共享区要求 Linux 或 Windows 目标支持 64 位原子操作。完整重启master会重建共享区，不持久化数据。
 
 ## 验证
 
-根 Cargo 清单只面向 core；`cargo test` 不会自动测试独立业务 crate 或构建应用。默认还包含自带 Probe 的独立 `peer_runtime` 和 `timer_runtime`（Linux 真进程测试，非 Linux 明确跳过）；需要装配产物的回归受 `runtime-tests` 测试 feature 控制，此 feature 不是业务模块选择开关。
+根 Cargo 清单只面向 core；`cargo test` 不会自动测试独立业务 crate 或构建应用。默认还包含自带 Probe 的独立 `peer_runtime` 和 `timer_runtime`（Linux 和 Windows 均运行真实进程）；需要装配产物的回归受 `runtime-tests` 测试 feature 控制，此 feature 不是业务模块选择开关。
 
 ```sh
 # core 单元/文档与默认测试目标
@@ -903,7 +932,15 @@ cargo test --features runtime-tests --test https_runtime http3_verified_reload -
 cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture
 ```
 
-Windows 可对 Windows 装配产物执行便携 CLI 回归（PowerShell 设置 `$env:AEG_MAIA_TEST_BIN` 为 `.exe` 的绝对路径），但 Linux 专有测试被跳过，不能据此声称 fork/IPC/换代已验证。交叉编译也不等于在目标平台执行；实际运行需 Linux/WSL/容器中的兼容程序及其绝对路径。
+在 Windows 上完成上面的默认 Release 装配后，可以直接验证进程换代、IPC、崩溃恢复、共享限额、代理、静态文件、TLS、HTTP/2 和 UDP 交接。最后一条额外测试需要 PowerShell 7.4 以上以及支持 MsQuic 的 .NET 环境，会强制使用 HTTP/3。
+
+```powershell
+$env:AEG_MAIA_TEST_BIN = (Resolve-Path "target/assembled/default/target/release/aeg-maia.exe").Path
+cargo test --locked --features runtime-tests --all-targets
+cargo test --locked --features runtime-tests --test windows_runtime -- --ignored --exact tls::verified_http3_get_over_msquic_before_and_after_reload
+```
+
+各平台的专有回归需要在对应系统执行。交叉编译只检查构建。
 
 `--locked` / `--offline` 的可复现构建、各 crate 格式与 Clippy 检查说明见[开发指引](<docs/module-assembly.md#验证与交付>)。本节是验证步骤，不表示本轮已经全部执行或通过。
 
@@ -922,4 +959,4 @@ Windows 可对 Windows 装配产物执行便携 CLI 回归（PowerShell 设置 `
 
 ## 尚未扩展
 
-Windows原生进程监督/IPC后端、动态库模块、通用可靠共享内存消息队列、模块依赖排序、CPU亲和性/降权/资源硬限制、监控导出和日志轮转。上述内容没有擅自加入首版。
+动态库模块、通用可靠共享内存消息队列、模块依赖排序、CPU亲和性/降权/资源硬限制、监控导出和日志轮转。上述内容没有擅自加入首版。

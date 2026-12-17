@@ -1,7 +1,7 @@
 use super::{
     PidFile, Result,
     protocol::{FailureFrame, InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
-    require_single_thread, worker,
+    worker,
 };
 use crate::{
     config::{Config, DrainingOverflow},
@@ -10,25 +10,37 @@ use crate::{
     memory::SharedMemory,
     module::{PeerInfo, Registry},
     net::ListenerBinding,
-    peer::linux::PeerNamespace,
-    platform::{Channel, Poller, Signals, reset_worker_signals},
     timer::{DispatchBudget, TimerId, TimerService},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{SocketAddr, TcpListener, UdpSocket},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::fs::MetadataExt,
-    },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+#[cfg(target_os = "linux")]
+use {
+    super::require_single_thread,
+    crate::{
+        peer::linux::PeerNamespace,
+        platform::{Channel, Poller, Signals, reset_worker_signals},
+    },
+    std::os::{
+        fd::{AsRawFd, RawFd},
+        unix::fs::MetadataExt,
+    },
+};
+#[cfg(windows)]
+use {
+    super::{Poller, validate_logs},
+    crate::platform::windows::{Channel, Job, Namespace as PeerNamespace},
 };
 
 // A forked child exits with _exit and never drops the inherited Master stack.
 // Close each unselected descriptor exactly once, but preserve the selected
 // logger even when its cloned handles also appear in the supervisor's fields.
+#[cfg(target_os = "linux")]
 fn child_close_fds(selected_log_fds: &[RawFd], mut supervisor_fds: Vec<RawFd>) -> Vec<RawFd> {
     supervisor_fds.retain(|fd| !selected_log_fds.contains(fd));
     supervisor_fds.sort_unstable();
@@ -36,15 +48,18 @@ fn child_close_fds(selected_log_fds: &[RawFd], mut supervisor_fds: Vec<RawFd>) -
     supervisor_fds
 }
 
-// Child only. Keep its control endpoint alive until _exit: an early EOF or a
-// Failed frame allows the supervisor to kill us while logs are still pending.
-fn run_worker(
+// Child only. Keep the control endpoint alive until pending diagnostics
+// are flushed. A Failed frame or EOF permits the master to kill us.
+pub(super) fn run_worker(
     channel: &Channel,
     logger: Logger,
     run: impl FnOnce(Logger) -> Result<worker::Exit>,
 ) -> i32 {
-    // Start the writer after fork with the same signal mask as the event loop.
-    let (logger, writer) = match reset_worker_signals().and_then(|()| logger.with_worker_writer()) {
+    #[cfg(target_os = "linux")]
+    let writer = reset_worker_signals().and_then(|()| logger.with_worker_writer());
+    #[cfg(windows)]
+    let writer = logger.with_worker_writer();
+    let (logger, writer) = match writer {
         Ok(worker) => worker,
         Err(error) => {
             // The writer is unavailable. Only the nonblocking control
@@ -89,6 +104,7 @@ fn run_worker(
 
 // Compare opened files, not names: hard links and symlinks must not turn the
 // PID file or current configuration into log text. Opening never writes or truncates.
+#[cfg(target_os = "linux")]
 fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path) -> Result<()> {
     let pid_metadata = pid_file.file.metadata()?;
     let config_metadata = std::fs::metadata(config_path)?;
@@ -210,6 +226,33 @@ struct Child {
     awaiting_exit: bool,
 }
 impl Child {
+    fn kill(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            libc::kill(self.info.pid, libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            // TerminateProcess closes the pipe before try_wait necessarily
+            // observes the exit. This is an intentional stop, not a channel fault.
+            self.awaiting_exit = true;
+            self.channel.kill();
+        }
+    }
+
+    fn exit_status(&mut self) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let mut status = 0;
+            let rc = unsafe { libc::waitpid(self.info.pid, &mut status, libc::WNOHANG) };
+            (rc > 0
+                || (rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)))
+            .then_some(status)
+        }
+        #[cfg(windows)]
+        self.channel.exit_status()
+    }
+
     fn accepts_control(&self) -> bool {
         !self.channel_failed && !self.awaiting_exit
     }
@@ -280,7 +323,10 @@ impl Child {
     fn detach_control(&mut self, poller: &Poller) {
         self.outbox.clear();
         self.outbox_bytes = 0;
+        #[cfg(target_os = "linux")]
         let _ = poller.delete(self.channel.as_raw_fd());
+        #[cfg(windows)]
+        let _ = poller;
     }
 
     fn fail_channel(&mut self, poller: &Poller, logger: &Logger, reason: impl std::fmt::Display) {
@@ -296,9 +342,7 @@ impl Child {
         );
         // Keep tracking this child until waitpid: reaping still broadcasts its
         // identity removal and applies the normal active-generation restart policy.
-        unsafe {
-            libc::kill(self.info.pid, libc::SIGKILL);
-        }
+        self.kill();
     }
 }
 struct Pending {
@@ -325,10 +369,12 @@ struct Master {
     config: Arc<Config>,
     logger: Logger,
     // PidFile is explicitly last: no new master until all workers are reaped.
+    #[cfg(target_os = "linux")]
     signals: Signals,
+    #[cfg(windows)]
+    job: Job,
     poller: Poller,
-    // Allocated once before the first fork. Pending, active, draining and
-    // replacement workers all inherit this exact mapping.
+    // Every generation and replacement worker uses this same mapping.
     shared: Arc<SharedMemory>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
     udp_listeners: BTreeMap<SocketAddr, UdpSocket>,
@@ -354,6 +400,7 @@ struct Master {
 }
 
 pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
+    #[cfg(target_os = "linux")]
     require_single_thread()?;
     // Freeze the entry's CWD, not its symlink target: every reload follows the
     // current entry. PID/log relative paths retain their existing CWD semantics.
@@ -363,24 +410,48 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
     // master (and its workers, signalfd and PID lock) has been dropped on all exits.
+    #[cfg(target_os = "linux")]
     let _signal_mask = super::SignalMask::save()?;
+    #[cfg(target_os = "linux")]
     let signals = Signals::new()?;
     let pid_file = PidFile::acquire(&config.process.pid_file, &path)?;
-    // Prepare once in the master; workers inherit the selected sinks and variable getters.
+    #[cfg(windows)]
+    let poller = Poller::new(&pid_file)?;
+    // Linux workers inherit these sinks. Windows workers reopen and verify them.
     let logger =
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
+    #[cfg(target_os = "linux")]
     validate_log_fds(logger.file_fds(), &pid_file, &path)?;
+    #[cfg(windows)]
+    {
+        validate_logs(&logger, &pid_file, &path)?;
+        // Do not overwrite an existing log that aliases the PID path.
+        pid_file.publish()?;
+    }
+    #[cfg(target_os = "linux")]
     let poller = Poller::new()?;
+    #[cfg(target_os = "linux")]
     poller.add(signals.as_raw_fd(), 0)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
+    let peer_namespace = PeerNamespace::new()?;
+    #[cfg(target_os = "linux")]
     let shared = Arc::new(SharedMemory::create_with_regions(bytes, &regions)?);
+    #[cfg(windows)]
+    let shared = Arc::new(SharedMemory::create_named(
+        &peer_namespace.0,
+        bytes,
+        &regions,
+    )?);
     let mut master = Master {
-        peer_namespace: PeerNamespace::new()?,
+        peer_namespace,
         path,
         registry,
         config: config.clone(),
         logger: logger.clone(),
+        #[cfg(target_os = "linux")]
         signals,
+        #[cfg(windows)]
+        job: Job::new()?,
         poller,
         shared,
         listeners: BTreeMap::new(),
@@ -443,7 +514,7 @@ impl Master {
         })
         .encode()?
         .len()
-            > crate::platform::MAX_PACKET
+            > crate::ipc::MAX_FRAME_SIZE
         {
             return Err("configuration snapshot is too large for a binary control frame".into());
         }
@@ -457,7 +528,10 @@ impl Master {
                     socket2::Type::STREAM,
                     Some(socket2::Protocol::TCP),
                 )?;
+                #[cfg(target_os = "linux")]
                 socket.set_reuse_address(true)?;
+                #[cfg(windows)]
+                crate::platform::windows::exclusive(&socket)?;
                 if socket_address.is_ipv6() {
                     socket.set_only_v6(true)?;
                 }
@@ -483,29 +557,32 @@ impl Master {
         // duplicates and the one temporary direct-message inbox for the new child.
         // Peer snapshots contain metadata only, never other workers' descriptors.
         // Fail before creating a partial generation under low nofile.
-        let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let open = std::fs::read_dir("/proc/self/fd")?.count();
-        let needed = open
-            .saturating_add(config.process.workers.saturating_mul(2))
-            .saturating_add(bindings.tcp.len())
-            .saturating_add(
-                bindings
-                    .udp
-                    .values()
-                    .map(Vec::len)
-                    .max()
-                    .unwrap_or_default(),
-            )
-            .saturating_add(8);
-        if needed as u64 > limit.rlim_cur {
-            return Err(format!(
-                "RLIMIT_NOFILE too low: need approximately {needed}, soft limit {}",
-                limit.rlim_cur
-            )
-            .into());
+        #[cfg(target_os = "linux")]
+        {
+            let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let open = std::fs::read_dir("/proc/self/fd")?.count();
+            let needed = open
+                .saturating_add(config.process.workers.saturating_mul(2))
+                .saturating_add(bindings.tcp.len())
+                .saturating_add(
+                    bindings
+                        .udp
+                        .values()
+                        .map(Vec::len)
+                        .max()
+                        .unwrap_or_default(),
+                )
+                .saturating_add(8);
+            if needed as u64 > limit.rlim_cur {
+                return Err(format!(
+                    "RLIMIT_NOFILE too low: need approximately {needed}, soft limit {}",
+                    limit.rlim_cur
+                )
+                .into());
+            }
         }
         self.listeners.extend(added);
         self.udp_listeners.extend(added_udp);
@@ -530,11 +607,18 @@ impl Master {
         });
         for slot in slots {
             self.failures.remove(&slot);
+            // Creating a Windows process can take a substantial fraction of
+            // the aggregate deadline. Stop launching a doomed generation.
+            #[cfg(windows)]
+            if Instant::now() >= startup_deadline {
+                self.abort_pending("startup timeout");
+                return Ok(());
+            }
             let logger = self.pending.as_ref().unwrap().logger.clone();
             if let Err(error) =
                 self.spawn(slot, generation, config.clone(), bindings.clone(), logger)
             {
-                self.abort_pending(&format!("fork failed: {error}"));
+                self.abort_pending(&format!("worker spawn failed: {error}"));
                 return Err(error);
             }
         }
@@ -550,6 +634,7 @@ impl Master {
     }
 
     // Child only. The inherited table is a point-in-time fork snapshot.
+    #[cfg(target_os = "linux")]
     fn take_worker_peers(&mut self) -> worker::PeerTable {
         let live = self
             .children
@@ -559,18 +644,17 @@ impl Master {
         worker::PeerTable::new(live, std::mem::take(&mut self.reaped))
     }
 
-    fn spawn(
+    #[cfg(target_os = "linux")]
+    fn fork_worker(
         &mut self,
         slot: usize,
         generation: u64,
-        config: Arc<Config>,
-        bindings: Arc<Bindings>,
+        incarnation: u64,
+        bindings: &Bindings,
         logger: Logger,
-    ) -> Result<()> {
+    ) -> Result<(i32, Channel)> {
         require_single_thread()?;
         let (parent, child) = Channel::pair()?;
-        let incarnation = self.next_incarnation;
-        self.next_incarnation += 1;
         // A distinct mailbox, not a duplicate of any supervisor control endpoint.
         // The parent closes its copy immediately after fork; payloads bypass master.
         let peer_inbox = self.peer_namespace.bind(slot, incarnation)?;
@@ -653,6 +737,49 @@ impl Master {
         drop(child);
         drop(peer_inbox);
         drop(inherited_listeners);
+        Ok((pid, parent))
+    }
+
+    fn spawn(
+        &mut self,
+        slot: usize,
+        generation: u64,
+        config: Arc<Config>,
+        bindings: Arc<Bindings>,
+        logger: Logger,
+    ) -> Result<()> {
+        let incarnation = self.next_incarnation;
+        self.next_incarnation += 1;
+        #[cfg(target_os = "linux")]
+        let (pid, parent) = self.fork_worker(slot, generation, incarnation, &bindings, logger)?;
+        #[cfg(windows)]
+        let (pid, parent) = {
+            let tcp = bindings
+                .tcp
+                .iter()
+                .map(|b| (b, &self.listeners[&b.address]));
+            let udp = bindings
+                .udp
+                .get(&slot)
+                .into_iter()
+                .flatten()
+                .map(|b| (b, &self.udp_listeners[&b.address]));
+            let live = self
+                .children
+                .values()
+                .filter(|c| c.ready && c.accepts_control())
+                .map(|c| c.info.clone());
+            super::spawn_worker(
+                &self.job,
+                &self.peer_namespace,
+                incarnation,
+                tcp,
+                udp,
+                live,
+                &self.reaped,
+                &logger,
+            )?
+        };
         let info = PeerInfo {
             slot,
             pid,
@@ -692,6 +819,7 @@ impl Master {
             },
         );
         // The table owns the child immediately, even if epoll registration later fails.
+        #[cfg(target_os = "linux")]
         self.poller
             .add(self.children[&slot].channel.as_raw_fd(), slot as u64 + 1)?;
         self.queue(
@@ -705,20 +833,27 @@ impl Master {
                 },
             }),
         );
-        let recipients: Vec<_> = self
-            .children
-            .keys()
-            .copied()
-            .filter(|s| *s != slot)
-            .collect();
-        for recipient in recipients {
-            self.queue(recipient, Wire::AddPeer(info.clone()));
-        }
+        // Linux binds the mailbox before fork. Windows workers create theirs
+        // during startup, so publish those identities only on Ready.
+        #[cfg(target_os = "linux")]
+        self.announce(&info);
         self.logger.report(Level::Info, "master", format_args!(
             "master: spawned generation={generation} slot={slot} pid={pid} incarnation={incarnation}"
         ));
         self.flush();
         Ok(())
+    }
+
+    fn announce(&mut self, info: &PeerInfo) {
+        let recipients: Vec<_> = self
+            .children
+            .keys()
+            .copied()
+            .filter(|s| *s != info.slot)
+            .collect();
+        for recipient in recipients {
+            self.queue(recipient, Wire::AddPeer(info.clone()));
+        }
     }
 
     fn queue(&mut self, slot: usize, message: Wire) {
@@ -747,6 +882,10 @@ impl Master {
             match packet {
                 Ok(Some(packet)) => match packet.message {
                     Wire::Ready => {
+                        #[cfg(windows)]
+                        if !self.children[&slot].ready {
+                            self.announce(&self.children[&slot].info.clone());
+                        }
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.ready = true;
                             if Some(c.info.generation) == self.active && c.retiring.is_none() {
@@ -768,6 +907,7 @@ impl Master {
                         if let Some(c) = self.children.get_mut(&slot) {
                             if c.retiring.is_some() {
                                 c.quiesced = true;
+                                cancel_timer(&self.timers, &mut c.startup_timer);
                                 self.udp_changed |= c.udp_granted;
                                 self.logger.report(
                                     Level::Info,
@@ -788,9 +928,7 @@ impl Master {
                         );
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.cancel_timers(&self.timers);
-                            unsafe {
-                                libc::kill(c.info.pid, libc::SIGKILL);
-                            }
+                            c.kill();
                         }
                     }
                     _ => self.logger.report(
@@ -865,7 +1003,10 @@ impl Master {
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&candidate.logging, variables)?;
+            #[cfg(target_os = "linux")]
             validate_log_fds(logger.file_fds(), &self.pid_file, &self.path)?;
+            #[cfg(windows)]
+            validate_logs(&logger, &self.pid_file, &self.path)?;
             if self.draining.len() >= candidate.process.max_draining_generations {
                 match candidate.process.draining_overflow {
                     DrainingOverflow::Reject => {
@@ -883,9 +1024,7 @@ impl Master {
                             .filter(|c| oldest.contains(&c.info.generation))
                         {
                             c.cancel_timers(&self.timers);
-                            unsafe {
-                                libc::kill(c.info.pid, libc::SIGKILL);
-                            }
+                            c.kill();
                         }
                         self.reap();
                         if self.draining.len() >= candidate.process.max_draining_generations {
@@ -923,6 +1062,12 @@ impl Master {
             .collect();
         if members.len() != pending.config.process.workers {
             self.abort_pending("worker exited during startup");
+            return;
+        }
+        // Activated can be followed by a broken channel before the OS
+        // reports process exit. Never retire the healthy generation in that gap.
+        if members.iter().any(|s| !self.children[s].accepts_control()) {
+            self.abort_pending("worker lost control channel during startup");
             return;
         }
         if !pending.activating && members.iter().all(|s| self.children[s].ready) {
@@ -1019,7 +1164,12 @@ impl Master {
                 return;
             }
             c.retiring = Some(now);
-            c.cancel_timers(&self.timers);
+            // A replacement still blocked in start cannot process Quit. Its
+            // startup deadline must survive even an unlimited graceful drain.
+            // Activated or Quiesced proves it has reached the control loop.
+            if c.activated {
+                cancel_timer(&self.timers, &mut c.startup_timer);
+            }
             // Zero explicitly means unlimited graceful drain, never an
             // immediate TERM and never an automatic KILL.
             if c.config.process.drain_timeout_ms > 0 {
@@ -1056,9 +1206,7 @@ impl Master {
             {
                 c.cancel_timers(&self.timers);
                 c.retiring = Some(Instant::now());
-                unsafe {
-                    libc::kill(c.info.pid, libc::SIGKILL);
-                }
+                c.kill();
             }
         }
     }
@@ -1067,20 +1215,17 @@ impl Master {
         // Only wait for our tracked children; do not consume unrelated library users' children.
         let slots: Vec<_> = self.children.keys().copied().collect();
         for slot in slots {
-            let mut status = 0;
-            let pid = self.children[&slot].info.pid;
-            let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-            if rc == 0
-                || (rc < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ECHILD))
-            {
+            let Some(status) = self.children.get_mut(&slot).unwrap().exit_status() else {
                 continue;
-            }
+            };
             let mut child = self.children.remove(&slot).unwrap();
+            let pid = child.info.pid;
             // A replacement can be the only survivor; it cannot rely on
             // seeing the RemovePeer frame sent to already-running workers.
             self.reaped.insert(slot, child.info.incarnation);
             self.udp_changed |= child.udp_granted && !child.quiesced;
             child.cancel_timers(&self.timers);
+            #[cfg(target_os = "linux")]
             let _ = self.poller.delete(child.channel.as_raw_fd());
             self.logger.report(
                 if child.awaiting_exit && status != 0 {
@@ -1173,6 +1318,9 @@ impl Master {
             return;
         };
         c.cancel_timers(&self.timers);
+        #[cfg(windows)]
+        c.kill();
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::kill(c.info.pid, libc::SIGTERM);
         }
@@ -1204,16 +1352,13 @@ impl Master {
                 if let Some(c) = self.children.get_mut(&info.slot) {
                     if c.info == info
                         && c.startup_timer == Some(timer)
-                        && Some(info.generation) == self.active
-                        && !self.stopping
+                        && (Some(info.generation) == self.active || c.retiring.is_some())
                         && !c.activated
-                        && c.retiring.is_none()
+                        && !c.quiesced
                         && !c.channel_failed
                     {
                         c.cancel_timers(&self.timers);
-                        unsafe {
-                            libc::kill(c.info.pid, libc::SIGKILL);
-                        }
+                        c.kill();
                     }
                 }
             }
@@ -1246,9 +1391,7 @@ impl Master {
                             );
                             return;
                         }
-                        unsafe {
-                            libc::kill(c.info.pid, libc::SIGKILL);
-                        }
+                        c.kill();
                     }
                 }
             }
@@ -1284,9 +1427,7 @@ impl Master {
                     );
                     if let Some(c) = self.children.get_mut(&info.slot) {
                         c.cancel_timers(&self.timers);
-                        unsafe {
-                            libc::kill(c.info.pid, libc::SIGKILL);
-                        }
+                        c.kill();
                     } else {
                         self.schedule_restart(info, restart.config, restart.bindings);
                     }
@@ -1383,24 +1524,40 @@ impl Master {
             // maintenance or callbacks left over by the default dual budget.
             let timeout = self.timers.next_timeout(Duration::from_millis(20));
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(20) as i32;
-            let events = match self.poller.wait(timeout_ms) {
-                Ok(v) => v,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            };
-            for token in events {
-                if token == 0 {
-                    for signal in self.signals.drain()? {
-                        match signal {
-                            libc::SIGHUP => self.reload(),
-                            libc::SIGQUIT => self.stop(false),
-                            libc::SIGTERM | libc::SIGINT => self.stop(true),
-                            libc::SIGCHLD => {}
-                            _ => {}
+            #[cfg(target_os = "linux")]
+            {
+                let events = match self.poller.wait(timeout_ms) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                for token in events {
+                    if token == 0 {
+                        for signal in self.signals.drain()? {
+                            match signal {
+                                libc::SIGHUP => self.reload(),
+                                libc::SIGQUIT => self.stop(false),
+                                libc::SIGTERM | libc::SIGINT => self.stop(true),
+                                libc::SIGCHLD => {}
+                                _ => {}
+                            }
                         }
+                    } else {
+                        self.receive((token - 1) as usize);
                     }
-                } else {
-                    self.receive((token - 1) as usize);
+                }
+            }
+            #[cfg(windows)]
+            {
+                // Control pipes are nonblocking. Check all children at least once
+                // per supervision turn, independent of Win32's 64-handle wait limit.
+                match self.poller.wait(timeout_ms as u32)? {
+                    Some(super::Control::Reload) => self.reload(),
+                    Some(super::Control::Stop) => self.stop(false),
+                    None => {}
+                }
+                for slot in self.children.keys().copied().collect::<Vec<_>>() {
+                    self.receive(slot);
                 }
             }
             self.reap();
@@ -1428,11 +1585,14 @@ impl Drop for Master {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
-        for child in self.children.values() {
-            unsafe {
-                libc::kill(child.info.pid, libc::SIGKILL);
-            }
+        for child in self.children.values_mut() {
+            child.kill();
         }
+        #[cfg(windows)]
+        for child in self.children.values_mut() {
+            child.channel.wait();
+        }
+        #[cfg(target_os = "linux")]
         for child in self.children.values() {
             loop {
                 let rc = unsafe { libc::waitpid(child.info.pid, std::ptr::null_mut(), 0) };
@@ -1446,7 +1606,7 @@ impl Drop for Master {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -2526,6 +2686,35 @@ mod tests {
                 assert!(master.children[&1].retiring.is_none());
             });
         }
+    }
+
+    #[test]
+    fn supervisor_cannot_promote_activated_worker_with_failed_channel() {
+        if isolated_test("supervisor_cannot_promote_activated_worker_with_failed_channel") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let _peer = insert_test_child(master, 0);
+            let child = master.children.get_mut(&0).unwrap();
+            child.info.generation = 2;
+            assert!(child.activated);
+            child.fail_channel(&master.poller, &master.logger, "broken pipe");
+            master.pending = Some(Pending {
+                generation: 2,
+                logger: master.logger.clone(),
+                config: master.config.clone(),
+                startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
+                startup_deadline: Instant::now() + Duration::from_secs(10),
+                bindings: master.bindings.clone(),
+                activating: true,
+            });
+            master.progress_pending();
+            assert_eq!(master.active, Some(1));
+            assert!(master.pending.is_none());
+            wait_child_exit(master, 0);
+            master.reap();
+            assert!(master.restarts.is_empty());
+        });
     }
 
     #[test]

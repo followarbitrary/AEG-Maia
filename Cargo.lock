@@ -14,6 +14,7 @@ dependencies = [
  "socket2",
  "time",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

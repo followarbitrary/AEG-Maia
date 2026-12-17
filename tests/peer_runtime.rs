@@ -1,17 +1,21 @@
 //! Standalone executable: never fork a master from libtest's worker threads.
 //! Run with `cargo test --test peer_runtime`; only the parent opens test TCP sockets.
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[path = "common/windows.rs"]
+mod windows;
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
-    println!("peer_runtime: Linux-only real-process tests skipped");
+    println!("peer_runtime: real-process tests require Linux or Windows");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() {
-    linux::main();
+    runtime::main();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", windows))]
+mod runtime {
     use aeg_maia::config::Config;
     use aeg_maia::module::{Module, PeerInfo, Registry, WorkerContext};
     use aeg_maia::net::{AcceptedConnection, ListenerSpec};
@@ -21,6 +25,7 @@ mod linux {
     use std::fs::{self, OpenOptions};
     use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
+    #[cfg(target_os = "linux")]
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -50,6 +55,7 @@ mod linux {
         // Adopt descendants when the dedicated master group is killed, including
         // under a container PID 1 that does not reap orphaned workers.
         // SAFETY: affects only this executable's orphan-reaping policy.
+        #[cfg(target_os = "linux")]
         assert_eq!(
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
             0
@@ -375,6 +381,7 @@ mod linux {
 
     struct ManagedChild {
         child: Child,
+        #[cfg(target_os = "linux")]
         group: i32,
         log: PathBuf,
     }
@@ -386,17 +393,19 @@ mod linux {
                 .append(true)
                 .open(&log)
                 .unwrap();
-            let child = Command::new(std::env::current_exe().unwrap())
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
                 .arg("--peer-child")
                 .arg(directory.join("maia.toml"))
                 .current_dir(directory)
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(output.try_clone().unwrap()))
-                .stderr(Stdio::from(output))
-                .process_group(0)
-                .spawn()
-                .unwrap();
+                .stderr(Stdio::from(output));
+            #[cfg(target_os = "linux")]
+            command.process_group(0);
+            let child = command.spawn().unwrap();
             Self {
+                #[cfg(target_os = "linux")]
                 group: child.id() as i32,
                 child,
                 log,
@@ -413,6 +422,7 @@ mod linux {
             );
         }
     }
+    #[cfg(target_os = "linux")]
     impl Drop for ManagedChild {
         fn drop(&mut self) {
             // SAFETY: the negative PID is only this child's dedicated process group.
@@ -440,6 +450,17 @@ mod linux {
         }
     }
 
+    #[cfg(windows)]
+    impl Drop for ManagedChild {
+        fn drop(&mut self) {
+            crate::windows::cleanup(&mut self.child);
+            if thread::panicking() {
+                eprintln!("peer runtime child log:\n{}", self.logs());
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn signal(pid: i32, signal: i32) {
         // SAFETY: all PIDs come from the managed child or authenticated worker identity.
         assert_eq!(
@@ -450,7 +471,9 @@ mod linux {
         );
     }
 
+    #[cfg(target_os = "linux")]
     struct StoppedMaster(i32);
+    #[cfg(target_os = "linux")]
     impl StoppedMaster {
         fn new(pid: i32) -> Self {
             let guard = Self(pid); // Arm cleanup before stopping or waiting.
@@ -464,6 +487,7 @@ mod linux {
             assert!(is_stopped(self.0), "master resumed unexpectedly");
         }
     }
+    #[cfg(target_os = "linux")]
     impl Drop for StoppedMaster {
         fn drop(&mut self) {
             // SAFETY: this is the managed master, never the test parent.
@@ -472,6 +496,7 @@ mod linux {
             }
         }
     }
+    #[cfg(target_os = "linux")]
     fn is_stopped(pid: i32) -> bool {
         fs::read_to_string(format!("/proc/{pid}/status"))
             .unwrap_or_default()
@@ -534,8 +559,13 @@ mod linux {
             runtime.wait_active(1);
             runtime
         }
+        #[cfg(target_os = "linux")]
         fn pid(&self) -> i32 {
             self.master.group
+        }
+        #[cfg(windows)]
+        fn control(&self, action: aeg_maia::process::Control) {
+            crate::windows::command(&self._directory.0, action, &self.master.child);
         }
         fn wait_active(&mut self, generation: u64) {
             // Promotion is logged only after EVERY candidate's Wire::Activated ack.
@@ -700,21 +730,26 @@ mod linux {
         b.wait_exact_peer(&a_peer);
         a.round_trip(&b_peer, 257);
         {
+            #[cfg(target_os = "linux")]
             let stopped = StoppedMaster::new(runtime.pid());
-            // All nonces are created AFTER /proc confirms only the master stopped.
+            // On Linux, all nonces are created after /proc confirms the master stopped.
             // A reads the TCP command, B's callback answers, A's callback reports it.
             a.round_trip(&b_peer, MAX_PAYLOAD);
             b.round_trip(&a_peer, 1024);
             a.expect_send_error(&b_peer, MAX_PAYLOAD + 1, "InvalidInput");
+            #[cfg(target_os = "linux")]
             stopped.assert_stopped();
         }
         println!(
-            "peer_runtime: A({}) -> B({}) -> A payloads (16KiB included) with master SIGSTOP; 16KiB+1 rejected",
+            "peer_runtime: A({}) -> B({}) -> A payloads (16KiB included); 16KiB+1 rejected",
             a_id.pid, b_id.pid
         );
 
         // The old identity is retained in the parent, not rediscovered by slot.
+        #[cfg(target_os = "linux")]
         signal(b_id.pid, libc::SIGKILL);
+        #[cfg(windows)]
+        crate::windows::crash_worker(b_id.pid);
         drop(b);
         let replacement = poll("same-slot replacement identity", || {
             runtime.master.assert_running();
@@ -732,10 +767,12 @@ mod linux {
         a.wait_exact_peer(&replacement);
         assert!(!a.peers().contains(&b_peer));
         {
+            #[cfg(target_os = "linux")]
             let stopped = StoppedMaster::new(runtime.pid());
             a.expect_send_error(&b_peer, 128, "NotFound");
             a.round_trip(&replacement, 333);
             b_new.round_trip(&a_peer, 444);
+            #[cfg(target_os = "linux")]
             stopped.assert_stopped();
         }
         println!(
@@ -745,7 +782,10 @@ mod linux {
 
         // Both old workers retain live clients; they must remain draining while
         // a second generation activates and receives a complete peer directory.
+        #[cfg(target_os = "linux")]
         signal(runtime.pid(), libc::SIGHUP);
+        #[cfg(windows)]
+        runtime.control(aeg_maia::process::Control::Reload);
         runtime.wait_active(2);
         let mut c = runtime.connect_worker(2, None);
         let c_id = c.id();
@@ -767,15 +807,26 @@ mod linux {
         });
         assert!(c.id().accepting && d.id().accepting);
         {
+            #[cfg(target_os = "linux")]
             let stopped = StoppedMaster::new(runtime.pid());
             a.round_trip(&c_peer, MAX_PAYLOAD); // draining A callback/tick still runs
             c.round_trip(&a_peer, 777); // new -> draining old -> new
             b_new.round_trip(&d_peer, 888);
             d.round_trip(&replacement, 999);
+            #[cfg(target_os = "linux")]
             stopped.assert_stopped();
         }
         println!(
-            "peer_runtime: held draining generation 1 <-> active generation 2, fresh nonce/PID payloads in both directions with master SIGSTOP"
+            "peer_runtime: held draining generation 1 <-> active generation 2, fresh nonce/PID payloads in both directions"
         );
+        #[cfg(windows)]
+        {
+            drop((a, b_new, c, d));
+            runtime.control(aeg_maia::process::Control::Stop);
+            let status = poll("supervisor graceful stop", || {
+                runtime.master.child.try_wait().unwrap()
+            });
+            assert!(status.success(), "{}", runtime.master.logs());
+        }
     }
 }

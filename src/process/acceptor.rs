@@ -1,6 +1,8 @@
 //! Worker-private listener reactor. Only the master creates/binds listening sockets.
 //! The worker accepts kernel-created connections and dispatches them to module callbacks.
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+use {crate::platform::Poller, std::os::fd::AsRawFd};
+#[cfg(all(test, target_os = "linux"))]
 #[path = "acceptor_tests.rs"]
 mod tests;
 use super::Result;
@@ -9,15 +11,25 @@ use crate::{
     memory::SharedMemory,
     module::{Registry, WorkerContext},
     net::{AcceptedConnection, ListenerBinding},
-    platform::Poller,
 };
 use std::{
     io,
     net::TcpListener,
-    os::fd::AsRawFd,
     time::{Duration, Instant},
 };
 
+fn resource_pressure(error: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    return matches!(
+        error.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    );
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{WSAEMFILE, WSAENOBUFS};
+        matches!(error.raw_os_error(), Some(WSAEMFILE | WSAENOBUFS))
+    }
+}
 const ACCEPT_BATCH: usize = 16;
 struct Listener {
     binding: ListenerBinding,
@@ -54,13 +66,34 @@ impl Acceptor {
         }
         Ok(Self { listeners: result })
     }
-    pub(super) fn activate(&mut self, poller: &Poller) -> Result<()> {
+    #[cfg(windows)]
+    pub(super) fn wait_windows(
+        &self,
+        connector: &crate::net::Connector,
+        timeout_ms: i32,
+    ) -> io::Result<Vec<u64>> {
+        let (tokens, sockets): (Vec<_>, Vec<_>) = self
+            .listeners
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.registered)
+            .map(|(i, l)| (i as u64 + 1, l.socket.as_ref().unwrap()))
+            .unzip();
+        connector
+            .wait_windows(&sockets, timeout_ms)
+            .map(|indices| indices.into_iter().map(|i| tokens[i]).collect())
+    }
+
+    pub(super) fn activate(&mut self, #[cfg(target_os = "linux")] poller: &Poller) -> Result<()> {
         for (index, listener) in self.listeners.iter_mut().enumerate() {
             if !listener.registered {
                 let socket = listener
                     .socket
                     .as_ref()
                     .ok_or("cannot reactivate a closed listener")?;
+                #[cfg(windows)]
+                let _ = (index, socket);
+                #[cfg(target_os = "linux")]
                 poller.add(socket.as_raw_fd(), index as u64 + 1)?;
                 listener.registered = true;
                 listener.retry_after = None;
@@ -68,9 +101,10 @@ impl Acceptor {
         }
         Ok(())
     }
-    pub(super) fn quiesce(&mut self, poller: &Poller) -> Result<()> {
+    pub(super) fn quiesce(&mut self, #[cfg(target_os = "linux")] poller: &Poller) -> Result<()> {
         for listener in &mut self.listeners {
             if listener.registered {
+                #[cfg(target_os = "linux")]
                 if let Some(socket) = &listener.socket {
                     poller.delete(socket.as_raw_fd())?;
                 }
@@ -89,11 +123,14 @@ impl Acceptor {
         shared: &SharedMemory,
         registry: &Registry,
         ctx: &WorkerContext,
-        poller: &Poller,
+        #[cfg(target_os = "linux")] poller: &Poller,
     ) -> Result<()> {
         for (index, listener) in self.listeners.iter_mut().enumerate() {
             if listener.retry_after.is_some_and(|at| Instant::now() >= at) {
                 if let Some(socket) = &listener.socket {
+                    #[cfg(windows)]
+                    let _ = (index, socket);
+                    #[cfg(target_os = "linux")]
                     poller.add(socket.as_raw_fd(), index as u64 + 1)?;
                     listener.registered = true;
                 }
@@ -133,17 +170,14 @@ impl Acceptor {
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                     Err(error)
-                        if error.kind() == io::ErrorKind::Interrupted
-                            || error.kind() == io::ErrorKind::ConnectionAborted =>
+                        if crate::net::socket_interrupted(&error)
+                            || error.kind() == io::ErrorKind::ConnectionAborted
+                            // Winsock reports a reset if a queued client leaves before accept.
+                            || (cfg!(windows) && error.kind() == io::ErrorKind::ConnectionReset) =>
                     {
                         continue;
                     }
-                    Err(error)
-                        if matches!(
-                            error.raw_os_error(),
-                            Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-                        ) =>
-                    {
+                    Err(error) if resource_pressure(&error) => {
                         pressure = Some(error);
                         break;
                     }
@@ -158,11 +192,8 @@ impl Acceptor {
                 return Err(error.into());
             }
             if let Some(error) = pressure {
-                let socket = listener
-                    .socket
-                    .as_ref()
-                    .expect("registered listener owns a socket");
-                poller.delete(socket.as_raw_fd())?;
+                #[cfg(target_os = "linux")]
+                poller.delete(listener.socket.as_ref().unwrap().as_raw_fd())?;
                 listener.registered = false;
                 let now = Instant::now();
                 listener.retry_after = Some(now + Duration::from_millis(100));

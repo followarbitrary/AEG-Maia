@@ -1,5 +1,5 @@
 //! Standalone runtime with per-worker routing and streaming upload/download.
-//! Run on Linux with [modules.http] configured as in the repository README.
+//! Run on Linux or Windows with [modules.http] configured as in the repository README.
 use aeg_maia::module::Registry;
 use maia_module_http::{
     BodyMode, BodySink, Handler, HttpModule, MatchType, Reply, Request, Response, RouteConfig,

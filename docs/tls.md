@@ -71,11 +71,11 @@ fn enable_tls(connection: &mut Connection, connector: &Connector,
 }
 ```
 
-Linux worker 将连接 reactor 接入主 epoll；真实可读/可写事件驱动握手与密文收发，并按 TLS 状态更新兴趣，避免永久 EPOLLOUT 忙转。周期维护仅处理注册、兴趣和超时，不轮询握手网络 I/O。握手回调脱锁执行且至多一次；没有网络事件时超时也会生效。
+Linux worker 将连接 reactor 接入主 epoll，Windows worker 通过 WSAPoll 等待连接事件。两者均由可读/可写事件驱动握手与密文收发，并按 TLS 状态更新兴趣，避免持续监听可写事件产生忙转。周期维护仅处理注册、兴趣和超时，不轮询握手网络 I/O。握手回调脱锁执行且至多一次；没有网络事件时超时也会生效。
 
 TLS `Read` / `Write` 面向明文队列，`flush` 在密文未发完时返回 `WouldBlock`。核心事件循环负责将密文写入套接字。`Connection::io_progress()` 保留双向密文字节总数，`Connection::tls_write_progress()` 只累计套接字接受的密文字节，包含 TLS 控制记录。两个计数器溢出时回绕，明文连接均返回 0。
 
-HTTP 等待响应刷写时，只按发送计数的增量刷新空闲时间并检查最低发送速率。接收到的数据和写入 rustls 队列的明文均不计入。`write_timeout_ms` 覆盖最终响应和随后的 `close_notify` 刷写，超过期限直接关闭。Windows 显式事件派发支持传输单测，不等于支持 Windows master/worker 进程。
+HTTP 等待响应刷写时，只按发送计数的增量刷新空闲时间并检查最低发送速率。接收到的数据和写入 rustls 队列的明文均不计入。`write_timeout_ms` 覆盖最终响应和随后的 `close_notify` 刷写，超过期限直接关闭。
 
 QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握手、尚无 HTTP 请求的连接采用取消策略；已有请求继续按原排空规则处理。Drop 取消未交付的握手回调并关闭连接。
 
@@ -124,7 +124,7 @@ curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
-示例证书仅供开发；生产使用受信任 CA 签发的证书链（叶证书在前），私钥为未加密 PEM，限制文件权限，不提交真实私钥。Windows 可构建并运行 `check`（程序名 `aeg-maia.exe`），不支持进程运行；需自行准备 OpenSSL。
+示例证书仅供开发；生产使用受信任 CA 签发的证书链（叶证书在前），私钥为未加密 PEM，限制文件权限，不提交真实私钥。Windows 上的程序名为 `aeg-maia.exe`，可运行 `check`、`run` 和进程控制命令。若用上述命令生成证书，需自行准备 OpenSSL。
 
 ```toml
 [modules.http]
@@ -139,7 +139,7 @@ handshake_timeout_ms = 10000
 
 证书和 PID 文件的相对路径以启动工作目录为基准。HTTPS 和 HTTP-only 构建使用同一个 HTTP 模块，默认构建也支持 TLS。
 
-`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 在 fork 后加载私有配置。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
+`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时加载私有配置。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
 `[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。尚不支持入站 mTLS 或自动签证。
 
@@ -212,4 +212,4 @@ cargo test --locked --features runtime-tests --test https_runtime
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```
 
-Windows 传输单测不能替代 Linux epoll / fork / reload / 排空运行期验证。
+Windows 上的 [进程测试](<../tests/windows_runtime/tls.rs>) 使用默认装配，自动生成测试证书，覆盖 HTTPS、HTTP/2 ALPN、静态文件传输和通配地址 UDP 交接。在支持 MsQuic 的 PowerShell 7.4 及以上环境中，还可强制执行 HTTP/3 请求并验证重载前后的证书和响应，命令见 [README](<../README.md#验证>)。Linux epoll / fork 回归仍在 Linux 上单独执行。

@@ -8,7 +8,10 @@ mod connector;
 mod datagram;
 #[cfg(target_os = "linux")]
 mod packet_info;
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+#[path = "net/packet_info_windows.rs"]
+mod packet_info;
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) use packet_info::bind_udp_listener;
 pub mod quic;
 mod reactor;
@@ -105,6 +108,15 @@ fn copy_io_error(error: &io::Error) -> io::Error {
         .unwrap_or_else(|| io::Error::new(error.kind(), error.to_string()))
 }
 
+pub(crate) fn socket_interrupted(error: &io::Error) -> bool {
+    // std::io does not consistently map Winsock's WSAEINTR to Interrupted.
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Networking::WinSock::WSAEINTR) {
+        return true;
+    }
+    error.kind() == io::ErrorKind::Interrupted
+}
+
 type HandshakeCallback = Box<dyn FnOnce(Result<TlsHandshakeInfo, TlsFailure>) + Send + 'static>;
 type Completion = (
     Arc<AtomicBool>,
@@ -132,9 +144,44 @@ impl Notifications {
         }
     }
 }
+// Windows must pin sockets during WSAPoll without holding a connection
+// mutex or duplicating kernel handles. TLS upgrades retain the same socket.
+#[cfg(windows)]
+struct TransportSocket(Arc<TcpStream>);
+#[cfg(windows)]
+impl std::ops::Deref for TransportSocket {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+#[cfg(windows)]
+impl Read for TransportSocket {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.as_ref().read(buf)
+    }
+    fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        self.0.as_ref().read_vectored(bufs)
+    }
+}
+#[cfg(windows)]
+impl Write for TransportSocket {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.as_ref().write(buf)
+    }
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        self.0.as_ref().write_vectored(bufs)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.as_ref().flush()
+    }
+}
+#[cfg(not(windows))]
+type TransportSocket = TcpStream;
+
 enum Transport {
-    Plain(TcpStream),
-    Tls(Box<tls::TlsStream<TcpStream>>),
+    Plain(TransportSocket),
+    Tls(Box<tls::TlsStream<TransportSocket>>),
 }
 pub(super) struct ConnectionState {
     transport: Option<Transport>,
@@ -161,7 +208,7 @@ impl ConnectionState {
             _ => None,
         }
     }
-    fn socket(&self) -> Option<&TcpStream> {
+    fn socket(&self) -> Option<&TransportSocket> {
         match self.transport.as_ref()? {
             Transport::Plain(s) => Some(s),
             Transport::Tls(s) => Some(s.get_ref()),
@@ -265,6 +312,8 @@ pub type AcceptedConnection = Connection;
 pub type ConnectedConnection = Connection;
 impl Connection {
     fn from_stream(stream: TcpStream, origin: ConnectionOrigin) -> Self {
+        #[cfg(windows)]
+        let stream = TransportSocket(Arc::new(stream));
         Self {
             origin,
             state: std::sync::Arc::new(std::sync::Mutex::new(ConnectionState {
@@ -282,7 +331,7 @@ impl Connection {
             })),
         }
     }
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn new(stream: TcpStream) -> Self {
         Self::from_stream(stream, ConnectionOrigin::Accepted)
     }
@@ -385,7 +434,7 @@ impl Connection {
     fn start_tls(
         &mut self,
         timeout: std::time::Duration,
-        build: impl FnOnce(TcpStream) -> io::Result<tls::TlsStream<TcpStream>>,
+        build: impl FnOnce(TransportSocket) -> io::Result<tls::TlsStream<TransportSocket>>,
     ) -> io::Result<()> {
         let mut state = self.lock();
         if !matches!(state.transport, Some(Transport::Plain(_))) {

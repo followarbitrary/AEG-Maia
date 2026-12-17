@@ -6,7 +6,14 @@ use std::net::IpAddr;
 use std::sync::atomic::{Ordering, fence};
 
 // Header: initialized byte, free lists, retained bytes, rejection counters.
+#[cfg(not(windows))]
 const HEADER: usize = 48;
+// Windows workers construct independent registries. Store the current IP
+// index's salt with the table so all workers compute the same bucket.
+#[cfg(windows)]
+const HASH_SEED: usize = 48;
+#[cfg(windows)]
+const HEADER: usize = HASH_SEED + 8;
 // Bytes 2..4 were reserved. Half of max_connections (at most 65,536)
 // fits in u16 without changing the layout shared across reloads.
 const UNVERIFIED: usize = 2;
@@ -116,7 +123,17 @@ impl<'a> Table<'a> {
     }
 
     fn bucket(&self, key: &[u8]) -> usize {
-        let bucket = self.hash.hash_one(key) as usize % self.capacity;
+        #[cfg(not(windows))]
+        let hash = self.hash.hash_one(key);
+        #[cfg(windows)]
+        let hash = {
+            use std::hash::{DefaultHasher, Hasher};
+            let mut hash = DefaultHasher::new();
+            hash.write_u64(self.read(HASH_SEED));
+            hash.write(key);
+            hash.finish()
+        };
+        let bucket = hash as usize % self.capacity;
         self.bucket_start() + bucket * BUCKET
     }
 
@@ -137,6 +154,9 @@ impl<'a> Table<'a> {
 
     fn rebuild(&mut self) {
         self.bytes[0] = 0;
+        // Only the worker rebuilding *all* chains can choose a new salt.
+        #[cfg(windows)]
+        self.write(HASH_SEED, self.hash.hash_one(()));
         self.set_index(FREE, 0);
         self.set_index(FREE_IP, 0);
         let buckets = self.bucket_start();
@@ -479,6 +499,37 @@ impl<'a> Table<'a> {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[cfg(windows)]
+    #[test]
+    fn independently_started_workers_share_ip_buckets_even_after_recovery() {
+        let mut storage = vec![0; size(128)];
+        let mut owner = Owner {
+            slot: 1,
+            incarnation: 1,
+            offset: 0,
+        };
+        let mut other = Owner {
+            slot: 2,
+            incarnation: 2,
+            offset: 0,
+        };
+        let ip = |n| IpAddr::from([192, 0, 2, n]);
+        let first = RandomState::new();
+        let mut table = Table::open(&mut storage, 128, &first, false);
+        for n in 1..=32 {
+            table.acquire(&mut owner, Some(ip(n)), 1, 128).unwrap();
+        }
+        for rebuild in [false, true, false] {
+            let next = RandomState::new();
+            let mut table = Table::open(&mut storage, 128, &next, rebuild);
+            for n in 1..=32 {
+                assert!(table.acquire(&mut other, Some(ip(n)), 1, 128).is_none());
+            }
+            let extra = table.acquire(&mut other, Some(ip(33)), 1, 128).unwrap();
+            table.release(extra, true);
+        }
+    }
 
     #[test]
     fn handshake_subquota_survives_validation_owner_death_and_slot_reuse() {

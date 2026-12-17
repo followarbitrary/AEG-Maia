@@ -18,7 +18,65 @@ pub(crate) fn origin() -> (Instant, u64) {
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub(crate) fn origin() -> (Instant, u64) {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Performance::{
+        QueryPerformanceCounter, QueryPerformanceFrequency,
+    };
+
+    // Use the same high-resolution counter as Instant. A GetTickCount64
+    // calibration can shift probe deadlines by an entire timer tick when
+    // another process takes over. Share one calibration across all groups.
+    static ORIGIN: OnceLock<(Instant, u64)> = OnceLock::new();
+    *ORIGIN.get_or_init(|| {
+        let mut frequency = 0;
+        // SAFETY: writable output storage remains live until the call returns.
+        assert_ne!(unsafe { QueryPerformanceFrequency(&mut frequency) }, 0);
+        // Select the shortest sample to avoid skew from a preempted worker.
+        let (span, start, counter) = (0..3)
+            .map(|_| {
+                let mut counter = 0;
+                let start = Instant::now();
+                // SAFETY: the performance counter is written synchronously.
+                assert_ne!(unsafe { QueryPerformanceCounter(&mut counter) }, 0);
+                (start.elapsed(), start, counter)
+            })
+            .min_by_key(|&(span, _, _)| span)
+            .unwrap();
+        align_counter(start + span / 2, counter as u64, frequency as u64)
+    })
+}
+
+#[cfg(windows)]
+fn align_counter(sample: Instant, counter: u64, frequency: u64) -> (Instant, u64) {
+    use std::time::Duration;
+    // Align each process's anchor to the previous whole millisecond. A
+    // caller adds elapsed whole milliseconds, and zero is the unset marker.
+    let nanos = counter as u128 * 1_000_000_000 / frequency as u128;
+    let fraction = Duration::from_nanos((nanos % 1_000_000) as u64);
+    (sample - fraction, 1 + (nanos / 1_000_000) as u64)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn independent_counter_samples_agree_at_the_same_deadline() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(50);
+    let anchor = |offset: u64| {
+        // Simulate separate workers sampling a 10 MHz counter. The starting
+        // count is deliberately large enough to overflow u64 nanosecond math.
+        let sample = start + Duration::from_micros(offset);
+        let (instant, millis) = align_counter(sample, 1_000_000_000_000 + offset * 10, 10_000_000);
+        millis + deadline.duration_since(instant).as_millis() as u64
+    };
+    for offset in [0, 10, 998, 1_001, 15_500, 49_999] {
+        assert_eq!(anchor(offset), 100_000_051);
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn origin() -> (Instant, u64) {
     (Instant::now(), 1)
 }

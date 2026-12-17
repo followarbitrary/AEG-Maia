@@ -1,4 +1,4 @@
-//! Strict TOML configuration and validation, performed before workers are forked.
+//! Strict TOML configuration and validation, performed before workers are started.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -206,6 +206,8 @@ impl Config {
                 ));
             }
         }
+        #[cfg(windows)]
+        crate::platform::windows::validate_file_path(&process.pid_file, "process.pid_file")?;
         if process.pid_file.as_os_str().is_empty() || process.pid_file.file_name().is_none() {
             return Err("process.pid_file must name a file".into());
         }
@@ -590,6 +592,26 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert!(config.validate().is_err());
         config.process.pid_file = PathBuf::from("bad\0pid");
         assert!(config.validate().is_err());
+        #[cfg(windows)]
+        for invalid in [
+            r"C:maia.pid",
+            r"\rooted.pid",
+            "file:maia.pid",
+            r"\\.\pipe\maia",
+            r"\\?\pipe\maia",
+            r"\\?\GLOBALROOT\Device\NamedPipe\maia",
+            r"\\localhost\PIPE\maia",
+            r"\\?\UNC\localhost\pipe\maia",
+            "NUL.pid",
+            "aux",
+            "lpt1.pid",
+        ] {
+            config.process.pid_file = PathBuf::from(invalid);
+            assert!(
+                config.validate().unwrap_err().contains("pid_file"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

@@ -87,8 +87,8 @@ type HandlerFactory =
 /// definitions are available even when a record has no HTTP request context.
 #[derive(Default)]
 pub struct HttpModule {
-    // Inherited by direct fork, including on respawn. Every worker must
-    // hash an IP to the same bucket, with a private seed per master.
+    // Inherited across fork. On Windows the worker rebuilding the admission
+    // table derives its shared IP hash salt from this private seed.
     admission_hash: std::hash::RandomState,
     handler_factory: Option<Box<HandlerFactory>>,
     state: Mutex<Option<WorkerState>>,

@@ -438,10 +438,7 @@ impl<A: Application> Connection<A> {
                     break;
                 }
                 if let Err(e) = send(&datagram) {
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                    ) {
+                    if super::retry_datagram(&e) {
                         next = next.min(now + Duration::from_millis(1));
                         break;
                     }

@@ -1,6 +1,10 @@
 //! Serve files under an open directory without following links.
 
 mod pool;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::open_at;
 
 use crate::ExchangeContext;
 use crate::types::{
@@ -13,9 +17,11 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::task::Waker;
 
+#[cfg(any(unix, windows))]
+use std::ffi::{CStr, CString};
 #[cfg(unix)]
 use {
-    std::ffi::{CStr, CString, OsStr},
+    std::ffi::OsStr,
     std::os::fd::{AsRawFd, FromRawFd},
     std::os::unix::{
         ffi::OsStrExt,
@@ -30,7 +36,7 @@ use {
 /// in a bounded file pool shared by all static roots on the worker.
 #[derive(Debug, Clone)]
 pub struct StaticFileHandler {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     root: Arc<File>,
     headers: Arc<[Header]>,
 }
@@ -89,10 +95,20 @@ impl StaticFileHandler {
         })
     }
 
-    /// Static file service requires Unix openat.
-    #[cfg(not(unix))]
+    /// Pin a directory and resolve every request relative to its handle.
+    #[cfg(windows)]
+    pub fn open(root: &Path) -> Result<Self, String> {
+        let file = windows::open_root(root)
+            .map_err(|error| format!("HTTP static_root {}: {error}", root.display()))?;
+        Ok(Self {
+            root: Arc::new(file),
+            headers: Arc::default(),
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn open(_root: &Path) -> Result<Self, String> {
-        Err("HTTP static_root requires Unix openat support".into())
+        Err("HTTP static_root requires Unix or Windows".into())
     }
 
     pub(crate) fn with_headers(mut self, headers: Vec<Header>) -> Self {
@@ -120,12 +136,12 @@ impl StaticFileHandler {
         headers
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     fn lookup(&self, _path: &str) -> Option<Opened> {
         None
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn lookup(&self, path: &str) -> Option<Opened> {
         let mut parts = path.strip_prefix('/')?.split('/');
         let leaf = parts.next_back()?;
@@ -137,8 +153,9 @@ impl StaticFileHandler {
         }
         let file = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
         let meta = file.metadata().ok()?;
-        // Inspect the opened descriptor, not a second path lookup. O_NOFOLLOW
-        // rejects symlinks but hard links are just additional directory entries.
+        // Inspect the opened descriptor. On Windows open_at already checked
+        // the link count together with the reparse-point flag.
+        #[cfg(unix)]
         if !meta.is_file() || meta.nlink() != 1 {
             return None;
         }
@@ -312,8 +329,8 @@ fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<File> 
 }
 
 // The route matcher leaves spaces and non-ASCII bytes escaped. Decode them
-// once and check the actual bytes that will be passed to openat.
-#[cfg(unix)]
+// once and check the actual bytes passed to the platform's child lookup.
+#[cfg(any(unix, windows))]
 fn component(part: &str) -> Option<CString> {
     let mut input = part.bytes();
     let mut name = Vec::with_capacity(part.len() + 1);
@@ -336,11 +353,17 @@ fn component(part: &str) -> Option<CString> {
     CString::new(name).ok()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn content_type(name: &CStr) -> &'static str {
+    #[cfg(unix)]
     let extension = Path::new(OsStr::from_bytes(name.to_bytes()))
         .extension()
         .and_then(OsStr::to_str)
+        .unwrap_or_default();
+    #[cfg(windows)]
+    let extension = Path::new(name.to_str().unwrap_or_default())
+        .extension()
+        .and_then(std::ffi::OsStr::to_str)
         .unwrap_or_default();
     match extension.to_ascii_lowercase().as_str() {
         "htm" | "html" => "text/html; charset=utf-8",
@@ -364,15 +387,17 @@ fn content_type(name: &CStr) -> &'static str {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::StaticFileHandler;
     use crate::types::{
         BodyMode, ExchangePoll, Handler, Header, Reply, Request, StreamResponse, Version,
     };
+    #[cfg(unix)]
     use std::ffi::CString;
     use std::fs;
     use std::io::{self, Read};
+    #[cfg(unix)]
     use std::os::unix::{ffi::OsStrExt, fs::symlink};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -710,6 +735,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_missing_non_directory_and_symlink_roots() {
         let dir = Fixture::new();
@@ -723,6 +749,99 @@ mod tests {
         assert!(StaticFileHandler::open(&path.join("")).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn hidden_windows_files_and_directories_are_not_public() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+
+        let dir = Fixture::new();
+        let site = StaticFileHandler::open(&dir.root()).unwrap();
+        let file = dir.root().join("secret.txt");
+        let folder = dir.root().join("hidden");
+        fs::write(&file, "private").unwrap();
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("index.html"), "private").unwrap();
+        for path in [file, folder] {
+            let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
+            name.push(0);
+            // SAFETY: name is a live, NUL-terminated path inside the fixture.
+            assert_ne!(
+                unsafe { SetFileAttributesW(name.as_ptr(), FILE_ATTRIBUTE_HIDDEN) },
+                0
+            );
+        }
+        assert!(site.lookup("/secret.txt").is_none());
+        assert!(site.lookup("/hidden/").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_names_do_not_alias_dotfiles() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let dir = Fixture::new();
+        let site = StaticFileHandler::open(&dir.root()).unwrap();
+        let file = dir.root().join(".private-document.txt");
+        fs::write(&file, b"private").unwrap();
+        let mut name: Vec<u16> = file.as_os_str().encode_wide().collect();
+        name.push(0);
+        let mut short = vec![0; 32768];
+        // SAFETY: name is NUL-terminated, short has space for the specified length.
+        let n = unsafe { GetShortPathNameW(name.as_ptr(), short.as_mut_ptr(), short.len() as _) }
+            as usize;
+        assert!(n > 0 && n < short.len());
+        // On volumes without short names Windows returns the long name.
+        let path = String::from_utf16(&short[..n]).unwrap();
+        let alias = path.rsplit('\\').next().unwrap();
+        assert!(site.lookup(&format!("/{alias}")).is_none(), "{alias}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rejects_aliases_streams_links_and_non_directory_roots() {
+        let dir = Fixture::new();
+        let root = dir.root();
+        let site = StaticFileHandler::open(&root).unwrap();
+        fs::write(dir.0.join("secret"), b"private").unwrap();
+        fs::hard_link(dir.0.join("secret"), root.join("link")).unwrap();
+        fs::write(root.join(".env"), b"private").unwrap();
+        fs::write(root.join("test.txt"), b"public").unwrap();
+        assert!(StaticFileHandler::open(&root.join("missing")).is_err());
+        assert!(StaticFileHandler::open(&root.join("test.txt")).is_err());
+        assert!(site.lookup("/test.txt").is_some());
+        for path in [
+            "/link",
+            "/.env",
+            "/%2Eenv",
+            "/../secret",
+            "/%2E%2E/secret",
+            "/test.txt.",
+            "/test.txt%20",
+            "/test.txt::$DATA",
+            "/test.txt%3A%3A$DATA",
+            "/C:%5Csecret",
+            "/test.txt%00",
+            "/CON",
+            "/%ff",
+        ] {
+            assert!(site.lookup(path).is_none(), "{path}");
+        }
+        // Creating symlinks requires Developer Mode or an elevated account.
+        let path = root.join("outside");
+        match std::os::windows::fs::symlink_dir(&dir.0, &path) {
+            Ok(()) => {
+                assert!(StaticFileHandler::open(&path).is_err());
+                assert!(StaticFileHandler::open(&path.join("")).is_err());
+                assert!(site.lookup("/outside/secret").is_none());
+            }
+            Err(e) if e.raw_os_error() == Some(1314) => {}
+            Err(e) => panic!("create test symlink: {e}"),
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn refuses_dot_paths_links_special_files_and_directory_listings() {
         let dir = Fixture::new();

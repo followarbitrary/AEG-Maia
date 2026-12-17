@@ -1,5 +1,5 @@
 //! Reusable command-line frontend for applications supplying business modules.
-//! The factory runs only for check, Linux run, or the new master in restart.
+//! The factory runs only for check, run, or the new master in restart.
 //! Help, reload, and stop never construct a registry or validate configuration.
 use crate::module::Registry;
 use std::env;
@@ -20,15 +20,15 @@ OPTIONS:
                (default: aeg-maia.pid); not accepted by run or check
   -h, --help   Show this help
 
-CONTROL (Linux only):
-  reload       Send SIGHUP only; the master validates configuration asynchronously
-  stop         Send SIGQUIT; gracefully drain every generation
+CONTROL (Linux and Windows):
+  reload       Request reload; the master validates configuration asynchronously
+  stop         Gracefully drain every generation
   restart      Stop, wait for the old master to exit, then run in this foreground
                process. -p selects ONLY the old master; the new master uses the
                pid_file from -c. This is not a reload.
 
 run also uses process.pid_file from the configuration, relative to the current
-directory. Windows supports check/help; run and control are Unsupported.
+directory. Run and control require Linux or Windows.
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,20 +123,20 @@ fn execute(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
             Ok(())
         }
         Action::Run => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 crate::run(&args.config, make_registry()?)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             {
-                Err("Unsupported: run requires the Linux process backend".into())
+                Err("Unsupported: run requires Linux or Windows".into())
             }
         }
         Action::Reload | Action::Stop | Action::Restart => control(args, make_registry),
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> Result<(), String> {
     use crate::process::{self, Control};
     let command = if args.action == Action::Reload {
@@ -144,6 +144,12 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
     } else {
         Control::Stop
     };
+    // A restart launches a foreground master. Its workers re-enter the
+    // same command line and must never send Stop to that new master.
+    #[cfg(windows)]
+    if args.action == Action::Restart && process::is_worker() {
+        return crate::run(&args.config, make_registry()?);
+    }
     // In particular, reload must never open or validate the configuration here.
     process::control(&args.pid_file, command)?;
     if args.action == Action::Restart {
@@ -158,10 +164,10 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> Result<(), String> {
     let _ = (args.pid_file, make_registry);
-    Err("Unsupported: control commands require the Linux process backend".into())
+    Err("Unsupported: control commands require Linux or Windows".into())
 }
 
 /// Run the shared CLI with an inert, fork-safe business-module registry factory.
@@ -231,7 +237,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     #[test]
     fn unsupported_commands_do_not_construct_a_registry() {
         fn forbidden_factory() -> Result<Registry, String> {

@@ -1,0 +1,1037 @@
+//! QUIC packet number spaces, ACK ranges, loss recovery and congestion window.
+use super::packet::{Level, put, varint};
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+const MSS: usize = 1200;
+const MAX_HISTORY: usize = 512;
+const MAX_ACK_RANGES: usize = 32;
+
+struct AckRange {
+    low: u64,
+    high: u64,
+}
+
+/// Ascending disjoint, non-adjacent ranges. Retain at most MAX_HISTORY
+/// distinct packets, independently of how many ranges fit in an ACK.
+#[derive(Default)]
+struct History {
+    ranges: VecDeque<AckRange>,
+    packets: usize,
+    floor: u64,
+}
+
+impl History {
+    fn insert(&mut self, number: u64) -> bool {
+        if number < self.floor {
+            return false;
+        }
+        // In-order reception only touches the end of the deque.
+        if self.ranges.back().is_none_or(|r| number > r.high) {
+            if let Some(last) = self.ranges.back_mut().filter(|r| r.high + 1 == number) {
+                last.high = number;
+            } else {
+                self.ranges.push_back(AckRange {
+                    low: number,
+                    high: number,
+                });
+            }
+        } else {
+            let right = self.ranges.partition_point(|r| r.high < number);
+            if self.ranges[right].low <= number {
+                return false;
+            }
+            let joins_left = right > 0 && self.ranges[right - 1].high + 1 == number;
+            let joins_right = number + 1 == self.ranges[right].low;
+            match (joins_left, joins_right) {
+                (true, true) => {
+                    let removed = self.ranges.remove(right).unwrap();
+                    self.ranges[right - 1].high = removed.high;
+                }
+                (true, false) => self.ranges[right - 1].high = number,
+                (false, true) => self.ranges[right].low = number,
+                (false, false) => self.ranges.insert(
+                    right,
+                    AckRange {
+                        low: number,
+                        high: number,
+                    },
+                ),
+            }
+        }
+        if self.packets == MAX_HISTORY {
+            // Evict exactly one packet even if it belongs to a long run.
+            // Never accept an evicted packet again, including across gaps.
+            let oldest = self.ranges.front_mut().unwrap();
+            oldest.low += 1;
+            self.floor = oldest.low;
+            if oldest.low > oldest.high {
+                self.ranges.pop_front();
+            }
+        } else {
+            self.packets += 1;
+        }
+        true
+    }
+}
+
+pub(super) struct Frame {
+    pub(super) data: Vec<u8>,
+    // Keeps a stream alive until all of its sent frames are acknowledged.
+    pub(super) stream: Option<u64>,
+}
+
+impl From<Vec<u8>> for Frame {
+    fn from(data: Vec<u8>) -> Self {
+        Self { data, stream: None }
+    }
+}
+
+/// Only expose immutable access to queued frames. The retained capacity
+/// changes at the same time as ownership of their data buffers.
+#[derive(Default)]
+pub(super) struct Queue {
+    frames: VecDeque<Frame>,
+    bytes: usize,
+}
+
+impl std::ops::Deref for Queue {
+    type Target = VecDeque<Frame>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.frames
+    }
+}
+
+impl Queue {
+    pub(super) fn push_back(&mut self, frame: Frame) {
+        self.bytes += frame.data.capacity();
+        self.frames.push_back(frame);
+    }
+
+    fn push_front(&mut self, frame: Frame) {
+        self.bytes += frame.data.capacity();
+        self.frames.push_front(frame);
+    }
+
+    pub(super) fn pop_front(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop_front()?;
+        self.bytes -= frame.data.capacity();
+        Some(frame)
+    }
+
+    fn cancel(&mut self, id: u64) {
+        self.frames.retain(|f| {
+            if f.stream == Some(id) {
+                self.bytes -= f.data.capacity();
+                return false;
+            }
+            true
+        });
+    }
+}
+
+struct Sent {
+    at: Instant,
+    size: usize,
+    payload: Payload,
+}
+
+// Only the newest transmission owns the frame. Earlier packets still count
+// toward bytes in flight and can acknowledge the frame through its successor.
+#[derive(Default)]
+enum Payload {
+    Frame(Frame),
+    CopiedTo(u64),
+    #[default]
+    Empty,
+}
+
+impl Payload {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Frame(frame) => frame.data.capacity(),
+            _ => 0,
+        }
+    }
+}
+
+enum GeneratedProbe {
+    // The front of the send queue temporarily owns this packet's frame.
+    Retransmit(u64),
+    Ping,
+}
+
+#[derive(Default)]
+pub(super) struct Space {
+    pub(super) next: u64,
+    pub(super) expected: u64,
+    seen: History,
+    pub(super) ack: bool,
+    pub(super) queue: Queue,
+    sent: BTreeMap<u64, Sent>,
+    sent_bytes: usize,
+    largest_ack: Option<u64>,
+    probes: u32,
+    // Allow just the next queued packet past cwnd, even across a blocked send.
+    pub(super) probe_pending: bool,
+    generated_probe: Option<GeneratedProbe>,
+}
+
+impl Space {
+    pub(super) fn fresh(&mut self, number: u64) -> bool {
+        if !self.seen.insert(number) {
+            self.ack = true;
+            return false;
+        }
+        self.expected = self.expected.max(number + 1);
+        true
+    }
+
+    #[cfg(test)]
+    fn acknowledgment(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.write_ack(&mut out);
+        out
+    }
+
+    /// Append directly to the caller's packet buffer without materializing
+    /// packet numbers or a temporary list of ranges.
+    pub(super) fn write_ack(&self, out: &mut Vec<u8>) {
+        let mut ranges = self.seen.ranges.iter().rev().take(MAX_ACK_RANGES);
+        let Some(first) = ranges.next() else {
+            return;
+        };
+        // The largest number and each gap fit in eight bytes. Range lengths
+        // are bounded by MAX_HISTORY and need at most two bytes.
+        out.reserve(13 + ranges.len() * 10);
+        out.push(2);
+        put(first.high, out);
+        put(0, out);
+        put(ranges.len() as u64, out);
+        put(first.high - first.low, out);
+        let mut low = first.low;
+        for range in ranges {
+            put(low - range.high - 2, out);
+            put(range.high - range.low, out);
+            low = range.low;
+        }
+    }
+
+    pub(super) fn track(
+        &mut self,
+        pn: u64,
+        frame: Frame,
+        size: usize,
+        now: Instant,
+        path: &mut Path,
+    ) {
+        if std::mem::take(&mut self.probe_pending) {
+            self.probes = self.probes.saturating_add(1);
+        }
+        let payload = match self.generated_probe.take() {
+            Some(GeneratedProbe::Retransmit(original)) => {
+                // The original stays ACK-eligible. Its loss no longer needs
+                // to enqueue the data now in this packet.
+                let sent = self.sent.get_mut(&original).unwrap();
+                debug_assert!(matches!(sent.payload, Payload::Empty));
+                sent.payload = Payload::CopiedTo(pn);
+                Payload::Frame(frame)
+            }
+            Some(GeneratedProbe::Ping) => Payload::Empty,
+            None => Payload::Frame(frame),
+        };
+        path.in_flight += size;
+        self.sent_bytes += payload.bytes();
+        self.sent.insert(
+            pn,
+            Sent {
+                at: now,
+                size,
+                payload,
+            },
+        );
+    }
+
+    pub(super) fn cancel(&mut self, id: u64) {
+        if self.probe_pending && self.queue.front().is_some_and(|f| f.stream == Some(id)) {
+            self.cancel_probe();
+        }
+        self.queue.cancel(id);
+        for sent in self.sent.values_mut() {
+            if matches!(&sent.payload, Payload::Frame(f) if f.stream == Some(id)) {
+                self.sent_bytes -= sent.payload.bytes();
+                sent.payload = Payload::Empty;
+            }
+        }
+    }
+
+    pub(super) fn discard(&mut self, path: &mut Path) {
+        for sent in self.sent.values() {
+            path.in_flight -= sent.size;
+        }
+        *self = Self::default();
+    }
+
+    pub(super) fn buffered(&self) -> usize {
+        self.queue.bytes + self.sent_bytes
+    }
+
+    /// Return stream ID and encoded STREAM frame length once per delivery.
+    /// Packet sizes determine congestion credit, capacities determine memory.
+    pub(super) fn on_ack(
+        &mut self,
+        input: &mut &[u8],
+        ecn: bool,
+        path: &mut Path,
+        now: Instant,
+        level: Level,
+    ) -> Option<Vec<(u64, usize)>> {
+        let largest = varint(input)?;
+        if largest >= self.next {
+            return None;
+        }
+        let delay = varint(input)?;
+        let count = varint(input)?;
+        if count > input.len() as u64 / 2 {
+            return None;
+        }
+        let mut high = largest;
+        let mut ids = Vec::new();
+        for i in 0..=count {
+            if i > 0 {
+                high = high.checked_sub(varint(input)? + 2)?;
+            }
+            let low = high.checked_sub(varint(input)?)?;
+            // Keep only tracked packet IDs. Neither the length of a range
+            // nor the number of empty ranges should drive allocation.
+            ids.extend(self.sent.range(low..=high).map(|(&n, _)| n));
+            high = low;
+        }
+        if ecn {
+            for _ in 0..3 {
+                varint(input)?;
+            }
+        }
+        let mut complete = Vec::new();
+        if !ids.is_empty() {
+            self.cancel_probe();
+            self.probes = 0;
+        }
+        for n in ids {
+            let sent = self.sent.remove(&n)?;
+            if n == largest {
+                let delay = if level == Level::Application {
+                    delay
+                } else {
+                    0
+                };
+                path.sample(now.saturating_duration_since(sent.at), delay);
+            }
+            path.ack(&sent);
+            if let Some(delivery) = self.delivered(sent.payload) {
+                complete.push(delivery);
+            }
+        }
+        self.largest_ack = Some(self.largest_ack.unwrap_or(0).max(largest));
+        self.recover(path, now);
+        Some(complete)
+    }
+
+    fn delivered(&mut self, mut payload: Payload) -> Option<(u64, usize)> {
+        loop {
+            match payload {
+                Payload::Frame(frame) => {
+                    self.sent_bytes -= frame.data.capacity();
+                    return frame.stream.map(|id| (id, frame.data.len()));
+                }
+                Payload::Empty => return None,
+                Payload::CopiedTo(n) => {
+                    payload = std::mem::take(&mut self.sent.get_mut(&n)?.payload);
+                }
+            }
+        }
+    }
+
+    pub(super) fn deadline(&self, path: &Path) -> Option<Instant> {
+        let (&n, first) = self.sent.first_key_value()?;
+        if self.largest_ack.is_some_and(|largest| n < largest) {
+            Some(first.at + path.loss_delay())
+        } else if self.probe_pending {
+            None
+        } else {
+            // PTO runs from the most recent ack-eliciting send (RFC 9002 §6.2.1).
+            let last = self.sent.last_key_value()?.1;
+            Some(last.at + path.pto() * (1 << self.probes.min(16)))
+        }
+    }
+
+    pub(super) fn recover(&mut self, path: &mut Path, now: Instant) {
+        let mut retransmit = Vec::new();
+        while let Some((&pn, sent)) = self.sent.first_key_value() {
+            let Some(largest) = self.largest_ack.filter(|&n| n > pn) else {
+                break;
+            };
+            if largest - pn < 3 && sent.at + path.loss_delay() > now {
+                break;
+            }
+            self.cancel_probe();
+            let (_, lost) = self.sent.pop_first().unwrap();
+            path.in_flight -= lost.size;
+            path.loss(lost.at, now);
+            if let Payload::Frame(frame) = lost.payload {
+                self.sent_bytes -= frame.data.capacity();
+                retransmit.push(frame);
+            }
+        }
+        for frame in retransmit.into_iter().rev() {
+            self.queue.push_front(frame);
+        }
+
+        // PTO alone is not evidence of loss. Prefer fresh data, then a copy
+        // of an outstanding frame, then PING (RFC 9002 §§6.2.4, 7.5).
+        if self.deadline(path).is_none_or(|at| at > now) {
+            return;
+        }
+        self.probe_pending = true;
+        if self.queue.is_empty() {
+            // Move the bytes for a probe, including while UDP is blocked.
+            // An ACK, loss or cancellation first gives them back to the
+            // original packet. A successful send instead links it to the
+            // new packet in track().
+            let mut candidate = None;
+            for (&pn, sent) in &mut self.sent {
+                if matches!(sent.payload, Payload::Frame(_)) {
+                    let Payload::Frame(frame) = std::mem::take(&mut sent.payload) else {
+                        unreachable!()
+                    };
+                    self.sent_bytes -= frame.data.capacity();
+                    candidate = Some((GeneratedProbe::Retransmit(pn), frame));
+                    break;
+                }
+            }
+            let (probe, frame) =
+                candidate.unwrap_or_else(|| (GeneratedProbe::Ping, vec![1].into()));
+            self.generated_probe = Some(probe);
+            self.queue.push_front(frame);
+        }
+    }
+
+    fn cancel_probe(&mut self) {
+        self.probe_pending = false;
+        if let Some(probe) = self.generated_probe.take() {
+            let frame = self
+                .queue
+                .pop_front()
+                .expect("generated probe at queue front");
+            if let GeneratedProbe::Retransmit(pn) = probe {
+                let sent = self.sent.get_mut(&pn).expect("live probe origin");
+                debug_assert!(matches!(sent.payload, Payload::Empty));
+                self.sent_bytes += frame.data.capacity();
+                sent.payload = Payload::Frame(frame);
+            }
+        }
+    }
+}
+
+pub(super) struct Path {
+    in_flight: usize,
+    window: usize,
+    threshold: usize,
+    recovery: Option<Instant>,
+    smoothed: Duration,
+    latest: Duration,
+    variance: Duration,
+    minimum: Option<Duration>,
+    pub(super) ack_exp: u8,
+    pub(super) ack_max: Duration,
+}
+
+impl Default for Path {
+    fn default() -> Self {
+        Self {
+            in_flight: 0,
+            window: 10 * MSS,
+            threshold: usize::MAX,
+            recovery: None,
+            smoothed: Duration::from_millis(333),
+            latest: Duration::ZERO,
+            variance: Duration::from_micros(166_500),
+            minimum: None,
+            ack_exp: 3,
+            // The peer's max_ack_delay applies only after handshake confirmation.
+            ack_max: Duration::ZERO,
+        }
+    }
+}
+
+impl Path {
+    pub(super) fn window(&self) -> usize {
+        self.window
+    }
+
+    pub(super) fn writable(&self) -> bool {
+        self.in_flight + MSS <= self.window()
+    }
+
+    fn sample(&mut self, measured: Duration, delay: u64) {
+        self.latest = measured;
+        let Some(minimum) = self.minimum else {
+            self.minimum = Some(measured);
+            self.smoothed = measured;
+            self.variance = measured / 2;
+            return;
+        };
+        self.minimum = Some(minimum.min(measured));
+        let delay =
+            Duration::from_micros(delay.saturating_mul(1 << self.ack_exp)).min(self.ack_max);
+        let adjusted = if measured >= minimum + delay {
+            measured - delay
+        } else {
+            measured
+        };
+        self.smoothed = (7 * self.smoothed + adjusted) / 8;
+        self.variance = (3 * self.variance + self.smoothed.abs_diff(adjusted)) / 4;
+    }
+
+    fn ack(&mut self, packet: &Sent) {
+        self.in_flight -= packet.size;
+        if self.recovery.is_some_and(|start| packet.at <= start) {
+            return;
+        }
+        let increase = if self.window < self.threshold {
+            packet.size
+        } else {
+            MSS * packet.size / self.window
+        };
+        self.window = (self.window + increase).min(256 * 1024);
+    }
+
+    fn loss(&mut self, at: Instant, now: Instant) {
+        if self.recovery.is_none_or(|start| at > start) {
+            self.window = (self.window / 2).max(2 * MSS);
+            self.threshold = self.window;
+            self.recovery = Some(now);
+        }
+    }
+
+    fn loss_delay(&self) -> Duration {
+        (self.smoothed.max(self.latest) * 9 / 8).max(Duration::from_millis(1))
+    }
+
+    fn pto(&self) -> Duration {
+        self.smoothed + (self.variance * 4).max(Duration::from_millis(1)) + self.ack_max
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn ms(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    fn frame(id: u64) -> Frame {
+        Frame {
+            data: vec![0x0f, id as u8, 0, 0],
+            stream: Some(id),
+        }
+    }
+
+    fn assert_accounting(space: &Space) {
+        let queued = space.queue.iter().map(|f| f.data.capacity()).sum::<usize>();
+        let sent = space
+            .sent
+            .values()
+            .map(|s| match &s.payload {
+                Payload::Frame(frame) => frame.data.capacity(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        assert_eq!(space.queue.bytes, queued);
+        assert_eq!(space.sent_bytes, sent);
+        assert_eq!(space.buffered(), queued + sent);
+    }
+
+    fn send(space: &mut Space, path: &mut Path, now: Instant) {
+        assert_accounting(space);
+        let frame = space.queue.pop_front().unwrap();
+        assert_accounting(space);
+        let pn = space.next;
+        space.next += 1;
+        space.track(pn, frame, MSS, now, path);
+        assert_accounting(space);
+    }
+
+    fn flight(count: u64, now: Instant) -> (Space, Path) {
+        let (mut space, mut path) = (Space::default(), Path::default());
+        for n in 0..count {
+            space.queue.push_back(frame(4 * n));
+            send(&mut space, &mut path, now);
+        }
+        (space, path)
+    }
+
+    fn ack(space: &mut Space, path: &mut Path, now: Instant, body: &[u8]) -> Vec<(u64, usize)> {
+        let mut input = body;
+        let streams = space
+            .on_ack(&mut input, false, path, now, Level::Application)
+            .unwrap();
+        assert!(input.is_empty());
+        assert_accounting(space);
+        streams
+    }
+
+    #[test]
+    fn continuous_history_trims_the_oldest_packet_in_place() {
+        let mut space = Space::default();
+        let end = 8 * MAX_HISTORY as u64;
+        for pn in 0..end {
+            assert!(space.fresh(pn));
+        }
+        let floor = end - MAX_HISTORY as u64;
+        assert_eq!(space.seen.ranges.len(), 1);
+        assert_eq!(space.seen.ranges[0].low, floor);
+        assert_eq!(space.seen.ranges[0].high, end - 1);
+        assert!(!space.fresh(floor - 1));
+        assert!(!space.fresh(floor));
+        assert!(!space.fresh(end - 1));
+        let mut packet = Vec::with_capacity(1110);
+        packet.push(1);
+        let allocation = packet.as_ptr();
+        for _ in 0..32 {
+            packet.truncate(1);
+            space.write_ack(&mut packet);
+            assert_eq!(packet.as_ptr(), allocation);
+            assert_eq!(packet[0..2], [1, 2]);
+            let mut fields = &packet[2..];
+            for value in [end - 1, 0, 0, MAX_HISTORY as u64 - 1] {
+                assert_eq!(varint(&mut fields), Some(value));
+            }
+            assert!(fields.is_empty());
+        }
+    }
+
+    #[test]
+    fn reordered_ranges_match_a_bounded_packet_set_across_evictions() {
+        let mut space = Space::default();
+        let mut reference = BTreeSet::new();
+        let mut floor = 0;
+        let mut wire = Vec::with_capacity(1110);
+        for batch in 0..256u64 {
+            // Alternate gaps with runs that bridge both neighbouring ranges.
+            // Repeat a packet, and revisit older gaps after the window shifts.
+            let base = (1 << 60) + batch * 12;
+            for pn in [
+                base + 7,
+                base + 2,
+                base + 4,
+                base + 3,
+                base + 6,
+                base + 5,
+                base + 2,
+                base,
+                base - 9,
+                base - 900,
+            ] {
+                let accepted = pn >= floor && reference.insert(pn);
+                if reference.len() > MAX_HISTORY {
+                    floor = reference.pop_first().unwrap() + 1;
+                }
+                assert_eq!(space.fresh(pn), accepted);
+                assert_eq!(space.seen.floor, floor);
+                assert_eq!(space.seen.packets, reference.len());
+                assert_eq!(space.expected, reference.last().unwrap() + 1);
+            }
+            let mut numbers = reference.iter().rev().copied();
+            wire.clear();
+            space.write_ack(&mut wire);
+            let mut input = &wire[..];
+            assert_eq!(varint(&mut input), Some(2));
+            let mut high = varint(&mut input).unwrap();
+            assert_eq!(varint(&mut input), Some(0));
+            let count = varint(&mut input).unwrap();
+            assert!(count < MAX_ACK_RANGES as u64);
+            for i in 0..=count {
+                if i != 0 {
+                    high -= varint(&mut input).unwrap() + 2;
+                }
+                let low = high - varint(&mut input).unwrap();
+                for pn in (low..=high).rev() {
+                    assert_eq!(numbers.next(), Some(pn));
+                }
+                high = low;
+            }
+            assert!(input.is_empty());
+            assert!(count + 1 == MAX_ACK_RANGES as u64 || numbers.next().is_none());
+        }
+    }
+
+    #[test]
+    fn blocked_probe_reuses_the_original_allocation_and_delivers_once() {
+        let (mut space, mut path) = (Space::default(), Path::default());
+        let mut original = frame(12);
+        original.data.reserve_exact(512);
+        let capacity = original.data.capacity();
+        let allocation = original.data.as_ptr();
+        let length = original.data.len();
+        assert!(capacity > length);
+        space.queue.push_back(original);
+        send(&mut space, &mut path, Instant::now());
+        assert_eq!(space.buffered(), capacity);
+
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        assert_accounting(&space);
+        assert_eq!(space.buffered(), capacity);
+        assert_eq!(space.queue[0].data.as_ptr(), allocation);
+        send(&mut space, &mut path, due);
+        assert_eq!(space.buffered(), capacity);
+        assert_eq!(
+            ack(&mut space, &mut path, due, &[0, 0, 0, 0]),
+            [(12, length)]
+        );
+        assert_eq!(space.buffered(), 0);
+        assert!(ack(&mut space, &mut path, due, &[1, 0, 0, 0]).is_empty());
+    }
+
+    #[test]
+    fn unrelated_ack_restores_an_unsent_probe_to_its_original_packet() {
+        let (mut space, mut path) = flight(2, Instant::now());
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        let bytes = space.queue[0].data.as_ptr();
+        assert_eq!(ack(&mut space, &mut path, due, &[1, 0, 0, 0]), [(4, 4)]);
+        assert!(!space.probe_pending);
+        assert_eq!(space.buffered(), 4);
+        let Payload::Frame(original) = &space.sent[&0].payload else {
+            panic!("pending frame was lost on cancellation");
+        };
+        assert_eq!(original.data.as_ptr(), bytes);
+        assert_eq!(ack(&mut space, &mut path, due, &[0, 0, 0, 0]), [(0, 4)]);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
+    fn cancelling_queued_and_in_flight_frames_preserves_other_streams() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(3, now);
+        for id in [0, 4, 0] {
+            let mut next = frame(id);
+            next.data.reserve(100);
+            space.queue.push_back(next);
+        }
+        assert_accounting(&space);
+        space.cancel(0);
+        assert_accounting(&space);
+        assert_eq!(space.queue.len(), 1);
+        assert_eq!(space.queue[0].stream, Some(4));
+        assert_eq!(path.in_flight, 3 * MSS);
+        space.discard(&mut path);
+        assert_eq!(space.buffered(), 0);
+        assert_accounting(&space);
+    }
+
+    #[test]
+    fn receive_history_merges_ranges_and_retains_a_replay_floor() {
+        let mut space = Space::default();
+        assert!(space.acknowledgment().is_empty());
+        for pn in [7, 5, 10, 8, 6, 1] {
+            assert!(space.fresh(pn));
+        }
+        assert_eq!(space.expected, 11);
+        // 10, 5..=8, 1. Each encoded gap omits one missing packet.
+        assert_eq!(space.acknowledgment(), [2, 10, 0, 2, 0, 0, 3, 2, 0]);
+        assert!(!space.fresh(7));
+        assert!(space.ack);
+
+        for pn in 0..MAX_HISTORY as u64 {
+            assert!(space.fresh(100 + 2 * pn));
+        }
+        assert_eq!(space.seen.packets, MAX_HISTORY);
+        space.ack = false;
+        assert!(!space.fresh(1));
+        assert!(space.ack);
+        let encoded = space.acknowledgment();
+        let mut body = &encoded[1..];
+        assert_eq!(varint(&mut body), Some(space.expected - 1));
+        assert_eq!(varint(&mut body), Some(0));
+        assert_eq!(varint(&mut body), Some(31));
+        assert_eq!(body, [0; 63]); // first range and 31 gap/range pairs
+    }
+
+    #[test]
+    fn ack_ecn_ranges_are_idempotent_and_stop_at_the_next_frame() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(4, now);
+        // ACK packet 3 and packets 0..=1, then three ECN counts and PING.
+        let mut input = &[3, 0, 1, 0, 0, 1, 2, 3, 0, 1][..];
+        let at = now + ms(80);
+        let ids = space
+            .on_ack(&mut input, true, &mut path, at, Level::Application)
+            .unwrap();
+        assert_eq!(ids, [(12, 4), (0, 4), (4, 4)]);
+        assert_eq!(input, [1]);
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(path.window, 13 * MSS);
+        assert!(ack(&mut space, &mut path, at + ms(1), &[3, 0, 1, 0, 0, 1]).is_empty());
+        assert_eq!(path.window, 13 * MSS);
+        assert_eq!(path.latest, ms(80));
+        assert_eq!(
+            ack(&mut space, &mut path, at + ms(2), &[2, 0, 0, 0]),
+            [(8, 4)]
+        );
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.deadline(&path), None);
+    }
+
+    #[test]
+    fn malformed_ack_cannot_partially_apply_a_valid_first_range() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(4, now);
+        for (mut input, ecn) in [
+            (&[4, 0, 0, 0][..], false),      // unsent packet
+            (&[3, 0, 0, 4], false),          // first range underflows
+            (&[3, 0, 1, 0, 2, 0], false),    // gap underflows
+            (&[3, 0, 1, 0, 0, 2], false),    // second range underflows
+            (&[3, 0, 1, 0, 0, 0x40], false), // truncated range
+            (&[3, 0, 0, 0, 0, 0], true),     // missing CE count
+        ] {
+            assert_eq!(
+                space.on_ack(&mut input, ecn, &mut path, now, Level::Application),
+                None
+            );
+            assert_eq!(space.largest_ack, None);
+            assert_eq!(space.sent.len(), 4);
+            assert_eq!(path.in_flight, 4 * MSS);
+            assert_eq!(path.minimum, None);
+        }
+    }
+
+    #[test]
+    fn ack_spanning_the_packet_number_space_only_visits_in_flight_packets() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(1, now);
+        let largest = (1 << 62) - 1;
+        space.next = largest;
+        space.queue.push_back(frame(4));
+        send(&mut space, &mut path, now);
+        let mut body = Vec::new();
+        for n in [largest, 0, 0, largest] {
+            put(n, &mut body);
+        }
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(10), &body),
+            [(0, 4), (4, 4)]
+        );
+        assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn rtt_caps_reported_ack_delay_and_respects_the_observed_minimum() {
+        let mut path = Path::default();
+        assert_eq!(path.pto(), ms(999));
+        path.sample(ms(80), 0);
+        path.ack_max = ms(24);
+        // A peer can report a delay larger than the RTT. The capped delay
+        // gives a 112 ms adjusted sample and an updated 84 ms smoothed RTT.
+        path.sample(ms(136), (1 << 62) - 1);
+        assert_eq!(path.smoothed, ms(84));
+        assert_eq!(path.variance, ms(37));
+        assert_eq!(path.pto(), ms(256));
+        // Subtracting even the capped delay would undercut the minimum.
+        path.sample(ms(84), 3000);
+        assert_eq!(path.smoothed, ms(84));
+        assert_eq!(path.minimum, Some(ms(80)));
+    }
+
+    #[test]
+    fn packet_threshold_requeues_in_order_and_cuts_window_once_per_epoch() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(5, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(40), &[4, 0, 0, 0]),
+            [(16, 4)]
+        );
+        assert_eq!(
+            space.queue.iter().map(|f| f.stream).collect::<Vec<_>>(),
+            [Some(0), Some(4)]
+        );
+        assert_eq!(path.in_flight, 2 * MSS);
+        assert_eq!(path.window, 11 * MSS / 2);
+        assert_eq!(path.threshold, path.window);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(41), &[3, 0, 0, 0]),
+            [(12, 4)]
+        );
+        assert_eq!(path.window, 11 * MSS / 2);
+        space.recover(&mut path, now + ms(47));
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.queue.len(), 3);
+        assert_eq!(path.window, 11 * MSS / 2);
+    }
+
+    #[test]
+    fn time_threshold_requires_a_higher_ack_and_retransmits_once() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(80), &[1, 0, 0, 0]),
+            [(4, 4)]
+        );
+        assert_eq!(space.deadline(&path), Some(now + ms(90)));
+        space.recover(&mut path, now + ms(89));
+        assert!(space.queue.is_empty());
+        space.recover(&mut path, now + ms(90));
+        space.recover(&mut path, now + ms(91));
+        assert_eq!(space.queue.len(), 1);
+        assert_eq!(space.queue[0].stream, Some(0));
+        assert!(!space.probe_pending);
+        assert_eq!(path.in_flight, 0);
+        send(&mut space, &mut path, now + ms(92));
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(120), &[2, 0, 0, 0]),
+            [(0, 4)]
+        );
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
+    fn pto_probes_beyond_cwnd_from_last_send_without_declaring_loss() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(9, now);
+        space.queue.push_back(frame(36));
+        let last = now + ms(50);
+        send(&mut space, &mut path, last);
+        assert!(!path.writable());
+        let due = last + path.pto();
+        assert_eq!(space.deadline(&path), Some(due));
+        space.recover(&mut path, due - ms(50));
+        assert!(!space.probe_pending);
+        space.recover(&mut path, due);
+        space.recover(&mut path, due + ms(1)); // blocked UDP send
+        assert!(space.probe_pending);
+        assert_eq!(space.deadline(&path), None);
+        assert_eq!(space.queue.len(), 1);
+        assert_eq!(space.queue[0].stream, Some(0));
+        assert_eq!(path.in_flight, 10 * MSS);
+        let sent = due + ms(2);
+        send(&mut space, &mut path, sent);
+        assert!(!space.probe_pending);
+        assert_eq!(path.in_flight, 11 * MSS);
+        assert_eq!(path.window, 10 * MSS);
+        assert_eq!(path.recovery, None);
+        assert_eq!(space.deadline(&path), Some(sent + path.pto() * 2));
+        assert_eq!(
+            ack(&mut space, &mut path, sent + ms(1), &[0, 0, 0, 0]),
+            [(0, 4)]
+        );
+        assert_eq!(space.probes, 0);
+        assert_eq!(path.in_flight, 10 * MSS);
+        assert_eq!(space.deadline(&path), Some(sent + path.pto()));
+    }
+
+    #[test]
+    fn repeated_probes_complete_a_stream_once_in_either_ack_order() {
+        for original_first in [true, false] {
+            let (mut space, mut path) = flight(1, Instant::now());
+            let bytes = space.buffered();
+            for _ in 0..2 {
+                let due = space.deadline(&path).unwrap();
+                space.recover(&mut path, due);
+                send(&mut space, &mut path, due);
+                assert_eq!(space.buffered(), bytes);
+            }
+            let now = space.sent[&2].at + ms(1);
+            if original_first {
+                assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 4)]);
+                assert!(ack(&mut space, &mut path, now, &[2, 0, 0, 1]).is_empty());
+            } else {
+                assert_eq!(ack(&mut space, &mut path, now, &[2, 0, 0, 0]), [(0, 4)]);
+                assert!(ack(&mut space, &mut path, now, &[1, 0, 0, 1]).is_empty());
+            }
+            assert_eq!(path.in_flight, 0);
+            assert_eq!(space.buffered(), 0);
+            assert!(space.queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn ack_cancels_only_generated_probes_and_preserves_new_data() {
+        for has_data in [true, false] {
+            let (mut space, mut path) = flight(1, Instant::now());
+            let due = space.deadline(&path).unwrap();
+            if has_data {
+                space.queue.push_back(frame(4));
+            }
+            space.recover(&mut path, due);
+            assert!(space.probe_pending);
+            assert_eq!(space.queue.len(), 1);
+            assert_eq!(space.queue[0].stream, Some(if has_data { 4 } else { 0 }));
+            assert_eq!(ack(&mut space, &mut path, due, &[0, 0, 0, 0]), [(0, 4)]);
+            assert!(!space.probe_pending);
+            assert_eq!(space.queue.len(), usize::from(has_data));
+        }
+    }
+
+    #[test]
+    fn cancellation_releases_data_but_retains_flight_accounting_and_ping_probe() {
+        let (mut space, mut path) = flight(1, Instant::now());
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        space.queue.push_back(frame(0));
+        space.queue.push_back(frame(4));
+        space.cancel(0);
+        assert!(!space.probe_pending);
+        assert_eq!(space.queue.len(), 1);
+        assert_eq!(space.queue[0].stream, Some(4));
+        space.cancel(4);
+        assert_eq!(space.buffered(), 0);
+        assert_eq!(path.in_flight, MSS);
+        space.recover(&mut path, due);
+        assert_eq!(space.queue[0].data, [1]);
+        send(&mut space, &mut path, due);
+        assert!(ack(&mut space, &mut path, due + ms(1), &[1, 0, 0, 0]).is_empty());
+        assert_eq!(path.in_flight, 0);
+        assert!(space.queue.is_empty());
+    }
+
+    #[test]
+    fn cancelled_stream_never_completes_via_an_old_or_copied_packet() {
+        let (mut space, mut path) = flight(1, Instant::now());
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        send(&mut space, &mut path, due);
+        space.cancel(0);
+        assert_eq!(path.in_flight, 2 * MSS);
+        assert_eq!(space.buffered(), 0);
+        assert!(ack(&mut space, &mut path, due, &[0, 0, 0, 0]).is_empty());
+        assert!(ack(&mut space, &mut path, due, &[1, 0, 0, 0]).is_empty());
+        assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn discarding_keys_clears_only_the_corresponding_space() {
+        let now = Instant::now();
+        let (mut initial, mut path) = flight(2, now);
+        let mut handshake = Space::default();
+        handshake.queue.push_back(vec![6, 0, 0].into());
+        send(&mut handshake, &mut path, now);
+        assert!(initial.fresh(9));
+        let due = initial.deadline(&path).unwrap();
+        initial.recover(&mut path, due);
+        assert!(initial.probe_pending);
+        initial.discard(&mut path);
+        initial.discard(&mut path);
+        assert_eq!(initial.deadline(&path), None);
+        assert_eq!(initial.buffered(), 0);
+        assert_eq!((initial.next, initial.expected), (0, 0));
+        assert!(!initial.probe_pending);
+        assert!(initial.acknowledgment().is_empty());
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(path.window, 10 * MSS);
+        assert_eq!(handshake.deadline(&path), Some(due));
+    }
+}

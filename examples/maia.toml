@@ -99,8 +99,8 @@ backend = "wheel"
 directory = "logs/maia"
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
-# client_ip / remote_addr (effective client IP), remote_port (TCP peer port),
-# peer_addr (original TCP peer IP and port, even behind a proxy),
+# client_ip / remote_addr (effective client IP), remote_port (TCP or QUIC peer port),
+# peer_addr (original TCP or QUIC peer IP and port, even behind a proxy),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
@@ -132,15 +132,17 @@ error = ["console", "file:error.log"]
 # Reload prepares new sinks before promotion; old workers retain their old logger.
 
 # ============================================================================
-# 5. HTTP/1 service (the only active business configuration in this example)
+# 5. HTTP 服务，默认启用 HTTP/1
 # ============================================================================
 [modules.http]
-# Only "v1" is implemented (HTTP/1.0 and HTTP/1.1); v2/v3 are rejected, not downgraded.
+# 默认 "v1" 使用 TCP，支持 HTTP/1.0 和 HTTP/1.1。"v2" 尚未实现。
+# 启用 HTTP/3 时改为 "v3"，按第 8 节启用 TLS，保留 chunked_response = false。
+# v3 所有监听均使用 UDP。每个地址只有一个 worker 接收，重载后客户端需要重连。
 version = "v1"
 # No listeners by default. Numeric IPv4:port or [IPv6]:port; nonzero, unique addresses.
 # Loopback is deliberate; use 0.0.0.0 or [::] only if external exposure is intended.
 listen = ["127.0.0.1:8080"]
-# Disable Nagle for accepted HTTP and HTTPS sockets (default true).
+# tcp_nodelay 只影响 HTTP/1 的 TCP 连接。
 # Set false to allow TCP to combine small writes while awaiting ACKs.
 tcp_nodelay = true
 # Code default ["*"] permits all hosts; this example restricts accepted authorities.
@@ -151,11 +153,11 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # Per-worker concurrent connections: 1..65536; default 1024.
 max_connections = 1024
 # Shared per-IP quota per worker across all HTTP listeners. Direct peers count
-# TCP connections. Trusted proxies count active requests through response flush.
+# TCP or QUIC connections. Trusted proxies count each in-flight request.
 # 0 disables the default quota.
 max_connections_per_ip = 64
 # Only list controlled inbound proxies that overwrite X-Forwarded-For or append
-# their TCP source address. Empty by default. Accepts IP addresses and aligned CIDRs.
+# the observed client IP address. Empty by default. Accepts IP addresses and aligned CIDRs.
 # Use proxy_pass, proxy_backends or proxy_upstream on an HTTP or HTTPS proxy route.
 # trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
 # Exact client-IP quotas for shared NAT exits. These never grant proxy trust.
@@ -168,9 +170,11 @@ proxy_pool_max_idle = 32
 # Client keep-alive settings are independent of the upstream pool.
 proxy_pool_idle_timeout_ms = 30000
 # Total retained HTTP input, parser and output buffers per worker, in bytes.
-# Excludes TLS, socket buffers, temporary allocations and other process memory.
+# 不含内核缓冲、TLS 内部状态和临时分配。v3 的 QUIC 重组、待确认帧、
+# 握手数据、保留的首条 ClientHello 和自定义缓冲响应正文计入此预算。
 max_buffer_bytes = 67108864
-# Request-line + headers byte limit: 128..65536; default 16384; at most 64 header fields.
+# v1 计请求行和头部。v3 计解压字段名、值和每项 32 字节，包含伪头。
+# 取值 128..65536，默认 16384，最多 64 个普通头字段。
 max_header_bytes = 16384
 # Total decoded request bytes, default 65536. Use e.g. 8388608 for an 8 MiB upload.
 # Streaming, proxy and discard modes use this limit. Buffered handlers also cap bodies at 1 MiB.
@@ -178,16 +182,15 @@ max_body_bytes = 65536
 # No-I/O timeout during request receive/response send: 1..86400000; default 15000.
 idle_timeout_ms = 15000
 # Both deadlines start at the first byte of each request. I/O never extends them.
-# Each accepts 1..86400000 ms. An unfinished request times out with 408 and closes.
+# 两个期限均为 1..86400000 ms。接收超时可返回 408，v3 按请求流处理。
 header_timeout_ms = 5000
 body_timeout_ms = 30000
-# Check average header and decoded body rates separately after a grace period
-# for each phase. Set the rate to 0 to disable this check. Deadlines still apply.
+# v1 分别检查头部和正文的平均读取速率，v3 只检查正文。
+# 速率设为 0 只停用速率检查，绝对期限仍生效。
 min_read_bytes_per_sec = 128
 min_read_grace_ms = 2000
-# Each response has an absolute deadline through the final TLS flush.
-# Count bytes written to the socket, including TLS framing. A rate of 0
-# disables only the minimum rate check. Both durations accept 1..86400000 ms.
+# v1 写入期限含 TLS 刷写，速率按套接字写入量计。v3 按流限制响应时间，
+# 速率按已生成的正文计。两个时间值均为 1..86400000 ms，速率设为 0 停用速率检查。
 write_timeout_ms = 30000
 min_write_bytes_per_sec = 128
 min_write_grace_ms = 2000
@@ -195,25 +198,25 @@ min_write_grace_ms = 2000
 keep_alive = true
 # Idle wait AFTER a response is fully sent: 1..86400000. Omit to use idle_timeout_ms.
 keep_alive_timeout_ms = 15000
-# Requests per connection: 0..1000000; default 0 (unlimited). At the cap the response
-# says Connection: close, and remaining pipelined requests are not dispatched.
+# 每连接请求数为 0..1000000，默认 0 不限。达到上限后 v1 关闭连接，
+# v3 发送 GOAWAY 并排空在途请求。v3 每连接最多同时接收 100 条请求流。
 keep_alive_max_requests = 0
-# The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
+# v3 必须为 false。仅 HTTP/1.1 可设为 true，缓冲响应每块最多 8 KiB。
 # HTTP/1.0 falls back to Content-Length. Streamed responses select framing by length.
 # HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
 chunked_response = false
-# Emit per-request access records (including protocol errors) through the shared logger.
+# 通过共享日志服务记录 HTTP 请求。QUIC 层直接丢弃的数据报没有访问记录。
 # Default true. Records describe handled/queued outcomes, not proof of client delivery.
 access_log = true
 # {uri} and {request_url} omit the query by default. Enabling it may expose tokens
 # to every configured info sink. {path}, {uri} and {request_url} each allow up to 1024 bytes.
 access_log_include_query = false
 
-# Request framing: Content-Length or one HTTP/1.1 Transfer-Encoding: chunked is supported.
+# HTTP/1 请求支持 Content-Length 或 HTTP/1.1 的单一 chunked 传输编码。
 # Duplicate Host/Content-Length, TE+CL, HTTP/1.0 TE, obs-fold and malformed framing fail.
-# Safe trailers are checked separately. Unknown transfer codings return 501.
-# HTTP/1.1 supports Expect: 100-continue. Other expectations return 417.
-# Accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
+# 安全尾部字段单独检查。HTTP/1.1 未知的传输编码返回 501。
+# HTTP/1.1 和 HTTP/3 支持 100-continue，其他期望值返回 417。
+# HTTP/1 accepts origin-form, HTTP(S) absolute-form, OPTIONS * and leading CRLF lines.
 
 # ============================================================================
 # 6. HTTP routes (up to 1024)
@@ -429,16 +432,17 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # END OPTIONAL ECHO
 
 # ============================================================================
-# 8. Optional HTTPS: use the SAME HTTP module and routes, not a separate module
+# 8. HTTP/1 可选 TLS，HTTP/3 必须启用 TLS
 # ============================================================================
-# 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
-# 2) Change modules.http.listen ABOVE to ["127.0.0.1:8443"] if you want the conventional
-#    example TLS port. Do not append a second [modules.http] table here.
-# 3) Uncomment only the OPTIONAL TLS block. Keep OPTIONAL SNI commented unless needed.
-# 4) check, then run; curl --cacert certs/localhost.pem https://localhost:8443/health
-# Without [modules.http.tls], listeners are plain HTTP. With it, ALL HTTP listeners
-# use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
-# The listener supports TLS 1.2/1.3 and HTTP/1.1 ALPN. Inbound mTLS is unsupported.
+# 1) 按 docs/tls.md 准备 certs/localhost.pem 和 certs/localhost-key.pem。
+# 2) 将上文 modules.http.listen 改成 ["127.0.0.1:8443"]。HTTP/3 还需设置 version = "v3"。
+# 3) 取消 OPTIONAL TLS 段的注释，额外的 OPTIONAL SNI 段按需启用。
+# 4) 执行 check 和 run 后，按版本选择验证命令。
+# v1 省略 TLS 配置时使用明文，启用后使用 TLS 1.2 或 1.3，ALPN 为 http/1.1。
+# curl --cacert certs/localhost.pem https://localhost:8443/health
+# v3 要求 TLS 1.3 和 ALPN h3。确认 curl -V 包含 HTTP3，允许 UDP 8443。
+# curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
+# 全部监听共用证书配置，入站不支持 mTLS。
 # Configure outbound TLS and optional client authentication per proxy route above.
 # certificate/private_key: required nonempty paths, <=4096 bytes, no NUL.
 # Each PEM file is limited to 1 MiB; only X509 certificates or one supported key per file.

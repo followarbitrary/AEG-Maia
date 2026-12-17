@@ -1,5 +1,5 @@
 //! Versioned HTTP service. Configuration and routing are shared; wire codecs live
-//! in `v1`, `v2`, and `v3`. Only HTTP/1 is implemented.
+//! in `v1`, `v2`, and `v3`. HTTP/1 and HTTP/3 are implemented.
 //!
 //! The master validates and declares shared listeners and regions. Accepted connections,
 //! parser buffers and access contexts belong to each worker. Request IDs use fresh
@@ -48,6 +48,14 @@ use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// First whole millisecond at which the average falls below the minimum.
+fn rate_deadline(start: Instant, bytes: u64, minimum: u64, grace_ms: u64) -> Option<Instant> {
+    let rate_ms = bytes.saturating_mul(1000).checked_div(minimum)?;
+    start.checked_add(Duration::from_millis(
+        grace_ms.max(rate_ms.saturating_add(1)),
+    ))
+}
 
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
@@ -114,6 +122,7 @@ struct WorkerState {
     access_fields: types::AccessFields,
     handler: Arc<dyn Handler>,
     connections: Scheduler,
+    quic: Option<v3::Server>,
     exchanges: Arc<ExchangeContext>,
     admission: Admission,
     draining: bool,
@@ -149,6 +158,26 @@ impl HttpModule {
     }
 }
 
+fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, String> {
+    let config = HttpConfig::parse(config.modules.get("http"))?;
+    if (config.version == "v3") != udp {
+        return Ok(Vec::new());
+    }
+    config
+        .listen
+        .iter()
+        .enumerate()
+        .map(|(index, address)| {
+            Ok(ListenerSpec {
+                name: format!("http-{index}"),
+                address: address
+                    .parse()
+                    .map_err(|error| format!("http.listen[{index}]: {error}"))?,
+            })
+        })
+        .collect()
+}
+
 impl Module for HttpModule {
     fn name(&self) -> &str {
         "http"
@@ -157,7 +186,7 @@ impl Module for HttpModule {
     fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {
         let config = HttpConfig::parse(config)?;
         if let Some(tls) = &config.tls {
-            tls.validate()?;
+            tls.load_for(config.version == "v3")?;
         }
         for (name, group) in &config.upstreams {
             if let Some(tls) = &group.tls {
@@ -261,20 +290,11 @@ impl Module for HttpModule {
     }
 
     fn listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
-        let config = HttpConfig::parse(config.modules.get(self.name()))?;
-        config
-            .listen
-            .iter()
-            .enumerate()
-            .map(|(index, address)| {
-                Ok(ListenerSpec {
-                    name: format!("http-{index}"),
-                    address: address
-                        .parse()
-                        .map_err(|error| format!("http.listen[{index}]: {error}"))?,
-                })
-            })
-            .collect()
+        listener_specs(config, false)
+    }
+
+    fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
+        listener_specs(config, true)
     }
 
     fn generation_regions(
@@ -305,7 +325,8 @@ impl Module for HttpModule {
             .as_ref()
             .map(|tls| {
                 let timeout = Duration::from_millis(tls.handshake_timeout_ms);
-                tls.load().map(|server| (server, timeout))
+                tls.load_for(config.version == "v3")
+                    .map(|server| (server, timeout))
             })
             .transpose()?;
         let mut exchanges =
@@ -316,7 +337,8 @@ impl Module for HttpModule {
                 .clone()
                 .map(|memory| reverse_proxy::SharedWorker::new(memory, &config));
         }
-        let state = WorkerState {
+        let mut state = WorkerState {
+            quic: None,
             admission: Admission::new(config.max_buffer_bytes),
             access_fields: types::AccessFields::for_logger(&ctx.logger),
             exchanges: Arc::new(exchanges),
@@ -328,6 +350,10 @@ impl Module for HttpModule {
         };
         if enabled {
             state.handler.on_worker_start(&state.exchanges)?;
+            if state.config.version == "v3" {
+                let (tls, _) = state.tls.take().ok_or("HTTP v3 requires TLS")?;
+                state.quic = Some(v3::start(ctx, &state, tls));
+            }
         }
         *self.state.lock().map_err(|_| "http state poisoned")? = Some(state);
         if enabled {
@@ -345,6 +371,9 @@ impl Module for HttpModule {
         let mut connection = connection;
         let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
         let state = guard.as_mut().ok_or("HTTP module has not started")?;
+        if state.config.version == "v3" {
+            return Err("HTTP v3 requires a UDP listener".into());
+        }
         let now = Instant::now();
         let lease = if state.draining
             || !ctx.accepting.load(Ordering::Acquire)
@@ -411,14 +440,13 @@ impl Module for HttpModule {
             if !state.draining && ctx.accepting.load(Ordering::Acquire) {
                 state.exchanges.poll_health_checks();
             }
-            let WorkerState {
-                config,
-                handler,
-                connections,
-                draining,
-                ..
-            } = state;
-            connections.tick(config, handler.as_ref(), *draining)?
+            if let Some(quic) = &mut state.quic {
+                quic.tick(|peer| state.admission.acquire(peer, &state.config))?
+            } else {
+                state
+                    .connections
+                    .tick(&state.config, state.handler.as_ref(), state.draining)?
+            }
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
         for access in logs {
@@ -431,9 +459,10 @@ impl Module for HttpModule {
 
     fn has_pending_work(&self) -> bool {
         self.state.lock().is_ok_and(|state| {
-            state
-                .as_ref()
-                .is_some_and(|s| s.connections.has_pending_work())
+            state.as_ref().is_some_and(|s| {
+                s.connections.has_pending_work()
+                    || s.quic.as_ref().is_some_and(v3::Server::has_pending_work)
+            })
         })
     }
 
@@ -452,6 +481,9 @@ impl Module for HttpModule {
                         .unwrap_or_else(|p| p.into_inner())
                         .clear();
                     state.connections.wake_all();
+                    if let Some(quic) = &mut state.quic {
+                        quic.quiesce();
+                    }
                     !state.config.listen.is_empty()
                 })
             })
@@ -465,9 +497,10 @@ impl Module for HttpModule {
         self.state
             .lock()
             .map(|state| {
-                state
-                    .as_ref()
-                    .is_none_or(|state| state.connections.is_empty())
+                state.as_ref().is_none_or(|state| {
+                    state.connections.is_empty()
+                        && state.quic.as_ref().is_none_or(v3::Server::is_drained)
+                })
             })
             .unwrap_or(false)
     }
@@ -709,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn protocol_versions_two_and_three_are_explicitly_unimplemented() {
+    fn rejects_unimplemented_versions_and_plaintext_v3() {
         let http = HttpModule::new();
         for version in ["v2", "v3"] {
             let config: toml::Value = format!("version = {version:?}").parse().unwrap();

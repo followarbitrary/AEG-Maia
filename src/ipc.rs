@@ -1,13 +1,13 @@
 //! Portable, bounded version-4 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
-//! 20-byte header is magic[4], version:u16, kind:u16, payload_len:u32, fd_count:u16,
+//! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
 //! flags:u16, reserved:u32. Version 4 adds generation_shared_bytes (u64) after
 //! shared_bytes in Init's configuration snapshot. It retains the v3 timer backend
 //! byte before modules and requires zero fd_count/flags/reserved, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
-//! Message kinds 1..=9 follow `ControlMessage`
+//! Message kinds 1..=10 follow `ControlMessage`
 //! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
@@ -83,6 +83,8 @@ pub enum ControlMessage {
     AddPeer(PeerInfo),
     RemovePeer(RemovePeerFrame),
     Failed(FailureFrame),
+    /// Grant a committed worker UDP reads, or revoke before reload quiescence.
+    UdpOwnership(bool),
 }
 
 /// Parsed wire header, not a native-memory or ABI representation.
@@ -103,7 +105,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        1..=9 => Ok(0),
+        1..=10 => Ok(0),
         _ => Err(invalid("unknown control message kind")),
     }
 }
@@ -207,6 +209,10 @@ impl Packet for ControlMessage {
                 w.string(&frame.message)?;
                 9
             }
+            Self::UdpOwnership(enabled) => {
+                w.u8(u8::from(*enabled))?;
+                10
+            }
         };
         w.finish(kind)
     }
@@ -253,6 +259,11 @@ impl Packet for ControlMessage {
             }),
             9 => Self::Failed(FailureFrame {
                 message: r.string()?,
+            }),
+            10 => Self::UdpOwnership(match r.u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("invalid UDP ownership flag")),
             }),
             _ => return Err(invalid("unknown control message kind")),
         };
@@ -843,6 +854,7 @@ mod tests {
             ControlMessage::Failed(FailureFrame {
                 message: "worker failed: 世界\0\n".into(),
             }),
+            ControlMessage::UdpOwnership(true),
         ];
         for (index, message) in messages.iter().enumerate() {
             roundtrip(message);
@@ -948,6 +960,21 @@ mod tests {
         let payload_len = u32::try_from(missing.len() - HEADER_SIZE).unwrap();
         missing[8..12].copy_from_slice(&payload_len.to_le_bytes());
         invalid_frame(&missing);
+    }
+
+    #[test]
+    fn udp_ownership_requires_a_boolean_and_no_descriptors() {
+        let mut bytes = ControlMessage::UdpOwnership(false).encode().unwrap();
+        assert_eq!(bytes.len(), HEADER_SIZE + 1);
+        assert!(matches!(
+            ControlMessage::decode(&bytes).unwrap(),
+            ControlMessage::UdpOwnership(false)
+        ));
+        bytes[12] = 1;
+        invalid_frame(&bytes);
+        bytes[12] = 0;
+        bytes[HEADER_SIZE] = 2;
+        invalid_frame(&bytes);
     }
 
     #[test]

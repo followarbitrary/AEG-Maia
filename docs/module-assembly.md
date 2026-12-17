@@ -28,7 +28,7 @@ manifest = "../modules/echo/module.toml"
 - `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
 - 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
 - [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
-- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP；由运行配置 `[modules.http.tls]` 启用 HTTP 内部 TLS 适配，不需要额外注册组或业务 crate，详见 [TLS 说明](<tls.md>)。
+- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时选择 `version = "v1"`（默认）或 [`"v3"`](../README.md#启用-http3)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须配置 `[modules.http.tls]`，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
 - 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
 - 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
 
@@ -163,11 +163,14 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 ### 必须遵守的 fork / 生命周期契约
 
-- 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`shared_regions`、`generation_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
+- 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions`、`generation_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
 - `start` 在 fork 后初始化 worker 私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 在 fork 后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
-- 共享监听用 `ListenerSpec` 申报，core 创建监听资源并 accept 后交付安全 Connection；worker 主动外连用 `ctx.connector`。不绕过 core 自行 bind/connect/accept，也不在 master 初始化业务 socket。
-- 事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 将就绪通知送入自己的工作队列。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
+- TCP 通过 `listeners` 申报 `ListenerSpec`，core 负责监听和 accept，并将连接交给 `on_connection`。worker 主动外连用 `ctx.connector`。模块不自行 bind、connect 或 accept。
+- UDP 通过 `fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String>` 申报。core 单独校验 UDP 名称和地址，master 绑定后按本代 worker 顺序轮流分配，每个地址仅有一个接收方。
+- 在 `start` 中调用 `ctx.connector.udp_listener(self.name(), name)` 获取 [`DatagramSocket`](../src/net/datagram.rs)。未分配给本 worker 的监听返回 `None`。在 `tick` 中有界调用 `recv_from`、`send_to`。通配地址监听可用 `recv_from_local` 取得目的 IP，再用 `send_from_to` 从该 IP 回复。
+- 使用 QUIC 的模块在 `start` 中调用 `ctx.connector.quic_server`，由核心将本 worker 分配给该模块的 UDP 监听交给 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)，在 `tick` 中驱动服务端。核心负责数据报收发、握手、连接和流调度。模块实现 `Application` 接口，定义自己的协议和配额策略。可参考 [HTTP/3 实现](../modules/http/src/v3/mod.rs)。
+- 使用 TCP 的事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 将就绪通知送入自己的工作队列。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
 - 如果 `tick` 用完预算后还有可立即执行的工作，模块的 `has_pending_work()` 应返回 `true`，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 `false`，避免忙等。默认实现返回 `false`。HTTP 的[调度器](<../modules/http/src/scheduler.rs>)演示了就绪去重、定时器清理和排空唤醒。
 - 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
 - 使用 `ctx.logger` 在锁外记录日志。变量在调用线程求值，worker 的日志线程批量写入已渲染的记录。队列满时丢弃新记录并返回 `WouldBlock`，可通过 `dropped_records()` 和 `failed_batches()` 查看累计丢弃条数及写入失败批次。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。
@@ -175,7 +178,7 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 ## 5. 运行配置与 reload
 
-The single [runtime configuration](<../examples/maia.toml>) works with default and HTTP-only assemblies. Its active profile enables HTTP; `process.listen = []` keeps both registered Echo instances idle. Optional Echo tables may be uncommented only in a binary assembled with Echo. TLS/session/SNI examples are in the same file and need valid certificates before enabling. Core-only must omit all business tables and use only core log variables, for example:
+[统一运行配置](../examples/maia.toml) 适用于默认和仅包含 HTTP 的构建。示例启用 HTTP/1，`process.listen = []` 使已注册的 Echo 实例保持空闲。编入 Echo 后可启用对应配置段。TLS、Session 和 SNI 示例在同一文件中，启用前需准备有效证书。core-only 应省略全部业务表且仅使用核心日志变量。
 
 ```toml
 [process]
@@ -187,7 +190,9 @@ pid_file = "aeg-maia-core.pid"
 
 运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。Linux `reload` 只发送 SIGHUP，master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。跨代共享区的布局在 master 生命周期内固定。[按代共享区](<../README.md#按代共享区>)通过 `generation_regions` 申报，可在 reload 时改变布局，同代补拉的 worker 继续通过 `ctx.generation_shared` 访问已有状态。
 
-`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v4 的配置快照保留定时器后端标记，并新增 `memory.generation_shared_bytes`。peer 业务数据协议保持不变。
+UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回旧代接收权。新 worker 在其所有冲突地址的旧接收方确认 `Quiesced` 或退出后开始接收。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
+
+`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v4 的配置快照包含定时器后端标记和 `memory.generation_shared_bytes`。新增 `UdpOwnership(bool)` 控制帧，类型 10，载荷 1 字节，无 FD。peer 业务数据协议保持不变。
 
 ## 验证与交付
 

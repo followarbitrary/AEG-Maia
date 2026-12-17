@@ -273,3 +273,25 @@ fn module_validation_rejects_bad_certificate_key_mismatch_and_missing_files() {
     std::fs::remove_file(&fixture.tls.certificate).unwrap();
     assert!(registry.validate(&config).is_err());
 }
+
+#[test]
+fn v3_uses_only_udp_and_requires_valid_tls_at_check() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    let registry = http_registry();
+    config
+        .modules
+        .get_mut("http")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("version".into(), "v3".into());
+    registry.validate(&config).unwrap();
+    assert!(registry.listener_plan(&config).unwrap().is_empty());
+    let udp = registry.udp_listener_plan(&config).unwrap();
+    assert_eq!(udp.len(), 1);
+    assert_eq!(udp[0].address, "127.0.0.1:443".parse().unwrap());
+    assert_eq!(udp[0].module, "http");
+    drop(fixture);
+    assert!(registry.validate(&config).unwrap_err().contains("tls"));
+}

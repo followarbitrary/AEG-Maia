@@ -319,13 +319,31 @@ impl Poller {
     }
 
     pub fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.read_interest(libc::EPOLL_CTL_ADD, fd, token, true)
+    }
+
+    /// Reserve the epoll watch without waking for queued datagrams.
+    pub(crate) fn add_inactive(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.read_interest(libc::EPOLL_CTL_ADD, fd, token, false)
+    }
+
+    pub(crate) fn set_readable(&self, fd: RawFd, token: u64, enabled: bool) -> io::Result<()> {
+        self.read_interest(libc::EPOLL_CTL_MOD, fd, token, enabled)
+    }
+
+    fn read_interest(
+        &self,
+        op: libc::c_int,
+        fd: RawFd,
+        token: u64,
+        enabled: bool,
+    ) -> io::Result<()> {
         let mut event = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
+            events: if enabled { libc::EPOLLIN as u32 } else { 0 },
             u64: token,
         };
         // SAFETY: event is a valid epoll_event; descriptors are kernel-checked.
-        if unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) } < 0
-        {
+        if unsafe { libc::epoll_ctl(self.fd.as_raw_fd(), op, fd, &mut event) } < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())

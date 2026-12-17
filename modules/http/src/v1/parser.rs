@@ -760,7 +760,7 @@ impl ChunkDecoder {
     }
 }
 
-fn forbidden_trailer(name: &str) -> bool {
+pub(crate) fn forbidden_trailer(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.starts_with("content-")
         || name.starts_with("proxy-")

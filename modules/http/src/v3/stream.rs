@@ -1,0 +1,469 @@
+//! Per-request state. Only validated HEADERS and DATA reach handlers. An
+//! upstream wait suspends this stream without suspending the QUIC connection.
+use super::Context;
+use super::frame::{self, Error, Event};
+use super::headers;
+use super::{BODY_CHUNK, DATA_PREFIX};
+use crate::admission::Lease;
+use crate::types::MAX_RESPONSE_BODY_BYTES;
+use crate::{
+    AccessLog, BodyMode, ExchangePoll, Reply, Request, StreamResponse, rate_deadline, request_id,
+};
+use aeg_maia::net::quic::{Input, Output};
+use std::io::{self, Cursor};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const BUFFER_LIMIT: usize = 1024 * 1024;
+
+pub(crate) struct Stream {
+    decoder: frame::RequestStream,
+    lease: Lease,
+    request: Option<Request>,
+    head_bytes: usize,
+    id: Option<String>,
+    mode: Option<BodyMode>,
+    started: Instant,
+    body_started: Option<Instant>,
+    received: u64,
+    complete: bool,
+    paused: Option<Instant>,
+    writing: Option<Instant>,
+    sent: u64,
+    source: Option<StreamResponse>,
+    upstream: bool,
+    waiting_reader: bool,
+    source_bytes: usize,
+    timeout: Option<Arc<AtomicBool>>,
+    pub reset: bool,
+}
+
+impl Stream {
+    pub fn new(lease: Lease, now: Instant) -> Self {
+        Self {
+            decoder: Default::default(),
+            lease,
+            started: now,
+            request: None,
+            head_bytes: 0,
+            id: None,
+            mode: None,
+            body_started: None,
+            received: 0,
+            complete: false,
+            paused: None,
+            writing: None,
+            sent: 0,
+            source: None,
+            upstream: false,
+            waiting_reader: false,
+            source_bytes: 0,
+            timeout: None,
+            reset: false,
+        }
+    }
+
+    fn charge(&mut self) -> Result<(), u16> {
+        let exchange = match &self.mode {
+            Some(BodyMode::Exchange(e)) => e.buffered_bytes(),
+            _ => 0,
+        };
+        let bytes = self
+            .decoder
+            .buffered_bytes()
+            .saturating_add(self.head_bytes)
+            .saturating_add(self.request.as_ref().map_or(0, |req| req.body.capacity()))
+            .saturating_add(exchange)
+            .saturating_add(self.source_bytes);
+        self.lease.retain(bytes).then_some(()).ok_or(503)
+    }
+
+    pub(super) fn sending(&self) -> bool {
+        self.source.is_some()
+    }
+
+    /// A zero allowance still advances the upload, response head and deadlines.
+    pub(super) fn tick_limited(
+        &mut self,
+        rx: &mut Input<'_>,
+        tx: &mut Output,
+        ctx: &mut Context<'_>,
+        max_body_read: usize,
+    ) -> Result<(), u64> {
+        if self.writing.is_none() {
+            let result = self.receive(rx, tx, ctx);
+            let status = match result {
+                Ok(Some(reply)) => self.respond(reply, tx, ctx).err(),
+                Ok(None) => self.charge().err(),
+                Err(Error::Connection(code)) => return Err(code),
+                Err(Error::Http(status)) => Some(status),
+            };
+            if let Some(status) = status {
+                self.mode = None;
+                self.source = None;
+                self.source_bytes = 0;
+                self.timeout = None;
+                let status = if (400..=599).contains(&status) {
+                    status
+                } else {
+                    500
+                };
+                let response = StreamResponse::new(status, Vec::new(), Some(0), io::empty());
+                if self.respond(response, tx, ctx).is_err() {
+                    self.reset = true;
+                }
+            }
+        }
+        if let Some(start) = self.writing {
+            let c = ctx.config;
+            let absolute = start + Duration::from_millis(c.write_timeout_ms);
+            let limit = if tx.finish && tx.data.is_empty() {
+                // Only acknowledgments remain, including for a HEAD response.
+                absolute
+            } else {
+                rate_deadline(
+                    start,
+                    self.sent,
+                    c.min_write_bytes_per_sec,
+                    c.min_write_grace_ms,
+                )
+                .map_or(absolute, |at| absolute.min(at))
+            };
+            if ctx.now >= limit {
+                if self.waiting_reader {
+                    if let Some(flag) = &self.timeout {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+                self.reset = true;
+            } else {
+                ctx.wake_at(limit);
+                if max_body_read != 0 && tx.data.is_empty() && !tx.finish {
+                    self.produce(tx, ctx, max_body_read);
+                }
+            }
+            if tx.finish || self.reset {
+                self.source = None;
+                self.lease.retain(0);
+            }
+        }
+        Ok(())
+    }
+
+    fn receive(
+        &mut self,
+        rx: &mut Input<'_>,
+        tx: &mut Output,
+        ctx: &mut Context<'_>,
+    ) -> Result<Option<StreamResponse>, Error> {
+        let c = ctx.config;
+        let upstream_wait_ms = c.idle_timeout_ms.min(c.write_timeout_ms);
+        let absolute = self.started
+            + Duration::from_millis(if self.request.is_none() {
+                c.header_timeout_ms
+            } else if self.complete {
+                upstream_wait_ms
+            } else {
+                c.body_timeout_ms
+            });
+        if ctx.now >= absolute {
+            if self.complete || self.paused.is_some() {
+                if let Some(BodyMode::Exchange(e)) = &mut self.mode {
+                    e.upstream_timeout();
+                }
+                return Err(Error::Http(504));
+            }
+            return Err(Error::Http(408));
+        }
+        ctx.wake_at(absolute);
+        for _ in 0..32 {
+            // Receive permits another upload fragment. The upstream remains
+            // readable and can wake us with a final response before that
+            // fragment arrives. A poll with no new input must be bounded.
+            if let Some(BodyMode::Exchange(exchange)) = &mut self.mode {
+                let progress = exchange
+                    .poll(ctx.exchanges, ctx.waker, self.complete)
+                    .map_err(Error::Http)?;
+                match progress {
+                    ExchangePoll::Wait(when) => {
+                        self.paused.get_or_insert(ctx.now);
+                        if let Some(at) = when {
+                            ctx.wake_at(at);
+                        }
+                        return Ok(None);
+                    }
+                    ExchangePoll::Yield => {
+                        self.paused.get_or_insert(ctx.now);
+                        ctx.waker.wake_by_ref();
+                        return Ok(None);
+                    }
+                    ExchangePoll::Receive if !self.complete => {
+                        if let (Some(start), Some(paused)) =
+                            (&mut self.body_started, self.paused.take())
+                        {
+                            *start += ctx.now.saturating_duration_since(paused);
+                        }
+                    }
+                    ExchangePoll::Receive => return Err(Error::Http(500)),
+                    ExchangePoll::Ready {
+                        response,
+                        buffered_bytes,
+                    } => {
+                        self.timeout = exchange.take_body_timeout();
+                        self.upstream = true;
+                        self.source_bytes = buffered_bytes;
+                        return Ok(Some(response));
+                    }
+                }
+            }
+            if let Some(start) = self.body_started {
+                if let Some(at) = rate_deadline(
+                    start,
+                    self.received,
+                    c.min_read_bytes_per_sec,
+                    c.min_read_grace_ms,
+                ) {
+                    if ctx.now >= at {
+                        return Err(Error::Http(408));
+                    }
+                    ctx.wake_at(at);
+                }
+            }
+            if rx.finished() {
+                self.decoder.finish()?;
+                let req = self.request.as_ref().ok_or(Error::Http(400))?;
+                self.complete = true;
+                self.started = ctx.now;
+                let reply = match self.mode.take() {
+                    Some(BodyMode::Exchange(exchange)) => Reply::Pending(exchange),
+                    Some(BodyMode::Stream(sink)) => sink.finish(req),
+                    _ => ctx.handler.respond(req),
+                };
+                match reply {
+                    Reply::Buffered(res) => {
+                        if res.body.len() > MAX_RESPONSE_BODY_BYTES {
+                            return Err(Error::Http(500));
+                        }
+                        self.source_bytes = res.body.len();
+                        return Ok(Some(StreamResponse::new(
+                            res.status,
+                            res.headers,
+                            Some(res.body.len() as u64),
+                            Cursor::new(res.body),
+                        )));
+                    }
+                    Reply::Stream(res) => return Ok(Some(res)),
+                    Reply::Pending(exchange) => {
+                        self.mode = Some(BodyMode::Exchange(exchange));
+                        self.charge().map_err(Error::Http)?;
+                        ctx.wake_at(ctx.now + Duration::from_millis(upstream_wait_ms));
+                        continue;
+                    }
+                }
+            }
+            if rx.available().is_empty() {
+                return Ok(None);
+            }
+            let mut input = rx.available();
+            let before = input.len();
+            let event = self.decoder.next(&mut input, c, self.request.as_ref())?;
+            let consumed = before - input.len();
+            match event {
+                Some(Event::Head(mut req, length)) => {
+                    rx.consume(consumed);
+                    self.id =
+                        Some(request_id::generate(req.uri.as_bytes()).ok_or(Error::Http(500))?);
+                    // FIN immediately after HEADERS needs no upload callbacks.
+                    // finish() still rejects a promised but missing body.
+                    let at_end = rx.finished();
+                    let checked = self.lease.admit_head(c, &req.headers).and_then(|()| {
+                        if at_end {
+                            Ok(())
+                        } else {
+                            ctx.handler.validate_head(&req)
+                        }
+                    });
+                    req.peer_addr = Some(self.lease.peer_addr);
+                    req.client_ip = Some(self.lease.client_ip());
+                    req.tls = Some(ctx.tls.clone());
+                    let expect =
+                        req.header("expect").is_some() && length != Some(0) && !rx.has_final_size();
+                    // Only the body can grow after admission. Avoid walking
+                    // every header for each short DATA fragment.
+                    self.head_bytes = req.retained_bytes() - req.body.capacity();
+                    self.request = Some(req);
+                    checked.map_err(Error::Http)?;
+                    self.charge().map_err(Error::Http)?;
+                    if at_end {
+                        continue;
+                    }
+                    self.body_started = Some(ctx.now);
+                    let deadline = self.started + Duration::from_millis(c.body_timeout_ms);
+                    if ctx.now >= deadline {
+                        return Err(Error::Http(408));
+                    }
+                    ctx.wake_at(deadline);
+                    if expect || length.is_some_and(|n| n > 0) {
+                        self.begin(ctx, length).map_err(Error::Http)?;
+                    }
+                    if expect {
+                        if ctx.max_section < 42 {
+                            return Err(Error::Http(417));
+                        }
+                        tx.data.extend(frame::continue_response());
+                    }
+                }
+                Some(Event::Data(data)) => {
+                    if self.mode.is_none() {
+                        self.begin(ctx, None).map_err(Error::Http)?;
+                    }
+                    self.received += data.len() as u64;
+                    let req = self.request.as_mut().ok_or(Error::Http(400))?;
+                    match self.mode.as_mut().unwrap() {
+                        BodyMode::Buffer => {
+                            if self.received > BUFFER_LIMIT as u64 {
+                                return Err(Error::Http(413));
+                            }
+                            let capacity = req.body.capacity();
+                            if self.received as usize > capacity {
+                                let fixed = self.head_bytes + self.decoder.buffered_bytes();
+                                let limit =
+                                    self.lease
+                                        .buffer_limit()
+                                        .saturating_sub(fixed)
+                                        .min(BUFFER_LIMIT)
+                                        .min(c.max_body_bytes)
+                                        .min(self.decoder.content_length().unwrap_or(u64::MAX)
+                                            as usize);
+                                if self.received as usize > limit {
+                                    return Err(Error::Http(503));
+                                }
+                                // Vec normally doubles on growth. Cap the last
+                                // expansion without preallocating from an
+                                // untrusted Content-Length on the first read.
+                                if capacity * 2 > limit {
+                                    req.body.reserve_exact(limit - req.body.len());
+                                }
+                            }
+                            req.body.extend_from_slice(data);
+                        }
+                        BodyMode::Discard => {}
+                        BodyMode::Stream(sink) => sink.chunk(data).map_err(Error::Http)?,
+                        BodyMode::Exchange(exchange) => {
+                            exchange.chunk(data).map_err(Error::Http)?
+                        }
+                    }
+                    rx.consume(consumed);
+                    self.charge().map_err(Error::Http)?;
+                }
+                Some(Event::Trailers) | None => rx.consume(consumed),
+            }
+        }
+        ctx.waker.wake_by_ref();
+        Ok(None)
+    }
+
+    fn begin(&mut self, ctx: &Context<'_>, length: Option<u64>) -> Result<(), u16> {
+        let req = self.request.as_ref().ok_or(400u16)?;
+        let mode = ctx.handler.begin_body(req)?;
+        if matches!(mode, BodyMode::Buffer) && length.is_some_and(|n| n > BUFFER_LIMIT as u64) {
+            return Err(413);
+        }
+        self.mode = Some(mode);
+        self.charge()
+    }
+
+    fn respond(
+        &mut self,
+        mut res: StreamResponse,
+        tx: &mut Output,
+        ctx: &mut Context<'_>,
+    ) -> Result<(), u16> {
+        if self.id.is_none() {
+            self.id = request_id::generate(&[]);
+        }
+        let id = self.id.as_ref().ok_or(500u16)?;
+        let head = self.request.as_ref().is_some_and(|r| r.method == "HEAD");
+        let (bytes, body) = headers::response(
+            res.status,
+            std::mem::take(&mut res.headers),
+            res.length,
+            head,
+            id,
+            ctx.max_section,
+        )
+        .map_err(|_| 500u16)?;
+        self.mode = None;
+        // The flow hands its receive/send reservation to this tick. The new
+        // source and HEADERS (possibly following 100 Continue) must both fit
+        // before committing a status, a log or another large allocation.
+        let source_bytes = if body { self.source_bytes } else { 0 };
+        let head = Output::queued_capacity(tx.data.len() + bytes.len());
+        let first_data = if source_bytes > 0 {
+            Output::queued_capacity(DATA_PREFIX + 1)
+        } else {
+            0
+        };
+        let needed = tx.data.capacity().max(head) + first_data;
+        if source_bytes.saturating_add(needed) > self.lease.buffer_limit()
+            || !self.lease.retain(source_bytes)
+        {
+            return Err(503);
+        }
+        tx.data.reserve_exact(bytes.len());
+        let request = self.request.take();
+        self.head_bytes = 0;
+        let id = self.id.take().unwrap();
+        if ctx.config.access_log {
+            ctx.logs.push(match request {
+                Some(req) => {
+                    ctx.fields
+                        .capture(req, id, res.status, ctx.config.access_log_include_query)
+                }
+                None => AccessLog {
+                    peer_addr: Some(self.lease.peer_addr),
+                    client_ip: Some(self.lease.client_ip()),
+                    tls: Some(ctx.tls.clone()),
+                    http_host: None,
+                    request_id: id,
+                    uri: None,
+                    request_url: None,
+                    method: None,
+                    status: res.status,
+                },
+            });
+        }
+        self.decoder = Default::default();
+        self.writing = Some(ctx.now);
+        tx.data.extend(bytes);
+        tx.finish = !body;
+        self.source = body.then_some(res);
+        Ok(())
+    }
+
+    fn produce(&mut self, tx: &mut Output, ctx: &Context<'_>, max_body_read: usize) {
+        let Some(source) = self.source.as_mut() else {
+            return;
+        };
+        let mut chunk = [0; BODY_CHUNK];
+        let max = source
+            .length
+            .map_or(BODY_CHUNK as u64, |n| n - self.sent)
+            .min(BODY_CHUNK.min(max_body_read) as u64) as usize;
+        self.waiting_reader = false;
+        match source.reader.read(&mut chunk[..max]) {
+            Ok(0) if source.length.is_none() => tx.finish = true,
+            Ok(n) if n > 0 && n <= max => {
+                frame::append_data(&mut tx.data, &chunk[..n]);
+                self.sent += n as u64;
+                tx.finish = source.length == Some(self.sent);
+            }
+            Err(e) if self.upstream && e.kind() == io::ErrorKind::WouldBlock => {
+                self.waiting_reader = true
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => ctx.waker.wake_by_ref(),
+            _ => self.reset = true,
+        }
+    }
+}

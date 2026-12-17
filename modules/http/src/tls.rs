@@ -178,6 +178,10 @@ impl HttpTlsConfig {
 
     /// Load once per worker and apply HTTP ALPN, SNI and core session policies.
     pub fn load(&self) -> Result<Arc<rustls::ServerConfig>, String> {
+        self.load_for(false)
+    }
+
+    pub(crate) fn load_for(&self, quic: bool) -> Result<Arc<rustls::ServerConfig>, String> {
         self.validate_structure()?;
         let default = load_certified_key(&self.certificate, &self.private_key)
             .map_err(|e| format!("HTTP tls: {e}"))?;
@@ -200,12 +204,21 @@ impl HttpTlsConfig {
         };
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let quic_versions = [&rustls::version::TLS13];
         let mut server = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(if quic {
+                &quic_versions
+            } else {
+                rustls::DEFAULT_VERSIONS
+            })
             .map_err(|e| format!("HTTP TLS versions: {e}"))?
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(resolver));
-        server.alpn_protocols = vec![b"http/1.1".to_vec()];
+        server.alpn_protocols = vec![if quic {
+            b"h3".to_vec()
+        } else {
+            b"http/1.1".to_vec()
+        }];
         configure_sessions(&mut server, &self.session.policy())
             .map_err(|e| format!("HTTP tls.session: {e}"))?;
         Ok(Arc::new(server))

@@ -86,6 +86,19 @@ impl Admission {
 }
 
 impl Lease {
+    /// A multiplexed stream owns its retained bytes and any forwarded-client
+    /// quota. The parent holds the direct peer quota for the entire connection.
+    pub(crate) fn stream(&self) -> Self {
+        Self {
+            usage: self.usage.clone(),
+            peer_addr: self.peer_addr,
+            trusted_proxy: self.trusted_proxy,
+            counted_ip: None,
+            request_ip: None,
+            charged: 0,
+        }
+    }
+
     fn reserve_ip(&mut self, ip: IpAddr, config: &HttpConfig) -> bool {
         debug_assert!(self.counted_ip.is_none());
         let limit = config.connection_limit_for(ip);

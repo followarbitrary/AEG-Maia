@@ -1,0 +1,697 @@
+//! RFC 9114 stream roles and frame sequencing. Inputs are contiguous QUIC
+//! stream fragments. Neither DATA nor unknown frame payloads are retained.
+
+use super::{headers, qpack};
+use crate::{HttpConfig, Request};
+use aeg_maia::net::quic::{put, varint};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, VecDeque};
+
+const STREAM_CREATION_ERROR: u64 = 0x103;
+pub(super) const CLOSED_CRITICAL_STREAM: u64 = 0x104;
+const FRAME_UNEXPECTED: u64 = 0x105;
+const FRAME_ERROR: u64 = 0x106;
+const EXCESSIVE_LOAD: u64 = 0x107;
+const ID_ERROR: u64 = 0x108;
+const SETTINGS_ERROR: u64 = 0x109;
+const MISSING_SETTINGS: u64 = 0x10a;
+const QPACK_DECOMPRESSION_FAILED: u64 = 0x200;
+const QPACK_ENCODER_STREAM_ERROR: u64 = 0x201;
+const QPACK_DECODER_STREAM_ERROR: u64 = 0x202;
+
+const DATA: u64 = 0;
+const HEADERS: u64 = 1;
+const CANCEL_PUSH: u64 = 3;
+const SETTINGS: u64 = 4;
+const PUSH_PROMISE: u64 = 5;
+const GOAWAY: u64 = 7;
+const MAX_PUSH_ID: u64 = 13;
+
+const MAX_SETTINGS_BYTES: u64 = 4096;
+const DATA_BATCH: usize = 8192;
+
+fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 9);
+    put(kind, &mut out);
+    put(payload.len() as u64, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Initial control stream bytes, including stream type. A static-only codec
+/// advertises zero dynamic table capacity and zero blocked streams.
+pub(super) fn settings(max_header_bytes: usize) -> Vec<u8> {
+    let mut payload = vec![1, 0, 7, 0, 6];
+    put(max_header_bytes as u64, &mut payload);
+    let mut out = vec![0];
+    out.extend(frame(SETTINGS, &payload));
+    out
+}
+
+pub(super) fn goaway(stream_id: u64) -> Vec<u8> {
+    let mut payload = Vec::new();
+    put(stream_id, &mut payload);
+    frame(GOAWAY, &payload)
+}
+
+/// Write a bounded body read directly into the stream buffer.
+/// Its length always fits in a one- or two-byte QUIC integer.
+pub(super) fn append_data(out: &mut VecDeque<u8>, bytes: &[u8]) {
+    let len = bytes.len();
+    assert!(len <= DATA_BATCH);
+    out.reserve_exact(len + 2 + usize::from(len >= 64));
+    out.push_back(DATA as u8);
+    if len < 64 {
+        out.push_back(len as u8);
+    } else {
+        out.extend((0x4000 | len as u16).to_be_bytes());
+    }
+    out.extend(bytes);
+}
+
+#[cfg(test)]
+pub(super) fn data(bytes: &[u8]) -> Vec<u8> {
+    frame(DATA, bytes)
+}
+
+pub(super) fn headers(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+    frame(HEADERS, &qpack::encode(fields))
+}
+
+pub(super) fn continue_response() -> Vec<u8> {
+    headers(&[(b":status", b"100")])
+}
+
+#[derive(Default)]
+struct Frames {
+    // At most one partially received QUIC integer (stream type, frame type
+    // or length). Non-minimal encodings are valid at the HTTP/3 layer.
+    partial: [u8; 8],
+    used: usize,
+    kind: Option<u64>,
+    remaining: u64,
+    // Bounded HEADERS, control fields or a QPACK cancellation instruction.
+    block: Vec<u8>,
+}
+
+impl Frames {
+    fn number(&mut self, input: &mut &[u8]) -> Option<u64> {
+        if self.used == 0 {
+            if let Some(n) = varint(input) {
+                return Some(n);
+            }
+        }
+        while let Some((&byte, rest)) = input.split_first() {
+            *input = rest;
+            self.partial[self.used] = byte;
+            self.used += 1;
+            if let Some(n) = varint(&mut &self.partial[..self.used]) {
+                self.used = 0;
+                return Some(n);
+            }
+        }
+        None
+    }
+
+    /// Return the current frame's type and remaining payload length. After a
+    /// split header the caller sees None only when all input was consumed.
+    fn header(&mut self, input: &mut &[u8]) -> Option<(u64, u64)> {
+        if self.kind.is_none() {
+            self.kind = self.number(input);
+        }
+        let kind = self.kind?;
+        if self.remaining == 0 {
+            self.remaining = self.number(input)?;
+        }
+        Some((kind, self.remaining))
+    }
+
+    fn take<'a>(&mut self, input: &mut &'a [u8], limit: usize) -> &'a [u8] {
+        let len = self.remaining.min(input.len().min(limit) as u64) as usize;
+        let (fragment, rest) = input.split_at(len);
+        *input = rest;
+        self.remaining -= len as u64;
+        if self.remaining == 0 {
+            self.kind = None;
+        }
+        fragment
+    }
+
+    fn collect<'a>(&mut self, input: &mut &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        let fragment = self.take(input, usize::MAX);
+        if self.remaining == 0 && self.block.is_empty() {
+            return Some(Cow::Borrowed(fragment));
+        }
+        self.block.extend_from_slice(fragment);
+        (self.remaining == 0).then(|| Cow::Owned(std::mem::take(&mut self.block)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Error {
+    Connection(u64),
+    Http(u16),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Event<'a> {
+    Head(Request, Option<u64>),
+    Data(&'a [u8]),
+    Trailers,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Head,
+    Body,
+    Trailers,
+}
+
+#[derive(Default)]
+pub(super) struct RequestStream {
+    frames: Frames,
+    phase: Phase,
+    length: Option<u64>,
+    received: u64,
+}
+
+impl RequestStream {
+    pub(super) fn content_length(&self) -> Option<u64> {
+        self.length
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.frames.block.capacity()
+    }
+
+    /// Supply the previously returned head to check a possible trailer
+    /// section. Stop after each application event so uploads can back off.
+    /// DATA borrows the input until the caller consumes its receive buffer.
+    pub(super) fn next<'a>(
+        &mut self,
+        input: &mut &'a [u8],
+        config: &HttpConfig,
+        request: Option<&Request>,
+    ) -> Result<Option<Event<'a>>, Error> {
+        use Error::{Connection, Http};
+        while let Some((kind, left)) = self.frames.header(input) {
+            match kind {
+                DATA if self.phase == Phase::Body => {
+                    let total = self.received.checked_add(left).ok_or(Http(413))?;
+                    if total > config.max_body_bytes as u64 {
+                        return Err(Http(413));
+                    }
+                    if self.length.is_some_and(|n| total > n) {
+                        return Err(Http(400));
+                    }
+                    let part = self.frames.take(input, DATA_BATCH);
+                    if !part.is_empty() {
+                        self.received += part.len() as u64;
+                        return Ok(Some(Event::Data(part)));
+                    }
+                }
+                HEADERS if self.phase != Phase::Trailers => {
+                    // Huffman codes use at most 30 bits per decoded byte.
+                    // Reject oversized encodings before retaining the block.
+                    let limit = (config.max_header_bytes as u64)
+                        .saturating_mul(4)
+                        .saturating_add(16);
+                    if left > limit {
+                        return Err(Http(431));
+                    }
+                    let Some(block) = self.frames.collect(input) else {
+                        return Ok(None);
+                    };
+                    let fields =
+                        qpack::decode(&block, config.max_header_bytes).map_err(|e| match e {
+                            qpack::Error::Invalid => Connection(QPACK_DECOMPRESSION_FAILED),
+                            qpack::Error::TooLarge => Http(431),
+                        })?;
+                    if self.phase == Phase::Head {
+                        let (head, length) = headers::request(fields, config).map_err(Http)?;
+                        self.phase = Phase::Body;
+                        self.length = length;
+                        return Ok(Some(Event::Head(head, length)));
+                    }
+                    headers::trailers(fields, request.ok_or(Http(400))?).map_err(Http)?;
+                    self.phase = Phase::Trailers;
+                    return Ok(Some(Event::Trailers));
+                }
+                // Also reject reserved HTTP/2 frame types 2, 6, 8 and 9.
+                0..=9 | MAX_PUSH_ID => return Err(Connection(FRAME_UNEXPECTED)),
+                _ => {
+                    self.frames.take(input, usize::MAX);
+                }
+            }
+            if input.is_empty() {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Only a clean FIN triggers the length checks. A QUIC reset drops this
+    /// parser and any upload sink without completing the message.
+    pub(super) fn finish(&self) -> Result<(), Error> {
+        if self.frames.kind.is_some() || self.frames.used != 0 {
+            return Err(Error::Connection(FRAME_ERROR));
+        }
+        if self.phase == Phase::Head || self.length.is_some_and(|n| n != self.received) {
+            return Err(Error::Http(400));
+        }
+        Ok(())
+    }
+}
+
+/// Connection-wide state shared by all incoming unidirectional streams.
+pub(crate) struct Control {
+    critical: [bool; 4],
+    settings: bool,
+    max_push_id: Option<u64>,
+    pub(super) goaway: Option<u64>,
+    pub(super) max_field_section_size: u64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            critical: [false; 4],
+            settings: false,
+            max_push_id: None,
+            goaway: None,
+            max_field_section_size: u64::MAX,
+        }
+    }
+}
+
+impl Control {
+    fn apply(&mut self, kind: u64, mut payload: &[u8]) -> Result<(), u64> {
+        if kind == SETTINGS {
+            let mut seen = BTreeSet::new();
+            while !payload.is_empty() {
+                let id = varint(&mut payload).ok_or(FRAME_ERROR)?;
+                let value = varint(&mut payload).ok_or(FRAME_ERROR)?;
+                if !seen.insert(id) || matches!(id, 0 | 2..=5) {
+                    return Err(SETTINGS_ERROR);
+                }
+                if id == 6 {
+                    self.max_field_section_size = value;
+                }
+            }
+            self.settings = true;
+            return Ok(());
+        }
+        let id = varint(&mut payload).ok_or(FRAME_ERROR)?;
+        if !payload.is_empty() {
+            return Err(FRAME_ERROR);
+        }
+        match kind {
+            GOAWAY if self.goaway.is_none_or(|previous| id <= previous) => self.goaway = Some(id),
+            MAX_PUSH_ID if self.max_push_id.is_none_or(|previous| id >= previous) => {
+                self.max_push_id = Some(id);
+            }
+            // No PUSH_PROMISE was ever made, so no push ID can be cancelled.
+            _ => return Err(ID_ERROR),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct UniStream {
+    kind: Option<u64>,
+    frames: Frames,
+}
+
+impl UniStream {
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.frames.block.capacity()
+    }
+
+    pub(super) fn critical(&self) -> bool {
+        matches!(self.kind, Some(0 | 2 | 3))
+    }
+
+    pub(super) fn feed(
+        &mut self,
+        mut input: &[u8],
+        fin: bool,
+        control: &mut Control,
+    ) -> Result<(), u64> {
+        if self.kind.is_none() {
+            let Some(kind) = self.frames.number(&mut input) else {
+                // A stream may close before even its type has arrived.
+                return Ok(());
+            };
+            self.kind = Some(kind);
+            if kind == 1
+                || (self.critical()
+                    && std::mem::replace(&mut control.critical[kind as usize], true))
+            {
+                return Err(STREAM_CREATION_ERROR);
+            }
+        }
+        match self.kind {
+            Some(0) => self.control(input, control)?,
+            Some(2) => {
+                // Capacity zero permits only Set Dynamic Table Capacity(0).
+                if input.iter().any(|&byte| byte != 0x20) {
+                    return Err(QPACK_ENCODER_STREAM_ERROR);
+                }
+            }
+            Some(3) => {
+                // No dynamic references can be acknowledged or incremented.
+                // A peer can still cancel a stream (RFC 9204 §4.4.2).
+                for &byte in input {
+                    let instruction = &mut self.frames.block;
+                    if instruction.is_empty() && byte & 0xc0 != 0x40 {
+                        return Err(QPACK_DECODER_STREAM_ERROR);
+                    }
+                    instruction.push(byte);
+                    if qpack::prefixed(instruction, 6)
+                        .map_err(|_| QPACK_DECODER_STREAM_ERROR)?
+                        .is_some()
+                    {
+                        instruction.clear();
+                    }
+                }
+            }
+            _ => return Ok(()), // Unknown stream types are discarded.
+        }
+        if fin {
+            return Err(CLOSED_CRITICAL_STREAM);
+        }
+        Ok(())
+    }
+
+    fn control(&mut self, mut input: &[u8], control: &mut Control) -> Result<(), u64> {
+        while !input.is_empty() {
+            let Some((kind, left)) = self.frames.header(&mut input) else {
+                break;
+            };
+            if !control.settings && kind != SETTINGS {
+                return Err(MISSING_SETTINGS);
+            }
+            match kind {
+                SETTINGS if control.settings => return Err(FRAME_UNEXPECTED),
+                SETTINGS if left > MAX_SETTINGS_BYTES => return Err(EXCESSIVE_LOAD),
+                CANCEL_PUSH | GOAWAY | MAX_PUSH_ID if left > 8 => return Err(FRAME_ERROR),
+                SETTINGS | CANCEL_PUSH | GOAWAY | MAX_PUSH_ID => {
+                    if let Some(payload) = self.frames.collect(&mut input) {
+                        control.apply(kind, &payload)?;
+                    }
+                }
+                DATA | HEADERS | PUSH_PROMISE | 2 | 6 | 8 | 9 => return Err(FRAME_UNEXPECTED),
+                _ => {
+                    self.frames.take(&mut input, usize::MAX);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Error::{Connection, Http};
+
+    fn head(length: Option<&[u8]>) -> Vec<u8> {
+        let mut fields: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"example.test"),
+            (b":path", b"/upload"),
+        ];
+        if let Some(value) = length {
+            fields.push((b"content-length", value));
+        }
+        headers(&fields)
+    }
+
+    fn parse(bytes: &[u8], fragment: usize) -> Result<(Request, Vec<u8>, bool), Error> {
+        let config = HttpConfig::default();
+        let mut stream = RequestStream::default();
+        let mut request = None;
+        let mut body = Vec::new();
+        let mut trailers = false;
+        for mut input in bytes.chunks(fragment) {
+            while let Some(event) = stream.next(&mut input, &config, request.as_ref())? {
+                match event {
+                    Event::Head(head, _) => request = Some(head),
+                    Event::Data(data) => {
+                        assert!((1..=DATA_BATCH).contains(&data.len()));
+                        body.extend_from_slice(data);
+                    }
+                    Event::Trailers => trailers = true,
+                }
+            }
+            assert!(input.is_empty());
+        }
+        stream.finish()?;
+        assert_eq!(stream.buffered_bytes(), 0);
+        Ok((request.unwrap(), body, trailers))
+    }
+
+    #[test]
+    fn only_fragmented_field_sections_allocate_an_assembly_buffer() {
+        let mut frames = Frames::default();
+        let mut input = &b"\x01\x03abc\x01\x03d"[..];
+        assert_eq!(frames.header(&mut input), Some((HEADERS, 3)));
+        assert!(matches!(
+            frames.collect(&mut input),
+            Some(Cow::Borrowed(b"abc"))
+        ));
+        assert_eq!(frames.header(&mut input), Some((HEADERS, 3)));
+        assert!(frames.collect(&mut input).is_none());
+        assert_eq!(frames.block, b"d");
+        let mut tail = &b"ef"[..];
+        assert!(matches!(frames.collect(&mut tail), Some(Cow::Owned(bytes)) if bytes == b"def"));
+        assert_eq!(frames.block.capacity(), 0);
+    }
+
+    #[test]
+    fn split_headers_data_trailers_and_extensions_in_every_position() {
+        let extension = frame(1 << 31, &[0; 87]);
+        let bytes = [
+            extension.clone(),
+            head(Some(b"67")),
+            extension.clone(),
+            data(b"abc"),
+            data(&[]),
+            data(&[1; 64]),
+            extension.clone(),
+            headers(&[(b"digest", b"ok")]),
+            extension,
+        ]
+        .concat();
+        for size in 1..=bytes.len() {
+            let (req, body, trailers) = parse(&bytes, size).unwrap();
+            assert_eq!(req.uri, "/upload");
+            assert_eq!(body, [b"abc".as_slice(), &[1; 64]].concat());
+            assert!(trailers);
+        }
+    }
+
+    #[test]
+    fn data_writes_reuse_reserved_space_and_match_the_general_encoder() {
+        let mut out = VecDeque::with_capacity(DATA_BATCH + 4);
+        let capacity = out.capacity();
+        for len in [0, 1, 63, 64, DATA_BATCH - 3, DATA_BATCH] {
+            let bytes = vec![42; len];
+            out.push_back(7);
+            append_data(&mut out, &bytes);
+            assert_eq!(out.capacity(), capacity);
+            assert_eq!(out.pop_front(), Some(7));
+            assert_eq!(out, data(&bytes));
+            out.clear();
+        }
+    }
+
+    #[test]
+    fn data_is_delivered_before_frame_end_and_in_bounded_batches() {
+        let mut stream = RequestStream::default();
+        let config = HttpConfig::default();
+        let bytes = [head(None), data(&[42; 30_000])].concat();
+        let mut input = &bytes[..bytes.len() - 1];
+        let Some(Event::Head(req, None)) = stream.next(&mut input, &config, None).unwrap() else {
+            panic!("expected head");
+        };
+        let payload = &bytes[bytes.len() - 30_000..];
+        let mut received = 0;
+        while let Some(Event::Data(part)) = stream.next(&mut input, &config, Some(&req)).unwrap() {
+            assert!(part.len() <= DATA_BATCH);
+            assert_eq!(part.as_ptr(), payload[received..].as_ptr());
+            received += part.len();
+        }
+        assert_eq!(received, 29_999);
+        assert_eq!(stream.buffered_bytes(), 0);
+        assert_eq!(stream.finish(), Err(Connection(FRAME_ERROR)));
+        assert_eq!(
+            stream.next(&mut &[42][..], &config, Some(&req)),
+            Ok(Some(Event::Data(&[42])))
+        );
+        stream.finish().unwrap();
+    }
+
+    #[test]
+    fn truncated_frames_invalid_compression_and_excess_data_are_distinguished() {
+        assert_eq!(parse(&[], 1), Err(Http(400)));
+        for suffix in [&[0x40][..], &[0], &[0, 1], &[0x21, 2, 0], &[1, 2, 0]] {
+            assert_eq!(
+                parse(&[&head(None)[..], suffix].concat(), 1),
+                Err(Connection(FRAME_ERROR))
+            );
+        }
+        assert_eq!(
+            parse(&frame(HEADERS, &[1, 0]), 1),
+            Err(Connection(QPACK_DECOMPRESSION_FAILED))
+        );
+        assert_eq!(parse(&head(Some(b"1")), 1), Err(Http(400)));
+        assert_eq!(
+            parse(&[head(Some(b"3")), data(b"ab"), data(b"cd")].concat(), 1),
+            Err(Http(400))
+        );
+        let mut oversized = vec![HEADERS as u8];
+        put(1 << 40, &mut oversized);
+        assert_eq!(parse(&oversized, 1), Err(Http(431)));
+        assert_eq!(parse(&[head(None), oversized].concat(), 1), Err(Http(431)));
+        let mut prefix = head(None);
+        prefix.push(DATA as u8);
+        put(1 << 40, &mut prefix);
+        assert_eq!(parse(&prefix, 1), Err(Http(413)));
+        let large = headers(&[(b"x", &[b'x'; 16384])]);
+        assert_eq!(parse(&large, 128), Err(Http(431)));
+    }
+
+    #[test]
+    fn unexpected_frames_and_forbidden_trailers_are_rejected() {
+        for kind in [
+            DATA,
+            2,
+            CANCEL_PUSH,
+            SETTINGS,
+            PUSH_PROMISE,
+            6,
+            GOAWAY,
+            8,
+            9,
+            MAX_PUSH_ID,
+        ] {
+            assert_eq!(
+                parse(&frame(kind, &[]), 1),
+                Err(Connection(FRAME_UNEXPECTED))
+            );
+        }
+        for extra in [headers(&[]), data(&[])] {
+            let bytes = [head(None), headers(&[]), extra].concat();
+            assert_eq!(parse(&bytes, 1), Err(Connection(FRAME_UNEXPECTED)));
+        }
+        let bytes = [head(None), headers(&[(b"host", b"replaced.test")])].concat();
+        assert_eq!(parse(&bytes, 1), Err(Http(400)));
+    }
+
+    #[test]
+    fn settings_and_control_are_incremental_and_apply_monotone_limits() {
+        assert_eq!(settings(128), [0, 4, 7, 1, 0, 7, 0, 6, 0x40, 0x80]);
+        let bytes = [
+            settings(65536),
+            frame(0x21, &[0; 8192]),
+            frame(MAX_PUSH_ID, &[0]),
+            frame(MAX_PUSH_ID, &[3]),
+            goaway(128),
+            goaway(4),
+        ]
+        .concat();
+        let mut control = Control::default();
+        let mut stream = UniStream::default();
+        for fragment in bytes.chunks(1) {
+            stream.feed(fragment, false, &mut control).unwrap();
+            assert!(stream.buffered_bytes() <= 16);
+        }
+        assert_eq!(control.max_field_section_size, 65536);
+        assert_eq!(control.goaway, Some(4));
+        assert_eq!(control.max_push_id, Some(3));
+        assert_eq!(stream.feed(&goaway(5), false, &mut control), Err(ID_ERROR));
+    }
+
+    #[test]
+    fn control_stream_rejects_invalid_settings_frames_and_unsolicited_pushes() {
+        let parse = |bytes: &[u8]| UniStream::default().feed(bytes, false, &mut Control::default());
+        assert_eq!(parse(&[0, 0x21, 0]), Err(MISSING_SETTINGS));
+        assert_eq!(parse(&[0, 4, 0, 4, 0]), Err(FRAME_UNEXPECTED));
+        assert_eq!(parse(&[0, 4, 1, 6]), Err(FRAME_ERROR));
+        assert_eq!(parse(&[0, 4, 4, 6, 1, 6, 2]), Err(SETTINGS_ERROR));
+        assert_eq!(parse(&[0, 4, 2, 0x21, 0]), Ok(()));
+        assert_eq!(parse(&[0, 4, 0x50, 1]), Err(EXCESSIVE_LOAD));
+        for id in [0, 2, 3, 4, 5] {
+            assert_eq!(parse(&[0, 4, 2, id, 1]), Err(SETTINGS_ERROR));
+        }
+        for kind in [0, 1, 2, 5, 6, 8, 9] {
+            assert_eq!(parse(&[0, 4, 0, kind, 0]), Err(FRAME_UNEXPECTED));
+        }
+        assert_eq!(parse(&[0, 4, 0, 7, 2, 0, 0]), Err(FRAME_ERROR));
+        assert_eq!(parse(&[0, 4, 0, 3, 1, 0]), Err(ID_ERROR));
+        assert_eq!(parse(&[0, 4, 0, 13, 1, 1, 13, 1, 0]), Err(ID_ERROR));
+    }
+
+    #[test]
+    fn critical_stream_roles_are_unique_and_cannot_end() {
+        let mut control = Control::default();
+        for kind in [0, 2, 3] {
+            let mut stream = UniStream::default();
+            stream.feed(&[0x40], false, &mut control).unwrap();
+            assert!(!stream.critical());
+            stream.feed(&[kind], false, &mut control).unwrap();
+            assert!(stream.critical());
+            assert_eq!(
+                stream.feed(&[], true, &mut control),
+                Err(CLOSED_CRITICAL_STREAM)
+            );
+            assert_eq!(
+                UniStream::default().feed(&[kind], false, &mut control),
+                Err(STREAM_CREATION_ERROR)
+            );
+        }
+        assert_eq!(
+            UniStream::default().feed(&[1], false, &mut control),
+            Err(STREAM_CREATION_ERROR)
+        );
+        for bytes in [&[0xc0][..], &[0x21, 1, 2, 3], &[0x40, 0x21, 0]] {
+            UniStream::default()
+                .feed(bytes, true, &mut control)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn zero_capacity_allows_only_zero_capacity_and_cancellation_instructions() {
+        let mut control = Control::default();
+        let mut encoder = UniStream::default();
+        encoder.feed(&[2, 0x20, 0x20], false, &mut control).unwrap();
+        assert_eq!(
+            encoder.feed(&[0x21], false, &mut control),
+            Err(QPACK_ENCODER_STREAM_ERROR)
+        );
+        let mut decoder = UniStream::default();
+        decoder.feed(&[3, 0x40, 0x7f], false, &mut control).unwrap();
+        decoder.feed(&[0x80, 1], false, &mut control).unwrap();
+        assert_eq!(
+            decoder.feed(&[0x80], false, &mut control),
+            Err(QPACK_DECODER_STREAM_ERROR)
+        );
+    }
+
+    #[test]
+    fn continue_is_an_interim_headers_frame() {
+        let bytes = continue_response();
+        let mut input = &bytes[..];
+        assert_eq!(varint(&mut input), Some(HEADERS));
+        assert_eq!(varint(&mut input), Some(input.len() as u64));
+        assert_eq!(
+            qpack::decode(input, 42).unwrap(),
+            [(b":status".to_vec(), b"100".to_vec())]
+        );
+    }
+}

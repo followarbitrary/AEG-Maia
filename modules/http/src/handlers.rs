@@ -1,8 +1,8 @@
 //! Bind a validated route to its content handler at worker startup.
 
 use crate::{
-    BodyMode, Handler, Header, Request, Response, ReverseProxyHandler, RouteConfig,
-    StaticFileHandler,
+    BodyMode, Handler, Header, Reply, Request, Response, ReverseProxyHandler, RouteConfig,
+    StaticFileHandler, StreamResponse, Version,
 };
 use std::sync::Arc;
 
@@ -16,6 +16,22 @@ impl Handler for InlineHandler {
     fn handle(&self, _request: &Request) -> Response {
         // Share the immutable body but let the transport amend its own headers.
         self.0.clone()
+    }
+
+    fn respond(&self, request: &Request) -> Reply {
+        let response = self.handle(request);
+        if request.version != Version::Http3 {
+            return response.into();
+        }
+        // The route owns these bytes for the worker's lifetime. Only the
+        // chunks pulled by each request belong to the transport budget.
+        StreamResponse::new(
+            response.status,
+            response.headers,
+            Some(response.body.len() as u64),
+            std::io::Cursor::new(response.body),
+        )
+        .into()
     }
 }
 

@@ -4,13 +4,13 @@
 
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
 use super::response::{encode_response, encode_response_with_framing, encode_stream_head};
-use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
 use crate::types::{
     AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request,
     Response, Version,
 };
+use crate::{ExchangeContext, rate_deadline};
 use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
@@ -1136,14 +1136,6 @@ impl OutgoingBody {
     }
 }
 
-/// First whole millisecond at which the average falls below the minimum.
-fn rate_deadline(start: Instant, bytes: u64, minimum: u64, grace_ms: u64) -> Option<Instant> {
-    let rate_ms = bytes.saturating_mul(1000).checked_div(minimum)?;
-    start.checked_add(Duration::from_millis(
-        grace_ms.max(rate_ms.saturating_add(1)),
-    ))
-}
-
 /// Produce only trusted headers/body and never recurse if an encoder rejects an
 /// invalid caller-provided request id. The last-resort response is static ASCII.
 fn error_response(
@@ -1189,6 +1181,7 @@ fn error_response(
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
+        Version::Http3 => unreachable!("HTTP/1 parser cannot produce HTTP/3"),
     };
     let mut encoded = format!(
         "{protocol} 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 22\r\nConnection: close\r\n\r\n"

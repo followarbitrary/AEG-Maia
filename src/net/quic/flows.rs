@@ -1,0 +1,602 @@
+//! QUIC stream lifecycle, flow control, scheduling and bounded buffering.
+use super::connection::Close;
+use super::packet::put;
+use super::params::Peer;
+use super::reassembly::Recv;
+use super::recovery::{Frame, Space};
+use super::{Action, Application, Budget, Context, Output, Service};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::{Duration, Instant};
+
+const WINDOW: u64 = 65536;
+const CONNECTION_WINDOW: u64 = 524288;
+const MAX_STREAMS: u64 = 1 << 60;
+const FRAME_BYTES: usize = 1024;
+// Type, stream ID, offset and length, including the largest supported varints.
+const FRAME_OVERHEAD: usize = 20;
+const BATCH: usize = 8;
+/// Maximum stream payload scheduled in one turn, before congestion,
+/// flow-control and memory limits.
+pub const WRITE_QUANTUM: usize = FRAME_BYTES * BATCH;
+const MAX_PENDING: usize = 128;
+
+#[derive(Default)]
+struct SendBuffer {
+    output: Output,
+    limit: u64,
+    offset: u64,
+    fin_queued: bool,
+    // Bytes held by reliable STREAM frames, including their headers. Probe
+    // copies share the original delivery and never increment this counter.
+    outstanding: usize,
+}
+
+impl Output {
+    /// Capacity required to queue a block as reliable STREAM frames.
+    pub fn queued_capacity(len: usize) -> usize {
+        len + len.div_ceil(FRAME_BYTES) * FRAME_OVERHEAD
+    }
+}
+
+impl SendBuffer {
+    fn allowance<A: Application>(free: usize, credit: usize, ctx: &mut Context<'_, A>) -> usize {
+        // Invert queued_capacity including STREAM envelopes. Only the
+        // application knows the minimum size of a useful write.
+        let full = free / (FRAME_BYTES + FRAME_OVERHEAD);
+        let tail = free % (FRAME_BYTES + FRAME_OVERHEAD);
+        let fits = full * FRAME_BYTES + tail.saturating_sub(FRAME_OVERHEAD);
+        if fits < A::MIN_WRITE {
+            // Other connections can free shared capacity without delivering
+            // a packet on this connection. Don't busy-poll the source.
+            ctx.wake_at(ctx.now + Duration::from_millis(10));
+            return 0;
+        }
+        credit.min(fits)
+    }
+
+    fn credit(&self, peer: &Peer, sent: u64) -> u64 {
+        (peer.max_data - sent).min(self.limit - self.offset)
+    }
+
+    fn slots(&self, space: &Space, share: usize) -> usize {
+        if self.fin_queued {
+            return 0;
+        }
+        share
+            .saturating_sub(self.outstanding)
+            .div_ceil(FRAME_BYTES)
+            .min(BATCH)
+            .min(MAX_PENDING.saturating_sub(space.queue.len()))
+    }
+
+    /// Queue one scheduling quantum. The path congestion controller still
+    /// governs actual UDP sends. A zero-length FIN needs no byte credit.
+    fn queue(
+        &mut self,
+        id: u64,
+        space: &mut Space,
+        sent: &mut u64,
+        peer: &Peer,
+        slots: usize,
+    ) -> bool {
+        let before = self.outstanding;
+        for _ in 0..slots {
+            let n = (self.credit(peer, *sent).min(FRAME_BYTES as u64) as usize)
+                .min(self.output.data.len());
+            let fin = self.output.finish && n == self.output.data.len() && !self.fin_queued;
+            if n == 0 && !fin {
+                break;
+            }
+            let mut data = Vec::with_capacity(n + FRAME_OVERHEAD);
+            data.push(if fin { 0x0f } else { 0x0e });
+            put(id, &mut data);
+            put(self.offset, &mut data);
+            put(n as u64, &mut data);
+            data.extend(self.output.data.drain(..n));
+            *sent += n as u64;
+            self.offset += n as u64;
+            self.fin_queued |= fin;
+            self.outstanding += data.len();
+            space.queue.push_back(Frame {
+                data,
+                stream: Some(id),
+            });
+            if self.output.data.is_empty() {
+                // Reliable frames now own this batch. Don't retain a second
+                // allocation until the next read or the final acknowledgment.
+                self.output.data = VecDeque::new();
+                break;
+            }
+        }
+        self.outstanding != before
+    }
+}
+
+enum Role<A: Application> {
+    Bidi(Box<A::Bidi>),
+    Uni(A::Uni),
+    Control,
+    // Keep only flow control state until the peer supplies a final size.
+    Discard,
+}
+
+struct Flow<A: Application> {
+    rx: Recv,
+    limit: u64,
+    tx: SendBuffer,
+    role: Role<A>,
+    stopped: bool,
+}
+
+impl<A: Application> Flow<A> {
+    fn new(role: Role<A>, limit: u64) -> Self {
+        Self {
+            rx: Recv::default(),
+            limit: WINDOW,
+            role,
+            stopped: false,
+            tx: SendBuffer {
+                limit,
+                ..Default::default()
+            },
+        }
+    }
+
+    // Sending FIN closes only the local half. Continue delivering peer
+    // bytes until a clean end or an explicit StopReceiving.
+    fn complete(&self) -> bool {
+        self.tx.fin_queued && self.tx.outstanding == 0 && (self.stopped || self.rx.finished())
+    }
+
+    fn compact(&mut self) {
+        self.rx.compact();
+        if self.tx.output.data.len() <= self.tx.output.data.capacity() / 2 {
+            self.tx.output.data.shrink_to_fit();
+        }
+    }
+
+    fn buffered(&self) -> usize {
+        let uni = match &self.role {
+            Role::Uni(parser) => A::uni_buffered(parser),
+            _ => 0,
+        };
+        self.rx.buffered_bytes() + self.tx.output.data.capacity() + uni
+    }
+}
+
+/// High water mark and implicit streams skipped by out-of-order delivery.
+/// The number of holes cannot exceed the advertised concurrent stream
+/// limit. Completed streams therefore cost no memory on long-lived sessions.
+#[derive(Default)]
+struct StreamIds {
+    next: u64,
+    holes: BTreeSet<u64>,
+}
+
+impl StreamIds {
+    fn first_use(&mut self, ordinal: u64) -> bool {
+        if ordinal < self.next {
+            return self.holes.remove(&ordinal);
+        }
+        self.holes.extend(self.next..ordinal);
+        self.next = ordinal + 1;
+        true
+    }
+}
+
+pub(super) struct Flows<A: Application> {
+    open: BTreeMap<u64, Flow<A>>,
+    // A late retransmission must never dispatch a completed request again.
+    opened: [StreamIds; 2],
+    session: A::Session,
+    rx_total: u64,
+    rx_limit: u64,
+    consumed: u64,
+    tx_total: u64,
+    max_bidi: u64,
+    max_uni: u64,
+    bidi_count: usize,
+    next_bidi: u64,
+    next_send: u64,
+    // Connection-owned stream storage only. The application owns its own reservations.
+    buffered: usize,
+    pub draining: bool,
+}
+
+impl<A: Application> Default for Flows<A> {
+    fn default() -> Self {
+        Self {
+            open: BTreeMap::new(),
+            opened: Default::default(),
+            session: Default::default(),
+            rx_total: 0,
+            rx_limit: CONNECTION_WINDOW,
+            consumed: 0,
+            tx_total: 0,
+            max_bidi: 100,
+            max_uni: 8,
+            bidi_count: 0,
+            next_bidi: 0,
+            next_send: 0,
+            buffered: 0,
+            draining: false,
+        }
+    }
+}
+
+fn command(space: &mut Space, numbers: &[u64]) {
+    let mut frame = Vec::new();
+    for &value in numbers {
+        put(value, &mut frame);
+    }
+    space.queue.push_back(frame.into());
+}
+
+impl<A: Application> Flows<A> {
+    pub fn start(&mut self, peer: &Peer, app: &A) {
+        let Some(bytes) = app.start(&mut self.session) else {
+            return;
+        };
+        let mut control = Flow::new(Role::Control, peer.uni_data);
+        control.tx.output.data = bytes.into();
+        self.buffered += control.buffered();
+        self.open.insert(3, control);
+    }
+
+    pub fn drain(&mut self) {
+        if !self.draining {
+            self.draining = true;
+            if let Some(control) = self.open.get_mut(&3) {
+                let previous = control.tx.output.data.capacity();
+                control
+                    .tx
+                    .output
+                    .data
+                    .extend(A::drain(&mut self.session, self.next_bidi));
+                self.buffered += control.tx.output.data.capacity() - previous;
+            }
+        }
+    }
+
+    pub fn idle(&self) -> bool {
+        self.bidi_count > 0 && self.open.keys().all(|id| id % 4 != 0)
+    }
+
+    pub fn drained(&self) -> bool {
+        self.draining
+            && self.open.iter().all(|(id, f)| {
+                id % 4 == 2 || (*id == 3 && f.tx.output.data.is_empty() && f.tx.outstanding == 0)
+            })
+    }
+
+    /// The normal per-datagram check is constant time. Reclaim unused
+    /// capacity only if the worker would otherwise reject this connection.
+    pub fn retain(&mut self, lease: &mut A::Budget, base: usize) -> bool {
+        if lease.retain(base + self.buffered) {
+            return true;
+        }
+        for flow in self.open.values_mut() {
+            let before = flow.buffered();
+            flow.compact();
+            self.buffered -= before - flow.buffered();
+        }
+        lease.retain(base + self.buffered)
+    }
+
+    pub fn acknowledge(&mut self, id: u64, bytes: usize) {
+        if let Some(flow) = self.open.get_mut(&id) {
+            flow.tx.outstanding -= bytes;
+        }
+    }
+
+    pub fn credit(&mut self, id: u64, value: u64) -> Result<(), u64> {
+        if id % 4 != 0 && id != 3 {
+            return Err(5);
+        }
+        if let Some(flow) = self.open.get_mut(&id) {
+            flow.tx.limit = flow.tx.limit.max(value);
+        }
+        Ok(())
+    }
+
+    pub fn cancel(
+        &mut self,
+        space: &mut Space,
+        id: u64,
+        final_size: Option<u64>,
+    ) -> Result<(), Close> {
+        if id == 3 {
+            if final_size.is_some() || !self.open.contains_key(&id) {
+                return Err(Close::Transport(5));
+            }
+            A::reset_uni(None).map_err(Close::Application)?;
+            if let Some(flow) = self.open.remove(&id) {
+                self.buffered -= flow.buffered();
+                space.cancel(id);
+                command(space, &[4, id, A::CANCELLED, flow.tx.offset]);
+            }
+            return Ok(());
+        }
+        if id % 4 == 2 && final_size.is_none() {
+            return Err(Close::Transport(5));
+        }
+        if let Some(flow) = self.open.get_mut(&id) {
+            if let Role::Uni(parser) = &flow.role {
+                A::reset_uni(Some(parser)).map_err(Close::Application)?;
+            }
+            if let Some(size) = final_size {
+                if size > flow.limit {
+                    return Err(Close::Transport(3));
+                }
+                let consumed = flow.rx.consumed();
+                let allocated = flow.rx.buffered_bytes();
+                self.rx_total += flow.rx.reset(size)?;
+                self.buffered -= allocated;
+                self.consumed += size - consumed;
+                if self.rx_total > self.rx_limit {
+                    return Err(Close::Transport(3));
+                }
+                // RESET_STREAM in response to our STOP_SENDING ends the
+                // upload only. The response may still be in flight.
+                if flow.stopped && matches!(flow.role, Role::Bidi(_)) {
+                    return Ok(());
+                }
+            }
+            if matches!(flow.role, Role::Bidi(_)) {
+                space.cancel(id);
+                command(space, &[4, id, A::CANCELLED, flow.tx.offset]);
+                if !flow.rx.has_final_size() && !flow.stopped {
+                    command(space, &[5, id, A::CANCELLED]);
+                }
+            }
+            self.retire(space, id);
+        }
+        Ok(())
+    }
+
+    fn retire(&mut self, space: &mut Space, id: u64) {
+        let mut flow = self.open.remove(&id).expect("retiring an open stream");
+        self.buffered -= flow.buffered();
+        self.consumed += flow.rx.discard();
+        if !flow.rx.has_final_size() {
+            flow.role = Role::Discard;
+            flow.tx = SendBuffer::default();
+            flow.stopped = true;
+            self.open.insert(id, flow);
+            return;
+        }
+        let (kind, limit) = if id % 4 == 0 {
+            (0x12, &mut self.max_bidi)
+        } else {
+            (0x13, &mut self.max_uni)
+        };
+        if *limit < MAX_STREAMS && !self.draining {
+            *limit += 1;
+            command(space, &[kind, *limit]);
+        }
+    }
+
+    pub fn open(
+        &mut self,
+        id: u64,
+        peer: &Peer,
+        lease: &A::Budget,
+        service: &Service<A>,
+        now: Instant,
+        space: &mut Space,
+    ) -> Result<(), u64> {
+        if id & 1 != 0 {
+            return Err(5);
+        }
+        let uni = id & 2 != 0;
+        if id / 4 >= if uni { self.max_uni } else { self.max_bidi } {
+            return Err(4);
+        }
+        if !self.opened[usize::from(uni)].first_use(id / 4) {
+            return Ok(());
+        }
+        if uni {
+            self.open
+                .insert(id, Flow::new(Role::Uni(Default::default()), 0));
+        } else if self.draining {
+            command(space, &[4, id, A::REJECTED, 0]);
+            command(space, &[5, id, A::REJECTED]);
+        } else {
+            let stream = service.app.open(lease, id, now);
+            self.open
+                .insert(id, Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data));
+            self.next_bidi = self.next_bidi.max(id + 4).min((1 << 62) - 4);
+            self.bidi_count += 1;
+            let limit = service.config.max_bidi_total;
+            if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
+                self.drain();
+            }
+        }
+        Ok(())
+    }
+
+    pub fn receive(&mut self, id: u64, offset: u64, bytes: &[u8], fin: bool) -> Result<(), u64> {
+        if let Some(flow) = self.open.get_mut(&id) {
+            if offset + bytes.len() as u64 > flow.limit {
+                return Err(3);
+            }
+            let before = flow.rx.buffered_bytes();
+            self.rx_total += if flow.stopped {
+                let delta = flow.rx.insert(offset + bytes.len() as u64, &[], fin)?;
+                self.consumed += flow.rx.discard();
+                delta
+            } else {
+                flow.rx.insert(offset, bytes, fin)?
+            };
+            self.buffered = self.buffered - before + flow.rx.buffered_bytes();
+            if self.rx_total > self.rx_limit {
+                return Err(3);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn tick(
+        &mut self,
+        space: &mut Space,
+        peer: &Peer,
+        ctx: &mut Context<'_, A>,
+        lease: &mut A::Budget,
+        base: usize,
+        window: usize,
+    ) -> Result<(), Close> {
+        let mut finished = Vec::new();
+        let mut reset = Vec::new();
+        let mut writers = 0;
+        // Process unidirectional streams first. Count only streams
+        // competing for send credit, excluding unrelated pending input.
+        for (&id, flow) in &mut self.open {
+            if flow.complete() {
+                finished.push(id);
+                continue;
+            }
+            match &mut flow.role {
+                Role::Uni(parser) => {
+                    let before = flow.rx.buffered_bytes() + A::uni_buffered(parser);
+                    while !flow.rx.available().is_empty() {
+                        let size = flow.rx.available().len();
+                        A::receive_uni(&mut self.session, parser, flow.rx.available(), false)
+                            .map_err(Close::Application)?;
+                        flow.rx.consume(size);
+                        self.consumed += size as u64;
+                    }
+                    if flow.rx.finished() {
+                        A::receive_uni(&mut self.session, parser, &[], true)
+                            .map_err(Close::Application)?;
+                        finished.push(id);
+                    }
+                    self.buffered = self.buffered - before + flow.buffered();
+                }
+                Role::Discard if flow.rx.has_final_size() => finished.push(id),
+                Role::Bidi(stream)
+                    if flow.tx.offset < flow.tx.limit
+                        && (A::wants_write(stream) || !flow.tx.output.data.is_empty()) =>
+                {
+                    writers += 1
+                }
+                _ => {}
+            }
+            if id % 4 == 2 && flow.rx.consumed() + WINDOW / 2 >= flow.limit {
+                flow.limit = flow.rx.consumed() + WINDOW;
+                command(space, &[0x11, id, flow.limit]);
+            }
+        }
+        for id in finished.drain(..) {
+            self.retire(space, id);
+        }
+        if A::draining(&self.session) {
+            self.drain();
+        }
+        // Prioritize the server unidirectional stream over new data.
+        if peer.uni_streams > 0 {
+            if let Some(control) = self.open.get_mut(&3) {
+                let before = control.tx.output.data.capacity();
+                control.tx.queue(3, space, &mut self.tx_total, peer, BATCH);
+                self.buffered -= before - control.tx.output.data.capacity();
+            }
+        }
+
+        // Round-robin starts *after the last stream actually served*. A turn
+        // with no credit must not advance the cursor. Always drive deadlines
+        // and receive-side work, including on streams without send credit.
+        let share = window.div_ceil(writers.max(1)).max(FRAME_BYTES);
+        let start = self.next_send;
+        for range in [start..u64::MAX, 0..start] {
+            for (&id, flow) in self.open.range_mut(range) {
+                let Role::Bidi(stream) = &mut flow.role else {
+                    continue;
+                };
+                let tx = &mut flow.tx;
+                let slots = tx.slots(space, share);
+                let credit = tx
+                    .credit(peer, self.tx_total)
+                    .min((slots * FRAME_BYTES) as u64) as usize;
+                ctx.allowance = if A::wants_write(stream) && tx.output.data.is_empty() && credit > 0
+                {
+                    let used = base + space.buffered() + self.buffered;
+                    let free = lease.buffer_limit().saturating_sub(used);
+                    SendBuffer::allowance(free, credit, ctx)
+                } else {
+                    0
+                };
+
+                // Only one stream is executing on the worker. Temporarily
+                // lend its own rx/tx capacity back while it transfers bytes
+                // into the request or the reliable queue. Siblings stay billed.
+                let others = self.buffered - flow.rx.buffered_bytes() - tx.output.data.capacity();
+                if !lease.retain(base + others + space.buffered()) {
+                    return Err(Close::Application(A::OVERLOADED));
+                }
+                self.buffered = others;
+                let mut input = flow.rx.input();
+                let before = input.available().len();
+                let action =
+                    match A::poll(&mut self.session, stream, &mut input, &mut tx.output, ctx) {
+                        Ok(action) => action,
+                        Err(code) => {
+                            self.buffered += flow.buffered();
+                            return Err(Close::Application(code));
+                        }
+                    };
+                let consumed = before - input.available().len();
+                flow.rx.consume(consumed);
+                self.consumed += consumed as u64;
+                if action == Action::Reset {
+                    reset.push(id);
+                } else {
+                    if action == Action::StopReceiving && !flow.rx.finished() && !flow.stopped {
+                        flow.stopped = true;
+                        self.consumed += flow.rx.discard();
+                        if !flow.rx.has_final_size() {
+                            command(space, &[5, id, A::NO_ERROR]);
+                        }
+                    }
+                    if flow.rx.consumed() + WINDOW / 2 >= flow.limit && !flow.stopped {
+                        flow.limit = flow.rx.consumed() + WINDOW;
+                        command(space, &[0x11, id, flow.limit]);
+                    }
+                    if tx.queue(id, space, &mut self.tx_total, peer, slots) {
+                        self.next_send = id + 4;
+                        if (!tx.output.data.is_empty() || A::wants_write(stream))
+                            && tx.credit(peer, self.tx_total) != 0
+                            && tx.slots(space, share) > 0
+                        {
+                            ctx.waker.wake_by_ref();
+                        }
+                    }
+                }
+                if action != Action::Reset && flow.complete() {
+                    finished.push(id);
+                }
+                // A parser yield can leave a short unread tail in the same
+                // allocation as the bytes just transferred to the handler.
+                let held = flow.buffered();
+                if held != 0
+                    && base + self.buffered + space.buffered() + held > lease.buffer_limit()
+                {
+                    flow.compact();
+                }
+                self.buffered += flow.buffered();
+            }
+        }
+        for id in finished {
+            self.retire(space, id);
+        }
+        for id in reset {
+            self.cancel(space, id, None)?;
+        }
+        if self.consumed + CONNECTION_WINDOW / 2 >= self.rx_limit {
+            self.rx_limit = self.consumed + CONNECTION_WINDOW;
+            command(space, &[0x10, self.rx_limit]);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests;

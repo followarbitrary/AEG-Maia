@@ -1,5 +1,5 @@
 //! Encode a single upstream HTTP/1.1 request head. The caller forwards the
-//! decoded entity using the same framing, with fresh chunk boundaries.
+//! decoded entity with explicit length or fresh chunk boundaries.
 
 use crate::byteclass::{Class, all};
 use crate::types::{Header, Request, Version, is_token, parse_authority, valid_header_value};
@@ -103,7 +103,7 @@ pub(super) struct PreparedHead<'a> {
 }
 
 // Reject invalid forwarding directives before consuming a shared turn.
-pub(super) fn prepare(request: &Request) -> Result<PreparedHead<'_>, u16> {
+pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead<'_>, u16> {
     if request.headers.len() > MAX_HEADERS {
         return Err(431);
     }
@@ -157,8 +157,17 @@ pub(super) fn prepare(request: &Request) -> Result<PreparedHead<'_>, u16> {
             chunked = true;
         }
     }
-    if (request.version == Version::Http11 && host.is_none()) || (chunked && length.is_some()) {
+    if (request.version != Version::Http10 && host.is_none()) || (chunked && length.is_some()) {
         return Err(400);
+    }
+    // An HTTP/3 upload without Content-Length ends at stream FIN. Only
+    // streaming uploads need newly generated HTTP/1.1 chunk boundaries.
+    if request.version == Version::Http3 && length.is_none() {
+        if streaming {
+            chunked = true;
+        } else if !request.body.is_empty() {
+            length = Some(request.body.len());
+        }
     }
 
     Ok(PreparedHead {
@@ -230,7 +239,7 @@ impl PreparedHead<'_> {
 mod tests {
     use super::{hop_by_hop, prepare};
     use crate::v1::parser::{ParseLimits, parse_request};
-    use crate::{Header, Request};
+    use crate::{Header, Request, Version};
     use aeg_maia::net::TlsHandshakeInfo;
     use std::sync::Arc;
 
@@ -249,7 +258,7 @@ mod tests {
 
     fn head(request: &Request) -> Result<String, u16> {
         let address = "[2001:db8::a]:8080";
-        prepare(request)?
+        prepare(request, false)?
             .encode(address)
             .map(|head| String::from_utf8(head.bytes).unwrap())
     }
@@ -313,6 +322,45 @@ mod tests {
         assert!(upstream.header("x-forwarded-for").is_none());
         assert_eq!(upstream.header("x-forwarded-proto"), Some("http"));
         assert_eq!(upstream.body, b"a");
+    }
+
+    #[test]
+    fn http3_uses_http11_framing_only_on_the_upstream_hop() {
+        let mut request = parsed("POST / HTTP/1.1\r\nHost: a\r\n\r\n");
+        request.version = Version::Http3;
+        let encode = |request: &Request, streaming| {
+            prepare(request, streaming)
+                .unwrap()
+                .encode("backend")
+                .unwrap()
+        };
+        let open = encode(&request, true);
+        assert_eq!(open.remaining, None);
+        let upstream = parsed(&(String::from_utf8(open.bytes).unwrap() + "1\r\na\r\n0\r\n\r\n"));
+        assert_eq!(upstream.header("transfer-encoding"), Some("chunked"));
+        assert_eq!(upstream.body, b"a");
+        let empty = encode(&request, false);
+        assert_eq!(empty.remaining, Some(0));
+        assert!(
+            parsed(&String::from_utf8(empty.bytes).unwrap())
+                .header("transfer-encoding")
+                .is_none()
+        );
+        request.body = vec![b'x'; 3];
+        let buffered = encode(&request, false);
+        assert_eq!(buffered.remaining, Some(3));
+        assert!(
+            String::from_utf8(buffered.bytes)
+                .unwrap()
+                .contains("Content-Length: 3\r\n")
+        );
+        request.headers.push(Header {
+            name: "Content-Length".into(),
+            value: "42".into(),
+        });
+        assert_eq!(encode(&request, true).remaining, Some(42));
+        request.headers.clear();
+        assert_eq!(head(&request), Err(400));
     }
 
     #[test]

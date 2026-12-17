@@ -1,0 +1,273 @@
+//! Datagram capabilities. The master binds each address once. Only its
+//! assigned worker receives a clone, including on same-generation respawn.
+
+use super::Connector;
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::{Arc, Mutex};
+
+/// Nonblocking handle to a module's UDP listener on one worker. All clones
+/// share receive ownership. No socket extraction, rebinding or DNS lookup.
+#[derive(Debug, Clone)]
+pub struct DatagramSocket(Arc<Datagram>);
+
+#[derive(Debug)]
+struct Datagram {
+    socket: UdpSocket,
+    local_ip: IpAddr,
+    // Serialize revocation with recv_from, even on module-created threads.
+    // The old worker acknowledges handoff only after the final receive returns.
+    receiving: Mutex<bool>,
+}
+
+impl DatagramSocket {
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.socket.local_addr()
+    }
+
+    /// False before the generation owns its listeners and on reload handoff.
+    /// A normal graceful shutdown retains ownership to drain existing flows.
+    pub fn is_receiving(&self) -> bool {
+        *self.0.receiving.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Returns WouldBlock when idle or not the current receiving generation.
+    pub fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let _receiving = self.require_ownership()?;
+        self.0.socket.recv_from(buffer)
+    }
+
+    /// Include the local destination address for replies on wildcard listeners.
+    /// The optional address is absent if the kernel omitted packet information.
+    pub fn recv_from_local(
+        &self,
+        buffer: &mut [u8],
+    ) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
+        let _receiving = self.require_ownership()?;
+        #[cfg(target_os = "linux")]
+        if self.0.local_ip.is_unspecified() {
+            return super::packet_info::receive(&self.0.socket, buffer);
+        }
+        let (len, peer) = self.0.socket.recv_from(buffer)?;
+        Ok((
+            len,
+            peer,
+            (!self.0.local_ip.is_unspecified()).then_some(self.0.local_ip),
+        ))
+    }
+
+    fn require_ownership(&self) -> io::Result<std::sync::MutexGuard<'_, bool>> {
+        let receiving = self.0.receiving.lock().unwrap_or_else(|p| p.into_inner());
+        if !*receiving {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(receiving)
+    }
+
+    /// Replies, including final shutdown packets, can be sent after handoff.
+    pub fn send_to(&self, buffer: &[u8], address: SocketAddr) -> io::Result<usize> {
+        self.0.socket.send_to(buffer, address)
+    }
+
+    /// On a wildcard listener, reply from the destination IP returned by
+    /// [`Self::recv_from_local`]. None lets the kernel select the source.
+    pub fn send_from_to(
+        &self,
+        buffer: &[u8],
+        source: Option<IpAddr>,
+        peer: SocketAddr,
+    ) -> io::Result<usize> {
+        let Some(ip) = source.filter(|ip| *ip != self.0.local_ip) else {
+            return self.send_to(buffer, peer);
+        };
+        if !self.0.local_ip.is_unspecified()
+            || ip.is_ipv4() != peer.is_ipv4()
+            || ip.is_ipv4() != self.0.local_ip.is_ipv4()
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(target_os = "linux")]
+        return super::packet_info::send(&self.0.socket, buffer, ip, peer);
+        #[cfg(not(target_os = "linux"))]
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl Connector {
+    /// Look up a UDP listener by module and local name. Returns None for
+    /// listeners assigned to another worker. Retain the handle and poll reads
+    /// from bounded module ticks; the core watches readiness during ownership.
+    pub fn udp_listener(&self, module: &str, name: &str) -> Option<DatagramSocket> {
+        self.udp
+            .iter()
+            .find(|(binding, _)| binding.module == module && binding.name == name)
+            .map(|(_, socket)| socket.clone())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_udp_listeners(
+        mut self,
+        sockets: Vec<(super::ListenerBinding, UdpSocket)>,
+    ) -> Self {
+        self.udp = sockets
+            .into_iter()
+            .map(|(binding, socket)| {
+                let local_ip = binding.address.ip();
+                (
+                    binding,
+                    DatagramSocket(Arc::new(Datagram {
+                        socket,
+                        local_ip,
+                        receiving: Mutex::new(false),
+                    })),
+                )
+            })
+            .collect();
+        self
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn register_udp(
+        &self,
+        poller: &crate::platform::Poller,
+        token: u64,
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        for (_, handle) in self.udp.iter() {
+            poller.add_inactive(handle.0.socket.as_raw_fd(), token)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_udp_ownership(
+        &self,
+        enabled: bool,
+        poller: &crate::platform::Poller,
+        token: u64,
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        for (_, handle) in self.udp.iter() {
+            let mut receiving = handle.0.receiving.lock().unwrap_or_else(|p| p.into_inner());
+            if *receiving != enabled {
+                poller.set_readable(handle.0.socket.as_raw_fd(), token, enabled)?;
+                *receiving = enabled;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{net::ListenerBinding, platform::Poller};
+
+    #[test]
+    fn wildcard_udp_replies_use_the_incoming_destination_ip() {
+        for (wildcard, source, destination) in [
+            ("0.0.0.0:0", "127.0.0.1:0", "127.0.0.2"),
+            ("[::]:0", "[::1]:0", "::1"),
+        ] {
+            let client = match UdpSocket::bind(source) {
+                Ok(client) => client,
+                Err(e)
+                    if source.starts_with('[')
+                        && (e.kind() == io::ErrorKind::AddrNotAvailable
+                            || e.raw_os_error() == Some(libc::EAFNOSUPPORT)) =>
+                {
+                    continue;
+                }
+                Err(e) => panic!("bind {source}: {e}"),
+            };
+            client
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let socket = crate::net::bind_udp_listener(wildcard.parse().unwrap()).unwrap();
+            let address = socket.local_addr().unwrap();
+            let binding = ListenerBinding {
+                module: "demo".into(),
+                name: "one".into(),
+                address,
+            };
+            let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
+            let handle = connector.udp_listener("demo", "one").unwrap();
+            let mut poller = Poller::new().unwrap();
+            connector.register_udp(&poller, 42).unwrap();
+            connector.set_udp_ownership(true, &poller, 42).unwrap();
+            let destination = SocketAddr::new(destination.parse().unwrap(), address.port());
+            client.send_to(b"ping", destination).unwrap();
+            assert_eq!(poller.wait(1000).unwrap(), [42]);
+            let mut buffer = [0; 8];
+            let (len, peer, local) = handle.recv_from_local(&mut buffer).unwrap();
+            assert_eq!(&buffer[..len], b"ping");
+            assert_eq!(peer, client.local_addr().unwrap());
+            assert_eq!(local, Some(destination.ip()));
+            assert_eq!(handle.send_from_to(b"pong", local, peer).unwrap(), 4);
+            assert_eq!(client.recv_from(&mut buffer).unwrap(), (4, destination));
+            assert_eq!(&buffer[..4], b"pong");
+        }
+    }
+
+    #[test]
+    fn udp_watch_registration_fails_before_reads_are_granted() {
+        use std::os::fd::AsRawFd;
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let binding = ListenerBinding {
+            module: "demo".into(),
+            name: "one".into(),
+            address: socket.local_addr().unwrap(),
+        };
+        let poller = Poller::new().unwrap();
+        // Force EPOLL_CTL_ADD to fail without changing process-wide limits.
+        poller.add(socket.as_raw_fd(), 1).unwrap();
+        let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
+        let handle = connector.udp_listener("demo", "one").unwrap();
+        let error = connector.register_udp(&poller, 42).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!handle.is_receiving());
+    }
+
+    #[test]
+    fn only_the_assigned_owner_can_read_and_wake_the_worker() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let address = socket.local_addr().unwrap();
+        let binding = ListenerBinding {
+            module: "demo".into(),
+            name: "one".into(),
+            address,
+        };
+        let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
+        assert!(connector.udp_listener("other", "one").is_none());
+        assert!(connector.udp_listener("demo", "other").is_none());
+        let handle = connector.clone().udp_listener("demo", "one").unwrap();
+        assert_eq!(handle.local_addr().unwrap(), address);
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = client.local_addr().unwrap();
+        let mut poller = Poller::new().unwrap();
+        connector.register_udp(&poller, 42).unwrap();
+        let mut buffer = [0; 8];
+        for _ in 0..2 {
+            client.send_to(b"ping", address).unwrap();
+            assert!(!handle.is_receiving());
+            assert_eq!(
+                handle.recv_from(&mut buffer).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(poller.wait(0).unwrap().is_empty());
+            connector.set_udp_ownership(true, &poller, 42).unwrap();
+            assert_eq!(poller.wait(1000).unwrap(), [42]);
+            assert!(handle.is_receiving());
+            assert_eq!(handle.recv_from(&mut buffer).unwrap(), (4, peer));
+            assert_eq!(&buffer[..4], b"ping");
+            assert_eq!(
+                handle.recv_from(&mut buffer).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            connector.set_udp_ownership(false, &poller, 42).unwrap();
+            assert_eq!(handle.send_to(b"close", peer).unwrap(), 5);
+        }
+    }
+}

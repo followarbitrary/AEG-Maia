@@ -4,7 +4,7 @@
 //!
 //! Module objects are constructed and registered in the single-threaded master,
 //! then inherited by direct `fork`. Constructors, `name`, registration,
-//! `validate`, `register_variables`, `validate_variables`, `listeners`,
+//! `validate`, `register_variables`, `validate_variables`, `listeners`, `udp_listeners`,
 //! `shared_regions`, and `generation_regions` are pure/inert master-side
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
@@ -49,9 +49,11 @@ pub trait PeerDirectory: Send + Sync {
 
 /// Resources created for a worker after fork.
 ///
-/// Listener sockets are owned by the core, not exposed to modules. The worker
-/// core dispatches accepted connections to `Module::on_connection`. Module state
-/// and this context are process-private and must never be stored in shared mmap.
+/// The core owns all listener descriptors. Workers dispatch accepted TCP
+/// connections to [`Module::on_connection`] and provide assigned UDP handles
+/// through [`crate::net::Connector::udp_listener`] or a core QUIC endpoint
+/// via [`crate::net::Connector::quic_server`]. Module state and this
+/// context are process-private and must never be stored in shared mmap.
 pub struct WorkerContext {
     pub slot: usize,
     pub generation: u64,
@@ -71,8 +73,7 @@ pub struct WorkerContext {
     /// Configuration-time variable definitions and dynamic getters, privately inherited.
     /// Runtime request data is supplied through `variables::Scope`, never registered here.
     pub variables: crate::variables::Registry,
-    /// Core nonblocking active-connect capability. Outbound FDs are worker-private,
-    /// never master-owned listeners or control-channel descriptors.
+    /// Core capabilities for worker-private outbound TCP and assigned UDP listeners.
     pub connector: crate::net::Connector,
     pub pool: crate::memory::BufferPool,
     /// Persistent mapping inherited by every generation of this master.
@@ -122,6 +123,14 @@ pub trait Module: Send + Sync {
     /// Declare listeners in the master without creating sockets or other resources.
     /// Names are module-local; the registry validates names and address ownership.
     fn listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
+        Ok(vec![])
+    }
+
+    /// Declare UDP listeners without creating sockets. Each address has a single
+    /// receiving worker. During start, obtain this worker's assigned listeners
+    /// through [`crate::net::Connector::udp_listener`] or attach them to
+    /// [`crate::net::Connector::quic_server`]. Poll in bounded worker ticks.
+    fn udp_listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
         Ok(vec![])
     }
 
@@ -249,6 +258,7 @@ impl Registry {
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
         }
         self.listener_plan(config)?;
+        self.udp_listener_plan(config)?;
         self.shared_plan(config)?;
         self.generation_plan(config)?;
         self.variable_plan(config)
@@ -279,15 +289,28 @@ impl Registry {
         Ok(variables)
     }
 
-    /// Validate declarative listener ownership without creating any sockets.
+    /// Validate declarative TCP listener ownership without creating any sockets.
     /// Bindings preserve module registration order and per-module declaration order.
     pub fn listener_plan(&self, config: &Config) -> Result<Vec<ListenerBinding>, String> {
+        self.plan_listeners(|module| module.listeners(config))
+    }
+
+    /// UDP has an independent name and address space. TCP and UDP can share a
+    /// port, but wildcard conflicts are rejected within each transport.
+    pub fn udp_listener_plan(&self, config: &Config) -> Result<Vec<ListenerBinding>, String> {
+        self.plan_listeners(|module| module.udp_listeners(config))
+            .map_err(|error| format!("UDP {error}"))
+    }
+
+    fn plan_listeners(
+        &self,
+        declare: impl Fn(&dyn Module) -> Result<Vec<ListenerSpec>, String>,
+    ) -> Result<Vec<ListenerBinding>, String> {
         let mut plan = Vec::new();
         let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
         for module in &self.modules {
             let mut names = BTreeSet::new();
-            let specs = module
-                .listeners(config)
+            let specs = declare(module.as_ref())
                 .map_err(|error| format!("module {:?} listeners: {error}", module.name()))?;
             for spec in specs {
                 if spec.name.is_empty() || spec.name.contains("::") {
@@ -952,6 +975,48 @@ mod tests {
         );
         assert_eq!(registry.listener_plan(&Config::default()).unwrap().len(), 4);
         registry.validate(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn udp_listeners_validate_independently_from_tcp_without_binding() {
+        struct Udp(Vec<ListenerSpec>);
+        impl Module for Udp {
+            fn name(&self) -> &str {
+                "datagrams"
+            }
+            fn udp_listeners(&self, _: &Config) -> Result<Vec<ListenerSpec>, String> {
+                Ok(self.0.clone())
+            }
+        }
+        let config = Config::default();
+        let occupied = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = occupied.local_addr().unwrap();
+        let first = listener("http", &address.to_string());
+        let mut registry = requirements_registry(vec![first.clone()], vec![]);
+        registry
+            .register(Arc::new(Udp(vec![first.clone()])))
+            .unwrap();
+        registry.validate(&config).unwrap();
+        assert_eq!(
+            registry.udp_listener_plan(&config).unwrap(),
+            vec![ListenerBinding {
+                module: "datagrams".into(),
+                name: "http".into(),
+                address
+            }]
+        );
+        for other in [
+            listener("name", "127.0.0.1:0"),
+            listener("http", "[::1]:8443"),
+            listener("other", &address.to_string()),
+            listener("all", &format!("0.0.0.0:{}", address.port())),
+        ] {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(Udp(vec![first.clone(), other])))
+                .unwrap();
+            assert!(registry.validate(&config).unwrap_err().contains("UDP"));
+        }
     }
 
     #[test]

@@ -12,6 +12,7 @@ pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
 pub enum Version {
     Http10,
     Http11,
+    Http3,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub struct Header {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    /// TCP peer supplied by the transport, absent for standalone parsed messages.
+    /// Transport peer, absent for standalone parsed messages.
     pub peer_addr: Option<SocketAddr>,
     /// Effective client used for admission, including trusted proxy resolution.
     pub client_ip: Option<IpAddr>,
@@ -87,7 +88,8 @@ pub struct Response {
 pub struct StreamResponse {
     pub status: u16,
     pub headers: Vec<Header>,
-    /// None selects chunked HTTP/1.1 or connection-delimited HTTP/1.0.
+    /// None selects chunked HTTP/1.1, connection-delimited HTTP/1.0 or
+    /// HTTP/3 DATA frames terminated by the end of the stream.
     pub length: Option<u64>,
     pub reader: Box<dyn std::io::Read + Send>,
 }
@@ -341,7 +343,7 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
 pub struct AccessLog {
     /// Original socket address, including for failures before HTTP headers validate.
     pub peer_addr: Option<SocketAddr>,
-    /// Effective IP for this request, falling back to the TCP peer before a valid head.
+    /// Effective IP for this request, falling back to the peer before a valid head.
     pub client_ip: Option<IpAddr>,
     pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub http_host: Option<String>,

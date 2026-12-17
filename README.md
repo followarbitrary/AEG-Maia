@@ -46,7 +46,7 @@ master 在发布 PID 前已屏蔽并接管控制信号，因此启动期收到 r
 - [内存](src/memory.rs)：worker 私有池、模块共享数据区、原子槽及robust进程共享锁。
 - [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
 - [日志](<src/logging.rs>) 是 core 内置服务，按等级路由到 console、file 或 null。master 同步写入，worker 使用进程私有的有界队列批量写入。
-- [网络接口](<src/net.rs>)和[worker acceptor](<src/process/acceptor.rs>)：全局监听需求、被动Acceptor与worker私有主动Connector，统一Connection I/O能力。
+- [网络接口](<src/net.rs>)提供 TCP 共享监听和[连接接收](<src/process/acceptor.rs>)、[UDP 收发](<src/net/datagram.rs>)、[QUIC v1 服务端](src/net/quic/mod.rs)、域名解析和主动连接。
 - [二进制控制帧](<src/ipc.rs>)：版本头、类型化payload、显式定长数值/有界变长数据编解码。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
 - 进程监督器：[master](src/process/master.rs)、[worker](src/process/worker.rs)、[协议](src/process/protocol.rs)，不实现业务协议。
@@ -59,28 +59,31 @@ master 是**单线程**，只做配置、监听资源、进程表与生命周期
 ### 模块生命周期
 
 ```text
-master: 按装配顺序注册业务模块 -> validate -> listener_plan/shared_plan/generation_plan
+master: 按装配顺序注册业务模块 -> validate -> listener_plan/udp_listener_plan/shared_plan/generation_plan
          -> 注册core内置变量 -> register_variables(全部业务provider) -> freeze
          -> 统一验证Logging/业务consumer
          -> 准备日志/监听socket/共享映射
          -> 私有timers监督startup / drain / kill / restart backoff
 worker: fork后创建独立timers -> start -> Ready -> Activate(注册epoll)
-        -> epoll监听事件 -> Accept Mutex -> accept -> 释放锁 -> on_connection
+        -> TCP 就绪 -> Accept Mutex -> accept -> 释放锁 -> on_connection
+        -> 获得 UDP 接收权 -> UDP 就绪 -> 模块在 tick 中处理数据报或驱动 QUIC 服务端
         -> timers(到期回调) -> tick(存量业务)
-        -> QUIT(移除监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
+        -> QUIT(移除 TCP 监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`shared_regions` 和 `generation_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心 epoll 统一处理监听事件和 accept。HTTP 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
+模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`udp_listeners`、`shared_regions` 和 `generation_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心 epoll 统一处理监听事件和 accept。HTTP/1 明文和 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
 
 ### 监听资源归属
 
-模块通过 `listeners(&Config) -> Vec<ListenerSpec>` 申报名称和地址，Registry生成带模块归属的ListenerBinding计划；这些声明表示跨worker共享、具有全局生命周期的监听资源，master只负责其socket/bind/listen与跨代复用；这不表示master创建所有网络FD。accept产生的连接和Connector主动连接都属于对应worker。不同模块或同模块重复绑定同一地址，以及同端口/同IP族的wildcard重叠，check即拒绝，不偷偷加入共享端口分流。IPv6监听设置v6only，IPv4/IPv6分开。
+模块通过 `listeners` 申报 TCP 监听，通过 `udp_listeners` 申报 UDP 监听。两者都返回 `Result<Vec<ListenerSpec>, String>`，由 master 统一绑定和跨代复用。`check` 按协议分别检查地址，同协议下重复绑定或同端口、同 IP 族的通配地址重叠会被拒绝。TCP 和 UDP 可以使用相同的 IP 与端口号。IPv6 监听设置 `v6only`。
 
-worker继承监听fd并统一注册epoll。Activate后才能accept；QUIT先移除监听事件，再调用quiesce，陈旧就绪事件也不再accept。Accept Mutex跨worker和跨代共享，仅覆盖每次最多16条accept的有界批次，**业务回调前释放**，也不在锁内进行日志IO；accept遇到fd/内存资源压力时，当前worker对应监听暂停epoll 100ms后重试，避免LT忙转。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管已设为非阻塞的连接；业务没有全局监听fd、原始bind/connect/accept或底层socket提取API，但可通过ctx.connector发起worker本地连接。单连接回调拒绝只记日志/关闭连接，不视为整个worker失败。
+worker 继承 TCP 监听 fd，在 Activate 后注册 epoll 并接收连接。QUIT 先移除监听事件，再调用 `quiesce`。Accept Mutex 跨 worker 和代共享，仅覆盖每批最多 16 次 accept，**业务回调前释放**，锁内不做日志 I/O。遇到 fd 或内存压力时，当前 worker 对相应监听暂停 100 ms 再重试。模块通过 `on_connection(listener_name, AcceptedConnection, &WorkerContext)` 接管非阻塞连接，通过 `ctx.connector` 主动连接。业务层无法提取底层 socket。单连接回调拒绝只记录日志并关闭连接。
 
 WorkerContext、事件总线、定时器、线程/连接状态、内存池和进程表全部为进程私有；ctx中的共享区句柄指向映射，并不表示ctx/Arc存储在共享内存里。模块不得绕过maia接口直接创建socket（这是模块开发契约，不是对恶意Rust代码的OS沙箱）。默认所有注册模块参与生命周期；业务排空判定由模块实现。
 
-统一网络接口覆盖 TCP 共享监听、Acceptor 接收连接、Resolver 域名解析和 Connector 主动连接。UDP、Unix socket 和 worker 私有监听尚未扩展。示例中的 `process.listen` 仅作为主 Echo 模块的兼容监听模板，允许空列表。各模块可使用自己的 `modules.<name>.listen` 申报监听需求。
+master 绑定 UDP 监听地址并按本代 worker 顺序轮流分配，换代时协调接收权交接。每个地址同时只由一个 worker 接收数据报，单地址不会随 worker 数量增加而分流。同代补拉沿用原分配。worker 内的核心网络层管理 `DatagramSocket`。普通 UDP 模块通过 `ctx.connector.udp_listener` 获取已分配的非阻塞句柄，HTTP/3 通过 `ctx.connector.quic_server` 启动核心 QUIC 服务端，详见[模块生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
+
+示例中的 `process.listen` 仅作为主 Echo 模块的兼容监听模板，允许空列表。各模块可使用自己的 `modules.<name>.listen` 申报监听需求。
 
 ### Worker 的主动连接与域名解析
 
@@ -177,13 +180,13 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 ## 核心 TLS 与 HTTP 内部 HTTPS 适配
 
-核心的 `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3。握手由 reactor 驱动，业务代码继续使用 `Read` 和 `Write` 收发数据。HTTP 模块通过 `[modules.http.tls]` 配置内部 TLS 适配器和 HTTP/1.1 的 ALPN 协商，无需单独注册 TLS 业务模块。启用 HTTPS 时，请使用 [HTTPS 构建计划](<builds/https.toml>)，并按需选用[统一配置文件](<examples/maia.toml>)中的 TLS、会话缓存和 SNI 配置段。运行 HTTPS 示例命令前，请先生成有效证书，启用 TLS 配置段，并将 HTTP 监听端口改为 `8443`。启用后，该 HTTP 实例的所有监听地址都使用 TLS。连接生命周期、计算指纹所需的原始 ClientHello 数据和功能限制见 [TLS 设计说明](<docs/tls.md>)。
+TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。HTTP/1 的 ALPN 为 `http/1.1`，HTTP/3 通过 QUIC 使用 TLS 1.3 和 ALPN `h3`。两者共用 `[modules.http.tls]` 证书配置。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和握手细节见 [TLS 设计说明](<docs/tls.md>)。
 
-核心提供显式有界 Session 缓存与 TTL 策略；HTTP 通过 `[modules.http.tls.session]` 配置，worker/代之间默认隔离。HTTP 内部支持精确 DNS SNI 选证书，以及未知/缺失 SNI 的独立 fallback/reject 策略。`Request.tls` 与 `AccessLog.tls` 共享核心握手快照，提供 SNI、ALPN、版本、cipher 和恢复状态，不在每请求复制原始 ClientHello；相关日志变量见 TLS 说明。
+核心提供有容量和 TTL 限制的 Session 缓存，HTTP 通过 `[modules.http.tls.session]` 配置，默认按 worker 和代隔离。HTTP 支持按精确 DNS 名选择 SNI 证书，未知或缺失 SNI 可分别配置 fallback 或 reject。`Request.tls` 与 `AccessLog.tls` 共享握手快照，包含 SNI、ALPN、版本、cipher 和恢复状态。
 
 ## HTTP 模块
 
-HTTP 是独立 package `maia-module-http`，不是 `aeg_maia::http` 或 core feature。目录按版本划分：[共享配置](<modules/http/src/config.rs>)、[通用请求/响应和Handler接口](<modules/http/src/types.rs>)、[路由器](<modules/http/src/router.rs>) 与 [HTTP/1](<modules/http/src/v1/mod.rs>) 分开；[HTTP/2](<modules/http/src/v2/mod.rs>)/[HTTP/3](<modules/http/src/v3/mod.rs>) 只保留扩展目录，配置选择v2/v3会直接拒绝，不会静默降级。HttpModule 经所选模块清单的注册入口加入应用，默认无监听。
+独立包 `maia-module-http` 的 [HTTP/1](<modules/http/src/v1/mod.rs>) 和 [HTTP/3](<modules/http/src/v3/mod.rs>) 共用[配置](<modules/http/src/config.rs>)、[请求和响应接口](<modules/http/src/types.rs>)与[路由器](<modules/http/src/router.rs>)。`[modules.http]` 的 `version` 默认 `"v1"`，支持 HTTP/1.0 和 HTTP/1.1。`"v3"` 启用 HTTP/3。每个实例的所有监听使用同一版本，默认无监听。HTTP/2 尚未实现，`"v2"` 无法通过配置检查。
 
 [统一运行配置](<examples/maia.toml>) 同时适用于默认构建和仅包含 HTTP 的构建。默认在 `127.0.0.1:8080` 提供明文 HTTP 服务。同一文件中还提供了静态文件、反向代理、Echo、TLS、会话缓存和额外 SNI 证书的配置示例，取消相应注释后才会启用。以下命令用于单独构建、检查和运行 HTTP 服务。
 
@@ -237,10 +240,34 @@ path = '/items/[0-9]+' # 自动全路径匹配；无需手写锚点
 body = "matched a numeric item\n"
 ```
 
-- listen为数字IP:端口；共享监听由master创建，HTTP仅接收worker侧安全Connection，不自行bind/accept。HTTP连接状态/缓冲和请求ID都是fork后的worker私有数据。
-- `[modules.http]` 下的 `tcp_nodelay` 默认 `true`。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
+### 启用 HTTP/3
+
+1. 按[证书与运行说明](docs/tls.md#装配与运行)准备证书和私钥。在 [examples/maia.toml](examples/maia.toml) 中取消 `BEGIN OPTIONAL TLS` 与 `END OPTIONAL TLS` 之间的注释。
+2. 在已有的 `[modules.http]` 中改为 `version = "v3"` 和 `listen = ["127.0.0.1:8443"]`，保留 `chunked_response = false`。缺少 TLS 配置或启用 chunked 响应都会导致检查失败。
+3. 使用上面的 HTTP 构建执行 `check` 和 `run`。该实例只监听 UDP，远程部署时须放行对应的 UDP 端口。在另一终端用支持 HTTP/3 的 curl 验证。`--http3-only` 禁止回退到 TCP，成功时可见 `HTTP/3 200` 和正文 `ok`。
+
+```sh
+curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
+```
+
+核心的 [`aeg_maia::net::quic::Server`](src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](src/net/quic/flows.rs)。握手和密码运算复用现有 rustls 与 ring，未新增依赖。
+
+[HTTP/3 模块](modules/http/src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](modules/http/src/v3/frame.rs)和 [QPACK](modules/http/src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。代理仍使用 HTTP/1.1 访问上游。
+
+- QPACK 支持静态表、字面量和 Huffman 解码。动态表容量和允许阻塞的流数均为 0。要求 `:scheme` 为 `https`，`:authority` 和 `Host` 至少提供一个，同时提供时必须相同。请求头和尾部分别受 `max_header_bytes` 限制，按解压后的字段名与值加每项 32 字节计算，包含伪头。
+- 支持 `100 Continue`。DATA 帧的正文分段交付，受 `max_body_bytes` 限制，有 `Content-Length` 时须与实际长度一致。尾部字段仅校验。请求超时可返回 408，响应写入超时重置该流，帧序列或 QPACK 解码错误可关闭整条连接。
+- 每条连接最多同时接收 100 条双向请求流和 8 条单向流。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
+- `max_connections` 和 `max_buffer_bytes` 按 worker 计。缓冲预算包含 HTTP 数据、QUIC 重组与待确认帧、握手数据和首条 ClientHello。自定义处理器返回的 `Reply::Buffered` 正文在读完或取消前按流计入预算。若正文与必要的发送缓冲合计超限，该流可返回 503。配置中的固定响应由路由共享，只计各流实际发送时持有的缓冲。超过连接数或直连 IP 限额时丢弃新连接的 Initial 包。头部和正文期限按流计算，`body_timeout_ms` 包含读头时间。最低读写速率分别按接收的正文和生成的响应正文计。
+- 控制流优先发送。其余可写流轮流使用连接的发送额度，单次最多排入 8 KiB 流数据。发送窗口随拥塞控制调整，同时受对端流量控制和 worker 缓冲预算限制。
+- 仅支持固定路径，接收的 UDP 载荷最多 1472 字节。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或 CONNECT。
+- 正常退出时不再接纳新连接和新请求，已握手的连接发送 GOAWAY，在途请求继续排空，最长为 `body_timeout_ms` 和 `write_timeout_ms` 的较大值。请求、空闲或进程排空期限可能更早到期。**重载成功会关闭旧 QUIC 连接，在途请求可能中断，客户端需要重连。**
+
+### 监听和路由
+
+- `listen` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
+- `[modules.http]` 下的 `tcp_nodelay` 默认 `true`，只对 HTTP/1 有效。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
 - `allowed_hosts` 默认 `["*"]`。域名大小写不敏感，支持 IPv4、括号 IPv6 及可选端口。未配置端口时允许请求使用任意端口，配置端口后要求精确匹配。不做 DNS、IDNA 或子域通配。生产部署应显式限制域名。
-- 完成请求头解析和客户端限额检查后，HTTP 在读取后续正文或解码 chunk 前检查 Host 白名单和路径。Host 不在白名单返回 403，非法 Host 或路径返回 400。若请求声明了非零 `Content-Length` 或使用 chunked，提前拒绝时响应携带 `Connection: close`，并丢弃剩余输入。无请求体的白名单或路径拒绝仍遵循 keep-alive 配置。
+- 完成请求头解析和客户端限额检查后，HTTP 在读取后续正文或解码 chunk 前检查 Host 白名单和路径。Host 不在白名单返回 403，非法 Host 或路径返回 400。HTTP/1 请求声明非零 `Content-Length` 或使用 chunked 时，提前拒绝的响应携带 `Connection: close`，并丢弃剩余输入。无请求体的白名单或路径拒绝仍遵循 keep-alive 配置。
 - `RouteConfig.match_type` 只接受 `exact`（默认）、`prefix`、`regex`，旧值 `pattern` 明确拒绝。`exact` 对 `path` 按字面完整匹配；`prefix` 对规范化路径执行字面的 `starts_with`，不按路径段匹配：`/api` 包含 `/api/v1` 和 `/apix`，`/api/` 仅包含其自身及子路径，不含 `/api`。在 `exact` / `prefix` 中，`:name`、`{name}`、`*`、`**` 均为普通字符，没有参数或通配模式语义。每条 `path` 或正则表达式最多 4096 字节，默认区分大小写。
 - 三种路由都使用去掉 query 后的规范化路径。合并连续斜杠，解码百分号转义的字母、数字和 `-._~`，其余合法转义的十六进制字母统一大写。例如 `/%61dmin` 和 `//admin` 都按 `/admin` 路由，保留有意义的末尾斜杠。独立的 `.` 或 `..` 路径段（含编码形式）、反斜杠、残缺或非法转义、百分号编码的控制字符以及 `%2F`、`%5C`、`%3F`、`%23`、`%25` 返回 400。exact 和 prefix 配置必须使用规范形式，否则 check 和 reload 会拒绝配置。正则表达式直接匹配规范化结果。
 - `regex` 使用 Rust `regex` 语法，自动全路径匹配（不是子串搜索）；表达式须为非空 ASCII 文本，不能含原始空白或控制字符，可使用 `[0-9]+`、`(?i)` 等语法。不支持前后向断言或反向引用，使用无回溯引擎，单条编译大小上限 256KiB、嵌套深度上限 64。前缀路由预先建立有序区间索引。正则组达到 8 个时尝试合并为上限 1 MiB 的 `RegexSet`，合并失败时按原顺序逐条匹配。
@@ -248,9 +275,12 @@ body = "matched a numeric item\n"
 - 没有匹配的路径组时返回 404。选中的组不支持请求方法时返回 405 和 `Allow`。**每次请求只使用选定的处理器**，即使它返回 404，也不会继续尝试其他路由或目录。
 - `method` 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式方法。HEAD 优先使用显式 HEAD 路由，否则使用 GET 处理器。HEAD 只发送响应头，使用 Content-Length 时保留表示长度。
 - 内联响应处理器按原样发送 `body` 中的 UTF-8 文本，支持 JSON 字符串和自定义 Content-Type，不插入路径、正则捕获组或变量。要从磁盘读取文件，可在路由上配置 [`static_root`](#静态文件服务)。[反向代理](#反向代理)支持单个地址、路由内的节点列表和多条路由共用的命名上游组。
-- 内联响应通过 `Arc<[u8]>` 共享正文。HEAD 只读取表示长度，GET 编码时将正文写入输出缓冲。Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
+- 内联响应通过 `Arc<[u8]>` 共享正文。HEAD 只读取表示长度，GET 编码时将正文写入输出缓冲。HTTP/1 的 Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
+
+### HTTP/1 传输与限制
+
 - 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；trailers 仅验证，不合并到请求 headers。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
-- 拒绝重复 Host 或 Content-Length、TE 与 CL 并存、obs-fold、非法头部以及超限的头部或正文。HTTP/1.0 携带 Transfer-Encoding 返回 400，未知 Transfer-Encoding 返回 501。可用内部 TLS 适配启用 HTTPS。暂不支持协议升级、h2c、WebSocket、HTTP/2 和 HTTP/3。
+- 拒绝重复 Host 或 Content-Length、TE 与 CL 并存、obs-fold、非法头部以及超限的头部或正文。HTTP/1.0 携带 Transfer-Encoding 返回 400，未知 Transfer-Encoding 返回 501。可用内部 TLS 适配启用 HTTPS。暂不支持协议升级、h2c、WebSocket 和 HTTP/2。
 - HTTP/1.1 的 `Expect: 100-continue` 忽略大小写。请求通过帧边界、客户端限额、Host、路径和业务预检后，如果还需要读取正文，先发送一次 `100 Continue`。正文已完整到达、无正文或 HTTP/1.0 请求跳过中间响应。未知期望返回 417。中间响应不增加请求计数，不单独写访问日志，也不重置上传期限。
 - 请求行前允许完整 CRLF 空行，仍计入头部字节限制。HTTP(S) absolute-form 使用目标 URI 的主机和端口执行白名单检查、路由和日志记录，HTTP/1.1 仍要求一个合法的 Host 头。`Request.uri` 保留路径和查询，空路径补为 `/`。仅 `OPTIONS` 可使用 `*` 目标，内置路由器返回 204，并在方法集合不超过 8 KiB 时附上 `Allow`。
 - 全局 HTTP 配置（`[modules.http]`，不是路由字段）：`keep_alive` 默认 `true`；设为 `false` 时响应后关闭连接。`keep_alive_timeout_ms` 是可省略的毫秒值，范围 `1..=86400000`，省略时回退到 `idle_timeout_ms`；**仅用于响应完整发送后、空闲等待下一请求的阶段**，不替代请求处理期间无 I/O 的 `idle_timeout_ms`。`keep_alive_max_requests` 默认 `0`（无限），最大 `1000000`；达到上限的该次响应携带 `Connection: close`，不再处理该连接剩余的 pipeline 请求。
@@ -266,10 +296,13 @@ body = "matched a numeric item\n"
   token / URI / header value 字节校验另有显式架构实现：x86_64 使用 SSSE3 `_mm_shuffle_epi8` 双 nibble 查表，AArch64 使用 NEON `vqtbl1q_u8` / `vandq_u8`；运行时检测特性，短输入、尾部及不支持的 CPU 走标量，不越界读取。
   parser 的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
   解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
+
+### 访问日志与请求 ID
+
 - `access_log` 默认 `true`。日志变量 `{path}` 始终只保留原始编码的路径。`{uri}` 和 `{request_url}` 默认也省略查询串，后者包含协议和请求 Host。仅当 `[modules.http]` 显式设置 `access_log_include_query = true` 时，这两个字段才包含查询串，可能将令牌等敏感信息写入所有 info 输出。三个字段各自最多 1024 字节，按 UTF-8 边界截断，URL 的协议和 Host 也计入上限。建议像示例一样将状态码、请求 ID、方法放在路径等可变长度字段之前。
 - worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 `AccessLog::from_request` 始终使用默认策略。业务处理器可以读取含查询串的 `Request.uri`。
-- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 对端地址。`remote_port` 始终是 TCP 对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为 TCP 对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
-- `request_id` 每请求重新生成：将系统时间戳、32 字节系统安全随机数，以及请求行/headers 前 1KiB 中随机选取的至多 256 字节窗口做 SHA-256，截取 128 位编码为 32 位小写十六进制。body 不参与；定位头边界最多扫描 1KiB，错误请求只取有界候选头前缀。不使用递增序号或继承的随机种子，响应 `X-Request-Id` 与访问日志保持同值；随机源失败时关闭该连接，不分派业务或生成弱随机 ID。这是概率唯一的关联标识，不是鉴权凭据，也不承诺数学上的零碰撞。
+- `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 或 QUIC 对端地址。`remote_port` 始终是对端端口，经过代理时无法从转发头推断客户端端口。请求头校验失败或未收齐时，客户端 IP 回退为对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
+- 每个请求独立生成 `request_id`。输入包括时间戳、32 字节系统安全随机数和最多 256 字节的采样数据。HTTP/1 从请求行及头部的前 1 KiB 采样，HTTP/3 从解析出的 URI 采样，未解析成功时使用空样本。SHA-256 结果截取 128 位，编码为 32 位小写十六进制。响应 `X-Request-Id` 与访问日志使用同一值。正文不参与，随机源失败时不生成弱随机 ID。请勿将请求 ID 用作鉴权凭据。
 
 ### 自定义 Handler 和流式传输
 
@@ -323,12 +356,12 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 | 小请求 | 实现 `Handler::handle(&Request) -> Response`。默认使用 `BodyMode::Buffer`，缓冲请求体最多 1 MiB，缓冲响应体最多 64 KiB。 |
 | 流式上传 | 在 `begin_body` 返回 `BodyMode::Stream`。每个请求独享一个 `BodySink`，通过 `chunk` 接收解码后的字节。全部正文和 trailers 验证成功后只调用一次 `finish`，由它返回最终响应。取消、超时或格式错误时直接释放 sink，持久化操作应在 `finish` 中提交。 |
 | 忽略正文 | `BodyMode::Discard` 逐段校验和计数，完成后将空正文传给 `respond`。内联响应和静态文件处理器使用此模式。无正文请求直接进入 `respond`，默认调用 `handle`。 |
-| 流式下载 | 覆盖 `respond` 或通过 `BodySink::finish` 返回 `StreamResponse::new(status, headers, length, reader).into()`。给定长度时发送 Content-Length，未知长度时 HTTP/1.1 使用 chunked，HTTP/1.0 发送完关闭连接。HEAD 只发送头部。 |
+| 流式下载 | 覆盖 `respond` 或通过 `BodySink::finish` 返回 `StreamResponse::new(status, headers, length, reader).into()`。给定长度时发送 Content-Length，未知长度时 HTTP/3 用流的 FIN 标记结束，HTTP/1.1 使用 chunked，HTTP/1.0 发送完关闭连接。HEAD 只发送头部。 |
 | 需要等待读写就绪的处理器 | 上传期间在 `begin_body` 返回 `BodyMode::Exchange`。无正文或已完成上传的请求可返回 `Reply::Pending`。worker 调用 `Exchange::poll`，根据网络事件或定时器唤醒并继续处理。该方法接收 `worker: &ExchangeContext`，可通过 `worker.connector` 和 `worker.resolver` 访问共享的连接器和解析器。 |
 
 `max_body_bytes` 默认 65536，限制解码后的总字节数。流式上传、反向代理和丢弃模式可显式调高到 1 MiB 以上。每次读写按连接预算推进，响应端每次按需读取最多 8 KiB，发送完上一块才读取下一块。
 
-普通 `BodySink` 在上传完成后返回最终响应。回调和 `Read` 数据源在 worker 上同步执行，应尽快返回。普通流式响应遇到读取错误（含 `WouldBlock`）或定长响应提前结束会关闭连接。只有通过 `ExchangePoll::Ready` 交付的非阻塞读取器可以在注册唤醒后返回 `WouldBlock`，等待下一次就绪事件。
+普通 `BodySink` 在上传完成后返回最终响应。回调和 `Read` 数据源在 worker 上同步执行，应尽快返回。普通流式响应遇到读取错误（含 `WouldBlock`）或定长响应提前结束时，HTTP/1 关闭连接，HTTP/3 重置相应的流。只有通过 `ExchangePoll::Ready` 交付的非阻塞读取器可以在注册唤醒后返回 `WouldBlock`，等待下一次就绪事件。
 
 [完整流式示例](<modules/http/examples/streaming.rs>) 在 worker 工厂中追加两条路由，用 `Router::with_handler_factory` 绑定上传和下载处理器。`POST /count` 返回收到的字节数，`GET /bytes` 生成 2 MiB 正文。下列命令在 Linux 仓库根目录运行，将上传上限设为 8 MiB。
 
@@ -485,9 +518,9 @@ ca_file = "certs/origin-ca.pem"
 - 代理按规范化路径选路，转发时保留请求方法、**原始编码的完整路径和查询串**。访问 `http://localhost:8080/api/items?id=42` 时，上游收到 `GET /api/items?id=42 HTTP/1.1` 和 `Host: localhost:9000`。即使连接到了 `127.0.0.1`，Host 仍使用配置的上游主机名和端口。客户端的 Host 或 absolute-form 目标无法改变上游地址。
 - Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP、本次入站连接是否使用 TLS、有效请求 Host 分别生成 `X-Forwarded-For`、`X-Forwarded-Proto` 和 `X-Forwarded-Host`。HTTP/1.0 请求缺少 Host 时省略最后一项。
 - 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
-- 客户端请求体按 Content-Length 转发或重新分块。上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O。上游写入受阻时暂停读取客户端正文，客户端写入受阻时暂停读取上游响应。
+- 客户端请求体按 Content-Length 转发或重新分块。HTTP/3 上传未提供长度时，代理向 HTTP/1.1 上游发送 chunked 请求体。上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O。上游写入受阻时暂停读取客户端正文，客户端写入受阻时暂停读取上游响应。
 - 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
-- 等待上游时，`idle_timeout_ms` 限制客户端上一次有效 I/O 到响应头完整到达的时间，零散的上游响应头不会续期。上传因上游写入受阻而暂停时，暂停时间不计入客户端最低读取速率，整个请求仍受 `body_timeout_ms` 限制。响应开始后沿用 HTTP 写入期限。向客户端发送最终响应头之前，解析失败、连接失败或响应格式错误返回 502，上游超时返回 504。发送最终响应头后若传输失败，直接关闭客户端连接。
+- HTTP/1 等待上游时，`idle_timeout_ms` 限制客户端上一次有效 I/O 到响应头完整到达的时间，零散的上游响应头不会续期。上传因上游写入受阻而暂停时，暂停时间不计入客户端最低读取速率，整个请求仍受 `body_timeout_ms` 限制。HTTP/3 上传过程中仍会读取上游的提前响应。上传完成后，等待响应头的期限取 `idle_timeout_ms` 和 `write_timeout_ms` 中较短的一项，连接空闲期限仍独立生效。响应开始后沿用 HTTP 写入期限。向客户端发送最终响应头之前，解析失败、连接失败或响应格式错误返回 502，上游超时返回 504。发送最终响应头后若传输失败，HTTP/1 关闭客户端连接，HTTP/3 重置相应的流。
 
 #### 上游连接池
 
@@ -515,11 +548,11 @@ trusted_proxies = ["192.0.2.10", "2001:db8:100::/64"]
 max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 ```
 
-默认 `trusted_proxies = []`，所有连接都按 TCP 对端 IP 限额，忽略 `X-Forwarded-For`。使用**反向代理**时，仅将受控代理的 IPv4、IPv6 地址或专用 CIDR 加入列表，最多 256 项。CIDR 必须使用网络地址且前缀长度大于 0。入口代理应使用实际看到的来源 IP 覆盖客户端传来的同名头，或将该 IP 追加到最右侧。不要把普通客户端所在的网段列为可信代理。
+默认 `trusted_proxies = []`，所有连接都按 TCP 或 QUIC 对端 IP 限额，忽略 `X-Forwarded-For`。使用**反向代理**时，仅将受控代理的 IPv4、IPv6 地址或专用 CIDR 加入列表，最多 256 项。CIDR 必须使用网络地址且前缀长度大于 0。入口代理应使用实际看到的来源 IP 覆盖客户端传来的同名头，或将该 IP 追加到最右侧。不要把普通客户端所在的网段列为可信代理。
 
-来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按 TCP 对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400 并关闭连接。
+来自可信代理的 HTTP 和 HTTPS 请求会按出现顺序合并多行 `X-Forwarded-For`，从右向左跳过可信代理，使用遇到的第一个非可信 IP。如果所有地址均可信，取最左侧地址。缺少该头时按对端 IP 计数。只接受不带端口的纯 IP，IPv4 映射地址与对应 IPv4 共用名额。需要检查的部分有非法地址或超过 32 跳时返回 400。
 
-每个 worker 对同一 IP 的直连 TCP 连接和可信代理转发的在途请求合并计数。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括流水请求和未携带 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限时返回 503 并关闭连接。响应发送完成（包括 TLS 刷写）或连接中断后释放名额。空闲的代理连接不占用客户端名额，仍受 `max_connections`、缓冲预算和超时约束。
+每个 worker 对同一 IP 的直连连接和可信代理转发的在途请求合并计数。直连连接从接入到关闭一直占用名额。可信代理的每个请求（包括 HTTP/3 的并发流和缺少 `X-Forwarded-For` 的请求）都在请求头校验通过后、处理请求体前重新取址并申请名额，超限返回 503。HTTP/1 在响应刷写完成或连接中断后释放名额，转发地址或限额检查失败会关闭连接。HTTP/3 按请求流释放名额，拒绝一个请求不影响其他流。空闲的代理连接仍受 `max_connections`、缓冲预算和超时约束。
 
 在**纯 NAT** 环境中，服务端只能看到共享出口 IP。可用 `max_connections_per_ip_overrides` 为已知出口单独调整限额。上例允许 `203.0.113.8` 在每个 worker 上同时保持 256 条连接。此表按最终客户端 IP 精确匹配，最多 256 项，取值范围为 0 到 65536。设为 0 只关闭该 IP 的单独限额。配置例外不会赋予代理信任，也不会提高 worker 总连接上限。
 
@@ -636,12 +669,13 @@ SIGHUP
   -> 为新worker创建socketpair并直接fork
   -> master通过channel发送配置快照，worker不读配置文件
   -> 全部Ready，发送Activate
-  -> 全部确认Activated（新worker已能accept）
-  -> 旧代发送QUIT，进入不可回滚阶段
-  -> 旧代停止accept，处理旧连接并退出
+  -> 全部确认 Activated（新 worker 已能接收 TCP 连接）
+  -> 收回旧代 UDP 接收权，向旧代发送 QUIT，进入不可回滚阶段
+  -> 旧代停止 accept，确认 Quiesced 并开始排空
+  -> 旧接收方确认 Quiesced 或退出后，授予新 worker 相应的 UDP 接收权
 ```
 
-不变地址复用同一监听 socket，允许切换期间短暂同时 accept。不是严格请求分界：QUIT 被处理前旧代仍可能接到少量连接。启动/就绪/激活失败或超时清理新代、保留旧代；回滚点在旧代 QUIT 之前。短暂激活的新代可能已接到请求，故回滚不是业务事务回滚。
+同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按 worker 交接接收权。同一 worker 分到的地址一起等待所有冲突地址释放，其他 worker 可独立接收。交接时不会迁移 QUIC 连接状态。
 
 - **reload 成功仅表示 SIGHUP 已发送**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号可能合并；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
 - reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
@@ -651,7 +685,7 @@ SIGHUP
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
 - 排空超时后 SIGTERM；从 SIGTERM 起等 kill_timeout_ms 后 SIGKILL。
 - 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 对最老的必要数量排空代发送 SIGKILL，**waitpid 确认退出后**才继续建立新代。强制策略可能丢连接。
-- 监听地址可增删。旧 worker 在 QUIT 时移除 epoll 监听并关闭监听 fd。master 收到 Quiesced 确认后释放不再使用的监听 socket，无需等待存量连接排空。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
+- 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以发送最后的数据报，直至退出。
 - `pid_file`、`memory.shared_bytes` 和跨代共享区域的名称、大小、顺序只能在完整重启 master 时变更。[按代共享区](#按代共享区)的布局和 `memory.generation_shared_bytes` 上限可随 reload 调整。
 - Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux PDEATHSIG 防止 master 意外死亡后遗留 worker。
@@ -673,7 +707,7 @@ SIGHUP
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v4](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `shared_bytes` 后新增一个小端 u64 字段 `generation_shared_bytes`，保留 v3 引入的定时器后端标记。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v4](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `shared_bytes` 后新增一个小端 u64 字段 `generation_shared_bytes`，保留 v3 引入的定时器后端标记。新增的 `UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予 UDP 接收权，不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
@@ -751,6 +785,9 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/htt
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/https/target/release/aeg-maia"
 cargo test --features runtime-tests --all-targets
+
+# curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
+cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 
 # 可选，单 worker 回环对照默认设置与关闭 TCP_NODELAY 时每批 1、2、16 个请求的延迟中位数
 cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture

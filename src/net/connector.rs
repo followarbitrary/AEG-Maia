@@ -106,7 +106,7 @@ impl ConnectRequest {
     }
 }
 
-/// Worker-private factory for active TCP connections, distinct from the passive
+/// Worker-private UDP handles and active TCP connections, distinct from the passive
 /// acceptor. Construction is resource-free; call `connect` only from worker
 /// start/tick callbacks, never from master/configuration callbacks. Each attempt
 /// owns its descriptor locally and must be polled by its worker on later ticks.
@@ -126,6 +126,7 @@ impl ConnectRequest {
 #[derive(Clone, Debug, Default)]
 pub struct Connector {
     pub(super) reactor: std::sync::Arc<std::sync::Mutex<ConnectionReactor>>,
+    pub(super) udp: std::sync::Arc<[(super::ListenerBinding, super::DatagramSocket)]>,
 }
 
 impl Connector {

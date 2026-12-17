@@ -769,6 +769,145 @@ fn verified_https_close_handshake_timeout_reload_and_graceful_quit() {
     );
 }
 
+fn http3_client(runtime: &Runtime, path: &str, options: &[&str]) -> ManagedChild {
+    let port = runtime.address.port();
+    let resolve = format!("localhost:{port}:127.0.0.1");
+    let url = format!("https://localhost:{port}{path}");
+    let mut args = vec![
+        "--disable",
+        "--silent",
+        "--show-error",
+        "--http3-only",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "6",
+        "--cacert",
+        "cert.pem",
+        "--resolve",
+        &resolve,
+        "--write-out",
+        "%{http_version} %{response_code}",
+    ];
+    args.extend_from_slice(options);
+    args.push(&url);
+    ManagedChild::spawn(&runtime.directory.0, "http3", "curl", &args)
+}
+
+// The normal HTTPS suite also runs on systems whose curl only supports TCP.
+// Exercise a separate client implementation with no HTTP/1 fallback.
+#[test]
+#[ignore = "requires curl built with HTTP/3"]
+fn http3_verified_reload_and_udp_only_listener() {
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    let (tcp, reservation) = loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+            Ok(udp) => break (tcp, udp),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("{error}"),
+        }
+    };
+    // Retain the TCP listener on the same address throughout both generations.
+    let address = tcp.local_addr().unwrap();
+    // Cross several congestion and stream windows, including a short last batch.
+    let file: Vec<u8> = (0..1_048_589).map(|i| (i % 251) as u8).collect();
+    fs::create_dir(directory.0.join("public")).unwrap();
+    fs::write(directory.0.join("public/file.bin"), &file).unwrap();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let upload_route = format!(
+        "\n[[modules.http.routes]]\npath = \"/upload\"\nmethod = \"PUT\"\nproxy_pass = \"{}\"\n",
+        origin.local_addr().unwrap()
+    );
+    let config = |dir: &Path, body| {
+        configuration(dir, address, body)
+            .replace("version = \"v1\"", "version = \"v3\"")
+            .replace("workers = 1", "workers = 2")
+            .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
+            + "\n[[modules.http.routes]]\npath = \"/file.bin\"\nstatic_root = \"public\"\n"
+            + &upload_route
+    };
+    fs::write(
+        directory.0.join("https.toml"),
+        config(&directory.0, "initial\n"),
+    )
+    .unwrap();
+    drop(reservation);
+    let master = ManagedChild::spawn(
+        &directory.0,
+        "master",
+        binary(),
+        &["run", "-c", "https.toml"],
+    );
+    let mut runtime = Runtime {
+        master,
+        directory,
+        address,
+    };
+    for (generation, expected) in [(1, "initial"), (2, "reloaded")] {
+        if generation == 2 {
+            runtime.reload(&config(&runtime.directory.0, "reloaded\n"));
+        }
+        runtime.wait_log(&format!("|master: active generation={generation}|"));
+        let mut curl = http3_client(&runtime, "/health?secret=private", &["--fail"]);
+        assert!(curl.wait().success(), "{}", curl.logs());
+        assert_eq!(curl.stdout(), format!("{expected}\n3 200"));
+        let mut download = http3_client(
+            &runtime,
+            "/file.bin",
+            &["--fail", "--output", "received.bin"],
+        );
+        assert!(download.wait().success(), "{}", download.logs());
+        let received = fs::read(runtime.directory.0.join("received.bin")).unwrap();
+        assert_eq!(received.len(), file.len());
+        assert!(received == file, "HTTP/3 download changed in transit");
+        fs::remove_file(runtime.directory.0.join("received.bin")).unwrap();
+    }
+    // At 1 KiB/s the upload cannot finish before curl's 6 s deadline.
+    // The origin replies after the first byte, while the client has more to send.
+    fs::write(runtime.directory.0.join("upload.bin"), [9; 32768]).unwrap();
+    let mut upload = http3_client(
+        &runtime,
+        "/upload",
+        &[
+            "--limit-rate",
+            "1024",
+            "-H",
+            "Expect:",
+            "--upload-file",
+            "upload.bin",
+        ],
+    );
+    let mut upstream = accept_origin(&origin);
+    let mut reader = BufReader::new(&upstream);
+    let head = read_head(&mut reader).to_ascii_lowercase();
+    assert!(head.starts_with("put /upload http/1.1\r\n"), "{head}");
+    assert!(head.contains("\r\ncontent-length: 32768\r\n"), "{head}");
+    let mut byte = [0];
+    reader.read_exact(&mut byte).unwrap();
+    assert_eq!(byte, [9]);
+    upstream.write_all(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 5\r\nConnection: close\r\n\r\nearly").unwrap();
+    assert!(upload.wait().success(), "{}", upload.logs());
+    assert_eq!(upload.stdout(), "early3 413");
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+    let events = runtime.events();
+    let records: Vec<_> = events
+        .lines()
+        .filter(|line| line.contains("|uri=/health|status=200|"))
+        .collect();
+    assert_eq!(records.len(), 2, "{events}");
+    for record in records {
+        assert!(
+            record.contains("|sni=localhost|alpn=h3|version=TLSv1.3|"),
+            "{record}"
+        );
+        assert!(!record.contains("private"));
+    }
+}
+
 #[test]
 fn check_rejects_legacy_tls_configuration_and_invalid_inline_tls() {
     let directory = TempDirectory::new();

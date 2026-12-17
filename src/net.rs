@@ -1,15 +1,22 @@
-//! Declarative listeners and worker-private, nonblocking TCP capabilities.
+//! Declarative listeners and worker-private, nonblocking TCP and UDP capabilities.
 //!
 //! The master owns cross-worker listener setup, not all network descriptors.
 //! Workers accept passive connections and initiate active connections through
 //! [`Connector`]. Modules only request/poll connections and use bounded I/O.
 
 mod connector;
+mod datagram;
+#[cfg(target_os = "linux")]
+mod packet_info;
+#[cfg(target_os = "linux")]
+pub(crate) use packet_info::bind_udp_listener;
+pub mod quic;
 mod reactor;
 mod resolver;
 pub mod tls;
 
 pub use connector::{ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint};
+pub use datagram::DatagramSocket;
 pub use resolver::Resolver;
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +41,7 @@ pub struct ListenerSpec {
 
 /// A validated listener requirement routed to one module and one local name.
 ///
-/// A socket address can have only one binding, even within the same module.
+/// A socket address can have only one binding per transport (TCP or UDP).
 /// Within an IP family, a wildcard binding also conflicts with any concrete IP
 /// on that port. IPv4/IPv6 listeners are independent (the core uses IPV6_V6ONLY).
 /// Shared-port routing and implicit round-robin dispatch are not supported.

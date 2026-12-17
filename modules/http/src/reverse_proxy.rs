@@ -213,7 +213,7 @@ impl ReverseProxyHandler {
         }
     }
 
-    /// Accept host:port, http://host[:port] or https://host[:port].
+    /// Accept `host:port`, `http://host[:port]` or `https://host[:port]`.
     pub fn from_authority(value: &str) -> Result<Self, String> {
         Self::from_upstream(value, None)
     }
@@ -280,9 +280,9 @@ impl ReverseProxyHandler {
         })
     }
 
-    fn start(&self, request: &Request) -> Result<Box<Relay>, u16> {
+    fn start(&self, request: &Request, streaming: bool) -> Result<Box<Relay>, u16> {
         let now = Instant::now();
-        let prepared = request::prepare(request)?;
+        let prepared = request::prepare(request, streaming)?;
         let (selected, pending) = match self.group.try_select(0, now) {
             Ok(Some(selected)) => (Some(selected), None),
             Ok(None) | Err(Access::Failed) => return Err(503),
@@ -350,13 +350,13 @@ impl Handler for ReverseProxyHandler {
     }
 
     fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
-        Ok(BodyMode::Exchange(self.start(request)?))
+        Ok(BodyMode::Exchange(self.start(request, true)?))
     }
 
     fn respond(&self, request: &Request) -> Reply {
         // Usually bodyless. A wrapping handler may also delegate here after
         // buffering a complete body. Never emit framing for bytes we lack.
-        let pending = self.start(request).and_then(|mut exchange| {
+        let pending = self.start(request, false).and_then(|mut exchange| {
             if exchange.remaining.is_some_and(|n| n != request.body.len()) {
                 return Err(400);
             }

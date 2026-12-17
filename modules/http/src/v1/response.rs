@@ -100,6 +100,7 @@ fn encode(
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
+        Version::Http3 => return Err("HTTP/3 requires a QUIC stream".into()),
     };
     let reason = reason(status);
     // The validated status has exactly three digits. Include the final empty line.
@@ -129,13 +130,7 @@ fn encode(
         content_type |= name.eq_ignore_ascii_case("content-type");
         date |= name.eq_ignore_ascii_case("date");
     }
-    let date = (!date).then(|| {
-        let seconds = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        http_date(seconds)
-    });
+    let date = (!date).then(current_http_date);
     let no_body = matches!(status, 204 | 205 | 304);
     let chunked = chunked && version == Version::Http11 && !no_body;
     let close = close || (version == Version::Http10 && length.is_none() && !head && !no_body);
@@ -220,6 +215,14 @@ fn append_header(output: &mut Vec<u8>, name: &str, value: &str) {
     output.extend_from_slice(b": ");
     output.extend_from_slice(value.as_bytes());
     output.extend_from_slice(b"\r\n");
+}
+
+pub(crate) fn current_http_date() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    http_date(seconds)
 }
 
 // Gregorian civil date conversion: no libc/local timezone, locks, or I/O.
@@ -341,6 +344,11 @@ mod tests {
     fn split_wire(output: &[u8]) -> (&[u8], &[u8]) {
         let end = output.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         output.split_at(end)
+    }
+
+    #[test]
+    fn http3_is_never_encoded_as_an_http1_response() {
+        assert!(encode_response(&response(200, b""), Version::Http3, false, false).is_err());
     }
 
     #[test]

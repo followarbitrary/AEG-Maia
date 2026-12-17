@@ -56,7 +56,7 @@ pub struct HttpConfig {
     /// Per-client exceptions, for example a shared NAT address. Never grants proxy trust.
     #[serde(deserialize_with = "deserialize_ip_limits")]
     pub max_connections_per_ip_overrides: BTreeMap<IpAddr, usize>,
-    /// Only these TCP peers and proxy hops may supply X-Forwarded-For addresses.
+    /// Only these transport peers and proxy hops may supply X-Forwarded-For addresses.
     pub trusted_proxies: Vec<TrustedProxy>,
     /// Aggregate capacity of retained HTTP buffers in each worker.
     pub max_buffer_bytes: usize,
@@ -150,7 +150,7 @@ pub struct RouteConfig {
     pub method: String,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
-    /// HTTP/1.1 origin, e.g. "localhost:9000" or "https://api.example.org".
+    /// HTTP/1.1 origin, e.g. `localhost:9000` or `https://api.example.org`.
     pub proxy_pass: Option<String>,
     /// A weighted group of origins instead of a single proxy_pass.
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
@@ -235,10 +235,15 @@ impl HttpConfig {
     pub fn validate(&self) -> Result<(), String> {
         match self.version.as_str() {
             "v1" => {}
-            "v2" | "v3" => return Err(format!("HTTP {} is not implemented", self.version)),
+            "v3" if self.tls.is_none() => return Err("HTTP v3 requires [modules.http.tls]".into()),
+            "v3" if self.chunked_response => {
+                return Err("HTTP v3 does not support chunked_response".into());
+            }
+            "v3" => {}
+            "v2" => return Err("HTTP v2 is not implemented".into()),
             _ => {
                 return Err(format!(
-                    "unsupported HTTP version {:?}; expected v1",
+                    "unsupported HTTP version {:?}; expected v1 or v3",
                     self.version
                 ));
             }
@@ -974,10 +979,15 @@ mod tests {
 
     #[test]
     fn version_and_numeric_limits_are_validated() {
-        for version in ["v2", "v3"] {
-            let error = parse(&format!("version = {version:?}")).unwrap_err();
-            assert!(error.contains("not implemented"), "{error}");
-        }
+        assert!(
+            parse("version = 'v2'")
+                .unwrap_err()
+                .contains("not implemented")
+        );
+        assert!(parse("version = 'v3'").unwrap_err().contains("tls"));
+        let v3 = "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}";
+        assert!(parse(v3).is_ok());
+        assert!(parse(&format!("{v3}\nchunked_response = true")).is_err());
         assert!(parse("version = \"HTTP/1.1\"").is_err());
         for text in [
             "max_connections = 0",

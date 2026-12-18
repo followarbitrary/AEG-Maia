@@ -483,9 +483,8 @@ impl Session {
     /// Charge attempts (including Pending) to the turn budget. Senders keep
     /// their place across connection window stalls. Requeue work at the tail.
     pub(super) fn progress(&mut self, turn: &mut Turn<'_>) -> bool {
-        const BUDGET: usize = 8;
-        let cutoff = self.streams.begin_turn(turn.now, BUDGET);
-        for _ in 0..BUDGET {
+        let cutoff = self.streams.begin_turn(turn.now, super::STREAM_BUDGET);
+        for _ in 0..super::STREAM_BUDGET {
             let blocked = self.output.len() >= 2 * CHUNK;
             let Some(id) = self.streams.next(turn.now, self.window, cutoff, blocked) else {
                 break;

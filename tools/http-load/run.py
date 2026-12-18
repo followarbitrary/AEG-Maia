@@ -169,7 +169,7 @@ def pin_process(pid, cpus):
 
 
 def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
-            plan=None, origin_pid=None):
+            plan=None, origin_pid=None, client_procs=2):
     command = [
         "./client",
         "-proto",
@@ -185,7 +185,8 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
     ]
     if body_bytes != 2:
         command.extend(["-body-bytes", str(body_bytes)])
-    with sp.Popen(command, text=True, stdout=sp.PIPE, stdin=sp.PIPE) as client:
+    env = dict(os.environ, GOMAXPROCS=str(client_procs))
+    with sp.Popen(command, text=True, stdout=sp.PIPE, stdin=sp.PIPE, env=env) as client:
         if client.stdout.readline().strip() != "ready":
             return {"failure": "setup"}
         if plan:
@@ -232,7 +233,9 @@ def run(args):
     if args.isolate_cpus:
         plan = cpu_plan(args.workers, os.sched_getaffinity(0), args.origin_cpus or 2)
     origin = sp.Popen(
-        ["./client", "-proto", "origin", "-body-bytes", str(args.body_bytes)], stdout=sp.PIPE
+        ["./client", "-proto", "origin", "-body-bytes", str(args.body_bytes)],
+        stdout=sp.PIPE,
+        env=dict(os.environ, GOMAXPROCS=str(args.origin_procs)),
     )
     if origin.stdout.readline() != b"ready\n":
         raise RuntimeError("origin failed")
@@ -290,6 +293,8 @@ def run(args):
                                     if probe.returncode:
                                         row["failure"] = "curl"
                                 else:
+                                    row["client_procs"] = args.client_procs
+                                    row["origin_procs"] = args.origin_procs
                                     row.update(
                                         measure(
                                             pids,
@@ -302,6 +307,7 @@ def run(args):
                                             shaping=not args.no_shaping,
                                             plan=plan,
                                             origin_pid=origin.pid,
+                                            client_procs=args.client_procs,
                                         )
                                     )
                             print(json.dumps(row), flush=True)
@@ -323,6 +329,8 @@ def parse_args(argv=None):
     parser.add_argument(
         "--modes", nargs="+", choices=["h1", "tls", "h2", "off", "on"], default=["h1", "off", "on"]
     )
+    parser.add_argument("--client-procs", type=int, help="Go client GOMAXPROCS (default 2)")
+    parser.add_argument("--origin-procs", type=int, default=2, help="Go origin GOMAXPROCS (default 2)")
     parser.add_argument("--streams", type=int, default=32)
     parser.add_argument("--body-bytes", type=int, default=2, help="Go response size")
     parser.add_argument("--rate", type=int, default=0, help="scheduled requests/s, 0 for closed loop")
@@ -346,6 +354,12 @@ def parse_args(argv=None):
     )
     parser.add_argument("--curl-warmup", type=int, default=100)
     args = parser.parse_args(argv)
+    if args.client_procs is None:
+        args.client_procs = 2
+    elif args.curl_requests:
+        parser.error("--client-procs requires the Go client")
+    if min(args.client_procs, args.origin_procs) < 1:
+        parser.error("client and origin GOMAXPROCS must be positive")
     if args.origin_cpus is not None and not args.isolate_cpus:
         parser.error("--origin-cpus requires --isolate-cpus")
     if args.isolate_cpus and args.curl_requests:
@@ -413,5 +427,4 @@ if __name__ == "__main__":
         stderr=sp.DEVNULL,
     )
     os.environ["QUIC_GO_DISABLE_GSO"] = "true"
-    os.environ["GOMAXPROCS"] = "2"
     run(args)

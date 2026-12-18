@@ -32,6 +32,16 @@ podman run --rm --pull=never --network=none \
 
 `--no-shaping` 要求容器内只有 `lo`，附加 RTT 和丢包率均默认为零。显式传入非零 `--rtt`、`--loss` 或启用 `--curl-requests` 会报错。每轮记录 `shaping=false`，保留 `TcpActiveOpens` 等网络统计、CPU 和内存数据，省略队列报文与丢弃计数。带队列的矩阵使用 `shaping=true`，即使附加延迟和丢包均为零，也应分组比较。
 
+### 不绑核时分开控制 Go 并行度
+
+`--client-procs` 和 `--origin-procs` 分别设置 Go 压测端和模拟上游的 `GOMAXPROCS`，默认都是 2。输出的 `client_procs` 和 `origin_procs` 记录本轮设置。它们控制并行执行 Go 代码的上限，CPU 亲和性由 `--isolate-cpus` 单独控制。单 worker、32 并发时，可将上述命令的最后一行替换为以下参数，分别对照 2/2、1/2、1/1，观察同机竞争。不同并行度需要分组报告。
+
+```sh
+    load --modes h1 --workers 1 --pool 128 --concurrency 32 --duration 2700 --rounds 8 --client-procs 1 --origin-procs 2
+```
+
+[4 vCPU 配对复测](../../docs/http-proxy-four-cpu-followup.md)也包含单条 HTTP/2 连接的测法，使用 `--modes h2 --concurrency 32 --streams 32`。
+
 ### 隔离 worker、客户端和上游
 
 Go 压测默认不绑核。指定 `--isolate-cpus` 后，脚本在建连和预热完成后为每个 worker 单独分配一个 CPU、客户端两个 CPU、上游默认两个 CPU，检查各线程的实际亲和性后开始计时。可以再加 `--origin-cpus 1` 让上游使用一个 CPU。容器可用逻辑 CPU 数至少为 worker 数加 4，缩减上游后为 worker 数加 3。生成的 `cpu_affinity` 字段记录 Linux CPU 编号，worker 按 PID 递增排列。

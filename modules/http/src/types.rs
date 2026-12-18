@@ -495,19 +495,21 @@ pub(crate) fn parse_authority_ref(value: &str) -> Result<AuthorityRef<'_>, Strin
     if host.is_empty() || host.len() > 253 {
         return Err("authority host must contain 1 to 253 ASCII characters".into());
     }
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Ok(AuthorityRef {
-            host: Cow::Owned(ip.to_string()),
-            port,
-        });
-    }
     // Do not interpret malformed dotted numeric IP literals as DNS names.
     if host.contains('.')
         && host
             .bytes()
             .all(|byte| byte.is_ascii_digit() || byte == b'.')
     {
-        return Err("invalid IPv4 authority".into());
+        // Ipv4Addr accepts only canonical decimal octets. The original
+        // spelling is already normalized once a trailing dot is removed.
+        if host.parse::<Ipv4Addr>().is_err() {
+            return Err("invalid IPv4 authority".into());
+        }
+        return Ok(AuthorityRef {
+            host: Cow::Borrowed(host),
+            port,
+        });
     }
     for label in host.split('.') {
         if label.is_empty()
@@ -773,10 +775,12 @@ mod tests {
     }
 
     #[test]
-    fn authority_checks_borrow_normalized_dns_names() {
+    fn authority_checks_borrow_normalized_names_and_ipv4_literals() {
         for (raw, expected, port) in [
             ("localhost", "localhost", None),
             ("edge-1.example.:443", "edge-1.example", Some(443)),
+            ("127.0.0.1:9843", "127.0.0.1", Some(9843)),
+            ("192.0.2.1.:80", "192.0.2.1", Some(80)),
         ] {
             let parsed = parse_authority_ref(raw).unwrap();
             assert!(matches!(parsed.host, std::borrow::Cow::Borrowed(_)));

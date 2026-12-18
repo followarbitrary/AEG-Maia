@@ -358,6 +358,68 @@ fn connection_credit_never_extends_the_absolute_upload_deadline() {
 }
 
 #[test]
+fn an_idle_connection_can_finish_a_full_stream_batch_in_one_write() {
+    let mut client = Client::new();
+    assert!(client.tick(0));
+    let writes = client.peer.writes;
+    for id in (1..=17).step_by(2) {
+        headers(&mut client.peer.input, id, true, POST);
+    }
+    assert!(client.tick(1));
+    assert_eq!(client.logs.len(), 8);
+    assert_eq!(client.peer.writes, writes + 1);
+    assert!(!client.io.input.is_empty());
+    assert!(client.tick(2));
+    assert_eq!(client.logs.len(), 9);
+    assert!(client.logs.iter().all(|entry| entry.status == 200));
+}
+
+#[test]
+fn pending_upload_keeps_the_smaller_accept_budget() {
+    let mut client = Client::new();
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick(0));
+    for id in (3..=11).step_by(2) {
+        headers(&mut client.peer.input, id, true, POST);
+    }
+    assert!(client.tick(1));
+    assert_eq!(client.logs.len(), 4);
+    assert!(!client.io.input.is_empty());
+    push(&mut client.peer.input, DATA, END_STREAM, 1, b"ok");
+    assert!(client.tick(2));
+    // Consuming DATA yields the upload until the next stream turn.
+    assert_eq!(client.logs.len(), 5);
+    assert!(client.io.input.is_empty());
+    assert!(client.tick(3));
+    assert_eq!(client.logs.len(), 6);
+    assert!(client.session.streams.is_empty());
+    assert!(client.logs.iter().all(|entry| entry.status == 200));
+}
+
+#[test]
+fn a_split_header_block_counts_towards_the_next_stream_batch() {
+    let mut client = Client::new();
+    push(&mut client.peer.input, HEADERS, END_STREAM, 1, &POST[..3]);
+    assert!(client.tick(0));
+    push(
+        &mut client.peer.input,
+        CONTINUATION,
+        END_HEADERS,
+        1,
+        &POST[3..],
+    );
+    for id in (3..=17).step_by(2) {
+        headers(&mut client.peer.input, id, true, POST);
+    }
+    assert!(client.tick(1));
+    assert!(!client.io.input.is_empty());
+    assert_eq!(client.logs.len(), 8);
+    assert!(client.tick(2));
+    assert_eq!(client.logs.len(), 9);
+    assert!(client.logs.iter().all(|entry| entry.status == 200));
+}
+
+#[test]
 fn a_buffered_reset_gets_another_read_turn_under_write_backpressure() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::Wake;

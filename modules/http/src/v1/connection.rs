@@ -86,7 +86,7 @@ impl Connection {
     ) -> TickResult {
         let now = Instant::now();
         self.state.begin_drain(draining, config, now);
-        let handshaking = self.stream.is_handshaking();
+        let handshaking = self.was_handshaking && self.stream.is_handshaking();
         if self.was_handshaking && !handshaking {
             self.state.last_activity = now;
         }
@@ -505,7 +505,10 @@ impl State {
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
         let mut wrote_complete_body = false;
-        let mut scratch = [0; READ_CHUNK];
+        // A complete coalesced reply needs neither a body read nor another
+        // socket read. Initialize the scratch space only on the first read.
+        let new_scratch = || [0u8; READ_CHUNK];
+        let mut scratch = None;
 
         loop {
             if !self.output.is_empty() {
@@ -520,7 +523,9 @@ impl State {
                             return true;
                         }
                         attempts_left -= 1;
-                        match body.read_next(&mut scratch, &mut self.output) {
+                        match body
+                            .read_next(scratch.get_or_insert_with(new_scratch), &mut self.output)
+                        {
                             Ok(block) => {
                                 if self.write_progress.resume(now) {
                                     self.last_activity = now;
@@ -851,6 +856,7 @@ impl State {
                     let available = buffer_limit.saturating_sub(self.request_storage());
                     // Fit a streamed fragment within the remaining budget. A
                     // one-byte probe still distinguishes idle/EOF from overflow.
+                    let scratch = scratch.get_or_insert_with(new_scratch);
                     let count = remaining
                         .min(io_left)
                         .min(scratch.len())

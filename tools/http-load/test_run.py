@@ -43,6 +43,9 @@ class LoadConfigTests(unittest.TestCase):
     def test_invalid_runners_rejected_before_starting(self):
         for flags in [
             ["--workers", "0"],
+            ["--client-procs", "0"],
+            ["--origin-procs", "-1"],
+            ["--client-procs", "1", "--curl-requests", "3", "--modes", "on"],
             ["--modes", "h2", "--streams", "65"],
             ["--pool", "1025"],
             ["--rate", "-1"],
@@ -77,6 +80,7 @@ class LoopbackTests(unittest.TestCase):
     def test_isolate_cpus_uses_allowed_ids_and_keeps_go_roles_separate(self):
         args = run.parse_args(["--no-shaping", "--isolate-cpus", "--workers", "2"])
         self.assertTrue(args.isolate_cpus)
+        self.assertEqual((args.client_procs, args.origin_procs), (2, 2))
         self.assertFalse(run.parse_args([]).isolate_cpus)
         self.assertEqual(
             run.cpu_plan(args.workers, {9, 2, 8, 11, 7, 5}),
@@ -126,7 +130,10 @@ class LoopbackTests(unittest.TestCase):
     @patch("run.Path.read_text")
     def test_loopback_preserves_snmp_without_qdisc(self, read_text, popen, server, tc, shape):
         args = run.parse_args(
-            ["--no-shaping", "--modes", "h1", "--concurrency", "1", "--rounds", "1"]
+            [
+                "--no-shaping", "--modes", "h1", "--concurrency", "1", "--rounds", "1",
+                "--client-procs", "1", "--origin-procs", "2",
+            ]
         )
         server.return_value = contextlib.nullcontext([1])
         popen.return_value.stdout.readline.return_value = b"ready\n"
@@ -143,6 +150,11 @@ class LoopbackTests(unittest.TestCase):
             run.run(args)
         row = json.loads(output.getvalue())
         self.assertIs(row["shaping"], False)
+        self.assertNotIn("cpu_affinity", row)
+        self.assertEqual((row["client_procs"], row["origin_procs"]), (1, 2))
+        origin_env, client_env = (call.kwargs["env"] for call in popen.call_args_list)
+        self.assertEqual(origin_env["GOMAXPROCS"], "2")
+        self.assertEqual(client_env["GOMAXPROCS"], "1")
         self.assertEqual(row["TcpActiveOpens"], 7)
         self.assertEqual(row["cpu_ns"], 12)
         self.assertNotIn("failure", row)

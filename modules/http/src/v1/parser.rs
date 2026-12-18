@@ -2,7 +2,7 @@
 
 use crate::types::{
     BodyMode, Header, MAX_BUFFERED_BODY_BYTES, MAX_HEADERS, Request, Version, forbidden_trailer,
-    is_token, parse_authority, valid_header_value,
+    is_token, parse_authority_ref, valid_header_value,
 };
 use memchr::{memchr2_iter, memmem};
 use std::collections::BTreeSet;
@@ -466,7 +466,7 @@ fn parse_head(
             return Err(error(400, "Invalid header value"));
         }
         if name.eq_ignore_ascii_case("host") {
-            if host || parse_authority(value).is_err() {
+            if host || parse_authority_ref(value).is_err() {
                 return Err(error(400, "Invalid Host header"));
             }
             host = true;
@@ -928,7 +928,7 @@ impl<'a> RequestTarget<'a> {
             return None;
         }
         let (authority, path_query) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
-        parse_authority(authority).ok()?;
+        parse_authority_ref(authority).ok()?;
         Some(Self {
             authority: Some(authority),
             path_query,

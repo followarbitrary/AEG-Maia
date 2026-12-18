@@ -132,7 +132,7 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
     let mut host = None;
     let mut length = None;
     let mut chunked = false;
-    for Header { name, value } in &request.headers {
+    for (header, Header { name, value }) in request.headers.iter().enumerate() {
         if !is_token(name) || !valid_header_value(value) {
             return Err(400);
         }
@@ -144,6 +144,7 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
             if host.is_some() {
                 return Err(400);
             }
+            omit[header] = true;
             host = Some((
                 value.as_str(),
                 parse_authority_ref(value).map_err(|_| 400u16)?,
@@ -204,14 +205,13 @@ impl PreparedHead<'_> {
         // Reserve space for generated headers, the request line and separators.
         // Only normalized origin-form (or OPTIONS *) goes on the upstream wire.
         let mut output = Vec::with_capacity(bytes + 256 + request.headers.len() * 4);
-        write!(
-            output,
-            "{} {} HTTP/1.1\r\nHost: ",
-            request.method, request.uri
-        )
-        .expect("write to Vec");
+        output.extend_from_slice(request.method.as_bytes());
+        output.push(b' ');
+        output.extend_from_slice(request.uri.as_bytes());
+        output.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         let host_offset = output.len();
-        write!(output, "{authority}\r\nConnection: keep-alive\r\n").expect("write to Vec");
+        output.extend_from_slice(authority.as_bytes());
+        output.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
         if let Some(length) = length {
             write!(output, "Content-Length: {length}\r\n").expect("write to Vec");
         } else if chunked {
@@ -220,12 +220,11 @@ impl PreparedHead<'_> {
         if let Some(ip) = request.client_ip {
             write!(output, "X-Forwarded-For: {ip}\r\n").expect("write to Vec");
         }
-        let proto = if request.tls.is_some() {
-            "https"
+        output.extend_from_slice(if request.tls.is_some() {
+            b"X-Forwarded-Proto: https\r\n"
         } else {
-            "http"
-        };
-        write!(output, "X-Forwarded-Proto: {proto}\r\n").expect("write to Vec");
+            b"X-Forwarded-Proto: http\r\n"
+        });
         if let Some((host, _)) =
             host.filter(|(_, parsed)| crate::router::matches_host(forwarded_hosts, parsed))
         {
@@ -233,7 +232,10 @@ impl PreparedHead<'_> {
         }
         for (Header { name, value }, skip) in request.headers.iter().zip(omit) {
             if !skip && !replaced(name) {
-                write!(output, "{name}: {value}\r\n").expect("write to Vec");
+                output.extend_from_slice(name.as_bytes());
+                output.extend_from_slice(b": ");
+                output.extend_from_slice(value.as_bytes());
+                output.extend_from_slice(b"\r\n");
             }
         }
         output.extend_from_slice(b"\r\n");

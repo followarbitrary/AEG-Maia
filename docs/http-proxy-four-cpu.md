@@ -1,6 +1,6 @@
 # 原 4 vCPU 环境下的 HTTP 反代尾延迟
 
-2026-12-17 · [上轮 CPU 隔离复测](http-proxy-isolation.md) · [正式配对结果](benchmarks/http-proxy-four-cpu.csv) · [宿主机窗口](benchmarks/http-proxy-host-windows.csv) · [受控停顿](benchmarks/http-proxy-recovery.csv) · [各协议路径](benchmarks/http-proxy-protocols.csv) · [压测工具](../tools/http-load/README.md)
+2026-12-17 · [后续默认调度、定速积压和 HTTP/2 复测](http-proxy-four-cpu-followup.md) · [上轮 CPU 隔离复测](http-proxy-isolation.md) · [正式配对结果](benchmarks/http-proxy-four-cpu.csv) · [宿主机窗口](benchmarks/http-proxy-host-windows.csv) · [受控停顿](benchmarks/http-proxy-recovery.csv) · [各协议路径](benchmarks/http-proxy-protocols.csv) · [压测工具](../tools/http-load/README.md)
 
 **结论**　单 worker、32 并发下，代码优化提高了吞吐，但默认调度的 P99 仍高于历史 0.543 ms。在相同 4 个 vCPU 内将压测端、上游和 worker 分开，P99 中位数为 0.468 ms。4 worker、512 并发定速下，长尾主要由同一连接等待前一请求累积。捕获到的一次持续积压早于本波次的上游重建，积压期间同时观察到宿主性能核时间显著减少。历史 839.768 ms 那轮没有同步时间线，无法确认最初是哪一个线程先停顿。
 

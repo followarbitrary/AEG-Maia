@@ -3,7 +3,12 @@
 //! `cargo bench --manifest-path modules/http/Cargo.toml --bench parser`.
 //! Incremental cases include appending into a preallocated receive buffer.
 
-pub use maia_module_http::types;
+use maia_module_http::{ExchangeContext, VARIABLES};
+
+// Compile the same private authority checks used by the request parser.
+#[path = "../src/types.rs"]
+#[allow(dead_code)]
+mod types;
 
 #[path = "../src/byteclass.rs"]
 #[allow(dead_code)]

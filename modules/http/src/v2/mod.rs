@@ -28,7 +28,7 @@ const CHUNK: usize = 8192;
 const REUSE_LIMIT: usize = 2 * (CHUNK + 9);
 const IO_BUDGET: usize = 32 * 1024;
 const FRAME_BUDGET: usize = 64;
-const ACCEPT_BUDGET: usize = 4;
+const STREAM_BUDGET: usize = 8;
 
 fn connection_reserve() -> usize {
     // Charge actual retained input, header fragments and queued DATA
@@ -325,7 +325,16 @@ impl Transport {
             session.error(frame::SETTINGS_TIMEOUT);
         }
         let mut frames = 0;
-        let mut accepted = 0;
+        // A CONTINUATION can complete a request started in the previous turn.
+        let mut accepted = usize::from(session.in_headers());
+        // An idle connection can dispatch a whole batch of short requests
+        // before the next TLS flush. Leave room for older streams and control
+        // frames when a previous batch is still waiting for progress.
+        let accept_budget = if !blocked && !draining && session.streams.is_empty() {
+            STREAM_BUDGET
+        } else {
+            STREAM_BUDGET / 2
+        };
         let mut reads = IO_BUDGET;
         let mut calls = FRAME_BUDGET;
         let mut scratch = [0; CHUNK];
@@ -334,7 +343,7 @@ impl Transport {
             let mut offset = 0;
             while offset < self.input.len() && !session.closing {
                 if frames == FRAME_BUDGET
-                    || accepted == ACCEPT_BUDGET
+                    || accepted == accept_budget
                     || session.output.len() >= IO_BUDGET
                 {
                     resume_read = true;

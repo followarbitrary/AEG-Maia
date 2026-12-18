@@ -4,7 +4,7 @@
 use crate::byteclass::{Class, all};
 use crate::types::{
     MAX_HEADERS, MAX_METHOD_BYTES, MAX_RESPONSE_HEADER_BYTES, current_http_date,
-    forbidden_response_header, forbidden_trailer, is_token, parse_authority, valid_h2_h3_field,
+    forbidden_response_header, forbidden_trailer, is_token, parse_authority_ref, valid_h2_h3_field,
 };
 use crate::{Header, HttpConfig, Request, Version};
 
@@ -164,7 +164,7 @@ pub(crate) fn request(
     let authority = pseudo
         .authority
         .as_deref()
-        .map(parse_authority)
+        .map(parse_authority_ref)
         .transpose()
         .map_err(|_| Error::Malformed)?;
     if method == "CONNECT" && !h3 {
@@ -208,7 +208,7 @@ pub(crate) fn request(
                 if h3 && pseudo.authority.as_ref().is_some_and(|a| a != value) {
                     return Err(Error::Status(400));
                 }
-                let parsed = parse_authority(value).map_err(|_| 400u16)?;
+                let parsed = parse_authority_ref(value).map_err(|_| 400u16)?;
                 if let Some(authority) = &authority {
                     let default = if tls { 443 } else { 80 };
                     if parsed.host != authority.host

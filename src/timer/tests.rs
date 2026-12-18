@@ -377,6 +377,44 @@ fn ready_backlog_can_be_cancelled_reset_and_extended_between_budgeted_dispatches
 }
 
 #[test]
+fn resetting_the_same_future_tick_keeps_the_pending_links() {
+    let origin = Instant::now();
+    let service = TimerService::with_origin(origin);
+    let deadline = at(origin, 30_000);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let first = service
+        .schedule_at(deadline, move |_| {
+            seen.fetch_add(1, Ordering::Relaxed);
+        })
+        .unwrap();
+    let second = service.schedule_at(deadline, |_| {}).unwrap();
+    // Both deadlines round up to the same tick. Resetting the first timer
+    // should not unlink it and append it to the end of the bucket.
+    assert!(
+        service
+            .reset_at(first, deadline - Duration::from_micros(100))
+            .unwrap()
+    );
+    {
+        let state = service.inner.state.lock().unwrap();
+        assert_eq!(
+            state.wheel.entries[&first.sequence].next,
+            Some(second.sequence)
+        );
+        assert_links(&state.wheel);
+    }
+    assert!(service.cancel(second));
+    assert_eq!(
+        service.dispatch_at(deadline - Duration::from_micros(1), 2),
+        0
+    );
+    assert_eq!(service.dispatch_at(deadline, 2), 1);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!service.reset_at(first, deadline).unwrap());
+}
+
+#[test]
 fn resets_keep_identity_move_across_levels_and_invalidate_old_deadlines() {
     let origin = Instant::now();
     let service = TimerService::with_origin(origin);

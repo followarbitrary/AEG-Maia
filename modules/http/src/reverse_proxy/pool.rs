@@ -22,7 +22,21 @@ struct Idle {
     key: Arc<PoolKey>,
     socket: Socket,
     expires: Instant,
-    timer: TimerId,
+    id: u64,
+}
+
+#[derive(Default)]
+struct IdleQueue {
+    entries: VecDeque<Idle>,
+    next_id: u64,
+    timer: Option<Expiry>,
+}
+
+struct Expiry {
+    id: TimerId,
+    // The callback owns the only strong reference, including while dispatch
+    // has selected it but is still waiting for the pool lock.
+    pending: Weak<()>,
 }
 
 pub(crate) struct Pool {
@@ -31,7 +45,7 @@ pub(crate) struct Pool {
     timeout: Duration,
     descriptors: Arc<Limit>,
     // Newest last. None permanently disables returns when the worker drains.
-    idle: Mutex<Option<VecDeque<Idle>>>,
+    idle: Mutex<Option<IdleQueue>>,
 }
 
 impl Pool {
@@ -41,8 +55,14 @@ impl Pool {
             limit: config.proxy_pool_max_idle,
             timeout: Duration::from_millis(config.proxy_pool_idle_timeout_ms),
             descriptors: capacity::socket_limit(),
-            idle: Mutex::new((config.proxy_pool_max_idle != 0).then(VecDeque::new)),
+            idle: Mutex::new((config.proxy_pool_max_idle != 0).then(IdleQueue::default)),
         })
+    }
+
+    /// Scheduling hint only. Permits already cover idle, connecting and
+    /// checked-out sockets, so sampling them needs no additional pool lock.
+    pub(crate) fn can_cache_all_sockets(&self) -> bool {
+        self.limit != 0 && self.descriptors.used() <= self.limit
     }
 
     /// A pool hit keeps its existing permit. For a new connection prefer
@@ -56,8 +76,8 @@ impl Pool {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_mut()?
+            .entries
             .pop_front()?;
-        self.timers.cancel(oldest.timer);
         drop(oldest);
         self.descriptors.acquire()
     }
@@ -74,13 +94,12 @@ impl Pool {
         for _ in 0..4 {
             let mut entry = {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
-                let idle = guard.as_mut()?;
+                let idle = &mut guard.as_mut()?.entries;
                 let index = idle.iter().rposition(|entry| {
                     entry.key.as_ref() == key && peers.contains(&entry.socket.endpoint)
                 })?;
                 idle.remove(index)?
             };
-            self.timers.cancel(entry.timer);
             if Instant::now() >= entry.expires {
                 continue;
             }
@@ -112,58 +131,107 @@ impl Pool {
         let Some(expires) = Instant::now().checked_add(self.timeout) else {
             return;
         };
-        let pool = Arc::downgrade(self);
-        let Ok(timer) = self.timers.schedule_at(expires, move |timer| {
-            if let Some(pool) = pool.upgrade() {
-                pool.remove(timer, false);
-            }
-        }) else {
+        let Some(id) = idle.next_id.checked_add(1) else {
             return;
         };
+        idle.next_id = id;
+        // The same idle timeout applies to every socket. We take the time
+        // under the lock, so later returns cannot expire before older ones.
+        // Even an empty pool can reuse its outstanding (earlier) deadline.
+        if let Some(timer) = &idle.timer {
+            if timer.pending.strong_count() == 0 {
+                // An external owner shut down the timer service, discarding
+                // the callback. Do not retain sockets without an expiry.
+                let stale = guard.take();
+                drop(guard);
+                drop(stale);
+                return;
+            }
+        } else {
+            let Some(timer) = self.schedule(expires) else {
+                return;
+            };
+            idle.timer = Some(timer);
+        }
         // Replace the previous client's waker. Only TLS control messages
         // can legitimately arrive while an HTTP connection is idle.
         socket.connection.watch_io(
             Arc::new(IdleWake {
                 pool: Arc::downgrade(self),
-                timer,
+                id,
             })
             .into(),
         );
-        if idle.len() >= self.limit {
-            if let Some(oldest) = idle.pop_front() {
-                self.timers.cancel(oldest.timer);
-            }
+        if idle.entries.len() >= self.limit {
+            idle.entries.pop_front();
         }
-        idle.push_back(Idle {
+        idle.entries.push_back(Idle {
             key,
             socket,
             expires,
-            timer,
+            id,
         });
     }
 
-    fn remove(&self, timer: TimerId, io_wake: bool) {
-        let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(idle) = guard.as_mut() {
-            if let Some(index) = idle.iter().position(|entry| entry.timer == timer) {
-                if io_wake
-                    && idle[index].key.tls.is_some()
-                    && idle[index].socket.connection.is_reusable_tls()
-                {
-                    return;
+    fn schedule(self: &Arc<Self>, deadline: Instant) -> Option<Expiry> {
+        let pool = Arc::downgrade(self);
+        let token = Arc::new(());
+        let pending = Arc::downgrade(&token);
+        let id = self
+            .timers
+            .schedule_at(deadline, move |timer| {
+                let _keep_alive = &token;
+                if let Some(pool) = pool.upgrade() {
+                    pool.expire(timer);
                 }
-                idle.remove(index);
-                self.timers.cancel(timer);
+            })
+            .ok()?;
+        Some(Expiry { id, pending })
+    }
+
+    fn expire(self: &Arc<Self>, timer: TimerId) {
+        let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(idle) = guard.as_mut() else { return };
+        if idle.timer.as_ref().map(|t| t.id) != Some(timer) {
+            return;
+        }
+        idle.timer = None;
+        // An early wake is possible after checkout or eviction. Expire at
+        // most one socket per callback to preserve the timer dispatch budget.
+        if idle
+            .entries
+            .front()
+            .is_some_and(|entry| Instant::now() >= entry.expires)
+        {
+            idle.entries.pop_front();
+        }
+        if let Some(first) = idle.entries.front() {
+            idle.timer = self.schedule(first.expires);
+            if idle.timer.is_none() {
+                // Never leave idle sockets behind without a deadline.
+                let entries = std::mem::take(&mut idle.entries);
+                drop(guard);
+                drop(entries);
             }
+        }
+    }
+
+    fn remove(&self, id: u64) {
+        let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(idle) = guard.as_mut() else { return };
+        if let Some(index) = idle.entries.iter().position(|entry| entry.id == id) {
+            let entry = &mut idle.entries[index];
+            if entry.key.tls.is_some() && entry.socket.connection.is_reusable_tls() {
+                return;
+            }
+            idle.entries.remove(index);
         }
     }
 
     pub(crate) fn close(&self) {
-        let entries = self.idle.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(entries) = entries {
-            for entry in entries {
-                self.timers.cancel(entry.timer);
-            }
+        let idle = self.idle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(timer) = idle.and_then(|queue| queue.timer) {
+            self.timers.cancel(timer.id);
         }
     }
 }
@@ -174,46 +242,74 @@ impl Drop for Pool {
     }
 }
 
-// A timer ID uniquely identifies an idle interval. A delayed wake from an
+// A pool-local ID uniquely identifies an idle interval. A delayed wake from an
 // earlier checkout cannot invalidate the next use of the same connection.
 struct IdleWake {
     pool: Weak<Pool>,
-    timer: TimerId,
+    id: u64,
 }
 
 impl Wake for IdleWake {
     fn wake(self: Arc<Self>) {
         if let Some(pool) = self.pool.upgrade() {
-            pool.remove(self.timer, true);
+            pool.remove(self.id);
         }
     }
 }
 
+#[test]
+fn pool_pressure_follows_socket_permits_and_recovers_on_release() {
+    let config = HttpConfig {
+        proxy_pool_max_idle: 1,
+        ..HttpConfig::default()
+    };
+    let mut pool = Pool::new(TimerService::new(), &config);
+    // Keep the boundary independent of the test runner's open file count.
+    Arc::get_mut(&mut pool).unwrap().descriptors = Limit::new(2);
+    let _first = pool.reserve_socket().unwrap();
+    assert!(pool.can_cache_all_sockets());
+    let second = pool.reserve_socket().unwrap();
+    assert!(!pool.can_cache_all_sockets());
+    drop(second);
+    assert!(pool.can_cache_all_sockets());
+}
+
 #[cfg(test)]
-mod tests {
+mod idle_tests {
     use super::*;
     use crate::ExchangeContext;
     use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
     use std::net::{Shutdown, TcpListener, TcpStream};
 
-    fn pair(worker: &ExchangeContext, listener: &TcpListener) -> (Socket, TcpStream) {
+    fn key() -> Arc<PoolKey> {
+        Arc::new(PoolKey {
+            authority: "pool.test".into(),
+            tls: None,
+        })
+    }
+
+    fn socket(pool: &Pool) -> (Socket, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        pair(pool, &Connector::new(), &listener)
+    }
+
+    fn pair(pool: &Pool, connector: &Connector, listener: &TcpListener) -> (Socket, TcpStream) {
         let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
-        let mut attempt = worker
-            .connector
+        let mut attempt = connector
             .connect(ConnectRequest::new(endpoint, ConnectOptions::default()))
             .unwrap();
+        let peer = listener.accept().unwrap().0;
         let connection = loop {
             if let Some(connection) = attempt.poll().unwrap() {
                 break connection;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            std::thread::yield_now();
         };
-        let peer = listener.accept().unwrap().0;
         (
             Socket {
-                connection,
                 endpoint,
-                _descriptor: worker.upstreams.reserve_socket().unwrap(),
+                connection,
+                _descriptor: pool.reserve_socket().unwrap(),
             },
             peer,
         )
@@ -233,12 +329,12 @@ mod tests {
             authority: "b.example".into(),
             tls: None,
         });
-        let (good, good_peer) = pair(&worker, &listener);
+        let (good, good_peer) = pair(&worker.upstreams, &worker.connector, &listener);
         let peers = [good.endpoint];
         pool.put(key.clone(), good);
-        let (foreign, _foreign_peer) = pair(&worker, &listener);
+        let (foreign, _foreign_peer) = pair(&worker.upstreams, &worker.connector, &listener);
         pool.put(other.clone(), foreign);
-        let (mut stale, closing_peer) = pair(&worker, &listener);
+        let (mut stale, closing_peer) = pair(&worker.upstreams, &worker.connector, &listener);
         closing_peer.shutdown(Shutdown::Write).unwrap();
         // Ensure FIN reached the reader without dispatching I/O notifications.
         let end = Instant::now() + Duration::from_secs(2);
@@ -253,7 +349,8 @@ mod tests {
             }
         }
         pool.put(key.clone(), stale);
-        assert_eq!(timers.len(), 3);
+        assert_eq!(timers.len(), 1);
+        let timer = current_timer(pool);
         let socket = pool.checkout(&key, &peers, Waker::noop()).unwrap();
         assert_eq!(
             socket.connection.local_addr().unwrap(),
@@ -262,7 +359,10 @@ mod tests {
         assert_eq!(timers.len(), 1);
         assert!(pool.checkout(&key, &peers, Waker::noop()).is_none());
         assert!(pool.checkout(&other, &peers, Waker::noop()).is_some());
-        assert_eq!(timers.len(), 0);
+        // An empty queue keeps its shared deadline until expiry or drain.
+        assert_eq!(current_timer(pool), timer);
+        pool.close();
+        assert!(timers.is_empty());
     }
 
     #[cfg(windows)]
@@ -288,16 +388,16 @@ mod tests {
                 |relay: &mut super::super::Relay| relay.poll(&worker, Waker::noop(), true).unwrap();
             if limit != 1 {
                 // Disabled and unsaturated pools initiate a dial immediately.
-                let (socket, _peer) = pair(&worker, &listener);
+                let (socket, _peer) = pair(&worker.upstreams, &worker.connector, &listener);
                 assert!(matches!(poll(&mut relay), ExchangePoll::Wait(_)));
                 worker.upstreams.put(busy.origin.key.clone(), socket);
                 assert_eq!(timers.len(), usize::from(limit != 0));
                 continue;
             }
             assert!(matches!(poll(&mut relay), ExchangePoll::Yield));
-            let (old, _peer) = pair(&worker, &listener);
+            let (old, _peer) = pair(&worker.upstreams, &worker.connector, &listener);
             worker.upstreams.put(busy.origin.key.clone(), old);
-            let (socket, current_peer) = pair(&worker, &listener);
+            let (socket, current_peer) = pair(&worker.upstreams, &worker.connector, &listener);
             worker.upstreams.put(busy.origin.key.clone(), socket);
             assert_eq!(timers.len(), 1);
             assert!(matches!(poll(&mut relay), ExchangePoll::Wait(None)));
@@ -312,7 +412,7 @@ mod tests {
                     .unwrap(),
                 current_peer.peer_addr().unwrap()
             );
-            assert_eq!(timers.len(), 0);
+            assert_eq!(timers.len(), 1);
             let mut miss = handler.start(&request, false).unwrap();
             for _ in 0..3 {
                 assert!(matches!(poll(&mut miss), ExchangePoll::Yield));
@@ -320,5 +420,120 @@ mod tests {
             assert!(matches!(poll(&mut miss), ExchangePoll::Wait(_)));
             assert!(!miss.dial.reused);
         }
+    }
+
+    #[test]
+    fn idle_sockets_share_one_timer_and_drain_rejects_returns() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (a, _peer_a) = socket(&pool);
+        let (b, _peer_b) = socket(&pool);
+        let b_addr = b.endpoint;
+        pool.put(key(), a);
+        pool.put(key(), b);
+        assert_eq!(pool.timers.len(), 1);
+        let active = pool.checkout(&key(), &[b_addr], Waker::noop()).unwrap();
+        assert_eq!(pool.timers.len(), 1);
+        pool.close();
+        assert!(pool.timers.is_empty());
+        pool.put(key(), active);
+        assert_eq!(pool.descriptors.used(), 0);
+        assert!(pool.timers.is_empty());
+    }
+
+    fn current_timer(pool: &Pool) -> TimerId {
+        pool.idle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .timer
+            .as_ref()
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn late_read_wake_and_early_timer_cannot_retire_a_reused_socket() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (a, _peer) = socket(&pool);
+        let endpoint = a.endpoint;
+        pool.put(key(), a);
+        let first = current_timer(&pool);
+        let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
+        let stale = Arc::new(IdleWake {
+            pool: Arc::downgrade(&pool),
+            id,
+        });
+        let checked = pool.checkout(&key(), &[endpoint], Waker::noop()).unwrap();
+        pool.put(key(), checked);
+        assert_eq!(current_timer(&pool), first);
+        stale.wake();
+        // Simulate the old deadline arriving before the new idle interval ends.
+        assert!(pool.timers.cancel(first));
+        pool.expire(first);
+        let second = current_timer(&pool);
+        assert_ne!(second, first);
+        assert_eq!(pool.timers.len(), 1);
+        assert!(pool.checkout(&key(), &[endpoint], Waker::noop()).is_some());
+        pool.close();
+        assert!(pool.timers.is_empty());
+    }
+
+    #[test]
+    fn expiration_obeys_callback_budget_and_checkout_rechecks_deadlines() {
+        let past = Instant::now();
+        let budget = aeg_maia::timer::DispatchBudget {
+            max_callbacks: 1,
+            max_duration: Duration::from_secs(3),
+            ..Default::default()
+        };
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (a, _peer_a) = socket(&pool);
+        let (b, _peer_b) = socket(&pool);
+        let endpoint = b.endpoint;
+        pool.put(key(), a);
+        pool.put(key(), b);
+        let first = current_timer(&pool);
+        {
+            let mut guard = pool.idle.lock().unwrap();
+            for entry in &mut guard.as_mut().unwrap().entries {
+                entry.expires = past;
+            }
+        }
+        assert!(pool.timers.reset_at(first, past).unwrap());
+        assert_eq!(pool.timers.dispatch_with_budget(budget).callbacks, 1);
+        assert_eq!(pool.descriptors.used(), 1);
+        assert_eq!(pool.timers.len(), 1);
+        assert!(pool.checkout(&key(), &[endpoint], Waker::noop()).is_none());
+        assert_eq!(pool.descriptors.used(), 0);
+        assert_eq!(pool.timers.dispatch_with_budget(budget).callbacks, 1);
+        assert!(pool.timers.is_empty());
+    }
+
+    #[test]
+    fn returning_last_checkout_after_timer_shutdown_drops_the_socket() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (a, _peer) = socket(&pool);
+        let endpoint = a.endpoint;
+        pool.put(key(), a);
+        let active = pool.checkout(&key(), &[endpoint], Waker::noop()).unwrap();
+        pool.timers.shutdown();
+        pool.put(key(), active);
+        assert_eq!(pool.descriptors.used(), 0);
+    }
+
+    #[test]
+    fn closed_timer_service_drops_sockets_when_rearm_fails() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (a, _peer) = socket(&pool);
+        pool.put(key(), a);
+        let timer = current_timer(&pool);
+        // A callback already selected by dispatch may run after shutdown.
+        pool.timers.shutdown();
+        pool.expire(timer);
+        assert_eq!(pool.descriptors.used(), 0);
+        let (b, _peer_b) = socket(&pool);
+        pool.put(key(), b);
+        assert_eq!(pool.descriptors.used(), 0);
     }
 }

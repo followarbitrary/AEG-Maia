@@ -1,5 +1,7 @@
 # Windows 原生 HTTP/1.1 压测
 
+本文记录合并前的基线。当时反代空闲池默认上限为 32，后续版本已调整为 128。为复现原实验，Windows 压测脚本固定使用 32，扩容对照组使用 256。
+
 2026-12-17，AEG-Maia `6378751`，Windows x64 Release。[逐轮数据](benchmarks/windows-http.csv)包括失败次数、建连尝试、客户端 CPU、私有内存和各个 worker 的 CPU 时间折算核数。[运行脚本](../tools/windows-bench/run.py)与[回环客户端](../tools/windows-bench/client.go)可复现实验。
 
 共 91 轮，计时合计 565 秒，校验通过 62,695,056 次请求。不同实验的限额和重试方式不同，失败率按场景分别报告。

@@ -3,6 +3,27 @@
 use super::*;
 
 #[test]
+fn complete_head_uses_decoded_request_line_for_error_context() {
+    for wire in [
+        b"HEAD / HTTP/1.0\r\n\r\n".as_slice(),
+        b"HEAD https://a/path HTTP/1.1\r\nHost: a\r\n\r\n",
+    ] {
+        let mut parser = RequestParser::default();
+        let parsed = parser.parse(wire, LIMITS).unwrap().unwrap();
+        assert_eq!(
+            parser.context(),
+            RequestContext {
+                version: parsed.request.version,
+                head: true,
+            }
+        );
+        // Delimiter search and CRLF validation suffice. Only incomplete
+        // or malformed heads need a separate request-line search.
+        assert_eq!(parser.head_scan_bytes, 2 * wire.len());
+    }
+}
+
+#[test]
 fn byte_at_a_time_header_scan_work_is_linear() {
     for limit in [128, 16_384, 65_536] {
         let limits = ParseLimits {

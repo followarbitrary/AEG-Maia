@@ -651,6 +651,109 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
 }
 
 #[test]
+fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadline() {
+    struct Gate(Arc<AtomicBool>);
+    impl Handler for Gate {
+        fn respond(&self, _: &Request) -> Reply {
+            Reply::Pending(Box::new(Self(self.0.clone())))
+        }
+    }
+    impl Exchange for Gate {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn uses_proxy_timeouts(&self) -> bool {
+            true
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            _: &Waker,
+            complete: bool,
+        ) -> Result<ExchangePoll, u16> {
+            assert!(complete);
+            Ok(if self.0.load(Ordering::Relaxed) {
+                ExchangePoll::Ready {
+                    response: StreamResponse::new(200, vec![], Some(0), io::empty()),
+                    buffered_bytes: 0,
+                }
+            } else {
+                ExchangePoll::Wait(None)
+            })
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (pipeline, pool) in [(false, 1), (true, 1), (true, 0)] {
+        let cfg = HttpConfig {
+            proxy_response_timeout_ms: Some(3_000),
+            proxy_pool_max_idle: pool,
+            ..HttpConfig::default()
+        };
+        let connector = Connector::new();
+        let exchanges = Arc::new(ExchangeContext::new(
+            connector.clone(),
+            TimerService::new(),
+            &cfg,
+        ));
+        let (stream, mut peer) = core_pair(&listener);
+        connector.register_connection(&stream).unwrap();
+        let mut conn = Connection::new(stream, Instant::now()).with_exchanges(exchanges);
+        conn.watch_io(Waker::noop().clone());
+        let gate = Gate(Arc::new(AtomicBool::new(false)));
+        let drive =
+            |conn: &mut Connection| conn.tick(&cfg, &gate, false, &mut |_| Some("id".into()));
+        let wait_readable = || {
+            let end = Instant::now() + Duration::from_secs(2);
+            while connector.dispatch_network_events().unwrap() == 0 {
+                assert!(Instant::now() < end, "missing downstream notification");
+                std::thread::yield_now();
+            }
+        };
+        peer.write_all(&request("/first")).unwrap();
+        wait_readable();
+        assert!(drive(&mut conn).alive && conn.state.waiting);
+        let deadline = conn.deadline(&cfg);
+        assert_eq!(
+            deadline,
+            Some(conn.state.last_activity + Duration::from_secs(3))
+        );
+        if pipeline {
+            peer.write_all(&request("/second")).unwrap();
+        }
+        peer.shutdown(Shutdown::Write).unwrap();
+        if pool != 0 {
+            wait_readable();
+        } else {
+            // With pooling disabled, keep the original suspended watch.
+            let end = Instant::now() + Duration::from_millis(25);
+            while Instant::now() < end {
+                assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+        let pending = drive(&mut conn);
+        assert!(pending.alive && pending.logs.is_empty() && conn.state.waiting);
+        assert!(conn.state.input.is_empty() && !conn.state.eof);
+        assert_eq!(conn.deadline(&cfg), deadline);
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+        gate.0.store(true, Ordering::Relaxed);
+        let done = drive(&mut conn);
+        assert_eq!(done.logs.len(), if pipeline { 2 } else { 1 });
+        assert!(done.logs.iter().all(|log| log.status == 200));
+        if done.alive {
+            // The FIN may arrive separately from the pipelined request.
+            wait_readable();
+            assert!(!drive(&mut conn).alive);
+        }
+    }
+}
+
+#[test]
 fn blocked_exchange_pauses_client_reads_and_the_rate_clock_but_not_the_upload_limit() {
     struct Pause(Arc<AtomicUsize>);
     impl Handler for Pause {
@@ -860,6 +963,19 @@ fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
     assert_eq!(other.buffer_limit(), 4096);
 }
 
+fn parsed_get() -> Request {
+    crate::v1::parser::parse_request(
+        &request("/"),
+        ParseLimits {
+            max_header_bytes: 1024,
+            max_body_bytes: 0,
+        },
+    )
+    .unwrap()
+    .unwrap()
+    .request
+}
+
 #[test]
 fn only_a_complete_short_async_body_shares_the_header_write() {
     for (ready, bytes, expected, status) in [
@@ -874,16 +990,6 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
         let now = Instant::now();
         let mut state = State::new(now);
         state.request_id = Some("ready".to_owned());
-        let req = crate::v1::parser::parse_request(
-            &request("/"),
-            ParseLimits {
-                max_header_bytes: 1024,
-                max_body_bytes: 0,
-            },
-        )
-        .unwrap()
-        .unwrap()
-        .request;
         let source = AsyncSource {
             buffered_bytes: bytes.len(),
             timeout: None,
@@ -891,7 +997,7 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
         };
         let mut logs = vec![];
         assert!(state.finish_response(
-            req,
+            parsed_get(),
             Ok(StreamResponse::new(200, vec![], Some(2), bytes).into()),
             Some(source),
             &cfg,
@@ -909,21 +1015,142 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
     }
 }
 
+fn queue_short_proxy_response(state: &mut State, cfg: &HttpConfig) {
+    state.request_id = Some("first".into());
+    assert!(state.finish_response(
+        parsed_get(),
+        Ok(StreamResponse::new(200, vec![], Some(2), &b"ok"[..]).into()),
+        Some(AsyncSource {
+            buffered_bytes: 2,
+            timeout: None,
+            hint: Some(crate::Http1BodyHint::Complete),
+        }),
+        cfg,
+        &mut vec![],
+        cfg.max_buffer_bytes,
+    ));
+}
+
+#[test]
+fn short_proxy_write_parks_only_if_no_buffered_pipeline_needs_work() {
+    let cfg = HttpConfig::default();
+    let now = Instant::now();
+    let next = request("/second");
+    for buffered in [false, true] {
+        let mut state = State::new(now);
+        state.waker = Some(Waker::noop().clone());
+        if buffered {
+            state.input.extend_from_slice(&next);
+        }
+        queue_short_proxy_response(&mut state, &cfg);
+        let mut io = ScriptedIo::new(b"");
+        let done = tick(&mut state, &mut io, &cfg, &TestHandler::new(), false, now);
+        assert!(done.alive && !state.yielded && !state.waiting);
+        assert_eq!(done.logs.len(), usize::from(buffered));
+        assert_eq!(io.write_calls, if buffered { 2 } else { 1 });
+        if !buffered {
+            assert_eq!(io.read_calls, 0, "no speculative keep-alive read");
+        }
+    }
+}
+
+#[test]
+fn completed_proxy_write_rearms_a_fired_one_shot_for_the_next_request() {
+    let cfg = HttpConfig::default();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connector = Connector::new();
+    let (stream, mut peer) = core_pair(&listener);
+    connector.register_connection(&stream).unwrap();
+    let mut conn = Connection::new(stream, Instant::now());
+    conn.watch_io(Waker::noop().clone());
+    conn.stream.set_interest_once(true, false);
+    let wait = || {
+        let end = Instant::now() + Duration::from_secs(2);
+        while connector.dispatch_network_events().unwrap() == 0 {
+            assert!(Instant::now() < end, "missing level-triggered read");
+            std::thread::yield_now();
+        }
+    };
+    peer.write_all(&request("/second")).unwrap();
+    wait();
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    queue_short_proxy_response(&mut conn.state, &cfg);
+    let handler = TestHandler::new();
+    let drive =
+        |conn: &mut Connection| conn.tick(&cfg, &handler, false, &mut |_| Some("id".into()));
+    let first = drive(&mut conn);
+    assert!(first.alive && first.logs.is_empty() && !conn.yielded());
+    wait();
+    let second = drive(&mut conn);
+    assert!(second.alive);
+    assert_eq!(second.logs.len(), 1);
+    peer.shutdown(Shutdown::Write).unwrap();
+    wait();
+    assert!(!drive(&mut conn).alive);
+}
+
+#[test]
+fn fixed_async_body_coalescing_respects_size_and_partial_writes() {
+    struct Counted(io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
+    impl Read for Counted {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read(out)
+        }
+    }
+
+    let cfg = HttpConfig::default();
+    let now = Instant::now();
+    let handler = TestHandler::new();
+    for (len, complete, coalesced) in [
+        (2048, true, true),
+        (2049, true, false),
+        (2048, false, false),
+    ] {
+        let mut state = State::new(now);
+        state.request_id = Some("ready".to_owned());
+        let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let reader = Counted(io::Cursor::new(data.clone()), reads.clone());
+        let response = StreamResponse::new(200, vec![], Some(len as u64), reader);
+        let source = AsyncSource {
+            buffered_bytes: len,
+            timeout: None,
+            hint: complete.then_some(crate::Http1BodyHint::Complete),
+        };
+        assert!(state.finish_response(
+            parsed_get(),
+            Ok(response.into()),
+            Some(source),
+            &cfg,
+            &mut vec![],
+            cfg.max_buffer_bytes,
+        ));
+        assert_eq!(reads.load(Ordering::Relaxed), usize::from(coalesced));
+        let mut io = ScriptedIo::new(b"");
+        // Stall inside the combined body, or inside the headers for a stream.
+        let first = if coalesced { 1024 } else { 1 };
+        io.write_allowance = first;
+        assert!(tick(&mut state, &mut io, &cfg, &handler, false, now).alive);
+        assert_eq!(io.output.len(), first);
+        assert_eq!(reads.load(Ordering::Relaxed), usize::from(coalesced));
+        let writes = io.write_calls;
+        io.write_allowance = usize::MAX;
+        assert!(tick(&mut state, &mut io, &cfg, &handler, false, now).alive);
+        assert_eq!(io.write_calls - writes, if coalesced { 1 } else { 2 });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        let end = io.output.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = std::str::from_utf8(&io.output[..end]).unwrap();
+        assert!(head.contains(&format!("Content-Length: {len}\r\n")));
+        assert_eq!(&io.output[end..], data);
+    }
+}
+
 #[test]
 fn complete_stream_replaces_spoofed_ids_and_fits_the_exact_wire_budget() {
     let cfg = HttpConfig::default();
     let mut state = State::new(Instant::now());
     state.request_id = Some("transport".to_owned());
-    let req = crate::v1::parser::parse_request(
-        &request("/"),
-        ParseLimits {
-            max_header_bytes: 1024,
-            max_body_bytes: 0,
-        },
-    )
-    .unwrap()
-    .unwrap()
-    .request;
     let fields = ["x-request-id", "X-ReQuEsT-Id"].map(|name| Header {
         name: name.into(),
         value: "spoofed".into(),
@@ -942,7 +1169,7 @@ fn complete_stream_replaces_spoofed_ids_and_fits_the_exact_wire_budget() {
     )
     .len();
     assert!(state.finish_response(
-        req,
+        parsed_get(),
         Ok(response.into()),
         Some(source),
         &cfg,

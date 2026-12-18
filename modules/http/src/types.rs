@@ -1,6 +1,7 @@
 //! Transport-independent HTTP messages and strict authority validation.
 
 use aeg_maia::net::TlsHandshakeInfo;
+use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -364,12 +365,32 @@ pub(crate) fn forbidden_response_header(name: &str) -> bool {
     .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
 }
 
+#[derive(Default)]
+struct DateCache {
+    second: u64,
+    value: String,
+}
+
+impl DateCache {
+    fn at(&mut self, second: u64) -> &str {
+        // HTTP dates have one-second resolution. Also refresh on clock rollback.
+        if self.value.is_empty() || self.second != second {
+            self.value = http_date(second);
+            self.second = second;
+        }
+        &self.value
+    }
+}
+
 pub(crate) fn current_http_date() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    http_date(seconds)
+    thread_local! {
+        static DATE: std::cell::RefCell<DateCache> = std::cell::RefCell::default();
+    }
+    DATE.with_borrow_mut(|cache| cache.at(seconds).to_owned())
 }
 
 // Gregorian civil date conversion: no libc/local timezone, locks, or I/O.
@@ -411,6 +432,20 @@ pub struct Authority {
 /// Parse an ASCII Host authority without DNS resolution or any other I/O.
 /// IPv6 literals must be bracketed, and explicitly supplied ports are nonzero.
 pub fn parse_authority(value: &str) -> Result<Authority, String> {
+    let parsed = parse_authority_ref(value)?;
+    Ok(Authority {
+        host: parsed.host.into_owned(),
+        port: parsed.port,
+    })
+}
+
+/// Keep the original header storage for transient policy and forwarding checks.
+pub(crate) struct AuthorityRef<'a> {
+    pub host: Cow<'a, str>,
+    pub port: Option<u16>,
+}
+
+pub(crate) fn parse_authority_ref(value: &str) -> Result<AuthorityRef<'_>, String> {
     if value.is_empty()
         || !value.is_ascii()
         || value
@@ -447,7 +482,10 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
                 "invalid IPv6 authority suffix".to_string()
             })?)?)
         };
-        return Ok(Authority { host, port });
+        return Ok(AuthorityRef {
+            host: Cow::Owned(host),
+            port,
+        });
     }
     let (host, port) = match value.split_once(':') {
         Some((host, suffix)) => (host, Some(port(suffix)?)),
@@ -458,8 +496,8 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
         return Err("authority host must contain 1 to 253 ASCII characters".into());
     }
     if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Ok(Authority {
-            host: ip.to_string(),
+        return Ok(AuthorityRef {
+            host: Cow::Owned(ip.to_string()),
             port,
         });
     }
@@ -483,8 +521,12 @@ pub fn parse_authority(value: &str) -> Result<Authority, String> {
             return Err("invalid DNS authority label".into());
         }
     }
-    Ok(Authority {
-        host: host.to_ascii_lowercase(),
+    Ok(AuthorityRef {
+        host: if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(host.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(host)
+        },
         port,
     })
 }
@@ -674,6 +716,16 @@ impl AccessFields {
 mod tests {
     use super::*;
 
+    #[test]
+    fn date_cache_reuses_one_second_and_tracks_clock_changes() {
+        let mut cache = DateCache::default();
+        for second in [0, 86_399, 86_400, 86_399, u64::MAX, 0] {
+            assert_eq!(cache.at(second), http_date(second));
+            let first = cache.at(second).as_ptr();
+            assert_eq!(cache.at(second).as_ptr(), first);
+        }
+    }
+
     fn request(host: Option<&str>) -> Request {
         Request {
             peer_addr: None,
@@ -717,6 +769,19 @@ mod tests {
                 byte == b'\t' || !byte.is_ascii_control(),
                 "byte {byte}"
             );
+        }
+    }
+
+    #[test]
+    fn authority_checks_borrow_normalized_dns_names() {
+        for (raw, expected, port) in [
+            ("localhost", "localhost", None),
+            ("edge-1.example.:443", "edge-1.example", Some(443)),
+        ] {
+            let parsed = parse_authority_ref(raw).unwrap();
+            assert!(matches!(parsed.host, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(parsed.host, expected);
+            assert_eq!(parsed.port, port);
         }
     }
 

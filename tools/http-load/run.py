@@ -1,0 +1,417 @@
+"""Run only inside a disposable Linux network namespace with just lo."""
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import signal
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+
+
+def shape(rtt, loss):
+    def tc(args):
+        sp.run(["tc", *args.split()], check=True)
+
+    sp.run(["tc", "qdisc", "del", "dev", "lo", "root"], check=False, stderr=sp.DEVNULL)
+    tc("qdisc add dev lo root handle 1: prio bands 3 priomap " + "0 " * 16)
+    for band, field in [(2, "dport"), (3, "sport")]:
+        tc(
+            f"qdisc add dev lo parent 1:{band} handle {band}0: netem limit 65536 "
+            f"delay {rtt * 500}us loss random {loss}%"
+        )
+        tc(
+            f"filter add dev lo parent 1: protocol ip prio {band} u32 "
+            f"match ip {field} 9843 0xffff flowid 1:{band}"
+        )
+
+
+def config(mode, default_rate, body_bytes, workers=1, pool=1024):
+    base = f"""[process]
+workers = {workers}
+listen = []
+pid_file = "maia.pid"
+drain_timeout_ms = 500
+[modules.http]
+listen = ["127.0.0.1:9843"]
+access_log = false
+max_connections = 2048
+max_connections_per_ip = 2048
+idle_timeout_ms = 30000
+"""
+    if mode == "h1":
+        return (
+            "load-default",
+            base
+            + f"""version = "v1"
+proxy_max_in_flight = 2048
+proxy_pool_max_idle = {pool}
+[[modules.http.routes]]
+path = "/bench"
+proxy_pass = "127.0.0.1:9844"
+proxy_max_in_flight = 2048
+""",
+        )
+    version = {"tls": "v1", "h2": "v2", "off": "v3", "on": "v3"}[mode]
+    if version in ("v2", "v3") and not default_rate:
+        base += "max_streams_per_sec = 1000000\n"
+    body = "ok" if body_bytes == 2 else "x" * body_bytes
+    return (
+        "load-https",
+        base
+        + f"""version = "{version}"
+http3_coalesce_small_responses = {str(mode == "on").lower()}
+[modules.http.tls]
+certificate = "cert.pem"
+private_key = "key.pem"
+handshake_timeout_ms = 5000
+[[modules.http.routes]]
+path = "/bench"
+body = "{body}"
+""",
+    )
+
+
+def children(pid):
+    text = Path(f"/proc/{pid}/task/{pid}/children").read_text()
+    return sorted(map(int, text.split()))
+
+
+@contextlib.contextmanager
+def server(mode, default_rate, body_bytes, workers, pool):
+    binary, text = config(mode, default_rate, body_bytes, workers, pool)
+    Path("load.toml").write_text(text)
+    with open("events", "w+") as log:
+        proc = sp.Popen(["./" + binary, "run", "-c", "load.toml"], stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 8
+            while "active generation=1" not in Path("events").read_text():
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError(Path("events").read_text()[-1000:])
+                time.sleep(0.01)
+            pids = children(proc.pid)
+            if len(pids) != workers:
+                raise RuntimeError(f"expected {workers} workers, got {pids}")
+            yield pids
+            if proc.poll() is not None or children(proc.pid) != pids:
+                raise RuntimeError("worker exited or restarted")
+        finally:
+            proc.send_signal(signal.SIGQUIT)
+            if proc.wait(timeout=8) != 0:
+                raise RuntimeError(Path("events").read_text()[-1000:])
+
+
+def counters(pids, client, shaping=True):
+    result = {}
+    if shaping:
+        for item in json.loads(sp.check_output(["tc", "-j", "-s", "qdisc", "show", "dev", "lo"])):
+            if item["kind"] == "netem":
+                prefix = {"20:": "up", "30:": "down"}[item["handle"]]
+                for k in ("packets", "bytes", "drops"):
+                    result[prefix + "_" + k] = item[k]
+    lines = Path("/proc/net/snmp").read_text().splitlines()
+    for headers, values in zip(lines[::2], lines[1::2]):
+        for key, value in zip(headers.split(), values.split()):
+            if key in (
+                "RcvbufErrors",
+                "SndbufErrors",
+                "ActiveOpens",
+                "OutSegs",
+                "OutDatagrams",
+                "RetransSegs",
+                "InErrors",
+            ) and headers.startswith(("Udp:", "Tcp:")):
+                result[headers.split(":")[0] + key] = int(value)
+    result["cpu_ns"] = sum(
+        int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) for pid in pids
+    )
+    ticks = Path(f"/proc/{client}/stat").read_text().split()
+    result["client_cpu_ms"] = round(
+        1000 * (int(ticks[13]) + int(ticks[14])) / os.sysconf("SC_CLK_TCK")
+    )
+    return result
+
+
+def cpu_plan(workers, allowed, origin_cpus=2):
+    # Keep the load generator on two CPUs even when the origin shares one
+    # CPU between its Go threads. Respect noncontiguous container cpusets.
+    cpus = sorted(allowed)
+    required = workers + 2 + origin_cpus
+    if len(cpus) < required:
+        raise ValueError(f"--isolate-cpus requires at least {required} allowed CPUs")
+    return {
+        "workers": cpus[:workers],
+        "client": cpus[-origin_cpus - 2:-origin_cpus],
+        "origin": cpus[-origin_cpus:],
+    }
+
+
+def pin_process(pid, cpus):
+    # Linux affinity belongs to a thread. New threads inherit the parent's
+    # mask, but the Go runtime can also create a thread during the first pass.
+    mask = set(cpus)
+    for attempt in range(3):
+        matched = True
+        for tid in map(int, os.listdir(f"/proc/{pid}/task")):
+            try:
+                if attempt == 0 or os.sched_getaffinity(tid) != mask:
+                    os.sched_setaffinity(tid, mask)
+                    matched = False
+            except ProcessLookupError:
+                if tid == pid:
+                    raise
+        if matched:
+            return
+    raise RuntimeError(f"could not verify CPU affinity for process {pid}")
+
+
+def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
+            plan=None, origin_pid=None):
+    command = [
+        "./client",
+        "-proto",
+        proto,
+        "-c",
+        str(c),
+        "-streams",
+        str(streams),
+        "-duration",
+        f"{duration}ms",
+        "-rate",
+        str(rate),
+    ]
+    if body_bytes != 2:
+        command.extend(["-body-bytes", str(body_bytes)])
+    with sp.Popen(command, text=True, stdout=sp.PIPE, stdin=sp.PIPE) as client:
+        if client.stdout.readline().strip() != "ready":
+            return {"failure": "setup"}
+        if plan:
+            # Switch only at the barrier. Pinning before the connection
+            # burst can change which worker accepts each connection.
+            for pid, cpu in zip(pids, plan["workers"], strict=True):
+                pin_process(pid, [cpu])
+            pin_process(client.pid, plan["client"])
+            warmup_mask = os.sched_getaffinity(origin_pid)
+        try:
+            if plan:
+                pin_process(origin_pid, plan["origin"])
+            before = counters(pids, client.pid, shaping)
+            client.stdin.write("go\n")
+            client.stdin.flush()
+            if client.stdout.readline().strip() != "done":
+                return {"failure": "measurement"}
+            after = counters(pids, client.pid, shaping)
+        finally:
+            if plan:
+                # The origin survives across rounds, even on an early client EOF.
+                pin_process(origin_pid, warmup_mask)
+        rss = sum(
+            int(Path(f"/proc/{pid}/status").read_text().split("VmRSS:")[1].split()[0])
+            for pid in pids
+        )
+        data, _ = client.communicate("quit\n", timeout=10)
+        if client.returncode:
+            return {"failure": "client exit"}
+        sample = json.loads(data)
+        sample.update({k: after[k] - v for k, v in before.items()})
+        sample["rss_kib"] = rss
+        if sample["errors"]:
+            sample["failure"] = "request"
+        elif rate and sample["ok"] != (rate * duration + 999) // 1000:
+            sample["failure"] = "request count"
+        elif shaping and not all(sample.get(key) for key in ("up_packets", "down_packets")):
+            sample["failure"] = "missing shaped packets"
+        return sample
+
+
+def run(args):
+    plan = None
+    if args.isolate_cpus:
+        plan = cpu_plan(args.workers, os.sched_getaffinity(0), args.origin_cpus or 2)
+    origin = sp.Popen(
+        ["./client", "-proto", "origin", "-body-bytes", str(args.body_bytes)], stdout=sp.PIPE
+    )
+    if origin.stdout.readline() != b"ready\n":
+        raise RuntimeError("origin failed")
+    try:
+        for round_no in range(args.rounds):
+            for rtt in args.rtt:
+                for loss in args.loss:
+                    for c in args.concurrency:
+                        modes = args.modes if round_no % 2 == 0 else args.modes[::-1]
+                        for mode in modes:
+                            if not args.no_shaping:
+                                shape(rtt, loss)
+                            row = {
+                                "run": round_no + 1,
+                                "mode": mode,
+                                "shaping": not args.no_shaping,
+                                "rtt_ms": rtt,
+                                "loss_pct": loss,
+                                "c": c,
+                                "streams": 1 if mode in ("h1", "tls") else args.streams,
+                                "workers": args.workers,
+                                "pool": args.pool if mode == "h1" else None,
+                                "rate": args.rate,
+                                "max_streams_per_sec": (
+                                    None if mode in ("h1", "tls")
+                                    else 16_384 if args.default_rate else 1_000_000
+                                ),
+                                "ms": args.duration,
+                            }
+                            row["body_bytes"] = args.body_bytes
+                            if plan:
+                                row["cpu_affinity"] = plan
+                            with server(
+                                mode, args.default_rate, args.body_bytes, args.workers, args.pool
+                            ) as pids:
+                                if args.curl_requests:
+                                    probe = sp.run(
+                                        [
+                                            sys.executable,
+                                            "curl_probe.py",
+                                            "--concurrency",
+                                            str(c),
+                                            "--requests",
+                                            str(args.curl_requests),
+                                            "--warmup",
+                                            str(args.curl_warmup),
+                                        ],
+                                        check=False,
+                                        stdout=sp.PIPE,
+                                        text=True,
+                                    )
+                                    row.pop("ms")
+                                    row["streams"] = 1
+                                    row.update(json.loads(probe.stdout))
+                                    if probe.returncode:
+                                        row["failure"] = "curl"
+                                else:
+                                    row.update(
+                                        measure(
+                                            pids,
+                                            "h3" if mode in ("off", "on") else mode,
+                                            c,
+                                            args.streams,
+                                            args.duration,
+                                            args.body_bytes,
+                                            args.rate,
+                                            shaping=not args.no_shaping,
+                                            plan=plan,
+                                            origin_pid=origin.pid,
+                                        )
+                                    )
+                            print(json.dumps(row), flush=True)
+    finally:
+        origin.terminate()
+        origin.wait()
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--concurrency", nargs="+", type=int, default=[32, 128, 512])
+    parser.add_argument(
+        "--no-shaping",
+        action="store_true",
+        help="Go client on plain loopback without tc, zero added RTT and loss only",
+    )
+    parser.add_argument("--rtt", nargs="+", type=int)
+    parser.add_argument("--loss", nargs="+", type=float)
+    parser.add_argument(
+        "--modes", nargs="+", choices=["h1", "tls", "h2", "off", "on"], default=["h1", "off", "on"]
+    )
+    parser.add_argument("--streams", type=int, default=32)
+    parser.add_argument("--body-bytes", type=int, default=2, help="Go response size")
+    parser.add_argument("--rate", type=int, default=0, help="scheduled requests/s, 0 for closed loop")
+    parser.add_argument("--pool", type=int, default=1024, help="idle upstreams per worker (h1)")
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument(
+        "--isolate-cpus", action="store_true",
+        help="after warm-up, give each worker one CPU, the client two, and the origin two by default",
+    )
+    parser.add_argument(
+        "--origin-cpus", choices=(1, 2), type=int,
+        help="number of CPUs for the Go upstream with --isolate-cpus (default 2)",
+    )
+    parser.add_argument("--rounds", type=int, default=2)
+    parser.add_argument("--duration", type=int, default=2000, help="timed milliseconds")
+    parser.add_argument(
+        "--default-rate", action="store_true", help="keep the HTTP/2 and HTTP/3 stream creation limit"
+    )
+    parser.add_argument(
+        "--curl-requests", type=int, default=0, help="use curl, N measured GETs per client"
+    )
+    parser.add_argument("--curl-warmup", type=int, default=100)
+    args = parser.parse_args(argv)
+    if args.origin_cpus is not None and not args.isolate_cpus:
+        parser.error("--origin-cpus requires --isolate-cpus")
+    if args.isolate_cpus and args.curl_requests:
+        parser.error("--isolate-cpus requires the Go client")
+    if args.no_shaping:
+        if any(args.rtt or []) or any(args.loss or []):
+            parser.error("--no-shaping requires zero RTT and loss")
+        if args.curl_requests:
+            parser.error("--no-shaping supports only the Go client")
+        args.rtt, args.loss = [0], [0]
+    else:
+        args.rtt = args.rtt or [0, 10, 50]
+        args.loss = args.loss or [0, 0.1, 1]
+    if not 1 <= args.body_bytes <= 65536:
+        parser.error("body length must be 1..65536 bytes")
+    if not 1 <= args.workers <= 256 or not 0 <= args.pool <= 1024:
+        parser.error("workers 1..256 and pool 0..1024 required")
+    if args.rate < 0 or max(1, args.rate) * args.duration * 1_000_000 >= 2**63:
+        parser.error("rate must be nonnegative and schedule must fit 64-bit nanoseconds")
+    if min(args.rounds, args.duration) <= 0 or min(args.curl_warmup, args.curl_requests) < 0:
+        parser.error("positive rounds and duration, nonnegative curl counts required")
+    if args.curl_requests and (
+        set(args.modes) - {"on", "off"}
+        or max(args.concurrency) > 64
+        or args.body_bytes != 2
+        or args.rate
+    ):
+        parser.error("curl requires on/off modes, at most 64 processes, 2-byte body and rate 0")
+    if (
+        not 1 <= min(args.concurrency) <= max(args.concurrency) <= 2048
+        or not 1 <= args.streams <= 100
+    ):
+        parser.error("concurrency 1..2048 and streams 1..100 required")
+    if "h2" in args.modes and args.streams > 64:
+        parser.error("HTTP/2 allows at most 64 concurrent streams per connection")
+    if min(args.rtt) < 0 or any(not math.isfinite(x) or not 0 <= x < 100 for x in args.loss):
+        parser.error("invalid network conditions")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    if os.listdir("/sys/class/net") != ["lo"] or not Path("/run/.containerenv").exists():
+        sys.exit("requires a disposable Podman --network=none container")
+    sp.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            "-keyout",
+            "key.pem",
+            "-out",
+            "cert.pem",
+        ],
+        check=True,
+        stderr=sp.DEVNULL,
+    )
+    os.environ["QUIC_GO_DISABLE_GSO"] = "true"
+    os.environ["GOMAXPROCS"] = "2"
+    run(args)

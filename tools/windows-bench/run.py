@@ -117,6 +117,9 @@ path = "/data.bin"
 static_root = "public"
 """
     if scenario in ("proxy", "pool", "proxy_control"):
+        # Preserve the original experiment across changes to the server default.
+        idle = 256 if scenario == "pool" else 32
+        config = config.replace("[modules.http]", f"[modules.http]\nproxy_pool_max_idle = {idle}")
         config += f"""
 [[modules.http.routes]]
 path = "/proxy"
@@ -128,8 +131,6 @@ proxy_pass = "{upstream}"
 path = "/proxy"
 body = "ok"
 """
-    if scenario == "pool":
-        config = config.replace("[modules.http]", "[modules.http]\nproxy_pool_max_idle = 256")
     (folder / "maia.toml").write_text(config, encoding="utf8")
     log = folder / "server.log"
     with log.open("wb") as out:

@@ -3,7 +3,8 @@
 use super::config::{HttpConfig, MatchType, RouteConfig};
 use super::matcher;
 use super::types::{
-    Authority, BodyMode, Handler, Header, Reply, Request, Response, Version, parse_authority,
+    Authority, AuthorityRef, BodyMode, Handler, Header, Reply, Request, Response, Version,
+    parse_authority, parse_authority_ref,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -123,7 +124,7 @@ pub(crate) fn forwarded_hosts(config: &HttpConfig) -> Arc<[Authority]> {
     }
 }
 
-pub(crate) fn matches_host(allowed_hosts: &[Authority], host: &Authority) -> bool {
+pub(crate) fn matches_host(allowed_hosts: &[Authority], host: &AuthorityRef<'_>) -> bool {
     allowed_hosts.iter().any(|allowed| {
         allowed.host == host.host && (allowed.port.is_none() || allowed.port == host.port)
     })
@@ -149,7 +150,7 @@ impl RequestPolicy {
         POLICY_CHECKS.set(POLICY_CHECKS.get() + 1);
         match request.host() {
             Some(raw_host) => {
-                let host = parse_authority(raw_host).map_err(|_| 400u16)?;
+                let host = parse_authority_ref(raw_host).map_err(|_| 400u16)?;
                 if !self.any_host && !matches_host(&self.allowed_hosts, &host) {
                     return Err(403);
                 }

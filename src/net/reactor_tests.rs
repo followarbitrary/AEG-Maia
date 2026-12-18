@@ -580,6 +580,39 @@ fn invalid_reactor_interest_errors_still_propagate() {
 }
 
 #[test]
+fn replacing_plain_waker_keeps_read_watch_without_requeuing_maintenance() {
+    let connector = Connector::new();
+    let (mut connection, mut peer) = pair();
+    let old = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let next = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&connection).unwrap();
+    connection.watch_io(old.clone().into());
+    connection.set_interest_once(true, false);
+    connector.service_connections().unwrap();
+    connection.watch_io(next.clone().into());
+    assert!(!connector.reactor.lock().unwrap().has_pending_changes());
+    peer.write_all(b"a").unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    while next.0.load(Ordering::Relaxed) < 2 {
+        assert!(
+            Instant::now() < end,
+            "replacement must restore level triggering"
+        );
+        connector.dispatch_network_events().unwrap();
+    }
+    assert_eq!(old.0.load(Ordering::Relaxed), 0);
+
+    // An already fired one-shot was disarmed and must be installed again.
+    connection.set_interest_once(true, false);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    connection.watch_io(old.clone().into());
+    assert!(connector.reactor.lock().unwrap().has_pending_changes());
+    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+    assert_eq!(old.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn plain_read_write_interest_is_explicit_and_never_drives_io() {
     let connector = Connector::new();
     let (mut connection, mut peer) = pair();

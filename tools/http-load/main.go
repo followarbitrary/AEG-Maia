@@ -1,0 +1,470 @@
+// Isolated loopback load generator. One persistent connection per H1 lane;
+// H2/H3 lanes share explicit client connections without automatic redial.
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http2"
+)
+
+const timeout = 4 * time.Second
+const server = "127.0.0.1:9843"
+
+var expected = "ok"
+
+func origin() {
+	listener, err := net.Listen("tcp4", "127.0.0.1:9844")
+	if err != nil {
+		log.Fatal(err)
+	}
+	packet := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(expected), expected)
+	fmt.Println("ready")
+	for {
+		conn, err := listener.Accept()
+		if err != nil {
+			log.Fatal(err)
+		}
+		go func() {
+			defer conn.Close()
+			r := bufio.NewReader(conn)
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil || line != "GET /bench HTTP/1.1\r\n" {
+					return
+				}
+				for {
+					header, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					if header == "\r\n" {
+						break
+					}
+				}
+				if _, err := io.WriteString(conn, packet); err != nil {
+					return
+				}
+			}
+		}()
+	}
+}
+
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("unexpected status=%d", e) }
+
+var invalidResponse = errors.New("invalid response")
+
+func classify(err error) string {
+	var code statusError
+	var ne net.Error
+	switch {
+	case errors.As(err, &code):
+		return fmt.Sprintf("http_%d", code)
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "eof"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.EPIPE):
+		return "reset"
+	case errors.Is(err, invalidResponse):
+		return "invalid_response"
+	default:
+		return "other"
+	}
+}
+
+func check(res *http.Response, err error, major int) error {
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return statusError(res.StatusCode)
+	}
+	// A short ReadFull would turn both clean EOF and a truncated stream
+	// into ErrUnexpectedEOF. Require the transport to report a clean EOF.
+	buf := make([]byte, len(expected)+1)
+	n := 0
+	for n < len(buf) {
+		read, err := res.Body.Read(buf[n:])
+		n += read
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read %d of %d bytes: %w", n, len(expected), err)
+		}
+		if read == 0 {
+			return io.ErrNoProgress
+		}
+	}
+	if n != len(expected) || string(buf[:n]) != expected || res.ProtoMajor != major ||
+		(res.ContentLength >= 0 && res.ContentLength != int64(len(expected))) ||
+		(major == 1 && (res.ProtoMinor != 1 || res.ContentLength < 0 || res.Close)) {
+		return fmt.Errorf("%w: %s length=%d read=%d close=%t", invalidResponse, res.Proto, res.ContentLength, n, res.Close)
+	}
+	return nil
+}
+
+type get func() error
+
+func dial(proto string, config *tls.Config) (get, func(), error) {
+	if proto == "h1" || proto == "tls" || proto == "h2" {
+		conn, err := net.DialTimeout("tcp4", server, timeout)
+		if err != nil {
+			return nil, nil, err
+		}
+		if proto != "h1" {
+			if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+				return nil, nil, err
+			}
+			cfg := config.Clone()
+			alpn := "http/1.1"
+			if proto == "h2" {
+				alpn = "h2"
+			}
+			cfg.NextProtos = []string{alpn}
+			tc := tls.Client(conn, cfg)
+			if err := tc.Handshake(); err != nil {
+				return nil, nil, err
+			}
+			if tc.ConnectionState().NegotiatedProtocol != alpn {
+				return nil, nil, fmt.Errorf("ALPN mismatch")
+			}
+			if err := tc.SetDeadline(time.Time{}); err != nil {
+				return nil, nil, err
+			}
+			conn = tc
+			if proto == "h2" {
+				h, err := new(http2.Transport).NewClientConn(tc)
+				if err != nil {
+					return nil, nil, err
+				}
+				return func() error {
+					ctx, cancel := context.WithTimeout(context.Background(), timeout)
+					defer cancel()
+					req, err := http.NewRequestWithContext(ctx, "GET", "https://"+server+"/bench", nil)
+					if err != nil {
+						return err
+					}
+					res, err := h.RoundTrip(req)
+					return check(res, err, 2)
+				}, func() { h.Close() }, nil
+			}
+		}
+		reader := bufio.NewReader(conn)
+		return func() error {
+			if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+				return err
+			}
+			if _, err := io.WriteString(conn, "GET /bench HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+				return err
+			}
+			res, err := http.ReadResponse(reader, nil)
+			return check(res, err, 1)
+		}, func() { conn.Close() }, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	conn, err := quic.DialAddr(ctx, server, config, &quic.Config{DisablePathMTUDiscovery: true, Versions: []quic.Version{quic.Version1}})
+	if err != nil {
+		return nil, nil, err
+	}
+	client := new(http3.Transport).NewClientConn(conn)
+	return func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, "GET", "https://"+server+"/bench", nil)
+		if err != nil {
+			return err
+		}
+		res, err := client.RoundTrip(req)
+		return check(res, err, 3)
+	}, func() { conn.CloseWithError(0, "") }, nil
+}
+
+type result struct {
+	latency                             []time.Duration
+	within, startedWithin, errorsWithin int
+	failure                             error
+	planned, lag                        []time.Duration
+}
+
+// Arrivals start at t=0 and exclude the right edge. Bound both products
+// duration*rate and seq*second so nanosecond arithmetic stays exact.
+func planSize(rate int64, duration time.Duration) (int64, error) {
+	if duration <= 0 || rate < 0 || rate > math.MaxInt64/int64(duration) {
+		return 0, errors.New("invalid duration or rate, or schedule overflows nanoseconds")
+	}
+	if rate == 0 {
+		return 0, nil
+	}
+	return 1 + (rate*int64(duration)-1)/int64(time.Second), nil
+}
+
+func (r *result) record(scheduled, start, end, deadline time.Time, err error) {
+	if start.Before(deadline) {
+		r.startedWithin++
+	}
+	if err != nil {
+		r.failure = err
+		if !end.After(deadline) {
+			r.errorsWithin++
+		}
+		return
+	}
+	if !end.After(deadline) {
+		r.within++
+	}
+	r.latency = append(r.latency, end.Sub(start))
+	if !scheduled.IsZero() {
+		r.planned = append(r.planned, end.Sub(scheduled))
+		r.lag = append(r.lag, start.Sub(scheduled))
+	}
+}
+
+// Wait for the runner to read the worker and qdisc counters at both boundaries.
+func barrier(in *bufio.Reader) {
+	if _, err := in.ReadString('\n'); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func main() {
+	proto := flag.String("proto", "h1", "h1, tls, h2, h3, or origin")
+	lanes := flag.Int("c", 1, "outstanding requests")
+	streams := flag.Int("streams", 32, "max concurrent requests per H2/H3 connection")
+	duration := flag.Duration("duration", 2*time.Second, "timed interval")
+	warmup := flag.Duration("warmup", 400*time.Millisecond, "warmup per lane")
+	body := flag.Int("body-bytes", 2, "response size")
+	rate := flag.Int64("rate", 0, "scheduled arrivals per second, zero for closed loop")
+	flag.Parse()
+	scheduled, err := planSize(*rate, *duration)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if flag.NArg() != 0 || *warmup < 0 || *streams < 1 || *streams > 100 || *lanes < 1 || *lanes > 2048 {
+		log.Fatal("invalid settings")
+	}
+	if *body != 2 {
+		if *body < 1 || *body > 65536 {
+			log.Fatal("custom sizes require 1..65536 bytes")
+		}
+		expected = strings.Repeat("x", *body)
+	}
+	if *proto == "origin" {
+		origin()
+		return
+	}
+	if *proto == "h1" || *proto == "tls" {
+		*streams = 1
+	}
+	if *proto != "h1" && *proto != "tls" && *proto != "h2" && *proto != "h3" {
+		log.Fatal("invalid settings")
+	}
+	certs := x509.NewCertPool()
+	cert, err := os.ReadFile("cert.pem")
+	if err != nil || !certs.AppendCertsFromPEM(cert) {
+		log.Fatal("expected cert.pem")
+	}
+	tlsConfig := &tls.Config{RootCAs: certs, ServerName: "localhost", NextProtos: []string{"h3"}}
+	count := (*lanes + *streams - 1) / *streams
+	conns := make([]get, count)
+	closeConn := make([]func(), count)
+	sem := make(chan struct{}, 32)
+	var wg sync.WaitGroup
+	for i := range conns {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			var err error
+			conns[i], closeConn[i], err = dial(*proto, tlsConfig)
+			if err != nil {
+				log.Fatalf("dial %d [%s]: %v", i, classify(err), err)
+			}
+		}()
+	}
+	wg.Wait()
+	results := make([]result, *lanes)
+	start := make(chan struct{})
+	var begin, deadline time.Time
+	var ready sync.WaitGroup
+	ready.Add(*lanes)
+	wg.Add(*lanes)
+	for i := range results {
+		go func() {
+			defer wg.Done()
+			request := conns[i / *streams]
+			until := time.Now().Add(*warmup)
+			for {
+				if err := request(); err != nil {
+					log.Fatalf("warmup %d [%s]: %v", i, classify(err), err)
+				}
+				if time.Now().After(until) {
+					break
+				}
+			}
+			ready.Done()
+			<-start
+			var r result
+			for seq := int64(i); *rate == 0 || seq < scheduled; seq += int64(*lanes) {
+				var target time.Time
+				if *rate > 0 {
+					target = begin.Add(time.Duration(seq * int64(time.Second) / *rate))
+					if wait := time.Until(target); wait > 0 {
+						time.Sleep(wait)
+					}
+				}
+				t := time.Now()
+				if *rate == 0 && !t.Before(deadline) {
+					break
+				}
+				err := request()
+				r.record(target, t, time.Now(), deadline, err)
+				if err != nil {
+					break
+				}
+			}
+			results[i] = r
+		}()
+	}
+	ready.Wait()
+	in := bufio.NewReader(os.Stdin)
+	fmt.Println("ready")
+	barrier(in)
+	begin = time.Now()
+	deadline = begin.Add(*duration)
+	close(start)
+	wg.Wait()
+	elapsed := time.Since(begin)
+	fmt.Println("done")
+	barrier(in)
+	for _, stop := range closeConn {
+		stop()
+	}
+	summary := summarize(results, count, *rate, scheduled, *duration, elapsed)
+	if err := json.NewEncoder(os.Stdout).Encode(summary); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func summarize(results []result, count int, rate, scheduled int64, duration, elapsed time.Duration) map[string]any {
+	classes := map[string]int{}
+	startedWithin, errorsWithin := 0, 0
+	var all, planned, lag []time.Duration
+	failed, within := 0, 0
+	firstError := ""
+	for _, r := range results {
+		if r.failure != nil {
+			failed++
+			classes[classify(r.failure)]++
+			if firstError == "" {
+				firstError = r.failure.Error()
+			}
+		}
+		within += r.within
+		startedWithin += r.startedWithin
+		errorsWithin += r.errorsWithin
+		all = append(all, r.latency...)
+		planned = append(planned, r.planned...)
+		lag = append(lag, r.lag...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i] < all[j] })
+	percentile := func(m int) float64 {
+		if len(all) == 0 {
+			return 0
+		}
+		return float64(all[(len(all)*m-1)/1000]) / 1e3
+	}
+	summary := map[string]any{"connections": count, "ok": len(all), "errors": failed, "error": firstError, "within": within,
+		"rps": float64(within) / duration.Seconds(), "elapsed_s": elapsed.Seconds(),
+		"p50_us": percentile(500), "p95_us": percentile(950), "p99_us": percentile(990), "p999_us": percentile(999), "max_us": percentile(1000)}
+	for _, ms := range []int{1, 5, 20, 100, 250, 500, 1000} {
+		summary[fmt.Sprintf("ge_%dms", ms)] = len(all) - sort.Search(len(all), func(i int) bool { return all[i] >= time.Duration(ms)*time.Millisecond })
+	}
+	summary["rate"] = rate
+	summary["error_counts"] = classes
+	summary["errors_within"] = errorsWithin
+	summary["started_within"] = startedWithin
+	summary["drain_ms"] = float64(max(0, elapsed-duration)) / 1e6
+	summary["drain_ok"] = len(all) - within
+	summary["drain_errors"] = failed - errorsWithin
+	if rate > 0 {
+		summary["scheduled"] = scheduled
+		summary["backlog_at_deadline"] = scheduled - int64(within+errorsWithin)
+		summary["unstarted_at_deadline"] = scheduled - int64(startedWithin)
+		summary["unsent"] = scheduled - int64(len(all)+failed)
+	}
+	if rate > 0 && len(all) > 0 {
+		for name, v := range map[string][]time.Duration{"planned": planned, "lag": lag} {
+			sort.Slice(v, func(i, j int) bool { return v[i] < v[j] })
+			for _, q := range []int{50, 95, 99, 100} {
+				summary[fmt.Sprintf("%s_p%d_us", name, q)] = float64(v[(len(v)*q-1)/100]) / 1e3
+			}
+			for _, ms := range []int{5, 10, 20, 100} {
+				summary[fmt.Sprintf("%s_ge_%dms", name, ms)] = len(v) - sort.Search(len(v), func(i int) bool { return v[i] >= time.Duration(ms)*time.Millisecond })
+			}
+		}
+		// The combined sample is sorted. Per-lane slices still retain issue order.
+		plannedTail(summary, results, rate, planned[(len(planned)*99-1)/100])
+	}
+	return summary
+}
+
+// Split the same slow requests after measurement instead of adding percentiles
+// from unrelated requests. Include all ties at the planned P99 boundary.
+func plannedTail(summary map[string]any, results []result, rate int64, threshold time.Duration) {
+	var blocked, ready, request float64
+	count := 0
+	lanes := int64(len(results))
+	offset := func(seq int64) time.Duration {
+		return time.Duration(seq * int64(time.Second) / rate)
+	}
+	for lane, r := range results {
+		for i, elapsed := range r.planned {
+			if elapsed < threshold {
+				continue
+			}
+			var prior time.Duration
+			if i > 0 {
+				// Match the integer schedule even when rate does not divide 1s.
+				seq := int64(i)*lanes + int64(lane)
+				gap := offset(seq) - offset(seq-lanes)
+				prior = max(0, r.planned[i-1]-gap)
+			}
+			blocked += float64(prior)
+			ready += float64(r.lag[i] - prior)
+			request += float64(r.latency[i])
+			count++
+		}
+	}
+	divisor := float64(count) * 1e3
+	summary["planned_tail_count"] = count
+	summary["planned_tail_blocked_mean_us"] = blocked / divisor
+	summary["planned_tail_ready_mean_us"] = ready / divisor
+	summary["planned_tail_request_mean_us"] = request / divisor
+}

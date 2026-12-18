@@ -42,9 +42,9 @@ pub(crate) struct Stream {
 }
 
 impl Stream {
-    pub fn new(lease: Lease, now: Instant) -> Self {
+    pub fn new(lease: Lease, id: u64, now: Instant) -> Self {
         Self {
-            decoder: Default::default(),
+            decoder: frame::RequestStream::new(id),
             lease,
             started: now,
             request: None,
@@ -81,6 +81,10 @@ impl Stream {
             .saturating_add(exchange)
             .saturating_add(self.source_bytes);
         self.lease.retain(bytes).then_some(()).ok_or(503)
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        self.decoder.blocked()
     }
 
     pub(super) fn sending(&self) -> bool {
@@ -244,7 +248,7 @@ impl Stream {
                     ctx.wake_at(at);
                 }
             }
-            if rx.finished() {
+            if rx.finished() && !self.decoder.blocked() {
                 self.decoder.finish()?;
                 let req = self.request.as_ref().ok_or(Error::Http(400))?;
                 self.complete = true;
@@ -280,14 +284,19 @@ impl Stream {
                     }
                 }
             }
-            if rx.available().is_empty() {
+            if rx.available().is_empty() && !self.decoder.blocked() {
                 return Ok(None);
             }
             let mut input = rx.available();
             let before = input.len();
-            let event =
-                self.decoder
-                    .next_at(&mut input, c, self.request.as_ref(), ctx.limits, ctx.now)?;
+            let event = self.decoder.next_at(
+                &mut input,
+                c,
+                self.request.as_ref(),
+                ctx.control,
+                ctx.now,
+                ctx.waker,
+            )?;
             let consumed = before - input.len();
             match event {
                 Some(Event::Head(mut req, length)) => {
@@ -327,7 +336,7 @@ impl Stream {
                         self.begin(ctx, length).map_err(Error::Http)?;
                     }
                     if expect {
-                        if ctx.max_section < 42 {
+                        if ctx.control.max_field_section_size < 42 {
                             return Err(Error::Http(417));
                         }
                         tx.data.extend(frame::continue_response());
@@ -376,6 +385,12 @@ impl Stream {
                     rx.consume(consumed);
                     self.charge().map_err(Error::Http)?;
                 }
+                None if self.decoder.blocked() => {
+                    // Only an insert, a timeout or new transport input should
+                    // repoll this stream. Leave following DATA in QUIC.
+                    rx.consume(consumed);
+                    return Ok(None);
+                }
                 None if !input.is_empty() => {
                     rx.consume(consumed);
                     ctx.waker.wake_by_ref();
@@ -415,13 +430,19 @@ impl Stream {
         }
         let id = self.id.as_ref().ok_or(500u16)?;
         let head = self.request.as_ref().is_some_and(|r| r.method == "HEAD");
+        let limit = self.lease.buffer_limit();
+        let available = limit.saturating_sub(self.source_bytes);
         let (bytes, body) = headers::response(
             res.status,
             std::mem::take(&mut res.headers),
             res.length,
             head,
             id,
-            ctx.max_section,
+            ctx.control.max_field_section_size,
+            |fields| {
+                ctx.control
+                    .response_headers(self.decoder.id, fields, available)
+            },
         )
         .map_err(|_| 500u16)?;
         self.mode = None;
@@ -437,8 +458,24 @@ impl Stream {
             0
         };
         let needed = tx.data.capacity().max(head) + first_data;
-        let limit = self.lease.buffer_limit();
+        // An early final response also queues a decoder-stream cancellation.
+        // Measure the real allocation and the envelope alongside HEADERS.
+        let feedback = ctx.control.feedback.len();
+        if !self.complete {
+            ctx.control.cancel(self.decoder.id);
+        }
+        // The transport's existing reservation already includes session state
+        // from before poll. Account for any growth and reliable frame overhead.
+        let growth = ctx
+            .control
+            .queued_bytes()
+            .saturating_sub(ctx.initial_control_bytes);
+        let limit = limit.saturating_sub(growth);
         if source_bytes.saturating_add(needed) > limit || !self.lease.retain(source_bytes) {
+            // The fallback response or the transport reset will cancel once.
+            ctx.control.feedback.truncate(feedback);
+            ctx.control.encoder.discard_last(self.decoder.id);
+            ctx.control.encoder.set_credit(0);
             return Err(503);
         }
         // Reserve the combined block once for small synchronous replies.

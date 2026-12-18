@@ -1,6 +1,6 @@
-//! HPACK for one HTTP/2 connection. Only the request decoder maintains a
-//! dynamic table. Return ordered octets so the message layer can reject
-//! duplicates, malformed names and misplaced pseudo-fields itself.
+//! HPACK for one HTTP/2 connection. Requests and responses use independent
+//! tables. Return ordered octets so the message layer can reject duplicates,
+//! malformed names and misplaced pseudo-fields itself.
 
 use crate::Header;
 use crate::types::MAX_HEADERS;
@@ -10,9 +10,7 @@ use std::collections::VecDeque;
 const TABLE_LIMIT: usize = 4096;
 const OVERHEAD: usize = 32;
 const MAX_PSEUDO: usize = 4;
-// Up to 4 KiB of octets, plus at most 128 table slots including spare
-// capacity (two boxed slices per slot on a 64-bit target).
-pub(super) const DECODER_RESERVE: usize = 2 * TABLE_LIMIT;
+pub(super) const TABLES_RESERVE: usize = 2 * TABLE_LIMIT;
 type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 
 // RFC 7541, Appendix A. Wire indices start at one.
@@ -134,20 +132,88 @@ struct Entry {
     value: Box<[u8]>,
 }
 
-pub(super) struct Decoder {
-    table: VecDeque<Entry>,
+#[derive(Default)]
+pub(super) struct Context {
+    pub(super) decoder: Decoder,
+    pub(super) encoder: Encoder,
+}
+
+impl Context {
+    // The 32 bytes of HPACK overhead cover both boxed slices per live
+    // entry. Spare deque slots can take us beyond the two 4 KiB tables.
+    pub(super) fn extra_capacity(&self) -> usize {
+        (self.decoder.table.retained() + self.encoder.table.retained())
+            .saturating_sub(TABLES_RESERVE)
+    }
+
+    pub(super) fn compact(&mut self) {
+        self.decoder.table.entries.shrink_to_fit();
+        self.encoder.table.entries.shrink_to_fit();
+    }
+}
+
+struct Table {
+    entries: VecDeque<Entry>,
     size: usize,
     capacity: usize,
 }
 
-impl Default for Decoder {
+impl Default for Table {
     fn default() -> Self {
         Self {
-            table: VecDeque::new(),
+            entries: VecDeque::new(),
             size: 0,
             capacity: TABLE_LIMIT,
         }
     }
+}
+
+impl Table {
+    fn retained(&self) -> usize {
+        self.size - OVERHEAD * self.entries.len() + size_of::<Entry>() * self.entries.capacity()
+    }
+
+    fn resize(&mut self, capacity: usize) {
+        self.capacity = capacity;
+        self.evict_to(capacity);
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        let cost = OVERHEAD + entry.name.len() + entry.value.len();
+        self.evict_to(self.capacity - cost);
+        self.entries.push_front(entry);
+        self.size += cost;
+    }
+
+    fn evict_to(&mut self, limit: usize) {
+        while self.size > limit {
+            self.evict_oldest();
+        }
+    }
+
+    fn evict_oldest(&mut self) -> Entry {
+        let old = self.entries.pop_back().expect("positive table size");
+        self.size -= OVERHEAD + old.name.len() + old.value.len();
+        old
+    }
+
+    // The source can be evicted by this very insertion. Move its name
+    // instead of repeatedly copying it, even on discarded header lists.
+    fn name_for_insert(&mut self, source: usize, cost: usize) -> Box<[u8]> {
+        while self.size > self.capacity - cost {
+            let old = self.evict_oldest();
+            if self.entries.len() == source {
+                // insert() will finish evicting any remaining entries.
+                return old.name;
+            }
+        }
+        self.entries[source].name.clone()
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Decoder {
+    table: Table,
 }
 
 impl Decoder {
@@ -156,15 +222,8 @@ impl Decoder {
         if let Some(pair) = STATIC.get(offset) {
             return Ok(*pair);
         }
-        let entry = self.table.get(offset - STATIC.len()).ok_or(())?;
+        let entry = self.table.entries.get(offset - STATIC.len()).ok_or(())?;
         Ok((&entry.name, &entry.value))
-    }
-
-    fn evict_to(&mut self, limit: usize) {
-        while self.size > limit {
-            let old = self.table.pop_back().expect("positive table size");
-            self.size -= OVERHEAD + old.name.len() + old.value.len();
-        }
     }
 
     // At most two initial updates: the smallest intervening capacity,
@@ -175,11 +234,10 @@ impl Decoder {
                 break;
             }
             let size = integer(block, 5)?;
-            if size > TABLE_LIMIT || (i != 0 && size < self.capacity) {
+            if size > TABLE_LIMIT || (i != 0 && size < self.table.capacity) {
                 return Err(());
             }
-            self.capacity = size;
-            self.evict_to(size);
+            self.table.resize(size);
         }
         Ok(())
     }
@@ -194,6 +252,7 @@ impl Decoder {
         let mut left = Some(limit);
         while let Some(&tag) = block.first() {
             let insert = tag & 0xc0 == 0x40;
+            let mut name_index = 0;
             let (name, value) = if tag & 0x80 != 0 {
                 let (n, v) = self.lookup(integer(&mut block, 7)?)?;
                 if left.is_none() {
@@ -206,13 +265,13 @@ impl Decoder {
                 }
                 // A literal without indexing and a never-indexed literal have
                 // the same wire layout. Neither mutates the decoder table.
-                let index = integer(&mut block, if insert { 6 } else { 4 })?;
-                let table = if insert { self.capacity } else { 0 };
+                name_index = integer(&mut block, if insert { 6 } else { 4 })?;
+                let table = if insert { self.table.capacity } else { 0 };
                 let cap = left.unwrap_or(0).max(table).saturating_sub(OVERHEAD);
-                let name = if index == 0 {
+                let name = if name_index == 0 {
                     literal(&mut block, cap)?
                 } else {
-                    Some(Cow::Borrowed(self.lookup(index)?.0))
+                    Some(Cow::Borrowed(self.lookup(name_index)?.0))
                 };
                 let available = name.as_ref().map_or(0, |n| cap.saturating_sub(n.len()));
                 let value = literal(&mut block, available)?;
@@ -220,7 +279,7 @@ impl Decoder {
                     // Too large both for the list and for insertion. RFC 7541
                     // section 4.4 still requires emptying the dynamic table.
                     if insert {
-                        self.evict_to(0);
+                        self.table.evict_to(0);
                     }
                     left = None;
                     continue;
@@ -237,41 +296,40 @@ impl Decoder {
                     left = None;
                 }
             }
-            if left.is_some() {
-                // Keep the first offending pseudo-field for the message
-                // layer's stream PROTOCOL_ERROR, then validate HPACK only.
-                if pseudo > MAX_PSEUDO {
-                    left = None;
-                }
-                if !insert {
-                    fields.push((name.into_owned(), value.into_owned()));
-                    continue;
-                }
-                fields.push((name.to_vec(), value.to_vec()));
+            // Keep the first offending pseudo-field for the message
+            // layer's stream PROTOCOL_ERROR, then validate HPACK only.
+            let emit = left.is_some();
+            if pseudo > MAX_PSEUDO {
+                left = None;
             }
-            if !insert {
+            if !insert || cost > self.table.capacity {
+                if emit {
+                    fields.push((name.into_owned(), value.into_owned()));
+                }
+                if insert {
+                    self.table.evict_to(0);
+                }
                 continue;
             }
-            if cost <= self.capacity {
-                // The indexed name can point into the very entry evicted.
-                let entry = Entry {
-                    name: name.into_owned().into_boxed_slice(),
-                    value: value.into_owned().into_boxed_slice(),
-                };
-                self.evict_to(self.capacity - cost);
-                self.table.push_front(entry);
-                self.size += cost;
-            } else {
-                self.evict_to(0);
+            if emit {
+                fields.push((name.to_vec(), value.to_vec()));
             }
+            let value = value.into_owned().into_boxed_slice();
+            let name = if name_index > STATIC.len() {
+                self.table
+                    .name_for_insert(name_index - STATIC.len() - 1, cost)
+            } else {
+                name.into_owned().into_boxed_slice()
+            };
+            self.table.insert(Entry { name, value });
         }
         Ok((left.is_some() || pseudo > MAX_PSEUDO).then_some(fields))
     }
 }
 
-fn put_integer(out: &mut Vec<u8>, value: usize, prefix: u8) {
+fn put_integer(out: &mut Vec<u8>, value: usize, prefix: u8, tag: u8) {
     let mask = (1usize << prefix) - 1;
-    out.push(value.min(mask) as u8);
+    out.push(tag | value.min(mask) as u8);
     if value >= mask {
         let mut rest = value - mask;
         while rest >= 128 {
@@ -283,45 +341,101 @@ fn put_integer(out: &mut Vec<u8>, value: usize, prefix: u8) {
 }
 
 fn put_value(out: &mut Vec<u8>, value: &[u8]) {
-    put_integer(out, value.len(), 7);
+    put_integer(out, value.len(), 7, 0);
     out.extend_from_slice(value);
 }
 
-/// Responses use the static table and literal fields without indexing.
-/// Connections can send independently prepared responses in any order.
-pub(super) fn encode(status: u16, headers: &[Header]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let status = status.to_string();
-    if let Some(i) = STATIC
-        .iter()
-        .position(|&(n, v)| n == b":status" && v == status.as_bytes())
-    {
-        out.push(0x80 | (i + 1) as u8);
-    } else {
-        out.push(8); // Literal with indexed name :status.
-        put_value(&mut out, status.as_bytes());
+#[derive(Default)]
+pub(super) struct Encoder {
+    table: Table,
+    smallest: Option<usize>,
+}
+
+impl Encoder {
+    // Acknowledge each SETTINGS change in order. RFC 7541 §4.2 requires
+    // at most two updates before the next block, even across worker turns.
+    pub(super) fn set_capacity(&mut self, maximum: u32) {
+        let capacity = TABLE_LIMIT.min(maximum as usize);
+        if capacity != self.table.capacity {
+            self.table.resize(capacity);
+            self.smallest = Some(self.smallest.unwrap_or(capacity).min(capacity));
+        }
     }
-    for header in headers {
-        let name = header.name.as_bytes();
-        let first = out.len();
+
+    pub(super) fn encode(&mut self, status: u16, headers: &[Header]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(smallest) = self.smallest.take() {
+            put_integer(&mut out, smallest, 5, 0x20);
+            if smallest != self.table.capacity {
+                put_integer(&mut out, self.table.capacity, 5, 0x20);
+            }
+        }
+        let status = status.to_string();
         if let Some(i) = STATIC
             .iter()
-            .position(|&(n, _)| n.eq_ignore_ascii_case(name))
+            .position(|&(n, v)| n == b":status" && v == status.as_bytes())
         {
-            put_integer(&mut out, i + 1, 4);
+            out.push(0x80 | (i + 1) as u8);
         } else {
-            out.push(0);
-            put_integer(&mut out, name.len(), 7);
-            out.extend(name.iter().map(u8::to_ascii_lowercase));
+            out.push(8); // Literal with indexed name :status.
+            put_value(&mut out, status.as_bytes());
         }
-        if crate::fields::sensitive(name) {
-            // RFC 7541 §6.2.3 uses the same four-bit prefix as an ordinary
-            // literal but requires intermediaries to preserve this property.
-            out[first] |= 0x10;
+        for header in headers {
+            self.field(&mut out, header.name.as_bytes(), header.value.as_bytes());
         }
-        put_value(&mut out, header.value.as_bytes());
+        out
     }
-    out
+
+    fn field(&mut self, out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+        // The response builder normally supplies lowercase names.
+        let lowercase;
+        let name = if name.iter().any(u8::is_ascii_uppercase) {
+            lowercase = name.to_ascii_lowercase();
+            lowercase.as_slice()
+        } else {
+            name
+        };
+        let sensitive = crate::fields::sensitive(name);
+        let insert = !sensitive
+            && OVERHEAD + name.len() + value.len() <= self.table.capacity
+            && crate::fields::indexable(name);
+        if insert {
+            if let Some(i) = self
+                .table
+                .entries
+                .iter()
+                .position(|entry| entry.name.as_ref() == name && entry.value.as_ref() == value)
+            {
+                put_integer(out, STATIC.len() + i + 1, 7, 0x80);
+                return;
+            }
+        }
+        let index = STATIC.iter().position(|&(n, _)| n == name);
+        if let Some(i) = index.filter(|&i| !sensitive && STATIC[i].1 == value) {
+            out.push(0x80 | (i + 1) as u8);
+            return;
+        }
+        if insert {
+            self.table.insert(Entry {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        // RFC 7541 §6.2.3. The never-indexed bit instructs intermediaries
+        // to preserve this property even when forwarding the field.
+        let (prefix, tag) = if insert {
+            (6, 0x40)
+        } else if sensitive {
+            (4, 0x10)
+        } else {
+            (4, 0)
+        };
+        put_integer(out, index.map_or(0, |i| i + 1), prefix, tag);
+        if index.is_none() {
+            put_value(out, name);
+        }
+        put_value(out, value);
+    }
 }
 
 #[cfg(test)]
@@ -422,6 +536,41 @@ mod tests {
     }
 
     #[test]
+    fn indexed_insertion_reuses_the_evicted_name_for_kept_and_discarded_lists() {
+        for limit in [0, 1024] {
+            let mut d = Decoder::default();
+            // Three 34-byte entries. The new field references the middle
+            // entry, but making room for it will evict all three.
+            d.table.resize(102);
+            let initial = b"\x40\x01a\x011\x40\x01b\x012\x40\x01c\x013";
+            assert_eq!(d.decode(initial, 0), Ok(None));
+            let allocation = d.table.entries[1].name.as_ptr();
+            let mut block = b"\x7f\x00".to_vec();
+            put_value(&mut block, &[b'x'; 36]);
+            let result = d.decode(&block, limit).unwrap();
+            assert_eq!(d.table.entries[0].name.as_ptr(), allocation);
+            assert_eq!(d.table.entries.len(), 1);
+            assert_eq!(d.table.size, 69);
+            let expected = vec![pair("b", &"x".repeat(36))];
+            assert_eq!(result.as_ref(), (limit != 0).then_some(&expected));
+            assert_eq!(d.decode(&[0xbe], 69), Ok(Some(expected)));
+        }
+    }
+
+    #[test]
+    fn oversized_huffman_literals_still_reach_the_list_and_clear_the_table() {
+        let mut d = Decoder::default();
+        d.table.resize(34);
+        assert_eq!(d.decode(b"\x40\x01x\x01a", 0), Ok(None));
+        let block = b"\x7e\x8c\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff";
+        assert_eq!(
+            d.decode(block, 1024),
+            Ok(Some(vec![pair("x", "www.example.com")]))
+        );
+        assert_eq!(d.decode(&[0xbe], 1024), Err(()));
+    }
+
+    #[test]
     fn full_table_keeps_the_newest_entries_across_multibyte_indices() {
         let mut d = Decoder::default();
         let mut block = Vec::new();
@@ -448,7 +597,7 @@ mod tests {
             let max = (1usize << prefix) - 1;
             for value in [0, max - 1, max, max + 127, max + 128, u32::MAX as usize] {
                 let mut bytes = Vec::new();
-                put_integer(&mut bytes, value, prefix);
+                put_integer(&mut bytes, value, prefix, 0);
                 let mut input = bytes.as_slice();
                 assert_eq!(integer(&mut input, prefix), Ok(value));
                 assert!(input.is_empty());
@@ -528,18 +677,22 @@ mod tests {
                 name: name.into(),
                 value: "opaque".into(),
             };
-            let block = encode(200, &[header]);
-            assert_eq!(block[1] & 0xf0, 0x10);
-            assert_eq!(
-                Decoder::default().decode(&block, 1024).unwrap().unwrap()[1],
-                pair(&name.to_ascii_lowercase(), "opaque")
-            );
+            let mut encoder = Encoder::default();
+            for _ in 0..2 {
+                let block = encoder.encode(200, std::slice::from_ref(&header));
+                assert_eq!(block[1] & 0xf0, 0x10);
+                assert_eq!(
+                    Decoder::default().decode(&block, 1024).unwrap().unwrap()[1],
+                    pair(&name.to_ascii_lowercase(), "opaque")
+                );
+            }
         }
     }
 
     #[test]
-    fn responses_have_static_status_and_names_but_no_dynamic_dependencies() {
-        assert_eq!(encode(200, &[]), [0x88]);
+    fn responses_index_reusable_fields_but_leave_application_values_literal() {
+        let mut encoder = Encoder::default();
+        assert_eq!(encoder.encode(200, &[]), [0x88]);
         let value = "a".repeat(300);
         let fields = [
             Header {
@@ -555,8 +708,8 @@ mod tests {
                 value: "two".into(),
             },
         ];
-        let encoded = encode(201, &fields);
-        assert!(encoded.starts_with(b"\x08\x03201\x0f\x10\x0atext/plain\x00\x04x-id\x7f\xad\x01"));
+        let encoded = encoder.encode(201, &fields);
+        assert!(encoded.starts_with(b"\x08\x03201\x5f\x0atext/plain\x00\x04x-id\x7f\xad\x01"));
         let mut d = Decoder::default();
         assert_eq!(
             d.decode(&encoded, 1024),
@@ -567,6 +720,42 @@ mod tests {
                 pair("x-id", "two"),
             ]))
         );
-        assert_eq!(d.decode(&[0xbe], 1024), Err(()));
+        let next = encoder.encode(200, &fields);
+        assert!(next.starts_with(b"\x88\xbe\x00\x04x-id"));
+        assert_eq!(
+            d.decode(&next, 1024).unwrap().unwrap()[1],
+            pair("content-type", "text/plain")
+        );
+        assert_eq!(d.decode(&[0xbf], 1024), Err(()));
+    }
+
+    #[test]
+    fn responses_reuse_multibyte_indices_and_evict_in_wire_order() {
+        let mut encoder = Encoder::default();
+        let mut decoder = Decoder::default();
+        let mut exchange = |encoder: &mut Encoder, value: &str| {
+            let header = Header {
+                name: "server".into(),
+                value: value.into(),
+            };
+            let block = encoder.encode(200, &[header]);
+            assert_eq!(
+                decoder.decode(&block, 1024).unwrap().unwrap()[1],
+                pair("server", value)
+            );
+            block
+        };
+        for i in 0..66 {
+            exchange(&mut encoder, &format!("v{i:02}"));
+        }
+        assert_eq!(exchange(&mut encoder, "v00"), b"\x88\xff\x00");
+        // Only the newest (32 + 6 + 3) byte field survives. A larger
+        // literal must not displace that field when it cannot fit itself.
+        encoder.set_capacity(41);
+        assert_eq!(exchange(&mut encoder, "v65"), b"\x3f\x0a\x88\xbe");
+        exchange(&mut encoder, "oversize");
+        assert_eq!(exchange(&mut encoder, "v65"), b"\x88\xbe");
+        assert_eq!(exchange(&mut encoder, "v00"), b"\x88\x76\x03v00");
+        assert_eq!(exchange(&mut encoder, "v00"), b"\x88\xbe");
     }
 }

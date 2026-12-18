@@ -130,7 +130,6 @@ impl Client {
             fields: AccessFields::ALL,
             logs: &mut self.logs,
             waker,
-            reset_encoder: &mut false,
         };
         self.io
             .drive(&mut self.peer, &mut self.session, &mut turn, false)
@@ -465,6 +464,7 @@ fn idle_connections_fit_the_default_connection_limit_without_reserving_unreceive
     assert!(connection_reserve() + c.io.input.capacity() <= allowance);
 }
 
+mod compression;
 mod regression;
 
 #[test]
@@ -596,7 +596,6 @@ fn partial_transport_writes_refresh_the_rate_deadline_until_flush() {
             fields: AccessFields::ALL,
             logs: &mut client.logs,
             waker: Waker::noop(),
-            reset_encoder: &mut false,
         };
         assert!(
             client

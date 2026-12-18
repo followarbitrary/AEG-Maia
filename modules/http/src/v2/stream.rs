@@ -259,6 +259,7 @@ impl Stream {
         turn: &mut Turn<'_>,
         out: &mut Vec<u8>,
         conn_window: &mut i64,
+        encoder: &mut hpack::Encoder,
     ) -> Outcome {
         let capacity = self.window.min(*conn_window).max(0) as usize;
         if let Phase::Request(input) = &mut self.phase {
@@ -268,8 +269,11 @@ impl Stream {
                 Ok(Poll::Ready(Some(reply))) => Ok(reply),
                 Err(status) => Err(status),
             };
-            let (block, body) = input.reply(reply, turn, &mut self.lease);
-            turn.send_headers(out, self.id, body.is_none(), block);
+            // Commit HPACK state only for the chosen response, after the
+            // body lease succeeds and immediately before queuing its frames.
+            let (status, headers, body) = input.reply(reply, turn, &mut self.lease);
+            let block = encoder.encode(status, &headers);
+            frame::headers(out, self.id, body.is_none(), &block);
             let Some((response, source)) = body else {
                 return Outcome::Finished;
             };
@@ -577,7 +581,7 @@ impl Incoming {
         reply: Result<Final, u16>,
         turn: &mut Turn<'_>,
         lease: &mut Lease,
-    ) -> (Vec<u8>, Option<Final>) {
+    ) -> (u16, Vec<crate::Header>, Option<Final>) {
         let head = self.request.as_ref().is_some_and(|r| r.method == "HEAD");
         let result = reply.and_then(|(mut response, source)| {
             let (headers, body) = crate::fields::response(
@@ -588,7 +592,6 @@ impl Incoming {
                 &self.request_id,
             )
             .map_err(|_| if source.asynchronous { 502u16 } else { 500u16 })?;
-            let block = hpack::encode(response.status, &headers);
             let charge = if body {
                 source.buffered.saturating_add(read_limit(response.length))
             } else {
@@ -598,9 +601,9 @@ impl Incoming {
             if !lease.retain(charge) {
                 return Err(503);
             }
-            Ok((response.status, block, body.then_some((response, source))))
+            Ok((response.status, headers, body.then_some((response, source))))
         });
-        let (status, block, body) = result.unwrap_or_else(|status| {
+        let (status, headers, body) = result.unwrap_or_else(|status| {
             let status = if (400..=599).contains(&status) {
                 status
             } else {
@@ -609,7 +612,7 @@ impl Incoming {
             let (headers, _) =
                 crate::fields::response(status, Vec::new(), Some(0), false, &self.request_id)
                     .expect("validated internal error");
-            (status, hpack::encode(status, &headers), None)
+            (status, headers, None)
         });
         if turn.config.access_log {
             let id = std::mem::take(&mut self.request_id);
@@ -632,7 +635,7 @@ impl Incoming {
             };
             turn.logs.push(log);
         }
-        (block, body)
+        (status, headers, body)
     }
 }
 

@@ -1,7 +1,11 @@
-//! RFC 9204 field sections. Both directions use a dynamic table capacity
-//! of zero, so no request can block on another stream's insertions.
+//! RFC 9204 field sections and connection-scoped compression state.
 
-use crate::huffman;
+mod decoder;
+mod encoder;
+pub(super) use decoder::Decoder;
+pub(super) use encoder::Encoder;
+
+pub(super) const MAX_CAPACITY: usize = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Error {
@@ -44,83 +48,12 @@ pub(super) fn prefixed(input: &[u8], bits: u8) -> Result<Option<(u64, usize)>, E
     Ok(None)
 }
 
-fn take_integer(input: &mut &[u8], bits: u8) -> Result<u64, Error> {
-    let (value, used) = prefixed(input, bits)?.ok_or(Error::Invalid)?;
-    *input = &input[used..];
-    Ok(value)
+#[cfg(test)]
+pub(super) fn decode(block: &[u8], max_bytes: usize) -> Result<Fields, Error> {
+    Decoder::default().decode(block, 0, max_bytes)
 }
 
-fn reference(input: &mut &[u8], bits: u8) -> Result<(&'static [u8], &'static [u8]), Error> {
-    let index = usize::try_from(take_integer(input, bits)?).map_err(|_| Error::Invalid)?;
-    STATIC.get(index).copied().ok_or(Error::Invalid)
-}
-
-fn copy_field(bytes: &[u8], left: &mut usize) -> Result<Vec<u8>, Error> {
-    *left = left.checked_sub(bytes.len()).ok_or(Error::TooLarge)?;
-    Ok(bytes.to_vec())
-}
-
-// The Huffman flag immediately precedes the length prefix. Encoded length
-// bounds the input slice; only the decoded bytes count against the budget.
-fn literal(input: &mut &[u8], bits: u8, left: &mut usize) -> Result<Vec<u8>, Error> {
-    let compressed = input.first().ok_or(Error::Invalid)? & (1 << bits) != 0;
-    let len = usize::try_from(take_integer(input, bits)?).map_err(|_| Error::Invalid)?;
-    let (data, rest) = input.split_at_checked(len).ok_or(Error::Invalid)?;
-    *input = rest;
-    if !compressed {
-        return copy_field(data, left);
-    }
-    let decoded = huffman::decode(data, *left, huffman::Overflow::Stop).map_err(|e| match e {
-        huffman::Error::Invalid => Error::Invalid,
-        huffman::Error::TooLarge => Error::TooLarge,
-    })?;
-    *left -= decoded.len();
-    Ok(decoded)
-}
-
-/// Decode one complete HEADERS payload. Preserve order, repetition and raw
-/// octets so HTTP validation can reject malformed pseudo-fields separately.
-pub(super) fn decode(mut block: &[u8], max_bytes: usize) -> Result<Fields, Error> {
-    // A nonzero Required Insert Count cannot be satisfied. Sign=1 would
-    // make Base negative. A nonnegative Base is legal even with no inserts.
-    if take_integer(&mut block, 8)? != 0 || block.first().ok_or(Error::Invalid)? & 0x80 != 0 {
-        return Err(Error::Invalid);
-    }
-    take_integer(&mut block, 7)?;
-    let mut fields = Vec::new();
-    let mut left = max_bytes;
-    while let Some(&tag) = block.first() {
-        // At most four pseudo-fields in addition to the regular fields.
-        if fields.len() >= crate::types::MAX_HEADERS + 4 {
-            return Err(Error::TooLarge);
-        }
-        left = left.checked_sub(32).ok_or(Error::TooLarge)?;
-        let field = match tag {
-            0xc0..=0xff => {
-                let (name, value) = reference(&mut block, 6)?;
-                (copy_field(name, &mut left)?, copy_field(value, &mut left)?)
-            }
-            // Static name reference, either value of the never-index bit.
-            0x50..=0x5f | 0x70..=0x7f => {
-                let (name, _) = reference(&mut block, 4)?;
-                (
-                    copy_field(name, &mut left)?,
-                    literal(&mut block, 7, &mut left)?,
-                )
-            }
-            0x20..=0x3f => (
-                literal(&mut block, 3, &mut left)?,
-                literal(&mut block, 7, &mut left)?,
-            ),
-            // Dynamic relative and post-Base references, including name-only.
-            _ => return Err(Error::Invalid),
-        };
-        fields.push(field);
-    }
-    Ok(fields)
-}
-
-fn put_integer(out: &mut Vec<u8>, tag: u8, bits: u8, mut value: u64) {
+pub(super) fn put_integer(out: &mut Vec<u8>, tag: u8, bits: u8, mut value: u64) {
     let mask = u8::MAX >> (8 - bits);
     if value < u64::from(mask) {
         out.push(tag | value as u8);
@@ -135,43 +68,9 @@ fn put_integer(out: &mut Vec<u8>, tag: u8, bits: u8, mut value: u64) {
     out.push(value as u8);
 }
 
-/// Emit static references where possible and plain literals otherwise.
-/// Mark credentials and cookies as never-indexed on subsequent hops.
+/// Encode an independent section without dynamic references.
 pub(super) fn encode(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
-    let mut out = vec![0, 0]; // Required Insert Count and Delta Base
-    'field: for &(name, value) in fields {
-        let sensitive = crate::fields::sensitive(name);
-        let mut name_index = None;
-        for (index, &(key, data)) in STATIC.iter().enumerate() {
-            if key != name {
-                continue;
-            }
-            if !sensitive && data == value {
-                put_integer(&mut out, 0xc0, 6, index as u64);
-                continue 'field;
-            }
-            name_index.get_or_insert(index);
-        }
-        if let Some(index) = name_index {
-            put_integer(
-                &mut out,
-                if sensitive { 0x70 } else { 0x50 },
-                4,
-                index as u64,
-            );
-        } else {
-            put_integer(
-                &mut out,
-                if sensitive { 0x30 } else { 0x20 },
-                3,
-                name.len() as u64,
-            );
-            out.extend_from_slice(name);
-        }
-        put_integer(&mut out, 0, 7, value.len() as u64);
-        out.extend_from_slice(value);
-    }
-    out
+    Encoder::default().encode(0, fields, &mut Vec::new())
 }
 
 // Protocol constants from RFC 9204, Appendix A. Indices start at zero.

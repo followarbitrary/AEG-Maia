@@ -179,8 +179,11 @@ listen = ["127.0.0.1:8080"]
 # to a new address or port. The largest accepted UDP payload is 1472 bytes.
 # Each connection allows 100 concurrent request streams and 8 unidirectional
 # streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED
-# while existing streams continue. QPACK supports static entries and literals.
-# The dynamic table capacity and blocked stream count are both zero.
+# while existing streams continue. QPACK allows a 4096-byte request table
+# and up to 16 streams waiting on inserts. Response compression honors the
+# peer's capacity and blocked-stream limits, capped locally at 4096 bytes.
+# v2 and v3 keep independent request and response tables per connection.
+# A peer can disable response indexing by advertising a table size of zero.
 
 # v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
 # New streams above this cap or without a shared slot get REFUSED_STREAM.
@@ -258,12 +261,13 @@ proxy_pool_idle_timeout_ms = 30000
 # charge up to 512 bytes until the retained buffers are empty or released.
 # Excludes TLS library state, socket buffers and temporary allocations.
 # v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).
-# Input, header fragments, queued DATA and extra output use actual capacity.
+# Input, header fragments, queued DATA and extra HPACK/output capacity are billed separately.
 # Buffered handler replies count the entire body. Built-in inline bodies are shared.
 # check requires at least 107016 + max(max_header_bytes, 16384) bytes for v2
 # (123400 by default), including room for a receive window and a small response.
 # v3 includes QUIC reassembly, unacknowledged frames, handshake data,
-# the retained ClientHello and custom buffered replies.
+# the retained ClientHello, QPACK tables, pending references, blocked
+# field sections and custom buffered replies.
 max_buffer_bytes = 67108864
 # Up to 65536 bytes (default 16384) and 64 regular header fields. In v2 and
 # v3, a Host field synthesized from :authority uses one of those 64 slots.

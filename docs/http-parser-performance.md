@@ -42,14 +42,16 @@ cargo bench --manifest-path modules/http/Cargo.toml --bench parser
 
 ## 显式 x86_64 / AArch64 字符分类后端
 
-新增 `modules/http/src/byteclass.rs`，用于 token、请求 URI 和 header value 的逐字节合法性检查（调用方仍分别负责 token 非空、URI 以 `/` 开始、头部 UTF-8 等限制）。CRLF 查找和上一节的增量扫描逻辑不变。
+`modules/http/src/byteclass.rs` 用于 token、请求 URI 和 header value 的逐字节合法性检查（调用方仍分别负责 token 非空、URI 以 `/` 开始、头部 UTF-8 等限制）。CRLF 查找和上一节的增量扫描逻辑不变。
 
 - x86_64：运行时检测 SSSE3，通过 `_mm_shuffle_epi8` 做高/低 nibble 双表查找，`_mm_and_si128` 相交，`_mm_cmpeq_epi8` + `_mm_movemask_epi8` 检查非法 lane。高 nibble 使用 16bit shift 后再 mask，避免相邻字节污染。
-- AArch64：运行时检测 NEON，通过 `vqtbl1q_u8` 查表、`vandq_u8` 相交、逐字节 `vshrq_n_u8` 提取高 nibble，`vminvq_u8` 归约。
-- LUT 为编译期常量。长度小于 32 字节时跳过特性检测直接标量；完整 16 字节块才允许 loadu/vld1q，尾部标量处理。unsupported CPU/其他架构完整回退标量，不强制全 crate SIMD 指令。
+- AArch64 运行时检测 NEON。通用路径通过 `vqtbl1q_u8` 查表、`vandq_u8` 相交、逐字节 `vshrq_n_u8` 提取高 nibble，最后用 `vminvq_u8` 归约。字段值达到 16 字节时，先比较 DEL，再用 `vqtbx2q_u8` 查表判定 0 到 31 范围内的控制字节。每满 32 字节就合并两个向量的非法字节标记，只做一次水平归约。
+- 长度小于 8 字节时使用标量。8 到 15 字节时，分别读取首尾各 8 字节并拼成一个向量。长度达到 16 字节时，最后不足一个向量的部分从切片末尾向前取 16 字节。重复检查重叠区域不影响布尔结果。所有加载都在切片内，不支持相应指令的 CPU 自动回退到标量。
+- HTTP/2 和 HTTP/3 的普通字段名使用 `LowerToken`，一次查表同时检查 token 语法和小写约束。伪字段仍按名称和顺序单独校验。
+- HPACK 和 QPACK 的 Huffman 解码先尝试按 5 字节一组读取连续五位码，可表示 `012aceiost` 中的任意字符。每组完整解出 8 个字符才推进输入。首次遇到更长的码，或剩余不足 5 字节时，从该组起点切回共享的 12 KiB 只读转移表，每步处理 4 位。合法结束状态包括根节点和全 1 的 1 到 7 位 EOS 前缀。测试以逐位解码器为参照，覆盖全部双字节输入、短码与长码切换、错误填充，以及超限后继续校验和立即停止两种模式。
 - HeaderValue 仍允许 TAB 和所有非 ASCII 字节，拒绝其他 ASCII 控制字符和 DEL；URI/token 仍拒绝非 ASCII，未改变旧协议规则。
 
-### Benchmark：相对上一版增量 + memchr 实现
+### 早期增量扫描与 SIMD 分类基准（32 字节起启用 SIMD）
 
 同一台 Ryzen 7 9700X / Windows x86_64 / rustc 1.97.1，未启用 target-cpu=native，原生后端检测为 `ssse3`。本轮先为**上一版增量扫描 + memchr、字符分类仍为标量**编译保存基准二进制，再加入显式 SIMD 分类器；每轮顺序运行旧/新解析和标量/原生分类基准，共三轮，每项至少 100ms。以下为各项中位数，不应与前节另一批测量直接混算。原始逐轮耗时见 [CSV](<http-parser-arch-benchmark.csv>)。
 
@@ -70,7 +72,7 @@ cargo bench --manifest-path modules/http/Cargo.toml --bench parser
 | Header value | 284.98ns | 24.72ns | 11.53× |
 | URI | 305.90ns | 26.18ns | 11.68× |
 
-短输入仍是标量路径，不能将分类器的 11–13× 解读为完整 HTTP 服务吞吐提升。64KiB 场景存在较明显轮次波动；所有数字仅表示本机微基准，不含网络、调度、日志或 TLS 成本。逐字节分片仍主要受调用/增量状态开销支配，本轮额外收益很小。
+该批历史测试的短输入仍是标量路径，不能将分类器的 11–13× 解读为完整 HTTP 服务吞吐提升。64KiB 场景存在较明显轮次波动；所有数字仅表示本机微基准，不含网络、调度、日志或 TLS 成本。逐字节分片仍主要受调用/增量状态开销支配，本轮额外收益很小。
 
 ```sh
 # 完整解析与独立标量/原生分类器对照

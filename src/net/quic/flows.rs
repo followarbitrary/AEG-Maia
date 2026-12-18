@@ -27,6 +27,13 @@ const BUFFER_RETRY: Duration = Duration::from_millis(10);
 // the peer has ample credit. This deadline is independent of peer ACKs.
 const STREAM_CREDIT_DELAY: Duration = Duration::from_millis(1);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlPhase {
+    Start,
+    BeforeResponse,
+    End,
+}
+
 pub(super) struct PathLimits {
     pub send: usize,
     pub rtt: Duration,
@@ -357,10 +364,22 @@ impl<A: Application> Flows<A> {
         let Some(bytes) = app.start(&mut self.session) else {
             return;
         };
-        let mut control = Flow::new(Role::Control, peer.uni_data);
-        control.tx.output.data = bytes.into();
+        self.add_control(3, peer.uni_data, bytes);
+        for id in Self::extra_ids() {
+            let initial = A::take_uni(&mut self.session, id);
+            self.add_control(id, peer.uni_data, initial);
+        }
+    }
+
+    fn extra_ids() -> impl Iterator<Item = u64> {
+        (1..=A::EXTRA_UNI_STREAMS).map(|i| 4 * i + 3)
+    }
+
+    fn add_control(&mut self, id: u64, limit: u64, initial: Vec<u8>) {
+        let mut control = Flow::new(Role::Control, limit);
+        control.tx.output.data = initial.into();
         self.buffered += control.buffered();
-        self.open.insert(3, control);
+        self.open.insert(id, control);
     }
 
     pub fn drain(&mut self) {
@@ -386,13 +405,14 @@ impl<A: Application> Flows<A> {
     pub fn drained(&self) -> bool {
         self.draining
             && self.open.iter().all(|(id, f)| {
-                id % 4 == 2 || (*id == 3 && f.tx.output.data.is_empty() && f.tx.outstanding == 0)
+                id % 4 == 2 || (id % 4 == 3 && f.tx.output.data.is_empty() && f.tx.outstanding == 0)
             })
     }
 
     /// The normal per-datagram check is constant time. Reclaim unused
     /// capacity only if the worker would otherwise reject this connection.
     pub fn retain(&mut self, lease: &mut A::Budget, base: usize) -> bool {
+        let base = base + A::session_buffered(&self.session);
         if lease.retain(base + self.buffered) {
             return true;
         }
@@ -414,7 +434,7 @@ impl<A: Application> Flows<A> {
     }
 
     pub fn credit(&mut self, id: u64, value: u64) -> Result<(), u64> {
-        if id % 4 != 0 && id != 3 {
+        if id % 4 != 0 && !(id % 4 == 3 && self.open.contains_key(&id)) {
             return Err(5);
         }
         if let Some(flow) = self.open.get_mut(&id) {
@@ -429,7 +449,7 @@ impl<A: Application> Flows<A> {
         id: u64,
         final_size: Option<u64>,
     ) -> Result<(), Close> {
-        if id == 3 {
+        if id % 4 == 3 {
             if final_size.is_some() || !self.open.contains_key(&id) {
                 return Err(Close::Transport(5));
             }
@@ -445,8 +465,9 @@ impl<A: Application> Flows<A> {
             return Err(Close::Transport(5));
         }
         if let Some(flow) = self.open.get_mut(&id) {
-            if let Role::Uni(parser) = &flow.role {
-                A::reset_uni(Some(parser)).map_err(Close::Application)?;
+            if let Role::Uni(parser) = &mut flow.role {
+                A::reset_uni_pending(&mut self.session, parser, flow.rx.available())
+                    .map_err(Close::Application)?;
             }
             if let Some(size) = final_size {
                 if size > flow.limit {
@@ -467,6 +488,9 @@ impl<A: Application> Flows<A> {
                 }
             }
             if matches!(flow.role, Role::Bidi(_)) {
+                if !flow.stopped {
+                    A::abandon_bidi(&mut self.session, id);
+                }
                 space.cancel(id);
                 command(space, &[4, id, A::CANCELLED, flow.tx.offset]);
                 if !flow.rx.has_final_size() && !flow.stopped {
@@ -581,6 +605,7 @@ impl<A: Application> Flows<A> {
                 service.app.open(lease, id, now)
             };
             let Some(stream) = accepted else {
+                A::abandon_bidi(&mut self.session, id);
                 command(space, &[4, id, A::REJECTED, 0]);
                 command(space, &[5, id, A::REJECTED]);
                 // Rejected streams still consume connection credit. Keep
@@ -626,6 +651,65 @@ impl<A: Application> Flows<A> {
             if self.rx_total > self.rx_limit {
                 return Err(3);
             }
+        }
+        Ok(())
+    }
+
+    // Queue side-stream instructions before the data that may depend on
+    // them. The same reliable buffers and connection credit cover both.
+    fn controls(
+        &mut self,
+        space: &mut Space,
+        peer: &Peer,
+        ctx: &mut Context<'_, A>,
+        lease: &A::Budget,
+        base: usize,
+        phase: ControlPhase,
+    ) -> Result<(), Close> {
+        let initial = phase == ControlPhase::Start;
+        for id in initial.then_some(3).into_iter().chain(Self::extra_ids()) {
+            if phase == ControlPhase::BeforeResponse && A::batch_uni(id) {
+                continue;
+            }
+            let data = if id == 3 {
+                Vec::new()
+            } else {
+                A::take_uni(&mut self.session, id)
+            };
+            if !initial && data.is_empty() {
+                continue;
+            }
+            let Some(flow) = self.open.get_mut(&id) else {
+                continue;
+            };
+            let tx = &mut flow.tx;
+            let before = tx.output.data.capacity();
+            if !data.is_empty() {
+                if tx.output.data.is_empty() {
+                    tx.output.data = data.into();
+                } else {
+                    tx.output.data.extend(data);
+                }
+                // Bound unsent application control data even when credit
+                // is withheld for the lifetime of the connection.
+                if tx.output.data.len() > WINDOW as usize {
+                    return Err(Close::Application(A::OVERLOADED));
+                }
+            }
+            if id / 4 < peer.uni_streams && tx.pending() {
+                let available = lease.buffer_limit().saturating_sub(
+                    base + A::session_buffered(&self.session) + space.buffered() + self.buffered
+                        - before,
+                );
+                let slots = tx.slots(space, WRITE_QUANTUM * 2);
+                let queued = tx.queue(id, space, &mut self.tx_total, peer, slots, available);
+                if queued.waiting_for_memory {
+                    ctx.wake_at(ctx.now + BUFFER_RETRY);
+                } else if queued.progress && tx.pending() && tx.credit(peer, self.tx_total) != 0 {
+                    ctx.waker.wake_by_ref();
+                }
+            }
+            self.buffered = self.buffered - before + tx.output.data.capacity();
         }
         Ok(())
     }
@@ -698,25 +782,7 @@ impl<A: Application> Flows<A> {
             self.drain();
         }
         self.publish_credit(space, ctx);
-        // Prioritize the server unidirectional stream over new data.
-        if peer.uni_streams > 0 {
-            if let Some(control) = self.open.get_mut(&3) {
-                if control.tx.pending() {
-                    let before = control.tx.output.data.capacity();
-                    let available = lease
-                        .buffer_limit()
-                        .saturating_sub(base + space.buffered() + self.buffered - before);
-                    let queued =
-                        control
-                            .tx
-                            .queue(3, space, &mut self.tx_total, peer, BATCH, available);
-                    if queued.waiting_for_memory {
-                        ctx.wake_at(ctx.now + BUFFER_RETRY);
-                    }
-                    self.buffered -= before - control.tx.output.data.capacity();
-                }
-            }
-        }
+        self.controls(space, peer, ctx, lease, base, ControlPhase::Start)?;
 
         // Round-robin starts *after the last stream actually served*. A turn
         // with no credit must not advance the cursor. Always drive deadlines
@@ -735,7 +801,20 @@ impl<A: Application> Flows<A> {
         let share = path.send.div_ceil(writers.max(1)).max(FRAME_BYTES);
         candidates.sort_unstable();
         let start = candidates.partition_point(|id| *id < self.next_send);
+        let transport_base = base;
         for &id in candidates[start..].iter().chain(&candidates[..start]) {
+            let base = transport_base + A::session_buffered(&self.session);
+            for sid in Self::extra_ids().filter(|&sid| !A::batch_uni(sid)) {
+                let credit = self
+                    .open
+                    .get(&sid)
+                    .filter(|f| sid / 4 < peer.uni_streams && !f.tx.pending())
+                    .map_or(0, |f| {
+                        f.tx.credit(peer, self.tx_total)
+                            .min((f.tx.slots(space, WRITE_QUANTUM * 2) * FRAME_BYTES) as u64)
+                    });
+                A::uni_credit(&mut self.session, sid, credit as usize);
+            }
             let Some(flow) = self.open.get_mut(&id) else {
                 continue;
             };
@@ -839,14 +918,19 @@ impl<A: Application> Flows<A> {
             if action == Action::Reset {
                 reset.push(id);
             } else {
-                if action == Action::StopReceiving && !flow.rx.finished() && !flow.stopped {
+                if action == Action::StopReceiving && !flow.stopped {
+                    // Remember application cancellation even at FIN so a
+                    // late RESET_STREAM cannot cancel the response again.
                     flow.stopped = true;
-                    self.consumed += flow.rx.discard();
-                    if !flow.rx.has_final_size() {
-                        command(space, &[5, id, A::NO_ERROR]);
+                    if !flow.rx.finished() {
+                        self.consumed += flow.rx.discard();
+                        if !flow.rx.has_final_size() {
+                            command(space, &[5, id, A::NO_ERROR]);
+                        }
                     }
                 }
                 if !flow.stopped
+                    && !A::receive_blocked(stream)
                     && !flow.rx.has_final_size()
                     && flow.window.advance(
                         &mut flow.limit,
@@ -865,6 +949,24 @@ impl<A: Application> Flows<A> {
                 {
                     command(space, &[0x11, id, flow.limit]);
                 }
+            }
+            // Current input and output were lent to poll and are still
+            // excluded from self.buffered. Protect both while queuing any
+            // instructions before the dependent response.
+            let flow = if A::EXTRA_UNI_STREAMS != 0 && action != Action::Reset {
+                let held = transport_base + flow.buffered();
+                self.controls(space, peer, ctx, lease, held, ControlPhase::BeforeResponse)?;
+                self.open.get_mut(&id).expect("active bidirectional stream")
+            } else {
+                flow
+            };
+            let base = transport_base + A::session_buffered(&self.session);
+            if action != Action::Reset {
+                let Role::Bidi(stream) = &flow.role else {
+                    unreachable!()
+                };
+                let tx = &mut flow.tx;
+                let slots = slots.min(tx.slots(space, share));
                 let queued = if slots != 0 && tx.pending() {
                     let used = base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
                     let available = lease.buffer_limit().saturating_sub(used);
@@ -917,9 +1019,13 @@ impl<A: Application> Flows<A> {
         for id in reset {
             self.cancel(space, id, None)?;
         }
+        if A::EXTRA_UNI_STREAMS != 0 {
+            self.controls(space, peer, ctx, lease, base, ControlPhase::End)?;
+        }
         if let Some(&(at, _)) = self.ready.deadlines.first() {
             ctx.wake_at(at);
         }
+        let base = transport_base + A::session_buffered(&self.session);
         if self
             .rx_window
             .advance(&mut self.rx_limit, self.consumed, ctx.now, path.rtt, || {

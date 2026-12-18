@@ -1,5 +1,5 @@
 //! Map decoded QPACK fields to HTTP/3 messages and enforce the peer limit.
-use super::{frame, qpack::Fields};
+use super::qpack::Fields;
 use crate::fields::{self, Protocol};
 use crate::{Header, HttpConfig, Request};
 
@@ -29,6 +29,7 @@ pub(super) fn response(
     head_only: bool,
     request_id: &str,
     max_field_section_size: u64,
+    encode: impl FnOnce(&[(&[u8], &[u8])]) -> Vec<u8>,
 ) -> Result<(Vec<u8>, bool), String> {
     let (headers, send_body) = fields::response(status, headers, length, head_only, request_id)
         .map_err(|_| "invalid HTTP/3 response headers")?;
@@ -42,7 +43,7 @@ pub(super) fn response(
     if size as u64 > max_field_section_size {
         return Err("HTTP/3 response exceeds peer field section limit".into());
     }
-    Ok((frame::headers(&fields), send_body))
+    Ok((encode(&fields), send_body))
 }
 
 #[cfg(test)]
@@ -231,6 +232,25 @@ mod tests {
             trailers(fields(&[("extra", "ok"); MAX_HEADERS + 1]), &plain),
             Err(431)
         );
+    }
+
+    fn response(
+        status: u16,
+        headers: Vec<Header>,
+        length: Option<u64>,
+        head_only: bool,
+        request_id: &str,
+        max_field_section_size: u64,
+    ) -> Result<(Vec<u8>, bool), String> {
+        super::response(
+            status,
+            headers,
+            length,
+            head_only,
+            request_id,
+            max_field_section_size,
+            super::super::frame::headers,
+        )
     }
 
     fn custom(name: &str, value: &str) -> Header {

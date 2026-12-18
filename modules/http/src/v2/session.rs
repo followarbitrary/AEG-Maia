@@ -35,7 +35,7 @@ pub(super) struct Session {
     pub(super) drain_until: Option<Instant>,
     pub(super) settings_deadline: Option<Instant>,
     pub(super) initial_settings: bool,
-    decoder: hpack::Decoder,
+    pub(super) hpack: hpack::Context,
     block: Option<Block>,
     last_accepted: u32,
     requests: usize,
@@ -65,7 +65,7 @@ impl Session {
             drain_until: None,
             settings_deadline: None,
             initial_settings: true,
-            decoder: hpack::Decoder::default(),
+            hpack: hpack::Context::default(),
             block: None,
             last_accepted: 0,
             requests: 0,
@@ -120,7 +120,7 @@ impl Session {
         self.closing = self.streams.is_empty();
     }
 
-    fn settings(&mut self, frame: &Frame<'_>, turn: &mut Turn<'_>) -> Result<(), u32> {
+    fn settings(&mut self, frame: &Frame<'_>) -> Result<(), u32> {
         if frame.flags & ACK != 0 {
             if self.settings_deadline.take().is_none() {
                 return Err(PROTOCOL_ERROR);
@@ -133,9 +133,7 @@ impl Session {
             let id = u16::from_be_bytes([entry[0], entry[1]]);
             let value = number(&entry[2..]);
             match id {
-                // The encoder never indexes literals. A smaller peer table
-                // still needs an explicit size change at the next block.
-                1 if value < 4096 => *turn.reset_encoder = true,
+                1 => self.hpack.encoder.set_capacity(value),
                 2 | 8 | 9 if value > 1 => return Err(PROTOCOL_ERROR),
                 4 if value > MAX_WINDOW => return Err(FLOW_CONTROL_ERROR),
                 4 => {
@@ -286,6 +284,7 @@ impl Session {
                 id > self.last && !reject
             };
         let fields = self
+            .hpack
             .decoder
             .decode(
                 bytes,
@@ -336,7 +335,12 @@ impl Session {
             }
         };
         if stream.expects_continue() {
-            turn.send_headers(&mut self.output, id, false, hpack::encode(100, &[]));
+            headers(
+                &mut self.output,
+                id,
+                false,
+                &self.hpack.encoder.encode(100, &[]),
+            );
         }
         self.streams.insert(stream, turn.config);
         self.requests = self.requests.saturating_add(1);
@@ -401,7 +405,7 @@ impl Session {
             return Err(PROTOCOL_ERROR);
         }
         match frame.kind {
-            SETTINGS => self.settings(&frame, turn)?,
+            SETTINGS => self.settings(&frame)?,
             HEADERS => {
                 if id % 2 == 0 {
                     return Err(PROTOCOL_ERROR);
@@ -508,10 +512,14 @@ impl Session {
                 coalesce,
                 waker: waker.unwrap_or(turn.waker),
                 logs: &mut *turn.logs,
-                reset_encoder: &mut *turn.reset_encoder,
                 ..*turn
             };
-            let outcome = stream.advance(&mut local, &mut self.output, &mut self.window);
+            let outcome = stream.advance(
+                &mut local,
+                &mut self.output,
+                &mut self.window,
+                &mut self.hpack.encoder,
+            );
             if start != self.output.len() {
                 // Only the absolute bound survives after a stream finishes.
                 // Rate and idle deadlines use live stream and socket progress.

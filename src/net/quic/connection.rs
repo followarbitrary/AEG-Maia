@@ -232,7 +232,7 @@ impl<A: Application> Connection<A> {
                         .app
                         .on_reset(&mut self.flows.session, now)
                         .map_err(Close::Application)?;
-                    if id != 3 {
+                    if id % 4 != 3 {
                         self.flows.open(
                             id,
                             &self.handshake.peer,

@@ -33,7 +33,7 @@ const STREAM_BUDGET: usize = 8;
 fn connection_reserve() -> usize {
     // Charge actual retained input, header fragments and queued DATA
     // separately. Idle peers need no dedicated receive window allocation.
-    hpack::DECODER_RESERVE + CHUNK
+    hpack::TABLES_RESERVE + CHUNK
 }
 
 pub(crate) fn minimum_buffer_bytes(config: &HttpConfig) -> usize {
@@ -59,16 +59,6 @@ struct Turn<'a> {
     fields: AccessFields,
     logs: &'a mut Vec<AccessLog>,
     waker: &'a Waker,
-    reset_encoder: &'a mut bool,
-}
-
-impl Turn<'_> {
-    fn send_headers(&mut self, out: &mut Vec<u8>, id: u32, end: bool, mut block: Vec<u8>) {
-        if std::mem::take(self.reset_encoder) {
-            block.insert(0, 0x20); // HPACK dynamic table size update to zero.
-        }
-        frame::headers(out, id, end, &block);
-    }
 }
 
 pub(crate) struct Connection {
@@ -79,7 +69,6 @@ pub(crate) struct Connection {
     fields: AccessFields,
     session: Session,
     io: Transport,
-    reset_encoder: bool,
     started: bool,
     close_notify: bool,
 }
@@ -113,7 +102,6 @@ impl Connection {
             fields,
             session: Session::new(lease),
             io: Transport::new(now),
-            reset_encoder: false,
             started: false,
             close_notify: false,
         }
@@ -208,7 +196,6 @@ impl Connection {
                 tls: &self.tls,
                 logs: &mut logs,
                 waker: &self.waker,
-                reset_encoder: &mut self.reset_encoder,
             };
             alive = self
                 .io
@@ -463,19 +450,26 @@ impl Transport {
             session.output = Vec::new();
         }
         let base = connection_reserve() + self.input.capacity() + session.block_capacity();
-        let extra = session.output.capacity().saturating_sub(CHUNK);
-        if session.lease.retain(base + extra) {
+        let output_extra = session.output.capacity().saturating_sub(CHUNK);
+        let table_extra = session.hpack.extra_capacity();
+        if session.lease.retain(base + output_extra + table_extra) {
             return true;
         }
         // Geometric growth can leave substantial slack even in a pending
         // batch. Compact only under pressure and charge the actual capacity.
-        if extra > 0 && session.output.len() < session.output.capacity() {
-            session.output.shrink_to_fit();
-            return session
-                .lease
-                .retain(base + session.output.capacity().saturating_sub(CHUNK));
+        let compact_output = output_extra != 0 && session.output.len() < session.output.capacity();
+        if table_extra == 0 && !compact_output {
+            return false;
         }
-        false
+        if table_extra != 0 {
+            session.hpack.compact();
+        }
+        if compact_output {
+            session.output.shrink_to_fit();
+        }
+        session.lease.retain(
+            base + session.output.capacity().saturating_sub(CHUNK) + session.hpack.extra_capacity(),
+        )
     }
 
     fn flush<S: Write>(

@@ -109,8 +109,8 @@ impl<'a, A: Application> Context<'a, A> {
 }
 
 /// A worker-local application over QUIC v1. The server supports client-opened
-/// bidirectional and unidirectional streams and an optional, prioritized
-/// server unidirectional stream. Callback errors are application close codes.
+/// bidirectional and unidirectional streams and prioritized
+/// server unidirectional streams. Callback errors are application close codes.
 /// Transport errors and TLS alerts are handled separately by the server.
 pub trait Application: Sized {
     type Budget: Budget;
@@ -131,7 +131,29 @@ pub trait Application: Sized {
     fn start(&self, _session: &mut Self::Session) -> Option<Vec<u8>> {
         None
     }
-    /// Final notification on that stream when draining begins.
+    /// Additional server streams following the initial stream (IDs 7, 11, ...).
+    /// These are reliable, long-lived streams subject to peer flow control.
+    const EXTRA_UNI_STREAMS: u64 = 0;
+    /// Take ordered bytes for an additional stream, including any initial
+    /// preface. Called on startup and after application input or output.
+    fn take_uni(_session: &mut Self::Session, _id: u64) -> Vec<u8> {
+        Vec::new()
+    }
+    /// Batch independent feedback until the end of a turn. These streams
+    /// must not carry dependencies of responses and need no credit callback.
+    fn batch_uni(_id: u64) -> bool {
+        false
+    }
+    /// Remaining flow-control credit before a bidirectional callback.
+    /// Applications can avoid producing data that depends on a stalled stream.
+    fn uni_credit(_session: &mut Self::Session, _id: u64, _bytes: usize) {}
+    /// Connection-wide application storage, including pending framing costs.
+    fn session_buffered(_session: &Self::Session) -> usize {
+        0
+    }
+    /// An incoming stream was rejected or reset before normal completion.
+    fn abandon_bidi(_session: &mut Self::Session, _id: u64) {}
+    /// Final notification on the initial stream when draining begins.
     fn drain(_session: &mut Self::Session, _next_bidi: u64) -> Vec<u8> {
         Vec::new()
     }
@@ -171,9 +193,19 @@ pub trait Application: Sized {
     fn uni_buffered(_stream: &Self::Uni) -> usize {
         0
     }
-    /// None denotes STOP_SENDING on the server's own unidirectional stream.
+    /// None denotes STOP_SENDING on a server unidirectional stream.
     fn reset_uni(_stream: Option<&Self::Uni>) -> Result<(), u64> {
         Ok(())
+    }
+    /// A peer reset can precede delivery of the buffered, contiguous prefix.
+    /// Applications may inspect that prefix to identify the stream before
+    /// discarding it. By default, preserve the existing reset notification.
+    fn reset_uni_pending(
+        _session: &mut Self::Session,
+        stream: &mut Self::Uni,
+        _bytes: &[u8],
+    ) -> Result<(), u64> {
+        Self::reset_uni(Some(stream))
     }
 
     /// Allocate application state for one incoming bidirectional stream.
@@ -184,6 +216,11 @@ pub trait Application: Sized {
     /// batches earned bidi stream credit and allows this early write only
     /// while a separate MAX_STREAMS update is pending.
     fn wants_initial_write(&self) -> bool {
+        false
+    }
+    /// Defer granting more receive credit while this stream waits for input
+    /// from a different stream. Connection credit remains independent.
+    fn receive_blocked(_stream: &Self::Bidi) -> bool {
         false
     }
     fn wants_write(stream: &Self::Bidi) -> bool;

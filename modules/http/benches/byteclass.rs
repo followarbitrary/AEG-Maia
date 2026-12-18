@@ -28,13 +28,14 @@ fn measure(bytes: &[u8], class: Class, simd: bool) -> f64 {
 
 fn main() {
     println!("byte classification backend: {}", byteclass::backend_name());
-    println!("valid bytes, scalar tail, unaligned slice; ns/call (includes dispatch)");
+    println!("valid bytes, unaligned slice; ns/call (includes dispatch)");
     println!(
         "{:18} {:>8} {:>14} {:>14} {:>10}",
         "class", "bytes", "scalar ns", "native ns", "speedup"
     );
     for (name, class) in [
         ("token", Class::Token),
+        ("v2/v3 field name", Class::LowerToken),
         ("header value", Class::HeaderValue),
         ("URI", Class::Uri),
     ] {

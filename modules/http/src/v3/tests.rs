@@ -82,11 +82,15 @@ impl Session {
     }
 
     fn open(&self, bytes: &[u8], fin: bool) -> Channel {
+        self.open_id(0, bytes, fin)
+    }
+
+    fn open_id(&self, id: u64, bytes: &[u8], fin: bool) -> Channel {
         let mut ch = Channel {
             rx: Vec::new(),
             fin: false,
             tx: Output::default(),
-            stream: self.app.open(&self.lease, 0, self.start).unwrap(),
+            stream: self.app.open(&self.lease, id, self.start).unwrap(),
         };
         ch.append(bytes, fin);
         ch
@@ -555,9 +559,16 @@ fn buffered_reply_must_fit_its_head_but_head_requests_do_not_retain_the_body() {
 
 #[test]
 fn retained_body_must_leave_room_for_stream_framing_and_one_data_fragment() {
-    let (header, _) =
-        super::headers::response(200, vec![], Some(4096), false, &"a".repeat(32), u64::MAX)
-            .unwrap();
+    let (header, _) = super::headers::response(
+        200,
+        vec![],
+        Some(4096),
+        false,
+        &"a".repeat(32),
+        u64::MAX,
+        frame::headers,
+    )
+    .unwrap();
     let head_bytes = Output::queued_capacity(header.len());
     let minimum = 4096 + head_bytes + Output::queued_capacity(4);
     for (budget, status) in [
@@ -1229,3 +1240,5 @@ fn minimum_header_size_must_accommodate_a_basic_https_request() {
         "configuration must reject a limit that cannot hold the required request fields"
     );
 }
+
+mod compression;

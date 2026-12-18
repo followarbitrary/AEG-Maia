@@ -75,9 +75,9 @@ struct Context<'a> {
     exchanges: &'a ExchangeContext,
     fields: AccessFields,
     tls: &'a Arc<TlsHandshakeInfo>,
-    max_section: u64,
+    control: &'a mut frame::Control,
     reply_credit: usize,
-    limits: &'a mut frame::Limits,
+    initial_control_bytes: usize,
     logs: &'a mut Vec<AccessLog>,
     now: Instant,
     next: Option<Instant>,
@@ -104,6 +104,10 @@ fn body_allowance(credit: usize) -> usize {
     }
 }
 
+// Server unidirectional stream IDs following the control stream (3).
+const QPACK_ENCODER_STREAM: u64 = 7;
+const QPACK_DECODER_STREAM: u64 = 11;
+
 impl quic::Application for Http3 {
     type Budget = Lease;
     type Event = AccessLog;
@@ -117,7 +121,37 @@ impl quic::Application for Http3 {
     const OVERLOADED: u64 = 0x107;
     const MIN_WRITE: usize = DATA_PREFIX + 1;
 
-    fn start(&self, _: &mut Self::Session) -> Option<Vec<u8>> {
+    const EXTRA_UNI_STREAMS: u64 = 2;
+
+    fn batch_uni(id: u64) -> bool {
+        id == QPACK_DECODER_STREAM
+    }
+
+    fn take_uni(control: &mut Self::Session, id: u64) -> Vec<u8> {
+        match id {
+            QPACK_ENCODER_STREAM => std::mem::take(&mut control.instructions),
+            QPACK_DECODER_STREAM => std::mem::take(&mut control.feedback),
+            _ => unreachable!(),
+        }
+    }
+
+    fn uni_credit(control: &mut Self::Session, id: u64, bytes: usize) {
+        if id == QPACK_ENCODER_STREAM {
+            control.encoder.set_credit(bytes);
+        }
+    }
+
+    fn session_buffered(control: &Self::Session) -> usize {
+        control.queued_bytes()
+    }
+
+    fn abandon_bidi(control: &mut Self::Session, id: u64) {
+        control.cancel(id);
+    }
+
+    fn start(&self, control: &mut Self::Session) -> Option<Vec<u8>> {
+        control.instructions.push(2);
+        control.feedback.push(3);
         Some(frame::settings(self.config.max_header_bytes))
     }
 
@@ -165,12 +199,25 @@ impl quic::Application for Http3 {
         Ok(())
     }
 
-    fn open(&self, lease: &Lease, _: u64, now: Instant) -> Option<Self::Bidi> {
-        Some(stream::Stream::new(lease.for_stream()?, now))
+    fn reset_uni_pending(
+        control: &mut Self::Session,
+        stream: &mut Self::Uni,
+        mut bytes: &[u8],
+    ) -> Result<(), u64> {
+        stream.read_type(&mut bytes, control)?;
+        Self::reset_uni(Some(stream))
+    }
+
+    fn open(&self, lease: &Lease, id: u64, now: Instant) -> Option<Self::Bidi> {
+        Some(stream::Stream::new(lease.for_stream()?, id, now))
     }
 
     fn wants_initial_write(&self) -> bool {
         self.config.http3_coalesce_small_responses
+    }
+
+    fn receive_blocked(stream: &Self::Bidi) -> bool {
+        stream.blocked()
     }
 
     fn wants_write(stream: &Self::Bidi) -> bool {
@@ -190,13 +237,13 @@ impl quic::Application for Http3 {
             exchanges: &turn.app.exchanges,
             fields: turn.app.fields,
             tls: turn.tls,
-            max_section: control.max_field_section_size,
+            initial_control_bytes: control.queued_bytes(),
+            control,
             reply_credit: if turn.app.wants_initial_write() {
                 turn.allowance
             } else {
                 0
             },
-            limits: &mut control.limits,
             logs: turn.events,
             now: turn.now,
             next: None,

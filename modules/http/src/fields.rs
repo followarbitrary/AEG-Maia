@@ -74,7 +74,7 @@ fn decode_field(
         .ok_or(431u16)?;
     let name = String::from_utf8(name).map_err(|_| Error::Malformed)?;
     let special = name.starts_with(':');
-    if !special && (!is_token(&name) || name.bytes().any(|b| b.is_ascii_uppercase())) {
+    if !special && (name.is_empty() || !all(name.as_bytes(), Class::LowerToken)) {
         return Err(Error::Malformed);
     }
     let value = String::from_utf8(value).map_err(|_| {
@@ -388,4 +388,40 @@ pub(crate) fn response(
     }
     let send = !head_only && !matches!(status, 204 | 205 | 304) && length != Some(0);
     Ok((headers, send))
+}
+
+// Both encoders see lower-case response fields. Avoid retaining credentials,
+// per-request IDs and arbitrary application-specific values across streams.
+pub(crate) fn indexable(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"content-type"
+            | b"content-length"
+            | b"content-encoding"
+            | b"cache-control"
+            | b"date"
+            | b"server"
+            | b"vary"
+            | b"accept-ranges"
+            | b"content-language"
+            | b"strict-transport-security"
+    )
+}
+
+#[test]
+fn only_reusable_response_fields_enter_compression_tables() {
+    for name in ["content-type", "content-length", "date", "cache-control"] {
+        assert!(indexable(name.as_bytes()));
+    }
+    for name in [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-request-id",
+        "x-api-key",
+        "location",
+    ] {
+        assert!(!indexable(name.as_bytes()));
+    }
 }

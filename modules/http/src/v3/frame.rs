@@ -7,6 +7,7 @@ use crate::{HttpConfig, Request};
 use aeg_maia::net::quic::{put, varint};
 use std::borrow::Cow;
 use std::collections::{BTreeSet, VecDeque};
+use std::task::Waker;
 use std::time::Instant;
 
 const STREAM_CREATION_ERROR: u64 = 0x103;
@@ -40,10 +41,13 @@ fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Initial control stream bytes, including stream type. A static-only codec
-/// advertises zero dynamic table capacity and zero blocked streams.
+const MAX_BLOCKED: usize = 16;
+
+/// Initial control stream bytes, including the unidirectional stream type.
 pub(super) fn settings(max_header_bytes: usize) -> Vec<u8> {
-    let mut payload = vec![1, 0, 7, 0, 6];
+    let mut payload = vec![1];
+    put(qpack::MAX_CAPACITY as u64, &mut payload);
+    payload.extend([7, MAX_BLOCKED as u8, 6]);
     put(max_header_bytes as u64, &mut payload);
     let mut out = vec![0];
     out.extend(frame(SETTINGS, &payload));
@@ -96,7 +100,7 @@ struct Frames {
     used: usize,
     kind: Option<u64>,
     remaining: u64,
-    // Bounded HEADERS, control fields or a QPACK cancellation instruction.
+    // Bounded HEADERS, control fields or a partial QPACK instruction.
     block: Vec<u8>,
 }
 
@@ -176,6 +180,10 @@ enum Phase {
 
 #[derive(Default)]
 pub(super) struct RequestStream {
+    pub(super) id: u64,
+    // Retain the original unwrapped count with this stream's HEADERS bytes.
+    // Recomputing it on wakeup could select a different wrap.
+    blocked: Option<u64>,
     frames: Frames,
     phase: Phase,
     length: Option<u64>,
@@ -183,6 +191,17 @@ pub(super) struct RequestStream {
 }
 
 impl RequestStream {
+    pub(super) fn new(id: u64) -> Self {
+        Self {
+            id,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn blocked(&self) -> bool {
+        self.blocked.is_some()
+    }
+
     pub(super) fn content_length(&self) -> Option<u64> {
         self.length
     }
@@ -205,8 +224,9 @@ impl RequestStream {
             input,
             config,
             request,
-            &mut Limits::default(),
+            &mut Control::default(),
             Instant::now(),
+            Waker::noop(),
         )
     }
 
@@ -215,10 +235,22 @@ impl RequestStream {
         input: &mut &'a [u8],
         config: &HttpConfig,
         request: Option<&Request>,
-        limits: &mut Limits,
+        control: &mut Control,
         now: Instant,
+        waker: &Waker,
     ) -> Result<Option<Event<'a>>, Error> {
         use Error::{Connection, Http};
+        if let Some(required) = self.blocked {
+            if required > control.decoder.insert_count() {
+                return Ok(None);
+            }
+            self.blocked = None;
+            let block = std::mem::take(&mut self.frames.block);
+            return self
+                .section(&block, required, config, request, control)
+                .map(Some);
+        }
+        let limits = &mut control.limits;
         // An empty DATA or ignored extension still consumes a scheduling slot.
         for _ in 0..32 {
             let new = self.frames.remaining == 0;
@@ -260,20 +292,26 @@ impl RequestStream {
                     let Some(block) = self.frames.collect(input) else {
                         return Ok(None);
                     };
-                    let fields =
-                        qpack::decode(&block, config.max_header_bytes).map_err(|e| match e {
-                            qpack::Error::Invalid => Connection(QPACK_DECOMPRESSION_FAILED),
-                            qpack::Error::TooLarge => Http(431),
-                        })?;
-                    if self.phase == Phase::Head {
-                        let (head, length) = headers::request(fields, config).map_err(Http)?;
-                        self.phase = Phase::Body;
-                        self.length = length;
-                        return Ok(Some(Event::Head(head, length)));
+                    let required = control
+                        .decoder
+                        .required(&block)
+                        .map_err(|_| Connection(QPACK_DECOMPRESSION_FAILED))?;
+                    if required > control.decoder.insert_count() {
+                        if control.blocked.len() >= MAX_BLOCKED {
+                            return Err(Connection(QPACK_DECOMPRESSION_FAILED));
+                        }
+                        control.blocked.push(Waiter {
+                            id: self.id,
+                            required,
+                            waker: waker.clone(),
+                        });
+                        self.blocked = Some(required);
+                        self.frames.block = block.into_owned();
+                        return Ok(None);
                     }
-                    headers::trailers(fields, request.ok_or(Http(400))?).map_err(Http)?;
-                    self.phase = Phase::Trailers;
-                    return Ok(Some(Event::Trailers));
+                    return self
+                        .section(&block, required, config, request, control)
+                        .map(Some);
                 }
                 // Also reject reserved HTTP/2 frame types 2, 6, 8 and 9.
                 0..=9 | MAX_PUSH_ID => return Err(Connection(FRAME_UNEXPECTED)),
@@ -286,6 +324,38 @@ impl RequestStream {
             }
         }
         Ok(None)
+    }
+
+    fn section(
+        &mut self,
+        block: &[u8],
+        required: u64,
+        config: &HttpConfig,
+        request: Option<&Request>,
+        control: &mut Control,
+    ) -> Result<Event<'static>, Error> {
+        use Error::{Connection, Http};
+        let fields = control
+            .decoder
+            .decode(block, required, config.max_header_bytes)
+            .map_err(|e| match e {
+                qpack::Error::Invalid => Connection(QPACK_DECOMPRESSION_FAILED),
+                qpack::Error::TooLarge => Http(431),
+            })?;
+        // Acknowledge decompression independently of HTTP validation.
+        if required != 0 {
+            qpack::put_integer(&mut control.feedback, 0x80, 7, self.id);
+        }
+        if self.phase == Phase::Head {
+            let (head, length) = headers::request(fields, config).map_err(Http)?;
+            self.phase = Phase::Body;
+            self.length = length;
+            Ok(Event::Head(head, length))
+        } else {
+            headers::trailers(fields, request.ok_or(Http(400))?).map_err(Http)?;
+            self.phase = Phase::Trailers;
+            Ok(Event::Trailers)
+        }
     }
 
     /// Only a clean FIN triggers the length checks. A QUIC reset drops this
@@ -332,9 +402,21 @@ impl Limits {
     }
 }
 
-/// Connection-wide state shared by all incoming unidirectional streams.
+struct Waiter {
+    id: u64,
+    required: u64,
+    waker: Waker,
+}
+
+/// One compression context per connection. Only the blocked stream owns
+/// the encoded section and charges it to its own admission lease.
 pub(crate) struct Control {
     pub(super) limits: Limits,
+    decoder: qpack::Decoder,
+    pub(super) encoder: qpack::Encoder,
+    pub(super) instructions: Vec<u8>,
+    pub(super) feedback: Vec<u8>,
+    blocked: Vec<Waiter>,
     critical: [bool; 4],
     settings: bool,
     max_push_id: Option<u64>,
@@ -346,6 +428,11 @@ impl Default for Control {
     fn default() -> Self {
         Self {
             limits: Limits::default(),
+            decoder: Default::default(),
+            encoder: Default::default(),
+            instructions: Vec::new(),
+            feedback: Vec::new(),
+            blocked: Vec::new(),
             critical: [false; 4],
             settings: false,
             max_push_id: None,
@@ -356,6 +443,90 @@ impl Default for Control {
 }
 
 impl Control {
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.encoder.buffered_bytes()
+            + self.decoder.buffered_bytes()
+            + self.instructions.capacity()
+            + self.feedback.capacity()
+            + self.blocked.capacity() * size_of::<Waiter>()
+    }
+
+    pub(super) fn cancel(&mut self, id: u64) {
+        self.blocked.retain(|entry| entry.id != id);
+        qpack::put_integer(&mut self.feedback, 0x40, 6, id);
+    }
+
+    pub(super) fn queued_bytes(&self) -> usize {
+        use aeg_maia::net::quic::Output;
+        let mut bytes = self.buffered_bytes();
+        for out in [&self.instructions, &self.feedback] {
+            bytes += Output::queued_capacity(out.len()).saturating_sub(out.capacity());
+        }
+        bytes
+    }
+
+    pub(super) fn response_headers(
+        &mut self,
+        id: u64,
+        fields: &[(&[u8], &[u8])],
+        available: usize,
+    ) -> Vec<u8> {
+        // Near the worker limit avoid allocating optional compression state:
+        // two table capacities for entries and deque slots, one for pending
+        // references, and up to two for the growing instruction buffer.
+        if available < 5 * qpack::MAX_CAPACITY {
+            return headers(fields);
+        }
+        frame(
+            HEADERS,
+            &self.encoder.encode(id, fields, &mut self.instructions),
+        )
+    }
+
+    fn instructions(
+        &mut self,
+        encoder: bool,
+        mut bytes: &[u8],
+        config: &HttpConfig,
+        now: Instant,
+    ) -> Result<usize, u64> {
+        let original = bytes.len();
+        let before = self.decoder.insert_count();
+        while !bytes.is_empty() {
+            let used = if encoder {
+                self.decoder
+                    .instruction(bytes)
+                    .map_err(|_| QPACK_ENCODER_STREAM_ERROR)?
+            } else {
+                self.encoder
+                    .instruction(bytes)
+                    .map_err(|_| QPACK_DECODER_STREAM_ERROR)?
+            };
+            let Some(used) = used else { break };
+            self.limits.control.charge(
+                now,
+                config.max_control_frames_per_sec,
+                1,
+                EXCESSIVE_LOAD,
+            )?;
+            bytes = &bytes[used..];
+        }
+        let received = self.decoder.insert_count();
+        if received != before {
+            // Report each insertion exactly once, before a subsequent section
+            // acknowledgment can also advance the peer's Known Received Count.
+            qpack::put_integer(&mut self.feedback, 0, 6, received - before);
+            self.blocked.retain(|entry| {
+                if entry.required > received {
+                    return true;
+                }
+                entry.waker.wake_by_ref();
+                false
+            });
+        }
+        Ok(original - bytes.len())
+    }
+
     fn apply(
         &mut self,
         kind: u64,
@@ -365,6 +536,7 @@ impl Control {
     ) -> Result<(), u64> {
         if kind == SETTINGS {
             let mut seen = BTreeSet::new();
+            let (mut capacity, mut blocked) = (0, 0);
             while !payload.is_empty() {
                 // The frame already paid for one entry (or empty SETTINGS).
                 if !seen.is_empty() {
@@ -380,10 +552,14 @@ impl Control {
                 if !seen.insert(id) || matches!(id, 0 | 2..=5) {
                     return Err(SETTINGS_ERROR);
                 }
-                if id == 6 {
-                    self.max_field_section_size = value;
+                match id {
+                    1 => capacity = value,
+                    6 => self.max_field_section_size = value,
+                    7 => blocked = value,
+                    _ => {}
                 }
             }
+            self.encoder.configure(capacity, blocked);
             self.settings = true;
             return Ok(());
         }
@@ -423,16 +599,15 @@ impl UniStream {
         self.feed_at(input, fin, control, &HttpConfig::default(), Instant::now())
     }
 
-    pub(super) fn feed_at(
+    // A reset before the next poll still needs the type (RFC 9114 §6.2).
+    // In that case, leave the stream payload untouched.
+    pub(super) fn read_type(
         &mut self,
-        mut input: &[u8],
-        fin: bool,
+        input: &mut &[u8],
         control: &mut Control,
-        config: &HttpConfig,
-        now: Instant,
     ) -> Result<(), u64> {
         if self.kind.is_none() {
-            let Some(kind) = self.frames.number(&mut input) else {
+            let Some(kind) = self.frames.number(input) else {
                 // A stream may close before even its type has arrived.
                 return Ok(());
             };
@@ -444,44 +619,33 @@ impl UniStream {
                 return Err(STREAM_CREATION_ERROR);
             }
         }
+        Ok(())
+    }
+
+    pub(super) fn feed_at(
+        &mut self,
+        mut input: &[u8],
+        fin: bool,
+        control: &mut Control,
+        config: &HttpConfig,
+        now: Instant,
+    ) -> Result<(), u64> {
+        self.read_type(&mut input, control)?;
         match self.kind {
             Some(0) => self.control(input, control, config, now)?,
-            Some(2) => {
+            Some(kind @ (2 | 3)) => {
                 control.limits.compressed(now, config, input.len())?;
-                control.limits.control.charge(
-                    now,
-                    config.max_control_frames_per_sec,
-                    input.len() as u32,
-                    EXCESSIVE_LOAD,
-                )?;
-                // Capacity zero permits only Set Dynamic Table Capacity(0).
-                if input.iter().any(|&byte| byte != 0x20) {
-                    return Err(QPACK_ENCODER_STREAM_ERROR);
-                }
-            }
-            Some(3) => {
-                control.limits.compressed(now, config, input.len())?;
-                // No dynamic references can be acknowledged or incremented.
-                // A peer can still cancel a stream (RFC 9204 §4.4.2).
-                for &byte in input {
-                    let instruction = &mut self.frames.block;
-                    if instruction.is_empty() && byte & 0xc0 != 0x40 {
-                        return Err(QPACK_DECODER_STREAM_ERROR);
-                    }
-                    if instruction.is_empty() {
-                        control.limits.control.charge(
-                            now,
-                            config.max_control_frames_per_sec,
-                            1,
-                            EXCESSIVE_LOAD,
-                        )?;
-                    }
-                    instruction.push(byte);
-                    if qpack::prefixed(instruction, 6)
-                        .map_err(|_| QPACK_DECODER_STREAM_ERROR)?
-                        .is_some()
-                    {
-                        instruction.clear();
+                // Most instructions are contiguous. Only retain an incomplete
+                // suffix, bounded by the parser's integer and literal limits.
+                let partial = &mut self.frames.block;
+                if partial.is_empty() {
+                    let used = control.instructions(kind == 2, input, config, now)?;
+                    partial.extend_from_slice(&input[used..]);
+                } else {
+                    partial.extend_from_slice(input);
+                    let used = control.instructions(kind == 2, partial, config, now)?;
+                    if used != 0 {
+                        *partial = partial[used..].to_vec();
                     }
                 }
             }
@@ -712,7 +876,7 @@ mod tests {
 
     #[test]
     fn settings_and_control_are_incremental_and_apply_monotone_limits() {
-        assert_eq!(settings(128), [0, 4, 7, 1, 0, 7, 0, 6, 0x40, 0x80]);
+        assert_eq!(settings(128), [0, 4, 8, 1, 0x50, 0, 7, 16, 6, 0x40, 0x80]);
         let bytes = [
             settings(65536),
             frame(0x21, &[0; 8192]),
@@ -784,12 +948,12 @@ mod tests {
     }
 
     #[test]
-    fn zero_capacity_allows_only_zero_capacity_and_cancellation_instructions() {
+    fn invalid_encoder_and_decoder_instructions_have_distinct_errors() {
         let mut control = Control::default();
         let mut encoder = UniStream::default();
         encoder.feed(&[2, 0x20, 0x20], false, &mut control).unwrap();
         assert_eq!(
-            encoder.feed(&[0x21], false, &mut control),
+            encoder.feed(&[0x21, 0x00], false, &mut control),
             Err(QPACK_ENCODER_STREAM_ERROR)
         );
         let mut decoder = UniStream::default();

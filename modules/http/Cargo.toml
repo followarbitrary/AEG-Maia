@@ -37,3 +37,7 @@ harness = false
 [[bench]]
 name = "byteclass"
 harness = false
+
+[[bench]]
+name = "huffman"
+harness = false

@@ -59,11 +59,19 @@ impl Drop for Reservation {
 // the same queue and credit checks as later application writes.
 const UPLOAD: u8 = b'U';
 const SINK: u8 = b'S';
+const FEEDBACK: u8 = b'F';
+const WAIT_FOR_CONTROL: u8 = b'W';
 const PAUSING_UPLOAD: u8 = b'P';
 const DOWNLOAD: u8 = b'D';
 const CONTROL_STOPPED: u64 = 42;
 const READ_QUANTUM: usize = 6400;
 struct TestApp;
+
+#[derive(Default)]
+struct UniOutput {
+    instructions: Vec<u8>,
+    feedback: Vec<u8>,
+}
 
 struct Transfer {
     id: u64,
@@ -81,12 +89,25 @@ struct Transfer {
 impl Application for TestApp {
     type Budget = Reservation;
     type Event = (u64, usize);
-    type Session = ();
+    type Session = UniOutput;
+    const EXTRA_UNI_STREAMS: u64 = 2;
     type Uni = ();
     type Bidi = Transfer;
 
-    fn start(&self, _: &mut ()) -> Option<Vec<u8>> {
+    fn start(&self, _: &mut Self::Session) -> Option<Vec<u8>> {
         Some(vec![b'C'])
+    }
+
+    fn batch_uni(id: u64) -> bool {
+        id == 11
+    }
+
+    fn take_uni(session: &mut Self::Session, id: u64) -> Vec<u8> {
+        match id {
+            7 => std::mem::take(&mut session.instructions),
+            11 => std::mem::take(&mut session.feedback),
+            _ => unreachable!(),
+        }
     }
 
     fn reset_uni(stream: Option<&()>) -> Result<(), u64> {
@@ -115,12 +136,16 @@ impl Application for TestApp {
         true
     }
 
+    fn receive_blocked(stream: &Transfer) -> bool {
+        stream.waiting
+    }
+
     fn wants_write(stream: &Transfer) -> bool {
         stream.remaining > 0
     }
 
     fn poll(
-        _: &mut (),
+        session: &mut Self::Session,
         stream: &mut Transfer,
         input: &mut Input<'_>,
         output: &mut Output,
@@ -151,7 +176,20 @@ impl Application for TestApp {
                 output.data.push_back(b'K');
                 return Ok(Action::Continue);
             }
-            assert!(matches!(command, UPLOAD | PAUSING_UPLOAD | SINK));
+            if command == FEEDBACK {
+                session.feedback.push(stream.id as u8);
+                output.data.push_back(b'K');
+                output.finish = true;
+                return Ok(Action::StopReceiving);
+            }
+            if command == WAIT_FOR_CONTROL {
+                session.instructions = b"control".to_vec();
+                output.data.resize(232, 1);
+                stream.waiting = true;
+                stream.command = Some(SINK);
+            } else {
+                assert!(matches!(command, UPLOAD | PAUSING_UPLOAD | SINK));
+            }
         }
         if stream.command == Some(SINK) {
             input.consume(input.available().len());
@@ -1109,4 +1147,86 @@ fn a_single_stream_window_update_and_a_blocked_sibling_deadline_are_independent(
     assert_eq!(s.wakes.0.load(Ordering::Relaxed), 0);
     s.tick(6);
     assert!(s.next_wake.unwrap() > expires);
+}
+
+#[test]
+fn additional_control_streams_obey_credit_stop_and_drain() {
+    let mut s = Session::new(1 << 20);
+    for id in [7, 11] {
+        let flow = s.flows.open.get_mut(&id).unwrap();
+        flow.tx.limit = 1;
+        flow.tx.output.data.extend(b"abc");
+        s.flows.buffered += flow.buffered();
+    }
+    s.peer.uni_streams = 2;
+    s.tick(0);
+    assert_eq!(s.delivered(), [(3, 1), (7, 1)]);
+    s.flows.drain();
+    assert!(!s.flows.drained());
+    s.peer.uni_streams = 3;
+    s.flows.credit(11, 3).unwrap();
+    s.flows.credit(7, 3).unwrap();
+    assert_eq!(s.flows.credit(15, 1), Err(5));
+    s.tick(1);
+    assert!(!s.flows.drained());
+    assert_eq!(s.delivered(), [(7, 2), (11, 3)]);
+    assert!(s.flows.drained());
+    for id in [7, 11] {
+        assert_eq!(
+            s.flows.cancel(&mut s.space, id, None),
+            Err(Close::Application(CONTROL_STOPPED))
+        );
+    }
+}
+
+#[test]
+fn side_stream_writes_cannot_spend_the_request_output_reservation() {
+    let mut s = Session::new(256);
+    s.tick(0);
+    s.delivered();
+    s.begin(0, WAIT_FOR_CONTROL);
+    s.tick(1);
+    assert_eq!(s.flows.open[&7].tx.offset, 0);
+    assert_eq!(s.flows.buffered, 239);
+}
+
+#[test]
+fn blocked_reader_defers_its_receive_window_until_woken() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, WAIT_FOR_CONTROL);
+    s.flows
+        .receive(0, 1, &vec![b'!'; WINDOW as usize / 2], false)
+        .unwrap();
+    s.tick(0);
+    assert_eq!(s.flows.open[&0].limit, WINDOW);
+    s.transfer(0).waiting = false;
+    s.transfer(0).wake.as_ref().unwrap().wake_by_ref();
+    s.tick(1);
+    assert!(s.flows.open[&0].limit > WINDOW);
+}
+
+#[test]
+fn feedback_batches_without_delaying_dependent_instructions() {
+    let mut s = Session::new(1 << 20);
+    for id in [0, 4, 8] {
+        s.begin(id, FEEDBACK);
+        s.flows.receive(id, 1, &[], true).unwrap();
+    }
+    s.begin(12, WAIT_FOR_CONTROL);
+    s.tick(0);
+    assert_eq!(
+        s.delivered(),
+        [(3, 1), (0, 1), (4, 1), (8, 1), (7, 7), (12, 232), (11, 3)]
+    );
+}
+
+#[test]
+fn stop_at_fin_keeps_the_response_alive_on_a_late_reset() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, FEEDBACK);
+    s.flows.receive(0, 1, &[], true).unwrap();
+    s.tick(0);
+    s.flows.cancel(&mut s.space, 0, Some(1)).unwrap();
+    assert!(s.flows.open[&0].stopped);
+    assert!(s.delivered().contains(&(0, 1)));
 }

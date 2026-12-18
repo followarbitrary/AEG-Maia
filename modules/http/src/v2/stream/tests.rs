@@ -30,7 +30,6 @@ fn with_stream(
         fields: AccessFields::ALL,
         logs: &mut vec![],
         waker: Waker::noop(),
-        reset_encoder: &mut false,
     };
     let fields = [
         (":method", "GET"),
@@ -67,7 +66,7 @@ impl Handler for Buffered {
 fn only_configured_inline_responses_share_the_body_budget() {
     let dynamic = Buffered(vec![1; CHUNK].into());
     with_stream(&dynamic, true, 2 * CHUNK, |stream, turn, conn| {
-        stream.advance(turn, &mut vec![], &mut 0);
+        stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
         assert_eq!(turn.logs[0].status, 200);
         assert_eq!(conn.buffer_limit(), 0);
     });
@@ -79,7 +78,7 @@ fn only_configured_inline_responses_share_the_body_budget() {
     .unwrap();
     for (handler, status) in [(&dynamic as &dyn Handler, 503), (inline.as_ref(), 200)] {
         with_stream(handler, true, CHUNK, |stream, turn, _| {
-            stream.advance(turn, &mut vec![], &mut 0);
+            stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
             assert_eq!(turn.logs[0].status, status);
         });
     }
@@ -97,7 +96,7 @@ fn upload_budget_failure_preserves_only_previously_queued_bytes() {
             assert!(conn.buffer_limit() <= before - 1024);
             stream.data(&[2; CHUNK], false, turn).unwrap();
             assert_eq!(stream.queued(), 1024);
-            stream.advance(turn, &mut vec![], &mut 0);
+            stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
             assert_eq!(turn.logs[0].status, 503);
         },
     );
@@ -133,7 +132,7 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
         stream.window = CHUNK as i64;
         assert!(stream.wants_window());
         assert!(matches!(
-            stream.advance(turn, &mut output, &mut 1),
+            stream.advance(turn, &mut output, &mut 1, &mut Default::default()),
             Outcome::Pending
         ));
         assert!(!stream.wants_window());
@@ -147,7 +146,7 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
         );
         turn.now += Duration::from_secs(3);
         assert!(matches!(
-            stream.advance(turn, &mut output, &mut 0),
+            stream.advance(turn, &mut output, &mut 0, &mut Default::default()),
             Outcome::Pending
         ));
         assert_eq!(
@@ -161,7 +160,12 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
         assert!(stream.wants_window());
         assert!(output.is_empty());
         assert!(matches!(
-            stream.advance(turn, &mut output, &mut (CHUNK as i64)),
+            stream.advance(
+                turn,
+                &mut output,
+                &mut (CHUNK as i64),
+                &mut Default::default()
+            ),
             Outcome::Finished
         ));
         assert_eq!(frame::parse(&output).unwrap().unwrap().payload, &[7; CHUNK]);
@@ -172,11 +176,16 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
 fn changing_window_sizes_cannot_grow_the_send_buffer_past_one_block() {
     let app = Buffered(vec![0; 3 * CHUNK].into());
     with_stream(&app, true, 4 * CHUNK, |stream, turn, _| {
-        stream.advance(turn, &mut vec![], &mut 0);
+        stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
         for grant in [5000, CHUNK] {
             let mut wire = vec![];
             stream.window = grant as i64;
-            stream.advance(turn, &mut wire, &mut (CHUNK as i64));
+            stream.advance(
+                turn,
+                &mut wire,
+                &mut (CHUNK as i64),
+                &mut Default::default(),
+            );
             assert_eq!(frame::parse(&wire).unwrap().unwrap().payload.len(), grant);
             let Phase::Response(body) = &stream.phase else {
                 unreachable!()
@@ -213,7 +222,7 @@ fn late_timer_does_not_blame_the_source_when_the_write_deadline_expired_first() 
         let mut wire = vec![];
         stream.window = 1;
         assert!(matches!(
-            stream.advance(turn, &mut wire, &mut 1),
+            stream.advance(turn, &mut wire, &mut 1, &mut Default::default()),
             Outcome::Progress
         ));
         let Phase::Response(body) = &mut stream.phase else {
@@ -229,7 +238,7 @@ fn late_timer_does_not_blame_the_source_when_the_write_deadline_expired_first() 
             .wait_for_source(absolute - Duration::from_secs(1));
         turn.now = absolute + Duration::from_millis(turn.config.idle_timeout_ms);
         assert!(matches!(
-            stream.advance(turn, &mut wire, &mut 1),
+            stream.advance(turn, &mut wire, &mut 1, &mut Default::default()),
             Outcome::Reset(frame::CANCEL)
         ));
         assert!(!timed_out.load(Ordering::Acquire));
@@ -290,13 +299,13 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
                 let mut wire = vec![];
                 stream.window = 1;
                 assert!(matches!(
-                    stream.advance(turn, &mut wire, &mut 1),
+                    stream.advance(turn, &mut wire, &mut 1, &mut Default::default()),
                     Outcome::Progress
                 ));
                 assert!(stream.is_exchange());
                 if reading_body {
                     assert!(matches!(
-                        stream.advance(turn, &mut wire, &mut 1),
+                        stream.advance(turn, &mut wire, &mut 1, &mut Default::default()),
                         Outcome::Progress
                     ));
                     if lookahead {
@@ -310,7 +319,7 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
                     }
                 }
                 assert!(matches!(
-                    stream.advance(turn, &mut wire, &mut 1),
+                    stream.advance(turn, &mut wire, &mut 1, &mut Default::default()),
                     Outcome::Pending
                 ));
                 stream.window = 1;
@@ -330,7 +339,7 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
                     turn.now + Duration::from_secs(15)
                 );
                 turn.now = stream.timeout_deadline(turn.config);
-                let result = stream.advance(turn, &mut wire, &mut 1);
+                let result = stream.advance(turn, &mut wire, &mut 1, &mut Default::default());
                 if reading_body {
                     assert!(matches!(result, Outcome::Reset(frame::CANCEL)));
                 } else {
@@ -353,7 +362,7 @@ fn fixed_length_replies_charge_only_their_maximum_read_size() {
     }
     for length in [Some(0), Some(1), Some(8191), Some(8192), Some(8193), None] {
         with_stream(&Body(length), true, CHUNK, |stream, turn, conn| {
-            stream.advance(turn, &mut vec![], &mut 0);
+            stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
             assert_eq!(turn.logs[0].status, 200);
             let reserve = length.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize;
             assert_eq!(conn.buffer_limit(), CHUNK - reserve, "{length:?}");

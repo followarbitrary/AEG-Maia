@@ -1,5 +1,6 @@
 //! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
+use super::Refusals;
 use super::table::{self, Owner, Table};
 use crate::HttpConfig;
 use aeg_maia::memory::{RegionSpec, SharedMemory};
@@ -7,7 +8,7 @@ use std::collections::BTreeMap;
 use std::hash::RandomState;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const NAME: &str = "http::admission";
 
@@ -42,6 +43,16 @@ pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, St
     })
 }
 
+// Shared by all mandatory reservations in one worker turn, not per socket.
+// A preempted lock holder must not stall an entire batch of connections.
+const RETRY_BUDGET: Duration = Duration::from_millis(2);
+
+#[derive(PartialEq)]
+enum AccessError {
+    Busy,
+    Failed,
+}
+
 enum Storage {
     Mapping(Arc<SharedMemory>),
     // Test the same accounting without requiring a Linux process backend.
@@ -70,6 +81,9 @@ pub(super) struct Shared {
     reaped: Arc<BTreeMap<usize, u64>>,
     refunds: BTreeMap<usize, Refund>,
     failed: bool,
+    retry_left: Duration,
+    refusals: Refusals,
+    last_report: Option<Instant>,
 }
 
 impl Shared {
@@ -98,7 +112,7 @@ impl Shared {
         );
         // Warm the free lists before activation. A busy region here simply
         // means another worker is initializing it or using it on a respawn.
-        shared.access(|_| ());
+        let _ = shared.access(|_| ());
         if shared.failed {
             return Err("HTTP admission region unavailable".into());
         }
@@ -128,6 +142,9 @@ impl Shared {
             reaped: Arc::default(),
             refunds: BTreeMap::new(),
             failed: false,
+            retry_left: RETRY_BUDGET,
+            refusals: Refusals::default(),
+            last_report: None,
         }
     }
 
@@ -156,33 +173,62 @@ impl Shared {
         unverified: bool,
     ) -> Option<usize> {
         let mut owner = self.owner;
-        let result = self.access(|table| {
-            if unverified {
-                table.acquire_handshake(&mut owner, ip, limit, max_connections)
-            } else {
-                table.acquire(&mut owner, ip, limit, max_connections)
-            }
-        })?;
+        let result = self
+            .reserve(|table| {
+                if unverified {
+                    table.acquire_handshake(&mut owner, ip, limit, max_connections)
+                } else {
+                    table.acquire(&mut owner, ip, limit, max_connections)
+                }
+            })
+            .ok()?;
         self.owner = owner;
         result
     }
 
     pub(super) fn stream(&mut self, parent: usize) -> Option<usize> {
         let limit = self.stream_limit;
-        self.access(|table| table.stream(parent, limit))?
+        self.reserve(|table| table.stream(parent, limit)).ok()?
     }
 
-    // A short bounded retry absorbs overlapping counter updates. If the
-    // owner is descheduled, new reservations fail closed. Releases stay
-    // charged and are applied before any new operation on this worker.
-    fn access<T>(&mut self, update: impl FnOnce(&mut Table<'_>) -> T) -> Option<T> {
+    // Only an unexecuted operation can be busy. In particular Ok(false)
+    // or Ok(None) is a real refusal, and a failed repair is terminal even
+    // if the update already ran. Never replay the operation in either case.
+    fn reserve<T>(
+        &mut self,
+        mut update: impl FnMut(&mut Table<'_>) -> T,
+    ) -> Result<T, AccessError> {
+        let mut result = self.access(&mut update);
+        if matches!(result, Err(AccessError::Busy)) && !self.retry_left.is_zero() {
+            let start = Instant::now();
+            loop {
+                std::thread::yield_now();
+                result = self.access(&mut update);
+                if !matches!(result, Err(AccessError::Busy)) || start.elapsed() >= self.retry_left {
+                    break;
+                }
+            }
+            self.retry_left = self.retry_left.saturating_sub(start.elapsed());
+        }
+        if matches!(result, Err(AccessError::Busy)) {
+            self.refusals.busy = self.refusals.busy.saturating_add(1);
+        }
+        result
+    }
+
+    // Hints and refunds use the short path only. Deferred refunds remain
+    // charged and are applied before the next reservation on this worker.
+    fn access<T>(&mut self, update: impl FnOnce(&mut Table<'_>) -> T) -> Result<T, AccessError> {
+        if self.failed {
+            return Err(AccessError::Failed);
+        }
         #[cfg(not(test))]
         let Storage::Mapping(memory) = &self.storage;
         #[cfg(test)]
         let memory = match &mut self.storage {
             Storage::Mapping(memory) => memory,
             Storage::Fixture(bytes) => {
-                return Some(update(&mut Table::open(
+                return Ok(update(&mut Table::open(
                     bytes,
                     self.capacity,
                     &self.hash,
@@ -204,7 +250,7 @@ impl Shared {
                 }
                 Err(_) => {
                     self.failed = true;
-                    return None;
+                    return Err(AccessError::Failed);
                 }
             };
             let died = guard.owner_died();
@@ -230,15 +276,15 @@ impl Shared {
             });
             if died && guard.make_consistent().is_err() {
                 self.failed = true;
-                return None;
+                return Err(AccessError::Failed);
             }
-            return result;
+            return result.ok_or(AccessError::Busy);
         }
-        None
+        Err(AccessError::Busy)
     }
 
     pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
-        self.access(|table| table.admit_head(id, ip, limit))
+        self.reserve(|table| table.admit_head(id, ip, limit))
             .unwrap_or(false)
     }
 
@@ -251,13 +297,13 @@ impl Shared {
     }
 
     pub(super) fn validated(&mut self, id: usize) {
-        if self.access(|table| table.validated(id)).is_none() {
+        if self.access(|table| table.validated(id)).is_err() {
             self.refunds.entry(id).or_default().validated = true;
         }
     }
 
     pub(super) fn release(&mut self, id: usize, close: bool) {
-        if self.access(|table| table.release(id, close)).is_none() {
+        if self.access(|table| table.release(id, close)).is_err() {
             let refund = self.refunds.entry(id).or_default();
             refund.close |= close;
             refund.finish = true;
@@ -266,34 +312,56 @@ impl Shared {
 
     pub(super) fn retain(&mut self, id: usize, old: usize, bytes: usize) -> bool {
         let budget = self.budget;
+        if bytes > old {
+            let result = self.reserve(|table| table.retain(id, budget, bytes));
+            if result == Ok(false) {
+                self.refusals.buffer = self.refusals.buffer.saturating_add(1);
+            }
+            return result.unwrap_or(false);
+        }
         match self.access(|table| table.retain(id, budget, bytes)) {
-            Some(result) => result,
-            None if bytes < old => {
+            Ok(result) => result,
+            Err(AccessError::Busy) => {
                 self.refunds.entry(id).or_default().shrink = Some(bytes);
                 true
             }
-            None => false,
+            Err(AccessError::Failed) => false,
         }
     }
 
     pub(super) fn warning(&mut self, now: Instant, count: u64) -> Option<Option<u64>> {
         let ms = self.clock.1 + now.saturating_duration_since(self.clock.0).as_millis() as u64;
-        self.access(|table| table.warning(ms, count))
+        self.access(|table| table.warning(ms, count)).ok()
     }
 
-    pub(super) fn flush(&mut self, reaped: Arc<BTreeMap<usize, u64>>) -> Result<(), String> {
+    pub(super) fn flush(
+        &mut self,
+        reaped: Arc<BTreeMap<usize, u64>>,
+    ) -> Result<Option<Refusals>, String> {
+        self.retry_left = RETRY_BUDGET;
         if !Arc::ptr_eq(&self.reaped, &reaped)
-            && (reaped.is_empty() || self.access(|table| table.reap(&reaped)) == Some(true))
+            && (reaped.is_empty() || self.access(|table| table.reap(&reaped)) == Ok(true))
         {
             self.reaped = reaped;
         }
         if !self.refunds.is_empty() {
-            self.access(|_| ());
+            let _ = self.access(|_| ());
         }
         if self.failed {
             return Err("HTTP admission region unavailable".into());
         }
-        Ok(())
+        // Report per worker without needing the very lock that was busy.
+        if self.refusals.busy != 0 || self.refusals.buffer != 0 {
+            let now = Instant::now();
+            if self
+                .last_report
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
+            {
+                self.last_report = Some(now);
+                return Ok(Some(std::mem::take(&mut self.refusals)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -345,20 +413,30 @@ mod tests {
     use std::time::Duration;
 
     fn workers(version: &str) -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
+        workers_with_limits(version, 1024, 4)
+    }
+
+    fn workers_with_limits(
+        version: &str,
+        budget: usize,
+        max_connections: usize,
+    ) -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
         let config = HttpConfig {
             version: version.into(),
             max_concurrent_streams: 2,
             listen: vec!["127.0.0.1:8080".into()],
-            max_connections: 4,
+            max_connections,
             max_connections_per_ip: 1,
-            max_buffer_bytes: 1024,
+            max_buffer_bytes: budget,
             trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
             ..Default::default()
         };
-        let slots = if version == "v2" { 6 } else { 4 };
+        let slots = max_connections + if version == "v2" { 2 } else { 0 };
         let mut spec = region(&config, slots * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
-        let memory = Arc::new(SharedMemory::create_with_regions(4096, &[spec]).unwrap());
+        let memory = Arc::new(
+            SharedMemory::create_with_regions(4096 + slots * BYTES_PER_SLOT, &[spec]).unwrap(),
+        );
         let hash = RandomState::new();
         let worker = |slot| {
             Admission::shared(
@@ -373,6 +451,81 @@ mod tests {
         };
         let (first, second) = (worker(10), worker(11));
         (memory, config, first, second)
+    }
+
+    #[test]
+    fn lock_busy_and_real_buffer_refusals_are_reported_separately() {
+        let (memory, config, first, _) = workers("v1");
+        let peer = "192.0.2.1:1".parse().unwrap();
+        let mut lease = first.acquire(peer, &config).unwrap();
+        assert!(!lease.retain(1025));
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(first.acquire(peer, &config).is_none());
+        assert!(!lease.retain(100));
+        drop(guard);
+        let counts = first.flush(Arc::default()).unwrap().unwrap();
+        assert_eq!((counts.busy, counts.buffer), (2, 1));
+        assert!(first.flush(Arc::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn small_http1_proxy_exchanges_reuse_only_charged_credit_until_release() {
+        let budget = 256 * 1024;
+        let (memory, config, first, second) = workers_with_limits("v1", budget, 4);
+        let mut a = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut b = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(a.retain(286));
+        assert!(a.retain(40));
+        assert_eq!(b.buffer_limit(), budget - 286);
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(a.retain(286));
+        assert!(!a.retain(287));
+        assert!(first.usage.lock().unwrap().retry_left.is_zero());
+        assert!(a.retain(0));
+        drop(guard);
+        first.flush(Arc::default()).unwrap();
+        assert_eq!(first.usage.lock().unwrap().retry_left, RETRY_BUDGET);
+        assert!(b.retain(budget));
+        assert!(!a.retain(1));
+        drop(b);
+        assert!(a.retain(4096));
+        assert!(a.retain(40));
+        let other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert_eq!(other.buffer_limit(), budget - 40);
+    }
+
+    #[test]
+    fn transient_contention_does_not_deny_a_new_connection_or_first_growth() {
+        // A full refund batch deterministically makes the first access busy
+        // without depending on a thread wakeup beating a wall-clock timeout.
+        let (memory, config, first, second) = workers_with_limits("v1", 1024, 130);
+        let queue_refunds = || {
+            let peer = "10.0.0.1:1".parse().unwrap();
+            let leases: Vec<_> = (0..129)
+                .map(|_| first.acquire(peer, &config).unwrap())
+                .collect();
+            let _guard = memory.try_region(NAME).unwrap().unwrap();
+            drop(leases);
+        };
+        let addr = "192.0.2.1:1".parse().unwrap();
+        queue_refunds();
+        let mut lease = first.acquire(addr, &config).expect("busy before accept");
+        assert!(second.acquire(addr, &config).is_none());
+        first.flush(Arc::default()).unwrap();
+        queue_refunds();
+        assert!(lease.retain(768));
+        let mut other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(!other.retain(257));
+        assert!(other.retain(256));
+        assert_eq!(second.usage.lock().unwrap().retry_left, RETRY_BUDGET);
     }
 
     #[test]

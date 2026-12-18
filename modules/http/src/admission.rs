@@ -12,6 +12,17 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+// A pending HTTP/1 proxy exchange typically retains a few hundred bytes.
+// Reuse only an existing charge. Even at max_connections, the slack is
+// bounded to 1/64 of the configured budget. Small budgets stay byte-exact.
+const SMALL_HTTP1_CHARGE: usize = 512;
+
+#[derive(Default)]
+pub(crate) struct Refusals {
+    pub(crate) busy: u64,
+    pub(crate) buffer: u64,
+}
+
 pub(crate) struct Admission {
     usage: Arc<Mutex<Shared>>,
     rejected: u64,
@@ -31,6 +42,7 @@ pub(crate) struct Lease {
     // Preserve the requested identity for logging even when admission fails.
     request_ip: Option<IpAddr>,
     charged: usize,
+    reuse_small_charge: bool,
 }
 
 impl Admission {
@@ -58,7 +70,10 @@ impl Admission {
         }
     }
 
-    pub(crate) fn flush(&self, reaped: Arc<BTreeMap<usize, u64>>) -> Result<(), String> {
+    pub(crate) fn flush(
+        &self,
+        reaped: Arc<BTreeMap<usize, u64>>,
+    ) -> Result<Option<Refusals>, String> {
         self.usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -87,6 +102,9 @@ impl Admission {
             admitted_head: false,
             request_ip: None,
             charged: 0,
+            reuse_small_charge: config.version == "v1"
+                && config.max_buffer_bytes / config.max_connections.max(1)
+                    >= SMALL_HTTP1_CHARGE * 64,
         })
     }
 
@@ -135,6 +153,7 @@ impl Lease {
             admitted_head: false,
             request_ip: None,
             charged: 0,
+            reuse_small_charge: false,
         })
     }
 
@@ -196,7 +215,14 @@ impl Lease {
     }
 
     pub(crate) fn retain(&mut self, bytes: usize) -> bool {
-        if self.charged == bytes {
+        // Never extend local credit past the shared record. A full release
+        // and a shrink from a large allocation must go back to the table.
+        if self.charged == bytes
+            || (self.reuse_small_charge
+                && bytes != 0
+                && bytes < self.charged
+                && self.charged <= SMALL_HTTP1_CHARGE)
+        {
             return true;
         }
         if !self.usage.lock().unwrap_or_else(|e| e.into_inner()).retain(

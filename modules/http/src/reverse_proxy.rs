@@ -702,7 +702,6 @@ impl Relay {
             None
         };
         if let Some(head) = head {
-            socket.set_interest(false, false);
             let mut selected = self.selected.take();
             if head.status >= 500 {
                 if let Some(attempt) = &mut selected {
@@ -714,10 +713,18 @@ impl Relay {
                 && !self.decoder.complete())
             .then(Arc::default);
             let body_hint = self.decoder.prepare_reader(hint.is_some());
+            // A fully buffered HTTP/1 body needs no more socket reads.
+            // Preserve the existing watch for the idle pool, but allow at
+            // most one wake if the peer sends data or FIN before handoff.
+            let keep_watch = self.poolable
+                && sent_all
+                && matches!(body_hint, Some(crate::Http1BodyHint::Complete));
+            socket.set_interest_once(keep_watch, false);
             if let Some(out) = hint {
                 *out = body_hint;
             }
             let body = UpstreamBody {
+                keep_watch,
                 selected,
                 _worker_slot: self.worker_slot.take(),
                 _group_slot: self.group_slot.take(),
@@ -799,6 +806,7 @@ impl Relay {
 }
 
 struct UpstreamBody {
+    keep_watch: bool,
     selected: Option<Selection>,
     _worker_slot: Option<Permit>,
     _group_slot: Option<Permit>,
@@ -824,10 +832,12 @@ impl Read for UpstreamBody {
             }
         }
         // One wake suffices even if client flow control delays the next read.
-        socket.set_interest_once(
-            matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
-            false,
-        );
+        if !self.keep_watch {
+            socket.set_interest_once(
+                matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
+                false,
+            );
+        }
         result
     }
 }
@@ -873,6 +883,62 @@ mod tests {
         .unwrap()
         .unwrap()
         .request
+    }
+
+    #[test]
+    fn buffered_http1_body_keeps_one_read_wake_until_pool_handoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let mut relay = handler.start(&test_request(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut hint = None;
+        let mut poll = |relay: &mut Relay| {
+            relay
+                .poll_http1(&worker, Waker::noop(), true, &mut hint)
+                .unwrap()
+        };
+        while !matches!(poll(&mut relay), ExchangePoll::Wait(None)) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let (mut peer, _) = listener.accept().unwrap();
+        // TCP may split a write between headers and body. Model both
+        // already buffered, then use the real socket for the next wake.
+        relay
+            .decoder
+            .buffer_for_test(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        let mut response = loop {
+            if let ExchangePoll::Ready { response, .. } = poll(&mut relay) {
+                break response;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        assert!(matches!(hint, Some(crate::Http1BodyHint::Complete)));
+        let mut body = [0; 2];
+        response.reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"ok");
+
+        // Unsolicited bytes can wake the current owner once. They must
+        // never become the next pooled request's response.
+        peer.write_all(b"x").unwrap();
+        let dispatch = || worker.connector.dispatch_network_events().unwrap();
+        while dispatch() == 0 {
+            assert!(Instant::now() < deadline, "lost the upstream read watch");
+            std::thread::yield_now();
+        }
+        assert_eq!(dispatch(), 0);
+        drop(response);
+        let mut next = handler.start(&test_request(), false).unwrap();
+        next.poll_http1(&worker, Waker::noop(), true, &mut None)
+            .unwrap();
+        assert!(!next.dial.reused);
     }
 
     #[test]

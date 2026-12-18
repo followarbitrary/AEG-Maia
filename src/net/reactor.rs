@@ -75,6 +75,10 @@ impl ConnectionReactor {
     pub(super) fn no_registrations(&self) -> bool {
         self.entries.is_empty()
     }
+    #[cfg(test)]
+    pub(super) fn has_pending_changes(&self) -> bool {
+        !self.changes.lock().unwrap().is_empty()
+    }
     pub(super) fn register(&mut self, connection: &Connection) -> io::Result<()> {
         let mut state = connection.lock();
         if let Some(changes) = state

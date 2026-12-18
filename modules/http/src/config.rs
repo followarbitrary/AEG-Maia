@@ -121,7 +121,7 @@ impl Default for HttpConfig {
             routes: Vec::new(),
             upstreams: BTreeMap::new(),
             proxy_max_in_flight: 1024,
-            proxy_pool_max_idle: 32,
+            proxy_pool_max_idle: 128,
             proxy_pool_idle_timeout_ms: 30_000,
             proxy_response_timeout_ms: None,
             max_connections: 1024,
@@ -880,7 +880,14 @@ mod tests {
 
     #[test]
     fn upstream_pool_is_bounded_independently_of_client_keep_alive() {
-        assert!(parse("proxy_pool_max_idle = 0").is_ok());
+        assert_eq!(parse("").unwrap().proxy_pool_max_idle, 128);
+        for limit in [0, 32, 96, 128, 1024] {
+            let config = parse(&format!(
+                "keep_alive = false\nproxy_pool_max_idle = {limit}"
+            ))
+            .unwrap();
+            assert_eq!(config.proxy_pool_max_idle, limit);
+        }
         assert!(parse("proxy_pool_max_idle = 1024\nproxy_pool_idle_timeout_ms = 1").is_ok());
         assert!(parse("proxy_pool_max_idle = 1025").is_err());
         assert!(parse("proxy_pool_idle_timeout_ms = 0").is_err());

@@ -72,6 +72,11 @@ impl Decoder {
         self.wire.capacity()
     }
 
+    #[cfg(test)]
+    pub(super) fn buffer_for_test(&mut self, bytes: &[u8]) {
+        self.wire.extend_from_slice(bytes);
+    }
+
     pub(super) fn has_partial_head(&self) -> bool {
         matches!(self.phase, Phase::Head) && self.start < self.wire.len()
     }

@@ -1,0 +1,134 @@
+# HTTP 回环压测
+
+只对容器本地的 Maia 实例发请求。`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。实测数据见[HTTP 高并发压测](../../docs/http-concurrency.md)。
+
+## 准备
+
+在 Linux 仓库根目录装配 Release 程序，并用 Go 1.22 构建独立的压测客户端。两个服务端程序必须能在目标容器中运行。使用交叉编译时将对应架构的程序复制到同一目录即可。
+
+```sh
+set -eu
+out="$PWD/target/http-load"
+mkdir -p "$out"
+for plan in default https; do
+    cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build \
+        --plan "builds/$plan.toml" --output-dir "target/assembled/$plan" --release
+    cp "target/assembled/$plan/target/release/aeg-maia" "$out/load-$plan"
+done
+(cd tools/http-load && CGO_ENABLED=0 go build -mod=readonly -o "$out/client" .)
+cp tools/http-load/*.py "$out/"
+```
+
+## 纯回环运行
+
+已有 `docker.io/library/python:3.12-slim` 镜像且内含 OpenSSL 时，完成上面的程序装配即可直接运行。纯回环只用 Go 客户端，无需 curl、iproute2、`NET_ADMIN` 或额外的内核队列模块。
+
+```sh
+podman run --rm --pull=never --network=none \
+    -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
+    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/run.py . && exec python3 -u run.py --no-shaping "$@"' \
+    load --modes h1 --workers 2 --pool 128 --concurrency 128 --rate 72000 --duration 5000 --rounds 3
+```
+
+`--no-shaping` 要求容器内只有 `lo`，附加 RTT 和丢包率均默认为零。显式传入非零 `--rtt`、`--loss` 或启用 `--curl-requests` 会报错。每轮记录 `shaping=false`，保留 `TcpActiveOpens` 等网络统计、CPU 和内存数据，省略队列报文与丢弃计数。带队列的矩阵使用 `shaping=true`，即使附加延迟和丢包均为零，也应分组比较。
+
+### 隔离 worker、客户端和上游
+
+Go 压测默认不绑核。指定 `--isolate-cpus` 后，脚本在建连和预热完成后为每个 worker 单独分配一个 CPU、客户端两个 CPU、上游默认两个 CPU，检查各线程的实际亲和性后开始计时。可以再加 `--origin-cpus 1` 让上游使用一个 CPU。容器可用逻辑 CPU 数至少为 worker 数加 4，缩减上游后为 worker 数加 3。生成的 `cpu_affinity` 字段记录 Linux CPU 编号，worker 按 PID 递增排列。
+
+```sh
+podman run --rm --pull=never --network=none \
+    -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
+    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/run.py . && exec python3 -u run.py "$@"' \
+    load --no-shaping --isolate-cpus --modes h1 --workers 4 --pool 128 \
+    --concurrency 512 --rate 130000 --duration 5700 --rounds 3
+```
+
+在 4 vCPU 上复查单 worker、32 并发满载，可用以下命令。4 worker 时无法在这台 VM 内分开所有角色。
+
+```sh
+podman run --rm --pull=never --network=none \
+    -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
+    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/run.py . && exec python3 -u run.py "$@"' \
+    load --no-shaping --isolate-cpus --origin-cpus 1 --modes h1 --workers 1 \
+    --pool 128 --concurrency 32 --duration 4250 --rounds 4
+```
+
+在相同 VM 和流量参数下去掉 `--isolate-cpus` 和 `--origin-cpus 1` 做对照。分配亲和性无法保证宿主独占物理核心。建连前绑核可能改变连接在各 worker 的分布，需分开报告。见[原 4 vCPU 复测](../../docs/http-proxy-four-cpu.md)和[反代 CPU 隔离复测](../../docs/http-proxy-isolation.md)。
+
+## 网络损伤矩阵
+
+需要支持 `sch_netem`、`prio` 和 `u32` 的 Linux 内核。容器内需要 Python 3、OpenSSL、支持 HTTP/3 的 curl 和 iproute2。可用已有镜像或按下例准备。
+
+```sh
+mkdir -p "$out/image"
+podman build -t localhost/maia-http-load -f - "$out/image" <<'EOF'
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 openssl curl iproute2 \
+    && curl -V | grep -w HTTP3 && rm -rf /var/lib/apt/lists/*
+EOF
+```
+
+下面的函数每次启动一个仅有回环接口的临时容器。脚本会替换容器内 `lo` 的根队列，不能在宿主网络运行。使用只读挂载，临时证书、配置和 PID 文件留在容器内。每项测量输出一行 JSON，诊断信息写入标准错误。
+
+```sh
+maia_http_load() {
+    podman run --rm --network=none --cap-add=NET_ADMIN \
+        -v "$PWD/target/http-load:/suite:ro" localhost/maia-http-load \
+        sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/*.py . && exec python3 -u run.py "$@"' load "$@"
+}
+mkdir -p "$out/logs"
+maia_http_load > "$out/logs/matrix.jsonl" 2> "$out/logs/matrix.err"
+maia_http_load --modes off on --concurrency 1 --rtt 0 --loss 0 --rounds 10 --curl-requests 1000 > "$out/logs/curl1.jsonl" 2> "$out/logs/curl1.err"
+maia_http_load --modes off on --concurrency 16 --rtt 0 --loss 0 --rounds 4 --curl-requests 500 --curl-warmup 50 > "$out/logs/curl16.jsonl" 2> "$out/logs/curl16.err"
+maia_http_load --modes off on --concurrency 16 --rtt 10 --loss 0 1 --rounds 2 --curl-requests 80 --curl-warmup 10 > "$out/logs/curlwan.jsonl" 2> "$out/logs/curlwan.err"
+maia_http_load --concurrency 1024 --rtt 0 --loss 0 --rounds 2 > "$out/logs/dense.jsonl" 2> "$out/logs/dense.err"
+maia_http_load --concurrency 1024 --rtt 50 --loss 1 --rounds 2 > "$out/logs/densewan.jsonl" 2> "$out/logs/densewan.err"
+maia_http_load --modes off on --concurrency 128 --streams 1 --rtt 0 10 --loss 0 --rounds 2 > "$out/logs/many.jsonl" 2> "$out/logs/many.err"
+maia_http_load --modes off on --concurrency 128 --streams 64 --rtt 0 10 --loss 0 --rounds 2 > "$out/logs/mux.jsonl" 2> "$out/logs/mux.err"
+maia_http_load --modes off on --concurrency 32 512 --rtt 0 --loss 0 --rounds 1 --default-rate > "$out/logs/defaults.jsonl" 2> "$out/logs/defaults.err"
+maia_http_load --concurrency 512 --rtt 0 --loss 0 --duration 15000 --rounds 1 > "$out/logs/long.jsonl" 2> "$out/logs/long.err"
+maia_http_load --concurrency 512 --rtt 10 50 --loss 1 --duration 10000 --rounds 1 > "$out/logs/wanlong.jsonl" 2> "$out/logs/wanlong.err"
+maia_http_load --modes off on --concurrency 128 --rtt 50 --loss 0.1 1 --duration 4000 --rounds 4 > "$out/logs/tail.jsonl" 2> "$out/logs/tail.err"
+maia_http_load --modes off on --default-rate --concurrency 512 --rtt 50 --loss 0 --duration 4000 --rounds 4 > "$out/logs/verifywan.jsonl" 2> "$out/logs/verifywan.err"
+maia_http_load --modes off on --default-rate --concurrency 128 --streams 1 --rtt 0 --loss 0 --duration 4000 --rounds 4 > "$out/logs/verifymany.jsonl" 2> "$out/logs/verifymany.err"
+maia_http_load --modes off on --default-rate --concurrency 128 --streams 64 --rtt 10 --loss 0 --duration 4000 --rounds 4 > "$out/logs/verifymux.jsonl" 2> "$out/logs/verifymux.err"
+maia_http_load --modes off on --default-rate --concurrency 224 --rtt 0 --loss 0 --rounds 3 > "$out/logs/limit7.jsonl" 2> "$out/logs/limit7.err"
+maia_http_load --modes off on --default-rate --concurrency 512 --rtt 0 10 --loss 0 1 --rounds 2 --body-bytes 900 > "$out/logs/body900.jsonl" 2> "$out/logs/body900.err"
+maia_http_load --modes off on --default-rate --concurrency 512 --rtt 0 10 --loss 0 1 --rounds 2 --body-bytes 1024 > "$out/logs/body1024.jsonl" 2> "$out/logs/body1024.err"
+maia_http_load --modes off on --default-rate --concurrency 224 --rtt 0 --loss 0 --duration 22000 --rounds 2 > "$out/logs/limitlong.jsonl" 2> "$out/logs/limitlong.err"
+maia_http_load --modes on --concurrency 224 --rtt 0 --loss 0 --duration 22000 --rounds 1 > "$out/logs/lifted.jsonl" 2> "$out/logs/lifted.err"
+```
+
+文件名去掉扩展名即结果 CSV 的 `test` 列。上述命令逐个执行，单独复测某组时只需保留对应行。
+
+## 固定速率与积压
+
+例如固定双 worker、每个 worker 最多 128 条空闲上游连接，按每秒 72,000 次请求运行 5 秒。切换 `--pool 32`、`96` 和 `128` 可对照新建上游连接与尾延迟。
+
+```sh
+maia_http_load --modes h1 --concurrency 128 --workers 2 --pool 128 --rate 72000 \
+    --duration 5000 --rtt 0 --loss 0 --rounds 3
+```
+
+- `--rate 0` 默认闭环。正值按所有并发循环合计，首个请求计划在窗口起点，窗口右端点排除。`scheduled` 为计划总数。各循环串行执行分配给自己的请求，滞后时继续补发，预热仍按闭环运行。
+- `p99_us` 从实际发起算起，`planned_p99_us` 从计划到达算起，`lag_p99_us` 为发起延迟。三者均只统计成功请求并包含收尾。分位数不能直接相加。
+- 定速测试有成功请求时，`planned_tail_count` 统计计划至完成耗时达到或超过该轮计划 P99 的请求，包含并列样本。测量结束后对这批请求计算下列均值，单位为微秒。三项相加为这批请求的平均耗时，可能明显高于 P99。
+  - `planned_tail_blocked_mean_us` 从计划时刻起，等待同一并发循环上一请求完成的时间。首个请求或上一请求已完成时为零。HTTP/2 和 HTTP/3 的不同循环即使共用连接也独立计算。
+  - `planned_tail_ready_mean_us` 从已到计划时刻且上一请求已完成，到实际发起的时间，包含客户端调度和唤醒开销。
+  - `planned_tail_request_mean_us` 从实际发起至响应校验完成的时间，包含客户端、网络、代理和上游耗时。
+- 窗口结束时，`backlog_at_deadline = scheduled - within - errors_within`，含在途和未发起的 `unstarted_at_deadline`。收尾后 `unsent = scheduled - ok - errors`，表示循环出错后未再发起的计划数。`drain_ms` 为实际超出窗口的毫秒数，`drain_ok` 和 `drain_errors` 统计此期间完成的成功和失败请求。
+- `error_counts` 按 HTTP 状态（如 `http_503`）、`eof`、`reset`、`timeout`、`invalid_response`、`other` 统计计时和收尾阶段的错误。建连与预热失败的分类见标准错误。`TcpActiveOpens` 是隔离环境预热后至收尾的 TCP 主动打开数，可在下游不重拨时估计反代新建上游连接数。
+
+## 测量口径
+
+- 默认按 32、128、512 个在途请求，附加 RTT 0、10、50 ms，双向各自随机丢包 0%、0.1%、1% 做全组合，每组两轮，第二轮反转三项测试的顺序。每个方向的 `netem` 只匹配客户端和服务端之间的端口 9843。上游端口 9844 不经过损伤队列。
+- Go 客户端使用固定数量的并发循环，每次读完响应再发下一个请求。HTTP/1 每个循环独占一条 TCP 连接。HTTP/2 和 HTTP/3 按 `--streams` 分配给已建立的连接，默认每条最多 32 路，HTTP/2 上限为 64 路，HTTP/3 上限为 100 路。禁用客户端 UDP GSO。客户端和上游各用最多两个 Go 调度处理器。`--workers` 默认 1，范围 1–256。`--pool` 仅用于 `h1`，压测默认 1024，范围 0–1024。
+- 每路至少预热 400 ms，全部完成后同时开始。每项计时默认 2,000 ms，`within` 是窗口内完成且校验成功的请求数，`rps` 按此计数。窗口结束后等待在途请求，`ok`、延迟、CPU 和报文差值包括收尾，`elapsed_s` 记录实际时长。延迟单位为微秒，使用最近秩。单次请求限时 4 秒，出错的循环停止，不自动重连。
+- `cpu_ns` 取所有 worker 主线程调度时间差之和，`client_cpu_ms` 为压测进程用户态与内核态时间之和，`rss_kib` 是收尾时所有 worker 的 RSS 之和。队列统计中的 `up` 指去往服务端，`down` 指去往客户端。`packets` 和 `drops` 分别为通过及丢弃数。计数边界可能包含前一阶段的迟到 ACK。另采集容器网络命名空间内的 TCP 重传与 UDP 错误。
+- `--default-rate` 保留 HTTP/2 和 HTTP/3 默认每连接每秒 16,384 条新流的上限。省略该参数时，压测配置将其提高到 1,000,000。输出中的 `max_streams_per_sec` 记录对应值。连接数、同 IP 限额和反代池大小仅为压测调整。不要将这些实验参数直接用于线上。
+- `--body-bytes` 用于 Go 客户端的所有协议，指定非 2 字节大小时改用等长的重复字符 `x`，读到 EOF 后校验全部内容。
+- `--curl-requests` 改用多个独立的 curl 进程，每个进程在一条连接上串行发送指定次数的 GET，默认另预热 100 次。统计 `time_total`，要求首次建连并复用，`wall_s` 包含建连和预热。
+- 核对每条记录的 `failure`、`errors`、`warmup_errors` 和 `curl_failures`。建连或预热失败的用例没有有效吞吐，不能当作 0 请求/秒或与成功样本一起取平均。随机丢包每轮独立，短时最大值不能作为延迟保证。
+
+若 curl 提前退出，缺少输出记录的计划请求计入 `missing` 和 `warmup_missing`。只有已输出的失败样本才计入 `errors` 和 `warmup_errors`。样本缺失或进程失败的轮次不能用于容量评估。

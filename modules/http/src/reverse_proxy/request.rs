@@ -3,7 +3,8 @@
 
 use crate::byteclass::{Class, all};
 use crate::types::{
-    Authority, Header, MAX_HEADERS, Request, Version, is_token, parse_authority, valid_header_value,
+    Authority, AuthorityRef, Header, MAX_HEADERS, Request, Version, is_token, parse_authority_ref,
+    valid_header_value,
 };
 use std::io::Write;
 
@@ -97,7 +98,7 @@ pub(super) struct EncodedHead {
 pub(super) struct PreparedHead<'a> {
     request: &'a Request,
     bytes: usize,
-    host: Option<(&'a str, Authority)>,
+    host: Option<(&'a str, AuthorityRef<'a>)>,
     length: Option<usize>,
     chunked: bool,
     omit: [bool; MAX_HEADERS],
@@ -143,7 +144,10 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
             if host.is_some() {
                 return Err(400);
             }
-            host = Some((value.as_str(), parse_authority(value).map_err(|_| 400u16)?));
+            host = Some((
+                value.as_str(),
+                parse_authority_ref(value).map_err(|_| 400u16)?,
+            ));
         } else if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(400);
@@ -270,7 +274,7 @@ mod tests {
         prepare(request, false)?
             .encode(
                 address,
-                &[super::parse_authority("public.test:80").unwrap()],
+                &[crate::types::parse_authority("public.test:80").unwrap()],
             )
             .map(|head| String::from_utf8(head.bytes).unwrap())
     }

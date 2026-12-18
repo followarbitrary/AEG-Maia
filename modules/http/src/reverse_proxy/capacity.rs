@@ -20,8 +20,12 @@ impl Limit {
         })
     }
 
+    pub(super) fn used(&self) -> usize {
+        self.used.load(Relaxed)
+    }
+
     pub(super) fn full(&self) -> bool {
-        self.used.load(Relaxed) >= self.max
+        self.used() >= self.max
     }
 
     pub(super) fn acquire(self: &Arc<Self>) -> Option<Permit> {

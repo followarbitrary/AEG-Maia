@@ -8,7 +8,7 @@ use crate::types::{
 };
 
 const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
-pub(super) const MAX_COALESCED_BODY: u64 = 1024;
+pub(super) const MAX_COALESCED_BODY: u64 = 2048;
 
 /// Encode a final response. Caller headers cannot override transport framing.
 /// HEAD preserves the representation's byte length without emitting its body.
@@ -319,7 +319,9 @@ mod tests {
         for (status, head, complete, length, extra) in [
             (200, false, true, Some(2), 2),
             (200, false, true, Some(1024), 1024),
-            (200, false, true, Some(1025), 0),
+            (200, false, true, Some(2048), 2048),
+            (200, false, true, Some(2049), 0),
+            (200, false, false, Some(2048), 0),
             (200, false, false, Some(2), 0),
             (200, false, true, None, 0),
             (200, true, true, Some(2), 0),

@@ -283,14 +283,22 @@ impl RequestParser {
             {
                 self.head_passes += 1;
             }
-            let Some(end) = self.scan_head(input, limits)? else {
+            let previous = self.head_scanned;
+            let decoded = self.decode_head(input, limits);
+            if !self.request_line_done && !matches!(decoded, Ok(Some(_))) {
+                // Even an incomplete or rejected head may require a HEAD or
+                // HTTP/1.0 error response. Keep the original framing error.
+                let bound = input.len().min(limits.max_header_bytes.saturating_add(1));
+                self.remember_request_line(&input[..bound], previous);
+            }
+            let Some(mut head) = decoded? else {
                 return Ok(None);
             };
-            #[cfg(test)]
-            {
-                self.head_decodes += 1;
-            }
-            let mut head = parse_head(&input[..end], self.request_line_start, limits)?;
+            self.context = Some(RequestContext {
+                version: head.parsed.request.version,
+                head: head.parsed.request.method == "HEAD",
+            });
+            let end = head.head_length;
             self.receiver.mode = on_head(&mut head, &input[..end])?;
             self.head = Some(head);
         }
@@ -330,14 +338,34 @@ impl RequestParser {
         Ok(Some(head.parsed))
     }
 
+    fn remember_request_line(&mut self, prefix: &[u8], previous: usize) {
+        let start = previous.saturating_sub(1).max(self.request_line_start);
+        #[cfg(test)]
+        {
+            self.head_scan_bytes += prefix.len() - start;
+        }
+        if let Some(end) = memmem::find(&prefix[start..], b"\r\n") {
+            self.request_line_done = true;
+            // Cache error-response metadata only. Request-line errors must
+            // still wait for the full head's framing and UTF-8 validation.
+            self.context = std::str::from_utf8(&prefix[self.request_line_start..start + end])
+                .ok()
+                .and_then(|line| parse_request_line(line).ok())
+                .map(|(method, _, version)| RequestContext {
+                    version,
+                    head: method == "HEAD",
+                });
+        }
+    }
+
     /// Search only appended bytes, retaining delimiter overlap across reads.
     /// memchr uses runtime-selected SIMD where supported, with a portable fallback;
     /// no target-cpu flags, unaligned loads or unsafe code are needed here.
-    fn scan_head(
+    fn decode_head(
         &mut self,
         input: &[u8],
         limits: ParseLimits,
-    ) -> Result<Option<usize>, ParseError> {
+    ) -> Result<Option<ParsedHead>, ParseError> {
         let prefix = &input[..input.len().min(limits.max_header_bytes.saturating_add(1))];
         // The private driver appends input with fixed limits until reset().
         debug_assert!(self.head_scanned <= prefix.len());
@@ -350,26 +378,6 @@ impl RequestParser {
                 {
                     self.head_scan_bytes += 2;
                 }
-            }
-            let start = self
-                .head_scanned
-                .saturating_sub(1)
-                .max(self.request_line_start);
-            #[cfg(test)]
-            {
-                self.head_scan_bytes += prefix.len() - start;
-            }
-            if let Some(end) = memmem::find(&prefix[start..], b"\r\n") {
-                self.request_line_done = true;
-                // Cache error-response metadata only. Request-line errors must
-                // still wait for the full head's framing and UTF-8 validation.
-                self.context = std::str::from_utf8(&prefix[self.request_line_start..start + end])
-                    .ok()
-                    .and_then(|line| parse_request_line(line).ok())
-                    .map(|(method, _, version)| RequestContext {
-                        version,
-                        head: method == "HEAD",
-                    });
             }
         }
         let start = self
@@ -398,7 +406,14 @@ impl RequestParser {
         if head_end.is_none() && input.len() > limits.max_header_bytes {
             return Err(error(431, "Request headers too large"));
         }
-        Ok(head_end)
+        let Some(end) = head_end else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        {
+            self.head_decodes += 1;
+        }
+        parse_head(&input[..end], self.request_line_start, limits).map(Some)
     }
 }
 

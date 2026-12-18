@@ -165,9 +165,11 @@ listen = ["127.0.0.1:8080"]
 # For HTTP/3, replace the two active lines above with the next two settings,
 # enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
 # version = "v3"
-# Measure tail latency with your client before enabling response coalescing.
-# http3_coalesce_small_responses = false
 # listen = ["127.0.0.1:8443"]
+# Optional for multiplexed, small synchronous responses. Default is false.
+# Compare tail latency and stream creation per connection before rollout.
+# Leave max_streams_per_sec in force even when coalescing is enabled.
+# http3_coalesce_small_responses = true
 #
 # All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
 # on the chosen port for remote clients. Each address has one receiving worker.
@@ -238,9 +240,10 @@ max_connections_per_ip = 64
 # In-flight proxy requests per worker, including reused sockets (1..65536).
 # Groups and backend entries below can set tighter limits.
 proxy_max_in_flight = 1024
-# Idle limit across all upstreams is 0..1024 (default 32). Oldest idle sockets
+# Idle limit across all upstreams is 0..1024 (default 128). Oldest idle sockets
 # are evicted first. Use 0 to close each upstream socket after its response.
-proxy_pool_max_idle = 32
+# Check worker count and the upstream FD budget. Set 32 for the previous limit.
+proxy_pool_max_idle = 128
 # Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).
 # Client keep-alive settings are independent of the upstream pool.
 proxy_pool_idle_timeout_ms = 30000
@@ -249,6 +252,8 @@ proxy_pool_idle_timeout_ms = 30000
 # Range 1..86400000 ms. Omit to inherit idle_timeout_ms (default 15000).
 # proxy_response_timeout_ms = 60000
 # Total retained HTTP input, parser and output buffers across all workers in bytes.
+# With at least 32 KiB per configured connection, HTTP/1 can reuse an existing
+# charge up to 512 bytes until the retained buffers are empty or released.
 # Excludes TLS library state, socket buffers and temporary allocations.
 # v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).
 # Input, header fragments, queued DATA and extra output use actual capacity.

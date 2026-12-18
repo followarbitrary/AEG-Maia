@@ -136,13 +136,33 @@ impl Connection {
                 logs: Vec::new(),
             };
         }
+        let was_waiting = self.state.waiting;
         let mut result = self
             .state
             .tick(&mut self.stream, config, handler, draining, next_id, now);
         if result.alive {
             let write = !self.state.output.is_empty();
-            self.stream
-                .set_interest(!write && !self.state.waiting, write && !self.state.waiting);
+            if self.state.waiting
+                && !was_waiting
+                && !write
+                && self.state.tls.is_none()
+                && !self.state.close_after_write
+                && self.state.input.is_empty()
+                && !self.state.yielded
+                && self.state.wake_at.is_none()
+                && self.state.waiting_for_proxy_head()
+                // Under pool pressure, retaining downstream watches can
+                // bunch up socket returns and increase evictions.
+                && self.state.exchanges.as_ref().is_some_and(|ctx| ctx.upstreams.can_cache_all_sockets())
+            {
+                // Keep the existing read watch while the upstream handles a
+                // complete request. Pipelined data or EOF can wake us once,
+                // but cannot rearm or consume input while still waiting.
+                self.stream.set_interest_once(true, false);
+            } else {
+                self.stream
+                    .set_interest(!write && !self.state.waiting, write && !self.state.waiting);
+            }
         }
         if self.state.tls.is_some() && !result.alive && self.state.output.is_empty() {
             // Retain the connection until the reactor flushes the close alert.
@@ -193,7 +213,7 @@ struct State {
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
     pending: Option<Box<Pending>>,
-    // While waiting on a handler, disarm downstream read/write readiness.
+    // Waiting pauses downstream I/O until the exchange can make progress.
     waiting: bool,
     wake_at: Option<Instant>,
     upload_paused_at: Option<Instant>,
@@ -296,6 +316,12 @@ impl State {
         absolute.into_iter().chain(rate).min()
     }
 
+    fn waiting_for_proxy_head(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|p| p.exchange.uses_proxy_timeouts())
+    }
+
     fn io_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         if let Some(start) = self.write_started {
             return self.write_progress.deadline(
@@ -305,11 +331,7 @@ impl State {
                 Some(self.last_activity),
             );
         }
-        let idle = if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.exchange.uses_proxy_timeouts())
-        {
+        let idle = if self.waiting_for_proxy_head() {
             config.effective_proxy_response_timeout_ms()
         } else if !self.closed
             && self.output.is_empty()
@@ -482,6 +504,7 @@ impl State {
         let mut io_left = IO_BUDGET;
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
+        let mut wrote_complete_body = false;
         let mut scratch = [0; READ_CHUNK];
 
         loop {
@@ -576,11 +599,26 @@ impl State {
                     self.write_started = None;
                     self.write_progress = WriteProgress::default();
                     self.transport_sent = 0;
+                    // After a coalesced response, let the level-triggered
+                    // read watch pick up the next request or FIN. Buffered
+                    // pipeline bytes, TLS and budget yields still need drive().
+                    if wrote_complete_body
+                        && self.waker.is_some()
+                        && self.tls.is_none()
+                        && self.input.is_empty()
+                        && !self.draining
+                        && !self.eof
+                        && handled < REQUEST_BUDGET
+                        && io_left > 0
+                        && attempts_left > 0
+                    {
+                        return true;
+                    }
                     continue;
                 }
                 // Hand off the bytes before returning a completed upstream to
                 // its pool. A stalled client must never hold that socket.
-                let _completed = self.response_body.take_if(|b| b.remaining == Some(0));
+                let completed = self.response_body.take_if(|b| b.remaining == Some(0));
                 if io_left == 0 || attempts_left == 0 {
                     self.yielded = true;
                     return true;
@@ -591,6 +629,8 @@ impl State {
                     Ok(0) => return false,
                     Ok(count) => {
                         self.written += count;
+                        wrote_complete_body =
+                            completed.is_some() && self.written == self.output.len();
                         io_left -= count;
                         if self.tls.is_none() {
                             self.transport_sent = self.transport_sent.saturating_add(count as u64);

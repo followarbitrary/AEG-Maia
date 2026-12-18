@@ -466,10 +466,11 @@ impl Module for HttpModule {
 
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut warning = None;
+        let refusals;
         let logs = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
-            state.admission.flush(ctx.peers.reaped())?;
+            refusals = state.admission.flush(ctx.peers.reaped())?;
             if let Some(shared) = &state.exchanges.shared {
                 shared.flush()?;
             }
@@ -490,6 +491,15 @@ impl Module for HttpModule {
             }
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
+        if let Some(counts) = refusals {
+            let _ = ctx.logger.warn(
+                self.name(),
+                format_args!(
+                    "HTTP reservations refused: admission_busy={} buffer_limit={}",
+                    counts.busy, counts.buffer
+                ),
+            );
+        }
         if let Some(count) = warning {
             let _ = ctx.logger.warn(
                 self.name(),

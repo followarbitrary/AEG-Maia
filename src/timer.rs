@@ -321,8 +321,14 @@ impl TimingWheel {
     }
 
     fn reset(&mut self, sequence: u64, deadline: u64) -> bool {
-        if !self.entries.contains_key(&sequence) {
+        let Some(entry) = self.entries.get(&sequence) else {
             return false;
+        };
+        // Many activity refreshes round up to the same millisecond. Neither
+        // index needs to move a future timer with an unchanged key. Leave due
+        // and READY timers on the normal path to preserve dispatch semantics.
+        if entry.deadline == deadline && deadline > self.observed {
+            return true;
         }
         self.unlink(sequence);
         self.entries.get_mut(&sequence).unwrap().deadline = deadline;

@@ -2,10 +2,8 @@
 
 use std::io::Write;
 
-use crate::types::{
-    Header, MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES as MAX_HEADER_BYTES,
-    Response, Version, current_http_date, forbidden_response_header, is_token, valid_header_value,
-};
+use crate::response::{Head, add_header_size, allows_body, buffered_length};
+use crate::types::{Header, MAX_HEADERS, Response, Version, valid_header_value};
 
 const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
 pub(super) const MAX_COALESCED_BODY: u64 = 2048;
@@ -60,15 +58,9 @@ pub(super) fn encode(
     close: bool,
     request_id: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    if !(200..=599).contains(&status) {
-        return Err("response status must be a final status between 200 and 599".into());
-    }
     let (length, chunked, buffered, reserve) = match body {
         Body::Buffered { bytes, chunked } => {
-            if bytes.len() > MAX_RESPONSE_BODY_BYTES {
-                return Err("response body exceeds 64 KiB".into());
-            }
-            (Some(bytes.len() as u64), chunked, Some(bytes), 0)
+            (Some(buffered_length(bytes)?), chunked, Some(bytes), 0)
         }
         Body::Stream { length, complete } => {
             // Leave room for a single read into the end of the wire buffer.
@@ -79,12 +71,6 @@ pub(super) fn encode(
             (length, length.is_none(), None, reserve)
         }
     };
-    if status == 205 && length.is_some_and(|len| len != 0) {
-        return Err("205 responses must have an empty body".into());
-    }
-    if headers.len() > MAX_HEADERS {
-        return Err("too many response headers".into());
-    }
     let protocol = match version {
         Version::Http10 => "HTTP/1.0",
         Version::Http11 => "HTTP/1.1",
@@ -93,38 +79,26 @@ pub(super) fn encode(
     };
     let reason = reason(status);
     // The validated status has exactly three digits. Include the final empty line.
-    let mut header_bytes = protocol.len() + " 000 \r\n\r\n".len() + reason.len();
-    let mut content_type = false;
-    let mut date = false;
-    for Header { name, value } in headers {
-        header_bytes = add_header_size(header_bytes, name, value)?;
-        if !is_token(name) || !valid_header_value(value) {
-            return Err("invalid response header".into());
-        }
-        if forbidden_response_header(name) {
-            return Err("response framing headers are managed by HTTP/1".into());
-        }
-        content_type |= name.eq_ignore_ascii_case("content-type");
-        date |= name.eq_ignore_ascii_case("date");
-    }
-    if request_id.is_some_and(|id| id.len() > MAX_HEADER_BYTES || !valid_header_value(id)) {
-        return Err("invalid response header".into());
-    }
-    let date = (!date).then(current_http_date);
-    let no_body = matches!(status, 204 | 205 | 304);
+    let fields = Head::new(
+        status,
+        length,
+        headers,
+        request_id,
+        protocol.len() + " 000 \r\n\r\n".len() + reason.len(),
+        |_, value| valid_header_value(value),
+    )?;
+    let mut header_bytes = fields.bytes;
+    let no_body = !allows_body(status);
     let chunked = chunked && version == Version::Http11 && !no_body;
     let close = close || (version == Version::Http10 && length.is_none() && !head && !no_body);
-    let length = match status {
-        204 | 304 => None,
-        205 => Some(0),
-        _ if chunked => None,
-        _ => length,
-    }
-    .map(|len| len.to_string());
+    let length = fields
+        .length
+        .filter(|_| !chunked)
+        .map(|len| len.to_string());
     let generated = [
         request_id.map(|id| ("X-Request-Id", id)),
-        date.as_deref().map(|value| ("Date", value)),
-        (!content_type).then_some(("Content-Type", "text/plain; charset=utf-8")),
+        fields.date.as_deref().map(|value| ("Date", value)),
+        fields.content_type.map(|value| ("Content-Type", value)),
         chunked.then_some(("Transfer-Encoding", "chunked")),
         length.as_deref().map(|value| ("Content-Length", value)),
         if close {
@@ -179,17 +153,6 @@ pub(super) fn encode(
     }
     debug_assert_eq!(output.len(), header_bytes + body_bytes);
     Ok(output)
-}
-
-fn add_header_size(bytes: usize, name: &str, value: &str) -> Result<usize, String> {
-    let bytes = bytes
-        .saturating_add(name.len())
-        .saturating_add(value.len())
-        .saturating_add(4);
-    if bytes > MAX_HEADER_BYTES {
-        return Err("response headers exceed limits".into());
-    }
-    Ok(bytes)
 }
 
 fn append_header(output: &mut Vec<u8>, name: &str, value: &str) {
@@ -266,7 +229,9 @@ fn reason(status: u16) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::http_date;
+    use crate::types::{
+        MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES as MAX_HEADER_BYTES, http_date,
+    };
 
     fn response(status: u16, body: &[u8]) -> Response {
         Response {

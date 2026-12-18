@@ -3,17 +3,13 @@
 
 use super::{CHUNK, Fields, Turn, frame, hpack, message};
 use crate::admission::Lease;
-use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
-use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
-use crate::{
-    AccessLog, BodyMode, ExchangePoll, HttpConfig, HttpContext, Reply, StreamResponse, request_id,
-};
+use crate::exchange::{Pause, Progress, Source};
+use crate::response::{StreamReply, error_status, invalid_response};
+use crate::scheduler::BodyRead;
+use crate::{BodyMode, HttpConfig, HttpContext, StreamResponse, request_id};
 use std::collections::VecDeque;
-use std::io::{Cursor, Read};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::io::Read;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -52,16 +48,8 @@ struct Incoming {
     started: Instant,
     last_progress: Instant,
     rate_start: Instant,
-    paused: Option<Instant>,
+    paused: Option<Pause>,
     wake_at: Option<Instant>,
-}
-
-#[derive(Default)]
-struct Source {
-    asynchronous: bool,
-    progress: WriteProgress,
-    buffered: usize,
-    timeout: Option<Arc<AtomicBool>>,
 }
 
 struct Outgoing {
@@ -187,9 +175,7 @@ impl Stream {
         if input.expected.is_some_and(|n| len > n || (end && len != n)) {
             return Err(frame::PROTOCOL_ERROR);
         }
-        if len > turn.config.max_body_bytes
-            || (matches!(input.mode, BodyMode::Buffer) && len > MAX_BUFFERED_BODY_BYTES)
-        {
+        if len > turn.config.max_body_bytes.min(input.mode.body_limit()) {
             input.error = Some(413);
         } else if !bytes.is_empty() {
             let queued = input.data.len();
@@ -338,57 +324,43 @@ impl Incoming {
         // The upload can grow the body but cannot mutate the request head.
         self.head_bytes = ctx.head_bytes();
         validation?;
-        if !self.complete
-            && turn.now >= self.started + Duration::from_millis(turn.config.body_timeout_ms)
-        {
+        if !self.complete && turn.now >= turn.config.body_deadline(self.started) {
             return Err(408);
         }
         self.charge(lease)?;
         if !self.complete {
-            self.mode = self.context.as_mut().unwrap().begin_body(turn.handler)?;
-            if matches!(self.mode, BodyMode::Buffer)
-                && self.expected.is_some_and(|n| n > MAX_BUFFERED_BODY_BYTES)
-            {
-                return Err(413);
-            }
+            self.mode = self
+                .context
+                .as_mut()
+                .unwrap()
+                .begin_body(turn.handler, self.expected)?;
             self.charge(lease)?;
         }
         Ok(())
     }
 
     fn charge(&self, lease: &mut Lease) -> Result<(), u16> {
-        let bytes = self
-            .head_bytes
-            .saturating_add(self.context.as_ref().map_or(0, |r| r.body.capacity()))
-            .saturating_add(self.data.capacity())
-            .saturating_add(match &self.mode {
-                BodyMode::Exchange(e) => e.buffered_bytes(),
-                _ => 0,
-            });
+        let bytes = crate::upload::retained_bytes(
+            self.head_bytes,
+            self.context.as_ref().ok(),
+            self.mode.exchange_bytes(),
+        )
+        .saturating_add(self.data.capacity());
         lease.retain(bytes).then_some(()).ok_or(503)
     }
 
     fn deadline(&self, config: &HttpConfig) -> Instant {
-        if self.complete && matches!(&self.mode, BodyMode::Exchange(e) if e.uses_proxy_timeouts()) {
-            return self.last_progress
-                + Duration::from_millis(config.effective_proxy_response_timeout_ms());
-        }
-        let mut end = self.last_progress + Duration::from_millis(config.idle_timeout_ms);
-        if !self.complete {
-            end = end.min(self.started + Duration::from_millis(config.body_timeout_ms));
-        }
-        end
+        self.mode
+            .request_deadline(config, self.started, self.last_progress, self.complete)
     }
 
     fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         if self.complete || self.paused.is_some() {
             return None;
         }
-        rate_deadline(
+        config.read_rate_deadline(
             self.rate_start,
             (self.received + self.data.len() + self.partial) as u64,
-            config.min_read_bytes_per_sec,
-            config.min_read_grace_ms,
         )
     }
 
@@ -409,49 +381,40 @@ impl Incoming {
                 .rate_deadline(turn.config)
                 .is_some_and(|at| at <= turn.rate_now)
         {
-            if self.complete
-                || (self.paused.is_some()
-                    && turn.now < self.started + Duration::from_millis(turn.config.body_timeout_ms))
-            {
-                if !turn.write_blocked {
-                    if let BodyMode::Exchange(exchange) = &mut self.mode {
-                        exchange.upstream_timeout();
-                    }
-                }
-                return Err(504);
-            }
-            return Err(408);
+            return Err(self.mode.request_timeout(
+                turn.config,
+                self.started,
+                turn.now,
+                self.complete,
+                self.paused,
+                turn.write_blocked,
+            ));
         }
         if let BodyMode::Exchange(exchange) = &mut self.mode {
-            let outcome = exchange.poll(turn.worker, turn.waker, self.complete)?;
-            match outcome {
-                ExchangePoll::Ready {
-                    response,
-                    buffered_bytes,
-                } => {
-                    let source = Source {
-                        asynchronous: true,
-                        progress: WriteProgress::for_exchange(exchange.as_ref()),
-                        buffered: buffered_bytes,
-                        timeout: exchange.take_body_timeout(),
-                    };
+            let poll = exchange.poll(turn.worker, turn.waker, self.complete)?;
+            match poll.advance(
+                exchange.as_mut(),
+                self.complete,
+                &mut self.paused,
+                turn.rate_now,
+            )? {
+                Progress::Ready(response, source) => {
                     return Ok(Poll::Ready(Some((response, source))));
                 }
-                ExchangePoll::Receive if self.complete => return Err(500),
-                ExchangePoll::Receive => {
-                    if let Some(start) = self.paused.take() {
-                        self.rate_start += turn.rate_now.saturating_duration_since(start);
+                Progress::Receive(paused) => {
+                    if let Some(duration) = paused {
+                        self.rate_start += duration;
                         self.last_progress = turn.now;
                     }
                     self.charge(lease)?;
                 }
-                ExchangePoll::Wait(_) | ExchangePoll::Yield => {
+                Progress::Wait(wake) => {
                     self.charge(lease)?;
-                    self.paused.get_or_insert(turn.rate_now);
-                    if let ExchangePoll::Wait(wake) = outcome {
-                        self.wake_at = wake;
-                        return Ok(Poll::Pending);
-                    }
+                    self.wake_at = wake;
+                    return Ok(Poll::Pending);
+                }
+                Progress::Yield => {
+                    self.charge(lease)?;
                     return Ok(Poll::Ready(None));
                 }
             }
@@ -476,66 +439,30 @@ impl Incoming {
             .as_mut()
             .unwrap()
             .finish(turn.handler, std::mem::take(&mut self.mode));
-        let mut source = Source::default();
-        let response = match reply {
-            Reply::Pending(exchange) => {
+        match StreamReply::try_from(reply)? {
+            StreamReply::Pending(exchange) => {
                 self.mode = BodyMode::Exchange(exchange);
                 self.charge(lease)?;
-                return Ok(Poll::Ready(None));
+                Ok(Poll::Ready(None))
             }
-            Reply::Buffered(r) => {
-                if r.body.len() > MAX_RESPONSE_BODY_BYTES {
-                    return Err(500);
-                }
-                // A custom handler can retain a second Arc temporarily. The
-                // full body stays live in the cursor until this stream ends.
-                source.buffered = r.body.len();
-                StreamResponse::new(
-                    r.status,
-                    r.headers,
-                    Some(r.body.len() as u64),
-                    Cursor::new(r.body),
-                )
-            }
-            Reply::Stream(response) => response,
-        };
-        Ok(Poll::Ready(Some((response, source))))
+            StreamReply::Ready(response, source) => Ok(Poll::Ready(Some((response, source)))),
+        }
     }
 
     fn consume(&mut self, config: &HttpConfig, lease: &mut Lease) -> Result<(), u16> {
         let (front, _) = self.data.as_slices();
         let chunk = &front[..CHUNK.min(front.len())];
-        match &mut self.mode {
-            BodyMode::Discard => {}
-            BodyMode::Stream(sink) => sink.chunk(chunk)?,
-            BodyMode::Exchange(exchange) => exchange.chunk(chunk)?,
-            BodyMode::Buffer => {
-                let request = &mut self.context.as_mut().unwrap().request;
-                let len = self.received + chunk.len();
-                if len > MAX_BUFFERED_BODY_BYTES {
-                    return Err(413);
-                }
-                let available = lease
-                    .buffer_limit()
-                    .saturating_sub(self.head_bytes)
-                    .saturating_sub(self.data.len() - chunk.len());
-                if len > available {
-                    return Err(503);
-                }
-                if len > request.body.capacity() {
-                    let target = (2 * request.body.capacity())
-                        .max(len)
-                        .min(available)
-                        .min(MAX_BUFFERED_BODY_BYTES)
-                        .min(config.max_body_bytes);
-                    request
-                        .body
-                        .try_reserve_exact(target - self.received)
-                        .map_err(|_| 503u16)?;
-                }
-                request.body.extend_from_slice(chunk);
-            }
-        }
+        let request = &mut self.context.as_mut().unwrap().request;
+        let limit = self
+            .mode
+            .body_limit()
+            .min(self.expected.unwrap_or(config.max_body_bytes));
+        self.mode.deliver(&mut request.body, chunk, limit, || {
+            lease
+                .buffer_limit()
+                .saturating_sub(self.head_bytes)
+                .saturating_sub(self.data.len() - chunk.len())
+        })?;
         self.received += chunk.len();
         self.data.drain(..chunk.len());
         if self.data.is_empty() {
@@ -568,7 +495,7 @@ impl Incoming {
                 head,
                 id,
             )
-            .map_err(|_| if source.asynchronous { 502u16 } else { 500u16 })?;
+            .map_err(|_| invalid_response(source.asynchronous))?;
             let charge = if body {
                 source.buffered.saturating_add(read_limit(response.length))
             } else {
@@ -581,29 +508,22 @@ impl Incoming {
             Ok((response.status, headers, body.then_some((response, source))))
         });
         let (status, headers, body) = result.unwrap_or_else(|status| {
-            let status = if (400..=599).contains(&status) {
-                status
-            } else {
-                500
-            };
+            let status = error_status(status);
             let (headers, _) = crate::fields::response(status, Vec::new(), Some(0), false, id)
                 .expect("validated internal error");
             (status, headers, None)
         });
-        if turn.config.access_log {
-            let log = match std::mem::replace(&mut self.context, Err([0; request_id::ID_BYTES])) {
-                Ok(ctx) => turn
-                    .fields
-                    .capture(ctx, status, turn.config.access_log_include_query),
-                Err(id) => AccessLog::rejected(
-                    Some(lease),
-                    turn.tls.clone(),
-                    String::from_utf8(id.into()).expect("hex request ID"),
-                    status,
-                ),
-            };
-            turn.logs.push(log);
-        }
+        turn.fields.record(
+            turn.logs,
+            turn.config,
+            status,
+            || {
+                std::mem::replace(&mut self.context, Err([0; request_id::ID_BYTES]))
+                    .map_err(|id| String::from_utf8(id.into()).expect("hex request ID"))
+            },
+            Some(lease),
+            turn.tls.as_ref(),
+        );
         (status, headers, body)
     }
 }

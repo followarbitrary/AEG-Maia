@@ -275,6 +275,37 @@ fn http_budget_accounts_for_decoded_chunks_and_returns_credit_after_the_exchange
 }
 
 #[test]
+fn chunked_upload_releases_unused_body_capacity_before_rejecting_it() {
+    let now = Instant::now();
+    let config = HttpConfig {
+        max_buffer_bytes: 4096,
+        ..HttpConfig::default()
+    };
+    let mut state = State::new(now);
+    let handler = TestHandler::new();
+    let mut io =
+        ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nc00\r\n");
+    // The second read doubles the body allocation to 4096. Leave room
+    // for subsequent one-byte fragments without repeated growth and trimming.
+    let mut retained = 0;
+    for count in [2048, 1022, 1, 1] {
+        io.input.extend(std::iter::repeat_n(b'x', count));
+        let waiting = tick(&mut state, &mut io, &config, &handler, false, now);
+        assert!(waiting.alive && waiting.logs.is_empty());
+        assert!(state.retained_bytes() <= config.max_buffer_bytes);
+        if count == 1 {
+            assert_eq!(state.request_storage(), retained);
+        }
+        retained = state.request_storage();
+    }
+    assert_eq!(state.parser.body_bytes(state.input.len()), 3072);
+    io.input.extend(b"\r\n0\r\n\r\n");
+    let done = tick(&mut state, &mut io, &config, &handler, false, now);
+    assert_eq!(done.logs[0].status, 200);
+    assert_eq!(handler.count(), 1);
+}
+
+#[test]
 fn fixed_body_growth_stops_at_content_length_and_releases_oversized_buffers() {
     let now = Instant::now();
     let mut state = State::new(now);

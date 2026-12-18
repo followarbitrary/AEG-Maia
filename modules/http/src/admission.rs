@@ -2,7 +2,7 @@
 mod shared;
 mod table;
 
-use crate::{AccessLog, Handler, Header, HttpConfig, HttpContext};
+use crate::{Handler, Header, HttpConfig, HttpContext};
 use aeg_maia::memory::SharedMemory;
 use aeg_maia::net::TlsHandshakeInfo;
 use shared::Shared;
@@ -74,28 +74,6 @@ impl HttpContext {
         }
         self.request.tls = tls;
         result
-    }
-}
-
-impl AccessLog {
-    /// Failed before a usable request was available. Keep only known facts.
-    pub(crate) fn rejected(
-        lease: Option<&Lease>,
-        tls: Option<Arc<TlsHandshakeInfo>>,
-        request_id: String,
-        status: u16,
-    ) -> Self {
-        Self {
-            peer_addr: lease.map(|lease| lease.peer_addr),
-            client_ip: lease.map(Lease::client_ip),
-            tls,
-            http_host: None,
-            request_id,
-            uri: None,
-            request_url: None,
-            method: None,
-            status,
-        }
     }
 }
 

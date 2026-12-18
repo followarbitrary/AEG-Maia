@@ -90,9 +90,11 @@ impl ParsedHead {
         &mut self.parsed.ctx
     }
 
-    /// Decide from framing alone, before touching any coalesced body.
-    pub(super) fn has_body(&self) -> bool {
-        self.chunks.is_some() || self.parsed.consumed > self.head_length
+    /// Before consuming any body bytes, only chunked framing has unknown length.
+    pub(super) fn body_length(&self) -> Option<usize> {
+        self.chunks
+            .is_none()
+            .then_some(self.parsed.consumed - self.head_length)
     }
 }
 
@@ -114,17 +116,11 @@ struct Receiver {
 }
 
 impl Receiver {
-    fn push(&mut self, body: &mut Vec<u8>, bytes: &[u8]) -> Result<(), ParseError> {
-        match &mut self.mode {
-            BodyMode::Buffer => body.extend_from_slice(bytes),
-            BodyMode::Discard => {}
-            BodyMode::Exchange(exchange) => exchange
-                .chunk(bytes)
-                .map_err(|status| error(status, "Upload rejected"))?,
-            BodyMode::Stream(sink) => sink
-                .chunk(bytes)
-                .map_err(|status| error(status, "Upload rejected"))?,
-        }
+    fn push(&mut self, body: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), ParseError> {
+        // HTTP/1 charges only after compacting the wire buffer.
+        self.mode
+            .deliver(body, bytes, limit, || limit)
+            .map_err(|status| error(status, "Upload rejected"))?;
         self.decoded += bytes.len();
         Ok(())
     }
@@ -204,13 +200,27 @@ impl RequestParser {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        let extra = match &self.receiver.mode {
-            BodyMode::Exchange(exchange) => exchange.buffered_bytes(),
-            _ => 0,
-        };
-        extra.saturating_add(self.head.as_ref().map_or(0, |head| {
-            head.header_capacity.unwrap_or(0) + head.parsed.ctx.body.capacity()
-        }))
+        crate::upload::retained_bytes(
+            self.head
+                .as_ref()
+                .and_then(|h| h.header_capacity)
+                .unwrap_or(0),
+            self.head.as_ref().map(|h| &h.parsed.ctx),
+            self.receiver.mode.exchange_bytes(),
+        )
+    }
+
+    pub(super) fn trim_body_capacity(&mut self, excess: usize) {
+        if let Some(head) = &mut self.head {
+            // Split spare space between decoded data and the next wire
+            // fragment. Trimming to len would reallocate on every byte.
+            let body = &mut head.parsed.ctx.request.body;
+            let spare = body
+                .capacity()
+                .saturating_sub(excess)
+                .saturating_sub(body.len());
+            body.shrink_to(body.len() + spare / 2);
+        }
     }
 
     /// The transport owns a mutable receive buffer. After incremental decoding,
@@ -339,6 +349,7 @@ impl RequestParser {
             self.receiver.push(
                 &mut head.parsed.ctx.request.body,
                 &input[head.head_length..end],
+                limits.max_body_bytes,
             )?;
         }
         if !complete {
@@ -722,7 +733,11 @@ impl ChunkDecoder {
                     if count == 0 {
                         return Ok(false);
                     }
-                    receiver.push(body, &input[self.cursor..self.cursor + count])?;
+                    receiver.push(
+                        body,
+                        &input[self.cursor..self.cursor + count],
+                        limits.max_body_bytes,
+                    )?;
                     self.cursor += count;
                     self.phase = if count == remaining {
                         ChunkPhase::DataCr
@@ -1374,6 +1389,35 @@ mod tests {
             assert_eq!(&input[result.consumed..], next);
             assert_eq!(parser.retained_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn fragmented_upload_growth_stops_at_the_configured_body_limit() {
+        let mut input = chunked_wire(b"6\r\n123456\r\n5\r\n789ab\r\n0\r\n\r\n");
+        let limits = ParseLimits {
+            max_body_bytes: 11,
+            ..LIMITS
+        };
+        let mut parser = RequestParser::default();
+        let parsed = parser
+            .parse_buffered(&mut input, limits, |_, _| Ok(BodyMode::Buffer))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.ctx.body, b"123456789ab");
+        assert!(parsed.ctx.body.capacity() <= limits.max_body_bytes);
+    }
+
+    #[test]
+    fn standalone_parser_uses_the_callers_limit_above_the_service_buffer_cap() {
+        let size = crate::types::MAX_BUFFERED_BODY_BYTES + 1;
+        let mut input = request_with(&format!("Content-Length: {size}\r\n"));
+        input.resize(input.len() + size, b'x');
+        let limits = ParseLimits {
+            max_body_bytes: size,
+            ..LIMITS
+        };
+        let parsed = parse_request(&input, limits).unwrap().unwrap();
+        assert_eq!(parsed.request.body.len(), size);
     }
 
     #[test]

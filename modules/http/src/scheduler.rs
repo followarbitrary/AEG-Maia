@@ -102,13 +102,8 @@ impl WriteProgress {
     }
 
     fn source_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        let timeout = if self.proxy {
-            config.effective_proxy_response_timeout_ms()
-        } else {
-            config.idle_timeout_ms
-        };
         self.waiting_since?
-            .checked_add(Duration::from_millis(timeout))
+            .checked_add(config.response_wait(self.proxy))
     }
 
     /// A delayed timer can observe both deadlines expired. Only attribute

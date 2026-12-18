@@ -20,6 +20,21 @@ pub(super) fn trailers(fields: Fields, request: &Request) -> Result<(), u16> {
     fields::trailers(fields, request, usize::MAX).map_err(failure)
 }
 
+#[derive(Debug)]
+pub(super) enum ResponseError {
+    Invalid,
+    PeerLimit,
+}
+
+impl ResponseError {
+    pub(super) fn status(self, asynchronous: bool) -> u16 {
+        match self {
+            Self::Invalid => crate::response::invalid_response(asynchronous),
+            Self::PeerLimit => 500,
+        }
+    }
+}
+
 /// Return a HEADERS frame and whether DATA should follow. QUIC FIN delimits
 /// an unknown-length representation, including a streamed response.
 pub(super) fn response(
@@ -30,9 +45,9 @@ pub(super) fn response(
     request_id: &str,
     max_field_section_size: u64,
     encode: impl FnOnce(&[(&[u8], &[u8])]) -> Vec<u8>,
-) -> Result<(Vec<u8>, bool), String> {
+) -> Result<(Vec<u8>, bool), ResponseError> {
     let (headers, send_body) = fields::response(status, headers, length, head_only, request_id)
-        .map_err(|_| "invalid HTTP/3 response headers")?;
+        .map_err(|_| ResponseError::Invalid)?;
     let status_text = status.to_string();
     let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len() + 1);
     fields.push((b":status", status_text.as_bytes()));
@@ -41,7 +56,7 @@ pub(super) fn response(
     }
     let size: usize = fields.iter().map(|(k, v)| 32 + k.len() + v.len()).sum();
     if size as u64 > max_field_section_size {
-        return Err("HTTP/3 response exceeds peer field section limit".into());
+        return Err(ResponseError::PeerLimit);
     }
     Ok((encode(&fields), send_body))
 }
@@ -241,7 +256,7 @@ mod tests {
         head_only: bool,
         request_id: &str,
         max_field_section_size: u64,
-    ) -> Result<(Vec<u8>, bool), String> {
+    ) -> Result<(Vec<u8>, bool), ResponseError> {
         super::response(
             status,
             headers,
@@ -360,6 +375,9 @@ mod tests {
             )
             .is_err()
         );
-        assert!(response(200, vec![], None, false, "id", 41).is_err());
+        // Even for an asynchronous response the peer's field limit is local
+        // to this HTTP/3 connection and must not be blamed on the upstream.
+        let limit = response(200, vec![], None, false, "id", 41).unwrap_err();
+        assert_eq!(limit.status(true), 500);
     }
 }

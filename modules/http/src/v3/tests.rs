@@ -940,7 +940,8 @@ fn proxy_response_timeout_covers_head_and_idle_body_gaps() {
 #[test]
 fn waiting_exchange_gets_timeout_notification_and_a_gateway_status() {
     let config = HttpConfig {
-        write_timeout_ms: 20,
+        idle_timeout_ms: 20,
+        write_timeout_ms: 10,
         ..Default::default()
     };
     let handler = Origin::default();
@@ -1011,9 +1012,8 @@ fn upload_backpressure_pauses_rate_checks_and_response_wait_starts_at_fin() {
 }
 
 #[test]
-fn upload_deadline_distinguishes_waiting_for_client_and_for_upstream() {
-    for (blocked, yielding, status) in [(false, false, 408), (true, false, 504), (false, true, 504)]
-    {
+fn absolute_upload_deadline_applies_during_backpressure_and_yield() {
+    for (blocked, yielding) in [(false, false), (true, false), (false, true)] {
         let config = HttpConfig {
             body_timeout_ms: 20,
             ..Default::default()
@@ -1029,7 +1029,7 @@ fn upload_deadline_distinguishes_waiting_for_client_and_for_upstream() {
         upload.tick(&mut session, 1).unwrap();
         upload.tick(&mut session, 19).unwrap();
         assert!(upload.tx.data.is_empty());
-        upload.reply(&mut session, 20, status);
+        upload.reply(&mut session, 20, 408);
         // The absolute upload budget also includes time spent receiving the
         // request. Neither backpressure nor a cooperative yield proves failure.
         assert!(!origin.timed_out.load(Ordering::Acquire));
@@ -1288,3 +1288,27 @@ fn minimum_header_size_must_accommodate_a_basic_https_request() {
 }
 
 mod compression;
+
+crate::parity::tests!();
+
+fn run_parity(case: crate::parity::Case) {
+    use crate::parity::{Probe, check_fields};
+    let probe = Probe::new(case);
+    let mut session = Session::new(case.config(), probe.clone());
+    let wire = if case.has_length() {
+        head(b"/", &[(b"content-length", b"3")])
+    } else {
+        head(b"/", &[])
+    };
+    let mut channel = session.open(&wire, case.end_on_headers());
+    let log = probe.run(|ms, body| {
+        match body {
+            Some([]) => channel.append(&[], true),
+            Some(bytes) => channel.append(&frame::data(bytes), true),
+            None => {}
+        }
+        channel.tick(&mut session, ms).unwrap();
+        std::mem::take(&mut session.logs)
+    });
+    check_fields(&log, &response_fields(&mut channel.drain().as_slice()));
+}

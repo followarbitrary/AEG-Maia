@@ -138,12 +138,19 @@ impl HttpContext {
         self.upload_handler = None;
     }
 
-    pub(crate) fn begin_body(&mut self, handler: &dyn Handler) -> Result<BodyMode, u16> {
+    pub(crate) fn begin_body(
+        &mut self,
+        handler: &dyn Handler,
+        length: Option<usize>,
+    ) -> Result<BodyMode, u16> {
         let mode = self
             .upload_handler
             .as_deref()
             .unwrap_or(handler)
             .begin_body(self)?;
+        if length.is_some_and(|n| n > mode.body_limit()) {
+            return Err(413);
+        }
         // Sinks and exchanges own the rest of the upload.
         if matches!(mode, BodyMode::Stream(_) | BodyMode::Exchange(_)) {
             self.clear_upload();

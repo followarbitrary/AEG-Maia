@@ -7,7 +7,8 @@ use super::response::{Body, MAX_COALESCED_BODY, encode};
 use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
-use crate::scheduler::{TickResult, WriteProgress, rate_deadline};
+use crate::exchange::{Pause, Progress};
+use crate::scheduler::{TickResult, WriteProgress};
 use crate::types::{
     AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, HttpContext, Reply, Version,
 };
@@ -194,10 +195,11 @@ struct Pending {
 
 impl Pending {
     fn retained_bytes(&self) -> usize {
-        self.ctx
-            .head_bytes()
-            .saturating_add(self.ctx.body.capacity())
-            .saturating_add(self.exchange.buffered_bytes())
+        crate::upload::retained_bytes(
+            self.ctx.head_bytes(),
+            Some(&self.ctx),
+            self.exchange.buffered_bytes(),
+        )
     }
 }
 
@@ -217,7 +219,7 @@ struct State {
     // Waiting pauses downstream I/O until the exchange can make progress.
     waiting: bool,
     wake_at: Option<Instant>,
-    upload_paused_at: Option<Instant>,
+    paused: Option<Pause>,
     interim: bool,
     response_body: Option<OutgoingBody>,
     output: Vec<u8>,
@@ -253,7 +255,7 @@ impl State {
             pending: None,
             waiting: false,
             wake_at: None,
-            upload_paused_at: None,
+            paused: None,
             interim: false,
             response_body: None,
             output: Vec::new(),
@@ -290,26 +292,24 @@ impl State {
 
     fn read_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         let start = self.request_started?;
-        let (timeout_ms, phase, bytes) = match self.body_started {
+        let (absolute, phase, bytes) = match self.body_started {
             Some(body) => (
-                config.body_timeout_ms,
+                Some(config.body_deadline(start)),
                 body,
                 self.parser.body_bytes(self.input.len()),
             ),
-            None => (config.header_timeout_ms, start, self.input.len()),
+            None => (
+                start.checked_add(Duration::from_millis(config.header_timeout_ms)),
+                start,
+                self.input.len(),
+            ),
         };
-        let absolute = start.checked_add(Duration::from_millis(timeout_ms));
         // Keep the original absolute upload deadline. Time during which the
         // handler stops client reads cannot count against the minimum rate.
-        if self.upload_paused_at.is_some() {
+        if self.paused.is_some() {
             return absolute;
         }
-        let rate = rate_deadline(
-            phase,
-            bytes as u64,
-            config.min_read_bytes_per_sec,
-            config.min_read_grace_ms,
-        );
+        let rate = config.read_rate_deadline(phase, bytes as u64);
         absolute.into_iter().chain(rate).min()
     }
 
@@ -328,19 +328,17 @@ impl State {
                 Some(self.last_activity),
             );
         }
-        let idle = if self.waiting_for_proxy_head() {
-            config.effective_proxy_response_timeout_ms()
-        } else if !self.closed
+        let idle = if !self.closed
             && self.output.is_empty()
             && self.pending.is_none()
             && self.requests_handled > 0
             && self.input.is_empty()
         {
-            config.effective_keep_alive_timeout_ms()
+            Duration::from_millis(config.effective_keep_alive_timeout_ms())
         } else {
-            config.idle_timeout_ms
+            config.response_wait(self.waiting_for_proxy_head())
         };
-        self.last_activity.checked_add(Duration::from_millis(idle))
+        self.last_activity.checked_add(idle)
     }
 
     fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
@@ -473,9 +471,7 @@ impl State {
                 return false;
             }
         } else if !was_waiting && self.io_deadline(config).is_some_and(|end| now >= end) {
-            if self.request_started.is_none()
-                || !self.queue_error(408, config.access_log, next_id, logs)
-            {
+            if self.request_started.is_none() || !self.queue_error(408, config, next_id, logs) {
                 return false;
             }
             // Give a pending 408 a fresh, bounded write window even when idle
@@ -654,7 +650,8 @@ impl State {
             } else {
                 self.parser
                     .parse_buffered(&mut self.input, limits, |head, raw| {
-                        let has_body = head.has_body();
+                        let length = head.body_length();
+                        let has_body = length != Some(0);
                         let ctx = head.context_mut();
                         let Some(id) = next_id(crate::request_id::header_data(raw)) else {
                             entropy_failed = true;
@@ -680,10 +677,10 @@ impl State {
                         }
                         // The deadline applies even if the final header fragment
                         // contains the entire body.
-                        if self.request_started.is_some_and(|start| {
-                            self.last_read.saturating_duration_since(start)
-                                >= Duration::from_millis(config.body_timeout_ms)
-                        }) {
+                        if self
+                            .request_started
+                            .is_some_and(|start| self.last_read >= config.body_deadline(start))
+                        {
                             return Err(ParseError {
                                 status: 408,
                                 message: "Request timeout",
@@ -691,10 +688,11 @@ impl State {
                         }
                         send_continue =
                             ctx.version == Version::Http11 && ctx.header("expect").is_some();
-                        ctx.begin_body(handler).map_err(|status| ParseError {
-                            status,
-                            message: "Upload rejected",
-                        })
+                        ctx.begin_body(handler, length)
+                            .map_err(|status| ParseError {
+                                status,
+                                message: "Upload rejected",
+                            })
                     })
             };
             if entropy_failed {
@@ -705,7 +703,7 @@ impl State {
                     // Guard the framing boundary even if a future parser has a
                     // regression; malformed clients must not trigger drain panics.
                     if parsed.consumed == 0 || parsed.consumed > self.input.len() {
-                        if !self.queue_error(500, config.access_log, next_id, logs) {
+                        if !self.queue_error(500, config, next_id, logs) {
                             return false;
                         }
                         continue;
@@ -737,7 +735,7 @@ impl State {
                 }
                 Err(error) => {
                     // Log the failure without fabricating validated request facts.
-                    if !self.queue_error(error.status, config.access_log, next_id, logs) {
+                    if !self.queue_error(error.status, config, next_id, logs) {
                         return false;
                     }
                 }
@@ -750,19 +748,22 @@ impl State {
                     if self.read_deadline(config).is_some_and(|end| now >= end)
                         || self.drain_deadline.is_some_and(|end| now >= end)
                     {
-                        if !self.queue_error(408, config.access_log, next_id, logs) {
+                        if !self.queue_error(408, config, next_id, logs) {
                             return false;
                         }
                         self.last_activity = now;
                         continue;
                     }
                     if self.retained_bytes() > buffer_limit {
-                        // The first read may contain both the head and streamed
-                        // body. Release consumed bytes before rejecting it.
+                        // Release consumed wire bytes and spare decoded body
+                        // capacity before rejecting an incomplete request.
                         self.input.shrink_to_fit();
+                        if let Some(excess) = self.retained_bytes().checked_sub(buffer_limit) {
+                            self.parser.trim_body_capacity(excess);
+                        }
                     }
                     if self.retained_bytes() > buffer_limit && self.pending.is_none() {
-                        if !self.queue_error(503, config.access_log, next_id, logs) {
+                        if !self.queue_error(503, config, next_id, logs) {
                             return false;
                         }
                         continue;
@@ -770,7 +771,7 @@ impl State {
                     if send_continue {
                         const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
                         if buffer_limit - self.retained_bytes() < CONTINUE.len() {
-                            if !self.queue_error(503, config.access_log, next_id, logs) {
+                            if !self.queue_error(503, config, next_id, logs) {
                                 return false;
                             }
                         } else {
@@ -798,7 +799,7 @@ impl State {
                         if self.input.is_empty() {
                             return false;
                         }
-                        if !self.queue_error(400, config.access_log, next_id, logs) {
+                        if !self.queue_error(400, config, next_id, logs) {
                             return false;
                         }
                         continue;
@@ -809,7 +810,7 @@ impl State {
                     }
                     let remaining = input_limit.saturating_sub(self.input.len());
                     if remaining == 0 {
-                        if !self.queue_error(413, config.access_log, next_id, logs) {
+                        if !self.queue_error(413, config, next_id, logs) {
                             return false;
                         }
                         continue;
@@ -834,7 +835,7 @@ impl State {
                                 &scratch[..count],
                                 available.min(input_limit),
                                 self.parser.expected_length().unwrap_or(growth_cap),
-                            ) && !self.queue_error(503, config.access_log, next_id, logs)
+                            ) && !self.queue_error(503, config, next_id, logs)
                             {
                                 return false;
                             }
@@ -926,12 +927,13 @@ impl State {
     ) -> Step {
         let mut hint = None;
         let mut progress = if expired {
-            if let Some(pending) = &mut self.pending {
-                pending.exchange.upstream_timeout();
-            } else if let Some(exchange) = self.parser.exchange() {
-                exchange.upstream_timeout();
-            }
-            Err(504)
+            // The read deadline was checked first, so only an idle
+            // exchange can have expired here.
+            let exchange = match &mut self.pending {
+                Some(pending) => Some(pending.exchange.as_mut()),
+                None => self.parser.exchange(),
+            };
+            Err(crate::timeout::exchange_timeout(exchange, self.paused))
         } else if self.retained_bytes() > buffer_limit {
             Err(503)
         } else {
@@ -942,49 +944,48 @@ impl State {
         if self.retained_bytes() > buffer_limit {
             progress = Err(503);
         }
+        let progress = progress.and_then(|poll| {
+            let complete = self.pending.is_some();
+            let exchange = match &mut self.pending {
+                Some(pending) => pending.exchange.as_mut(),
+                None => self.parser.exchange().expect("polled upload exchange"),
+            };
+            poll.advance(exchange, complete, &mut self.paused, now)
+        });
         let (reply, source) = match progress {
-            Ok(ExchangePoll::Wait(_)) | Ok(ExchangePoll::Yield) => {
-                if let Ok(ExchangePoll::Wait(wake_at)) = progress {
-                    self.wake_at = wake_at;
-                } else {
-                    self.yielded = true;
-                }
-                if self.pending.is_none() {
-                    self.upload_paused_at.get_or_insert(now);
-                }
+            Ok(Progress::Wait(at)) => {
+                self.wake_at = at;
                 self.waiting = true;
                 return Step::Wait;
             }
-            Ok(ExchangePoll::Receive) if self.pending.is_none() => {
-                if let Some(start) = self.upload_paused_at.take() {
+            Ok(Progress::Yield) => {
+                self.yielded = true;
+                self.waiting = true;
+                return Step::Wait;
+            }
+            Ok(Progress::Receive(paused)) => {
+                if let Some(duration) = paused {
                     if let Some(body) = &mut self.body_started {
-                        *body += now.saturating_duration_since(start);
+                        *body += duration;
                     }
                     self.last_activity = now;
                 }
                 return Step::Receive;
             }
-            Ok(ExchangePoll::Receive) => (Err(500), None),
-            Ok(ExchangePoll::Ready {
-                response,
-                buffered_bytes,
-            }) => {
-                let exchange = match &mut self.pending {
-                    Some(pending) => pending.exchange.as_mut(),
-                    None => self.parser.exchange().expect("polled upload exchange"),
-                };
-                self.write_progress = WriteProgress::for_exchange(exchange);
+            Ok(Progress::Ready(response, source)) => {
+                self.write_progress = source.progress;
                 (
                     Ok(Reply::Stream(response)),
                     Some(AsyncSource {
-                        buffered_bytes,
-                        timeout: exchange.take_body_timeout(),
+                        buffered_bytes: source.buffered,
+                        timeout: source.timeout,
                         hint,
                     }),
                 )
             }
             Err(status) => (Err(status), None),
         };
+        self.paused = None;
         let ctx = if let Some(pending) = self.pending.take() {
             self.request_started = (!self.input.is_empty()).then_some(self.last_read);
             pending.ctx
@@ -997,7 +998,6 @@ impl State {
                 return Step::Close;
             };
             self.parser.reset();
-            self.upload_paused_at = None;
             self.body_started = None;
             self.request_started = None;
             ctx
@@ -1034,7 +1034,7 @@ impl State {
                     complete,
                     buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
                 )
-                .map_err(|_| if source.is_some() { 502u16 } else { 500 })?;
+                .map_err(|_| crate::response::invalid_response(source.is_some()))?;
             if complete {
                 self.append_complete_body()?;
             }
@@ -1072,12 +1072,14 @@ impl State {
             self.close_after_write = true;
             (self.output, status) = error_response(503, ctx.version, head, Some(&ctx.request_id));
         }
-        if config.access_log {
-            logs.push(
-                self.access_fields
-                    .capture(ctx, status, config.access_log_include_query),
-            );
-        }
+        self.access_fields.record(
+            logs,
+            config,
+            status,
+            || Ok(ctx),
+            self.lease.as_ref(),
+            self.tls.as_ref(),
+        );
     }
 
     // Only a fully buffered reader can run before the first downstream
@@ -1119,7 +1121,7 @@ impl State {
             Reply::Stream(response) => &mut response.headers,
             Reply::Pending(_) => return Err("expected a final response".into()),
         };
-        headers.retain(|header| !header.name.eq_ignore_ascii_case("x-request-id"));
+        crate::response::strip_request_ids(headers)?;
         match reply {
             Reply::Pending(_) => unreachable!(),
             Reply::Buffered(response) => {
@@ -1138,9 +1140,7 @@ impl State {
                 Ok(response.status)
             }
             Reply::Stream(response) => {
-                let send_body = !head
-                    && !matches!(response.status, 204 | 205 | 304)
-                    && response.length != Some(0);
+                let send_body = crate::response::send_body(response.status, response.length, head);
                 self.close_after_write |=
                     send_body && response.length.is_none() && version == Version::Http10;
                 self.output = encode(
@@ -1179,37 +1179,45 @@ impl State {
     fn queue_error(
         &mut self,
         status: u16,
-        access_log: bool,
+        config: &HttpConfig,
         next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
         let framing = self.parser.response_framing();
         // Before the head validates, sample bounded input for a fresh error ID.
         // A later validation or body failure keeps the original request ID.
-        let Some(request_id) = self
+        let request = match self
             .parser
             .take_incomplete_request()
-            .map(|ctx| ctx.request_id)
-            .or_else(|| self.pending.take().map(|pending| pending.ctx.request_id))
-            .or_else(|| next_id(crate::request_id::header_data(&self.input)))
-        else {
-            return false;
+            .or_else(|| self.pending.take().map(|pending| pending.ctx))
+        {
+            Some(ctx) => Ok(ctx),
+            None => {
+                let Some(id) = next_id(crate::request_id::header_data(&self.input)) else {
+                    return false;
+                };
+                Err(id)
+            }
+        };
+        let request_id = match &request {
+            Ok(ctx) => &ctx.request_id,
+            Err(id) => id,
         };
         self.input = Vec::new();
         self.parser.reset();
         self.request_started = None;
         self.body_started = None;
         let (output, status) =
-            error_response(status, framing.version, framing.head, Some(&request_id));
+            error_response(status, framing.version, framing.head, Some(request_id));
         self.output = output;
-        if access_log {
-            logs.push(AccessLog::rejected(
-                self.lease.as_ref(),
-                self.tls.clone(),
-                request_id,
-                status,
-            ));
-        }
+        self.access_fields.record(
+            logs,
+            config,
+            status,
+            || request,
+            self.lease.as_ref(),
+            self.tls.as_ref(),
+        );
         self.written = 0;
         self.close_after_write = true;
         true
@@ -1282,11 +1290,7 @@ fn error_response(
     head: bool,
     request_id: Option<&str>,
 ) -> (Vec<u8>, u16) {
-    let status = if (400..=599).contains(&status) {
-        status
-    } else {
-        500
-    };
+    let status = crate::response::error_status(status);
     let message: &[u8] = match status {
         400 => b"Bad request\n",
         403 => b"Forbidden\n",
@@ -2681,21 +2685,41 @@ mod tests {
     fn malformed_input_closes_safely_without_fabricated_access_metadata() {
         let now = Instant::now();
         let config = HttpConfig::default();
-        for input in [
-            b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: a\r\n\r\n".as_slice(),
-            b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"
-                .as_slice(),
-            b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n".as_slice(),
+        for (input, parsed_head) in [
+            (
+                "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: a\r\n\r\n",
+                false,
+            ),
+            (
+                "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n",
+                false,
+            ),
+            (
+                "GET /?private=secret HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n",
+                true,
+            ),
         ] {
             let handler = TestHandler::new();
             let mut state = State::new(now);
-            let mut io = ScriptedIo::new(input);
+            let mut io = ScriptedIo::new(input.as_bytes());
             let result = tick(&mut state, &mut io, &config, &handler, false, now);
             assert!(!result.alive);
             assert_eq!(result.logs.len(), 1);
             let access = &result.logs[0];
-            assert!(access.http_host.is_none() && access.uri.is_none() && access.method.is_none());
-            assert!(access.request_url.is_none() && access.tls.is_none());
+            if parsed_head {
+                // Only the chunk framing failed. The parsed head is valid,
+                // and query redaction must apply to the error log as usual.
+                assert_eq!(access.http_host.as_deref(), Some("x"));
+                assert_eq!(access.method.as_deref(), Some("GET"));
+                assert_eq!(access.uri.as_deref(), Some("/"));
+                assert_eq!(access.request_url.as_deref(), Some("http://x/"));
+            } else {
+                assert!(
+                    access.http_host.is_none() && access.uri.is_none() && access.method.is_none()
+                );
+                assert!(access.request_url.is_none());
+            }
+            assert!(access.tls.is_none());
             assert_eq!(handler.count(), 0);
             assert!(text(&io).starts_with("HTTP/1.1 "));
             assert!(text(&io).to_ascii_lowercase().contains("connection: close"));

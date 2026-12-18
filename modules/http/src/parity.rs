@@ -1,0 +1,317 @@
+//! Run the same application and assertions through each protocol's in-memory driver.
+//! Only framing and the way worker turns are advanced belong in the adapters.
+
+use crate::{
+    AccessLog, BodyMode, BodySink, Exchange, ExchangeContext, ExchangePoll, Handler, Header,
+    HttpConfig, HttpContext, Reply, Response, StreamResponse,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::task::Waker;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Case {
+    InvalidAsyncHeader,
+    TooManyRequestIds,
+    RejectedHead,
+    PausedUpload,
+    PausedUploadIdle,
+    YieldingUpload,
+    PendingResponse,
+    EmptyUpload,
+    BufferedUpload,
+    StreamedUpload,
+    DiscardedUpload,
+}
+
+impl Case {
+    pub(crate) fn config(self) -> HttpConfig {
+        HttpConfig {
+            body_timeout_ms: 20,
+            write_timeout_ms: 30,
+            idle_timeout_ms: if matches!(self, Self::PausedUploadIdle | Self::YieldingUpload) {
+                10
+            } else {
+                100
+            },
+            min_read_bytes_per_sec: 0,
+            access_log: true,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn end_on_headers(self) -> bool {
+        !self.has_length() && self != Self::EmptyUpload
+    }
+
+    pub(crate) fn has_length(self) -> bool {
+        matches!(
+            self,
+            Self::RejectedHead
+                | Self::PausedUpload
+                | Self::PausedUploadIdle
+                | Self::YieldingUpload
+                | Self::BufferedUpload
+                | Self::StreamedUpload
+                | Self::DiscardedUpload
+        )
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Probe {
+    case: Case,
+    timeouts: Arc<AtomicUsize>,
+}
+
+impl Probe {
+    pub(crate) fn new(case: Case) -> Self {
+        Self {
+            case,
+            timeouts: Arc::default(),
+        }
+    }
+
+    pub(crate) fn run(
+        &self,
+        mut tick: impl FnMut(u64, Option<&[u8]>) -> Vec<AccessLog>,
+    ) -> AccessLog {
+        let expected = match self.case {
+            Case::InvalidAsyncHeader => 502,
+            Case::TooManyRequestIds => 500,
+            Case::RejectedHead | Case::EmptyUpload => 422,
+            Case::PausedUpload => 408,
+            Case::PendingResponse | Case::PausedUploadIdle | Case::YieldingUpload => 504,
+            Case::BufferedUpload => 200,
+            Case::StreamedUpload => 205,
+            Case::DiscardedUpload => 204,
+        };
+        // Allow multiple scheduling turns at the same time before crossing a deadline.
+        for ms in [0, 0, 1, 2, 3, 9, 10, 19, 20, 30, 99, 100] {
+            // An empty slice ends an unknown-length upload on a later turn.
+            let body = match (self.case, ms) {
+                (Case::EmptyUpload, 1) => Some(&[][..]),
+                (Case::BufferedUpload | Case::StreamedUpload | Case::DiscardedUpload, 1) => {
+                    Some(&b"abc"[..])
+                }
+                _ => None,
+            };
+            let mut logs = tick(ms, body);
+            if logs.is_empty() {
+                continue;
+            }
+            assert_eq!(logs.len(), 1);
+            let log = logs.pop().unwrap();
+            assert_eq!(log.status, expected);
+            match self.case {
+                Case::EmptyUpload => assert_eq!(ms, 0, "begin_body must run before FIN"),
+                Case::PausedUpload => assert_eq!(ms, 20),
+                Case::PausedUploadIdle | Case::YieldingUpload => assert_eq!(ms, 10),
+                Case::PendingResponse => assert_eq!(ms, 100),
+                _ => assert!(ms < 19),
+            }
+            let timeout = matches!(self.case, Case::PausedUploadIdle | Case::PendingResponse);
+            assert_eq!(self.timeouts.load(Ordering::Relaxed), usize::from(timeout));
+            assert!(!log.request_id.is_empty());
+            assert_eq!(log.method.as_deref(), Some("POST"));
+            assert_eq!(log.http_host.as_deref(), Some("example.test"));
+            assert_eq!(log.uri.as_deref(), Some("/"));
+            return log;
+        }
+        panic!("request did not complete");
+    }
+}
+
+impl Handler for Probe {
+    fn validate_head(&self, _: &HttpContext) -> Result<(), u16> {
+        if self.case == Case::RejectedHead {
+            return Err(422);
+        }
+        Ok(())
+    }
+
+    fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
+        match self.case {
+            Case::PausedUpload | Case::PausedUploadIdle | Case::YieldingUpload => {
+                Ok(BodyMode::Exchange(Box::new(self.clone())))
+            }
+            Case::EmptyUpload => Err(422),
+            Case::BufferedUpload => Ok(BodyMode::Buffer),
+            Case::StreamedUpload => Ok(BodyMode::Stream(Box::new(Sink(Vec::new())))),
+            Case::DiscardedUpload => Ok(BodyMode::Discard),
+            _ => panic!("unexpected upload"),
+        }
+    }
+
+    fn respond(&self, ctx: &HttpContext) -> Reply {
+        let headers = match self.case {
+            Case::InvalidAsyncHeader | Case::PendingResponse => {
+                return Reply::Pending(Box::new(self.clone()));
+            }
+            Case::TooManyRequestIds => vec![
+                Header {
+                    name: "X-Request-Id".into(),
+                    value: "caller".into(),
+                };
+                65
+            ],
+            Case::BufferedUpload => {
+                assert_eq!(ctx.body, b"abc");
+                vec![Header {
+                    name: "X-Request-Id".into(),
+                    value: "caller".into(),
+                }]
+            }
+            Case::DiscardedUpload => {
+                assert!(ctx.body.is_empty());
+                return Response {
+                    status: 204,
+                    headers: vec![],
+                    body: Default::default(),
+                }
+                .into();
+            }
+            _ => panic!("upload unexpectedly reached respond"),
+        };
+        Response {
+            status: 200,
+            headers,
+            body: Default::default(),
+        }
+        .into()
+    }
+}
+
+struct Sink(Vec<u8>);
+
+impl BodySink for Sink {
+    fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+        assert!(!bytes.is_empty());
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>, ctx: &HttpContext) -> Reply {
+        assert_eq!(self.0, b"abc");
+        assert!(ctx.body.is_empty());
+        StreamResponse::new(205, vec![], None, std::io::empty()).into()
+    }
+}
+
+impl Exchange for Probe {
+    fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+        panic!("unexpected upload data")
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        0
+    }
+
+    fn upstream_timeout(&mut self) {
+        self.timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn poll(
+        &mut self,
+        _: &ExchangeContext,
+        _: &Waker,
+        complete: bool,
+    ) -> Result<ExchangePoll, u16> {
+        assert_eq!(
+            complete,
+            !matches!(
+                self.case,
+                Case::PausedUpload | Case::PausedUploadIdle | Case::YieldingUpload
+            )
+        );
+        if self.case == Case::InvalidAsyncHeader {
+            let header = Header {
+                name: "invalid name".into(),
+                value: "x".into(),
+            };
+            return Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, vec![header], Some(0), std::io::empty()),
+                buffered_bytes: 0,
+            });
+        }
+        if self.case == Case::YieldingUpload {
+            return Ok(ExchangePoll::Yield);
+        }
+        Ok(ExchangePoll::Wait(None))
+    }
+}
+
+pub(crate) fn check_fields(log: &AccessLog, fields: &[(Vec<u8>, Vec<u8>)]) {
+    assert_eq!(
+        fields[0],
+        (b":status".to_vec(), log.status.to_string().into_bytes())
+    );
+    let values = |name: &[u8]| {
+        fields
+            .iter()
+            .filter(|(key, _)| key == name)
+            .map(|(_, v)| v.as_slice())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(b"x-request-id"), [log.request_id.as_bytes()]);
+    match log.status {
+        204 => assert!(values(b"content-length").is_empty()),
+        205 => assert_eq!(values(b"content-length"), [b"0".as_slice()]),
+        _ => {}
+    }
+}
+
+macro_rules! tests {
+    () => {
+        mod parity {
+            use $crate::parity::Case;
+            #[test]
+            fn invalid_async_header() {
+                super::run_parity(Case::InvalidAsyncHeader);
+            }
+            #[test]
+            fn raw_header_limit_precedes_request_id_removal() {
+                super::run_parity(Case::TooManyRequestIds);
+            }
+            #[test]
+            fn rejected_head_keeps_access_fields() {
+                super::run_parity(Case::RejectedHead);
+            }
+            #[test]
+            fn paused_upload_expires_at_body_deadline() {
+                super::run_parity(Case::PausedUpload);
+            }
+            #[test]
+            fn idle_paused_upload_notifies_upstream() {
+                super::run_parity(Case::PausedUploadIdle);
+            }
+            #[test]
+            fn local_yield_does_not_report_upstream_failure() {
+                super::run_parity(Case::YieldingUpload);
+            }
+            #[test]
+            fn pending_response_uses_idle_timeout() {
+                super::run_parity(Case::PendingResponse);
+            }
+            #[test]
+            fn unknown_length_empty_upload_calls_begin_body() {
+                super::run_parity(Case::EmptyUpload);
+            }
+            #[test]
+            fn buffered_upload() {
+                super::run_parity(Case::BufferedUpload);
+            }
+            #[test]
+            fn streamed_upload_finishes_with_zero_length_205() {
+                super::run_parity(Case::StreamedUpload);
+            }
+            #[test]
+            fn discarded_upload_finishes_without_length_on_204() {
+                super::run_parity(Case::DiscardedUpload);
+            }
+        }
+    };
+}
+pub(crate) use tests;

@@ -1288,3 +1288,60 @@ fn complete_proxy_reader_is_released_on_first_write_even_if_client_stalls() {
     assert!(tick(&mut state, &mut io, &cfg, &TestHandler::new(), false, now).alive);
     assert_eq!(io.output, b"headok");
 }
+
+crate::parity::tests!();
+
+fn run_parity(case: crate::parity::Case) {
+    use crate::parity::{Case, Probe};
+    let probe = Probe::new(case);
+    let cfg = case.config();
+    let now = Instant::now();
+    let mut state = State::new(now);
+    state.exchanges = Some(Arc::new(ExchangeContext::new(
+        Connector::new(),
+        TimerService::new(),
+        &cfg,
+    )));
+    state.waker = Some(Waker::noop().clone());
+    let framing = if case.has_length() {
+        "Content-Length: 3\r\n"
+    } else if case == Case::EmptyUpload {
+        "Transfer-Encoding: chunked\r\n"
+    } else {
+        ""
+    };
+    let wire = format!("POST / HTTP/1.1\r\nHost: example.test\r\n{framing}\r\n");
+    let mut io = ScriptedIo::new(wire.as_bytes());
+    let log = probe.run(|ms, body| {
+        match body {
+            Some([]) => io.input.extend(b"0\r\n\r\n"),
+            Some(bytes) => io.input.extend(bytes),
+            None => {}
+        }
+        tick(
+            &mut state,
+            &mut io,
+            &cfg,
+            &probe,
+            false,
+            now + Duration::from_millis(ms),
+        )
+        .logs
+    });
+    let wire = text(&io);
+    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().strip_prefix("HTTP/1.1 ").unwrap();
+    let mut fields = vec![(b":status".to_vec(), status.as_bytes()[..3].to_vec())];
+    for line in lines {
+        let (name, value) = line.split_once(": ").unwrap();
+        fields.push((
+            name.to_ascii_lowercase().into_bytes(),
+            value.as_bytes().to_vec(),
+        ));
+    }
+    crate::parity::check_fields(&log, &fields);
+    if matches!(log.status, 204 | 205) {
+        assert!(body.is_empty());
+    }
+}

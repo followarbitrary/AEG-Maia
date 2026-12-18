@@ -6,23 +6,30 @@
 //! OS randomness, timestamps and bounded HTTP header samples for each request.
 //! No business socket or request state is created while registering this module.
 
+mod access;
 mod admission;
 mod byteclass;
 mod clock;
 pub mod config;
+mod exchange;
 mod fields;
 mod handlers;
 mod huffman;
 mod matcher;
+#[cfg(test)]
+mod parity;
 mod proxy;
 mod rate;
 mod request_id;
+mod response;
 mod reverse_proxy;
 pub mod router;
 mod scheduler;
 mod static_files;
+mod timeout;
 pub mod tls;
 pub mod types;
+mod upload;
 pub mod v1;
 pub mod v2;
 pub mod v3;

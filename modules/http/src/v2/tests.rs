@@ -694,3 +694,37 @@ fn full_data_frames_reuse_the_output_buffer_until_the_download_finishes() {
     assert!(client.session.streams.is_empty());
     assert!(client.session.output.capacity() <= CHUNK);
 }
+
+crate::parity::tests!();
+
+fn run_parity(case: crate::parity::Case) {
+    use crate::parity::{Probe, check_fields};
+    let probe = Probe::new(case);
+    let mut client = Client::new();
+    client.cfg = case.config();
+    let mut block = b"\x83\x86\x84\x01\x0cexample.test".to_vec();
+    if case.has_length() {
+        block.extend_from_slice(b"\x00\x0econtent-length\x013");
+    }
+    headers(&mut client.peer.input, 1, case.end_on_headers(), &block);
+    let log = probe.run(|ms, body| {
+        if let Some(bytes) = body {
+            push(&mut client.peer.input, DATA, END_STREAM, 1, bytes);
+        }
+        client.tick_with(ms, &probe);
+        std::mem::take(&mut client.logs)
+    });
+    let mut wire = client.peer.wire.as_slice();
+    while let Some(frame) = parse(wire).unwrap() {
+        if frame.kind == HEADERS {
+            let fields = hpack::Decoder::default()
+                .decode(frame.payload, 1024)
+                .unwrap()
+                .unwrap();
+            check_fields(&log, &fields);
+            return;
+        }
+        wire = &wire[9 + frame.payload.len()..];
+    }
+    panic!("missing response HEADERS");
+}

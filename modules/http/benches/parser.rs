@@ -10,6 +10,10 @@ use maia_module_http::{ExchangeContext, VARIABLES};
 #[allow(dead_code)]
 mod types;
 
+#[path = "../src/upload.rs"]
+#[allow(dead_code)]
+mod upload;
+
 #[path = "../src/byteclass.rs"]
 #[allow(dead_code)]
 mod byteclass;

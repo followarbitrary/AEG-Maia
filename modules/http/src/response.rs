@@ -1,0 +1,149 @@
+//! Final response rules shared by the wire encoders.
+
+use crate::exchange::Source;
+use crate::types::{
+    MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, current_http_date,
+    forbidden_response_header, is_token,
+};
+use crate::{Exchange, Header, Reply, StreamResponse};
+use std::io::Cursor;
+
+pub(crate) fn error_status(status: u16) -> u16 {
+    match status {
+        400..=599 => status,
+        _ => 500,
+    }
+}
+
+pub(crate) fn invalid_response(asynchronous: bool) -> u16 {
+    if asynchronous { 502 } else { 500 }
+}
+
+pub(crate) fn buffered_length(bytes: &[u8]) -> Result<u64, &'static str> {
+    if bytes.len() > MAX_RESPONSE_BODY_BYTES {
+        return Err("response body exceeds 64 KiB");
+    }
+    Ok(bytes.len() as u64)
+}
+
+/// HTTP/2 and HTTP/3 pull both buffered and streaming bodies through a reader.
+/// HTTP/1 writes buffered bytes directly into its pre-sized wire buffer.
+pub(crate) enum StreamReply {
+    Ready(StreamResponse, Source),
+    Pending(Box<dyn Exchange>),
+}
+
+impl TryFrom<Reply> for StreamReply {
+    type Error = u16;
+
+    fn try_from(reply: Reply) -> Result<Self, u16> {
+        Ok(match reply {
+            Reply::Buffered(r) => {
+                let length = buffered_length(&r.body).map_err(|_| 500u16)?;
+                // The cursor retains the entire Arc until this stream ends.
+                let source = Source {
+                    buffered: r.body.len(),
+                    ..Source::default()
+                };
+                Self::Ready(
+                    StreamResponse::new(r.status, r.headers, Some(length), Cursor::new(r.body)),
+                    source,
+                )
+            }
+            Reply::Stream(response) => Self::Ready(response, Source::default()),
+            Reply::Pending(exchange) => Self::Pending(exchange),
+        })
+    }
+}
+
+/// Enforce the application field limit before dropping caller-supplied IDs.
+/// The transport emits exactly one ID and counts generated fields separately.
+pub(crate) fn strip_request_ids(headers: &mut Vec<Header>) -> Result<(), &'static str> {
+    if headers.len() > MAX_HEADERS {
+        return Err("too many response headers");
+    }
+    headers.retain(|h| !h.name.eq_ignore_ascii_case("x-request-id"));
+    Ok(())
+}
+
+pub(crate) fn allows_body(status: u16) -> bool {
+    !matches!(status, 204 | 205 | 304)
+}
+
+pub(crate) fn send_body(status: u16, length: Option<u64>, head: bool) -> bool {
+    !head && allows_body(status) && length != Some(0)
+}
+
+pub(crate) fn add_header_size(
+    bytes: usize,
+    name: &str,
+    value: &str,
+) -> Result<usize, &'static str> {
+    let bytes = bytes
+        .saturating_add(name.len())
+        .saturating_add(value.len())
+        .saturating_add(4);
+    if bytes > MAX_RESPONSE_HEADER_BYTES {
+        return Err("response headers exceed limits");
+    }
+    Ok(bytes)
+}
+
+/// Validate application fields in place. Keep generated values separate so
+/// HTTP/1 can borrow field names and write them directly to its wire buffer.
+pub(crate) struct Head {
+    pub(crate) bytes: usize,
+    pub(crate) date: Option<String>,
+    pub(crate) content_type: Option<&'static str>,
+    pub(crate) length: Option<u64>,
+}
+
+impl Head {
+    pub(crate) fn new(
+        status: u16,
+        length: Option<u64>,
+        headers: &[Header],
+        request_id: Option<&str>,
+        mut bytes: usize,
+        valid_value: impl Fn(&str, &str) -> bool,
+    ) -> Result<Self, &'static str> {
+        if !(200..=599).contains(&status) {
+            return Err("response status must be a final status between 200 and 599");
+        }
+        let length = match status {
+            204 | 304 => None,
+            205 if length.is_some_and(|n| n != 0) => {
+                return Err("205 responses must have an empty body");
+            }
+            205 => Some(0),
+            _ => length,
+        };
+        if headers.len() > MAX_HEADERS {
+            return Err("too many response headers");
+        }
+        let mut content_type = false;
+        let mut date = false;
+        for Header { name, value } in headers {
+            bytes = add_header_size(bytes, name, value)?;
+            if !is_token(name) || !valid_value(name, value) {
+                return Err("invalid response header");
+            }
+            if forbidden_response_header(name) {
+                return Err("response framing headers are managed by the transport");
+            }
+            content_type |= name.eq_ignore_ascii_case("content-type");
+            date |= name.eq_ignore_ascii_case("date");
+        }
+        if request_id.is_some_and(|id| {
+            id.len() > MAX_RESPONSE_HEADER_BYTES || !valid_value("x-request-id", id)
+        }) {
+            return Err("invalid response header");
+        }
+        Ok(Self {
+            bytes,
+            date: (!date).then(current_http_date),
+            content_type: (!content_type).then_some("text/plain; charset=utf-8"),
+            length,
+        })
+    }
+}

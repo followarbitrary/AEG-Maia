@@ -2,9 +2,10 @@
 //! section is mapped to the protocol-specific failure by its caller.
 
 use crate::byteclass::{Class, all};
+use crate::response::{Head, add_header_size, send_body, strip_request_ids};
 use crate::types::{
-    MAX_HEADERS, MAX_METHOD_BYTES, MAX_RESPONSE_HEADER_BYTES, current_http_date,
-    forbidden_response_header, forbidden_trailer, is_token, parse_authority_ref, valid_h2_h3_field,
+    MAX_HEADERS, MAX_METHOD_BYTES, forbidden_trailer, is_token, parse_authority_ref,
+    valid_h2_h3_field,
 };
 use crate::{Header, HttpConfig, Request, Version};
 
@@ -338,56 +339,47 @@ pub(crate) fn response(
     head_only: bool,
     request_id: &str,
 ) -> Result<(Vec<Header>, bool), u16> {
-    if !(200..=599).contains(&status)
-        || (status == 205 && length.is_some_and(|n| n != 0))
-        || headers.len() > MAX_HEADERS
-    {
+    strip_request_ids(&mut headers).map_err(|_| 500u16)?;
+    let fields = Head::new(
+        status,
+        length,
+        &headers,
+        Some(request_id),
+        ":status: 000\r\n".len(),
+        valid_h2_h3_field,
+    )
+    .map_err(|_| 500u16)?;
+    let generated = 1
+        + usize::from(fields.date.is_some())
+        + usize::from(fields.content_type.is_some())
+        + usize::from(fields.length.is_some());
+    if headers.len() + generated > MAX_HEADERS {
         return Err(500);
     }
-    headers.retain(|h| !h.name.eq_ignore_ascii_case("x-request-id"));
-    let mut date = false;
-    let mut content_type = false;
-    for Header { name, value } in &mut headers {
-        name.make_ascii_lowercase();
-        if !is_token(name) || !valid_h2_h3_field(name, value) || forbidden_response_header(name) {
-            return Err(500);
-        }
-        date |= name == "date";
-        content_type |= name == "content-type";
+    for h in &mut headers {
+        h.name.make_ascii_lowercase();
     }
-    if !valid_h2_h3_field("x-request-id", request_id) {
-        return Err(500);
-    }
-    headers.reserve(2 + usize::from(!date) + usize::from(!content_type));
+    headers.reserve(generated);
+    let mut bytes = fields.bytes;
     let mut append = |name: &str, value: String| {
+        bytes = add_header_size(bytes, name, &value).map_err(|_| 500u16)?;
         headers.push(Header {
             name: name.into(),
             value,
-        })
+        });
+        Ok::<_, u16>(())
     };
-    if !date {
-        append("date", current_http_date());
+    if let Some(date) = fields.date {
+        append("date", date)?;
     }
-    if !content_type {
-        append("content-type", "text/plain; charset=utf-8".into());
+    if let Some(content_type) = fields.content_type {
+        append("content-type", content_type.into())?;
     }
-    match (status, length) {
-        (204 | 304, _) => {}
-        (205, _) => append("content-length", "0".into()),
-        (_, Some(n)) => append("content-length", n.to_string()),
-        _ => {}
+    if let Some(length) = fields.length {
+        append("content-length", length.to_string())?;
     }
-    append("x-request-id", request_id.into());
-    let bytes = ":status: 000\r\n".len()
-        + headers
-            .iter()
-            .map(|h| h.name.len() + h.value.len() + 4)
-            .sum::<usize>();
-    if headers.len() > MAX_HEADERS || bytes > MAX_RESPONSE_HEADER_BYTES {
-        return Err(500);
-    }
-    let send = !head_only && !matches!(status, 204 | 205 | 304) && length != Some(0);
-    Ok((headers, send))
+    append("x-request-id", request_id.into())?;
+    Ok((headers, send_body(status, length, head_only)))
 }
 
 // Both encoders see lower-case response fields. Avoid retaining credentials,

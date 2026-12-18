@@ -5,7 +5,7 @@ use std::net::TcpListener;
 struct Download;
 
 impl Handler for Download {
-    fn handle(&self, _: &Request) -> Response {
+    fn handle(&self, _: &HttpContext) -> Response {
         Response {
             status: 200,
             headers: vec![],
@@ -54,7 +54,7 @@ fn small_connection_window_updates_are_shared_between_ready_downloads() {
 fn a_connection_window_update_resumes_a_prefetched_unknown_length_body() {
     struct Unknown;
     impl Handler for Unknown {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::StreamResponse::new(200, vec![], None, io::Cursor::new(b"ok")).into()
         }
     }
@@ -83,7 +83,7 @@ fn repeated_wakes_of_earlier_streams_do_not_starve_later_notifications() {
     #[derive(Clone, Default)]
     struct Parked(Arc<Mutex<Vec<Waker>>>);
     impl Handler for Parked {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::Reply::Pending(Box::new(self.clone()))
         }
     }
@@ -271,7 +271,7 @@ fn a_ready_upstream_does_not_repeatedly_wake_a_window_blocked_stream() {
 struct PausedUpload;
 
 impl Handler for PausedUpload {
-    fn begin_body(&self, _: &Request) -> Result<crate::BodyMode, u16> {
+    fn begin_body(&self, _: &HttpContext) -> Result<crate::BodyMode, u16> {
         Ok(crate::BodyMode::Exchange(Box::new(PausedUpload)))
     }
 }
@@ -514,7 +514,7 @@ fn small_inline_replies_fit_the_shared_budget_with_closed_stream_windows() {
 fn coalescing_does_not_disconnect_a_stalled_writer_under_buffer_pressure() {
     struct Fixed;
     impl Handler for Fixed {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::StreamResponse::new(200, vec![], Some(5 * 1024), io::repeat(1)).into()
         }
     }
@@ -598,7 +598,7 @@ fn queued_plaintext_credit_does_not_resume_minimum_rate_before_transport_flush()
 fn a_short_synchronous_read_yields_and_an_early_eof_resets_only_its_stream() {
     struct Truncated;
     impl Handler for Truncated {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::StreamResponse::new(200, vec![], Some(2), io::Cursor::new(b"x")).into()
         }
     }

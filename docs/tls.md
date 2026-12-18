@@ -192,7 +192,7 @@ private_key = "certs/api-key.pem"
 
 核心 `TlsHandshakeInfo` 包含验证后的 SNI、协商 ALPN、TLS 版本、cipher suite、是否恢复，以及原始 ClientHello。`TlsHandshakeInfo.client_hello` 和 `Connection::client_hello()` 的类型为 `Option<Arc<ClientHello>>`。采集器、握手结果、回调和 HTTP 快照共享同一份原始字节和扩展。可以用 `.as_deref()` 借用解析结果，握手失败后仍可读取已经完整采集的首条 ClientHello。TCP 采集内存独立于 HTTP 的 `max_buffer_bytes`。QUIC 重组的握手数据和保留的首条 ClientHello 计入该预算。
 
-HTTP 在握手完成后保存 `Arc<TlsHandshakeInfo>`，通过 `Request.tls` 交给 `Handler`，并在 `AccessLog.tls` 中携带。同一连接的握手快照由所有 HTTP/1 请求或 HTTP/2、HTTP/3 并发流共享，明文请求为 `None`。
+HTTP 在握手完成后保存 `Arc<TlsHandshakeInfo>`。处理器在请求头校验完成后通过 `HttpContext` 的 `ctx.request.tls` 或 `ctx.tls` 读取握手信息，访问日志通过 `AccessLog.tls` 携带同一份信息。同一连接的握手快照由所有 HTTP/1 请求或 HTTP/2、HTTP/3 并发流共享，明文请求为 `None`。
 
 HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`。无 TLS/业务上下文时显示 `-`；TLS 版本显示如 `TLSv1.3`，cipher 显示 `0x1301`，恢复状态显示 `true` / `false`。HTTP URL scheme 在构造访问上下文时即使用 HTTPS，不仅在最终日志字符串上替换。
 

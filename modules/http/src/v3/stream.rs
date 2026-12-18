@@ -1,15 +1,13 @@
 //! Per-request state. Only validated HEADERS and DATA reach handlers. An
 //! upstream wait suspends this stream without suspending the QUIC connection.
-use super::Context;
+use super::Turn;
 use super::frame::{self, Error, Event};
 use super::headers;
 use super::{BODY_CHUNK, DATA_PREFIX};
 use crate::admission::Lease;
 use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
-use crate::{
-    AccessLog, BodyMode, ExchangePoll, Handler, Reply, Request, StreamResponse, request_id,
-};
+use crate::{AccessLog, BodyMode, ExchangePoll, HttpContext, Reply, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
 use std::io::{self, Cursor};
 use std::sync::Arc;
@@ -19,10 +17,8 @@ use std::time::{Duration, Instant};
 pub(crate) struct Stream {
     decoder: frame::RequestStream,
     lease: Lease,
-    request: Option<Request>,
-    upload_handler: Option<Arc<dyn Handler>>,
+    context: Option<HttpContext>,
     head_bytes: usize,
-    id: Option<String>,
     mode: Option<BodyMode>,
     started: Instant,
     body_started: Option<Instant>,
@@ -47,10 +43,8 @@ impl Stream {
             decoder: frame::RequestStream::new(id),
             lease,
             started: now,
-            request: None,
-            upload_handler: None,
+            context: None,
             head_bytes: 0,
-            id: None,
             mode: None,
             body_started: None,
             received: 0,
@@ -77,7 +71,7 @@ impl Stream {
             .decoder
             .buffered_bytes()
             .saturating_add(self.head_bytes)
-            .saturating_add(self.request.as_ref().map_or(0, |req| req.body.capacity()))
+            .saturating_add(self.context.as_ref().map_or(0, |req| req.body.capacity()))
             .saturating_add(exchange)
             .saturating_add(self.source_bytes);
         self.lease.retain(bytes).then_some(()).ok_or(503)
@@ -96,7 +90,7 @@ impl Stream {
         &mut self,
         rx: &mut Input<'_>,
         tx: &mut Output,
-        ctx: &mut Context<'_>,
+        ctx: &mut Turn<'_>,
         max_body_read: usize,
     ) -> Result<(), u64> {
         if self.writing.is_none() {
@@ -171,11 +165,11 @@ impl Stream {
         &mut self,
         rx: &mut Input<'_>,
         tx: &mut Output,
-        ctx: &mut Context<'_>,
+        ctx: &mut Turn<'_>,
     ) -> Result<Option<StreamResponse>, Error> {
         let c = ctx.config;
         let absolute = self.started
-            + Duration::from_millis(if self.request.is_none() {
+            + Duration::from_millis(if self.context.is_none() {
                 c.header_timeout_ms
             } else if self.complete {
                 self.response_wait_ms(c)
@@ -250,18 +244,10 @@ impl Stream {
             }
             if rx.finished() && !self.decoder.blocked() {
                 self.decoder.finish()?;
-                let req = self.request.as_ref().ok_or(Error::Http(400))?;
+                let http = self.context.as_mut().ok_or(Error::Http(400))?;
                 self.complete = true;
                 self.started = ctx.now;
-                let reply = match self.mode.take() {
-                    Some(BodyMode::Exchange(exchange)) => Reply::Pending(exchange),
-                    Some(BodyMode::Stream(sink)) => sink.finish(req),
-                    _ => self
-                        .upload_handler
-                        .as_deref()
-                        .unwrap_or(ctx.handler)
-                        .respond(req),
-                };
+                let reply = http.finish(ctx.handler, self.mode.take().unwrap_or_default());
                 match reply {
                     Reply::Buffered(res) => {
                         if res.body.len() > MAX_RESPONSE_BODY_BYTES {
@@ -292,35 +278,34 @@ impl Stream {
             let event = self.decoder.next_at(
                 &mut input,
                 c,
-                self.request.as_ref(),
+                self.context.as_deref(),
                 ctx.control,
                 ctx.now,
                 ctx.waker,
             )?;
             let consumed = before - input.len();
             match event {
-                Some(Event::Head(mut req, length)) => {
+                Some(Event::Head(req, length)) => {
                     rx.consume(consumed);
-                    self.id =
-                        Some(request_id::generate(req.uri.as_bytes()).ok_or(Error::Http(500))?);
+                    let id = request_id::generate(req.uri.as_bytes()).ok_or(Error::Http(500))?;
+                    let mut http = HttpContext::new(req, id);
                     // FIN immediately after HEADERS needs no upload callbacks.
                     // finish() still rejects a promised but missing body.
                     let at_end = rx.finished();
-                    let checked = self.lease.admit_head(c, &req.headers).and_then(|()| {
-                        if !at_end {
-                            self.upload_handler = ctx.handler.prepare_upload(&req)?;
-                        }
-                        Ok(())
-                    });
-                    req.peer_addr = Some(self.lease.peer_addr);
-                    req.client_ip = Some(self.lease.client_ip());
-                    req.tls = Some(ctx.tls.clone());
-                    let expect =
-                        req.header("expect").is_some() && length != Some(0) && !rx.has_final_size();
+                    let checked = http.admit(
+                        c,
+                        Some(&mut self.lease),
+                        Some(ctx.tls.clone()),
+                        ctx.handler,
+                        !at_end,
+                    );
+                    let expect = http.header("expect").is_some()
+                        && length != Some(0)
+                        && !rx.has_final_size();
                     // Only the body can grow after admission. Avoid walking
                     // every header for each short DATA fragment.
-                    self.head_bytes = req.retained_bytes() - req.body.capacity();
-                    self.request = Some(req);
+                    self.head_bytes = http.head_bytes();
+                    self.context = Some(http);
                     checked.map_err(Error::Http)?;
                     self.charge().map_err(Error::Http)?;
                     if at_end {
@@ -347,7 +332,7 @@ impl Stream {
                         self.begin(ctx, None).map_err(Error::Http)?;
                     }
                     self.received += data.len() as u64;
-                    let req = self.request.as_mut().ok_or(Error::Http(400))?;
+                    let req = &mut self.context.as_mut().ok_or(Error::Http(400))?.request;
                     match self.mode.as_mut().unwrap() {
                         BodyMode::Buffer => {
                             if self.received > MAX_BUFFERED_BODY_BYTES as u64 {
@@ -403,13 +388,12 @@ impl Stream {
         Ok(None)
     }
 
-    fn begin(&mut self, ctx: &Context<'_>, length: Option<u64>) -> Result<(), u16> {
-        let req = self.request.as_ref().ok_or(400u16)?;
+    fn begin(&mut self, ctx: &Turn<'_>, length: Option<u64>) -> Result<(), u16> {
         let mode = self
-            .upload_handler
-            .as_deref()
-            .unwrap_or(ctx.handler)
-            .begin_body(req)?;
+            .context
+            .as_mut()
+            .ok_or(400u16)?
+            .begin_body(ctx.handler)?;
         if matches!(mode, BodyMode::Buffer)
             && length.is_some_and(|n| n > MAX_BUFFERED_BODY_BYTES as u64)
         {
@@ -423,13 +407,18 @@ impl Stream {
         &mut self,
         mut res: StreamResponse,
         tx: &mut Output,
-        ctx: &mut Context<'_>,
+        ctx: &mut Turn<'_>,
     ) -> Result<(), u16> {
-        if self.id.is_none() {
-            self.id = request_id::generate(&[]);
-        }
-        let id = self.id.as_ref().ok_or(500u16)?;
-        let head = self.request.as_ref().is_some_and(|r| r.method == "HEAD");
+        // Keep the context until the response is committed. An encoding or
+        // capacity failure must reuse the same ID for the fallback response.
+        let mut rejection_id = String::new();
+        let (id, head) = match &self.context {
+            Some(http) => (&http.request_id, http.method == "HEAD"),
+            None => {
+                rejection_id = request_id::generate(&[]).ok_or(500u16)?;
+                (&rejection_id, false)
+            }
+        };
         let limit = self.lease.buffer_limit();
         let available = limit.saturating_sub(self.source_bytes);
         let (bytes, body) = headers::response(
@@ -446,7 +435,6 @@ impl Stream {
         )
         .map_err(|_| 500u16)?;
         self.mode = None;
-        self.upload_handler = None;
         // The flow hands its receive/send reservation to this tick. The new
         // source and HEADERS (possibly following 100 Continue) must both fit
         // before committing a status, a log or another large allocation.
@@ -490,26 +478,20 @@ impl Stream {
         });
         tx.data
             .reserve_exact(bytes.len() + inline.map_or(0, |n| frame::data_size(n as usize)));
-        let request = self.request.take();
+        let context = self.context.take();
         self.head_bytes = 0;
-        let id = self.id.take().unwrap();
         if ctx.config.access_log {
-            ctx.logs.push(match request {
-                Some(req) => {
+            ctx.logs.push(match context {
+                Some(http) => {
                     ctx.fields
-                        .capture(req, id, res.status, ctx.config.access_log_include_query)
+                        .capture(http, res.status, ctx.config.access_log_include_query)
                 }
-                None => AccessLog {
-                    peer_addr: Some(self.lease.peer_addr),
-                    client_ip: Some(self.lease.client_ip()),
-                    tls: Some(ctx.tls.clone()),
-                    http_host: None,
-                    request_id: id,
-                    uri: None,
-                    request_url: None,
-                    method: None,
-                    status: res.status,
-                },
+                None => AccessLog::rejected(
+                    Some(&self.lease),
+                    Some(ctx.tls.clone()),
+                    rejection_id,
+                    res.status,
+                ),
             });
         }
         self.decoder = Default::default();
@@ -523,7 +505,7 @@ impl Stream {
         Ok(())
     }
 
-    fn produce(&mut self, tx: &mut Output, ctx: &Context<'_>, max_body_read: usize) {
+    fn produce(&mut self, tx: &mut Output, ctx: &Turn<'_>, max_body_read: usize) {
         let Some(source) = self.source.as_mut() else {
             return;
         };

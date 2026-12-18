@@ -55,18 +55,6 @@ pub struct Request {
 }
 
 impl Request {
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.method.capacity()
-            + self.uri.capacity()
-            + self.body.capacity()
-            + self.headers.capacity() * size_of::<Header>()
-            + self
-                .headers
-                .iter()
-                .map(|h| h.name.capacity() + h.value.capacity())
-                .sum::<usize>()
-    }
-
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -87,6 +75,94 @@ impl Request {
 
 fn uri_path(uri: &str) -> &str {
     uri.split_once('?').map_or(uri, |(path, _)| path)
+}
+
+/// One HTTP request, from the first handler callback through the final response.
+/// Each pipelined request or multiplexed stream owns a separate context.
+/// Read request fields directly (e.g. `ctx.method`) or borrow `&ctx.request`.
+pub struct HttpContext {
+    pub request: Request,
+    /// Server-generated ID used for the response and access log. The incoming
+    /// X-Request-Id header, if supplied, is just a client-provided header.
+    pub request_id: String,
+    // Retain the selected route across a fragmented upload without re-routing.
+    upload_handler: Option<Arc<dyn Handler>>,
+}
+
+impl std::fmt::Debug for HttpContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpContext")
+            .field("request_id", &self.request_id)
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::ops::Deref for HttpContext {
+    type Target = Request;
+
+    fn deref(&self) -> &Request {
+        &self.request
+    }
+}
+
+impl HttpContext {
+    /// Wrap a parsed request for direct dispatch to a router or handler.
+    pub fn new(request: Request, request_id: String) -> Self {
+        Self {
+            request,
+            request_id,
+            upload_handler: None,
+        }
+    }
+
+    /// Only the buffered body can grow after the head has been admitted.
+    pub(crate) fn head_bytes(&self) -> usize {
+        self.method.capacity()
+            + self.uri.capacity()
+            + self.request_id.capacity()
+            + self.headers.capacity() * size_of::<Header>()
+            + self
+                .headers
+                .iter()
+                .map(|h| h.name.capacity() + h.value.capacity())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn prepare_upload(&mut self, handler: &dyn Handler) -> Result<(), u16> {
+        self.upload_handler = handler.prepare_upload(self)?;
+        Ok(())
+    }
+
+    pub(crate) fn clear_upload(&mut self) {
+        self.upload_handler = None;
+    }
+
+    pub(crate) fn begin_body(&mut self, handler: &dyn Handler) -> Result<BodyMode, u16> {
+        let mode = self
+            .upload_handler
+            .as_deref()
+            .unwrap_or(handler)
+            .begin_body(self)?;
+        // Sinks and exchanges own the rest of the upload.
+        if matches!(mode, BodyMode::Stream(_) | BodyMode::Exchange(_)) {
+            self.clear_upload();
+        }
+        Ok(mode)
+    }
+
+    pub(crate) fn finish(&mut self, handler: &dyn Handler, mode: BodyMode) -> Reply {
+        match mode {
+            BodyMode::Stream(sink) => sink.finish(self),
+            BodyMode::Buffer | BodyMode::Discard => self
+                .upload_handler
+                .take()
+                .as_deref()
+                .unwrap_or(handler)
+                .respond(self),
+            BodyMode::Exchange(exchange) => Reply::Pending(exchange),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,7 +326,7 @@ pub trait BodySink: Send {
 
     /// Called once after successful framing, including trailer validation.
     /// The request contains headers and transport metadata with an empty body.
-    fn finish(self: Box<Self>, request: &Request) -> Reply;
+    fn finish(self: Box<Self>, ctx: &HttpContext) -> Reply;
 }
 
 pub trait Handler: Send + Sync {
@@ -263,31 +339,31 @@ pub trait Handler: Send + Sync {
     /// Validate an upload and optionally pin its handler until the
     /// message is complete. The default preserves the current handler and
     /// callback order. A dispatcher may return its already validated child.
-    fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
-        self.validate_head(request)?;
+    fn prepare_upload(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
+        self.validate_head(ctx)?;
         Ok(None)
     }
 
     /// Check a syntactically valid request before receiving a framed body.
-    /// The body and transport metadata are not available yet. Keep this check
-    /// side-effect free. Bodyless requests go straight to respond.
-    fn validate_head(&self, _request: &Request) -> Result<(), u16> {
+    /// The request ID is available here. The body and transport metadata are
+    /// populated later. Keep this check side-effect free.
+    fn validate_head(&self, _ctx: &HttpContext) -> Result<(), u16> {
         Ok(())
     }
 
     /// Called after admission and validation, before any 100 Continue. Peer,
     /// effective client and TLS metadata are available. Err rejects the upload.
-    fn begin_body(&self, _request: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, _ctx: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Buffer)
     }
 
     /// Override for a streamed response. A streaming upload uses BodySink::finish
     /// instead. Existing bounded handlers can implement handle alone.
-    fn respond(&self, request: &Request) -> Reply {
-        self.handle(request).into()
+    fn respond(&self, ctx: &HttpContext) -> Reply {
+        self.handle(ctx).into()
     }
 
-    fn handle(&self, _request: &Request) -> Response {
+    fn handle(&self, _ctx: &HttpContext) -> Response {
         Response {
             status: 404,
             headers: Vec::new(),
@@ -668,13 +744,12 @@ impl AccessFields {
         fields
     }
 
-    pub(crate) fn capture(
-        self,
-        request: Request,
-        request_id: String,
-        status: u16,
-        include_query: bool,
-    ) -> AccessLog {
+    pub(crate) fn capture(self, ctx: HttpContext, status: u16, include_query: bool) -> AccessLog {
+        let HttpContext {
+            request,
+            request_id,
+            ..
+        } = ctx;
         let host = if self.host || self.url {
             request
                 .headers
@@ -890,7 +965,7 @@ mod tests {
         req.method = "M".repeat(5000);
         for record in [
             AccessLog::from_request(&req, "id".into(), 200),
-            AccessFields::ALL.capture(req, "id".into(), 200, false),
+            AccessFields::ALL.capture(HttpContext::new(req, "id".into()), 200, false),
         ] {
             let host = record.http_host.unwrap();
             let method = record.method.unwrap();
@@ -928,7 +1003,10 @@ mod tests {
             request.host().unwrap().as_ptr(),
             request.method.as_ptr(),
         );
-        let access = AccessFields::for_logger(&logger).capture(request, "id".into(), 200, false);
+        let ctx = HttpContext::new(request, "id".into());
+        let id = ctx.request_id.as_ptr();
+        let access = AccessFields::for_logger(&logger).capture(ctx, 200, false);
+        assert_eq!(access.request_id.as_ptr(), id);
         assert_eq!(access.uri.as_ref().unwrap().as_ptr(), uri);
         assert_eq!(access.http_host.as_ref().unwrap().as_ptr(), host);
         assert_eq!(access.method.as_ref().unwrap().as_ptr(), method);

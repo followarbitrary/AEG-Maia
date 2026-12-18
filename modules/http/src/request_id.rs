@@ -3,6 +3,8 @@ use ring::digest::{self, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Length of the hex-encoded, 128-bit request ID.
+pub(crate) const ID_BYTES: usize = 32;
 const HEADER_SCAN_LIMIT: usize = 1024;
 const HEADER_SAMPLE_BYTES: usize = 256;
 
@@ -60,9 +62,9 @@ fn generate_with(
     hash.update(&(sample.len() as u64).to_be_bytes());
     hash.update(sample);
     let hash = hash.finish();
-    let mut id = String::with_capacity(32);
+    let mut id = String::with_capacity(ID_BYTES);
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &byte in &hash.as_ref()[..16] {
+    for &byte in &hash.as_ref()[..ID_BYTES / 2] {
         id.push(HEX[(byte >> 4) as usize] as char);
         id.push(HEX[(byte & 0x0f) as usize] as char);
     }

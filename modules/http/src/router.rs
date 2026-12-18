@@ -3,8 +3,8 @@
 use super::config::{HttpConfig, MatchType, RouteConfig};
 use super::matcher;
 use super::types::{
-    Authority, AuthorityRef, BodyMode, Handler, Header, Reply, Request, Response, Version,
-    parse_authority, parse_authority_ref,
+    Authority, AuthorityRef, BodyMode, Handler, Header, HttpContext, Reply, Request, Response,
+    Version, parse_authority, parse_authority_ref,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,11 +31,11 @@ impl Fallback {
 }
 
 impl Handler for Fallback {
-    fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Discard)
     }
 
-    fn handle(&self, _: &Request) -> Response {
+    fn handle(&self, _: &HttpContext) -> Response {
         self.0.clone()
     }
 }
@@ -62,12 +62,10 @@ impl Methods {
 
 fn prepare_child(
     child: &Arc<dyn Handler>,
-    request: &Request,
+    ctx: &HttpContext,
 ) -> Result<Option<Arc<dyn Handler>>, u16> {
     Ok(Some(
-        child
-            .prepare_upload(request)?
-            .unwrap_or_else(|| child.clone()),
+        child.prepare_upload(ctx)?.unwrap_or_else(|| child.clone()),
     ))
 }
 
@@ -186,23 +184,23 @@ impl Handler for GuardedHandler {
         self.inner.on_worker_start(worker)
     }
 
-    fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
-        self.policy.checked_path(request)?;
-        prepare_child(&self.inner, request)
+    fn prepare_upload(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
+        self.policy.checked_path(ctx)?;
+        prepare_child(&self.inner, ctx)
     }
 
-    fn validate_head(&self, request: &Request) -> Result<(), u16> {
-        self.policy.checked_path(request)?;
-        self.inner.validate_head(request)
+    fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+        self.policy.checked_path(ctx)?;
+        self.inner.validate_head(ctx)
     }
 
-    fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
-        self.inner.begin_body(request)
+    fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
+        self.inner.begin_body(ctx)
     }
 
-    fn respond(&self, request: &Request) -> Reply {
-        match self.policy.checked_path(request) {
-            Ok(_) => self.inner.respond(request),
+    fn respond(&self, ctx: &HttpContext) -> Reply {
+        match self.policy.checked_path(ctx) {
+            Ok(_) => self.inner.respond(ctx),
             Err(status) => Router::empty(status).into(),
         }
     }
@@ -346,10 +344,10 @@ impl Router {
 
     /// Return the selected handler, or the router's own HTTP reply when no
     /// handler applies. A handler's response is always final.
-    pub fn select(&self, request: &Request) -> Result<&dyn Handler, Response> {
-        match self.lookup(request).map_err(Self::empty)? {
+    pub fn select(&self, ctx: &HttpContext) -> Result<&dyn Handler, Response> {
+        match self.lookup(ctx).map_err(Self::empty)? {
             Selection::Handler(handler) => Ok(handler.as_ref()),
-            Selection::Fallback(handler) => Err(handler.handle(request)),
+            Selection::Fallback(handler) => Err(handler.handle(ctx)),
         }
     }
 }
@@ -372,39 +370,39 @@ impl Handler for Router {
         Ok(())
     }
 
-    fn prepare_upload(&self, request: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
-        match self.lookup(request)? {
-            Selection::Handler(handler) => prepare_child(handler, request),
+    fn prepare_upload(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
+        match self.lookup(ctx)? {
+            Selection::Handler(handler) => prepare_child(handler, ctx),
             Selection::Fallback(handler) => Ok(Some(handler.clone())),
         }
     }
 
-    fn validate_head(&self, request: &Request) -> Result<(), u16> {
-        if let Selection::Handler(handler) = self.lookup(request)? {
-            handler.validate_head(request)?;
+    fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+        if let Selection::Handler(handler) = self.lookup(ctx)? {
+            handler.validate_head(ctx)?;
         }
         Ok(())
     }
 
-    fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
-        match self.lookup(request)? {
-            Selection::Handler(handler) => handler.begin_body(request),
+    fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
+        match self.lookup(ctx)? {
+            Selection::Handler(handler) => handler.begin_body(ctx),
             _ => Ok(BodyMode::Discard),
         }
     }
 
     /// Compatibility entry point for bounded handlers. Use `respond` to
     /// support both buffered and streaming handlers.
-    fn handle(&self, request: &Request) -> Response {
-        match self.select(request) {
-            Ok(handler) => handler.handle(request),
+    fn handle(&self, ctx: &HttpContext) -> Response {
+        match self.select(ctx) {
+            Ok(handler) => handler.handle(ctx),
             Err(response) => response,
         }
     }
 
-    fn respond(&self, request: &Request) -> Reply {
-        match self.select(request) {
-            Ok(handler) => handler.respond(request),
+    fn respond(&self, ctx: &HttpContext) -> Reply {
+        match self.select(ctx) {
+            Ok(handler) => handler.respond(ctx),
             Err(response) => response.into(),
         }
     }
@@ -414,8 +412,8 @@ impl Handler for Router {
 mod tests {
     use super::*;
 
-    fn request(method: &str, uri: &str, host: Option<&str>) -> Request {
-        Request {
+    fn request(method: &str, uri: &str, host: Option<&str>) -> HttpContext {
+        let request = Request {
             peer_addr: None,
             client_ip: None,
             tls: None,
@@ -430,7 +428,8 @@ mod tests {
                 })
                 .collect(),
             body: Vec::new(),
-        }
+        };
+        HttpContext::new(request, "router-test".into())
     }
 
     fn config(hosts: &[&str]) -> HttpConfig {
@@ -451,26 +450,59 @@ mod tests {
     }
 
     #[test]
+    fn guarded_router_forwards_the_original_context_to_the_selected_handler() {
+        struct App(Arc<HttpContext>);
+        impl Handler for App {
+            fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+                assert!(std::ptr::eq(ctx, self.0.as_ref()));
+                Ok(())
+            }
+
+            fn handle(&self, ctx: &HttpContext) -> Response {
+                assert!(std::ptr::eq(ctx, self.0.as_ref()));
+                Response {
+                    status: 200,
+                    headers: vec![],
+                    body: ctx.request_id.as_bytes().into(),
+                }
+            }
+        }
+
+        let cfg = config(&["allowed"]);
+        let ctx = Arc::new(request("GET", "/hello", Some("allowed")));
+        let router =
+            Router::with_handler_factory(&cfg, |_| Ok(Arc::new(App(ctx.clone())))).unwrap();
+        let guarded = GuardedHandler::new(&cfg, Arc::new(router)).unwrap();
+        let selected = guarded.prepare_upload(&ctx).unwrap().unwrap();
+        for reply in [guarded.respond(&ctx), selected.respond(&ctx)] {
+            let Reply::Buffered(reply) = reply else {
+                panic!("expected an inline response");
+            };
+            assert_eq!(&*reply.body, ctx.request_id.as_bytes());
+        }
+    }
+
+    #[test]
     fn selected_handler_owns_every_phase_and_its_result_is_final() {
         struct App;
         impl Handler for App {
-            fn validate_head(&self, request: &Request) -> Result<(), u16> {
-                if request.header("reject").is_some() {
+            fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+                if ctx.header("reject").is_some() {
                     Err(409)
                 } else {
                     Ok(())
                 }
             }
 
-            fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+            fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
                 Ok(BodyMode::Buffer)
             }
 
-            fn respond(&self, request: &Request) -> Reply {
+            fn respond(&self, ctx: &HttpContext) -> Reply {
                 Response {
                     status: 404,
                     headers: vec![],
-                    body: request.body.clone().into(),
+                    body: ctx.body.clone().into(),
                 }
                 .into()
             }
@@ -490,27 +522,27 @@ mod tests {
         })
         .unwrap();
         assert_eq!(built, 2);
-        let mut req = request("GET", "/hello?query", Some("allowed"));
-        req.headers.push(Header {
+        let mut ctx = request("GET", "/hello?query", Some("allowed"));
+        ctx.request.headers.push(Header {
             name: "reject".into(),
             value: "1".into(),
         });
-        assert_eq!(router.validate_head(&req), Err(409));
-        req.headers.pop();
-        assert!(matches!(router.begin_body(&req), Ok(BodyMode::Buffer)));
-        req.body = b"from handler".to_vec();
-        let Reply::Buffered(reply) = router.respond(&req) else {
+        assert_eq!(router.validate_head(&ctx), Err(409));
+        ctx.request.headers.pop();
+        assert!(matches!(router.begin_body(&ctx), Ok(BodyMode::Buffer)));
+        ctx.request.body = b"from handler".to_vec();
+        let Reply::Buffered(reply) = router.respond(&ctx) else {
             panic!()
         };
         assert_eq!(reply.status, 404);
         assert_eq!(&*reply.body, b"from handler");
-        req.method = "HEAD".into();
-        let Reply::Buffered(reply) = router.respond(&req) else {
+        ctx.request.method = "HEAD".into();
+        let Reply::Buffered(reply) = router.respond(&ctx) else {
             panic!()
         };
         assert_eq!(&*reply.body, b"from handler");
-        req.method = "POST".into();
-        let Reply::Buffered(reply) = router.respond(&req) else {
+        ctx.request.method = "POST".into();
+        let Reply::Buffered(reply) = router.respond(&ctx) else {
             panic!()
         };
         assert_eq!(reply.status, 405);
@@ -913,13 +945,13 @@ mod tests {
     fn only_http10_allows_an_absent_host_with_an_explicit_wildcard() {
         for (hosts, expected) in [(vec!["*"], 200), (vec!["example.com"], 403), (vec![], 403)] {
             let router = Router::new(&config(&hosts)).unwrap();
-            let mut request = request("GET", "/hello", None);
+            let mut ctx = request("GET", "/hello", None);
             for version in [Version::Http11, Version::Http2, Version::Http3] {
-                request.version = version;
-                assert_eq!(router.handle(&request).status, 400);
+                ctx.request.version = version;
+                assert_eq!(router.handle(&ctx).status, 400);
             }
-            request.version = Version::Http10;
-            assert_eq!(router.handle(&request).status, expected);
+            ctx.request.version = Version::Http10;
+            assert_eq!(router.handle(&ctx).status, expected);
         }
     }
 

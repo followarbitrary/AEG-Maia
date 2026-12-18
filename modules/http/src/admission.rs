@@ -2,8 +2,9 @@
 mod shared;
 mod table;
 
-use crate::{Header, HttpConfig};
+use crate::{AccessLog, Handler, Header, HttpConfig, HttpContext};
 use aeg_maia::memory::SharedMemory;
+use aeg_maia::net::TlsHandshakeInfo;
 use shared::Shared;
 pub(crate) use shared::{capacity, region};
 use std::collections::BTreeMap;
@@ -43,6 +44,59 @@ pub(crate) struct Lease {
     request_ip: Option<IpAddr>,
     charged: usize,
     reuse_small_charge: bool,
+}
+
+impl HttpContext {
+    /// Shared head processing for all HTTP versions. Validation sees the request
+    /// ID but no transport metadata. Attach the addresses and TLS snapshot before
+    /// handing the request to a body consumer or logging a rejection.
+    pub(crate) fn admit(
+        &mut self,
+        config: &HttpConfig,
+        mut lease: Option<&mut Lease>,
+        tls: Option<Arc<TlsHandshakeInfo>>,
+        handler: &dyn Handler,
+        upload: bool,
+    ) -> Result<(), u16> {
+        let result = lease
+            .as_deref_mut()
+            .map_or(Ok(()), |lease| lease.admit_head(config, &self.headers))
+            .and_then(|()| {
+                if upload {
+                    self.prepare_upload(handler)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Some(lease) = lease {
+            self.request.peer_addr = Some(lease.peer_addr);
+            self.request.client_ip = Some(lease.client_ip());
+        }
+        self.request.tls = tls;
+        result
+    }
+}
+
+impl AccessLog {
+    /// Failed before a usable request was available. Keep only known facts.
+    pub(crate) fn rejected(
+        lease: Option<&Lease>,
+        tls: Option<Arc<TlsHandshakeInfo>>,
+        request_id: String,
+        status: u16,
+    ) -> Self {
+        Self {
+            peer_addr: lease.map(|lease| lease.peer_addr),
+            client_ip: lease.map(Lease::client_ip),
+            tls,
+            http_host: None,
+            request_id,
+            uri: None,
+            request_url: None,
+            method: None,
+            status,
+        }
+    }
 }
 
 impl Admission {

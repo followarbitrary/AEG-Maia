@@ -69,7 +69,8 @@ impl quic::Budget for Lease {
     }
 }
 
-struct Context<'a> {
+/// Borrowed QUIC and worker resources for one poll of a stream.
+struct Turn<'a> {
     config: &'a HttpConfig,
     handler: &'a dyn Handler,
     exchanges: &'a ExchangeContext,
@@ -84,7 +85,7 @@ struct Context<'a> {
     waker: &'a Waker,
 }
 
-impl Context<'_> {
+impl Turn<'_> {
     fn wake_at(&mut self, at: Instant) {
         self.next = Some(self.next.map_or(at, |next| next.min(at)));
     }
@@ -231,7 +232,7 @@ impl quic::Application for Http3 {
         output: &mut quic::Output,
         turn: &mut quic::Context<'_, Self>,
     ) -> Result<quic::Action, u64> {
-        let mut ctx = Context {
+        let mut ctx = Turn {
             config: &turn.app.config,
             handler: turn.app.handler.as_ref(),
             exchanges: &turn.app.exchanges,

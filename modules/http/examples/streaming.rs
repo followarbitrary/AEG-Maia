@@ -2,7 +2,7 @@
 //! Run on Linux or Windows with [modules.http] configured as in the repository README.
 use aeg_maia::module::Registry;
 use maia_module_http::{
-    BodyMode, BodySink, Handler, HttpModule, MatchType, Reply, Request, Response, RouteConfig,
+    BodyMode, BodySink, Handler, HttpContext, HttpModule, MatchType, Reply, Response, RouteConfig,
     Router, StreamResponse,
 };
 use std::io::Read;
@@ -11,19 +11,19 @@ use std::sync::Arc;
 struct CountHandler;
 
 impl Handler for CountHandler {
-    fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Stream(Box::new(Count(0))))
     }
 
-    fn respond(&self, request: &Request) -> Reply {
-        Box::new(Count(0)).finish(request)
+    fn respond(&self, ctx: &HttpContext) -> Reply {
+        Box::new(Count(0)).finish(ctx)
     }
 }
 
 struct BytesHandler;
 
 impl Handler for BytesHandler {
-    fn respond(&self, _: &Request) -> Reply {
+    fn respond(&self, _: &HttpContext) -> Reply {
         let source = std::io::repeat(b'x').take(2 * 1024 * 1024);
         StreamResponse::new(200, vec![], None, source).into()
     }
@@ -37,7 +37,7 @@ impl BodySink for Count {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, _: &Request) -> Reply {
+    fn finish(self: Box<Self>, _: &HttpContext) -> Reply {
         Response {
             status: 200,
             headers: vec![],

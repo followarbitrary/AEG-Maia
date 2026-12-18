@@ -7,7 +7,7 @@ use crate::router::GuardedHandler;
 use crate::types::AccessFields;
 use crate::{
     AccessLog, BodyMode, BodySink, Exchange, ExchangeContext, ExchangePoll, Handler, HttpConfig,
-    Reply, Request, Response, RouteConfig, Router, StreamResponse, Version,
+    HttpContext, Reply, Response, RouteConfig, Router, StreamResponse, Version,
 };
 use aeg_maia::net::quic::{self, Application, Input, Output, varint};
 use aeg_maia::net::{Connector, TlsHandshakeInfo};
@@ -295,7 +295,7 @@ impl Channel {
 struct Echo;
 
 impl Handler for Echo {
-    fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, request: &HttpContext) -> Result<BodyMode, u16> {
         assert_eq!(request.version, Version::Http3);
         assert!(request.peer_addr.is_some() && request.client_ip.is_some());
         assert_eq!(
@@ -309,7 +309,7 @@ impl Handler for Echo {
         }
     }
 
-    fn respond(&self, request: &Request) -> Reply {
+    fn respond(&self, request: &HttpContext) -> Reply {
         match request.path() {
             "/short" => StreamResponse::new(200, vec![], Some(1), io::empty()).into(),
             "/stream" => {
@@ -335,11 +335,57 @@ impl BodySink for Sink {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, request: &Request) -> Reply {
+    fn finish(self: Box<Self>, request: &HttpContext) -> Reply {
         assert!(request.body.is_empty());
         assert_eq!(request.header("digest"), None);
         StreamResponse::new(201, vec![], None, Cursor::new(self.0)).into()
     }
+}
+
+#[test]
+fn interleaved_uploads_keep_their_context_even_when_the_response_is_replaced() {
+    struct Trace(Arc<std::sync::Mutex<Vec<String>>>);
+    impl Handler for Trace {
+        fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+            assert!(ctx.tls.is_none());
+            self.0.lock().unwrap().push(ctx.request_id.clone());
+            Ok(())
+        }
+
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            assert!(ctx.tls.is_some());
+            assert_eq!(ctx.body, ctx.request_id.as_bytes());
+            Response {
+                status: 200,
+                headers: vec![],
+                // The full reply cannot fit alongside its HEADERS frame.
+                body: if ctx.path() == "/large" {
+                    vec![1; 4096].into()
+                } else {
+                    ctx.body.clone().into()
+                },
+            }
+        }
+    }
+    let config = HttpConfig {
+        max_buffer_bytes: 4096,
+        ..Default::default()
+    };
+    let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut session = Session::new(config, Trace(ids.clone()));
+    let mut first = session.open_id(0, &head(b"/large", &[]), false);
+    let mut second = session.open_id(4, &head(b"/small", &[]), false);
+    first.tick(&mut session, 0).unwrap();
+    second.tick(&mut session, 1).unwrap();
+    let ids = ids.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    second.append(&frame::data(ids[1].as_bytes()), true);
+    assert_eq!(second.reply(&mut session, 2, 200), ids[1].as_bytes());
+    first.append(&frame::data(ids[0].as_bytes()), true);
+    assert!(first.reply(&mut session, 3, 503).is_empty());
+    assert_eq!(session.logs[0].request_id, ids[1]);
+    assert_eq!(session.logs[1].request_id, ids[0]);
 }
 
 #[test]
@@ -475,12 +521,12 @@ fn incomplete_uploads_charge_shared_capacity_until_cancelled() {
 struct Buffered(Arc<[u8]>);
 
 impl Handler for Buffered {
-    fn validate_head(&self, _: &Request) -> Result<(), u16> {
+    fn validate_head(&self, _: &HttpContext) -> Result<(), u16> {
         // This handler rejects uploads. A bodyless GET or HEAD is allowed.
         Err(422)
     }
 
-    fn handle(&self, _: &Request) -> Response {
+    fn handle(&self, _: &HttpContext) -> Response {
         Response {
             status: 200,
             headers: vec![],
@@ -685,11 +731,11 @@ struct Origin {
 }
 
 impl Handler for Origin {
-    fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Exchange(Box::new(self.clone())))
     }
 
-    fn respond(&self, _: &Request) -> Reply {
+    fn respond(&self, _: &HttpContext) -> Reply {
         Reply::Pending(Box::new(self.clone()))
     }
 }
@@ -794,12 +840,12 @@ fn fixed_reader_wake_at_zero_credit_ends_the_source_wait_and_finishes_once() {
 fn upload_pins_the_prepared_handler_through_data_and_fin() {
     struct Dispatch;
     impl Handler for Dispatch {
-        fn prepare_upload(&self, req: &Request) -> Result<Option<Arc<dyn Handler>>, u16> {
+        fn prepare_upload(&self, req: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
             assert!(req.client_ip.is_none());
             Ok(Some(Arc::new(Echo)))
         }
 
-        fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
             Err(409)
         }
     }
@@ -1159,7 +1205,7 @@ fn unknown_length_eof_needs_no_credit_after_the_last_data_frame() {
 fn zero_credit_reads_at_most_one_byte_and_sends_it_when_credit_returns() {
     struct Source(Arc<AtomicUsize>);
     impl Handler for Source {
-        fn respond(&self, _: &Request) -> Reply {
+        fn respond(&self, _: &HttpContext) -> Reply {
             StreamResponse::new(200, vec![], None, Source(self.0.clone())).into()
         }
     }

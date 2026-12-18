@@ -34,8 +34,8 @@ pub use router::Router;
 pub use static_files::StaticFileHandler;
 pub use tls::HttpTlsConfig;
 pub use types::{
-    AccessLog, BodyMode, BodySink, Exchange, ExchangePoll, Handler, Header, Http1BodyHint, Reply,
-    Request, Response, StreamResponse, Version,
+    AccessLog, BodyMode, BodySink, Exchange, ExchangePoll, Handler, Header, Http1BodyHint,
+    HttpContext, Reply, Request, Response, StreamResponse, Version,
 };
 
 use admission::Admission;

@@ -101,7 +101,7 @@ fn zero_capacity_forces_literals_until_the_table_is_reenabled() {
 fn an_unaffordable_body_does_not_commit_its_original_headers() {
     struct Custom(usize);
     impl Handler for Custom {
-        fn handle(&self, _: &Request) -> Response {
+        fn handle(&self, _: &HttpContext) -> Response {
             Response {
                 status: 200,
                 headers: vec![crate::Header {

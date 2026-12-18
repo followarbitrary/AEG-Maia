@@ -9,7 +9,7 @@ use crate::admission::Lease;
 use crate::config::HttpConfig;
 use crate::scheduler::{TickResult, WriteProgress, rate_deadline};
 use crate::types::{
-    AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, Reply, Request, Version,
+    AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, HttpContext, Reply, Version,
 };
 use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
@@ -188,14 +188,15 @@ enum Step {
 // A complete request is held only until its final response head is available.
 // Synchronous handlers have no outstanding exchange and pay no request allocation.
 struct Pending {
-    request: Request,
+    ctx: HttpContext,
     exchange: Box<dyn Exchange>,
 }
 
 impl Pending {
     fn retained_bytes(&self) -> usize {
-        self.request
-            .retained_bytes()
+        self.ctx
+            .head_bytes()
+            .saturating_add(self.ctx.body.capacity())
             .saturating_add(self.exchange.buffered_bytes())
     }
 }
@@ -217,8 +218,6 @@ struct State {
     waiting: bool,
     wake_at: Option<Instant>,
     upload_paused_at: Option<Instant>,
-    request_id: Option<String>,
-    upload_handler: Option<Arc<dyn Handler>>,
     interim: bool,
     response_body: Option<OutgoingBody>,
     output: Vec<u8>,
@@ -255,8 +254,6 @@ impl State {
             waiting: false,
             wake_at: None,
             upload_paused_at: None,
-            request_id: None,
-            upload_handler: None,
             interim: false,
             response_body: None,
             output: Vec::new(),
@@ -364,7 +361,6 @@ impl State {
     fn request_storage(&self) -> usize {
         self.parser
             .retained_bytes()
-            .saturating_add(self.request_id.as_ref().map_or(0, String::capacity))
             .saturating_add(self.pending.as_deref().map_or(0, Pending::retained_bytes))
     }
 
@@ -432,8 +428,6 @@ impl State {
             self.response_body = None;
             self.pending = None;
             self.wake_at = None;
-            self.request_id = None;
-            self.upload_handler = None;
             self.input = Vec::new();
             self.parser.reset();
             if self.output.is_empty() {
@@ -661,68 +655,46 @@ impl State {
                 self.parser
                     .parse_buffered(&mut self.input, limits, |head, raw| {
                         let has_body = head.has_body();
-                        let request = head.request_mut();
-                        if let Some(lease) = &mut self.lease {
-                            lease
-                                .admit_head(config, &request.headers)
-                                .map_err(|status| ParseError {
-                                    status,
-                                    message: "Client admission failed",
-                                })?;
-                        }
-                        let upload = if has_body {
-                            let upload =
-                                handler
-                                    .prepare_upload(request)
-                                    .map_err(|status| ParseError {
-                                        status,
-                                        message: "Request head rejected",
-                                    })?;
-                            // A shorter body deadline also applies when the final
-                            // header fragment contains the whole body.
-                            if self.request_started.is_some_and(|start| {
-                                self.last_read.saturating_duration_since(start)
-                                    >= Duration::from_millis(config.body_timeout_ms)
-                            }) {
-                                return Err(ParseError {
-                                    status: 408,
-                                    message: "Request timeout",
-                                });
-                            }
-                            upload
-                        } else {
-                            None
-                        };
-                        // Generate once, before invoking any effectful upload callback.
-                        self.request_id = next_id(crate::request_id::header_data(raw));
-                        if self.request_id.is_none() {
+                        let ctx = head.context_mut();
+                        let Some(id) = next_id(crate::request_id::header_data(raw)) else {
                             entropy_failed = true;
                             return Err(ParseError {
                                 status: 500,
                                 message: "Request ID unavailable",
                             });
-                        }
-                        request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
-                        request.client_ip = self.lease.as_ref().map(Lease::client_ip);
-                        request.tls = self.tls.clone();
+                        };
+                        ctx.request_id = id;
+                        ctx.admit(
+                            config,
+                            self.lease.as_mut(),
+                            self.tls.clone(),
+                            handler,
+                            has_body,
+                        )
+                        .map_err(|status| ParseError {
+                            status,
+                            message: "Request head rejected",
+                        })?;
                         if !has_body {
                             return Ok(BodyMode::Buffer);
                         }
-                        send_continue = request.version == Version::Http11
-                            && request.header("expect").is_some();
-                        let mode = upload
-                            .as_deref()
-                            .unwrap_or(handler)
-                            .begin_body(request)
-                            .map_err(|status| ParseError {
-                                status,
-                                message: "Upload rejected",
-                            })?;
-                        // Sinks and exchanges own the remainder of their upload.
-                        if matches!(mode, BodyMode::Buffer | BodyMode::Discard) {
-                            self.upload_handler = upload;
+                        // The deadline applies even if the final header fragment
+                        // contains the entire body.
+                        if self.request_started.is_some_and(|start| {
+                            self.last_read.saturating_duration_since(start)
+                                >= Duration::from_millis(config.body_timeout_ms)
+                        }) {
+                            return Err(ParseError {
+                                status: 408,
+                                message: "Request timeout",
+                            });
                         }
-                        Ok(mode)
+                        send_continue =
+                            ctx.version == Version::Http11 && ctx.header("expect").is_some();
+                        ctx.begin_body(handler).map_err(|status| ParseError {
+                            status,
+                            message: "Upload rejected",
+                        })
                     })
             };
             if entropy_failed {
@@ -748,17 +720,8 @@ impl State {
                     // activity; budget yields must not strand it on the next tick.
                     let mode = self.parser.take_body_mode();
                     self.parser.reset();
-                    let request = parsed.request;
-                    let reply = match mode {
-                        BodyMode::Stream(sink) => sink.finish(&request),
-                        BodyMode::Buffer | BodyMode::Discard => self
-                            .upload_handler
-                            .take()
-                            .as_deref()
-                            .unwrap_or(handler)
-                            .respond(&request),
-                        BodyMode::Exchange(exchange) => Reply::Pending(exchange),
-                    };
+                    let mut ctx = parsed.ctx;
+                    let reply = ctx.finish(handler, mode);
                     self.close_after_write =
                         !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
                     if let Reply::Pending(exchange) = reply {
@@ -766,12 +729,10 @@ impl State {
                         // The completed request gets one head deadline, including
                         // any remaining setup. Partial upstream heads never renew it.
                         self.last_activity = now;
-                        self.pending = Some(Box::new(Pending { request, exchange }));
+                        self.pending = Some(Box::new(Pending { ctx, exchange }));
                         continue;
                     }
-                    if !self.finish_response(request, Ok(reply), None, config, logs, buffer_limit) {
-                        return false;
-                    }
+                    self.finish_response(ctx, Ok(reply), None, config, logs, buffer_limit);
                     handled += 1;
                 }
                 Err(error) => {
@@ -1024,48 +985,42 @@ impl State {
             }
             Err(status) => (Err(status), None),
         };
-        let request = if let Some(pending) = self.pending.take() {
+        let ctx = if let Some(pending) = self.pending.take() {
             self.request_started = (!self.input.is_empty()).then_some(self.last_read);
-            pending.request
+            pending.ctx
         } else {
             // An early final reply must never leave unconsumed upload bytes
             // eligible for pipeline parsing.
             self.close_after_write = true;
             self.input = Vec::new();
-            let Some(request) = self.parser.take_incomplete_request() else {
+            let Some(ctx) = self.parser.take_incomplete_request() else {
                 return Step::Close;
             };
             self.parser.reset();
             self.upload_paused_at = None;
             self.body_started = None;
             self.request_started = None;
-            request
+            ctx
         };
         self.last_activity = now;
-        if self.finish_response(request, reply, source, config, logs, buffer_limit) {
-            Step::Replied
-        } else {
-            Step::Close
-        }
+        self.finish_response(ctx, reply, source, config, logs, buffer_limit);
+        Step::Replied
     }
 
     fn finish_response(
         &mut self,
-        request: Request,
+        ctx: HttpContext,
         reply: Result<Reply, u16>,
         source: Option<AsyncSource>,
         config: &HttpConfig,
         logs: &mut Vec<AccessLog>,
         buffer_limit: usize,
-    ) -> bool {
-        let Some(request_id) = self.request_id.take() else {
-            return false;
-        };
+    ) {
         self.requests_handled = self.requests_handled.saturating_add(1);
         self.close_after_write |= self.draining
             || (config.keep_alive_max_requests != 0
                 && self.requests_handled >= config.keep_alive_max_requests);
-        let head = request.method == "HEAD";
+        let head = ctx.method == "HEAD";
         let result = reply.and_then(|reply| {
             let complete = matches!(
                 source.as_ref().and_then(|s| s.hint.as_ref()),
@@ -1074,8 +1029,7 @@ impl State {
             let status = self
                 .queue_reply(
                     reply,
-                    &request,
-                    &request_id,
+                    &ctx,
                     config.chunked_response,
                     complete,
                     buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
@@ -1095,7 +1049,7 @@ impl State {
             }
             Err(status) => {
                 let (encoded, status) =
-                    error_response(status, request.version, head, Some(&request_id));
+                    error_response(status, ctx.version, head, Some(&ctx.request_id));
                 self.output = encoded;
                 self.close_after_write = true;
                 status
@@ -1116,17 +1070,14 @@ impl State {
             self.response_body = None;
             self.input = Vec::new();
             self.close_after_write = true;
-            (self.output, status) = error_response(503, request.version, head, Some(&request_id));
+            (self.output, status) = error_response(503, ctx.version, head, Some(&ctx.request_id));
         }
         if config.access_log {
-            logs.push(self.access_fields.capture(
-                request,
-                request_id,
-                status,
-                config.access_log_include_query,
-            ));
+            logs.push(
+                self.access_fields
+                    .capture(ctx, status, config.access_log_include_query),
+            );
         }
-        true
     }
 
     // Only a fully buffered reader can run before the first downstream
@@ -1156,14 +1107,13 @@ impl State {
     fn queue_reply(
         &mut self,
         mut reply: Reply,
-        request: &Request,
-        request_id: &str,
+        ctx: &HttpContext,
         chunked: bool,
         complete: bool,
         buffer_limit: usize,
     ) -> Result<u16, String> {
-        let version = request.version;
-        let head = request.method == "HEAD";
+        let version = ctx.version;
+        let head = ctx.method == "HEAD";
         let headers = match &mut reply {
             Reply::Buffered(response) => &mut response.headers,
             Reply::Stream(response) => &mut response.headers,
@@ -1183,7 +1133,7 @@ impl State {
                     version,
                     head,
                     self.close_after_write,
-                    Some(request_id),
+                    Some(&ctx.request_id),
                 )?;
                 Ok(response.status)
             }
@@ -1203,7 +1153,7 @@ impl State {
                     version,
                     head,
                     self.close_after_write,
-                    Some(request_id),
+                    Some(&ctx.request_id),
                 )?;
                 if send_body {
                     // Reuse the charged head buffer for each subsequent block.
@@ -1233,13 +1183,14 @@ impl State {
         next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
-        let context = self.parser.context();
-        self.upload_handler = None;
-        self.pending = None;
-        // Sample bounded protocol/header data before clearing malformed input.
+        let framing = self.parser.response_framing();
+        // Before the head validates, sample bounded input for a fresh error ID.
+        // A later validation or body failure keeps the original request ID.
         let Some(request_id) = self
-            .request_id
-            .take()
+            .parser
+            .take_incomplete_request()
+            .map(|ctx| ctx.request_id)
+            .or_else(|| self.pending.take().map(|pending| pending.ctx.request_id))
             .or_else(|| next_id(crate::request_id::header_data(&self.input)))
         else {
             return false;
@@ -1249,20 +1200,15 @@ impl State {
         self.request_started = None;
         self.body_started = None;
         let (output, status) =
-            error_response(status, context.version, context.head, Some(&request_id));
+            error_response(status, framing.version, framing.head, Some(&request_id));
         self.output = output;
         if access_log {
-            logs.push(AccessLog {
-                peer_addr: self.lease.as_ref().map(|lease| lease.peer_addr),
-                client_ip: self.lease.as_ref().map(Lease::client_ip),
-                tls: self.tls.clone(),
-                http_host: None,
+            logs.push(AccessLog::rejected(
+                self.lease.as_ref(),
+                self.tls.clone(),
                 request_id,
-                uri: None,
-                request_url: None,
-                method: None,
                 status,
-            });
+            ));
         }
         self.written = 0;
         self.close_after_write = true;
@@ -1381,7 +1327,7 @@ fn error_response(
 mod tests {
     use super::*;
     use crate::scheduler::Scheduler;
-    use crate::types::{Header, Request, Response};
+    use crate::types::{Header, Response};
     use aeg_maia::net::tls::rustls;
     use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
     use aeg_maia::timer::{TimerBackend, TimerService};
@@ -1413,7 +1359,7 @@ mod tests {
     }
 
     impl Handler for TestHandler {
-        fn handle(&self, request: &Request) -> Response {
+        fn handle(&self, request: &HttpContext) -> Response {
             self.calls.fetch_add(1, Ordering::Relaxed);
             self.seen_tls.lock().unwrap().push(request.tls.clone());
             let access = AccessLog::from_request(request, "handler-view".into(), 200);

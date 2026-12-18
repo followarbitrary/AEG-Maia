@@ -6,8 +6,7 @@ use crate::admission::Lease;
 use crate::scheduler::{BodyRead, WriteProgress, rate_deadline};
 use crate::types::{MAX_BUFFERED_BODY_BYTES, MAX_RESPONSE_BODY_BYTES};
 use crate::{
-    AccessLog, BodyMode, ExchangePoll, Handler, HttpConfig, Reply, Request, StreamResponse,
-    request_id,
+    AccessLog, BodyMode, ExchangePoll, HttpConfig, HttpContext, Reply, StreamResponse, request_id,
 };
 use std::collections::VecDeque;
 use std::io::{Cursor, Read};
@@ -39,10 +38,10 @@ enum Phase {
 }
 
 struct Incoming {
-    request: Option<Request>,
-    upload_handler: Option<Arc<dyn Handler>>,
+    // A rejected head may wait behind other streams with no buffer budget.
+    // Keep just the generated ID inline if the head cannot be parsed or kept.
+    context: Result<HttpContext, [u8; request_id::ID_BYTES]>,
     head_bytes: usize,
-    request_id: String,
     mode: BodyMode,
     error: Option<u16>,
     expected: Option<usize>,
@@ -102,14 +101,18 @@ impl Stream {
             .as_ref()
             .map_or(&[][..], |(r, _)| r.path().as_bytes());
         let request_id = request_id::generate(sample).ok_or(frame::INTERNAL_ERROR)?;
+        let inline_id = |id: &str| id.as_bytes().try_into().expect("fixed-length request ID");
+        let (context, expected, error) = match decoded {
+            Ok((_, Some(n))) if end && n != 0 => return Err(frame::PROTOCOL_ERROR),
+            Ok((request, length)) => (Ok(HttpContext::new(request, request_id)), length, None),
+            Err(status) => (Err(inline_id(&request_id)), None, Some(status)),
+        };
         let mut incoming = Incoming {
-            request: None,
-            upload_handler: None,
+            context,
             head_bytes: 0,
-            request_id,
             mode: BodyMode::Buffer,
-            error: None,
-            expected: None,
+            error,
+            expected,
             received: 0,
             partial: 0,
             data: VecDeque::new(),
@@ -120,20 +123,19 @@ impl Stream {
             paused: None,
             wake_at: None,
         };
-        if matches!(&decoded, Ok((_, Some(n))) if end && *n != 0) {
-            return Err(frame::PROTOCOL_ERROR);
+        if incoming.error.is_none() {
+            incoming.error = incoming.begin(&mut lease, turn).err();
         }
-        incoming.error = decoded
-            .and_then(|(request, length)| incoming.begin(request, length, &mut lease, turn))
-            .err();
         if incoming.error.is_some() {
             // An early rejection can wait behind another stream's output.
             // Release any exchange and keep log fields only if they fit.
             incoming.mode = BodyMode::Discard;
-            incoming.upload_handler = None;
-            if incoming.charge(&mut lease).is_err() {
-                incoming.request = None;
-                incoming.head_bytes = 0;
+            if let Ok(ctx) = &mut incoming.context {
+                ctx.clear_upload();
+                if !lease.retain(incoming.head_bytes) {
+                    incoming.context = Err(inline_id(&ctx.request_id));
+                    incoming.head_bytes = 0;
+                }
             }
         }
         Ok(Self {
@@ -208,7 +210,7 @@ impl Stream {
     pub(super) fn trailers(&mut self, fields: Option<Fields>, turn: &Turn<'_>) -> Result<(), u32> {
         self.data(&[], true, turn)?;
         if let Phase::Request(input) = &mut self.phase {
-            if let Some(request) = input.request.as_ref() {
+            if let Ok(request) = input.context.as_ref() {
                 match fields
                     .ok_or(431u16)
                     .and_then(|fields| message::trailers(fields, request, turn.config))
@@ -319,53 +321,33 @@ impl Stream {
 
     pub(super) fn expects_continue(&self) -> bool {
         matches!(&self.phase, Phase::Request(i) if !self.ended && i.error.is_none() && i.expected != Some(0)
-            && i.request.as_ref().is_some_and(|r| r.header("expect").is_some()))
+            && i.context.as_ref().is_ok_and(|r| r.header("expect").is_some()))
     }
 }
 
 impl Incoming {
-    fn begin(
-        &mut self,
-        mut request: Request,
-        length: Option<usize>,
-        lease: &mut Lease,
-        turn: &Turn<'_>,
-    ) -> Result<(), u16> {
-        self.expected = length;
-        let validation = lease
-            .admit_head(turn.config, &request.headers)
-            .and_then(|()| {
-                if !self.complete {
-                    let upload = turn.handler.prepare_upload(&request)?;
-                    if turn.now >= self.started + Duration::from_millis(turn.config.body_timeout_ms)
-                    {
-                        return Err(408);
-                    }
-                    return Ok(upload);
-                }
-                Ok(None)
-            });
-        // Match HTTP/1's callback contract. Only begin_body and subsequent
-        // callbacks see transport metadata. Rejections still log it.
-        request.peer_addr = Some(lease.peer_addr);
-        request.client_ip = Some(lease.client_ip());
-        request.tls = turn.tls.clone();
+    fn begin(&mut self, lease: &mut Lease, turn: &Turn<'_>) -> Result<(), u16> {
+        let ctx = self.context.as_mut().expect("decoded request");
+        let validation = ctx.admit(
+            turn.config,
+            Some(lease),
+            turn.tls.clone(),
+            turn.handler,
+            !self.complete,
+        );
         // The upload can grow the body but cannot mutate the request head.
-        self.head_bytes = request.retained_bytes() - request.body.capacity();
-        self.request = Some(request);
-        let upload = validation?;
+        self.head_bytes = ctx.head_bytes();
+        validation?;
+        if !self.complete
+            && turn.now >= self.started + Duration::from_millis(turn.config.body_timeout_ms)
+        {
+            return Err(408);
+        }
         self.charge(lease)?;
         if !self.complete {
-            let request = self.request.as_ref().unwrap();
-            self.mode = upload
-                .as_deref()
-                .unwrap_or(turn.handler)
-                .begin_body(request)?;
-            if matches!(self.mode, BodyMode::Buffer | BodyMode::Discard) {
-                self.upload_handler = upload;
-            }
+            self.mode = self.context.as_mut().unwrap().begin_body(turn.handler)?;
             if matches!(self.mode, BodyMode::Buffer)
-                && length.is_some_and(|n| n > MAX_BUFFERED_BODY_BYTES)
+                && self.expected.is_some_and(|n| n > MAX_BUFFERED_BODY_BYTES)
             {
                 return Err(413);
             }
@@ -377,8 +359,7 @@ impl Incoming {
     fn charge(&self, lease: &mut Lease) -> Result<(), u16> {
         let bytes = self
             .head_bytes
-            .saturating_add(self.request.as_ref().map_or(0, |r| r.body.capacity()))
-            .saturating_add(self.request_id.capacity())
+            .saturating_add(self.context.as_ref().map_or(0, |r| r.body.capacity()))
             .saturating_add(self.data.capacity())
             .saturating_add(match &self.mode {
                 BodyMode::Exchange(e) => e.buffered_bytes(),
@@ -490,17 +471,11 @@ impl Incoming {
                 return Ok(Poll::Ready(None));
             }
         }
-        let request = self.request.as_ref().unwrap();
-        let reply = match std::mem::take(&mut self.mode) {
-            BodyMode::Stream(sink) => sink.finish(request),
-            BodyMode::Buffer | BodyMode::Discard => self
-                .upload_handler
-                .take()
-                .as_deref()
-                .unwrap_or(turn.handler)
-                .respond(request),
-            BodyMode::Exchange(_) => unreachable!(),
-        };
+        let reply = self
+            .context
+            .as_mut()
+            .unwrap()
+            .finish(turn.handler, std::mem::take(&mut self.mode));
         let mut source = Source::default();
         let response = match reply {
             Reply::Pending(exchange) => {
@@ -535,15 +510,14 @@ impl Incoming {
             BodyMode::Stream(sink) => sink.chunk(chunk)?,
             BodyMode::Exchange(exchange) => exchange.chunk(chunk)?,
             BodyMode::Buffer => {
-                let request = self.request.as_mut().unwrap();
+                let request = &mut self.context.as_mut().unwrap().request;
                 let len = self.received + chunk.len();
                 if len > MAX_BUFFERED_BODY_BYTES {
                     return Err(413);
                 }
-                let overhead = self.head_bytes + self.request_id.capacity();
                 let available = lease
                     .buffer_limit()
-                    .saturating_sub(overhead)
+                    .saturating_sub(self.head_bytes)
                     .saturating_sub(self.data.len() - chunk.len());
                 if len > available {
                     return Err(503);
@@ -582,14 +556,17 @@ impl Incoming {
         turn: &mut Turn<'_>,
         lease: &mut Lease,
     ) -> (u16, Vec<crate::Header>, Option<Final>) {
-        let head = self.request.as_ref().is_some_and(|r| r.method == "HEAD");
+        let (id, head) = match &self.context {
+            Ok(ctx) => (ctx.request_id.as_str(), ctx.method == "HEAD"),
+            Err(id) => (std::str::from_utf8(id).expect("hex request ID"), false),
+        };
         let result = reply.and_then(|(mut response, source)| {
             let (headers, body) = crate::fields::response(
                 response.status,
                 std::mem::take(&mut response.headers),
                 response.length,
                 head,
-                &self.request_id,
+                id,
             )
             .map_err(|_| if source.asynchronous { 502u16 } else { 500u16 })?;
             let charge = if body {
@@ -609,29 +586,21 @@ impl Incoming {
             } else {
                 500
             };
-            let (headers, _) =
-                crate::fields::response(status, Vec::new(), Some(0), false, &self.request_id)
-                    .expect("validated internal error");
+            let (headers, _) = crate::fields::response(status, Vec::new(), Some(0), false, id)
+                .expect("validated internal error");
             (status, headers, None)
         });
         if turn.config.access_log {
-            let id = std::mem::take(&mut self.request_id);
-            let log = match self.request.take() {
-                Some(request) => {
-                    turn.fields
-                        .capture(request, id, status, turn.config.access_log_include_query)
-                }
-                None => AccessLog {
-                    peer_addr: Some(lease.peer_addr),
-                    client_ip: Some(lease.client_ip()),
-                    tls: turn.tls.clone(),
-                    http_host: None,
-                    request_id: id,
-                    uri: None,
-                    request_url: None,
-                    method: None,
+            let log = match std::mem::replace(&mut self.context, Err([0; request_id::ID_BYTES])) {
+                Ok(ctx) => turn
+                    .fields
+                    .capture(ctx, status, turn.config.access_log_include_query),
+                Err(id) => AccessLog::rejected(
+                    Some(lease),
+                    turn.tls.clone(),
+                    String::from_utf8(id.into()).expect("hex request ID"),
                     status,
-                },
+                ),
             };
             turn.logs.push(log);
         }

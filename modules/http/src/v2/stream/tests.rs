@@ -53,7 +53,7 @@ fn with_stream(
 
 struct Buffered(Arc<[u8]>);
 impl Handler for Buffered {
-    fn handle(&self, _: &Request) -> Response {
+    fn handle(&self, _: &HttpContext) -> Response {
         Response {
             status: 200,
             headers: vec![],
@@ -80,6 +80,44 @@ fn only_configured_inline_responses_share_the_body_budget() {
         with_stream(handler, true, CHUNK, |stream, turn, _| {
             stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
             assert_eq!(turn.logs[0].status, status);
+        });
+    }
+}
+
+#[test]
+fn rejected_head_keeps_its_original_id_when_header_storage_is_released() {
+    #[derive(Default)]
+    struct Trace(std::sync::OnceLock<String>);
+    impl Handler for Trace {
+        fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+            self.0.set(ctx.request_id.clone()).unwrap();
+            Ok(())
+        }
+    }
+    for budget in [0, request_id::ID_BYTES - 1, request_id::ID_BYTES] {
+        let trace = Trace::default();
+        with_stream(&trace, false, budget, |stream, turn, connection| {
+            // The rejection can wait behind other streams even if the lease
+            // cannot cover a single heap-allocated request ID.
+            assert_eq!(connection.buffer_limit(), budget);
+            let mut wire = vec![];
+            assert!(matches!(
+                stream.advance(turn, &mut wire, &mut 0, &mut Default::default()),
+                Outcome::Finished
+            ));
+            let log = &turn.logs[0];
+            assert_eq!(log.status, 503);
+            assert!(log.uri.is_none());
+            assert_eq!(&log.request_id, trace.0.get().unwrap());
+            let frame = frame::parse(&wire).unwrap().unwrap();
+            let fields = hpack::Decoder::default()
+                .decode(frame.payload, 1024)
+                .unwrap()
+                .unwrap();
+            assert!(fields.contains(&(b":status".to_vec(), b"503".to_vec())));
+            assert!(
+                fields.contains(&(b"x-request-id".to_vec(), log.request_id.as_bytes().to_vec()))
+            );
         });
     }
 }
@@ -253,7 +291,7 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
         timed_out: Arc<AtomicBool>,
     }
     impl Handler for Origin {
-        fn respond(&self, _: &Request) -> Reply {
+        fn respond(&self, _: &HttpContext) -> Reply {
             Reply::Pending(Box::new(self.clone()))
         }
     }
@@ -356,7 +394,7 @@ fn downstream_backpressure_does_not_report_an_upstream_timeout() {
 fn fixed_length_replies_charge_only_their_maximum_read_size() {
     struct Body(Option<u64>);
     impl Handler for Body {
-        fn respond(&self, _: &Request) -> Reply {
+        fn respond(&self, _: &HttpContext) -> Reply {
             StreamResponse::new(200, vec![], self.0, std::io::repeat(1)).into()
         }
     }

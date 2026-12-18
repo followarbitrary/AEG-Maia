@@ -26,8 +26,8 @@ pub(crate) use health::Checks;
 pub use tls::ProxyTlsConfig;
 
 use crate::{
-    BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, Reply, Request, Response,
-    StreamResponse,
+    BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, Reply, Request,
+    Response, StreamResponse,
 };
 use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
 pub(crate) use pool::Pool;
@@ -418,19 +418,19 @@ impl Handler for ReverseProxyHandler {
         Ok(())
     }
 
-    fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
-        Ok(BodyMode::Exchange(self.start(request, true)?))
+    fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
+        Ok(BodyMode::Exchange(self.start(ctx, true)?))
     }
 
-    fn respond(&self, request: &Request) -> Reply {
+    fn respond(&self, ctx: &HttpContext) -> Reply {
         // Usually bodyless. A wrapping handler may also delegate here after
         // buffering a complete body. Never emit framing for bytes we lack.
-        let pending = self.start(request, false).and_then(|mut exchange| {
-            if exchange.remaining.is_some_and(|n| n != request.body.len()) {
+        let pending = self.start(ctx, false).and_then(|mut exchange| {
+            if exchange.remaining.is_some_and(|n| n != ctx.body.len()) {
                 return Err(400);
             }
-            if !request.body.is_empty() {
-                exchange.chunk(&request.body)?;
+            if !ctx.body.is_empty() {
+                exchange.chunk(&ctx.body)?;
             }
             Ok(exchange)
         });
@@ -1041,7 +1041,8 @@ mod tests {
             aeg_maia::timer::TimerService::new(),
             &crate::HttpConfig::default(),
         );
-        let Reply::Pending(mut exchange) = handler.respond(&test_request()) else {
+        let ctx = HttpContext::new(test_request(), "proxy-test".into());
+        let Reply::Pending(mut exchange) = handler.respond(&ctx) else {
             panic!("expected proxy exchange")
         };
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1465,11 +1466,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn http2_and_http3_uploads_without_length_can_be_streamed_or_delegated_after_buffering() {
-        let handler = ReverseProxyHandler::from_authority("localhost:80").unwrap();
-        let mut request = parse_request(
-            b"POST / HTTP/1.1\r\nHost: a\r\n\r\n",
+    fn upload_context(wire: &[u8]) -> HttpContext {
+        let request = parse_request(
+            wire,
             ParseLimits {
                 max_header_bytes: 1024,
                 max_body_bytes: 3,
@@ -1478,15 +1477,22 @@ mod tests {
         .unwrap()
         .unwrap()
         .request;
+        HttpContext::new(request, "proxy-test".into())
+    }
+
+    #[test]
+    fn http2_and_http3_uploads_without_length_can_be_streamed_or_delegated_after_buffering() {
+        let handler = ReverseProxyHandler::from_authority("localhost:80").unwrap();
+        let mut ctx = upload_context(b"POST / HTTP/1.1\r\nHost: a\r\n\r\n");
         for version in [Version::Http2, Version::Http3] {
-            request.version = version;
-            request.body.clear();
-            let BodyMode::Exchange(mut relay) = handler.begin_body(&request).unwrap() else {
+            ctx.request.version = version;
+            ctx.request.body.clear();
+            let BodyMode::Exchange(mut relay) = handler.begin_body(&ctx).unwrap() else {
                 panic!("missing relay")
             };
             relay.chunk(b"abc").unwrap();
-            request.body = b"abc".to_vec();
-            assert!(matches!(handler.respond(&request), Reply::Pending(_)));
+            ctx.request.body = b"abc".to_vec();
+            assert!(matches!(handler.respond(&ctx), Reply::Pending(_)));
         }
     }
 
@@ -1519,19 +1525,10 @@ mod tests {
                 "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
-            let mut request = parse_request(
-                wire.as_bytes(),
-                ParseLimits {
-                    max_header_bytes: 1024,
-                    max_body_bytes: 3,
-                },
-            )
-            .unwrap()
-            .unwrap()
-            .request;
-            request.body.clear();
-            let send = |request: &Request, complete| {
-                let BodyMode::Exchange(mut relay) = handler.begin_body(request).unwrap() else {
+            let mut ctx = upload_context(wire.as_bytes());
+            ctx.request.body.clear();
+            let send = |ctx: &HttpContext, complete| {
+                let BodyMode::Exchange(mut relay) = handler.begin_body(ctx).unwrap() else {
                     panic!("missing relay")
                 };
                 drive(&mut *relay, false);
@@ -1552,13 +1549,13 @@ mod tests {
                 peer.read_to_string(&mut received).unwrap();
                 received
             };
-            let full = send(&request, false);
+            let full = send(&ctx, false);
             assert!(full.contains(&format!("Content-Length: {}\r\n", body.len())));
             assert!(full.ends_with(&format!("\r\n\r\n{body}")));
             for version in [Version::Http2, Version::Http3] {
-                request.version = version;
-                assert_eq!(send(&request, false), &full[..full.len() - 1]);
-                assert_eq!(send(&request, true), full);
+                ctx.request.version = version;
+                assert_eq!(send(&ctx, false), &full[..full.len() - 1]);
+                assert_eq!(send(&ctx, true), full);
             }
         }
     }
@@ -1566,21 +1563,12 @@ mod tests {
     #[test]
     fn custom_uploads_cannot_exceed_or_shorten_the_forwarded_length() {
         let handler = ReverseProxyHandler::from_authority("localhost:80").unwrap();
-        let req = parse_request(
-            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc",
-            ParseLimits {
-                max_header_bytes: 1024,
-                max_body_bytes: 3,
-            },
-        )
-        .unwrap()
-        .unwrap()
-        .request;
-        let BodyMode::Exchange(mut long) = handler.begin_body(&req).unwrap() else {
+        let ctx = upload_context(b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc");
+        let BodyMode::Exchange(mut long) = handler.begin_body(&ctx).unwrap() else {
             panic!()
         };
         assert_eq!(long.chunk(b"abcd"), Err(400));
-        let BodyMode::Exchange(mut short) = handler.begin_body(&req).unwrap() else {
+        let BodyMode::Exchange(mut short) = handler.begin_body(&ctx).unwrap() else {
             panic!()
         };
         short.chunk(b"a").unwrap();
@@ -1608,17 +1596,8 @@ mod tests {
             ),
         ] {
             let wire = format!("POST / HTTP/1.1\r\nHost: example.org\r\n{field}\r\n\r\n{data}");
-            let request = parse_request(
-                wire.as_bytes(),
-                ParseLimits {
-                    max_header_bytes: 4096,
-                    max_body_bytes: 1024,
-                },
-            )
-            .unwrap()
-            .unwrap()
-            .request;
-            let Reply::Pending(mut exchange) = handler.respond(&request) else {
+            let ctx = upload_context(wire.as_bytes());
+            let Reply::Pending(mut exchange) = handler.respond(&ctx) else {
                 panic!()
             };
             let worker = ExchangeContext::new(

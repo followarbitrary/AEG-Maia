@@ -11,8 +11,8 @@ fn complete_head_uses_decoded_request_line_for_error_context() {
         let mut parser = RequestParser::default();
         let parsed = parser.parse(wire, LIMITS).unwrap().unwrap();
         assert_eq!(
-            parser.context(),
-            RequestContext {
+            parser.response_framing(),
+            ResponseFraming {
                 version: parsed.request.version,
                 head: true,
             }
@@ -120,8 +120,8 @@ fn leading_empty_lines_count_towards_header_limit_and_wire_offsets() {
     assert!(parser.head_scan_bytes <= 10 * wire.len() + 128);
     assert_eq!(parser.head_length(), Some(wire.len()));
     assert_eq!(
-        parser.context(),
-        RequestContext {
+        parser.response_framing(),
+        ResponseFraming {
             version: Version::Http10,
             head: true
         }
@@ -241,11 +241,11 @@ fn request_line_crlf_at_simd_boundaries_preserves_context() {
         for split in cr_index - 1..=cr_index + 2 {
             let mut parser = RequestParser::default();
             assert!(parser.parse(&wire[..split], LIMITS).unwrap().is_none());
-            assert_eq!(parser.context().head, split == cr_index + 2);
+            assert_eq!(parser.response_framing().head, split == cr_index + 2);
             assert_same(&parser.parse(&wire, LIMITS).unwrap().unwrap(), &expected);
             assert_eq!(
-                parser.context(),
-                RequestContext {
+                parser.response_framing(),
+                ResponseFraming {
                     version: Version::Http10,
                     head: true
                 }
@@ -281,7 +281,7 @@ fn incomplete_unsupported_version_waits_and_complete_invalid_utf8_wins() {
     let error = parser.parse(wire, LIMITS).unwrap_err();
     assert_eq!(error.status, 400);
     assert_eq!(error.message, "Invalid request headers");
-    assert_eq!(parser.context(), RequestContext::default());
+    assert_eq!(parser.response_framing(), ResponseFraming::default());
     assert_eq!(parse_request(wire, LIMITS).unwrap_err(), error);
 
     let valid_headers = b"HEAD / HTTP/2.0\r\nHost: a\r\n\r\n";
@@ -295,7 +295,7 @@ fn incomplete_unsupported_version_waits_and_complete_invalid_utf8_wins() {
         );
     }
     assert_eq!(parser.parse(valid_headers, LIMITS).unwrap_err().status, 505);
-    assert_eq!(parser.context(), RequestContext::default());
+    assert_eq!(parser.response_framing(), ResponseFraming::default());
 }
 
 #[test]
@@ -408,8 +408,8 @@ fn head_error_context_survives_split_request_line_and_bad_headers() {
                 assert!(parser.parse(&wire[..split], LIMITS).unwrap().is_none());
                 assert_eq!(parser.parse(&wire, LIMITS).unwrap_err().status, status);
                 assert_eq!(
-                    parser.context(),
-                    RequestContext {
+                    parser.response_framing(),
+                    ResponseFraming {
                         version: if protocol == "1.0" {
                             Version::Http10
                         } else {
@@ -431,8 +431,8 @@ fn head_error_context_survives_split_request_line_and_bad_headers() {
     assert!(parser.parse(&wire[..128], limits).unwrap().is_none());
     assert_eq!(parser.parse(&wire, limits).unwrap_err().status, 431);
     assert_eq!(
-        parser.context(),
-        RequestContext {
+        parser.response_framing(),
+        ResponseFraming {
             version: Version::Http10,
             head: true
         }
@@ -453,9 +453,9 @@ fn invalid_or_unfinished_head_lines_never_set_head_context() {
         for split in 0..line.len() {
             let mut parser = RequestParser::default();
             let _ = parser.parse(&wire[..split], LIMITS);
-            assert_eq!(parser.context(), RequestContext::default());
+            assert_eq!(parser.response_framing(), ResponseFraming::default());
             assert!(parser.parse(&wire, LIMITS).is_err());
-            assert_eq!(parser.context(), RequestContext::default());
+            assert_eq!(parser.response_framing(), ResponseFraming::default());
         }
     }
 }
@@ -542,14 +542,14 @@ fn reset_clears_scan_offsets_length_and_response_context_for_pipeline() {
     }
     let result = parser.parse(&pipeline, LIMITS).unwrap().unwrap();
     assert_same(&result, &complete(first, LIMITS));
-    assert!(parser.context().head);
+    assert!(parser.response_framing().head);
     parser.reset();
-    assert_eq!(parser.context(), RequestContext::default());
+    assert_eq!(parser.response_framing(), ResponseFraming::default());
     let remaining = &pipeline[result.consumed..];
     let result = parser.parse(remaining, LIMITS).unwrap().unwrap();
     assert_same(&result, &complete(second, LIMITS));
     parser.reset();
-    assert_eq!(parser.context(), RequestContext::default());
+    assert_eq!(parser.response_framing(), ResponseFraming::default());
     let result = parser
         .parse(&remaining[result.consumed..], LIMITS)
         .unwrap()
@@ -573,7 +573,7 @@ fn reset_after_incomplete_head_discards_pending_cr() {
             .is_none()
     );
     parser.reset();
-    assert_eq!(parser.context(), RequestContext::default());
+    assert_eq!(parser.response_framing(), ResponseFraming::default());
     let wire = b"GET / HTTP/1.1\r\nHost: a\r\n\r\n";
     for end in 1..wire.len() {
         assert!(parser.parse(&wire[..end], LIMITS).unwrap().is_none());

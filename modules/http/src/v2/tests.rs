@@ -1,6 +1,6 @@
 //! Deterministic worker turns with a synthetic clock and a nonblocking peer.
 use super::*;
-use crate::{Admission, Connector, Request, Response, TimerService};
+use crate::{Admission, Connector, HttpContext, Response, TimerService};
 use frame::*;
 use std::io;
 
@@ -8,7 +8,7 @@ const POST: &[u8] = b"\x83\x86\x84\x01\x01a";
 
 struct App;
 impl Handler for App {
-    fn handle(&self, _: &Request) -> Response {
+    fn handle(&self, _: &HttpContext) -> Response {
         Response {
             status: 200,
             headers: vec![],
@@ -277,15 +277,66 @@ fn the_minimum_connection_budget_serves_a_small_request() {
 }
 
 #[test]
+fn request_ids_follow_interleaved_uploads_to_their_own_headers_and_logs() {
+    #[derive(Default)]
+    struct Trace(std::sync::Mutex<Vec<String>>);
+    impl Handler for Trace {
+        fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+            self.0.lock().unwrap().push(ctx.request_id.clone());
+            Ok(())
+        }
+
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            assert_eq!(ctx.body, ctx.request_id.as_bytes());
+            App.handle(ctx)
+        }
+    }
+    let mut client = Client::new();
+    let trace = Trace::default();
+    for id in [1, 3] {
+        headers(&mut client.peer.input, id, false, POST);
+    }
+    assert!(client.tick_with(0, &trace));
+    let ids = trace.0.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    for (ms, id, request_id) in [(1, 3, &ids[1]), (3, 1, &ids[0])] {
+        push(
+            &mut client.peer.input,
+            DATA,
+            END_STREAM,
+            id,
+            request_id.as_bytes(),
+        );
+        assert!(client.tick_with(ms, &trace));
+        assert!(client.tick_with(ms + 1, &trace));
+        assert_eq!(&client.logs.last().unwrap().request_id, request_id);
+    }
+    let mut decoder = hpack::Decoder::default();
+    let mut wire = client.peer.wire.as_slice();
+    let mut replies = vec![];
+    while let Some(frame) = parse(wire).unwrap() {
+        if frame.kind == HEADERS {
+            let fields = decoder.decode(frame.payload, 1024).unwrap().unwrap();
+            let id = &ids[(frame.id / 2) as usize];
+            assert!(fields.contains(&(b"x-request-id".to_vec(), id.as_bytes().to_vec())));
+            replies.push(frame.id);
+        }
+        wire = &wire[9 + frame.payload.len()..];
+    }
+    assert_eq!(replies, [3, 1]);
+}
+
+#[test]
 fn streaming_handler_sees_metadata_after_validation_and_finishes_after_trailers() {
     struct Upload(Vec<u8>);
     impl Handler for Upload {
-        fn validate_head(&self, req: &Request) -> Result<(), u16> {
+        fn validate_head(&self, req: &HttpContext) -> Result<(), u16> {
             assert_eq!(req.version, crate::Version::Http2);
             assert!(req.peer_addr.is_none() && req.client_ip.is_none());
             Ok(())
         }
-        fn begin_body(&self, req: &Request) -> Result<crate::BodyMode, u16> {
+        fn begin_body(&self, req: &HttpContext) -> Result<crate::BodyMode, u16> {
             assert_eq!(req.client_ip, Some(req.peer_addr.unwrap().ip()));
             Ok(crate::BodyMode::Stream(Box::new(Upload(vec![]))))
         }
@@ -295,7 +346,7 @@ fn streaming_handler_sees_metadata_after_validation_and_finishes_after_trailers(
             self.0.extend_from_slice(bytes);
             Ok(())
         }
-        fn finish(self: Box<Self>, req: &Request) -> crate::Reply {
+        fn finish(self: Box<Self>, req: &HttpContext) -> crate::Reply {
             assert_eq!(self.0, b"payload");
             assert!(req.body.is_empty());
             assert!(req.header("x").is_none());
@@ -320,7 +371,7 @@ fn only_expired_source_waits_with_client_credit_mark_the_reader_failed() {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Origin(Arc<AtomicBool>);
     impl Handler for Origin {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::Reply::Pending(Box::new(Origin(self.0.clone())))
         }
     }
@@ -375,7 +426,7 @@ fn only_expired_source_waits_with_client_credit_mark_the_reader_failed() {
 fn an_expired_upload_never_starts_the_handler_or_sends_continue() {
     struct Unused;
     impl Handler for Unused {
-        fn begin_body(&self, _: &Request) -> Result<crate::BodyMode, u16> {
+        fn begin_body(&self, _: &HttpContext) -> Result<crate::BodyMode, u16> {
             panic!("expired uploads cannot start a body handler")
         }
     }
@@ -404,7 +455,7 @@ fn waiting_exchanges_only_poll_when_their_own_waker_fires() {
     #[derive(Clone, Default)]
     struct Waiting(Arc<Mutex<Vec<Waker>>>);
     impl Handler for Waiting {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::Reply::Pending(Box::new(self.clone()))
         }
     }
@@ -546,7 +597,7 @@ fn expired_stream_at_the_hard_write_limit_leaves_its_peers_alive() {
 fn partial_transport_writes_refresh_the_rate_deadline_until_flush() {
     struct Content;
     impl Handler for Content {
-        fn handle(&self, _: &Request) -> Response {
+        fn handle(&self, _: &HttpContext) -> Response {
             Response {
                 status: 200,
                 headers: vec![crate::Header {
@@ -618,7 +669,7 @@ fn partial_transport_writes_refresh_the_rate_deadline_until_flush() {
 fn full_data_frames_reuse_the_output_buffer_until_the_download_finishes() {
     struct Download;
     impl Handler for Download {
-        fn respond(&self, _: &Request) -> crate::Reply {
+        fn respond(&self, _: &HttpContext) -> crate::Reply {
             crate::StreamResponse::new(200, vec![], Some((3 * CHUNK) as u64), io::repeat(42)).into()
         }
     }

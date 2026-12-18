@@ -3,6 +3,67 @@ use crate::admission::Admission;
 use crate::{BodySink, StreamResponse};
 
 #[test]
+fn http_context_follows_a_fragmented_upload_and_changes_on_the_next_request() {
+    struct App;
+    impl Handler for App {
+        fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+            assert_eq!(ctx.request_id, "first");
+            assert_eq!(ctx.request.version, Version::Http11);
+            assert!(ctx.peer_addr.is_none() && ctx.body.is_empty());
+            Ok(())
+        }
+
+        fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
+            assert_eq!(ctx.request_id, "first");
+            assert_eq!(ctx.peer_addr.unwrap().port(), 1234);
+            assert_eq!(ctx.header("x-request-id"), Some("client"));
+            Ok(BodyMode::Buffer)
+        }
+
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            match ctx.path() {
+                "/upload" => {
+                    assert_eq!(ctx.request_id, "first");
+                    assert_eq!(ctx.body, b"abc");
+                }
+                "/next" => {
+                    assert_eq!(ctx.request_id, "second");
+                    assert_eq!(ctx.version, Version::Http10);
+                    assert!(ctx.body.is_empty());
+                }
+                path => panic!("unexpected request {path}"),
+            }
+            Response {
+                status: 200,
+                headers: vec![],
+                body: Default::default(),
+            }
+        }
+    }
+
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let admission = Admission::new(cfg.max_buffer_bytes);
+    let mut state = State::new(now);
+    state.lease = admission.acquire("127.0.0.1:1234".parse().unwrap(), &cfg);
+    let mut io = ScriptedIo::new(
+        b"POST /upload HTTP/1.1\r\nHost: test\r\nX-Request-Id: client\r\nContent-Length: 3\r\n\r\na",
+    );
+    let mut ids = ["first", "second"].into_iter();
+    let mut next = |_: &[u8]| Some(ids.next().unwrap().to_owned());
+    let partial = state.tick(&mut io, &cfg, &App, false, &mut next, now);
+    assert!(partial.alive && partial.logs.is_empty());
+    io.input.extend(b"bcGET /next HTTP/1.0\r\n\r\n");
+    let done = state.tick(&mut io, &cfg, &App, false, &mut next, now);
+    assert_eq!(done.logs.len(), 2);
+    let wire = text(&io);
+    for (log, id) in done.logs.iter().zip(["first", "second"]) {
+        assert_eq!(log.request_id, id);
+        assert_eq!(wire.matches(&format!("X-Request-Id: {id}\r\n")).count(), 1);
+    }
+}
+
+#[test]
 fn fragmented_uploads_resolve_each_policy_once_and_never_reuse_a_pipeline_route() {
     use crate::router::{GuardedHandler, POLICY_CHECKS};
     let cfg = HttpConfig {
@@ -121,11 +182,11 @@ fn continue_is_skipped_on_final_decisions_and_http10() {
 struct Counter(Arc<AtomicUsize>);
 
 impl Handler for Counter {
-    fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Stream(Box::new(Self(self.0.clone()))))
     }
 
-    fn handle(&self, request: &Request) -> Response {
+    fn handle(&self, request: &HttpContext) -> Response {
         assert_eq!(request.path(), "/next");
         Response {
             status: 204,
@@ -143,7 +204,7 @@ impl BodySink for Counter {
         Ok(())
     }
 
-    fn finish(self: Box<Self>, request: &Request) -> Reply {
+    fn finish(self: Box<Self>, request: &HttpContext) -> Reply {
         assert!(request.body.is_empty());
         let size = self.0.load(Ordering::Relaxed);
         StreamResponse::new(201, vec![], Some(size as u64), io::repeat(b'y')).into()
@@ -205,7 +266,7 @@ struct Generator {
 }
 
 impl Handler for Generator {
-    fn respond(&self, _: &Request) -> Reply {
+    fn respond(&self, _: &HttpContext) -> Reply {
         struct Source(Arc<AtomicUsize>);
         impl Read for Source {
             fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
@@ -376,12 +437,21 @@ fn partial_upload_charges_the_id_and_adjusts_reads_to_a_small_budget() {
     let mut io = ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 16384\r\n\r\n");
     let waiting = tick(&mut state, &mut io, &cfg, &handler, false, now);
     assert!(waiting.alive);
-    assert_eq!(
-        state.retained_bytes(),
-        state.input.capacity()
-            + state.parser.retained_bytes()
-            + state.request_id.as_ref().unwrap().capacity()
+    let mut other = State::new(now);
+    let mut same_head = ScriptedIo::new(&state.input);
+    let larger_id = "transport-id".to_string() + "-more";
+    let extra = larger_id.capacity() - "transport-id".len();
+    let mut id = Some(larger_id);
+    let waiting = other.tick(
+        &mut same_head,
+        &cfg,
+        &handler,
+        false,
+        &mut |_| id.take(),
+        now,
     );
+    assert!(waiting.alive);
+    assert_eq!(other.retained_bytes(), state.retained_bytes() + extra);
     io.input.extend(std::iter::repeat_n(b'x', 16384));
     let result = tick(&mut state, &mut io, &cfg, &handler, false, now);
     assert_eq!(result.logs[0].status, 201);
@@ -394,13 +464,21 @@ fn partial_upload_charges_the_id_and_adjusts_reads_to_a_small_budget() {
 fn rejected_or_incomplete_uploads_never_call_finish_or_dispatch_a_successor() {
     struct Upload;
     impl Handler for Upload {
-        fn begin_body(&self, request: &Request) -> Result<BodyMode, u16> {
+        fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+            assert_eq!(ctx.request_id, "original");
+            if ctx.path() == "/reject-head" {
+                return Err(409);
+            }
+            Ok(())
+        }
+        fn begin_body(&self, request: &HttpContext) -> Result<BodyMode, u16> {
+            assert_eq!(request.request_id, "original");
             if request.path() == "/deny" {
                 return Err(403);
             }
             Ok(BodyMode::Stream(Box::new(Self)))
         }
-        fn respond(&self, _: &Request) -> Reply {
+        fn respond(&self, _: &HttpContext) -> Reply {
             panic!("unexpected dispatch")
         }
     }
@@ -412,12 +490,13 @@ fn rejected_or_incomplete_uploads_never_call_finish_or_dispatch_a_successor() {
                 Ok(())
             }
         }
-        fn finish(self: Box<Self>, _: &Request) -> Reply {
+        fn finish(self: Box<Self>, _: &HttpContext) -> Reply {
             panic!("unexpected commit")
         }
     }
     let now = Instant::now();
     for (path, framing, status) in [
+        ("/reject-head", "Content-Length: 2\r\n\r\n", 409),
         (
             "/deny",
             "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n",
@@ -438,16 +517,19 @@ fn rejected_or_incomplete_uploads_never_call_finish_or_dispatch_a_successor() {
         let mut io =
             ScriptedIo::new(format!("POST {path} HTTP/1.1\r\nHost: test\r\n{framing}").as_bytes());
         io.eof = true;
-        let result = tick(
-            &mut State::new(now),
+        let mut id = Some("original".to_owned());
+        let result = State::new(now).tick(
             &mut io,
             &HttpConfig::default(),
             &Upload,
             false,
+            &mut |_| id.take(),
             now,
         );
         assert!(!result.alive);
         assert_eq!(result.logs.len(), 1);
+        assert_eq!(result.logs[0].request_id, "original");
+        assert!(text(&io).contains("X-Request-Id: original\r\n"));
         assert!(text(&io).starts_with(&format!("HTTP/1.1 {status} ")));
     }
 }
@@ -478,7 +560,7 @@ fn waiting_on_continue_flush_never_extends_the_body_deadline() {
 fn streaming_write_rate_and_deadline_cover_all_blocks_through_flush() {
     struct Big;
     impl Handler for Big {
-        fn respond(&self, _: &Request) -> Reply {
+        fn respond(&self, _: &HttpContext) -> Reply {
             StreamResponse::new(200, vec![], Some(64 * 1024), io::repeat(b'x')).into()
         }
     }
@@ -641,7 +723,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
         .request;
         assert_eq!(
             matches!(
-                handler.respond(&next),
+                handler.respond(&HttpContext::new(next, "next".into())),
                 Reply::Buffered(Response { status: 503, .. })
             ),
             matches!(stop, Stop::Idle | Stop::EarlyReply),
@@ -654,7 +736,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
 fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadline() {
     struct Gate(Arc<AtomicBool>);
     impl Handler for Gate {
-        fn respond(&self, _: &Request) -> Reply {
+        fn respond(&self, _: &HttpContext) -> Reply {
             Reply::Pending(Box::new(Self(self.0.clone())))
         }
     }
@@ -757,7 +839,7 @@ fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadli
 fn blocked_exchange_pauses_client_reads_and_the_rate_clock_but_not_the_upload_limit() {
     struct Pause(Arc<AtomicUsize>);
     impl Handler for Pause {
-        fn begin_body(&self, _: &Request) -> Result<BodyMode, u16> {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
             Ok(BodyMode::Exchange(Box::new(Self(self.0.clone()))))
         }
     }
@@ -963,8 +1045,8 @@ fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
     assert_eq!(other.buffer_limit(), 4096);
 }
 
-fn parsed_get() -> Request {
-    crate::v1::parser::parse_request(
+fn parsed_get(id: &str) -> HttpContext {
+    let request = crate::v1::parser::parse_request(
         &request("/"),
         ParseLimits {
             max_header_bytes: 1024,
@@ -973,7 +1055,8 @@ fn parsed_get() -> Request {
     )
     .unwrap()
     .unwrap()
-    .request
+    .request;
+    HttpContext::new(request, id.into())
 }
 
 #[test]
@@ -989,21 +1072,20 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
         };
         let now = Instant::now();
         let mut state = State::new(now);
-        state.request_id = Some("ready".to_owned());
         let source = AsyncSource {
             buffered_bytes: bytes.len(),
             timeout: None,
             hint: ready.then_some(crate::Http1BodyHint::Complete),
         };
         let mut logs = vec![];
-        assert!(state.finish_response(
-            parsed_get(),
+        state.finish_response(
+            parsed_get("ready"),
             Ok(StreamResponse::new(200, vec![], Some(2), bytes).into()),
             Some(source),
             &cfg,
             &mut logs,
-            cfg.max_buffer_bytes
-        ));
+            cfg.max_buffer_bytes,
+        );
         let mut io = ScriptedIo::new(b"");
         tick(&mut state, &mut io, &cfg, &TestHandler::new(), false, now);
         assert_eq!(io.write_calls, expected);
@@ -1016,9 +1098,8 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
 }
 
 fn queue_short_proxy_response(state: &mut State, cfg: &HttpConfig) {
-    state.request_id = Some("first".into());
-    assert!(state.finish_response(
-        parsed_get(),
+    state.finish_response(
+        parsed_get("first"),
         Ok(StreamResponse::new(200, vec![], Some(2), &b"ok"[..]).into()),
         Some(AsyncSource {
             buffered_bytes: 2,
@@ -1028,7 +1109,7 @@ fn queue_short_proxy_response(state: &mut State, cfg: &HttpConfig) {
         cfg,
         &mut vec![],
         cfg.max_buffer_bytes,
-    ));
+    );
 }
 
 #[test]
@@ -1108,7 +1189,6 @@ fn fixed_async_body_coalescing_respects_size_and_partial_writes() {
         (2048, false, false),
     ] {
         let mut state = State::new(now);
-        state.request_id = Some("ready".to_owned());
         let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
         let reads = Arc::new(AtomicUsize::new(0));
         let reader = Counted(io::Cursor::new(data.clone()), reads.clone());
@@ -1118,14 +1198,14 @@ fn fixed_async_body_coalescing_respects_size_and_partial_writes() {
             timeout: None,
             hint: complete.then_some(crate::Http1BodyHint::Complete),
         };
-        assert!(state.finish_response(
-            parsed_get(),
+        state.finish_response(
+            parsed_get("ready"),
             Ok(response.into()),
             Some(source),
             &cfg,
             &mut vec![],
             cfg.max_buffer_bytes,
-        ));
+        );
         assert_eq!(reads.load(Ordering::Relaxed), usize::from(coalesced));
         let mut io = ScriptedIo::new(b"");
         // Stall inside the combined body, or inside the headers for a stream.
@@ -1150,7 +1230,6 @@ fn fixed_async_body_coalescing_respects_size_and_partial_writes() {
 fn complete_stream_replaces_spoofed_ids_and_fits_the_exact_wire_budget() {
     let cfg = HttpConfig::default();
     let mut state = State::new(Instant::now());
-    state.request_id = Some("transport".to_owned());
     let fields = ["x-request-id", "X-ReQuEsT-Id"].map(|name| Header {
         name: name.into(),
         value: "spoofed".into(),
@@ -1168,14 +1247,14 @@ fn complete_stream_replaces_spoofed_ids_and_fits_the_exact_wire_budget() {
         "Content-Length: 2\r\n\r\nok",
     )
     .len();
-    assert!(state.finish_response(
-        parsed_get(),
+    state.finish_response(
+        parsed_get("transport"),
         Ok(response.into()),
         Some(source),
         &cfg,
         &mut vec![],
-        size
-    ));
+        size,
+    );
     let wire = std::str::from_utf8(&state.output).unwrap();
     assert_eq!(wire.len(), size);
     assert!(wire.starts_with("HTTP/1.1 200 OK\r\nX-Request-Id: transport\r\n"));

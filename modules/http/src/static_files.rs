@@ -8,7 +8,7 @@ use windows::open_at;
 
 use crate::ExchangeContext;
 use crate::types::{
-    BodyMode, Exchange, ExchangePoll, Handler, Header, Reply, Request, Response, StreamResponse,
+    BodyMode, Exchange, ExchangePoll, Handler, Header, HttpContext, Reply, Response, StreamResponse,
 };
 use pool::{Pending, Pool, Slot};
 use std::fs::File;
@@ -46,12 +46,12 @@ impl Handler for StaticFileHandler {
         file_pool(worker).map(|_| ())
     }
 
-    fn begin_body(&self, _request: &Request) -> Result<BodyMode, u16> {
+    fn begin_body(&self, _ctx: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Discard)
     }
 
-    fn respond(&self, request: &Request) -> Reply {
-        if !matches!(request.method.as_str(), "GET" | "HEAD") {
+    fn respond(&self, ctx: &HttpContext) -> Reply {
+        if !matches!(ctx.method.as_str(), "GET" | "HEAD") {
             return Response {
                 status: 405,
                 headers: vec![Header {
@@ -62,11 +62,11 @@ impl Handler for StaticFileHandler {
             }
             .into();
         }
-        match crate::matcher::normalize_path(request.path()) {
+        match crate::matcher::normalize_path(ctx.path()) {
             Some(path) => Reply::Pending(Box::new(Open {
                 handler: self.clone(),
                 path: path.into(),
-                head: request.method == "HEAD",
+                head: ctx.method == "HEAD",
                 pending: None,
             })),
             None => Response {
@@ -391,7 +391,8 @@ fn content_type(name: &CStr) -> &'static str {
 mod tests {
     use super::StaticFileHandler;
     use crate::types::{
-        BodyMode, ExchangePoll, Handler, Header, Reply, Request, StreamResponse, Version,
+        BodyMode, ExchangePoll, Handler, Header, HttpContext, Reply, Request, StreamResponse,
+        Version,
     };
     #[cfg(unix)]
     use std::ffi::CString;
@@ -431,8 +432,8 @@ mod tests {
         }
     }
 
-    fn request(method: &str, uri: &str) -> Request {
-        Request {
+    fn request(method: &str, uri: &str) -> HttpContext {
+        let request = Request {
             peer_addr: None,
             client_ip: None,
             tls: None,
@@ -444,7 +445,8 @@ mod tests {
                 value: "localhost".into(),
             }],
             body: vec![],
-        }
+        };
+        HttpContext::new(request, "static-test".into())
     }
 
     struct Signal(mpsc::Sender<()>);
@@ -514,9 +516,9 @@ mod tests {
             }
         }
 
-        fn serve(&self, handler: &dyn Handler, req: &Request) -> (StreamResponse, usize) {
+        fn serve(&self, handler: &dyn Handler, ctx: &HttpContext) -> (StreamResponse, usize) {
             handler.on_worker_start(&self.ctx).unwrap();
-            let Reply::Pending(mut open) = handler.respond(req) else {
+            let Reply::Pending(mut open) = handler.respond(ctx) else {
                 panic!("file lookup must be deferred to the worker's file pool");
             };
             assert!(open.buffered_bytes() > 0);

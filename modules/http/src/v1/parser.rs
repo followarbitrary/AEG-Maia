@@ -1,8 +1,8 @@
 //! Bounded, incremental HTTP/1 framing; no routing or socket I/O.
 
 use crate::types::{
-    BodyMode, Header, MAX_BUFFERED_BODY_BYTES, MAX_HEADERS, Request, Version, forbidden_trailer,
-    is_token, parse_authority_ref, valid_header_value,
+    BodyMode, Header, HttpContext, MAX_BUFFERED_BODY_BYTES, MAX_HEADERS, Request, Version,
+    forbidden_trailer, is_token, parse_authority_ref, valid_header_value,
 };
 use memchr::{memchr2_iter, memmem};
 use std::collections::BTreeSet;
@@ -55,12 +55,12 @@ fn error(status: u16, message: &'static str) -> ParseError {
 /// Response framing metadata, not a validated request or access-log record.
 /// Only an exact, supported request line can establish this context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct RequestContext {
+pub(super) struct ResponseFraming {
     pub version: Version,
     pub head: bool,
 }
 
-impl Default for RequestContext {
+impl Default for ResponseFraming {
     fn default() -> Self {
         Self {
             version: Version::Http11,
@@ -69,8 +69,16 @@ impl Default for RequestContext {
     }
 }
 
+/// The driver keeps the context while the parser consumes HTTP/1 framing.
+#[derive(Debug)]
+pub(super) struct Incoming {
+    pub ctx: HttpContext,
+    pub consumed: usize,
+    pub keep_alive: bool,
+}
+
 pub(super) struct ParsedHead {
-    parsed: ParsedRequest,
+    parsed: Incoming,
     head_length: usize,
     chunks: Option<ChunkDecoder>,
     // Computed once, only when a head survives a receive operation.
@@ -78,8 +86,8 @@ pub(super) struct ParsedHead {
 }
 
 impl ParsedHead {
-    pub(super) fn request_mut(&mut self) -> &mut Request {
-        &mut self.parsed.request
+    pub(super) fn context_mut(&mut self) -> &mut HttpContext {
+        &mut self.parsed.ctx
     }
 
     /// Decide from framing alone, before touching any coalesced body.
@@ -132,7 +140,7 @@ pub(super) struct RequestParser {
     request_line_done: bool,
     head: Option<ParsedHead>,
     receiver: Receiver,
-    context: Option<RequestContext>,
+    framing: Option<ResponseFraming>,
     #[cfg(test)]
     pub parse_passes: usize,
     #[cfg(test)]
@@ -151,7 +159,7 @@ impl RequestParser {
         self.request_line_done = false;
         self.head = None;
         self.receiver = Receiver::default();
-        self.context = None;
+        self.framing = None;
     }
 
     pub(super) fn take_body_mode(&mut self) -> BodyMode {
@@ -165,12 +173,12 @@ impl RequestParser {
         }
     }
 
-    pub(super) fn take_incomplete_request(&mut self) -> Option<Request> {
-        self.head.take().map(|head| head.parsed.request)
+    pub(super) fn take_incomplete_request(&mut self) -> Option<HttpContext> {
+        self.head.take().map(|head| head.parsed.ctx)
     }
 
-    pub fn context(&self) -> RequestContext {
-        self.context.unwrap_or_default()
+    pub fn response_framing(&self) -> ResponseFraming {
+        self.framing.unwrap_or_default()
     }
 
     pub(super) fn head_length(&self) -> Option<usize> {
@@ -201,7 +209,7 @@ impl RequestParser {
             _ => 0,
         };
         extra.saturating_add(self.head.as_ref().map_or(0, |head| {
-            head.header_capacity.unwrap_or(0) + head.parsed.request.body.capacity()
+            head.header_capacity.unwrap_or(0) + head.parsed.ctx.body.capacity()
         }))
     }
 
@@ -214,17 +222,11 @@ impl RequestParser {
         input: &mut Vec<u8>,
         limits: ParseLimits,
         on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
-    ) -> Result<Option<ParsedRequest>, ParseError> {
+    ) -> Result<Option<Incoming>, ParseError> {
         let result = self.parse_with_head(input, limits, MAX_BUFFERED_BODY_BYTES, on_head)?;
         if let Some(head) = self.head.as_mut() {
             head.header_capacity.get_or_insert_with(|| {
-                let request = &head.parsed.request;
-                let mut bytes = request.method.capacity()
-                    + request.uri.capacity()
-                    + request.headers.capacity() * size_of::<Header>();
-                for header in &request.headers {
-                    bytes += header.name.capacity() + header.value.capacity();
-                }
+                let mut bytes = head.parsed.ctx.head_bytes();
                 if let Some(chunks) = &head.chunks {
                     for name in chunks.declared.iter().chain(&chunks.connection_names) {
                         bytes += size_of::<String>() + name.capacity();
@@ -258,9 +260,15 @@ impl RequestParser {
         input: &[u8],
         limits: ParseLimits,
     ) -> Result<Option<ParsedRequest>, ParseError> {
-        self.parse_with_head(input, limits, limits.max_body_bytes, |_, _| {
+        // Standalone parsing does not allocate a request ID or run handlers.
+        let parsed = self.parse_with_head(input, limits, limits.max_body_bytes, |_, _| {
             Ok(BodyMode::Buffer)
-        })
+        })?;
+        Ok(parsed.map(|incoming| ParsedRequest {
+            request: incoming.ctx.request,
+            consumed: incoming.consumed,
+            keep_alive: incoming.keep_alive,
+        }))
     }
 
     fn parse_with_head(
@@ -269,7 +277,7 @@ impl RequestParser {
         mut limits: ParseLimits,
         buffered_limit: usize,
         on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
-    ) -> Result<Option<ParsedRequest>, ParseError> {
+    ) -> Result<Option<Incoming>, ParseError> {
         if input.len() == self.last_input_length {
             return Ok(None);
         }
@@ -291,16 +299,16 @@ impl RequestParser {
                 let bound = input.len().min(limits.max_header_bytes.saturating_add(1));
                 self.remember_request_line(&input[..bound], previous);
             }
-            let Some(mut head) = decoded? else {
+            let Some(head) = decoded? else {
                 return Ok(None);
             };
-            self.context = Some(RequestContext {
-                version: head.parsed.request.version,
-                head: head.parsed.request.method == "HEAD",
+            self.framing = Some(ResponseFraming {
+                version: head.parsed.ctx.version,
+                head: head.parsed.ctx.method == "HEAD",
             });
-            let end = head.head_length;
-            self.receiver.mode = on_head(&mut head, &input[..end])?;
-            self.head = Some(head);
+            // A rejection must retain the same ID seen by the validation callback.
+            let head = self.head.insert(head);
+            self.receiver.mode = on_head(head, &input[..head.head_length])?;
         }
         let Some(head) = self.head.as_mut() else {
             return Ok(None);
@@ -315,7 +323,7 @@ impl RequestParser {
             if !chunks.decode(
                 input,
                 &mut self.receiver,
-                &mut head.parsed.request.body,
+                &mut head.parsed.ctx.request.body,
                 limits,
             )? {
                 return Ok(None);
@@ -328,8 +336,10 @@ impl RequestParser {
         let complete = input.len() >= head.parsed.consumed;
         let end = input.len().min(head.parsed.consumed);
         if end > head.head_length && (complete || !matches!(self.receiver.mode, BodyMode::Buffer)) {
-            self.receiver
-                .push(&mut head.parsed.request.body, &input[head.head_length..end])?;
+            self.receiver.push(
+                &mut head.parsed.ctx.request.body,
+                &input[head.head_length..end],
+            )?;
         }
         if !complete {
             return Ok(None);
@@ -348,10 +358,10 @@ impl RequestParser {
             self.request_line_done = true;
             // Cache error-response metadata only. Request-line errors must
             // still wait for the full head's framing and UTF-8 validation.
-            self.context = std::str::from_utf8(&prefix[self.request_line_start..start + end])
+            self.framing = std::str::from_utf8(&prefix[self.request_line_start..start + end])
                 .ok()
                 .and_then(|line| parse_request_line(line).ok())
-                .map(|(method, _, version)| RequestContext {
+                .map(|(method, _, version)| ResponseFraming {
                     version,
                     head: method == "HEAD",
                 });
@@ -559,17 +569,20 @@ fn parse_head(
         .ok_or_else(|| error(413, "Request body too large"))?;
     let keep_alive = !connection_close && (version == Version::Http11 || connection_keep_alive);
     Ok(ParsedHead {
-        parsed: ParsedRequest {
-            request: Request {
-                peer_addr: None,
-                client_ip: None,
-                tls: None,
-                method: method.to_owned(),
-                uri: target.into_uri(),
-                version,
-                headers,
-                body: Vec::new(),
-            },
+        parsed: Incoming {
+            ctx: HttpContext::new(
+                Request {
+                    peer_addr: None,
+                    client_ip: None,
+                    tls: None,
+                    method: method.to_owned(),
+                    uri: target.into_uri(),
+                    version,
+                    headers,
+                    body: Vec::new(),
+                },
+                String::new(),
+            ),
             consumed,
             keep_alive,
         },
@@ -1007,14 +1020,7 @@ mod tests {
         let mut parser = RequestParser::default();
         let mut input = request_with("Content-Length: 4\r\n");
         assert!(parser.parse(&input, LIMITS).unwrap().is_none());
-        let headers = parser
-            .head
-            .as_ref()
-            .unwrap()
-            .parsed
-            .request
-            .headers
-            .as_ptr();
+        let headers = parser.head.as_ref().unwrap().parsed.ctx.headers.as_ptr();
         for byte in b"abc" {
             for _ in 0..10 {
                 assert!(parser.parse(&input, LIMITS).unwrap().is_none());
@@ -1022,14 +1028,7 @@ mod tests {
             input.push(*byte);
             assert!(parser.parse(&input, LIMITS).unwrap().is_none());
             assert_eq!(
-                parser
-                    .head
-                    .as_ref()
-                    .unwrap()
-                    .parsed
-                    .request
-                    .headers
-                    .as_ptr(),
+                parser.head.as_ref().unwrap().parsed.ctx.headers.as_ptr(),
                 headers
             );
         }
@@ -1059,7 +1058,7 @@ mod tests {
             let mut parser = RequestParser::default();
             let wire = format!("{line}\r\nBroken\r\n\r\n");
             assert!(parser.parse(wire.as_bytes(), LIMITS).is_err());
-            assert_eq!(parser.context, None, "{line:?}");
+            assert_eq!(parser.framing, None, "{line:?}");
         }
         for (method, head) in [
             ("HEAD", true),
@@ -1076,7 +1075,7 @@ mod tests {
                 let wire = format!("{method} / HTTP/{protocol}\r\nBroken\r\n\r\n");
                 let mut parser = RequestParser::default();
                 assert!(parser.parse(wire.as_bytes(), LIMITS).is_err());
-                assert_eq!(parser.context, Some(RequestContext { version, head }));
+                assert_eq!(parser.framing, Some(ResponseFraming { version, head }));
             }
         }
     }
@@ -1093,8 +1092,8 @@ mod tests {
             let mut parser = RequestParser::default();
             assert_eq!(parser.parse(&wire, LIMITS).unwrap_err().status, status);
             assert_eq!(
-                parser.context(),
-                RequestContext {
+                parser.response_framing(),
+                ResponseFraming {
                     version: Version::Http10,
                     head: true
                 }
@@ -1370,7 +1369,7 @@ mod tests {
                 .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
                 .unwrap()
                 .unwrap();
-            assert_eq!(result.request.body, b"a\0\xffbc");
+            assert_eq!(result.ctx.body, b"a\0\xffbc");
             assert!(input.starts_with(&header));
             assert_eq!(&input[result.consumed..], next);
             assert_eq!(parser.retained_bytes(), 0);
@@ -1398,7 +1397,7 @@ mod tests {
             .parse_buffered(&mut input, LIMITS, |_, _| Ok(BodyMode::Buffer))
             .unwrap()
             .unwrap();
-        assert_eq!(result.request.body, vec![b'x'; 1024]);
+        assert_eq!(result.ctx.body, vec![b'x'; 1024]);
         assert_eq!(result.consumed, input.len());
     }
 
@@ -1437,14 +1436,7 @@ mod tests {
         let mut input = request_with("Transfer-Encoding: chunked\r\n");
         let mut parser = RequestParser::default();
         assert!(parser.parse(&input, LIMITS).unwrap().is_none());
-        let headers = parser
-            .head
-            .as_ref()
-            .unwrap()
-            .parsed
-            .request
-            .headers
-            .as_ptr();
+        let headers = parser.head.as_ref().unwrap().parsed.ctx.headers.as_ptr();
         for byte in b"3;long=\"extension\"\r\nab" {
             input.push(*byte);
             assert!(parser.parse(&input, LIMITS).unwrap().is_none());
@@ -1458,14 +1450,7 @@ mod tests {
                 .cursor;
             assert_eq!(cursor, input.len());
             assert_eq!(
-                parser
-                    .head
-                    .as_ref()
-                    .unwrap()
-                    .parsed
-                    .request
-                    .headers
-                    .as_ptr(),
+                parser.head.as_ref().unwrap().parsed.ctx.headers.as_ptr(),
                 headers
             );
             let passes = parser.parse_passes;
@@ -1475,7 +1460,7 @@ mod tests {
             assert_eq!(parser.parse_passes, passes);
             assert_eq!(parser.head_passes, 1);
         }
-        assert_eq!(parser.head.as_ref().unwrap().parsed.request.body, b"ab");
+        assert_eq!(parser.head.as_ref().unwrap().parsed.ctx.body, b"ab");
         input.extend_from_slice(b"c\r\n0\r\n\r\n");
         assert_eq!(
             parser.parse(&input, LIMITS).unwrap().unwrap().request.body,
@@ -1672,8 +1657,8 @@ mod tests {
             let mut parser = RequestParser::default();
             assert!(parser.parse(&wire, LIMITS).is_err());
             assert_eq!(
-                parser.context(),
-                RequestContext {
+                parser.response_framing(),
+                ResponseFraming {
                     version: Version::Http11,
                     head: true
                 }

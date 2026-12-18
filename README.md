@@ -404,19 +404,25 @@ body = "matched a numeric item\n"
 
 默认注册入口在每个 worker 启动时调用 `Router::new(config)`。路由器通过 [`RouteHandlers`](<modules/http/src/handlers.rs>) 绑定内联响应处理器、[`StaticFileHandler`](<modules/http/src/static_files.rs>) 或 [`ReverseProxyHandler`](<modules/http/src/reverse_proxy.rs>)。同一 worker 内引用同一个[命名上游组](#命名上游组)的路由共用一个代理处理器。内置和自定义处理器都实现 [`Handler`](<modules/http/src/types.rs>)，沿用模块的 Host 白名单、路径校验、请求 ID、连接限额和超时策略。
 
+HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3 都通过 [`HttpContext`](<modules/http/src/types.rs>) 向处理器传递请求。每个请求独享一个上下文，包含解析后的 `ctx.request`、服务端生成的 `ctx.request_id` 和上传期间选定的处理器。响应头 `X-Request-Id` 和访问日志使用同一个 ID。客户端传来的同名请求头只能通过 `ctx.header("x-request-id")` 等请求头接口读取。连接复用、帧解析、头压缩和流量控制由各协议实现管理。
+
+**自定义处理器迁移**　将 `Handler` 的请求参数、`BodySink::finish` 和 `Router::select` 的调用参数从 `&Request` 改为 `&HttpContext`。原有的 `ctx.path()`、`ctx.version`、`ctx.body` 等只读访问可以继续使用。调用只处理 HTTP 消息的函数时可传入 `&ctx.request`。独立调用 `v1::parser::parse_request` 仍得到包含 `Request` 的 `ParsedRequest`，直接调用路由器时可以用 `HttpContext::new(parsed.request, request_id)` 构造上下文。
+
+上传请求在 `prepare_upload` 和 `validate_head` 阶段已经可以读取请求 ID。完成准入和请求头校验后，`begin_body` 和后续回调可以读取对端地址、客户端 IP 和可选的 TLS 信息。`ExchangeContext` 仍由同一 worker 的请求共享。
+
 自行装配应用时，一个应用只注册一个名为 `http` 的实例。可用 `HttpModule::with_handler(Arc::new(MyHandler))` 将整个 HTTP 实例交给可安全跨 fork 继承的处理器。需要在 worker 创建资源时，使用 `HttpModule::with_handler_factory`。工厂在每个 worker 启动时接收 `&WorkerContext` 和 `&HttpConfig`。
 
 要替换个别路由，在模块工厂内调用一次 `config.route_handlers()`，让 `Router::with_handler_factory` 的闭包复用这个工厂。下面的注册函数让配置中的 `GET /health` 返回当前 worker 的运行秒数。其余路由交给 `handlers.build(route)`，包括引用命名上游组的路由。
 
 ```rust
 use aeg_maia::module::Registry;
-use maia_module_http::{Handler, HttpModule, MatchType, Request, Response, RouteConfig, Router};
+use maia_module_http::{Handler, HttpContext, HttpModule, MatchType, Response, RouteConfig, Router};
 use std::{sync::Arc, time::Instant};
 
 struct Health(Instant);
 
 impl Handler for Health {
-    fn handle(&self, _request: &Request) -> Response {
+    fn handle(&self, _ctx: &HttpContext) -> Response {
         Response {
             status: 200,
             headers: vec![],
@@ -449,7 +455,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 
 | 业务场景 | 接口与行为 |
 | --- | --- |
-| 小请求 | 实现 `Handler::handle(&Request) -> Response`。默认使用 `BodyMode::Buffer`，缓冲请求体最多 1 MiB，缓冲响应体最多 64 KiB。 |
+| 小请求 | 实现 `Handler::handle(&HttpContext) -> Response`。默认使用 `BodyMode::Buffer`，缓冲请求体最多 1 MiB，缓冲响应体最多 64 KiB。 |
 | 流式上传 | 在 `begin_body` 返回 `BodyMode::Stream`。每个请求独享一个 `BodySink`，通过 `chunk` 接收解码后的字节。全部正文和 trailers 验证成功后只调用一次 `finish`，由它返回最终响应。取消、超时或格式错误时直接释放 sink，持久化操作应在 `finish` 中提交。 |
 | 忽略正文 | `BodyMode::Discard` 逐段校验和计数，完成后将空正文传给 `respond`。内联响应和静态文件处理器使用此模式。无正文请求直接进入 `respond`，默认调用 `handle`。 |
 | 流式下载 | 覆盖 `respond` 或通过 `BodySink::finish` 返回 `StreamResponse::new(status, headers, length, reader).into()`。给定长度时发送 Content-Length，未知长度时 HTTP/1.1 使用 chunked，HTTP/1.0 发送完关闭连接，HTTP/2 用 `END_STREAM` 结束该流，HTTP/3 用 QUIC FIN 标记结束。HEAD 只发送头部。 |

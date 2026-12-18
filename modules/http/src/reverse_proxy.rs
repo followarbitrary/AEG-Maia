@@ -665,7 +665,11 @@ impl Relay {
             }
         }
         if self.socket.is_none() {
-            self.socket = self.dial.poll(&self.origin, self.poolable, worker, waker)?;
+            let pooled = self.selected.as_ref().filter(|_| self.poolable);
+            self.socket = self.dial.poll(&self.origin, pooled, worker, waker)?;
+            if self.dial.pool_yields != 0 {
+                return Ok(ExchangePoll::Yield);
+            }
             if self.socket.is_none() {
                 // DNS publication and TCP readiness wake the exchange. The
                 // timer bounds the current attempt, including address fallback.

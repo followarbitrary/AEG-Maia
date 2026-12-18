@@ -673,6 +673,7 @@ mod tests {
             assert_eq!(config.allowed_hosts, ["*"]);
             assert!(config.routes.is_empty());
             assert!(config.upstreams.is_empty());
+            assert_eq!(config.proxy_pool_max_idle, 32);
             assert_eq!(config.max_connections, 1024);
             assert_eq!(config.max_connections_per_ip, 64);
             assert!(config.max_connections_per_ip_overrides.is_empty());
@@ -880,7 +881,10 @@ mod tests {
 
     #[test]
     fn upstream_pool_is_bounded_independently_of_client_keep_alive() {
-        assert!(parse("proxy_pool_max_idle = 0").is_ok());
+        for limit in [0, 1, 32, 256, 1024] {
+            let config = parse(&format!("proxy_pool_max_idle = {limit}")).unwrap();
+            assert_eq!(config.proxy_pool_max_idle, limit);
+        }
         assert!(parse("proxy_pool_max_idle = 1024\nproxy_pool_idle_timeout_ms = 1").is_ok());
         assert!(parse("proxy_pool_max_idle = 1025").is_err());
         assert!(parse("proxy_pool_idle_timeout_ms = 0").is_err());

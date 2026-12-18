@@ -11,6 +11,11 @@ use std::time::Instant;
 
 const NAME: &str = "http::admission";
 
+// A brief descheduling of a Windows mutex owner can outlast the fast retry
+// loop. Share this extra allowance across all reservations in one worker turn.
+#[cfg(windows)]
+const RESERVATION_RETRY: std::time::Duration = std::time::Duration::from_millis(1);
+
 // Reserve 72 bytes of every 128 bytes for connection, IP and owner records.
 // The rest leaves space for the upstream pool, region locks and other modules.
 const BYTES_PER_SLOT: usize = 128;
@@ -70,6 +75,8 @@ pub(super) struct Shared {
     reaped: Arc<BTreeMap<usize, u64>>,
     refunds: BTreeMap<usize, Refund>,
     failed: bool,
+    #[cfg(windows)]
+    retry_remaining: std::time::Duration,
 }
 
 impl Shared {
@@ -128,6 +135,8 @@ impl Shared {
             reaped: Arc::default(),
             refunds: BTreeMap::new(),
             failed: false,
+            #[cfg(windows)]
+            retry_remaining: RESERVATION_RETRY,
         }
     }
 
@@ -156,7 +165,7 @@ impl Shared {
         unverified: bool,
     ) -> Option<usize> {
         let mut owner = self.owner;
-        let result = self.access(|table| {
+        let result = self.reserve(|table| {
             if unverified {
                 table.acquire_handshake(&mut owner, ip, limit, max_connections)
             } else {
@@ -169,7 +178,28 @@ impl Shared {
 
     pub(super) fn stream(&mut self, parent: usize) -> Option<usize> {
         let limit = self.stream_limit;
-        self.access(|table| table.stream(parent, limit))?
+        self.reserve(|table| table.stream(parent, limit))?
+    }
+
+    // Losing an in-flight buffer charge would truncate a streamed response.
+    // Retry only a busy table (or pending refunds), never a table decision
+    // such as Some(false) or Some(None). No sleep or blocking lock is used.
+    fn reserve<T>(&mut self, mut update: impl FnMut(&mut Table<'_>) -> T) -> Option<T> {
+        let first = self.access(&mut update);
+        #[cfg(windows)]
+        if first.is_none() && !self.failed && !self.retry_remaining.is_zero() {
+            let start = Instant::now();
+            loop {
+                std::thread::yield_now();
+                let result = self.access(&mut update);
+                let spent = start.elapsed();
+                if result.is_some() || self.failed || spent >= self.retry_remaining {
+                    self.retry_remaining = self.retry_remaining.saturating_sub(spent);
+                    return result;
+                }
+            }
+        }
+        first
     }
 
     // A short bounded retry absorbs overlapping counter updates. If the
@@ -238,7 +268,7 @@ impl Shared {
     }
 
     pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
-        self.access(|table| table.admit_head(id, ip, limit))
+        self.reserve(|table| table.admit_head(id, ip, limit))
             .unwrap_or(false)
     }
 
@@ -266,6 +296,11 @@ impl Shared {
 
     pub(super) fn retain(&mut self, id: usize, old: usize, bytes: usize) -> bool {
         let budget = self.budget;
+        if bytes > old {
+            return self
+                .reserve(|table| table.retain(id, budget, bytes))
+                .unwrap_or(false);
+        }
         match self.access(|table| table.retain(id, budget, bytes)) {
             Some(result) => result,
             None if bytes < old => {
@@ -282,6 +317,10 @@ impl Shared {
     }
 
     pub(super) fn flush(&mut self, reaped: Arc<BTreeMap<usize, u64>>) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.retry_remaining = RESERVATION_RETRY;
+        }
         if !Arc::ptr_eq(&self.reaped, &reaped)
             && (reaped.is_empty() || self.access(|table| table.reap(&reaped)) == Some(true))
         {
@@ -531,6 +570,73 @@ mod tests {
         assert_eq!(c.buffer_limit(), 896);
         drop(b);
         assert_eq!(c.buffer_limit(), 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_response_can_grow_after_more_than_one_batch_of_contended_refunds() {
+        // A stalled owner leaves more than 128 refunds pending. The first
+        // access drains one batch without calling the reservation closure.
+        const SLOTS: usize = 130;
+        let config = HttpConfig {
+            listen: vec!["127.0.0.1:8080".into()],
+            max_connections: SLOTS,
+            max_connections_per_ip: 0,
+            max_buffer_bytes: 1024,
+            ..Default::default()
+        };
+        let mut spec = region(&config, SLOTS * BYTES_PER_SLOT).unwrap();
+        spec.name = NAME.into();
+        let memory =
+            Arc::new(SharedMemory::create_with_regions(SLOTS * BYTES_PER_SLOT, &[spec]).unwrap());
+        let worker =
+            Admission::shared(memory.clone(), &config, SLOTS, RandomState::new(), 0, 1).unwrap();
+        let peer = "127.0.0.1:8081".parse().unwrap();
+        let mut response = worker.acquire(peer, &config).unwrap();
+        assert!(response.retain(128));
+        let others: Vec<_> = (1..SLOTS)
+            .map(|_| {
+                let mut lease = worker.acquire(peer, &config).unwrap();
+                assert!(lease.retain(1));
+                lease
+            })
+            .collect();
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        drop(others);
+        drop(guard);
+        // A false result here would close the active connection mid-response.
+        assert!(response.retain(1024));
+        let mut next = worker.acquire(peer, &config).unwrap();
+        assert!(!next.retain(1));
+        drop(response);
+        assert!(next.retain(1024));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn busy_growth_fails_closed_with_a_shared_retry_budget_per_tick() {
+        let (memory, config, first, _) = workers("v1");
+        let mut a = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut b = first
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        let remaining = || first.usage.lock().unwrap().retry_remaining;
+        assert!(a.retain(768));
+        assert!(!b.retain(257));
+        assert_eq!(remaining(), RESERVATION_RETRY);
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(!b.retain(256));
+        assert!(remaining().is_zero());
+        assert!(!a.retain(769));
+        assert!(a.retain(640));
+        assert!(remaining().is_zero());
+        drop(guard);
+        first.flush(Arc::default()).unwrap();
+        assert_eq!(remaining(), RESERVATION_RETRY);
+        assert!(!b.retain(385));
+        assert!(b.retain(384));
     }
 
     #[test]

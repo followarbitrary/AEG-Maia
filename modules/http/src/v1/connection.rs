@@ -834,10 +834,25 @@ impl State {
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            // An empty userspace buffer need not mean idle: a
-                            // pre-drain fragment may still be in the kernel. Probe
-                            // once; only genuine idle connections close at once.
-                            return !self.draining || !self.input.is_empty();
+                            if !self.draining
+                                || !self.input.is_empty()
+                                || self.request_started.is_some()
+                            {
+                                return true;
+                            }
+                            // A keep-alive reply may still be in the peer's receive
+                            // queue when Quit arrives. Give its immediate follow-up
+                            // one bounded chance to arrive and advertise close on
+                            // that reply. Never renew the window on a spurious wake.
+                            #[cfg(windows)]
+                            if self.requests_handled != 0 {
+                                let until = self.last_activity + Duration::from_millis(50);
+                                if now < until {
+                                    self.wake_at = Some(until);
+                                    return true;
+                                }
+                            }
+                            return false;
                         }
                         Err(_) => return false,
                     }
@@ -1995,6 +2010,17 @@ mod tests {
         assert_eq!(timers.len(), 1);
         scheduler.wake_all();
         scheduler.tick(&config, &handler, true).unwrap();
+        // A recently written Windows keep-alive reply gets a short grace
+        // interval. Its timer alone must finish draining a silent peer.
+        #[cfg(windows)]
+        while !scheduler.is_empty() {
+            assert!(Instant::now() < deadline);
+            assert_eq!(timers.len(), 1);
+            std::thread::sleep(Duration::from_millis(1));
+            timers.dispatch(1);
+            assert!(scheduler.tick(&config, &handler, true).unwrap().is_empty());
+        }
+        assert_eq!(handler.count(), 1);
         assert!(scheduler.is_empty() && timers.is_empty());
     }
 
@@ -2758,6 +2784,47 @@ mod tests {
         assert!(text(&io).ends_with("/partial"));
         assert!(text(&io).to_ascii_lowercase().contains("connection: close"));
         assert!(!text(&io).contains("/never-dispatched"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drain_handles_a_keep_alive_request_in_transit_only_once() {
+        let now = Instant::now();
+        let config = HttpConfig::default();
+        for follow_up in [false, true] {
+            let handler = TestHandler::new();
+            let mut state = State::new(now);
+            let mut io = ScriptedIo::new(&request("/first"));
+            assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
+            let drain = |state: &mut State, io: &mut ScriptedIo, ms| {
+                tick(
+                    state,
+                    io,
+                    &config,
+                    &handler,
+                    true,
+                    now + Duration::from_millis(ms),
+                )
+                .alive
+            };
+            assert!(drain(&mut state, &mut io, 1));
+            assert!(drain(&mut state, &mut io, 12));
+            assert_eq!(
+                state.deadline(&config),
+                Some(now + Duration::from_millis(50))
+            );
+            if follow_up {
+                io.input.extend(request("/last"));
+                io.input.extend(request("/never"));
+                assert!(!drain(&mut state, &mut io, 20));
+                assert!(text(&io).ends_with("/last"));
+                assert!(text(&io).contains("Connection: close"));
+                assert_eq!(handler.count(), 2);
+            } else {
+                assert!(!drain(&mut state, &mut io, 50));
+                assert_eq!(handler.count(), 1);
+            }
+        }
     }
 
     #[test]

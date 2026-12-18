@@ -19,6 +19,7 @@ pub(super) struct Dial {
     attempt: Option<Connecting>,
     descriptor: Option<Permit>,
     pub(super) reused: bool,
+    pub(super) pool_yields: u8,
 }
 
 impl Dial {
@@ -37,6 +38,7 @@ impl Dial {
             attempt: None,
             descriptor: None,
             reused: false,
+            pool_yields: 0,
         }
     }
 
@@ -51,14 +53,15 @@ impl Dial {
     pub(super) fn poll(
         &mut self,
         origin: &Origin,
-        poolable: bool,
+        pooled: Option<&super::Selection>,
         worker: &ExchangeContext,
         waker: &Waker,
     ) -> Result<Option<Socket>, u16> {
         if Instant::now() >= self.deadline {
             return Err(504);
         }
-        if self.peers.is_none() {
+        let first = self.peers.is_none();
+        if first {
             let candidates = match &origin.target {
                 Target::Fixed(peers) => peers.clone(),
                 Target::Name { host, port } => match worker.resolver.lookup_watched(
@@ -74,20 +77,28 @@ impl Dial {
                     Err(e) => return Err(gateway_error(e)),
                 },
             };
-            // Check the latest DNS answer even on a pool hit. Different names
-            // may share an IP without sharing an HTTP virtual host.
-            let idle = if poolable {
-                worker.upstreams.checkout(&origin.key, &candidates, waker)
-            } else {
-                None
-            };
             self.peers = Some(candidates);
-            if let Some(socket) = idle {
+        }
+        let peers = self.peers.as_ref().expect("resolved candidates");
+        if let Some(selected) = pooled.filter(|_| first || self.pool_yields != 0) {
+            // Check the current DNS answer even on a pool hit. Different names
+            // may share an IP without sharing an HTTP virtual host.
+            if let Some(socket) = worker.upstreams.checkout(&origin.key, peers, waker) {
+                self.pool_yields = 0;
                 self.reused = true;
                 return Ok(Some(socket));
             }
+            // With a small idle pool and batched Winsock readiness, an
+            // existing exchange can return its socket later in this same
+            // batch or after a read/write wakeup in the following turns.
+            // Bound the wait even when all busy upstreams are slow.
+            let limit = worker.upstreams.limit;
+            if cfg!(windows) && self.pool_yields < 3 && limit > 0 && selected.in_flight() > limit {
+                self.pool_yields += 1;
+                return Ok(None);
+            }
+            self.pool_yields = 0;
         }
-        let peers = self.peers.as_ref().expect("resolved candidates");
         if self.descriptor.is_none() {
             self.descriptor = Some(
                 worker

@@ -31,6 +31,59 @@ fn resource_pressure(error: &io::Error) -> bool {
     }
 }
 const ACCEPT_BATCH: usize = 16;
+
+#[cfg(windows)]
+pub(super) fn listen_tcp(socket: &socket2::Socket) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::{WSAEINVAL, WSAEOPNOTSUPP};
+    // WinSock2.h defines SOMAXCONN_HINT(n) as -n. Microsoft TCP can cap a
+    // positive backlog well below the requested value. Leave room for a
+    // connection burst while workers service existing sockets. Other service
+    // providers may reject the hint, so keep the previous positive fallback.
+    const BACKLOG_HINT: i32 = -4096;
+    match socket.listen(BACKLOG_HINT) {
+        Err(err) if matches!(err.raw_os_error(), Some(WSAEINVAL | WSAEOPNOTSUPP)) => {
+            socket.listen(1024)
+        }
+        result => result,
+    }
+}
+
+// WSAPoll wakes several workers for the same listening socket. Give them
+// a chance to share small bursts of persistent connections. Only expand the
+// batch on sustained readiness to amortize ticks when the queue stays deep.
+#[cfg(windows)]
+#[derive(Default)]
+struct AcceptBurst {
+    ready: bool,
+    full_turns: usize,
+}
+
+#[cfg(windows)]
+impl AcceptBurst {
+    fn next_turn(&mut self) {
+        if !std::mem::take(&mut self.ready) {
+            self.full_turns = 0;
+        }
+    }
+
+    fn budget(&mut self, workers: usize) -> usize {
+        self.ready = true;
+        if workers == 1 {
+            ACCEPT_BATCH
+        } else {
+            1 << (self.full_turns / 4).min(ACCEPT_BATCH.ilog2() as usize)
+        }
+    }
+
+    fn completed(&mut self, accepted: usize, budget: usize) {
+        if accepted == budget {
+            self.full_turns = self.full_turns.saturating_add(1);
+        } else {
+            self.full_turns = 0;
+        }
+    }
+}
+
 struct Listener {
     binding: ListenerBinding,
     socket: Option<TcpListener>,
@@ -38,6 +91,8 @@ struct Listener {
     registered: bool,
     retry_after: Option<Instant>,
     last_pressure_log: Option<Instant>,
+    #[cfg(windows)]
+    burst: AcceptBurst,
 }
 pub(super) struct Acceptor {
     listeners: Vec<Listener>,
@@ -62,6 +117,8 @@ impl Acceptor {
                 registered: false,
                 retry_after: None,
                 last_pressure_log: None,
+                #[cfg(windows)]
+                burst: AcceptBurst::default(),
             });
         }
         Ok(Self { listeners: result })
@@ -126,6 +183,8 @@ impl Acceptor {
         #[cfg(target_os = "linux")] poller: &Poller,
     ) -> Result<()> {
         for (index, listener) in self.listeners.iter_mut().enumerate() {
+            #[cfg(windows)]
+            listener.burst.next_turn();
             if listener.retry_after.is_some_and(|at| Instant::now() >= at) {
                 if let Some(socket) = &listener.socket {
                     #[cfg(windows)]
@@ -146,7 +205,11 @@ impl Acceptor {
                 continue;
             };
             // Allocate before acquiring the cross-process admission lock.
-            let mut accepted = Vec::with_capacity(ACCEPT_BATCH);
+            #[cfg(windows)]
+            let budget = listener.burst.budget(ctx.config.process.workers);
+            #[cfg(target_os = "linux")]
+            let budget = ACCEPT_BATCH;
+            let mut accepted = Vec::with_capacity(budget);
             let Some(guard) = shared.try_accept_lock()? else {
                 continue;
             };
@@ -154,7 +217,7 @@ impl Acceptor {
             // Holding it only for a bounded batch also keeps QUIT/other listeners fair.
             let mut pressure = None;
             let mut fatal = None;
-            for _ in 0..ACCEPT_BATCH {
+            for _ in 0..budget {
                 match listener
                     .socket
                     .as_ref()
@@ -188,6 +251,8 @@ impl Acceptor {
                 }
             }
             drop(guard);
+            #[cfg(windows)]
+            listener.burst.completed(accepted.len(), budget);
             if let Some(error) = fatal {
                 return Err(error.into());
             }
@@ -230,5 +295,79 @@ impl Acceptor {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::net::{SocketAddr, TcpStream};
+
+    #[test]
+    fn multi_worker_accepts_share_small_bursts_then_drain_bounded_batches() {
+        let mut burst = AcceptBurst::default();
+        for expected in [1, 2, 4, 8, 16, 16] {
+            for _ in 0..4 {
+                burst.next_turn();
+                let budget = burst.budget(8);
+                assert_eq!(budget, expected);
+                burst.completed(budget, budget);
+            }
+        }
+        burst.next_turn();
+        let budget = burst.budget(8);
+        burst.completed(budget - 1, budget);
+        burst.next_turn();
+        assert_eq!(burst.budget(8), 1, "a short batch ends the burst");
+        assert_eq!(AcceptBurst::default().budget(1), ACCEPT_BATCH);
+    }
+
+    #[test]
+    fn lock_contention_does_not_grow_a_batch_and_idle_listeners_reset() {
+        let mut burst = AcceptBurst::default();
+        for _ in 0..32 {
+            burst.next_turn();
+            // A busy accept mutex means no completed batch for this worker.
+            assert_eq!(burst.budget(2), 1);
+        }
+        for _ in 0..4 {
+            burst.next_turn();
+            let budget = burst.budget(2);
+            burst.completed(budget, budget);
+        }
+        burst.next_turn();
+        assert_eq!(burst.budget(2), 2);
+        burst.next_turn(); // no readiness for this listener
+        burst.next_turn();
+        assert_eq!(burst.budget(2), 1);
+    }
+
+    #[test]
+    fn winsock_listen_hint_supports_shared_nonblocking_accept() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        crate::platform::windows::exclusive(&socket).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.bind(&addr.into()).unwrap();
+        listen_tcp(&socket).unwrap();
+        let first: TcpListener = socket.into();
+        let second = first.try_clone().unwrap();
+        let addr = first.local_addr().unwrap();
+        let _clients =
+            [0; 2].map(|_| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap());
+        let connector = crate::net::Connector::new();
+        for listener in [&first, &second] {
+            assert_eq!(connector.wait_windows(&[listener], 1000).unwrap(), [0]);
+            listener.accept().unwrap();
+        }
+        assert_eq!(
+            first.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }

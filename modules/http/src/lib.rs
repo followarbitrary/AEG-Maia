@@ -133,11 +133,49 @@ struct WorkerState {
     access_fields: types::AccessFields,
     handler: Arc<dyn Handler>,
     connections: Scheduler,
+    // A rejected connection can only receive the fixed 503. Never parse a
+    // request or assign application buffers to one of these sockets.
+    #[cfg(windows)]
+    rejected: Vec<(Instant, AcceptedConnection)>,
     quic: Option<v3::Server>,
     exchanges: Arc<ExchangeContext>,
     admission: Admission,
     draining: bool,
     tls: Option<(Arc<rustls::ServerConfig>, Duration)>,
+}
+
+#[cfg(windows)]
+impl WorkerState {
+    fn reject_http1(&mut self, mut connection: AcceptedConnection, now: Instant) {
+        // On Windows an accept can race the client's first write. Closing
+        // immediately in that gap can reset the socket before it reads 503.
+        // Bound both the number of pending rejections and their lifetime.
+        const MAX_DEFERRED: usize = 16;
+        if matches!(connection.read(&mut [0; 1024]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            && self.rejected.len() < MAX_DEFERRED
+        {
+            self.rejected
+                .push((now + Duration::from_millis(25), connection));
+        } else {
+            let _ = connection.write_all(UNAVAILABLE);
+        }
+    }
+
+    fn flush_rejections(&mut self) {
+        if self.rejected.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        self.rejected.retain_mut(|(deadline, connection)| {
+            if matches!(connection.read(&mut [0; 1024]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                && now < *deadline
+            {
+                return true;
+            }
+            let _ = connection.write_all(UNAVAILABLE);
+            false
+        });
+    }
 }
 
 impl HttpModule {
@@ -369,6 +407,8 @@ impl Module for HttpModule {
             config,
             handler,
             connections: Scheduler::new(ctx.timers.clone()),
+            #[cfg(windows)]
+            rejected: Vec::new(),
             draining: false,
             tls,
         };
@@ -410,14 +450,17 @@ impl Module for HttpModule {
         let Some(lease) = lease else {
             let warning = state.admission.rejection_warning(now);
             let plaintext_v1 = state.tls.is_none() && state.config.version == "v1";
-            drop(guard);
             if plaintext_v1 {
-                // Discard one pending fragment to avoid a TCP reset on close.
-                // Neither wait on a slow peer nor send plaintext on a TLS port.
-                let _ = connection.read(&mut [0; 1024]);
-                let _ = connection.write(UNAVAILABLE);
+                #[cfg(windows)]
+                state.reject_http1(connection, now);
+                #[cfg(not(windows))]
+                {
+                    // Discard one pending fragment to avoid a TCP reset on close.
+                    let _ = connection.read(&mut [0; 1024]);
+                    let _ = connection.write(UNAVAILABLE);
+                }
             }
-            drop(connection);
+            drop(guard);
             if let Some(count) = warning {
                 let _ = ctx.logger.warn(
                     self.name(),
@@ -469,6 +512,8 @@ impl Module for HttpModule {
         let logs = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
+            #[cfg(windows)]
+            state.flush_rejections();
             state.admission.flush(ctx.peers.reaped())?;
             if let Some(shared) = &state.exchanges.shared {
                 shared.flush()?;
@@ -545,6 +590,10 @@ impl Module for HttpModule {
             .lock()
             .map(|state| {
                 state.as_ref().is_none_or(|state| {
+                    #[cfg(windows)]
+                    if !state.rejected.is_empty() {
+                        return false;
+                    }
                     state.connections.is_empty()
                         && state.quic.as_ref().is_none_or(v3::Server::is_drained)
                         && state

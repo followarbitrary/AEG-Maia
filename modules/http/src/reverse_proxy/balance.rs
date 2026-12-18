@@ -459,6 +459,14 @@ impl Group {
 }
 
 impl Selection {
+    pub(super) fn in_flight(&self) -> usize {
+        self.group
+            .backend_limits
+            .get(self.index)
+            .unwrap_or(&self.group.limit)
+            .used()
+    }
+
     pub(super) fn managed(&self) -> bool {
         self.group.states.is_some()
     }

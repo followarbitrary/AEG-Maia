@@ -537,6 +537,9 @@ impl Master {
                 }
                 socket.set_nonblocking(true)?;
                 socket.bind(&socket_address.into())?;
+                #[cfg(windows)]
+                super::acceptor::listen_tcp(&socket)?;
+                #[cfg(target_os = "linux")]
                 socket.listen(1024)?;
                 let listener: TcpListener = socket.into();
                 added.push((socket_address, listener));

@@ -81,6 +81,27 @@ fn response(client: &mut Client, status: u16, body: &str) {
 }
 
 #[test]
+fn overload_returns_503_even_when_the_first_write_lags_accept() {
+    let mut runtime = Runtime::new();
+    let addr = address();
+    runtime.start(&config(addr, "new", "max_connections = 1"));
+    let mut held = upload(addr, "");
+    let mut delayed = Client::new(connect(addr));
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    delayed
+        .get_mut()
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    response(&mut delayed, 503, "");
+    // The bounded grace must also expire if the client never writes.
+    let mut silent = Client::new(connect(addr));
+    response(&mut silent, 503, "");
+    held.get_mut().write_all(b"x").unwrap();
+    response(&mut held, 200, "new");
+    runtime.stop();
+}
+
+#[test]
 fn new_generation_respects_a_forwarded_ip_held_by_the_draining_worker() {
     let limits = "max_connections = 4\ntrusted_proxies = ['127.0.0.1']";
     let mut runtime = Runtime::new();

@@ -39,7 +39,7 @@ fn with_stream(
         (":authority", "a"),
         (":path", "/"),
     ]
-    .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()));
+    .map(|(name, value)| (name.as_bytes().into(), value.as_bytes().to_vec()));
     let mut stream = Stream::new(
         1,
         Some(fields.into()),
@@ -116,10 +116,8 @@ fn rejected_head_keeps_its_original_id_when_header_storage_is_released() {
                 .decode(frame.payload, 1024)
                 .unwrap()
                 .unwrap();
-            assert!(fields.contains(&(b":status".to_vec(), b"503".to_vec())));
-            assert!(
-                fields.contains(&(b"x-request-id".to_vec(), log.request_id.as_bytes().to_vec()))
-            );
+            assert!(fields.contains(&(b":status".into(), b"503".to_vec())));
+            assert!(fields.contains(&(b"x-request-id".into(), log.request_id.as_bytes().to_vec())));
         });
     }
 }

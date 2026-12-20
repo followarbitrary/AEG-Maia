@@ -8,6 +8,31 @@ use crate::types::{
 use crate::{Exchange, Header, Reply, StreamResponse};
 use std::io::Cursor;
 
+/// Enough for the full unsigned Content-Length range. Also used for :status.
+pub(crate) struct Decimal {
+    digits: [u8; 20],
+    start: usize,
+}
+
+impl Decimal {
+    pub(crate) fn new(mut value: u64) -> Self {
+        let mut digits = [0; 20];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                return Self { digits, start };
+            }
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.digits[self.start..]).expect("decimal digits")
+    }
+}
+
 pub(crate) fn error_status(status: u16) -> u16 {
     match status {
         400..=599 => status,
@@ -93,7 +118,7 @@ pub(crate) fn add_header_size(
 /// HTTP/1 can borrow field names and write them directly to its wire buffer.
 pub(crate) struct Head {
     pub(crate) bytes: usize,
-    pub(crate) date: Option<String>,
+    pub(crate) date: Option<std::rc::Rc<str>>,
     pub(crate) content_type: Option<&'static str>,
     pub(crate) length: Option<u64>,
 }

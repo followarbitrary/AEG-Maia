@@ -39,7 +39,15 @@ mod tests {
         length: Option<u64>,
         id: &str,
     ) -> Result<Vec<Header>, u16> {
-        fields::response(status, headers.to_vec(), length, false, id).map(|(fields, _)| fields)
+        fields::response(status, headers.to_vec(), length, false, id).map(|(fields, _)| {
+            fields
+                .iter()
+                .map(|(name, value)| Header {
+                    name: name.into(),
+                    value: value.into(),
+                })
+                .collect()
+        })
     }
 
     const HEAD: [(&str, &str); 4] = [
@@ -52,7 +60,7 @@ mod tests {
     fn raw(fields: &[(&str, &str)]) -> Vec<Field> {
         fields
             .iter()
-            .map(|&(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .map(|&(k, v)| (k.as_bytes().to_vec().into(), v.as_bytes().to_vec()))
             .collect()
     }
 
@@ -106,7 +114,7 @@ mod tests {
             assert_eq!(decode(&[(name, "x")]), Err(PROTOCOL_ERROR));
         }
         let mut misplaced = raw(&HEAD);
-        misplaced.insert(2, (b"cookie".to_vec(), b"a=b".to_vec()));
+        misplaced.insert(2, (b"cookie".into(), b"a=b".to_vec()));
         assert_eq!(request(misplaced, true, &config), Err(PROTOCOL_ERROR));
         for (index, value) in [
             (0, "G ET"),
@@ -152,7 +160,7 @@ mod tests {
         let config = HttpConfig::default();
         let mut fields = raw(&[(":method", "CONNECT"), (":authority", "a:80")]);
         assert_eq!(request(fields.clone(), false, &config), Err(501));
-        fields.push((b":path".to_vec(), b"/".to_vec()));
+        fields.push((b":path".into(), b"/".to_vec()));
         assert_eq!(request(fields, false, &config), Err(PROTOCOL_ERROR));
         let mut fields = raw(&HEAD);
         fields[0].1 = vec![b'A'; 33];
@@ -185,7 +193,7 @@ mod tests {
             );
         }
         let mut fields = raw(&HEAD);
-        fields.push((vec![0xff], vec![]));
+        fields.push((vec![0xff].into(), vec![]));
         assert_eq!(
             request(fields, true, &HttpConfig::default()),
             Err(PROTOCOL_ERROR)
@@ -210,7 +218,7 @@ mod tests {
         assert_eq!(decode(&[("expect", "unsupported")]), Err(417));
         assert_eq!(decode(&[("content-length", "65537")]), Err(413));
         let mut fields = raw(&HEAD);
-        fields.push((b"x-test".to_vec(), vec![0xff]));
+        fields.push((b"x-test".into(), vec![0xff]));
         assert_eq!(request(fields, true, &HttpConfig::default()), Err(400));
     }
 
@@ -264,12 +272,12 @@ mod tests {
         let mut all = declarations
             .iter()
             .rev()
-            .map(|name| (name.to_ascii_lowercase().into_bytes(), vec![b'1']))
+            .map(|name| (name.to_ascii_lowercase().into_bytes().into(), vec![b'1']))
             .collect::<Vec<_>>();
         assert_eq!(trailers(all.clone(), &request, &config), Ok(()));
-        all[0].0 = b"x-0".to_vec();
+        all[0].0 = b"x-0".into();
         assert_eq!(trailers(all.clone(), &request, &config), Ok(()));
-        all[0].0 = b"x-missing".to_vec();
+        all[0].0 = b"x-missing".into();
         assert_eq!(trailers(all, &request, &config), Err(400));
         assert_eq!(trailers(vec![], &request, &config), Ok(()));
     }

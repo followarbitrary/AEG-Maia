@@ -243,15 +243,13 @@ impl Exchange for Probe {
     }
 }
 
-pub(crate) fn check_fields(log: &AccessLog, fields: &[(Vec<u8>, Vec<u8>)]) {
-    assert_eq!(
-        fields[0],
-        (b":status".to_vec(), log.status.to_string().into_bytes())
-    );
+pub(crate) fn check_fields(log: &AccessLog, fields: &[(impl AsRef<[u8]>, Vec<u8>)]) {
+    assert_eq!(fields[0].0.as_ref(), b":status");
+    assert_eq!(fields[0].1, log.status.to_string().into_bytes());
     let values = |name: &[u8]| {
         fields
             .iter()
-            .filter(|(key, _)| key == name)
+            .filter(|(key, _)| key.as_ref() == name)
             .map(|(_, v)| v.as_slice())
             .collect::<Vec<_>>()
     };

@@ -2,7 +2,9 @@
 //! tables. Return ordered octets so the message layer can reject duplicates,
 //! malformed names and misplaced pseudo-fields itself.
 
+use super::Fields;
 use crate::Header;
+use crate::fields::field_name;
 use crate::types::MAX_HEADERS;
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -11,7 +13,6 @@ const TABLE_LIMIT: usize = 4096;
 const OVERHEAD: usize = 32;
 const MAX_PSEUDO: usize = 4;
 pub(super) const TABLES_RESERVE: usize = 2 * TABLE_LIMIT;
-type Fields = Vec<(Vec<u8>, Vec<u8>)>;
 
 // RFC 7541, Appendix A. Wire indices start at one.
 const STATIC: [(&[u8], &[u8]); 61] = [
@@ -304,7 +305,7 @@ impl Decoder {
             }
             if !insert || cost > self.table.capacity {
                 if emit {
-                    fields.push((name.into_owned(), value.into_owned()));
+                    fields.push((field_name(name), value.into_owned()));
                 }
                 if insert {
                     self.table.evict_to(0);
@@ -312,7 +313,7 @@ impl Decoder {
                 continue;
             }
             if emit {
-                fields.push((name.to_vec(), value.to_vec()));
+                fields.push((field_name(Cow::Borrowed(&name)), value.to_vec()));
             }
             let value = value.into_owned().into_boxed_slice();
             let name = if name_index > STATIC.len() {
@@ -363,6 +364,17 @@ impl Encoder {
     }
 
     pub(super) fn encode(&mut self, status: u16, headers: &[Header]) -> Vec<u8> {
+        self.encode_fields(
+            status,
+            headers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
+        )
+    }
+
+    pub(super) fn encode_fields<'a>(
+        &mut self,
+        status: u16,
+        headers: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(smallest) = self.smallest.take() {
             put_integer(&mut out, smallest, 5, 0x20);
@@ -370,7 +382,8 @@ impl Encoder {
                 put_integer(&mut out, self.table.capacity, 5, 0x20);
             }
         }
-        let status = status.to_string();
+        let digits = crate::response::Decimal::new(u64::from(status));
+        let status = digits.as_str();
         if let Some(i) = STATIC
             .iter()
             .position(|&(n, v)| n == b":status" && v == status.as_bytes())
@@ -380,8 +393,8 @@ impl Encoder {
             out.push(8); // Literal with indexed name :status.
             put_value(&mut out, status.as_bytes());
         }
-        for header in headers {
-            self.field(&mut out, header.name.as_bytes(), header.value.as_bytes());
+        for (name, value) in headers {
+            self.field(&mut out, name.as_bytes(), value.as_bytes());
         }
         out
     }
@@ -442,8 +455,29 @@ impl Encoder {
 mod tests {
     use super::*;
 
-    fn pair(name: &str, value: &str) -> (Vec<u8>, Vec<u8>) {
-        (name.as_bytes().to_vec(), value.as_bytes().to_vec())
+    fn pair(name: &str, value: &str) -> crate::fields::Field {
+        (name.as_bytes().to_vec().into(), value.as_bytes().to_vec())
+    }
+
+    #[test]
+    fn pseudo_names_are_static_even_after_evicting_their_source() {
+        let mut decoder = Decoder::default();
+        // Index :authority and x. The next request references both entries.
+        decoder.decode(b"\x41\x01a\x40\x01x\x01v", 1024).unwrap();
+        let fields = decoder
+            .decode(b"\x82\x87\x84\xbf\xbe", 1024)
+            .unwrap()
+            .unwrap();
+        decoder.decode(&[0x20], 1024).unwrap();
+        assert!(
+            fields[..4]
+                .iter()
+                .all(|(name, _)| matches!(name, Cow::Borrowed(_)))
+        );
+        assert!(matches!(fields[4].0, Cow::Owned(_)));
+        let (req, _) = crate::v2::message::request(fields, true, &Default::default()).unwrap();
+        assert_eq!(req.host(), Some("a"));
+        assert_eq!(req.header("x"), Some("v"));
     }
 
     #[test]
@@ -581,7 +615,7 @@ mod tests {
         assert_eq!(d.decode(&block, 0), Ok(None));
         assert_eq!(
             d.decode(&[0xbe, 0xff, 54], 68),
-            Ok(Some(vec![(vec![b'x'], vec![120]), (vec![b'x'], vec![1])]))
+            Ok(Some(vec![(b"x".into(), vec![120]), (b"x".into(), vec![1])]))
         );
         // Even when neither retained nor emitted, an oversized indexed
         // literal clears the prior table.
@@ -657,7 +691,7 @@ mod tests {
         assert_eq!(
             d.decode(block, 1024),
             Ok(Some(vec![
-                (vec![b'x'], vec![255]),
+                (b"x".into(), vec![255]),
                 pair("x", "a"),
                 pair(":authority", "a"),
             ]))

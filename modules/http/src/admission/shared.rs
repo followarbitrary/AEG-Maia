@@ -219,6 +219,14 @@ impl Shared {
     // Hints and refunds use the short path only. Deferred refunds remain
     // charged and are applied before the next reservation on this worker.
     fn access<T>(&mut self, update: impl FnOnce(&mut Table<'_>) -> T) -> Result<T, AccessError> {
+        self.access_bounded(64, update)
+    }
+
+    fn access_bounded<T>(
+        &mut self,
+        attempts: usize,
+        update: impl FnOnce(&mut Table<'_>) -> T,
+    ) -> Result<T, AccessError> {
         if self.failed {
             return Err(AccessError::Failed);
         }
@@ -236,7 +244,7 @@ impl Shared {
                 )));
             }
         };
-        for attempt in 1..=64 {
+        for attempt in 1..=attempts {
             let mut guard = match memory.try_region(NAME) {
                 Ok(Some(guard)) => guard,
                 Ok(None) => {
@@ -294,6 +302,13 @@ impl Shared {
         // contention. Growth must still be committed by retain() this turn.
         self.access(|table| table.available(id, budget))
             .unwrap_or(budget)
+    }
+
+    pub(super) fn free_bytes(&mut self) -> usize {
+        let budget = self.budget;
+        // Optional growth cannot justify retrying or assuming spare capacity.
+        self.access_bounded(1, |table| table.free_bytes(budget))
+            .unwrap_or(0)
     }
 
     pub(super) fn validated(&mut self, id: usize) {
@@ -457,6 +472,24 @@ mod tests {
         };
         let (first, second) = (worker(10), worker(11));
         (memory, config, first, second)
+    }
+
+    #[test]
+    fn optional_buffer_hint_observes_other_workers_and_skips_contention() {
+        let (memory, config, first, second) = workers("v1");
+        let hint = first.buffer_hint();
+        let mut other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(other.retain(768));
+        assert_eq!(hint.free_bytes(), 256);
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert_eq!(hint.free_bytes(), 0);
+        drop(guard);
+        assert_eq!(first.usage.lock().unwrap().retry_left, RETRY_BUDGET);
+        assert!(first.flush(Arc::default()).unwrap().is_none());
+        drop(other);
+        assert_eq!(hint.free_bytes(), config.max_buffer_bytes);
     }
 
     #[test]

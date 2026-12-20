@@ -153,7 +153,10 @@ impl quic::Application for Http3 {
     fn start(&self, control: &mut Self::Session) -> Option<Vec<u8>> {
         control.instructions.push(2);
         control.feedback.push(3);
-        Some(frame::settings(self.config.max_header_bytes))
+        Some(frame::settings(
+            self.config.max_header_bytes,
+            self.config.http3_qpack_blocked_streams,
+        ))
     }
 
     fn drain(_: &mut Self::Session, next_bidi: u64) -> Vec<u8> {

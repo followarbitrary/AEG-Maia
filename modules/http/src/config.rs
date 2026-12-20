@@ -45,6 +45,9 @@ pub struct HttpConfig {
     /// replies to share a turn with HEADERS while an update is pending.
     /// Opt in after measuring the target client's tail latency.
     pub http3_coalesce_small_responses: bool,
+    /// Request streams allowed to wait for QPACK inserts (0..=16).
+    /// Zero permits dynamic references only after the decoder confirms them.
+    pub http3_qpack_blocked_streams: u8,
     /// Inline server TLS configuration; applies to all HTTP listeners when present.
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
@@ -116,6 +119,7 @@ impl Default for HttpConfig {
             listen: Vec::new(),
             tcp_nodelay: true,
             http3_coalesce_small_responses: false,
+            http3_qpack_blocked_streams: 0,
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
@@ -306,6 +310,9 @@ impl HttpConfig {
         }
         if !(1..=1024).contains(&self.max_concurrent_streams) {
             return Err("HTTP max_concurrent_streams must be between 1 and 1024".into());
+        }
+        if self.http3_qpack_blocked_streams > 16 {
+            return Err("HTTP http3_qpack_blocked_streams must not exceed 16".into());
         }
         for (name, rate) in [
             ("max_frames_per_sec", self.max_frames_per_sec),
@@ -1160,6 +1167,19 @@ mod tests {
             for value in [1, u32::MAX] {
                 parse(&format!("version = 'v2'\n{name} = {value}")).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn http3_qpack_blocked_streams_are_bounded() {
+        let v3 = "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}";
+        for value in [0, 1, 16] {
+            let config = parse(&format!("{v3}\nhttp3_qpack_blocked_streams = {value}")).unwrap();
+            assert_eq!(config.http3_qpack_blocked_streams, value);
+        }
+        for value in [-1, 17] {
+            let error = parse(&format!("{v3}\nhttp3_qpack_blocked_streams = {value}")).unwrap_err();
+            assert!(error.contains("http3_qpack_blocked_streams"), "{error}");
         }
     }
 

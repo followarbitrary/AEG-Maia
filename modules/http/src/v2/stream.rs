@@ -24,6 +24,9 @@ pub(super) struct Stream {
     pub(super) id: u32,
     pub(super) lease: Lease,
     pub(super) window: i64,
+    // Inbound DATA bytes, including padding, until the complete stream
+    // WINDOW_UPDATE has been accepted by the transport.
+    pub(super) uncredited: usize,
     pub(super) ended: bool,
     phase: Phase,
 }
@@ -48,6 +51,8 @@ struct Incoming {
     started: Instant,
     last_progress: Instant,
     rate_start: Instant,
+    rate_paused: Option<Instant>,
+    window_blocked: bool,
     paused: Option<Pause>,
     wake_at: Option<Instant>,
 }
@@ -108,6 +113,8 @@ impl Stream {
             started,
             last_progress: turn.now,
             rate_start: turn.rate_now,
+            rate_paused: None,
+            window_blocked: false,
             paused: None,
             wake_at: None,
         };
@@ -130,6 +137,7 @@ impl Stream {
             id,
             lease,
             window,
+            uncredited: 0,
             ended: end,
             phase: Phase::Request(Box::new(incoming)),
         })
@@ -232,6 +240,22 @@ impl Stream {
         }
     }
 
+    pub(super) fn set_upload_window_blocked(
+        &mut self,
+        blocked: bool,
+        now: Instant,
+        config: &HttpConfig,
+    ) {
+        if let Phase::Request(input) = &mut self.phase {
+            // Exhausting credit cannot postpone an already due deadline.
+            if blocked && input.rate_deadline(config).is_some_and(|at| at <= now) {
+                return;
+            }
+            input.window_blocked = blocked;
+            input.update_rate_pause(now);
+        }
+    }
+
     pub(super) fn wants_window(&self) -> bool {
         matches!(&self.phase, Phase::Response(output)
             if !output.source.progress.waiting()
@@ -259,8 +283,7 @@ impl Stream {
             };
             // Commit HPACK state only for the chosen response, after the
             // body lease succeeds and immediately before queuing its frames.
-            let (status, headers, body) = input.reply(reply, turn, &mut self.lease);
-            let block = encoder.encode(status, &headers);
+            let (block, body) = input.reply(reply, turn, &mut self.lease, encoder);
             frame::headers(out, self.id, body.is_none(), &block);
             let Some((response, source)) = body else {
                 return Outcome::Finished;
@@ -354,8 +377,18 @@ impl Incoming {
             .request_deadline(config, self.started, self.last_progress, self.complete)
     }
 
+    // The connection-wide rate clock already excludes connection stalls.
+    // Exclude the union of upstream waits and stream stalls exactly once.
+    fn update_rate_pause(&mut self, now: Instant) {
+        if self.window_blocked || self.paused.is_some() {
+            self.rate_paused.get_or_insert(now);
+        } else if let Some(start) = self.rate_paused.take() {
+            self.rate_start += now.saturating_duration_since(start);
+        }
+    }
+
     fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        if self.complete || self.paused.is_some() {
+        if self.complete || self.rate_paused.is_some() {
             return None;
         }
         config.read_rate_deadline(
@@ -392,18 +425,19 @@ impl Incoming {
         }
         if let BodyMode::Exchange(exchange) = &mut self.mode {
             let poll = exchange.poll(turn.worker, turn.waker, self.complete)?;
-            match poll.advance(
+            let progress = poll.advance(
                 exchange.as_mut(),
                 self.complete,
                 &mut self.paused,
                 turn.rate_now,
-            )? {
+            )?;
+            self.update_rate_pause(turn.rate_now);
+            match progress {
                 Progress::Ready(response, source) => {
                     return Ok(Poll::Ready(Some((response, source))));
                 }
                 Progress::Receive(paused) => {
-                    if let Some(duration) = paused {
-                        self.rate_start += duration;
+                    if paused.is_some() {
                         self.last_progress = turn.now;
                     }
                     self.charge(lease)?;
@@ -482,7 +516,8 @@ impl Incoming {
         reply: Result<Final, u16>,
         turn: &mut Turn<'_>,
         lease: &mut Lease,
-    ) -> (u16, Vec<crate::Header>, Option<Final>) {
+        encoder: &mut hpack::Encoder,
+    ) -> (Vec<u8>, Option<Final>) {
         let (id, head) = match &self.context {
             Ok(ctx) => (ctx.request_id.as_str(), ctx.method == "HEAD"),
             Err(id) => (std::str::from_utf8(id).expect("hex request ID"), false),
@@ -513,6 +548,8 @@ impl Incoming {
                 .expect("validated internal error");
             (status, headers, None)
         });
+        // The ID still belongs to the request until the access log takes it.
+        let block = encoder.encode_fields(status, headers.iter());
         turn.fields.record(
             turn.logs,
             turn.config,
@@ -524,7 +561,7 @@ impl Incoming {
             Some(lease),
             turn.tls.as_ref(),
         );
-        (status, headers, body)
+        (block, body)
     }
 }
 

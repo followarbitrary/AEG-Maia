@@ -494,7 +494,7 @@ impl State {
         let mut io_left = IO_BUDGET;
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
-        let mut wrote_complete_body = false;
+        let mut complete_reply = false;
         // A complete coalesced reply needs neither a body read nor another
         // socket read. Initialize the scratch space only on the first read.
         let new_scratch = || [0u8; READ_CHUNK];
@@ -594,10 +594,10 @@ impl State {
                     self.write_started = None;
                     self.write_progress = WriteProgress::default();
                     self.transport_sent = 0;
-                    // After a coalesced response, let the level-triggered
+                    // After a buffered or coalesced response, let the level-triggered
                     // read watch pick up the next request or FIN. Buffered
                     // pipeline bytes, TLS and budget yields still need drive().
-                    if wrote_complete_body
+                    if std::mem::take(&mut complete_reply)
                         && self.waker.is_some()
                         && self.tls.is_none()
                         && self.input.is_empty()
@@ -624,8 +624,7 @@ impl State {
                     Ok(0) => return false,
                     Ok(count) => {
                         self.written += count;
-                        wrote_complete_body =
-                            completed.is_some() && self.written == self.output.len();
+                        complete_reply |= completed.is_some() && self.written == self.output.len();
                         io_left -= count;
                         if self.tls.is_none() {
                             self.transport_sent = self.transport_sent.saturating_add(count as u64);
@@ -653,7 +652,7 @@ impl State {
                         let length = head.body_length();
                         let has_body = length != Some(0);
                         let ctx = head.context_mut();
-                        let Some(id) = next_id(crate::request_id::header_data(raw)) else {
+                        let Some(id) = next_id(crate::request_id::parsed_head(raw)) else {
                             entropy_failed = true;
                             return Err(ParseError {
                                 status: 500,
@@ -730,6 +729,7 @@ impl State {
                         self.pending = Some(Box::new(Pending { ctx, exchange }));
                         continue;
                     }
+                    complete_reply = matches!(reply, Reply::Buffered(_));
                     self.finish_response(ctx, Ok(reply), None, config, logs, buffer_limit);
                     handled += 1;
                 }
@@ -1535,6 +1535,65 @@ mod tests {
     mod limits;
     mod streaming;
     mod write;
+
+    #[test]
+    fn delimited_heads_skip_id_boundary_search_but_parse_errors_still_limit_the_sample() {
+        use crate::request_id::{BOUNDARY_SEARCHES, generate, header_data};
+        let now = Instant::now();
+        let cfg = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut valid = request("/");
+        valid.extend_from_slice(b"\r\n\r\n");
+        valid.extend(request("/next"));
+        valid.extend(request(&format!("/{}", "x".repeat(1500))));
+        for (wire, searches, count) in [
+            (valid, 0, 3),
+            (b"GET / HTTP/1.1\r\nbroken\r\n\r\nprivate".to_vec(), 1, 1),
+        ] {
+            let mut io = ScriptedIo::new(&wire);
+            let mut state = State::new(now);
+            let mut samples = Vec::new();
+            BOUNDARY_SEARCHES.set(0);
+            let result = state.tick(
+                &mut io,
+                &cfg,
+                &handler,
+                false,
+                &mut |data| {
+                    samples.push(data.to_vec());
+                    generate(data)
+                },
+                now,
+            );
+            assert_eq!(result.logs.len(), count);
+            assert_eq!(BOUNDARY_SEARCHES.get(), searches);
+            assert_eq!(samples[0], header_data(&wire));
+            if count == 3 {
+                assert_eq!(samples[1], b"\r\n\r\n");
+                assert_eq!(samples[2].len(), 1024);
+            }
+        }
+    }
+
+    #[test]
+    fn watched_buffered_replies_park_after_flushing_the_last_pipeline_response() {
+        let now = Instant::now();
+        let cfg = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut state = State::new(now);
+        state.waker = Some(Waker::noop().clone());
+        let mut io = ScriptedIo::new(&request("/one"));
+        io.input.extend(request("/two"));
+        let result = tick(&mut state, &mut io, &cfg, &handler, false, now);
+        assert!(result.alive && !state.yielded && !state.waiting);
+        assert_eq!(io.write_calls, 2);
+        assert_eq!(io.read_calls, 1);
+        io.input.extend(request("/three"));
+        assert!(tick(&mut state, &mut io, &cfg, &handler, false, now).alive);
+        assert_eq!((io.write_calls, io.read_calls), (3, 2));
+        io.eof = true;
+        assert!(!tick(&mut state, &mut io, &cfg, &handler, false, now).alive);
+    }
 
     #[test]
     fn rejected_heads_do_not_wait_for_a_body_or_decode_buffered_chunks() {

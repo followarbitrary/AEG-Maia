@@ -268,7 +268,7 @@ fn a_ready_upstream_does_not_repeatedly_wake_a_window_blocked_stream() {
     assert!(client.session.streams.is_empty());
 }
 
-struct PausedUpload;
+pub(super) struct PausedUpload;
 
 impl Handler for PausedUpload {
     fn begin_body(&self, _: &HttpContext) -> Result<crate::BodyMode, u16> {
@@ -312,7 +312,7 @@ fn stall_receive_window(client: &mut Client) {
 
 #[test]
 fn connection_credit_pauses_only_the_unavailable_part_of_the_upload_rate_window() {
-    let mut client = Client::new();
+    let mut client = Client::with_budget(256 * 1024);
     stall_receive_window(&mut client);
     // Stream 3 already spent 300 ms of grace. Stream 5 opens during the stall.
     headers(&mut client.peer.input, 5, false, POST);
@@ -347,7 +347,7 @@ fn connection_credit_pauses_only_the_unavailable_part_of_the_upload_rate_window(
 
 #[test]
 fn connection_credit_never_extends_the_absolute_upload_deadline() {
-    let mut client = Client::new();
+    let mut client = Client::with_budget(256 * 1024);
     client.cfg.body_timeout_ms = 3000;
     stall_receive_window(&mut client);
     assert!(client.tick(2999));
@@ -576,7 +576,7 @@ fn short_response_uses_one_write_without_overtaking_an_older_sender() {
 
 #[test]
 fn queued_plaintext_credit_does_not_resume_minimum_rate_before_transport_flush() {
-    let mut client = Client::new();
+    let mut client = Client::with_budget(256 * 1024);
     stall_receive_window(&mut client);
     // Model TLS accepting plaintext while the ciphertext cannot drain yet.
     client.peer.flush_blocked = true;

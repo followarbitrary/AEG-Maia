@@ -219,7 +219,8 @@ fn a_half_close_after_a_complete_request_still_allows_the_reply() {
 
 #[test]
 fn a_queued_window_update_does_not_grant_credit_to_a_blocked_peer() {
-    let mut client = Client::new();
+    // Keep the original 65,535-byte connection and stream windows.
+    let mut client = Client::with_budget(256 * 1024);
     headers(&mut client.peer.input, 1, false, POST);
     assert!(client.tick(0));
     client.peer.blocked = true;
@@ -319,7 +320,7 @@ fn request_ids_follow_interleaved_uploads_to_their_own_headers_and_logs() {
         if frame.kind == HEADERS {
             let fields = decoder.decode(frame.payload, 1024).unwrap().unwrap();
             let id = &ids[(frame.id / 2) as usize];
-            assert!(fields.contains(&(b"x-request-id".to_vec(), id.as_bytes().to_vec())));
+            assert!(fields.contains(&(b"x-request-id".into(), id.as_bytes().to_vec())));
             replies.push(frame.id);
         }
         wire = &wire[9 + frame.payload.len()..];
@@ -516,6 +517,7 @@ fn idle_connections_fit_the_default_connection_limit_without_reserving_unreceive
 }
 
 mod compression;
+mod receive;
 mod regression;
 
 #[test]

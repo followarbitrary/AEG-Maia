@@ -8,8 +8,21 @@ use crate::types::{
     valid_h2_h3_field,
 };
 use crate::{Header, HttpConfig, Request, Version};
+use std::borrow::Cow;
 
-pub(crate) type Field = (Vec<u8>, Vec<u8>);
+pub(crate) type Field = (Cow<'static, [u8]>, Vec<u8>);
+
+/// Pseudo-field names are consumed during validation. Borrow only constants
+/// so the decoded list survives eviction from either compression table.
+pub(crate) fn field_name(name: Cow<'_, [u8]>) -> Cow<'static, [u8]> {
+    match name.as_ref() {
+        b":method" => Cow::Borrowed(b":method"),
+        b":scheme" => Cow::Borrowed(b":scheme"),
+        b":authority" => Cow::Borrowed(b":authority"),
+        b":path" => Cow::Borrowed(b":path"),
+        _ => Cow::Owned(name.into_owned()),
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Protocol {
@@ -69,11 +82,14 @@ fn decode_field(
     (name, value): Field,
     remaining: &mut usize,
     trailer: bool,
-) -> Result<Header, Error> {
+) -> Result<(Cow<'static, str>, String), Error> {
     *remaining = remaining
         .checked_sub(32 + name.len() + value.len())
         .ok_or(431u16)?;
-    let name = String::from_utf8(name).map_err(|_| Error::Malformed)?;
+    let name = match name {
+        Cow::Borrowed(n) => Cow::Borrowed(std::str::from_utf8(n).map_err(|_| Error::Malformed)?),
+        Cow::Owned(n) => Cow::Owned(String::from_utf8(n).map_err(|_| Error::Malformed)?),
+    };
     let special = name.starts_with(':');
     if !special && (name.is_empty() || !all(name.as_bytes(), Class::LowerToken)) {
         return Err(Error::Malformed);
@@ -88,7 +104,7 @@ fn decode_field(
     if !valid_h2_h3_field(&name, &value) {
         return Err(Error::Malformed);
     }
-    match name.as_str() {
+    match name.as_ref() {
         "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {
             return Err(Error::Malformed);
         }
@@ -96,7 +112,7 @@ fn decode_field(
         _ if trailer && special => return Err(Error::Malformed),
         _ => {}
     }
-    Ok(Header { name, value })
+    Ok((name, value))
 }
 
 // Count the decoded fields *before* merging cookies or replacing Host.
@@ -112,7 +128,7 @@ fn decode_fields(
     let mut cookie: Option<usize> = None;
     let mut seen_host = false;
     for field in fields {
-        let Header { name, value } = decode_field(field, &mut remaining, false)?;
+        let (name, value) = decode_field(field, &mut remaining, false)?;
         if name.starts_with(':') {
             if count != 0 {
                 return Err(Error::Malformed);
@@ -124,7 +140,7 @@ fn decode_fields(
         if count > MAX_HEADERS {
             return Err(Error::Status(431));
         }
-        match name.as_str() {
+        match name.as_ref() {
             "host" => seen_host = true,
             "cookie" => {
                 // Reassemble split cookies in wire order before dispatch.
@@ -137,7 +153,10 @@ fn decode_fields(
             }
             _ => {}
         }
-        headers.push(Header { name, value });
+        headers.push(Header {
+            name: name.into_owned(),
+            value,
+        });
     }
     if !seen_host && count == MAX_HEADERS && pseudo.authority.is_some() {
         return Err(Error::Status(431));
@@ -292,7 +311,7 @@ pub(crate) fn trailers(
     // for short or undeclared lists.
     let mut actual = Vec::with_capacity(if declared && !small { fields.len() } else { 0 });
     for field in fields {
-        let Header { name, .. } = decode_field(field, &mut remaining, true)?;
+        let (name, _) = decode_field(field, &mut remaining, true)?;
         if forbidden_trailer(&name) {
             return Err(Error::Status(400));
         }
@@ -330,15 +349,49 @@ pub(crate) fn trailers(
     Err(Error::Status(400))
 }
 
-/// Generate ordinary fields before either encoder adds :status. Consume
-/// application storage so the response reader need not retain a second copy.
+/// Application fields keep their storage. Generated names and the request
+/// ID live only until the encoder has emitted the field section.
+pub(crate) struct ResponseFields<'a> {
+    application: Vec<Header>,
+    date: Option<std::rc::Rc<str>>,
+    content_type: Option<&'static str>,
+    length: Option<crate::response::Decimal>,
+    id: &'a str,
+}
+
+impl ResponseFields<'_> {
+    fn generated(&self) -> impl Iterator<Item = (&str, &str)> {
+        [
+            self.date.as_deref().map(|value| ("date", value)),
+            self.content_type.map(|value| ("content-type", value)),
+            self.length
+                .as_ref()
+                .map(|value| ("content-length", value.as_str())),
+            Some(("x-request-id", self.id)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.application.len() + self.generated().count()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.application
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .chain(self.generated())
+    }
+}
+
 pub(crate) fn response(
     status: u16,
     mut headers: Vec<Header>,
     length: Option<u64>,
     head_only: bool,
     request_id: &str,
-) -> Result<(Vec<Header>, bool), u16> {
+) -> Result<(ResponseFields<'_>, bool), u16> {
     strip_request_ids(&mut headers).map_err(|_| 500u16)?;
     let fields = Head::new(
         status,
@@ -349,37 +402,24 @@ pub(crate) fn response(
         valid_h2_h3_field,
     )
     .map_err(|_| 500u16)?;
-    let generated = 1
-        + usize::from(fields.date.is_some())
-        + usize::from(fields.content_type.is_some())
-        + usize::from(fields.length.is_some());
-    if headers.len() + generated > MAX_HEADERS {
-        return Err(500);
-    }
     for h in &mut headers {
         h.name.make_ascii_lowercase();
     }
-    headers.reserve(generated);
-    let mut bytes = fields.bytes;
-    let mut append = |name: &str, value: String| {
-        bytes = add_header_size(bytes, name, &value).map_err(|_| 500u16)?;
-        headers.push(Header {
-            name: name.into(),
-            value,
-        });
-        Ok::<_, u16>(())
+    let output = ResponseFields {
+        application: headers,
+        date: fields.date,
+        content_type: fields.content_type,
+        length: fields.length.map(crate::response::Decimal::new),
+        id: request_id,
     };
-    if let Some(date) = fields.date {
-        append("date", date)?;
+    let mut bytes = fields.bytes;
+    for (i, (name, value)) in output.generated().enumerate() {
+        if output.application.len() + i >= MAX_HEADERS {
+            return Err(500);
+        }
+        bytes = add_header_size(bytes, name, value).map_err(|_| 500u16)?;
     }
-    if let Some(content_type) = fields.content_type {
-        append("content-type", content_type.into())?;
-    }
-    if let Some(length) = fields.length {
-        append("content-length", length.to_string())?;
-    }
-    append("x-request-id", request_id.into())?;
-    Ok((headers, send_body(status, length, head_only)))
+    Ok((output, send_body(status, length, head_only)))
 }
 
 // Both encoders see lower-case response fields. Avoid retaining credentials,

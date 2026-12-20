@@ -2412,6 +2412,10 @@ fn http2_bad_first_frame_interleaving_and_invalid_hpack_send_connection_errors()
     if first.0 == 4 {
         assert_eq!((first.1, first.2), (0, 0));
         first = client.read_frame();
+        if first.0 == 8 {
+            assert_eq!((first.1, first.2, first.3.len()), (0, 0, 4));
+            first = client.read_frame();
+        }
     }
     assert_eq!((first.0, first.1, first.2), (7, 0, 0));
     assert_eq!(first.3[4..8], 1_u32.to_be_bytes()); // PROTOCOL_ERROR
@@ -2500,7 +2504,7 @@ fn http2_refused_stream_keeps_hpack_state_and_releases_capacity_after_upload() {
 #[test]
 fn http2_continue_and_window_updates_allow_an_upload_larger_than_two_windows() {
     let mut runtime = Runtime::start_configured("h2-upload", "root", &["*"], |text| {
-        http2_config(text).replace("max_body_bytes = 65536", "max_body_bytes = 131071")
+        http2_config(text).replace("max_body_bytes = 65536", "max_body_bytes = 1048577")
     });
     let mut client = runtime.connect_h2();
     // Literal fields with indexed names content-length (28) and expect (35).
@@ -2508,14 +2512,15 @@ fn http2_continue_and_window_updates_allow_an_upload_larger_than_two_windows() {
         1,
         4,
         1,
-        b"\x83\x86\x01\x09localhost\x04\x07/submit\x0f\x0d\x06131071\x0f\x14\x0c100-continue",
+        b"\x83\x86\x01\x09localhost\x04\x07/submit\x0f\x0d\x071048577\x0f\x14\x0c100-continue",
     );
     assert_eq!(client.expect_frame(1, 4, 1), b"\x08\x03100");
 
     // Send only within both advertised windows, stopping until the worker
     // returns credit at the connection (0) and stream (1) levels.
-    let mut windows = [65_535_usize; 2];
-    let mut remaining = 131_071;
+    let mut windows = client.upload_windows;
+    assert_eq!(windows, [512 * 1024, 128 * 1024]);
+    let mut remaining = 1_048_577;
     let chunk = [b'x'; 16_384];
     while remaining > 0 {
         let n = remaining.min(chunk.len()).min(windows[0]).min(windows[1]);
@@ -2526,7 +2531,7 @@ fn http2_continue_and_window_updates_allow_an_upload_larger_than_two_windows() {
             let credit = u32::from_be_bytes(bytes.try_into().unwrap()) & 0x7fff_ffff;
             assert!(credit > 0);
             windows[id as usize] += credit as usize;
-            assert!(windows[id as usize] <= 65_535);
+            assert!(windows[id as usize] <= client.upload_windows[id as usize]);
             continue;
         }
         remaining -= n;

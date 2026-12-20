@@ -11,6 +11,8 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 const SHUTDOWN_PING: &[u8; 8] = b"MaiaQuit";
+const MAX_STREAM_RECEIVE: usize = 128 * 1024;
+const MAX_CONNECTION_RECEIVE: usize = 512 * 1024;
 
 struct Block {
     id: u32,
@@ -42,12 +44,14 @@ pub(super) struct Session {
     final_goaway: bool,
     window: i64,
     initial_window: i64,
-    // The connection and every stream start with the same receive
-    // window. Stream credit always goes out before the matching connection
-    // credit, so no stream can have less remaining credit than the connection.
+    // Only inbound DATA is charged here. The peer's SETTINGS and
+    // WINDOW_UPDATE frames affect the two send windows above.
     receive_window: usize,
+    stream_receive_limit: usize,
     released: usize,
-    credit_in_flight: Option<(usize, usize)>,
+    credit_start: Option<usize>,
+    // Only streams reopening a fully exhausted window need a flush event.
+    resume_uploads: Vec<u32>,
 }
 
 impl Session {
@@ -73,18 +77,38 @@ impl Session {
             window: INITIAL_WINDOW.into(),
             initial_window: INITIAL_WINDOW.into(),
             receive_window: INITIAL_WINDOW as usize,
+            stream_receive_limit: INITIAL_WINDOW as usize,
             released: 0,
-            credit_in_flight: None,
+            credit_start: None,
+            resume_uploads: Vec::new(),
         }
     }
 
     pub(super) fn start(&mut self, config: &HttpConfig, now: Instant) {
-        let mut settings = [0; 12];
+        let mut settings = [0; 18];
         settings[1] = 3;
         settings[2..6].copy_from_slice(&config.max_concurrent_streams.to_be_bytes());
         settings[7] = 6;
-        settings[8..].copy_from_slice(&(config.max_header_bytes as u32).to_be_bytes());
-        push(&mut self.output, SETTINGS, 0, 0, &settings);
+        settings[8..12].copy_from_slice(&(config.max_header_bytes as u32).to_be_bytes());
+        // Leave headroom for buffer growth and sibling connections. The
+        // handshake snapshot only sizes the windows. Shared admission still
+        // checks actual buffer capacity whenever DATA grows a queue.
+        let spare = self
+            .lease
+            .buffer_limit()
+            .saturating_sub(super::minimum_buffer_bytes(config));
+        let target = (spare / 2).min(MAX_CONNECTION_RECEIVE);
+        if target / 2 > INITIAL_WINDOW as usize {
+            self.stream_receive_limit = (target / 2).min(MAX_STREAM_RECEIVE);
+            settings[13] = 4;
+            settings[14..].copy_from_slice(&(self.stream_receive_limit as u32).to_be_bytes());
+            push(&mut self.output, SETTINGS, 0, 0, &settings);
+            // Even streams opened before the SETTINGS ACK can use the new
+            // limit. No extra connection credit reaches the wire ahead of it.
+            self.grant(0, target - self.receive_window);
+        } else {
+            push(&mut self.output, SETTINGS, 0, 0, &settings[..12]);
+        }
         self.settings_deadline = now.checked_add(Duration::from_millis(config.idle_timeout_ms));
     }
 
@@ -238,6 +262,7 @@ impl Session {
         if self.receive_window == 0 {
             self.streams.pause_rates(turn.now);
         }
+        let rate_now = self.streams.rate_now(turn.now);
         let Some(stream) = self.streams.get_mut(frame.id) else {
             if !self.resets.contains(&frame.id) {
                 self.reset(frame.id, STREAM_CLOSED);
@@ -245,17 +270,30 @@ impl Session {
             self.released += len;
             return Ok(());
         };
+        // Include padding. On stream overflow, discard() returns the older
+        // queued bytes, and this frame returns its own connection credit.
         let before = stream.queued();
-        if let Err(code) = stream.data(bytes, frame.flags & END_STREAM != 0, turn) {
+        stream.uncredited += len;
+        let result = if stream.uncredited > self.stream_receive_limit {
+            Err(FLOW_CONTROL_ERROR)
+        } else {
+            stream.data(bytes, frame.flags & END_STREAM != 0, turn)
+        };
+        if let Err(code) = result {
             self.stream_error(frame.id, code);
             self.released += len;
             return Ok(());
         }
         let held = stream.queued() - before;
+        let exhausted = stream.uncredited == self.stream_receive_limit;
+        if len > 0 && (exhausted || !self.resume_uploads.is_empty()) {
+            // New DATA proves that a queued TLS record reached this peer.
+            stream.set_upload_window_blocked(exhausted, rate_now, turn.config);
+        }
         // Padding uses flow credit but is never handed to the application.
         self.released += len - held;
         if !stream.ended {
-            credit(&mut self.output, stream.id, len - held);
+            self.grant(frame.id, len - held);
         }
         self.streams.refresh(frame.id, turn.config);
         self.streams.schedule(frame.id);
@@ -452,28 +490,65 @@ impl Session {
         Ok(())
     }
 
-    /// Coalesce connection updates per write batch. Only bytes accepted
-    /// by the transport can increase the peer's available window.
+    fn grant(&mut self, id: u32, bytes: usize) {
+        if bytes != 0 {
+            self.credit_start.get_or_insert(self.output.len());
+            credit(&mut self.output, id, bytes);
+        }
+    }
+
+    /// Coalesce connection updates per write batch.
     pub(super) fn queue_credit(&mut self) {
         if self.released != 0 && !self.closing {
-            debug_assert!(self.credit_in_flight.is_none());
             let amount = std::mem::take(&mut self.released);
-            credit(&mut self.output, 0, amount);
-            self.credit_in_flight = Some((self.output.len(), amount));
+            self.grant(0, amount);
         }
     }
 
     pub(super) fn written(&mut self, offset: usize) {
-        if let Some((end, amount)) = self.credit_in_flight {
-            if end <= offset {
-                self.receive_window += amount;
-                self.credit_in_flight = None;
+        // Read each complete grant directly from the queued frames. This
+        // avoids a second queue of per-frame offsets and amounts. Batches
+        // without WINDOW_UPDATE never need to inspect their headers.
+        let Some(mut cursor) = self.credit_start else {
+            return;
+        };
+        while cursor < offset {
+            let Some(frame) = parse(&self.output[cursor..offset]).expect("encoded frame") else {
+                break;
+            };
+            if frame.kind == WINDOW_UPDATE {
+                let bytes = number(frame.payload) as usize;
+                if frame.id == 0 {
+                    self.receive_window += bytes;
+                } else if let Some(stream) = self.streams.get_mut(frame.id) {
+                    if stream.uncredited == self.stream_receive_limit {
+                        self.resume_uploads.push(frame.id);
+                    }
+                    stream.uncredited -= bytes;
+                }
             }
+            cursor += 9 + frame.payload.len();
         }
+        self.credit_start = (cursor < self.output.len()).then_some(cursor);
     }
 
     pub(super) fn credit_needs_flush(&self) -> bool {
-        self.receive_window != 0 && self.streams.rates_paused()
+        (self.receive_window != 0 && self.streams.rates_paused()) || !self.resume_uploads.is_empty()
+    }
+
+    pub(super) fn credit_flushed(&mut self, turn: &Turn<'_>) {
+        if self.receive_window != 0 {
+            self.streams.resume_rates(turn.now);
+        }
+        let now = self.streams.rate_now(turn.now);
+        for id in self.resume_uploads.drain(..) {
+            if let Some(stream) = self.streams.get_mut(id) {
+                if stream.uncredited < self.stream_receive_limit {
+                    stream.set_upload_window_blocked(false, now, turn.config);
+                    self.streams.refresh(id, turn.config);
+                }
+            }
+        }
     }
 
     pub(super) fn in_headers(&self) -> bool {
@@ -532,13 +607,13 @@ impl Session {
             let active = matches!(outcome, Outcome::Progress | Outcome::Pending);
             let released = before - if active { stream.queued() } else { 0 };
             self.released += released;
-            if active && !stream.ended {
-                credit(&mut self.output, id, released);
-            }
             if active {
                 // A successful lookahead can return Pending when credit is
                 // zero. Keep those bytes in the ordered sender queue.
                 let runnable = matches!(outcome, Outcome::Progress) || stream.wants_window();
+                if !stream.ended {
+                    self.grant(id, released);
+                }
                 self.streams.refresh(id, turn.config);
                 if runnable {
                     self.streams.schedule(id);

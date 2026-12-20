@@ -8,9 +8,26 @@ pub(crate) const ID_BYTES: usize = 32;
 const HEADER_SCAN_LIMIT: usize = 1024;
 const HEADER_SAMPLE_BYTES: usize = 256;
 
-/// Inspect at most 1 KiB and stop at the end of the protocol headers. In particular,
-/// neither locating the header boundary nor hashing can scan a large request body.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BOUNDARY_SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Use only after the HTTP/1 parser has isolated the complete wire head.
+/// Two or more leading empty lines used to terminate the sample immediately.
+pub(crate) fn parsed_head(input: &[u8]) -> &[u8] {
+    if input.starts_with(b"\r\n\r\n") {
+        &input[..4]
+    } else {
+        &input[..input.len().min(HEADER_SCAN_LIMIT)]
+    }
+}
+
+/// For errors before a valid head is available, inspect at most 1 KiB
+/// and stop at the end of the protocol headers.
 pub(crate) fn header_data(input: &[u8]) -> &[u8] {
+    #[cfg(test)]
+    BOUNDARY_SEARCHES.set(BOUNDARY_SEARCHES.get() + 1);
     let prefix = &input[..input.len().min(HEADER_SCAN_LIMIT)];
     let end = prefix
         .windows(4)
@@ -21,7 +38,8 @@ pub(crate) fn header_data(input: &[u8]) -> &[u8] {
 
 /// Hash a random window (up to 256 bytes) from the first 1 KiB of the request line/
 /// headers together with a timestamp and a fresh 256-bit OS-random value. Bodies
-/// are excluded, even if a caller supplies a full wire request. No counter or
+/// must be excluded by the caller (parsed_head or header_data for HTTP/1,
+/// the decoded path or URI for multiplexed requests). No counter or
 /// inherited userspace RNG state is used. Identical requests at the same instant
 /// still get independent random inputs on every worker and deployment.
 ///
@@ -54,7 +72,7 @@ fn generate_with(
     hash.update(&[before_epoch]);
     hash.update(&timestamp.as_nanos().to_be_bytes());
     hash.update(&random);
-    let headers = header_data(request_data);
+    let headers = &request_data[..request_data.len().min(HEADER_SCAN_LIMIT)];
     let sample_len = headers.len().min(HEADER_SAMPLE_BYTES);
     let selector = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
     let start = selector as usize % (headers.len() - sample_len + 1);
@@ -81,7 +99,7 @@ mod tests {
         b"POST /submit?q=one HTTP/1.1\r\nHost: example.test\r\nContent-Length: 3\r\n\r\na\0b";
 
     fn fixed_id(data: &[u8], now: SystemTime, random: u8) -> String {
-        generate_with(data, now, |bytes| {
+        generate_with(header_data(data), now, |bytes| {
             bytes.fill(random);
             true
         })
@@ -92,7 +110,7 @@ mod tests {
     fn identical_requests_at_same_timestamp_use_fresh_randomness() {
         let mut seen = HashSet::new();
         for _ in 0..10_000 {
-            let id = generate_with(REQUEST, UNIX_EPOCH, |bytes| {
+            let id = generate_with(header_data(REQUEST), UNIX_EPOCH, |bytes| {
                 SystemRandom::new().fill(bytes).is_ok()
             })
             .unwrap();
@@ -148,7 +166,7 @@ mod tests {
     #[test]
     fn entropy_failure_never_falls_back_to_timestamp_or_request_only() {
         assert!(
-            generate_with(REQUEST, UNIX_EPOCH, |bytes| {
+            generate_with(header_data(REQUEST), UNIX_EPOCH, |bytes| {
                 bytes[..8].fill(0xab); // Even a partially filled buffer must be rejected.
                 false
             })
@@ -162,7 +180,7 @@ mod tests {
             .map(|_| {
                 std::thread::spawn(|| {
                     (0..1000)
-                        .map(|_| generate(REQUEST).unwrap())
+                        .map(|_| generate(header_data(REQUEST)).unwrap())
                         .collect::<Vec<_>>()
                 })
             })

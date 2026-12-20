@@ -106,7 +106,7 @@ pub struct HttpModule {
 pub struct ExchangeContext {
     pub connector: Connector,
     pub resolver: Resolver,
-    forwarded_hosts: Arc<[types::Authority]>,
+    forwarded_hosts: router::HostIndex,
     upstreams: Arc<reverse_proxy::Pool>,
     proxy_limit: Arc<reverse_proxy::WorkerLimit>,
     checks: Mutex<reverse_proxy::Checks>,
@@ -116,15 +116,31 @@ pub struct ExchangeContext {
 
 impl ExchangeContext {
     pub fn new(connector: Connector, timers: TimerService, config: &HttpConfig) -> Self {
+        Self::for_worker(
+            connector,
+            timers,
+            config,
+            router::forwarded_hosts(config),
+            1,
+        )
+    }
+
+    fn for_worker(
+        connector: Connector,
+        timers: TimerService,
+        config: &HttpConfig,
+        forwarded_hosts: router::HostIndex,
+        workers: usize,
+    ) -> Self {
         Self {
             connector,
             resolver: Resolver::default(),
-            forwarded_hosts: router::forwarded_hosts(config),
+            forwarded_hosts,
             upstreams: reverse_proxy::Pool::new(timers, config),
             proxy_limit: reverse_proxy::WorkerLimit::new(config.proxy_max_in_flight),
             checks: Mutex::default(),
             shared: None,
-            files: static_files::Files::new(config),
+            files: static_files::Files::new(config, workers),
         }
     }
 
@@ -368,13 +384,12 @@ impl Module for HttpModule {
         let mut config = HttpConfig::parse(ctx.config.modules.get(self.name()))?;
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = !config.listen.is_empty();
-        let handler: Arc<dyn Handler> = match &self.handler_factory {
-            Some(factory) => Arc::new(router::GuardedHandler::new(
-                &config,
-                factory(ctx, &config)?,
-            )?),
-            None => Arc::new(Router::new(&config)?),
-        };
+        let custom = self
+            .handler_factory
+            .as_ref()
+            .map(|factory| factory(ctx, &config))
+            .transpose()?;
+        let (handler, forwarded_hosts) = router::worker_handler(&config, custom)?;
         // Certificate/key I/O and rustls state are worker-private, loaded once.
         let tls = config
             .tls
@@ -385,8 +400,13 @@ impl Module for HttpModule {
                     .map(|server| (server, timeout))
             })
             .transpose()?;
-        let mut exchanges =
-            ExchangeContext::new(ctx.connector.clone(), ctx.timers.clone(), &config);
+        let mut exchanges = ExchangeContext::for_worker(
+            ctx.connector.clone(),
+            ctx.timers.clone(),
+            &config,
+            forwarded_hosts,
+            ctx.config.process.workers,
+        );
         let memory = ctx.shared.clone();
         exchanges.shared = Some(reverse_proxy::SharedWorker::new(
             memory.clone(),
@@ -406,6 +426,7 @@ impl Module for HttpModule {
         )?;
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
+        exchanges.files.budget = Some(admission.buffer_hint());
         let mut state = WorkerState {
             quic: None,
             admission,

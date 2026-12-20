@@ -172,6 +172,9 @@ listen = ["127.0.0.1:8080"]
 # Compare tail latency and stream creation per connection before rollout.
 # Leave max_streams_per_sec in force even when coalescing is enabled.
 # http3_coalesce_small_responses = true
+# Request streams that may wait for missing QPACK inserts (0..16).
+# The default allows dynamic references after confirmation.
+# http3_qpack_blocked_streams = 0
 #
 # All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
 # on the chosen port for remote clients. Each address has one receiving worker.

@@ -14,6 +14,7 @@ use pool::{Pending, Pool, Slot};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::Waker;
 
@@ -164,20 +165,59 @@ impl StaticFileHandler {
 }
 
 const BLOCK: usize = 8192;
+const LARGE_BLOCK: usize = 64 * 1024;
 type Opened = (File, u64, &'static str);
 
 pub(super) struct Files {
     pool: OnceLock<Result<Pool, String>>,
     block_size: usize,
+    large_blocks: Arc<AtomicUsize>,
+    pub(super) budget: Option<crate::admission::BufferHint>,
 }
 
 impl Files {
-    pub(super) fn new(config: &crate::HttpConfig) -> Self {
+    pub(super) fn new(config: &crate::HttpConfig, workers: usize) -> Self {
         Self {
             pool: OnceLock::new(),
+            budget: None,
             // Leave at least half of even a small budget for transport I/O.
             block_size: (config.max_buffer_bytes / 2).clamp(1, BLOCK),
+            // At most one eighth of the generation's buffer budget can be in
+            // large blocks. The transport still charges every block normally.
+            large_blocks: Arc::new(AtomicUsize::new(
+                config.max_buffer_bytes / 8 / workers.max(1) / LARGE_BLOCK,
+            )),
         }
+    }
+
+    fn read_block(&self, length: u64) -> (usize, Option<LargeBlock>) {
+        if length >= LARGE_BLOCK as u64
+            && self
+                .large_blocks
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+        {
+            let credit = LargeBlock(self.large_blocks.clone());
+            // Leave another block of headroom for transport buffers. A busy
+            // admission table also falls back without consuming the credit.
+            if self
+                .budget
+                .as_ref()
+                .is_none_or(|budget| budget.free_bytes() >= 2 * LARGE_BLOCK)
+            {
+                return (LARGE_BLOCK, Some(credit));
+            }
+        }
+        (length.min(self.block_size as u64) as usize, None)
+    }
+}
+
+// Keep the credit with the block through cancellation of an in-flight read.
+struct LargeBlock(Arc<AtomicUsize>);
+
+impl Drop for LargeBlock {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -238,13 +278,14 @@ impl Exchange for Open {
                 buffered_bytes: 0,
             });
         }
-        let block_size = length.min(worker.files.block_size as u64) as usize;
+        let (block_size, credit) = worker.files.read_block(length);
         let reader = FileReader {
             ready: Some((
                 slot,
                 Block {
                     file,
                     bytes: Vec::new(),
+                    _credit: credit,
                 },
             )),
             pending: None,
@@ -263,6 +304,7 @@ impl Exchange for Open {
 struct Block {
     file: File,
     bytes: Vec<u8>,
+    _credit: Option<LargeBlock>,
 }
 
 struct FileReader {
@@ -464,12 +506,19 @@ mod tests {
 
     impl Worker {
         fn new() -> Self {
+            Self::with_budget(crate::HttpConfig::default().max_buffer_bytes)
+        }
+
+        fn with_budget(max_buffer_bytes: usize) -> Self {
             let (tx, ready) = mpsc::channel();
             Self {
                 ctx: crate::ExchangeContext::new(
                     aeg_maia::net::Connector::new(),
                     aeg_maia::timer::TimerService::new(),
-                    &crate::HttpConfig::default(),
+                    &crate::HttpConfig {
+                        max_buffer_bytes,
+                        ..Default::default()
+                    },
                 ),
                 signal: Arc::new(Signal(tx)).into(),
                 ready,
@@ -504,13 +553,21 @@ mod tests {
         }
 
         fn body(&self, response: &mut StreamResponse) -> Vec<u8> {
+            self.body_with_waits(response).0
+        }
+
+        fn body_with_waits(&self, response: &mut StreamResponse) -> (Vec<u8>, usize) {
             let mut body = Vec::new();
             let mut block = [0; 1024];
+            let mut waits = 0;
             loop {
                 match response.reader.read(&mut block) {
-                    Ok(0) => return body,
+                    Ok(0) => return (body, waits),
                     Ok(n) => body.extend_from_slice(&block[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.wait(),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        waits += 1;
+                        self.wait();
+                    }
                     Err(e) => panic!("{e}"),
                 }
             }
@@ -621,6 +678,82 @@ mod tests {
     }
 
     #[test]
+    fn large_file_block_credit_returns_on_drop_and_never_blocks_a_small_read() {
+        let dir = Fixture::new();
+        fs::write(dir.root().join("large"), vec![1; 1024 * 1024]).unwrap();
+        fs::write(dir.root().join("small"), b"small").unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        // One eighth of this budget can cover one 64 KiB read.
+        let worker = Worker::with_budget(512 * 1024);
+        let get = request("GET", "/large");
+        let (first, charge) = worker.serve(&handler, &get);
+        assert_eq!(charge, 64 * 1024);
+        let (second, charge) = worker.serve(&handler, &get);
+        assert_eq!(charge, 8192);
+        let (mut small, charge) = worker.serve(&handler, &request("GET", "/small"));
+        assert_eq!(charge, 5);
+        assert_eq!(worker.body(&mut small), b"small");
+        drop(first);
+        let (head, charge) = worker.serve(&handler, &request("HEAD", "/large"));
+        assert_eq!(head.length, Some(1024 * 1024));
+        assert_eq!(charge, 0);
+        assert_eq!(worker.serve(&handler, &get).1, 64 * 1024);
+        drop(second);
+    }
+
+    #[test]
+    fn large_block_allowance_is_split_across_workers() {
+        let cfg = crate::HttpConfig {
+            max_buffer_bytes: 1024 * 1024,
+            ..Default::default()
+        };
+        let files = super::Files::new(&cfg, 2);
+        assert_eq!(files.read_block(65535).0, 8192);
+        let (size, credit) = files.read_block(65536);
+        assert_eq!(size, 65536);
+        assert_eq!(files.read_block(65536).0, 8192);
+        drop(credit);
+        assert_eq!(files.read_block(65536).0, 65536);
+        assert_eq!(super::Files::new(&cfg, 3).read_block(65536).0, 8192);
+    }
+
+    #[test]
+    fn static_low_shared_budget_reduces_file_reads_until_other_leases_release_bytes() {
+        let dir = Fixture::new();
+        let bytes = vec![7; 128 * 1024];
+        fs::write(dir.root().join("file"), &bytes).unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let config = crate::HttpConfig {
+            max_buffer_bytes: 512 * 1024,
+            ..Default::default()
+        };
+        let mut worker = Worker::with_budget(config.max_buffer_bytes);
+        let admission = crate::admission::Admission::new(config.max_buffer_bytes);
+        worker.ctx.files.budget = Some(admission.buffer_hint());
+        let mut other = admission
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(other.retain(480 * 1024));
+        let get = request("GET", "/file");
+        let (mut response, charge) = worker.serve(&handler, &get);
+        assert_eq!(charge, 8192);
+        assert_eq!(worker.body_with_waits(&mut response), (bytes, 16));
+        drop(other);
+        assert_eq!(worker.serve(&handler, &get).1, 64 * 1024);
+    }
+
+    #[test]
+    fn static_low_budget_keeps_the_transport_reserve() {
+        let dir = Fixture::new();
+        fs::write(dir.root().join("file"), vec![1; 1024 * 1024]).unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        for (budget, expected) in [(8192, 4096), (32 * 1024, 8192), (256 * 1024, 8192)] {
+            let worker = Worker::with_budget(budget);
+            assert_eq!(worker.serve(&handler, &request("GET", "/file")).1, expected);
+        }
+    }
+
+    #[test]
     fn lookup_and_each_file_block_wake_the_worker_and_bound_buffering() {
         let dir = Fixture::new();
         let bytes: Vec<_> = (0..131_091).map(|i| (i % 251) as u8).collect();
@@ -629,14 +762,10 @@ mod tests {
         let worker = Worker::new();
         let (mut response, charge) = worker.serve(&handler, &request("GET", "/file"));
         assert_eq!(response.status, 200);
-        assert!((1..=8192).contains(&charge));
-        let mut block = [0; 1024];
-        assert_eq!(
-            response.reader.read(&mut block).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        worker.wait();
-        assert_eq!(worker.body(&mut response), bytes);
+        assert_eq!(charge, 64 * 1024);
+        let (received, waits) = worker.body_with_waits(&mut response);
+        assert_eq!(waits, 3);
+        assert_eq!(received, bytes);
         let (head, charge) = worker.serve(&handler, &request("HEAD", "/file"));
         assert_eq!(head.length, Some(bytes.len() as u64));
         assert_eq!(charge, 0);

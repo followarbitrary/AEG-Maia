@@ -110,33 +110,78 @@ impl PrefixIndex {
 #[derive(Debug, Clone)]
 struct RequestPolicy {
     any_host: bool,
-    allowed_hosts: Vec<Authority>,
+    allowed_hosts: HostIndex,
 }
 
-// A wildcard authorizes routing, but cannot vouch for a client-supplied
-// authority. Fail closed for unvalidated configurations from custom callers.
-pub(crate) fn forwarded_hosts(config: &HttpConfig) -> Arc<[Authority]> {
-    match RequestPolicy::new(config) {
-        Ok(policy) if !policy.any_host => policy.allowed_hosts.into(),
-        _ => Arc::default(),
+/// Canonical authorities shared by the worker's router and upstream encoders.
+/// A host without a port covers all of its port-specific entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct HostIndex(Arc<[Authority]>);
+
+impl HostIndex {
+    pub(crate) fn matches(&self, host: &AuthorityRef<'_>) -> bool {
+        if self.0.len() <= 16 {
+            return self.0.iter().any(|allowed| {
+                allowed.host == host.host && (allowed.port.is_none() || allowed.port == host.port)
+            });
+        }
+        self.0
+            .binary_search_by(|allowed| {
+                allowed.host.as_str().cmp(&host.host).then_with(|| {
+                    // A portless entry is the only entry for its name.
+                    if allowed.port.is_none() {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        allowed.port.cmp(&host.port)
+                    }
+                })
+            })
+            .is_ok()
     }
 }
 
-pub(crate) fn matches_host(allowed_hosts: &[Authority], host: &AuthorityRef<'_>) -> bool {
-    allowed_hosts.iter().any(|allowed| {
-        allowed.host == host.host && (allowed.port.is_none() || allowed.port == host.port)
-    })
+// Fail closed for unvalidated configurations from standalone callers.
+pub(crate) fn forwarded_hosts(config: &HttpConfig) -> HostIndex {
+    RequestPolicy::new(config)
+        .map(|policy| policy.allowed_hosts)
+        .unwrap_or_default()
+}
+
+pub(super) fn worker_handler(
+    config: &HttpConfig,
+    custom: Option<Arc<dyn Handler>>,
+) -> Result<(Arc<dyn Handler>, HostIndex), String> {
+    if let Some(custom) = custom {
+        let guarded = GuardedHandler::new(config, custom)?;
+        let hosts = guarded.policy.allowed_hosts.clone();
+        Ok((Arc::new(guarded), hosts))
+    } else {
+        let router = Router::new(config)?;
+        let hosts = router.policy.allowed_hosts.clone();
+        Ok((Arc::new(router), hosts))
+    }
 }
 
 impl RequestPolicy {
     fn new(config: &HttpConfig) -> Result<Self, String> {
         let any_host = config.allowed_hosts.iter().any(|host| host == "*");
-        let allowed_hosts = config
+        let mut hosts = config
             .allowed_hosts
             .iter()
             .filter(|host| host.as_str() != "*")
             .map(|host| parse_authority(host))
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        // A wildcard authorizes routing, but cannot vouch for a forwarded
+        // Host, even if the list also contains explicit entries.
+        let allowed_hosts = if any_host {
+            HostIndex::default()
+        } else {
+            hosts.sort_unstable_by(|a, b| (&a.host, a.port).cmp(&(&b.host, b.port)));
+            hosts.dedup_by(|next, prev| {
+                next.host == prev.host && (prev.port.is_none() || next.port == prev.port)
+            });
+            HostIndex(hosts.into())
+        };
         Ok(Self {
             any_host,
             allowed_hosts,
@@ -149,7 +194,7 @@ impl RequestPolicy {
         match request.host() {
             Some(raw_host) => {
                 let host = parse_authority_ref(raw_host).map_err(|_| 400u16)?;
-                if !self.any_host && !matches_host(&self.allowed_hosts, &host) {
+                if !self.any_host && !self.allowed_hosts.matches(&host) {
                     return Err(403);
                 }
             }
@@ -925,6 +970,63 @@ mod tests {
                 "{host}"
             );
         }
+    }
+
+    #[test]
+    fn large_host_index_collapses_aliases_and_preserves_port_restrictions() {
+        let mut cfg = config(&[
+            "example.com:443",
+            "EXAMPLE.COM.",
+            "example.com:80",
+            "api.test:8080",
+            "API.test.:8080",
+            "api.test:8081",
+            "[2001:db8::1]:80",
+        ]);
+        cfg.allowed_hosts
+            .extend((0..512).rev().map(|i| format!("h{i}.test")));
+        let router = Router::new(&cfg).unwrap();
+        assert_eq!(router.policy.allowed_hosts.0.len(), 512 + 4);
+        let forwarded = forwarded_hosts(&cfg);
+        for (host, expected) in [
+            ("example.com:99", 200),
+            ("EXAMPLE.COM.", 200),
+            ("api.test", 403),
+            ("Api.test.:8080", 200),
+            ("api.test:8081", 200),
+            ("api.test:8082", 403),
+            ("[2001:0DB8:0:0:0:0:0:1]:80", 200),
+            ("[2001:db8::1]", 403),
+            ("H511.test.:81", 200),
+            ("h0.test", 200),
+            ("h512.test", 403),
+        ] {
+            let ctx = request("GET", "/hello", Some(host));
+            assert_eq!(router.handle(&ctx).status, expected, "{host}");
+            assert_eq!(
+                forwarded.matches(&parse_authority_ref(host).unwrap()),
+                expected == 200,
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn worker_wildcard_never_vouches_for_forwarded_hosts_even_in_a_large_list() {
+        let mut cfg = config(&["*"]);
+        cfg.allowed_hosts
+            .extend((0..64).map(|i| format!("h{i}.test")));
+        for custom in [None, Some(Fallback::reply(200, None))] {
+            let (handler, forwarded) = worker_handler(&cfg, custom).unwrap();
+            for host in ["h63.test", "unknown.test"] {
+                let ctx = request("GET", "/hello", Some(host));
+                assert_eq!(handler.validate_head(&ctx), Ok(()));
+                assert!(!forwarded.matches(&parse_authority_ref(host).unwrap()));
+            }
+        }
+        cfg.allowed_hosts[0] = "invalid host".into();
+        assert!(worker_handler(&cfg, None).is_err());
+        assert!(!forwarded_hosts(&cfg).matches(&parse_authority_ref("h63.test").unwrap()));
     }
 
     #[test]

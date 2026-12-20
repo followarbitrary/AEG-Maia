@@ -34,7 +34,7 @@ fn queued_headers_still_populate_the_table_after_a_stream_reset() {
         assert!(
             fields
                 .iter()
-                .any(|(n, v)| n == b"content-type" && v == b"text/plain; charset=utf-8")
+                .any(|(n, v)| n.as_ref() == b"content-type" && v == b"text/plain; charset=utf-8")
         );
     }
     assert!(frames[1].len() < frames[0].len());
@@ -126,10 +126,14 @@ fn an_unaffordable_body_does_not_commit_its_original_headers() {
     let mut decoder = hpack::Decoder::default();
     let first = decoder.decode(frames[0], 1024).unwrap().unwrap();
     assert_eq!(first[0].1, b"503");
-    assert!(!first.iter().any(|(n, _)| n == b"server"));
+    assert!(!first.iter().any(|(n, _)| n.as_ref() == b"server"));
     let second = decoder.decode(frames[1], 1024).unwrap().unwrap();
     assert_eq!(second[0].1, b"200");
-    assert!(second.iter().any(|(n, v)| n == b"server" && v == b"custom"));
+    assert!(
+        second
+            .iter()
+            .any(|(n, v)| n.as_ref() == b"server" && v == b"custom")
+    );
 }
 
 #[test]

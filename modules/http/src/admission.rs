@@ -29,6 +29,16 @@ pub(crate) struct Admission {
     rejected: u64,
 }
 
+/// Best-effort headroom for optional allocations, excluding all existing
+/// charges. A lease must still reserve the chosen capacity before retaining it.
+pub(crate) struct BufferHint(Arc<Mutex<Shared>>);
+
+impl BufferHint {
+    pub(crate) fn free_bytes(&self) -> usize {
+        self.0.try_lock().map_or(0, |mut usage| usage.free_bytes())
+    }
+}
+
 /// Owned by a TCP connection (including TLS setup and shutdown), or by
 /// one HTTP/2 stream through the final downstream flush.
 /// Every exit path (failed registration, timeout, drain, peer reset) releases it.
@@ -78,6 +88,10 @@ impl HttpContext {
 }
 
 impl Admission {
+    pub(crate) fn buffer_hint(&self) -> BufferHint {
+        BufferHint(self.usage.clone())
+    }
+
     #[cfg(test)]
     pub(crate) fn new(buffer_bytes: usize) -> Self {
         Self::with_usage(Shared::fixture(buffer_bytes))

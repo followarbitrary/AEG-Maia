@@ -9,6 +9,8 @@ pub struct H2Client<T> {
     io: T,
     scheme: u8,
     completed: Option<u32>,
+    /// Connection and stream send credit after the server preface.
+    pub upload_windows: [usize; 2],
 }
 
 impl<T: Read + Write> H2Client<T> {
@@ -27,8 +29,24 @@ impl<T: Read + Write> H2Client<T> {
         // The server connection preface must be a non-ACK SETTINGS frame.
         let peer = self.expect_frame(4, 0, 0);
         assert_eq!(peer.len() % 6, 0);
+        for field in peer.chunks_exact(6) {
+            if field[..2] == [0, 4] {
+                let window = u32::from_be_bytes(field[2..].try_into().unwrap());
+                assert!(window <= 0x7fff_ffff);
+                self.upload_windows[1] = window as usize;
+            }
+        }
         self.frame(4, 1, 0, &[]);
-        assert!(self.expect_frame(4, 1, 0).is_empty());
+        let mut next = self.read_frame();
+        if next.0 == 8 {
+            assert_eq!((next.1, next.2), (0, 0));
+            let increment = u32::from_be_bytes(next.3.try_into().unwrap()) & 0x7fff_ffff;
+            assert!(increment > 0);
+            self.upload_windows[0] += increment as usize;
+            assert!(self.upload_windows[0] <= 0x7fff_ffff);
+            next = self.read_frame();
+        }
+        assert_eq!(next, (4, 1, 0, Vec::new()));
         peer
     }
 
@@ -39,6 +57,7 @@ impl<T: Read + Write> H2Client<T> {
             io,
             scheme: if tls { 0x87 } else { 0x86 },
             completed: None,
+            upload_windows: [65_535; 2],
         }
     }
 

@@ -277,9 +277,9 @@ impl Channel {
         assert_eq!(log.status, status);
         assert_eq!(
             fields[0],
-            (b":status".to_vec(), status.to_string().into_bytes())
+            (b":status".into(), status.to_string().into_bytes())
         );
-        assert!(fields.contains(&(b"x-request-id".to_vec(), log.request_id.as_bytes().to_vec())));
+        assert!(fields.contains(&(b"x-request-id".into(), log.request_id.as_bytes().to_vec())));
         let mut body = Vec::new();
         while !wire.is_empty() {
             assert_eq!(varint(&mut wire), Some(0));
@@ -587,7 +587,7 @@ fn buffered_reply_must_fit_its_head_but_head_requests_do_not_retain_the_body() {
     let mut wire = &output[..];
     let headers = response_fields(&mut wire);
     assert_eq!(headers[0].1, b"200");
-    assert!(headers.contains(&(b"content-length".to_vec(), b"4096".to_vec())));
+    assert!(headers.contains(&(b"content-length".into(), b"4096".to_vec())));
     assert!(wire.is_empty() && request.tx.finish && !request.stream.sending());
     assert_eq!(session.lease.buffer_limit(), 4096);
     request.tick(&mut session, 10).unwrap();
@@ -656,8 +656,8 @@ fn shared_inline_replies_respect_each_read_allowance_without_per_stream_body_cha
         stream.tick_limited(&mut session, 0, 0).unwrap();
         let head = stream.drain();
         let fields = response_fields(&mut &head[..]);
-        assert!(fields.contains(&(b"x-route".to_vec(), b"inline".to_vec())));
-        assert!(fields.contains(&(b"content-length".to_vec(), b"16384".to_vec())));
+        assert!(fields.contains(&(b"x-route".into(), b"inline".to_vec())));
+        assert!(fields.contains(&(b"content-length".into(), b"16384".to_vec())));
         stream.tick_limited(&mut session, 1, 0).unwrap();
         assert!(stream.tx.data.is_empty() && stream.stream.sending());
     }
@@ -1095,7 +1095,7 @@ fn control_stream_and_shutdown_codes_belong_to_http3() {
     let mut uni = frame::UniStream::default();
     assert_eq!(
         s.app.start(&mut control),
-        Some(frame::settings(s.app.config.max_header_bytes))
+        Some(frame::settings(s.app.config.max_header_bytes, 0))
     );
     assert_eq!(Http3::reset_uni(None), Err(frame::CLOSED_CRITICAL_STREAM));
     assert!(Http3::reset_uni(Some(&uni)).is_ok());
@@ -1103,7 +1103,7 @@ fn control_stream_and_shutdown_codes_belong_to_http3() {
         .receive_uni_at(
             &mut control,
             &mut uni,
-            &frame::settings(1024),
+            &frame::settings(1024, 16),
             false,
             s.start,
         )

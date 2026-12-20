@@ -13,7 +13,7 @@ pub(super) enum Error {
     TooLarge,
 }
 
-pub(super) type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+pub(super) type Fields = Vec<crate::fields::Field>;
 
 const MAX_INTEGER: u64 = (1 << 62) - 1;
 
@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn static_name_reference_matches_rfc_9204_appendix_b() {
         let bytes = b"\0\0\x51\x0b/index.html";
-        let fields = [(b":path".to_vec(), b"/index.html".to_vec())];
+        let fields = [(b":path".into(), b"/index.html".to_vec())];
         assert_eq!(encode(&[(b":path", b"/index.html")]), bytes);
         assert_eq!(decode(bytes, 48).unwrap(), fields);
         assert_eq!(decode(bytes, 47), Err(Error::TooLarge));
@@ -248,14 +248,14 @@ mod tests {
             put_integer(&mut field, 0xc0, 6, index as u64);
             assert_eq!(
                 decode(&field, name.len() + value.len() + 32).unwrap(),
-                [(name.to_vec(), value.to_vec())]
+                [(name.into(), value.to_vec())]
             );
             let mut literal = vec![0, 0];
             put_integer(&mut literal, 0x70, 4, index as u64);
             literal.extend_from_slice(b"\x01X");
             assert_eq!(
                 decode(&literal, name.len() + 33).unwrap(),
-                [(name.to_vec(), b"X".to_vec())]
+                [(name.into(), b"X".to_vec())]
             );
         }
         assert_eq!(
@@ -302,11 +302,8 @@ mod tests {
         ];
         let budget = 32 + 7 + 3 + 32 + 10 + 12;
         let fields = decode(&section, budget).unwrap();
-        assert_eq!(fields[0], (b":method".to_vec(), b"GET".to_vec()));
-        assert_eq!(
-            fields[1],
-            (b"custom-key".to_vec(), b"custom-value".to_vec())
-        );
+        assert_eq!(fields[0], (b":method".into(), b"GET".to_vec()));
+        assert_eq!(fields[1], (b"custom-key".into(), b"custom-value".to_vec()));
         for limit in 0..budget {
             assert_eq!(decode(&section, limit), Err(Error::TooLarge));
         }
@@ -327,7 +324,7 @@ mod tests {
         let decoded = decode(&encoded, 8192).unwrap();
         assert_eq!(decoded.len(), fields.len());
         for ((name, value), &expected) in decoded.iter().zip(fields) {
-            assert_eq!((name.as_slice(), value.as_slice()), expected);
+            assert_eq!((name.as_ref(), value.as_slice()), expected);
         }
     }
 }

@@ -3,6 +3,7 @@
 use aeg_maia::net::TlsHandshakeInfo;
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -448,24 +449,26 @@ pub(crate) fn forbidden_response_header(name: &str) -> bool {
     .any(|forbidden| name.eq_ignore_ascii_case(forbidden))
 }
 
+// Generated fields only live on the encoding thread. Share the formatted
+// value across replies without allocating or borrowing the cache while writing.
 #[derive(Default)]
 struct DateCache {
     second: u64,
-    value: String,
+    value: Rc<str>,
 }
 
 impl DateCache {
-    fn at(&mut self, second: u64) -> &str {
+    fn at(&mut self, second: u64) -> Rc<str> {
         // HTTP dates have one-second resolution. Also refresh on clock rollback.
         if self.value.is_empty() || self.second != second {
-            self.value = http_date(second);
+            self.value = http_date(second).into();
             self.second = second;
         }
-        &self.value
+        self.value.clone()
     }
 }
 
-pub(crate) fn current_http_date() -> String {
+pub(crate) fn current_http_date() -> Rc<str> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -473,7 +476,7 @@ pub(crate) fn current_http_date() -> String {
     thread_local! {
         static DATE: std::cell::RefCell<DateCache> = std::cell::RefCell::default();
     }
-    DATE.with_borrow_mut(|cache| cache.at(seconds).to_owned())
+    DATE.with_borrow_mut(|cache| cache.at(seconds))
 }
 
 // Gregorian civil date conversion: no libc/local timezone, locks, or I/O.
@@ -804,9 +807,12 @@ mod tests {
     fn date_cache_reuses_one_second_and_tracks_clock_changes() {
         let mut cache = DateCache::default();
         for second in [0, 86_399, 86_400, 86_399, u64::MAX, 0] {
-            assert_eq!(cache.at(second), http_date(second));
-            let first = cache.at(second).as_ptr();
-            assert_eq!(cache.at(second).as_ptr(), first);
+            let first = cache.at(second);
+            let next = cache.at(second);
+            assert!(Rc::ptr_eq(&first, &next));
+            // An encoder can still hold the previous value across a refresh.
+            cache.at(second.wrapping_add(1));
+            assert_eq!(&*first, http_date(second));
         }
     }
 

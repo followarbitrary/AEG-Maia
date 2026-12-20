@@ -459,11 +459,14 @@ impl<'a> Table<'a> {
         true
     }
 
+    pub(super) fn free_bytes(&self, budget: usize) -> usize {
+        budget.saturating_sub(self.read(USED) as usize)
+    }
+
     pub(super) fn available(&self, id: usize, budget: usize) -> usize {
         // A reload can put total usage over the new budget. Existing bytes
         // remain usable, but no growth is allowed until enough space returns.
-        budget.saturating_sub(self.read(USED) as usize)
-            + self.read(self.connection(id) + CHARGE) as usize
+        self.free_bytes(budget) + self.read(self.connection(id) + CHARGE) as usize
     }
 
     pub(super) fn retain(&mut self, id: usize, budget: usize, bytes: usize) -> bool {

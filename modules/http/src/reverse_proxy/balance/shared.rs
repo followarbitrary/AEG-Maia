@@ -134,7 +134,7 @@ impl SharedWorker {
             BTreeMap::new()
         } else {
             // Only startup may yield to another worker registering its groups.
-            // The runtime path below always uses a single nonblocking attempt.
+            // Runtime acquisition uses a bounded number of nonblocking attempts.
             let deadline = Instant::now() + timeout;
             let mut guard = loop {
                 match memory
@@ -224,6 +224,19 @@ pub(in crate::reverse_proxy) enum Access {
     Full,
 }
 
+// Retry only before acquiring the lock. Never replay an update or a repair.
+fn try_pool_lock<T>(mut acquire: impl FnMut() -> std::io::Result<Option<T>>) -> Result<T, Access> {
+    for attempt in 0..8 {
+        if attempt != 0 {
+            std::hint::spin_loop();
+        }
+        if let Some(guard) = acquire().map_err(|_| Access::Failed)? {
+            return Ok(guard);
+        }
+    }
+    Err(Access::Busy)
+}
+
 impl Region {
     pub(super) fn new(worker: &Arc<SharedWorker>, key: &Key, nodes: usize) -> Result<Self, String> {
         let binding = worker
@@ -267,12 +280,7 @@ impl Region {
     }
 
     fn with_region<R>(&self, op: impl FnOnce(&mut [u8], usize) -> R) -> Result<R, Access> {
-        let mut guard = self
-            .worker
-            .memory
-            .try_region(POOL)
-            .map_err(|_| Access::Failed)?
-            .ok_or(Access::Busy)?;
+        let mut guard = try_pool_lock(|| self.worker.memory.try_region(POOL))?;
         let result = guard.with_bytes(|bytes| {
             let published = bytes[self.binding.selector] as usize * NODE_BYTES;
             op(bytes, published)
@@ -334,6 +342,35 @@ fn decode(src: &[u8]) -> State {
 mod tests {
     use super::*;
     use crate::HttpConfig;
+
+    #[test]
+    fn pool_lock_retries_only_busy_attempts_and_stops_at_eight() {
+        for ready in [1, 8, 9] {
+            let mut attempts = 0;
+            let result = try_pool_lock(|| {
+                attempts += 1;
+                Ok((attempts == ready).then_some(()))
+            });
+            assert_eq!(attempts, ready.min(8));
+            if ready == 9 {
+                assert!(matches!(result, Err(Access::Busy)));
+            } else {
+                result.unwrap();
+            }
+        }
+
+        let mut attempts = 0;
+        let result = try_pool_lock(|| {
+            attempts += 1;
+            if attempts == 1 {
+                Ok(None::<()>)
+            } else {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+        });
+        assert!(matches!(result, Err(Access::Failed)));
+        assert_eq!(attempts, 2);
+    }
 
     #[test]
     fn pool_layout_is_fixed_and_only_referenced_managed_groups_need_blocks() {

@@ -3,7 +3,7 @@
 
 use crate::byteclass::{Class, all};
 use crate::types::{
-    Authority, AuthorityRef, Header, MAX_HEADERS, Request, Version, is_token, parse_authority_ref,
+    AuthorityRef, Header, MAX_HEADERS, Request, Version, is_token, parse_authority_ref,
     valid_header_value,
 };
 use std::io::Write;
@@ -192,7 +192,7 @@ impl PreparedHead<'_> {
     pub(super) fn encode(
         self,
         authority: &str,
-        forwarded_hosts: &[Authority],
+        forwarded_hosts: Option<&crate::router::HostIndex>,
     ) -> Result<EncodedHead, u16> {
         let Self {
             request,
@@ -226,7 +226,7 @@ impl PreparedHead<'_> {
             b"X-Forwarded-Proto: http\r\n"
         });
         if let Some((host, _)) =
-            host.filter(|(_, parsed)| crate::router::matches_host(forwarded_hosts, parsed))
+            host.filter(|(_, parsed)| forwarded_hosts.is_some_and(|hosts| hosts.matches(parsed)))
         {
             write!(output, "X-Forwarded-Host: {host}\r\n").expect("write to Vec");
         }
@@ -273,11 +273,12 @@ mod tests {
 
     fn head(request: &Request) -> Result<String, u16> {
         let address = "[2001:db8::a]:8080";
+        let hosts = crate::router::forwarded_hosts(&crate::HttpConfig {
+            allowed_hosts: vec!["public.test:80".into()],
+            ..Default::default()
+        });
         prepare(request, false)?
-            .encode(
-                address,
-                &[crate::types::parse_authority("public.test:80").unwrap()],
-            )
+            .encode(address, Some(&hosts))
             .map(|head| String::from_utf8(head.bytes).unwrap())
     }
 
@@ -347,7 +348,7 @@ mod tests {
         let encode = |request: &Request, streaming| {
             prepare(request, streaming)
                 .unwrap()
-                .encode("example.test", &[])
+                .encode("example.test", None)
                 .unwrap()
         };
         for version in [Version::Http2, Version::Http3] {

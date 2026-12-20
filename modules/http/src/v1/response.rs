@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crate::response::{Head, add_header_size, allows_body, buffered_length};
+use crate::response::{Decimal, Head, add_header_size, allows_body, buffered_length};
 use crate::types::{Header, MAX_HEADERS, Response, Version, valid_header_value};
 
 const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
@@ -91,16 +91,15 @@ pub(super) fn encode(
     let no_body = !allows_body(status);
     let chunked = chunked && version == Version::Http11 && !no_body;
     let close = close || (version == Version::Http10 && length.is_none() && !head && !no_body);
-    let length = fields
-        .length
-        .filter(|_| !chunked)
-        .map(|len| len.to_string());
+    let length = fields.length.filter(|_| !chunked).map(Decimal::new);
     let generated = [
         request_id.map(|id| ("X-Request-Id", id)),
         fields.date.as_deref().map(|value| ("Date", value)),
         fields.content_type.map(|value| ("Content-Type", value)),
         chunked.then_some(("Transfer-Encoding", "chunked")),
-        length.as_deref().map(|value| ("Content-Length", value)),
+        length
+            .as_ref()
+            .map(|value| ("Content-Length", value.as_str())),
         if close {
             Some(("Connection", "close"))
         } else {
@@ -131,7 +130,13 @@ pub(super) fn encode(
     };
     let reserve = if head || no_body { 0 } else { reserve };
     let mut output = Vec::with_capacity(header_bytes + body_bytes + reserve);
-    write!(output, "{protocol} {status} {reason}\r\n").expect("write to Vec");
+    output.extend_from_slice(protocol.as_bytes());
+    output.push(b' ');
+    let code = Decimal::new(status.into());
+    output.extend_from_slice(code.as_str().as_bytes());
+    output.push(b' ');
+    output.extend_from_slice(reason.as_bytes());
+    output.extend_from_slice(b"\r\n");
     for Header { name, value } in headers {
         append_header(&mut output, name, value);
     }
@@ -723,8 +728,17 @@ mod tests {
         for status in [0, 99, 100, 101, 199, 600, u16::MAX] {
             assert!(encode_response(&response(status, b""), Version::Http11, false, true).is_err());
         }
-        for status in [200, 299, 400, 599] {
-            assert!(encode_response(&response(status, b""), Version::Http11, false, true).is_ok());
+        for status in 200..=599 {
+            for version in [Version::Http10, Version::Http11] {
+                let output = encode_response(&response(status, b""), version, false, true).unwrap();
+                let protocol = if version == Version::Http10 {
+                    "HTTP/1.0"
+                } else {
+                    "HTTP/1.1"
+                };
+                let line = format!("{protocol} {status} {}\r\n", reason(status));
+                assert!(output.starts_with(line.as_bytes()));
+            }
         }
         assert!(
             wire(&response(431, b""), false)

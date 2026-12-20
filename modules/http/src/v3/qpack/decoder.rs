@@ -1,7 +1,9 @@
 //! The peer's encoder stream and the request field sections share one table.
 
 use super::{Error, Fields, MAX_CAPACITY, MAX_INTEGER, STATIC, prefixed};
+use crate::fields::field_name;
 use crate::huffman;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 
 const OVERHEAD: usize = 32;
@@ -14,9 +16,9 @@ fn integer(input: &mut &[u8], bits: u8) -> Result<u64, Error> {
     Ok(value)
 }
 
-fn copy_field(bytes: &[u8], left: &mut usize) -> Result<Vec<u8>, Error> {
+fn field_bytes<'a>(bytes: &'a [u8], left: &mut usize) -> Result<Cow<'a, [u8]>, Error> {
     *left = left.checked_sub(bytes.len()).ok_or(Error::TooLarge)?;
-    Ok(bytes.to_vec())
+    Ok(Cow::Borrowed(bytes))
 }
 
 struct Literal<'a> {
@@ -44,9 +46,9 @@ impl<'a> Literal<'a> {
         Ok(Some(Self { compressed, data }))
     }
 
-    fn decode(self, left: &mut usize) -> Result<Vec<u8>, Error> {
+    fn decode(self, left: &mut usize) -> Result<Cow<'a, [u8]>, Error> {
         if !self.compressed {
-            return copy_field(self.data, left);
+            return field_bytes(self.data, left);
         }
         let decoded =
             huffman::decode(self.data, *left, huffman::Overflow::Stop).map_err(|e| match e {
@@ -54,11 +56,11 @@ impl<'a> Literal<'a> {
                 huffman::Error::TooLarge => Error::TooLarge,
             })?;
         *left -= decoded.len();
-        Ok(decoded)
+        Ok(Cow::Owned(decoded))
     }
 }
 
-fn literal(input: &mut &[u8], bits: u8, left: &mut usize) -> Result<Vec<u8>, Error> {
+fn literal<'a>(input: &mut &'a [u8], bits: u8, left: &mut usize) -> Result<Cow<'a, [u8]>, Error> {
     Literal::parse(input, bits, usize::MAX)?
         .ok_or(Error::Invalid)?
         .decode(left)
@@ -174,7 +176,7 @@ impl Decoder {
                     return Ok(None);
                 };
                 let value = value.decode(&mut left).map_err(|_| Error::Invalid)?;
-                Some(value.into_boxed_slice())
+                Some(value.into_owned().into_boxed_slice())
             };
             self.insert_reference(index, value, left);
             return Ok(Some(input.len() - rest.len()));
@@ -207,12 +209,15 @@ impl Decoder {
         else {
             return Ok(None);
         };
-        let name = name.decode(&mut left).map_err(|_| Error::Invalid)?;
+        let name = name
+            .decode(&mut left)
+            .map_err(|_| Error::Invalid)?
+            .into_owned();
         let value = value.decode(&mut left).map_err(|_| Error::Invalid)?;
         self.evict_to(left, None);
         self.push(Entry {
             name: name.into_boxed_slice(),
-            value: value.into_boxed_slice(),
+            value: value.into_owned().into_boxed_slice(),
         });
         Ok(Some(input.len() - rest.len()))
     }
@@ -268,8 +273,8 @@ impl Decoder {
             left = left.checked_sub(OVERHEAD).ok_or(Error::TooLarge)?;
             if tag & 0xe0 == 0x20 {
                 fields.push((
-                    literal(&mut block, 3, &mut left)?,
-                    literal(&mut block, 7, &mut left)?,
+                    field_name(literal(&mut block, 3, &mut left)?),
+                    literal(&mut block, 7, &mut left)?.into_owned(),
                 ));
                 continue;
             }
@@ -297,13 +302,13 @@ impl Decoder {
                 largest = largest.max(absolute + 1);
                 self.lookup(false, self.inserts - absolute - 1)?
             };
-            let name = copy_field(name, &mut left)?;
+            let name = field_name(field_bytes(name, &mut left)?);
             let value = if indexed {
-                copy_field(value, &mut left)?
+                field_bytes(value, &mut left)?
             } else {
                 literal(&mut block, 7, &mut left)?
             };
-            fields.push((name, value));
+            fields.push((name, value.into_owned()));
         }
         if largest != required {
             return Err(Error::Invalid);
@@ -343,6 +348,26 @@ mod tests {
     }
 
     #[test]
+    fn pseudo_names_are_static_even_after_evicting_their_source() {
+        let mut decoder = Decoder::default();
+        feed(&mut decoder, &[0x3f, 0x61]); // 128
+        feed(&mut decoder, b"\xc0\x01a");
+        feed(&mut decoder, b"\x41x\x01v");
+        // Static method and scheme, literal :path, dynamic :authority and x.
+        let fields = section(&decoder, b"\x03\0\xd1\xd7\x25:path\x01/\x81\x80").unwrap();
+        feed(&mut decoder, &[0x20]);
+        assert!(
+            fields[..4]
+                .iter()
+                .all(|(name, _)| matches!(name, Cow::Borrowed(_)))
+        );
+        assert!(matches!(fields[4].0, Cow::Owned(_)));
+        let (req, _) = crate::v3::headers::request(fields, &Default::default()).unwrap();
+        assert_eq!(req.host(), Some("a"));
+        assert_eq!(req.header("x"), Some("v"));
+    }
+
+    #[test]
     fn rfc_9204_appendix_b_dynamic_table() {
         let mut decoder = Decoder::default();
         let head = [3, 0x81, 0x10, 0x11];
@@ -350,12 +375,12 @@ mod tests {
         feed(&mut decoder, &[0x3f, 0xbd, 1]); // 220
         feed(&mut decoder, b"\xc0\x0fwww.example.com");
         feed(&mut decoder, b"\xc1\x0c/sample/path");
-        let authority = (b":authority".to_vec(), b"www.example.com".to_vec());
+        let authority = (b":authority".into(), b"www.example.com".to_vec());
         assert_eq!(
             section(&decoder, &head).unwrap(),
             [
                 authority.clone(),
-                (b":path".to_vec(), b"/sample/path".to_vec())
+                (b":path".into(), b"/sample/path".to_vec())
             ]
         );
         feed(&mut decoder, b"\x4acustom-key\x0ccustom-value");
@@ -364,8 +389,8 @@ mod tests {
             section(&decoder, &[5, 0, 0x80, 0xc1, 0x81]).unwrap(),
             [
                 authority,
-                (b":path".to_vec(), b"/".to_vec()),
-                (b"custom-key".to_vec(), b"custom-value".to_vec())
+                (b":path".into(), b"/".to_vec()),
+                (b"custom-key".into(), b"custom-value".to_vec())
             ]
         );
         feed(&mut decoder, b"\x81\x0dcustom-value2");
@@ -373,7 +398,7 @@ mod tests {
         assert_eq!(section(&decoder, &head), Err(Error::Invalid)); // eviction
         assert_eq!(
             section(&decoder, &[6, 0, 0x80]).unwrap(),
-            [(b"custom-key".to_vec(), b"custom-value2".to_vec())]
+            [(b"custom-key".into(), b"custom-value2".to_vec())]
         );
     }
 
@@ -385,7 +410,7 @@ mod tests {
             &mut decoder,
             b"\x68\x25\xa8\x49\xe9\x5b\xa9\x7d\x7f\x89\x25\xa8\x49\xe9\x5b\xb8\xe8\xb4\xbf",
         );
-        let field = (b"custom-key".to_vec(), b"custom-value".to_vec());
+        let field = (b"custom-key".into(), b"custom-value".to_vec());
         let block = [2, 0, 0x80];
         assert_eq!(decoder.decode(&block, 1, 54).unwrap(), [field]);
         assert_eq!(decoder.decode(&block, 1, 53), Err(Error::TooLarge));
@@ -397,7 +422,7 @@ mod tests {
         ] {
             assert_eq!(
                 decoder.decode(&bytes, 1, 43).unwrap(),
-                [(b"custom-key".to_vec(), b"y".to_vec())]
+                [(b"custom-key".into(), b"y".to_vec())]
             );
             assert_eq!(decoder.decode(&bytes, 1, 42), Err(Error::TooLarge));
         }
@@ -406,7 +431,7 @@ mod tests {
         feed(&mut decoder, &[0]);
         assert_eq!(
             section(&decoder, &[4, 0, 0x80]).unwrap(),
-            [(b"custom-key".to_vec(), b"y".to_vec())]
+            [(b"custom-key".into(), b"y".to_vec())]
         );
         feed(&mut decoder, &[0x20]); // Shrinking retains the absolute count.
         assert_eq!(decoder.insert_count(), 3);
@@ -450,10 +475,7 @@ mod tests {
         assert_eq!(decoder.buffered_bytes(), buffered + 32);
         assert_eq!(
             section(&decoder, &[5, 0, 0x80, 0x81]).unwrap(),
-            [
-                (b"y".to_vec(), vec![b'a'; 35]),
-                (b"z".to_vec(), b"3".to_vec())
-            ]
+            [(b"y".into(), vec![b'a'; 35]), (b"z".into(), b"3".to_vec())]
         );
     }
 
@@ -470,10 +492,7 @@ mod tests {
         feed(&mut decoder, b"\x80\x01b");
         assert_eq!(
             section(&decoder, &[3, 0, 0x80, 0x81]).unwrap(),
-            [
-                (b"x".to_vec(), b"b".to_vec()),
-                (b"x".to_vec(), b"a".to_vec())
-            ]
+            [(b"x".into(), b"b".to_vec()), (b"x".into(), b"a".to_vec())]
         );
     }
 
@@ -524,7 +543,7 @@ mod tests {
             feed(&mut decoder, &[0]);
             assert_eq!(
                 section(&decoder, &block).unwrap(),
-                [(b"x".to_vec(), b"v".to_vec())]
+                [(b"x".into(), b"v".to_vec())]
             );
             assert_eq!(
                 section(&decoder, &[&block[..block.len() - 1], &[0x81]].concat()),

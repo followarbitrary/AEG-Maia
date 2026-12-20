@@ -41,13 +41,11 @@ fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-const MAX_BLOCKED: usize = 16;
-
 /// Initial control stream bytes, including the unidirectional stream type.
-pub(super) fn settings(max_header_bytes: usize) -> Vec<u8> {
+pub(super) fn settings(max_header_bytes: usize, blocked_streams: u8) -> Vec<u8> {
     let mut payload = vec![1];
     put(qpack::MAX_CAPACITY as u64, &mut payload);
-    payload.extend([7, MAX_BLOCKED as u8, 6]);
+    payload.extend([7, blocked_streams, 6]);
     put(max_header_bytes as u64, &mut payload);
     let mut out = vec![0];
     out.extend(frame(SETTINGS, &payload));
@@ -297,7 +295,8 @@ impl RequestStream {
                         .required(&block)
                         .map_err(|_| Connection(QPACK_DECOMPRESSION_FAILED))?;
                     if required > control.decoder.insert_count() {
-                        if control.blocked.len() >= MAX_BLOCKED {
+                        let limit = usize::from(config.http3_qpack_blocked_streams);
+                        if control.blocked.len() >= limit {
                             return Err(Connection(QPACK_DECOMPRESSION_FAILED));
                         }
                         control.blocked.push(Waiter {
@@ -876,9 +875,12 @@ mod tests {
 
     #[test]
     fn settings_and_control_are_incremental_and_apply_monotone_limits() {
-        assert_eq!(settings(128), [0, 4, 8, 1, 0x50, 0, 7, 16, 6, 0x40, 0x80]);
+        assert_eq!(
+            settings(128, 16),
+            [0, 4, 8, 1, 0x50, 0, 7, 16, 6, 0x40, 0x80]
+        );
         let bytes = [
-            settings(65536),
+            settings(65536, 0),
             frame(0x21, &[0; 8192]),
             frame(MAX_PUSH_ID, &[0]),
             frame(MAX_PUSH_ID, &[3]),
@@ -973,7 +975,7 @@ mod tests {
         assert_eq!(varint(&mut input), Some(input.len() as u64));
         assert_eq!(
             qpack::decode(input, 42).unwrap(),
-            [(b":status".to_vec(), b"100".to_vec())]
+            [(b":status".into(), b"100".to_vec())]
         );
     }
 }

@@ -48,17 +48,27 @@ pub(super) fn response(
 ) -> Result<(Vec<u8>, bool), ResponseError> {
     let (headers, send_body) = fields::response(status, headers, length, head_only, request_id)
         .map_err(|_| ResponseError::Invalid)?;
-    let status_text = status.to_string();
-    let mut fields: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len() + 1);
-    fields.push((b":status", status_text.as_bytes()));
-    for Header { name, value } in &headers {
-        fields.push((name.as_bytes(), value.as_bytes()));
+    let status_text = crate::response::Decimal::new(u64::from(status));
+    let status = (b":status".as_slice(), status_text.as_str().as_bytes());
+    // Keep the common short field list on the stack. Allocate a spill
+    // buffer only for responses with many application fields.
+    let mut inline = [status; 8];
+    let mut extra;
+    let count = 1 + headers.len();
+    let fields = if count <= inline.len() {
+        &mut inline[..count]
+    } else {
+        extra = vec![status; count];
+        &mut extra[..]
+    };
+    for (slot, (name, value)) in fields[1..].iter_mut().zip(headers.iter()) {
+        *slot = (name.as_bytes(), value.as_bytes());
     }
     let size: usize = fields.iter().map(|(k, v)| 32 + k.len() + v.len()).sum();
     if size as u64 > max_field_section_size {
         return Err(ResponseError::PeerLimit);
     }
-    Ok((encode(&fields), send_body))
+    Ok((encode(fields), send_body))
 }
 
 #[cfg(test)]
@@ -74,7 +84,7 @@ mod tests {
     fn fields(values: &[(&str, &str)]) -> Fields {
         values
             .iter()
-            .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec()))
+            .map(|(k, v)| (k.as_bytes().to_vec().into(), v.as_bytes().to_vec()))
             .collect()
     }
 
@@ -94,7 +104,11 @@ mod tests {
     #[test]
     fn limits_extension_method_length() {
         let mut fields = head();
-        fields.iter_mut().find(|f| f.0 == b":method").unwrap().1 = vec![b'M'; 33];
+        fields
+            .iter_mut()
+            .find(|f| f.0.as_ref() == b":method")
+            .unwrap()
+            .1 = vec![b'M'; 33];
         assert_eq!(parse(fields), Err(501));
     }
 
@@ -110,10 +124,10 @@ mod tests {
         let mut actual: Fields = names
             .iter()
             .step_by(4)
-            .map(|n| (n.as_bytes().to_vec(), vec![]))
+            .map(|n| (n.as_bytes().to_vec().into(), vec![]))
             .collect();
         assert_eq!(trailers(actual.clone(), &request), Ok(()));
-        actual[62].0 = b"x-missing".to_vec();
+        actual[62].0 = b"x-missing".into();
         assert_eq!(trailers(actual, &request), Err(400));
     }
 
@@ -138,7 +152,7 @@ mod tests {
         assert_eq!(req.headers.len(), 5);
         assert_eq!(length, Some(3));
         let mut input = head();
-        input[3].0 = b"host".to_vec();
+        input[3].0 = b"host".into();
         let (req, length) = parse(input).unwrap();
         assert_eq!(req.host(), Some("Example.test:8443"));
         assert_eq!(length, None);
@@ -217,7 +231,7 @@ mod tests {
             assert_eq!(parse(input), Err(400));
         }
         let mut input = head();
-        input.push((b"x".to_vec(), vec![0xff]));
+        input.push((b"x".into(), vec![0xff]));
         assert_eq!(parse(input), Err(400));
         let mut input = head();
         input.extend(fields(&[("cookie", "a=b"); MAX_HEADERS]));
@@ -283,10 +297,44 @@ mod tests {
             .unwrap()
             .into_iter()
             .map(|(name, value)| Header {
-                name: String::from_utf8(name).unwrap(),
+                name: String::from_utf8(name.into_owned()).unwrap(),
                 value: String::from_utf8(value).unwrap(),
             })
             .collect()
+    }
+
+    #[test]
+    fn large_field_list_preserves_order_and_borrows_generated_id() {
+        let id = String::from("request-identifier");
+        for n in [3, 4, 16] {
+            let headers = (0..n).map(|i| custom("X-Value", &i.to_string())).collect();
+            let (encoded, send) = super::response(
+                200,
+                headers,
+                Some(u64::MAX),
+                false,
+                &id,
+                u64::MAX,
+                |fields| {
+                    assert_eq!(fields.len(), n + 5);
+                    assert_eq!(fields[0], (b":status".as_slice(), b"200".as_slice()));
+                    for (i, (k, v)) in fields[1..=n].iter().enumerate() {
+                        assert_eq!(*k, b"x-value");
+                        assert_eq!(*v, i.to_string().as_bytes());
+                    }
+                    assert_eq!(fields[n + 1].0, b"date");
+                    assert_eq!(fields[n + 2].0, b"content-type");
+                    assert_eq!(fields[n + 3].0, b"content-length");
+                    assert_eq!(fields[n + 3].1, u64::MAX.to_string().as_bytes());
+                    assert_eq!(fields[n + 4].0, b"x-request-id");
+                    assert!(std::ptr::eq(fields[n + 4].1, id.as_bytes()));
+                    super::super::frame::headers(fields)
+                },
+            )
+            .unwrap();
+            assert!(send);
+            assert_eq!(decode(&encoded).len(), n + 5);
+        }
     }
 
     #[test]

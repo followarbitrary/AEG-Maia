@@ -153,7 +153,7 @@ struct Origin {
 pub struct ReverseProxyHandler {
     group: Arc<Group>,
     region: Option<shared::Key>,
-    forwarded_hosts: OnceLock<Arc<[crate::types::Authority]>>,
+    forwarded_hosts: OnceLock<crate::router::HostIndex>,
     worker_limit: OnceLock<Arc<WorkerLimit>>,
 }
 
@@ -346,8 +346,7 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
-        let hosts = self.forwarded_hosts.get().map_or(&[][..], Arc::as_ref);
-        let head = prepared.encode(&origin.key.authority, hosts)?;
+        let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
         // Connection-bound authentication must not pass an identity to the
         // next client or inherit an existing upstream authentication context.
         let private = request.headers.iter().any(|header| {

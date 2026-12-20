@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-type Fields = Vec<(Vec<u8>, Vec<u8>)>;
+type Fields = Vec<crate::fields::Field>;
 const CHUNK: usize = 8192;
 // Keep up to two full DATA frames, including their nine-byte headers,
 // while streams are active. Capacity above CHUNK is charged to the lease.
@@ -37,7 +37,8 @@ fn connection_reserve() -> usize {
 }
 
 pub(crate) fn minimum_buffer_bytes(config: &HttpConfig) -> usize {
-    // Keep enough headroom to receive a full window on one connection.
+    // Cover the default window. Session::start only advertises larger
+    // windows if there is additional headroom beyond this minimum.
     connection_reserve()
         + frame::INITIAL_WINDOW as usize
         + config.max_header_bytes.max(frame::MAX_FRAME)
@@ -488,7 +489,7 @@ impl Transport {
                 match socket.flush() {
                     Ok(()) => {
                         if credit {
-                            session.streams.resume_rates(turn.now);
+                            session.credit_flushed(turn);
                             if self.written < session.output.len() {
                                 continue;
                             }

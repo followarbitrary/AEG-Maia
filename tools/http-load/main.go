@@ -30,6 +30,7 @@ import (
 
 const timeout = 4 * time.Second
 const server = "127.0.0.1:9843"
+const slowThresholdMS = 50
 
 var expected = "ok"
 
@@ -227,6 +228,10 @@ func planSize(rate int64, duration time.Duration) (int64, error) {
 	return 1 + (rate*int64(duration)-1)/int64(time.Second), nil
 }
 
+func arrivalOffset(seq, rate int64) time.Duration {
+	return time.Duration(seq * int64(time.Second) / rate)
+}
+
 // Size the timed sample buffers before the start barrier. A fixed-rate lane
 // has a known upper bound. For closed loops, allow some headroom over warmup.
 // Cap the reservation across all lanes, never the number of recorded samples.
@@ -278,6 +283,7 @@ func main() {
 	warmup := flag.Duration("warmup", 400*time.Millisecond, "warmup per lane")
 	body := flag.Int("body-bytes", 2, "response size")
 	rate := flag.Int64("rate", 0, "scheduled arrivals per second, zero for closed loop")
+	stallProbe := flag.Bool("stall-probe", false, "include timing origin, fixed-rate timeline and slow request intervals")
 	h1Parser := flag.String("h1-parser", "auto", "plain H1 response validation: auto or stdlib")
 	h1HeadBytes := flag.Int("h1-head-bytes", 0, "plain H1 request size: 0 (short) or 1024")
 	flag.Parse()
@@ -381,7 +387,7 @@ func main() {
 			for seq := int64(i); *rate == 0 || seq < scheduled; seq += int64(*lanes) {
 				var target time.Time
 				if *rate > 0 {
-					target = begin.Add(time.Duration(seq * int64(time.Second) / *rate))
+					target = begin.Add(arrivalOffset(seq, *rate))
 					if wait := time.Until(target); wait > 0 {
 						time.Sleep(wait)
 					}
@@ -414,6 +420,9 @@ func main() {
 		stop()
 	}
 	summary := summarize(results, count, *rate, scheduled, *duration, elapsed)
+	if *stallProbe {
+		addStallProbe(summary, begin, results, *rate)
+	}
 	if *proto == "h1" {
 		summary["h1_parser"] = *h1Parser
 		summary["h1_head_bytes"] = len(wire)
@@ -459,7 +468,7 @@ func summarize(results []result, count int, rate, scheduled int64, duration, ela
 	summary := map[string]any{"connections": count, "ok": len(all), "errors": failed, "error": firstError, "within": within,
 		"rps": float64(within) / duration.Seconds(), "elapsed_s": elapsed.Seconds(),
 		"p50_us": percentile(500), "p95_us": percentile(950), "p99_us": percentile(990), "p999_us": percentile(999), "max_us": percentile(1000)}
-	for _, ms := range []int{1, 5, 20, 100, 250, 500, 1000} {
+	for _, ms := range []int{1, 5, 20, slowThresholdMS, 100, 250, 500, 1000} {
 		summary[fmt.Sprintf("ge_%dms", ms)] = len(all) - sort.Search(len(all), func(i int) bool { return all[i] >= time.Duration(ms)*time.Millisecond })
 	}
 	summary["rate"] = rate
@@ -491,15 +500,73 @@ func summarize(results []result, count int, rate, scheduled int64, duration, ela
 	return summary
 }
 
+type requestInterval struct {
+	Lane    int     `json:"lane"`
+	StartUS float64 `json:"start_us"`
+	EndUS   float64 `json:"end_us"`
+}
+
+// Reconstruct intervals from per-lane samples after timing. Only the origin
+// uses wall time. Offsets are monotonic, including requests completed in drain.
+func addStallProbe(summary map[string]any, begin time.Time, results []result, rate int64) {
+	summary["start_unix_ns"] = begin.UnixNano()
+	if rate == 0 {
+		return
+	}
+	due := func(lane, i int) time.Duration {
+		return arrivalOffset(int64(i)*int64(len(results))+int64(lane), rate)
+	}
+	// Each lane is serial. Its last completion bounds all of its buckets.
+	// Cap the timeline even if a long stall pushes drain far past the window.
+	var last time.Duration
+	failed := false
+	for lane, r := range results {
+		failed = failed || r.failure != nil
+		if i := len(r.planned) - 1; i >= 0 {
+			last = max(last, due(lane, i)+r.planned[i])
+		}
+	}
+	var timeline [][3]int
+	if last >= 120*time.Second {
+		summary["timeline_error"] = "last completion at or beyond 120 seconds"
+	} else if !failed {
+		timeline = make([][3]int, last/time.Millisecond+1)
+		summary["timeline_ms"] = timeline
+	}
+	slow := []requestInterval{}
+	var maxStart time.Duration
+	longest := -time.Nanosecond
+	for lane, r := range results {
+		for i, latency := range r.latency {
+			target := due(lane, i)
+			start := target + r.lag[i]
+			end := start + latency
+			if timeline != nil {
+				timeline[target/time.Millisecond][0]++
+				timeline[start/time.Millisecond][1]++
+				timeline[end/time.Millisecond][2]++
+			}
+			if latency > longest || (latency == longest && start < maxStart) {
+				longest, maxStart = latency, start
+			}
+			if latency >= slowThresholdMS*time.Millisecond {
+				slow = append(slow, requestInterval{lane, float64(start) / 1e3, float64(end) / 1e3})
+			}
+		}
+	}
+	summary["slow_requests"] = slow
+	if longest >= 0 {
+		summary["max_start_us"] = float64(maxStart) / 1e3
+		summary["max_end_us"] = float64(maxStart+longest) / 1e3
+	}
+}
+
 // Split the same slow requests after measurement instead of adding percentiles
 // from unrelated requests. Include all ties at the planned P99 boundary.
 func plannedTail(summary map[string]any, results []result, rate int64, threshold time.Duration) {
 	var blocked, ready, request float64
 	count := 0
 	lanes := int64(len(results))
-	offset := func(seq int64) time.Duration {
-		return time.Duration(seq * int64(time.Second) / rate)
-	}
 	for lane, r := range results {
 		for i, elapsed := range r.planned {
 			if elapsed < threshold {
@@ -509,7 +576,7 @@ func plannedTail(summary map[string]any, results []result, rate int64, threshold
 			if i > 0 {
 				// Match the integer schedule even when rate does not divide 1s.
 				seq := int64(i)*lanes + int64(lane)
-				gap := offset(seq) - offset(seq-lanes)
+				gap := arrivalOffset(seq, rate) - arrivalOffset(seq-lanes, rate)
 				prior = max(0, r.planned[i-1]-gap)
 			}
 			blocked += float64(prior)

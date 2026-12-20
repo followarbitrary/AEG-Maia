@@ -1,6 +1,6 @@
 # 原 4 vCPU 默认调度、定速积压和 HTTP/2 单连接复测
 
-2026-12-18 · [上轮报告](http-proxy-four-cpu.md) · [逐轮数据](benchmarks/http-proxy-followup.csv) · [停顿窗口](benchmarks/http-proxy-followup-windows.csv) · [受控暂停](benchmarks/http-proxy-followup-pauses.csv) · [复测工具](../tools/http-load/README.md)
+2026-12-18 · [后续逐毫秒探针复测](http-proxy-stallprobe.md) · [上轮报告](http-proxy-four-cpu.md) · [逐轮数据](benchmarks/http-proxy-followup.csv) · [停顿窗口](benchmarks/http-proxy-followup-windows.csv) · [受控暂停](benchmarks/http-proxy-followup-pauses.csv) · [复测工具](../tools/http-load/README.md)
 
 ## 最终构建复核
 

@@ -180,7 +180,8 @@ def pin_process(pid, cpus):
 
 
 def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
-            plan=None, origin_pid=None, client_procs=2, h1_parser="auto", h1_head_bytes=0):
+            plan=None, origin_pid=None, client_procs=2, h1_parser="auto", h1_head_bytes=0,
+            stall_probe=False):
     command = [
         "./client",
         "-proto",
@@ -196,6 +197,10 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
     ]
     if body_bytes != 2:
         command.extend(["-body-bytes", str(body_bytes)])
+    if stall_probe:
+        import stallprobe
+
+        command.append("-stall-probe")
     if proto == "h1":
         # Keep the default invocation compatible with the original Go client.
         if h1_parser != "auto":
@@ -217,12 +222,13 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
         try:
             if plan and origin_pid is not None:
                 pin_process(origin_pid, plan["origin"])
-            before = counters(pids, client.pid, shaping)
-            client.stdin.write("go\n")
-            client.stdin.flush()
-            if client.stdout.readline().strip() != "done":
-                return {"failure": "measurement"}
-            after = counters(pids, client.pid, shaping)
+            with (stallprobe.monitor() if stall_probe else contextlib.nullcontext()) as raw:
+                before = counters(pids, client.pid, shaping)
+                client.stdin.write("go\n")
+                client.stdin.flush()
+                if client.stdout.readline().strip() != "done":
+                    return {"failure": "measurement"}
+                after = counters(pids, client.pid, shaping)
         finally:
             if plan and origin_pid is not None:
                 # The origin survives across rounds, even on an early client EOF.
@@ -235,6 +241,8 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
         if client.returncode:
             return {"failure": "client exit"}
         sample = json.loads(data)
+        if stall_probe:
+            sample["stall_probe"] = stallprobe.report(raw, sample)
         if proto == "h1":
             # Older binaries used http.ReadResponse with a fixed 40-byte GET.
             sample.setdefault("h1_parser", "stdlib")
@@ -340,6 +348,7 @@ def run(args):
                                             client_procs=args.client_procs,
                                             h1_parser=args.h1_parser,
                                             h1_head_bytes=args.h1_head_bytes,
+                                            stall_probe=args.stall_probe,
                                         )
                                     )
                             print(json.dumps(row), flush=True)
@@ -376,6 +385,10 @@ def parse_args(argv=None):
     parser.add_argument("--streams", type=int, default=32)
     parser.add_argument("--body-bytes", type=int, default=2, help="Go response size")
     parser.add_argument("--rate", type=int, default=0, help="scheduled requests/s, 0 for closed loop")
+    parser.add_argument(
+        "--stall-probe", action="store_true",
+        help="record per-CPU late wakeups and request timelines for fixed-rate Go runs",
+    )
     parser.add_argument("--pool", type=int, default=1024, help="idle upstreams per worker (h1)")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument(
@@ -400,6 +413,8 @@ def parse_args(argv=None):
     )
     parser.add_argument("--curl-warmup", type=int, default=100)
     args = parser.parse_args(argv)
+    if args.stall_probe and (args.rate <= 0 or args.curl_requests):
+        parser.error("--stall-probe requires a positive --rate with the Go client")
     if (args.h1_parser != "auto" or args.h1_head_bytes) and not {"inline", "h1"}.intersection(args.modes):
         parser.error("HTTP/1 options require a plain inline or h1 mode")
     if args.client_procs is None:

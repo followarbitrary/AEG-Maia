@@ -50,6 +50,97 @@ func TestWindowAccounting(t *testing.T) {
 	}
 }
 
+func TestActualLatencyThresholds(t *testing.T) {
+	begin := time.Unix(1, 0)
+	ms := time.Millisecond
+	deadline := begin.Add(400 * ms)
+	var r result
+	// The first request's planned latency exceeds 100ms, but its actual
+	// latency is just under 50ms. Include the last success during drain.
+	r.record(begin, begin.Add(80*ms), begin.Add(130*ms-time.Nanosecond), deadline, nil)
+	r.record(begin.Add(100*ms), begin.Add(130*ms), begin.Add(180*ms), deadline, nil)
+	r.record(begin.Add(200*ms), begin.Add(200*ms), begin.Add(300*ms-time.Nanosecond), deadline, nil)
+	r.record(begin.Add(300*ms), begin.Add(310*ms), begin.Add(410*ms), deadline, nil)
+	var failed result
+	failed.record(begin.Add(50*ms), begin.Add(50*ms), begin.Add(200*ms), deadline, io.EOF)
+	got := summarize([]result{r, failed}, 2, 20, 8, 400*ms, 410*ms)
+	for k, want := range map[string]int{
+		"ge_50ms": 3, "ge_100ms": 1, "planned_ge_100ms": 2, "drain_ok": 1,
+	} {
+		if got[k] != want {
+			t.Errorf("%s = %v, want %v", k, got[k], want)
+		}
+	}
+}
+
+func TestStallProbeIntervals(t *testing.T) {
+	begin := time.Unix(1, 123)
+	ms := time.Millisecond
+	deadline := begin.Add(700 * ms)
+	var a, b result
+	// At 3/s, lane 0's second arrival is 666666666ns into the run.
+	a.record(begin, begin.Add(100*ms), begin.Add(101*ms), deadline, nil)
+	a.record(begin.Add(666666666), begin.Add(690*ms), begin.Add(740*ms), deadline, nil)
+	b.record(begin.Add(time.Second/3), begin.Add(340*ms), begin.Add(390*ms), deadline, nil)
+	got := map[string]any{}
+	addStallProbe(got, begin, []result{a, b}, 3)
+	if got["start_unix_ns"] != begin.UnixNano() || got["max_start_us"] != 340000.0 || got["max_end_us"] != 390000.0 {
+		t.Fatalf("wrong start or earliest tied maximum: %v", got)
+	}
+	slow := got["slow_requests"].([]requestInterval)
+	if len(slow) != 2 || slow[0] != (requestInterval{0, 690000, 740000}) || slow[1] != (requestInterval{1, 340000, 390000}) {
+		t.Fatalf("wrong slow intervals: %v", slow)
+	}
+	timeline := got["timeline_ms"].([][3]int)
+	if len(timeline) != 741 {
+		t.Fatalf("expected timeline through drain, got %d buckets", len(timeline))
+	}
+	want := make([][3]int, len(timeline))
+	for _, i := range []int{0, 333, 666} {
+		want[i][0] = 1
+	}
+	for _, i := range []int{100, 340, 690} {
+		want[i][1] = 1
+	}
+	for _, i := range []int{101, 390, 740} {
+		want[i][2] = 1
+	}
+	for i, bucket := range timeline {
+		if bucket != want[i] {
+			t.Errorf("bucket %d = %v, want %v", i, bucket, want[i])
+		}
+	}
+}
+
+func TestStallProbeTimelineLimits(t *testing.T) {
+	begin := time.Unix(1, 0)
+	deadline := begin.Add(120 * time.Second)
+	var failed, long result
+	failed.record(begin, begin, begin.Add(time.Millisecond), deadline, io.EOF)
+	long.record(begin, deadline.Add(-time.Second), deadline, deadline, nil)
+	got := map[string]any{}
+	addStallProbe(got, begin, []result{failed}, 1)
+	if got["timeline_ms"] != nil || got["max_start_us"] != nil {
+		t.Fatalf("reported a successful interval for a failed request: %v", got)
+	}
+	addStallProbe(got, begin, []result{long}, 1)
+	if got["timeline_ms"] != nil || got["timeline_error"] == nil || got["max_end_us"] != 120000000.0 {
+		t.Fatal("expected long timeline to be skipped without losing the maximum")
+	}
+}
+
+func TestStallProbeWithoutSlowRequests(t *testing.T) {
+	begin := time.Unix(1, 0)
+	var r result
+	r.record(begin, begin, begin.Add(time.Millisecond), begin.Add(time.Second), nil)
+	got := map[string]any{}
+	addStallProbe(got, begin, []result{r}, 1)
+	slow := got["slow_requests"].([]requestInterval)
+	if slow == nil || len(slow) != 0 || got["max_start_us"] != 0.0 || got["max_end_us"] != 1000.0 {
+		t.Fatalf("expected empty intervals and a maximum: %v", got)
+	}
+}
+
 func TestPlannedTailBreakdownUsesPreviousCompletionOnSameLane(t *testing.T) {
 	// Two serial lanes share one connection. At 1000/s each lane gets
 	// a request every 2ms. Both 9ms samples are at the P99 boundary.

@@ -64,6 +64,8 @@ class LoadConfigTests(unittest.TestCase):
             ["--modes", "h2", "--streams", "65"],
             ["--pool", "1025"],
             ["--rate", "-1"],
+            ["--stall-probe"],
+            ["--rate", "1", "--stall-probe", "--modes", "on", "--curl-requests", "1"],
             ["--no-shaping", "--rtt", "0", "10"],
             ["--no-shaping", "--loss", "0.1"],
             ["--no-shaping", "--modes", "off", "--curl-requests", "1"],
@@ -83,6 +85,28 @@ class LoadConfigTests(unittest.TestCase):
 
 
 class LoopbackTests(unittest.TestCase):
+    @patch("stallprobe.monitor")
+    @patch("run.counters", return_value={})
+    @patch("run.sp.Popen")
+    @patch("run.Path.read_text", return_value="VmRSS: 100 KiB")
+    def test_probe_uses_go_start_and_includes_drain(self, read_text, popen, counters, monitor):
+        client = popen.return_value.__enter__.return_value
+        client.stdout.readline.side_effect = ["ready", "done"]
+        client.returncode = 0
+        client.communicate.return_value = (json.dumps(dict(
+            errors=0, ok=1, start_unix_ns=1000000, elapsed_s=1.005,
+            ge_50ms=0, slow_requests=[],
+        )), "")
+        monitor.return_value = contextlib.nullcontext(dict(
+            offset_ns=0, offset_shift_us=0, cpus={
+                2: dict(samples=10, cpu_us=5, intervals=[(1001000000, 1003000000)])
+            },
+        ))
+        row = run.measure([9], "h1", 1, 1, 1000, 2, 1, shaping=False, stall_probe=True)
+        self.assertIn("-stall-probe", popen.call_args.args[0])
+        self.assertEqual(row["stall_probe"]["events"], [[2, 1000000, 1002000]])
+        self.assertNotIn("failure", row)
+
     @patch("run.os.sched_getaffinity", return_value={2, 5, 7}, create=True)
     @patch("run.pin_process")
     @patch("run.counters", return_value={})
@@ -251,6 +275,8 @@ class LoopbackTests(unittest.TestCase):
         # The original client accepts neither new flag and reports neither field.
         self.assertNotIn("-h1-parser", popen.call_args.args[0])
         self.assertNotIn("-h1-head-bytes", popen.call_args.args[0])
+        self.assertNotIn("-stall-probe", popen.call_args.args[0])
+        self.assertNotIn("stall_probe", row)
         self.assertEqual((row["h1_parser"], row["h1_head_bytes"]), ("stdlib", 40))
         origin_env, client_env = (call.kwargs["env"] for call in popen.call_args_list)
         self.assertEqual(origin_env["GOMAXPROCS"], "2")

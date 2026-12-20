@@ -26,7 +26,7 @@ cp tools/http-load/*.py "$out/"
 ```sh
 podman run --rm --pull=never --network=none \
     -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
-    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/run.py . && exec python3 -u run.py --no-shaping "$@"' \
+    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/*.py . && exec python3 -u run.py --no-shaping "$@"' \
     load --modes h1 --workers 2 --pool 128 --concurrency 128 --rate 72000 --duration 5000 --rounds 3
 ```
 
@@ -69,22 +69,22 @@ Go 压测默认不绑核。指定 `--isolate-cpus` 后，脚本在建连和预�
 ```sh
 podman run --rm --pull=never --network=none \
     -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
-    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/run.py . && exec python3 -u run.py "$@"' \
+    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/*.py . && exec python3 -u run.py "$@"' \
     load --no-shaping --isolate-cpus --modes h1 --workers 4 --pool 128 \
     --concurrency 512 --rate 130000 --duration 5700 --rounds 3
 ```
 
-在 4 vCPU 上复查单 worker、32 并发满载，可用以下命令。4 worker 时无法在这台 VM 内分开所有角色。
+在 4 vCPU 上复查单 worker、32 并发满载，建议固定压测端和模拟上游各 1 个 Go 调度处理器，各绑 1 个独立 vCPU。0.543 ms 是一次历史测量值，不作为共享 CPU 满载测试的通过条件。按同一配置比较每轮 P99、吞吐、每请求 worker CPU 及错误数。4 worker 时无法在这台 VM 内分开所有角色。
 
 ```sh
 podman run --rm --pull=never --network=none \
     -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
-    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/run.py . && exec python3 -u run.py "$@"' \
-    load --no-shaping --isolate-cpus --origin-cpus 1 --modes h1 --workers 1 \
-    --pool 128 --concurrency 32 --duration 4250 --rounds 4
+    sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/*.py . && exec python3 -u run.py "$@"' \
+    load --no-shaping --isolate-cpus --client-procs 1 --origin-procs 1 --origin-cpus 1 --modes h1 --workers 1 \
+    --pool 128 --concurrency 32 --duration 2700 --rounds 6
 ```
 
-在相同 VM 和流量参数下去掉 `--isolate-cpus` 和 `--origin-cpus 1` 做对照。分配亲和性无法保证宿主独占物理核心。建连前绑核可能改变连接在各 worker 的分布，需分开报告。见[原 4 vCPU 复测](../../docs/http-proxy-four-cpu.md)和[反代 CPU 隔离复测](../../docs/http-proxy-isolation.md)。
+仅对比绑核时，去掉 `--isolate-cpus` 和 `--origin-cpus 1`，保留两项并行度参数。复测共享 CPU 的默认 2/2 时，四项都去掉，结果单列。分配亲和性无法保证宿主独占物理核心。建连前绑核可能改变连接在各 worker 的分布，需分开报告。见[原 4 vCPU 复测](../../docs/http-proxy-four-cpu.md)和[反代 CPU 隔离复测](../../docs/http-proxy-isolation.md)。
 
 ## 网络损伤矩阵
 
@@ -149,6 +149,27 @@ maia_http_load --modes h1 --concurrency 128 --workers 2 --pool 128 --rate 72000 
   - `planned_tail_request_mean_us` 从实际发起至响应校验完成的时间，包含客户端、网络、代理和上游耗时。
 - 窗口结束时，`backlog_at_deadline = scheduled - within - errors_within`，含在途和未发起的 `unstarted_at_deadline`。收尾后 `unsent = scheduled - ok - errors`，表示循环出错后未再发起的计划数。`drain_ms` 为实际超出窗口的毫秒数，`drain_ok` 和 `drain_errors` 统计此期间完成的成功和失败请求。
 - `error_counts` 按 HTTP 状态（如 `http_503`）、`eof`、`reset`、`timeout`、`invalid_response`、`other` 统计计时和收尾阶段的错误。建连与预热失败的分类见标准错误。`TcpActiveOpens` 是隔离环境预热后至收尾的 TCP 主动打开数，可在下游不重拨时估计反代新建上游连接数。
+
+### 对齐定速积压与 vCPU 唤醒延迟
+
+Go 客户端默认输出 `ge_50ms` 和 `ge_100ms`。计数包含收尾阶段的成功请求，按实际发起至完整校验耗时判断，等于阈值也计入。整轮累计数可能重复计算同一连接上的多次慢请求。计划延迟可以在没有任何 50 ms 请求时超过 200 ms，见[原始样本与复现时间线](../../docs/http-proxy-stallprobe.md)。
+
+下面的诊断命令需要本目录新版客户端和 `stallprobe.py`。仅在需要时间线的定速轮启用 `--stall-probe`，并保留关闭该开关的对照。探针会增加调度开销。不要同时运行独立探针。
+
+```sh
+podman run --rm --pull=never --network=none \
+    -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
+    sh -ec 'cd /tmp && cp /suite/load-default /suite/client /suite/*.py . && exec python3 -u run.py "$@"' \
+    load --no-shaping --modes h1 --workers 4 --concurrency 512 --pool 128 \
+    --client-procs 2 --origin-procs 2 --rate 130000 --duration 6500 --rounds 8 \
+    --stall-probe > "$out/stalls.jsonl"
+```
+
+- `start_unix_ns` 取 Go 实际放行各路请求的起点。发压后根据各路已有样本重建 `timeline_ms`。第 i 项为第 i 毫秒内的 [计划数、发起数、完成数]，左闭右开，从 0 到最后完成，包含收尾。累计计划减发起为桶末未发，累计发起减完成为桶末在途。请求失败时不提供时间线。末次完成达到 120 秒时省略时间线并输出 `timeline_error`。
+- `max_start_us`、`max_end_us` 给出最长成功请求的起止时间。`slow_requests` 逐条记录实际耗时 ≥ 50 ms 的并发循环编号 `lane` 及相对起止微秒。`stall_probe.peak_slow` 标出同时在途的这类请求最多时的数量、区间与编号。HTTP/1 每路独占一个连接，HTTP/2、HTTP/3 可能共用连接。
+- 预热结束后，每个允许的 Linux CPU 启动一个普通优先级的绑核进程，每次睡眠 1 ms。相邻采样间隔减去 1 ms 达到 1 ms 时，`stall_probe.events` 记录 [CPU 编号、应醒微秒、实醒微秒]，裁剪至测量和收尾区间。`peak_late` 为同时迟到核数最多时的最长交集。全核迟到也可能来自虚拟机内排队，需结合宿主采样判断。
+- 探针按单调时钟测量间隔，开始前换算到虚拟机 Unix 时间，与 Go 起点自动对齐。`offset_shift_us` 为前后两次时钟偏移量的变化，明显跳变时不宜精确对时。`cpus` 的采样数和进程 CPU 微秒数包括起止屏障附近的开销。
+- 单独采样时可用 `python3 stallprobe.py --duration-ms 6500 --origin-ms "$origin_ms"`，原点为同一虚拟机的 Unix 毫秒时间，可有小数。该参数只改变输出零点，采样立即开始。省略时以本次采样开始为零。
 
 ## 测量口径
 

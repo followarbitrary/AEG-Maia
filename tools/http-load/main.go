@@ -96,6 +96,10 @@ func classify(err error) string {
 }
 
 func check(res *http.Response, err error, major int) error {
+	return checkBody(res, err, major, expected)
+}
+
+func checkBody(res *http.Response, err error, major int, expected string) error {
 	if err != nil {
 		return err
 	}
@@ -130,7 +134,7 @@ func check(res *http.Response, err error, major int) error {
 
 type get func() error
 
-func dial(proto string, config *tls.Config) (get, func(), error) {
+func dial(proto string, config *tls.Config, request []byte, verify *h1Verifier) (get, func(), error) {
 	if proto == "h1" || proto == "tls" || proto == "h2" {
 		conn, err := net.DialTimeout("tcp4", server, timeout)
 		if err != nil {
@@ -179,11 +183,10 @@ func dial(proto string, config *tls.Config) (get, func(), error) {
 			if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 				return err
 			}
-			if _, err := io.WriteString(conn, "GET /bench HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+			if _, err := conn.Write(request); err != nil {
 				return err
 			}
-			res, err := http.ReadResponse(reader, nil)
-			return check(res, err, 1)
+			return verify.read(reader)
 		}, func() { conn.Close() }, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -224,6 +227,21 @@ func planSize(rate int64, duration time.Duration) (int64, error) {
 	return 1 + (rate*int64(duration)-1)/int64(time.Second), nil
 }
 
+// Size the timed sample buffers before the start barrier. A fixed-rate lane
+// has a known upper bound. For closed loops, allow some headroom over warmup.
+// Cap the reservation across all lanes, never the number of recorded samples.
+func sampleCapacity(warmed int, warmup, duration time.Duration, scheduled int64, lanes int) int {
+	limit := (1 << 20) / lanes
+	if scheduled > 0 {
+		return int(min(int64(limit), 1+(scheduled-1)/int64(lanes)))
+	}
+	if warmup <= 0 {
+		return 0
+	}
+	estimate := 1.25 * float64(warmed) * float64(duration) / float64(warmup)
+	return int(min(float64(limit), estimate))
+}
+
 func (r *result) record(scheduled, start, end, deadline time.Time, err error) {
 	if start.Before(deadline) {
 		r.startedWithin++
@@ -260,7 +278,17 @@ func main() {
 	warmup := flag.Duration("warmup", 400*time.Millisecond, "warmup per lane")
 	body := flag.Int("body-bytes", 2, "response size")
 	rate := flag.Int64("rate", 0, "scheduled arrivals per second, zero for closed loop")
+	h1Parser := flag.String("h1-parser", "auto", "plain H1 response validation: auto or stdlib")
+	h1HeadBytes := flag.Int("h1-head-bytes", 0, "plain H1 request size: 0 (short) or 1024")
 	flag.Parse()
+	if (*h1Parser != "auto" && *h1Parser != "stdlib") ||
+		(*h1HeadBytes != 0 && *h1HeadBytes != 1024) ||
+		(*proto != "h1" && (*h1HeadBytes != 0 || *h1Parser != "auto")) {
+		log.Fatal("invalid H1 settings")
+	}
+	if *proto != "h1" {
+		*h1Parser = "stdlib"
+	}
 	scheduled, err := planSize(*rate, *duration)
 	if err != nil {
 		log.Fatal(err)
@@ -291,6 +319,10 @@ func main() {
 	}
 	tlsConfig := &tls.Config{RootCAs: certs, ServerName: "localhost", NextProtos: []string{"h3"}}
 	count := (*lanes + *streams - 1) / *streams
+	// Writes borrow the immutable request. Each H1 connection owns its reader
+	// and verifier, including any scratch space for split bodies.
+	wire := []byte(h1Request(*h1HeadBytes))
+	verifiers := make([]*h1Verifier, count)
 	conns := make([]get, count)
 	closeConn := make([]func(), count)
 	sem := make(chan struct{}, 32)
@@ -302,7 +334,10 @@ func main() {
 			defer wg.Done()
 			defer func() { <-sem }()
 			var err error
-			conns[i], closeConn[i], err = dial(*proto, tlsConfig)
+			if *proto == "h1" || *proto == "tls" {
+				verifiers[i] = newH1Verifier(expected, *h1Parser)
+			}
+			conns[i], closeConn[i], err = dial(*proto, tlsConfig, wire, verifiers[i])
 			if err != nil {
 				log.Fatalf("dial %d [%s]: %v", i, classify(err), err)
 			}
@@ -319,18 +354,30 @@ func main() {
 		go func() {
 			defer wg.Done()
 			request := conns[i / *streams]
-			until := time.Now().Add(*warmup)
+			warmStart := time.Now()
+			until := warmStart.Add(*warmup)
+			warmed := 0
 			for {
 				if err := request(); err != nil {
 					log.Fatalf("warmup %d [%s]: %v", i, classify(err), err)
 				}
+				warmed++
 				if time.Now().After(until) {
 					break
 				}
 			}
+			var r result
+			if *proto == "h1" {
+				verifiers[i].fallbacks = 0
+				n := sampleCapacity(warmed, time.Since(warmStart), *duration, scheduled, *lanes)
+				r.latency = make([]time.Duration, 0, n)
+				if *rate > 0 {
+					r.planned = make([]time.Duration, 0, n)
+					r.lag = make([]time.Duration, 0, n)
+				}
+			}
 			ready.Done()
 			<-start
-			var r result
 			for seq := int64(i); *rate == 0 || seq < scheduled; seq += int64(*lanes) {
 				var target time.Time
 				if *rate > 0 {
@@ -367,6 +414,15 @@ func main() {
 		stop()
 	}
 	summary := summarize(results, count, *rate, scheduled, *duration, elapsed)
+	if *proto == "h1" {
+		summary["h1_parser"] = *h1Parser
+		summary["h1_head_bytes"] = len(wire)
+		fallbacks := 0
+		for _, v := range verifiers {
+			fallbacks += v.fallbacks
+		}
+		summary["h1_fallbacks"] = fallbacks
+	}
 	if err := json.NewEncoder(os.Stdout).Encode(summary); err != nil {
 		log.Fatal(err)
 	}

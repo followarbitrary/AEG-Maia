@@ -1,6 +1,6 @@
 # HTTP 回环压测
 
-只对容器本地的 Maia 实例发请求。`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。实测数据见[HTTP 高并发压测](../../docs/http-concurrency.md)。
+只对容器本地的 Maia 实例发请求。`inline` 直接访问明文 HTTP/1.1 内联路由，`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。实测数据见[HTTP 高并发压测](../../docs/http-concurrency.md)。
 
 ## 准备
 
@@ -31,6 +31,19 @@ podman run --rm --pull=never --network=none \
 ```
 
 `--no-shaping` 要求容器内只有 `lo`，附加 RTT 和丢包率均默认为零。显式传入非零 `--rtt`、`--loss` 或启用 `--curl-requests` 会报错。每轮记录 `shaping=false`，保留 `TcpActiveOpens` 等网络统计、CPU 和内存数据，省略队列报文与丢弃计数。带队列的矩阵使用 `shaping=true`，即使附加延迟和丢包均为零，也应分组比较。
+
+### HTTP/1 满载尾延迟
+
+沿用纯回环命令，将最后一行换为以下参数，可在同一个服务端上比较响应校验开销。短请求头共 40 B，加 `--h1-head-bytes 1024` 可发送 1 KiB 的完整请求头。推荐同一环境交替测量至少 6 轮，区分吞吐、客户端 CPU 时间、P99 和 P99.9。见[调度与响应解析实测](../../docs/http-h1-client.md)。
+
+```sh
+    load --modes inline --concurrency 32 --duration 1500 --rounds 6 --isolate-cpus --client-procs 2 --h1-parser auto
+    load --modes inline --concurrency 32 --duration 1500 --rounds 6 --isolate-cpus --client-procs 2 --h1-parser stdlib
+```
+
+- `inline` 和 `h1` 默认使用 `auto`。完整的标准 Maia 200 定长响应头已在缓冲区时，直接核对状态行、字段布局、分帧长度和完整正文。头部分片、额外字段或其他格式交给 Go 标准库。`stdlib` 强制每次使用 `http.ReadResponse`。两种模式均拒绝已缓冲的多余响应数据，保持每条连接一个在途请求。
+- `h1_parser`、`h1_head_bytes` 和 `h1_fallbacks` 分别记录解析策略、实际头部大小和计时阶段自动回退次数。`stdlib` 下回退次数为零。旧版客户端使用标准库，不提供回退计数。`tls`、HTTP/2 和 HTTP/3 沿用原解析方式。
+- 仅运行 `inline` 时不启动模拟上游，绑核要求为 worker 数加 2。可用 `--client-procs 1` 做调度对照，或用 `--rate 130000` 对比相同到达速率。更改客户端并行度或解析策略后需分开报告结果。
 
 ### 不绑核时分开控制 Go 并行度
 
@@ -137,7 +150,7 @@ maia_http_load --modes h1 --concurrency 128 --workers 2 --pool 128 --rate 72000 
 - 每路至少预热 400 ms，全部完成后同时开始。每项计时默认 2,000 ms，`within` 是窗口内完成且校验成功的请求数，`rps` 按此计数。窗口结束后等待在途请求，`ok`、延迟、CPU 和报文差值包括收尾，`elapsed_s` 记录实际时长。延迟单位为微秒，使用最近秩。单次请求限时 4 秒，出错的循环停止，不自动重连。
 - `cpu_ns` 取所有 worker 主线程调度时间差之和，`client_cpu_ms` 为压测进程用户态与内核态时间之和，`rss_kib` 是收尾时所有 worker 的 RSS 之和。队列统计中的 `up` 指去往服务端，`down` 指去往客户端。`packets` 和 `drops` 分别为通过及丢弃数。计数边界可能包含前一阶段的迟到 ACK。另采集容器网络命名空间内的 TCP 重传与 UDP 错误。
 - `--default-rate` 保留 HTTP/2 和 HTTP/3 默认每连接每秒 16,384 条新流的上限。省略该参数时，压测配置将其提高到 1,000,000。输出中的 `max_streams_per_sec` 记录对应值。连接数、同 IP 限额和反代池大小仅为压测调整。不要将这些实验参数直接用于线上。
-- `--body-bytes` 用于 Go 客户端的所有协议，指定非 2 字节大小时改用等长的重复字符 `x`，读到 EOF 后校验全部内容。
+- `--body-bytes` 用于 Go 客户端的所有协议，指定非 2 字节大小时改用等长的重复字符 `x`。校验完整正文，定长快速路径按 Content-Length 读取，通用路径读到响应正文 EOF。
 - `--curl-requests` 改用多个独立的 curl 进程，每个进程在一条连接上串行发送指定次数的 GET，默认另预热 100 次。统计 `time_total`，要求首次建连并复用，`wall_s` 包含建连和预热。
 - 核对每条记录的 `failure`、`errors`、`warmup_errors` 和 `curl_failures`。建连或预热失败的用例没有有效吞吐，不能当作 0 请求/秒或与成功样本一起取平均。随机丢包每轮独立，短时最大值不能作为延迟保证。
 

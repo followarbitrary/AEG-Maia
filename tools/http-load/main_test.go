@@ -113,3 +113,21 @@ func TestCheckRequiresCompleteResponse(t *testing.T) {
 		}
 	}
 }
+
+func TestSampleCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		scheduled int64
+		warmup    time.Duration
+		want      int
+	}{
+		{0, 400 * time.Millisecond, 6250},
+		{0, 0, 0},
+		{0, time.Nanosecond, 32768},
+		{65, time.Second, 3},
+		{1 << 32, time.Second, 32768},
+	} {
+		if got := sampleCapacity(1000, tc.warmup, 2*time.Second, tc.scheduled, 32); got != tc.want {
+			t.Errorf("%+v: got %d", tc, got)
+		}
+	}
+}

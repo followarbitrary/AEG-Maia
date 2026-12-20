@@ -55,10 +55,20 @@ proxy_pass = "127.0.0.1:9844"
 proxy_max_in_flight = 2048
 """,
         )
+    body = "ok" if body_bytes == 2 else "x" * body_bytes
+    if mode == "inline":
+        return (
+            "load-default",
+            base
+            + f"""version = "v1"
+[[modules.http.routes]]
+path = "/bench"
+body = "{body}"
+""",
+        )
     version = {"tls": "v1", "h2": "v2", "off": "v3", "on": "v3"}[mode]
     if version in ("v2", "v3") and not default_rate:
         base += "max_streams_per_sec = 1000000\n"
-    body = "ok" if body_bytes == 2 else "x" * body_bytes
     return (
         "load-https",
         base
@@ -142,6 +152,8 @@ def cpu_plan(workers, allowed, origin_cpus=2):
     required = workers + 2 + origin_cpus
     if len(cpus) < required:
         raise ValueError(f"--isolate-cpus requires at least {required} allowed CPUs")
+    if not origin_cpus:
+        return {"workers": cpus[:workers], "client": cpus[workers:required], "origin": []}
     return {
         "workers": cpus[:workers],
         "client": cpus[-origin_cpus - 2:-origin_cpus],
@@ -169,7 +181,7 @@ def pin_process(pid, cpus):
 
 
 def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
-            plan=None, origin_pid=None, client_procs=2):
+            plan=None, origin_pid=None, client_procs=2, h1_parser="auto", h1_head_bytes=0):
     command = [
         "./client",
         "-proto",
@@ -185,6 +197,12 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
     ]
     if body_bytes != 2:
         command.extend(["-body-bytes", str(body_bytes)])
+    if proto == "h1":
+        # Keep the default invocation compatible with the original Go client.
+        if h1_parser != "auto":
+            command.extend(["-h1-parser", h1_parser])
+        if h1_head_bytes:
+            command.extend(["-h1-head-bytes", str(h1_head_bytes)])
     env = dict(os.environ, GOMAXPROCS=str(client_procs))
     with sp.Popen(command, text=True, stdout=sp.PIPE, stdin=sp.PIPE, env=env) as client:
         if client.stdout.readline().strip() != "ready":
@@ -195,9 +213,10 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
             for pid, cpu in zip(pids, plan["workers"], strict=True):
                 pin_process(pid, [cpu])
             pin_process(client.pid, plan["client"])
-            warmup_mask = os.sched_getaffinity(origin_pid)
+            if origin_pid is not None:
+                warmup_mask = os.sched_getaffinity(origin_pid)
         try:
-            if plan:
+            if plan and origin_pid is not None:
                 pin_process(origin_pid, plan["origin"])
             before = counters(pids, client.pid, shaping)
             client.stdin.write("go\n")
@@ -206,7 +225,7 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
                 return {"failure": "measurement"}
             after = counters(pids, client.pid, shaping)
         finally:
-            if plan:
+            if plan and origin_pid is not None:
                 # The origin survives across rounds, even on an early client EOF.
                 pin_process(origin_pid, warmup_mask)
         rss = sum(
@@ -217,6 +236,10 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
         if client.returncode:
             return {"failure": "client exit"}
         sample = json.loads(data)
+        if proto == "h1":
+            # Older binaries used http.ReadResponse with a fixed 40-byte GET.
+            sample.setdefault("h1_parser", "stdlib")
+            sample.setdefault("h1_head_bytes", 40)
         sample.update({k: after[k] - v for k, v in before.items()})
         sample["rss_kib"] = rss
         if sample["errors"]:
@@ -229,23 +252,28 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
 
 
 def run(args):
+    # Preserve the original worker/client/origin layout for existing matrices.
+    inline_only = set(args.modes) == {"inline"}
     plan = None
     if args.isolate_cpus:
-        plan = cpu_plan(args.workers, os.sched_getaffinity(0), args.origin_cpus or 2)
-    origin = sp.Popen(
-        ["./client", "-proto", "origin", "-body-bytes", str(args.body_bytes)],
-        stdout=sp.PIPE,
-        env=dict(os.environ, GOMAXPROCS=str(args.origin_procs)),
-    )
-    if origin.stdout.readline() != b"ready\n":
-        raise RuntimeError("origin failed")
+        plan = cpu_plan(args.workers, os.sched_getaffinity(0), 0 if inline_only else args.origin_cpus or 2)
+    origin = None
     try:
+        if not inline_only:
+            origin = sp.Popen(
+                ["./client", "-proto", "origin", "-body-bytes", str(args.body_bytes)],
+                stdout=sp.PIPE,
+                env=dict(os.environ, GOMAXPROCS=str(args.origin_procs)),
+            )
+            if origin.stdout.readline() != b"ready\n":
+                raise RuntimeError("origin failed")
         for round_no in range(args.rounds):
             for rtt in args.rtt:
                 for loss in args.loss:
                     for c in args.concurrency:
                         modes = args.modes if round_no % 2 == 0 else args.modes[::-1]
                         for mode in modes:
+                            proto = {"inline": "h1", "off": "h3", "on": "h3"}.get(mode, mode)
                             if not args.no_shaping:
                                 shape(rtt, loss)
                             row = {
@@ -255,12 +283,12 @@ def run(args):
                                 "rtt_ms": rtt,
                                 "loss_pct": loss,
                                 "c": c,
-                                "streams": 1 if mode in ("h1", "tls") else args.streams,
+                                "streams": 1 if proto in ("h1", "tls") else args.streams,
                                 "workers": args.workers,
                                 "pool": args.pool if mode == "h1" else None,
                                 "rate": args.rate,
                                 "max_streams_per_sec": (
-                                    None if mode in ("h1", "tls")
+                                    None if proto in ("h1", "tls")
                                     else 16_384 if args.default_rate else 1_000_000
                                 ),
                                 "ms": args.duration,
@@ -294,11 +322,11 @@ def run(args):
                                         row["failure"] = "curl"
                                 else:
                                     row["client_procs"] = args.client_procs
-                                    row["origin_procs"] = args.origin_procs
+                                    row["origin_procs"] = args.origin_procs if origin is not None else None
                                     row.update(
                                         measure(
                                             pids,
-                                            "h3" if mode in ("off", "on") else mode,
+                                            proto,
                                             c,
                                             args.streams,
                                             args.duration,
@@ -306,14 +334,17 @@ def run(args):
                                             args.rate,
                                             shaping=not args.no_shaping,
                                             plan=plan,
-                                            origin_pid=origin.pid,
+                                            origin_pid=origin.pid if origin is not None else None,
                                             client_procs=args.client_procs,
+                                            h1_parser=args.h1_parser,
+                                            h1_head_bytes=args.h1_head_bytes,
                                         )
                                     )
                             print(json.dumps(row), flush=True)
     finally:
-        origin.terminate()
-        origin.wait()
+        if origin is not None:
+            origin.terminate()
+            origin.wait()
 
 
 def parse_args(argv=None):
@@ -327,7 +358,16 @@ def parse_args(argv=None):
     parser.add_argument("--rtt", nargs="+", type=int)
     parser.add_argument("--loss", nargs="+", type=float)
     parser.add_argument(
-        "--modes", nargs="+", choices=["h1", "tls", "h2", "off", "on"], default=["h1", "off", "on"]
+        "--modes", nargs="+", choices=["inline", "h1", "tls", "h2", "off", "on"],
+        default=["h1", "off", "on"], help="inline is plain HTTP/1, h1 uses the reverse proxy",
+    )
+    parser.add_argument(
+        "--h1-parser", choices=("auto", "stdlib"), default="auto",
+        help="response parser for inline and h1 modes (default auto)",
+    )
+    parser.add_argument(
+        "--h1-head-bytes", type=int, choices=(0, 1024), default=0,
+        help="request head for inline and h1 modes (0 for the original 40-byte GET)",
     )
     parser.add_argument("--client-procs", type=int, help="Go client GOMAXPROCS (default 2)")
     parser.add_argument("--origin-procs", type=int, default=2, help="Go origin GOMAXPROCS (default 2)")
@@ -354,6 +394,8 @@ def parse_args(argv=None):
     )
     parser.add_argument("--curl-warmup", type=int, default=100)
     args = parser.parse_args(argv)
+    if (args.h1_parser != "auto" or args.h1_head_bytes) and not {"inline", "h1"}.intersection(args.modes):
+        parser.error("HTTP/1 options require a plain inline or h1 mode")
     if args.client_procs is None:
         args.client_procs = 2
     elif args.curl_requests:

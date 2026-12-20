@@ -10,6 +10,18 @@ import run
 
 
 class LoadConfigTests(unittest.TestCase):
+    def test_inline_uses_plain_http_without_proxy(self):
+        for size, body in [(2, "ok"), (5, "xxxxx")]:
+            with self.subTest(size=size):
+                binary, text = run.config("inline", False, size, workers=2)
+                self.assertEqual(binary, "load-default")
+                self.assertIn("workers = 2\n", text)
+                self.assertIn('version = "v1"', text)
+                self.assertIn('path = "/bench"', text)
+                self.assertIn(f'body = "{body}"', text)
+                self.assertNotIn("proxy_", text)
+                self.assertNotIn("tls", text)
+
     def test_h1_worker_pool(self):
         binary, text = run.config("h1", False, 1025, workers=4, pool=96)
         self.assertEqual(binary, "load-default")
@@ -56,6 +68,10 @@ class LoadConfigTests(unittest.TestCase):
             ["--isolate-cpus", "--modes", "on", "--curl-requests", "1"],
             ["--origin-cpus", "1"],
             ["--isolate-cpus", "--origin-cpus", "0"],
+            ["--h1-parser", "unknown"],
+            ["--h1-head-bytes", "128"],
+            ["--modes", "tls", "h2", "--h1-parser", "stdlib"],
+            ["--modes", "off", "--h1-head-bytes", "1024"],
         ]:
             with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as exc:
@@ -64,6 +80,58 @@ class LoadConfigTests(unittest.TestCase):
 
 
 class LoopbackTests(unittest.TestCase):
+    @patch("run.os.sched_getaffinity", return_value={2, 5, 7}, create=True)
+    @patch("run.pin_process")
+    @patch("run.counters", return_value={})
+    @patch("run.server")
+    @patch("run.sp.Popen")
+    @patch("run.Path.read_text", return_value="VmRSS: 100 KiB")
+    def test_inline_pins_only_two_roles_and_sends_h1_options(
+        self, read_text, popen, server, counters, pin, affinity
+    ):
+        args = run.parse_args([
+            "--no-shaping", "--modes", "inline", "--concurrency", "32", "--rounds", "1",
+            "--h1-parser", "stdlib", "--h1-head-bytes", "1024", "--isolate-cpus",
+        ])
+        server.return_value = contextlib.nullcontext([9])
+        client = popen.return_value.__enter__.return_value
+        client.pid = 12
+        client.stdout.readline.side_effect = ["ready", "done"]
+        client.returncode = 0
+        client.communicate.return_value = (
+            '{"errors": 0, "ok": 5, "h1_parser": "stdlib", "h1_head_bytes": 1024}', ""
+        )
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            run.run(args)
+        row = json.loads(out.getvalue())
+        self.assertEqual((row["mode"], row["streams"]), ("inline", 1))
+        self.assertIsNone(row["pool"])
+        self.assertIsNone(row["max_streams_per_sec"])
+        self.assertIsNone(row["origin_procs"])
+        self.assertEqual((row["h1_parser"], row["h1_head_bytes"]), ("stdlib", 1024))
+        self.assertEqual(row["cpu_affinity"], {"workers": [2], "client": [5, 7], "origin": []})
+        popen.assert_called_once()
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index("-proto") + 1], "h1")
+        self.assertEqual(command[command.index("-h1-parser") + 1], "stdlib")
+        self.assertEqual(command[command.index("-h1-head-bytes") + 1], "1024")
+        pin.assert_any_call(9, [2])
+        pin.assert_any_call(12, [5, 7])
+
+    @patch("run.sp.Popen")
+    def test_mixed_modes_keep_h1_options_out_of_other_protocols(self, popen):
+        args = run.parse_args([
+            "--modes", "h1", "tls", "h2", "on", "--h1-parser", "stdlib", "--h1-head-bytes", "1024",
+        ])
+        popen.return_value.__enter__.return_value.stdout.readline.return_value = ""
+        for proto in ("h1", "tls", "h2", "h3"):
+            with self.subTest(proto=proto):
+                run.measure([9], proto, 1, 1, 1000, 2, 0, h1_parser=args.h1_parser,
+                            h1_head_bytes=args.h1_head_bytes)
+                command = popen.call_args.args[0]
+                self.assertEqual("-h1-parser" in command, proto == "h1")
+                self.assertEqual("-h1-head-bytes" in command, proto == "h1")
+
     @patch("run.os.sched_getaffinity", return_value={2, 3, 4, 5, 6}, create=True)
     @patch("run.pin_process")
     @patch("run.counters", return_value={})
@@ -155,6 +223,10 @@ class LoopbackTests(unittest.TestCase):
         self.assertIs(row["shaping"], False)
         self.assertNotIn("cpu_affinity", row)
         self.assertEqual((row["client_procs"], row["origin_procs"]), (1, 2))
+        # The original client accepts neither new flag and reports neither field.
+        self.assertNotIn("-h1-parser", popen.call_args.args[0])
+        self.assertNotIn("-h1-head-bytes", popen.call_args.args[0])
+        self.assertEqual((row["h1_parser"], row["h1_head_bytes"]), ("stdlib", 40))
         origin_env, client_env = (call.kwargs["env"] for call in popen.call_args_list)
         self.assertEqual(origin_env["GOMAXPROCS"], "2")
         self.assertEqual(client_env["GOMAXPROCS"], "1")

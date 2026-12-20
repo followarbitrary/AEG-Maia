@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 use std::task::Wake;
 use std::time::{Duration, Instant};
@@ -148,11 +148,15 @@ impl WriteProgress {
     }
 }
 
-type Ready = Arc<Mutex<VecDeque<u64>>>;
+// The queue owns the service stamp while a signal is pending. A new
+// connection has never been served and precedes previously served peers.
+const QUEUED: u64 = 0;
+const UNSEEN: u64 = 1;
+type Ready = Arc<Mutex<VecDeque<(u64, u64)>>>;
 
 struct Signal {
     id: u64,
-    queued: AtomicBool,
+    last_served: AtomicU64,
     ready: Ready,
 }
 
@@ -162,11 +166,12 @@ impl Wake for Signal {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
+        let stamp = self.last_served.swap(QUEUED, Ordering::AcqRel);
+        if stamp != QUEUED {
             self.ready
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push_back(self.id);
+                .push_back((stamp, self.id));
         }
     }
 }
@@ -234,6 +239,7 @@ pub(super) struct Scheduler {
     ready: Ready,
     entries: HashMap<u64, Entry>,
     next_id: u64,
+    service_order: u64,
 }
 
 impl Scheduler {
@@ -243,6 +249,7 @@ impl Scheduler {
             ready: Ready::default(),
             entries: HashMap::new(),
             next_id: 0,
+            service_order: UNSEEN,
         }
     }
 
@@ -257,7 +264,7 @@ impl Scheduler {
             .ok_or("HTTP connection ID exhausted")?;
         let signal = Arc::new(Signal {
             id: self.next_id,
-            queued: AtomicBool::new(false),
+            last_served: AtomicU64::new(UNSEEN),
             ready: self.ready.clone(),
         });
         let mut connection = connection.into();
@@ -310,21 +317,30 @@ impl Scheduler {
     ) -> Result<Vec<AccessLog>, String> {
         // Snapshot the queue length so a hot stream cannot consume a second
         // budget until the worker has checked control and network events.
-        let mut batch = [0; CONNECTIONS_PER_TICK];
+        let mut batch = [(0, 0); CONNECTIONS_PER_TICK];
         let count = {
             let mut ready = self.ready.lock().unwrap_or_else(|p| p.into_inner());
             let count = ready.len().min(batch.len());
-            for (slot, id) in batch.iter_mut().zip(ready.drain(..count)) {
-                *slot = id;
+            for (slot, item) in batch.iter_mut().zip(ready.drain(..count)) {
+                *slot = item;
             }
             count
         };
+        // A keep-alive that just missed a poll can otherwise wait behind
+        // the same hot peers twice. Keep FIFO admission and break ties in
+        // notification order, including first use. Never sort under the lock.
+        let batch = &mut batch[..count];
+        batch.sort_by_key(|&(stamp, _)| stamp);
         let mut logs = Vec::new();
-        for &id in &batch[..count] {
+        for &(_, id) in batch.iter() {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
-            entry.signal.queued.store(false, Ordering::Release);
+            self.service_order = self.service_order.saturating_add(1);
+            entry
+                .signal
+                .last_served
+                .store(self.service_order, Ordering::Release);
             let TickResult {
                 alive,
                 logs: outcomes,

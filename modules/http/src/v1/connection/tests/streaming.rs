@@ -283,6 +283,38 @@ impl Handler for Generator {
 }
 
 #[test]
+fn response_reader_never_receives_socket_scratch() {
+    struct Source;
+    impl Read for Source {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            assert_eq!(out, [0, 0]);
+            out.copy_from_slice(b"ok");
+            Ok(2)
+        }
+    }
+    struct App;
+    impl Handler for App {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            StreamResponse::new(200, vec![], Some(2), Source).into()
+        }
+    }
+    let now = Instant::now();
+    for path in ["/private", "/"] {
+        let mut io = ScriptedIo::new(&request(path));
+        let result = tick(
+            &mut State::new(now),
+            &mut io,
+            &HttpConfig::default(),
+            &App,
+            false,
+            now,
+        );
+        assert_eq!(result.logs[0].path(), Some(path));
+        assert!(io.output.ends_with(b"\r\n\r\nok"));
+    }
+}
+
+#[test]
 fn unknown_length_streams_wait_for_output_and_use_version_specific_framing() {
     let cfg = HttpConfig::default();
     let now = Instant::now();

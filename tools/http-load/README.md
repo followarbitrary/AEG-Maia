@@ -43,7 +43,14 @@ podman run --rm --pull=never --network=none \
 
 - `inline` 和 `h1` 默认使用 `auto`。完整的标准 Maia 200 定长响应头已在缓冲区时，直接核对状态行、字段布局、分帧长度和完整正文。头部分片、额外字段或其他格式交给 Go 标准库。`stdlib` 强制每次使用 `http.ReadResponse`。两种模式均拒绝已缓冲的多余响应数据，保持每条连接一个在途请求。
 - `h1_parser`、`h1_head_bytes` 和 `h1_fallbacks` 分别记录解析策略、实际头部大小和计时阶段自动回退次数。`stdlib` 下回退次数为零。旧版客户端使用标准库，不提供回退计数。`tls`、HTTP/2 和 HTTP/3 沿用原解析方式。
-- 仅运行 `inline` 时不启动模拟上游，绑核要求为 worker 数加 2。可用 `--client-procs 1` 做调度对照，或用 `--rate 130000` 对比相同到达速率。更改客户端并行度或解析策略后需分开报告结果。
+- 仅运行 `inline` 时不启动模拟上游，绑核要求为 worker 数加客户端 CPU 数。可用 `--rate 130000` 对比相同到达速率。更改客户端并行度、亲和性或解析策略后需分开报告结果。
+
+复测单并行度下的[吞吐及 wrk 长请求 P95](../../docs/http-h1-scheduling.md)时，保持 `GOMAXPROCS=1`，用下面两行分别测试单核与原先的双核亲和性。去掉 `--h1-head-bytes 1024` 可复测短请求。
+
+```sh
+    load --modes inline --concurrency 32 --duration 1500 --rounds 6 --isolate-cpus --client-procs 1 --client-cpus 1 --h1-head-bytes 1024
+    load --modes inline --concurrency 32 --duration 1500 --rounds 6 --isolate-cpus --client-procs 1 --client-cpus 2 --h1-head-bytes 1024
+```
 
 ### 不绑核时分开控制 Go 并行度
 
@@ -57,7 +64,7 @@ podman run --rm --pull=never --network=none \
 
 ### 隔离 worker、客户端和上游
 
-Go 压测默认不绑核。指定 `--isolate-cpus` 后，脚本在建连和预热完成后为每个 worker 单独分配一个 CPU、客户端两个 CPU、上游默认两个 CPU，检查各线程的实际亲和性后开始计时。可以再加 `--origin-cpus 1` 让上游使用一个 CPU。容器可用逻辑 CPU 数至少为 worker 数加 4，缩减上游后为 worker 数加 3。生成的 `cpu_affinity` 字段记录 Linux CPU 编号，worker 按 PID 递增排列。
+Go 压测默认不绑核。指定 `--isolate-cpus` 后，脚本在建连和预热完成后为每个 worker 单独分配一个 CPU，检查各线程的实际亲和性后开始计时。客户端在 `--client-procs 1` 下默认使用一个 CPU，其他并行度默认使用两个。可用 `--client-cpus 1` 或 `--client-cpus 2` 显式选择，不改变 Go 并行度。模拟上游默认使用两个 CPU，可用 `--origin-cpus 1` 缩减为一个。容器可用逻辑 CPU 数至少为各角色所需数量之和。生成的 `cpu_affinity` 字段记录 Linux CPU 编号，worker 按 PID 递增排列。
 
 ```sh
 podman run --rm --pull=never --network=none \

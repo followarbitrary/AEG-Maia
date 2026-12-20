@@ -24,6 +24,13 @@ const REQUEST_BUDGET: usize = 4;
 const IO_ATTEMPT_BUDGET: usize = 64;
 const READ_CHUNK: usize = 8192;
 
+thread_local! {
+    // Only the core transport can read into this buffer. Copy the initialized
+    // prefix into the connection before parsing or calling any user code.
+    static SOCKET_READ: std::cell::RefCell<[u8; READ_CHUNK]> =
+        const { std::cell::RefCell::new([0; READ_CHUNK]) };
+}
+
 pub(crate) struct Connection {
     stream: CoreConnection,
     state: State,
@@ -495,10 +502,10 @@ impl State {
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
         let mut complete_reply = false;
-        // A complete coalesced reply needs neither a body read nor another
-        // socket read. Initialize the scratch space only on the first read.
-        let new_scratch = || [0u8; READ_CHUNK];
-        let mut scratch = None;
+        // Application readers can inspect the supplied slice. Keep their
+        // scratch local to this turn and initialize it only for streaming.
+        let new_scratch = || [0; READ_CHUNK];
+        let mut response_scratch = None;
 
         loop {
             if !self.output.is_empty() {
@@ -513,9 +520,8 @@ impl State {
                             return true;
                         }
                         attempts_left -= 1;
-                        match body
-                            .read_next(scratch.get_or_insert_with(new_scratch), &mut self.output)
-                        {
+                        let buf = response_scratch.get_or_insert_with(new_scratch);
+                        match body.read_next(buf, &mut self.output) {
                             Ok(block) => {
                                 if self.write_progress.resume(now) {
                                     self.last_activity = now;
@@ -818,25 +824,29 @@ impl State {
                     let available = buffer_limit.saturating_sub(self.request_storage());
                     // Fit a streamed fragment within the remaining budget. A
                     // one-byte probe still distinguishes idle/EOF from overflow.
-                    let scratch = scratch.get_or_insert_with(new_scratch);
                     let count = remaining
                         .min(io_left)
-                        .min(scratch.len())
+                        .min(READ_CHUNK)
                         .min(available.saturating_sub(self.input.len()).max(1));
                     attempts_left -= 1;
-                    match stream.read(&mut scratch[..count]) {
-                        Ok(0) => self.eof = true,
-                        Ok(count) => {
+                    let read = SOCKET_READ.with_borrow_mut(|buf| -> io::Result<_> {
+                        let n = stream.read(&mut buf[..count])?;
+                        let appended = n == 0
+                            || self.append(
+                                &buf[..n],
+                                available.min(input_limit),
+                                self.parser.expected_length().unwrap_or(growth_cap),
+                            );
+                        Ok((n, appended))
+                    });
+                    match read {
+                        Ok((0, _)) => self.eof = true,
+                        Ok((count, appended)) => {
                             io_left -= count;
                             self.last_activity = now;
                             self.last_read = now;
                             self.request_started.get_or_insert(now);
-                            if !self.append(
-                                &scratch[..count],
-                                available.min(input_limit),
-                                self.parser.expected_length().unwrap_or(growth_cap),
-                            ) && !self.queue_error(503, config, next_id, logs)
-                            {
+                            if !appended && !self.queue_error(503, config, next_id, logs) {
                                 return false;
                             }
                         }
@@ -2077,6 +2087,45 @@ mod tests {
         }
         assert_eq!(handler.count(), 1);
         assert!(scheduler.is_empty() && timers.is_empty());
+    }
+
+    #[test]
+    fn ready_batch_serves_a_returning_keep_alive_before_a_just_served_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut scheduler = Scheduler::new(TimerService::new());
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        // Independent reactors let us deliver notifications in a known order.
+        let mut add = || {
+            let connector = Connector::new();
+            let (stream, peer) = core_pair(&listener);
+            connector.register_connection(&stream).unwrap();
+            scheduler
+                .insert(Connection::new(stream, Instant::now()), &config)
+                .unwrap();
+            (connector, peer)
+        };
+        let mut hot = add();
+        let mut returning = add();
+        let notify = |(connector, peer): &mut (Connector, TcpStream), path: &str| {
+            peer.write_all(&request(path)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while connector.dispatch_network_events().unwrap() == 0 {
+                assert!(Instant::now() < deadline);
+            }
+        };
+        for peer in [&mut returning, &mut hot] {
+            notify(peer, "/warm");
+            assert_eq!(scheduler.tick(&config, &handler, false).unwrap().len(), 1);
+        }
+        notify(&mut hot, "/hot");
+        notify(&mut returning, "/returning");
+        let logs = scheduler.tick(&config, &handler, false).unwrap();
+        assert_eq!(
+            logs.iter().map(AccessLog::path).collect::<Vec<_>>(),
+            [Some("/returning"), Some("/hot")]
+        );
+        assert!(!scheduler.has_pending_work());
     }
 
     #[test]

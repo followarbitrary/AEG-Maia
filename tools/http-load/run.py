@@ -145,18 +145,17 @@ def counters(pids, client, shaping=True):
     return result
 
 
-def cpu_plan(workers, allowed, origin_cpus=2):
-    # Keep the load generator on two CPUs even when the origin shares one
-    # CPU between its Go threads. Respect noncontiguous container cpusets.
+def cpu_plan(workers, allowed, origin_cpus=2, client_cpus=2):
+    # Allocate disjoint masks even with noncontiguous container cpusets.
     cpus = sorted(allowed)
-    required = workers + 2 + origin_cpus
+    required = workers + client_cpus + origin_cpus
     if len(cpus) < required:
         raise ValueError(f"--isolate-cpus requires at least {required} allowed CPUs")
     if not origin_cpus:
         return {"workers": cpus[:workers], "client": cpus[workers:required], "origin": []}
     return {
         "workers": cpus[:workers],
-        "client": cpus[-origin_cpus - 2:-origin_cpus],
+        "client": cpus[-origin_cpus - client_cpus:-origin_cpus],
         "origin": cpus[-origin_cpus:],
     }
 
@@ -252,11 +251,14 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
 
 
 def run(args):
-    # Preserve the original worker/client/origin layout for existing matrices.
+    # Only the pure inline matrix runs without a separate origin process.
     inline_only = set(args.modes) == {"inline"}
     plan = None
     if args.isolate_cpus:
-        plan = cpu_plan(args.workers, os.sched_getaffinity(0), 0 if inline_only else args.origin_cpus or 2)
+        plan = cpu_plan(
+            args.workers, os.sched_getaffinity(0),
+            0 if inline_only else args.origin_cpus or 2, args.client_cpus,
+        )
     origin = None
     try:
         if not inline_only:
@@ -378,7 +380,11 @@ def parse_args(argv=None):
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument(
         "--isolate-cpus", action="store_true",
-        help="after warm-up, give each worker one CPU, the client two, and the origin two by default",
+        help="after warm-up, isolate each worker, the Go client and the origin on disjoint CPUs",
+    )
+    parser.add_argument(
+        "--client-cpus", choices=(1, 2), type=int,
+        help="Go client CPU count with --isolate-cpus (default 1 for a single Go P, otherwise 2)",
     )
     parser.add_argument(
         "--origin-cpus", choices=(1, 2), type=int,
@@ -402,6 +408,10 @@ def parse_args(argv=None):
         parser.error("--client-procs requires the Go client")
     if min(args.client_procs, args.origin_procs) < 1:
         parser.error("client and origin GOMAXPROCS must be positive")
+    if args.client_cpus is not None and not args.isolate_cpus:
+        parser.error("--client-cpus requires --isolate-cpus")
+    if args.isolate_cpus and args.client_cpus is None:
+        args.client_cpus = min(2, args.client_procs)
     if args.origin_cpus is not None and not args.isolate_cpus:
         parser.error("--origin-cpus requires --isolate-cpus")
     if args.isolate_cpus and args.curl_requests:

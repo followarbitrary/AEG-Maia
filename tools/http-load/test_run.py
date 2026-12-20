@@ -56,6 +56,9 @@ class LoadConfigTests(unittest.TestCase):
         for flags in [
             ["--workers", "0"],
             ["--client-procs", "0"],
+            ["--client-cpus", "1"],
+            ["--isolate-cpus", "--client-cpus", "0"],
+            ["--isolate-cpus", "--client-cpus", "3"],
             ["--origin-procs", "-1"],
             ["--client-procs", "1", "--curl-requests", "3", "--modes", "on"],
             ["--modes", "h2", "--streams", "65"],
@@ -165,6 +168,28 @@ class LoopbackTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "at least 5"):
             run.cpu_plan(2, range(4), args.origin_cpus)
+
+    def test_single_p_affinity_and_explicit_two_cpu_control(self):
+        flags = ["--isolate-cpus", "--client-procs", "1"]
+        args = run.parse_args(flags)
+        self.assertEqual(args.client_cpus, 1)
+        self.assertEqual(
+            run.cpu_plan(1, {4, 8}, 0, args.client_cpus),
+            {"workers": [4], "client": [8], "origin": []},
+        )
+        self.assertEqual(
+            run.cpu_plan(1, {3, 7, 9}, 1, args.client_cpus),
+            {"workers": [3], "client": [7], "origin": [9]},
+        )
+        with self.assertRaisesRegex(ValueError, "at least 3"):
+            run.cpu_plan(1, {3, 9}, 1, args.client_cpus)
+        control = run.parse_args(flags + ["--client-cpus", "2"])
+        self.assertEqual((control.client_procs, control.client_cpus), (1, 2))
+        self.assertEqual(
+            run.cpu_plan(1, {4, 8, 12}, 0, control.client_cpus),
+            {"workers": [4], "client": [8, 12], "origin": []},
+        )
+        self.assertEqual(run.parse_args(["--isolate-cpus", "--client-procs", "4"]).client_cpus, 2)
 
     @patch("run.os.sched_getaffinity", create=True)
     @patch("run.os.sched_setaffinity", create=True)

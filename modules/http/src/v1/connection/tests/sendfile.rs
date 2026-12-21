@@ -2,7 +2,7 @@ use super::*;
 use crate::StaticFileHandler;
 use std::{fs, path::PathBuf};
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -10,7 +10,7 @@ impl Drop for Fixture {
     }
 }
 
-fn setup(size: usize) -> (Fixture, Vec<u8>, StaticFileHandler, State) {
+pub(super) fn setup(size: usize) -> (Fixture, Vec<u8>, StaticFileHandler, State) {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
         "maia-sendfile-{}-{}",
@@ -32,7 +32,7 @@ fn setup(size: usize) -> (Fixture, Vec<u8>, StaticFileHandler, State) {
     (Fixture(dir), data, handler, state)
 }
 
-fn after_head(input: &[u8], length: usize) -> &[u8] {
+pub(super) fn after_head(input: &[u8], length: usize) -> &[u8] {
     let end = input.windows(4).position(|s| s == b"\r\n\r\n").unwrap() + 4;
     let header = std::str::from_utf8(&input[..end]).unwrap();
     assert!(header.starts_with("HTTP/1.1 200 "));
@@ -40,6 +40,7 @@ fn after_head(input: &[u8], length: usize) -> &[u8] {
     &input[end..]
 }
 
+#[cfg(not(windows))]
 #[test]
 fn native_file_after_head_preserves_pipeline_and_validated_descriptor() {
     let (fixture, data, handler, mut state) = setup(1024 * 1024 + 17);
@@ -94,6 +95,7 @@ fn native_file_after_head_preserves_pipeline_and_validated_descriptor() {
     assert_eq!(after_head(&body[data.len()..], 4), b"done");
 }
 
+#[cfg(not(windows))]
 #[test]
 fn unsupported_socket_resumes_with_charged_file_blocks_after_short_header_write() {
     let (_dir, data, handler, mut state) = setup(65536);

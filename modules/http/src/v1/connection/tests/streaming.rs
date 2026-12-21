@@ -1053,12 +1053,12 @@ fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
     let other = admission
         .acquire("192.0.2.2:90".parse().unwrap(), &cfg)
         .unwrap();
-    let growth = Arc::new(AtomicUsize::new(2048));
+    let growth = Arc::new(AtomicUsize::new(0));
     state.output = vec![0; 3072];
     state.written = state.output.len();
     state.response_body = Some(OutgoingBody {
         first: true,
-        reader: Box::new(io::empty()),
+        reader: Box::new(io::repeat(b'x')),
         chunked: true,
         remaining: None,
         source: Some(AsyncSource {
@@ -1067,6 +1067,14 @@ fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
             timeout: None,
         }),
     });
+    // Zero is a valid initial value for a custom reader. A successful
+    // read before the first growth request must not suppress later checks.
+    let body = state.response_body.as_mut().unwrap();
+    body.read_next(&mut state.output, &mut state.written)
+        .unwrap();
+    assert_eq!(body.source.as_ref().unwrap().buffered_bytes, 1024);
+    state.written = state.output.len();
+    growth.store(2048, Ordering::Relaxed);
     assert!(state.reserve_reader_growth(cfg.max_buffer_bytes));
     assert_eq!(state.output.capacity(), 2048);
     assert_eq!(other.buffer_limit(), 0);
@@ -1422,6 +1430,200 @@ fn complete_four_kib_body_streams_if_only_the_separate_buffers_fit() {
     let wire = text(&client);
     let (_, body) = wire.split_once("\r\n\r\n").unwrap();
     assert_eq!(body, "a".repeat(4096));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn large_fixed_upload_respects_receive_credit_turn_limit_and_pipeline() {
+    #[derive(Clone)]
+    struct Upload {
+        batches: Arc<std::sync::Mutex<Vec<usize>>>,
+        allow_large: bool,
+        paused: bool,
+    }
+    impl Handler for Upload {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
+            Ok(BodyMode::Exchange(Box::new(self.clone())))
+        }
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            assert_eq!(ctx.path(), "/next");
+            Response {
+                status: 200,
+                headers: vec![],
+                body: b"done".as_slice().into(),
+            }
+        }
+    }
+    impl Exchange for Upload {
+        fn large_http1_uploads(&self) -> bool {
+            self.allow_large
+        }
+        fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+            assert!(bytes.iter().all(|b| *b == b'x'));
+            self.batches.lock().unwrap().push(bytes.len());
+            Ok(())
+        }
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            _: &Waker,
+            complete: bool,
+        ) -> Result<ExchangePoll, u16> {
+            if complete {
+                return Ok(ExchangePoll::Ready {
+                    response: StreamResponse::new(200, vec![], Some(0), io::empty()),
+                    buffered_bytes: 0,
+                });
+            }
+            if !self.paused && !self.batches.lock().unwrap().is_empty() {
+                self.paused = true;
+                return Ok(ExchangePoll::Wait(None));
+            }
+            Ok(ExchangePoll::Receive)
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+    }
+    for (large, budget) in [(true, 131072), (false, 131072), (true, 12288)] {
+        let app = Upload {
+            batches: Arc::default(),
+            allow_large: large,
+            paused: false,
+        };
+        let cfg = HttpConfig {
+            max_buffer_bytes: budget,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.exchanges = Some(Arc::new(ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &cfg,
+        )));
+        state.waker = Some(Waker::noop().clone());
+        let admission = Admission::new(budget);
+        state.lease = admission.acquire("127.0.0.1:1234".parse().unwrap(), &cfg);
+        let mut client =
+            ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n");
+        client.input.extend(std::iter::repeat_n(b'x', 65536));
+        client.input.extend(request("/next"));
+        let mut logs = Vec::new();
+        for turn in 0..8 {
+            let start = client.read_bytes;
+            let result = tick(&mut state, &mut client, &cfg, &app, false, now);
+            assert!(result.alive && client.read_bytes - start <= IO_BUDGET);
+            if turn == 0 {
+                assert!(state.waiting);
+                assert_eq!(client.read_bytes, READ_CHUNK);
+            }
+            assert!(state.retained_bytes() <= budget);
+            logs.extend(result.logs);
+            if logs.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(logs.len(), 2);
+        assert!(logs.iter().all(|log| log.status == 200));
+        assert!(text(&client).ends_with("done"));
+        let batches = app.batches.lock().unwrap();
+        assert_eq!(batches.iter().sum::<usize>(), 65536);
+        let max = *batches.iter().max().unwrap();
+        if !large {
+            assert!(max <= READ_CHUNK);
+        } else if budget < SOCKET_CHUNK {
+            assert!(max < budget);
+        } else {
+            assert_eq!(max, SOCKET_CHUNK);
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn fixed_exchange_consumes_one_batch_without_retaining_another_copy() {
+    struct App(Arc<AtomicUsize>);
+    impl Handler for App {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
+            Ok(BodyMode::Exchange(Box::new(Self(self.0.clone()))))
+        }
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            assert_eq!(ctx.path(), "/next");
+            Response {
+                status: 200,
+                headers: vec![],
+                body: b"next".as_slice().into(),
+            }
+        }
+    }
+    impl Exchange for App {
+        fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+            if bytes.first() == Some(&b'!') {
+                return Err(413);
+            }
+            assert!(bytes.iter().all(|b| *b == b'x'));
+            self.0.fetch_add(bytes.len(), Ordering::Relaxed);
+            Ok(())
+        }
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            _: &Waker,
+            complete: bool,
+        ) -> Result<ExchangePoll, u16> {
+            if !complete {
+                return Ok(ExchangePoll::Receive);
+            }
+            assert_eq!(self.0.load(Ordering::Relaxed), 6146);
+            Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, vec![], Some(0), io::empty()),
+                buffered_bytes: 0,
+            })
+        }
+        fn buffered_bytes(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    for (together, reject) in [(true, false), (false, false), (false, true)] {
+        let cfg = HttpConfig {
+            max_buffer_bytes: 16384,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.exchanges = Some(Arc::new(ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &cfg,
+        )));
+        state.waker = Some(Waker::noop().clone());
+        let admission = Admission::new(cfg.max_buffer_bytes);
+        state.lease = admission.acquire("127.0.0.1:1234".parse().unwrap(), &cfg);
+        let handler = App(Arc::default());
+        let mut client =
+            ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 6146\r\n\r\n");
+        if !together {
+            assert!(tick(&mut state, &mut client, &cfg, &handler, false, now).alive);
+        }
+        client.input.extend([b'x'; 6144]);
+        assert!(tick(&mut state, &mut client, &cfg, &handler, false, now).alive);
+        assert_eq!(state.parser.body_bytes(state.input.len()), 6144);
+        assert!(state.input.capacity() < 1024);
+        assert!(admission.buffer_hint().free_bytes() > 8192);
+        client.input.extend(if reject { b"!!" } else { b"xx" });
+        client.input.extend(request("/next"));
+        let done = tick(&mut state, &mut client, &cfg, &handler, false, now);
+        if reject {
+            assert!(!done.alive);
+            assert_eq!(done.logs.len(), 1);
+            assert_eq!(done.logs[0].status, 413);
+        } else {
+            assert_eq!(done.logs.len(), 2);
+            assert!(text(&client).ends_with("next"));
+        }
+    }
 }
 
 #[test]

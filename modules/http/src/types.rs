@@ -268,6 +268,14 @@ pub trait Exchange: Send {
     /// Receive a nonempty, decoded upload fragment.
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16>;
 
+    // Only opt in when a drained exchange can consume larger decoded
+    // batches. Existing handlers retain the normal 8 KiB receive limit.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    fn large_http1_uploads(&self) -> bool {
+        false
+    }
+
     /// Progress once. `complete` becomes true after the last validated byte
     /// (including any trailers). After an early reply HTTP/1 closes the
     /// connection. HTTP/2 and HTTP/3 cancel the remaining upload on this stream.
@@ -310,10 +318,24 @@ pub trait Exchange: Send {
         self.poll(worker, waker, complete)
     }
 
+    // The Windows TLS driver can own a proxy prefix, but must keep file
+    // transfers on the reader path and feed every byte through the TLS stream.
+    #[cfg(windows)]
+    #[doc(hidden)]
+    fn poll_tls_http1(
+        &mut self,
+        worker: &crate::ExchangeContext,
+        waker: &std::task::Waker,
+        hint: &mut Option<Http1BodyHint>,
+        _body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll_http1(worker, waker, true, hint)
+    }
+
     // On Ready, the plaintext driver can take a pinned file or a fixed
     // response prefix. The reader supplies the remainder. Wrappers
     // implementing only poll_http1 retain their complete reader.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[doc(hidden)]
     fn poll_plain_http1(
         &mut self,
@@ -339,6 +361,14 @@ pub enum Http1BodyHint {
     /// and return Interrupted. The next read grants the requested capacity.
     /// If the reservation fails the transport drops the reader instead.
     Grow(Arc<AtomicUsize>),
+}
+
+#[cfg(windows)]
+impl Http1BodyHint {
+    // A Vec<u8> cannot have this capacity. Reserve this internal signal for
+    // the proxy reader on a successful read. A custom reader may initialize
+    // Grow to zero, return some data, and request capacity on a later read.
+    pub(crate) const PREFIX_RELEASED: usize = usize::MAX;
 }
 
 pub enum ExchangePoll {

@@ -509,6 +509,11 @@ fn gateway_error(error: io::Error) -> u16 {
 }
 
 impl Exchange for Relay {
+    #[cfg(target_os = "linux")]
+    fn large_http1_uploads(&self) -> bool {
+        self.origin.tls.is_none() && self.output.is_empty()
+    }
+
     fn uses_proxy_timeouts(&self) -> bool {
         true
     }
@@ -523,6 +528,12 @@ impl Exchange for Relay {
         }
         if let Some(n) = &mut self.remaining {
             *n = n.checked_sub(bytes.len()).ok_or(400u16)?;
+            // A short first read must not cause a later, larger batch to
+            // double the retained capacity beyond the admitted fragment.
+            #[cfg(target_os = "linux")]
+            if !self.defer_end && bytes.len() > 8192 && self.output.is_empty() {
+                self.output.reserve_exact(bytes.len());
+            }
             self.output.extend_from_slice(bytes);
         } else {
             write!(self.output, "{:x}\r\n", bytes.len()).expect("write to Vec");
@@ -556,7 +567,18 @@ impl Exchange for Relay {
         )
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(windows)]
+    fn poll_tls_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        hint: &mut Option<crate::Http1BodyHint>,
+        body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll_plain_http1(worker, waker, hint, &mut None, body)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn poll_plain_http1(
         &mut self,
         worker: &ExchangeContext,
@@ -758,6 +780,10 @@ impl Relay {
                     if body.is_some() {
                         *out.hint = None;
                     }
+                }
+                #[cfg(windows)]
+                if out.hint.is_none() {
+                    *out.hint = self.decoder.track_prefix();
                 }
             }
             self.body_timeout = (head.status < 500
@@ -982,7 +1008,7 @@ mod tests {
         assert!(!next.dial.reused);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn large_prefetch_handoff_and_legacy_reader_both_return_clean_sockets() {
         for (plain, excess, tail, cancel) in [

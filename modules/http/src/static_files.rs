@@ -255,7 +255,7 @@ impl Exchange for Open {
         self.open(worker, waker, None)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     fn poll_plain_http1(
         &mut self,
         worker: &ExchangeContext,
@@ -272,7 +272,9 @@ impl Exchange for Open {
 mod sendfile;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sendfile::Transfer;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub struct Transfer(FileReader);
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 type Transfer = ();
 
 impl Open {
@@ -334,6 +336,16 @@ impl Open {
             offset: 0,
             waker: waker.clone(),
         };
+        #[cfg(windows)]
+        if let Some(transfer) = _transfer {
+            // The HTTP/1 driver writes straight from this charged pool block.
+            // Keep the normal reader for TLS and the multiplexed transports.
+            *transfer = Some(Box::new(Transfer(reader)));
+            return Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, headers, Some(length), io::empty()),
+                buffered_bytes: block_size,
+            });
+        }
         Ok(ExchangePoll::Ready {
             response: StreamResponse::new(200, headers, Some(length), reader),
             buffered_bytes: block_size,
@@ -356,13 +368,14 @@ struct FileReader {
     waker: Waker,
 }
 
-impl Read for FileReader {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.remaining == 0 || out.is_empty() {
-            return Ok(0);
-        }
+impl FileReader {
+    // A short socket write and a small flow-control window both keep the
+    // unread suffix pinned. Only submit another read once the block drains.
+    fn poll_block(&mut self) -> io::Result<Option<&[u8]>> {
         if let Some(task) = &self.pending {
-            let (slot, block) = task.take(&self.waker).ok_or(io::ErrorKind::WouldBlock)?;
+            let Some((slot, block)) = task.take(&self.waker) else {
+                return Ok(None);
+            };
             self.pending = None;
             self.ready = Some((slot, block?));
             self.offset = 0;
@@ -384,15 +397,55 @@ impl Read for FileReader {
                     .map_err(io::Error::other)?;
                 Ok(block)
             })?);
-            return Err(io::ErrorKind::WouldBlock.into());
+            return Ok(None);
         }
-        // A downstream flow-control window may be smaller than this block.
-        let bytes = &block.bytes[self.offset..];
-        let count = bytes.len().min(out.len());
-        out[..count].copy_from_slice(&bytes[..count]);
+        let (_, block) = self.ready.as_ref().unwrap();
+        Ok(Some(&block.bytes[self.offset..]))
+    }
+
+    fn advance(&mut self, count: usize) {
         self.offset += count;
         self.remaining -= count as u64;
+    }
+}
+
+impl Read for FileReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 || out.is_empty() {
+            return Ok(0);
+        }
+        let bytes = self.poll_block()?.ok_or(io::ErrorKind::WouldBlock)?;
+        let count = bytes.len().min(out.len());
+        out[..count].copy_from_slice(&bytes[..count]);
+        self.advance(count);
         Ok(count)
+    }
+}
+
+#[cfg(windows)]
+impl Transfer {
+    pub(crate) fn remaining(&self) -> u64 {
+        self.0.remaining
+    }
+
+    // None parks on a file-pool wake. WouldBlock arms socket writability.
+    // The worker never gives the socket to a pool thread, even on cancellation.
+    pub(crate) fn poll(
+        &mut self,
+        stream: &mut impl io::Write,
+        budget: usize,
+    ) -> io::Result<Option<usize>> {
+        debug_assert!(budget > 0 && self.remaining() > 0);
+        let Some(bytes) = self.0.poll_block()? else {
+            return Ok(None);
+        };
+        let limit = bytes.len().min(budget);
+        let n = stream.write(&bytes[..limit])?;
+        if n == 0 || n > limit {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.0.advance(n);
+        Ok(Some(n))
     }
 }
 
@@ -649,6 +702,73 @@ mod tests {
                 .unwrap();
             drop(task);
             assert!(weak.upgrade().is_none());
+        });
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_socket_borrows_one_pool_allocation_across_refills_and_cancellation() {
+        struct Probe(usize);
+        impl io::Write for Probe {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 = bytes.as_ptr() as usize;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = Fixture::new();
+        fs::write(dir.root().join("large"), vec![1; 3 * super::LARGE_BLOCK]).unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let worker = Worker::with_budget(512 * 1024);
+        let Reply::Pending(mut open) = handler.respond(&request("GET", "/large")) else {
+            panic!("expected a file lookup");
+        };
+        let mut transfer = None;
+        let mut poll = || {
+            open.poll_plain_http1(
+                &worker.ctx,
+                &worker.signal,
+                &mut None,
+                &mut transfer,
+                &mut None,
+            )
+            .unwrap()
+        };
+        assert!(matches!(poll(), ExchangePoll::Wait(None)));
+        worker.wait();
+        assert!(matches!(
+            poll(),
+            ExchangePoll::Ready {
+                buffered_bytes: super::LARGE_BLOCK,
+                ..
+            }
+        ));
+        let mut transfer = transfer.unwrap();
+        let mut writer = Probe(0);
+        let mut allocation = None;
+        for _ in 0..2 {
+            assert_eq!(transfer.poll(&mut writer, 17).unwrap(), None);
+            worker.wait();
+            assert_eq!(transfer.poll(&mut writer, 17).unwrap(), Some(17));
+            let (_, block) = transfer.0.ready.as_ref().unwrap();
+            assert_eq!(writer.0, block.bytes.as_ptr() as usize);
+            let start = *allocation.get_or_insert(writer.0);
+            assert_eq!(writer.0, start);
+            assert_eq!(
+                transfer.poll(&mut writer, usize::MAX).unwrap(),
+                Some(super::LARGE_BLOCK - 17)
+            );
+            assert_eq!(writer.0, start + 17);
+        }
+        worker.while_stalled(|| {
+            assert_eq!(transfer.poll(&mut writer, 17).unwrap(), None);
+            let credits = &worker.ctx.files.large_blocks;
+            assert_eq!(credits.load(Ordering::Relaxed), 0);
+            drop(transfer);
+            assert_eq!(credits.load(Ordering::Relaxed), 1);
         });
     }
 

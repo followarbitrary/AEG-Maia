@@ -128,13 +128,14 @@ type Completion = (
     Result<TlsHandshakeInfo, TlsFailure>,
 );
 #[derive(Default)]
-struct Notifications {
+pub(crate) struct Notifications {
     handshakes: Vec<Completion>,
     ready: Vec<(Arc<AtomicBool>, Arc<Waker>)>,
 }
 impl Notifications {
     // Both kinds of user code may reenter the connector. Never invoke them with
     // the connection or reactor locked.
+    #[cfg(not(windows))]
     fn deliver(self) {
         for (cancelled, callback, outcome) in self.handshakes {
             if !cancelled.load(Ordering::Acquire) {
@@ -145,6 +146,28 @@ impl Notifications {
             if !cancelled.load(Ordering::Acquire) {
                 waker.wake_by_ref();
             }
+        }
+    }
+
+    #[cfg(windows)]
+    fn deliver(&mut self) {
+        for (cancelled, callback, outcome) in self.handshakes.drain(..) {
+            if !cancelled.load(Ordering::Acquire) {
+                callback(outcome);
+            }
+        }
+        for (cancelled, waker) in self.ready.drain(..) {
+            if !cancelled.load(Ordering::Acquire) {
+                waker.wake_by_ref();
+            }
+        }
+        // A burst of expired TLS handshakes can exceed the normal dispatch
+        // batch. Do not let its peak allocation persist in a Windows worker.
+        if self.handshakes.capacity() > reactor::DISPATCH_BUDGET {
+            self.handshakes = Vec::new();
+        }
+        if self.ready.capacity() > reactor::DISPATCH_BUDGET {
+            self.ready = Vec::new();
         }
     }
 }

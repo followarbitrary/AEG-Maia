@@ -1,0 +1,17 @@
+stage,scenario,round,version,connections,initial_ws_mib,initial_private_mib,initial_handles,active_ws_mib,active_private_mib,active_handles,idle_ws_mib,idle_private_mib,idle_handles
+isolated,burst,1,before,1024,16.566,2.945,197,20.285,6.68,1222,19.719,6.156,198
+isolated,burst,1,after,1024,16.566,2.953,197,20.32,6.707,1222,17.781,3.832,198
+isolated,burst_tls,1,after,512,17.762,2.996,198,25.59,10.359,710,19.66,4.398,198
+isolated,burst_tls,1,before,512,17.824,3.066,198,26.441,11.211,710,20.488,5.125,198
+isolated,burst,2,after,1024,16.594,2.992,197,20.395,6.73,1222,17.805,3.824,198
+isolated,burst,2,before,1024,16.551,2.977,197,20.223,6.461,1222,19.598,5.91,198
+isolated,burst_tls,2,before,512,17.789,3.0,198,26.387,11.082,710,20.422,5.07,198
+isolated,burst_tls,2,after,512,17.777,3.012,198,25.5,10.262,710,19.527,4.262,198
+initial,burst,1,before,1024,16.539,2.969,197,20.316,6.715,1222,19.684,5.785,198
+initial,burst,1,after,1024,16.621,2.996,197,20.496,6.867,1222,17.941,4.086,198
+initial,burst_tls,1,after,512,17.805,2.953,198,25.582,10.262,710,19.668,4.363,198
+initial,burst_tls,1,before,512,17.777,3.008,198,26.5,11.191,710,20.344,5.336,198
+initial,burst,2,after,1024,16.594,2.957,197,20.457,6.691,1222,17.945,4.105,198
+initial,burst,2,before,1024,16.566,2.977,197,20.262,6.48,1222,19.695,5.875,198
+initial,burst_tls,2,before,512,17.773,3.008,198,26.496,11.184,710,20.285,4.984,198
+initial,burst_tls,2,after,512,17.789,2.992,198,25.574,10.312,710,19.77,4.961,198

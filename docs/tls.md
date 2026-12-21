@@ -192,6 +192,10 @@ private_key = "certs/api-key.pem"
 
 核心 `TlsHandshakeInfo` 包含验证后的 SNI、协商 ALPN、TLS 版本、cipher suite、是否恢复，以及原始 ClientHello。`TlsHandshakeInfo.client_hello` 和 `Connection::client_hello()` 的类型为 `Option<Arc<ClientHello>>`。采集器、握手结果、回调和 HTTP 快照共享同一份原始字节和扩展。可以用 `.as_deref()` 借用解析结果，握手失败后仍可读取已经完整采集的首条 ClientHello。TCP 采集内存独立于 HTTP 的 `max_buffer_bytes`。QUIC 重组的握手数据和保留的首条 ClientHello 计入该预算。
 
+所有平台都可通过 `hello.iter_extensions()` 按原始顺序遍历 `(u16, &[u8])`，包括重复项和未知项。`hello.extension(id)` 直接借用指定扩展的首个值。Windows 上这两种查询默认从原始握手报文借用扩展数据。直接访问 `hello.extensions` 时会首次生成并缓存兼容的 `Vec<Extension>`，后续查询可见该列表的内容，QUIC 会把这部分容量计入该连接的预算。
+
+**Windows Rust API 迁移**　Windows 上的 `ClientHello` 现在有私有字段。原来通过结构体字面量构造的调用方请改用 `ClientHello::from_handshake(raw)`，其中 `raw` 包含握手头和正文，不包含 TLS 记录头。原来通过解构或移动字段取得扩展列表的调用方，可改用迭代器。拥有可变 `ClientHello` 时，可用 `std::mem::take(&mut hello.extensions)` 取走列表，原列表随之清空。通过共享引用读取且确需独立副本时，可用 `hello.extensions.clone()`。直接修改原始字节会影响尚未生成列表时的扩展查询，建议将握手快照视为只读。`Extension` 和 `Extension.data` 的类型保持不变。Linux 仍保留原有的全部公共字段和直接构造方式。
+
 HTTP 在握手完成后保存 `Arc<TlsHandshakeInfo>`。处理器在请求头校验完成后通过 `HttpContext` 的 `ctx.request.tls` 或 `ctx.tls` 读取握手信息，访问日志通过 `AccessLog.tls` 携带同一份信息。同一连接的握手快照由所有 HTTP/1 请求或 HTTP/2、HTTP/3 并发流共享，明文请求为 `None`。
 
 HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`。无 TLS/业务上下文时显示 `-`；TLS 版本显示如 `TLSv1.3`，cipher 显示 `0x1301`，恢复状态显示 `true` / `false`。HTTP URL scheme 在构造访问上下文时即使用 HTTPS，不仅在最终日志字符串上替换。

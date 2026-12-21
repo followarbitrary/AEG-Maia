@@ -175,14 +175,26 @@ impl PeerSocket {
         })
     }
 
-    pub(crate) fn recv(&self) -> io::Result<Option<(String, PeerMessage)>> {
+    // The worker is the only reader. Keep one initialized frame for its
+    // entire loop, outside the inbox lock and any sender's shared state.
+    pub(crate) fn receiver(
+        &self,
+    ) -> impl FnMut() -> io::Result<Option<(String, PeerMessage)>> + '_ {
         let mut bytes = [0u8; MAX_FRAME_BYTES];
+        move || self.recv_into(&mut bytes)
+    }
+
+    fn recv_into(
+        &self,
+        bytes: &mut [u8; MAX_FRAME_BYTES],
+    ) -> io::Result<Option<(String, PeerMessage)>> {
         let mut inbox = self.inbox.lock().unwrap_or_else(|p| p.into_inner());
         for _ in 0..CAPACITY {
             let index = inbox.next;
             inbox.next = (index + 1) % CAPACITY;
-            if let Some((pid, size)) = inbox.slots[index].receive(&mut bytes)? {
+            if let Some((pid, size)) = inbox.slots[index].receive(bytes)? {
                 drop(inbox);
+                // Never expose the tail left by an earlier, longer message.
                 return incoming(
                     &self.own,
                     self.peers.as_ref(),
@@ -316,7 +328,8 @@ mod tests {
     #[test]
     fn nonblocking_mailbox_is_bounded_atomic_and_reusable() {
         let (a, b, _, _) = pair();
-        assert!(b.recv().unwrap().is_none());
+        let mut receive = b.receiver();
+        assert!(receive().unwrap().is_none());
         for _ in 0..3 {
             for id in 0..CAPACITY {
                 a.try_send(&b.own, "echo", &vec![id as u8; MAX_PEER_PAYLOAD])
@@ -328,24 +341,43 @@ mod tests {
             );
             let mut seen = BTreeSet::new();
             for _ in 0..CAPACITY {
-                let (module, msg) = b.recv().unwrap().unwrap();
+                let (module, msg) = receive().unwrap().unwrap();
                 assert_eq!(module, "echo");
                 assert_eq!(msg.sender, a.own);
                 assert_eq!(msg.payload, vec![msg.payload[0]; MAX_PEER_PAYLOAD]);
                 seen.insert(msg.payload[0] as usize);
             }
             assert_eq!(seen, (0..CAPACITY).collect());
-            assert!(b.recv().unwrap().is_none());
+            assert!(receive().unwrap().is_none());
         }
         b.try_send(&a.own, "echo", b"reply").unwrap();
-        assert_eq!(a.recv().unwrap().unwrap().1.payload, b"reply");
+        let mut receive_reply = a.receiver();
+        assert_eq!(receive_reply().unwrap().unwrap().1.payload, b"reply");
+    }
+
+    #[test]
+    fn reused_frame_parses_only_the_latest_read() {
+        let (a, b, _, _) = pair();
+        let mut receive = b.receiver();
+        let large = vec![0x5a; MAX_PEER_PAYLOAD];
+        a.try_send(&b.own, "echo", &large).unwrap();
+        let (_, first) = receive().unwrap().unwrap();
+        assert!(receive().unwrap().is_none());
+        // The tail of the old frame must never satisfy a truncated message.
+        let bytes = codec::encode(&a.own, &b.own, "echo", &large).unwrap();
+        a.send_frame(&b.own, &bytes[..HEADER_BYTES]).unwrap();
+        assert_eq!(receive().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        a.try_send(&b.own, "echo", b"short").unwrap();
+        assert_eq!(receive().unwrap().unwrap().1.payload, b"short");
+        assert_eq!(first.payload, large);
     }
 
     #[test]
     fn disconnected_or_stalled_clients_cannot_permanently_exhaust_the_inbox() {
         let (a, b, _, _) = pair();
+        let mut receive = b.receiver();
         let clients: Vec<_> = (0..CAPACITY).map(|_| a.connect(&b.own).unwrap()).collect();
-        assert!(b.recv().unwrap().is_none());
+        assert!(receive().unwrap().is_none());
         assert_eq!(
             a.connect(&b.own).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -354,17 +386,17 @@ mod tests {
         for slot in &mut b.inbox.lock().unwrap().slots {
             *slot.waiting_since.as_mut().unwrap() -= CLIENT_TIMEOUT;
         }
-        assert!(b.recv().unwrap().is_none());
+        assert!(receive().unwrap().is_none());
         for _ in 0..CAPACITY {
             drop(a.connect(&b.own).unwrap());
         }
-        assert!(b.recv().unwrap().is_none());
+        assert!(receive().unwrap().is_none());
         drop(clients);
         for _ in 0..CAPACITY {
             a.try_send(&b.own, "echo", b"ok").unwrap();
         }
         for _ in 0..CAPACITY {
-            assert_eq!(b.recv().unwrap().unwrap().1.payload, b"ok");
+            assert_eq!(receive().unwrap().unwrap().1.payload, b"ok");
         }
     }
 
@@ -373,6 +405,7 @@ mod tests {
         const WRITERS: usize = CAPACITY * 2;
         const COUNT: usize = 32;
         let (a, b, _, _) = pair();
+        let mut receive = b.receiver();
         let start = std::sync::Barrier::new(WRITERS + 1);
         let deadline = Instant::now() + Duration::from_secs(10);
         std::thread::scope(|scope| {
@@ -400,7 +433,7 @@ mod tests {
             let mut seen = BTreeSet::new();
             while seen.len() < WRITERS * COUNT {
                 assert!(Instant::now() < deadline, "received {} frames", seen.len());
-                let Some((_, msg)) = b.recv().unwrap() else {
+                let Some((_, msg)) = receive().unwrap() else {
                     std::thread::yield_now();
                     continue;
                 };
@@ -410,7 +443,7 @@ mod tests {
                 assert!(seen.insert((payload[0], payload[1])), "duplicate frame");
             }
         });
-        assert!(b.recv().unwrap().is_none());
+        assert!(receive().unwrap().is_none());
     }
 
     #[test]
@@ -451,7 +484,8 @@ mod tests {
         let sender = peer(child.id());
         directory.0.lock().unwrap().push(sender.clone());
         assert!(child.wait().unwrap().success());
-        let (module, message) = socket.recv().unwrap().unwrap();
+        let mut receive = socket.receiver();
+        let (module, message) = receive().unwrap().unwrap();
         assert_eq!(module, "echo");
         assert_eq!(message.sender, sender);
         assert_eq!(message.payload, payload);
@@ -460,6 +494,7 @@ mod tests {
     #[test]
     fn pipe_ownership_and_wrapper_validate_destination_before_sending() {
         let (a, b, da, _) = pair();
+        let mut receive = b.receiver();
         assert!(PeerSocket::bind(&a.namespace, a.own.clone(), da.clone(), vec![]).is_err());
         assert_eq!(
             a.try_send(&a.own, "echo", b"").unwrap_err().kind(),
@@ -487,12 +522,13 @@ mod tests {
             a.try_send(&b.own, "echo", b"").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
-        assert!(b.recv().unwrap().is_none());
+        assert!(receive().unwrap().is_none());
     }
 
     #[test]
     fn forged_sender_stale_peer_and_bad_frames_are_consumed() {
         let (a, b, _, db) = pair();
+        let mut receive = b.receiver();
         let mut forged = a.own.clone();
         forged.pid += 1;
         *db.0.lock().unwrap() = vec![forged.clone()];
@@ -504,7 +540,7 @@ mod tests {
             vec![0; 3],
         ] {
             a.send_frame(&b.own, &bytes).unwrap();
-            assert_eq!(b.recv().unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(receive().unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
         *db.0.lock().unwrap() = vec![a.own.clone()];
         for bytes in [
@@ -512,9 +548,9 @@ mod tests {
             codec::encode(&a.own, &b.own, "unknown", &[]).unwrap(),
         ] {
             a.send_frame(&b.own, &bytes).unwrap();
-            assert_eq!(b.recv().unwrap_err().kind(), io::ErrorKind::InvalidData);
+            assert_eq!(receive().unwrap_err().kind(), io::ErrorKind::InvalidData);
         }
         a.try_send(&b.own, "echo", b"").unwrap();
-        assert_eq!(b.recv().unwrap().unwrap().1.sender, a.own);
+        assert_eq!(receive().unwrap().unwrap().1.sender, a.own);
     }
 }

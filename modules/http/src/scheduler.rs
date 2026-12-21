@@ -1,6 +1,8 @@
 //! Worker-private HTTP scheduling. Network notifications, timers and budget
 //! continuations all enqueue the same non-reused connection ID.
 use crate::{AccessLog, CONNECTIONS_PER_TICK, Handler, HttpConfig, request_id, v1, v2};
+#[cfg(windows)]
+use aeg_maia::memory::ConnectionTableReclaim;
 use aeg_maia::timer::{TimerError, TimerId, TimerService};
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read};
@@ -238,6 +240,8 @@ pub(super) struct Scheduler {
     timers: TimerService,
     ready: Ready,
     entries: HashMap<u64, Entry>,
+    #[cfg(windows)]
+    reclaim: ConnectionTableReclaim,
     next_id: u64,
     service_order: u64,
 }
@@ -248,6 +252,8 @@ impl Scheduler {
             timers,
             ready: Ready::default(),
             entries: HashMap::new(),
+            #[cfg(windows)]
+            reclaim: ConnectionTableReclaim::default(),
             next_id: 0,
             service_order: UNSEEN,
         }
@@ -315,6 +321,19 @@ impl Scheduler {
         handler: &dyn Handler,
         draining: bool,
     ) -> Result<Vec<AccessLog>, String> {
+        // Entries are large and inline. Rehash only after a sustained drop.
+        // Queue items and timers reference IDs, so moving entries is safe.
+        #[cfg(windows)]
+        if let Some(target) = self
+            .reclaim
+            .target(self.entries.len(), self.entries.capacity())
+        {
+            self.entries.shrink_to(target);
+            self.ready
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shrink_to(target);
+        }
         // Snapshot the queue length so a hot stream cannot consume a second
         // budget until the worker has checked control and network events.
         let mut batch = [(0, 0); CONNECTIONS_PER_TICK];

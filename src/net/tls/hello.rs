@@ -5,7 +5,11 @@
 //! GREASE values are deliberately preserved; no fingerprint hashes are made.
 
 use std::io;
+#[cfg(windows)]
+use std::ops::{Deref, DerefMut, Range};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::sync::OnceLock;
 
 /// Maximum input consumed before the first ClientHello completes, including
 /// TLS record headers. Bytes following that hello are never buffered or counted.
@@ -20,15 +24,88 @@ pub struct Extension {
 }
 
 /// The first ClientHello, preserving the wire order (including GREASE).
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// Use [Self::from_handshake] to construct a capture. [Self::iter_extensions]
+/// and [Self::extension] borrow payloads without extra allocation. On Windows
+/// they refer directly to the wire image until `hello.extensions` materializes
+/// the owned list via `Deref`. Other platforms keep the original public fields.
+#[derive(Clone, Debug)]
+#[cfg_attr(not(windows), derive(Eq, PartialEq))]
 pub struct ClientHello {
     /// Handshake type, uint24 length, and body; excludes TLS record headers.
     pub raw_handshake: Vec<u8>,
     pub legacy_version: u16,
     pub cipher_suites: Vec<u16>,
+    #[cfg(not(windows))]
     pub extensions: Vec<Extension>,
     pub compression_methods: Vec<u8>,
+    #[cfg(windows)]
+    encoded: Range<usize>,
+    #[cfg(windows)]
+    owned: OnceLock<OwnedExtensions>,
 }
+
+fn extension_bytes(extensions: &Vec<Extension>) -> usize {
+    extensions.capacity() * size_of::<Extension>()
+        + extensions
+            .iter()
+            .map(|ext| ext.data.capacity())
+            .sum::<usize>()
+}
+
+/// Compatibility view for callers requiring an owned extension list.
+#[cfg(windows)]
+#[derive(Clone, Debug)]
+pub struct OwnedExtensions {
+    pub extensions: Vec<Extension>,
+    heap_bytes: usize,
+}
+
+#[cfg(windows)]
+impl Deref for ClientHello {
+    type Target = OwnedExtensions;
+
+    fn deref(&self) -> &Self::Target {
+        self.owned.get_or_init(|| {
+            let extensions: Vec<_> = self
+                .wire_extensions()
+                .map(|(id, data)| Extension {
+                    id,
+                    data: data.to_vec(),
+                })
+                .collect();
+            // Immutable runtime snapshots can be read by concurrent streams.
+            // Keep the optional charge constant-time for the QUIC packet path.
+            let heap_bytes = extension_bytes(&extensions);
+            OwnedExtensions {
+                extensions,
+                heap_bytes,
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+impl DerefMut for ClientHello {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        let _ = <Self as Deref>::deref(self);
+        self.owned.get_mut().expect("initialized extension list")
+    }
+}
+
+#[cfg(windows)]
+impl PartialEq for ClientHello {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw_handshake == other.raw_handshake
+            && self.legacy_version == other.legacy_version
+            && self.cipher_suites == other.cipher_suites
+            && self.compression_methods == other.compression_methods
+            && self.iter_extensions().eq(other.iter_extensions())
+    }
+}
+
+#[cfg(windows)]
+impl Eq for ClientHello {}
 
 impl ClientHello {
     /// Parse one complete, record-free TLS handshake message, as carried in
@@ -44,12 +121,51 @@ impl ClientHello {
         parse_client_hello(raw)
     }
 
-    /// The first extension with this ID, without changing wire order or GREASE.
-    pub fn extension(&self, id: u16) -> Option<&[u8]> {
+    pub(in crate::net) fn retained_bytes(&self) -> usize {
+        #[cfg(windows)]
+        let extra = self.owned.get().map_or(0, |owned| owned.heap_bytes);
+        #[cfg(not(windows))]
+        let extra = extension_bytes(&self.extensions);
+        self.raw_handshake.capacity()
+            + self.cipher_suites.capacity() * size_of::<u16>()
+            + self.compression_methods.capacity()
+            + extra
+    }
+
+    #[cfg(windows)]
+    fn wire_extensions(&self) -> impl Iterator<Item = (u16, &[u8])> {
+        // Captures were validated at construction. A caller with an owned
+        // ClientHello can still edit or truncate its public wire image.
+        let mut cursor = Cursor::new(
+            self.raw_handshake
+                .get(self.encoded.clone())
+                .unwrap_or_default(),
+        );
+        std::iter::from_fn(move || cursor.extension().ok().flatten()).fuse()
+    }
+
+    /// Visit all extensions, including unknown and duplicate IDs, in wire order.
+    /// Reading the iterator never creates an owned extension list.
+    pub fn iter_extensions(&self) -> impl Iterator<Item = (u16, &[u8])> {
+        #[cfg(windows)]
+        {
+            let mut wire = self.wire_extensions();
+            let mut owned = self.owned.get().map(|list| list.extensions.iter());
+            std::iter::from_fn(move || match &mut owned {
+                Some(list) => list.next().map(|ext| (ext.id, ext.data.as_slice())),
+                None => wire.next(),
+            })
+        }
+        #[cfg(not(windows))]
         self.extensions
             .iter()
-            .find(|extension| extension.id == id)
-            .map(|extension| extension.data.as_slice())
+            .map(|ext| (ext.id, ext.data.as_slice()))
+    }
+
+    /// The first extension with this ID, without changing wire order or GREASE.
+    pub fn extension(&self, id: u16) -> Option<&[u8]> {
+        self.iter_extensions()
+            .find_map(|(kind, data)| (kind == id).then_some(data))
     }
 
     pub fn supported_groups(&self) -> io::Result<Option<Vec<u16>>> {
@@ -261,6 +377,13 @@ impl<'a> Cursor<'a> {
         self.take(length)
     }
 
+    fn extension(&mut self) -> io::Result<Option<(u16, &'a [u8])>> {
+        if self.bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((self.u16()?, self.vector16()?)))
+    }
+
     fn finish(self) -> io::Result<()> {
         if self.bytes.is_empty() {
             Ok(())
@@ -282,15 +405,21 @@ fn parse_client_hello(raw_handshake: Vec<u8>) -> io::Result<ClientHello> {
     if compression_methods.is_empty() {
         return Err(invalid("empty ClientHello compression methods"));
     }
+    #[cfg(not(windows))]
     let mut extensions = Vec::new();
+    #[cfg(windows)]
+    let mut encoded = raw_handshake.len()..raw_handshake.len();
     // Pre-extension TLS ClientHellos may end after compression_methods.
     if !body.bytes.is_empty() {
-        let mut encoded = Cursor::new(body.vector16()?);
+        let mut payload = Cursor::new(body.vector16()?);
         body.finish()?;
-        while !encoded.bytes.is_empty() {
-            let id = encoded.u16()?;
-            let data = encoded.vector16()?;
+        #[cfg(windows)]
+        {
+            encoded.start -= payload.bytes.len();
+        }
+        while let Some((id, data)) = payload.extension()? {
             validate_extension(id, data)?;
+            #[cfg(not(windows))]
             extensions.push(Extension {
                 id,
                 data: data.to_vec(),
@@ -298,10 +427,15 @@ fn parse_client_hello(raw_handshake: Vec<u8>) -> io::Result<ClientHello> {
         }
     }
     Ok(ClientHello {
+        #[cfg(windows)]
+        encoded,
+        #[cfg(windows)]
+        owned: OnceLock::new(),
+        #[cfg(not(windows))]
+        extensions,
         raw_handshake,
         legacy_version,
         cipher_suites,
-        extensions,
         compression_methods,
     })
 }
@@ -312,37 +446,46 @@ fn validate_extension(id: u16, data: &[u8]) -> io::Result<()> {
             host_name(data)?;
         }
         10 | 13 => {
-            u16_list(data)?;
+            check_u16s(u16_payload(data)?)?;
         }
         11 => {
             u8_list(data)?;
         }
         16 => {
-            alpn_names(data)?;
+            visit_alpn(data, |_| {})?;
         }
         43 => {
-            decode_u16s(u8_list(data)?)?;
+            check_u16s(u8_list(data)?)?;
         }
         _ => {} // Unknown and GREASE payloads remain opaque.
     }
     Ok(())
 }
 
-fn decode_u16s(data: &[u8]) -> io::Result<Vec<u16>> {
+fn check_u16s(data: &[u8]) -> io::Result<()> {
     if data.is_empty() || data.len() % 2 != 0 {
         return Err(invalid("empty or odd-length TLS uint16 list"));
     }
+    Ok(())
+}
+
+fn decode_u16s(data: &[u8]) -> io::Result<Vec<u16>> {
+    check_u16s(data)?;
     Ok(data
         .chunks_exact(2)
         .map(|v| u16::from_be_bytes([v[0], v[1]]))
         .collect())
 }
 
-fn u16_list(data: &[u8]) -> io::Result<Vec<u16>> {
+fn u16_payload(data: &[u8]) -> io::Result<&[u8]> {
     let mut cursor = Cursor::new(data);
-    let values = decode_u16s(cursor.vector16()?)?;
+    let values = cursor.vector16()?;
     cursor.finish()?;
     Ok(values)
+}
+
+fn u16_list(data: &[u8]) -> io::Result<Vec<u16>> {
+    decode_u16s(u16_payload(data)?)
 }
 
 fn u8_list(data: &[u8]) -> io::Result<&[u8]> {
@@ -356,21 +499,24 @@ fn u8_list(data: &[u8]) -> io::Result<&[u8]> {
 }
 
 fn alpn_names(data: &[u8]) -> io::Result<Vec<&[u8]>> {
-    let mut cursor = Cursor::new(data);
-    let mut list = Cursor::new(cursor.vector16()?);
-    cursor.finish()?;
+    let mut names = Vec::new();
+    visit_alpn(data, |name| names.push(name))?;
+    Ok(names)
+}
+
+fn visit_alpn<'a>(data: &'a [u8], mut visit: impl FnMut(&'a [u8])) -> io::Result<()> {
+    let mut list = Cursor::new(u16_payload(data)?);
     if list.bytes.is_empty() {
         return Err(invalid("empty ALPN protocol list"));
     }
-    let mut names = Vec::new();
     while !list.bytes.is_empty() {
         let name = list.vector8()?;
         if name.is_empty() {
             return Err(invalid("empty ALPN protocol name"));
         }
-        names.push(name);
+        visit(name);
     }
-    Ok(names)
+    Ok(())
 }
 
 fn host_name(data: &[u8]) -> io::Result<Option<&[u8]>> {
@@ -535,6 +681,70 @@ mod tests {
             Some(vec![&b"h2"[..], &b"http/1.1"[..]])
         );
         assert_eq!(hello.server_name().unwrap(), Some(&b"example.test"[..]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extension_queries_borrow_the_single_wire_image_and_legacy_fields_expand_once() {
+        let hello = capture(&record(&example_hello()));
+        let original = hello.clone();
+        let raw = hello.raw_handshake.as_ptr_range();
+        for (_, payload) in hello.iter_extensions() {
+            assert!(raw.contains(&payload.as_ptr()));
+        }
+        assert!(raw.contains(&hello.extension(13).unwrap().as_ptr()));
+        assert_eq!(hello.server_name().unwrap(), Some(&b"example.test"[..]));
+        assert_eq!(hello.supported_groups().unwrap().unwrap().len(), 3);
+        assert_eq!(hello.alpn().unwrap().unwrap().len(), 2);
+        assert!(hello.owned.get().is_none());
+        let initial = hello.retained_bytes();
+        let legacy = &hello.extensions;
+        assert_eq!(legacy.len(), 8);
+        assert!(std::ptr::eq(legacy, &hello.extensions));
+        assert_eq!(hello, original);
+        assert!(original.owned.get().is_none());
+        assert_eq!(
+            hello.retained_bytes(),
+            initial
+                + legacy.capacity() * size_of::<Extension>()
+                + legacy.iter().map(|ext| ext.data.capacity()).sum::<usize>()
+        );
+        let mut modified = hello.clone();
+        modified.extensions[0].data.push(1);
+        assert_ne!(modified, original);
+        assert_eq!(modified.extension(0x1a1a), Some(&[0xa5, 1][..]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lazy_extension_read_checks_edited_or_truncated_wire_images() {
+        let mut hello = ClientHello::from_handshake(example_hello()).unwrap();
+        let mut truncated = hello.clone();
+        truncated.raw_handshake.clear();
+        assert!(truncated.extension(0).is_none());
+        assert!(truncated.extensions.is_empty());
+        let start = hello.encoded.start;
+        hello.raw_handshake[start + 2..start + 4].fill(0xff);
+        assert!(hello.iter_extensions().next().is_none());
+        assert!(hello.extensions.is_empty());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn public_client_hello_fields_still_support_literals_and_moves() {
+        let hello = ClientHello {
+            raw_handshake: Vec::new(),
+            legacy_version: 0x0303,
+            cipher_suites: vec![0x1301],
+            extensions: vec![Extension {
+                id: 42,
+                data: vec![1, 2],
+            }],
+            compression_methods: vec![0],
+        };
+        assert_eq!(hello.iter_extensions().next(), Some((42, &[1, 2][..])));
+        let extensions = hello.extensions;
+        assert_eq!(extensions[0].data, [1, 2]);
     }
 
     #[test]

@@ -235,6 +235,7 @@ impl RequestParser {
             .unwrap_or(0)
     }
 
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub(super) fn discard_prefix(&mut self, count: usize) -> usize {
         let skip = count.min(self.discard_remaining());
         if skip == 0 {
@@ -248,6 +249,49 @@ impl RequestParser {
             self.last_input_length = 0;
         }
         skip
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn large_upload_remaining(&self) -> usize {
+        let BodyMode::Exchange(exchange) = &self.receiver.mode else {
+            return 0;
+        };
+        if !exchange.large_http1_uploads() {
+            return 0;
+        }
+        self.head
+            .as_ref()
+            .and_then(ParsedHead::body_length)
+            .unwrap_or(0)
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    // A fixed-length exchange has already consumed the previous batch and
+    // explicitly returned Receive. Hand it just the body, leaving any pipeline
+    // to the normal parser. Chunked data still needs framing validation.
+    pub(super) fn deliver_prefix(&mut self, bytes: &[u8]) -> Result<usize, u16> {
+        if !(matches!(self.receiver.mode, BodyMode::Discard)
+            || matches!(self.receiver.mode, BodyMode::Exchange(_)))
+        {
+            return Ok(0);
+        }
+        let Some(head) = self.head.as_mut() else {
+            return Ok(0);
+        };
+        let skip = bytes.len().min(head.body_length().unwrap_or(0));
+        if skip == 0 {
+            return Ok(0);
+        }
+        if let BodyMode::Exchange(exchange) = &mut self.receiver.mode {
+            exchange.chunk(&bytes[..skip])?;
+        }
+        head.parsed.consumed -= skip;
+        self.receiver.decoded += skip;
+        if head.parsed.consumed == head.head_length {
+            // Completion can leave input.len() unchanged.
+            self.last_input_length = 0;
+        }
+        Ok(skip)
     }
 
     #[cfg(test)]
@@ -304,6 +348,14 @@ impl RequestParser {
                 // All bytes after the head belong to the incomplete fixed body.
                 head.parsed.consumed -= input.len() - head.head_length;
                 input.truncate(head.head_length);
+                // A large prefix can arrive together with the head. Future
+                // fixed upload batches bypass input, so shed its excess once.
+                if cfg!(any(windows, target_os = "linux"))
+                    && matches!(self.receiver.mode, BodyMode::Exchange(_))
+                    && input.capacity() > input.len().saturating_add(1024)
+                {
+                    input.shrink_to_fit();
+                }
                 self.last_input_length = input.len();
             }
         }

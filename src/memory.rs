@@ -17,6 +17,45 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
+/// Hysteresis for worker-local connection tables that store connections inline.
+/// Call once per worker turn, including idle turns, with the current table usage.
+#[derive(Default)]
+pub struct ConnectionTableReclaim {
+    sparse_since: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl ConnectionTableReclaim {
+    /// Return a target for `shrink_to` after two seconds at or below one quarter
+    /// occupancy. Keep spare slots for the next burst. A drained large table
+    /// can release its allocation completely.
+    #[inline]
+    pub fn target(&mut self, len: usize, capacity: usize) -> Option<usize> {
+        self.target_at(len, capacity, Instant::now)
+    }
+
+    fn target_at(
+        &mut self,
+        len: usize,
+        capacity: usize,
+        now: impl FnOnce() -> Instant,
+    ) -> Option<usize> {
+        // Skip the clock read entirely on small or normally loaded tables.
+        if capacity < 64 || len > capacity / 4 {
+            self.sparse_since = None;
+            return None;
+        }
+        let now = now();
+        let since = self.sparse_since.get_or_insert(now);
+        if now.saturating_duration_since(*since) < Duration::from_secs(2) {
+            return None;
+        }
+        self.sparse_since = None;
+        Some(if len == 0 { 0 } else { (2 * len).max(16) })
+    }
+}
+
 /// A bounded, power-of-two-bucketed, process-local buffer cache.
 ///
 /// Clones share the cache. The limit applies to idle backing bytes, not checked
@@ -1469,6 +1508,35 @@ pub use shared::{AcceptGuard, RegionGuard, SharedMemory};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn sparse_connection_tables_shrink_only_after_sustained_low_usage() {
+        let mut policy = ConnectionTableReclaim::default();
+        let mut table: std::collections::HashMap<_, _> = (0..1024).map(|n| (n, n * 2)).collect();
+        let capacity = table.capacity();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let no_clock = || panic!("hot tables must not read the clock");
+        assert_eq!(policy.target_at(table.len(), capacity, no_clock), None);
+        assert_eq!(policy.target_at(0, 32, no_clock), None);
+        table.retain(|&id, _| id < 32);
+        assert_eq!(policy.target_at(32, capacity, || start), None);
+        assert_eq!(policy.target_at(32, capacity, || after(1)), None);
+        // A brief return to normal load restarts the delay.
+        assert_eq!(policy.target_at(capacity / 4 + 1, capacity, no_clock), None);
+        assert_eq!(policy.target_at(32, capacity, || after(3)), None);
+        let target = policy.target_at(32, capacity, || after(5)).unwrap();
+        assert_eq!(target, 64);
+        table.shrink_to(target);
+        assert!(table.capacity() < capacity);
+        assert!((0..32).all(|id| table.get(&id) == Some(&(2 * id))));
+        table.clear();
+        let sparse_capacity = table.capacity();
+        assert_eq!(policy.target_at(0, sparse_capacity, || after(6)), None);
+        table.shrink_to(policy.target_at(0, sparse_capacity, || after(8)).unwrap());
+        assert_eq!(table.capacity(), 0);
+    }
 
     #[test]
     fn buffers_expose_exact_zeroed_lengths() {

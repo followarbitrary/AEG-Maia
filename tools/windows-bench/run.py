@@ -87,7 +87,7 @@ def address():
 
 
 @contextmanager
-def server(folder, workers, scenario, upstream=None):
+def server(folder, workers, scenario, upstream=None, *, binary=BINARY, size=2, tls=None):
     folder.mkdir(parents=True, exist_ok=False)
     addr = address()
     config = f"""[process]
@@ -108,33 +108,45 @@ keep_alive_max_requests = 0
 path = "/ok"
 body = "ok"
 """
-    if scenario in ("static", "static_check"):
+    if tls:
+        config += f"""
+[modules.http.tls]
+certificate = '{tls.as_posix()}/cert.pem'
+private_key = '{tls.as_posix()}/key.pem'
+"""
+    if scenario in ("static", "static_check", "file8m"):
         (folder / "public").mkdir()
-        (folder / "public/data.bin").write_bytes(b"x" * 65536)
+        (folder / "public/data.bin").write_bytes(b"x" * (8 * 1024**2 if scenario == "file8m" else 65536))
         config += """
 [[modules.http.routes]]
 path = "/data.bin"
 static_root = "public"
 """
-    if scenario in ("proxy", "pool", "proxy_control"):
+    if scenario in ("proxy", "pool", "proxy_control", "download", "upload"):
         # Preserve the original experiment across changes to the server default.
-        idle = 256 if scenario == "pool" else 32
+        idle = {"pool": 256, "download": 128, "upload": 128}.get(scenario, 32)
         config = config.replace("[modules.http]", f"[modules.http]\nproxy_pool_max_idle = {idle}")
         config += f"""
 [[modules.http.routes]]
 path = "/proxy"
 proxy_pass = "{upstream}"
 """
+    if scenario == "upload":
+        config += 'method = "POST"\n'
     if scenario == "origin":
         config += """
 [[modules.http.routes]]
 path = "/proxy"
 body = "ok"
 """
+    if scenario == "origin_download":
+        config += f'\n[[modules.http.routes]]\npath="/proxy"\nbody="{"x" * size}"\n'
+    if scenario == "origin_upload":
+        config += '\n[[modules.http.routes]]\npath="/proxy"\nmethod="POST"\nbody="ok"\n'
     (folder / "maia.toml").write_text(config, encoding="utf8")
     log = folder / "server.log"
     with log.open("wb") as out:
-        proc = sp.Popen([BINARY, "run"], cwd=folder, stderr=out, creationflags=HIDDEN)
+        proc = sp.Popen([binary, "run"], cwd=folder, stderr=out, creationflags=HIDDEN)
         try:
             deadline = time.monotonic() + 15
             while "master: active generation=1" not in log.read_text(errors="replace"):
@@ -145,7 +157,7 @@ body = "ok"
         finally:
             if proc.poll() is None:
                 try:
-                    sp.run([BINARY, "-s", "stop"], cwd=folder, check=True, timeout=5, creationflags=HIDDEN)
+                    sp.run([binary, "-s", "stop"], cwd=folder, check=True, timeout=5, creationflags=HIDDEN)
                     proc.wait(timeout=12)
                 finally:
                     if proc.poll() is None:
@@ -155,16 +167,25 @@ body = "ok"
                 raise RuntimeError(log.read_text(errors="replace"))
 
 
-def measure(folder, scenario, workers, conc, rate, warmup, duration, upstream=None):
+def measure(folder, scenario, workers, conc, rate, warmup, duration, upstream=None, *,
+            binary=BINARY, tls=None, client_path=CLIENT, sample_interval=.2):
     path, size = "/ok", 2
     if scenario in ("static", "static_check"):
         path, size = "/data.bin", 65536
-    if scenario in ("proxy", "pool", "proxy_control"):
+    if scenario in ("proxy", "pool", "proxy_control", "download", "upload"):
         path = "/proxy"
-    with server(folder, workers, scenario, upstream) as (master, addr, log):
-        args = [CLIENT, "-addr", addr, "-path", path, "-size", str(size),
+    if scenario == "file8m":
+        path, size = "/data.bin", 8 * 1024**2
+    if scenario == "download":
+        size = 6144
+    with server(folder, workers, scenario, upstream, binary=binary, tls=tls) as (master, addr, log):
+        args = [client_path, "-addr", addr, "-path", path, "-size", str(size),
                 "-c", str(conc), "-warmup", f"{warmup}s", "-duration", f"{duration}s",
                 "-rate", str(rate)]
+        if scenario == "upload":
+            args += ["-upload", "65536"]
+        if tls:
+            args += ["-ca", str(tls / "cert.pem")]
         if scenario == "ramp":
             args += ["-ramp", "3s"]
         if scenario == "delay":
@@ -204,7 +225,7 @@ def measure(folder, scenario, workers, conc, rate, warmup, duration, upstream=No
                     if scenario == "reload":
                         discover()
                         if len(reloads) < 2 and now >= (len(reloads) + 1) * duration / 3:
-                            sp.run([BINARY, "-s", "reload"], cwd=folder, timeout=4, check=True, creationflags=HIDDEN)
+                            sp.run([binary, "-s", "reload"], cwd=folder, timeout=4, check=True, creationflags=HIDDEN)
                             reloads.append(now)
                     ws, private, handles = map(sum, zip(*(m.memory() for m in meters.values())))
                     samples.append((ws / 2**20, private / 2**20, handles))
@@ -212,7 +233,7 @@ def measure(folder, scenario, workers, conc, rate, warmup, duration, upstream=No
                     writer.writerow([round(now, 4), *samples[-1], sum(used), load.cpu() - initial_load])
                     if now >= duration or client.poll() is not None:
                         break
-                    time.sleep(min(.2, duration - now))
+                    time.sleep(min(sample_interval, duration - now))
             end = time.perf_counter()
             sys_end = system_times()
             load_cpu = load.cpu() - initial_load

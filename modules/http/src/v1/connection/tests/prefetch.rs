@@ -36,8 +36,31 @@ impl Write for Client {
 
 #[test]
 fn proxy_prefetch_charges_one_body_and_resumes_short_vectored_writes() {
-    let payload = "abcdef".repeat(1024);
-    for (kib, status, tail) in [(7, 200, 0), (6, 503, 0), (7, 200, 1024)] {
+    check_prefetch(None);
+}
+
+#[cfg(windows)]
+#[test]
+fn tls_proxy_prefetch_keeps_the_same_budget_and_resumes_short_writes() {
+    check_prefetch(Some(Arc::new(TlsHandshakeInfo {
+        server_name: None,
+        negotiated_alpn: None,
+        protocol_version: None,
+        cipher_suite: None,
+        resumed: false,
+        client_hello: None,
+    })));
+}
+
+fn check_prefetch(tls: Option<Arc<TlsHandshakeInfo>>) {
+    for (kib, status, tail, repeats) in [
+        (7, 200, 0, 1024),
+        (6, 503, 0, 1024),
+        (7, 200, 1024, 1024),
+        #[cfg(windows)]
+        (16, 200, 8192, 512),
+    ] {
+        let payload = "abcdef".repeat(repeats);
         let length = payload.len() + tail;
         let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{payload}");
         let cfg = HttpConfig {
@@ -51,6 +74,7 @@ fn proxy_prefetch_charges_one_body_and_resumes_short_vectored_writes() {
             .unwrap();
         let now = Instant::now();
         let mut state = State::new(now);
+        state.tls = tls.clone();
         state.exchanges = Some(Arc::new(ExchangeContext::new(
             Connector::new(),
             TimerService::new(),
@@ -74,7 +98,7 @@ fn proxy_prefetch_charges_one_body_and_resumes_short_vectored_writes() {
         while state.wake_at.is_some() {
             assert!(drive(&mut state, &mut client).alive);
         }
-        // Queue the header and first 6 KiB before the relay's next turn.
+        // Queue the header and prefix before the relay's next turn.
         peer.set_nonblocking(false).unwrap();
         peer.write_all(wire.as_bytes()).unwrap();
         client.0.write_allowance = 3;
@@ -102,6 +126,27 @@ fn proxy_prefetch_charges_one_body_and_resumes_short_vectored_writes() {
             continue;
         }
 
+        if payload.len() as u64 <= crate::v1::response::MAX_COALESCED_BODY {
+            // A smaller partial prefix stays with the decoder. The origin
+            // then stalls, so the charge must fall before the next read.
+            assert!(state.payload.is_none());
+            let head = state.output.len();
+            client.0.write_allowance = usize::MAX;
+            while client.0.output.len() < head + payload.len() || !state.waiting {
+                assert!(drive(&mut state, &mut client).alive);
+                std::thread::yield_now();
+            }
+            assert_eq!(&client.0.output[head..], payload.as_bytes());
+            assert_eq!(
+                state.retained_bytes(),
+                state.input.capacity() + state.output.capacity()
+            );
+            assert_eq!(
+                admission.buffer_hint().free_bytes() + state.retained_bytes(),
+                cfg.max_buffer_bytes
+            );
+            continue;
+        }
         let Some(Payload::Prefetched(bytes)) = &state.payload else {
             panic!("expected the proxy's owned buffer");
         };

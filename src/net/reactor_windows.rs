@@ -82,18 +82,28 @@ struct PollSet {
     fds: Vec<WSAPOLLFD>,
     connections: Vec<(u64, Arc<TcpStream>, (bool, bool))>,
     signal: Option<Arc<Signal>>,
+    reclaim: crate::memory::ConnectionTableReclaim,
+    // Moved out on a successful wait and returned after dispatch.
+    ready: Vec<u64>,
 }
 
 impl PollSet {
-    fn wait<'a>(
+    fn wait<'a, 'b>(
         &mut self,
-        listeners: &[&TcpListener],
-        udp: impl Iterator<Item = &'a UdpSocket>,
+        listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
+        udp: impl Iterator<Item = &'b UdpSocket>,
         timeout_ms: i32,
-    ) -> io::Result<(Vec<usize>, Vec<u64>)> {
+        accepts: &mut Vec<u64>,
+    ) -> io::Result<Vec<u64>> {
+        accepts.clear();
         let fds = &mut self.fds;
-        fds.reserve(listeners.len() + self.connections.len() + 1);
-        fds.extend(listeners.iter().map(|socket| watch(*socket, true, false)));
+        fds.reserve(listeners.size_hint().0 + self.connections.len() + 1);
+        // Listener tokens may be sparse during admission backoff. Keep the
+        // original tokens aligned with the listener prefix of the poll set.
+        for (token, socket) in listeners {
+            fds.push(watch(socket, true, false));
+            accepts.push(token);
+        }
         fds.extend(udp.map(|socket| watch(socket, true, false)));
         let signal = self.signal.as_ref();
         let wake_index = fds.len();
@@ -109,45 +119,55 @@ impl PollSet {
             if timeout_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
             }
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         }
         let count = fds
             .len()
             .try_into()
             .map_err(|_| io::ErrorKind::InvalidInput)?;
         // SAFETY: initialized descriptors with live owners throughout WSAPoll.
-        if unsafe { WSAPoll(fds.as_mut_ptr(), count, timeout_ms.max(0)) } < 0 {
+        let result = unsafe { WSAPoll(fds.as_mut_ptr(), count, timeout_ms.max(0)) };
+        if result <= 0 {
+            accepts.clear();
+            if result == 0 {
+                return Ok(Vec::new());
+            }
             // SAFETY: read the calling thread's Winsock error before any other call.
             let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
             if crate::net::socket_interrupted(&error) {
-                return Ok((Vec::new(), Vec::new()));
+                return Ok(Vec::new());
             }
             return Err(error);
         }
-        let ready: Vec<_> = fds[first..]
-            .iter()
-            .zip(&self.connections)
-            .filter_map(|(fd, (token, ..))| (fd.revents != 0).then_some(*token))
-            .take(DISPATCH_BUDGET)
-            .collect();
+        self.ready.extend(
+            fds[first..]
+                .iter()
+                .zip(&self.connections)
+                .filter_map(|(fd, (token, ..))| (fd.revents != 0).then_some(*token))
+                .take(DISPATCH_BUDGET),
+        );
         if let Some(signal) = signal {
             if fds[wake_index].revents != 0 {
                 let _ = signal.socket.recv(&mut [0]);
                 signal.pending.store(false, Ordering::Release);
             }
         }
-        let accepts = fds[..listeners.len()]
-            .iter()
-            .enumerate()
-            .filter_map(|(index, fd)| (fd.revents != 0).then_some(index))
-            .collect();
-        Ok((accepts, ready))
+        let mut listener_fds = fds.iter();
+        accepts.retain(|_| listener_fds.next().is_some_and(|fd| fd.revents != 0));
+        Ok(std::mem::take(&mut self.ready))
     }
 
     fn clear(&mut self) {
+        // Sample before clearing. A single turn with disarmed interests
+        // must not shrink the working set between two busy polls.
+        let target = self.reclaim.target(self.fds.len(), self.fds.capacity());
         self.connections.clear();
         self.signal = None;
         self.fds.clear();
+        if let Some(slots) = target {
+            self.fds.shrink_to(slots);
+            self.connections.shrink_to(slots);
+        }
     }
 }
 
@@ -177,13 +197,13 @@ impl ConnectionReactor {
         poll
     }
 
-    fn finish_poll(&mut self, poll: PollSet, ready: &[u64]) {
+    fn finish_poll(&mut self, poll: PollSet, ready: &[u64]) -> io::Result<&mut Backend> {
         if let Some(&last) = ready.last() {
             self.cursor = last;
         }
-        if let Some(backend) = &mut self.backend {
-            backend.spare = poll;
-        }
+        let backend = self.backend()?;
+        backend.spare = poll;
+        Ok(backend)
     }
 
     pub(super) fn windows_ready(&mut self) -> io::Result<Vec<u64>> {
@@ -192,34 +212,59 @@ impl ConnectionReactor {
         }
         // Standalone connectors without a worker loop perform a zero-time probe.
         let mut poll = self.snapshot();
-        let (_, ready) = poll.wait(&[], std::iter::empty(), 0)?;
+        let ready = poll.wait(std::iter::empty(), std::iter::empty(), 0, &mut Vec::new())?;
         poll.clear();
-        self.finish_poll(poll, &ready);
+        self.finish_poll(poll, &ready)?;
         Ok(ready)
+    }
+
+    pub(super) fn recycle_windows_ready(&mut self, mut ready: Vec<u64>) {
+        if let Some(backend) = &mut self.backend {
+            if ready.capacity() > backend.spare.ready.capacity() {
+                ready.clear();
+                backend.spare.ready = ready;
+            }
+        }
     }
 }
 
 impl Connector {
-    /// Called after interest maintenance. TCP listener indices are returned
-    /// directly. dispatch_network_events consumes the connection tokens after
+    /// Called after interest maintenance. Return TCP listener tokens in the
+    /// worker's vector. Dispatch consumes the connection tokens after
     /// control handling. UDP readiness and background wakeups unblock tick.
-    pub(crate) fn wait_windows(
+    pub(crate) fn wait_windows_into<'a>(
         &self,
-        listeners: &[&TcpListener],
+        listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
         timeout_ms: i32,
-    ) -> io::Result<Vec<usize>> {
+        accepts: &mut Vec<u64>,
+    ) -> io::Result<()> {
         let mut poll = self
             .reactor
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot();
-        let (accepts, ready) = poll.wait(listeners, self.windows_udp_receivers(), timeout_ms)?;
+        let ready = poll.wait(listeners, self.windows_udp_receivers(), timeout_ms, accepts)?;
         // A concurrent cancellation may have closed the last application
         // owner. Drop pins before locking. Dispatch rechecks each token.
         poll.clear();
         let mut reactor = self.reactor.lock().unwrap_or_else(|p| p.into_inner());
-        reactor.finish_poll(poll, &ready);
-        reactor.backend()?.ready = Some(ready);
+        let backend = reactor.finish_poll(poll, &ready)?;
+        backend.ready = Some(ready);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_windows(
+        &self,
+        listeners: &[&TcpListener],
+        timeout_ms: i32,
+    ) -> io::Result<Vec<u64>> {
+        let mut accepts = Vec::new();
+        self.wait_windows_into(
+            listeners.iter().enumerate().map(|(i, &s)| (i as u64, s)),
+            timeout_ms,
+            &mut accepts,
+        )?;
         Ok(accepts)
     }
 }
@@ -227,6 +272,78 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_listener_tokens_reuse_worker_storage_and_clear_on_timeout() {
+        let connector = Connector::new();
+        let idle = TcpListener::bind("127.0.0.1:0").unwrap();
+        let active = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(active.local_addr().unwrap()).unwrap();
+        let listeners = [(3, &idle), (99, &active)];
+        let mut tokens = Vec::with_capacity(5);
+        let allocation = tokens.as_ptr();
+        for _ in 0..3 {
+            tokens.extend([0, u64::MAX, u64::MAX - 1]);
+            connector
+                .wait_windows_into(listeners.into_iter(), 1000, &mut tokens)
+                .unwrap();
+            assert_eq!(tokens.as_ptr(), allocation);
+            assert_eq!(tokens, [99]);
+            assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+        }
+        let _socket = active.accept().unwrap();
+        connector
+            .wait_windows_into(listeners.into_iter(), 0, &mut tokens)
+            .unwrap();
+        assert!(tokens.is_empty());
+        assert_eq!(tokens.as_ptr(), allocation);
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    }
+
+    #[test]
+    fn repeated_readiness_recycles_poller_and_notification_storage() {
+        use crate::net::{Connection, Notifications};
+        use std::io::Write;
+
+        let connector = Connector::new();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = listener.accept().unwrap().0;
+        socket.set_nonblocking(true).unwrap();
+        let mut connection = Connection::new(socket);
+        connector.register_connection(&connection).unwrap();
+        connection.watch_io(Waker::noop().clone());
+        let mut notifications = Notifications::default();
+        connector.service_into(&mut notifications).unwrap();
+        peer.write_all(b"keep readable").unwrap();
+        let mut first = None;
+        for _ in 0..3 {
+            connector.wait_windows(&[], 1000).unwrap();
+            let ready = {
+                let reactor = connector.reactor.lock().unwrap();
+                let pending = reactor.backend.as_ref().unwrap().ready.as_ref().unwrap();
+                assert_eq!(pending.len(), 1);
+                pending.as_ptr()
+            };
+            assert_eq!(connector.dispatch_into(&mut notifications).unwrap(), 1);
+            assert!(notifications.ready.is_empty() && notifications.ready.capacity() > 0);
+            let reactor = connector.reactor.lock().unwrap();
+            let spare = &reactor.backend.as_ref().unwrap().spare;
+            assert!(spare.connections.is_empty() && spare.fds.is_empty() && spare.ready.is_empty());
+            assert_eq!(spare.ready.as_ptr(), ready);
+            let current = (
+                spare.connections.as_ptr(),
+                spare.fds.as_ptr(),
+                spare.ready.as_ptr(),
+                notifications.ready.as_ptr(),
+            );
+            assert_eq!(*first.get_or_insert(current), current);
+        }
+        connection.set_interest(false, false);
+        connector.service_into(&mut notifications).unwrap();
+        connector.wait_windows(&[], 0).unwrap();
+        assert_eq!(connector.dispatch_into(&mut notifications).unwrap(), 0);
+    }
 
     #[test]
     fn cross_thread_wakeups_coalesce_and_rearm_without_connection_events() {

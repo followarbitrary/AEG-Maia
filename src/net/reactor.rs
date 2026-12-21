@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
-const DISPATCH_BUDGET: usize = 64;
+pub(super) const DISPATCH_BUDGET: usize = 64;
 // Application I/O only marks changed tokens. The worker consumes these after
 // each turn without visiting idle connections or nesting the reactor lock in
 // a connection lock. Repeated mutations of one connection coalesce.
@@ -273,13 +273,19 @@ impl ConnectionReactor {
             ready
         };
         let mut count = 0;
-        for token in ready.into_iter().take(DISPATCH_BUDGET) {
+        #[cfg(windows)]
+        let tokens = ready.iter().copied();
+        #[cfg(not(windows))]
+        let tokens = ready.into_iter();
+        for token in tokens.take(DISPATCH_BUDGET) {
             // Reconcile each TLS interest immediately, including disarming
             // writable after all ciphertext drains.
             if self.update(token, true, notifications)? {
                 count += 1;
             }
         }
+        #[cfg(windows)]
+        self.recycle_windows_ready(ready);
         Ok(count)
     }
 }

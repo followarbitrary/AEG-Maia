@@ -48,17 +48,15 @@ pub(super) fn listen_tcp(socket: &socket2::Socket) -> io::Result<()> {
     }
 }
 
-// WSAPoll wakes several workers for the same listening socket. Give them
-// a chance to share small bursts of persistent connections. Only expand the
-// batch on sustained readiness to amortize ticks when the queue stays deep.
-#[cfg(windows)]
+// epoll and WSAPoll can wake multiple workers for the same listener. A
+// worker that wins the accept lock first should not monopolize a small
+// burst of persistent connections. Grow the batch under sustained load.
 #[derive(Default)]
 struct AcceptBurst {
     ready: bool,
     full_turns: usize,
 }
 
-#[cfg(windows)]
 impl AcceptBurst {
     fn next_turn(&mut self) {
         if !std::mem::take(&mut self.ready) {
@@ -91,11 +89,11 @@ struct Listener {
     registered: bool,
     retry_after: Option<Instant>,
     last_pressure_log: Option<Instant>,
-    #[cfg(windows)]
     burst: AcceptBurst,
 }
 pub(super) struct Acceptor {
     listeners: Vec<Listener>,
+    accepted: Vec<AcceptedConnection>,
 }
 impl Acceptor {
     pub(super) fn new(
@@ -117,28 +115,28 @@ impl Acceptor {
                 registered: false,
                 retry_after: None,
                 last_pressure_log: None,
-                #[cfg(windows)]
                 burst: AcceptBurst::default(),
             });
         }
-        Ok(Self { listeners: result })
+        Ok(Self {
+            listeners: result,
+            accepted: Vec::new(),
+        })
     }
     #[cfg(windows)]
     pub(super) fn wait_windows(
         &self,
         connector: &crate::net::Connector,
         timeout_ms: i32,
-    ) -> io::Result<Vec<u64>> {
-        let (tokens, sockets): (Vec<_>, Vec<_>) = self
+        ready_tokens: &mut Vec<u64>,
+    ) -> io::Result<()> {
+        let listeners = self
             .listeners
             .iter()
             .enumerate()
             .filter(|(_, l)| l.registered)
-            .map(|(i, l)| (i as u64 + 1, l.socket.as_ref().unwrap()))
-            .unzip();
-        connector
-            .wait_windows(&sockets, timeout_ms)
-            .map(|indices| indices.into_iter().map(|i| tokens[i]).collect())
+            .map(|(i, l)| (i as u64 + 1, l.socket.as_ref().unwrap()));
+        connector.wait_windows_into(listeners, timeout_ms, ready_tokens)
     }
 
     pub(super) fn activate(&mut self, #[cfg(target_os = "linux")] poller: &Poller) -> Result<()> {
@@ -183,7 +181,6 @@ impl Acceptor {
         #[cfg(target_os = "linux")] poller: &Poller,
     ) -> Result<()> {
         for (index, listener) in self.listeners.iter_mut().enumerate() {
-            #[cfg(windows)]
             listener.burst.next_turn();
             if listener.retry_after.is_some_and(|at| Instant::now() >= at) {
                 if let Some(socket) = &listener.socket {
@@ -205,11 +202,9 @@ impl Acceptor {
                 continue;
             };
             // Allocate before acquiring the cross-process admission lock.
-            #[cfg(windows)]
             let budget = listener.burst.budget(ctx.config.process.workers);
-            #[cfg(target_os = "linux")]
-            let budget = ACCEPT_BATCH;
-            let mut accepted = Vec::with_capacity(budget);
+            let accepted = &mut self.accepted;
+            accepted.reserve(budget);
             let Some(guard) = shared.try_accept_lock()? else {
                 continue;
             };
@@ -251,9 +246,9 @@ impl Acceptor {
                 }
             }
             drop(guard);
-            #[cfg(windows)]
             listener.burst.completed(accepted.len(), budget);
             if let Some(error) = fatal {
+                accepted.clear();
                 return Err(error.into());
             }
             if let Some(error) = pressure {
@@ -279,6 +274,7 @@ impl Acceptor {
                 }
             }
             let module = &registry.modules()[listener.module_index];
+            let accepted = accepted.drain(..);
             for connection in accepted {
                 if let Err(error) = module.on_connection(&listener.binding.name, connection, ctx) {
                     // The callback owns this connection: an application rejection does
@@ -298,10 +294,9 @@ impl Acceptor {
     }
 }
 
-#[cfg(all(test, windows))]
-mod windows_tests {
+#[cfg(test)]
+mod burst_tests {
     use super::*;
-    use std::net::{SocketAddr, TcpStream};
 
     #[test]
     fn multi_worker_accepts_share_small_bursts_then_drain_bounded_batches() {
@@ -342,8 +337,10 @@ mod windows_tests {
         assert_eq!(burst.budget(2), 1);
     }
 
+    #[cfg(windows)]
     #[test]
     fn winsock_listen_hint_supports_shared_nonblocking_accept() {
+        use std::net::{SocketAddr, TcpStream};
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,

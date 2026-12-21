@@ -279,6 +279,12 @@ pub(super) fn run(
         let mut ready_tokens = poller.wait(0)?;
         #[cfg(windows)]
         let mut ready_tokens = vec![CONTROL_TOKEN, PEER_TOKEN, NETWORK_TOKEN];
+        #[cfg(windows)]
+        let mut receive_peer = peer_socket.receiver();
+        // The loop owns its callback buffers. Recursive connector calls
+        // during delivery still get independent notification storage.
+        #[cfg(windows)]
+        let mut notifications = crate::net::Notifications::default();
         let mut last_reclaim = Instant::now();
         loop {
             drain_control(channel, &ready_tokens, |message| {
@@ -341,7 +347,11 @@ pub(super) fn run(
             // mailbox cannot starve lifecycle handling, accepts or module ticks.
             if ready_tokens.contains(&PEER_TOKEN) {
                 for _ in 0..16 {
-                    let (target, message) = match peer_socket.recv() {
+                    #[cfg(target_os = "linux")]
+                    let received = peer_socket.recv();
+                    #[cfg(windows)]
+                    let received = receive_peer();
+                    let (target, message) = match received {
                         Ok(Some(message)) => message,
                         Ok(None) => break,
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
@@ -360,6 +370,9 @@ pub(super) fn run(
                 }
             }
             if ready_tokens.contains(&NETWORK_TOKEN) {
+                #[cfg(windows)]
+                ctx.connector.dispatch_into(&mut notifications)?;
+                #[cfg(target_os = "linux")]
                 ctx.connector.dispatch_network_events()?;
             }
             ready_tokens.retain(|token| *token < UDP_TOKEN);
@@ -383,6 +396,9 @@ pub(super) fn run(
                 module.tick(&ctx)?;
             }
             // No socket I/O: notice new registrations, writes and handshake timeouts.
+            #[cfg(windows)]
+            ctx.connector.service_into(&mut notifications)?;
+            #[cfg(target_os = "linux")]
             ctx.connector.service_connections()?;
             if draining && registry.modules().iter().all(|m| m.is_drained()) {
                 return Ok(());
@@ -401,7 +417,7 @@ pub(super) fn run(
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
             #[cfg(windows)]
             {
-                ready_tokens = acceptor.wait_windows(&ctx.connector, timeout_ms)?;
+                acceptor.wait_windows(&ctx.connector, timeout_ms, &mut ready_tokens)?;
                 // Both pipe transports are checked once per bounded network turn.
                 ready_tokens.extend([CONTROL_TOKEN, PEER_TOKEN, NETWORK_TOKEN]);
             }

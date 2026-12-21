@@ -21,6 +21,8 @@ pub use packet::{put, varint};
 
 use super::datagram::{RECEIVE_BATCH, Received};
 use super::{Connector, DatagramSocket};
+#[cfg(windows)]
+use crate::memory::ConnectionTableReclaim;
 use crate::timer::{TimerId, TimerService};
 use connection::Connection;
 use packet::Level;
@@ -133,6 +135,8 @@ pub struct Server<A: Application> {
     ready: Ready,
     ready_ids: Vec<Cid>,
     connections: HashMap<Cid, Entry<A>>,
+    #[cfg(windows)]
+    reclaim: ConnectionTableReclaim,
     // Client-chosen Initial CIDs are meaningful only on their original path.
     initial: HashMap<(Route, Vec<u8>), Cid>,
     draining: bool,
@@ -185,6 +189,8 @@ impl<A: Application> Server<A> {
             ready: Ready::default(),
             ready_ids: Vec::new(),
             connections: HashMap::new(),
+            #[cfg(windows)]
+            reclaim: ConnectionTableReclaim::default(),
             initial: HashMap::new(),
             draining: false,
             more: false,
@@ -407,6 +413,17 @@ impl<A: Application> Server<A> {
         let received = self.receive_datagrams(&mut slots, &mut admit);
         self.datagrams = slots;
         received.map_err(|e| format!("QUIC UDP receive: {e}"))?;
+        // Both indices hold one entry per live connection. Their keys and
+        // queued signals stay valid when large inline connections move.
+        #[cfg(windows)]
+        if let Some(target) = self.reclaim.target(
+            self.connections.len(),
+            self.connections.capacity().max(self.initial.capacity()),
+        ) {
+            self.connections.shrink_to(target);
+            self.initial.shrink_to(target);
+            self.ready.lock().unwrap().shrink_to(target);
+        }
         {
             let mut ready = self.ready.lock().unwrap();
             let n = ready.len().min(BATCH);

@@ -24,11 +24,35 @@ const REQUEST_BUDGET: usize = 4;
 const IO_ATTEMPT_BUDGET: usize = 64;
 const READ_CHUNK: usize = 8192;
 
+#[cfg(not(any(windows, target_os = "linux")))]
 thread_local! {
-    // Only the core transport can read into this buffer. Copy the initialized
-    // prefix into the connection before parsing or calling any user code.
     static SOCKET_READ: std::cell::RefCell<[u8; READ_CHUNK]> =
         const { std::cell::RefCell::new([0; READ_CHUNK]) };
+}
+
+#[cfg(windows)]
+const SOCKET_CHUNK: usize = READ_CHUNK;
+// One block per worker thread. After the first 8 KiB read the remaining
+// 24 KiB can be relayed in the same turn without increasing IO_BUDGET.
+#[cfg(target_os = "linux")]
+const SOCKET_CHUNK: usize = IO_BUDGET - READ_CHUNK;
+
+#[cfg(any(windows, target_os = "linux"))]
+thread_local! {
+    // Take the scratch block out while delivering a borrowed upload slice.
+    // No thread-local borrow spans a user callback, even on reentrant I/O.
+    static SOCKET_READ: std::cell::Cell<Option<Box<[u8; SOCKET_CHUNK]>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn with_socket_read<T>(read: impl FnOnce(&mut [u8; SOCKET_CHUNK]) -> T) -> T {
+    SOCKET_READ.with(|slot| {
+        let mut buf = slot.take().unwrap_or_else(|| Box::new([0; SOCKET_CHUNK]));
+        let result = read(&mut buf);
+        slot.set(Some(buf));
+        result
+    })
 }
 
 pub(crate) struct Connection {
@@ -231,7 +255,7 @@ impl ClientIo for std::net::TcpStream {}
 // contiguous wire image. Charge even shared data against slow clients.
 enum Payload {
     Shared(Arc<[u8]>),
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Prefetched(Vec<u8>),
 }
 
@@ -239,7 +263,7 @@ impl Payload {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Shared(bytes) => bytes,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes,
         }
     }
@@ -247,7 +271,7 @@ impl Payload {
     fn charge(&self) -> usize {
         match self {
             Self::Shared(bytes) => bytes.len(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes.capacity(),
         }
     }
@@ -275,7 +299,7 @@ struct State {
     response_body: Option<OutgoingBody>,
     output: Vec<u8>,
     payload: Option<Payload>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     file: Option<Box<crate::static_files::Transfer>>,
     // Plaintext consumed by Write, including any data still queued in rustls.
     written: usize,
@@ -315,7 +339,7 @@ impl State {
             response_body: None,
             output: Vec::new(),
             payload: None,
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             file: None,
             written: 0,
             write_started: None,
@@ -463,7 +487,7 @@ impl State {
     fn drop_body(&mut self) {
         self.response_body = None;
         self.payload = None;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
             self.file = None;
         }
@@ -573,13 +597,16 @@ impl State {
                 let tail = self.payload.as_ref().map_or(&[][..], Payload::bytes);
                 let wire_len = self.output.len() + tail.len();
                 if self.written == wire_len {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if let Some(file) = &mut self.file {
                         if io_left == 0 || attempts_left == 0 {
                             self.yielded = true;
                             return true;
                         }
                         attempts_left -= 1;
+                        #[cfg(windows)]
+                        let result = file.poll(stream, io_left);
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
                         let result = file.poll(|| stream.file_sender());
                         if matches!(result, Ok(None)) {
                             self.write_progress.wait_for_source(now);
@@ -593,17 +620,24 @@ impl State {
                             Ok(Some(n)) => {
                                 self.transport_sent = self.transport_sent.saturating_add(n as u64);
                                 self.last_activity = now;
+                                // Windows writes on the worker. Native sendfile runs
+                                // off-thread and can exceed this turn's byte budget.
+                                #[cfg(windows)]
+                                {
+                                    io_left -= n;
+                                }
                                 if file.remaining() == 0 {
-                                    io_left = io_left.saturating_sub(n);
+                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    {
+                                        io_left = io_left.saturating_sub(n);
+                                    }
                                     self.drop_body();
                                 }
-                                // A nonfinal completion only schedules the next
-                                // pool job. No worker copy or readiness watch
-                                // is needed until a socket reports WouldBlock.
                             }
                             Ok(None) => unreachable!(),
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
                             Err(e) if e.kind() == io::ErrorKind::Unsupported => {
                                 if !self.fallback_file(buffer_limit) {
                                     return false;
@@ -615,7 +649,7 @@ impl State {
                     }
 
                     if let Some(body) = &mut self.response_body {
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                         if let Some(Payload::Prefetched(bytes)) = self.payload.take() {
                             // The prefetched prefix is fully written. Reuse its
                             // allocation for all remaining upstream reads.
@@ -840,7 +874,17 @@ impl State {
                         self.input_start = 0;
                     }
                     // Release oversized upload buffers before charging the reply.
-                    if self.input.capacity() > READ_CHUNK.min(buffer_limit / 2)
+                    // Leave a pipelined suffix in place. Shrinking after each
+                    // short upload would repeatedly move the queued requests.
+                    let reuse = if cfg!(any(windows, target_os = "linux"))
+                        && self.input.is_empty()
+                        && self.parser.exchange().is_some()
+                    {
+                        1024
+                    } else {
+                        READ_CHUNK
+                    };
+                    if self.input.capacity() > reuse.min(buffer_limit / 2)
                         && self.input.len() - self.input_start <= READ_CHUNK
                     {
                         self.input.drain(..self.input_start);
@@ -955,13 +999,23 @@ impl State {
                     let available = buffer_limit.saturating_sub(self.request_storage());
                     // Fit a streamed fragment within the remaining budget. A
                     // one-byte probe still distinguishes idle/EOF from overflow.
-                    let count = remaining.min(io_left).min(READ_CHUNK).min(
+                    let batch = READ_CHUNK;
+                    #[cfg(target_os = "linux")]
+                    let batch = if self.tls.is_none() && io_left > READ_CHUNK {
+                        self.parser
+                            .large_upload_remaining()
+                            .clamp(READ_CHUNK, SOCKET_CHUNK)
+                    } else {
+                        batch
+                    };
+                    let count = remaining.min(io_left).min(batch).min(
                         available
                             .saturating_sub(self.input.len())
                             .max(self.parser.discard_remaining())
                             .max(1),
                     );
                     attempts_left -= 1;
+                    #[cfg(not(any(windows, target_os = "linux")))]
                     let read = SOCKET_READ.with_borrow_mut(|buf| -> io::Result<_> {
                         let n = stream.read(&mut buf[..count])?;
                         let skip = self.parser.discard_prefix(n);
@@ -973,6 +1027,25 @@ impl State {
                             );
                         Ok((n, appended))
                     });
+                    #[cfg(any(windows, target_os = "linux"))]
+                    let read = with_socket_read(|buf| {
+                        stream.read(&mut buf[..count]).map(|n| {
+                            let result = self.parser.deliver_prefix(&buf[..n]).and_then(|skip| {
+                                if n == skip
+                                    || self.append(
+                                        &buf[skip..n],
+                                        available.min(input_limit),
+                                        self.parser.expected_length().unwrap_or(growth_cap),
+                                    )
+                                {
+                                    Ok(())
+                                } else {
+                                    Err(503)
+                                }
+                            });
+                            (n, result)
+                        })
+                    });
                     match read {
                         Ok((0, _)) => self.eof = true,
                         Ok((count, appended)) => {
@@ -980,8 +1053,15 @@ impl State {
                             self.last_activity = now;
                             self.last_read = now;
                             self.request_started.get_or_insert(now);
+                            #[cfg(not(any(windows, target_os = "linux")))]
                             if !appended && !self.queue_error(503, config, next_id, logs) {
                                 return false;
+                            }
+                            #[cfg(any(windows, target_os = "linux"))]
+                            if let Err(status) = appended {
+                                if !self.queue_error(status, config, next_id, logs) {
+                                    return false;
+                                }
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -1076,7 +1156,7 @@ impl State {
         let worker = self.exchanges.as_deref().ok_or(500u16)?;
         let waker = self.waker.as_ref().ok_or(500u16)?;
         match &mut self.pending {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Some(pending) if self.tls.is_none() && pending.ctx.method != "HEAD" => {
                 let mut body = None;
                 let poll = pending.exchange.poll_plain_http1(
@@ -1089,6 +1169,15 @@ impl State {
                 if let Some(bytes) = body {
                     self.payload = Some(Payload::Prefetched(bytes));
                 }
+                Ok(poll)
+            }
+            #[cfg(windows)]
+            Some(pending) if pending.ctx.method != "HEAD" => {
+                let mut body = None;
+                let poll = pending
+                    .exchange
+                    .poll_tls_http1(worker, waker, hint, &mut body)?;
+                self.payload = body.map(Payload::Prefetched);
                 Ok(poll)
             }
             Some(pending) => pending.exchange.poll_http1(worker, waker, true, hint),
@@ -1387,7 +1476,7 @@ impl State {
                     let chunked = response.length.is_none() && version == Version::Http11;
                     let bytes = response.length.unwrap_or(u64::MAX).min(READ_CHUNK as u64) as usize;
                     let reserve = available.min(bytes + if chunked { CHUNK_OVERHEAD } else { 0 });
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     let reserve = if self.file.is_some() { 0 } else { reserve };
                     if self.payload.is_none() {
                         self.output
@@ -1500,6 +1589,14 @@ impl OutgoingBody {
         let count = self.reader.read(&mut output[start..])?;
         if count > limit || (count == 0 && self.remaining.is_some()) {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        #[cfg(windows)]
+        if let Some(source) = &mut self.source {
+            if matches!(&source.hint, Some(crate::Http1BodyHint::Grow(charge)) if charge.load(Ordering::Relaxed) == crate::Http1BodyHint::PREFIX_RELEASED)
+            {
+                source.buffered_bytes = 0;
+                source.hint = None;
+            }
         }
         if count == 0 && !self.chunked {
             // No terminator on HTTP/1.0. Keep the sent block in place until
@@ -1782,11 +1879,13 @@ mod tests {
     }
 
     mod limits;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     mod prefetch;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     mod sendfile;
     mod streaming;
+    #[cfg(windows)]
+    mod windows_file;
     mod write;
 
     #[test]

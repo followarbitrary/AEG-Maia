@@ -1,5 +1,7 @@
 # HTTP 回环压测
 
+单独复测 Linux 固定 CPU 的反代上传时，可用 [pinned-upload.sh](pinned-upload.sh)。它在压测客户端预热完成后采集各 worker 的连接分布，在计时窗口两端采集 CPU 计数。环境、命令及结果见[绑核上传复测](../../docs/linux-pinned-upload.md)。
+
 只对容器本地的 Maia 实例发请求。`inline` 直接访问明文 HTTP/1.1 内联路由，`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。实测数据见[HTTP 高并发压测](../../docs/http-concurrency.md)。
 
 ## 准备

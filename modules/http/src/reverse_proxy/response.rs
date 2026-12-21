@@ -248,6 +248,20 @@ impl Decoder {
         Some(std::mem::take(&mut self.wire))
     }
 
+    /// Partial fixed and close-delimited prefixes are released after their
+    /// last byte is read. Notify the driver even if the origin then stalls.
+    #[cfg(windows)]
+    pub(super) fn track_prefix(&mut self) -> Option<Http1BodyHint> {
+        if self.start == self.wire.len()
+            || !matches!(self.phase, Phase::Fixed(_) | Phase::UntilClose)
+        {
+            return None;
+        }
+        let charge = Arc::new(AtomicUsize::new(self.wire.capacity()));
+        self.growth = Some(charge.clone());
+        Some(Http1BodyHint::Grow(charge))
+    }
+
     pub(super) fn read_body(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
@@ -396,6 +410,10 @@ impl Decoder {
     fn release_wire(&mut self) {
         self.wire = Vec::new();
         self.start = 0;
+        #[cfg(windows)]
+        if let Some(charge) = self.growth.take() {
+            charge.store(Http1BodyHint::PREFIX_RELEASED, Ordering::Relaxed);
+        }
     }
 
     fn line(
@@ -1144,11 +1162,22 @@ mod tests {
             let mut tail = &b"jkl"[..];
             decoder.read_head(&mut wire.as_bytes()).unwrap().unwrap();
             assert!(decoder.prepare_reader(true).is_none());
+            #[cfg(windows)]
+            let Some(Http1BodyHint::Grow(charge)) = decoder.track_prefix() else {
+                panic!("partial prefetch must report its release");
+            };
             let mut out = [0; 12];
             assert_eq!(decoder.read_body(&mut tail, &mut out[..4]).unwrap(), 4);
             assert!(decoder.buffered_bytes() >= 9);
+            #[cfg(windows)]
+            assert_eq!(charge.load(Ordering::Relaxed), decoder.buffered_bytes());
             assert_eq!(decoder.read_body(&mut tail, &mut out[4..]).unwrap(), 5);
             assert_eq!(decoder.buffered_bytes(), 0);
+            #[cfg(windows)]
+            assert_eq!(
+                charge.load(Ordering::Relaxed),
+                Http1BodyHint::PREFIX_RELEASED
+            );
             assert_eq!(tail, b"jkl");
             assert_eq!(decoder.read_body(&mut tail, &mut out[9..]).unwrap(), 3);
             assert_eq!(&out, b"abcdefghijkl");

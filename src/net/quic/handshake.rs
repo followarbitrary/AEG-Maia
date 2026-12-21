@@ -7,7 +7,7 @@ use super::{
 use crate::net::{
     TlsHandshakeInfo,
     tls::{
-        hello::{ClientHello, Extension},
+        hello::ClientHello,
         rustls::{self, quic},
     },
 };
@@ -50,6 +50,7 @@ pub(super) struct Handshake {
     sent: [u64; 3],
     client_cid: Vec<u8>,
     hello: Option<Arc<ClientHello>>,
+    #[cfg(not(windows))]
     hello_bytes: usize,
     unconfirmed: Option<Peer>,
     pub(super) keys: [Option<quic::Keys>; 3],
@@ -82,6 +83,7 @@ impl Handshake {
             sent: [0; 3],
             client_cid: client_cid.to_vec(),
             hello: None,
+            #[cfg(not(windows))]
             hello_bytes: 0,
             unconfirmed: None,
             keys: [Some(initial), None, None],
@@ -92,8 +94,18 @@ impl Handshake {
     }
 
     pub(super) fn buffered_bytes(&self) -> usize {
+        // Confirmation moves the capture into the shared snapshot. Include
+        // its optional owned extensions even if first accessed by a later stream.
+        #[cfg(windows)]
+        let hello_bytes = self
+            .hello
+            .as_deref()
+            .or_else(|| self.info.as_ref()?.client_hello.as_deref())
+            .map_or(0, ClientHello::retained_bytes);
+        #[cfg(not(windows))]
+        let hello_bytes = self.hello_bytes;
         self.client_cid.capacity()
-            + self.hello_bytes
+            + hello_bytes
             + self.tls.quic_transport_parameters().map_or(0, <[u8]>::len)
             + self.input.iter().map(Recv::buffered_bytes).sum::<usize>()
     }
@@ -133,18 +145,11 @@ impl Handshake {
             if current == Level::Initial && input.consumed() == 0 {
                 // Metadata capture is optional. TLS remains authoritative.
                 if let Ok(hello) = ClientHello::from_handshake(message.to_vec()) {
-                    // The immutable capture is shared across all streams. Account
-                    // for its heap once instead of walking every extension on
-                    // each subsequent packet and worker tick.
-                    self.hello_bytes = hello.raw_handshake.capacity()
-                        + hello.cipher_suites.capacity() * size_of::<u16>()
-                        + hello.compression_methods.capacity()
-                        + hello.extensions.capacity() * size_of::<Extension>()
-                        + hello
-                            .extensions
-                            .iter()
-                            .map(|e| e.data.capacity())
-                            .sum::<usize>();
+                    #[cfg(not(windows))]
+                    {
+                        // The eager representation has a fixed buffer charge.
+                        self.hello_bytes = hello.retained_bytes();
+                    }
                     self.hello = Some(Arc::new(hello));
                 }
             }
@@ -349,7 +354,7 @@ pub(super) mod tests {
             client.quic_transport_parameters().unwrap(),
             params::server(ORIGINAL, SERVER, 5000)
         );
-        let info = server.info.unwrap();
+        let info = server.info.as_ref().unwrap();
         assert_eq!(info.server_name.as_deref(), Some("localhost"));
         assert_eq!(info.negotiated_alpn.as_deref(), Some(ALPN));
         assert_eq!(client.alpn_protocol(), Some(ALPN));
@@ -360,7 +365,20 @@ pub(super) mod tests {
                 .negotiated_cipher_suite()
                 .map(|s| u16::from(s.suite()))
         );
-        assert_eq!(info.client_hello.as_ref().unwrap().raw_handshake, hello);
+        let captured = info.client_hello.as_ref().unwrap();
+        assert_eq!(captured.raw_handshake, hello);
+        let compact = server.buffered_bytes();
+        assert!(captured.iter_extensions().next().is_some());
+        assert_eq!(server.buffered_bytes(), compact);
+        #[cfg(windows)]
+        {
+            let owned = &captured.extensions;
+            assert_eq!(
+                server.buffered_bytes() - compact,
+                owned.capacity() * size_of::<crate::net::tls::hello::Extension>()
+                    + owned.iter().map(|ext| ext.data.capacity()).sum::<usize>()
+            );
+        }
         assert!(!info.resumed);
         assert_eq!(server.peer.uni_streams, 3);
 

@@ -5,6 +5,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,6 +31,8 @@ var (
 	warmup      = flag.Duration("warmup", time.Second, "untimed warmup")
 	duration    = flag.Duration("duration", 5*time.Second, "measurement interval")
 	size        = flag.Int("size", 2, "expected body bytes (ok for two, otherwise all x)")
+	upload      = flag.Int("upload", 0, "POST this many x bytes instead of GET")
+	ca          = flag.String("ca", "", "PEM certificate or CA for verified localhost TLS with HTTP/1.1")
 	short       = flag.Bool("close", false, "close after each request")
 	rate        = flag.Int("rate", 0, "aggregate offered requests/s, zero for closed loop")
 	ramp        = flag.Duration("ramp", 0, "spread initial starts over the first part of warmup")
@@ -138,6 +142,7 @@ type stream struct {
 	conn    net.Conn
 	r       *bufio.Reader
 	buf     []byte
+	config  *tls.Config
 }
 
 func (s *stream) fail(stage string, err error) (int, bool) {
@@ -157,12 +162,24 @@ func (s *stream) close() {
 // bytes and latency. Reject non-fixed-length responses to avoid misframing.
 func (s *stream) exchange(req, want []byte) (int, bool) {
 	if s.conn == nil {
-		c, err := net.DialTimeout("tcp4", *addr, 3*time.Second)
-		if err != nil {
-			return s.fail("dial", err)
+		if s.config != nil {
+			c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp4", *addr, s.config)
+			if err != nil {
+				return s.fail("tls", err)
+			}
+			if c.ConnectionState().NegotiatedProtocol != "http/1.1" {
+				c.Close()
+				return -1, true
+			}
+			s.conn = c
+		} else {
+			c, err := net.DialTimeout("tcp4", *addr, 3*time.Second)
+			if err != nil {
+				return s.fail("dial", err)
+			}
+			s.conn = c
 		}
-		s.conn = c
-		s.r.Reset(c)
+		s.r.Reset(s.conn)
 	}
 	if err := s.conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		return s.fail("deadline", err)
@@ -235,8 +252,8 @@ type result struct {
 	ioErrors, warmupErrors breakdown
 }
 
-func run(id int, res *result, req, want []byte, start, end time.Time) {
-	s := stream{r: bufio.NewReaderSize(nil, 8192), buf: make([]byte, min(32768, len(want)))}
+func run(id int, res *result, req, want []byte, config *tls.Config, start, end time.Time) {
+	s := stream{r: bufio.NewReaderSize(nil, 8192), buf: make([]byte, min(32768, len(want))), config: config}
 	defer s.close()
 	first := start.Add(-*warmup)
 	next := first
@@ -333,6 +350,43 @@ func writeSeries(rows []counts) error {
 	return f.Close()
 }
 
+func loadTLS(filename string) (*tls.Config, error) {
+	if filename == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(data) {
+		return nil, fmt.Errorf("no PEM certificates in %q", filename)
+	}
+	return &tls.Config{
+		RootCAs:    roots,
+		ServerName: "localhost",
+		NextProtos: []string{"http/1.1"},
+	}, nil
+}
+
+// Build one immutable wire image for all connections before timing starts.
+func request(target string, closeAfter bool, bodyBytes int) []byte {
+	mode := "keep-alive"
+	if closeAfter {
+		mode = "close"
+	}
+	if bodyBytes == 0 {
+		return []byte(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: %s\r\n\r\n", target, mode))
+	}
+	head := fmt.Sprintf("POST %s HTTP/1.1\r\nHost: localhost\r\nConnection: %s\r\nContent-Length: %d\r\n\r\n", target, mode, bodyBytes)
+	req := make([]byte, len(head)+bodyBytes)
+	copy(req, head)
+	for i := len(head); i < len(req); i++ {
+		req[i] = 'x'
+	}
+	return req
+}
+
 func main() {
 	flag.Parse()
 	dest, err := netip.ParseAddrPort(*addr)
@@ -340,16 +394,17 @@ func main() {
 		*concurrency < 1 || *concurrency > 4096 ||
 		*duration <= 0 || *duration > time.Hour || *warmup < 0 || *warmup > time.Hour ||
 		*ramp < 0 || *ramp > *warmup || *retryDelay < 0 ||
-		*size < 0 || *size > 64<<20 || *rate < 0 || *rate > 1e8 ||
+		*size < 0 || *size > 64<<20 || *upload < 0 || *upload > 64<<20 || *rate < 0 || *rate > 1e8 ||
 		!strings.HasPrefix(*path, "/") || strings.ContainsAny(*path, "\r\n\t ") {
 		flag.Usage()
 		os.Exit(2)
 	}
-	mode := "keep-alive"
-	if *short {
-		mode = "close"
+	config, err := loadTLS(*ca)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
 	}
-	req := []byte(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: localhost\r\nConnection: %s\r\n\r\n", *path, mode))
+	req := request(*path, *short, *upload)
 	want := bytes.Repeat([]byte("x"), *size)
 	if *size == 2 {
 		want = []byte("ok")
@@ -364,7 +419,7 @@ func main() {
 	var wg sync.WaitGroup
 	wg.Add(len(results))
 	for i := range results {
-		go func(i int) { defer wg.Done(); run(i, &results[i], req, want, start, end) }(i)
+		go func(i int) { defer wg.Done(); run(i, &results[i], req, want, config, start, end) }(i)
 	}
 	time.Sleep(time.Until(start))
 	fmt.Fprintln(os.Stderr, "READY")

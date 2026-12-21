@@ -210,6 +210,49 @@ impl Pending {
     }
 }
 
+trait ClientIo: Read + Write {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl ClientIo for CoreConnection {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
+        CoreConnection::file_sender(self)
+    }
+}
+
+#[cfg(test)]
+impl ClientIo for std::net::TcpStream {}
+
+// Keep ownership until the last short write, without assembling a second
+// contiguous wire image. Charge even shared data against slow clients.
+enum Payload {
+    Shared(Arc<[u8]>),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Prefetched(Vec<u8>),
+}
+
+impl Payload {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Prefetched(bytes) => bytes,
+        }
+    }
+
+    fn charge(&self) -> usize {
+        match self {
+            Self::Shared(bytes) => bytes.len(),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::Prefetched(bytes) => bytes.capacity(),
+        }
+    }
+}
+
 // Keeping the driver separate from the capability permits deterministic partial
 // I/O tests without exposing raw sockets, descriptors, or a second public API.
 struct State {
@@ -219,6 +262,7 @@ struct State {
     /// Set once by the owning connection after handshake; plaintext stays None.
     tls: Option<Arc<TlsHandshakeInfo>>,
     input: Vec<u8>,
+    input_start: usize,
     parser: RequestParser,
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
@@ -230,6 +274,9 @@ struct State {
     interim: bool,
     response_body: Option<OutgoingBody>,
     output: Vec<u8>,
+    payload: Option<Payload>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    file: Option<Box<crate::static_files::Transfer>>,
     // Plaintext consumed by Write, including any data still queued in rustls.
     written: usize,
     write_started: Option<Instant>,
@@ -256,6 +303,7 @@ impl State {
             access_fields: AccessFields::ALL,
             tls: None,
             input: Vec::new(),
+            input_start: 0,
             parser: RequestParser::default(),
             exchanges: None,
             waker: None,
@@ -266,6 +314,9 @@ impl State {
             interim: false,
             response_body: None,
             output: Vec::new(),
+            payload: None,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            file: None,
             written: 0,
             write_started: None,
             write_progress: WriteProgress::default(),
@@ -303,12 +354,12 @@ impl State {
             Some(body) => (
                 Some(config.body_deadline(start)),
                 body,
-                self.parser.body_bytes(self.input.len()),
+                self.parser.body_bytes(self.input.len() - self.input_start),
             ),
             None => (
                 start.checked_add(Duration::from_millis(config.header_timeout_ms)),
                 start,
-                self.input.len(),
+                self.input.len() - self.input_start,
             ),
         };
         // Keep the original absolute upload deadline. Time during which the
@@ -373,6 +424,7 @@ impl State {
         self.request_storage()
             .saturating_add(self.input.capacity())
             .saturating_add(self.output.capacity())
+            .saturating_add(self.payload.as_ref().map_or(0, Payload::charge))
             .saturating_add(
                 self.response_body
                     .as_ref()
@@ -408,7 +460,16 @@ impl State {
         true
     }
 
-    fn tick<S: Read + Write>(
+    fn drop_body(&mut self) {
+        self.response_body = None;
+        self.payload = None;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.file = None;
+        }
+    }
+
+    fn tick<S: ClientIo>(
         &mut self,
         stream: &mut S,
         config: &HttpConfig,
@@ -430,10 +491,11 @@ impl State {
         if !alive {
             // A TLS close alert can outlive the HTTP exchange. This includes
             // failure to charge a handler's buffers after the last callback.
-            self.response_body = None;
+            self.drop_body();
             self.pending = None;
             self.wake_at = None;
             self.input = Vec::new();
+            self.input_start = 0;
             self.parser.reset();
             if self.output.is_empty() {
                 self.output = Vec::new();
@@ -446,7 +508,7 @@ impl State {
         TickResult { alive, logs }
     }
 
-    fn drive<S: Read + Write>(
+    fn drive<S: ClientIo>(
         &mut self,
         stream: &mut S,
         config: &HttpConfig,
@@ -502,35 +564,77 @@ impl State {
         let mut attempts_left = IO_ATTEMPT_BUDGET;
         let mut handled = 0;
         let mut complete_reply = false;
-        // Application readers can inspect the supplied slice. Keep their
-        // scratch local to this turn and initialize it only for streaming.
-        let new_scratch = || [0; READ_CHUNK];
-        let mut response_scratch = None;
-
         loop {
             if !self.output.is_empty() {
                 self.write_started.get_or_insert(now);
                 // Headers already in flight cannot be rewritten, but the socket
                 // still closes after that response when draining begins.
                 self.close_after_write |= self.draining && !self.interim;
-                if self.written == self.output.len() {
-                    if let Some(body) = &mut self.response_body {
+                let tail = self.payload.as_ref().map_or(&[][..], Payload::bytes);
+                let wire_len = self.output.len() + tail.len();
+                if self.written == wire_len {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    if let Some(file) = &mut self.file {
                         if io_left == 0 || attempts_left == 0 {
                             self.yielded = true;
                             return true;
                         }
                         attempts_left -= 1;
-                        let buf = response_scratch.get_or_insert_with(new_scratch);
-                        match body.read_next(buf, &mut self.output) {
+                        let result = file.poll(|| stream.file_sender());
+                        if matches!(result, Ok(None)) {
+                            self.write_progress.wait_for_source(now);
+                            self.waiting = true;
+                            return true;
+                        }
+                        if self.write_progress.resume(now) {
+                            self.last_activity = now;
+                        }
+                        match result {
+                            Ok(Some(n)) => {
+                                self.transport_sent = self.transport_sent.saturating_add(n as u64);
+                                self.last_activity = now;
+                                if file.remaining() == 0 {
+                                    io_left = io_left.saturating_sub(n);
+                                    self.drop_body();
+                                }
+                                // A nonfinal completion only schedules the next
+                                // pool job. No worker copy or readiness watch
+                                // is needed until a socket reports WouldBlock.
+                            }
+                            Ok(None) => unreachable!(),
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                                if !self.fallback_file(buffer_limit) {
+                                    return false;
+                                }
+                            }
+                            Err(_) => return false,
+                        }
+                        continue;
+                    }
+
+                    if let Some(body) = &mut self.response_body {
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        if let Some(Payload::Prefetched(bytes)) = self.payload.take() {
+                            // The prefetched prefix is fully written. Reuse its
+                            // allocation for all remaining upstream reads.
+                            self.output = bytes;
+                            body.first = false;
+                            self.written = self.output.len();
+                        }
+                        if io_left == 0 || attempts_left == 0 {
+                            self.yielded = true;
+                            return true;
+                        }
+                        attempts_left -= 1;
+                        match body.read_next(&mut self.output, &mut self.written) {
                             Ok(block) => {
                                 if self.write_progress.resume(now) {
                                     self.last_activity = now;
                                 }
                                 if !matches!(block, Block::More) {
                                     self.response_body = None;
-                                }
-                                if !matches!(block, Block::Eof) {
-                                    self.written = 0;
                                 }
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -586,6 +690,7 @@ impl State {
                         Err(_) => return false,
                     }
                     self.output = Vec::new();
+                    self.payload = None;
                     self.written = 0;
                     if self.interim {
                         // Keep the parser, absolute read deadline and proxy slot
@@ -624,13 +729,24 @@ impl State {
                     self.yielded = true;
                     return true;
                 }
-                let end = self.written + io_left.min(self.output.len() - self.written);
+                let end = self.written + io_left.min(wire_len - self.written);
                 attempts_left -= 1;
-                match stream.write(&self.output[self.written..end]) {
+                let header = self.output.len();
+                let write = if end <= header {
+                    stream.write(&self.output[self.written..end])
+                } else if self.written >= header {
+                    stream.write(&tail[self.written - header..end - header])
+                } else {
+                    stream.write_vectored(&[
+                        io::IoSlice::new(&self.output[self.written..]),
+                        io::IoSlice::new(&tail[..end - header]),
+                    ])
+                };
+                match write {
                     Ok(0) => return false,
                     Ok(count) => {
                         self.written += count;
-                        complete_reply |= completed.is_some() && self.written == self.output.len();
+                        complete_reply |= completed.is_some() && self.written == wire_len;
                         io_left -= count;
                         if self.tls.is_none() {
                             self.transport_sent = self.transport_sent.saturating_add(count as u64);
@@ -653,8 +769,11 @@ impl State {
             let parsed = if self.pending.is_some() {
                 Ok(None)
             } else {
-                self.parser
-                    .parse_buffered(&mut self.input, limits, |head, raw| {
+                self.parser.parse_at(
+                    &mut self.input,
+                    &mut self.input_start,
+                    limits,
+                    |head, raw| {
                         let length = head.body_length();
                         let has_body = length != Some(0);
                         let ctx = head.context_mut();
@@ -698,7 +817,8 @@ impl State {
                                 status,
                                 message: "Upload rejected",
                             })
-                    })
+                    },
+                )
             };
             if entropy_failed {
                 return false;
@@ -707,14 +827,24 @@ impl State {
                 Ok(Some(parsed)) => {
                     // Guard the framing boundary even if a future parser has a
                     // regression; malformed clients must not trigger drain panics.
-                    if parsed.consumed == 0 || parsed.consumed > self.input.len() {
+                    if parsed.consumed == 0 || parsed.consumed > self.input.len() - self.input_start
+                    {
                         if !self.queue_error(500, config, next_id, logs) {
                             return false;
                         }
                         continue;
                     }
-                    self.input.drain(..parsed.consumed);
-                    if self.input.capacity() > READ_CHUNK.min(buffer_limit / 2) {
+                    self.input_start += parsed.consumed;
+                    if self.input_start == self.input.len() {
+                        self.input.clear();
+                        self.input_start = 0;
+                    }
+                    // Release oversized upload buffers before charging the reply.
+                    if self.input.capacity() > READ_CHUNK.min(buffer_limit / 2)
+                        && self.input.len() - self.input_start <= READ_CHUNK
+                    {
+                        self.input.drain(..self.input_start);
+                        self.input_start = 0;
                         self.input.shrink_to_fit();
                     }
                     self.request_started = (!self.input.is_empty()).then_some(self.last_read);
@@ -728,6 +858,7 @@ impl State {
                     self.close_after_write =
                         !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
                     if let Reply::Pending(exchange) = reply {
+                        self.access_fields.retain_for_response(&mut ctx, config);
                         self.request_started = None;
                         // The completed request gets one head deadline, including
                         // any remaining setup. Partial upstream heads never renew it.
@@ -824,16 +955,19 @@ impl State {
                     let available = buffer_limit.saturating_sub(self.request_storage());
                     // Fit a streamed fragment within the remaining budget. A
                     // one-byte probe still distinguishes idle/EOF from overflow.
-                    let count = remaining
-                        .min(io_left)
-                        .min(READ_CHUNK)
-                        .min(available.saturating_sub(self.input.len()).max(1));
+                    let count = remaining.min(io_left).min(READ_CHUNK).min(
+                        available
+                            .saturating_sub(self.input.len())
+                            .max(self.parser.discard_remaining())
+                            .max(1),
+                    );
                     attempts_left -= 1;
                     let read = SOCKET_READ.with_borrow_mut(|buf| -> io::Result<_> {
                         let n = stream.read(&mut buf[..count])?;
-                        let appended = n == 0
+                        let skip = self.parser.discard_prefix(n);
+                        let appended = n == skip
                             || self.append(
-                                &buf[..n],
+                                &buf[skip..n],
                                 available.min(input_limit),
                                 self.parser.expected_length().unwrap_or(growth_cap),
                             );
@@ -911,6 +1045,30 @@ impl State {
                 .is_none_or(|lease| lease.retain(retained))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fallback_file(&mut self, buffer_limit: usize) -> bool {
+        let available = buffer_limit.saturating_sub(self.input.capacity());
+        let size = (available / 2)
+            .min(READ_CHUNK)
+            .min(available.saturating_sub(self.output.capacity()));
+        if size == 0 {
+            return false;
+        }
+        self.output
+            .reserve_exact(size.saturating_sub(self.output.len()));
+        let file = self.file.take().expect("active transfer");
+        let body = self.response_body.as_mut().expect("file body");
+        body.remaining = Some(file.remaining());
+        body.reader = file.fallback(size);
+        body.source.as_mut().expect("file source").buffered_bytes = size;
+        let retained = self.retained_bytes();
+        retained <= buffer_limit
+            && self
+                .lease
+                .as_mut()
+                .is_none_or(|lease| lease.retain(retained))
+    }
+
     fn poll_exchange(
         &mut self,
         hint: &mut Option<crate::Http1BodyHint>,
@@ -918,6 +1076,21 @@ impl State {
         let worker = self.exchanges.as_deref().ok_or(500u16)?;
         let waker = self.waker.as_ref().ok_or(500u16)?;
         match &mut self.pending {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Some(pending) if self.tls.is_none() && pending.ctx.method != "HEAD" => {
+                let mut body = None;
+                let poll = pending.exchange.poll_plain_http1(
+                    worker,
+                    waker,
+                    hint,
+                    &mut self.file,
+                    &mut body,
+                )?;
+                if let Some(bytes) = body {
+                    self.payload = Some(Payload::Prefetched(bytes));
+                }
+                Ok(poll)
+            }
             Some(pending) => pending.exchange.poll_http1(worker, waker, true, hint),
             None => self
                 .parser
@@ -1004,6 +1177,7 @@ impl State {
             // eligible for pipeline parsing.
             self.close_after_write = true;
             self.input = Vec::new();
+            self.input_start = 0;
             let Some(ctx) = self.parser.take_incomplete_request() else {
                 return Step::Close;
             };
@@ -1046,7 +1220,16 @@ impl State {
                 )
                 .map_err(|_| crate::response::invalid_response(source.is_some()))?;
             if complete {
-                self.append_complete_body()?;
+                let room = buffer_limit.saturating_sub(self.input.capacity());
+                if self.output.capacity() > room {
+                    // Leave room for a smaller streamed block when the complete
+                    // wire image cannot fit alongside a pipelined request.
+                    self.output.shrink_to(
+                        room.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
+                    );
+                } else {
+                    self.append_complete_body()?;
+                }
             }
             Ok(status)
         });
@@ -1058,6 +1241,7 @@ impl State {
                 status
             }
             Err(status) => {
+                self.drop_body();
                 let (encoded, status) =
                     error_response(status, ctx.version, head, Some(&ctx.request_id));
                 self.output = encoded;
@@ -1077,8 +1261,9 @@ impl State {
             retained = self.retained_bytes();
         }
         if retained > buffer_limit {
-            self.response_body = None;
+            self.drop_body();
             self.input = Vec::new();
+            self.input_start = 0;
             self.close_after_write = true;
             (self.output, status) = error_response(503, ctx.version, head, Some(&ctx.request_id));
         }
@@ -1135,18 +1320,34 @@ impl State {
         match reply {
             Reply::Pending(_) => unreachable!(),
             Reply::Buffered(response) => {
+                let shared = response.body.len() > 2048
+                    && !chunked
+                    && crate::response::send_body(
+                        response.status,
+                        Some(response.body.len() as u64),
+                        head,
+                    );
                 self.output = encode(
                     response.status,
                     &response.headers,
-                    Body::Buffered {
-                        bytes: &response.body,
-                        chunked,
+                    if shared {
+                        Body::Shared {
+                            length: response.body.len(),
+                        }
+                    } else {
+                        Body::Buffered {
+                            bytes: &response.body,
+                            chunked,
+                        }
                     },
                     version,
                     head,
                     self.close_after_write,
                     Some(&ctx.request_id),
                 )?;
+                if shared {
+                    self.payload = Some(Payload::Shared(response.body));
+                }
                 Ok(response.status)
             }
             Reply::Stream(response) => {
@@ -1165,6 +1366,20 @@ impl State {
                     self.close_after_write,
                     Some(&ctx.request_id),
                 )?;
+                let mut remaining = response.length;
+                if let Some(payload) = &self.payload {
+                    let size = payload.bytes().len() as u64;
+                    let Some(rest) = remaining.and_then(|n| n.checked_sub(size)) else {
+                        return Err("invalid prefetched length".into());
+                    };
+                    if !send_body || size == 0 {
+                        return Err("invalid prefetched response body".into());
+                    }
+                    if rest == 0 {
+                        return Ok(response.status);
+                    }
+                    remaining = Some(rest);
+                }
                 if send_body {
                     // Reuse the charged head buffer for each subsequent block.
                     // Even a tight budget can stream with smaller reads.
@@ -1172,12 +1387,17 @@ impl State {
                     let chunked = response.length.is_none() && version == Version::Http11;
                     let bytes = response.length.unwrap_or(u64::MAX).min(READ_CHUNK as u64) as usize;
                     let reserve = available.min(bytes + if chunked { CHUNK_OVERHEAD } else { 0 });
-                    self.output
-                        .reserve_exact(reserve.saturating_sub(self.output.len()));
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let reserve = if self.file.is_some() { 0 } else { reserve };
+                    if self.payload.is_none() {
+                        self.output
+                            .reserve_exact(reserve.saturating_sub(self.output.len()));
+                    }
                     self.response_body = Some(OutgoingBody {
                         reader: response.reader,
+                        first: true,
                         source: None,
-                        remaining: response.length,
+                        remaining,
                         chunked,
                     });
                 }
@@ -1203,7 +1423,9 @@ impl State {
         {
             Some(ctx) => Ok(ctx),
             None => {
-                let Some(id) = next_id(crate::request_id::header_data(&self.input)) else {
+                let Some(id) = next_id(crate::request_id::header_data(
+                    &self.input[self.input_start..],
+                )) else {
                     return false;
                 };
                 Err(id)
@@ -1214,6 +1436,7 @@ impl State {
             Err(id) => id,
         };
         self.input = Vec::new();
+        self.input_start = 0;
         self.parser.reset();
         self.request_started = None;
         self.body_started = None;
@@ -1244,6 +1467,7 @@ struct AsyncSource {
 }
 
 struct OutgoingBody {
+    first: bool,
     source: Option<AsyncSource>,
     reader: Box<dyn Read + Send>,
     remaining: Option<u64>,
@@ -1258,13 +1482,22 @@ enum Block {
 
 impl OutgoingBody {
     /// Refill only after the preceding block has been accepted by Write.
-    fn read_next(&mut self, scratch: &mut [u8], output: &mut Vec<u8>) -> io::Result<Block> {
+    fn read_next(&mut self, output: &mut Vec<u8>, written: &mut usize) -> io::Result<Block> {
         let capacity = output
             .capacity()
             .saturating_sub(if self.chunked { CHUNK_OVERHEAD } else { 0 })
-            .min(scratch.len());
+            .min(READ_CHUNK);
         let limit = self.remaining.unwrap_or(u64::MAX).min(capacity as u64) as usize;
-        let count = self.reader.read(&mut scratch[..limit])?;
+        // A reader can inspect the whole destination. Never expose the head
+        // or bytes from another response. Reuse initialized storage on retries.
+        if std::mem::take(&mut self.first) {
+            output.clear();
+        }
+        let start = if self.chunked { CHUNK_OVERHEAD - 2 } else { 0 };
+        output.resize(start + limit, 0);
+        // On WouldBlock, Interrupted or EOF nothing is ready to send.
+        *written = output.len();
+        let count = self.reader.read(&mut output[start..])?;
         if count > limit || (count == 0 && self.remaining.is_some()) {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -1273,12 +1506,16 @@ impl OutgoingBody {
             // flush completes so the driver cannot resume request parsing.
             return Ok(Block::Eof);
         }
-        output.clear();
+        output.truncate(start + count);
+        *written = 0;
         if self.chunked {
-            write!(output, "{count:x}\r\n")?;
-        }
-        output.extend_from_slice(&scratch[..count]);
-        if self.chunked {
+            let digits = if count == 0 {
+                1
+            } else {
+                count.ilog(16) as usize + 1
+            };
+            *written = start - digits - 2;
+            write!(&mut output[*written..start], "{count:x}\r\n")?;
             output.extend_from_slice(b"\r\n");
         }
         if let Some(remaining) = &mut self.remaining {
@@ -1408,6 +1645,8 @@ mod tests {
             }
         }
     }
+
+    impl ClientIo for ScriptedIo {}
 
     struct ScriptedIo {
         input: VecDeque<u8>,
@@ -1543,6 +1782,10 @@ mod tests {
     }
 
     mod limits;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod prefetch;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    mod sendfile;
     mod streaming;
     mod write;
 

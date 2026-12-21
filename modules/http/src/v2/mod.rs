@@ -74,8 +74,72 @@ pub(crate) struct Connection {
     close_notify: bool,
 }
 
+// TLS and plain TCP read directly into initialized connection-local storage.
+// The unparsed suffix moves only when the next read needs space at the end.
+#[derive(Default)]
+struct Input {
+    storage: Vec<u8>,
+    start: usize,
+    end: usize,
+}
+
+impl std::ops::Deref for Input {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.storage[self.start..self.end]
+    }
+}
+
+impl Input {
+    fn capacity(&self) -> usize {
+        self.storage.capacity()
+    }
+
+    fn trim_excess(&mut self) {
+        self.compact();
+        self.storage.truncate(self.end.max(CHUNK));
+        self.storage.shrink_to_fit();
+    }
+
+    fn consume(&mut self, n: usize) {
+        self.start += n;
+        if self.start == self.end {
+            self.start = 0;
+            self.end = 0;
+        }
+    }
+
+    fn compact(&mut self) {
+        self.storage.copy_within(self.start..self.end, 0);
+        self.end -= self.start;
+        self.start = 0;
+    }
+
+    fn read(&mut self, socket: &mut impl Read, limit: usize) -> std::io::Result<usize> {
+        if self.end == self.storage.len() && self.start != 0 {
+            self.compact();
+        }
+        if self.end == self.storage.len() {
+            // A complete MAX_FRAME plus header is always parsed before reading.
+            let target = if self.end < CHUNK {
+                CHUNK
+            } else {
+                frame::MAX_FRAME + 9
+            };
+            debug_assert!(self.end < target);
+            self.storage.reserve_exact(target - self.end);
+            self.storage.resize(target, 0);
+        }
+        let stop = self.storage.len().min(self.end + limit);
+        let n = socket.read(&mut self.storage[self.end..stop])?;
+        self.end += n;
+        Ok(n)
+    }
+}
+
 struct Transport {
-    input: Vec<u8>,
+    input: Input,
     preface: bool,
     eof: bool,
     reading: Option<Instant>,
@@ -223,7 +287,7 @@ impl Connection {
 impl Transport {
     fn new(now: Instant) -> Self {
         Self {
-            input: Vec::new(),
+            input: Input::default(),
             preface: true,
             eof: false,
             reading: None,
@@ -325,7 +389,6 @@ impl Transport {
         };
         let mut reads = IO_BUDGET;
         let mut calls = FRAME_BUDGET;
-        let mut scratch = [0; CHUNK];
         let mut resume_read = false;
         while !session.closing && !self.eof && session.output.len() < IO_BUDGET {
             let mut offset = 0;
@@ -380,7 +443,7 @@ impl Transport {
                     self.read_size = 0;
                 }
             }
-            self.input.drain(..offset);
+            self.input.consume(offset);
             if resume_read || session.closing {
                 break;
             }
@@ -388,11 +451,8 @@ impl Transport {
                 resume_read = true;
                 break;
             }
-            let amount = reads
-                .min(CHUNK)
-                .min(frame::MAX_FRAME + 9 - self.input.len());
             calls -= 1;
-            match socket.read(&mut scratch[..amount]) {
+            match self.input.read(socket, reads.min(CHUNK)) {
                 Ok(0) => {
                     self.eof = true;
                     self.reading = None;
@@ -400,15 +460,6 @@ impl Transport {
                 }
                 Ok(n) => {
                     reads -= n;
-                    if self.input.capacity() < self.input.len() + n {
-                        let target = if self.input.len() + n <= CHUNK {
-                            CHUNK
-                        } else {
-                            frame::MAX_FRAME + 9
-                        };
-                        self.input.reserve_exact(target - self.input.len());
-                    }
-                    self.input.extend_from_slice(&scratch[..n]);
                     self.last_activity = turn.now;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -437,8 +488,12 @@ impl Transport {
         {
             turn.waker.wake_by_ref();
         }
-        if self.input.is_empty() && self.input.capacity() > CHUNK {
-            self.input = Vec::new();
+        // Active uploads often fill the next frame on the following turn.
+        // Keep their initialized frame buffer while the lease has room.
+        if self.input.is_empty()
+            && (self.preface || (session.streams.is_empty() && self.input.capacity() > CHUNK))
+        {
+            self.input = Input::default();
         }
         if !pending && session.closing {
             return false;
@@ -450,17 +505,24 @@ impl Transport {
         {
             session.output = Vec::new();
         }
-        let base = connection_reserve() + self.input.capacity() + session.block_capacity();
+        let base = connection_reserve() + session.block_capacity();
         let output_extra = session.output.capacity().saturating_sub(CHUNK);
         let table_extra = session.hpack.extra_capacity();
-        if session.lease.retain(base + output_extra + table_extra) {
+        if session
+            .lease
+            .retain(base + self.input.capacity() + output_extra + table_extra)
+        {
             return true;
         }
         // Geometric growth can leave substantial slack even in a pending
         // batch. Compact only under pressure and charge the actual capacity.
         let compact_output = output_extra != 0 && session.output.len() < session.output.capacity();
-        if table_extra == 0 && !compact_output {
+        let compact_input = self.input.len().max(CHUNK) < self.input.capacity();
+        if table_extra == 0 && !compact_output && !compact_input {
             return false;
+        }
+        if compact_input {
+            self.input.trim_excess();
         }
         if table_extra != 0 {
             session.hpack.compact();
@@ -469,7 +531,9 @@ impl Transport {
             session.output.shrink_to_fit();
         }
         session.lease.retain(
-            base + session.output.capacity().saturating_sub(CHUNK) + session.hpack.extra_capacity(),
+            base + self.input.capacity()
+                + session.output.capacity().saturating_sub(CHUNK)
+                + session.hpack.extra_capacity(),
         )
     }
 

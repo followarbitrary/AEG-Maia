@@ -223,17 +223,62 @@ impl RequestParser {
         }
     }
 
-    /// The transport owns a mutable receive buffer. After incremental decoding,
-    /// discard consumed chunk frames, keeping the original head for sampling
-    /// and any unfinished line for the next read. The body moves directly to
-    /// the handler on completion. The public slice parser retains wire offsets.
+    // After validating Content-Length, bypass the receive Vec for further
+    // discarded bytes. Leave any bytes from the next request to the parser.
+    pub(super) fn discard_remaining(&self) -> usize {
+        if !matches!(self.receiver.mode, BodyMode::Discard) {
+            return 0;
+        }
+        self.head
+            .as_ref()
+            .and_then(ParsedHead::body_length)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn discard_prefix(&mut self, count: usize) -> usize {
+        let skip = count.min(self.discard_remaining());
+        if skip == 0 {
+            return 0;
+        }
+        let head = self.head.as_mut().expect("fixed discard body");
+        head.parsed.consumed -= skip;
+        self.receiver.decoded += skip;
+        if head.parsed.consumed == head.head_length {
+            // Completion can leave input.len() unchanged.
+            self.last_input_length = 0;
+        }
+        skip
+    }
+
+    #[cfg(test)]
     pub(super) fn parse_buffered(
         &mut self,
         input: &mut Vec<u8>,
         limits: ParseLimits,
         on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
     ) -> Result<Option<Incoming>, ParseError> {
-        let result = self.parse_with_head(input, limits, MAX_BUFFERED_BODY_BYTES, on_head)?;
+        self.parse_at(input, &mut 0, limits, on_head)
+    }
+
+    /// The transport owns a mutable receive buffer. After incremental decoding,
+    /// discard consumed chunk frames, keeping the original head for sampling
+    /// and any unfinished line for the next read. The body moves directly to
+    /// the handler on completion. The public slice parser retains wire offsets.
+    pub(super) fn parse_at(
+        &mut self,
+        input: &mut Vec<u8>,
+        start: &mut usize,
+        limits: ParseLimits,
+        on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
+    ) -> Result<Option<Incoming>, ParseError> {
+        let result =
+            self.parse_with_head(&input[*start..], limits, MAX_BUFFERED_BODY_BYTES, on_head)?;
+        // Complete pipeline entries only advance a cursor. Compact a partial
+        // request once, just before the driver needs space for another read.
+        if result.is_none() && *start != 0 {
+            input.drain(..*start);
+            *start = 0;
+        }
         if let Some(head) = self.head.as_mut() {
             head.header_capacity.get_or_insert_with(|| {
                 let mut bytes = head.parsed.ctx.head_bytes();

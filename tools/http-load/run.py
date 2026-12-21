@@ -2,12 +2,14 @@
 
 import argparse
 import contextlib
+import hashlib
 import json
 import math
 import os
 import signal
 import subprocess as sp
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,7 +31,7 @@ def shape(rtt, loss):
         )
 
 
-def config(mode, default_rate, body_bytes, workers=1, pool=1024):
+def config(mode, default_rate, body_bytes, workers=1, pool=1024, *, static_root=None, upload_bytes=0):
     base = f"""[process]
 workers = {workers}
 listen = []
@@ -55,17 +57,16 @@ proxy_pass = "127.0.0.1:9844"
 proxy_max_in_flight = 2048
 """,
         )
-    body = "ok" if body_bytes == 2 else "x" * body_bytes
+    route = '[[modules.http.routes]]\npath = "/bench"\n'
+    if static_root:
+        route += f'static_root = "{static_root}"\n'
+    else:
+        if upload_bytes:
+            route += 'method = "POST"\n'
+        body = "ok" if body_bytes == 2 else "x" * body_bytes
+        route += f'body = "{body}"\n'
     if mode == "inline":
-        return (
-            "load-default",
-            base
-            + f"""version = "v1"
-[[modules.http.routes]]
-path = "/bench"
-body = "{body}"
-""",
-        )
+        return "load-default", base + 'version = "v1"\n' + route
     version = {"tls": "v1", "h2": "v2", "off": "v3", "on": "v3"}[mode]
     if version in ("v2", "v3") and not default_rate:
         base += "max_streams_per_sec = 1000000\n"
@@ -78,10 +79,7 @@ http3_coalesce_small_responses = {str(mode == "on").lower()}
 certificate = "cert.pem"
 private_key = "key.pem"
 handshake_timeout_ms = 5000
-[[modules.http.routes]]
-path = "/bench"
-body = "{body}"
-""",
+""" + route,
     )
 
 
@@ -91,8 +89,20 @@ def children(pid):
 
 
 @contextlib.contextmanager
-def server(mode, default_rate, body_bytes, workers, pool):
-    binary, text = config(mode, default_rate, body_bytes, workers, pool)
+def static_fixture(size):
+    if not size:
+        yield None
+        return
+    with tempfile.TemporaryDirectory(dir="/tmp") as root:
+        # The Go client independently generates the same binary stream before warmup.
+        Path(root, "bench").write_bytes(hashlib.shake_256(b"maia-http-load").digest(size))
+        yield root
+
+
+@contextlib.contextmanager
+def server(mode, default_rate, body_bytes, workers, pool, *, static_root=None, upload_bytes=0):
+    binary, text = config(mode, default_rate, body_bytes, workers, pool,
+                          static_root=static_root, upload_bytes=upload_bytes)
     Path("load.toml").write_text(text)
     with open("events", "w+") as log:
         proc = sp.Popen(["./" + binary, "run", "-c", "load.toml"], stdout=log, stderr=log)
@@ -112,6 +122,29 @@ def server(mode, default_rate, body_bytes, workers, pool):
             proc.send_signal(signal.SIGQUIT)
             if proc.wait(timeout=8) != 0:
                 raise RuntimeError(Path("events").read_text()[-1000:])
+
+
+def worker_cpu(pids):
+    # Maia keeps its worker and static file threads alive across both barriers.
+    main = files = total = 0
+    for pid in pids:
+        for task in Path(f"/proc/{pid}/task").iterdir():
+            ns = int((task / "schedstat").read_text().split()[0])
+            total += ns
+            if task.name == str(pid):
+                main += ns
+            elif (task / "comm").read_text().strip() == "maia-static":
+                files += ns
+    return {"cpu_ns": main, "file_cpu_ns": files, "worker_cpu_ns": total}
+
+
+def worker_memory(pids):
+    rss = hwm = 0
+    for pid in pids:
+        status = Path(f"/proc/{pid}/status").read_text()
+        rss += int(status.split("VmRSS:")[1].split()[0])
+        hwm += int(status.split("VmHWM:")[1].split()[0])
+    return {"rss_kib": rss, "rss_hwm_kib": hwm}
 
 
 def counters(pids, client, shaping=True):
@@ -135,9 +168,7 @@ def counters(pids, client, shaping=True):
                 "InErrors",
             ) and headers.startswith(("Udp:", "Tcp:")):
                 result[headers.split(":")[0] + key] = int(value)
-    result["cpu_ns"] = sum(
-        int(Path(f"/proc/{pid}/schedstat").read_text().split()[0]) for pid in pids
-    )
+    result.update(worker_cpu(pids))
     ticks = Path(f"/proc/{client}/stat").read_text().split()
     result["client_cpu_ms"] = round(
         1000 * (int(ticks[13]) + int(ticks[14])) / os.sysconf("SC_CLK_TCK")
@@ -181,7 +212,7 @@ def pin_process(pid, cpus):
 
 def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
             plan=None, origin_pid=None, client_procs=2, h1_parser="auto", h1_head_bytes=0,
-            stall_probe=False):
+            stall_probe=False, static_bytes=0, upload_bytes=0, pipeline=1):
     command = [
         "./client",
         "-proto",
@@ -197,6 +228,12 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
     ]
     if body_bytes != 2:
         command.extend(["-body-bytes", str(body_bytes)])
+    if static_bytes:
+        command.extend(["-static-bytes", str(static_bytes)])
+    if upload_bytes:
+        command.extend(["-upload-bytes", str(upload_bytes)])
+    if pipeline > 1:
+        command.extend(["-pipeline", str(pipeline)])
     if stall_probe:
         import stallprobe
 
@@ -233,10 +270,7 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
             if plan and origin_pid is not None:
                 # The origin survives across rounds, even on an early client EOF.
                 pin_process(origin_pid, warmup_mask)
-        rss = sum(
-            int(Path(f"/proc/{pid}/status").read_text().split("VmRSS:")[1].split()[0])
-            for pid in pids
-        )
+        memory = worker_memory(pids)
         data, _ = client.communicate("quit\n", timeout=10)
         if client.returncode:
             return {"failure": "client exit"}
@@ -248,7 +282,7 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
             sample.setdefault("h1_parser", "stdlib")
             sample.setdefault("h1_head_bytes", 40)
         sample.update({k: after[k] - v for k, v in before.items()})
-        sample["rss_kib"] = rss
+        sample.update(memory)
         if sample["errors"]:
             sample["failure"] = "request"
         elif rate and sample["ok"] != (rate * duration + 999) // 1000:
@@ -259,6 +293,11 @@ def measure(pids, proto, c, streams, duration, body_bytes, rate, shaping=True,
 
 
 def run(args):
+    with static_fixture(args.static_bytes) as root:
+        run_matrix(args, root)
+
+
+def run_matrix(args, static_root):
     # Only the pure inline matrix runs without a separate origin process.
     inline_only = set(args.modes) == {"inline"}
     plan = None
@@ -303,11 +342,18 @@ def run(args):
                                 ),
                                 "ms": args.duration,
                             }
-                            row["body_bytes"] = args.body_bytes
+                            row["body_bytes"] = args.static_bytes or args.body_bytes
+                            if args.static_bytes:
+                                row["static_bytes"] = args.static_bytes
+                            if args.upload_bytes:
+                                row["upload_bytes"] = args.upload_bytes
+                            if args.pipeline > 1:
+                                row["pipeline"] = args.pipeline
                             if plan:
                                 row["cpu_affinity"] = plan
                             with server(
-                                mode, args.default_rate, args.body_bytes, args.workers, args.pool
+                                mode, args.default_rate, args.body_bytes, args.workers, args.pool,
+                                static_root=static_root, upload_bytes=args.upload_bytes,
                             ) as pids:
                                 if args.curl_requests:
                                     probe = sp.run(
@@ -349,6 +395,9 @@ def run(args):
                                             h1_parser=args.h1_parser,
                                             h1_head_bytes=args.h1_head_bytes,
                                             stall_probe=args.stall_probe,
+                                            static_bytes=args.static_bytes,
+                                            upload_bytes=args.upload_bytes,
+                                            pipeline=args.pipeline,
                                         )
                                     )
                             print(json.dumps(row), flush=True)
@@ -384,6 +433,13 @@ def parse_args(argv=None):
     parser.add_argument("--origin-procs", type=int, default=2, help="Go origin GOMAXPROCS (default 2)")
     parser.add_argument("--streams", type=int, default=32)
     parser.add_argument("--body-bytes", type=int, default=2, help="Go response size")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--static-bytes", type=int, default=0,
+                          help="serve a binary file at /bench, up to 8 MiB")
+    workload.add_argument("--upload-bytes", type=int, default=0,
+                          help="POST a fixed request body, up to 64 KiB")
+    workload.add_argument("--pipeline", type=int, default=1,
+                          help="GETs per closed-loop batch (inline only)")
     parser.add_argument("--rate", type=int, default=0, help="scheduled requests/s, 0 for closed loop")
     parser.add_argument(
         "--stall-probe", action="store_true",
@@ -413,6 +469,20 @@ def parse_args(argv=None):
     )
     parser.add_argument("--curl-warmup", type=int, default=100)
     args = parser.parse_args(argv)
+    if not 0 <= args.static_bytes <= 8 * 1024 * 1024 or not 0 <= args.upload_bytes <= 65536:
+        parser.error("static size must be 0..8388608 and upload size 0..65536 bytes")
+    if not 1 <= args.pipeline <= 256:
+        parser.error("pipeline depth must be 1..256")
+    if (args.static_bytes or args.upload_bytes or args.pipeline > 1) and (
+        "h1" in args.modes or args.curl_requests
+    ):
+        parser.error("static, POST and pipeline require direct Go modes, e.g. --modes inline")
+    if args.static_bytes and args.body_bytes != 2:
+        parser.error("--static-bytes determines the response size, omit --body-bytes")
+    if args.upload_bytes and args.h1_head_bytes:
+        parser.error("--h1-head-bytes only supports GET")
+    if args.pipeline > 1 and (set(args.modes) != {"inline"} or args.rate):
+        parser.error("--pipeline requires --modes inline and closed loop")
     if args.stall_probe and (args.rate <= 0 or args.curl_requests):
         parser.error("--stall-probe requires a positive --rate with the Go client")
     if (args.h1_parser != "auto" or args.h1_head_bytes) and not {"inline", "h1"}.intersection(args.modes):

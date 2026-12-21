@@ -33,6 +33,34 @@ impl DatagramSocket {
         *self.0.receiving.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Called once by the owning QUIC endpoint. A reload can share this
+    /// socket with the preceding generation until the receive handoff.
+    pub(super) fn grow_receive_buffer(&self, requested: usize) -> io::Result<()> {
+        let _receiving = self.require_ownership()?;
+        let socket = socket2::SockRef::from(&self.0.socket);
+        let current = socket.recv_buffer_size()?;
+        if current >= requested {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Linux silently clamps SO_RCVBUF and reports twice the
+            // accepted request. An inherited socket may exceed today's
+            // cap, so check the effective size on an unbound socket first.
+            use socket2::{Domain, Protocol, Socket, Type};
+            let probe = Socket::new(
+                Domain::for_address(self.local_addr()?),
+                Type::DGRAM,
+                Some(Protocol::UDP),
+            )?;
+            probe.set_recv_buffer_size(requested)?;
+            if probe.recv_buffer_size()? <= current {
+                return Ok(());
+            }
+        }
+        socket.set_recv_buffer_size(requested)
+    }
+
     /// Returns WouldBlock when idle or not the current receiving generation.
     pub fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let _receiving = self.require_ownership()?;

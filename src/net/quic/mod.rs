@@ -36,6 +36,9 @@ use std::time::Instant;
 type Cid = [u8; 8];
 type Ready = Arc<Mutex<VecDeque<Cid>>>;
 const BATCH: usize = 64;
+// Leave space for upload bursts while driving application work between
+// receive batches. The kernel applies its own per-socket cap.
+const RECEIVE_BUFFER: usize = 2 << 20;
 
 fn retry_datagram(error: &io::Error) -> bool {
     #[cfg(windows)]
@@ -118,9 +121,11 @@ impl<A: Application> Entry<A> {
 pub struct Server<A: Application> {
     service: Service<A>,
     sockets: Vec<DatagramSocket>,
+    queues_prepared: bool,
     cursor: usize,
     timers: TimerService,
     ready: Ready,
+    ready_ids: Vec<Cid>,
     connections: HashMap<Cid, Entry<A>>,
     // Client-chosen Initial CIDs are meaningful only on their original path.
     initial: HashMap<(Route, Vec<u8>), Cid>,
@@ -154,6 +159,9 @@ impl Connector {
 impl<A: Application> Server<A> {
     /// Attach listeners assigned to this worker. A worker with no sockets
     /// stays inert and can participate in lifecycle callbacks normally.
+    /// On activation, request a 2 MiB UDP receive buffer per listener
+    /// where supported. Larger queues are kept. This kernel queue is
+    /// independent of the per-connection application buffer budget.
     pub fn new(
         config: Config,
         tls: Arc<rustls::ServerConfig>,
@@ -164,9 +172,11 @@ impl<A: Application> Server<A> {
         Self {
             service: Service { config, tls, app },
             sockets,
+            queues_prepared: false,
             cursor: 0,
             timers,
             ready: Ready::default(),
+            ready_ids: Vec::new(),
             connections: HashMap::new(),
             initial: HashMap::new(),
             draining: false,
@@ -196,22 +206,15 @@ impl<A: Application> Server<A> {
             if initial && (datagram_size < 1200 || !header.token.is_empty()) {
                 return;
             }
-            let existing = self
-                .connections
-                .get_key_value(header.dcid)
-                .map(|(cid, _)| *cid)
-                .or_else(|| {
-                    if initial {
-                        self.initial.get(&(route, header.dcid.to_vec())).copied()
-                    } else {
-                        None
-                    }
-                });
+            let existing = match self.connections.get_mut(header.dcid) {
+                None if initial => self
+                    .initial
+                    .get(&(route, header.dcid.to_vec()))
+                    .and_then(|cid| self.connections.get_mut(cid)),
+                entry => entry,
+            };
             let config = &self.service.config;
-            let (entry, decoded) = if let Some(cid) = existing {
-                let Some(entry) = self.connections.get_mut(&cid) else {
-                    return;
-                };
+            let (entry, decoded) = if let Some(entry) = existing {
                 if entry.conn.route != route {
                     return;
                 }
@@ -288,6 +291,14 @@ impl<A: Application> Server<A> {
         &mut self,
         mut admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
     ) -> Result<Vec<A::Event>, String> {
+        // The core grants the worker's listeners together. Delay tuning
+        // until handoff, and keep serving if the OS denies the request.
+        if !self.queues_prepared && self.sockets.iter().all(DatagramSocket::is_receiving) {
+            for socket in &self.sockets {
+                let _ = socket.grow_receive_buffer(RECEIVE_BUFFER);
+            }
+            self.queues_prepared = true;
+        }
         let mut buf = [0u8; 1473];
         let mut budget = BATCH;
         let start = self.cursor;
@@ -343,13 +354,14 @@ impl<A: Application> Server<A> {
             }
         }
         self.more = budget == 0;
-        let ids: Vec<_> = {
+        {
             let mut ready = self.ready.lock().unwrap();
             let n = ready.len().min(BATCH);
-            ready.drain(..n).collect()
-        };
+            self.ready_ids.clear();
+            self.ready_ids.extend(ready.drain(..n));
+        }
         let mut events = Vec::new();
-        for id in ids {
+        for &id in &self.ready_ids {
             let Some(entry) = self.connections.get_mut(&id) else {
                 continue;
             };

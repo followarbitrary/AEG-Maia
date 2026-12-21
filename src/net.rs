@@ -6,6 +6,10 @@
 
 mod connector;
 mod datagram;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sendfile;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sendfile::FileSender;
 #[cfg(target_os = "linux")]
 mod packet_info;
 #[cfg(windows)]
@@ -144,18 +148,15 @@ impl Notifications {
         }
     }
 }
-// Windows must pin sockets during WSAPoll without holding a connection
-// mutex or duplicating kernel handles. TLS upgrades retain the same socket.
-#[cfg(windows)]
+// Pin sockets during Windows polling and off-thread file sends without
+// holding the reactor lock or exposing a raw socket to a module.
 struct TransportSocket(Arc<TcpStream>);
-#[cfg(windows)]
 impl std::ops::Deref for TransportSocket {
     type Target = TcpStream;
     fn deref(&self) -> &TcpStream {
         &self.0
     }
 }
-#[cfg(windows)]
 impl Read for TransportSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.0.as_ref().read(buf)
@@ -164,7 +165,6 @@ impl Read for TransportSocket {
         self.0.as_ref().read_vectored(bufs)
     }
 }
-#[cfg(windows)]
 impl Write for TransportSocket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.0.as_ref().write(buf)
@@ -176,8 +176,6 @@ impl Write for TransportSocket {
         self.0.as_ref().flush()
     }
 }
-#[cfg(not(windows))]
-type TransportSocket = TcpStream;
 
 enum Transport {
     Plain(TransportSocket),
@@ -312,7 +310,6 @@ pub type AcceptedConnection = Connection;
 pub type ConnectedConnection = Connection;
 impl Connection {
     fn from_stream(stream: TcpStream, origin: ConnectionOrigin) -> Self {
-        #[cfg(windows)]
         let stream = TransportSocket(Arc::new(stream));
         Self {
             origin,
@@ -448,6 +445,11 @@ impl Connection {
                 io::ErrorKind::AlreadyExists,
                 "connection already upgraded or closed",
             ));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        // Only a live FileSender holds a weak socket reference.
+        if state.socket().is_some_and(|s| Arc::weak_count(&s.0) != 0) {
+            return Err(io::Error::other("plaintext file transfer in progress"));
         }
         if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
             return Err(io::Error::new(

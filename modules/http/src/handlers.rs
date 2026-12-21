@@ -7,6 +7,13 @@ use crate::{
 use std::io::Cursor;
 use std::sync::Arc;
 
+// Opaque to external handlers. Only a built-in route can identify its body
+// as an allocation that outlives all streams and is shared by this worker.
+pub enum Multiplexed {
+    Ordinary(Reply),
+    Inline(Response),
+}
+
 struct InlineHandler(Response);
 
 impl Handler for InlineHandler {
@@ -17,6 +24,10 @@ impl Handler for InlineHandler {
     fn handle(&self, _ctx: &HttpContext) -> Response {
         // Share the immutable body but let the transport amend its own headers.
         self.0.clone()
+    }
+
+    fn respond_multiplexed(&self, _ctx: &HttpContext) -> Multiplexed {
+        Multiplexed::Inline(self.0.clone())
     }
 
     fn respond(&self, ctx: &HttpContext) -> Reply {

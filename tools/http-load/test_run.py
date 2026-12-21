@@ -3,6 +3,7 @@ import io
 import json
 import subprocess
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import curl_probe
@@ -10,6 +11,30 @@ import run
 
 
 class LoadConfigTests(unittest.TestCase):
+    def test_file_and_upload_routes_use_direct_servers(self):
+        for mode in ("inline", "tls", "h2", "off", "on"):
+            with self.subTest(mode=mode):
+                _, static = run.config(mode, False, 2, static_root="/tmp/load")
+                self.assertIn('path = "/bench"\nstatic_root = "/tmp/load"', static)
+                self.assertNotIn("body =", static)
+                self.assertNotIn("POST", static)
+                _, post = run.config(mode, False, 2, upload_bytes=65536)
+                self.assertIn('path = "/bench"\nmethod = "POST"\nbody = "ok"', post)
+                self.assertNotIn("static_root", post)
+
+    def test_fixture_matches_go_binary_stream_and_cleans_up(self):
+        for size, tail in [
+            (65536, "ecc611707ef64dfce400e08b3efaa7b7"),
+            (1048576, "8d430af7497ac61bc407a8134c9f48a2"),
+            (8388608, "bd51d06ee61cd87835592601e1573b3a"),
+        ]:
+            with run.static_fixture(size) as root:
+                payload = Path(root, "bench").read_bytes()
+                self.assertEqual(len(payload), size)
+                self.assertEqual(payload[-16:].hex(), tail)
+                self.assertNotEqual(payload[:32768], payload[32768:65536])
+            self.assertFalse(Path(root).exists())
+
     def test_inline_uses_plain_http_without_proxy(self):
         for size, body in [(2, "ok"), (5, "xxxxx")]:
             with self.subTest(size=size):
@@ -77,6 +102,18 @@ class LoadConfigTests(unittest.TestCase):
             ["--h1-head-bytes", "128"],
             ["--modes", "tls", "h2", "--h1-parser", "stdlib"],
             ["--modes", "off", "--h1-head-bytes", "1024"],
+            ["--modes", "inline", "--static-bytes", "8388609"],
+            ["--modes", "inline", "--static-bytes", "64", "--body-bytes", "4"],
+            ["--modes", "inline", "--static-bytes", "64", "--upload-bytes", "1"],
+            ["--modes", "h1", "--static-bytes", "65536"],
+            ["--modes", "h1", "--upload-bytes", "1"],
+            ["--modes", "h2", "--upload-bytes", "65537"],
+            ["--modes", "inline", "--upload-bytes", "1", "--h1-head-bytes", "1024"],
+            ["--modes", "on", "--upload-bytes", "1", "--curl-requests", "2"],
+            ["--modes", "inline", "--pipeline", "0"],
+            ["--modes", "inline", "--pipeline", "257"],
+            ["--modes", "inline", "--pipeline", "2", "--rate", "1000"],
+            ["--modes", "inline", "h2", "--pipeline", "2"],
         ]:
             with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as exc:
@@ -85,10 +122,36 @@ class LoadConfigTests(unittest.TestCase):
 
 
 class LoopbackTests(unittest.TestCase):
+    @patch("run.measure", return_value={"errors": 0})
+    @patch("run.server")
+    def test_extended_workloads_report_sizes_and_keep_small_responses(self, server, measure):
+        for option, size in (("static_bytes", 8388608), ("upload_bytes", 65536), ("pipeline", 204)):
+            flags = ["--modes", "inline", "--no-shaping", "--concurrency", "1", "--rounds", "1"]
+            args = run.parse_args([*flags, "--" + option.replace("_", "-"), str(size)])
+            server.return_value = contextlib.nullcontext([9])
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                run.run(args)
+            sample = json.loads(out.getvalue())
+            self.assertEqual(sample[option], size)
+            self.assertEqual(sample["body_bytes"], args.static_bytes or 2)
+            self.assertEqual(measure.call_args.kwargs[option], size)
+            self.assertEqual(measure.call_args.args[5], 2)
+            self.assertEqual(bool(server.call_args.kwargs["static_root"]), bool(args.static_bytes))
+            self.assertEqual(server.call_args.kwargs["upload_bytes"], args.upload_bytes)
+
+    @patch("run.sp.Popen")
+    def test_go_client_receives_requested_options(self, popen):
+        popen.return_value.__enter__.return_value.stdout.readline.return_value = ""
+        for option, value in (("static_bytes", 1048576), ("upload_bytes", 65536), ("pipeline", 204)):
+            run.measure([9], "h1", 1, 1, 1000, 2, 0, **{option: value})
+            cmd = popen.call_args.args[0]
+            self.assertEqual(cmd[cmd.index("-" + option.replace("_", "-")) + 1], str(value))
+            self.assertNotIn("-body-bytes", cmd)
+
     @patch("stallprobe.monitor")
     @patch("run.counters", return_value={})
     @patch("run.sp.Popen")
-    @patch("run.Path.read_text", return_value="VmRSS: 100 KiB")
+    @patch("run.Path.read_text", return_value="VmHWM: 120 kB\nVmRSS: 100 kB")
     def test_probe_uses_go_start_and_includes_drain(self, read_text, popen, counters, monitor):
         client = popen.return_value.__enter__.return_value
         client.stdout.readline.side_effect = ["ready", "done"]
@@ -112,7 +175,7 @@ class LoopbackTests(unittest.TestCase):
     @patch("run.counters", return_value={})
     @patch("run.server")
     @patch("run.sp.Popen")
-    @patch("run.Path.read_text", return_value="VmRSS: 100 KiB")
+    @patch("run.Path.read_text", return_value="VmHWM: 120 kB\nVmRSS: 100 kB")
     def test_inline_pins_only_two_roles_and_sends_h1_options(
         self, read_text, popen, server, counters, pin, affinity
     ):
@@ -259,12 +322,13 @@ class LoopbackTests(unittest.TestCase):
         client.returncode = 0
         client.communicate.return_value = ('{"errors": 0, "ok": 1}', "")
         read_text.side_effect = [
-            "Tcp: ActiveOpens\nTcp: 10", "100", "0 " * 16,
-            "Tcp: ActiveOpens\nTcp: 17", "112", "0 " * 16,
-            "VmRSS: 100 KiB",
+            "Tcp: ActiveOpens\nTcp: 10", "100", "21", "maia-static\n", "8", "other", "0 " * 16,
+            "Tcp: ActiveOpens\nTcp: 17", "112", "50", "maia-static\n", "9", "other", "0 " * 16,
+            "VmHWM: 190 kB\nVmRSS: 100 kB",
         ]
         with (
             patch("run.os.sysconf", return_value=100, create=True),
+            patch("run.Path.iterdir", return_value=[Path("1"), Path("2"), Path("3")]),
             contextlib.redirect_stdout(io.StringIO()) as output,
         ):
             run.run(args)
@@ -276,6 +340,8 @@ class LoopbackTests(unittest.TestCase):
         self.assertNotIn("-h1-parser", popen.call_args.args[0])
         self.assertNotIn("-h1-head-bytes", popen.call_args.args[0])
         self.assertNotIn("-stall-probe", popen.call_args.args[0])
+        for flag in ("-static-bytes", "-upload-bytes", "-pipeline"):
+            self.assertNotIn(flag, popen.call_args.args[0])
         self.assertNotIn("stall_probe", row)
         self.assertEqual((row["h1_parser"], row["h1_head_bytes"]), ("stdlib", 40))
         origin_env, client_env = (call.kwargs["env"] for call in popen.call_args_list)
@@ -283,6 +349,9 @@ class LoopbackTests(unittest.TestCase):
         self.assertEqual(client_env["GOMAXPROCS"], "1")
         self.assertEqual(row["TcpActiveOpens"], 7)
         self.assertEqual(row["cpu_ns"], 12)
+        self.assertEqual(row["file_cpu_ns"], 29)
+        self.assertEqual(row["worker_cpu_ns"], 42)
+        self.assertEqual((row["rss_kib"], row["rss_hwm_kib"]), (100, 190))
         self.assertNotIn("failure", row)
         self.assertNotIn("up_packets", row)
         shape.assert_not_called()

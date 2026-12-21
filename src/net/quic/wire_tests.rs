@@ -150,20 +150,23 @@ struct Flight {
     now: Instant,
 }
 
-// Prepare a valid coalesced Finished and 1-RTT stream data at a known time.
-fn flight() -> Flight {
-    let now = Instant::now();
-    let (tls, mut client) = endpoints(ALPN, PARAMS);
-    let config = Config {
+fn test_config() -> Config {
+    Config {
         max_connections: 1,
         handshake_timeout_ms: 20,
         idle_timeout_ms: 1000,
         keep_alive_timeout_ms: 1000,
         drain_timeout_ms: 1000,
         max_bidi_total: 0,
-    };
+    }
+}
+
+// Prepare a valid coalesced Finished and 1-RTT stream data at a known time.
+fn flight() -> Flight {
+    let now = Instant::now();
+    let (tls, mut client) = endpoints(ALPN, PARAMS);
     let mut server = Server::new(
-        config,
+        test_config(),
         tls,
         Echo::default(),
         Vec::new(),
@@ -400,14 +403,7 @@ fn connector_only_attaches_the_named_modules_assigned_listeners() {
         .collect();
     let connector = Connector::new().with_udp_listeners(listeners);
     let (tls, _) = endpoints(ALPN, PARAMS);
-    let config = Config {
-        max_connections: 1,
-        handshake_timeout_ms: 20,
-        idle_timeout_ms: 1000,
-        keep_alive_timeout_ms: 1000,
-        drain_timeout_ms: 1000,
-        max_bidi_total: 0,
-    };
+    let config = test_config();
     for (module, names) in [
         ("alpha", vec!["udp-0", "udp-2"]),
         ("beta", vec!["udp-1"]),
@@ -435,6 +431,55 @@ fn connector_only_attaches_the_named_modules_assigned_listeners() {
         server.quiesce();
         assert!(server.is_drained());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
+    use crate::net::ListenerBinding;
+    use crate::platform::Poller;
+    use socket2::SockRef;
+    use std::net::UdpSocket;
+
+    let mut handles = Vec::new();
+    let listeners = ["quic", "other"]
+        .into_iter()
+        .map(|module| {
+            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            SockRef::from(&socket).set_recv_buffer_size(8192).unwrap();
+            handles.push(socket.try_clone().unwrap());
+            let binding = ListenerBinding {
+                address: socket.local_addr().unwrap(),
+                module: module.to_owned(),
+                name: "udp".into(),
+            };
+            (binding, socket)
+        })
+        .collect();
+    let size = |index: usize| SockRef::from(&handles[index]).recv_buffer_size().unwrap();
+    let initial = size(0);
+    let sample = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sample = SockRef::from(&sample);
+    sample.set_recv_buffer_size(RECEIVE_BUFFER).unwrap();
+    let expected = sample.recv_buffer_size().unwrap().max(initial);
+    let connector = Connector::new().with_udp_listeners(listeners);
+    let poller = Poller::new().unwrap();
+    connector.register_udp(&poller, 11).unwrap();
+    let (tls, _) = endpoints(ALPN, PARAMS);
+    let mut server = connector.quic_server(
+        "quic",
+        test_config(),
+        tls,
+        Echo::default(),
+        TimerService::new(),
+    );
+    server.tick(|_| None).unwrap();
+    assert_eq!(size(0), initial, "not yet the receiving generation");
+    connector.set_udp_ownership(true, &poller, 11).unwrap();
+    server.tick(|_| None).unwrap();
+    assert_eq!(size(0), expected);
+    assert_eq!(size(1), initial);
 }
 
 #[cfg(windows)]

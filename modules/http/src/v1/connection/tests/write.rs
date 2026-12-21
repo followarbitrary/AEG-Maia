@@ -145,7 +145,8 @@ fn pending_tls_flush_gets_no_rate_credit_for_plaintext_queued() {
     let mut io = ScriptedIo::new(&[request("/"), request("/next")].concat());
     io.block_flush = true;
     assert!(tick(&mut state, &mut io, &config, &handler, false, now).alive);
-    assert_eq!(state.written, state.output.len());
+    assert_eq!(state.written, state.output.len() + 8192);
+    assert_eq!(io.output.len(), state.written);
     assert_eq!(state.deadline(&config), Some(now + ms(2000)));
     io.block_flush = false;
     assert!(

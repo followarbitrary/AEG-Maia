@@ -252,6 +252,36 @@ impl Exchange for Open {
         waker: &Waker,
         _: bool,
     ) -> Result<ExchangePoll, u16> {
+        self.open(worker, waker, None)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn poll_plain_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        _: &mut Option<crate::Http1BodyHint>,
+        file: &mut Option<Box<Transfer>>,
+        _body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        self.open(worker, waker, Some(file))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod sendfile;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use sendfile::Transfer;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type Transfer = ();
+
+impl Open {
+    fn open(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        _transfer: Option<&mut Option<Box<Transfer>>>,
+    ) -> Result<ExchangePoll, u16> {
         let Some(task) = &self.pending else {
             let slot = file_pool(worker).map_err(|_| 503u16)?.reserve()?;
             let handler = self.handler.clone();
@@ -273,6 +303,16 @@ impl Exchange for Open {
         };
         let headers = self.handler.headers(mime);
         if self.head || length == 0 {
+            return Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, headers, Some(length), io::empty()),
+                buffered_bytes: 0,
+            });
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(transfer) = _transfer.filter(|_| length >= LARGE_BLOCK as u64) {
+            *transfer = Some(Box::new(Transfer::new(slot, file, length, waker.clone())));
+            // The driver only uses this reader on fallback, after replacing
+            // it with the pool reader for the untransferred range.
             return Ok(ExchangePoll::Ready {
                 response: StreamResponse::new(200, headers, Some(length), io::empty()),
                 buffered_bytes: 0,

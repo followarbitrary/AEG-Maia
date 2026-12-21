@@ -469,6 +469,11 @@ struct Relay {
     ended: bool,
 }
 
+struct Http1Output<'a> {
+    hint: &'a mut Option<crate::Http1BodyHint>,
+    body: Option<&'a mut Option<Vec<u8>>>,
+}
+
 fn local_pressure(error: &io::Error) -> bool {
     if error.kind() == io::ErrorKind::OutOfMemory {
         return true;
@@ -543,7 +548,32 @@ impl Exchange for Relay {
         complete: bool,
         hint: &mut Option<crate::Http1BodyHint>,
     ) -> Result<ExchangePoll, u16> {
-        self.poll_request(worker, waker, complete, Some(hint))
+        self.poll_request(
+            worker,
+            waker,
+            complete,
+            Some(Http1Output { hint, body: None }),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn poll_plain_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        hint: &mut Option<crate::Http1BodyHint>,
+        _: &mut Option<Box<crate::static_files::Transfer>>,
+        body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll_request(
+            worker,
+            waker,
+            true,
+            Some(Http1Output {
+                hint,
+                body: Some(body),
+            }),
+        )
     }
 
     fn upstream_timeout(&mut self) {
@@ -563,14 +593,14 @@ impl Relay {
         worker: &ExchangeContext,
         waker: &Waker,
         complete: bool,
-        hint: Option<&mut Option<crate::Http1BodyHint>>,
+        http1: Option<Http1Output<'_>>,
     ) -> Result<ExchangePoll, u16> {
         // Custom handlers may delegate without forwarding on_worker_start.
         // Health probes call poll_once directly and have their own limit.
         if self.worker_slot.is_none() {
             self.worker_slot = Some(worker.proxy_limit.acquire()?);
         }
-        match self.poll_once(worker, waker, complete, hint) {
+        match self.poll_once(worker, waker, complete, http1) {
             Err(status @ 502..=504) => self.on_failure(status),
             result => result,
         }
@@ -648,7 +678,7 @@ impl Relay {
         worker: &ExchangeContext,
         waker: &Waker,
         complete: bool,
-        hint: Option<&mut Option<crate::Http1BodyHint>>,
+        http1: Option<Http1Output<'_>>,
     ) -> Result<ExchangePoll, u16> {
         if complete && !self.ended {
             match self.remaining {
@@ -711,11 +741,7 @@ impl Relay {
                     attempt.record(false, Instant::now());
                 }
             }
-            self.body_timeout = (head.status < 500
-                && selected.as_ref().is_some_and(Selection::managed)
-                && !self.decoder.complete())
-            .then(Arc::default);
-            let body_hint = self.decoder.prepare_reader(hint.is_some());
+            let body_hint = self.decoder.prepare_reader(http1.is_some());
             // A fully buffered HTTP/1 body needs no more socket reads.
             // Preserve the existing watch for the idle pool, but allow at
             // most one wake if the peer sends data or FIN before handoff.
@@ -723,9 +749,21 @@ impl Relay {
                 && sent_all
                 && matches!(body_hint, Some(crate::Http1BodyHint::Complete));
             socket.set_interest_once(keep_watch, false);
-            if let Some(out) = hint {
-                *out = body_hint;
+            if let Some(out) = http1 {
+                *out.hint = body_hint;
+                if let Some(body) = out.body {
+                    // The driver pays for the prefetch. The reader must
+                    // still finish any remainder before returning the socket.
+                    *body = self.decoder.take_large_body();
+                    if body.is_some() {
+                        *out.hint = None;
+                    }
+                }
             }
+            self.body_timeout = (head.status < 500
+                && selected.as_ref().is_some_and(Selection::managed)
+                && !self.decoder.complete())
+            .then(Arc::default);
             let body = UpstreamBody {
                 keep_watch,
                 selected,
@@ -794,7 +832,7 @@ impl Relay {
         // Once an HTTP/1 upload is complete the worker polls each head
         // notification. Keep the read watch through fragmented heads and
         // pool handoff. Other waits can be stalled by downstream pressure.
-        if complete && hint.is_some() {
+        if complete && http1.is_some() {
             socket.set_interest(true, false);
         } else {
             socket.set_interest_once(true, false);
@@ -942,6 +980,98 @@ mod tests {
         next.poll_http1(&worker, Waker::noop(), true, &mut None)
             .unwrap();
         assert!(!next.dial.reused);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn large_prefetch_handoff_and_legacy_reader_both_return_clean_sockets() {
+        for (plain, excess, tail, cancel) in [
+            (false, "", "", false),
+            (true, "", "", false),
+            (true, "extra", "", false),
+            (true, "", "xy", false),
+            (true, "", "xy", true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let handler = ReverseProxyHandler::new(
+                RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap(),
+            );
+            let worker = ExchangeContext::new(
+                aeg_maia::net::Connector::new(),
+                aeg_maia::timer::TimerService::new(),
+                &crate::HttpConfig::default(),
+            );
+            let mut relay = handler.start(&test_request(), false).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut hint = None;
+            let mut body = None;
+            let mut poll = |relay: &mut Relay| {
+                if plain {
+                    relay.poll_plain_http1(&worker, Waker::noop(), &mut hint, &mut None, &mut body)
+                } else {
+                    relay.poll_http1(&worker, Waker::noop(), true, &mut hint)
+                }
+                .unwrap()
+            };
+            while !matches!(poll(&mut relay), ExchangePoll::Wait(None)) {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let (mut peer, _) = listener.accept().unwrap();
+            // Supply a deterministic coalesced read, independent of TCP splits.
+            let payload = "abcdef".repeat(1024);
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}{excess}",
+                payload.len() + tail.len()
+            );
+            relay.decoder.buffer_for_test(wire.as_bytes());
+            let ExchangePoll::Ready {
+                mut response,
+                buffered_bytes,
+            } = poll(&mut relay)
+            else {
+                panic!("expected prefetched response");
+            };
+            assert_eq!(response.length, Some((payload.len() + tail.len()) as u64));
+            if plain {
+                assert!(body.as_deref() == Some(payload.as_bytes()));
+                assert!(hint.is_none());
+                assert_eq!(buffered_bytes, 0);
+                if tail.is_empty() {
+                    assert!(relay.take_body_timeout().is_none());
+                } else if !cancel {
+                    let mut bytes = [0; 2];
+                    let error = response.reader.read(&mut bytes).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    peer.write_all(tail.as_bytes()).unwrap();
+                    let mut n = 0;
+                    while n < bytes.len() {
+                        assert!(Instant::now() < deadline);
+                        match response.reader.read(&mut bytes[n..]) {
+                            Ok(0) => panic!("early end of body"),
+                            Ok(count) => n += count,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                std::thread::yield_now()
+                            }
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                    assert_eq!(bytes, tail.as_bytes());
+                }
+            } else {
+                assert!(body.is_none());
+                assert!(matches!(hint, Some(crate::Http1BodyHint::Complete)));
+                assert!(buffered_bytes >= payload.len());
+                let mut bytes = Vec::new();
+                response.reader.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, payload.as_bytes());
+            }
+            drop(response);
+            let mut next = handler.start(&test_request(), false).unwrap();
+            next.poll_http1(&worker, Waker::noop(), true, &mut None)
+                .unwrap();
+            assert_eq!(next.dial.reused, excess.is_empty() && !cancel);
+        }
     }
 
     #[test]

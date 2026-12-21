@@ -115,6 +115,25 @@ func TestH1RejectsTrailingBufferedBytes(t *testing.T) {
 	}
 }
 
+func TestH1PipelineVerifiesEveryResponse(t *testing.T) {
+	const ok = responseHead + "ok"
+	for _, mode := range []string{"auto", "stdlib"} {
+		v := newH1Verifier("ok", mode)
+		for _, wire := range []string{
+			ok + ok + ok, ok + ok, ok + responseHead + "ox" + ok, ok + ok + ok + "x",
+		} {
+			err := v.readBatch(bufio.NewReader(strings.NewReader(wire)), 3)
+			if (err == nil) != (wire == ok+ok+ok) {
+				t.Errorf("%s: %v", mode, err)
+			}
+		}
+		r := iotest.OneByteReader(strings.NewReader(ok + ok + ok))
+		if err := v.readBatch(bufio.NewReader(r), 3); err != nil {
+			t.Errorf("%s: %v", mode, err)
+		}
+	}
+}
+
 func TestH1Fallback(t *testing.T) {
 	v := newH1Verifier("ok", "auto")
 	for i, wire := range []string{responseHead + "ok", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"} {

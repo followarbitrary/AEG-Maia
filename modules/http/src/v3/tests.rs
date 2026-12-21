@@ -457,7 +457,7 @@ fn streaming_upload_gets_one_continue_and_commits_only_after_valid_trailers_and_
     );
     let mut upload = session.open(&post, false);
     upload.tick(&mut session, 0).unwrap();
-    assert_eq!(upload.drain(), frame::continue_response());
+    assert_eq!(frame::continue_response(), upload.drain());
     upload.append(&frame::data(&[7; 17_000]), false);
     upload.tick(&mut session, 1).unwrap();
     upload.append(&frame::headers(&[(b"digest", b"ok")]), false);
@@ -468,7 +468,7 @@ fn streaming_upload_gets_one_continue_and_commits_only_after_valid_trailers_and_
     assert_eq!(session.logs.len(), 1);
     let mut invalid = session.open(&post, false);
     invalid.tick(&mut session, 0).unwrap();
-    assert_eq!(invalid.drain(), frame::continue_response());
+    assert_eq!(frame::continue_response(), invalid.drain());
     invalid.append(&frame::data(b"x"), false);
     invalid.append(&frame::headers(&[(b"host", b"other")]), true);
     assert!(invalid.reply(&mut session, 1, 400).is_empty());
@@ -802,6 +802,61 @@ impl io::Read for Origin {
         }
         Err(io::ErrorKind::WouldBlock.into())
     }
+}
+
+#[test]
+fn pending_response_keeps_log_fields_but_releases_the_buffered_upload() {
+    struct Buffered(Origin);
+    impl Handler for Buffered {
+        fn respond(&self, ctx: &HttpContext) -> Reply {
+            assert_eq!(ctx.body, [1; 4096]);
+            assert_eq!(ctx.header("x").unwrap().len(), 1024);
+            Reply::Pending(Box::new(self.0.clone()))
+        }
+    }
+
+    let origin = Origin::default();
+    let mut session = Session::new(Default::default(), Buffered(origin.clone()));
+    let request = head(b"/log?query=private", &[(b"x", &[b'a'; 1024])]);
+    let mut ch = session.open(&request, false);
+    ch.append(&frame::data(&[1; 4096]), false);
+    ch.tick(&mut session, 0).unwrap();
+    let uploading = session.lease.buffer_limit();
+    ch.append(&[], true);
+    ch.tick(&mut session, 1).unwrap();
+    assert!(ch.tx.data.is_empty());
+    assert!(session.lease.buffer_limit() >= uploading + 4096 + 1024);
+    origin.ready.store(true, Ordering::Release);
+    assert_eq!(ch.reply(&mut session, 2, 413), b"early");
+    let log = &session.logs[0];
+    assert_eq!(log.method.as_deref(), Some("POST"));
+    assert_eq!(log.request_url.as_deref(), Some("https://example.test/log"));
+}
+
+#[test]
+fn short_reader_grants_receive_initialized_storage_on_every_call() {
+    struct Reader;
+    impl Handler for Reader {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            StreamResponse::new(200, vec![], Some(385), Reader).into()
+        }
+    }
+    impl io::Read for Reader {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            assert!(bytes.iter().all(|b| *b == 0));
+            bytes.fill(7);
+            Ok(bytes.len())
+        }
+    }
+    let mut session = Session::new(Default::default(), Reader);
+    let mut ch = session.open(&head(b"/", &[]), true);
+    ch.tick_limited(&mut session, 0, 0).unwrap();
+    ch.drain();
+    for grant in [1, 127, 128, 129] {
+        ch.tick_limited(&mut session, 1, grant).unwrap();
+        assert_eq!(ch.drain(), frame::data(&vec![7; grant]));
+    }
+    assert!(ch.tx.finish);
 }
 
 #[test]

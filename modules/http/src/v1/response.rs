@@ -6,7 +6,7 @@ use crate::response::{Decimal, Head, add_header_size, allows_body, buffered_leng
 use crate::types::{Header, MAX_HEADERS, Response, Version, valid_header_value};
 
 const RESPONSE_CHUNK_BYTES: usize = 8 * 1024;
-pub(super) const MAX_COALESCED_BODY: u64 = 2048;
+pub(crate) const MAX_COALESCED_BODY: u64 = 4096;
 
 /// Encode a final response. Caller headers cannot override transport framing.
 /// HEAD preserves the representation's byte length without emitting its body.
@@ -45,8 +45,18 @@ pub fn encode_response_with_framing(
 }
 
 pub(super) enum Body<'a> {
-    Buffered { bytes: &'a [u8], chunked: bool },
-    Stream { length: Option<u64>, complete: bool },
+    Buffered {
+        bytes: &'a [u8],
+        chunked: bool,
+    },
+    /// The driver sends the retained immutable body alongside this head.
+    Shared {
+        length: usize,
+    },
+    Stream {
+        length: Option<u64>,
+        complete: bool,
+    },
 }
 
 pub(super) fn encode(
@@ -60,8 +70,9 @@ pub(super) fn encode(
 ) -> Result<Vec<u8>, String> {
     let (length, chunked, buffered, reserve) = match body {
         Body::Buffered { bytes, chunked } => {
-            (Some(buffered_length(bytes)?), chunked, Some(bytes), 0)
+            (Some(buffered_length(bytes.len())?), chunked, Some(bytes), 0)
         }
+        Body::Shared { length } => (Some(buffered_length(length)?), false, None, 0),
         Body::Stream { length, complete } => {
             // Leave room for a single read into the end of the wire buffer.
             let reserve = match length {
@@ -290,7 +301,10 @@ mod tests {
             (200, false, true, Some(2), 2),
             (200, false, true, Some(1024), 1024),
             (200, false, true, Some(2048), 2048),
-            (200, false, true, Some(2049), 0),
+            (200, false, true, Some(2049), 2049),
+            (200, false, true, Some(4096), 4096),
+            (200, false, true, Some(4097), 0),
+            (200, false, false, Some(4096), 0),
             (200, false, false, Some(2048), 0),
             (200, false, false, Some(2), 0),
             (200, false, true, None, 0),
@@ -311,6 +325,30 @@ mod tests {
             .unwrap();
             assert_eq!(wire.capacity(), wire.len() + extra);
             assert!(wire.ends_with(b"\r\n\r\n"));
+        }
+    }
+
+    #[test]
+    fn shared_bodies_preserve_the_buffered_limit_and_only_allocate_a_head() {
+        for version in [Version::Http10, Version::Http11] {
+            let shared = |length| {
+                encode(
+                    200,
+                    &[],
+                    Body::Shared { length },
+                    version,
+                    false,
+                    false,
+                    Some("transport"),
+                )
+            };
+            let wire = shared(MAX_RESPONSE_BODY_BYTES).unwrap();
+            assert_eq!(wire.len(), wire.capacity());
+            assert!(wire.ends_with(b"\r\n\r\n"));
+            let text = std::str::from_utf8(&wire).unwrap();
+            assert!(text.contains("Content-Length: 65536\r\n"));
+            assert!(!text.contains("Transfer-Encoding"));
+            assert!(shared(MAX_RESPONSE_BODY_BYTES + 1).is_err());
         }
     }
 

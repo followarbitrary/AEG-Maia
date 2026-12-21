@@ -18,6 +18,13 @@ const MAX_FIELDS: usize = 64;
 const READ_BUDGET: usize = 8;
 const CHUNKS_PER_READ: usize = 64;
 
+thread_local! {
+    // Only the proxy's core sockets read into this buffer. The decoder
+    // consumes the initialized prefix before returning to the caller.
+    static UPSTREAM_READ: std::cell::RefCell<[u8; BLOCK]> =
+        const { std::cell::RefCell::new([0; BLOCK]) };
+}
+
 #[derive(Debug)]
 pub(super) struct Head {
     pub(super) status: u16,
@@ -118,7 +125,8 @@ impl Decoder {
         }
         let mut budget = READ_BUDGET;
         loop {
-            let (head, phase, persistent) = match self.next_head(input, &mut budget) {
+            let next = UPSTREAM_READ.with_borrow_mut(|buf| self.next_head(input, &mut budget, buf));
+            let (head, phase, persistent) = match next {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
                 result => result?,
             };
@@ -132,12 +140,19 @@ impl Decoder {
                 continue;
             }
             self.phase = phase;
-            if self.wire.capacity() > BLOCK {
+            if self.start == self.wire.len() {
+                self.release_wire();
+            } else if matches!(phase, Phase::Size) && self.wire.capacity() > BLOCK {
                 self.compact();
                 self.wire.shrink_to(BLOCK);
-            }
-            if self.start == self.wire.len() {
-                self.wire = Vec::new();
+            } else if !matches!(phase, Phase::Size)
+                && self.start != 0
+                && (self.wire.capacity() > BLOCK
+                    || self.wire.capacity() > 2 * (self.wire.len() - self.start))
+            {
+                // Avoid retaining a fragmented head for a small prefetch.
+                // Copy the suffix once instead of compacting then reallocating.
+                self.wire = self.wire[self.start..].to_vec();
                 self.start = 0;
             }
             return Ok(Some(head));
@@ -148,37 +163,24 @@ impl Decoder {
         &mut self,
         input: &mut impl Read,
         budget: &mut usize,
+        scratch: &mut [u8; BLOCK],
     ) -> io::Result<(Head, Phase, bool)> {
-        let mut scratch = [0; BLOCK];
         if self.wire.is_empty() {
             // Parse the first read in place. Only bytes after the head survive
             // this turn, unless the head itself was fragmented.
-            let n = read(input, &mut scratch, budget)?;
+            let n = read(input, scratch, budget)?;
             if n == 0 {
                 return Err(ErrorKind::UnexpectedEof.into());
             }
             let bytes = &scratch[..n];
             if let Some(end) = scan_frame(bytes, &mut self.scanned, MAX_HEAD, true)? {
-                let (head, mut phase, persistent) =
-                    parse_head(&bytes[..end - 4], self.head_request)?;
-                let tail = &bytes[end..];
-                // Excess data must stay visible to reusable().
-                if tail.len() <= INLINE
-                    && matches!(phase, Phase::Fixed(n) if n == tail.len() as u64)
-                {
-                    let mut body = [0; INLINE];
-                    body[..tail.len()].copy_from_slice(tail);
-                    phase = Phase::Inline {
-                        body,
-                        pos: 0,
-                        len: tail.len() as u8,
-                    };
-                } else if !tail.is_empty() {
+                let (head, phase, persistent, keep) =
+                    prefetched_head(&bytes[..end - 4], &bytes[end..], self.head_request)?;
+                if keep != 0 {
                     if matches!(phase, Phase::Size) {
-                        self.wire
-                            .reserve_exact(tail.len().max(INITIAL_CHUNK_BUFFER));
+                        self.wire.reserve_exact(keep.max(INITIAL_CHUNK_BUFFER));
                     }
-                    self.wire.extend_from_slice(tail);
+                    self.wire.extend_from_slice(&bytes[end..end + keep]);
                 }
                 return Ok((head, phase, persistent));
             }
@@ -186,9 +188,15 @@ impl Decoder {
         }
         loop {
             if let Some(frame) = self.buffered_frame(MAX_HEAD, true)? {
-                return parse_head(&self.wire[frame], self.head_request);
+                let (head, phase, persistent, keep) = prefetched_head(
+                    &self.wire[frame],
+                    &self.wire[self.start..],
+                    self.head_request,
+                )?;
+                self.wire.truncate(self.start + keep);
+                return Ok((head, phase, persistent));
             }
-            self.fill(input, budget, &mut scratch, MAX_HEAD)?;
+            self.fill(input, budget, scratch, MAX_HEAD)?;
         }
     }
 
@@ -216,6 +224,28 @@ impl Decoder {
             self.growth = Some(Arc::new(AtomicUsize::new(self.wire.capacity())));
         }
         self.growth.clone().map(Http1BodyHint::Grow)
+    }
+
+    /// Hand large fixed-body prefixes to the HTTP/1 writer. The reader
+    /// still owns any missing bytes. Keep shorter bodies for coalescing.
+    pub(super) fn take_large_body(&mut self) -> Option<Vec<u8>> {
+        let Phase::Fixed(length) = self.phase else {
+            return None;
+        };
+        let available = (self.wire.len() - self.start) as u64;
+        if available <= crate::v1::response::MAX_COALESCED_BODY {
+            return None;
+        }
+        let remaining = length.checked_sub(available)?;
+        if self.start != 0 {
+            self.compact();
+        }
+        self.phase = if remaining == 0 {
+            Phase::Done
+        } else {
+            Phase::Fixed(remaining)
+        };
+        Some(std::mem::take(&mut self.wire))
     }
 
     pub(super) fn read_body(&mut self, input: &mut impl Read, out: &mut [u8]) -> io::Result<usize> {
@@ -283,6 +313,11 @@ impl Decoder {
                         let n = limit.min(self.wire.len() - self.start);
                         out[..n].copy_from_slice(&self.wire[self.start..self.start + n]);
                         self.start += n;
+                        if self.start == self.wire.len() && !matches!(self.phase, Phase::Chunk(_)) {
+                            // Remaining fixed/close-delimited data reads directly
+                            // into out. Only chunked framing reuses wire.
+                            self.release_wire();
+                        }
                         n
                     } else {
                         read(input, &mut out[..limit], &mut budget)?
@@ -358,6 +393,11 @@ impl Decoder {
         self.start = 0;
     }
 
+    fn release_wire(&mut self) {
+        self.wire = Vec::new();
+        self.start = 0;
+    }
+
     fn line(
         &mut self,
         input: &mut impl Read,
@@ -368,7 +408,7 @@ impl Decoder {
             if let Some(frame) = self.buffered_frame(limit, false)? {
                 return Ok(&self.wire[frame]);
             }
-            self.fill(input, budget, &mut [0; BLOCK], BLOCK)?;
+            UPSTREAM_READ.with_borrow_mut(|buf| self.fill(input, budget, buf, BLOCK))?;
         }
     }
 
@@ -417,7 +457,9 @@ impl Decoder {
         if n == 0 {
             return Err(ErrorKind::UnexpectedEof.into());
         }
-        self.compact();
+        if self.wire.len() + n > self.wire.capacity() {
+            self.compact();
+        }
         let needed = self.wire.len() + n;
         if self.wire.capacity() < needed {
             self.wire
@@ -486,6 +528,40 @@ fn forbidden_trailer(name: &str) -> bool {
     hop_by_hop(name)
         || name.eq_ignore_ascii_case("content-length")
         || name.eq_ignore_ascii_case("host")
+}
+
+/// Return how much of the read-ahead must remain in wire. Extra bytes after a
+/// final fixed or bodyless response permanently disqualify the socket for reuse.
+fn prefetched_head(
+    bytes: &[u8],
+    tail: &[u8],
+    head_request: bool,
+) -> io::Result<(Head, Phase, bool, usize)> {
+    let (head, mut phase, mut persistent) = parse_head(bytes, head_request)?;
+    let mut keep = tail.len();
+    match phase {
+        Phase::Done if head.status >= 200 => {
+            persistent &= tail.is_empty();
+            keep = 0;
+        }
+        Phase::Fixed(length) if length <= tail.len() as u64 => {
+            persistent &= length == tail.len() as u64;
+            keep = length as usize;
+            if keep <= INLINE {
+                let mut body = [0; INLINE];
+                body[..keep].copy_from_slice(&tail[..keep]);
+                phase = Phase::Inline {
+                    body,
+                    pos: 0,
+                    len: keep as u8,
+                };
+                keep = 0;
+            }
+        }
+        // An interim response's tail may contain the next head.
+        _ => {}
+    }
+    Ok((head, phase, persistent, keep))
 }
 
 fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool)> {
@@ -992,6 +1068,125 @@ mod tests {
                 matches!(decoder.prepare_reader(http1), Some(Http1BodyHint::Complete)),
                 ready
             );
+        }
+    }
+
+    #[test]
+    fn large_body_handoff_preserves_allocation_and_checks_the_exact_boundary() {
+        for (length, received, take, reuse) in [
+            (4096, 4096, false, false),
+            (4097, 4096, false, false),
+            (4097, 4097, true, true),
+            (4097, 4098, true, false),
+        ] {
+            let mut decoder = Decoder::new(false);
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n{}",
+                "z".repeat(received)
+            );
+            decoder.read_head(&mut wire.as_bytes()).unwrap().unwrap();
+            let original = decoder.wire.as_ptr();
+            let body = decoder.take_large_body();
+            assert_eq!(body.is_some(), take);
+            assert_eq!(decoder.reusable(), reuse);
+            if let Some(body) = body {
+                assert_eq!(body.as_ptr(), original);
+                assert_eq!(body, vec![b'z'; length]);
+                assert!(decoder.complete());
+                assert_eq!(decoder.buffered_bytes(), 0);
+                assert!(decoder.take_large_body().is_none());
+            } else {
+                assert!(!decoder.complete());
+                assert_eq!(decoder.wire.as_ptr(), original);
+                assert_eq!(decoder.wire.len(), received);
+            }
+        }
+    }
+
+    #[test]
+    fn partial_handoff_keeps_the_remaining_length_and_requires_the_last_byte_for_reuse() {
+        for received in [4097, 8150] {
+            let mut decoder = Decoder::new(false);
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: 65536\r\n\r\n{}",
+                "z".repeat(received)
+            );
+            let head = decoder.read_head(&mut wire.as_bytes()).unwrap().unwrap();
+            assert_eq!(head.length, Some(65536));
+            assert!(decoder.prepare_reader(true).is_none());
+            let original = decoder.wire.as_ptr();
+            let body = decoder.take_large_body().unwrap();
+            assert_eq!(body.as_ptr(), original);
+            assert_eq!(body.len(), received);
+            assert_eq!(decoder.buffered_bytes(), 0);
+            assert!(decoder.take_large_body().is_none());
+            assert!(!decoder.reusable());
+            let remaining = 65536 - received;
+            let mut tail = &vec![b'x'; remaining - 1][..];
+            let mut out = [0; BLOCK];
+            while !tail.is_empty() {
+                let n = decoder.read_body(&mut tail, &mut out).unwrap();
+                assert!(n > 0 && out[..n].iter().all(|b| *b == b'x'));
+            }
+            assert!(!decoder.reusable());
+            let mut last = &b"!"[..];
+            assert_eq!(decoder.read_body(&mut last, &mut out).unwrap(), 1);
+            assert_eq!(out[0], b'!');
+            assert!(decoder.reusable());
+        }
+    }
+
+    #[test]
+    fn fixed_and_close_delimited_bodies_release_consumed_prefetch() {
+        for framing in ["Content-Length: 12\r\n", ""] {
+            let mut decoder = Decoder::new(false);
+            let wire = format!("HTTP/1.1 200 OK\r\n{framing}\r\nabcdefghi");
+            let mut tail = &b"jkl"[..];
+            decoder.read_head(&mut wire.as_bytes()).unwrap().unwrap();
+            assert!(decoder.prepare_reader(true).is_none());
+            let mut out = [0; 12];
+            assert_eq!(decoder.read_body(&mut tail, &mut out[..4]).unwrap(), 4);
+            assert!(decoder.buffered_bytes() >= 9);
+            assert_eq!(decoder.read_body(&mut tail, &mut out[4..]).unwrap(), 5);
+            assert_eq!(decoder.buffered_bytes(), 0);
+            assert_eq!(tail, b"jkl");
+            assert_eq!(decoder.read_body(&mut tail, &mut out[9..]).unwrap(), 3);
+            assert_eq!(&out, b"abcdefghijkl");
+            assert_eq!(decoder.read_body(&mut tail, &mut out).unwrap(), 0);
+            assert_eq!(decoder.reusable(), !framing.is_empty());
+        }
+    }
+
+    #[test]
+    fn fragmented_heads_and_interims_keep_only_the_fixed_body() {
+        for interim in ["", "HTTP/1.1 103 Early Hints\r\n\r\n"] {
+            for suffix in ["", "unsolicited"] {
+                for body in ["ok", "123456789abcdef"] {
+                    let mut decoder = Decoder::new(false);
+                    let wire = format!(
+                        "{interim}HTTP/1.1 200 OK\r\nX-Fill: {}\r\nContent-Length: {}\r\n\r\n{body}{suffix}",
+                        "v".repeat(7000),
+                        body.len()
+                    );
+                    let mut input = Fragments {
+                        wire: wire.as_bytes(),
+                        quantum: 4100,
+                        blocked: true,
+                    };
+                    assert!(decoder.read_head(&mut input).unwrap().is_none());
+                    assert_eq!(decoder.read_head(&mut input).unwrap().unwrap().status, 200);
+                    assert!(matches!(
+                        decoder.prepare_reader(true),
+                        Some(Http1BodyHint::Complete)
+                    ));
+                    assert!(decoder.buffered_bytes() <= body.len().max(INLINE));
+                    let mut out = [0; 32];
+                    let n = decoder.read_body(&mut input, &mut out).unwrap();
+                    assert_eq!(&out[..n], body.as_bytes());
+                    assert_eq!(decoder.buffered_bytes(), 0);
+                    assert_eq!(decoder.reusable(), suffix.is_empty());
+                }
+            }
         }
     }
 

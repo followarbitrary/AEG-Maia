@@ -4,6 +4,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/crypto/sha3"
 	"golang.org/x/net/http2"
 )
 
@@ -33,6 +35,59 @@ const server = "127.0.0.1:9843"
 const slowThresholdMS = 50
 
 var expected = "ok"
+
+// Match run.py's binary fixture independently. Generate once, before warmup.
+func staticBody(size int) string {
+	h := sha3.NewShake256()
+	h.Write([]byte("maia-http-load"))
+	var body strings.Builder
+	body.Grow(size)
+	if _, err := io.CopyN(&body, h, int64(size)); err != nil {
+		log.Fatal(err)
+	}
+	return body.String()
+}
+
+type workload struct {
+	wire, upload        []byte
+	headBytes, pipeline int
+}
+
+func newWorkload(headBytes, uploadBytes, pipeline int) *workload {
+	if uploadBytes > 0 {
+		head := fmt.Sprintf("POST /bench HTTP/1.1\r\nHost: localhost\r\nContent-Length: %d\r\n\r\n", uploadBytes)
+		wire := make([]byte, len(head)+uploadBytes)
+		copy(wire, head)
+		upload := wire[len(head):]
+		for i := range upload {
+			upload[i] = 'y'
+		}
+		return &workload{wire: wire, upload: upload, headBytes: len(head), pipeline: 1}
+	}
+	head := h1Request(headBytes)
+	return &workload{wire: []byte(strings.Repeat(head, pipeline)), headBytes: len(head), pipeline: pipeline}
+}
+
+func (w *workload) request(ctx context.Context) (*http.Request, error) {
+	const url = "https://" + server + "/bench"
+	if len(w.upload) > 0 {
+		// Each multiplexed stream needs its own cursor over the same immutable bytes.
+		return http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(w.upload))
+	}
+	return http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+}
+
+func (w *workload) reportH1(summary map[string]any) {
+	summary["h1_head_bytes"] = w.headBytes
+	if w.pipeline > 1 {
+		// Count only complete, verified batches. Preserve their original timings.
+		summary["pipeline"] = w.pipeline
+		summary["latency_unit"] = "batch"
+		summary["requests_ok"] = summary["ok"].(int) * w.pipeline
+		summary["requests_within"] = summary["within"].(int) * w.pipeline
+		summary["request_rps"] = summary["rps"].(float64) * float64(w.pipeline)
+	}
+}
 
 func origin() {
 	listener, err := net.Listen("tcp4", "127.0.0.1:9844")
@@ -100,6 +155,11 @@ func check(res *http.Response, err error, major int) error {
 	return checkBody(res, err, major, expected)
 }
 
+// Do not allocate a whole file per lane or per response.
+const chunkSize = 32 << 10
+
+var bodyChunks = sync.Pool{New: func() any { return new([chunkSize]byte) }}
+
 func checkBody(res *http.Response, err error, major int, expected string) error {
 	if err != nil {
 		return err
@@ -110,10 +170,20 @@ func checkBody(res *http.Response, err error, major int, expected string) error 
 	}
 	// A short ReadFull would turn both clean EOF and a truncated stream
 	// into ErrUnexpectedEOF. Require the transport to report a clean EOF.
-	buf := make([]byte, len(expected)+1)
+	var buf []byte
+	if len(expected) >= chunkSize {
+		chunk := bodyChunks.Get().(*[chunkSize]byte)
+		defer bodyChunks.Put(chunk)
+		buf = chunk[:]
+	} else {
+		buf = make([]byte, len(expected)+1)
+	}
 	n := 0
-	for n < len(buf) {
-		read, err := res.Body.Read(buf[n:])
+	for {
+		read, err := res.Body.Read(buf)
+		if read > len(expected)-n || string(buf[:read]) != expected[n:n+read] {
+			return fmt.Errorf("%w: body mismatch at chunk offset %d", invalidResponse, n)
+		}
 		n += read
 		if err == io.EOF {
 			break
@@ -125,7 +195,7 @@ func checkBody(res *http.Response, err error, major int, expected string) error 
 			return io.ErrNoProgress
 		}
 	}
-	if n != len(expected) || string(buf[:n]) != expected || res.ProtoMajor != major ||
+	if n != len(expected) || res.ProtoMajor != major ||
 		(res.ContentLength >= 0 && res.ContentLength != int64(len(expected))) ||
 		(major == 1 && (res.ProtoMinor != 1 || res.ContentLength < 0 || res.Close)) {
 		return fmt.Errorf("%w: %s length=%d read=%d close=%t", invalidResponse, res.Proto, res.ContentLength, n, res.Close)
@@ -135,7 +205,7 @@ func checkBody(res *http.Response, err error, major int, expected string) error 
 
 type get func() error
 
-func dial(proto string, config *tls.Config, request []byte, verify *h1Verifier) (get, func(), error) {
+func dial(proto string, config *tls.Config, w *workload, verify *h1Verifier) (get, func(), error) {
 	if proto == "h1" || proto == "tls" || proto == "h2" {
 		conn, err := net.DialTimeout("tcp4", server, timeout)
 		if err != nil {
@@ -170,7 +240,7 @@ func dial(proto string, config *tls.Config, request []byte, verify *h1Verifier) 
 				return func() error {
 					ctx, cancel := context.WithTimeout(context.Background(), timeout)
 					defer cancel()
-					req, err := http.NewRequestWithContext(ctx, "GET", "https://"+server+"/bench", nil)
+					req, err := w.request(ctx)
 					if err != nil {
 						return err
 					}
@@ -184,10 +254,10 @@ func dial(proto string, config *tls.Config, request []byte, verify *h1Verifier) 
 			if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 				return err
 			}
-			if _, err := conn.Write(request); err != nil {
+			if _, err := conn.Write(w.wire); err != nil {
 				return err
 			}
-			return verify.read(reader)
+			return verify.readBatch(reader, w.pipeline)
 		}, func() { conn.Close() }, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
@@ -200,7 +270,7 @@ func dial(proto string, config *tls.Config, request []byte, verify *h1Verifier) 
 	return func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, "GET", "https://"+server+"/bench", nil)
+		req, err := w.request(ctx)
 		if err != nil {
 			return err
 		}
@@ -282,6 +352,9 @@ func main() {
 	duration := flag.Duration("duration", 2*time.Second, "timed interval")
 	warmup := flag.Duration("warmup", 400*time.Millisecond, "warmup per lane")
 	body := flag.Int("body-bytes", 2, "response size")
+	static := flag.Int("static-bytes", 0, "expected binary file size")
+	upload := flag.Int("upload-bytes", 0, "POST request body size")
+	pipeline := flag.Int("pipeline", 1, "plain HTTP/1 GETs per batch")
 	rate := flag.Int64("rate", 0, "scheduled arrivals per second, zero for closed loop")
 	stallProbe := flag.Bool("stall-probe", false, "include timing origin, fixed-rate timeline and slow request intervals")
 	h1Parser := flag.String("h1-parser", "auto", "plain H1 response validation: auto or stdlib")
@@ -292,7 +365,13 @@ func main() {
 		(*proto != "h1" && (*h1HeadBytes != 0 || *h1Parser != "auto")) {
 		log.Fatal("invalid H1 settings")
 	}
-	if *proto != "h1" {
+	if *static < 0 || *static > 8<<20 || *upload < 0 || *upload > 65536 || *pipeline < 1 || *pipeline > 256 ||
+		(*static > 0 && (*body != 2 || *upload > 0 || *proto == "origin")) ||
+		(*upload > 0 && (*h1HeadBytes > 0 || *proto == "origin")) ||
+		(*pipeline > 1 && (*proto != "h1" || *static > 0 || *upload > 0 || *rate != 0)) {
+		log.Fatal("invalid static file, upload or pipeline settings")
+	}
+	if *proto != "h1" || *static > 0 {
 		*h1Parser = "stdlib"
 	}
 	scheduled, err := planSize(*rate, *duration)
@@ -302,7 +381,9 @@ func main() {
 	if flag.NArg() != 0 || *warmup < 0 || *streams < 1 || *streams > 100 || *lanes < 1 || *lanes > 2048 {
 		log.Fatal("invalid settings")
 	}
-	if *body != 2 {
+	if *static > 0 {
+		expected = staticBody(*static)
+	} else if *body != 2 {
 		if *body < 1 || *body > 65536 {
 			log.Fatal("custom sizes require 1..65536 bytes")
 		}
@@ -327,7 +408,7 @@ func main() {
 	count := (*lanes + *streams - 1) / *streams
 	// Writes borrow the immutable request. Each H1 connection owns its reader
 	// and verifier, including any scratch space for split bodies.
-	wire := []byte(h1Request(*h1HeadBytes))
+	work := newWorkload(*h1HeadBytes, *upload, *pipeline)
 	verifiers := make([]*h1Verifier, count)
 	conns := make([]get, count)
 	closeConn := make([]func(), count)
@@ -343,7 +424,7 @@ func main() {
 			if *proto == "h1" || *proto == "tls" {
 				verifiers[i] = newH1Verifier(expected, *h1Parser)
 			}
-			conns[i], closeConn[i], err = dial(*proto, tlsConfig, wire, verifiers[i])
+			conns[i], closeConn[i], err = dial(*proto, tlsConfig, work, verifiers[i])
 			if err != nil {
 				log.Fatalf("dial %d [%s]: %v", i, classify(err), err)
 			}
@@ -425,7 +506,7 @@ func main() {
 	}
 	if *proto == "h1" {
 		summary["h1_parser"] = *h1Parser
-		summary["h1_head_bytes"] = len(wire)
+		work.reportH1(summary)
 		fallbacks := 0
 		for _, v := range verifiers {
 			fallbacks += v.fallbacks

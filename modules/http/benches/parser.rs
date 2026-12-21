@@ -3,7 +3,21 @@
 //! `cargo bench --manifest-path modules/http/Cargo.toml --bench parser`.
 //! Incremental cases include appending into a preallocated receive buffer.
 
-use maia_module_http::{ExchangeContext, VARIABLES};
+use maia_module_http::{ExchangeContext, HttpConfig, VARIABLES};
+
+// The standalone parser compiles types.rs but never constructs a transport.
+// Keep the response-only types opaque here, as they are outside the library.
+#[allow(dead_code)]
+mod handlers {
+    pub enum Multiplexed {
+        Ordinary(super::types::Reply),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod static_files {
+    pub enum Transfer {}
+}
 
 // Compile the same private authority checks used by the request parser.
 #[path = "../src/types.rs"]

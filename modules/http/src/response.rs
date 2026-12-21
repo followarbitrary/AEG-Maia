@@ -1,12 +1,14 @@
 //! Final response rules shared by the wire encoders.
 
 use crate::exchange::Source;
+use crate::handlers::Multiplexed;
 use crate::types::{
     MAX_HEADERS, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, current_http_date,
     forbidden_response_header, is_token,
 };
 use crate::{Exchange, Header, Reply, StreamResponse};
-use std::io::Cursor;
+use std::io::Read;
+use std::sync::Arc;
 
 /// Enough for the full unsigned Content-Length range. Also used for :status.
 pub(crate) struct Decimal {
@@ -44,40 +46,70 @@ pub(crate) fn invalid_response(asynchronous: bool) -> u16 {
     if asynchronous { 502 } else { 500 }
 }
 
-pub(crate) fn buffered_length(bytes: &[u8]) -> Result<u64, &'static str> {
-    if bytes.len() > MAX_RESPONSE_BODY_BYTES {
+pub(crate) fn buffered_length(len: usize) -> Result<u64, &'static str> {
+    if len > MAX_RESPONSE_BODY_BYTES {
         return Err("response body exceeds 64 KiB");
     }
-    Ok(bytes.len() as u64)
+    Ok(len as u64)
 }
 
-/// HTTP/2 and HTTP/3 pull both buffered and streaming bodies through a reader.
-/// HTTP/1 writes buffered bytes directly into its pre-sized wire buffer.
+/// The frame encoders can borrow a range directly from a known body.
+/// A reader still uses bounded pulls, including zero-window probes.
+pub(crate) enum Body {
+    Bytes(Arc<[u8]>),
+    Reader(Box<dyn Read + Send>),
+}
+
+pub(crate) struct Outbound {
+    pub status: u16,
+    pub headers: Vec<Header>,
+    pub length: Option<u64>,
+    pub body: Body,
+}
+
+impl From<StreamResponse> for Outbound {
+    fn from(r: StreamResponse) -> Self {
+        Self {
+            status: r.status,
+            headers: r.headers,
+            length: r.length,
+            body: Body::Reader(r.reader),
+        }
+    }
+}
+
 pub(crate) enum StreamReply {
-    Ready(StreamResponse, Source),
+    Ready(Outbound, Source),
     Pending(Box<dyn Exchange>),
 }
 
-impl TryFrom<Reply> for StreamReply {
+impl TryFrom<Multiplexed> for StreamReply {
     type Error = u16;
 
-    fn try_from(reply: Reply) -> Result<Self, u16> {
-        Ok(match reply {
-            Reply::Buffered(r) => {
-                let length = buffered_length(&r.body).map_err(|_| 500u16)?;
-                // The cursor retains the entire Arc until this stream ends.
-                let source = Source {
-                    buffered: r.body.len(),
-                    ..Source::default()
-                };
-                Self::Ready(
-                    StreamResponse::new(r.status, r.headers, Some(length), Cursor::new(r.body)),
-                    source,
-                )
+    fn try_from(reply: Multiplexed) -> Result<Self, u16> {
+        let (r, shared) = match reply {
+            Multiplexed::Inline(r) => (r, true),
+            Multiplexed::Ordinary(Reply::Buffered(r)) => (r, false),
+            Multiplexed::Ordinary(Reply::Stream(response)) => {
+                return Ok(Self::Ready(response.into(), Source::default()));
             }
-            Reply::Stream(response) => Self::Ready(response, Source::default()),
-            Reply::Pending(exchange) => Self::Pending(exchange),
-        })
+            Multiplexed::Ordinary(Reply::Pending(exchange)) => return Ok(Self::Pending(exchange)),
+        };
+        let length = buffered_length(r.body.len()).map_err(|_| 500u16)?;
+        let source = Source {
+            // Only the route itself guarantees the allocation already exists.
+            buffered: if shared { 0 } else { r.body.len() },
+            ..Source::default()
+        };
+        Ok(Self::Ready(
+            Outbound {
+                status: r.status,
+                headers: r.headers,
+                length: Some(length),
+                body: Body::Bytes(r.body),
+            },
+            source,
+        ))
     }
 }
 

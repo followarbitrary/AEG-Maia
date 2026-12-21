@@ -150,7 +150,15 @@ fn http2_forwarded_client_quota_spans_workers_until_response_flush_or_reset() {
         }
         // Wait until the first worker has processed the reset or flushed DATA.
         first.frame(6, 0, 0, b"released");
-        assert_eq!(first.expect_frame(6, 1, 0), b"released");
+        // Discard can finish the response in the DATA turn. Its four-byte
+        // connection credit may then follow END_STREAM instead of being
+        // consumed by body(). Still require the exact PING acknowledgement.
+        let mut ack = first.read_frame();
+        if !reset && ack.0 == 8 {
+            assert_eq!(ack, (8, 0, 0, 4_u32.to_be_bytes().to_vec()));
+            ack = first.read_frame();
+        }
+        assert_eq!(ack, (6, 1, 0, b"released".to_vec()));
         second.frame(1, 5, get_id + 4, H2_SAME_IP);
         assert_eq!(second.body(get_id + 4), b"root");
         // Wait for the second worker to release the IP before the next upload.

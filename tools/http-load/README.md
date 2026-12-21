@@ -32,6 +32,30 @@ podman run --rm --pull=never --network=none \
 
 `--no-shaping` 要求容器内只有 `lo`，附加 RTT 和丢包率均默认为零。显式传入非零 `--rtt`、`--loss` 或启用 `--curl-requests` 会报错。每轮记录 `shaping=false`，保留 `TcpActiveOpens` 等网络统计、CPU 和内存数据，省略队列报文与丢弃计数。带队列的矩阵使用 `shaping=true`，即使附加延迟和丢包均为零，也应分组比较。
 
+### 大文件、上传和 HTTP/1 流水线
+
+用本目录的 Go 客户端和 `run.py` 一起复测。以下三种负载互斥，均直连 Maia。保留相同客户端、轮数、CPU 配置和容器镜像，分别替换服务端程序进行对照。
+
+```sh
+maia_loopback() {
+    podman run --rm --pull=never --network=none \
+        -v "$out:/suite:ro" docker.io/library/python:3.12-slim \
+        sh -ec 'cd /tmp && cp /suite/load-* /suite/client /suite/*.py . && exec python3 -u run.py --no-shaping "$@"' \
+        load --workers 1 --duration 3000 --rounds 3 "$@"
+}
+for size in 65536 1048576 8388608; do
+    maia_loopback --modes inline --static-bytes "$size" --concurrency 1 8 32
+done
+maia_loopback --modes inline tls h2 off on --upload-bytes 65536 --concurrency 32 --streams 32
+maia_loopback --modes inline --pipeline 204 --concurrency 1 32
+```
+
+- `--static-bytes` 指定 1 B 至 8 MiB 的文件。脚本在容器临时目录写入可复现的二进制文件，配置 `static_root`，通过 `GET /bench` 下载。客户端预热前独立生成相同的预期内容，完整比对每次响应并检查长度和 EOF。大文件按 32 KiB 分块校验。HTTP/1 使用标准库解析响应头。`static_bytes` 和 `body_bytes` 均记录文件大小，正文吞吐量为 `rps × static_bytes / 1048576` MiB/s。结果包含热页缓存和客户端校验开销。
+- `--upload-bytes` 指定每个 `POST /bench` 的 1 B 至 64 KiB 定长正文，上传字节数记为 `upload_bytes`。默认响应为 `ok`，可用 `--body-bytes` 修改响应大小。静态文件和上传均支持 `inline`、`tls`、`h2`、`off`、`on`。观察 HTTP/3 上传时同时检查 `UdpRcvbufErrors` 和 `UdpInErrors`。
+- `--pipeline` 在 `inline` 闭环中指定每批 1–256 个 GET，默认 1。深度大于 1 时，每条连接一次发出整批，按序校验所有响应后再发下一批。`ok`、`within`、`rps` 和各延迟分位数均按批统计，`latency_unit=batch`。用 `requests_ok`、`requests_within` 和 `request_rps` 读取完整成功批次对应的请求数、窗口内请求数和每秒请求数。`h1_head_bytes` 始终是单个请求头大小。
+
+在 `tools/http-load` 目录执行 `CGO_ENABLED=0 go test -mod=readonly ./...` 和 `python3 -B -m unittest` 可检查文件校验、上传分帧、流水线及指标统计。
+
 ### HTTP/1 满载尾延迟
 
 沿用纯回环命令，将最后一行换为以下参数，可在同一个服务端上比较响应校验开销。短请求头共 40 B，加 `--h1-head-bytes 1024` 可发送 1 KiB 的完整请求头。推荐同一环境交替测量至少 6 轮，区分吞吐、客户端 CPU 时间、P99 和 P99.9。见[调度与响应解析实测](../../docs/http-h1-client.md)。
@@ -176,7 +200,9 @@ podman run --rm --pull=never --network=none \
 - 默认按 32、128、512 个在途请求，附加 RTT 0、10、50 ms，双向各自随机丢包 0%、0.1%、1% 做全组合，每组两轮，第二轮反转三项测试的顺序。每个方向的 `netem` 只匹配客户端和服务端之间的端口 9843。上游端口 9844 不经过损伤队列。
 - Go 客户端使用固定数量的并发循环，每次读完响应再发下一个请求。HTTP/1 每个循环独占一条 TCP 连接。HTTP/2 和 HTTP/3 按 `--streams` 分配给已建立的连接，默认每条最多 32 路，HTTP/2 上限为 64 路，HTTP/3 上限为 100 路。禁用客户端 UDP GSO。客户端和上游各用最多两个 Go 调度处理器。`--workers` 默认 1，范围 1–256。`--pool` 仅用于 `h1`，压测默认 1024，范围 0–1024。
 - 每路至少预热 400 ms，全部完成后同时开始。每项计时默认 2,000 ms，`within` 是窗口内完成且校验成功的请求数，`rps` 按此计数。窗口结束后等待在途请求，`ok`、延迟、CPU 和报文差值包括收尾，`elapsed_s` 记录实际时长。延迟单位为微秒，使用最近秩。单次请求限时 4 秒，出错的循环停止，不自动重连。
-- `cpu_ns` 取所有 worker 主线程调度时间差之和，`client_cpu_ms` 为压测进程用户态与内核态时间之和，`rss_kib` 是收尾时所有 worker 的 RSS 之和。队列统计中的 `up` 指去往服务端，`down` 指去往客户端。`packets` 和 `drops` 分别为通过及丢弃数。计数边界可能包含前一阶段的迟到 ACK。另采集容器网络命名空间内的 TCP 重传与 UDP 错误。
+- `cpu_ns` 取所有 worker 主线程调度时间差之和，`file_cpu_ns` 取 `maia-static` 文件线程之和，`worker_cpu_ns` 已包含所有 worker 的主线程与辅助线程。每请求服务端 CPU 时间用 `worker_cpu_ns / ok` 计算，流水线改用 `requests_ok` 作分母。`client_cpu_ms` 为压测进程用户态与内核态时间之和。
+- `rss_kib` 是收尾时所有 worker 的 RSS 之和。`rss_hwm_kib` 为各进程自启动以来的 Linux `VmHWM` 之和，包含预热，多个进程的峰值可能出现在不同时间。
+- 队列统计中的 `up` 指去往服务端，`down` 指去往客户端。`packets` 和 `drops` 分别为通过及丢弃数。计数边界可能包含前一阶段的迟到 ACK。另采集容器网络命名空间内的 TCP 重传与 UDP 错误。
 - `--default-rate` 保留 HTTP/2 和 HTTP/3 默认每连接每秒 16,384 条新流的上限。省略该参数时，压测配置将其提高到 1,000,000。输出中的 `max_streams_per_sec` 记录对应值。连接数、同 IP 限额和反代池大小仅为压测调整。不要将这些实验参数直接用于线上。
 - `--body-bytes` 用于 Go 客户端的所有协议，指定非 2 字节大小时改用等长的重复字符 `x`。校验完整正文，定长快速路径按 Content-Length 读取，通用路径读到响应正文 EOF。
 - `--curl-requests` 改用多个独立的 curl 进程，每个进程在一条连接上串行发送指定次数的 GET，默认另预热 100 次。统计 `time_total`，要求首次建连并复用，`wall_s` 包含建连和预热。

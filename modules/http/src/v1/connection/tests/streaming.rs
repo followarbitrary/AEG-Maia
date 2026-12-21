@@ -1057,6 +1057,7 @@ fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
     state.output = vec![0; 3072];
     state.written = state.output.len();
     state.response_body = Some(OutgoingBody {
+        first: true,
         reader: Box::new(io::empty()),
         chunked: true,
         remaining: None,
@@ -1217,7 +1218,9 @@ fn fixed_async_body_coalescing_respects_size_and_partial_writes() {
     let handler = TestHandler::new();
     for (len, complete, coalesced) in [
         (2048, true, true),
-        (2049, true, false),
+        (2049, true, true),
+        (4096, true, true),
+        (4097, true, false),
         (2048, false, false),
     ] {
         let mut state = State::new(now);
@@ -1303,6 +1306,7 @@ fn complete_proxy_reader_is_released_on_first_write_even_if_client_stalls() {
     let cfg = HttpConfig::default();
     state.output = b"head".to_vec();
     state.response_body = Some(OutgoingBody {
+        first: true,
         reader: Box::new(&b"ok"[..]),
         remaining: Some(2),
         source: None,
@@ -1375,5 +1379,209 @@ fn run_parity(case: crate::parity::Case) {
     crate::parity::check_fields(&log, &fields);
     if matches!(log.status, 204 | 205) {
         assert!(body.is_empty());
+    }
+}
+
+#[test]
+fn complete_four_kib_body_streams_if_only_the_separate_buffers_fit() {
+    let cfg = HttpConfig {
+        max_buffer_bytes: 4096,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let mut state = State::new(now);
+    let source = AsyncSource {
+        buffered_bytes: 64,
+        timeout: None,
+        hint: Some(crate::Http1BodyHint::Complete),
+    };
+    let response = StreamResponse::new(200, vec![], Some(4096), io::repeat(b'a').take(4096));
+    let mut logs = vec![];
+    state.finish_response(
+        parsed_get("id"),
+        Ok(response.into()),
+        Some(source),
+        &cfg,
+        &mut logs,
+        cfg.max_buffer_bytes,
+    );
+    assert_eq!(logs[0].status, 200);
+    assert_eq!(state.retained_bytes(), cfg.max_buffer_bytes);
+    let mut client = ScriptedIo::new(b"");
+    assert!(
+        tick(
+            &mut state,
+            &mut client,
+            &cfg,
+            &TestHandler::new(),
+            false,
+            now
+        )
+        .alive
+    );
+    let wire = text(&client);
+    let (_, body) = wire.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body, "a".repeat(4096));
+}
+
+#[test]
+fn fixed_discard_skips_later_receive_blocks_without_eating_pipeline() {
+    struct Ignore;
+    impl Handler for Ignore {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
+            Ok(BodyMode::Discard)
+        }
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            assert!(ctx.body.is_empty());
+            Response {
+                status: 200,
+                headers: vec![],
+                body: Arc::from(ctx.path().as_bytes()),
+            }
+        }
+    }
+    for trailing in [false, true] {
+        let cfg = HttpConfig::default();
+        let now = Instant::now();
+        let mut state = State::new(now);
+        let mut client =
+            ScriptedIo::new(b"POST /one HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n");
+        assert!(tick(&mut state, &mut client, &cfg, &Ignore, false, now).alive);
+        let cap = state.input.capacity();
+        client.input.extend(vec![1; 65536 - 17]);
+        while !client.input.is_empty() {
+            assert!(tick(&mut state, &mut client, &cfg, &Ignore, false, now).alive);
+            assert_eq!(state.input.capacity(), cap);
+            assert!(client.output.is_empty());
+        }
+        assert_eq!(state.parser.body_bytes(state.input.len()), 65536 - 17);
+        client.input.extend(vec![2; 17]);
+        if trailing {
+            client.input.extend(request("/two"));
+        }
+        let ticked = tick(&mut state, &mut client, &cfg, &Ignore, false, now);
+        assert_eq!(ticked.logs.len(), if trailing { 2 } else { 1 });
+        assert!(text(&client).ends_with(if trailing { "/two" } else { "/one" }));
+    }
+}
+
+#[test]
+fn pipeline_advances_in_place_across_turns_then_compacts_a_fragment() {
+    let cfg = HttpConfig::default();
+    let handler = TestHandler::new();
+    let now = Instant::now();
+    let mut state = State::new(now);
+    let mut batch: Vec<u8> = (0..12).flat_map(|i| request(&format!("/{i}"))).collect();
+    let last = request("/fragment");
+    batch.extend(&last[..7]);
+    let mut client = ScriptedIo::new(&batch);
+    for step in 1..=3 {
+        let turn = tick(&mut state, &mut client, &cfg, &handler, false, now);
+        assert!(turn.alive);
+        assert_eq!(handler.count(), step * REQUEST_BUDGET);
+        assert!(state.input_start > 0);
+        assert_eq!(state.input, batch);
+    }
+    assert!(tick(&mut state, &mut client, &cfg, &handler, false, now).alive);
+    assert_eq!(state.input_start, 0);
+    assert_eq!(state.input, &last[..7]);
+    client.input.extend(&last[7..]);
+    assert!(tick(&mut state, &mut client, &cfg, &handler, false, now).alive);
+    assert_eq!(handler.count(), 13);
+    assert!(text(&client).ends_with("/fragment"));
+}
+
+#[test]
+fn shared_large_response_retains_original_slice_until_final_write() {
+    let data: Arc<[u8]> = (0..65536)
+        .map(|n| (n % 251) as u8)
+        .collect::<Vec<u8>>()
+        .into();
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let mut state = State::new(now);
+    let response = Response {
+        status: 200,
+        headers: vec![],
+        body: data.clone(),
+    };
+    state.finish_response(
+        parsed_get("id"),
+        Ok(response.into()),
+        None,
+        &cfg,
+        &mut vec![],
+        cfg.max_buffer_bytes,
+    );
+    let head = state.output.len();
+    assert!(head < 1024);
+    let mut client = ScriptedIo::new(b"");
+    let handler = TestHandler::new();
+    client.write_quantum = 317;
+    while !state.output.is_empty() {
+        assert_eq!(
+            state.payload.as_ref().unwrap().bytes().as_ptr(),
+            data.as_ptr()
+        );
+        assert_eq!(state.retained_bytes(), state.output.capacity() + data.len());
+        assert!(tick(&mut state, &mut client, &cfg, &handler, false, now).alive);
+    }
+    assert_eq!(Arc::strong_count(&data), 1);
+    assert!(client.output[head..] == *data);
+}
+
+#[test]
+fn pending_exchange_releases_upload_and_keeps_only_requested_log_data() {
+    struct PendingReply;
+    impl Handler for PendingReply {
+        fn respond(&self, ctx: &HttpContext) -> Reply {
+            assert_eq!(ctx.body.len(), 4096);
+            assert_eq!(ctx.header("x-pad").unwrap().len(), 1024);
+            Reply::Pending(Box::new(Self))
+        }
+    }
+    impl Exchange for PendingReply {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        fn poll(&mut self, _: &ExchangeContext, _: &Waker, _: bool) -> Result<ExchangePoll, u16> {
+            Ok(ExchangePoll::Wait(None))
+        }
+    }
+    for (access_log, query, want) in [
+        (true, true, "/path?q=abc"),
+        (true, false, "/path"),
+        (false, true, ""),
+    ] {
+        let cfg = HttpConfig {
+            access_log,
+            access_log_include_query: query,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.exchanges = Some(Arc::new(ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &cfg,
+        )));
+        state.waker = Some(Waker::noop().clone());
+        let input = format!(
+            "POST /path?q=abc HTTP/1.1\r\nHost: x\r\nX-Pad: {}\r\nContent-Length: 4096\r\n\r\n{}",
+            "a".repeat(1024),
+            "b".repeat(4096)
+        );
+        let mut client = ScriptedIo::new(input.as_bytes());
+        assert!(tick(&mut state, &mut client, &cfg, &PendingReply, false, now).alive);
+        let ctx = &state.pending.as_ref().unwrap().ctx;
+        assert_eq!(ctx.body.capacity(), 0);
+        assert_eq!(ctx.uri, want);
+        assert_eq!(ctx.method, "POST");
+        assert_eq!(ctx.host(), access_log.then_some("x"));
+        assert_eq!(ctx.headers.len(), usize::from(access_log));
+        assert!(state.request_storage() < 256);
     }
 }

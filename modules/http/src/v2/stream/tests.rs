@@ -1,8 +1,9 @@
 use super::*;
+use crate::StreamResponse;
 use crate::types::AccessFields;
 use crate::{Admission, Connector, ExchangeContext, Handler, Response, RouteConfig, TimerService};
 use crate::{ExchangePoll, Reply};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::sync::{Arc, atomic::AtomicBool};
 use std::task::Waker;
 
@@ -155,7 +156,7 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
     with_stream(&Buffered(Arc::default()), true, CHUNK, |stream, turn, _| {
         let mut output = vec![];
         stream.phase = Phase::Response(Outgoing {
-            reader: Box::new(Reader(false)),
+            body: Body::Reader(Box::new(Reader(false))),
             remaining: Some(CHUNK as u64),
             pending: vec![],
             offset: 0,
@@ -406,4 +407,96 @@ fn fixed_length_replies_charge_only_their_maximum_read_size() {
             assert_eq!(conn.buffer_limit(), CHUNK - reserve, "{length:?}");
         });
     }
+}
+
+#[test]
+fn discarded_data_preserves_length_limits_rate_and_memory() {
+    let inline = RouteConfig {
+        body: "ok".into(),
+        ..Default::default()
+    }
+    .build_handler()
+    .unwrap();
+    for extra in [false, true] {
+        with_stream(inline.as_ref(), false, CHUNK, |stream, turn, conn| {
+            let before = conn.buffer_limit();
+            for i in 1..=4 {
+                turn.now += Duration::from_millis(1);
+                stream.data(&[0; 16384], false, turn).unwrap();
+                assert_eq!(stream.queued(), 0);
+                assert_eq!(conn.buffer_limit(), before);
+                let Phase::Request(input) = &stream.phase else {
+                    panic!()
+                };
+                assert_eq!(input.received, 16384 * i);
+                assert_eq!(input.last_progress, turn.now);
+                assert_eq!(
+                    input.rate_deadline(turn.config),
+                    turn.config
+                        .read_rate_deadline(input.rate_start, input.received as u64)
+                );
+            }
+            stream
+                .data(if extra { &[0] } else { &[] }, true, turn)
+                .unwrap();
+            stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
+            assert_eq!(turn.logs[0].status, if extra { 413 } else { 200 });
+        });
+    }
+    for length in [1, 3] {
+        with_stream(inline.as_ref(), false, CHUNK, |stream, turn, _| {
+            let Phase::Request(input) = &mut stream.phase else {
+                panic!()
+            };
+            input.expected = Some(4);
+            stream.data(&[1, 2], false, turn).unwrap();
+            assert_eq!(
+                stream.data(&[3, 4, 5][..length], true, turn),
+                Err(frame::PROTOCOL_ERROR)
+            );
+        });
+    }
+}
+
+#[test]
+fn configured_body_is_sliced_at_window_edges_without_a_staging_allocation() {
+    let text = "abCDeF".repeat(2048);
+    let config = HttpConfig {
+        routes: vec![RouteConfig {
+            body: text.clone(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let router = crate::Router::new(&config).unwrap();
+    with_stream(&router, true, CHUNK, |stream, turn, _| {
+        let mut wire = vec![];
+        stream.advance(turn, &mut wire, &mut 0, &mut Default::default());
+        let mut cursor = 0;
+        for (i, grant) in [1, 0, 8192, 4095].into_iter().enumerate() {
+            stream.window = grant as i64;
+            wire.clear();
+            let outcome = stream.advance(
+                turn,
+                &mut wire,
+                &mut (CHUNK as i64),
+                &mut Default::default(),
+            );
+            if grant == 0 {
+                assert!(matches!(outcome, Outcome::Pending));
+                assert!(wire.is_empty());
+                continue;
+            }
+            let frame = frame::parse(&wire).unwrap().unwrap();
+            assert_eq!(frame.kind, frame::DATA);
+            assert_eq!(frame.payload, &text.as_bytes()[cursor..cursor + grant]);
+            assert_eq!(frame.flags & frame::END_STREAM != 0, i == 3);
+            let Phase::Response(body) = &stream.phase else {
+                panic!()
+            };
+            assert_eq!(body.pending.capacity(), 0);
+            cursor += grant;
+        }
+        assert_eq!(cursor, text.len());
+    });
 }

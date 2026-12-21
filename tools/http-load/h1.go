@@ -18,7 +18,7 @@ func h1Request(size int) string {
 	return padded + strings.Repeat("x", size-len(padded)-4) + "\r\n\r\n"
 }
 
-// Only the fixed-length GET benchmark has this exact wire shape. Leave the
+// Only the fixed-length benchmark has this exact wire shape. Leave the
 // reader untouched for net/http on a fragmented head or any other fields.
 type h1Verifier struct {
 	body      string
@@ -59,10 +59,16 @@ func (v *h1Verifier) headLen(b []byte) int {
 }
 
 func (v *h1Verifier) read(r *bufio.Reader) error {
-	if err := v.readOne(r); err != nil {
-		return err
+	return v.readBatch(r, 1)
+}
+
+func (v *h1Verifier) readBatch(r *bufio.Reader, depth int) error {
+	for range depth {
+		if err := v.readOne(r); err != nil {
+			return err
+		}
 	}
-	// Each lane has exactly one request outstanding and never pipelines.
+	// No request from the next batch has been sent yet.
 	if r.Buffered() != 0 {
 		return invalidResponse
 	}

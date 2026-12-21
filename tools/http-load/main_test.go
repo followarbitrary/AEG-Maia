@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -10,6 +13,89 @@ import (
 	"testing/iotest"
 	"time"
 )
+
+func TestStaticBinaryIntegrity(t *testing.T) {
+	// Same suffixes as Python's fixture, including the final byte of each file.
+	for n, tail := range map[int]string{
+		65536: "ecc611707ef64dfce400e08b3efaa7b7", 1048576: "8d430af7497ac61bc407a8134c9f48a2",
+		8388608: "bd51d06ee61cd87835592601e1573b3a",
+	} {
+		payload := staticBody(n)
+		if len(payload) != n || fmt.Sprintf("%x", payload[n-16:]) != tail {
+			t.Fatalf("unexpected fixture for %d", n)
+		}
+		for _, major := range []int{1, 2, 3} {
+			res := &http.Response{StatusCode: 200, ProtoMajor: major, ProtoMinor: 1,
+				ContentLength: int64(n), Body: io.NopCloser(strings.NewReader(payload))}
+			if err := checkBody(res, nil, major, payload); err != nil {
+				t.Fatalf("H%d %d: %v", major, n, err)
+			}
+		}
+	}
+	payload := staticBody(2*chunkSize + 9)
+	corrupt := func(i int) string {
+		b := []byte(payload)
+		b[i] ^= 1
+		return string(b)
+	}
+	for _, got := range []string{
+		payload[:len(payload)-1], payload + "x", corrupt(0), corrupt(chunkSize - 1),
+		corrupt(chunkSize), corrupt(len(payload) - 1),
+		payload[chunkSize:2*chunkSize] + payload[chunkSize:],
+	} {
+		res := &http.Response{StatusCode: 200, ProtoMajor: 3, ContentLength: -1,
+			Body: io.NopCloser(iotest.DataErrReader(strings.NewReader(got)))}
+		if err := checkBody(res, nil, 3, payload); err == nil || classify(err) != "invalid_response" {
+			t.Fatalf("invalid payload not detected: %v", err)
+		}
+	}
+}
+
+func TestUploadRequestsHaveIndependentCursors(t *testing.T) {
+	work := newWorkload(0, 65536, 1)
+	r := bufio.NewReader(bytes.NewReader(work.wire))
+	first, err := http.ReadRequest(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqs := []*http.Request{first}
+	for range 2 {
+		req, err := work.request(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		reqs = append(reqs, req)
+	}
+	for _, req := range reqs {
+		got, err := io.ReadAll(req.Body)
+		req.Body.Close()
+		if err != nil || req.Method != "POST" || req.URL.Path != "/bench" || req.ContentLength != 65536 ||
+			string(got) != strings.Repeat("y", 65536) {
+			t.Fatalf("invalid request %v: %v", req, err)
+		}
+	}
+	if work.headBytes != len(work.wire)-65536 || r.Buffered() != 0 {
+		t.Fatal("unexpected POST framing")
+	}
+}
+
+func TestPipelineAccounting(t *testing.T) {
+	work := newWorkload(0, 0, 204)
+	if string(work.wire) != strings.Repeat(h1Request(0), 204) {
+		t.Fatal("unexpected pipeline")
+	}
+	batches := []result{{latency: []time.Duration{time.Millisecond, time.Second}, within: 1}}
+	summary := summarize(batches, 1, 0, 0, time.Second, 2*time.Second)
+	work.reportH1(summary)
+	for key, want := range map[string]any{
+		"h1_head_bytes": 40, "pipeline": 204, "latency_unit": "batch", "ok": 2, "within": 1,
+		"rps": 1.0, "request_rps": 204.0, "requests_ok": 408, "requests_within": 204, "p99_us": 1e6,
+	} {
+		if summary[key] != want {
+			t.Errorf("%s = %v, want %v", key, summary[key], want)
+		}
+	}
+}
 
 func TestPlanSize(t *testing.T) {
 	for _, tc := range []struct {

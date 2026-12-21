@@ -32,6 +32,81 @@ fn advertised(client: &Client) -> (usize, usize) {
 }
 
 #[test]
+fn partial_frames_survive_read_boundaries_compaction_and_would_block() {
+    let mut input = Input::default();
+    let mut peer = Peer::default();
+    peer.input.resize(CHUNK - 7, 0);
+    let payload: Vec<_> = (0..MAX_FRAME).map(|i| i as u8).collect();
+    push(&mut peer.input, DATA, END_STREAM, 1, &payload);
+    push(&mut peer.input, PING, 0, 0, b"12345678");
+    assert_eq!(input.read(&mut peer, CHUNK).unwrap(), CHUNK);
+    input.consume(CHUNK - 7);
+    let tail = std::mem::take(&mut peer.input);
+    assert_eq!(
+        input.read(&mut peer, CHUNK).unwrap_err().kind(),
+        ErrorKind::WouldBlock
+    );
+    assert_eq!(input.len(), 7);
+    assert!(parse(&input).unwrap().is_none());
+    peer.input = tail;
+    while parse(&input).unwrap().is_none() {
+        assert!(input.read(&mut peer, CHUNK).unwrap() > 0);
+    }
+    assert_eq!(parse(&input).unwrap().unwrap().payload, payload);
+    assert_eq!(input.capacity(), MAX_FRAME + 9);
+    input.consume(MAX_FRAME + 9);
+    assert!(input.is_empty());
+    assert_eq!(input.read(&mut peer, CHUNK).unwrap(), 17);
+    input.trim_excess();
+    assert_eq!(input.capacity(), CHUNK);
+    assert_eq!(parse(&input).unwrap().unwrap().payload, b"12345678");
+}
+
+#[test]
+fn discarding_a_padded_frame_returns_both_windows_immediately() {
+    let mut client = Client::new();
+    let handler = crate::RouteConfig::default().build_handler().unwrap();
+    headers(&mut client.peer.input, 1, false, POST);
+    assert!(client.tick_with(0, handler.as_ref()));
+    client.peer.wire.clear();
+    let mut payload = vec![0; MAX_FRAME];
+    payload[0] = 100;
+    push(&mut client.peer.input, DATA, 8, 1, &payload);
+    assert!(client.tick_with(1, handler.as_ref()));
+    assert_eq!(client.session.streams.get_mut(1).unwrap().queued(), 0);
+    let mut granted = [0; 2];
+    for f in frames(&client.peer.wire).filter(|f| f.kind == WINDOW_UPDATE) {
+        granted[f.id as usize] += number(f.payload) as usize;
+    }
+    assert_eq!(granted, [MAX_FRAME; 2]);
+}
+
+#[test]
+fn waiting_for_a_buffered_handler_releases_the_upload_and_unused_fields() {
+    struct Buffered;
+    impl Handler for Buffered {
+        fn respond(&self, ctx: &HttpContext) -> crate::Reply {
+            assert_eq!(ctx.body, [1; 4096]);
+            assert_eq!(ctx.header("x").unwrap().len(), 100);
+            crate::Reply::Pending(Box::new(PausedUpload))
+        }
+    }
+    let mut client = Client::new();
+    let mut block = POST.to_vec();
+    block.extend_from_slice(b"\x00\x01x\x64");
+    block.extend_from_slice(&[b'a'; 100]);
+    headers(&mut client.peer.input, 1, false, &block);
+    push(&mut client.peer.input, DATA, 0, 1, &[1; 4096]);
+    assert!(client.tick_with(0, &Buffered));
+    let uploading = client.session.lease.buffer_limit();
+    push(&mut client.peer.input, DATA, END_STREAM, 1, &[]);
+    assert!(client.tick_with(1, &Buffered));
+    assert!(client.logs.is_empty());
+    assert!(client.session.streams.get_mut(1).unwrap().is_exchange());
+    assert!(client.session.lease.buffer_limit() >= uploading + 4096 + 100);
+}
+
+#[test]
 fn initial_upload_windows_follow_the_available_buffer_budget() {
     let minimum = minimum_buffer_bytes(&HttpConfig::default());
     for (budget, expected) in [

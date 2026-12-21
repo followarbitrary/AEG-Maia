@@ -751,6 +751,47 @@ fn round_robin_shares_limited_credit_and_prioritizes_control() {
 }
 
 #[test]
+fn wrapped_output_keeps_byte_order_offsets_and_fin_across_a_credit_stall() {
+    let mut s = Session::new(1 << 20);
+    let mut tx = SendBuffer {
+        limit: 720,
+        ..Default::default()
+    };
+    let body: Vec<_> = (0..1851).map(|i| (i % 251) as u8).collect();
+    let mut data = VecDeque::with_capacity(2048);
+    let skip = data.capacity() - 317;
+    data.resize(skip, 0);
+    data.push_back(body[0]);
+    data.drain(..skip);
+    data.extend(&body[1..]);
+    assert_eq!(data.as_slices().0.len(), 317);
+    tx.output = Output { data, finish: true };
+
+    let mut sent = 0;
+    tx.queue(4, &mut s.space, &mut sent, &s.peer, BATCH, 4096);
+    assert_eq!(sent, 720);
+    assert!(!tx.fin_queued);
+    tx.limit = body.len() as u64;
+    tx.queue(4, &mut s.space, &mut sent, &s.peer, BATCH, 4096);
+    assert_eq!(sent, tx.limit);
+    assert!(tx.fin_queued);
+    assert_eq!(tx.output.data.capacity(), 0);
+    let mut offset = 0;
+    for n in [720, FRAME_BYTES, 107] {
+        let frame = s.space.queue.pop_front().unwrap();
+        let end = offset + n;
+        assert_eq!(frame.data[0], if end == body.len() { 0x0f } else { 0x0e });
+        let mut bytes = &frame.data[1..];
+        assert_eq!(varint(&mut bytes), Some(4));
+        assert_eq!(varint(&mut bytes), Some(offset as u64));
+        assert_eq!(varint(&mut bytes), Some(n as u64));
+        assert_eq!(bytes, &body[offset..end]);
+        offset = end;
+    }
+    assert!(s.space.queue.is_empty());
+}
+
+#[test]
 fn full_write_quantum_requeues_without_an_ack_or_partial_frame() {
     let mut s = Session::new(1 << 20);
     s.begin(0, DOWNLOAD);

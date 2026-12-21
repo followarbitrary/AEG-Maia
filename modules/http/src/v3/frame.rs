@@ -82,12 +82,25 @@ pub(super) fn data(bytes: &[u8]) -> Vec<u8> {
     frame(DATA, bytes)
 }
 
+#[cfg(test)]
 pub(super) fn headers(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
     frame(HEADERS, &qpack::encode(fields))
 }
 
-pub(super) fn continue_response() -> Vec<u8> {
-    headers(&[(b":status", b"100")])
+// Keep the QPACK allocation. Append the frame prefix in the spare tail,
+// then rotate just the prefix around the ring, regardless of section size.
+fn header_block(mut section: Vec<u8>) -> VecDeque<u8> {
+    let len = section.len();
+    section.reserve_exact(5);
+    section.push(HEADERS as u8);
+    put(len as u64, &mut section);
+    let mut out = VecDeque::from(section);
+    out.rotate_right(out.len() - len);
+    out
+}
+
+pub(super) fn continue_response() -> VecDeque<u8> {
+    header_block(qpack::encode(&[(b":status", b"100")]))
 }
 
 #[derive(Default)]
@@ -469,17 +482,14 @@ impl Control {
         id: u64,
         fields: &[(&[u8], &[u8])],
         available: usize,
-    ) -> Vec<u8> {
+    ) -> VecDeque<u8> {
         // Near the worker limit avoid allocating optional compression state:
         // two table capacities for entries and deque slots, one for pending
         // references, and up to two for the growing instruction buffer.
         if available < 5 * qpack::MAX_CAPACITY {
-            return headers(fields);
+            return header_block(qpack::encode(fields));
         }
-        frame(
-            HEADERS,
-            &self.encoder.encode(id, fields, &mut self.instructions),
-        )
+        header_block(self.encoder.encode(id, fields, &mut self.instructions))
     }
 
     fn instructions(
@@ -968,8 +978,22 @@ mod tests {
     }
 
     #[test]
+    fn wrapping_a_section_reuses_its_allocation_at_each_length_boundary() {
+        for len in [3, 63, 64, 16383, 16384] {
+            let mut section = Vec::with_capacity(len + 32);
+            section.extend((0..len).map(|i| i as u8));
+            let expected = frame(HEADERS, &section);
+            let allocation = section.as_ptr();
+            let block = header_block(section);
+            assert_eq!(block, expected);
+            let (first, second) = block.as_slices();
+            assert!(first.as_ptr() == allocation || second.as_ptr() == allocation);
+        }
+    }
+
+    #[test]
     fn continue_is_an_interim_headers_frame() {
-        let bytes = continue_response();
+        let bytes = Vec::from(continue_response());
         let mut input = &bytes[..];
         assert_eq!(varint(&mut input), Some(HEADERS));
         assert_eq!(varint(&mut input), Some(input.len() as u64));

@@ -243,6 +243,13 @@ impl Handler for GuardedHandler {
         self.inner.begin_body(ctx)
     }
 
+    fn respond_multiplexed(&self, ctx: &HttpContext) -> crate::handlers::Multiplexed {
+        match self.policy.checked_path(ctx) {
+            Ok(_) => self.inner.respond_multiplexed(ctx),
+            Err(status) => crate::handlers::Multiplexed::Ordinary(Router::empty(status).into()),
+        }
+    }
+
     fn respond(&self, ctx: &HttpContext) -> Reply {
         match self.policy.checked_path(ctx) {
             Ok(_) => self.inner.respond(ctx),
@@ -442,6 +449,13 @@ impl Handler for Router {
         match self.select(ctx) {
             Ok(handler) => handler.handle(ctx),
             Err(response) => response,
+        }
+    }
+
+    fn respond_multiplexed(&self, ctx: &HttpContext) -> crate::handlers::Multiplexed {
+        match self.select(ctx) {
+            Ok(handler) => handler.respond_multiplexed(ctx),
+            Err(response) => crate::handlers::Multiplexed::Ordinary(response.into()),
         }
     }
 

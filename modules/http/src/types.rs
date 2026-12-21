@@ -159,6 +159,21 @@ impl HttpContext {
         Ok(mode)
     }
 
+    pub(crate) fn finish_multiplexed(
+        &mut self,
+        handler: &dyn Handler,
+        mode: BodyMode,
+    ) -> crate::handlers::Multiplexed {
+        if matches!(mode, BodyMode::Stream(_) | BodyMode::Exchange(_)) {
+            return crate::handlers::Multiplexed::Ordinary(self.finish(handler, mode));
+        }
+        self.upload_handler
+            .take()
+            .as_deref()
+            .unwrap_or(handler)
+            .respond_multiplexed(self)
+    }
+
     pub(crate) fn finish(&mut self, handler: &dyn Handler, mode: BodyMode) -> Reply {
         match mode {
             BodyMode::Stream(sink) => sink.finish(self),
@@ -295,6 +310,22 @@ pub trait Exchange: Send {
         self.poll(worker, waker, complete)
     }
 
+    // On Ready, the plaintext driver can take a pinned file or a fixed
+    // response prefix. The reader supplies the remainder. Wrappers
+    // implementing only poll_http1 retain their complete reader.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[doc(hidden)]
+    fn poll_plain_http1(
+        &mut self,
+        worker: &crate::ExchangeContext,
+        waker: &std::task::Waker,
+        hint: &mut Option<Http1BodyHint>,
+        _file: &mut Option<Box<crate::static_files::Transfer>>,
+        _body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll_http1(worker, waker, true, hint)
+    }
+
     /// Heap buffer capacity to charge against the shared HTTP buffer budget.
     fn buffered_bytes(&self) -> usize;
 }
@@ -363,6 +394,13 @@ pub trait Handler: Send + Sync {
     /// effective client and TLS metadata are available. Err rejects the upload.
     fn begin_body(&self, _ctx: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Buffer)
+    }
+
+    // Preserve the public respond contract for custom handlers. Built-in
+    // dispatchers can forward an immutable route body without a boxed reader.
+    #[doc(hidden)]
+    fn respond_multiplexed(&self, ctx: &HttpContext) -> crate::handlers::Multiplexed {
+        crate::handlers::Multiplexed::Ordinary(self.respond(ctx))
     }
 
     /// Override for a streamed response. A streaming upload uses BodySink::finish
@@ -752,6 +790,30 @@ impl AccessFields {
             }
         }
         fields
+    }
+
+    /// No further handler callbacks can observe this completed request.
+    /// Keep the method for HEAD framing and the facts the log still needs.
+    pub(crate) fn retain_for_response(self, ctx: &mut HttpContext, config: &crate::HttpConfig) {
+        let request = &mut ctx.request;
+        request.body = Vec::new();
+        if config.access_log && (self.host || self.url) {
+            request
+                .headers
+                .retain(|h| h.name.eq_ignore_ascii_case("host"));
+            request.headers.shrink_to_fit();
+        } else {
+            request.headers = Vec::new();
+        }
+        if !config.access_log || !(self.path || self.uri || self.url) {
+            request.uri = String::new();
+        } else {
+            let query = config.access_log_include_query && (self.uri || self.url);
+            request.uri.truncate(log_target(&request.uri, query).len());
+            if request.uri.capacity() > MAX_LOG_URI_BYTES {
+                request.uri.shrink_to_fit();
+            }
+        }
     }
 
     pub(crate) fn capture(self, ctx: HttpContext, status: u16, include_query: bool) -> AccessLog {

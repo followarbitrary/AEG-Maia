@@ -6,7 +6,7 @@ use super::headers;
 use super::{BODY_CHUNK, DATA_PREFIX};
 use crate::admission::Lease;
 use crate::exchange::{Pause, Progress, Source};
-use crate::response::{StreamReply, error_status};
+use crate::response::{Body, Outbound, StreamReply, error_status};
 use crate::scheduler::BodyRead;
 use crate::{BodyMode, HttpContext, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
@@ -29,7 +29,7 @@ pub(crate) struct Stream {
     writing: Option<Instant>,
     info: Source,
     sent: u64,
-    source: Option<StreamResponse>,
+    source: Option<Outbound>,
     // Inline, so an EOF probe requires no heap reservation or send credit.
     lookahead: Option<u8>,
     pub reset: bool,
@@ -104,7 +104,7 @@ impl Stream {
                 self.info = Source::default();
                 let status = error_status(status);
                 let response = StreamResponse::new(status, Vec::new(), Some(0), io::empty());
-                if self.respond(response, tx, ctx).is_err() {
+                if self.respond(response.into(), tx, ctx).is_err() {
                     self.reset = true;
                 }
             }
@@ -160,7 +160,7 @@ impl Stream {
         rx: &mut Input<'_>,
         tx: &mut Output,
         ctx: &mut Turn<'_>,
-    ) -> Result<Option<StreamResponse>, Error> {
+    ) -> Result<Option<Outbound>, Error> {
         let c = ctx.config;
         if ctx.now >= self.request_deadline(c) {
             return Err(Error::Http(self.mode.request_timeout(
@@ -202,7 +202,7 @@ impl Stream {
                     }
                     Progress::Ready(response, info) => {
                         self.info = info;
-                        return Ok(Some(response));
+                        return Ok(Some(response.into()));
                     }
                 }
             }
@@ -219,13 +219,15 @@ impl Stream {
                 let http = self.context.as_mut().ok_or(Error::Http(400))?;
                 self.complete = true;
                 self.last_progress = ctx.now;
-                let reply = http.finish(ctx.handler, std::mem::take(&mut self.mode));
+                let reply = http.finish_multiplexed(ctx.handler, std::mem::take(&mut self.mode));
                 match StreamReply::try_from(reply).map_err(Error::Http)? {
                     StreamReply::Ready(response, source) => {
                         self.info = source;
                         return Ok(Some(response));
                     }
                     StreamReply::Pending(exchange) => {
+                        ctx.fields.retain_for_response(http, ctx.config);
+                        self.head_bytes = http.head_bytes();
                         self.mode = BodyMode::Exchange(exchange);
                         self.charge().map_err(Error::Http)?;
                         continue;
@@ -293,7 +295,9 @@ impl Stream {
                         if ctx.control.max_field_section_size < 42 {
                             return Err(Error::Http(417));
                         }
-                        tx.data.extend(frame::continue_response());
+                        // This is the first output on a new request stream.
+                        debug_assert!(tx.data.is_empty());
+                        tx.data = frame::continue_response();
                     }
                 }
                 Some(Event::Data(data)) => {
@@ -335,7 +339,7 @@ impl Stream {
 
     fn respond(
         &mut self,
-        mut res: StreamResponse,
+        mut res: Outbound,
         tx: &mut Output,
         ctx: &mut Turn<'_>,
     ) -> Result<(), u16> {
@@ -406,8 +410,19 @@ impl Stream {
             let total = tx.data.len() + bytes.len() + frame::data_size(n as usize);
             total <= credit && source_bytes.saturating_add(Output::queued_capacity(total)) <= limit
         });
-        tx.data
-            .reserve_exact(bytes.len() + inline.map_or(0, |n| frame::data_size(n as usize)));
+        let extra = inline.map_or(0, |n| frame::data_size(n as usize));
+        let spare = limit
+            .saturating_sub(source_bytes)
+            .saturating_sub(first_data);
+        if tx.data.is_empty() && bytes.capacity() <= spare {
+            tx.data = bytes;
+            tx.data.reserve_exact(extra);
+        } else {
+            // Preserve a queued 100 Continue. Also discard spare encoder
+            // capacity when the lease only covers the actual header bytes.
+            tx.data.reserve_exact(bytes.len() + extra);
+            tx.data.extend(bytes);
+        }
         let context = self.context.take();
         self.head_bytes = 0;
         ctx.fields.record(
@@ -420,7 +435,6 @@ impl Stream {
         );
         self.decoder = Default::default();
         self.writing = Some(ctx.now);
-        tx.data.extend(bytes);
         tx.finish = !body;
         self.source = body.then_some(res);
         if let Some(n) = inline {
@@ -450,13 +464,33 @@ impl Stream {
         if max_body_read == 0 && source.length.is_some() && !self.info.progress.waiting() {
             return;
         }
-        let mut chunk = [0; BODY_CHUNK];
         let max = source
             .length
             .map_or(BODY_CHUNK as u64, |n| n - self.sent)
             .min(max_body_read.clamp(1, BODY_CHUNK) as u64) as usize;
+        let reader = match &mut source.body {
+            Body::Bytes(bytes) => {
+                let start = self.sent as usize;
+                frame::append_data(&mut tx.data, &bytes[start..start + max]);
+                self.sent += max as u64;
+                tx.finish = self.sent == bytes.len() as u64;
+                return;
+            }
+            Body::Reader(reader) => reader,
+        };
+        // Read may inspect its destination. Keep the initialized part local
+        // to this call, and avoid clearing a full block for a short grant.
+        let mut short;
+        let mut full;
+        let chunk: &mut [u8] = if max <= 128 {
+            short = [0; 128];
+            &mut short
+        } else {
+            full = [0; BODY_CHUNK];
+            &mut full
+        };
         match self.info.progress.read_body(
-            source.reader.as_mut(),
+            reader.as_mut(),
             &mut chunk[..max],
             source.length.is_some(),
             self.info.asynchronous,

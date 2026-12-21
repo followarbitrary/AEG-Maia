@@ -37,15 +37,15 @@ impl ResponseError {
 
 /// Return a HEADERS frame and whether DATA should follow. QUIC FIN delimits
 /// an unknown-length representation, including a streamed response.
-pub(super) fn response(
+pub(super) fn response<T>(
     status: u16,
     headers: Vec<Header>,
     length: Option<u64>,
     head_only: bool,
     request_id: &str,
     max_field_section_size: u64,
-    encode: impl FnOnce(&[(&[u8], &[u8])]) -> Vec<u8>,
-) -> Result<(Vec<u8>, bool), ResponseError> {
+    encode: impl FnOnce(&[(&[u8], &[u8])]) -> T,
+) -> Result<(T, bool), ResponseError> {
     let (headers, send_body) = fields::response(status, headers, length, head_only, request_id)
         .map_err(|_| ResponseError::Invalid)?;
     let status_text = crate::response::Decimal::new(u64::from(status));

@@ -4,11 +4,10 @@
 use super::{CHUNK, Fields, Turn, frame, hpack, message};
 use crate::admission::Lease;
 use crate::exchange::{Pause, Progress, Source};
-use crate::response::{StreamReply, error_status, invalid_response};
+use crate::response::{Body, Outbound, StreamReply, error_status, invalid_response};
 use crate::scheduler::BodyRead;
-use crate::{BodyMode, HttpConfig, HttpContext, StreamResponse, request_id};
+use crate::{BodyMode, HttpConfig, HttpContext, request_id};
 use std::collections::VecDeque;
-use std::io::Read;
 use std::sync::atomic::Ordering;
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -58,7 +57,7 @@ struct Incoming {
 }
 
 struct Outgoing {
-    reader: Box<dyn Read + Send>,
+    body: Body,
     remaining: Option<u64>,
     pending: Vec<u8>,
     offset: usize,
@@ -68,7 +67,7 @@ struct Outgoing {
     sent: u64,
 }
 
-type Final = (StreamResponse, Source);
+type Final = (Outbound, Source);
 
 fn read_limit(remaining: Option<u64>) -> usize {
     remaining.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize
@@ -185,6 +184,11 @@ impl Stream {
         }
         if len > turn.config.max_body_bytes.min(input.mode.body_limit()) {
             input.error = Some(413);
+        } else if !bytes.is_empty() && matches!(input.mode, BodyMode::Discard) {
+            // The full frame is already validated. Leave queued() unchanged
+            // so the session immediately returns credit, including padding.
+            input.received = len;
+            input.last_progress = turn.now;
         } else if !bytes.is_empty() {
             let queued = input.data.len();
             let capacity = input.data.capacity();
@@ -296,7 +300,7 @@ impl Stream {
                     n <= capacity.min(CHUNK) as u64 && out.len() + 9 + n as usize <= CHUNK
                 });
             self.phase = Phase::Response(Outgoing {
-                reader: response.reader,
+                body: response.body,
                 remaining: response.length,
                 pending: Vec::new(),
                 offset: 0,
@@ -434,7 +438,7 @@ impl Incoming {
             self.update_rate_pause(turn.rate_now);
             match progress {
                 Progress::Ready(response, source) => {
-                    return Ok(Poll::Ready(Some((response, source))));
+                    return Ok(Poll::Ready(Some((response.into(), source))));
                 }
                 Progress::Receive(paused) => {
                     if paused.is_some() {
@@ -465,6 +469,7 @@ impl Incoming {
             self.complete = true;
             self.last_progress = turn.now;
             if matches!(self.mode, BodyMode::Exchange(_)) {
+                self.retain_for_response(turn, lease)?;
                 return Ok(Poll::Ready(None));
             }
         }
@@ -472,15 +477,22 @@ impl Incoming {
             .context
             .as_mut()
             .unwrap()
-            .finish(turn.handler, std::mem::take(&mut self.mode));
+            .finish_multiplexed(turn.handler, std::mem::take(&mut self.mode));
         match StreamReply::try_from(reply)? {
             StreamReply::Pending(exchange) => {
                 self.mode = BodyMode::Exchange(exchange);
-                self.charge(lease)?;
+                self.retain_for_response(turn, lease)?;
                 Ok(Poll::Ready(None))
             }
             StreamReply::Ready(response, source) => Ok(Poll::Ready(Some((response, source)))),
         }
+    }
+
+    fn retain_for_response(&mut self, turn: &Turn<'_>, lease: &mut Lease) -> Result<(), u16> {
+        let ctx = self.context.as_mut().unwrap();
+        turn.fields.retain_for_response(ctx, turn.config);
+        self.head_bytes = ctx.head_bytes();
+        self.charge(lease)
     }
 
     fn consume(&mut self, config: &HttpConfig, lease: &mut Lease) -> Result<(), u16> {
@@ -588,6 +600,31 @@ impl Outgoing {
             }
             return Outcome::Reset(frame::CANCEL);
         }
+        let reader = match &mut self.body {
+            Body::Bytes(bytes) => {
+                if capacity == 0 {
+                    return Outcome::Pending;
+                }
+                let start = self.sent as usize;
+                let n = (bytes.len() - start).min(CHUNK).min(capacity);
+                let end = start + n == bytes.len();
+                frame::push(
+                    out,
+                    frame::DATA,
+                    u8::from(end),
+                    id,
+                    &bytes[start..start + n],
+                );
+                self.sent += n as u64;
+                self.last_progress = turn.now;
+                return if end {
+                    Outcome::Finished
+                } else {
+                    Outcome::Progress
+                };
+            }
+            Body::Reader(reader) => reader,
+        };
         // Unknown lengths need a one-block lookahead to distinguish EOF
         // from an exact window-sized transfer with no credit left.
         if self.offset == self.pending.len() {
@@ -613,7 +650,7 @@ impl Outgoing {
             self.pending.resize(size, 0);
             self.offset = 0;
             match self.source.progress.read_body(
-                self.reader.as_mut(),
+                reader.as_mut(),
                 &mut self.pending,
                 self.remaining.is_some(),
                 self.source.asynchronous,

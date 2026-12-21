@@ -190,7 +190,13 @@ impl SendBuffer {
             put(id, &mut data);
             put(self.offset, &mut data);
             put(n as u64, &mut data);
-            data.extend(self.output.data.drain(..n));
+            // Retain the frame through ACK/retransmission. Copy each side
+            // of the ring in bulk without rotating the still-queued tail.
+            let (front, back) = self.output.data.as_slices();
+            let first = n.min(front.len());
+            data.extend_from_slice(&front[..first]);
+            data.extend_from_slice(&back[..n - first]);
+            self.output.data.drain(..n);
             *sent += n as u64;
             self.offset += n as u64;
             self.fin_queued |= fin;

@@ -423,6 +423,10 @@ impl<A: Application> Connection<A> {
         // Interleave busy connections without waiting for more input.
         // An exhausted send budget requeues this connection below.
         let mut budget = 16;
+        // Several complete responses can arrive in a single input turn.
+        // Check the head of the queue once per burst. Keep the packet
+        // budget for bulk transfers, including their last few frames.
+        let mut burst = super::flows::WRITE_QUANTUM;
         let mut ack = Vec::new();
         for level in LEVELS {
             let i = level as usize;
@@ -465,6 +469,12 @@ impl<A: Application> Connection<A> {
                     }
                     let frame = space.queue.pop_front()?;
                     space.track(pn, frame, datagram.len(), now, &mut self.path);
+                }
+                if level == Level::Application && burst != 0 {
+                    burst = burst.saturating_sub(datagram.len());
+                    if burst == 0 && self.flows.short_reply_pending(space) {
+                        budget = 0;
+                    }
                 }
             }
             if let Some(deadline) = self.spaces[i].deadline(&self.path) {

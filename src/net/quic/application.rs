@@ -78,6 +78,9 @@ pub struct Context<'a, A: Application> {
     /// Suggested upper bound for the next batch of stream data. A zero
     /// allowance still permits parsing, deadlines and bounded reply headers.
     pub allowance: usize,
+    /// Stream and connection credit within the current scheduling quantum
+    /// for an already buffered reply. This does not reserve any memory.
+    pub reply_credit: usize,
     pub(super) next: Option<Instant>,
 }
 
@@ -99,6 +102,7 @@ impl<'a, A: Application> Context<'a, A> {
             now,
             waker,
             allowance: 0,
+            reply_credit: 0,
             next: Some(deadline),
         }
     }

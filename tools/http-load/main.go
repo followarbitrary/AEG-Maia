@@ -158,7 +158,9 @@ func check(res *http.Response, err error, major int) error {
 // Do not allocate a whole file per lane or per response.
 const chunkSize = 32 << 10
 
-var bodyChunks = sync.Pool{New: func() any { return new([chunkSize]byte) }}
+// Each run uses one response size. Pool a pointer to avoid boxing the slice
+// on every Put, and grow on demand so a two-byte reply needs only three bytes.
+var bodyChunks = sync.Pool{New: func() any { return new([]byte) }}
 
 func checkBody(res *http.Response, err error, major int, expected string) error {
 	if err != nil {
@@ -170,14 +172,15 @@ func checkBody(res *http.Response, err error, major int, expected string) error 
 	}
 	// A short ReadFull would turn both clean EOF and a truncated stream
 	// into ErrUnexpectedEOF. Require the transport to report a clean EOF.
-	var buf []byte
-	if len(expected) >= chunkSize {
-		chunk := bodyChunks.Get().(*[chunkSize]byte)
-		defer bodyChunks.Put(chunk)
-		buf = chunk[:]
-	} else {
-		buf = make([]byte, len(expected)+1)
+	// Preserve the extra byte for detecting excess data in small responses
+	// and the original read width even after reusing a larger buffer.
+	size := min(len(expected)+1, chunkSize)
+	chunk := bodyChunks.Get().(*[]byte)
+	defer bodyChunks.Put(chunk)
+	if cap(*chunk) < size {
+		*chunk = make([]byte, size)
 	}
+	buf := (*chunk)[:size:size]
 	n := 0
 	for {
 		read, err := res.Body.Read(buf)
@@ -274,9 +277,92 @@ func dial(proto string, config *tls.Config, w *workload, verify *h1Verifier) (ge
 		if err != nil {
 			return err
 		}
+		if len(w.upload) != 0 {
+			defer req.Body.Close()
+			stream, err := client.OpenRequestStream(ctx)
+			if err != nil {
+				return err
+			}
+			return postH3(stream, req, w.upload)
+		}
 		res, err := client.RoundTrip(req)
 		return check(res, err, 3)
 	}, func() { conn.CloseWithError(0, "") }, nil
+}
+
+// Only the fixed POST fixture owns an immutable, exact-length body. Keep the
+// DATA frame boundaries used by quic-go v0.48.2 without its copy buffer.
+func writeH3Upload(s io.WriteCloser, upload []byte) error {
+	for len(upload) > 0 {
+		n := min(8<<10, len(upload))
+		written, err := s.Write(upload[:n:n])
+		if err != nil {
+			return err
+		}
+		if written != n {
+			return io.ErrShortWrite
+		}
+		upload = upload[n:]
+	}
+	return s.Close()
+}
+
+func postH3(s http3.RequestStream, req *http.Request, upload []byte) (err error) {
+	const cancel = quic.StreamErrorCode(http3.ErrCodeRequestCanceled)
+	defer func() {
+		if err != nil {
+			s.CancelRead(cancel)
+			s.CancelWrite(cancel)
+		}
+	}()
+	deadline, ok := req.Context().Deadline()
+	if !ok || req.ContentLength != int64(len(upload)) {
+		return errors.New("invalid fixed POST deadline or content length")
+	}
+	// One timer already belongs to the request. Arming a deadline on
+	// every blocked stream write creates a new timer per DATA frame.
+	stop := context.AfterFunc(req.Context(), func() {
+		_ = s.SetDeadline(time.Now())
+	})
+	defer stop()
+	if err = s.SendRequestHeader(req); err != nil {
+		return err
+	}
+
+	// Read concurrently so an early rejection can interrupt a flow-controlled
+	// write. Join the writer before returning or resetting the stream.
+	sent := make(chan error, 1)
+	go func() {
+		writeErr := writeH3Upload(s, upload)
+		// Both directions already expire together. Let a read timeout retain
+		// its timeout classification instead of turning into a local reset.
+		if writeErr != nil && !errors.Is(writeErr, os.ErrDeadlineExceeded) {
+			// A peer STOP_SENDING can accompany a useful error response.
+			var stop *quic.StreamError
+			if !errors.As(writeErr, &stop) || !stop.Remote {
+				s.CancelRead(cancel)
+			}
+		}
+		sent <- writeErr
+	}()
+	res, readErr := s.ReadResponse()
+	err = check(res, readErr, 3)
+	var writeErr error
+	select {
+	case writeErr = <-sent:
+	default:
+		// A complete fixture response requires a complete upload. Interrupt
+		// blocked writes even on an early 200, without racing Close and Reset.
+		_ = s.SetWriteDeadline(time.Now())
+		writeErr = <-sent
+		if err == nil && errors.Is(writeErr, os.ErrDeadlineExceeded) && time.Now().Before(deadline) {
+			return fmt.Errorf("%w: response before upload completion", invalidResponse)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return writeErr
 }
 
 type result struct {
@@ -453,15 +539,14 @@ func main() {
 					break
 				}
 			}
-			var r result
 			if *proto == "h1" {
 				verifiers[i].fallbacks = 0
-				n := sampleCapacity(warmed, time.Since(warmStart), *duration, scheduled, *lanes)
-				r.latency = make([]time.Duration, 0, n)
-				if *rate > 0 {
-					r.planned = make([]time.Duration, 0, n)
-					r.lag = make([]time.Duration, 0, n)
-				}
+			}
+			n := sampleCapacity(warmed, time.Since(warmStart), *duration, scheduled, *lanes)
+			r := result{latency: make([]time.Duration, 0, n)}
+			if *rate > 0 {
+				r.planned = make([]time.Duration, 0, n)
+				r.lag = make([]time.Duration, 0, n)
 			}
 			ready.Done()
 			<-start

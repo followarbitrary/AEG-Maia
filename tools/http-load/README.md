@@ -54,6 +54,8 @@ maia_loopback --modes inline --pipeline 204 --concurrency 1 32
 - `--upload-bytes` 指定每个 `POST /bench` 的 1 B 至 64 KiB 定长正文，上传字节数记为 `upload_bytes`。默认响应为 `ok`，可用 `--body-bytes` 修改响应大小。静态文件和上传均支持 `inline`、`tls`、`h2`、`off`、`on`。观察 HTTP/3 上传时同时检查 `UdpRcvbufErrors` 和 `UdpInErrors`。
 - `--pipeline` 在 `inline` 闭环中指定每批 1–256 个 GET，默认 1。深度大于 1 时，每条连接一次发出整批，按序校验所有响应后再发下一批。`ok`、`within`、`rps` 和各延迟分位数均按批统计，`latency_unit=batch`。用 `requests_ok`、`requests_within` 和 `request_rps` 读取完整成功批次对应的请求数、窗口内请求数和每秒请求数。`h1_head_bytes` 始终是单个请求头大小。
 
+HTTP/2 和 HTTP/3 响应校验复用临时缓冲。各协议在开始屏障前按计划量或预热速度预留延迟样本空间，每组指标合计最多预留 1,048,576 个元素，实际记录仍可增长。HTTP/3 定长上传仅用于返回一个最终响应的 `/bench`。客户端在独立请求流上并行收发，按 8 KiB 的原分帧大小直接写入共享正文，校验完整响应，并等待本地写入和关闭写端都成功后才计入成功数。服务端在收到完整正文后才返回成功。若服务端提前拒绝，阻塞写入会被中断。与旧版客户端对比时应在同一轮里固定客户端版本，详见 [HTTP/3 P99.9 排查](../../docs/http3-p999-investigation.md)。
+
 在 `tools/http-load` 目录执行 `CGO_ENABLED=0 go test -mod=readonly ./...` 和 `python3 -B -m unittest` 可检查文件校验、上传分帧、流水线及指标统计。
 
 ### HTTP/1 满载尾延迟

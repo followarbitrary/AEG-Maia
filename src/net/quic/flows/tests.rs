@@ -86,6 +86,7 @@ struct Transfer {
     deadline: Option<Instant>,
     waiting: bool,
     first_grant: usize,
+    first_reply_credit: usize,
 }
 
 impl Application for TestApp {
@@ -131,6 +132,7 @@ impl Application for TestApp {
             deadline: None,
             waiting: false,
             first_grant: 0,
+            first_reply_credit: 0,
         })
     }
 
@@ -156,6 +158,7 @@ impl Application for TestApp {
         stream.polls += 1;
         if stream.polls == 1 {
             stream.first_grant = ctx.allowance;
+            stream.first_reply_credit = ctx.reply_credit;
         }
         stream.wake = Some(ctx.waker.clone());
         if let Some(at) = stream.deadline {
@@ -442,6 +445,7 @@ impl Session {
         let mut ctx = Context {
             app: &self.service.app,
             allowance: 0,
+            reply_credit: 0,
             tls: &Arc::new(TlsHandshakeInfo {
                 server_name: None,
                 negotiated_alpn: Some(ALPN.to_vec()),
@@ -674,6 +678,71 @@ fn initial_reply_gets_at_most_one_frame_of_available_credit() {
 }
 
 #[test]
+fn short_reply_check_uses_final_size_not_remaining_bytes() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, DOWNLOAD);
+    s.space.queue.push_back(Frame {
+        data: vec![1],
+        stream: Some(0),
+    });
+    let tx = &mut s.flows.open.get_mut(&0).unwrap().tx;
+    tx.offset = WRITE_QUANTUM as u64;
+    tx.outstanding = 1;
+    assert!(!s.flows.short_reply_pending(&s.space));
+    s.flows.open.get_mut(&0).unwrap().tx.fin_queued = true;
+    assert!(s.flows.short_reply_pending(&s.space));
+    s.flows.open.get_mut(&0).unwrap().tx.offset += 1;
+    assert!(!s.flows.short_reply_pending(&s.space));
+    s.space.queue.pop_front();
+    s.space.queue.push_back(vec![1].into());
+    assert!(!s.flows.short_reply_pending(&s.space));
+}
+
+#[test]
+fn buffered_reply_credit_is_limited_by_slots_and_both_flow_control_windows() {
+    for (window, stream, connection, expected) in [
+        (8192, 9000, 9000, WRITE_QUANTUM),
+        (4096, 9000, 9000, 4096),
+        (8192, 4200, 9000, 4200),
+        (8192, 9000, 4300, 4300),
+        (8192, 9000, 0, 0),
+    ] {
+        let mut s = Session::new(1 << 20);
+        s.service.app.initial_write = false;
+        s.tick(0);
+        s.delivered();
+        s.window = window;
+        s.peer.bidi_data = stream;
+        s.peer.max_data = s.flows.tx_total + connection;
+        s.begin(0, DOWNLOAD);
+        s.tick(1);
+        assert_eq!(s.transfer(0).first_grant, 0);
+        assert_eq!(s.transfer(0).first_reply_credit, expected);
+    }
+}
+
+#[test]
+fn buffered_reply_credit_requires_fin_and_an_empty_queue_on_that_stream() {
+    let mut s = Session::new(1 << 20);
+    s.tick(0);
+    s.delivered();
+    s.begin(0, UPLOAD);
+    s.begin(4, DOWNLOAD);
+    s.flows
+        .open
+        .get_mut(&4)
+        .unwrap()
+        .tx
+        .output
+        .data
+        .push_back(0);
+    s.flows.buffered += s.flows.open[&4].tx.output.data.capacity();
+    s.tick(1);
+    assert_eq!(s.transfer(0).first_reply_credit, 0);
+    assert_eq!(s.transfer(4).first_reply_credit, 0);
+}
+
+#[test]
 fn fast_consumption_grows_receive_credit_only_with_memory_headroom() {
     for (budget, interval, grow) in [
         (16 << 20, 1, true),
@@ -828,6 +897,11 @@ fn pack_a_short_suffix_only_within_the_slot_credit_and_memory_grant() {
     let s = Session::new(1 << 20);
     for (length, slots, credit, expected) in [
         (4099, 8, 4099, vec![1024, 1024, 1024, 1027]),
+        (4179, 5, 4179, vec![1024, 1024, 1043, 1088]),
+        (4179, 4, 4179, vec![1024; 4]),
+        (4179, 5, 4096, vec![1024; 4]),
+        (4352, 5, 4352, vec![1088; 4]),
+        (4353, 5, 4353, vec![1024, 1024, 1024, 1024, 257]),
         (
             MAX_PACKED_BYTES,
             2,

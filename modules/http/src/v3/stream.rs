@@ -400,15 +400,21 @@ impl Stream {
             ctx.control.encoder.set_credit(0);
             return Err(503);
         }
-        // Reserve the combined block once for small synchronous replies.
-        // Never pull a new asynchronous reader into the HEADERS turn.
-        let credit = ctx.reply_credit.min(1024);
+        // A lone STREAM+FIN may leave the peer waiting on a delayed ACK.
+        // Keep that case behind the existing small-response opt-in. Larger
+        // complete replies can share the HEADERS turn without polling a reader.
         let inline = res.length.filter(|&n| {
-            if !body || self.info.asynchronous || n > credit as u64 {
+            if !body || self.info.asynchronous || n > BODY_CHUNK as u64 {
                 return false;
             }
             let total = tx.data.len() + bytes.len() + frame::data_size(n as usize);
-            total <= credit && source_bytes.saturating_add(Output::queued_capacity(total)) <= limit
+            let small = total <= ctx.small_reply_credit.min(1024);
+            let buffered = self.complete
+                && total > Output::MAX_FRAME_PAYLOAD
+                && total <= ctx.buffered_reply_credit
+                && matches!(res.body, Body::Bytes(_));
+            (small || buffered)
+                && source_bytes.saturating_add(Output::queued_capacity(total)) <= limit
         });
         let extra = inline.map_or(0, |n| frame::data_size(n as usize));
         let spare = limit

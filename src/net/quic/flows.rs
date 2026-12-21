@@ -118,6 +118,9 @@ struct SendBuffer {
 }
 
 impl Output {
+    /// Largest payload the scheduler can place in a single STREAM frame.
+    pub const MAX_FRAME_PAYLOAD: usize = MAX_PACKED_BYTES;
+
     /// Capacity required to queue a block as reliable STREAM frames.
     pub fn queued_capacity(len: usize) -> usize {
         len + len.div_ceil(FRAME_BYTES) * FRAME_OVERHEAD
@@ -181,11 +184,18 @@ impl SendBuffer {
         for remaining in (1..=slots).rev() {
             let len = self.output.data.len();
             let credit = self.credit(peer, *sent);
-            // Two slots already cover the bytes. Avoid a separate packet
-            // just for a short suffix (e.g. a DATA frame's length overhead).
-            // Never enlarge a single-slot grant or cross a credit boundary.
-            let n = if remaining > 1 && len <= MAX_PACKED_BYTES && len as u64 <= credit {
-                len
+            // Spread a short suffix over the last few frames only if the
+            // entire block already fits this turn's slot and byte grants.
+            let full = len / FRAME_BYTES;
+            let n = if full > 0
+                && full < remaining
+                && len <= full * MAX_PACKED_BYTES
+                && len as u64 <= credit
+            {
+                // Keep early frames unchanged. The rest must still fit in
+                // full - 1 frames even when each needs the maximum payload.
+                len.saturating_sub((full - 1) * MAX_PACKED_BYTES)
+                    .max(FRAME_BYTES)
             } else {
                 (credit.min(FRAME_BYTES as u64) as usize).min(len)
             };
@@ -418,6 +428,18 @@ impl<A: Application> Flows<A> {
 
     pub fn idle(&self) -> bool {
         self.bidi_count > 0 && self.open.keys().all(|id| id % 4 != 0)
+    }
+
+    pub(super) fn short_reply_pending(&self, space: &Space) -> bool {
+        // Never yield early in front of recovery or control traffic.
+        space.queue.pending_len() == space.queue.len()
+            && space
+                .queue
+                .front()
+                .and_then(|frame| frame.stream)
+                .filter(|id| id % 4 == 0)
+                .and_then(|id| self.open.get(&id))
+                .is_some_and(|flow| flow.tx.fin_queued && flow.tx.offset <= WRITE_QUANTUM as u64)
     }
 
     pub fn drained(&self) -> bool {
@@ -906,6 +928,11 @@ impl<A: Application> Flows<A> {
                 now: ctx.now,
                 waker,
                 allowance,
+                reply_credit: if input.has_final_size() && tx.output.data.is_empty() {
+                    credit
+                } else {
+                    0
+                },
                 next: None,
             };
             let action = match A::poll(

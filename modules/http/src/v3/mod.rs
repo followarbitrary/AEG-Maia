@@ -77,7 +77,8 @@ struct Turn<'a> {
     fields: AccessFields,
     tls: &'a Arc<TlsHandshakeInfo>,
     control: &'a mut frame::Control,
-    reply_credit: usize,
+    small_reply_credit: usize,
+    buffered_reply_credit: usize,
     initial_control_bytes: usize,
     logs: &'a mut Vec<AccessLog>,
     now: Instant,
@@ -243,11 +244,12 @@ impl quic::Application for Http3 {
             tls: turn.tls,
             initial_control_bytes: control.queued_bytes(),
             control,
-            reply_credit: if turn.app.wants_initial_write() {
+            small_reply_credit: if turn.app.wants_initial_write() {
                 turn.allowance
             } else {
                 0
             },
+            buffered_reply_credit: turn.reply_credit,
             logs: turn.events,
             now: turn.now,
             next: None,

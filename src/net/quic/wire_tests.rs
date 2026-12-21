@@ -843,6 +843,67 @@ fn send_burst_requeues_without_new_peer_input() {
 }
 
 #[test]
+fn completed_replies_yield_after_a_quantum_and_requeue_only_with_more_data() {
+    for count in [8, 10] {
+        let Flight {
+            mut server,
+            route,
+            datagram,
+            now,
+            app,
+        } = flight();
+        server.receive(&mut |_| None, route, &datagram, now);
+        let mut events = Vec::new();
+        drive(&mut server, &mut events, now);
+        let id = *server.connections.keys().next().unwrap();
+        for stream in 1..=count {
+            let mut payload = vec![0x10]; // MAX_DATA for the echoes
+            put(65_536, &mut payload);
+            payload.push(0x0b);
+            put(stream * 4, &mut payload);
+            put(1024, &mut payload);
+            payload.extend([42; 1024]);
+            let packet = packet::seal(
+                Level::Application,
+                &id,
+                CLIENT,
+                stream,
+                &payload,
+                &app.local,
+            )
+            .unwrap();
+            server.receive(&mut |_| None, route, &packet, now);
+        }
+        let entry = server.connections.get_mut(&id).unwrap();
+        server.ready.lock().unwrap().clear();
+        entry.signal.queued.store(false, Ordering::Release);
+        let mut sent = Vec::new();
+        let next = entry.conn.drive(
+            &server.service,
+            |data| {
+                sent.push(data.len());
+                Ok(data.len())
+            },
+            now,
+            &Waker::from(entry.signal.clone()),
+            &mut events,
+        );
+        assert!(next.is_some());
+        assert_eq!(sent.len(), 8);
+        assert!(sent[..7].iter().sum::<usize>() < WRITE_QUANTUM);
+        assert!(sent.iter().sum::<usize>() >= WRITE_QUANTUM);
+        let queued = server.ready.lock().unwrap().pop_front();
+        if count == 8 {
+            assert_eq!(queued, None);
+        } else {
+            assert_eq!(queued, Some(id));
+            assert_eq!(drive(&mut server, &mut events, now).len(), 2);
+        }
+        assert_eq!(events.len(), count as usize + 1);
+    }
+}
+
+#[test]
 fn only_successful_ack_eliciting_sends_refresh_transport_idle() {
     let Flight {
         mut server,

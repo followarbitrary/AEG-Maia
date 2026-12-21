@@ -242,6 +242,9 @@ impl Channel {
             max.saturating_add(super::DATA_PREFIX)
                 .min(quic::WRITE_QUANTUM)
         };
+        if self.fin && self.tx.data.is_empty() {
+            ctx.reply_credit = ctx.allowance;
+        }
         let mut input = Input::new(&self.rx, self.fin);
         let result = Http3::poll(
             &mut session.control,
@@ -916,6 +919,70 @@ fn upload_pins_the_prepared_handler_through_data_and_fin() {
         assert_eq!(upload.reply(&mut session, 1, 200), b"abc");
         assert_eq!(crate::router::POLICY_CHECKS.get(), 1);
     }
+}
+
+#[test]
+fn complete_buffered_response_shares_the_headers_turn_only_with_credit_and_memory() {
+    let request = method_head(b"GET", b"/", &[]);
+    for (budget, grant, inline) in [
+        (10_000, quic::WRITE_QUANTUM, true),
+        (10_000, 4096, false),
+        (6000, quic::WRITE_QUANTUM, false),
+    ] {
+        let config = HttpConfig {
+            max_buffer_bytes: budget,
+            ..Default::default()
+        };
+        let mut s = Session::new(config, Buffered(vec![7; 4096].into()));
+        let mut ch = s.open(&request, true);
+        ch.tick_limited(&mut s, 0, grant - super::DATA_PREFIX)
+            .unwrap();
+        let bytes = ch.drain();
+        let mut wire = bytes.as_slice();
+        assert_eq!(response_fields(&mut wire)[0].1, b"200");
+        assert_eq!(ch.tx.finish, inline);
+        assert_eq!(ch.stream.sending(), !inline);
+        if inline {
+            assert_eq!(wire, frame::data(&[7; 4096]));
+            assert_eq!(s.lease.buffer_limit(), budget);
+        } else {
+            assert!(wire.is_empty());
+            assert_eq!(s.lease.buffer_limit(), budget - 4096);
+        }
+    }
+}
+
+#[test]
+fn buffered_reply_credit_never_pulls_a_reader_or_overwrites_continue() {
+    struct Reader;
+    impl Handler for Reader {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            StreamResponse::new(200, vec![], Some(4096), Reader).into()
+        }
+    }
+    impl io::Read for Reader {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            panic!("reader polled during the HEADERS turn");
+        }
+    }
+    let mut s = Session::new(Default::default(), Reader);
+    let mut ch = s.open(&method_head(b"GET", b"/", &[]), true);
+    ch.tick(&mut s, 0).unwrap();
+    assert!(ch.stream.sending() && !ch.tx.finish);
+
+    let mut s = Session::new(Default::default(), Echo);
+    let mut ch = s.open(&head(b"/", &[(b"expect", b"100-continue")]), false);
+    ch.tick(&mut s, 0).unwrap();
+    ch.append(&frame::data(&[7; 4096]), true);
+    ch.tick(&mut s, 1).unwrap();
+    let bytes = ch.drain();
+    let mut wire = bytes.as_slice();
+    assert_eq!(response_fields(&mut wire)[0].1, b"100");
+    assert_eq!(response_fields(&mut wire)[0].1, b"200");
+    assert!(wire.is_empty());
+    ch.tick(&mut s, 2).unwrap();
+    assert_eq!(ch.drain(), frame::data(&[7; 4096]));
+    assert!(ch.tx.finish);
 }
 
 #[test]

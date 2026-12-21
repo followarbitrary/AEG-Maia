@@ -134,7 +134,7 @@ impl SharedMemory {
         // exact extent. The base is aligned to Windows allocation granularity.
         let view = unsafe { MapViewOfFile(section.as_raw_handle(), FILE_MAP_WRITE, 0, 0, bytes) };
         let mapping = NonNull::new(view.Value.cast()).ok_or_else(io::Error::last_os_error)?;
-        // Zero bytes are valid initial AtomicBool(false) and AtomicU64(0)
+        // Zero bytes are valid initial AtomicBool(false) and AtomicU32/U64(0)
         // representations. Never initialize again when attaching new workers.
         Ok(Self {
             inner: Arc::new(Mapping {
@@ -147,6 +147,22 @@ impl SharedMemory {
                 region_specs,
             }),
         })
+    }
+
+    /// Read a best-effort numeric hint without acquiring the kernel mutex.
+    /// Unknown, busy, poisoned and unpublished regions may return None. The
+    /// value can be stale immediately, so always reserve under the region lock.
+    /// This never grants access to the region's protected bytes.
+    pub fn region_hint(&self, name: &str) -> Option<u32> {
+        let region = self.region_layout(name).ok()?;
+        // SAFETY: the checked lock interval contains only initialized atomics,
+        // disjoint from the byte slice that a live RegionGuard can borrow.
+        let lock = unsafe { &*self.mutex_storage(region.mutex) };
+        if lock.held.load(Ordering::Acquire) || lock.poisoned.load(Ordering::Acquire) {
+            return None;
+        }
+        let hint = lock.hint.load(Ordering::Acquire);
+        (hint != 0).then_some(hint)
     }
 
     pub(super) fn try_mutex(&self, offset: usize) -> io::Result<Option<MutexGuard<'_>>> {
@@ -165,8 +181,8 @@ impl SharedMemory {
             _ => return Err(io::Error::last_os_error()),
         };
         // SAFETY: the caller supplies a validated, disjoint lock offset.
-        let held = unsafe { &(*self.mutex_storage(offset)).held };
-        if held.swap(true, Ordering::Acquire) && !owner_died {
+        let lock = unsafe { &*self.mutex_storage(offset) };
+        if lock.held.swap(true, Ordering::Acquire) && !owner_died {
             // SAFETY: undo exactly this recursive wait, retaining the original
             // owner's lock. Never give a second guard access to the bytes.
             unsafe { ReleaseMutex(mutex) };
@@ -174,7 +190,8 @@ impl SharedMemory {
         }
         let guard = MutexGuard {
             mutex,
-            held,
+            held: &lock.held,
+            hint: &lock.hint,
             poisoned,
             owner_died,
             needs_consistent: owner_died,
@@ -189,10 +206,19 @@ impl SharedMemory {
     }
 }
 
+impl RegionGuard<'_> {
+    /// Publish an advisory value for SharedMemory::region_hint. Zero clears
+    /// it. Every subsequent with_bytes call invalidates the previous value.
+    pub fn set_hint(&mut self, value: u32) {
+        self.lock.hint.store(value, Ordering::Release);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct MutexGuard<'a> {
     mutex: HANDLE,
     held: &'a AtomicBool,
+    hint: &'a std::sync::atomic::AtomicU32,
     poisoned: &'a AtomicBool,
     pub(super) owner_died: bool,
     needs_consistent: bool,
@@ -238,6 +264,32 @@ mod tests {
             name: name.into(),
             bytes: 7,
         })
+    }
+
+    #[test]
+    fn region_hints_are_shared_separately_from_mutable_bytes_and_application_slots() {
+        assert_eq!(size_of::<SharedMutex>(), 8);
+        let name = format!("hints{}", std::process::id());
+        let first = SharedMemory::create_named(&name, 512, &plan()).unwrap();
+        let second = SharedMemory::open_named(&name, 512, &plan()).unwrap();
+        assert_eq!(second.region_hint("missing"), None);
+        assert_eq!(second.region_hint("busy"), None);
+        let mut guard = first.try_region("busy").unwrap().unwrap();
+        guard.with_bytes(|bytes| bytes.fill(7));
+        guard.set_hint(u32::MAX);
+        assert_eq!(second.region_hint("busy"), None);
+        drop(guard);
+        assert_eq!(second.region_hint("busy"), Some(u32::MAX));
+        assert_eq!(second.region_hint("repair"), None);
+        assert_eq!(second.counter(), 0);
+        second
+            .try_region("busy")
+            .unwrap()
+            .unwrap()
+            .with_bytes(|bytes| {
+                assert_eq!(bytes, &[7; 7]);
+            });
+        assert_eq!(first.region_hint("busy"), None);
     }
 
     #[test]
@@ -291,6 +343,7 @@ mod tests {
             let _poison = worker.try_region("poison").unwrap().unwrap();
             let mut repair = worker.try_region("repair").unwrap().unwrap();
             repair.with_bytes(|bytes| bytes.fill(0xa5));
+            repair.set_hint(7);
             // Exit with three owned mutexes, without running guard destructors.
             std::process::exit(70);
         }
@@ -314,6 +367,7 @@ mod tests {
         let worker = SharedMemory::open_named(&name, 512, &plan()).unwrap();
         assert!(worker.try_accept_lock().unwrap().is_some());
         assert!(master.try_accept_lock().unwrap().is_some());
+        assert_eq!(worker.region_hint("repair"), None);
         let mut guard = worker.try_region("repair").unwrap().unwrap();
         assert!(guard.owner_died());
         guard.with_bytes(|bytes| {
@@ -321,11 +375,15 @@ mod tests {
             bytes.fill(0);
         });
         guard.make_consistent().unwrap();
+        guard.set_hint(1);
         drop(guard);
-        let poisoned = worker.try_region("poison").unwrap().unwrap();
+        assert_eq!(master.region_hint("repair"), Some(1));
+        let mut poisoned = worker.try_region("poison").unwrap().unwrap();
         assert!(poisoned.owner_died());
+        poisoned.set_hint(2);
         drop(poisoned);
         drop(worker);
+        assert_eq!(master.region_hint("poison"), None);
         assert!(master.try_region("poison").is_err());
         assert!(
             SharedMemory::open_named(&name, 512, &plan())

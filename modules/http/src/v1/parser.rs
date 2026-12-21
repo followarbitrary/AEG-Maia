@@ -251,7 +251,7 @@ impl RequestParser {
         skip
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(super) fn large_upload_remaining(&self) -> usize {
         let BodyMode::Exchange(exchange) = &self.receiver.mode else {
             return 0;

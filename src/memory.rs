@@ -254,6 +254,9 @@ mod shared {
         #[cfg(windows)]
         held: AtomicBool,
         poisoned: AtomicBool,
+        // Advisory only. Fits the existing tail padding of the Windows lock.
+        #[cfg(windows)]
+        hint: std::sync::atomic::AtomicU32,
     }
 
     #[derive(Debug)]
@@ -689,18 +692,22 @@ mod shared {
             Ok(Some(AcceptGuard { _lock: lock }))
         }
 
+        fn region_layout(&self, name: &str) -> io::Result<&RegionLayout> {
+            let layout = &self.inner.layout;
+            let index = layout
+                .by_name
+                .binary_search_by(|&i| self.inner.region_specs[i].name.as_str().cmp(name))
+                .map_err(|_| invalid("unknown shared region name"))?;
+            Ok(&layout.regions[layout.by_name[index]])
+        }
+
         /// Borrow named bytes exclusively without blocking a worker.
         /// Busy (including recursion) returns None; an unknown name is InvalidInput.
         /// Owner death grants ownership without repairing bytes. Inspect
         /// owner_died(), repair/clear bytes, then call make_consistent(). Dropping
         /// without repair permanently poisons this region.
         pub fn try_region(&self, name: &str) -> io::Result<Option<RegionGuard<'_>>> {
-            let layout = &self.inner.layout;
-            let index = layout
-                .by_name
-                .binary_search_by(|&i| self.inner.region_specs[i].name.as_str().cmp(name))
-                .map_err(|_| invalid("unknown shared region name"))?;
-            let region = &layout.regions[layout.by_name[index]];
+            let region = self.region_layout(name)?;
             let Some(lock) = self.try_mutex(region.mutex)? else {
                 return Ok(None);
             };
@@ -819,6 +826,9 @@ mod shared {
         /// }
         /// ```
         pub fn with_bytes<R>(&mut self, operation: impl for<'a> FnOnce(&'a mut [u8]) -> R) -> R {
+            // Invalidate before granting mutable access, including on unwind.
+            #[cfg(windows)]
+            self.set_hint(0);
             // SAFETY: checked, disjoint region interval and exclusive mutex.
             // No reference can escape this HRTB call, even if guard is leaked.
             operation(unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes) })

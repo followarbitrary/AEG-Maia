@@ -257,7 +257,7 @@ impl Lease {
         self.usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .available(self.id)
+            .available(self.id, self.charged)
     }
 
     pub(crate) fn retain(&mut self, bytes: usize) -> bool {

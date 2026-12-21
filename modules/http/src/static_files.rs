@@ -150,17 +150,10 @@ impl StaticFileHandler {
         let mut directory = None::<File>;
         for part in parts {
             let parent = directory.as_ref().unwrap_or(&self.root);
-            directory = Some(open_at(parent, &component(part)?, true)?);
+            directory = Some(open_at(parent, &component(part)?, true)?.0);
         }
-        let file = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
-        let meta = file.metadata().ok()?;
-        // Inspect the opened descriptor. On Windows open_at already checked
-        // the link count together with the reparse-point flag.
-        #[cfg(unix)]
-        if !meta.is_file() || meta.nlink() != 1 {
-            return None;
-        }
-        Some((file, meta.len(), content_type(&leaf)))
+        let (file, length) = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
+        Some((file, length, content_type(&leaf)))
     }
 }
 
@@ -428,6 +421,12 @@ impl Transfer {
         self.0.remaining
     }
 
+    // Without writing to the socket, submit a read only if the previous
+    // block drained. An unsent suffix stays pinned for the next turn.
+    pub(crate) fn poll_ready(&mut self) -> io::Result<bool> {
+        Ok(self.0.poll_block()?.is_some())
+    }
+
     // None parks on a file-pool wake. WouldBlock arms socket writability.
     // The worker never gives the socket to a pool thread, even on cancellation.
     pub(crate) fn poll(
@@ -450,7 +449,7 @@ impl Transfer {
 }
 
 #[cfg(unix)]
-fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<File> {
+fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File, u64)> {
     // A FIFO must never stall the file pool before we can check its file type.
     let mut flags =
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
@@ -459,8 +458,16 @@ fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<File> 
     }
     // SAFETY: directory is live, name is NUL-terminated, no create mode is needed.
     let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return None;
+    }
     // SAFETY: successful openat transfers sole ownership of a new descriptor.
-    (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) })
+    let file = unsafe { File::from_raw_fd(fd) };
+    if directory_only {
+        return Some((file, 0));
+    }
+    let meta = file.metadata().ok()?;
+    (meta.is_file() && meta.nlink() == 1).then_some((file, meta.len()))
 }
 
 // The route matcher leaves spaces and non-ASCII bytes escaped. Decode them
@@ -1038,6 +1045,24 @@ mod tests {
         symlink(dir.root(), &path).unwrap();
         assert!(StaticFileHandler::open(&path).is_err());
         assert!(StaticFileHandler::open(&path.join("")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_checks_long_normalized_paths_and_multibyte_components() {
+        let dir = Fixture::new();
+        let site = StaticFileHandler::open(&dir.root()).unwrap();
+        // The last name exceeds the inline UTF-8 threshold but fits in an
+        // NTFS component. The normalized path exceeds 512 UTF-16 units.
+        let part = "a".repeat(160);
+        let name = format!("{}🌲.txt", "雪".repeat(90));
+        let path = format!("{part}/{part}/{part}/{name}");
+        let file = dir.root().join(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"long path").unwrap();
+        let (_, length, mime) = site.lookup(&format!("/{path}")).unwrap();
+        assert_eq!(length, 9);
+        assert_eq!(mime, "text/plain; charset=utf-8");
     }
 
     #[cfg(windows)]

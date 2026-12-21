@@ -30,12 +30,10 @@ thread_local! {
         const { std::cell::RefCell::new([0; READ_CHUNK]) };
 }
 
-#[cfg(windows)]
-const SOCKET_CHUNK: usize = READ_CHUNK;
 // One block per worker thread. After the first 8 KiB read the remaining
 // 24 KiB can be relayed in the same turn without increasing IO_BUDGET.
-#[cfg(target_os = "linux")]
-const SOCKET_CHUNK: usize = IO_BUDGET - READ_CHUNK;
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) const SOCKET_CHUNK: usize = IO_BUDGET - READ_CHUNK;
 
 #[cfg(any(windows, target_os = "linux"))]
 thread_local! {
@@ -599,6 +597,21 @@ impl State {
                 if self.written == wire_len {
                     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                     if let Some(file) = &mut self.file {
+                        // A full Windows file block ends exactly on a byte
+                        // budget boundary. Start the next read before parking
+                        // instead of waking for an extra writable turn.
+                        #[cfg(windows)]
+                        if io_left == 0 && attempts_left > 0 {
+                            match file.poll_ready() {
+                                Ok(true) => self.yielded = true,
+                                Ok(false) => {
+                                    self.write_progress.wait_for_source(now);
+                                    self.waiting = true;
+                                }
+                                Err(_) => return false,
+                            }
+                            return true;
+                        }
                         if io_left == 0 || attempts_left == 0 {
                             self.yielded = true;
                             return true;
@@ -1000,11 +1013,22 @@ impl State {
                     // Fit a streamed fragment within the remaining budget. A
                     // one-byte probe still distinguishes idle/EOF from overflow.
                     let batch = READ_CHUNK;
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(windows, target_os = "linux"))]
                     let batch = if self.tls.is_none() && io_left > READ_CHUNK {
+                        // The relay keeps its allocation after a successful write.
+                        // Leave space for a normal read before growing it, or the
+                        // next turn can be reduced to one-byte probes.
+                        let max_batch = if cfg!(windows) {
+                            available
+                                .saturating_sub(self.input.capacity())
+                                .saturating_sub(READ_CHUNK)
+                                .clamp(READ_CHUNK, SOCKET_CHUNK)
+                        } else {
+                            SOCKET_CHUNK
+                        };
                         self.parser
                             .large_upload_remaining()
-                            .clamp(READ_CHUNK, SOCKET_CHUNK)
+                            .clamp(READ_CHUNK, max_batch)
                     } else {
                         batch
                     };

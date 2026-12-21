@@ -4,6 +4,42 @@ use crate::admission::Admission;
 use std::fs;
 
 #[test]
+fn exhausted_block_starts_refill_on_the_last_budgeted_write() {
+    struct Signal(std::sync::mpsc::Sender<()>);
+    impl std::task::Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let (_dir, data, handler, mut state) = setup(65_536 + 17);
+    let (tx, rx) = std::sync::mpsc::channel();
+    state.waker = Some(Arc::new(Signal(tx)).into());
+    let cfg = HttpConfig::default();
+    let mut client = ScriptedIo::new(&request("/large"));
+    let drive = |state: &mut State, client: &mut ScriptedIo| {
+        if state.waiting {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        let before = client.output.len();
+        assert!(tick(state, client, &cfg, &handler, false, Instant::now()).alive);
+        assert!(client.output.len() - before <= IO_BUDGET);
+    };
+    drive(&mut state, &mut client); // Submit lookup.
+    drive(&mut state, &mut client); // Send head and submit first read.
+    drive(&mut state, &mut client);
+    assert_eq!(after_head(&client.output, data.len()), &data[..IO_BUDGET]);
+    assert!(state.yielded && !state.waiting);
+    drive(&mut state, &mut client);
+    assert_eq!(after_head(&client.output, data.len()), &data[..65_536]);
+    assert!(state.waiting && !state.yielded);
+    assert!(state.write_progress.waiting());
+    drive(&mut state, &mut client); // The file thread wakes us for the tail.
+    assert_eq!(after_head(&client.output, data.len()), data);
+    assert!(state.file.is_none() && !state.waiting);
+}
+
+#[test]
 fn file_pool_block_is_charged_once_and_survives_short_writes_and_rename() {
     for (size, block) in [(31, 31), (16_417, 8192), (131_089, 65_536)] {
         let (fixture, data, handler, mut state) = setup(size);

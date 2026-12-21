@@ -270,7 +270,7 @@ pub trait Exchange: Send {
 
     // Only opt in when a drained exchange can consume larger decoded
     // batches. Existing handlers retain the normal 8 KiB receive limit.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     #[doc(hidden)]
     fn large_http1_uploads(&self) -> bool {
         false

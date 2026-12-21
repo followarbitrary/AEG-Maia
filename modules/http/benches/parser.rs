@@ -14,7 +14,7 @@ mod handlers {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod static_files {
     pub enum Transfer {}
 }

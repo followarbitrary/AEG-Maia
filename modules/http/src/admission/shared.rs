@@ -262,6 +262,8 @@ impl Shared {
                 }
             };
             let died = guard.owner_died();
+            #[cfg(windows)]
+            let mut hint = 0;
             let result = guard.with_bytes(|bytes| {
                 let mut table = Table::open(bytes, self.capacity, &self.hash, died);
                 for _ in 0..128 {
@@ -280,12 +282,19 @@ impl Shared {
                         }
                     }
                 }
-                self.refunds.is_empty().then(|| update(&mut table))
+                let result = self.refunds.is_empty().then(|| update(&mut table));
+                #[cfg(windows)]
+                {
+                    hint = table.usage_hint();
+                }
+                result
             });
             if died && guard.make_consistent().is_err() {
                 self.failed = true;
                 return Err(AccessError::Failed);
             }
+            #[cfg(windows)]
+            guard.set_hint(hint);
             return result.ok_or(AccessError::Busy);
         }
         Err(AccessError::Busy)
@@ -296,7 +305,29 @@ impl Shared {
             .unwrap_or(false)
     }
 
-    pub(super) fn available(&mut self, id: usize) -> usize {
+    // A pending refund can leave a lease's local charge below its shared
+    // record. Reconcile it under the lock before using the local value.
+    #[cfg(windows)]
+    fn free_hint(&self) -> Option<usize> {
+        if self.failed || !self.refunds.is_empty() {
+            return None;
+        }
+        #[cfg(not(test))]
+        let Storage::Mapping(memory) = &self.storage;
+        #[cfg(test)]
+        let memory = match &self.storage {
+            Storage::Mapping(memory) => memory,
+            Storage::Fixture(_) => return None,
+        };
+        let used = memory.region_hint(NAME)? - 1;
+        Some(self.budget.saturating_sub(used as usize))
+    }
+
+    pub(super) fn available(&mut self, id: usize, _charged: usize) -> usize {
+        #[cfg(windows)]
+        if let Some(free) = self.free_hint() {
+            return free.saturating_add(_charged);
+        }
         let budget = self.budget;
         // Do not synthesize a zero limit for an idle keep-alive during
         // contention. Growth must still be committed by retain() this turn.
@@ -305,6 +336,10 @@ impl Shared {
     }
 
     pub(super) fn free_bytes(&mut self) -> usize {
+        #[cfg(windows)]
+        if let Some(free) = self.free_hint() {
+            return free;
+        }
         let budget = self.budget;
         // Optional growth cannot justify retrying or assuming spare capacity.
         self.access_bounded(1, |table| table.free_bytes(budget))
@@ -472,6 +507,61 @@ mod tests {
         };
         let (first, second) = (worker(10), worker(11));
         (memory, config, first, second)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn usage_hints_follow_local_budgets_and_never_authorize_growth() {
+        let (memory, config, first, second) = workers("v1");
+        let mut a = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut b = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(a.retain(768));
+        assert_eq!(memory.region_hint(NAME), Some(769));
+        assert_eq!(a.buffer_limit(), 1024);
+        // A new generation can have a smaller budget on the same mapping.
+        second.usage.lock().unwrap().budget = 512;
+        assert_eq!(b.buffer_limit(), 0);
+        assert_eq!(first.buffer_hint().free_bytes(), 256);
+
+        // Even an optimistic sample cannot bypass the atomic reservation.
+        memory.try_region(NAME).unwrap().unwrap().set_hint(1);
+        assert_eq!(b.buffer_limit(), 512);
+        assert!(!b.retain(1));
+        assert_eq!(b.buffer_limit(), 0);
+
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(a.retain(256));
+        drop(guard);
+        // A deferred refund must be flushed before adding back a local charge.
+        assert_eq!(a.buffer_limit(), 1024);
+        assert_eq!(b.buffer_limit(), 256);
+        assert!(b.retain(256));
+        assert_eq!(a.buffer_limit(), 768);
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[test]
+    fn usage_above_the_hint_range_falls_back_to_full_width_accounting() {
+        let large = 1usize << 32;
+        let (memory, config, first, second) = workers_with_limits("v1", large + 10, 4);
+        let mut a = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let b = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        for used in [large - 1, large, large + 1] {
+            assert!(a.retain(used));
+            assert_eq!(memory.region_hint(NAME), None);
+            assert_eq!(b.buffer_limit(), large + 10 - used);
+        }
+        assert!(a.retain(large - 2));
+        assert_eq!(memory.region_hint(NAME), Some(u32::MAX));
+        assert_eq!(b.buffer_limit(), 12);
     }
 
     #[test]

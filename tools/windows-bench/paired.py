@@ -16,6 +16,10 @@ import run
 
 # Two workers, closed loop. Leave space in the proxy pool for every client.
 CASES = {"http": 128, "download": 64, "upload": 64, "static": 64, "file8m": 8, "tls": 128}
+# Optional concurrency sweep. Keep the original paired suite unchanged by default.
+LOAD_CASES = {**CASES, "http_c1": 1, "http_c16": 16, "http_c256": 256,
+              "http_c512": 512, "http_c1024": 1024, "tls_c512": 512,
+              "reload": 512, "soak": 1024}
 
 
 def save(path, **row):
@@ -81,7 +85,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument("--cases", nargs="+", choices=[*CASES, "burst", "burst_tls"],
+    parser.add_argument("--cases", nargs="+", choices=[*LOAD_CASES, "burst", "burst_tls"],
                         default=[*CASES, "burst", "burst_tls"])
     args = parser.parse_args()
     if min(args.rounds, args.seconds, args.warmup) <= 0:
@@ -121,7 +125,7 @@ def main():
                             _, addr, _ = stack.enter_context(run.server(
                                 out / (case + "-origin"), 2, "origin_" + name,
                                 binary=versions[0][1], size=6144))
-                        result = run.measure(out / case, name, 2, CASES[name], 0, args.warmup,
+                        result = run.measure(out / case, name, 2, LOAD_CASES[name], 0, args.warmup,
                                              args.seconds, addr, binary=binary, tls=cert,
                                              client_path=client, sample_interval=.05)
                     cpu_us = result["server_cores"] * result["cpu_window_s"] * 1e6 / max(1, result["ok"])

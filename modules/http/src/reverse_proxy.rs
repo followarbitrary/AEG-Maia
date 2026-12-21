@@ -445,6 +445,13 @@ impl Handler for ReverseProxyHandler {
     }
 }
 
+#[cfg(windows)]
+thread_local! {
+    // Reuse one full-sized, drained batch across uploads. Short writes keep
+    // ownership and the entire charge on the relay until the last byte leaves.
+    static UPLOAD_BATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 struct Relay {
     origin: Arc<Origin>,
     selected: Option<Selection>,
@@ -509,7 +516,7 @@ fn gateway_error(error: io::Error) -> u16 {
 }
 
 impl Exchange for Relay {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     fn large_http1_uploads(&self) -> bool {
         self.origin.tls.is_none() && self.output.is_empty()
     }
@@ -530,8 +537,15 @@ impl Exchange for Relay {
             *n = n.checked_sub(bytes.len()).ok_or(400u16)?;
             // A short first read must not cause a later, larger batch to
             // double the retained capacity beyond the admitted fragment.
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             if !self.defer_end && bytes.len() > 8192 && self.output.is_empty() {
+                #[cfg(windows)]
+                if bytes.len() == crate::v1::SOCKET_CHUNK && self.output.capacity() < bytes.len() {
+                    let batch = UPLOAD_BATCH.take();
+                    if batch.capacity() != 0 {
+                        self.output = batch;
+                    }
+                }
                 self.output.reserve_exact(bytes.len());
             }
             self.output.extend_from_slice(bytes);
@@ -841,6 +855,15 @@ impl Relay {
             if !hold {
                 self.output.clear();
                 self.sent = 0;
+                #[cfg(windows)]
+                if end == crate::v1::SOCKET_CHUNK
+                    && self.output.capacity() == end
+                    && !self.defer_end
+                    && self.remaining.is_some()
+                    && self.origin.tls.is_none()
+                {
+                    UPLOAD_BATCH.set(std::mem::take(&mut self.output));
+                }
             }
         }
         // A successful TLS write only queues plaintext. Drain ciphertext
@@ -1713,6 +1736,89 @@ mod tests {
                 assert_eq!(send(&ctx, true), full);
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_windows_upload_batches_reuse_only_drained_storage() {
+        use crate::v1::SOCKET_CHUNK;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let mut request = test_request();
+        request.method = "POST".into();
+        request.headers.push(crate::Header {
+            name: "Content-Length".into(),
+            value: (2 * SOCKET_CHUNK).to_string(),
+        });
+        let mut relay = handler.start(&request, true).unwrap();
+        let head = relay.output.clone();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let flush = |relay: &mut Relay, complete| loop {
+            assert!(Instant::now() < deadline);
+            match relay.poll(&worker, Waker::noop(), complete).unwrap() {
+                ExchangePoll::Receive if !complete => break,
+                ExchangePoll::Wait(None) if complete && relay.output.is_empty() => break,
+                ExchangePoll::Wait(_) | ExchangePoll::Yield => std::thread::yield_now(),
+                _ => panic!("unexpected relay state"),
+            }
+        };
+        flush(&mut relay, false);
+        let mut peer = listener.accept().unwrap().0;
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut received = vec![0; head.len()];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(received, head);
+        let mut allocation = None;
+        for &byte in b"ab" {
+            let batch = vec![byte; SOCKET_CHUNK];
+            relay.chunk(&batch).unwrap();
+            assert_eq!(relay.buffered_bytes(), SOCKET_CHUNK);
+            let ptr = relay.output.as_ptr();
+            assert_eq!(*allocation.get_or_insert(ptr), ptr);
+            flush(&mut relay, byte == b'b');
+            assert_eq!(relay.buffered_bytes(), 0);
+            received.resize(SOCKET_CHUNK, 0);
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(received, batch);
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn large_upload_batches_require_a_drained_plaintext_relay_and_grow_exactly() {
+        let mut request = test_request();
+        request.method = "POST".into();
+        request.headers.push(crate::Header {
+            name: "Content-Length".into(),
+            value: "65536".into(),
+        });
+        let plain = ReverseProxyHandler::from_authority("origin.test:80").unwrap();
+        let mut relay = plain.start(&request, true).unwrap();
+        assert!(!relay.large_http1_uploads()); // The request head is still queued.
+        for size in [12 * 1024, 16 * 1024] {
+            relay.output.clear();
+            relay.sent = 0;
+            assert!(relay.large_http1_uploads());
+            relay.chunk(&vec![b'x'; size]).unwrap();
+            assert_eq!(relay.buffered_bytes(), size);
+            relay.sent = size - 1;
+            assert!(!relay.large_http1_uploads());
+        }
+
+        let policy = ProxyTlsConfig {
+            verify: false,
+            ..Default::default()
+        };
+        let tls = ReverseProxyHandler::from_upstream("https://origin.test", Some(&policy)).unwrap();
+        let mut relay = tls.start(&request, true).unwrap();
+        relay.output.clear();
+        assert!(!relay.large_http1_uploads());
     }
 
     #[test]

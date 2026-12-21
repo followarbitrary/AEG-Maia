@@ -30,10 +30,10 @@ def listen():
     return sock
 
 
-def client(addr, path, post=False):
+def client(addr, path, post=False, total=TOTAL):
     sock = socket.create_connection(addr, timeout=5)
     method = 'POST' if post else 'GET'
-    length = f'Content-Length: {TOTAL}\r\n' if post else ''
+    length = f'Content-Length: {total}\r\n' if post else ''
     try:
         sock.sendall((f'{method} /{path} HTTP/1.1\r\nHost: localhost\r\n'
                       f'{length}Connection: close\r\n\r\n').encode())
@@ -77,23 +77,28 @@ def second_request(addr):
         return code
 
 
-def run_trial(addr, listener, direction, combined):
+def run_trial(addr, listener, direction, combined, *, large_upload=False):
     post = direction == 'upload'
-    with client(addr, direction, post) as downstream, downstream.makefile('rb') as reply:
+    total, prefix = (64 * KIB, 24 * KIB) if large_upload else (TOTAL, PREFIX)
+    with client(addr, direction, post, total) as downstream, downstream.makefile('rb') as reply:
         with listener.accept()[0] as origin:
             origin.settimeout(5)
             with origin.makefile('rb') as request:
                 read_head(request)
                 if post:
                     # Explicit origin reads keep the 1 KiB writes separate.
-                    step = PREFIX if combined else KIB
-                    for _ in range(PREFIX // step):
+                    step = prefix if combined else KIB
+                    for _ in range(prefix // step):
                         downstream.sendall(b'a' * step)
                         check_data(request, b'a' * step)
                     status = second_request(addr)
-                    for _ in range((TOTAL - PREFIX) // KIB):
-                        downstream.sendall(b'b' * KIB)
-                        check_data(request, b'b' * KIB)
+                    # Flush the rest in one write to exercise the batch boundary
+                    # again, including a partial final block, under a tight limit.
+                    tail = total - prefix
+                    step = tail if large_upload else KIB
+                    for _ in range(tail // step):
+                        downstream.sendall(b'b' * step)
+                        check_data(request, b'b' * step)
                     origin.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK')
                     require_ok(reply)
                     check_data(reply, b'OK')
@@ -167,6 +172,8 @@ def main():
                         default=Path('target/assembled/default/target/release/aeg-maia.exe'))
     parser.add_argument('--rounds', type=int, default=10)
     parser.add_argument('--budget-kib', type=int, default=16)
+    parser.add_argument('--large-upload', action='store_true',
+                        help='test a 64 KiB upload with a 24 KiB prefix and a 40 KiB tail')
     parser.add_argument('--check', action='store_true', help='fail on any 503')
     args = parser.parse_args()
     if args.rounds < 1 or args.budget_kib < 16:
@@ -175,13 +182,15 @@ def main():
     print(f'Maia binary {binary}\nBudget {args.budget_kib} KiB, {args.rounds} trials per case')
     rejected = 0
     with listen() as origin, launch(binary, origin, args.budget_kib * KIB) as addr:
-        print('First transfer     First 6 KiB sent as         Second request status counts')
-        for direction, modes in [('download', ('head then body', 'head + body')),
-                                 ('upload', ('6 x 1 KiB', '1 x 6 KiB'))]:
+        prefix = 24 if args.large_upload else 6
+        print(f'First transfer     First {prefix} KiB sent as         Second request status counts')
+        cases = [] if args.large_upload else [('download', ('head then body', 'head + body'))]
+        cases.append(('upload', (f'{prefix} x 1 KiB', f'1 x {prefix} KiB')))
+        for direction, modes in cases:
             results = [Counter(), Counter()]
             for i in range(args.rounds):
                 for mode in (i % 2, 1 - i % 2):
-                    status = run_trial(addr, origin, direction, mode)
+                    status = run_trial(addr, origin, direction, mode, large_upload=args.large_upload)
                     results[mode][status] += 1
             for label, counts in zip(modes, results):
                 rejected += counts[503]

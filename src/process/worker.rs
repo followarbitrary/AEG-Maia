@@ -111,6 +111,45 @@ impl PeerDirectory for PeerTable {
 
 const CONTROL_TOKEN: u64 = 0;
 
+// WSAPoll cannot watch the eight mailbox pipes. During a burst of network
+// events, avoid probing every pipe again immediately after an empty scan.
+#[cfg(windows)]
+#[derive(Default)]
+struct PeerPoll {
+    last_empty: Option<Instant>,
+    wait_limit_ms: i32,
+}
+
+#[cfg(windows)]
+impl PeerPoll {
+    fn begin(&mut self, now: Instant, force: bool) -> bool {
+        if !force
+            && self
+                .last_empty
+                .is_some_and(|last| now.duration_since(last) < Duration::from_micros(100))
+        {
+            // If network activity stops, don't sleep a full tick after skipping.
+            self.wait_limit_ms = 1;
+            return false;
+        }
+        // Exhausting all 16 attempts leaves a possible backlog. Poll again
+        // without sleeping, after control, network and module work get a turn.
+        self.last_empty = None;
+        self.wait_limit_ms = 0;
+        true
+    }
+
+    fn empty(&mut self, now: Instant, first_attempt: bool) {
+        // Even a short burst warrants another scan on the next turn.
+        self.last_empty = first_attempt.then_some(now);
+        self.wait_limit_ms = i32::MAX;
+    }
+
+    fn timeout_ms(&self, requested: i32) -> i32 {
+        requested.min(self.wait_limit_ms)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn receive_init(channel: &Channel, poller: &mut Poller) -> Result<InitFrame> {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -210,6 +249,7 @@ pub(super) fn run(
         peers.clone(),
         modules,
     )?);
+    #[cfg(target_os = "linux")]
     const PEER_TOKEN: u64 = u64::MAX;
     #[cfg(target_os = "linux")]
     poller.add(peer_socket.as_raw_fd(), PEER_TOKEN)?;
@@ -278,7 +318,9 @@ pub(super) fn run(
         #[cfg(target_os = "linux")]
         let mut ready_tokens = poller.wait(0)?;
         #[cfg(windows)]
-        let mut ready_tokens = vec![CONTROL_TOKEN, PEER_TOKEN, NETWORK_TOKEN];
+        let mut ready_tokens = vec![CONTROL_TOKEN, NETWORK_TOKEN];
+        #[cfg(windows)]
+        let mut peer_poll = PeerPoll::default();
         #[cfg(windows)]
         let mut receive_peer = peer_socket.receiver();
         // The loop owns its callback buffers. Recursive connector calls
@@ -345,15 +387,26 @@ pub(super) fn run(
             }
             // Control is processed first. Bound direct-message work so a busy
             // mailbox cannot starve lifecycle handling, accepts or module ticks.
-            if ready_tokens.contains(&PEER_TOKEN) {
-                for _ in 0..16 {
+            #[cfg(target_os = "linux")]
+            let poll_peers = ready_tokens.contains(&PEER_TOKEN);
+            #[cfg(windows)]
+            let poll_peers = peer_poll.begin(
+                Instant::now(),
+                draining || !ctx.accepting.load(Ordering::Acquire),
+            );
+            if poll_peers {
+                for _attempt in 0..16 {
                     #[cfg(target_os = "linux")]
                     let received = peer_socket.recv();
                     #[cfg(windows)]
                     let received = receive_peer();
                     let (target, message) = match received {
                         Ok(Some(message)) => message,
-                        Ok(None) => break,
+                        Ok(None) => {
+                            #[cfg(windows)]
+                            peer_poll.empty(Instant::now(), _attempt == 0);
+                            break;
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => continue,
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(error) => return Err(error.into()),
@@ -417,9 +470,9 @@ pub(super) fn run(
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
             #[cfg(windows)]
             {
+                let timeout_ms = peer_poll.timeout_ms(timeout_ms);
                 acceptor.wait_windows(&ctx.connector, timeout_ms, &mut ready_tokens)?;
-                // Both pipe transports are checked once per bounded network turn.
-                ready_tokens.extend([CONTROL_TOKEN, PEER_TOKEN, NETWORK_TOKEN]);
+                ready_tokens.extend([CONTROL_TOKEN, NETWORK_TOKEN]);
             }
             #[cfg(target_os = "linux")]
             match poller.wait(timeout_ms) {
@@ -439,6 +492,41 @@ pub(super) fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn empty_peer_scans_are_throttled_without_extending_the_deadline() {
+        let now = Instant::now();
+        let mut poll = PeerPoll::default();
+        assert!(poll.begin(now, false));
+        poll.empty(now, true);
+        assert_eq!(poll.timeout_ms(10), 10);
+        for us in [0, 25, 50, 99] {
+            assert!(!poll.begin(now + Duration::from_micros(us), false));
+            assert_eq!(poll.timeout_ms(10), 1);
+            assert_eq!(poll.timeout_ms(0), 0);
+        }
+        let due = now + Duration::from_micros(100);
+        assert!(poll.begin(due, false));
+        poll.empty(due, true);
+        assert!(poll.begin(due, true), "drain must still check the mailbox");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn active_peer_scans_resume_immediately_and_only_full_batches_force_zero_wait() {
+        let now = Instant::now();
+        let mut poll = PeerPoll::default();
+        assert!(poll.begin(now, false));
+        // No empty read during the entire batch.
+        assert_eq!(poll.timeout_ms(10), 0);
+        assert!(poll.begin(now, false));
+        poll.empty(now, false);
+        assert_eq!(poll.timeout_ms(10), 10);
+        assert!(poll.begin(now, false));
+        poll.empty(now, true);
+        assert!(!poll.begin(now, false));
+    }
 
     fn peer(slot: usize, generation: u64, incarnation: u64) -> PeerInfo {
         PeerInfo {

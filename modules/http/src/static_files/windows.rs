@@ -30,7 +30,7 @@ use windows_sys::{
     },
 };
 
-fn validate(file: &File, directory: bool) -> io::Result<()> {
+fn validate(file: &File, directory: bool) -> io::Result<u64> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the file and writable metadata outlive these synchronous queries.
     unsafe {
@@ -41,6 +41,11 @@ fn validate(file: &File, directory: bool) -> io::Result<()> {
             return Err(io::Error::last_os_error());
         }
     }
+    checked_length(&info, directory)
+}
+
+// Use the size from the same handle query as the link and attribute checks.
+fn checked_length(info: &BY_HANDLE_FILE_INFORMATION, directory: bool) -> io::Result<u64> {
     if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_HIDDEN) != 0
         || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0) != directory
         || (!directory && info.nNumberOfLinks != 1)
@@ -50,7 +55,7 @@ fn validate(file: &File, directory: bool) -> io::Result<()> {
             "invalid static file or directory",
         ));
     }
-    Ok(())
+    Ok((u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow))
 }
 
 pub(super) fn open_root(path: &Path) -> io::Result<File> {
@@ -65,42 +70,72 @@ pub(super) fn open_root(path: &Path) -> io::Result<File> {
 // A DOS short name can alias a dot-prefixed file. Check the normalized
 // basename of the open handle so an alias cannot circumvent component checks
 // or select a different content type. No path returned here is reopened.
-fn matches_name(file: &File, name: &str) -> bool {
-    let mut path = vec![0u16; 512];
-    for _ in 0..2 {
+fn matches_name(file: &File, name: &[u16]) -> bool {
+    let query = |path: &mut [u16]| {
         // SAFETY: Windows writes at most path.len() UTF-16 units.
-        let n = unsafe {
+        unsafe {
             GetFinalPathNameByHandleW(
                 file.as_raw_handle(),
                 path.as_mut_ptr(),
                 path.len() as _,
                 VOLUME_NAME_NONE,
-            )
-        } as usize;
-        if n == 0 || n > 32768 {
+            ) as usize
+        }
+    };
+    let mut short = [0u16; 512];
+    let mut long;
+    let mut path = short.as_mut_slice();
+    let mut n = query(path);
+    if n >= path.len() {
+        // Insufficient space reports the required length including the NUL.
+        if n > 32768 {
             return false;
         }
-        if n < path.len() {
-            let leaf = path[..n]
-                .rsplit(|&c| c == b'\\' as u16)
-                .next()
-                .unwrap_or_default();
-            return String::from_utf16(leaf).is_ok_and(|actual| actual.eq_ignore_ascii_case(name));
-        }
-        path.resize(n, 0);
+        long = vec![0; n];
+        path = &mut long;
+        n = query(path);
     }
-    false
+    if n == 0 || n >= path.len() {
+        return false;
+    }
+    let leaf = path[..n]
+        .rsplit(|&c| c == b'\\' as u16)
+        .next()
+        .unwrap_or_default();
+    same_name(leaf, name)
 }
 
-pub(super) fn open_at(parent: &File, part: &CStr, directory: bool) -> Option<File> {
+fn same_name(actual: &[u16], expected: &[u16]) -> bool {
+    // The requested name came from valid UTF-8. Exact non-ASCII code units
+    // preserve its spelling and exclude unpaired surrogates in the result.
+    actual.len() == expected.len()
+        && actual.iter().zip(expected).all(|(&a, &b)| {
+            a == b || (a < 128 && b < 128 && (a as u8).eq_ignore_ascii_case(&(b as u8)))
+        })
+}
+
+pub(super) fn open_at(parent: &File, part: &CStr, directory: bool) -> Option<(File, u64)> {
     // The shared decoder already rejected both separators and dot prefixes.
     // In particular reject alternate streams and trailing DOS-normalized text.
     let part = part.to_str().ok()?;
     if part.contains([':', '*', '<', '>', '"', '|']) || part.ends_with([' ', '.']) {
         return None;
     }
-    let mut wide: Vec<u16> = part.encode_utf16().collect();
-    let len = u16::try_from(size_of_val(wide.as_slice())).ok()?;
+    // UTF-8 bytes bound the number of UTF-16 units, including surrogate pairs.
+    let mut short = [0u16; 256];
+    let mut long;
+    let wide = if part.len() <= short.len() {
+        let mut count = 0;
+        for unit in part.encode_utf16() {
+            short[count] = unit;
+            count += 1;
+        }
+        &mut short[..count]
+    } else {
+        long = part.encode_utf16().collect::<Vec<_>>();
+        long.as_mut_slice()
+    };
+    let len = u16::try_from(size_of_val(wide)).ok()?;
     let name = UNICODE_STRING {
         Length: len,
         MaximumLength: len,
@@ -142,6 +177,35 @@ pub(super) fn open_at(parent: &File, part: &CStr, directory: bool) -> Option<Fil
     }
     // SAFETY: a successful NtCreateFile transfers sole handle ownership.
     let file = unsafe { File::from_raw_handle(handle) };
-    validate(&file, directory).ok()?;
-    matches_name(&file, part).then_some(file)
+    let length = validate(&file, directory).ok()?;
+    matches_name(&file, wide).then_some((file, length))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_length_keeps_both_size_words_and_rejects_hard_links() {
+        let mut info = BY_HANDLE_FILE_INFORMATION {
+            nNumberOfLinks: 1,
+            nFileSizeHigh: 1,
+            nFileSizeLow: 17,
+            ..Default::default()
+        };
+        assert_eq!(checked_length(&info, false).unwrap(), (1u64 << 32) + 17);
+        info.nNumberOfLinks = 2;
+        assert!(checked_length(&info, false).is_err());
+    }
+
+    #[test]
+    fn normalized_names_allow_only_ascii_case_differences() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let expected = wide("É雪🌲.txt");
+        assert!(same_name(&wide("É雪🌲.TXT"), &expected));
+        assert!(!same_name(&wide("é雪🌲.txt"), &expected));
+        assert!(!same_name(&wide("É雪🌲.txt."), &expected));
+        assert!(!same_name(&[0xd841], &wide("A")));
+        assert!(!same_name(&[0x0141], &wide("a")));
+    }
 }

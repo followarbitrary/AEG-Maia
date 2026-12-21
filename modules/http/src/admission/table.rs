@@ -459,6 +459,13 @@ impl<'a> Table<'a> {
         true
     }
 
+    #[cfg(windows)]
+    pub(super) fn usage_hint(&self) -> u32 {
+        // Publish usage, since overlapping generations can have different
+        // budgets. Zero means unavailable, including totals at or above 4 GiB - 1.
+        u32::try_from(self.read(USED)).map_or(0, |n| n.wrapping_add(1))
+    }
+
     pub(super) fn free_bytes(&self, budget: usize) -> usize {
         budget.saturating_sub(self.read(USED) as usize)
     }

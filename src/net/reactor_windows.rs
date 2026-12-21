@@ -3,6 +3,7 @@
 
 use super::{ConnectionReactor, DISPATCH_BUDGET};
 use crate::net::Connector;
+use std::collections::VecDeque;
 use std::io;
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::os::windows::io::AsRawSocket;
@@ -12,6 +13,10 @@ use std::task::{Wake, Waker};
 use windows_sys::Win32::Networking::WinSock::{
     POLLRDNORM, POLLWRNORM, WSAGetLastError, WSAPOLLFD, WSAPoll,
 };
+
+// Amortize a full scan over at most four turns. A hint is only a token:
+// each short poll still verifies the current socket and readiness in Winsock.
+const MAX_HINTS: usize = 3 * DISPATCH_BUDGET;
 
 struct Signal {
     socket: UdpSocket,
@@ -83,6 +88,8 @@ struct PollSet {
     connections: Vec<(u64, Arc<TcpStream>, (bool, bool))>,
     signal: Option<Arc<Signal>>,
     reclaim: crate::memory::ConnectionTableReclaim,
+    hints: VecDeque<u64>,
+    short_poll: bool,
     // Moved out on a successful wait and returned after dispatch.
     ready: Vec<u64>,
 }
@@ -96,6 +103,9 @@ impl PollSet {
         accepts: &mut Vec<u64>,
     ) -> io::Result<Vec<u64>> {
         accepts.clear();
+        // Never sleep on a subset. Listeners, UDP and wakeups are included
+        // even if all the hinted connections have since been cancelled.
+        let timeout_ms = if self.short_poll { 0 } else { timeout_ms };
         let fds = &mut self.fds;
         fds.reserve(listeners.size_hint().0 + self.connections.len() + 1);
         // Listener tokens may be sparse during admission backoff. Keep the
@@ -139,13 +149,18 @@ impl PollSet {
             }
             return Err(error);
         }
-        self.ready.extend(
-            fds[first..]
-                .iter()
-                .zip(&self.connections)
-                .filter_map(|(fd, (token, ..))| (fd.revents != 0).then_some(*token))
-                .take(DISPATCH_BUDGET),
-        );
+        let mut ready = fds[first..]
+            .iter()
+            .zip(&self.connections)
+            .filter_map(|(fd, (token, ..))| (fd.revents != 0).then_some(*token));
+        self.ready.extend(ready.by_ref().take(DISPATCH_BUDGET));
+        if !self.short_poll && result as usize >= 2 * DISPATCH_BUDGET {
+            // Avoid a nearly empty turn when just over budget. The rotating
+            // cursor starts the next full scan before any leftover tail.
+            self.hints.extend(ready.take(MAX_HINTS));
+            self.hints
+                .truncate(self.hints.len() / DISPATCH_BUDGET * DISPATCH_BUDGET);
+        }
         if let Some(signal) = signal {
             if fds[wake_index].revents != 0 {
                 let _ = signal.socket.recv(&mut [0]);
@@ -160,7 +175,11 @@ impl PollSet {
     fn clear(&mut self) {
         // Sample before clearing. A single turn with disarmed interests
         // must not shrink the working set between two busy polls.
-        let target = self.reclaim.target(self.fds.len(), self.fds.capacity());
+        let target = if self.short_poll {
+            None
+        } else {
+            self.reclaim.target(self.fds.len(), self.fds.capacity())
+        };
         self.connections.clear();
         self.signal = None;
         self.fds.clear();
@@ -172,7 +191,7 @@ impl PollSet {
 }
 
 impl ConnectionReactor {
-    fn snapshot(&mut self) -> PollSet {
+    fn snapshot(&mut self, worker: bool) -> PollSet {
         let mut poll = self
             .backend
             .as_mut()
@@ -181,6 +200,22 @@ impl ConnectionReactor {
                 poll.signal = backend.signal.clone();
                 poll
             });
+        if !worker {
+            // A standalone caller expects a fresh probe of the whole set.
+            poll.hints.clear();
+        }
+        poll.short_poll = !poll.hints.is_empty();
+        if poll.short_poll {
+            poll.connections
+                .extend(poll.hints.drain(..DISPATCH_BUDGET).filter_map(|token| {
+                    let entry = self.entries.get(&token)?;
+                    if entry.interest == (false, false) {
+                        return None;
+                    }
+                    Some((token, entry.socket.upgrade()?, entry.interest))
+                }));
+            return poll;
+        }
         // Rotate first consideration of ready connections for fairness.
         poll.connections.extend(
             self.entries
@@ -211,7 +246,7 @@ impl ConnectionReactor {
             return Ok(ready);
         }
         // Standalone connectors without a worker loop perform a zero-time probe.
-        let mut poll = self.snapshot();
+        let mut poll = self.snapshot(false);
         let ready = poll.wait(std::iter::empty(), std::iter::empty(), 0, &mut Vec::new())?;
         poll.clear();
         self.finish_poll(poll, &ready)?;
@@ -242,7 +277,7 @@ impl Connector {
             .reactor
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .snapshot();
+            .snapshot(true);
         let ready = poll.wait(listeners, self.windows_udp_receivers(), timeout_ms, accepts)?;
         // A concurrent cancellation may have closed the last application
         // owner. Drop pins before locking. Dispatch rechecks each token.
@@ -272,6 +307,123 @@ impl Connector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An empty send queue stays writable without any timing assumptions
+    // about when the peer's first payload arrives.
+    fn writable_connections(
+        connector: &Connector,
+        count: usize,
+    ) -> Vec<(crate::net::Connection, TcpStream)> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pairs = (0..count)
+            .map(|_| {
+                let peer = TcpStream::connect(addr).unwrap();
+                let socket = listener.accept().unwrap().0;
+                socket.set_nonblocking(true).unwrap();
+                let mut connection = crate::net::Connection::new(socket);
+                connector.register_connection(&connection).unwrap();
+                connection.watch_io(Waker::noop().clone());
+                connection.set_interest(false, true);
+                (connection, peer)
+            })
+            .collect();
+        connector.service_connections().unwrap();
+        pairs
+    }
+
+    #[test]
+    fn saturated_polls_rotate_past_four_batches_and_still_accept_on_short_turns() {
+        let connector = Connector::new();
+        let count = 4 * DISPATCH_BUDGET + 7;
+        let _pairs = writable_connections(&connector, count);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // Do not race completion of the incoming handshake against a poll
+        // that also has hundreds of immediately writable connections.
+        assert_eq!(
+            Connector::new().wait_windows(&[&listener], 1000).unwrap(),
+            [0]
+        );
+        let mut accepts = Vec::new();
+        for turn in 0..9 {
+            connector
+                .wait_windows_into([(97, &listener)].into_iter(), 1000, &mut accepts)
+                .unwrap();
+            if turn <= 1 {
+                assert_eq!(accepts, [97]);
+                if turn == 1 {
+                    listener.accept().unwrap();
+                }
+            } else {
+                assert!(accepts.is_empty());
+            }
+            {
+                let reactor = connector.reactor.lock().unwrap();
+                let backend = reactor.backend.as_ref().unwrap();
+                assert_eq!(backend.spare.short_poll, turn % 4 != 0);
+                assert_eq!(backend.spare.hints.len(), (3 - turn % 4) * DISPATCH_BUDGET);
+                let ready = backend.ready.as_ref().unwrap();
+                assert_eq!(ready.len(), DISPATCH_BUDGET);
+                // Tokens start at one. The seven past the hint cap must
+                // precede every previously served token on the next scan.
+                for (index, &token) in ready.iter().enumerate() {
+                    assert_eq!(token as usize, (turn * DISPATCH_BUDGET + index) % count + 1);
+                }
+            }
+            assert_eq!(
+                connector.dispatch_network_events().unwrap(),
+                DISPATCH_BUDGET
+            );
+        }
+    }
+
+    #[test]
+    fn short_poll_rechecks_cancelled_disarmed_and_changed_interests() {
+        use std::io::Write;
+
+        let connector = Connector::new();
+        let mut pairs = writable_connections(&connector, 2 * DISPATCH_BUDGET);
+        connector.wait_windows(&[], 1000).unwrap();
+        assert_eq!(
+            connector.dispatch_network_events().unwrap(),
+            DISPATCH_BUDGET
+        );
+
+        let (cancelled, _peer) = pairs.pop().unwrap();
+        let socket = Arc::downgrade(&cancelled.lock().socket().unwrap().0);
+        drop(cancelled);
+        assert_eq!(socket.strong_count(), 0);
+        pairs[DISPATCH_BUDGET].0.set_interest(false, false);
+        let changed = DISPATCH_BUDGET + 1;
+        pairs[changed].0.set_interest_once(true, false);
+        connector.service_connections().unwrap();
+        connector.wait_windows(&[], 1000).unwrap();
+        {
+            let reactor = connector.reactor.lock().unwrap();
+            let backend = reactor.backend.as_ref().unwrap();
+            assert!(backend.spare.short_poll && backend.spare.hints.is_empty());
+            let ready = backend.ready.as_ref().unwrap();
+            assert_eq!(ready.len(), DISPATCH_BUDGET - 3);
+            assert_eq!(ready[0] as usize, changed + 2);
+        }
+        assert_eq!(
+            connector.dispatch_network_events().unwrap(),
+            DISPATCH_BUDGET - 3
+        );
+
+        // A stale write hint must not consume the new one-shot read watch.
+        for (index, (connection, _)) in pairs.iter_mut().enumerate() {
+            if index != changed {
+                connection.set_interest(false, false);
+            }
+        }
+        connector.service_connections().unwrap();
+        pairs[changed].1.write_all(b"ready").unwrap();
+        connector.wait_windows(&[], 1000).unwrap();
+        assert_eq!(connector.dispatch_network_events().unwrap(), 1);
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    }
 
     #[test]
     fn sparse_listener_tokens_reuse_worker_storage_and_clear_on_timeout() {

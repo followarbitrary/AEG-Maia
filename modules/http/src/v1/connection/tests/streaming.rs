@@ -1432,14 +1432,15 @@ fn complete_four_kib_body_streams_if_only_the_separate_buffers_fit() {
     assert_eq!(body, "a".repeat(4096));
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 #[test]
-fn large_fixed_upload_respects_receive_credit_turn_limit_and_pipeline() {
+fn large_upload_respects_framing_receive_credit_turn_limit_and_pipeline() {
     #[derive(Clone)]
     struct Upload {
         batches: Arc<std::sync::Mutex<Vec<usize>>>,
         allow_large: bool,
         paused: bool,
+        capacity: usize,
     }
     impl Handler for Upload {
         fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
@@ -1461,6 +1462,8 @@ fn large_fixed_upload_respects_receive_credit_turn_limit_and_pipeline() {
         fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
             assert!(bytes.iter().all(|b| *b == b'x'));
             self.batches.lock().unwrap().push(bytes.len());
+            // A drained relay reuses its largest batch allocation.
+            self.capacity = self.capacity.max(bytes.len());
             Ok(())
         }
         fn poll(
@@ -1482,14 +1485,22 @@ fn large_fixed_upload_respects_receive_credit_turn_limit_and_pipeline() {
             Ok(ExchangePoll::Receive)
         }
         fn buffered_bytes(&self) -> usize {
-            0
+            self.capacity
         }
     }
-    for (large, budget) in [(true, 131072), (false, 131072), (true, 12288)] {
+    for (large, budget, chunked) in [
+        (true, 131072, false),
+        (false, 131072, false),
+        (true, 131072, true),
+        (true, 12288, false),
+        #[cfg(windows)]
+        (true, 32768, false),
+    ] {
         let app = Upload {
             batches: Arc::default(),
             allow_large: large,
             paused: false,
+            capacity: 0,
         };
         let cfg = HttpConfig {
             max_buffer_bytes: budget,
@@ -1505,9 +1516,15 @@ fn large_fixed_upload_respects_receive_credit_turn_limit_and_pipeline() {
         state.waker = Some(Waker::noop().clone());
         let admission = Admission::new(budget);
         state.lease = admission.acquire("127.0.0.1:1234".parse().unwrap(), &cfg);
-        let mut client =
-            ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n");
+        let mut client = ScriptedIo::new(if chunked {
+            b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n"
+        } else {
+            b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n"
+        });
         client.input.extend(std::iter::repeat_n(b'x', 65536));
+        if chunked {
+            client.input.extend(b"\r\n0\r\n\r\n");
+        }
         client.input.extend(request("/next"));
         let mut logs = Vec::new();
         for turn in 0..8 {
@@ -1530,8 +1547,13 @@ fn large_fixed_upload_respects_receive_credit_turn_limit_and_pipeline() {
         let batches = app.batches.lock().unwrap();
         assert_eq!(batches.iter().sum::<usize>(), 65536);
         let max = *batches.iter().max().unwrap();
-        if !large {
+        if !large || chunked || (cfg!(windows) && budget <= 2 * READ_CHUNK) {
             assert!(max <= READ_CHUNK);
+        } else if cfg!(windows) && budget == IO_BUDGET {
+            // With one batch already retained, expansion leaves at least
+            // one ordinary receive block free for the next read.
+            assert!(max > READ_CHUNK);
+            assert!(max + batches[0] + READ_CHUNK <= budget);
         } else if budget < SOCKET_CHUNK {
             assert!(max < budget);
         } else {

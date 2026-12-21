@@ -1,0 +1,5 @@
+scenario,round,version,connections,initial_ws_mib,initial_private_mib,initial_handles,active_ws_mib,active_private_mib,active_handles,idle_ws_mib,idle_private_mib,idle_handles
+burst,1,after,1024,16.422,2.934,197,20.207,6.695,1222,17.621,3.961,198
+burst,1,before,1024,16.551,2.953,197,20.375,6.699,1222,17.777,3.785,198
+burst_tls,1,before,512,17.785,2.977,198,25.645,10.395,710,19.691,4.918,198
+burst_tls,1,after,512,17.656,2.996,198,25.457,10.23,710,19.414,4.109,198

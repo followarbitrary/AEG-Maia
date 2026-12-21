@@ -731,7 +731,13 @@ impl Relay {
         }
         if self.socket.is_none() {
             let pooled = self.selected.as_ref().filter(|_| self.poolable);
-            self.socket = self.dial.poll(&self.origin, pooled, worker, waker)?;
+            self.socket = self.dial.poll(
+                &self.origin,
+                pooled,
+                complete && http1.is_some(),
+                worker,
+                waker,
+            )?;
             if self.dial.pool_yields != 0 {
                 return Ok(ExchangePoll::Yield);
             }
@@ -887,7 +893,7 @@ impl Relay {
             socket.set_interest_once(true, false);
         }
         if complete {
-            self.output = Vec::new();
+            crate::wire::release(&crate::wire::REQUEST, std::mem::take(&mut self.output));
             Ok(ExchangePoll::Wait(None))
         } else {
             Ok(ExchangePoll::Receive)

@@ -335,6 +335,12 @@ impl Shared {
             .unwrap_or(budget)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn active_connections(&mut self) -> Option<usize> {
+        self.access_bounded(1, |table| table.active_connections())
+            .ok()
+    }
+
     pub(super) fn free_bytes(&mut self) -> usize {
         #[cfg(windows)]
         if let Some(free) = self.free_hint() {

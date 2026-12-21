@@ -54,6 +54,7 @@ impl Dial {
         &mut self,
         origin: &Origin,
         pooled: Option<&super::Selection>,
+        complete_http1: bool,
         worker: &ExchangeContext,
         waker: &Waker,
     ) -> Result<Option<Socket>, u16> {
@@ -88,12 +89,21 @@ impl Dial {
                 self.reused = true;
                 return Ok(Some(socket));
             }
-            // With a small idle pool and batched Winsock readiness, an
-            // existing exchange can return its socket later in this same
-            // batch or after a read/write wakeup in the following turns.
-            // Bound the wait even when all busy upstreams are slow.
+            // A busy peer may return a socket later in this readiness batch.
+            // Recheck on the ready queue before opening a connection that
+            // would soon displace another idle one. Keep the original deadline.
+            // On Linux, avoid delaying uploads, multiplexed streams or health
+            // decisions on managed backends. Preserve Winsock's existing policy.
             let limit = worker.upstreams.limit;
-            if cfg!(windows) && self.pool_yields < 3 && limit > 0 && selected.in_flight() > limit {
+            if self.pool_yields < 3
+                && limit > 0
+                && selected.in_flight() > limit
+                && (cfg!(windows)
+                    || (cfg!(target_os = "linux")
+                        && complete_http1
+                        && !selected.managed()
+                        && worker.upstreams.can_recheck()))
+            {
                 self.pool_yields += 1;
                 return Ok(None);
             }

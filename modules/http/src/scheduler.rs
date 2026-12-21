@@ -291,7 +291,7 @@ impl Scheduler {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn len(&self) -> usize {
         self.entries.len()
     }

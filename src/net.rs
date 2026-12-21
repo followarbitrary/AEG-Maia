@@ -370,7 +370,14 @@ impl Connection {
     /// The waker runs outside core locks and should enqueue bounded module work.
     pub fn watch_io(&mut self, waker: Waker) {
         let mut state = self.lock();
-        let previous = state.waker.replace(Arc::new(waker));
+        // Pooled sockets change owners twice per exchange. Reuse private
+        // storage, but never redirect a notification already queued for
+        // the previous owner. Both paths drop user wakers after unlocking.
+        let previous = if let Some(slot) = state.waker.as_mut().and_then(Arc::get_mut) {
+            (Some(std::mem::replace(slot, waker)), None)
+        } else {
+            (None, state.waker.replace(Arc::new(waker)))
+        };
         // The reactor reads the current waker at dispatch. Handing a pooled
         // socket to a new owner need not queue another interest update.
         let already_readable = matches!(state.transport, Some(Transport::Plain(_)))

@@ -181,9 +181,9 @@ impl Connection {
                 && !self.state.yielded
                 && self.state.wake_at.is_none()
                 && self.state.waiting_for_proxy_head()
-                // Under pool pressure, retaining downstream watches can
-                // bunch up socket returns and increase evictions.
-                && self.state.exchanges.as_ref().is_some_and(|ctx| ctx.upstreams.can_cache_all_sockets())
+                // With heavy pool pressure, retaining downstream watches
+                // can bunch up socket returns and increase evictions.
+                && self.state.exchanges.as_ref().is_some_and(|ctx| ctx.upstreams.keep_downstream_watch())
             {
                 // Keep the existing read watch while the upstream handles a
                 // complete request. Pipelined data or EOF can wake us once,
@@ -736,7 +736,7 @@ impl State {
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
                         Err(_) => return false,
                     }
-                    self.output = Vec::new();
+                    crate::wire::release(&crate::wire::RESPONSE, std::mem::take(&mut self.output));
                     self.payload = None;
                     self.written = 0;
                     if self.interim {

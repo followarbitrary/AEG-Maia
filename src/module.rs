@@ -156,6 +156,14 @@ pub trait Module: Send + Sync {
         Ok(())
     }
 
+    /// Best-effort batch hint for Linux workers sharing a TCP listener.
+    /// Called before taking the accept mutex. Do not block or reserve slots.
+    /// Returning true still allows one connection this turn.
+    #[cfg(target_os = "linux")]
+    fn prefer_single_accept(&self, _ctx: &WorkerContext) -> bool {
+        false
+    }
+
     /// Receive a nonblocking connection accepted by the worker core.
     /// `listener` is the module-local name from `ListenerSpec`. Retain unfinished
     /// I/O only in private worker state, never in a shared-memory region.

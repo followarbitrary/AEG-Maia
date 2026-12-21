@@ -204,7 +204,10 @@ impl PreparedHead<'_> {
         } = self;
         // Reserve space for generated headers, the request line and separators.
         // Only normalized origin-form (or OPTIONS *) goes on the upstream wire.
-        let mut output = Vec::with_capacity(bytes + 256 + request.headers.len() * 4);
+        let mut output = crate::wire::take(
+            &crate::wire::REQUEST,
+            bytes + 256 + request.headers.len() * 4,
+        );
         output.extend_from_slice(request.method.as_bytes());
         output.push(b' ');
         output.extend_from_slice(request.uri.as_bytes());

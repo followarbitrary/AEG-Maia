@@ -33,6 +33,7 @@ mod upload;
 pub mod v1;
 pub mod v2;
 pub mod v3;
+mod wire;
 
 pub use config::{HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig};
 pub use handlers::RouteHandlers;
@@ -153,6 +154,8 @@ impl ExchangeContext {
 
 struct WorkerState {
     config: HttpConfig,
+    #[cfg(target_os = "linux")]
+    balance_proxy_connections: bool,
     access_fields: types::AccessFields,
     handler: Arc<dyn Handler>,
     connections: Scheduler,
@@ -414,6 +417,13 @@ impl Module for HttpModule {
             ctx,
         )?);
         // Compiled routes and shared response bodies now belong to the handler.
+        #[cfg(target_os = "linux")]
+        let balance_proxy_connections = config.version == "v1"
+            && config.routes.iter().any(|route| {
+                route.proxy_pass.is_some()
+                    || route.proxy_backends.is_some()
+                    || route.proxy_upstream.is_some()
+            });
         config.routes = Vec::new();
         config.upstreams.clear();
         let admission = Admission::shared(
@@ -428,6 +438,8 @@ impl Module for HttpModule {
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
         let mut state = WorkerState {
+            #[cfg(target_os = "linux")]
+            balance_proxy_connections,
             quic: None,
             admission,
             access_fields: types::AccessFields::for_logger(&ctx.logger),
@@ -452,6 +464,18 @@ impl Module for HttpModule {
             let _ = ctx.logger.info(self.name(), "HTTP module started");
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefer_single_accept(&self, ctx: &WorkerContext) -> bool {
+        self.state.try_lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|state| {
+                state.balance_proxy_connections
+                    && state
+                        .admission
+                        .above_share(state.connections.len(), ctx.config.process.workers)
+            })
+        })
     }
 
     fn on_connection(

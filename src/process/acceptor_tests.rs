@@ -32,6 +32,10 @@ impl Module for Handler {
     fn name(&self) -> &str {
         self.name
     }
+    fn prefer_single_accept(&self, ctx: &WorkerContext) -> bool {
+        // The hint must run before acquiring the interprocess mutex.
+        self.name == "first" && ctx.shared.try_accept_lock().unwrap().is_some()
+    }
     fn on_connection(
         &self,
         listener: &str,
@@ -104,11 +108,13 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
     .unwrap();
     let shared = Arc::new(SharedMemory::create(4096).unwrap());
     let logger = Logger::default();
+    let mut config = Config::default();
+    config.process.workers = 2;
     let ctx = WorkerContext {
         slot: 0,
         generation: 1,
         incarnation: 1,
-        config: Arc::new(Config::default()),
+        config: Arc::new(config),
         variables: logger.variables().clone(),
         logger,
         events: Arc::new(EventBus::new()),
@@ -152,6 +158,32 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
             ("second".into(), "two".into())
         ]
     );
+    // Both listeners have enough consecutive full turns for a batch of two.
+    // Only the first module asks to limit that batch to one.
+    for listener in &mut acceptor.listeners {
+        listener.burst = AcceptBurst {
+            ready: true,
+            full_turns: 4,
+        };
+    }
+    let _more = [
+        TcpStream::connect(first_address).unwrap(),
+        TcpStream::connect(first_address).unwrap(),
+        TcpStream::connect(second_address).unwrap(),
+        TcpStream::connect(second_address).unwrap(),
+    ];
+    acceptor
+        .dispatch(&[1, 2], &shared, &registry, &ctx, &poller)
+        .unwrap();
+    {
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls.iter().filter(|(name, _)| name == "first").count(), 2);
+    }
+    acceptor
+        .dispatch(&[1], &shared, &registry, &ctx, &poller)
+        .unwrap();
+    assert_eq!(calls.lock().unwrap().len(), 6);
     // Repeated activation during resource backoff must not leave a stale retry
     // that would later EPOLL_CTL_ADD an already-registered descriptor.
     let listener = &mut acceptor.listeners[0];
@@ -178,6 +210,6 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
     acceptor
         .dispatch(&stale, &shared, &registry, &ctx, &poller)
         .unwrap();
-    assert_eq!(calls.lock().unwrap().len(), 2);
+    assert_eq!(calls.lock().unwrap().len(), 6);
     assert!(poller.wait(0).unwrap().is_empty());
 }

@@ -201,8 +201,19 @@ impl Acceptor {
             else {
                 continue;
             };
+            let workers = ctx.config.process.workers;
+            let budget = listener.burst.budget(workers);
+            // Only consult the module when the adaptive burst can be reduced.
+            #[cfg(target_os = "linux")]
+            let budget = if workers > 1
+                && budget > 1
+                && registry.modules()[listener.module_index].prefer_single_accept(ctx)
+            {
+                1
+            } else {
+                budget
+            };
             // Allocate before acquiring the cross-process admission lock.
-            let budget = listener.burst.budget(ctx.config.process.workers);
             let accepted = &mut self.accepted;
             accepted.reserve(budget);
             let Some(guard) = shared.try_accept_lock()? else {

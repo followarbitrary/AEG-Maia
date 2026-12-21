@@ -59,10 +59,28 @@ impl Pool {
         })
     }
 
-    /// Scheduling hint only. Permits already cover idle, connecting and
-    /// checked-out sockets, so sampling them needs no additional pool lock.
-    pub(crate) fn can_cache_all_sockets(&self) -> bool {
-        self.limit != 0 && self.descriptors.used() <= self.limit
+    /// Permits include connecting and busy sockets. On Linux, avoid toggling
+    /// epoll for every request when a single ready batch can take us over
+    /// the idle limit. Cap this allowance for small pools. This hint never
+    /// changes the number of sockets admitted or retained by the pool.
+    pub(crate) fn keep_downstream_watch(&self) -> bool {
+        let margin = if cfg!(target_os = "linux") {
+            (self.limit / 2).min(crate::CONNECTIONS_PER_TICK)
+        } else {
+            0
+        };
+        self.limit != 0 && self.descriptors.used() <= self.limit.saturating_add(margin)
+    }
+
+    /// In-flight requests include those without a socket. Do not delay
+    /// filling a cold pool or wait for returns once draining has begun.
+    pub(super) fn can_recheck(&self) -> bool {
+        self.descriptors.used() >= self.limit
+            && self
+                .idle
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some()
     }
 
     /// A pool hit keeps its existing permit. For a new connection prefer
@@ -267,11 +285,32 @@ fn pool_pressure_follows_socket_permits_and_recovers_on_release() {
     // Keep the boundary independent of the test runner's open file count.
     Arc::get_mut(&mut pool).unwrap().descriptors = Limit::new(2);
     let _first = pool.reserve_socket().unwrap();
-    assert!(pool.can_cache_all_sockets());
+    assert!(pool.keep_downstream_watch());
     let second = pool.reserve_socket().unwrap();
-    assert!(!pool.can_cache_all_sockets());
+    assert!(!pool.keep_downstream_watch());
     drop(second);
-    assert!(pool.can_cache_all_sockets());
+    assert!(pool.keep_downstream_watch());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn downstream_watch_margin_is_bounded_by_batch_and_pool_size() {
+    for (limit, extra) in [(0, 0), (4, 2), (256, crate::CONNECTIONS_PER_TICK)] {
+        let config = HttpConfig {
+            proxy_pool_max_idle: limit,
+            ..Default::default()
+        };
+        let mut pool = Pool::new(TimerService::new(), &config);
+        Arc::get_mut(&mut pool).unwrap().descriptors = Limit::new(limit + extra + 1);
+        let _active = (0..limit + extra)
+            .map(|_| pool.reserve_socket().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(pool.keep_downstream_watch(), limit != 0);
+        let excess = pool.reserve_socket().unwrap();
+        assert!(!pool.keep_downstream_watch());
+        drop(excess);
+        assert_eq!(pool.keep_downstream_watch(), limit != 0);
+    }
 }
 
 #[cfg(test)]
@@ -365,7 +404,7 @@ mod idle_tests {
         assert!(timers.is_empty());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn a_small_pool_miss_rechecks_before_connecting_with_a_bounded_wait() {
         use super::super::{ReverseProxyHandler, tests::test_request};
@@ -384,8 +423,11 @@ mod idle_tests {
             let request = test_request();
             let busy = handler.start(&request, false).unwrap();
             let mut relay = handler.start(&request, false).unwrap();
-            let poll =
-                |relay: &mut super::super::Relay| relay.poll(&worker, Waker::noop(), true).unwrap();
+            let poll = |relay: &mut super::super::Relay| {
+                relay
+                    .poll_http1(&worker, Waker::noop(), true, &mut None)
+                    .unwrap()
+            };
             if limit != 1 {
                 // Disabled and unsaturated pools initiate a dial immediately.
                 let (socket, _peer) = pair(&worker.upstreams, &worker.connector, &listener);
@@ -394,8 +436,8 @@ mod idle_tests {
                 assert_eq!(timers.len(), usize::from(limit != 0));
                 continue;
             }
-            assert!(matches!(poll(&mut relay), ExchangePoll::Yield));
             let (old, _peer) = pair(&worker.upstreams, &worker.connector, &listener);
+            assert!(matches!(poll(&mut relay), ExchangePoll::Yield));
             worker.upstreams.put(busy.origin.key.clone(), old);
             let (socket, current_peer) = pair(&worker.upstreams, &worker.connector, &listener);
             worker.upstreams.put(busy.origin.key.clone(), socket);
@@ -420,6 +462,103 @@ mod idle_tests {
             assert!(matches!(poll(&mut miss), ExchangePoll::Wait(_)));
             assert!(!miss.dial.reused);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_recheck_skips_multiplexed_requests_uploads_and_managed_backends() {
+        use super::super::{
+            ProxyBackend, ProxyHealthConfig, ReverseProxyHandler, tests::test_request,
+        };
+        use crate::{Exchange, ExchangePoll};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: 1,
+                ..Default::default()
+            },
+        );
+        let request = test_request();
+        let handler = ReverseProxyHandler::new(RemoteEndpoint::new(addr).unwrap());
+        let _busy = handler.start(&request, false).unwrap();
+        let _socket = pair(&worker.upstreams, &worker.connector, &listener);
+        let mut other = handler.start(&request, false).unwrap();
+        assert!(matches!(
+            other.poll(&worker, Waker::noop(), true),
+            Ok(ExchangePoll::Wait(_))
+        ));
+        let mut upload = handler.start(&request, true).unwrap();
+        assert!(matches!(
+            upload.poll_http1(&worker, Waker::noop(), false, &mut None),
+            Ok(ExchangePoll::Wait(_) | ExchangePoll::Receive)
+        ));
+
+        let managed = ReverseProxyHandler::from_backends(
+            &[ProxyBackend::new(addr.to_string())],
+            None,
+            Some(&ProxyHealthConfig::default()),
+        )
+        .unwrap();
+        let _active = managed.start(&request, false).unwrap();
+        let mut next = managed.start(&request, false).unwrap();
+        assert!(matches!(
+            next.poll_http1(&worker, Waker::noop(), true, &mut None),
+            Ok(ExchangePoll::Wait(_))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pool_recheck_stops_on_pressure_relief_or_the_original_deadline() {
+        use super::super::{ReverseProxyHandler, tests::test_request};
+        use crate::{Exchange, ExchangePoll};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: 1,
+                proxy_max_in_flight: 1,
+                ..Default::default()
+            },
+        );
+        let request = test_request();
+        let busy = handler.start(&request, false).unwrap();
+        let poll = |relay: &mut super::super::Relay| {
+            relay.poll_plain_http1(&worker, Waker::noop(), &mut None, &mut None, &mut None)
+        };
+        // A burst of admitted requests alone does not imply sockets can
+        // return to this pool. The first dial must be free to make progress.
+        let mut cold = handler.start(&request, false).unwrap();
+        assert!(matches!(poll(&mut cold), Ok(ExchangePoll::Wait(_))));
+        drop(cold);
+        let _socket = pair(&worker.upstreams, &worker.connector, &listener);
+        let mut expired = handler.start(&request, false).unwrap();
+        let deadline = expired.dial.deadline;
+        assert!(matches!(poll(&mut expired), Ok(ExchangePoll::Yield)));
+        assert_eq!(expired.dial.deadline, deadline);
+        expired.dial.deadline = Instant::now();
+        assert!(matches!(poll(&mut expired), Err(504)));
+        drop(expired);
+        let mut pending = handler.start(&request, false).unwrap();
+        assert!(matches!(poll(&mut pending), Ok(ExchangePoll::Yield)));
+        drop(busy);
+        assert!(matches!(poll(&mut pending), Ok(ExchangePoll::Wait(_))));
+        assert!(!pending.dial.reused);
+        drop(pending);
+
+        let _other = handler.start(&request, false).unwrap();
+        let mut draining = handler.start(&request, false).unwrap();
+        assert!(matches!(poll(&mut draining), Ok(ExchangePoll::Yield)));
+        worker.upstreams.close();
+        assert!(matches!(poll(&mut draining), Ok(ExchangePoll::Wait(_))));
     }
 
     #[test]

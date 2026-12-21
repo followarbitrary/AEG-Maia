@@ -466,6 +466,11 @@ impl<'a> Table<'a> {
         u32::try_from(self.read(USED)).map_or(0, |n| n.wrapping_add(1))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn active_connections(&self) -> usize {
+        self.index(ACTIVE)
+    }
+
     pub(super) fn free_bytes(&self, budget: usize) -> usize {
         budget.saturating_sub(self.read(USED) as usize)
     }

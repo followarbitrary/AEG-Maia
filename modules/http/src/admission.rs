@@ -88,6 +88,21 @@ impl HttpContext {
 }
 
 impl Admission {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn above_share(&self, local: usize, workers: usize) -> bool {
+        // Allow modest variation without penalizing a normal burst. Other
+        // generations can only inflate the estimate and weaken the hint.
+        const SLACK: usize = 4;
+        workers > 1
+            && local > SLACK
+            && self
+                .usage
+                .try_lock()
+                .ok()
+                .and_then(|mut shared| shared.active_connections())
+                .is_some_and(|total| local > total.div_ceil(workers) + SLACK)
+    }
+
     pub(crate) fn buffer_hint(&self) -> BufferHint {
         BufferHint(self.usage.clone())
     }
@@ -296,6 +311,30 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn accept_hint_tracks_live_connections_and_skips_contention() {
+        let admission = Admission::new(1024);
+        let config = HttpConfig {
+            max_connections_per_ip: 0,
+            ..Default::default()
+        };
+        let mut leases: Vec<_> = (0..32)
+            .map(|_| {
+                admission
+                    .acquire("192.0.2.1:1".parse().unwrap(), &config)
+                    .unwrap()
+            })
+            .collect();
+        assert!(!admission.above_share(12, 4));
+        assert!(admission.above_share(13, 4));
+        assert!(!admission.above_share(32, 1));
+        leases.truncate(24);
+        assert!(admission.above_share(12, 4));
+        let _locked = admission.usage.lock().unwrap();
+        assert!(!admission.above_share(12, 4));
+    }
 
     #[test]
     fn unvalidated_quic_handshakes_share_a_subquota_until_verified_or_dropped() {

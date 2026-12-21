@@ -140,7 +140,7 @@ pub(super) fn encode(
         Some(body) => body.len(),
     };
     let reserve = if head || no_body { 0 } else { reserve };
-    let mut output = Vec::with_capacity(header_bytes + body_bytes + reserve);
+    let mut output = crate::wire::take(&crate::wire::RESPONSE, header_bytes + body_bytes + reserve);
     output.extend_from_slice(protocol.as_bytes());
     output.push(b' ');
     let code = Decimal::new(status.into());

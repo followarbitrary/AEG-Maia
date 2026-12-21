@@ -580,6 +580,30 @@ fn invalid_reactor_interest_errors_still_propagate() {
 }
 
 #[test]
+fn watch_handoff_reuses_private_storage_but_preserves_queued_notifications() {
+    let (mut connection, _peer) = pair();
+    let current = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let next = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let storage = |conn: &Connection| Arc::as_ptr(conn.lock().waker.as_ref().unwrap());
+    connection.watch_io(Waker::noop().clone());
+    let initial = storage(&connection);
+    connection.watch_io(current.clone().into());
+    assert_eq!(storage(&connection), initial);
+
+    let mut queued = Notifications::default();
+    connection.lock().advance(true, &mut queued);
+    connection.watch_io(next.clone().into());
+    assert_ne!(storage(&connection), initial);
+    queued.deliver();
+    assert_eq!(current.0.load(Ordering::Relaxed), 1);
+    assert_eq!(next.0.load(Ordering::Relaxed), 0);
+    let mut later = Notifications::default();
+    connection.lock().advance(true, &mut later);
+    later.deliver();
+    assert_eq!(next.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn replacing_plain_waker_keeps_read_watch_without_requeuing_maintenance() {
     let connector = Connector::new();
     let (mut connection, mut peer) = pair();

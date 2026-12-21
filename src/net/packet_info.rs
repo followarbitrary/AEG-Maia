@@ -1,6 +1,7 @@
-//! Linux UDP destination and reply-source selection for wildcard sockets.
-//! Concrete binds need no ancillary data and use std's recv_from/send_to.
+//! Linux UDP batching and destination/source selection for wildcard sockets.
+//! Concrete binds need no ancillary data, including on batched receives.
 
+use super::datagram::{RECEIVE_BATCH, Received};
 use socket2::{Domain, Protocol, SockAddr, SockAddrStorage, Socket, Type};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -51,6 +52,22 @@ const V6: u32 = size_of::<libc::in6_pktinfo>() as u32;
 // SAFETY: both packet-information sizes fit in the CMSG length type.
 const WORDS: usize = (unsafe { libc::CMSG_SPACE(V6) } as usize).div_ceil(size_of::<usize>());
 
+// Address storage is reused with each payload. Only the per-call iovecs
+// and message headers contain pointers, so a batch can move between reads.
+pub(super) struct AddressBuffers {
+    peer: Option<SockAddrStorage>,
+    control: [usize; WORDS],
+}
+
+impl Default for AddressBuffers {
+    fn default() -> Self {
+        Self {
+            peer: Some(SockAddrStorage::zeroed()),
+            control: [0; WORDS],
+        }
+    }
+}
+
 pub(super) fn receive(
     socket: &UdpSocket,
     buffer: &mut [u8],
@@ -78,11 +95,86 @@ pub(super) fn receive(
     let peer = unsafe { SockAddr::new(peer, message.msg_namelen) }
         .as_socket()
         .ok_or(io::ErrorKind::InvalidData)?;
-    // SAFETY: control is aligned for cmsghdr, sized for either address family,
-    // and populated by recvmsg. Validate the tag and length before each read.
-    #[allow(clippy::unnecessary_cast)] // cmsg_len is u32 on musl and usize on glibc.
-    let local = unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&message);
+    // SAFETY: The aligned control buffer populated by recvmsg is still live.
+    Ok((len as usize, peer, unsafe { destination(&message) }))
+}
+
+/// One nonblocking receive. All pointers are local to this call, and
+/// wildcard sockets have a separate packet-info buffer for each datagram.
+pub(super) fn receive_many<const N: usize>(
+    socket: &UdpSocket,
+    local: IpAddr,
+    slots: &mut [Received<N>],
+) -> io::Result<usize> {
+    let count = slots.len().min(RECEIVE_BATCH);
+    let wildcard = local.is_unspecified();
+    // SAFETY: Zeroed Linux mmsghdr and iovec fields are integers and null
+    // pointers. Each used entry is wired to independent storage below.
+    let mut messages: [libc::mmsghdr; RECEIVE_BATCH] = unsafe { std::mem::zeroed() };
+    let mut iov: [libc::iovec; RECEIVE_BATCH] = unsafe { std::mem::zeroed() };
+    for i in 0..count {
+        let slot = &mut slots[i];
+        iov[i].iov_base = slot.bytes.as_mut_ptr().cast();
+        iov[i].iov_len = N;
+        let msg = &mut messages[i].msg_hdr;
+        let peer = slot.info.peer.as_mut().unwrap();
+        msg.msg_namelen = peer.size_of();
+        msg.msg_name = ptr::from_mut(peer).cast();
+        msg.msg_iov = ptr::from_mut(&mut iov[i]);
+        msg.msg_iovlen = 1;
+        if wildcard {
+            msg.msg_controllen = size_of_val(&slot.info.control) as _;
+            msg.msg_control = slot.info.control.as_mut_ptr().cast();
+        }
+    }
+    // SAFETY: The initialized prefix contains count entries and all pointed-to
+    // storage remains valid until recvmmsg returns. No timeout is requested.
+    let n = unsafe {
+        libc::recvmmsg(
+            socket.as_raw_fd(),
+            messages.as_mut_ptr(),
+            count as _,
+            libc::MSG_DONTWAIT as _,
+            ptr::null_mut(),
+        )
+    };
+    if n < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if n == 0 {
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    for i in 0..n as usize {
+        let msg = &messages[i].msg_hdr;
+        let destination = if wildcard {
+            // SAFETY: The aligned ancillary storage is live for this call.
+            unsafe { destination(msg) }
+        } else {
+            Some(local)
+        };
+        let slot = &mut slots[i];
+        // SAFETY: This successful UDP receive filled the address and length.
+        // SockAddr consumes the storage, so return it before propagating errors.
+        let peer = unsafe { SockAddr::new(slot.info.peer.take().unwrap(), msg.msg_namelen) };
+        let address = peer.as_socket();
+        slot.info.peer = Some(peer.as_storage());
+        slot.peer = address.ok_or(io::ErrorKind::InvalidData)?;
+        slot.local = destination;
+        slot.len = if msg.msg_flags & libc::MSG_TRUNC != 0 {
+            N
+        } else {
+            messages[i].msg_len as usize
+        };
+    }
+    Ok(n as usize)
+}
+
+// SAFETY: The caller must supply a live, aligned control buffer populated
+// by the kernel. Validate the tag and length before reading packet info.
+#[allow(clippy::unnecessary_cast)] // cmsg_len is u32 on musl and usize on glibc.
+unsafe fn destination(message: &libc::msghdr) -> Option<IpAddr> {
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(message);
         if cmsg.is_null() || message.msg_flags & libc::MSG_CTRUNC != 0 {
             None
         } else {
@@ -104,8 +196,7 @@ pub(super) fn receive(
                 _ => None,
             }
         }
-    };
-    Ok((len as usize, peer, local))
+    }
 }
 
 pub(super) fn send(

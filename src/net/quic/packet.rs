@@ -70,9 +70,38 @@ pub(super) struct Header<'a> {
     pub(super) dcid: &'a [u8],
     pub(super) scid: &'a [u8],
     pub(super) token: &'a [u8],
+    prefix: &'a [u8],
+    #[cfg(test)]
     pub(super) len: usize,
-    bytes: &'a [u8],
+    #[cfg(test)]
+    protected: &'a [u8],
+}
+
+// Keep only offsets while parsing, so the caller can split one datagram
+// into disjoint routing, protected, and subsequent-packet slices.
+struct Layout {
+    level: Level,
+    dcid: std::ops::Range<usize>,
+    scid: std::ops::Range<usize>,
+    token: std::ops::Range<usize>,
     pn_offset: usize,
+    len: usize,
+}
+
+impl Layout {
+    fn header(self, bytes: &[u8]) -> Header<'_> {
+        Header {
+            level: self.level,
+            dcid: &bytes[self.dcid],
+            scid: &bytes[self.scid],
+            token: &bytes[self.token],
+            prefix: &bytes[..self.pn_offset],
+            #[cfg(test)]
+            len: self.len,
+            #[cfg(test)]
+            protected: &bytes[self.pn_offset..],
+        }
+    }
 }
 
 fn take<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
@@ -113,7 +142,11 @@ pub(super) fn negotiate(bytes: &[u8]) -> Option<Vec<u8>> {
 
 /// Parse just the first packet in a datagram. Only long headers have a
 /// length, so a short-header packet necessarily consumes the remainder.
-pub(super) fn parse(bytes: &[u8], local_cid_len: usize) -> Option<Header<'_>> {
+fn layout(bytes: &[u8], local_cid_len: usize) -> Option<Layout> {
+    let span = |field: &[u8], rest: &[u8]| {
+        let end = bytes.len() - rest.len();
+        end - field.len()..end
+    };
     let (&first, mut rest) = bytes.split_first()?;
     if first & 0x40 == 0 {
         return None;
@@ -122,8 +155,8 @@ pub(super) fn parse(bytes: &[u8], local_cid_len: usize) -> Option<Header<'_>> {
         if local_cid_len > MAX_CID {
             return None;
         }
-        let dcid = take(&mut rest, local_cid_len)?;
-        (Level::Application, dcid, &[][..], &[][..], bytes.len())
+        let dcid = span(take(&mut rest, local_cid_len)?, rest);
+        (Level::Application, dcid, 0..0, 0..0, bytes.len())
     } else {
         let level = match (first >> 4) & 3 {
             0 => Level::Initial,
@@ -131,13 +164,13 @@ pub(super) fn parse(bytes: &[u8], local_cid_len: usize) -> Option<Header<'_>> {
             _ => return None,
         };
         rest = rest.strip_prefix(&[0, 0, 0, 1])?;
-        let dcid = cid(&mut rest)?;
-        let scid = cid(&mut rest)?;
+        let dcid = span(cid(&mut rest)?, rest);
+        let scid = span(cid(&mut rest)?, rest);
         let token = if level == Level::Initial {
             let size = usize::try_from(varint(&mut rest)?).ok()?;
-            take(&mut rest, size)?
+            span(take(&mut rest, size)?, rest)
         } else {
-            &[]
+            0..0
         };
         let size = usize::try_from(varint(&mut rest)?).ok()?;
         if size > rest.len() {
@@ -151,15 +184,32 @@ pub(super) fn parse(bytes: &[u8], local_cid_len: usize) -> Option<Header<'_>> {
     if len > MAX_PACKET || len - pn_offset < 20 {
         return None;
     }
-    Some(Header {
+    Some(Layout {
         level,
         dcid,
         scid,
         token,
         len,
-        bytes: &bytes[..len],
         pn_offset,
     })
+}
+
+pub(super) fn split_packet(
+    bytes: &mut [u8],
+    local_cid_len: usize,
+) -> Option<(Header<'_>, &mut [u8], &mut [u8])> {
+    let layout = layout(bytes, local_cid_len)?;
+    let (packet, next) = bytes.split_at_mut(layout.len);
+    let (prefix, protected) = packet.split_at_mut(layout.pn_offset);
+    Some((layout.header(prefix), protected, next))
+}
+
+// Fixtures may replay the same wire image under different keys.
+#[cfg(test)]
+pub(super) fn parse(bytes: &[u8], local_cid_len: usize) -> Option<Header<'_>> {
+    let layout = layout(bytes, local_cid_len)?;
+    let packet = &bytes[..layout.len];
+    Some(layout.header(packet))
 }
 
 // Reconstruct the closest in-range packet number using the next expected
@@ -182,42 +232,52 @@ fn expand(expected: u64, encoded: &[u8]) -> Option<u64> {
     )
 }
 
+#[cfg(test)]
 pub(super) fn open(
     header: &Header<'_>,
     keys: &DirectionalKeys,
     expected: u64,
 ) -> Option<(u64, Vec<u8>)> {
-    let (number, frames, _) = decrypt(header, keys, expected, false, None)?;
+    let mut buf = header.protected.to_vec();
+    let (number, frames) = open_in_place(header, &mut buf, keys, expected)?;
+    Some((number, frames.to_vec()))
+}
+
+pub(super) fn open_in_place<'a>(
+    header: &Header<'_>,
+    protected: &'a mut [u8],
+    keys: &DirectionalKeys,
+    expected: u64,
+) -> Option<(u64, &'a [u8])> {
+    let (number, frames, _) = decrypt(header, protected, keys, expected, false, None)?;
     Some((number, frames))
 }
 
-fn decrypt(
+fn decrypt<'a>(
     header: &Header<'_>,
+    protected: &'a mut [u8],
     keys: &DirectionalKeys,
     expected: u64,
     phase: bool,
     next: Option<&dyn PacketKey>,
-) -> Option<(u64, Vec<u8>, bool)> {
-    let offset = header.pn_offset;
-    let sample = header
-        .bytes
-        .get(offset + 4..)?
-        .get(..keys.header.sample_len())?;
-    // Unmask only the header first. The actual packet number width determines
-    // where to copy ciphertext into its final, in-place decryption buffer.
-    let protected = &header.bytes[..offset + 4];
+) -> Option<(u64, &'a [u8], bool)> {
+    let offset = header.prefix.len();
+    let sample = protected.get(4..)?.get(..keys.header.sample_len())?;
+    // Only unmask a header copy. Up to three bytes of the four-byte
+    // packet number window may actually belong to the protected payload.
     let mut inline = [0; HEADER_WITHOUT_TOKEN];
     let mut extended;
-    let aad = if let Some(buf) = inline.get_mut(..protected.len()) {
-        buf.copy_from_slice(protected);
+    let aad = if let Some(buf) = inline.get_mut(..offset + 4) {
         buf
     } else {
         // Only an Initial with a token can exceed the inline space. The
         // parser has already bounded the entire packet by MAX_PACKET.
-        extended = protected.to_vec();
+        extended = vec![0; offset + 4];
         extended.as_mut_slice()
     };
     let (prefix, rest) = aad.split_at_mut(offset);
+    prefix.copy_from_slice(header.prefix);
+    rest.copy_from_slice(&protected[..4]);
     keys.header
         .decrypt_in_place(sample, &mut prefix[0], rest)
         .ok()?;
@@ -228,16 +288,13 @@ fn decrypt(
     let changed = short && (first & 4 != 0) != phase;
     let key = if changed { next? } else { keys.packet.as_ref() };
     let start = offset + width;
-    let mut body = header.bytes[start..].to_vec();
-    let len = key
-        .decrypt_in_place(number, &aad[..start], &mut body)
-        .ok()?
-        .len();
+    let body = key
+        .decrypt_in_place(number, &aad[..start], &mut protected[width..])
+        .ok()?;
     // Only inspect reserved bits after packet authentication.
-    if len == 0 || first & (if short { 0x18 } else { 0x0c }) != 0 {
+    if body.is_empty() || first & (if short { 0x18 } else { 0x0c }) != 0 {
         return None;
     }
-    body.truncate(len);
     Some((number, body, changed))
 }
 
@@ -349,18 +406,32 @@ impl KeyPhase {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn open(
         &mut self,
         header: &Header<'_>,
         keys: &mut Keys,
         expected: u64,
     ) -> Option<(u64, Vec<u8>)> {
+        let mut buf = header.protected.to_vec();
+        let (number, frames) = self.open_in_place(header, &mut buf, keys, expected)?;
+        Some((number, frames.to_vec()))
+    }
+
+    pub(super) fn open_in_place<'a>(
+        &mut self,
+        header: &Header<'_>,
+        protected: &'a mut [u8],
+        keys: &mut Keys,
+        expected: u64,
+    ) -> Option<(u64, &'a [u8])> {
         if header.level != Level::Application || self.failed >= keys.remote.packet.integrity_limit()
         {
             return None;
         }
         let Some((number, frames, changed)) = decrypt(
             header,
+            protected,
             &keys.remote,
             expected,
             self.phase,
@@ -676,6 +747,16 @@ mod tests {
                         "width={width}, long={long}, end={end}"
                     );
                 }
+
+                // The plaintext must alias this datagram at the actual
+                // packet-number width, including widths below four.
+                let body_start = wire[offset + width..].as_ptr();
+                let (header, protected, rest) = split_packet(&mut wire, dcid.len()).unwrap();
+                assert!(rest.is_empty());
+                let (pn, frames) = open_in_place(&header, protected, &keys, number).unwrap();
+                assert_eq!(pn, number);
+                assert_eq!(frames.as_ptr(), body_start);
+                assert_eq!(frames, plain);
             }
         }
     }
@@ -694,6 +775,15 @@ mod tests {
             }
             datagram.extend_from_slice(&packet);
         }
+        // Success and failure both leave the following packet untouched.
+        for (direction, accepted) in [(&keys.remote, true), (&keys.local, false)] {
+            let mut wire = datagram.clone();
+            let (header, protected, next) = split_packet(&mut wire, dcid.len()).unwrap();
+            let result = open_in_place(&header, protected, direction, 0);
+            assert_eq!(result.is_some(), accepted);
+            assert_eq!(next, &datagram[MIN_INITIAL..]);
+        }
+
         let mut remaining = datagram.as_slice();
         for level in levels {
             let header = parse(remaining, dcid.len()).unwrap();

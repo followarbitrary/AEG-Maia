@@ -482,6 +482,158 @@ fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
     assert_eq!(size(1), initial);
 }
 
+#[cfg(target_os = "linux")]
+fn linux_receivers() -> (Connector, crate::platform::Poller, Server<Echo>) {
+    use crate::net::{ListenerBinding, bind_udp_listener};
+    let listeners = ["127.0.0.1:0", "0.0.0.0:0"]
+        .into_iter()
+        .map(|address| {
+            let socket = bind_udp_listener(address.parse().unwrap()).unwrap();
+            let binding = ListenerBinding {
+                address: socket.local_addr().unwrap(),
+                module: "quic".into(),
+                name: address.into(),
+            };
+            (binding, socket)
+        })
+        .collect();
+    let connector = Connector::new().with_udp_listeners(listeners);
+    let poller = crate::platform::Poller::new().unwrap();
+    connector.register_udp(&poller, 11).unwrap();
+    let (tls, _) = endpoints(ALPN, PARAMS);
+    let server = connector.quic_server(
+        "quic",
+        test_config(),
+        tls,
+        Echo::default(),
+        TimerService::new(),
+    );
+    (connector, poller, server)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batched_receive_preserves_packet_boundaries_addresses_and_handoff() {
+    use std::net::UdpSocket;
+    let (connector, poller, server) = linux_receivers();
+    let a = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let b = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut slots: [Datagram; 4] = std::array::from_fn(|_| Datagram::default());
+    for socket in &server.sockets {
+        let bound = socket.local_addr().unwrap();
+        let first = SocketAddr::from(([127, 0, 0, 1], bound.port()));
+        let second = if bound.ip().is_unspecified() {
+            SocketAddr::from(([127, 0, 0, 2], bound.port()))
+        } else {
+            first
+        };
+        a.send_to(&[0xaa; 2048], first).unwrap();
+        b.send_to(b"two", second).unwrap();
+        a.send_to(&[], first).unwrap();
+        b.send_to(b"last", second).unwrap();
+        assert_eq!(
+            socket.recv_batch(&mut slots).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        connector.set_udp_ownership(true, &poller, 11).unwrap();
+        // The budget can end partway through an otherwise full batch.
+        let count = socket.recv_batch(&mut slots[..3]).unwrap();
+        if socket.can_batch() {
+            assert_eq!(count, 3);
+        } else {
+            assert_eq!(count, 1);
+            assert_eq!(socket.recv_batch(&mut slots[1..3]).unwrap(), 1);
+            assert_eq!(socket.recv_batch(&mut slots[2..3]).unwrap(), 1);
+        }
+        assert_eq!(slots[0].len, 1473);
+        assert_eq!(slots[0].local, Some(first.ip()));
+        assert_eq!(slots[0].peer, a.local_addr().unwrap());
+        assert_eq!(&slots[1].bytes[..slots[1].len], b"two");
+        assert_eq!(slots[1].local, Some(second.ip()));
+        assert_eq!(slots[1].peer, b.local_addr().unwrap());
+        assert_eq!(slots[2].len, 0);
+        connector.set_udp_ownership(false, &poller, 11).unwrap();
+        assert_eq!(
+            socket.recv_batch(&mut slots).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        connector.set_udp_ownership(true, &poller, 11).unwrap();
+        assert_eq!(socket.recv_batch(&mut slots).unwrap(), 1);
+        assert_eq!(&slots[0].bytes[..slots[0].len], b"last");
+        assert_eq!(slots[0].local, Some(second.ip()));
+        connector.set_udp_ownership(false, &poller, 11).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn receive_yields_early_only_for_one_ready_connection() {
+    use std::net::UdpSocket;
+    for queued in 0..=2 {
+        let (connector, poller, mut server) = linux_receivers();
+        connector.set_udp_ownership(true, &poller, 11).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = server.sockets[0].local_addr().unwrap();
+        // Synthetic readiness isolates scheduling from the packet parser.
+        for id in 0..queued {
+            server.ready.lock().unwrap().push_back([id; 8]);
+        }
+        for _ in 0..=FEEDBACK_BATCH {
+            client.send_to(&[0], address).unwrap();
+        }
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+        assert_eq!(server.has_pending_work(), queued == 1);
+        if queued == 1 {
+            assert_eq!(server.cursor, 1);
+        }
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+        assert!(!server.has_pending_work());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn batched_quic_limits_floods_and_rotates_before_reading_more() {
+    use std::net::UdpSocket;
+    let (connector, poller, mut server) = linux_receivers();
+    connector.set_udp_ownership(true, &poller, 11).unwrap();
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_nonblocking(true).unwrap();
+    let first = server.sockets[0].local_addr().unwrap();
+    let second = SocketAddr::from((
+        [127, 0, 0, 2],
+        server.sockets[1].local_addr().unwrap().port(),
+    ));
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(2048, 0);
+    for _ in 1..BATCH {
+        client.send_to(&[0], first).unwrap();
+    }
+    // The oversized version probe consumes the last slot but gets no reply.
+    client.send_to(&probe, first).unwrap();
+    probe.truncate(1200);
+    client.send_to(&probe, first).unwrap();
+    client.send_to(&probe, second).unwrap();
+    let storage = server.datagrams.as_ptr();
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(server.has_pending_work());
+    assert_eq!(server.cursor, 1);
+    let mut buf = [0; 128];
+    assert_eq!(
+        client.recv_from(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!server.has_pending_work());
+    assert_eq!(storage, server.datagrams.as_ptr());
+    for address in [second, first] {
+        let (n, from) = client.recv_from(&mut buf).unwrap();
+        assert_eq!(from, address);
+        assert_eq!(&buf[..n], packet::negotiate(&probe).unwrap());
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_quic_survives_transient_errors_and_discards_oversize_datagrams() {
@@ -645,6 +797,49 @@ fn rearming_reuses_pending_timer_and_replaces_expired_registration() {
     entry.arm(timers, now + Duration::from_secs(6)).unwrap();
     assert_ne!(entry.timer, Some(first));
     assert_eq!(timers.len(), 1);
+}
+
+#[test]
+fn send_burst_requeues_without_new_peer_input() {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        app,
+    } = flight();
+    server.receive(&mut |_| None, route, &datagram, now);
+    let mut events = Vec::new();
+    drive(&mut server, &mut events, now);
+    assert_eq!(events, [0]);
+    let id = *server.connections.keys().next().unwrap();
+    let mut payload = Vec::new();
+    for stream in 1..=20 {
+        payload.push(0x0b);
+        put(stream * 4, &mut payload);
+        payload.extend([1, 42]);
+    }
+    let packet = packet::seal(Level::Application, &id, CLIENT, 1, &payload, &app.local).unwrap();
+    server.receive(&mut |_| None, route, &packet, now);
+    let entry = server.connections.get_mut(&id).unwrap();
+    server.ready.lock().unwrap().clear();
+    entry.signal.queued.store(false, Ordering::Release);
+    let mut sent = 0;
+    let next = entry.conn.drive(
+        &server.service,
+        |data| {
+            sent += 1;
+            Ok(data.len())
+        },
+        now,
+        &Waker::from(entry.signal.clone()),
+        &mut events,
+    );
+    assert!(next.is_some());
+    assert_eq!(sent, 16);
+    assert_eq!(server.ready.lock().unwrap().pop_front(), Some(id));
+    assert_eq!(drive(&mut server, &mut events, now).len(), 4);
+    assert_eq!(events.len(), 21);
 }
 
 #[test]

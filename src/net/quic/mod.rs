@@ -19,6 +19,7 @@ pub use application::{Action, Application, Budget, Context, Input, Output};
 pub use flows::WRITE_QUANTUM;
 pub use packet::{put, varint};
 
+use super::datagram::{RECEIVE_BATCH, Received};
 use super::{Connector, DatagramSocket};
 use crate::timer::{TimerId, TimerService};
 use connection::Connection;
@@ -36,6 +37,10 @@ use std::time::Instant;
 type Cid = [u8; 8];
 type Ready = Arc<Mutex<VecDeque<Cid>>>;
 const BATCH: usize = 64;
+// Give a lone busy connection an ACK and a chance to consume input
+// before a full receive batch. Shared listeners still amortize dispatch.
+const FEEDBACK_BATCH: usize = 8;
+type Datagram = Received<1473>;
 // Leave space for upload bursts while driving application work between
 // receive batches. The kernel applies its own per-socket cap.
 const RECEIVE_BUFFER: usize = 2 << 20;
@@ -121,6 +126,7 @@ impl<A: Application> Entry<A> {
 pub struct Server<A: Application> {
     service: Service<A>,
     sockets: Vec<DatagramSocket>,
+    datagrams: Vec<Datagram>,
     queues_prepared: bool,
     cursor: usize,
     timers: TimerService,
@@ -171,6 +177,7 @@ impl<A: Application> Server<A> {
     ) -> Self {
         Self {
             service: Service { config, tls, app },
+            datagrams: Vec::new(),
             sockets,
             queues_prepared: false,
             cursor: 0,
@@ -185,23 +192,34 @@ impl<A: Application> Server<A> {
         }
     }
 
+    #[cfg(test)]
     fn receive(
         &mut self,
         admit: &mut impl FnMut(SocketAddr) -> Option<A::Budget>,
         route: Route,
-        mut data: &[u8],
+        data: &[u8],
+        now: Instant,
+    ) {
+        self.receive_in_place(admit, route, &mut data.to_vec(), now)
+    }
+
+    fn receive_in_place(
+        &mut self,
+        admit: &mut impl FnMut(SocketAddr) -> Option<A::Budget>,
+        route: Route,
+        mut data: &mut [u8],
         now: Instant,
     ) {
         let datagram_size = data.len();
         let mut destination = None;
         let mut credit = datagram_size;
-        while let Some(header) = packet::parse(data, size_of::<Cid>()) {
+        while let Some((header, protected, next)) = packet::split_packet(data, size_of::<Cid>()) {
             // A coalesced datagram belongs to one connection. Count the
             // complete UDP payload once, after authenticating a packet.
             if *destination.get_or_insert(header.dcid) != header.dcid {
                 return;
             }
-            data = &data[header.len..];
+            data = next;
             let initial = header.level == Level::Initial;
             if initial && (datagram_size < 1200 || !header.token.is_empty()) {
                 return;
@@ -222,7 +240,7 @@ impl<A: Application> Server<A> {
                     entry.signal.wake_by_ref();
                     return;
                 }
-                let Some(decoded) = entry.conn.open(&header) else {
+                let Some(decoded) = entry.conn.open(&header, protected) else {
                     continue;
                 };
                 (entry, decoded)
@@ -235,7 +253,8 @@ impl<A: Application> Server<A> {
                     return;
                 }
                 let keys = packet::initial(header.dcid);
-                let Some(decoded) = packet::open(&header, &keys.remote, 0) else {
+                let Some(decoded) = packet::open_in_place(&header, protected, &keys.remote, 0)
+                else {
                     return;
                 };
                 let Some(lease) = admit(route.peer) else {
@@ -276,7 +295,7 @@ impl<A: Application> Server<A> {
             entry.conn.receive(
                 header.level,
                 decoded.0,
-                &decoded.1,
+                decoded.1,
                 std::mem::take(&mut credit),
                 &self.service,
                 now,
@@ -285,45 +304,48 @@ impl<A: Application> Server<A> {
         }
     }
 
-    /// Process a bounded batch. Only a new authenticated Initial can
-    /// request admission. Returning None silently drops that attempt.
-    pub fn tick(
+    fn receive_datagrams(
         &mut self,
-        mut admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
-    ) -> Result<Vec<A::Event>, String> {
-        // The core grants the worker's listeners together. Delay tuning
-        // until handoff, and keep serving if the OS denies the request.
-        if !self.queues_prepared && self.sockets.iter().all(DatagramSocket::is_receiving) {
-            for socket in &self.sockets {
-                let _ = socket.grow_receive_buffer(RECEIVE_BUFFER);
-            }
-            self.queues_prepared = true;
-        }
-        let mut buf = [0u8; 1473];
-        let mut budget = BATCH;
+        slots: &mut [Datagram],
+        admit: &mut impl FnMut(SocketAddr) -> Option<A::Budget>,
+    ) -> io::Result<()> {
+        let mut budget = FEEDBACK_BATCH;
+        let mut first = true;
         let start = self.cursor;
         for offset in 0..self.sockets.len() {
             let index = (start + offset) % self.sockets.len();
             self.cursor = (index + 1) % self.sockets.len();
+            // An idle listener, or a short batch, often has no next packet.
+            // Probe it without preparing an array of recvmmsg descriptors.
+            let mut burst = self.more && self.sockets.len() == 1;
             while budget != 0 {
-                match self.sockets[index].recv_from_local(&mut buf) {
-                    Ok((n, peer, local)) => {
-                        budget -= 1;
-                        if n < buf.len() {
-                            if let Some(reply) = packet::negotiate(&buf[..n]) {
+                let limit = if burst { slots.len().min(budget) } else { 1 };
+                match self.sockets[index].recv_batch(&mut slots[..limit]) {
+                    Ok(count) => {
+                        // The ownership lock is released before invoking any
+                        // application code. Oversized datagrams still cost a slot.
+                        budget -= count;
+                        burst = count == limit;
+                        for slot in &mut slots[..count] {
+                            if slot.len >= slot.bytes.len() {
+                                continue;
+                            }
+                            let data = &mut slot.bytes[..slot.len];
+                            if let Some(reply) = packet::negotiate(data) {
                                 if !self.draining {
-                                    let _ = self.sockets[index].send_from_to(&reply, local, peer);
+                                    let _ = self.sockets[index]
+                                        .send_from_to(&reply, slot.local, slot.peer);
                                 }
                                 continue;
                             }
-                            self.receive(
-                                &mut admit,
+                            self.receive_in_place(
+                                admit,
                                 Route {
                                     socket: index,
-                                    peer,
-                                    local,
+                                    peer: slot.peer,
+                                    local: slot.local,
                                 },
-                                &buf[..n],
+                                data,
                                 Instant::now(),
                             );
                         }
@@ -346,7 +368,13 @@ impl<A: Application> Server<A> {
                     {
                         budget -= 1;
                     }
-                    Err(e) => return Err(format!("QUIC UDP receive: {e}")),
+                    Err(e) => return Err(e),
+                }
+                if first && budget == 0 {
+                    first = false;
+                    if self.ready.lock().unwrap().len() != 1 {
+                        budget = BATCH - FEEDBACK_BATCH;
+                    }
                 }
             }
             if budget == 0 {
@@ -354,6 +382,31 @@ impl<A: Application> Server<A> {
             }
         }
         self.more = budget == 0;
+        Ok(())
+    }
+
+    /// Process a bounded batch. Only a new authenticated Initial can
+    /// request admission. Returning None silently drops that attempt.
+    pub fn tick(
+        &mut self,
+        mut admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
+    ) -> Result<Vec<A::Event>, String> {
+        // The core grants the worker's listeners together. Delay tuning
+        // until handoff, and keep serving if the OS denies the request.
+        if !self.queues_prepared && self.sockets.iter().all(DatagramSocket::is_receiving) {
+            for socket in &self.sockets {
+                let _ = socket.grow_receive_buffer(RECEIVE_BUFFER);
+            }
+            self.queues_prepared = true;
+        }
+        // Borrow the same payload allocation for every listener and turn.
+        let mut slots = std::mem::take(&mut self.datagrams);
+        if slots.is_empty() && !self.sockets.is_empty() {
+            slots.resize_with(RECEIVE_BATCH, Datagram::default);
+        }
+        let received = self.receive_datagrams(&mut slots, &mut admit);
+        self.datagrams = slots;
+        received.map_err(|e| format!("QUIC UDP receive: {e}"))?;
         {
             let mut ready = self.ready.lock().unwrap();
             let n = ready.len().min(BATCH);

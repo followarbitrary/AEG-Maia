@@ -8,6 +8,8 @@
 
 [逐轮性能数据](benchmarks/http-copy-sendfile.csv) · [逐轮复制与分配计数](benchmarks/http-copy-counters.csv) · [复测工具](../tools/http-load/README.md)
 
+后续的 [HTTP/3 尾延迟与上传复测](http3-tail-upload.md) 重新比较了本轮前后版本和下一版，包含低并发上传、固定到达率和 curl 串行测试。
+
 ## 主要结论与回退
 
 - 明文文件的收益最大。8 MiB 文件每个请求的正文通过 sendfile 交给内核。原来的文件块中转和 HTTP/1 输出区复制合计约 16 MiB。TLS、HTTP/2 和 HTTP/3 没有使用原生文件发送。

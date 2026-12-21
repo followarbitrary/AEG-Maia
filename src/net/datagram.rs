@@ -4,6 +4,8 @@
 use super::Connector;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Nonblocking handle to a module's UDP listener on one worker. All clones
@@ -11,9 +13,40 @@ use std::sync::{Arc, Mutex};
 #[derive(Debug, Clone)]
 pub struct DatagramSocket(Arc<Datagram>);
 
+// Reuse the payload storage across calls. A full slot may be truncated, so
+// QUIC supplies one extra byte and ignores packets that fill the slot.
+#[cfg(target_os = "linux")]
+pub(super) const RECEIVE_BATCH: usize = 16;
+#[cfg(not(target_os = "linux"))]
+pub(super) const RECEIVE_BATCH: usize = 1;
+
+pub(super) struct Received<const N: usize> {
+    pub bytes: [u8; N],
+    pub len: usize,
+    pub peer: SocketAddr,
+    pub local: Option<IpAddr>,
+    #[cfg(target_os = "linux")]
+    pub info: super::packet_info::AddressBuffers,
+}
+
+impl<const N: usize> Default for Received<N> {
+    fn default() -> Self {
+        Self {
+            bytes: [0; N],
+            len: 0,
+            peer: ([0; 4], 0).into(),
+            local: None,
+            #[cfg(target_os = "linux")]
+            info: Default::default(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Datagram {
     socket: UdpSocket,
+    #[cfg(target_os = "linux")]
+    single_receive: AtomicBool,
     #[cfg(windows)]
     packet_reader: super::packet_info::PacketReader,
     local_ip: IpAddr,
@@ -90,6 +123,31 @@ impl DatagramSocket {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn can_batch(&self) -> bool {
+        !self.0.single_receive.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn recv_batch<const N: usize>(
+        &self,
+        slots: &mut [Received<N>],
+    ) -> io::Result<usize> {
+        #[cfg(target_os = "linux")]
+        if slots.len() > 1 && self.can_batch() {
+            let _receiving = self.require_ownership()?;
+            match super::packet_info::receive_many(&self.0.socket, self.0.local_ip, slots) {
+                // Some kernels or syscall filters only allow ordinary reads.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                    self.0.single_receive.store(true, Ordering::Relaxed);
+                }
+                result => return result,
+            }
+        }
+        let slot = slots.first_mut().ok_or(io::ErrorKind::InvalidInput)?;
+        (slot.len, slot.peer, slot.local) = self.recv_from_local(&mut slot.bytes)?;
+        Ok(1)
+    }
+
     fn require_ownership(&self) -> io::Result<std::sync::MutexGuard<'_, bool>> {
         let receiving = self.0.receiving.lock().unwrap_or_else(|p| p.into_inner());
         if !*receiving {
@@ -153,6 +211,8 @@ impl Connector {
                     binding,
                     DatagramSocket(Arc::new(Datagram {
                         socket,
+                        #[cfg(target_os = "linux")]
+                        single_receive: AtomicBool::new(false),
                         #[cfg(windows)]
                         packet_reader: Default::default(),
                         local_ip,
@@ -278,6 +338,30 @@ mod tests {
             assert_eq!(handle.send_from_to(b"pong", local, peer).unwrap(), 4);
             assert_eq!(client.recv_from(&mut buffer).unwrap(), (4, destination));
             assert_eq!(&buffer[..4], b"pong");
+
+            #[cfg(target_os = "linux")]
+            {
+                let mut batch = [Received::<8>::default(), Received::default()];
+                for force_single in [false, true] {
+                    if force_single {
+                        handle.0.single_receive.store(true, Ordering::Relaxed);
+                    }
+                    client.send_to(b"one", destination).unwrap();
+                    client.send_to(b"two", destination).unwrap();
+                    let count = handle.recv_batch(&mut batch).unwrap();
+                    if !handle.can_batch() {
+                        assert_eq!(count, 1);
+                        assert_eq!(handle.recv_batch(&mut batch[1..]).unwrap(), 1);
+                    } else {
+                        assert_eq!(count, 2);
+                    }
+                    for (slot, data) in batch.iter().zip([b"one", b"two"]) {
+                        assert_eq!(&slot.bytes[..slot.len], data);
+                        assert_eq!(slot.local, Some(destination.ip()));
+                        assert_eq!(slot.peer, peer);
+                    }
+                }
+            }
         }
     }
 

@@ -41,8 +41,8 @@ pub struct HttpConfig {
     pub listen: Vec<String>,
     /// Disable Nagle's algorithm for HTTP and HTTPS connections.
     pub tcp_nodelay: bool,
-    /// Batch earned MAX_STREAMS credit and allow tiny synchronous HTTP/3
-    /// replies to share a turn with HEADERS while an update is pending.
+    /// Allow tiny synchronous HTTP/3 replies to share a turn with HEADERS
+    /// while a MAX_STREAMS update is pending. Credit batching is independent.
     /// Opt in after measuring the target client's tail latency.
     pub http3_coalesce_small_responses: bool,
     /// Request streams allowed to wait for QPACK inserts (0..=16).

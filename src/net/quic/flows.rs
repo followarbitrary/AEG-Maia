@@ -17,6 +17,10 @@ const MAX_STREAMS: u64 = 1 << 60;
 const FRAME_BYTES: usize = 1024;
 // Type, stream ID, offset and length, including the largest supported varints.
 const FRAME_OVERHEAD: usize = 20;
+// Pack up to 64 trailing bytes into the preceding frame. Even the
+// largest STREAM header still fits without changing the scheduling unit.
+const MAX_PACKED_BYTES: usize = FRAME_BYTES + 64;
+const _: () = assert!(MAX_PACKED_BYTES + FRAME_OVERHEAD <= super::connection::FRAME_LIMIT);
 const BATCH: usize = 8;
 /// Maximum stream payload scheduled in one turn, before congestion,
 /// flow-control and memory limits.
@@ -174,9 +178,17 @@ impl SendBuffer {
         mut available: usize,
     ) -> Queued {
         let mut queued = Queued::default();
-        for _ in 0..slots {
-            let n = (self.credit(peer, *sent).min(FRAME_BYTES as u64) as usize)
-                .min(self.output.data.len());
+        for remaining in (1..=slots).rev() {
+            let len = self.output.data.len();
+            let credit = self.credit(peer, *sent);
+            // Two slots already cover the bytes. Avoid a separate packet
+            // just for a short suffix (e.g. a DATA frame's length overhead).
+            // Never enlarge a single-slot grant or cross a credit boundary.
+            let n = if remaining > 1 && len <= MAX_PACKED_BYTES && len as u64 <= credit {
+                len
+            } else {
+                (credit.min(FRAME_BYTES as u64) as usize).min(len)
+            };
             let fin = self.output.finish && n == self.output.data.len() && !self.fin_queued;
             if n == 0 && !fin {
                 break;
@@ -782,7 +794,9 @@ impl<A: Application> Flows<A> {
         let initial_write = ctx.app.wants_initial_write();
         for id in finished.drain(..) {
             ready.remove(&id);
-            self.retire(space, id, initial_write.then_some(ctx.now));
+            // MAX_STREAMS is cumulative. Batch earned credit even for
+            // applications that send headers and body on separate turns.
+            self.retire(space, id, Some(ctx.now));
         }
         if A::draining(&self.session) {
             self.drain();

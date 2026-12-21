@@ -65,7 +65,9 @@ const PAUSING_UPLOAD: u8 = b'P';
 const DOWNLOAD: u8 = b'D';
 const CONTROL_STOPPED: u64 = 42;
 const READ_QUANTUM: usize = 6400;
-struct TestApp;
+struct TestApp {
+    initial_write: bool,
+}
 
 #[derive(Default)]
 struct UniOutput {
@@ -133,7 +135,7 @@ impl Application for TestApp {
     }
 
     fn wants_initial_write(&self) -> bool {
-        true
+        self.initial_write
     }
 
     fn receive_blocked(stream: &Transfer) -> bool {
@@ -237,7 +239,9 @@ fn service() -> Service<TestApp> {
             drain_timeout_ms: 30000,
             max_bidi_total: 0,
         },
-        app: TestApp,
+        app: TestApp {
+            initial_write: true,
+        },
         tls: endpoints(ALPN, b"").0,
     }
 }
@@ -321,7 +325,12 @@ fn invalid_sender_direction_and_flow_limit_errors_are_distinct() {
     assert_eq!(flows.credit(2, 1), Err(5));
     assert_eq!(flows.credit(1, 1), Err(5));
     assert_eq!(flows.cancel(&mut space, 3, None), Err(Close::Transport(5)));
-    flows.start(&Peer::default(), &TestApp);
+    flows.start(
+        &Peer::default(),
+        &TestApp {
+            initial_write: true,
+        },
+    );
     assert_eq!(
         flows.cancel(&mut space, 3, None),
         Err(Close::Application(CONTROL_STOPPED))
@@ -538,6 +547,29 @@ fn coalescing_waits_for_an_earned_credit_and_batches_it_until_the_first_deadline
     assert!(s.space.queue.is_empty());
     assert!(s.flows.pending_bidi.is_none());
     s.begin(400, DOWNLOAD);
+}
+
+#[test]
+fn earned_stream_credit_batches_without_granting_an_early_write() {
+    let mut s = Session::new(1 << 20);
+    s.service.app.initial_write = false;
+    for id in [0, 4, 8] {
+        let offset = s.begin(id, UPLOAD);
+        s.flows.receive(id, offset, &[], true).unwrap();
+        s.tick(0);
+        assert_eq!(s.transfer(id).first_grant, 0);
+        assert!(s.space.queue.iter().all(|frame| frame.data[0] != 0x12));
+        s.delivered();
+    }
+    s.tick(0);
+    assert_eq!(s.flows.max_bidi, 100);
+    assert_eq!(s.next_wake, Some(s.start + STREAM_CREDIT_DELAY));
+    s.tick(1);
+    assert_eq!(s.space.queue.len(), 1);
+    let mut data = &s.space.queue[0].data[..];
+    assert_eq!(varint(&mut data), Some(0x12));
+    assert_eq!(varint(&mut data), Some(103));
+    assert!(data.is_empty());
 }
 
 #[test]
@@ -789,6 +821,66 @@ fn wrapped_output_keeps_byte_order_offsets_and_fin_across_a_credit_stall() {
         offset = end;
     }
     assert!(s.space.queue.is_empty());
+}
+
+#[test]
+fn pack_a_short_suffix_only_within_the_slot_credit_and_memory_grant() {
+    let s = Session::new(1 << 20);
+    for (length, slots, credit, expected) in [
+        (4099, 8, 4099, vec![1024, 1024, 1024, 1027]),
+        (
+            MAX_PACKED_BYTES,
+            2,
+            MAX_PACKED_BYTES,
+            vec![MAX_PACKED_BYTES],
+        ),
+        (
+            MAX_PACKED_BYTES + 1,
+            2,
+            MAX_PACKED_BYTES + 1,
+            vec![1024, MAX_PACKED_BYTES + 1 - 1024],
+        ),
+        (1027, 1, 1027, vec![1024]),
+        (1027, 2, 1024, vec![1024]),
+    ] {
+        let mut space = Space::default();
+        let mut sent = 0;
+        let mut tx = SendBuffer {
+            limit: credit as u64,
+            ..Default::default()
+        };
+        let body: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
+        tx.output = Output {
+            data: body.clone().into(),
+            finish: true,
+        };
+        let short = tx.minimum_buffer() - 1;
+        let stream = (1 << 62) - 4;
+        let blocked = tx.queue(stream, &mut space, &mut sent, &s.peer, slots, short);
+        assert!(blocked.waiting_for_memory && !blocked.progress);
+        assert_eq!(sent, 0);
+        let bytes = length + expected.len() * FRAME_OVERHEAD;
+        tx.queue(stream, &mut space, &mut sent, &s.peer, slots, bytes);
+        let mut offset = 0;
+        for n in expected {
+            let frame = space.queue.pop_front().unwrap();
+            assert!(frame.data.len() <= super::super::connection::FRAME_LIMIT);
+            assert_eq!(
+                frame.data[0],
+                if offset + n == length { 0x0f } else { 0x0e }
+            );
+            let mut data = &frame.data[1..];
+            assert_eq!(varint(&mut data), Some(stream));
+            assert_eq!(varint(&mut data), Some(offset as u64));
+            assert_eq!(varint(&mut data), Some(n as u64));
+            assert_eq!(data, &body[offset..offset + n]);
+            offset += n;
+        }
+        assert_eq!(sent, offset as u64);
+        assert_eq!(tx.fin_queued, offset == length);
+        assert_eq!(tx.output.data, &body[offset..]);
+        assert!(space.queue.is_empty());
+    }
 }
 
 #[test]

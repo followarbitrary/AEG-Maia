@@ -14,6 +14,7 @@ const LEVELS: [Level; 3] = [Level::Initial, Level::Handshake, Level::Application
 const ENCODING: u64 = 7;
 const PROTOCOL: u64 = 10;
 const MAX_QUEUED: usize = 1024;
+pub(super) const FRAME_LIMIT: usize = 1110;
 
 fn number(input: &mut &[u8]) -> Result<u64, u64> {
     varint(input).ok_or(ENCODING)
@@ -126,7 +127,11 @@ impl<A: Application> Connection<A> {
         next
     }
 
-    pub fn open(&mut self, header: &Header<'_>) -> Option<(u64, Vec<u8>)> {
+    pub fn open<'a>(
+        &mut self,
+        header: &Header<'_>,
+        protected: &'a mut [u8],
+    ) -> Option<(u64, &'a [u8])> {
         let level = header.level;
         if level != Level::Application && header.scid != self.peer {
             return None;
@@ -137,9 +142,12 @@ impl<A: Application> Connection<A> {
         let keys = self.handshake.keys[level as usize].as_mut()?;
         let expected = self.spaces[level as usize].expected;
         if level == Level::Application {
-            self.handshake.phase.as_mut()?.open(header, keys, expected)
+            self.handshake
+                .phase
+                .as_mut()?
+                .open_in_place(header, protected, keys, expected)
         } else {
-            packet::open(header, &keys.remote, expected)
+            packet::open_in_place(header, protected, &keys.remote, expected)
         }
     }
 
@@ -412,7 +420,9 @@ impl<A: Application> Connection<A> {
             self.close(send, reason);
             return None;
         }
-        let mut budget = 32;
+        // Interleave busy connections without waiting for more input.
+        // An exhausted send budget requeues this connection below.
+        let mut budget = 16;
         let mut ack = Vec::new();
         for level in LEVELS {
             let i = level as usize;
@@ -431,7 +441,7 @@ impl<A: Application> Connection<A> {
                 if space.ack {
                     space.write_ack(&mut ack);
                 }
-                let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= 1110;
+                let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= FRAME_LIMIT;
                 let pn = space.next;
                 let datagram = self.protect(level, &mut ack, with_frame)?;
                 if !self.validated && self.sent + datagram.len() > self.received.saturating_mul(3) {

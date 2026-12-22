@@ -1,0 +1,15 @@
+{
+  "start": "2026-12-22T09:17:42+08:00",
+  "end": "2026-12-22T09:35:43+08:00",
+  "start_assertions": [
+    "PreventUserIdleSystemSleep",
+    "PreventUserIdleDisplaySleep",
+    "PreventSystemSleep"
+  ],
+  "end_assertions": [
+    "PreventUserIdleSystemSleep",
+    "PreventUserIdleDisplaySleep",
+    "PreventSystemSleep"
+  ],
+  "events": []
+}

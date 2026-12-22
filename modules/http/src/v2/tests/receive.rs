@@ -349,3 +349,50 @@ fn only_a_complete_stream_update_allows_more_data_while_the_writer_is_blocked() 
         assert!(client.session.streams.is_empty());
     }
 }
+
+#[test]
+fn negotiation_short_prefetch_does_not_limit_later_read_batches() {
+    let mut input = Input {
+        storage: PREFACE.to_vec(),
+        start: 0,
+        end: PREFACE.len(),
+    };
+    input.consume(PREFACE.len());
+    let mut peer = Peer::default();
+    for _ in 0..FRAME_BUDGET {
+        push(&mut peer.input, PING, 0, 0, b"12345678");
+    }
+    let mut reads = 0;
+    let mut frames = 0;
+    while !peer.input.is_empty() {
+        assert!(input.read(&mut peer, CHUNK).unwrap() > 0);
+        reads += 1;
+        while let Some(frame) = parse(&input).unwrap() {
+            assert_eq!(frame.payload, b"12345678");
+            input.consume(9 + frame.payload.len());
+            frames += 1;
+        }
+    }
+    assert_eq!(frames, FRAME_BUDGET);
+    assert!(reads <= 2, "{reads} reads for one small batch");
+}
+
+#[test]
+fn negotiation_consumed_input_can_be_released_under_pressure() {
+    let mut client = Client::with_budget(minimum_buffer_bytes(&HttpConfig::default()));
+    let mut sibling = client.session.lease.for_stream().unwrap();
+    assert!(sibling.retain(client.cfg.max_buffer_bytes - connection_reserve()));
+    let input = std::mem::take(&mut client.peer.input);
+    client.io.prefetched = input.len();
+    client.io.input.end = input.len();
+    client.io.input.storage = input;
+    assert!(
+        client.tick(0),
+        "consumed input must not close an idle connection"
+    );
+    assert_eq!(client.io.input.capacity(), 0);
+    drop(sibling);
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick(1));
+    assert_eq!(client.logs[0].status, 200);
+}

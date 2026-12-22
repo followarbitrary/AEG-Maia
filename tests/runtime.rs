@@ -1390,6 +1390,24 @@ fn startup_rejects_pid_config_inode_collisions_without_modifying_config() {
 }
 
 #[test]
+fn startup_rejects_pid_log_aliases_before_overwriting_existing_log() {
+    let directory = TempDirectory::new("pid-log-alias");
+    let log = directory.0.join("events.log");
+    let original = "existing log contents\n";
+    fs::write(&log, original).unwrap();
+    fs::hard_link(&log, directory.0.join("aeg-maia.pid")).unwrap();
+    fs::write(
+        directory.0.join("maia.toml"),
+        "[process]\nlisten = []\n[logging]\ndirectory = '.'\n[logging.outputs]\ninfo = ['file:events.log']",
+    )
+    .unwrap();
+    let mut child = ManagedChild::spawn(&directory.0, "master", &["run", "-c", "maia.toml"]);
+    assert!(!child.wait().success(), "{}", child.logs());
+    assert!(child.logs().contains("must not refer to the PID file"));
+    assert_eq!(fs::read_to_string(log).unwrap(), original);
+}
+
+#[test]
 fn external_site_files_are_protected_from_pid_and_log_writes() {
     for pid in [true, false] {
         let directory = TempDirectory::new("site-collision");

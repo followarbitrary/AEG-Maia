@@ -1007,6 +1007,19 @@ fn http3_verified_reload_and_udp_only_listener() {
     assert_eq!(curl.stdout(), "api3 200");
     runtime.wait_log("|status=200|TLS|sni=api.test|alpn=h3|version=TLSv1.3|");
 
+    // curl sends the URL's SNI with the overridden HTTP/3 :authority.
+    // This stream cannot switch from the API certificate to the main site.
+    let mut cross_site = http3_client_for(
+        &runtime,
+        "api.test",
+        "api.pem",
+        "/health",
+        &["--header", "Host: localhost"],
+    );
+    assert!(cross_site.wait().success(), "{}", cross_site.logs());
+    assert_eq!(cross_site.stdout(), "3 421");
+    runtime.wait_log("|status=421|TLS|sni=api.test|alpn=h3|");
+
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());
     let events = runtime.events();

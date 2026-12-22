@@ -162,7 +162,13 @@ fn partial_preface_cannot_outlive_deadline_or_drain() {
                 io.scheduler.wake_all();
             }
             _ => {
-                assert_eq!(io.timers.dispatch(4), 1);
+                // One dispatch has a 1 ms time budget and can yield before
+                // invoking the callback when the worker is descheduled.
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while io.timers.dispatch(4) == 0 {
+                    assert!(Instant::now() < deadline, "missing {cause} timeout");
+                    std::thread::yield_now();
+                }
             }
         }
         assert!(
@@ -262,4 +268,109 @@ fn handshake_expiry_or_drain_releases_the_pending_lease_without_http() {
                 .is_some()
         );
     }
+}
+
+// Pause immediately after choosing HTTP/1 so the first turn's I/O allowance
+// and lease can be checked before the application consumes any request bytes.
+fn select_http1(config: &HttpConfig) -> (Connection, Admission) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (stream, mut peer) = core_pair(&listener);
+    peer.set_nodelay(true).unwrap();
+    let connector = Connector::new();
+    connector.register_connection(&stream).unwrap();
+    let admission = Admission::new(config.max_buffer_bytes);
+    let lease = admission
+        .acquire(stream.peer_addr().unwrap(), config)
+        .unwrap();
+    let exchanges = ExchangeContext::new(connector.clone(), TimerService::new(), config);
+    let mut state = scheduler::Connection::negotiate(
+        stream,
+        Instant::now(),
+        lease,
+        Arc::new(exchanges),
+        AccessFields::ALL,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for byte in b"PO" {
+        let scheduler::Connection::Negotiating(Some(mut pending)) = state else {
+            panic!("selected a codec before the disambiguating byte");
+        };
+        pending.socket.watch_io(Waker::noop().clone());
+        peer.write_all(&[*byte]).unwrap();
+        while connector.dispatch_network_events().unwrap() == 0 {
+            assert!(Instant::now() < deadline);
+        }
+        state = pending
+            .poll(config, Waker::noop().clone(), Instant::now())
+            .unwrap();
+    }
+    let scheduler::Connection::Http1(connection) = state else {
+        panic!("PO must select HTTP/1");
+    };
+    (connection, admission)
+}
+
+#[test]
+fn replayed_prefix_is_charged_to_the_io_budget_only_once() {
+    let config = HttpConfig {
+        versions: Some(vec!["v1".into(), "v2".into()]),
+        ..Default::default()
+    };
+    let (conn, _) = select_http1(&config);
+    assert_eq!(conn.state.input, b"PO");
+    assert_eq!(conn.state.prefetched, 1);
+}
+
+#[test]
+fn negotiated_http1_reuses_only_existing_small_charges_with_headroom() {
+    for (max_connections, held) in [(8, 286), (9, 40)] {
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into()]),
+            max_buffer_bytes: 256 * 1024,
+            max_connections,
+            ..Default::default()
+        };
+        let (mut conn, admission) = select_http1(&config);
+        let lease = conn.state.lease.as_mut().unwrap();
+        assert!(lease.retain(286));
+        assert!(lease.retain(40));
+        assert_eq!(
+            admission.buffer_hint().free_bytes(),
+            config.max_buffer_bytes - held
+        );
+        assert!(lease.retain(0));
+        assert_eq!(
+            admission.buffer_hint().free_bytes(),
+            config.max_buffer_bytes
+        );
+    }
+}
+
+#[test]
+fn fragmented_preface_keeps_the_scheduler_waker_for_buffered_streams() {
+    let mut io = Mixed::new(None);
+    io.fragment(b"PRI ");
+    let mut rest = crate::v2::PREFACE[4..].to_vec();
+    rest.extend_from_slice(b"\0\0\0\x04\0\0\0\0\0");
+    for id in (1..=33u8).step_by(2) {
+        rest.extend_from_slice(b"\0\0\x06\x01\x05\0\0\0");
+        rest.push(id);
+        rest.extend_from_slice(b"\x82\x86\x84\x01\x01a");
+    }
+    io.peer.write_all(&rest).unwrap();
+    let mut logs = io.drive();
+    assert!(logs.len() < 17);
+    // No further network dispatch. The initial batch crosses the stream
+    // budget twice, so the codec must keep waking the same scheduler ID.
+    for _ in 0..8 {
+        if logs.len() == 17 {
+            break;
+        }
+        assert!(io.scheduler.has_pending_work());
+        logs.extend(io.scheduler.tick(&io.config, &io.handler, false).unwrap());
+    }
+    assert_eq!(logs.len(), 17);
+    assert!(logs.iter().all(|log| log.status == 200));
+    assert_eq!(io.handler.count(), 17);
+    assert_eq!(io.timers.len(), 1);
 }

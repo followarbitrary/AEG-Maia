@@ -140,6 +140,7 @@ impl Shared {
             stream_limit: capacity.saturating_sub(config.max_connections),
             budget: config.max_buffer_bytes,
             static_http1: can_reuse_http1(config)
+                && !config.supports("v2")
                 && config.tls.is_none()
                 && config.all_routes().any(|route| route.static_root.is_some()),
             clock: crate::clock::origin(),

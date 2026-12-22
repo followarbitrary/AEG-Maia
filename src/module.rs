@@ -107,13 +107,14 @@ pub trait Module: Send + Sync {
 
     /// Expand module-specific file references into the master configuration
     /// before validation. Called once per file load (including reload), never
-    /// on a worker snapshot. Return resolved input paths so the master can
-    /// protect these files from PID and log writes. Retain no live resources.
+    /// on a worker snapshot. Use [ConfigSource::open](crate::config::ConfigSource::open)
+    /// and return all input identities for PID and log conflict checks.
+    /// Retain no live resources.
     fn expand_config(
         &self,
         _config: &mut toml::Value,
         _directory: &std::path::Path,
-    ) -> Result<Vec<std::path::PathBuf>, String> {
+    ) -> Result<Vec<crate::config::ConfigSource>, String> {
         Ok(Vec::new())
     }
 

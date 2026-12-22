@@ -136,6 +136,13 @@ impl Input {
         let stop = self.storage.len().min(self.end + limit);
         let n = socket.read(&mut self.storage[self.end..stop])?;
         self.end += n;
+        // A mixed listener hands over an exact-sized prefetch, sometimes
+        // just the preface. Grow on the first full read so a batch of small
+        // frames does not require a syscall per frame. Idle peers stay small.
+        if n != 0 && self.end < CHUNK && self.end == self.storage.len() {
+            self.storage.reserve_exact(CHUNK - self.end);
+            self.storage.resize(CHUNK, 0);
+        }
         Ok(n)
     }
 }
@@ -179,7 +186,7 @@ impl Connection {
         self.waker = initial.waker;
         self.tls = initial.tls;
         self.io.reading = initial.started;
-        self.io.prefetched = initial.input.len();
+        self.io.prefetched = initial.read_this_turn;
         self.io.input.end = initial.input.len();
         self.io.input.storage = initial.input;
         self
@@ -530,6 +537,18 @@ impl Transport {
             .retain(base + self.input.capacity() + output_extra + table_extra)
         {
             return true;
+        }
+        // A fully consumed prefetch is optional when the connection is
+        // idle. Never trade the receive buffer for queued output or HPACK
+        // growth. Those must fit under the ordinary limits below.
+        if !pending
+            && session.streams.is_empty()
+            && table_extra == 0
+            && self.input.is_empty()
+            && self.input.capacity() != 0
+        {
+            self.input = Input::default();
+            return session.lease.retain(base + output_extra);
         }
         // Geometric growth can leave substantial slack even in a pending
         // batch. Compact only under pressure and charge the actual capacity.

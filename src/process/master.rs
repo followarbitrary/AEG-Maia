@@ -4,7 +4,7 @@ use super::{
     worker,
 };
 use crate::{
-    config::{Config, DrainingOverflow},
+    config::{Config, ConfigSource, DrainingOverflow},
     ipc::Packet,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
@@ -105,9 +105,17 @@ pub(super) fn run_worker(
 // Compare opened files, not names: hard links and symlinks must not turn the
 // PID file or current configuration into log text. Opening never writes or truncates.
 #[cfg(target_os = "linux")]
-fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path) -> Result<()> {
+fn validate_logs(logger: &Logger, pid: &PidFile, configs: &[ConfigSource]) -> Result<()> {
+    validate_log_fds(logger.file_fds(), pid, configs)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_log_fds(
+    log_fds: Vec<RawFd>,
+    pid_file: &PidFile,
+    configs: &[ConfigSource],
+) -> Result<()> {
     let pid_metadata = pid_file.file.metadata()?;
-    let config_metadata = std::fs::metadata(config_path)?;
     for fd in log_fds {
         let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut metadata) } != 0 {
@@ -116,7 +124,10 @@ fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path)
         if metadata.st_dev == pid_metadata.dev() && metadata.st_ino == pid_metadata.ino() {
             return Err("logging file must not refer to the PID file".into());
         }
-        if metadata.st_dev == config_metadata.dev() && metadata.st_ino == config_metadata.ino() {
+        if configs
+            .iter()
+            .any(|source| source.id == (metadata.st_dev, metadata.st_ino))
+        {
             return Err("logging file must not refer to the configuration file".into());
         }
     }
@@ -414,23 +425,15 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let _signal_mask = super::SignalMask::save()?;
     #[cfg(target_os = "linux")]
     let signals = Signals::new()?;
-    let pid_file = PidFile::acquire(&config.process.pid_file, &sources)?;
+    let pid_file = PidFile::prepare(&config.process.pid_file, &sources)?;
     #[cfg(windows)]
     let poller = Poller::new(&pid_file)?;
     // Linux workers inherit these sinks. Windows workers reopen and verify them.
     let logger =
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
-    for source in &sources {
-        #[cfg(target_os = "linux")]
-        validate_log_fds(logger.file_fds(), &pid_file, source)?;
-        #[cfg(windows)]
-        validate_logs(&logger, &pid_file, source)?;
-    }
-    #[cfg(windows)]
-    {
-        // Do not overwrite an existing log that aliases the PID path.
-        pid_file.publish()?;
-    }
+    validate_logs(&logger, &pid_file, &sources)?;
+    // Do not overwrite an existing log that aliases the PID path.
+    pid_file.publish()?;
     #[cfg(target_os = "linux")]
     let poller = Poller::new()?;
     #[cfg(target_os = "linux")]
@@ -997,12 +1000,7 @@ impl Master {
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&candidate.logging, variables)?;
-            for source in &sources {
-                #[cfg(target_os = "linux")]
-                validate_log_fds(logger.file_fds(), &self.pid_file, source)?;
-                #[cfg(windows)]
-                validate_logs(&logger, &self.pid_file, source)?;
-            }
+            validate_logs(&logger, &self.pid_file, &sources)?;
             if self.draining.len() >= candidate.process.max_draining_generations {
                 match candidate.process.draining_overflow {
                     DrainingOverflow::Reject => {
@@ -1832,9 +1830,13 @@ mod tests {
             deferred_reload: None,
             timers: TimerService::with_backend(backend),
             supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
-            pid_file: PidFile::acquire(&dir.0.join("master.pid"), std::slice::from_ref(&path))
-                .unwrap(),
+            pid_file: PidFile::prepare(
+                &dir.0.join("master.pid"),
+                &[ConfigSource::open(&path).unwrap().1],
+            )
+            .unwrap(),
         };
+        master.pid_file.publish().unwrap();
         test(&mut master)
         // Master drops first, shutting down timers and reaping every owned PID,
         // even on assertion failure; only then is this thread's mask restored.
@@ -2799,8 +2801,9 @@ mod tests {
             let result = (|| -> Result<()> {
                 let _signal_mask = crate::process::SignalMask::save()?;
                 let signals = Signals::new()?;
-                let _pid =
-                    PidFile::acquire(&dir.0.join("master.pid"), std::slice::from_ref(&config))?;
+                let pid =
+                    PidFile::prepare(&dir.0.join("master.pid"), &[ConfigSource::open(&config)?.1])?;
+                pid.publish()?;
                 let mask = crate::process::SignalMask::save()?.0;
                 for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM, libc::SIGWINCH] {
                     assert_eq!(unsafe { libc::sigismember(&mask, signal) }, 1);
@@ -2831,6 +2834,24 @@ mod tests {
     }
 
     #[test]
+    fn retargeting_after_load_does_not_release_the_input_inode_for_output() {
+        let directory = TestDir::new("config-output-alias");
+        let main = directory.0.join("main.toml");
+        let alias = directory.0.join("output");
+        std::fs::write(&main, "# original").unwrap();
+        std::fs::hard_link(&main, &alias).unwrap();
+        let (_, _, inputs) = crate::check_with_sources(&main, &Registry::new()).unwrap();
+        let next = directory.0.join("next.toml");
+        std::fs::write(&next, "# replacement").unwrap();
+        std::fs::rename(next, &main).unwrap();
+        assert!(PidFile::prepare(&alias, &inputs).is_err());
+        let pid = PidFile::prepare(&directory.0.join("master.pid"), &inputs).unwrap();
+        let log = std::fs::File::open(&alias).unwrap();
+        assert!(validate_log_fds(vec![log.as_raw_fd()], &pid, &inputs).is_err());
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), "# original");
+    }
+
+    #[test]
     fn absolute_config_entry_follows_retargeted_symlink_and_protects_current_inode() {
         use std::os::unix::fs::symlink;
         let dir = TestDir::new("config-entry");
@@ -2850,19 +2871,23 @@ mod tests {
                 .workers,
             1
         );
-        let pid = PidFile::acquire(&dir.0.join("master.pid"), std::slice::from_ref(&path)).unwrap();
+        let pid = PidFile::prepare(
+            &dir.0.join("master.pid"),
+            &[ConfigSource::open(&path).unwrap().1],
+        )
+        .unwrap();
         std::fs::remove_file(&entry).unwrap();
         symlink(&second, &entry).unwrap();
-        let candidate = crate::check(&path, &Registry::new()).unwrap();
+        let (candidate, _, sources) = crate::check_with_sources(&path, &Registry::new()).unwrap();
         assert_eq!(candidate.process.workers, 2);
         assert_eq!(
             candidate.process.pid_file,
             Config::default().process.pid_file
         );
         let current = std::fs::File::open(&second).unwrap();
-        assert!(validate_log_fds(vec![current.as_raw_fd()], &pid, &path).is_err());
+        assert!(validate_log_fds(vec![current.as_raw_fd()], &pid, &sources).is_err());
         let old = std::fs::File::open(&first).unwrap();
-        validate_log_fds(vec![old.as_raw_fd()], &pid, &path).unwrap();
+        validate_log_fds(vec![old.as_raw_fd()], &pid, &sources).unwrap();
     }
 
     #[test]
@@ -3154,6 +3179,7 @@ mod tests {
         let config_path = dir.join("maia.toml");
         std::fs::write(&pid_path, "123\n").unwrap();
         std::fs::write(&config_path, "# preserved configuration\n").unwrap();
+        let sources = [ConfigSource::open(&config_path).unwrap().1];
         let pid_file = PidFile {
             file: OpenOptions::new()
                 .read(true)
@@ -3169,7 +3195,7 @@ mod tests {
             for alias in [protected, &hard, &symbolic] {
                 let log = OpenOptions::new().append(true).open(alias).unwrap();
                 let error =
-                    validate_log_fds(vec![log.as_raw_fd()], &pid_file, &config_path).unwrap_err();
+                    validate_log_fds(vec![log.as_raw_fd()], &pid_file, &sources).unwrap_err();
                 assert!(error.to_string().contains(if label == "pid" {
                     "PID file"
                 } else {
@@ -3182,8 +3208,8 @@ mod tests {
             .append(true)
             .open(dir.join("runtime.log"))
             .unwrap();
-        validate_log_fds(vec![separate.as_raw_fd()], &pid_file, &config_path).unwrap();
-        validate_log_fds(Vec::new(), &pid_file, &config_path).unwrap();
+        validate_log_fds(vec![separate.as_raw_fd()], &pid_file, &sources).unwrap();
+        validate_log_fds(Vec::new(), &pid_file, &sources).unwrap();
         assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), "123\n");
         assert_eq!(
             std::fs::read_to_string(&config_path).unwrap(),

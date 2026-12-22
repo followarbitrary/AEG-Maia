@@ -19,6 +19,21 @@ use windows_sys::Win32::{
     System::{JobObjects::*, Pipes::*},
 };
 
+pub(crate) type FileId = (u32, u32, u32);
+
+pub(crate) fn file_id(file: &std::fs::File) -> io::Result<FileId> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a live file and a writable, correctly sized result.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
+}
+
 pub(crate) struct Namespace(pub String);
 impl Namespace {
     pub fn new() -> io::Result<Self> {

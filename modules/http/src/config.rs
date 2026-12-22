@@ -196,6 +196,25 @@ pub struct SiteConfig {
     pub tls: Option<SiteTlsConfig>,
 }
 
+pub(crate) struct ResolvedUpstream<'a> {
+    pub key: String,
+    pub group: &'a UpstreamConfig,
+    pub site: Option<&'a SiteConfig>,
+}
+
+impl SiteConfig {
+    // Keep shared groups across equivalent TOML spellings of the primary
+    // authority. Separate the port so IPv6 literals remain unambiguous.
+    pub(crate) fn upstream_identity(&self) -> Option<(String, Option<u16>)> {
+        let primary = self.server_names.first()?;
+        if primary == "*" {
+            return Some((primary.clone(), None));
+        }
+        let authority = parse_authority(primary).ok()?;
+        Some((authority.host, authority.port))
+    }
+}
+
 /// Optional certificate for the exact DNS aliases of one virtual host.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -453,11 +472,9 @@ impl HttpConfig {
     /// Identify a borrowed route supplied to Router::with_handler_factory.
     /// A detached route does not belong to a site. Only used during startup.
     pub fn site_for_route(&self, route: &RouteConfig) -> Option<&SiteConfig> {
-        self.sites.iter().find(|site| {
-            site.routes
-                .as_ptr_range()
-                .contains(&std::ptr::from_ref(route))
-        })
+        self.sites
+            .iter()
+            .find(|site| route.belongs_to(&site.routes))
     }
 
     // Global references intentionally share a single handler. A site's own
@@ -466,16 +483,21 @@ impl HttpConfig {
         &'a self,
         site: Option<&'a SiteConfig>,
         name: &str,
-    ) -> Option<(String, &'a UpstreamConfig)> {
+    ) -> Option<ResolvedUpstream<'a>> {
         if let Some(site) = site {
             if let Some(group) = site.upstreams.get(name) {
-                return Some((
-                    format!("site {:?}/{name}", site.server_names.first()?),
+                return Some(ResolvedUpstream {
+                    key: format!("site {:?}/{name}", site.upstream_identity()?),
                     group,
-                ));
+                    site: Some(site),
+                });
             }
         }
-        self.upstreams.get(name).map(|group| (name.into(), group))
+        self.upstreams.get(name).map(|group| ResolvedUpstream {
+            key: name.into(),
+            group,
+            site: None,
+        })
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -741,6 +763,11 @@ impl HttpConfig {
 }
 
 impl RouteConfig {
+    // Structurally identical routes can belong to different sites.
+    pub(crate) fn belongs_to(&self, routes: &[Self]) -> bool {
+        routes.as_ptr_range().contains(&std::ptr::from_ref(self))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         super::matcher::compile(self.match_type, &self.path)?;
         if self.method.len() > MAX_METHOD_BYTES

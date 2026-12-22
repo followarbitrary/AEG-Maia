@@ -35,7 +35,7 @@ pub(in crate::reverse_proxy) fn inline(
 ) -> Key {
     key(format!(
         "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-        site.and_then(|s| s.server_names.first()),
+        site.and_then(crate::SiteConfig::upstream_identity),
         route.match_type,
         route.method,
         route.path,
@@ -57,7 +57,9 @@ fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, usize> {
     let mut used = BTreeSet::new();
     for route in config.all_routes() {
         if let Some(name) = &route.proxy_upstream {
-            let (name, group) = config
+            let crate::config::ResolvedUpstream {
+                key: name, group, ..
+            } = config
                 .resolve_upstream(config.site_for_route(route), name)
                 .expect("validated upstream");
             if (group.backends.len() > 1 || group.health.is_some()) && !used.contains(&name) {
@@ -404,6 +406,44 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_primary_site_names_reuse_both_upstream_keys_on_reload() {
+        let value = toml::from_str(
+            r#"
+            listen = ["127.0.0.1:8080"]
+            [[sites]]
+            server_names = ["api.test"]
+            [sites.upstreams.api]
+            backends = [{address="localhost:8001"}, {address="localhost:8002"}]
+            [[sites.routes]]
+            proxy_upstream = "api"
+            [[sites.routes]]
+            path = "/inline"
+            proxy_pass = "localhost:8001"
+            proxy_health = {path = "/health"}
+            "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&value)).unwrap();
+        let mut groups = |name: &str| {
+            config.sites[0].server_names[0] = name.to_owned();
+            config.validate().unwrap();
+            let keys = requested(&config);
+            assert_eq!(keys.len(), 2);
+            keys
+        };
+        for (name, equivalent) in [
+            ("api.test", "API.test."),
+            ("api.test:443", "API.test.:0443"),
+            ("[::1]:80", "[0:0::1]:080"),
+        ] {
+            assert_eq!(groups(name), groups(equivalent), "{name}");
+        }
+        assert_ne!(groups("api.test"), groups("api.test:443"));
+        assert_ne!(groups("[::1]:80"), groups("[::1:80]"));
+        assert_ne!(groups("*"), groups("api.test"));
+    }
+
+    #[test]
     fn pool_layout_is_fixed_and_only_referenced_managed_groups_need_blocks() {
         let value = toml::from_str(
             r#"
@@ -511,7 +551,7 @@ mod tests {
         )
         .unwrap();
         let proxy =
-            crate::ReverseProxyHandler::from_named("api", &config.upstreams["api"]).unwrap();
+            crate::ReverseProxyHandler::from_named("api", &config.upstreams["api"], None).unwrap();
         proxy.group.bind(&worker, &proxy.region.unwrap()).unwrap();
         proxy.group
     }

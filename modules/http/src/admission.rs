@@ -21,7 +21,7 @@ const SMALL_HTTP1_CHARGE: usize = 512;
 pub(crate) const STATIC_HTTP1_CHARGE: usize = 2048;
 
 pub(super) fn can_reuse_http1(config: &HttpConfig) -> bool {
-    config.tcp_mode() == Some(crate::TcpMode::Http1)
+    config.supports("v1")
         && config.max_buffer_bytes / config.max_connections.max(1) >= SMALL_HTTP1_CHARGE * 64
 }
 
@@ -235,7 +235,7 @@ impl Admission {
                 config.max_connections,
                 quic,
             )?;
-        Some(Lease {
+        let mut lease = Lease {
             usage: self.usage.clone(),
             peer_addr,
             id,
@@ -243,12 +243,12 @@ impl Admission {
             admitted_head: false,
             request_ip: None,
             charged,
-            reuse_limit: if !quic && can_reuse_http1(config) {
-                charged.max(SMALL_HTTP1_CHARGE)
-            } else {
-                0
-            },
-        })
+            reuse_limit: 0,
+        };
+        if !quic && config.tcp_mode() == Some(crate::TcpMode::Http1) {
+            lease.selected_http1(config);
+        }
+        Some(lease)
     }
 
     /// The first rejection is visible immediately. Subsequent warnings aggregate
@@ -273,6 +273,14 @@ impl Admission {
 }
 
 impl Lease {
+    // Mixed TCP listeners defer this optimization until the codec is known.
+    // Multiplexed connections and their stream leases stay byte-exact.
+    pub(crate) fn selected_http1(&mut self, config: &HttpConfig) {
+        if can_reuse_http1(config) {
+            self.reuse_limit = self.charged.max(SMALL_HTTP1_CHARGE);
+        }
+    }
+
     pub(crate) fn address_validated(&mut self) {
         self.usage
             .lock()
@@ -426,6 +434,30 @@ mod tests {
         let _locked = admission.usage.lock().unwrap();
         assert_eq!(admission.accept_budget(12, 4, 16), 1);
         assert_eq!(admission.accept_budget(0, 4, 16), 1);
+    }
+
+    #[test]
+    fn mixed_tcp_quic_and_stream_charges_remain_exact_before_http1_selection() {
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            max_connections: 8,
+            max_buffer_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let admission = Admission::new(config.max_buffer_bytes);
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let mut tcp = admission.acquire(peer, &config).unwrap();
+        let mut stream = tcp.for_stream().unwrap();
+        let mut quic = admission.acquire_quic(peer, &config).unwrap();
+        for lease in [&mut tcp, &mut stream, &mut quic] {
+            assert!(lease.retain(286));
+            assert!(lease.retain(40));
+            assert_eq!(
+                admission.buffer_hint().free_bytes(),
+                config.max_buffer_bytes - 40
+            );
+            assert!(lease.retain(0));
+        }
     }
 
     #[test]

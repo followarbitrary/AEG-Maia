@@ -200,10 +200,10 @@ fn flight() -> Flight {
     server.receive(&mut admit, route, &wire[..1199], now);
     wire[100] ^= 1;
     server.receive(&mut admit, route, &wire, now);
-    assert!(server.connections.is_empty());
+    assert_eq!(server.connection_count(), 0);
     wire[100] ^= 1;
     server.receive(&mut admit, route, &wire, now);
-    assert_eq!(server.connections.len(), 1);
+    assert_eq!(server.connection_count(), 1);
     assert_eq!(admissions, 1);
     let flight = drive(&mut server, &mut events, now);
     assert!(events.is_empty());

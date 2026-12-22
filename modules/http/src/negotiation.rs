@@ -26,6 +26,8 @@ pub(crate) struct Initial {
     pub(crate) waker: Waker,
     pub(crate) tls: Option<Arc<TlsHandshakeInfo>>,
     pub(crate) started: Option<Instant>,
+    // A reconstructed prefix was already read on previous turns.
+    pub(crate) read_this_turn: usize,
     pub(crate) input: Vec<u8>,
 }
 
@@ -74,6 +76,7 @@ impl Negotiation {
             waker,
             tls: None,
             started: None,
+            read_this_turn: 0,
             input: Vec::new(),
         };
         let h2 = if config.tls.is_some() {
@@ -121,6 +124,7 @@ impl Negotiation {
                 return Some(Connection::Negotiating(Some(self)));
             }
             initial.started = self.started;
+            initial.read_this_turn = n - self.matched;
             initial.input = buf[..n].to_vec();
             initial.input.starts_with(v2::PREFACE)
         };
@@ -130,6 +134,7 @@ impl Negotiation {
                 .negotiated(initial)
                 .into()
         } else {
+            self.lease.selected_http1(config);
             v1::Connection::new(self.socket, now)
                 .with_exchanges(self.exchanges)
                 .with_limits(self.lease)

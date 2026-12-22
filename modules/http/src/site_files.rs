@@ -2,13 +2,14 @@
 //! Each file contains exactly one site. Nested includes are not part of its schema.
 
 use crate::config::MAX_SITES;
+use aeg_maia::config::ConfigSource;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use toml::Value;
 
 const MAX_SITE_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-pub(super) fn expand(value: &mut Value, directory: &Path) -> Result<Vec<PathBuf>, String> {
+pub(super) fn expand(value: &mut Value, directory: &Path) -> Result<Vec<ConfigSource>, String> {
     let Some(http) = value.as_table_mut() else {
         return Ok(Vec::new());
     };
@@ -28,7 +29,7 @@ pub(super) fn expand(value: &mut Value, directory: &Path) -> Result<Vec<PathBuf>
             "HTTP sites and site_files must not exceed {MAX_SITES} sites"
         ));
     }
-    let mut paths = Vec::with_capacity(files.len());
+    let mut inputs = Vec::with_capacity(files.len());
     let mut remaining = MAX_SITE_FILE_BYTES;
     for (index, file) in files.iter().enumerate() {
         let name = file
@@ -36,27 +37,22 @@ pub(super) fn expand(value: &mut Value, directory: &Path) -> Result<Vec<PathBuf>
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| format!("HTTP site_files[{index}] must be a nonempty path"))?;
         let path = directory.join(name);
-        let metadata = std::fs::metadata(&path)
-            .map_err(|e| format!("read HTTP site {}: {e}", path.display()))?;
-        if !metadata.is_file() {
-            return Err(format!(
-                "HTTP site {} must be a regular file",
-                path.display()
-            ));
-        }
+        let read_error = |e| format!("read HTTP site {}: {e}", path.display());
+        let (file, source) = ConfigSource::open(&path).map_err(read_error)?;
         let mut text = String::new();
-        let bytes = std::fs::File::open(&path)
-            .and_then(|file| file.take(remaining + 1).read_to_string(&mut text))
-            .map_err(|e| format!("read HTTP site {}: {e}", path.display()))?;
+        let bytes = file
+            .take(remaining + 1)
+            .read_to_string(&mut text)
+            .map_err(read_error)?;
         remaining = remaining
             .checked_sub(bytes as u64)
             .ok_or("HTTP site_files exceed the combined 8 MiB limit")?;
         let table = toml::from_str::<toml::Table>(&text)
             .map_err(|e| format!("parse HTTP site {}: {e}", path.display()))?;
         sites.push(Value::Table(table));
-        paths.push(path);
+        inputs.push(source);
     }
-    Ok(paths)
+    Ok(inputs)
 }
 
 #[cfg(test)]
@@ -83,6 +79,62 @@ mod tests {
     impl Drop for Directory {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn switching_the_entry_directory_cannot_mix_two_releases() {
+        use std::os::unix::fs::symlink;
+
+        // Simulate an atomic release change exactly between reading the main
+        // TOML and expanding HTTP. No sleeps or racing threads are needed.
+        struct Switch(PathBuf);
+        impl Module for Switch {
+            fn name(&self) -> &str {
+                "switch"
+            }
+            fn expand_config(
+                &self,
+                _: &mut toml::Value,
+                _: &std::path::Path,
+            ) -> Result<Vec<super::ConfigSource>, String> {
+                let root = &self.0;
+                symlink("second", root.join("next")).unwrap();
+                fs::rename(root.join("next"), root.join("current")).unwrap();
+                Ok(Vec::new())
+            }
+        }
+        let temp = Directory::new();
+        let main = temp.0.join("current/main.toml");
+        for (workers, release) in [(1, "first"), (2, "second")] {
+            let dir = temp.0.join(release);
+            fs::create_dir(&dir).unwrap();
+            let text = format!(
+                "[process]\nworkers = {workers}\n[modules.switch]\n[modules.http]\nsite_files = ['site.toml']"
+            );
+            // Site paths are relative to the entry directory even when
+            // main.toml itself is a symlink pointing outside that directory.
+            let target = temp.0.join(format!("{release}.toml"));
+            fs::write(&target, text).unwrap();
+            symlink(target, dir.join("main.toml")).unwrap();
+            fs::write(
+                dir.join("site.toml"),
+                format!("server_names = ['{release}.test']"),
+            )
+            .unwrap();
+        }
+        symlink("first", temp.0.join("current")).unwrap();
+        let mut registry = Registry::new();
+        registry
+            .register(std::sync::Arc::new(Switch(temp.0.clone())))
+            .unwrap();
+        crate::register(&mut registry).unwrap();
+        for (workers, host) in [(1, "first.test"), (2, "second.test")] {
+            let snapshot = aeg_maia::check(&main, &registry).unwrap();
+            assert_eq!(snapshot.process.workers, workers);
+            let http = HttpConfig::parse(snapshot.modules.get("http")).unwrap();
+            assert_eq!(http.sites[0].server_names, [host]);
         }
     }
 

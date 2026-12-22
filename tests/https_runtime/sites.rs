@@ -64,6 +64,20 @@ fn mixed_tls_negotiates_alpn_and_reloads_an_independent_site() {
     runtime.health("main");
     check_http2(&mut runtime, "api");
 
+    // HTTP/1 must choose the site before inviting a client to send a body.
+    // Keep the body unsent so a late rejection cannot pass this check.
+    {
+        let mut tls = tls_client_for(&runtime, "api.test", "api.pem", &[b"http/1.1"]);
+        tls.write_all(
+            b"POST /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 12\r\nExpect: 100-continue\r\n\r\n",
+        )
+        .unwrap();
+        tls.flush().unwrap();
+        let head = read_head(&mut BufReader::new(tls));
+        assert!(head.starts_with("HTTP/1.1 421 "), "{head}");
+        runtime.wait_log("|status=421|TLS|sni=api.test|alpn=http/1.1|");
+    }
+
     // No ALPN offer must still serve HTTP/1 on a mixed TLS listener.
     let mut tls = tls_client_with_alpn(&runtime, &[]);
     tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")

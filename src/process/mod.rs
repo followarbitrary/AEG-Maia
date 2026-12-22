@@ -4,10 +4,10 @@ mod master;
 mod protocol;
 mod worker;
 
-use crate::module::Registry;
+use crate::{config::ConfigSource, module::Registry};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{MetadataExt, OpenOptionsExt},
@@ -98,39 +98,45 @@ struct PidFile {
     file: File,
 }
 impl PidFile {
-    fn acquire(path: &Path, configs: &[std::path::PathBuf]) -> Result<Self> {
-        let mut file = OpenOptions::new()
+    fn prepare(path: &Path, configs: &[ConfigSource]) -> Result<Self> {
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
             .open(path)?;
         // Compare the opened inode before any truncation or write. Path equality
         // cannot detect hard links or a configuration opened through a symlink.
         let pid_metadata = file.metadata()?;
-        for config in configs {
-            let config_metadata = File::open(config)?.metadata()?;
-            if pid_metadata.dev() == config_metadata.dev()
-                && pid_metadata.ino() == config_metadata.ino()
-            {
-                return Err("PID file must not refer to the configuration file".into());
-            }
+        if !pid_metadata.is_file() {
+            return Err("PID path must be a regular file".into());
         }
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        if configs
+            .iter()
+            .any(|source| source.id == (pid_metadata.dev(), pid_metadata.ino()))
+        {
+            return Err("PID file must not refer to the configuration file".into());
+        }
+        Ok(Self { file })
+    }
+
+    // Lock only after log identity checks. Control clients use the lock as
+    // evidence of a live master, so don't hold it over slow sink preparation
+    // while a stale PID is still present.
+    fn publish(&self) -> Result<()> {
+        if unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!(
-                "master already running or cannot lock {}: {}",
-                path.display(),
+                "master already running or cannot lock PID file: {}",
                 std::io::Error::last_os_error()
             )
             .into());
         }
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        writeln!(file, "{}", std::process::id())?;
-        file.sync_all()?;
-        Ok(Self { file })
+        self.file.set_len(0)?;
+        writeln!(&self.file, "{}", std::process::id())?;
+        self.file.sync_all()?;
+        Ok(())
     }
 }
 /// Query the PID-file lock rather than kill(pid, 0), which also sees zombies.
@@ -190,7 +196,7 @@ mod tests {
         let dotted = dir.join(".").join("maia.toml");
         for alias in [&config, &hard, &dotted] {
             for entry in [&config, &symbolic] {
-                let error = PidFile::acquire(alias, std::slice::from_ref(entry))
+                let error = PidFile::prepare(alias, &[ConfigSource::open(entry).unwrap().1])
                     .err()
                     .unwrap();
                 assert!(
@@ -207,17 +213,24 @@ mod tests {
             }
         }
         // PID symlinks remain rejected by O_NOFOLLOW, without changing their target.
-        assert!(PidFile::acquire(&symbolic, std::slice::from_ref(&config)).is_err());
+        let inputs = [ConfigSource::open(&config).unwrap().1];
+        assert!(PidFile::prepare(&symbolic, &inputs).is_err());
         assert_eq!(fs::read(&config).unwrap(), original);
 
         // A distinct inode may be created/reused, stays locked, and persists on drop.
         let pid_path = dir.join("master.pid");
         for _ in 0..2 {
-            let pid_file = PidFile::acquire(&pid_path, std::slice::from_ref(&config)).unwrap();
+            let pid_file = PidFile::prepare(&pid_path, &inputs).unwrap();
+            pid_file.publish().unwrap();
             let contents = format!("{}\n", std::process::id());
             assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
             assert!(is_master_running(&pid_path));
-            assert!(PidFile::acquire(&pid_path, std::slice::from_ref(&config)).is_err());
+            assert!(
+                PidFile::prepare(&pid_path, &inputs)
+                    .unwrap()
+                    .publish()
+                    .is_err()
+            );
             assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
             assert_eq!(fs::read(&config).unwrap(), original);
             drop(pid_file);

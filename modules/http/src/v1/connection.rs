@@ -85,7 +85,7 @@ impl Connection {
         self.state.tls = initial.tls;
         self.tls_snapshot_taken = true;
         self.state.request_started = initial.started;
-        self.state.prefetched = initial.input.len();
+        self.state.prefetched = initial.read_this_turn;
         self.state.input = initial.input;
         self
     }

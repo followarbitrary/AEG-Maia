@@ -124,23 +124,37 @@ impl crate::HttpConfig {
 
 impl RouteHandlers<'_> {
     /// Pass the original borrowed route so that site-local groups and
-    /// per-route health state are scoped to their owning site.
+    /// per-route health state are scoped to their owning site. In a config
+    /// with sites, proxy routes from outside the config are ambiguous.
     pub fn build(&mut self, route: &RouteConfig) -> Result<Arc<dyn Handler>, String> {
+        if route.proxy_upstream.is_none()
+            && route.proxy_pass.is_none()
+            && route.proxy_backends.is_none()
+        {
+            return route.build_handler();
+        }
         let site = self.config.site_for_route(route);
+        if site.is_none() && !self.config.sites.is_empty() && !route.belongs_to(&self.config.routes)
+        {
+            return Err(
+                "cannot determine proxy site: pass the original route reference from the same HttpConfig to RouteHandlers::build".into(),
+            );
+        }
         let Some(name) = &route.proxy_upstream else {
             return route.build_in_site(site);
         };
-        let (key, config) = self
+        let upstream = self
             .config
             .resolve_upstream(site, name)
             .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
-        let handler = if let Some(handler) = self.named.get(&key) {
+        let handler = if let Some(handler) = self.named.get(&upstream.key) {
             handler.clone()
         } else {
-            let proxy = ReverseProxyHandler::from_named(&key, config)
-                .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
+            let proxy =
+                ReverseProxyHandler::from_named(&upstream.key, upstream.group, upstream.site)
+                    .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
             let handler = Arc::new(proxy);
-            self.named.insert(key, handler.clone());
+            self.named.insert(upstream.key, handler.clone());
             handler
         };
         // Opt in per route, even if an ordinary HTTP route shares the same
@@ -161,6 +175,51 @@ impl RouteHandlers<'_> {
 mod tests {
     use super::*;
     use crate::HttpConfig;
+
+    #[test]
+    fn detached_proxies_cannot_resolve_as_global_routes_in_a_site_config() {
+        let value = toml::from_str(
+            r#"
+            [upstreams.api]
+            backends = [{address = "localhost:8080"}]
+            [[routes]]
+            proxy_upstream = "api"
+            [[sites]]
+            server_names = ["site.test"]
+            [sites.upstreams.api]
+            backends = [{address = "localhost:8081"}]
+            [[sites.routes]]
+            proxy_upstream = "api"
+            [[sites.routes]]
+            path = "/inline"
+            proxy_pass = "localhost:8081"
+            proxy_health = {path = "/health"}
+            [[sites.routes]]
+            path = "/group"
+            proxy_backends = [{address = "localhost:8081"}, {address = "localhost:8082"}]
+            "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&value)).unwrap();
+        let mut handlers = config.route_handlers();
+        let global = handlers.build(&config.routes[0]).unwrap();
+        let local = handlers.build(&config.sites[0].routes[0]).unwrap();
+        assert!(!Arc::ptr_eq(&global, &local));
+        for route in &config.sites[0].routes {
+            assert!(handlers.build(route).is_ok());
+            let detached = route.clone();
+            let error = handlers.build(&detached).err().expect("lost site identity");
+            assert!(error.contains("original route"), "{error}");
+        }
+        let foreign = config.clone();
+        assert!(handlers.build(&foreign.sites[0].routes[0]).is_err());
+        assert!(handlers.build(&RouteConfig::default()).is_ok());
+        // The legacy factory can still bind an independently constructed route.
+        config.sites.clear();
+        let mut handlers = config.route_handlers();
+        let detached = config.routes[0].clone();
+        assert!(handlers.build(&detached).is_ok());
+    }
 
     #[test]
     fn references_share_a_handler_but_separate_groups_do_not() {

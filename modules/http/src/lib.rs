@@ -271,6 +271,16 @@ fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, Strin
         .collect()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn balance_proxy_connections(config: &HttpConfig) -> bool {
+    config.supports("v1")
+        && config.all_routes().any(|route| {
+            route.proxy_pass.is_some()
+                || route.proxy_backends.is_some()
+                || route.proxy_upstream.is_some()
+        })
+}
+
 fn validate_proxy_files(
     upstreams: &std::collections::BTreeMap<String, UpstreamConfig>,
     routes: &[RouteConfig],
@@ -313,7 +323,7 @@ impl Module for HttpModule {
         &self,
         value: &mut toml::Value,
         directory: &std::path::Path,
-    ) -> Result<Vec<std::path::PathBuf>, String> {
+    ) -> Result<Vec<aeg_maia::config::ConfigSource>, String> {
         site_files::expand(value, directory)
     }
 
@@ -444,13 +454,7 @@ impl Module for HttpModule {
             ctx,
         )?);
         #[cfg(target_os = "linux")]
-        let balance_proxy_connections = config.supports("v1")
-            && !config.supports("v3")
-            && config.all_routes().any(|route| {
-                route.proxy_pass.is_some()
-                    || route.proxy_backends.is_some()
-                    || route.proxy_upstream.is_some()
-            });
+        let balance_proxy_connections = balance_proxy_connections(&config);
         config.websocket_routes_compiled = websocket::extended::enabled(&config);
         let admission = Admission::shared(
             memory,
@@ -510,7 +514,11 @@ impl Module for HttpModule {
         };
         match guard.as_ref() {
             Some(state) if state.balance_proxy_connections => state.admission.accept_budget(
-                state.connections.len(),
+                // The shared admission count includes QUIC connections.
+                // Count both locally, including pending handshakes, so the
+                // worker assigned the UDP address gets a fair TCP budget.
+                state.connections.len()
+                    + state.quic.as_ref().map_or(0, v3::Server::connection_count),
                 ctx.config.process.workers,
                 budget,
             ),
@@ -751,6 +759,30 @@ mod tests {
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
+
+    #[test]
+    fn enabling_quic_keeps_tcp_proxy_accept_balancing_for_site_routes() {
+        let mut config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into()]),
+            sites: vec![SiteConfig {
+                server_names: vec!["a.test".into()],
+                routes: vec![RouteConfig {
+                    proxy_pass: Some("127.0.0.1:9000".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(balance_proxy_connections(&config));
+        config.versions.as_mut().unwrap().push("v3".into());
+        assert!(balance_proxy_connections(&config));
+        config.versions = Some(vec!["v3".into()]);
+        assert!(!balance_proxy_connections(&config));
+        config.versions = None;
+        config.sites.clear();
+        assert!(!balance_proxy_connections(&config));
+    }
 
     #[test]
     fn shared_layout_is_stable_across_enablement_scaling_and_limit_changes() {

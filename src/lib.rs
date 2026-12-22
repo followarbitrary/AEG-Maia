@@ -18,10 +18,10 @@ pub mod process;
 pub mod timer;
 pub mod variables;
 
-use config::Config;
+use config::{Config, ConfigSource};
 use ipc::{ControlMessage, InitFrame, Packet, WorkerIdentity};
 use module::Registry;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub fn check(path: impl AsRef<Path>, registry: &Registry) -> Result<Config, String> {
     check_with_variables(path, registry).map(|(config, _)| config)
@@ -40,16 +40,28 @@ pub fn check_with_variables(
 fn check_with_sources(
     path: &Path,
     registry: &Registry,
-) -> Result<(Config, variables::Registry, Vec<PathBuf>), String> {
-    let mut sources = vec![path.to_path_buf()];
-    let mut config = Config::load(path)?;
-    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+) -> Result<(Config, variables::Registry, Vec<ConfigSource>), String> {
+    // Resolve the entry directory once per load. A release symlink may be
+    // switched between loads. Do not follow the final filename here: includes
+    // stay relative to its entry directory even if the file is a symlink.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = parent
+        .canonicalize()
+        .map_err(|error| format!("read configuration {}: {error}", path.display()))?;
+    let entry = path
+        .file_name()
+        .ok_or_else(|| format!("invalid configuration path {}", path.display()))?;
+    let (mut config, source) = Config::load_with_source(&directory.join(entry))?;
+    let mut sources = vec![source];
     for module in registry.modules() {
         if let Some(value) = config.modules.get_mut(module.name()) {
-            let paths = module
-                .expand_config(value, directory)
+            let inputs = module
+                .expand_config(value, &directory)
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
-            sources.extend(paths);
+            sources.extend(inputs);
         }
     }
     // Check the complete Init frame, including expanded module values, before

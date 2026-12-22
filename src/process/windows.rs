@@ -10,12 +10,15 @@ mod protocol;
 mod worker;
 
 use crate::{
+    config::ConfigSource,
     ipc::{InitFrame, MAX_FRAME_SIZE, Packet},
     logging::Logger,
     memory::SharedMemory,
     module::{PeerInfo, Registry},
     net::ListenerBinding,
-    platform::windows::{Channel, Job, Namespace, Winsock, duplicate, import, owned, wide},
+    platform::windows::{
+        Channel, FileId, Job, Namespace, Winsock, duplicate, file_id, import, owned, wide,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -45,20 +48,6 @@ use windows_sys::Win32::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const BOOTSTRAP: &str = "AEG_MAIA_WORKER_BOOTSTRAP";
-type FileId = (u32, u32, u32);
-
-fn file_id(file: &File) -> io::Result<FileId> {
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: a live file and a writable, correctly sized result.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok((
-        info.dwVolumeSerialNumber,
-        info.nFileIndexHigh,
-        info.nFileIndexLow,
-    ))
-}
 
 #[derive(Serialize, Deserialize)]
 struct LogFile {
@@ -131,11 +120,10 @@ fn worker_logger(
     ))
 }
 
-fn validate_logs(logger: &Logger, pid: &PidFile, config: &Path) -> Result<()> {
-    let config = file_id(&File::open(config)?)?;
+fn validate_logs(logger: &Logger, pid: &PidFile, configs: &[ConfigSource]) -> Result<()> {
     for file in logger.files() {
         let id = file_id(file)?;
-        if id == pid.id || id == config {
+        if id == pid.id || configs.iter().any(|source| id == source.id) {
             return Err("logging file must not refer to the PID file or configuration file".into());
         }
     }
@@ -200,7 +188,7 @@ struct PidFile {
     id: FileId,
 }
 impl PidFile {
-    fn acquire(path: &Path, configs: &[std::path::PathBuf]) -> Result<Self> {
+    fn prepare(path: &Path, configs: &[ConfigSource]) -> Result<Self> {
         let file = match pid_file(path, true) {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
                 return Err(format!("master already running or PID file in use: {e}").into());
@@ -208,10 +196,8 @@ impl PidFile {
             file => file?,
         };
         let id = file_id(&file)?;
-        for config in configs {
-            if id == file_id(&File::open(config)?)? {
-                return Err("PID file must not refer to the configuration file".into());
-            }
+        if configs.iter().any(|source| id == source.id) {
+            return Err("PID file must not refer to the configuration file".into());
         }
         if !try_lock(&file, true)? {
             return Err("master already running".into());

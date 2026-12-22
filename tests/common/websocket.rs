@@ -1,5 +1,7 @@
 //! Exercise the same RFC 6455 wire exchange over TCP and verified TLS.
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::net::SocketAddr;
 
 pub const UPGRADE: &str = "GET /ws HTTP/1.1\r\nHost: localhost\r\n\
     Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\
@@ -44,6 +46,40 @@ pub fn receive(client: &mut impl Read, opcode: u8) -> Vec<u8> {
     payload
 }
 
+fn upgrade_head(reader: &mut impl BufRead, start: &str) -> BTreeMap<String, String> {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut head).unwrap() > 0, "EOF in handshake");
+        assert!(head.len() <= 16384);
+    }
+    assert!(head.starts_with(start), "{head}");
+    let mut headers = BTreeMap::new();
+    for line in head.lines().skip(1).take_while(|s| !s.is_empty()) {
+        let (name, value) = line.split_once(':').unwrap();
+        assert!(
+            headers
+                .insert(name.to_ascii_lowercase(), value.trim().to_owned())
+                .is_none(),
+            "duplicate field in {head}"
+        );
+    }
+    assert!(headers["upgrade"].eq_ignore_ascii_case("websocket"));
+    assert!(headers["connection"].eq_ignore_ascii_case("upgrade"));
+    assert!(!headers.contains_key("transfer-encoding"));
+    headers
+}
+
+fn switching(client: &mut impl BufRead) -> BTreeMap<String, String> {
+    let headers = upgrade_head(client, "HTTP/1.1 101 ");
+    assert_eq!(
+        headers["sec-websocket-accept"],
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    assert!(!headers["x-request-id"].is_empty());
+    assert!(!headers.contains_key("content-length"));
+    headers
+}
+
 pub fn exercise_echo<T: Read + Write>(mut client: BufReader<T>) {
     // Put the first frames in the handshake write and keep the same buffered
     // reader across the upgrade. Both sides may read ahead across the boundary.
@@ -53,28 +89,7 @@ pub fn exercise_echo<T: Read + Write>(mut client: BufReader<T>) {
     client.get_mut().write_all(&request).unwrap();
     client.get_mut().flush().unwrap();
 
-    let mut head = String::new();
-    while !head.ends_with("\r\n\r\n") {
-        assert!(client.read_line(&mut head).unwrap() > 0, "EOF in handshake");
-        assert!(head.len() <= 16384);
-    }
-    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
-    for field in ["Upgrade: websocket", "Connection: Upgrade"] {
-        assert!(
-            head.lines().any(|s| s.eq_ignore_ascii_case(field)),
-            "{head}"
-        );
-    }
-    let (_, value) = head
-        .lines()
-        .filter_map(|s| s.split_once(':'))
-        .find(|(name, _)| name.eq_ignore_ascii_case("Sec-WebSocket-Accept"))
-        .expect("missing accept");
-    assert_eq!(value.trim(), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-    let lower = head.to_ascii_lowercase();
-    assert!(lower.contains("\r\nx-request-id: "));
-    assert!(!lower.contains("\r\ncontent-length:"));
-    assert!(!lower.contains("\r\ntransfer-encoding:"));
+    switching(&mut client);
     assert_eq!(receive(&mut client, 10), b"ping");
 
     send(client.get_mut(), 0x80, b"lo");
@@ -88,5 +103,89 @@ pub fn exercise_echo<T: Read + Write>(mut client: BufReader<T>) {
     let close = 1000_u16.to_be_bytes();
     send(client.get_mut(), 0x88, &close);
     assert_eq!(receive(&mut client, 8), close);
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+pub const SWITCHING: &str = "HTTP/1.1 101 Switching Protocols\r\n\
+    Upgrade: websocket\r\nConnection: Upgrade\r\n\
+    Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n";
+
+// Verify the entire client frame on the origin, including the original mask.
+fn expect_masked(origin: &mut impl Read, first: u8, payload: &[u8]) {
+    let mut expected = Vec::new();
+    send(&mut expected, first, payload);
+    let mut actual = vec![0; expected.len()];
+    origin.read_exact(&mut actual).unwrap();
+    assert_eq!(actual, expected);
+}
+
+pub fn start_proxy(client: &mut impl Write) {
+    let mut wire = UPGRADE
+        .replace("/ws ", "/ws?room=a%20b ")
+        .replace("keep-alive, Upgrade", "keep-alive, Upgrade, X-Hop")
+        .replace(
+            "\r\n\r\n",
+            "\r\nSec-WebSocket-Protocol: chat, chat.v2\r\n\
+             Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\
+             X-Hop: private\r\nX-Public: keep\r\nX-Forwarded-For: 192.0.2.8\r\n\
+             X-Forwarded-Proto: forged\r\nX-Forwarded-Host: forged\r\n\r\n",
+        )
+        .into_bytes();
+    send(&mut wire, 0x82, b"\x00\xff");
+    client.write_all(&wire).unwrap();
+    client.flush().unwrap();
+}
+
+pub fn exercise_proxy(
+    client: &mut BufReader<impl Read + Write>,
+    origin: &mut BufReader<impl Read + Write>,
+    address: SocketAddr,
+    scheme: &str,
+) {
+    let headers = upgrade_head(origin, "GET /ws?room=a%20b HTTP/1.1\r\n");
+    assert_eq!(headers["host"], address.to_string());
+    assert_eq!(headers["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(headers["x-forwarded-proto"], scheme);
+    if let Some(host) = headers.get("x-forwarded-host") {
+        assert_eq!(host, "localhost");
+    }
+    assert_eq!(headers["x-public"], "keep");
+    assert!(!headers.contains_key("x-hop"));
+    assert_eq!(headers["sec-websocket-version"], "13");
+    assert_eq!(headers["sec-websocket-key"], "dGhlIHNhbXBsZSBub25jZQ==");
+    assert_eq!(headers["sec-websocket-protocol"], "chat, chat.v2");
+    assert!(!headers.contains_key("sec-websocket-extensions"));
+
+    // Both opening heads share a write with the first frame. The client
+    // sends binary and the origin pushes different data before reading it.
+    let mut reply = SWITCHING
+        .replace(
+            "\r\n\r\n",
+            "\r\nSec-WebSocket-Protocol: chat.v2\r\nSet-Cookie: room=1\r\n\r\n",
+        )
+        .into_bytes();
+    reply.extend_from_slice(b"\x81\x05ready");
+    origin.get_mut().write_all(&reply).unwrap();
+    origin.get_mut().flush().unwrap();
+    let headers = switching(client);
+    assert_eq!(headers["sec-websocket-protocol"], "chat.v2");
+    assert_eq!(headers["set-cookie"], "room=1");
+    assert!(!headers.contains_key("sec-websocket-extensions"));
+    assert_eq!(receive(client, 1), b"ready");
+    expect_masked(origin, 0x82, b"\x00\xff");
+
+    // A fresh origin write must wake an otherwise idle tunnel. Only the
+    // client may produce the matching masked Pong.
+    origin.get_mut().write_all(b"\x89\x03ask").unwrap();
+    origin.get_mut().flush().unwrap();
+    assert_eq!(receive(client, 9), b"ask");
+    send(client.get_mut(), 0x8a, b"ask");
+    expect_masked(origin, 0x8a, b"ask");
+
+    send(client.get_mut(), 0x88, b"\x03\xe8bye");
+    expect_masked(origin, 0x88, b"\x03\xe8bye");
+    origin.get_mut().write_all(b"\x88\x04\x03\xe8ok").unwrap();
+    origin.get_mut().flush().unwrap();
+    assert_eq!(receive(client, 8), b"\x03\xe8ok");
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
 }

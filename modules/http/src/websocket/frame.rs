@@ -13,7 +13,7 @@ pub(crate) const PING: u8 = 9;
 pub(crate) const PONG: u8 = 10;
 
 const PROTOCOL_ERROR: u16 = 1002;
-const INVALID_UTF8: u16 = 1007;
+pub(super) const INVALID_UTF8: u16 = 1007;
 const TOO_LARGE: u16 = 1009;
 const INTERNAL_ERROR: u16 = 1011;
 
@@ -27,36 +27,48 @@ pub(crate) enum Event {
     Fragment,
 }
 
+/// Common header and fragmentation state for native and proxied sessions.
+/// Payload bytes remain borrowed and are never modified.
 #[derive(Default)]
-pub(crate) struct Decoder {
-    // Retain the header through payload completion, including the mask.
+pub(super) struct FrameReader {
     header: [u8; 14],
     filled: usize,
     remaining: usize,
     offset: usize,
     // The message type survives empty fragments and interleaved controls.
     kind: Option<u8>,
-    message: Vec<u8>,
-    valid_prefix: usize,
-    control: Vec<u8>,
+    pub(super) message_bytes: usize,
 }
 
-impl Decoder {
-    pub(crate) fn buffered_bytes(&self) -> usize {
-        self.message.capacity() + self.control.capacity()
+/// A slice of one frame. A split header yields its first chunk once complete,
+/// even if the first payload byte has yet to arrive.
+pub(super) struct Chunk<'a> {
+    /// Continuations inherit the message opcode.
+    pub(super) op: u8,
+    pub(super) fin: bool,
+    pub(super) first: bool,
+    pub(super) last: bool,
+    pub(super) offset: usize,
+    pub(super) payload: &'a [u8],
+    mask: [u8; 4],
+}
+
+impl Chunk<'_> {
+    pub(super) fn decoded(&self) -> impl ExactSizeIterator<Item = u8> + '_ {
+        self.payload
+            .iter()
+            .enumerate()
+            .map(|(i, b)| b ^ self.mask[(self.offset + i) & 3])
+    }
+}
+
+impl FrameReader {
+    pub(super) fn at_boundary(&self) -> bool {
+        self.filled == 0
     }
 
-    pub(crate) fn message_bytes(&self) -> usize {
-        self.message.len()
-    }
-
-    pub(crate) fn trim_spare(&mut self) {
-        self.message.shrink_to_fit();
-        self.control.shrink_to_fit();
-    }
-
-    pub(crate) fn in_progress(&self) -> bool {
-        self.filled != 0 || self.kind.is_some()
+    pub(super) fn in_progress(&self) -> bool {
+        !self.at_boundary() || self.kind.is_some()
     }
 
     fn fill(&mut self, input: &mut &[u8], end: usize) -> bool {
@@ -69,14 +81,14 @@ impl Decoder {
         self.filled >= end
     }
 
-    fn begin(&mut self, input: &mut &[u8], limit: usize) -> Result<bool, u16> {
+    fn begin(&mut self, input: &mut &[u8], masked: bool, limit: usize) -> Result<bool, u16> {
         if !self.fill(input, 2) {
             return Ok(false);
         }
         let first = self.header[0];
         let op = first & 0x0f;
         let tag = self.header[1] & 0x7f;
-        if first & 0x70 != 0 || self.header[1] & MASK == 0 {
+        if first & 0x70 != 0 || (self.header[1] & MASK != 0) != masked {
             return Err(PROTOCOL_ERROR);
         }
         let valid = match op {
@@ -106,10 +118,10 @@ impl Decoder {
         {
             return Err(PROTOCOL_ERROR);
         }
-        if op < CLOSE && length > limit.saturating_sub(self.message.len()) as u64 {
+        if op < CLOSE && length > limit.saturating_sub(self.message_bytes) as u64 {
             return Err(TOO_LARGE);
         }
-        if !self.fill(input, prefix + 4) {
+        if !self.fill(input, prefix + if masked { 4 } else { 0 }) {
             return Ok(false);
         }
         if matches!(op, TEXT | BINARY) {
@@ -120,6 +132,101 @@ impl Decoder {
         Ok(true)
     }
 
+    pub(super) fn read<'a>(
+        &mut self,
+        input: &mut &'a [u8],
+        masked: bool,
+        limit: usize,
+    ) -> Result<Option<Chunk<'a>>, u16> {
+        let first = self.remaining == 0;
+        if first && !self.begin(input, masked, limit)? {
+            return Ok(None);
+        }
+        let mut mask = [0; 4];
+        if masked {
+            mask.copy_from_slice(&self.header[self.filled - 4..self.filled]);
+        }
+        let op = self.header[0] & 0x0f;
+        let n = input.len().min(self.remaining);
+        let (payload, rest) = input.split_at(n);
+        let chunk = Chunk {
+            op: if op == CONTINUATION {
+                self.kind.expect("validated continuation")
+            } else {
+                op
+            },
+            fin: self.header[0] & FIN != 0,
+            first,
+            last: n == self.remaining,
+            offset: self.offset,
+            payload,
+            mask,
+        };
+        *input = rest;
+        self.offset += n;
+        self.remaining -= n;
+        if op < CLOSE {
+            // The full length was checked against the cumulative limit in begin().
+            self.message_bytes += n;
+            if chunk.fin && chunk.last {
+                self.kind = None;
+                self.message_bytes = 0;
+            }
+        }
+        if chunk.last {
+            self.filled = 0;
+        }
+        Ok(Some(chunk))
+    }
+}
+
+pub(super) fn validate_close(payload: &[u8]) -> Result<(), u16> {
+    match payload {
+        [] => Ok(()),
+        [a, b, reason @ ..] if valid_close_code(u16::from_be_bytes([*a, *b])) => {
+            std::str::from_utf8(reason)
+                .map(|_| ())
+                .map_err(|_| INVALID_UTF8)
+        }
+        _ => Err(PROTOCOL_ERROR),
+    }
+}
+
+/// A UTF-8 scalar may span reads or frames. Accept incomplete suffixes only.
+pub(super) fn utf8_prefix(bytes: &[u8]) -> Result<usize, u16> {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => Ok(bytes.len()),
+        Err(e) if e.error_len().is_none() => Ok(e.valid_up_to()),
+        Err(_) => Err(INVALID_UTF8),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Decoder {
+    reader: FrameReader,
+    message: Vec<u8>,
+    valid_prefix: usize,
+    control: Vec<u8>,
+}
+
+impl Decoder {
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.message.capacity() + self.control.capacity()
+    }
+
+    pub(crate) fn message_bytes(&self) -> usize {
+        self.reader.message_bytes
+    }
+
+    pub(crate) fn trim_spare(&mut self) {
+        self.message.shrink_to_fit();
+        self.control.shrink_to_fit();
+    }
+
+    pub(crate) fn in_progress(&self) -> bool {
+        self.reader.in_progress()
+    }
+
     /// Consume up to one frame, advancing the slice even on partial input.
     /// An error is terminal and gives the close code to send the peer.
     pub(crate) fn read(
@@ -127,21 +234,20 @@ impl Decoder {
         input: &mut &[u8],
         max_message_bytes: usize,
     ) -> Result<Option<Event>, u16> {
-        if self.remaining == 0 && !self.begin(input, max_message_bytes)? {
+        let Some(chunk) = self.reader.read(input, true, max_message_bytes)? else {
             return Ok(None);
-        }
-        let op = self.header[0] & 0x0f;
-        let fin = self.header[0] & FIN != 0;
-        let mask = &self.header[self.filled - 4..self.filled];
-        let (buf, limit) = if op >= CLOSE {
+        };
+        let (buf, limit) = if chunk.op >= CLOSE {
             (&mut self.control, 125)
         } else {
             (&mut self.message, max_message_bytes)
         };
-        let n = input.len().min(self.remaining);
         // Grow geometrically with received bytes only, even for a large
         // announced frame. Each frame restarts its own masking key at zero.
-        let len = buf.len().checked_add(n).ok_or(TOO_LARGE)?;
+        let len = buf
+            .len()
+            .checked_add(chunk.payload.len())
+            .ok_or(TOO_LARGE)?;
         if len > limit {
             return Err(TOO_LARGE);
         }
@@ -150,47 +256,25 @@ impl Decoder {
             buf.try_reserve_exact(target - buf.len())
                 .map_err(|_| INTERNAL_ERROR)?;
         }
-        buf.extend(
-            input[..n]
-                .iter()
-                .enumerate()
-                .map(|(i, b)| b ^ mask[(self.offset + i) & 3]),
-        );
-        self.offset += n;
-        self.remaining -= n;
-        *input = &input[n..];
-
-        // A UTF-8 scalar may span reads and frames. Reject an invalid prefix
-        // immediately, revisiting at most three bytes on the next read.
-        if op < CLOSE && self.kind == Some(TEXT) && (!fin || self.remaining != 0) {
-            match std::str::from_utf8(&buf[self.valid_prefix..]) {
-                Ok(_) => self.valid_prefix = len,
-                Err(e) if e.error_len().is_none() => self.valid_prefix += e.valid_up_to(),
-                Err(_) => return Err(INVALID_UTF8),
-            }
+        buf.extend(chunk.decoded());
+        if chunk.op == TEXT && (!chunk.fin || !chunk.last) {
+            self.valid_prefix += utf8_prefix(&buf[self.valid_prefix..])?;
         }
-        if self.remaining != 0 {
+        if !chunk.last {
             return Ok(None);
         }
-        self.filled = 0;
-        let event = match op {
+        let event = match chunk.op {
             PING => Event::Ping(mem::take(buf)),
             PONG => Event::Pong(mem::take(buf)),
             CLOSE => {
-                if !buf.is_empty() {
-                    // Length one was rejected in begin().
-                    if !valid_close_code(u16::from_be_bytes([buf[0], buf[1]])) {
-                        return Err(PROTOCOL_ERROR);
-                    }
-                    std::str::from_utf8(&buf[2..]).map_err(|_| INVALID_UTF8)?;
-                }
+                validate_close(buf)?;
                 Event::Close(mem::take(buf))
             }
-            _ if !fin => Event::Fragment,
+            _ if !chunk.fin => Event::Fragment,
             _ => {
                 self.valid_prefix = 0;
                 let data = mem::take(buf);
-                Event::Message(if self.kind.take() == Some(TEXT) {
+                Event::Message(if chunk.op == TEXT {
                     Message::Text(String::from_utf8(data).map_err(|_| INVALID_UTF8)?)
                 } else {
                     Message::Binary(data)

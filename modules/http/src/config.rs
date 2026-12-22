@@ -249,7 +249,8 @@ pub struct RouteConfig {
     pub match_type: MatchType,
     pub path: String,
     pub method: String,
-    /// Serve the built-in HTTP/1.1 WebSocket echo endpoint.
+    /// Enable HTTP/1.1 WebSocket upgrades. Proxy routes relay to their
+    /// configured upstream. Standalone routes echo messages locally.
     pub websocket: bool,
     /// Omit to disable caching for this route.
     #[serde(deserialize_with = "deserialize_cache")]
@@ -323,6 +324,12 @@ fn deserialize_ip_limits<'de, D: Deserializer<'de>>(
         }
     }
     Ok(limits)
+}
+
+fn websocket_address(address: &str) -> bool {
+    address.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
+    })
 }
 
 impl HttpConfig {
@@ -540,9 +547,19 @@ impl HttpConfig {
                 }
             }
             if let Some(name) = &route.proxy_upstream {
-                if !self.upstreams.contains_key(name) {
-                    return Err(format!(
+                let group = self.upstreams.get(name).ok_or_else(|| {
+                    format!(
                         "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
+                    )
+                })?;
+                if !route.websocket
+                    && group
+                        .backends
+                        .iter()
+                        .any(|node| websocket_address(&node.address))
+                {
+                    return Err(format!(
+                        "HTTP routes[{index}]: ws and wss upstreams require websocket = true"
                     ));
                 }
             }
@@ -585,17 +602,28 @@ impl RouteConfig {
             cache.validate()?;
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if !self.websocket
+            && (self.proxy_pass.as_deref().is_some_and(websocket_address)
+                || self
+                    .proxy_backends
+                    .iter()
+                    .flatten()
+                    .any(|node| websocket_address(&node.address)))
+        {
+            return Err("ws and wss upstreams require websocket = true".into());
+        }
         if self.websocket
             && (self.method != "GET"
                 || self.cache.is_some()
                 || self.static_root.is_some()
-                || inline_proxy
-                || self.proxy_upstream.is_some()
                 || self.status != 200
                 || !self.body.is_empty()
                 || !self.headers.is_empty())
         {
-            return Err("websocket requires a GET route without a cache, files, proxy or configured response".into());
+            return Err(
+                "websocket requires a GET route without a cache, files or configured response"
+                    .into(),
+            );
         }
         if self.proxy_max_in_flight.is_some() && !inline_proxy {
             return Err("proxy_max_in_flight requires proxy_pass or proxy_backends".into());
@@ -721,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn websocket_requires_a_dedicated_http1_get_route() {
+    fn websocket_requires_an_http1_get_route() {
         let route = "[[routes]]\npath = '/ws'\nwebsocket = true\n";
         assert!(parse(route).unwrap().routes[0].websocket);
         assert!(parse(&format!("version = 'v2'\n{route}")).is_err());
@@ -729,14 +757,31 @@ mod tests {
             "method = 'POST'",
             "cache = {}",
             "static_root = '.'",
-            "proxy_pass = 'localhost:9090'",
-            "proxy_upstream = 'backend'",
+            "proxy_pass = 'ws://localhost:9090/path'",
+            "proxy_pass = 'ws://localhost:9090'\nproxy_tls = {}",
+            "proxy_pass = 'wss://localhost:9090'\ncache = {}",
             "status = 204",
             "headers = { Foo = 'bar' }",
             "body = 'hello'",
         ] {
             assert!(parse(&format!("{route}{option}")).is_err(), "{option}");
         }
+    }
+
+    #[test]
+    fn websocket_proxy_supports_inline_and_named_groups() {
+        for option in [
+            "proxy_pass = 'localhost:9090'",
+            "proxy_pass = 'http://origin.test'",
+            "proxy_pass = 'ws://origin.test'",
+            "proxy_pass = 'wss://origin.test'",
+            "proxy_backends = [{address='wss://example.test'}, {address='https://other.test'}]",
+            "proxy_upstream = 'backend'\n[upstreams.backend]\nbackends = [{address='ws://example.test'}]",
+        ] {
+            let cfg = parse(&format!("[[routes]]\nwebsocket = true\n{option}")).unwrap();
+            assert!(cfg.routes[0].websocket);
+        }
+        assert!(parse("[[routes]]\nproxy_pass = 'ws://example.test'").is_err());
     }
 
     #[test]

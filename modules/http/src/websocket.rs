@@ -2,6 +2,8 @@
 //!
 //! Implement [`Handler::websocket`] to accept a handshake. The worker owns
 //! framing, masking, control frames, deadlines and all socket I/O.
+//! For a reverse proxy, use [`crate::ReverseProxyHandler::with_websocket`]
+//! to relay the opening handshake and frames to the selected upstream.
 //!
 //! ```
 //! use maia_module_http::{Handler, HttpContext, Response};
@@ -27,6 +29,7 @@
 
 pub(crate) mod frame;
 pub(crate) mod handshake;
+pub(crate) mod inspect;
 
 use crate::{Handler, HttpContext, Response};
 use std::task::Waker;
@@ -77,26 +80,32 @@ pub trait Session: Send {
 
 /// An accepted session with an optional client-offered subprotocol.
 pub struct Upgrade {
-    pub(crate) session: Box<dyn Session>,
+    pub(crate) target: Target,
     pub(crate) protocol: Option<String>,
+}
+
+pub(crate) enum Target {
+    Local(Box<dyn Session>),
+    Proxy(Box<crate::reverse_proxy::Relay>),
 }
 
 impl Upgrade {
     pub fn new(session: impl Session + 'static) -> Self {
         Self {
-            session: Box::new(session),
+            target: Target::Local(Box::new(session)),
             protocol: None,
         }
     }
 
-    /// The selected token must exactly match an offer in Sec-WebSocket-Protocol.
+    /// For a local session, the selected token must match an offer in
+    /// Sec-WebSocket-Protocol. A proxied handshake uses the upstream's choice.
     pub fn with_protocol(mut self, protocol: impl Into<String>) -> Self {
         self.protocol = Some(protocol.into());
         self
     }
 }
 
-/// The built-in handler for `websocket = true`. Ordinary HTTP requests fail.
+/// The built-in handler for `websocket = true` without a proxy target.
 pub struct Echo;
 
 impl Handler for Echo {

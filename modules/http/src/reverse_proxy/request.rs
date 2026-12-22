@@ -30,16 +30,22 @@ pub(super) fn hop_by_hop(name: &str) -> bool {
     .any(|field| name.eq_ignore_ascii_case(field))
 }
 
-fn replaced(name: &str) -> bool {
+fn replaced(name: &str, websocket: bool) -> bool {
     // Some upstream servers map hyphens and underscores to the same variable.
     let alias;
     let name = if name.contains('_') {
         alias = name.replace('_', "-");
+        if websocket && crate::websocket::handshake::websocket_field(&alias) {
+            return true;
+        }
         &alias
     } else {
         name
     };
     hop_by_hop(name)
+        || (websocket
+            && (name.eq_ignore_ascii_case("sec-websocket-extensions")
+                || name.eq_ignore_ascii_case("sec-websocket-accept")))
         || name
             .get(..12)
             .is_some_and(|s| s.eq_ignore_ascii_case("x-forwarded-"))
@@ -67,16 +73,21 @@ fn connection_options(
     value: &str,
     headers: &[Header],
     omit: &mut [bool; MAX_HEADERS],
+    websocket: bool,
 ) -> Result<(), u16> {
     for option in value.split(',').map(|v| v.trim_matches([' ', '\t'])) {
         if !is_token(option)
             || option.eq_ignore_ascii_case("host")
             || option.eq_ignore_ascii_case("content-length")
             || option.eq_ignore_ascii_case("transfer-encoding")
+            || (websocket
+                && (option.eq_ignore_ascii_case("close")
+                    || option.eq_ignore_ascii_case("origin")
+                    || crate::websocket::handshake::websocket_field(option)))
         {
             return Err(400);
         }
-        if option.eq_ignore_ascii_case("upgrade") {
+        if !websocket && option.eq_ignore_ascii_case("upgrade") {
             return Err(501);
         }
         // Keep one bit of state per input header, even for long option lists.
@@ -101,11 +112,29 @@ pub(super) struct PreparedHead<'a> {
     host: Option<(&'a str, AuthorityRef<'a>)>,
     length: Option<usize>,
     chunked: bool,
+    websocket: bool,
     omit: [bool; MAX_HEADERS],
 }
 
 // Reject invalid forwarding directives before consuming a shared turn.
 pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead<'_>, u16> {
+    prepare_head(request, streaming, false)
+}
+
+/// The HTTP/1 driver validated the handshake. Keep its original challenge
+/// and offers, rebuilding hop-by-hop fields for a fresh upstream connection.
+pub(super) fn prepare_websocket(request: &Request) -> Result<PreparedHead<'_>, u16> {
+    if request.version != Version::Http11 || request.method != "GET" || !request.body.is_empty() {
+        return Err(400);
+    }
+    prepare_head(request, false, true)
+}
+
+fn prepare_head(
+    request: &Request,
+    streaming: bool,
+    websocket: bool,
+) -> Result<PreparedHead<'_>, u16> {
     if request.headers.len() > MAX_HEADERS {
         return Err(431);
     }
@@ -137,8 +166,8 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
             return Err(400);
         }
         if name.eq_ignore_ascii_case("connection") {
-            connection_options(value, &request.headers, &mut omit)?;
-        } else if name.eq_ignore_ascii_case("upgrade") {
+            connection_options(value, &request.headers, &mut omit, websocket)?;
+        } else if !websocket && name.eq_ignore_ascii_case("upgrade") {
             return Err(501);
         } else if name.eq_ignore_ascii_case("host") {
             if host.is_some() {
@@ -167,6 +196,9 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
     if (request.version != Version::Http10 && host.is_none()) || (chunked && length.is_some()) {
         return Err(400);
     }
+    if websocket && (chunked || length.is_some_and(|n| n != 0)) {
+        return Err(400);
+    }
 
     // HTTP/2 END_STREAM and HTTP/3 FIN delimit uploads even without a
     // declared length. An HTTP/1.1 origin needs explicit framing instead.
@@ -184,6 +216,7 @@ pub(super) fn prepare(request: &Request, streaming: bool) -> Result<PreparedHead
         host,
         length,
         chunked,
+        websocket,
         omit,
     })
 }
@@ -200,6 +233,7 @@ impl PreparedHead<'_> {
             host,
             length,
             chunked,
+            websocket,
             omit,
         } = self;
         // Reserve space for generated headers, the request line and separators.
@@ -214,11 +248,15 @@ impl PreparedHead<'_> {
         output.extend_from_slice(b" HTTP/1.1\r\nHost: ");
         let host_offset = output.len();
         output.extend_from_slice(authority.as_bytes());
-        output.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
-        if let Some(length) = length {
-            write!(output, "Content-Length: {length}\r\n").expect("write to Vec");
-        } else if chunked {
-            output.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        if websocket {
+            output.extend_from_slice(b"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
+        } else {
+            output.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
+            if let Some(length) = length {
+                write!(output, "Content-Length: {length}\r\n").expect("write to Vec");
+            } else if chunked {
+                output.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+            }
         }
         if let Some(ip) = request.client_ip {
             write!(output, "X-Forwarded-For: {ip}\r\n").expect("write to Vec");
@@ -234,7 +272,7 @@ impl PreparedHead<'_> {
             write!(output, "X-Forwarded-Host: {host}\r\n").expect("write to Vec");
         }
         for (Header { name, value }, skip) in request.headers.iter().zip(omit) {
-            if !skip && !replaced(name) {
+            if !skip && !replaced(name, websocket) {
                 output.extend_from_slice(name.as_bytes());
                 output.extend_from_slice(b": ");
                 output.extend_from_slice(value.as_bytes());
@@ -255,8 +293,9 @@ impl PreparedHead<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{hop_by_hop, prepare};
+    use super::{hop_by_hop, prepare, prepare_websocket};
     use crate::v1::parser::{ParseLimits, parse_request};
+    use crate::websocket::handshake::tests::{handshake, header};
     use crate::{Header, Request, Version};
     use aeg_maia::net::TlsHandshakeInfo;
     use std::sync::Arc;
@@ -329,6 +368,74 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a=1", "b=2"]
         );
+    }
+
+    #[test]
+    fn websocket_preserves_client_challenge_and_rebuilds_forwarding_once() {
+        let mut request = handshake().request;
+        request.uri = "/room?x=%23".into();
+        request.client_ip = Some("192.0.2.1".parse().unwrap());
+        request.headers.extend([
+            header("Content-Length", "0"),
+            header("Origin", "https://example.test"),
+            header("Sec-WebSocket-Protocol", "chat, other"),
+            header("Sec-WebSocket-Protocol", "v2"),
+            header("Sec-WebSocket-Extensions", "permessage-deflate"),
+            header("Sec_WebSocket_Key", "bad"),
+            header("Sec-WebSocket-Accept", "bad"),
+            header("Cookie", "session=value"),
+            header("Authorization", "Bearer token"),
+            header("Connection", "x-private"),
+            header("X-Private", "bad"),
+            header("X-Forwarded-For", "bad"),
+            header("X-Request-Id", "bad"),
+        ]);
+        let hosts = crate::router::forwarded_hosts(&crate::HttpConfig {
+            allowed_hosts: vec!["example.test".into()],
+            ..Default::default()
+        });
+        let encoded = prepare_websocket(&request)
+            .unwrap()
+            .encode("ws.local:80", Some(&hosts))
+            .unwrap();
+        assert_eq!(encoded.remaining, Some(0));
+        assert!(encoded.bytes[encoded.host_offset..].starts_with(b"ws.local:80\r\n"));
+        assert_eq!(
+            String::from_utf8(encoded.bytes).unwrap(),
+            concat!(
+                "GET /room?x=%23 HTTP/1.1\r\nHost: ws.local:80\r\n",
+                "Connection: Upgrade\r\nUpgrade: websocket\r\n",
+                "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.test\r\n",
+                "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n",
+                "Origin: https://example.test\r\nSec-WebSocket-Protocol: chat, other\r\n",
+                "Sec-WebSocket-Protocol: v2\r\nCookie: session=value\r\nAuthorization: Bearer token\r\n\r\n",
+            )
+        );
+        assert!(matches!(prepare(&request, false), Err(501)));
+    }
+
+    #[test]
+    fn websocket_cannot_suppress_handshake_fields_or_forward_a_body() {
+        for name in [
+            "Host",
+            "Origin",
+            "Sec-WebSocket-Key",
+            "sec-WebSocket-protocol",
+            "Sec-WebSocket-Version",
+            "close",
+        ] {
+            let mut request = handshake().request;
+            request.headers.push(header("Connection", name));
+            assert!(matches!(prepare_websocket(&request), Err(400)), "{name}");
+        }
+        for field in [
+            header("Content-Length", "1"),
+            header("Transfer-Encoding", "chunked"),
+        ] {
+            let mut request = handshake().request;
+            request.headers.push(field);
+            assert!(matches!(prepare_websocket(&request), Err(400)));
+        }
     }
 
     #[test]

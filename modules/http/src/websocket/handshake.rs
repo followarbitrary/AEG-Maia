@@ -1,8 +1,10 @@
 //! RFC 6455 opening handshake, after HTTP/1 head and authority validation.
 
 use crate::response::add_header_size;
-use crate::types::{current_http_date, is_token, valid_header_value};
-use crate::{HttpContext, Version};
+use crate::types::{
+    MAX_HEADERS, current_http_date, forbidden_response_header, is_token, valid_header_value,
+};
+use crate::{Header, HttpContext, Version};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
 use std::collections::BTreeSet;
 
@@ -143,6 +145,21 @@ fn accept(key: &str) -> [u8; 28] {
     encoded
 }
 
+pub(crate) fn websocket_field(name: &str) -> bool {
+    const PREFIX: &str = "sec-websocket-";
+    name.get(..PREFIX.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(PREFIX))
+}
+
+pub(crate) fn valid_accept(ctx: &HttpContext, value: &str) -> bool {
+    ctx.header("sec-websocket-key")
+        .is_some_and(|key| accept(key) == value.as_bytes())
+}
+
+pub(crate) fn valid_protocol(ctx: &HttpContext, protocol: &str) -> bool {
+    is_token(protocol) && list(ctx, "sec-websocket-protocol").any(|offer| offer == protocol)
+}
+
 /// Build the entire switching response before sending any bytes. The ordinary
 /// HTTP response encoder only permits final statuses and adds body framing.
 pub(crate) fn response(
@@ -150,29 +167,79 @@ pub(crate) fn response(
     key: &str,
     protocol: Option<&str>,
 ) -> Result<Vec<u8>, u16> {
-    if protocol.is_some_and(|p| {
-        !is_token(p) || !list(ctx, "sec-websocket-protocol").any(|offer| offer == p)
-    }) || !valid_header_value(&ctx.request_id)
-    {
-        return Err(500);
+    encode(ctx, key, protocol, &[]).map_err(|_| 500)
+}
+
+/// Rebuild transport fields after verifying the upstream challenge response.
+/// Preserve end-to-end fields, including separate Set-Cookie headers.
+pub(crate) fn proxy_response(ctx: &HttpContext, headers: &[Header]) -> Result<Vec<u8>, u16> {
+    let key = ctx
+        .header("sec-websocket-key")
+        .filter(|k| valid_key(k))
+        .ok_or(502u16)?;
+    encode(ctx, key, None, headers).map_err(|_| 502)
+}
+
+fn encode(
+    ctx: &HttpContext,
+    key: &str,
+    protocol: Option<&str>,
+    headers: &[Header],
+) -> Result<Vec<u8>, &'static str> {
+    if !valid_header_value(&ctx.request_id) || headers.len() > MAX_HEADERS {
+        return Err("invalid response head");
+    }
+    let mut selected = protocol;
+    let mut has_date = false;
+    for Header { name, value } in headers {
+        if !is_token(name)
+            || !valid_header_value(value)
+            || forbidden_response_header(name)
+            || name.eq_ignore_ascii_case("x-request-id")
+        {
+            return Err("invalid forwarded field");
+        }
+        if websocket_field(name) {
+            if !name.eq_ignore_ascii_case("sec-websocket-protocol")
+                || selected.replace(value).is_some()
+            {
+                return Err("invalid WebSocket response field");
+            }
+        } else if name.eq_ignore_ascii_case("date") {
+            if has_date {
+                return Err("duplicate date");
+            }
+            has_date = true;
+        }
+    }
+    if selected.is_some_and(|p| !valid_protocol(ctx, p)) {
+        return Err("invalid subprotocol");
     }
     const PREFIX: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ";
     let accept = accept(key);
-    let date = current_http_date();
+    let date = (!has_date).then(current_http_date);
     let fields = [
         Some(("X-Request-Id", ctx.request_id.as_str())),
-        Some(("Date", date.as_ref())),
+        date.as_deref().map(|value| ("Date", value)),
         protocol.map(|p| ("Sec-WebSocket-Protocol", p)),
     ];
+    let fields = fields
+        .into_iter()
+        .flatten()
+        .chain(headers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
     let mut size = PREFIX.len() + accept.len() + b"\r\n\r\n".len();
-    for (name, value) in fields.iter().flatten() {
-        size = add_header_size(size, name, value).map_err(|_| 500u16)?;
+    // Upgrade, Connection and Sec-WebSocket-Accept are already in PREFIX.
+    for (index, (name, value)) in fields.clone().enumerate() {
+        if index >= MAX_HEADERS - 3 {
+            return Err("too many response headers");
+        }
+        size = add_header_size(size, name, value)?;
     }
     let mut output = crate::wire::take(&crate::wire::RESPONSE, size);
     output.extend_from_slice(PREFIX);
     output.extend_from_slice(&accept);
     output.extend_from_slice(b"\r\n");
-    for (name, value) in fields.into_iter().flatten() {
+    for (name, value) in fields {
         output.extend_from_slice(name.as_bytes());
         output.extend_from_slice(b": ");
         output.extend_from_slice(value.as_bytes());
@@ -184,20 +251,20 @@ pub(crate) fn response(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Header, Request};
 
     const KEY: &str = "dGhlIHNhbXBsZSBub25jZQ==";
 
-    fn header(name: &str, value: &str) -> Header {
+    pub(crate) fn header(name: &str, value: &str) -> Header {
         Header {
             name: name.into(),
             value: value.into(),
         }
     }
 
-    fn handshake() -> HttpContext {
+    pub(crate) fn handshake() -> HttpContext {
         HttpContext::new(
             Request {
                 peer_addr: None,
@@ -243,6 +310,39 @@ mod tests {
             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nX-Request-Id: request-42"
         );
         httpdate::parse_http_date(tail.strip_suffix("\r\n\r\n").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn proxy_response_guards_generated_fields_and_header_limits() {
+        let mut ctx = handshake();
+        ctx.request
+            .headers
+            .push(header("Sec-WebSocket-Protocol", "chat, v2"));
+        let protocol = header("Sec-WebSocket-Protocol", "chat");
+        let date = header("Date", "Sat, 08 Mar 2025 12:34:56 GMT");
+        for fields in [
+            vec![header("Connection", "close")],
+            vec![header("Upgrade", "other")],
+            vec![header("X-Request-Id", "upstream")],
+            vec![header("Set-Cookie", "x\r\nY: z")],
+            vec![header("Sec-WebSocket-Extensions", "foo")],
+            vec![header("Sec-WebSocket-Accept", "wrong")],
+            vec![header("Sec-WebSocket-Protocol", "other")],
+            vec![protocol.clone(), protocol.clone()],
+            vec![date.clone(), date.clone()],
+            vec![header("Foo", "bar"); MAX_HEADERS - 4],
+            vec![header(
+                "Foo",
+                &"x".repeat(crate::types::MAX_RESPONSE_HEADER_BYTES),
+            )],
+        ] {
+            assert_eq!(proxy_response(&ctx, &fields), Err(502));
+        }
+        let wire = proxy_response(&ctx, &[date, protocol]).unwrap();
+        let wire = String::from_utf8(wire).unwrap();
+        assert_eq!(wire.matches("Date: ").count(), 1);
+        assert!(wire.contains("Date: Sat, 08 Mar 2025 12:34:56 GMT\r\n"));
+        assert!(wire.contains("Sec-WebSocket-Protocol: chat\r\n"));
     }
 
     #[test]

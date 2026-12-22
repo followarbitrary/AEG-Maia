@@ -3,7 +3,8 @@
 use super::request::hop_by_hop;
 use crate::types::{is_token, valid_header_value};
 use crate::v1::parser::parse_parameters;
-use crate::{Header, Http1BodyHint};
+use crate::websocket::handshake;
+use crate::{Header, Http1BodyHint, HttpContext};
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Read};
 use std::sync::Arc;
@@ -37,6 +38,7 @@ pub(super) struct Head {
 #[derive(Clone, Copy)]
 enum Phase {
     Head,
+    Upgraded,
     Fixed(u64),
     Inline {
         body: [u8; INLINE],
@@ -130,24 +132,54 @@ impl Decoder {
     }
 
     pub(super) fn read_head(&mut self, input: &mut impl Read) -> io::Result<Option<Head>> {
-        self.poll_head(input)
+        self.poll_head(input, None)
             .inspect_err(|error| self.record_failure(error))
     }
 
-    fn poll_head(&mut self, input: &mut impl Read) -> io::Result<Option<Head>> {
+    /// Only an explicit WebSocket exchange may hand off an upstream socket.
+    /// Refusals stay on the same body decoder as ordinary HTTP responses.
+    pub(super) fn read_websocket_head(
+        &mut self,
+        input: &mut impl Read,
+        ctx: &HttpContext,
+    ) -> io::Result<Option<Head>> {
+        self.poll_head(input, Some(ctx))
+            .inspect_err(|error| self.record_failure(error))
+    }
+
+    /// Preserve the first frames delivered in the same read as a valid 101.
+    pub(super) fn take_websocket_tail(&mut self) -> Vec<u8> {
+        if !matches!(self.phase, Phase::Upgraded) {
+            return Vec::new();
+        }
+        self.compact();
+        std::mem::take(&mut self.wire)
+    }
+
+    fn poll_head(
+        &mut self,
+        input: &mut impl Read,
+        websocket: Option<&HttpContext>,
+    ) -> io::Result<Option<Head>> {
         if !matches!(self.phase, Phase::Head) {
             return Err(invalid());
         }
         let mut budget = READ_BUDGET;
         loop {
-            let next = UPSTREAM_READ.with_borrow_mut(|buf| self.next_head(input, &mut budget, buf));
+            let next = UPSTREAM_READ
+                .with_borrow_mut(|buf| self.next_head(input, &mut budget, buf, websocket));
             let (head, phase, persistent) = match next {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
                 result => result?,
             };
             // A final response cannot undo a close announced on a 1xx.
             self.persistent &= persistent;
-            if head.status < 200 {
+            if matches!(phase, Phase::Upgraded) {
+                if !self.persistent {
+                    return Err(invalid());
+                }
+                self.persistent = false;
+            } else if head.status < 200 {
                 self.interim += 1;
                 if self.interim > 8 {
                     return Err(invalid());
@@ -182,6 +214,7 @@ impl Decoder {
         input: &mut impl Read,
         budget: &mut usize,
         scratch: &mut [u8; BLOCK],
+        websocket: Option<&HttpContext>,
     ) -> io::Result<(Head, Phase, bool)> {
         if self.wire.is_empty() {
             // Parse the first read in place. Only bytes after the head survive
@@ -192,8 +225,12 @@ impl Decoder {
             }
             let bytes = &scratch[..n];
             if let Some(end) = scan_frame(bytes, &mut self.scanned, MAX_HEAD, true)? {
-                let (head, phase, persistent, keep) =
-                    prefetched_head(&bytes[..end - 4], &bytes[end..], self.head_request)?;
+                let (head, phase, persistent, keep) = prefetched_head(
+                    &bytes[..end - 4],
+                    &bytes[end..],
+                    self.head_request,
+                    websocket,
+                )?;
                 if keep != 0 {
                     if matches!(phase, Phase::Size) {
                         self.wire.reserve_exact(keep.max(INITIAL_CHUNK_BUFFER));
@@ -210,6 +247,7 @@ impl Decoder {
                     &self.wire[frame],
                     &self.wire[self.start..],
                     self.head_request,
+                    websocket,
                 )?;
                 self.wire.truncate(self.start + keep);
                 return Ok((head, phase, persistent));
@@ -320,7 +358,7 @@ impl Decoder {
         let mut budget = if buffered_only { 0 } else { READ_BUDGET };
         loop {
             match self.phase {
-                Phase::Head | Phase::Failed => return Err(invalid()),
+                Phase::Head | Phase::Upgraded | Phase::Failed => return Err(invalid()),
                 Phase::Done => return Ok(0),
                 Phase::Inline {
                     ref body,
@@ -577,8 +615,9 @@ fn prefetched_head(
     bytes: &[u8],
     tail: &[u8],
     head_request: bool,
+    websocket: Option<&HttpContext>,
 ) -> io::Result<(Head, Phase, bool, usize)> {
-    let (mut head, mut phase, mut persistent) = parse_head(bytes, head_request)?;
+    let (mut head, mut phase, mut persistent) = parse_head(bytes, head_request, websocket)?;
     let mut keep = tail.len();
     match phase {
         Phase::Done if head.status >= 200 => {
@@ -607,7 +646,11 @@ fn prefetched_head(
     Ok((head, phase, persistent, keep))
 }
 
-fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool)> {
+fn parse_head(
+    bytes: &[u8],
+    head_request: bool,
+    websocket: Option<&HttpContext>,
+) -> io::Result<(Head, Phase, bool)> {
     // scan_frame has already rejected bare CR and LF.
     let mut lines = text(bytes)?.lines();
     // Both supported versions have a fixed-width status prefix. Check
@@ -627,12 +670,14 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
     };
     let status =
         u16::from(hundreds - b'0') * 100 + u16::from(tens - b'0') * 10 + u16::from(ones - b'0');
+    let switching = status == 101;
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
-        || status == 101
+        || (switching && (websocket.is_none() || version != "HTTP/1.1"))
         || !valid_header_value(&rest[5..])
     {
         return Err(invalid());
     }
+    let mut has_upgrade = false;
     let mut headers = Vec::new();
     let mut nominated = BTreeSet::new();
     let mut length = None;
@@ -656,10 +701,14 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
         } else if name.eq_ignore_ascii_case("connection")
             || name.eq_ignore_ascii_case("proxy-connection")
         {
+            let allow_upgrade = websocket.is_some()
+                && matches!(status, 101 | 426)
+                && name.eq_ignore_ascii_case("connection");
             for token in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                 if !is_token(token)
                     || nominated.len() >= MAX_FIELDS
-                    || token.eq_ignore_ascii_case("upgrade")
+                    || (!allow_upgrade && token.eq_ignore_ascii_case("upgrade"))
+                    || (switching && handshake::websocket_field(token))
                     || token.eq_ignore_ascii_case("content-length")
                     || token.eq_ignore_ascii_case("transfer-encoding")
                 {
@@ -667,7 +716,15 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
                 }
                 nominated.insert(token.to_ascii_lowercase());
             }
+        } else if switching && name.eq_ignore_ascii_case("upgrade") {
+            if has_upgrade || !value.eq_ignore_ascii_case("websocket") {
+                return Err(invalid());
+            }
+            has_upgrade = true;
         } else if name.eq_ignore_ascii_case("trailer") {
+            if switching {
+                return Err(invalid());
+            }
             cache_veto = true;
             for token in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                 if !is_token(token) || forbidden_trailer(token) {
@@ -693,6 +750,13 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
         headers.retain(|h| !nominated.contains(&h.name.to_ascii_lowercase()));
         cache_veto |= headers.len() != before;
     }
+    if switching {
+        if !has_upgrade || !nominated.contains("upgrade") || nominated.contains("close") {
+            return Err(invalid());
+        }
+        verify_websocket(websocket.ok_or_else(invalid)?, &mut headers)?;
+        cache_veto = true;
+    }
     // Reserve the same five transport fields and bytes as configured routes.
     let bytes: usize = headers
         .iter()
@@ -710,7 +774,10 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
             || matches!(status, 204 | 304)
             || length.is_some()
             || chunked);
-    let phase = if status < 200 || matches!(status, 204 | 205 | 304) {
+    let phase = if switching {
+        length = Some(0);
+        Phase::Upgraded
+    } else if status < 200 || matches!(status, 204 | 205 | 304) {
         length = Some(0);
         Phase::Done
     } else if head_request || length == Some(0) {
@@ -734,9 +801,34 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
     ))
 }
 
+// The key is relayed unchanged. Verify the upstream's proof before regenerating
+// it downstream. Only an offered subprotocol may survive as an extra field.
+fn verify_websocket(ctx: &HttpContext, headers: &mut Vec<Header>) -> io::Result<()> {
+    let mut accept = None;
+    let mut selected = false;
+    for (index, Header { name, value }) in headers.iter().enumerate() {
+        if name.eq_ignore_ascii_case("sec-websocket-accept") {
+            if accept.replace(index).is_some() || !handshake::valid_accept(ctx, value) {
+                return Err(invalid());
+            }
+        } else if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            if selected || !handshake::valid_protocol(ctx, value) {
+                return Err(invalid());
+            }
+            selected = true;
+        } else if handshake::websocket_field(name) {
+            // No extension offers were sent upstream.
+            return Err(invalid());
+        }
+    }
+    headers.remove(accept.ok_or_else(invalid)?);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::websocket::handshake::tests::{handshake, header};
     use std::io::{ErrorKind, Read};
 
     // Enforce the same nonblocking contract as a reactor socket. A ready turn
@@ -785,6 +877,149 @@ mod tests {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    #[test]
+    fn websocket_switch_preserves_prefetch_and_safe_end_to_end_fields() {
+        let mut ctx = handshake();
+        ctx.request
+            .headers
+            .push(header("Sec-WebSocket-Protocol", "chat, v2"));
+        let head = concat!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: WebSocket\r\n",
+            "Connection: keep-alive, UpGrAdE, x-private\r\n",
+            "X-Private: dropped\r\nX-Request-Id: dropped\r\n",
+            "Set-Cookie: a=1\r\nSec-WebSocket-Protocol: v2\r\n",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSet-Cookie: b=2\r\n\r\n",
+        );
+        let tail = b"\x82\x04\x00\xff\r\n";
+        assert!(decode(head.as_bytes(), head.len(), false).is_err());
+        for interim in ["", "HTTP/1.1 103 Early Hints\r\nLink: ignored\r\n\r\n"] {
+            let wire = [interim.as_bytes(), head.as_bytes(), tail].concat();
+            for quantum in [1, 7, wire.len()] {
+                let mut input = Fragments {
+                    wire: &wire,
+                    quantum,
+                    blocked: false,
+                };
+                let mut decoder = Decoder::new(false);
+                let result = loop {
+                    if let Some(head) = decoder.read_websocket_head(&mut input, &ctx).unwrap() {
+                        break head;
+                    }
+                };
+                assert_eq!(result.status, 101);
+                assert_eq!(result.length, Some(0));
+                assert_eq!(
+                    result.headers,
+                    [
+                        header("Set-Cookie", "a=1"),
+                        header("Sec-WebSocket-Protocol", "v2"),
+                        header("Set-Cookie", "b=2"),
+                    ]
+                );
+                let downstream =
+                    String::from_utf8(handshake::proxy_response(&ctx, &result.headers).unwrap())
+                        .unwrap();
+                assert_eq!(downstream.matches("Set-Cookie: ").count(), 2);
+                assert!(downstream.contains("X-Request-Id: request-42\r\n"));
+                assert!(
+                    downstream.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+                );
+                assert!(!decoder.reusable());
+                let mut bytes = decoder.take_websocket_tail();
+                bytes.extend_from_slice(input.wire);
+                assert_eq!(bytes, tail);
+                assert_eq!(decoder.buffered_bytes(), 0);
+                assert!(decoder.take_websocket_tail().is_empty());
+                assert!(!decoder.reusable());
+            }
+        }
+    }
+
+    #[test]
+    fn websocket_rejects_unverified_or_ambiguous_switches() {
+        let mut ctx = handshake();
+        ctx.request
+            .headers
+            .push(header("Sec-WebSocket-Protocol", "v2"));
+        let head = concat!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+        );
+        let reject = |message: &str| {
+            let mut decoder = Decoder::new(false);
+            let bytes = format!("{message}\r\nextra");
+            let error = decoder
+                .read_websocket_head(&mut bytes.as_bytes(), &ctx)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{message:?}");
+            assert!(!decoder.reusable());
+            assert!(decoder.take_websocket_tail().is_empty());
+        };
+        for (from, to) in [
+            ("HTTP/1.1", "HTTP/1.0"),
+            ("Upgrade: websocket", "Upgrade: h2c"),
+            ("Upgrade: websocket", "X: ignored"),
+            ("Connection:", "Proxy-Connection:"),
+            ("Connection: Upgrade", "Connection: keep-alive"),
+            ("Sec-WebSocket-Accept", "X"),
+            ("s3pPL", "S3pPL"),
+        ] {
+            reject(&head.replace(from, to));
+        }
+        for extra in [
+            "Upgrade: websocket",
+            "Connection: close",
+            "Connection: Sec-WebSocket-Accept",
+            "Connection: Sec-WebSocket-Protocol",
+            "Content-Length: 0",
+            "Transfer-Encoding: chunked",
+            "Trailer: ignored",
+            "Sec-WebSocket-Protocol: V2",
+            "Sec-WebSocket-Protocol: v2, v1",
+            "Sec-WebSocket-Protocol: v2\r\nSec-WebSocket-Protocol: v2",
+            "Sec-WebSocket-Extensions: permessage-deflate",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+        ] {
+            reject(&format!("{head}{extra}\r\n"));
+        }
+        reject(&format!(
+            "HTTP/1.1 103 Hints\r\nConnection: close\r\n\r\n{head}"
+        ));
+    }
+
+    #[test]
+    fn websocket_refusal_retains_ordinary_http_body_decoder() {
+        let ctx = handshake();
+        for (status, reply) in [
+            (
+                426,
+                "426 Upgrade Required\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nContent-Length: 3\r\n\r\nno!",
+            ),
+            (
+                403,
+                "403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nno!\r\n0\r\n\r\n",
+            ),
+        ] {
+            let wire = format!("HTTP/1.1 {reply}");
+            let mut input = wire.as_bytes();
+            let mut decoder = Decoder::new(false);
+            let head = decoder
+                .read_websocket_head(&mut input, &ctx)
+                .unwrap()
+                .unwrap();
+            assert_eq!(head.status, status);
+            if status == 426 {
+                assert_eq!(head.headers, [header("Sec-WebSocket-Version", "13")]);
+                assert!(decode(wire.as_bytes(), wire.len(), false).is_err());
+            }
+            assert!(decoder.take_websocket_tail().is_empty());
+            let mut out = [0; 4];
+            assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 3);
+            assert_eq!(&out[..3], b"no!");
+            assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 0);
         }
     }
 
@@ -967,7 +1202,7 @@ mod tests {
         for option in ["", "\r\nConnection: x-TaG", "\r\nProxy-Connection: X-Tag"] {
             let message =
                 format!("HTTP/1.1 200 OK\r\nX-Tag: first\r\nX-Keep: value\r\nx-tag: last{option}");
-            let (head, _, _) = parse_head(message.as_bytes(), false).unwrap();
+            let (head, _, _) = parse_head(message.as_bytes(), false, None).unwrap();
             let names: Vec<_> = head.headers.iter().map(|h| h.name.as_str()).collect();
             if option.is_empty() {
                 assert_eq!(names, ["X-Tag", "X-Keep", "x-tag"]);

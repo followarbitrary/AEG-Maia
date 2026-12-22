@@ -69,14 +69,14 @@ impl RouteConfig {
     /// A custom [`crate::Router::with_handler_factory`] can delegate here for
     /// any routes that should keep their configured behavior.
     pub fn build_handler(&self) -> Result<Arc<dyn Handler>, String> {
-        if self.websocket {
-            return Ok(Arc::new(crate::websocket::Echo));
-        }
         if self.proxy_upstream.is_some() {
             return Err("named upstreams require HttpConfig::route_handlers().build(route)".into());
         }
         if self.proxy_pass.is_some() || self.proxy_backends.is_some() {
             return Ok(Arc::new(ReverseProxyHandler::from_route(self)?));
+        }
+        if self.websocket {
+            return Ok(Arc::new(crate::websocket::Echo));
         }
         let headers = self
             .headers
@@ -105,7 +105,7 @@ impl RouteConfig {
 /// custom routes with named upstreams in Router::with_handler_factory.
 pub struct RouteHandlers<'a> {
     config: &'a crate::HttpConfig,
-    named: std::collections::BTreeMap<String, Arc<dyn Handler>>,
+    named: std::collections::BTreeMap<String, Arc<ReverseProxyHandler>>,
 }
 
 impl crate::HttpConfig {
@@ -122,18 +122,25 @@ impl RouteHandlers<'_> {
         let Some(name) = &route.proxy_upstream else {
             return route.build_handler();
         };
-        if let Some(handler) = self.named.get(name) {
-            return Ok(handler.clone());
+        let handler = if let Some(handler) = self.named.get(name) {
+            handler.clone()
+        } else {
+            let config = self
+                .config
+                .upstreams
+                .get(name)
+                .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
+            let proxy = ReverseProxyHandler::from_named(name, config)
+                .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
+            let handler = Arc::new(proxy);
+            self.named.insert(name.clone(), handler.clone());
+            handler
+        };
+        // Opt in per route, even if an ordinary HTTP route shares the same
+        // scheduling, health and concurrency state.
+        if route.websocket {
+            return Ok(Arc::new(handler.as_ref().clone().with_websocket()));
         }
-        let config = self
-            .config
-            .upstreams
-            .get(name)
-            .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
-        let proxy = ReverseProxyHandler::from_named(name, config)
-            .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
-        let handler: Arc<dyn Handler> = Arc::new(proxy);
-        self.named.insert(name.clone(), handler.clone());
         Ok(handler)
     }
 }

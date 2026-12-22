@@ -348,7 +348,7 @@ access_log_include_query = false
 # ============================================================================
 # 6. HTTP routes (up to 1024)
 # ============================================================================
-# Router::new reuses a handler for all references to a named group in this worker.
+# Router::new shares scheduling and limits for a named group in this worker.
 # In a custom worker factory, create one set of handlers with config.route_handlers().
 # Use Router::with_handler_factory to override selected routes and call
 # handlers.build(route) for the rest. See modules/http/examples/streaming.rs.
@@ -358,7 +358,7 @@ access_log_include_query = false
 #   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
 #   status     = final status, 200..599 (default 200).
 #   body       = inline UTF-8 text, <=65536 bytes (default empty).
-#   websocket = true enables the HTTP/1.1 WebSocket echo handler (GET only).
+#   websocket = true enables HTTP/1.1 WebSocket echo or proxy upgrades (GET only).
 #   static_root = optional file root for this GET or HEAD route only.
 #   proxy_pass = host:port, http://host[:port] or https://host[:port].
 #   proxy_backends = weighted nodes for this route only.
@@ -404,6 +404,15 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # [[modules.http.routes]]
 # path = "/ws"
 # websocket = true
+
+# Optional WebSocket proxy. Normal HTTP requests use the same upstream.
+# Upgrades never use the idle pool and hold proxy permits until disconnect.
+# ws and wss are aliases for http and https on websocket-enabled routes.
+# Use proxy_backends or proxy_upstream for multiple backends.
+# [[modules.http.routes]]
+# path = "/chat"
+# websocket = true
+# proxy_pass = "ws://127.0.0.1:9000"
 
 [[modules.http.routes]]
 path = "/json"
@@ -469,7 +478,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # The worker resolves names on demand. It caches successes for 60s and failures
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
 # share a 5s deadline. Requests are never replayed after writing starts.
-# Maia sends HTTP/1.1 and Connection: keep-alive upstream. Streamed v2 and v3
+# Ordinary requests use HTTP/1.1 and Connection: keep-alive. Streamed v2 and v3
 # uploads keep their declared Content-Length. Maia holds the last byte (the
 # final header LF for zero length) until it validates the trailers and receives
 # END_STREAM for v2 or QUIC FIN for v3. For unknown lengths, it uses chunked
@@ -482,7 +491,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Maia handles Expect locally, strips client forwarding fields and rebuilds
 # X-Forwarded-For and X-Forwarded-Proto. It adds X-Forwarded-Host only when
 # the request Host matches an explicit allowed_hosts list without "*".
-# Proxy routes do not support CONNECT tunnels or protocol upgrades.
+# Only explicitly enabled WebSocket upgrades are supported. No CONNECT tunnels.
 # BEGIN OPTIONAL PROXY
 # [[modules.http.routes]]
 # match_type = "prefix"

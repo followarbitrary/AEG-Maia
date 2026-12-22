@@ -1,11 +1,11 @@
 //! After 101, reuse the HTTP/1 output, short-write, TLS flush and lease paths.
 //! There is at most one pending frame. Never resume the HTTP parser.
 
-use super::{ClientIo, Payload, READ_CHUNK, State};
+use super::{ClientIo, Payload, Pending, READ_CHUNK, State, Work};
 use crate::rate::Bucket;
 use crate::types::{current_http_date, parse_authority_ref};
 use crate::websocket::frame::{self, Decoder, Event};
-use crate::websocket::{Action, Message, Session, handshake};
+use crate::websocket::{Action, Message, Session, Target, handshake};
 use crate::{AccessLog, Handler, HttpConfig, HttpContext, Response};
 use std::io;
 use std::task::Waker;
@@ -59,17 +59,26 @@ fn check_origin(ctx: &HttpContext) -> Result<(), u16> {
     Ok(())
 }
 
+enum Accepted {
+    Local(Box<Socket>, Vec<u8>),
+    Proxy(Box<crate::reverse_proxy::Relay>),
+}
+
 impl Socket {
-    fn accept(ctx: &HttpContext, handler: &dyn Handler) -> Result<(Box<Self>, Vec<u8>), Response> {
+    fn accept(ctx: &HttpContext, handler: &dyn Handler) -> Result<Accepted, Response> {
         handler.validate_head(ctx).map_err(Response::empty)?;
         let key = handshake::validate(ctx).map_err(Response::empty)?;
         check_origin(ctx).map_err(Response::empty)?;
         let upgrade = handler.websocket(ctx)?;
+        let session = match upgrade.target {
+            Target::Local(session) => session,
+            Target::Proxy(relay) => return Ok(Accepted::Proxy(relay)),
+        };
         let wire =
             handshake::response(ctx, key, upgrade.protocol.as_deref()).map_err(Response::empty)?;
-        Ok((
+        Ok(Accepted::Local(
             Box::new(Self {
-                session: upgrade.session,
+                session,
                 decoder: Decoder::default(),
                 frames: Bucket::default(),
                 controls: Bucket::default(),
@@ -184,24 +193,49 @@ impl State {
         let result = if self.draining {
             Err(Response::empty(503))
         } else {
-            Socket::accept(&ctx, handler).and_then(|(socket, wire)| {
-                let bytes = self
-                    .input
-                    .capacity()
-                    .saturating_add(wire.capacity())
-                    .saturating_add(socket.buffered_bytes());
-                if bytes > buffer_limit
-                    || self
-                        .lease
-                        .as_mut()
-                        .is_some_and(|lease| !lease.retain(bytes))
-                {
-                    return Err(Response::empty(503));
+            match Socket::accept(&ctx, handler) {
+                Ok(Accepted::Local(socket, wire)) => {
+                    self.websocket = Some(socket);
+                    Ok(wire)
                 }
-                self.websocket = Some(socket);
-                Ok(wire)
-            })
+                Ok(Accepted::Proxy(relay)) => {
+                    // Keep the context until the backend handshake validates.
+                    // Every non-101 response closes the HTTP connection.
+                    self.close_after_write = true;
+                    self.pending = Some(Pending {
+                        ctx,
+                        exchange: Work::WebSocket(relay),
+                    });
+                    return;
+                }
+                Err(response) => Err(response),
+            }
         };
+        self.finish_upgrade(ctx, result, config, logs, buffer_limit);
+    }
+
+    pub(super) fn finish_upgrade(
+        &mut self,
+        ctx: HttpContext,
+        result: Result<Vec<u8>, Response>,
+        config: &HttpConfig,
+        logs: &mut Vec<AccessLog>,
+        buffer_limit: usize,
+    ) {
+        let result = result.and_then(|wire| {
+            let bytes = self.retained_bytes().saturating_add(wire.capacity());
+            if bytes > buffer_limit
+                || self
+                    .lease
+                    .as_mut()
+                    .is_some_and(|lease| !lease.retain(bytes))
+            {
+                self.websocket = None;
+                self.tunnel = None;
+                return Err(Response::empty(503));
+            }
+            Ok(wire)
+        });
         let status = match result {
             Ok(wire) => {
                 self.close_after_write = false;

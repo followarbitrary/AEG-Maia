@@ -19,8 +19,9 @@ pub mod timer;
 pub mod variables;
 
 use config::Config;
+use ipc::{ControlMessage, InitFrame, Packet, WorkerIdentity};
 use module::Registry;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub fn check(path: impl AsRef<Path>, registry: &Registry) -> Result<Config, String> {
     check_with_variables(path, registry).map(|(config, _)| config)
@@ -33,11 +34,40 @@ pub fn check_with_variables(
     path: impl AsRef<Path>,
     registry: &Registry,
 ) -> Result<(Config, variables::Registry), String> {
-    let config = Config::load(path)?;
+    check_with_sources(path.as_ref(), registry).map(|(config, variables, _)| (config, variables))
+}
+
+fn check_with_sources(
+    path: &Path,
+    registry: &Registry,
+) -> Result<(Config, variables::Registry, Vec<PathBuf>), String> {
+    let mut sources = vec![path.to_path_buf()];
+    let mut config = Config::load(path)?;
+    let directory = path.parent().unwrap_or_else(|| Path::new("."));
+    for module in registry.modules() {
+        if let Some(value) = config.modules.get_mut(module.name()) {
+            let paths = module
+                .expand_config(value, directory)
+                .map_err(|error| format!("module {:?}: {error}", module.name()))?;
+            sources.extend(paths);
+        }
+    }
+    // Check the complete Init frame, including expanded module values, before
+    // check, startup or reload can accept a snapshot that workers cannot read.
+    ControlMessage::Init(InitFrame {
+        config: Box::new(config.clone()),
+        worker: WorkerIdentity {
+            slot: usize::MAX,
+            generation: u64::MAX,
+            incarnation: u64::MAX,
+        },
+    })
+    .encode()
+    .map_err(|e| format!("configuration snapshot: {e}"))?;
     let variables = registry.validate_with_variables(&config)?;
     #[cfg(any(target_os = "linux", windows))]
     shared_layout(&config, registry)?;
-    Ok((config, variables))
+    Ok((config, variables, sources))
 }
 
 /// Preflight and allocation must use exactly the same native layout and limit.

@@ -405,7 +405,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     // Freeze the entry's CWD, not its symlink target: every reload follows the
     // current entry. PID/log relative paths retain their existing CWD semantics.
     let path = std::path::absolute(path)?;
-    let (config, variables) = crate::check_with_variables(&path, &registry)?;
+    let (config, variables, sources) = crate::check_with_sources(&path, &registry)?;
     let config = Arc::new(config);
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
@@ -414,17 +414,20 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let _signal_mask = super::SignalMask::save()?;
     #[cfg(target_os = "linux")]
     let signals = Signals::new()?;
-    let pid_file = PidFile::acquire(&config.process.pid_file, &path)?;
+    let pid_file = PidFile::acquire(&config.process.pid_file, &sources)?;
     #[cfg(windows)]
     let poller = Poller::new(&pid_file)?;
     // Linux workers inherit these sinks. Windows workers reopen and verify them.
     let logger =
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
-    #[cfg(target_os = "linux")]
-    validate_log_fds(logger.file_fds(), &pid_file, &path)?;
+    for source in &sources {
+        #[cfg(target_os = "linux")]
+        validate_log_fds(logger.file_fds(), &pid_file, source)?;
+        #[cfg(windows)]
+        validate_logs(&logger, &pid_file, source)?;
+    }
     #[cfg(windows)]
     {
-        validate_logs(&logger, &pid_file, &path)?;
         // Do not overwrite an existing log that aliases the PID path.
         pid_file.publish()?;
     }
@@ -503,21 +506,8 @@ impl Master {
             .take(config.process.workers)
             .collect();
         let bindings = Arc::new(Bindings::plan(&self.registry, &config, &slots)?);
-        // Encode the complete binary frame, including its header, before any fork.
-        if Wire::Init(InitFrame {
-            config: Box::new((*config).clone()),
-            worker: WorkerIdentity {
-                slot: usize::MAX,
-                generation: u64::MAX,
-                incarnation: u64::MAX,
-            },
-        })
-        .encode()?
-        .len()
-            > crate::ipc::MAX_FRAME_SIZE
-        {
-            return Err("configuration snapshot is too large for a binary control frame".into());
-        }
+        // check_with_sources already encoded this immutable worker snapshot
+        // before any preparation or deferral of the generation.
         // Bind new listener addresses transactionally. Existing descriptors remain open.
         let mut added = Vec::new();
         for binding in &bindings.tcp {
@@ -994,7 +984,8 @@ impl Master {
             return;
         }
         let result = (|| -> Result<()> {
-            let (candidate, variables) = crate::check_with_variables(&self.path, &self.registry)?;
+            let (candidate, variables, sources) =
+                crate::check_with_sources(&self.path, &self.registry)?;
             let candidate = Arc::new(candidate);
             if candidate.timer.backend != self.config.timer.backend {
                 return Err("timer.backend is immutable until master restart".into());
@@ -1006,10 +997,12 @@ impl Master {
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&candidate.logging, variables)?;
-            #[cfg(target_os = "linux")]
-            validate_log_fds(logger.file_fds(), &self.pid_file, &self.path)?;
-            #[cfg(windows)]
-            validate_logs(&logger, &self.pid_file, &self.path)?;
+            for source in &sources {
+                #[cfg(target_os = "linux")]
+                validate_log_fds(logger.file_fds(), &self.pid_file, source)?;
+                #[cfg(windows)]
+                validate_logs(&logger, &self.pid_file, source)?;
+            }
             if self.draining.len() >= candidate.process.max_draining_generations {
                 match candidate.process.draining_overflow {
                     DrainingOverflow::Reject => {
@@ -1839,7 +1832,8 @@ mod tests {
             deferred_reload: None,
             timers: TimerService::with_backend(backend),
             supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
-            pid_file: PidFile::acquire(&dir.0.join("master.pid"), &path).unwrap(),
+            pid_file: PidFile::acquire(&dir.0.join("master.pid"), std::slice::from_ref(&path))
+                .unwrap(),
         };
         test(&mut master)
         // Master drops first, shutting down timers and reaping every owned PID,
@@ -2805,7 +2799,8 @@ mod tests {
             let result = (|| -> Result<()> {
                 let _signal_mask = crate::process::SignalMask::save()?;
                 let signals = Signals::new()?;
-                let _pid = PidFile::acquire(&dir.0.join("master.pid"), &config)?;
+                let _pid =
+                    PidFile::acquire(&dir.0.join("master.pid"), std::slice::from_ref(&config))?;
                 let mask = crate::process::SignalMask::save()?.0;
                 for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM, libc::SIGWINCH] {
                     assert_eq!(unsafe { libc::sigismember(&mask, signal) }, 1);
@@ -2855,7 +2850,7 @@ mod tests {
                 .workers,
             1
         );
-        let pid = PidFile::acquire(&dir.0.join("master.pid"), &path).unwrap();
+        let pid = PidFile::acquire(&dir.0.join("master.pid"), std::slice::from_ref(&path)).unwrap();
         std::fs::remove_file(&entry).unwrap();
         symlink(&second, &entry).unwrap();
         let candidate = crate::check(&path, &Registry::new()).unwrap();

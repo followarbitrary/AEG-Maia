@@ -16,6 +16,7 @@ use crate::scheduler::{TickResult, rate_deadline};
 use crate::types::AccessFields;
 use crate::{AccessLog, ExchangeContext, Handler, HttpConfig};
 use aeg_maia::net::{Connection as Socket, TlsHandshakeInfo};
+pub(crate) use frame::PREFACE;
 use session::Session;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
@@ -141,6 +142,7 @@ impl Input {
 
 struct Transport {
     input: Input,
+    prefetched: usize,
     preface: bool,
     eof: bool,
     reading: Option<Instant>,
@@ -171,6 +173,16 @@ impl Connection {
             started: false,
             close_notify: false,
         }
+    }
+
+    pub(crate) fn negotiated(mut self, initial: crate::negotiation::Initial) -> Self {
+        self.waker = initial.waker;
+        self.tls = initial.tls;
+        self.io.reading = initial.started;
+        self.io.prefetched = initial.input.len();
+        self.io.input.end = initial.input.len();
+        self.io.input.storage = initial.input;
+        self
     }
 
     pub(crate) fn watch_io(&mut self, waker: Waker) {
@@ -214,7 +226,9 @@ impl Connection {
                     logs,
                 };
             }
-            self.tls = self.socket.tls_info().map(Arc::new);
+            if self.tls.is_none() {
+                self.tls = self.socket.tls_info().map(Arc::new);
+            }
             if config.tls.is_some()
                 && self
                     .tls
@@ -289,6 +303,7 @@ impl Transport {
     fn new(now: Instant) -> Self {
         Self {
             input: Input::default(),
+            prefetched: 0,
             preface: true,
             eof: false,
             reading: None,
@@ -388,8 +403,9 @@ impl Transport {
         } else {
             STREAM_BUDGET / 2
         };
-        let mut reads = IO_BUDGET;
-        let mut calls = FRAME_BUDGET;
+        let prefetched = std::mem::take(&mut self.prefetched);
+        let mut reads = IO_BUDGET - prefetched;
+        let mut calls = FRAME_BUDGET - usize::from(prefetched != 0);
         let mut resume_read = false;
         while !session.closing && !self.eof && session.output.len() < IO_BUDGET {
             let mut offset = 0;

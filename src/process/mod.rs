@@ -98,9 +98,7 @@ struct PidFile {
     file: File,
 }
 impl PidFile {
-    fn acquire(path: &Path, config_path: &Path) -> Result<Self> {
-        let config_file = File::open(config_path)?;
-        let config_metadata = config_file.metadata()?;
+    fn acquire(path: &Path, configs: &[std::path::PathBuf]) -> Result<Self> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -112,10 +110,13 @@ impl PidFile {
         // Compare the opened inode before any truncation or write. Path equality
         // cannot detect hard links or a configuration opened through a symlink.
         let pid_metadata = file.metadata()?;
-        if pid_metadata.dev() == config_metadata.dev()
-            && pid_metadata.ino() == config_metadata.ino()
-        {
-            return Err("PID file must not refer to the configuration file".into());
+        for config in configs {
+            let config_metadata = File::open(config)?.metadata()?;
+            if pid_metadata.dev() == config_metadata.dev()
+                && pid_metadata.ino() == config_metadata.ino()
+            {
+                return Err("PID file must not refer to the configuration file".into());
+            }
         }
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(format!(
@@ -189,7 +190,9 @@ mod tests {
         let dotted = dir.join(".").join("maia.toml");
         for alias in [&config, &hard, &dotted] {
             for entry in [&config, &symbolic] {
-                let error = PidFile::acquire(alias, entry).err().unwrap();
+                let error = PidFile::acquire(alias, std::slice::from_ref(entry))
+                    .err()
+                    .unwrap();
                 assert!(
                     error
                         .to_string()
@@ -204,17 +207,17 @@ mod tests {
             }
         }
         // PID symlinks remain rejected by O_NOFOLLOW, without changing their target.
-        assert!(PidFile::acquire(&symbolic, &config).is_err());
+        assert!(PidFile::acquire(&symbolic, std::slice::from_ref(&config)).is_err());
         assert_eq!(fs::read(&config).unwrap(), original);
 
         // A distinct inode may be created/reused, stays locked, and persists on drop.
         let pid_path = dir.join("master.pid");
         for _ in 0..2 {
-            let pid_file = PidFile::acquire(&pid_path, &config).unwrap();
+            let pid_file = PidFile::acquire(&pid_path, std::slice::from_ref(&config)).unwrap();
             let contents = format!("{}\n", std::process::id());
             assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
             assert!(is_master_running(&pid_path));
-            assert!(PidFile::acquire(&pid_path, &config).is_err());
+            assert!(PidFile::acquire(&pid_path, std::slice::from_ref(&config)).is_err());
             assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
             assert_eq!(fs::read(&config).unwrap(), original);
             drop(pid_file);

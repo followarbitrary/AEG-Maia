@@ -24,9 +24,10 @@ pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, St
     let capacity = capacity(bytes);
     // Keep the layout stable across protocol switches. Reserve room for
     // one fully multiplexed connection in addition to connection records.
-    let streams = match config.version.as_str() {
-        "v2" | "v3" => config.max_concurrent_streams as usize,
-        _ => 0,
+    let streams = if config.supports("v2") || config.supports("v3") {
+        config.max_concurrent_streams as usize
+    } else {
+        0
     };
     let required = config.max_connections + streams;
     if !config.listen.is_empty() && required > capacity {
@@ -140,10 +141,7 @@ impl Shared {
             budget: config.max_buffer_bytes,
             static_http1: can_reuse_http1(config)
                 && config.tls.is_none()
-                && config
-                    .routes
-                    .iter()
-                    .any(|route| route.static_root.is_some()),
+                && config.all_routes().any(|route| route.static_root.is_some()),
             clock: crate::clock::origin(),
             reaped: Arc::default(),
             refunds: BTreeMap::new(),
@@ -190,7 +188,8 @@ impl Shared {
                 // Use the same region lock as the connection reservation.
                 // Leave at least half the budget for demand-driven growth,
                 // including other workers and overlapping generations.
-                let charged = if static_http1
+                let charged = if !unverified
+                    && static_http1
                     && table.free_bytes(budget) >= budget / 2 + STATIC_HTTP1_CHARGE
                     && table.retain(id, budget, STATIC_HTTP1_CHARGE)
                 {
@@ -580,6 +579,14 @@ mod layout_tests {
                 .unwrap_err()
                 .contains("memory.region_bytes")
         );
+        c.versions = Some(vec!["v1".into(), "v2".into(), "v3".into()]);
+        for limit in [16, 1024] {
+            c.max_concurrent_streams = limit;
+            c.max_connections = 8192 - limit as usize;
+            assert_eq!(region(&c, budget).unwrap(), layout);
+            c.max_connections += 1;
+            assert!(region(&c, budget).is_err());
+        }
         assert_eq!(capacity(usize::MAX), 131072);
     }
 }

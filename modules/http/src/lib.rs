@@ -17,6 +17,7 @@ mod fields;
 mod handlers;
 mod huffman;
 mod matcher;
+mod negotiation;
 #[cfg(test)]
 mod parity;
 mod proxy;
@@ -26,6 +27,7 @@ mod response;
 mod reverse_proxy;
 pub mod router;
 mod scheduler;
+mod site_files;
 mod static_files;
 mod timeout;
 pub mod tls;
@@ -38,8 +40,8 @@ pub mod websocket;
 mod wire;
 
 pub use config::{
-    CacheConfig, HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig,
-    WebSocketUpstream,
+    CacheConfig, HttpConfig, MatchType, RouteConfig, SiteConfig, SiteTlsConfig, TrustedProxy,
+    UpstreamConfig, WebSocketUpstream,
 };
 pub use handlers::RouteHandlers;
 pub use reverse_proxy::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
@@ -59,6 +61,7 @@ use aeg_maia::net::tls::rustls;
 use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
 use aeg_maia::timer::TimerService;
 use aeg_maia::variables::RegistryBuilder;
+use config::TcpMode;
 use scheduler::Scheduler;
 use std::borrow::Cow;
 use std::io::{Read, Write};
@@ -162,6 +165,7 @@ impl ExchangeContext {
 }
 
 struct WorkerState {
+    tcp: Option<TcpMode>,
     config: HttpConfig,
     #[cfg(target_os = "linux")]
     balance_proxy_connections: bool,
@@ -244,7 +248,12 @@ impl HttpModule {
 
 fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, String> {
     let config = HttpConfig::parse(config.modules.get("http"))?;
-    if (config.version == "v3") != udp {
+    let enabled = if udp {
+        config.supports("v3")
+    } else {
+        config.tcp_mode().is_some()
+    };
+    if !enabled {
         return Ok(Vec::new());
     }
     config
@@ -262,42 +271,59 @@ fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, Strin
         .collect()
 }
 
+fn validate_proxy_files(
+    upstreams: &std::collections::BTreeMap<String, UpstreamConfig>,
+    routes: &[RouteConfig],
+) -> Result<(), String> {
+    for (name, group) in upstreams {
+        if let Some(tls) = &group.tls {
+            tls.validate_files()
+                .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
+        }
+        for (index, node) in group.backends.iter().enumerate() {
+            if let Some(tls) = &node.tls {
+                tls.validate_files()
+                    .map_err(|e| format!("HTTP upstreams[{name:?}].backends[{index}]: {e}"))?;
+            }
+        }
+    }
+    for (index, route) in routes.iter().enumerate() {
+        if let Some(tls) = &route.proxy_tls {
+            tls.validate_files()
+                .map_err(|e| format!("HTTP routes[{index}]: {e}"))?;
+        }
+        if let Some(nodes) = &route.proxy_backends {
+            for (node, backend) in nodes.iter().enumerate() {
+                if let Some(tls) = &backend.tls {
+                    tls.validate_files()
+                        .map_err(|e| format!("HTTP routes[{index}].proxy_backends[{node}]: {e}"))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Module for HttpModule {
     fn name(&self) -> &str {
         "http"
     }
 
+    fn expand_config(
+        &self,
+        value: &mut toml::Value,
+        directory: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>, String> {
+        site_files::expand(value, directory)
+    }
+
     fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {
         let config = HttpConfig::parse(config)?;
-        if let Some(tls) = &config.tls {
-            tls.load_for_version(&config.version)?;
-        }
-        for (name, group) in &config.upstreams {
-            if let Some(tls) = &group.tls {
-                tls.validate_files()
-                    .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
-            }
-            for (index, node) in group.backends.iter().enumerate() {
-                if let Some(tls) = &node.tls {
-                    tls.validate_files()
-                        .map_err(|e| format!("HTTP upstreams[{name:?}].backends[{index}]: {e}"))?;
-                }
-            }
-        }
-        for (index, route) in config.routes.iter().enumerate() {
-            if let Some(tls) = &route.proxy_tls {
-                tls.validate_files()
-                    .map_err(|e| format!("HTTP routes[{index}]: {e}"))?;
-            }
-            if let Some(nodes) = &route.proxy_backends {
-                for (node, backend) in nodes.iter().enumerate() {
-                    if let Some(tls) = &backend.tls {
-                        tls.validate_files().map_err(|e| {
-                            format!("HTTP routes[{index}].proxy_backends[{node}]: {e}")
-                        })?;
-                    }
-                }
-            }
+        config.load_tls()?;
+        validate_proxy_files(&config.upstreams, &config.routes)?;
+        for (index, site) in config.sites.iter().enumerate() {
+            validate_proxy_files(&site.upstreams, &site.routes)
+                .map_err(|error| format!("HTTP sites[{index}]: {error}"))?;
         }
         Ok(())
     }
@@ -403,15 +429,7 @@ impl Module for HttpModule {
             .transpose()?;
         let (handler, forwarded_hosts) = router::worker_handler(&config, custom)?;
         // Certificate/key I/O and rustls state are worker-private, loaded once.
-        let tls = config
-            .tls
-            .as_ref()
-            .map(|tls| {
-                let timeout = Duration::from_millis(tls.handshake_timeout_ms);
-                tls.load_for_version(&config.version)
-                    .map(|server| (server, timeout))
-            })
-            .transpose()?;
+        let tls::Servers { tcp: tls, quic } = config.load_tls()?;
         let mut exchanges = ExchangeContext::for_worker(
             ctx.connector.clone(),
             ctx.timers.clone(),
@@ -426,8 +444,9 @@ impl Module for HttpModule {
             ctx,
         )?);
         #[cfg(target_os = "linux")]
-        let balance_proxy_connections = config.version == "v1"
-            && config.routes.iter().any(|route| {
+        let balance_proxy_connections = config.supports("v1")
+            && !config.supports("v3")
+            && config.all_routes().any(|route| {
                 route.proxy_pass.is_some()
                     || route.proxy_backends.is_some()
                     || route.proxy_upstream.is_some()
@@ -444,12 +463,14 @@ impl Module for HttpModule {
         // Admission has recorded whether HTTP/1 can serve static files.
         // Compiled routes and shared response bodies now belong to the handler.
         config.routes = Vec::new();
+        config.sites = Vec::new();
         config.upstreams.clear();
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
         exchanges.upstream_buffers = Some(admission.buffer_hint());
         let mut state = WorkerState {
+            tcp: config.tcp_mode(),
             #[cfg(target_os = "linux")]
             balance_proxy_connections,
             quic: None,
@@ -466,8 +487,7 @@ impl Module for HttpModule {
         };
         if enabled {
             state.handler.on_worker_start(&state.exchanges)?;
-            if state.config.version == "v3" {
-                let (tls, _) = state.tls.take().ok_or("HTTP v3 requires TLS")?;
+            if let Some(tls) = quic {
                 state.quic = Some(v3::start(ctx, &state, tls));
             }
         }
@@ -507,9 +527,7 @@ impl Module for HttpModule {
         let mut connection = connection;
         let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
         let state = guard.as_mut().ok_or("HTTP module has not started")?;
-        if state.config.version == "v3" {
-            return Err("HTTP v3 requires a UDP listener".into());
-        }
+        let mode = state.tcp.ok_or("HTTP v3 requires a UDP listener")?;
         let now = Instant::now();
         let lease = if state.draining || !ctx.accepting.load(Ordering::Acquire) {
             None
@@ -521,7 +539,7 @@ impl Module for HttpModule {
         };
         let Some(lease) = lease else {
             let warning = state.admission.rejection_warning(now);
-            let plaintext_v1 = state.tls.is_none() && state.config.version == "v1";
+            let plaintext_v1 = state.tls.is_none() && mode == TcpMode::Http1;
             if plaintext_v1 {
                 #[cfg(windows)]
                 state.reject_http1(connection, now);
@@ -557,27 +575,23 @@ impl Module for HttpModule {
         ctx.connector
             .register_connection(&connection)
             .map_err(|error| error.to_string())?;
-        if state.config.version == "v2" {
-            state.connections.insert(
-                v2::Connection::new(
-                    connection,
-                    now,
-                    lease,
-                    state.exchanges.clone(),
-                    state.access_fields,
-                ),
-                &state.config,
-            )
-        } else {
-            state.connections.insert(
-                v1::Connection::new(connection, now)
-                    .with_exchanges(state.exchanges.clone())
-                    .with_limits(lease)
-                    .with_access_fields(state.access_fields),
-                &state.config,
-            )
-        }
-        .map(|_| ())
+        let exchanges = state.exchanges.clone();
+        let fields = state.access_fields;
+        let connection = match mode {
+            TcpMode::Negotiate => {
+                scheduler::Connection::negotiate(connection, now, lease, exchanges, fields)
+            }
+            TcpMode::Http2 => v2::Connection::new(connection, now, lease, exchanges, fields).into(),
+            TcpMode::Http1 => v1::Connection::new(connection, now)
+                .with_exchanges(exchanges)
+                .with_limits(lease)
+                .with_access_fields(fields)
+                .into(),
+        };
+        state
+            .connections
+            .insert(connection, &state.config)
+            .map(|_| ())
     }
 
     fn on_network_ready(&self, ids: &[u64], ctx: &WorkerContext) -> Result<(), String> {
@@ -603,7 +617,7 @@ impl Module for HttpModule {
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut warning = None;
         let refusals;
-        let logs = {
+        let (tcp_logs, udp_logs) = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
             #[cfg(windows)]
@@ -615,18 +629,25 @@ impl Module for HttpModule {
             if !state.draining && ctx.accepting.load(Ordering::Acquire) {
                 state.exchanges.poll_health_checks();
             }
-            if let Some(quic) = &mut state.quic {
-                let logs = quic.tick(|peer| state.admission.acquire(peer, &state.config))?;
+            // Both transports get their own bounded turn on mixed listeners.
+            let tcp_logs = if state.tcp.is_some() {
+                state
+                    .connections
+                    .tick(&state.config, state.handler.as_ref(), state.draining)?
+            } else {
+                Vec::new()
+            };
+            let udp_logs = if let Some(quic) = &mut state.quic {
+                let logs = quic.tick(|peer| state.admission.acquire_quic(peer, &state.config))?;
                 let rejected = quic.take_capacity_rejections();
                 if rejected > 0 {
                     warning = state.admission.rejection_batch(Instant::now(), rejected);
                 }
                 logs
             } else {
-                state
-                    .connections
-                    .tick(&state.config, state.handler.as_ref(), state.draining)?
-            }
+                Vec::new()
+            };
+            (tcp_logs, udp_logs)
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
         if let Some(counts) = refusals {
@@ -644,7 +665,7 @@ impl Module for HttpModule {
                 format_args!("HTTP/3 connection attempts rejected: capacity (count={count})"),
             );
         }
-        for access in logs {
+        for access in tcp_logs.into_iter().chain(udp_logs) {
             let _ = ctx
                 .logger
                 .info_with_context(self.name(), "HTTP request handled", &access);

@@ -159,17 +159,21 @@ error = ["console", "file:error.log"]
 # 5. HTTP service (the only active business configuration in this example)
 # ============================================================================
 [modules.http]
-# All listeners in this instance use one protocol. The default is HTTP/1.0
+# All listeners use the same protocol set. The default is HTTP/1.0
 # and HTTP/1.1 over TCP. No listeners are configured unless you set listen.
 # Use unique numeric IPv4:port or [IPv6]:port addresses with nonzero ports.
 # Keep loopback for local testing. Wildcard addresses expose all interfaces.
 version = "v1"
 listen = ["127.0.0.1:8080"]
 
+# To share this TCP port, replace version above with versions = ["v1", "v2"].
+# Cleartext selects HTTP/2 by its preface. TLS prefers h2, then http/1.1.
+# With TLS, versions = ["v1", "v2", "v3"] also binds UDP on the same port.
+# For inline and external virtual hosts see examples/http-sites.toml.
 # For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
 # Cleartext clients must use prior knowledge. Test the default address with
 #   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health
-# HTTP/2 does not support fallback, h2c Upgrade, general CONNECT or push.
+# Maia does not support h2c Upgrade, general CONNECT or push.
 # HTTP/2 and HTTP/3 advertise extended CONNECT when a WebSocket route exists.
 #
 # For HTTP/3, replace the two active lines above with the next two settings,
@@ -232,7 +236,7 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
 # check requires max_connections <= C for v1, or max_connections +
 # max_concurrent_streams <= C for both v2 and v3.
-# Without listeners these checks are skipped.
+# Mixed listeners must satisfy every enabled check. Skip these checks if listen is empty.
 max_connections = 1024
 # Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted
 # proxies count each active request or stream until the response is flushed
@@ -330,7 +334,7 @@ keep_alive_timeout_ms = 15000
 keep_alive_max_requests = 0
 # The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
 # HTTP/1.0 falls back to Content-Length. HTTP/2 ignores this option and uses DATA
-# and END_STREAM for both buffered and streamed responses. HTTP/3 requires false.
+# and END_STREAM for both buffered and streamed responses. v3 without v1 requires false.
 # HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
 chunked_response = false
 # Log handled requests including error responses. A v2 stream reset before
@@ -666,7 +670,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # 8. TLS is optional for HTTP/1 and HTTP/2 and required for HTTP/3
 # ============================================================================
 # 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
-# 2) In section 5, set version to "v1", "v2" or "v3" and set listen to
+# 2) Set version or versions in section 5 and set listen to
 #    ["127.0.0.1:8443"] for the commands below. Keep one [modules.http] table.
 # 3) Enable OPTIONAL TLS. Leave OPTIONAL SNI commented unless serving another name.
 # 4) Validate with aeg-maia check, then start the server with aeg-maia run

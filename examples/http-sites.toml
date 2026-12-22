@@ -1,0 +1,25 @@
+# Run from the repository root. The two sites share one TCP address.
+[process]
+listen = []
+
+[modules.http]
+listen = ["127.0.0.1:8080"]
+versions = ["v1", "v2"]
+allowed_hosts = ["localhost", "api.example.test"]
+site_files = ["sites/api.toml"]
+
+# To enable all three versions, add "v3" to versions, prepare the two
+# certificate pairs, then uncomment the TLS tables here and in sites/api.toml.
+# [modules.http.tls]
+# certificate = "certs/localhost.pem"
+# private_key = "certs/localhost-key.pem"
+# server_names = ["localhost"]
+# unknown_sni = "reject"
+# missing_sni = "reject"
+
+[[modules.http.sites]]
+server_names = ["localhost"]
+
+[[modules.http.sites.routes]]
+path = "/health"
+body = "main\n"

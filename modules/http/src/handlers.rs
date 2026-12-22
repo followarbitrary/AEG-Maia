@@ -66,14 +66,19 @@ pub(crate) fn inline_reply(ctx: &HttpContext, response: Response) -> Reply {
 impl RouteConfig {
     /// Construct the built-in handler for a validated route. Call this in the
     /// worker, since a handler may own resources such as an open directory.
-    /// A custom [`crate::Router::with_handler_factory`] can delegate here for
-    /// any routes that should keep their configured behavior.
+    /// For named upstreams and site-local proxies, use
+    /// [`crate::HttpConfig::route_handlers`] with the original route reference
+    /// so the handler binds the correct worker and shared state.
     pub fn build_handler(&self) -> Result<Arc<dyn Handler>, String> {
+        self.build_in_site(None)
+    }
+
+    fn build_in_site(&self, site: Option<&crate::SiteConfig>) -> Result<Arc<dyn Handler>, String> {
         if self.proxy_upstream.is_some() {
             return Err("named upstreams require HttpConfig::route_handlers().build(route)".into());
         }
         if self.proxy_pass.is_some() || self.proxy_backends.is_some() {
-            return Ok(Arc::new(ReverseProxyHandler::from_route(self)?));
+            return Ok(Arc::new(ReverseProxyHandler::from_route(self, site)?));
         }
         if self.websocket {
             return Ok(Arc::new(crate::websocket::Echo));
@@ -118,22 +123,24 @@ impl crate::HttpConfig {
 }
 
 impl RouteHandlers<'_> {
+    /// Pass the original borrowed route so that site-local groups and
+    /// per-route health state are scoped to their owning site.
     pub fn build(&mut self, route: &RouteConfig) -> Result<Arc<dyn Handler>, String> {
+        let site = self.config.site_for_route(route);
         let Some(name) = &route.proxy_upstream else {
-            return route.build_handler();
+            return route.build_in_site(site);
         };
-        let handler = if let Some(handler) = self.named.get(name) {
+        let (key, config) = self
+            .config
+            .resolve_upstream(site, name)
+            .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
+        let handler = if let Some(handler) = self.named.get(&key) {
             handler.clone()
         } else {
-            let config = self
-                .config
-                .upstreams
-                .get(name)
-                .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
-            let proxy = ReverseProxyHandler::from_named(name, config)
+            let proxy = ReverseProxyHandler::from_named(&key, config)
                 .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
             let handler = Arc::new(proxy);
-            self.named.insert(name.clone(), handler.clone());
+            self.named.insert(key, handler.clone());
             handler
         };
         // Opt in per route, even if an ordinary HTTP route shares the same

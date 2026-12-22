@@ -1,7 +1,7 @@
 //! HTTP/2 frame envelope and wire primitives (RFC 9113 sections 4 and 6).
 //! Keep payloads borrowed until a complete, length-checked frame is present.
 
-pub(super) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub(crate) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 pub(super) const MAX_FRAME: usize = 16_384;
 pub(super) const MAX_WINDOW: u32 = 0x7fff_ffff;
 pub(super) const INITIAL_WINDOW: u32 = 65_535;

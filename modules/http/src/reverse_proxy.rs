@@ -324,7 +324,10 @@ impl ReverseProxyHandler {
         Ok(proxy)
     }
 
-    pub(crate) fn from_route(route: &crate::RouteConfig) -> Result<Self, String> {
+    pub(crate) fn from_route(
+        route: &crate::RouteConfig,
+        site: Option<&crate::SiteConfig>,
+    ) -> Result<Self, String> {
         let mut proxy = Self::from_backends_with_limit(
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
@@ -340,7 +343,7 @@ impl ReverseProxyHandler {
                     .unwrap_or(WebSocketUpstream::V1),
             )?;
         }
-        proxy.region = Some(shared::inline(route));
+        proxy.region = Some(shared::inline(route, site));
         Ok(proxy)
     }
 

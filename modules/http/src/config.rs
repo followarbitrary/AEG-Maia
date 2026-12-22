@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
+pub(crate) const MAX_SITES: usize = 256;
 const MAX_ROUTES: usize = 1024;
 const MAX_CACHE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAMS: usize = 1024;
@@ -36,10 +37,21 @@ pub enum MatchType {
     Regex,
 }
 
+/// Selection performed once at worker startup for the shared TCP addresses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpMode {
+    Http1,
+    Http2,
+    Negotiate,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HttpConfig {
+    /// Legacy single protocol, default v1. Mutually exclusive with versions in TOML.
     pub version: String,
+    /// Enabled protocols on every address. TCP prefers h2, QUIC uses h3.
+    pub versions: Option<Vec<String>>,
     pub listen: Vec<String>,
     /// Disable Nagle's algorithm for HTTP and HTTPS connections.
     pub tcp_nodelay: bool,
@@ -54,6 +66,7 @@ pub struct HttpConfig {
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
+    pub sites: Vec<SiteConfig>,
     /// Derived before the worker discards compiled route definitions.
     #[doc(hidden)]
     #[serde(skip)]
@@ -69,7 +82,7 @@ pub struct HttpConfig {
     /// Wait for a complete upstream response head, then each body read.
     /// Defaults to idle_timeout_ms, independently of idle pool expiry.
     pub proxy_response_timeout_ms: Option<u64>,
-    /// Concurrent TCP connections across HTTP listeners and workers of the same master.
+    /// Concurrent TCP and QUIC connections across all workers of one master.
     pub max_connections: usize,
     /// Concurrent streams per HTTP/2 or HTTP/3 connection, including
     /// WebSocket origin connections regardless of the listener protocol.
@@ -123,6 +136,7 @@ impl Default for HttpConfig {
     fn default() -> Self {
         Self {
             version: "v1".into(),
+            versions: None,
             listen: Vec::new(),
             tcp_nodelay: true,
             http3_coalesce_small_responses: false,
@@ -130,6 +144,7 @@ impl Default for HttpConfig {
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
+            sites: Vec::new(),
             websocket_routes_compiled: false,
             upstreams: BTreeMap::new(),
             proxy_max_in_flight: 1024,
@@ -166,6 +181,27 @@ impl Default for HttpConfig {
             access_log_include_query: false,
         }
     }
+}
+
+/// One virtual host and its aliases. Static paths, caches, upstreams and
+/// method tables belong to this site. Transport limits stay listener-wide.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteConfig {
+    pub server_names: Vec<String>,
+    #[serde(default)]
+    pub routes: Vec<RouteConfig>,
+    #[serde(default)]
+    pub upstreams: BTreeMap<String, UpstreamConfig>,
+    pub tls: Option<SiteTlsConfig>,
+}
+
+/// Optional certificate for the exact DNS aliases of one virtual host.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SiteTlsConfig {
+    pub certificate: String,
+    pub private_key: String,
 }
 
 /// A weighted set of origins with common TLS defaults and health policy.
@@ -373,6 +409,9 @@ impl HttpConfig {
 
     /// Deserialize and validate a module TOML table without performing I/O.
     pub fn parse(value: Option<&toml::Value>) -> Result<Self, String> {
+        if value.is_some_and(|v| v.get("versions").is_some() && v.get("version").is_some()) {
+            return Err("HTTP version and versions are mutually exclusive".into());
+        }
         let config = match value {
             Some(value) => value
                 .clone()
@@ -384,18 +423,85 @@ impl HttpConfig {
         Ok(config)
     }
 
-    pub fn validate(&self) -> Result<(), String> {
-        match self.version.as_str() {
-            "v3" if self.tls.is_none() => return Err("HTTP v3 requires [modules.http.tls]".into()),
-            "v3" if self.chunked_response => {
-                return Err("HTTP v3 does not support chunked_response".into());
-            }
-            "v1" | "v2" | "v3" => {}
-            _ => {
-                return Err(format!(
-                    "unsupported HTTP version {:?}; expected v1, v2 or v3",
-                    self.version
+    /// Effective protocol list. Use this instead of reading the legacy
+    /// `version` field when configurations may specify multiple protocols.
+    pub fn enabled_versions(&self) -> &[String] {
+        self.versions
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&self.version))
+    }
+
+    pub fn supports(&self, version: &str) -> bool {
+        self.enabled_versions().iter().any(|v| v == version)
+    }
+
+    pub(crate) fn tcp_mode(&self) -> Option<TcpMode> {
+        match (self.supports("v1"), self.supports("v2")) {
+            (true, true) => Some(TcpMode::Negotiate),
+            (true, false) => Some(TcpMode::Http1),
+            (false, true) => Some(TcpMode::Http2),
+            (false, false) => None,
+        }
+    }
+
+    pub(crate) fn all_routes(&self) -> impl Iterator<Item = &RouteConfig> {
+        self.routes
+            .iter()
+            .chain(self.sites.iter().flat_map(|s| &s.routes))
+    }
+
+    /// Identify a borrowed route supplied to Router::with_handler_factory.
+    /// A detached route does not belong to a site. Only used during startup.
+    pub fn site_for_route(&self, route: &RouteConfig) -> Option<&SiteConfig> {
+        self.sites.iter().find(|site| {
+            site.routes
+                .as_ptr_range()
+                .contains(&std::ptr::from_ref(route))
+        })
+    }
+
+    // Global references intentionally share a single handler. A site's own
+    // groups take precedence and are keyed independently of site order.
+    pub(crate) fn resolve_upstream<'a>(
+        &'a self,
+        site: Option<&'a SiteConfig>,
+        name: &str,
+    ) -> Option<(String, &'a UpstreamConfig)> {
+        if let Some(site) = site {
+            if let Some(group) = site.upstreams.get(name) {
+                return Some((
+                    format!("site {:?}/{name}", site.server_names.first()?),
+                    group,
                 ));
+            }
+        }
+        self.upstreams.get(name).map(|group| (name.into(), group))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.versions.is_some() && self.version != "v1" {
+            return Err("HTTP version and versions are mutually exclusive".into());
+        }
+        let versions = self.enabled_versions();
+        if versions.is_empty() {
+            return Err("HTTP versions must not be empty".into());
+        }
+        for (index, version) in versions.iter().enumerate() {
+            if !matches!(version.as_str(), "v1" | "v2" | "v3") {
+                return Err(format!(
+                    "unsupported HTTP version {version:?}; expected v1, v2 or v3"
+                ));
+            }
+            if versions[..index].contains(version) {
+                return Err(format!("HTTP versions contains duplicate {version:?}"));
+            }
+        }
+        if self.supports("v3") {
+            if self.tls.is_none() {
+                return Err("HTTP v3 requires [modules.http.tls]".into());
+            }
+            if self.chunked_response && !self.supports("v1") {
+                return Err("HTTP v3 does not support chunked_response".into());
             }
         }
         if !(1..=MAX_CONCURRENT_BIDI_STREAMS as u32).contains(&self.max_concurrent_streams) {
@@ -457,24 +563,33 @@ impl HttpConfig {
         if self.max_buffer_bytes == 0 {
             return Err("HTTP max_buffer_bytes must be positive".into());
         }
-        if let Some(tls) = &self.tls {
+        if self.sites.len() > MAX_SITES {
+            return Err(format!(
+                "HTTP sites must not contain more than {MAX_SITES} entries"
+            ));
+        }
+        if self.sites.iter().any(|s| s.server_names.len() > 256) {
+            return Err("HTTP sites accept at most 256 server_names per site".into());
+        }
+        crate::router::SiteIndex::new(self)?;
+        if let Some(tls) = self.effective_tls()? {
             tls.validate_structure()?;
         }
         if !(128..=65536).contains(&self.max_header_bytes) {
             return Err("HTTP max_header_bytes must be between 128 and 65536".into());
         }
-        if matches!(self.version.as_str(), "v2" | "v3") {
+        if self.supports("v2") || self.supports("v3") {
             // Allow at least GET / with a one-byte :authority, including
             // 32 bytes per pseudo-field and the extra 's' in https.
             let minimum_head = 166 + usize::from(self.tls.is_some());
             if self.max_header_bytes < minimum_head {
                 return Err(format!(
                     "HTTP {} max_header_bytes must be at least {minimum_head} for a request",
-                    self.version
+                    if self.supports("v2") { "v2" } else { "v3" }
                 ));
             }
         }
-        if self.version == "v2" {
+        if self.supports("v2") {
             let minimum = crate::v2::minimum_buffer_bytes(self);
             if self.max_buffer_bytes < minimum {
                 return Err(format!(
@@ -534,43 +649,61 @@ impl HttpConfig {
                 })?;
             }
         }
-        if self.upstreams.len() > MAX_UPSTREAMS {
+        if self.upstreams.len() + self.sites.iter().map(|s| s.upstreams.len()).sum::<usize>()
+            > MAX_UPSTREAMS
+        {
             return Err(format!(
                 "HTTP upstreams must not contain more than {MAX_UPSTREAMS} entries"
             ));
         }
-        for (name, group) in &self.upstreams {
-            validate_upstream_name(name)
-                .and_then(|()| crate::ReverseProxyHandler::validate_group(group))
-                .map_err(|error| format!("HTTP upstreams[{name:?}]: {error}"))?;
-        }
-        if self.routes.len() > MAX_ROUTES {
+        if self.all_routes().count() > MAX_ROUTES {
             return Err(format!(
                 "HTTP routes must not contain more than {MAX_ROUTES} entries"
             ));
         }
+        self.validate_routes(&self.routes, &self.upstreams)?;
+        for (index, site) in self.sites.iter().enumerate() {
+            self.validate_routes(&site.routes, &site.upstreams)
+                .map_err(|e| format!("HTTP sites[{index}]: {e}"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_routes(
+        &self,
+        entries: &[RouteConfig],
+        upstreams: &BTreeMap<String, UpstreamConfig>,
+    ) -> Result<(), String> {
+        for (name, group) in upstreams {
+            validate_upstream_name(name)
+                .and_then(|()| crate::ReverseProxyHandler::validate_group(group))
+                .map_err(|error| format!("HTTP upstreams[{name:?}]: {error}"))?;
+        }
         let mut routes = BTreeSet::new();
         let mut methods_per_path: BTreeMap<(MatchType, &str), usize> = BTreeMap::new();
-        for (index, route) in self.routes.iter().enumerate() {
+        for (index, route) in entries.iter().enumerate() {
             route
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
-            if matches!(self.version.as_str(), "v2" | "v3") {
+            if self.supports("v2") || self.supports("v3") {
                 for (name, value) in &route.headers {
                     if !valid_h2_h3_field(name, value) {
                         return Err(format!(
                             "HTTP routes[{index}]: invalid HTTP/{} response header {name:?}",
-                            &self.version[1..]
+                            if self.supports("v2") { "2" } else { "3" }
                         ));
                     }
                 }
             }
             if let Some(name) = &route.proxy_upstream {
-                let group = self.upstreams.get(name).ok_or_else(|| {
-                    format!(
-                        "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
-                    )
-                })?;
+                let group = upstreams
+                    .get(name)
+                    .or_else(|| self.upstreams.get(name))
+                    .ok_or_else(|| {
+                        format!(
+                            "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
+                        )
+                    })?;
                 if route.websocket_upstream_version == Some(WebSocketUpstream::V3) {
                     crate::ReverseProxyHandler::validate_quic_group(group)
                         .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
@@ -1482,6 +1615,42 @@ mod tests {
                 assert!(error.contains("max_concurrent_streams"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn protocol_lists_validate_all_enabled_codecs_and_site_routes() {
+        for bad in [
+            "version = 'v1'\nversions = ['v2']",
+            "versions = []",
+            "versions = 'v1'",
+            "versions = ['v1', 'v2', 'v1']",
+            "versions = ['v1', 'v4']",
+            "versions = ['v1','v3']",
+            "versions = ['v1','v2']\nmax_buffer_bytes = 32768",
+            "versions = ['v1','v2']\nmax_header_bytes = 165",
+            "versions = ['v1','v2']\n[[sites]]\nserver_names = ['a.test']\n[[sites.routes]]\nheaders = { HTTP2-Settings = 'x' }",
+            "[[sites]]\nserver_names = ['a.test']\n[[sites.routes]]\nproxy_upstream = 'api'\n[[sites]]\nserver_names = ['b.test']\n[sites.upstreams.api]\nbackends = [{address='localhost:80'}]",
+            "[[sites]]\nserver_names = ['a.test']\n[[sites.routes]]\n[[sites.routes]]",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let c = parse("versions = ['v2','v1']").unwrap();
+        assert!(c.supports("v2") && c.supports("v1") && !c.supports("v3"));
+        assert_eq!(parse("").unwrap().enabled_versions(), ["v1"]);
+    }
+
+    #[test]
+    fn site_tls_requires_exact_dns_names_and_unambiguous_certificates() {
+        let site =
+            "[[sites]]\nserver_names = ['a.test']\n[sites.tls]\ncertificate='c'\nprivate_key='k'";
+        let tls = "[tls]\ncertificate='cert'\nprivate_key='key'\n";
+        assert!(parse(site).is_err());
+        assert!(parse(&format!("{tls}{site}")).is_ok());
+        for name in ["*", "localhost:443", "192.0.2.1", "a.test."] {
+            assert!(parse(&format!("{tls}{}", site.replace("a.test", name))).is_err());
+        }
+        let conflict = format!("{tls}server_names=['A.TEST']\n{site}");
+        assert!(parse(&conflict).unwrap_err().contains("duplicate"));
     }
 
     #[test]

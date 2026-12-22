@@ -88,6 +88,9 @@ pub struct HttpContext {
     pub request_id: String,
     // Retain the selected route across a fragmented upload without re-routing.
     upload_handler: Option<Arc<dyn Handler>>,
+    // The router checks SNI before pinning an upload handler, while public
+    // transport fields still follow the validate_head callback contract.
+    pub(crate) pending_tls: Option<Arc<TlsHandshakeInfo>>,
 }
 
 impl std::fmt::Debug for HttpContext {
@@ -114,7 +117,16 @@ impl HttpContext {
             request,
             request_id,
             upload_handler: None,
+            pending_tls: None,
         }
+    }
+
+    pub(crate) fn routing_sni(&self) -> Option<&str> {
+        self.tls
+            .as_ref()
+            .or(self.pending_tls.as_ref())?
+            .server_name
+            .as_deref()
     }
 
     /// Only the buffered body can grow after the head has been admitted.

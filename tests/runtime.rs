@@ -1390,6 +1390,37 @@ fn startup_rejects_pid_config_inode_collisions_without_modifying_config() {
 }
 
 #[test]
+fn external_site_files_are_protected_from_pid_and_log_writes() {
+    for pid in [true, false] {
+        let directory = TempDirectory::new("site-collision");
+        let source = directory.0.join("site.toml");
+        let original = "server_names = ['site.test']\n";
+        fs::write(&source, original).unwrap();
+        fs::hard_link(&source, directory.0.join("alias")).unwrap();
+        let output = if pid {
+            "[process]\nlisten = []\npid_file = 'alias'"
+        } else {
+            "[process]\nlisten = []\n[logging]\ndirectory = '.'\n[logging.outputs]\ninfo = ['file:alias']"
+        };
+        fs::write(
+            directory.0.join("maia.toml"),
+            format!("{output}\n[modules.http]\nsite_files = ['site.toml']"),
+        )
+        .unwrap();
+        let mut child = ManagedChild::spawn(&directory.0, "master", &["run", "-c", "maia.toml"]);
+        assert!(!child.wait().success(), "{}", child.logs());
+        assert!(
+            child
+                .logs()
+                .contains("must not refer to the configuration file"),
+            "{}",
+            child.logs()
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    }
+}
+
+#[test]
 fn check_validates_module_listener_conflicts_without_opening_sockets() {
     let directory = TempDirectory::new("listener-check");
     let primary = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -200,7 +200,7 @@ struct PidFile {
     id: FileId,
 }
 impl PidFile {
-    fn acquire(path: &Path, config: &Path) -> Result<Self> {
+    fn acquire(path: &Path, configs: &[std::path::PathBuf]) -> Result<Self> {
         let file = match pid_file(path, true) {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
                 return Err(format!("master already running or PID file in use: {e}").into());
@@ -208,8 +208,10 @@ impl PidFile {
             file => file?,
         };
         let id = file_id(&file)?;
-        if id == file_id(&File::open(config)?)? {
-            return Err("PID file must not refer to the configuration file".into());
+        for config in configs {
+            if id == file_id(&File::open(config)?)? {
+                return Err("PID file must not refer to the configuration file".into());
+            }
         }
         if !try_lock(&file, true)? {
             return Err("master already running".into());

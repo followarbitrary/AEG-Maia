@@ -21,7 +21,7 @@ const SMALL_HTTP1_CHARGE: usize = 512;
 pub(crate) const STATIC_HTTP1_CHARGE: usize = 2048;
 
 pub(super) fn can_reuse_http1(config: &HttpConfig) -> bool {
-    config.version == "v1"
+    config.tcp_mode() == Some(crate::TcpMode::Http1)
         && config.max_buffer_bytes / config.max_connections.max(1) >= SMALL_HTTP1_CHARGE * 64
 }
 
@@ -127,6 +127,7 @@ impl HttpContext {
         handler: &dyn Handler,
         upload: bool,
     ) -> Result<(), u16> {
+        self.pending_tls = tls;
         let result = lease
             .as_deref_mut()
             .map_or(Ok(()), |lease| lease.admit_head(config, &self.headers))
@@ -141,7 +142,7 @@ impl HttpContext {
             self.request.peer_addr = Some(lease.peer_addr);
             self.request.client_ip = Some(lease.client_ip());
         }
-        self.request.tls = tls;
+        self.request.tls = self.pending_tls.take();
         result
     }
 }
@@ -208,6 +209,19 @@ impl Admission {
     }
 
     pub(crate) fn acquire(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
+        self.acquire_transport(peer_addr, config, false)
+    }
+
+    pub(crate) fn acquire_quic(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
+        self.acquire_transport(peer_addr, config, true)
+    }
+
+    fn acquire_transport(
+        &self,
+        peer_addr: SocketAddr,
+        config: &HttpConfig,
+        quic: bool,
+    ) -> Option<Lease> {
         let ip = peer_addr.ip().to_canonical();
         // Pooled proxies reserve TCP capacity here and IP capacity at each head.
         let trusted_proxy = config.is_trusted_proxy(ip);
@@ -219,7 +233,7 @@ impl Admission {
                 (!trusted_proxy).then_some(ip),
                 config.connection_limit_for(ip),
                 config.max_connections,
-                config.version == "v3",
+                quic,
             )?;
         Some(Lease {
             usage: self.usage.clone(),
@@ -229,7 +243,7 @@ impl Admission {
             admitted_head: false,
             request_ip: None,
             charged,
-            reuse_limit: if can_reuse_http1(config) {
+            reuse_limit: if !quic && can_reuse_http1(config) {
                 charged.max(SMALL_HTTP1_CHARGE)
             } else {
                 0
@@ -415,6 +429,29 @@ mod tests {
     }
 
     #[test]
+    fn mixed_transports_share_total_capacity_but_only_quic_uses_handshake_slots() {
+        let admission = Admission::new(1024);
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            max_connections: 2,
+            ..Default::default()
+        };
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let first = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
+        let tcp = admission.acquire(peer, &config).unwrap();
+        assert!(admission.acquire(peer, &config).is_none());
+        drop(first);
+        let quic = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire(peer, &config).is_none());
+        drop((quic, tcp));
+        let a = admission.acquire(peer, &config).unwrap();
+        let b = admission.acquire(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
+        drop((a, b));
+    }
+
+    #[test]
     fn unvalidated_quic_handshakes_share_a_subquota_until_verified_or_dropped() {
         use aeg_maia::net::quic::Budget;
         let admission = Admission::new(1024);
@@ -424,16 +461,16 @@ mod tests {
             ..Default::default()
         };
         let peer = "192.0.2.15:443".parse().unwrap();
-        let mut first = admission.acquire(peer, &config).unwrap();
-        assert!(admission.acquire(peer, &config).is_none());
+        let mut first = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
         first.validated();
-        let pending = admission.acquire(peer, &config).unwrap();
-        assert!(admission.acquire(peer, &config).is_none());
+        let pending = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
         drop(pending);
-        assert!(admission.acquire(peer, &config).is_some());
+        assert!(admission.acquire_quic(peer, &config).is_some());
         drop(first);
         config.max_connections = 1;
-        assert!(admission.acquire(peer, &config).is_some());
+        assert!(admission.acquire_quic(peer, &config).is_some());
     }
 
     #[test]

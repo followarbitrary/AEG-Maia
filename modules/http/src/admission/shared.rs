@@ -1,7 +1,7 @@
 //! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
 use super::table::{self, Owner, Table};
-use super::{Refusals, STATIC_HTTP1_CHARGE, can_reuse_http1};
+use super::{Deferred, Refusals, STATIC_HTTP1_CHARGE, can_reuse_http1};
 use crate::HttpConfig;
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use std::collections::BTreeMap;
@@ -85,6 +85,7 @@ pub(super) struct Shared {
     retry_left: Duration,
     refusals: Refusals,
     last_report: Option<Instant>,
+    last_deferral: Option<Instant>,
 }
 
 impl Shared {
@@ -150,6 +151,7 @@ impl Shared {
             retry_left: RETRY_BUDGET,
             refusals: Refusals::default(),
             last_report: None,
+            last_deferral: None,
         }
     }
 
@@ -215,15 +217,38 @@ impl Shared {
         result
     }
 
-    pub(super) fn stream(&mut self, parent: usize) -> Option<usize> {
+    pub(super) fn stream(
+        &mut self,
+        parent: usize,
+        defer_busy: bool,
+    ) -> Result<Option<usize>, Deferred> {
         let limit = self.stream_limit;
-        self.reserve(|table| table.stream(parent, limit)).ok()?
+        let allocate = |table: &mut Table<'_>| table.stream(parent, limit);
+        if !defer_busy {
+            return Ok(self.reserve(allocate).ok().flatten());
+        }
+        match self.try_reserve(allocate) {
+            Ok(id) => Ok(id),
+            Err(AccessError::Failed) => Ok(None),
+            Err(AccessError::Busy) => {
+                self.refusals.h2_deferred = self.refusals.h2_deferred.saturating_add(1);
+                Err(Deferred)
+            }
+        }
+    }
+
+    fn reserve<T>(&mut self, update: impl FnMut(&mut Table<'_>) -> T) -> Result<T, AccessError> {
+        let result = self.try_reserve(update);
+        if matches!(result, Err(AccessError::Busy)) {
+            self.refusals.busy = self.refusals.busy.saturating_add(1);
+        }
+        result
     }
 
     // Only an unexecuted operation can be busy. In particular Ok(false)
     // or Ok(None) is a real refusal, and a failed repair is terminal even
     // if the update already ran. Never replay the operation in either case.
-    fn reserve<T>(
+    fn try_reserve<T>(
         &mut self,
         mut update: impl FnMut(&mut Table<'_>) -> T,
     ) -> Result<T, AccessError> {
@@ -238,9 +263,6 @@ impl Shared {
                 }
             }
             self.retry_left = self.retry_left.saturating_sub(start.elapsed());
-        }
-        if matches!(result, Err(AccessError::Busy)) {
-            self.refusals.busy = self.refusals.busy.saturating_add(1);
         }
         result
     }
@@ -436,17 +458,27 @@ impl Shared {
             return Err("HTTP admission region unavailable".into());
         }
         // Report per worker without needing the very lock that was busy.
-        if self.refusals.busy != 0 || self.refusals.buffer != 0 {
-            let now = Instant::now();
-            if self
-                .last_report
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
-            {
-                self.last_report = Some(now);
-                return Ok(Some(std::mem::take(&mut self.refusals)));
-            }
+        let refused = self.refusals.busy != 0 || self.refusals.buffer != 0;
+        if !refused && self.refusals.h2_deferred == 0 {
+            return Ok(None);
         }
-        Ok(None)
+        // A deferred request may still fail on a later tick. Never let an
+        // informational message suppress the first actual refusal warning.
+        let now = Instant::now();
+        let due = |last: Option<Instant>| {
+            last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+        };
+        let mut report = Refusals::default();
+        if refused && due(self.last_report) {
+            self.last_report = Some(now);
+            report.busy = std::mem::take(&mut self.refusals.busy);
+            report.buffer = std::mem::take(&mut self.refusals.buffer);
+        }
+        if self.refusals.h2_deferred != 0 && due(self.last_deferral) {
+            self.last_deferral = Some(now);
+            report.h2_deferred = std::mem::take(&mut self.refusals.h2_deferred);
+        }
+        Ok((report.busy != 0 || report.buffer != 0 || report.h2_deferred != 0).then_some(report))
     }
 }
 

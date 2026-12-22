@@ -29,7 +29,12 @@ pub(super) fn can_reuse_http1(config: &HttpConfig) -> bool {
 pub(crate) struct Refusals {
     pub(crate) busy: u64,
     pub(crate) buffer: u64,
+    pub(crate) h2_deferred: u64,
 }
+
+/// The reservation never ran. Only a caller retaining the original input
+/// and bounding the number of later attempts may opt into deferral.
+pub(crate) struct Deferred;
 
 pub(crate) struct Admission {
     usage: Arc<Mutex<Shared>>,
@@ -291,12 +296,16 @@ impl Lease {
     /// Direct clients hold their IP charge on the connection. A proxy can
     /// hold several independent client IPs concurrently on the same socket.
     pub(crate) fn for_stream(&self) -> Option<Self> {
+        self.try_for_stream(false).ok().flatten()
+    }
+
+    pub(crate) fn try_for_stream(&self, defer_busy: bool) -> Result<Option<Self>, Deferred> {
         let id = self
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .stream(self.id)?;
-        Some(Self {
+            .stream(self.id, defer_busy)?;
+        Ok(id.map(|id| Self {
             usage: self.usage.clone(),
             peer_addr: self.peer_addr,
             id,
@@ -305,7 +314,7 @@ impl Lease {
             request_ip: None,
             charged: 0,
             reuse_limit: 0,
-        })
+        }))
     }
 
     /// Run exactly once per validated head, before accepting any body data.
@@ -368,6 +377,11 @@ impl Lease {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .available(self.id, self.charged)
+    }
+
+    /// Unlike buffer_limit(), only credit already held by this lease.
+    pub(crate) fn covers(&self, bytes: usize) -> bool {
+        bytes <= self.charged
     }
 
     pub(crate) fn retain(&mut self, bytes: usize) -> bool {

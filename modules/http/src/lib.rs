@@ -659,13 +659,24 @@ impl Module for HttpModule {
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
         if let Some(counts) = refusals {
-            let _ = ctx.logger.warn(
-                self.name(),
-                format_args!(
-                    "HTTP reservations refused: admission_busy={} buffer_limit={}",
-                    counts.busy, counts.buffer
-                ),
-            );
+            if counts.busy != 0 || counts.buffer != 0 {
+                let _ = ctx.logger.warn(
+                    self.name(),
+                    format_args!(
+                        "HTTP reservations refused: admission_busy={} buffer_limit={}",
+                        counts.busy, counts.buffer
+                    ),
+                );
+            }
+            if counts.h2_deferred != 0 {
+                let _ = ctx.logger.info(
+                    self.name(),
+                    format_args!(
+                        "HTTP stream admission deferred: h2_deferred={}",
+                        counts.h2_deferred
+                    ),
+                );
+            }
         }
         if let Some(count) = warning {
             let _ = ctx.logger.warn(

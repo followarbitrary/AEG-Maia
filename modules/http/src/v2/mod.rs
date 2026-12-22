@@ -17,7 +17,7 @@ use crate::types::AccessFields;
 use crate::{AccessLog, ExchangeContext, Handler, HttpConfig};
 use aeg_maia::net::{Connection as Socket, TlsHandshakeInfo};
 pub(crate) use frame::PREFACE;
-use session::Session;
+use session::{FrameStatus, Session};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::task::Waker;
@@ -98,9 +98,9 @@ impl Input {
         self.storage.capacity()
     }
 
-    fn trim_excess(&mut self) {
+    fn trim_excess(&mut self, minimum: usize) {
         self.compact();
-        self.storage.truncate(self.end.max(CHUNK));
+        self.storage.truncate(self.end.max(minimum));
         self.storage.shrink_to_fit();
     }
 
@@ -453,13 +453,28 @@ impl Transport {
                     }
                 };
                 let len = 9 + frame.payload.len();
-                offset += len;
                 frames += 1;
                 accepted += usize::from(frame.kind == frame::HEADERS);
-                if let Err(code) = session.frame(frame, started, turn) {
-                    session.error(code);
-                    break;
+                match session.frame(frame, started, bytes.len(), turn) {
+                    Ok(FrameStatus::Consumed) => {}
+                    Ok(FrameStatus::Deferred) => {
+                        // Earlier CONTINUATION fragments can now occupy
+                        // part of the lease previously held by this input.
+                        if !session.input_fits(self.input.capacity()) {
+                            self.input.consume(offset);
+                            offset = 0;
+                            self.input.trim_excess(0);
+                        }
+                        resume_read = true;
+                        break;
+                    }
+                    Err(code) => {
+                        offset += len;
+                        session.error(code);
+                        break;
+                    }
                 }
+                offset += len;
                 if session.in_headers() {
                     self.read_size += len as u64;
                 } else {
@@ -558,7 +573,7 @@ impl Transport {
             return false;
         }
         if compact_input {
-            self.input.trim_excess();
+            self.input.trim_excess(CHUNK);
         }
         if table_extra != 0 {
             session.hpack.compact();

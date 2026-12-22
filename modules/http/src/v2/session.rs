@@ -13,14 +13,40 @@ use std::time::{Duration, Instant};
 const SHUTDOWN_PING: &[u8; 8] = b"MaiaQuit";
 const MAX_STREAM_RECEIVE: usize = 128 * 1024;
 const MAX_CONNECTION_RECEIVE: usize = 512 * 1024;
+// A stalled worker must not indefinitely block later frames on this socket.
+// All attempts still share the worker's normal per-tick admission budget.
+const MAX_ADMISSION_DEFERRALS: u8 = 4;
 
-struct Block {
+pub(super) enum FrameStatus {
+    Consumed,
+    Deferred,
+}
+
+#[derive(Clone, Copy)]
+struct Head {
     id: u32,
     end: bool,
     self_dependency: bool,
+    started: Instant,
+}
+
+struct Block {
+    head: Head,
     fragments: usize,
     bytes: Vec<u8>,
-    started: Instant,
+}
+
+impl Block {
+    fn append(&mut self, fragment: &[u8], limit: usize) {
+        // Reserve geometrically up to the advertised field-block cap.
+        let len = self.bytes.len() + fragment.len();
+        if len > self.bytes.capacity() {
+            let target = len.max(2 * self.bytes.capacity()).min(limit);
+            self.bytes.reserve_exact(target - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(fragment);
+        self.fragments += 1;
+    }
 }
 
 pub(super) struct Session {
@@ -40,6 +66,7 @@ pub(super) struct Session {
     pub(super) initial_settings: bool,
     pub(super) hpack: hpack::Context,
     block: Option<Block>,
+    admission_deferrals: u8,
     last_accepted: u32,
     requests: usize,
     final_goaway: bool,
@@ -72,6 +99,7 @@ impl Session {
             initial_settings: true,
             hpack: hpack::Context::default(),
             block: None,
+            admission_deferrals: 0,
             last_accepted: 0,
             requests: 0,
             final_goaway: false,
@@ -316,27 +344,65 @@ impl Session {
         Ok(())
     }
 
+    pub(super) fn input_fits(&self, bytes: usize) -> bool {
+        self.lease.covers(
+            super::connection_reserve()
+                + self.block_capacity()
+                + self.output.capacity().saturating_sub(CHUNK)
+                + self.hpack.extra_capacity()
+                + bytes,
+        )
+    }
+
     fn field_block(
         &mut self,
-        id: u32,
-        end: bool,
-        self_dependency: bool,
-        started: Instant,
-        bytes: &[u8],
+        head: Head,
+        fragment: &[u8],
+        unread: usize,
         turn: &mut Turn<'_>,
-    ) -> Result<(), u32> {
-        let active = self.streams.get_mut(id).is_some();
+    ) -> Result<FrameStatus, u32> {
+        let Head {
+            id,
+            end,
+            self_dependency,
+            started,
+        } = head;
         let reject = self.drain_until.is_some()
             || self.final_goaway
             || self.streams.len() >= turn.config.max_concurrent_streams as usize;
+        // Try before mutating HPACK, last stream ID or the partial block. On
+        // contention the complete final frame stays in the charged input.
+        let lease = if id > self.last && !self_dependency && !reject {
+            // The lock may still be busy at the end of this turn. Only
+            // park bytes we can cover even without any new buffer credit.
+            let can_defer =
+                self.admission_deferrals < MAX_ADMISSION_DEFERRALS && self.input_fits(unread);
+            match self.lease.try_for_stream(can_defer) {
+                Ok(lease) => lease,
+                Err(_) => {
+                    self.admission_deferrals += 1;
+                    return Ok(FrameStatus::Deferred);
+                }
+            }
+        } else {
+            None
+        };
+        self.admission_deferrals = 0;
+        let mut block = self.block.take();
+        let bytes = if let Some(block) = &mut block {
+            block.append(fragment, turn.config.max_header_bytes.max(MAX_FRAME));
+            &block.bytes[..]
+        } else {
+            fragment
+        };
         // Preserve connection-wide compression state but avoid materializing
         // an application header list when the stream cannot be dispatched.
-        let retain = !self_dependency
-            && if active {
-                end
-            } else {
-                id > self.last && !reject
-            };
+        let active = if id <= self.last {
+            self.streams.get_mut(id)
+        } else {
+            None
+        };
+        let retain = lease.is_some() || (active.is_some() && end && !self_dependency);
         let fields = self
             .hpack
             .decoder
@@ -349,7 +415,7 @@ impl Session {
                 },
             )
             .map_err(|_| COMPRESSION_ERROR)?;
-        if let Some(stream) = self.streams.get_mut(id) {
+        if let Some(stream) = active {
             if self_dependency || !end {
                 self.stream_error(id, PROTOCOL_ERROR);
             } else if let Err(code) = stream.trailers(fields, turn) {
@@ -358,26 +424,22 @@ impl Session {
                 self.streams.refresh(id, turn.config);
                 self.streams.schedule(id);
             }
-            return Ok(());
+            return Ok(FrameStatus::Consumed);
         }
         if id <= self.last {
             if self.resets.contains(&id) {
-                return Ok(());
+                return Ok(FrameStatus::Consumed);
             }
             return Err(PROTOCOL_ERROR);
         }
         self.last = id;
         if self_dependency {
             self.reset(id, PROTOCOL_ERROR);
-            return Ok(());
+            return Ok(FrameStatus::Consumed);
         }
-        if reject {
+        let Some(lease) = lease else {
             self.reset(id, REFUSED_STREAM);
-            return Ok(());
-        }
-        let Some(lease) = self.lease.for_stream() else {
-            self.reset(id, REFUSED_STREAM);
-            return Ok(());
+            return Ok(FrameStatus::Consumed);
         };
         self.last_accepted = id;
         turn.rate_now = self.streams.rate_now(turn.now);
@@ -385,7 +447,7 @@ impl Session {
             Ok(stream) => stream,
             Err(code) => {
                 self.reset(id, code);
-                return Ok(());
+                return Ok(FrameStatus::Consumed);
             }
         };
         if stream.expects_continue() {
@@ -408,53 +470,39 @@ impl Session {
                 self.drain(turn);
             }
         }
-        Ok(())
+        Ok(FrameStatus::Consumed)
     }
 
     pub(super) fn frame(
         &mut self,
         frame: Frame<'_>,
         started: Instant,
+        unread: usize,
         turn: &mut Turn<'_>,
-    ) -> Result<(), u32> {
+    ) -> Result<FrameStatus, u32> {
         let id = frame.id;
-        self.limits.check(&frame, turn.now, turn.config)?;
+        // A deferred frame remains at the front of the transport input.
+        // It already paid the frame, stream and HPACK rate charges.
+        if self.admission_deferrals == 0 {
+            self.limits.check(&frame, turn.now, turn.config)?;
+        }
         if self.initial_settings && (frame.kind != SETTINGS || frame.flags & ACK != 0) {
             return Err(PROTOCOL_ERROR);
         }
-        if let Some(mut block) = self.block.take() {
-            if frame.kind != CONTINUATION || block.id != id {
+        if let Some(block) = &mut self.block {
+            if frame.kind != CONTINUATION || block.head.id != id {
                 return Err(PROTOCOL_ERROR);
             }
-            block.fragments += 1;
-            if block.fragments > 64
-                || block.bytes.len() + frame.payload.len()
-                    > turn.config.max_header_bytes.max(MAX_FRAME)
-            {
+            let limit = turn.config.max_header_bytes.max(MAX_FRAME);
+            if block.fragments >= 64 || block.bytes.len() + frame.payload.len() > limit {
                 return Err(ENHANCE_YOUR_CALM);
             }
-            // Reserve geometrically up to the advertised field-block cap.
-            let len = block.bytes.len() + frame.payload.len();
-            if len > block.bytes.capacity() {
-                let target = len
-                    .max(2 * block.bytes.capacity())
-                    .min(turn.config.max_header_bytes.max(MAX_FRAME));
-                block.bytes.reserve_exact(target - block.bytes.len());
-            }
-            block.bytes.extend_from_slice(frame.payload);
             if frame.flags & END_HEADERS != 0 {
-                self.field_block(
-                    id,
-                    block.end,
-                    block.self_dependency,
-                    block.started,
-                    &block.bytes,
-                    turn,
-                )?;
-            } else {
-                self.block = Some(block);
+                let head = block.head;
+                return self.field_block(head, frame.payload, unread, turn);
             }
-            return Ok(());
+            block.append(frame.payload, limit);
+            return Ok(FrameStatus::Consumed);
         }
         // No server-initiated streams exist. Only PRIORITY can reference an
         // idle stream without opening it.
@@ -471,18 +519,20 @@ impl Session {
                     return Err(PROTOCOL_ERROR);
                 }
                 let (fragment, self_dependency) = frame.fragment()?;
-                let end = frame.flags & END_STREAM != 0;
+                let head = Head {
+                    id,
+                    end: frame.flags & END_STREAM != 0,
+                    started,
+                    self_dependency,
+                };
                 if frame.flags & END_HEADERS == 0 {
                     self.block = Some(Block {
-                        id,
-                        end,
-                        started,
-                        self_dependency,
+                        head,
                         fragments: 1,
                         bytes: fragment.to_vec(),
                     });
                 } else {
-                    self.field_block(id, end, self_dependency, started, fragment, turn)?;
+                    return self.field_block(head, fragment, unread, turn);
                 }
             }
             CONTINUATION => return Err(PROTOCOL_ERROR),
@@ -509,7 +559,7 @@ impl Session {
             GOAWAY => self.finish_drain(),
             _ => {}
         }
-        Ok(())
+        Ok(FrameStatus::Consumed)
     }
 
     fn grant(&mut self, id: u32, bytes: usize) {

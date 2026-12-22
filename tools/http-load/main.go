@@ -159,10 +159,13 @@ var invalidResponse = errors.New("invalid response")
 
 func classify(err error) string {
 	var code statusError
+	var stream http2.StreamError
 	var ne net.Error
 	switch {
 	case errors.As(err, &code):
 		return fmt.Sprintf("http_%d", code)
+	case errors.As(err, &stream) && stream.Code == http2.ErrCodeRefusedStream:
+		return "h2_refused_stream"
 	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
 		return "eof"
 	case errors.As(err, &ne) && ne.Timeout():

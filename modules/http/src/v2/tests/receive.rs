@@ -57,7 +57,7 @@ fn partial_frames_survive_read_boundaries_compaction_and_would_block() {
     input.consume(MAX_FRAME + 9);
     assert!(input.is_empty());
     assert_eq!(input.read(&mut peer, CHUNK).unwrap(), 17);
-    input.trim_excess();
+    input.trim_excess(CHUNK);
     assert_eq!(input.capacity(), CHUNK);
     assert_eq!(parse(&input).unwrap().unwrap().payload, b"12345678");
 }

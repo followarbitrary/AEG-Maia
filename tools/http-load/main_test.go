@@ -12,6 +12,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"golang.org/x/net/http2"
 )
 
 func TestFixtureAddress(t *testing.T) {
@@ -419,6 +421,20 @@ func TestClassifyError(t *testing.T) {
 		if got := classify(err); got != want {
 			t.Errorf("classify(%v) = %s, want %s", err, got, want)
 		}
+	}
+}
+
+func TestSummaryCountsHTTP2RefusedStreams(t *testing.T) {
+	refused := http2.StreamError{StreamID: 1, Code: http2.ErrCodeRefusedStream}
+	results := []result{
+		{failure: refused},
+		{failure: fmt.Errorf("read body: %w", refused)},
+		{failure: http2.StreamError{StreamID: 3, Code: http2.ErrCodeCancel}},
+		{failure: statusError(503)},
+	}
+	counts := summarize(results, 1, 0, 0, time.Second, time.Second)["error_counts"].(map[string]int)
+	if counts["h2_refused_stream"] != 2 || counts["other"] != 1 || counts["http_503"] != 1 {
+		t.Fatalf("unexpected error counts: %v", counts)
 	}
 }
 

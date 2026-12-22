@@ -1108,7 +1108,9 @@ region_bytes = 1048576
 
 准入表记录连接和流的归属、IP 计数、保留的缓冲容量和拒绝告警计数。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，禁用自动补拉时也能回收。只有申请新额度时遇到锁竞争或尚有待归还的额度，才在快速尝试后继续让出 CPU 并重试。同一 worker 相邻两次刷新之间共用 2 ms 的额外重试软预算。真实超限直接拒绝，共享区故障交给 worker 错误处理。重试耗尽仍拒绝新增占用，未能归还的额度继续计费，后续分批处理。重试只涉及准入表，不会重发上游请求。
 
-出现登记失败时，worker 每秒最多汇总一次 `HTTP reservations refused`。其中 `admission_busy` 统计繁忙导致的申请失败，`buffer_limit` 统计共享表拒绝的缓冲增额。两者均按申请次数计数。连接和 IP 容量限制仍独立生效。多 worker 反代回归场景及测试结果见[反代与短响应复测](docs/http-proxy-baselines.md#http-proxy-retest)。
+HTTP/2 新流登记若因共享表繁忙而未执行，且该连接已登记的缓冲额度足以保留未读帧，worker 会先处理其他工作，再按原顺序重试。每个新流最多延后 4 个调度轮次，各轮仍共用该 worker 的 2 ms 软预算。延后期间不重复扣减帧、流或 HPACK 速率额度，不重置读超时。真实流配额耗尽时立即返回 `REFUSED_STREAM`。持续繁忙或无法在已有额度内保留帧时也会拒绝新流。
+
+出现登记失败时，worker 每秒最多汇总一次 `HTTP reservations refused`。其中 `admission_busy` 统计繁忙导致的申请失败，`buffer_limit` 统计共享表拒绝的缓冲增额。两者均按申请次数计数。HTTP/2 延后操作单独按秒汇总到 INFO 日志的 `h2_deferred`，同一流可计多次，最终成功的流也可能触发此计数。连接和 IP 容量限制仍独立生效。多 worker 反代回归场景及测试结果见[反代与短响应复测](docs/http-proxy-baselines.md#http-proxy-retest)。
 
 ### 共享区访问与恢复
 

@@ -561,6 +561,8 @@ fn idle_connections_fit_the_default_connection_limit_without_reserving_unreceive
     assert!(connection_reserve() + c.io.input.capacity() <= allowance);
 }
 
+#[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+mod admission;
 mod compression;
 mod receive;
 mod regression;

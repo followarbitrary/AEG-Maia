@@ -312,7 +312,7 @@ maia_http_load --modes h1 --concurrency 128 --workers 2 --pool 128 --rate 72000 
   - `unstarted_mean` 和 `in_flight_mean` 分别是已到计划时刻但尚未发起、已发起但尚未完成的时间加权平均请求数。`backlog_mean` 是两者之和。在途时间包含客户端、网络、代理和上游的耗时。
   - `serial_blocked_mean` 统计固定派发中等待同一连接前序请求完成的平均计划数。`pool_blocked_mean` 统计共享派发中等待客户端连接领取的平均计划数。两种模式中未适用的一项为零。`ready_mean` 统计前序已完成或已领取、但尚未实际发出的平均计划数。三项之和为 `unstarted_mean`。只积分每段与计时窗口重叠的部分，排空后计算。三者都在压测端计量，不能直接当作反代内部队列深度。
   - 测量结束后用每条请求的原始时间重建两个区间，截去窗口外的部分，分别累加区间长度再除以窗口时长。例如 5 ms 窗口内累计等待发起 4.5 请求毫秒、在途 7 请求毫秒，平均积压为 2.3 个请求。比较多轮时可同时看均值和截止快照，区分持续积压和临近截止的突发波动。
-- `error_counts` 按 HTTP 状态（如 `http_503`）、`eof`、`reset`、`timeout`、`invalid_response`、`other` 统计计时和收尾阶段的错误。建连与预热失败的分类见标准错误。`TcpActiveOpens` 是隔离环境预热后至收尾的 TCP 主动打开数，可在下游不重拨时估计反代新建上游连接数。
+- `error_counts` 按 HTTP 状态（如 `http_503`）、`h2_refused_stream`、`eof`、`reset`、`timeout`、`invalid_response`、`other` 统计计时和收尾阶段的错误。`error` 只给出一个样本，HTTP/2 流拒绝次数以 `error_counts.h2_refused_stream` 为准。建连与预热失败的分类见标准错误。`TcpActiveOpens` 是隔离环境预热后至收尾的 TCP 主动打开数，可在下游不重拨时估计反代新建上游连接数。
 
 ### 对齐定速积压与 vCPU 唤醒延迟
 

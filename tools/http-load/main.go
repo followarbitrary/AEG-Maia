@@ -1,4 +1,4 @@
-// Isolated loopback load generator. One persistent connection per H1 lane;
+// Isolated load generator. One persistent connection per H1 lane;
 // H2/H3 lanes share explicit client connections without automatic redial.
 package main
 
@@ -17,6 +17,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -32,7 +33,9 @@ import (
 
 const timeout = 4 * time.Second
 const server = "127.0.0.1:9843"
+const defaultOrigin = "127.0.0.1:9844"
 const slowThresholdMS = 50
+const maxTimeline = 120 * time.Second
 
 var expected = "ok"
 
@@ -89,12 +92,19 @@ func (w *workload) reportH1(summary map[string]any) {
 	}
 }
 
-func origin() {
-	listener, err := net.Listen("tcp4", "127.0.0.1:9844")
+// Cross-host fixtures use explicit numeric addresses within the test network.
+func validFixtureAddress(value string) bool {
+	endpoint, err := netip.ParseAddrPort(value)
+	ip := endpoint.Addr()
+	return err == nil && endpoint.Port() != 0 && ip.Is4() && (ip.IsLoopback() || ip.IsPrivate())
+}
+
+func origin(listen string) {
+	listener, err := net.Listen("tcp4", listen)
 	if err != nil {
 		log.Fatal(err)
 	}
-	packet := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(expected), expected)
+	packet := []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s", len(expected), expected))
 	fmt.Println("ready")
 	for {
 		conn, err := listener.Accept()
@@ -103,26 +113,41 @@ func origin() {
 		}
 		go func() {
 			defer conn.Close()
-			r := bufio.NewReader(conn)
-			for {
-				line, err := r.ReadString('\n')
-				if err != nil || line != "GET /bench HTTP/1.1\r\n" {
-					return
-				}
-				for {
-					header, err := r.ReadString('\n')
-					if err != nil {
-						return
-					}
-					if header == "\r\n" {
-						break
-					}
-				}
-				if _, err := io.WriteString(conn, packet); err != nil {
-					return
-				}
-			}
+			serveOrigin(bufio.NewReader(conn), conn, packet)
 		}()
+	}
+}
+
+// The reader belongs to one connection. All writers share the immutable response.
+func serveOrigin(r *bufio.Reader, w io.Writer, packet []byte) {
+	for {
+		line, err := r.ReadSlice('\n')
+		if err != nil || !bytes.Equal(line, []byte("GET /bench HTTP/1.1\r\n")) {
+			return
+		}
+		for {
+			header, err := r.ReadSlice('\n')
+			if err == bufio.ErrBufferFull {
+				// Drain the rest of a long header. Its last fragment can be
+				// exactly CRLF without being the end of the header block.
+				for err == bufio.ErrBufferFull {
+					_, err = r.ReadSlice('\n')
+				}
+				if err != nil {
+					return
+				}
+				continue
+			}
+			if err != nil {
+				return
+			}
+			if bytes.Equal(header, []byte("\r\n")) {
+				break
+			}
+		}
+		if n, err := w.Write(packet); err != nil || n != len(packet) {
+			return
+		}
 	}
 }
 
@@ -208,9 +233,21 @@ func checkBody(res *http.Response, err error, major int, expected string) error 
 
 type get func() error
 
-func dial(proto string, config *tls.Config, w *workload, verify *h1Verifier) (get, func(), error) {
+func clientTLSConfig(proto, file string) (*tls.Config, error) {
+	if proto == "h1" {
+		return nil, nil
+	}
+	certs := x509.NewCertPool()
+	cert, err := os.ReadFile(file)
+	if err != nil || !certs.AppendCertsFromPEM(cert) {
+		return nil, fmt.Errorf("expected %s", file)
+	}
+	return &tls.Config{RootCAs: certs, ServerName: "localhost", NextProtos: []string{"h3"}}, nil
+}
+
+func dial(proto, target string, config *tls.Config, w *workload, verify *h1Verifier) (get, func(), error) {
 	if proto == "h1" || proto == "tls" || proto == "h2" {
-		conn, err := net.DialTimeout("tcp4", server, timeout)
+		conn, err := net.DialTimeout("tcp4", target, timeout)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -370,6 +407,7 @@ type result struct {
 	within, startedWithin, errorsWithin int
 	failure                             error
 	planned, lag                        []time.Duration
+	claims                              []claim // Only populated by shared H1 dispatch.
 }
 
 // Arrivals start at t=0 and exclude the right edge. Bound both products
@@ -392,13 +430,16 @@ func arrivalOffset(seq, rate int64) time.Duration {
 // has a known upper bound. For closed loops, allow some headroom over warmup.
 // Cap the reservation across all lanes, never the number of recorded samples.
 func sampleCapacity(warmed int, warmup, duration time.Duration, scheduled int64, lanes int) int {
-	limit := (1 << 20) / lanes
 	if scheduled > 0 {
+		// Avoid simultaneous slice growth across lanes at 200k/s for 15s.
+		// Three Duration arrays reserve at most 96 MiB of sample storage.
+		limit := (1 << 22) / lanes
 		return int(min(int64(limit), 1+(scheduled-1)/int64(lanes)))
 	}
 	if warmup <= 0 {
 		return 0
 	}
+	limit := (1 << 20) / lanes
 	estimate := 1.25 * float64(warmed) * float64(duration) / float64(warmup)
 	return int(min(float64(limit), estimate))
 }
@@ -433,6 +474,8 @@ func barrier(in *bufio.Reader) {
 
 func main() {
 	proto := flag.String("proto", "h1", "h1, tls, h2, h3, or origin")
+	target := flag.String("target", server, "plain H1 server, private or loopback IPv4:port")
+	listen := flag.String("origin-listen", defaultOrigin, "origin listener, private or loopback IPv4:port")
 	lanes := flag.Int("c", 1, "outstanding requests")
 	streams := flag.Int("streams", 32, "max concurrent requests per H2/H3 connection")
 	duration := flag.Duration("duration", 2*time.Second, "timed interval")
@@ -443,9 +486,23 @@ func main() {
 	pipeline := flag.Int("pipeline", 1, "plain HTTP/1 GETs per batch")
 	rate := flag.Int64("rate", 0, "scheduled arrivals per second, zero for closed loop")
 	stallProbe := flag.Bool("stall-probe", false, "include timing origin, fixed-rate timeline and slow request intervals")
+	windowOnly := flag.Bool("window-only", false, "limit -stall-probe timeline to the timed window and omit slow request intervals")
+	dispatch := flag.String("h1-dispatch", "fixed", "fixed lanes or shared fixed-rate H1 GET schedule")
 	h1Parser := flag.String("h1-parser", "auto", "plain H1 response validation: auto or stdlib")
 	h1HeadBytes := flag.Int("h1-head-bytes", 0, "plain H1 request size: 0 (short) or 1024")
 	flag.Parse()
+	if !validDispatch(*dispatch, *proto, *rate, *upload, *pipeline) {
+		log.Fatal("-h1-dispatch must be fixed or shared (shared requires -proto h1, a positive rate, GET and -pipeline 1)")
+	}
+	if !validFixtureAddress(*target) || (*proto != "h1" && *target != server) {
+		log.Fatal("-target requires a private or loopback IPv4:port with -proto h1")
+	}
+	if !validFixtureAddress(*listen) || (*proto != "origin" && *listen != defaultOrigin) {
+		log.Fatal("-origin-listen requires a private or loopback IPv4:port with -proto origin")
+	}
+	if *windowOnly && (!*stallProbe || *proto == "origin" || *rate <= 0 || *duration > maxTimeline) {
+		log.Fatal("-window-only requires -stall-probe, a positive rate and a client duration up to 120s")
+	}
 	if (*h1Parser != "auto" && *h1Parser != "stdlib") ||
 		(*h1HeadBytes != 0 && *h1HeadBytes != 1024) ||
 		(*proto != "h1" && (*h1HeadBytes != 0 || *h1Parser != "auto")) {
@@ -476,7 +533,7 @@ func main() {
 		expected = strings.Repeat("x", *body)
 	}
 	if *proto == "origin" {
-		origin()
+		origin(*listen)
 		return
 	}
 	if *proto == "h1" || *proto == "tls" {
@@ -485,12 +542,10 @@ func main() {
 	if *proto != "h1" && *proto != "tls" && *proto != "h2" && *proto != "h3" {
 		log.Fatal("invalid settings")
 	}
-	certs := x509.NewCertPool()
-	cert, err := os.ReadFile("cert.pem")
-	if err != nil || !certs.AppendCertsFromPEM(cert) {
-		log.Fatal("expected cert.pem")
+	tlsConfig, err := clientTLSConfig(*proto, "cert.pem")
+	if err != nil {
+		log.Fatal(err)
 	}
-	tlsConfig := &tls.Config{RootCAs: certs, ServerName: "localhost", NextProtos: []string{"h3"}}
 	count := (*lanes + *streams - 1) / *streams
 	// Writes borrow the immutable request. Each H1 connection owns its reader
 	// and verifier, including any scratch space for split bodies.
@@ -510,13 +565,17 @@ func main() {
 			if *proto == "h1" || *proto == "tls" {
 				verifiers[i] = newH1Verifier(expected, *h1Parser)
 			}
-			conns[i], closeConn[i], err = dial(*proto, tlsConfig, work, verifiers[i])
+			conns[i], closeConn[i], err = dial(*proto, *target, tlsConfig, work, verifiers[i])
 			if err != nil {
 				log.Fatalf("dial %d [%s]: %v", i, classify(err), err)
 			}
 		}()
 	}
 	wg.Wait()
+	var shared *sharedPlan
+	if *dispatch == "shared" {
+		shared = &sharedPlan{rate: *rate, scheduled: scheduled}
+	}
 	results := make([]result, *lanes)
 	start := make(chan struct{})
 	var begin, deadline time.Time
@@ -543,13 +602,26 @@ func main() {
 				verifiers[i].fallbacks = 0
 			}
 			n := sampleCapacity(warmed, time.Since(warmStart), *duration, scheduled, *lanes)
+			// Shared lanes can process more than an even share. Leave room
+			// for imbalance without exceeding 2^22 preallocated samples.
+			if shared != nil {
+				n = min(n+n/4, (1<<22) / *lanes)
+			}
 			r := result{latency: make([]time.Duration, 0, n)}
+			if shared != nil {
+				r.claims = make([]claim, 0, n)
+			}
 			if *rate > 0 {
 				r.planned = make([]time.Duration, 0, n)
 				r.lag = make([]time.Duration, 0, n)
 			}
 			ready.Done()
 			<-start
+			if shared != nil {
+				shared.run(&r, begin, deadline, request)
+				results[i] = r
+				return
+			}
 			for seq := int64(i); *rate == 0 || seq < scheduled; seq += int64(*lanes) {
 				var target time.Time
 				if *rate > 0 {
@@ -587,10 +659,15 @@ func main() {
 	}
 	summary := summarize(results, count, *rate, scheduled, *duration, elapsed)
 	if *stallProbe {
-		addStallProbe(summary, begin, results, *rate)
+		var window time.Duration
+		if *windowOnly {
+			window = *duration
+		}
+		addStallProbe(summary, begin, results, *rate, window)
 	}
 	if *proto == "h1" {
 		summary["h1_parser"] = *h1Parser
+		summary["h1_dispatch"] = *dispatch
 		work.reportH1(summary)
 		fallbacks := 0
 		for _, v := range verifiers {
@@ -662,8 +739,64 @@ func summarize(results []result, count int, rate, scheduled int64, duration, ela
 		}
 		// The combined sample is sorted. Per-lane slices still retain issue order.
 		plannedTail(summary, results, rate, planned[(len(planned)*99-1)/100])
+		if failed == 0 && int64(len(all)) == scheduled {
+			windowBacklog(summary, results, rate, duration)
+		}
 	}
 	return summary
+}
+
+// Integrate queue depth over the timed window from the original per-lane
+// samples. Each request contributes only its overlap with the window, even
+// if it starts or finishes during drain. No sampling timer is needed.
+func windowBacklog(summary map[string]any, results []result, rate int64, duration time.Duration) {
+	var waiting, active float64
+	var inFlight, blocked, ready, poolBlocked int64
+	var shared bool
+	for lane, r := range results {
+		if r.claims == nil {
+			// A fixed lane can have at most one unstarted request whose
+			// predecessor has already completed. All later slots must wait.
+			pending := len(r.planned) - r.startedWithin
+			if pending > 0 && r.startedWithin <= r.within {
+				ready++
+				pending--
+			}
+			blocked += int64(pending)
+		} else {
+			shared = true
+		}
+		for i, elapsed := range r.planned {
+			seq := r.sequence(lane, len(results), i)
+			remaining := duration - arrivalOffset(seq, rate)
+			if r.claims != nil && r.lag[i] >= remaining {
+				// An unstarted slot was either assigned to a connection
+				// before the deadline or was still waiting for the pool.
+				if r.claims[i].poolWait >= remaining {
+					poolBlocked++
+				} else {
+					ready++
+				}
+			}
+			wait := min(r.lag[i], remaining)
+			waiting += float64(wait)
+			active += float64(min(elapsed, remaining) - wait)
+			// Match record: starts must precede the deadline, while
+			// completions exactly at the deadline are already counted.
+			if r.lag[i] < remaining && elapsed > remaining {
+				inFlight++
+			}
+		}
+	}
+	if shared {
+		summary["pool_blocked_at_deadline"] = poolBlocked
+	}
+	summary["in_flight_at_deadline"] = inFlight
+	summary["serial_blocked_at_deadline"] = blocked
+	summary["ready_at_deadline"] = ready
+	summary["unstarted_mean"] = waiting / float64(duration)
+	summary["in_flight_mean"] = active / float64(duration)
+	summary["backlog_mean"] = (waiting + active) / float64(duration)
 }
 
 type requestInterval struct {
@@ -674,13 +807,14 @@ type requestInterval struct {
 
 // Reconstruct intervals from per-lane samples after timing. Only the origin
 // uses wall time. Offsets are monotonic, including requests completed in drain.
-func addStallProbe(summary map[string]any, begin time.Time, results []result, rate int64) {
+// A nonzero window limits only the timeline, leaving whole-run totals intact.
+func addStallProbe(summary map[string]any, begin time.Time, results []result, rate int64, window time.Duration) {
 	summary["start_unix_ns"] = begin.UnixNano()
 	if rate == 0 {
 		return
 	}
 	due := func(lane, i int) time.Duration {
-		return arrivalOffset(int64(i)*int64(len(results))+int64(lane), rate)
+		return arrivalOffset(results[lane].sequence(lane, len(results), i), rate)
 	}
 	// Each lane is serial. Its last completion bounds all of its buckets.
 	// Cap the timeline even if a long stall pushes drain far past the window.
@@ -693,7 +827,13 @@ func addStallProbe(summary map[string]any, begin time.Time, results []result, ra
 		}
 	}
 	var timeline [][3]int
-	if last >= 120*time.Second {
+	if window > 0 {
+		summary["timeline_window_ns"] = window.Nanoseconds()
+		if !failed {
+			timeline = make([][3]int, 1+(window-1)/time.Millisecond)
+			summary["timeline_ms"] = timeline
+		}
+	} else if last >= maxTimeline {
 		summary["timeline_error"] = "last completion at or beyond 120 seconds"
 	} else if !failed {
 		timeline = make([][3]int, last/time.Millisecond+1)
@@ -709,18 +849,25 @@ func addStallProbe(summary map[string]any, begin time.Time, results []result, ra
 			end := start + latency
 			if timeline != nil {
 				timeline[target/time.Millisecond][0]++
-				timeline[start/time.Millisecond][1]++
-				timeline[end/time.Millisecond][2]++
+				if window == 0 || start < window {
+					timeline[start/time.Millisecond][1]++
+				}
+				if window == 0 || end <= window {
+					// record() includes completions exactly at the deadline.
+					timeline[min(int(end/time.Millisecond), len(timeline)-1)][2]++
+				}
 			}
 			if latency > longest || (latency == longest && start < maxStart) {
 				longest, maxStart = latency, start
 			}
-			if latency >= slowThresholdMS*time.Millisecond {
+			if window == 0 && latency >= slowThresholdMS*time.Millisecond {
 				slow = append(slow, requestInterval{lane, float64(start) / 1e3, float64(end) / 1e3})
 			}
 		}
 	}
-	summary["slow_requests"] = slow
+	if window == 0 {
+		summary["slow_requests"] = slow
+	}
 	if longest >= 0 {
 		summary["max_start_us"] = float64(maxStart) / 1e3
 		summary["max_end_us"] = float64(maxStart+longest) / 1e3
@@ -730,7 +877,8 @@ func addStallProbe(summary map[string]any, begin time.Time, results []result, ra
 // Split the same slow requests after measurement instead of adding percentiles
 // from unrelated requests. Include all ties at the planned P99 boundary.
 func plannedTail(summary map[string]any, results []result, rate int64, threshold time.Duration) {
-	var blocked, ready, request float64
+	var blocked, ready, request, poolBlocked float64
+	var shared bool
 	count := 0
 	lanes := int64(len(results))
 	for lane, r := range results {
@@ -739,19 +887,26 @@ func plannedTail(summary map[string]any, results []result, rate int64, threshold
 				continue
 			}
 			var prior time.Duration
-			if i > 0 {
+			if r.claims != nil {
+				shared = true
+				prior = r.claims[i].poolWait
+				poolBlocked += float64(prior)
+			} else if i > 0 {
 				// Match the integer schedule even when rate does not divide 1s.
 				seq := int64(i)*lanes + int64(lane)
 				gap := arrivalOffset(seq, rate) - arrivalOffset(seq-lanes, rate)
 				prior = max(0, r.planned[i-1]-gap)
+				blocked += float64(prior)
 			}
-			blocked += float64(prior)
 			ready += float64(r.lag[i] - prior)
 			request += float64(r.latency[i])
 			count++
 		}
 	}
 	divisor := float64(count) * 1e3
+	if shared {
+		summary["planned_tail_pool_blocked_mean_us"] = poolBlocked / divisor
+	}
 	summary["planned_tail_count"] = count
 	summary["planned_tail_blocked_mean_us"] = blocked / divisor
 	summary["planned_tail_ready_mean_us"] = ready / divisor

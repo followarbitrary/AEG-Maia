@@ -14,6 +14,33 @@ import (
 	"time"
 )
 
+func TestFixtureAddress(t *testing.T) {
+	for _, s := range []string{"127.0.0.1:9843", "127.1.2.3:9844", "10.1.2.3:8080", "172.16.0.1:8443", "192.168.1.42:65535"} {
+		if !validFixtureAddress(s) {
+			t.Errorf("rejected private or loopback address %q", s)
+		}
+	}
+	for _, s := range []string{"", ":8080", "0.0.0.0:8443", "localhost:8080", "10.1.2.3", "10.1.2.3:0",
+		"10.1.2.3:65536", "10.1.2.3:http", "192.0.2.1:8080", "172.32.0.1:8080", "169.254.1.1:80",
+		"224.0.0.1:8443", "[::1]:8080", "[::ffff:127.0.0.1]:8080"} {
+		if validFixtureAddress(s) {
+			t.Errorf("accepted invalid fixture address %q", s)
+		}
+	}
+}
+
+func TestPlainClientNeedsNoCertificate(t *testing.T) {
+	missing := t.TempDir() + "/cert.pem"
+	if cfg, err := clientTLSConfig("h1", missing); err != nil || cfg != nil {
+		t.Fatalf("HTTP/1.1 without TLS: %v, %v", cfg, err)
+	}
+	for _, proto := range []string{"tls", "h2", "h3"} {
+		if _, err := clientTLSConfig(proto, missing); err == nil {
+			t.Errorf("%s skipped certificate verification", proto)
+		}
+	}
+}
+
 func TestStaticBinaryIntegrity(t *testing.T) {
 	// Same suffixes as Python's fixture, including the final byte of each file.
 	for n, tail := range map[int]string{
@@ -136,6 +163,85 @@ func TestWindowAccounting(t *testing.T) {
 	}
 }
 
+func TestWindowBacklogClipsAtDeadline(t *testing.T) {
+	begin := time.Unix(1, 0)
+	at := func(us int) time.Time { return begin.Add(time.Duration(us) * time.Microsecond) }
+	deadline := at(5000)
+	var a, b result
+	// Two serial lanes share one connection. One request ends at the
+	// deadline, another starts there, and the last lane drains past it.
+	a.record(at(0), at(500), at(1500), deadline, nil)
+	a.record(at(2000), at(2500), deadline, deadline, nil)
+	a.record(at(4000), deadline, at(6000), deadline, nil)
+	b.record(at(1000), at(1500), at(7000), deadline, nil)
+	b.record(at(3000), at(7000), at(8000), deadline, nil)
+	got := summarize([]result{a, b}, 1, 1000, 5, 5*time.Millisecond, 8*time.Millisecond)
+	// Before the deadline the lanes accumulate 4.5 request-ms waiting
+	// to start and 7 request-ms in flight. Divide both by 5 ms.
+	for k, want := range map[string]any{
+		"unstarted_mean": 0.9, "in_flight_mean": 1.4, "backlog_mean": 2.3,
+		"unstarted_at_deadline": int64(2), "in_flight_at_deadline": int64(1), "backlog_at_deadline": int64(3),
+		"serial_blocked_at_deadline": int64(1), "ready_at_deadline": int64(1),
+	} {
+		if got[k] != want {
+			t.Errorf("%s = %v, want %v", k, got[k], want)
+		}
+	}
+}
+
+func TestWindowBacklogOnlyOneReadyPerLane(t *testing.T) {
+	begin := time.Unix(1, 0)
+	at := func(ms int) time.Time { return begin.Add(time.Duration(ms) * time.Millisecond) }
+	var a, b, c result
+	for i := 0; i < 3; i++ {
+		// The first lane never started. The second still has a request
+		// in flight. The third finished its entire schedule in time.
+		a.record(at(i*3), at(10+i), at(11+i), at(9), nil)
+		if i == 0 {
+			b.record(at(1), at(1), at(10), at(9), nil)
+		} else {
+			b.record(at(i*3+1), at(9+i), at(10+i), at(9), nil)
+		}
+		c.record(at(i*3+2), at(i*3+2), at(i*3+3), at(9), nil)
+	}
+	got := summarize([]result{a, b, c}, 3, 1000, 9, 9*time.Millisecond, 13*time.Millisecond)
+	if got["serial_blocked_at_deadline"] != int64(4) || got["ready_at_deadline"] != int64(1) {
+		t.Fatalf("unexpected unstarted breakdown: %v", got)
+	}
+}
+
+func TestWindowBacklogUsesIntegerArrivalOffsets(t *testing.T) {
+	begin := time.Unix(1, 0)
+	end := begin.Add(time.Second)
+	var a, b result
+	a.record(begin, begin, begin, end, nil)
+	a.record(begin.Add(666666666), end, end.Add(time.Nanosecond), end, nil)
+	b.record(begin.Add(333333333), end.Add(-time.Nanosecond), end, end, nil)
+	got := summarize([]result{a, b}, 2, 3, 3, time.Second, time.Second+time.Nanosecond)
+	if got["unstarted_mean"] != 1.0 || got["in_flight_mean"] != 1e-9 || got["backlog_mean"] != 1.000000001 {
+		t.Fatalf("incorrect backlog for uneven spacing: %v", got)
+	}
+}
+
+func TestWindowBacklogRequiresCompletePlan(t *testing.T) {
+	begin := time.Unix(1, 0)
+	end := begin.Add(time.Second)
+	var ok, failed result
+	ok.record(begin, begin, end, end, nil)
+	failed.record(begin, begin, end, end, io.EOF)
+	for name, got := range map[string]map[string]any{
+		"closed": summarize([]result{ok}, 1, 0, 0, time.Second, time.Second),
+		"unsent": summarize([]result{ok}, 1, 2, 2, time.Second, time.Second),
+		"failed": summarize([]result{failed}, 1, 1, 1, time.Second, time.Second),
+	} {
+		for _, k := range []string{"unstarted_mean", "in_flight_mean", "backlog_mean", "in_flight_at_deadline", "serial_blocked_at_deadline", "ready_at_deadline"} {
+			if _, found := got[k]; found {
+				t.Errorf("%s unexpectedly contains %s", name, k)
+			}
+		}
+	}
+}
+
 func TestActualLatencyThresholds(t *testing.T) {
 	begin := time.Unix(1, 0)
 	ms := time.Millisecond
@@ -169,7 +275,7 @@ func TestStallProbeIntervals(t *testing.T) {
 	a.record(begin.Add(666666666), begin.Add(690*ms), begin.Add(740*ms), deadline, nil)
 	b.record(begin.Add(time.Second/3), begin.Add(340*ms), begin.Add(390*ms), deadline, nil)
 	got := map[string]any{}
-	addStallProbe(got, begin, []result{a, b}, 3)
+	addStallProbe(got, begin, []result{a, b}, 3, 0)
 	if got["start_unix_ns"] != begin.UnixNano() || got["max_start_us"] != 340000.0 || got["max_end_us"] != 390000.0 {
 		t.Fatalf("wrong start or earliest tied maximum: %v", got)
 	}
@@ -205,11 +311,11 @@ func TestStallProbeTimelineLimits(t *testing.T) {
 	failed.record(begin, begin, begin.Add(time.Millisecond), deadline, io.EOF)
 	long.record(begin, deadline.Add(-time.Second), deadline, deadline, nil)
 	got := map[string]any{}
-	addStallProbe(got, begin, []result{failed}, 1)
+	addStallProbe(got, begin, []result{failed}, 1, 0)
 	if got["timeline_ms"] != nil || got["max_start_us"] != nil {
 		t.Fatalf("reported a successful interval for a failed request: %v", got)
 	}
-	addStallProbe(got, begin, []result{long}, 1)
+	addStallProbe(got, begin, []result{long}, 1, 0)
 	if got["timeline_ms"] != nil || got["timeline_error"] == nil || got["max_end_us"] != 120000000.0 {
 		t.Fatal("expected long timeline to be skipped without losing the maximum")
 	}
@@ -220,10 +326,54 @@ func TestStallProbeWithoutSlowRequests(t *testing.T) {
 	var r result
 	r.record(begin, begin, begin.Add(time.Millisecond), begin.Add(time.Second), nil)
 	got := map[string]any{}
-	addStallProbe(got, begin, []result{r}, 1)
+	addStallProbe(got, begin, []result{r}, 1, 0)
 	slow := got["slow_requests"].([]requestInterval)
 	if slow == nil || len(slow) != 0 || got["max_start_us"] != 0.0 || got["max_end_us"] != 1000.0 {
 		t.Fatalf("expected empty intervals and a maximum: %v", got)
+	}
+}
+
+func TestWindowProbeKeepsTimedBucketsThroughLongDrain(t *testing.T) {
+	begin := time.Unix(1, 0)
+	ms := time.Millisecond
+	deadline := begin.Add(4 * ms)
+	var a, b result
+	a.record(begin, begin, deadline, deadline, nil)
+	a.record(begin.Add(2*ms), deadline, deadline.Add(ms), deadline, nil)
+	b.record(begin.Add(ms), begin.Add(ms), begin.Add(130*time.Second), deadline, nil)
+	b.record(begin.Add(3*ms), begin.Add(130*time.Second), begin.Add(131*time.Second), deadline, nil)
+	rs := []result{a, b}
+	got := summarize(rs, 2, 1000, 4, 4*ms, 131*time.Second)
+	addStallProbe(got, begin, rs, 1000, 4*ms)
+	timeline, ok := got["timeline_ms"].([][3]int)
+	want := [][3]int{{1, 1, 0}, {1, 1, 0}, {1, 0, 0}, {1, 0, 1}}
+	if !ok || len(timeline) != len(want) {
+		t.Fatalf("expected four timed buckets, got %v", got)
+	}
+	for i, w := range want {
+		if timeline[i] != w {
+			t.Errorf("bucket %d: got %v, want %v", i, timeline[i], w)
+		}
+	}
+	if got["timeline_window_ns"] != int64(4*ms) || got["slow_requests"] != nil ||
+		got["backlog_at_deadline"] != int64(3) || got["max_end_us"] != 130000000.0 ||
+		got["ge_50ms"] != 2 || got["drain_ok"] != 3 {
+		t.Fatalf("bad window summary: %v", got)
+	}
+}
+
+func TestWindowProbeClipsFinalPartialBucket(t *testing.T) {
+	begin := time.Unix(1, 0)
+	window := 1500 * time.Microsecond
+	deadline := begin.Add(window)
+	var a result
+	a.record(begin, begin, begin.Add(time.Millisecond), deadline, nil)
+	a.record(begin.Add(time.Millisecond), deadline, deadline.Add(time.Nanosecond), deadline, nil)
+	got := map[string]any{}
+	addStallProbe(got, begin, []result{a}, 1000, window)
+	timeline, ok := got["timeline_ms"].([][3]int)
+	if !ok || len(timeline) != 2 || timeline[1] != [3]int{1, 0, 1} {
+		t.Fatalf("bad partial bucket: %v", got)
 	}
 }
 
@@ -301,10 +451,92 @@ func TestSampleCapacity(t *testing.T) {
 		{0, 0, 0},
 		{0, time.Nanosecond, 32768},
 		{65, time.Second, 3},
-		{1 << 32, time.Second, 32768},
+		{1 << 32, time.Second, 131072},
 	} {
 		if got := sampleCapacity(1000, tc.warmup, 2*time.Second, tc.scheduled, 32); got != tc.want {
 			t.Errorf("%+v: got %d", tc, got)
 		}
+	}
+}
+
+func TestSampleCapacityFixedRate(t *testing.T) {
+	for _, tc := range []struct {
+		scheduled int64
+		lanes     int
+		want      int
+	}{
+		{1, 2048, 1},
+		{800_000, 512, 1563},
+		{3_000_000, 512, 5860},
+		{1 << 22, 512, 8192},
+		{1<<22 + 1, 512, 8192},
+		{math.MaxInt64, 3, (1 << 22) / 3},
+	} {
+		if got := sampleCapacity(0, 0, 15*time.Second, tc.scheduled, tc.lanes); got != tc.want {
+			t.Errorf("%+v: got %d", tc, got)
+		}
+	}
+}
+
+func TestOriginSteadyAllocations(t *testing.T) {
+	const request = "GET /bench HTTP/1.1\r\nHost: localhost\r\n\r\n"
+	source := strings.NewReader(request)
+	reader := bufio.NewReader(source)
+	packet := []byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	if got := testing.AllocsPerRun(100, func() {
+		source.Reset(request)
+		reader.Reset(source)
+		serveOrigin(reader, io.Discard, packet)
+	}); got != 0 {
+		t.Fatalf("got %.0f allocations per request, want 0", got)
+	}
+}
+
+func TestOriginRequestBoundaries(t *testing.T) {
+	const get = "GET /bench HTTP/1.1\r\n"
+	const request = get + "\r\n"
+	const response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	packet := []byte(response)
+	long := "X: " + strings.Repeat("a", 8192-3)
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  int
+	}{
+		{"keepalive", request + get + "Host: localhost\r\n\r\n", 2},
+		{"bad method", "POST /bench HTTP/1.1\r\n\r\n" + request, 0},
+		{"bad path", "GET / HTTP/1.1\r\n\r\n", 0},
+		{"bare LF request", "GET /bench HTTP/1.1\n\r\n", 0},
+		{"bare LF header", get + "\n", 0},
+		{"incomplete request", request + "GET /bench HTTP/1.1\r", 1},
+		{"incomplete headers", get + "Host: localhost\r\n", 0},
+		{"fragment CRLF", get + long + "\r\n", 0},
+		{"fragment followed by headers", get + long + "\r\nX: y\r\n\r\n" + request, 2},
+		{"incomplete fragment", get + long, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var out bytes.Buffer
+			serveOrigin(bufio.NewReader(strings.NewReader(tc.input)), &out, packet)
+			if out.String() != strings.Repeat(response, tc.want) {
+				t.Fatalf("unexpected response %q", out.String())
+			}
+		})
+	}
+}
+
+type failedOriginWriter struct{ calls int }
+
+func (w *failedOriginWriter) Write(p []byte) (int, error) {
+	w.calls++
+	return 0, io.ErrClosedPipe
+}
+
+func TestOriginStopsOnWriteFailure(t *testing.T) {
+	const get = "GET /bench HTTP/1.1\r\n\r\n"
+	w := new(failedOriginWriter)
+	serveOrigin(bufio.NewReader(strings.NewReader(get+get)), w, []byte("response"))
+	if w.calls != 1 {
+		t.Fatalf("origin attempted %d writes after a failed response", w.calls)
 	}
 }

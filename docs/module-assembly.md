@@ -99,6 +99,36 @@ cargo run --locked --offline --manifest-path tools/maia-build/Cargo.toml -- buil
 
 生成工程第一次使用 `--locked` 且没有应用锁文件时，遵循 Cargo 行为报错；不要将其解释成工具自动帮你锁定依赖。重新生成不会删除现有锁文件。升级依赖或修改模块依赖后，应明确更新应用锁文件，再执行 `--locked` 校验。各独立 crate 的锁文件只管各自测试/工具构建，不能替代生成应用自己的锁文件。
 
+### Linux ARM64 静态构建的读钟优化
+
+`aarch64-unknown-linux-musl` 的静态程序使用链接时选入的 libc。在只提供 GNU 哈希表的内核 vDSO 上，如果旧运行库没能解析时钟入口，计时可能频繁进入内核。可在独立诊断轮用 `perf stat -e syscalls:sys_enter_clock_gettime -p "$worker_pids" -- sleep 15` 观测预热后的 worker，`worker_pids` 是逗号分隔的 PID。实际是否能走 vDSO 取决于部署内核和时钟源。[分机报告](http-proxy-capacity-linux.md) 给出了复测条件、对照和适用范围。
+
+[可选构建脚本](../tools/maia-build/musl_release.py) 使用本地 musl 1.2.6 源码及 [Rust 构建脚本采用的三项维护补丁](https://github.com/rust-lang/rust/blob/44a7763b6610270a7523d5227a113f729d1fefa8/src/ci/docker/scripts/musl.sh)。运行前安装 Python 3.12+、GNU Make、patch、LLVM 的 clang / llvm-ar / llvm-ranlib 和带 rust-lld 的 Rust 工具链。下面使用已有装配产物和锁文件，首次生成时执行前两条 Cargo 命令。对比测试应让两版共用同一份应用锁文件。
+
+```sh
+set -eu
+rustup target add aarch64-unknown-linux-musl
+app=target/assembled/default
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- generate \
+  --plan builds/default.toml --output-dir "$app" --release
+test -f "$app/Cargo.lock" || cargo generate-lockfile --manifest-path "$app/Cargo.toml"
+
+src=target/musl-source
+mkdir -p "$src"
+curl -fL https://codeload.github.com/ifduyue/musl/tar.gz/refs/tags/v1.2.6 -o "$src/musl.tar.gz"
+rev=44a7763b6610270a7523d5227a113f729d1fefa8
+for id in 6042 40200 107891; do
+  file="musl-cve-2026-$id.diff"
+  curl -fL "https://raw.githubusercontent.com/rust-lang/rust/$rev/src/ci/docker/scripts/$file" -o "$src/$file"
+done
+python3 tools/maia-build/musl_release.py --manifest-path "$app/Cargo.toml" \
+  --archive "$src/musl.tar.gz" --patch-dir "$src" --lto
+```
+
+脚本校验归档和每份补丁的 SHA-256，在临时目录构建 `libc.a`，仅向应用最终链接步骤传入该目录，保留目标自带的启动文件。脚本核对 LLD 链接映射中时钟和解析器的代码来源，成功后输出 `$app/target/musl-release/aarch64-unknown-linux-musl/release/aeg-maia` 的绝对路径。仅在脚本成功退出后使用该文件。默认装配流程和系统工具链保持原样。
+
+LLVM 不在 PATH 时传入 `--llvm-bin`，例如 `--llvm-bin /opt/homebrew/opt/llvm/bin`。依赖均已缓存时可加 `--offline`。传入 `--lto` 会为这次 Release 设置 fat LTO 和一个代码生成单元，会增加构建耗时与峰值内存。去掉它可单独评估运行库变化。回滚时切回留存的原始 Release 文件即可，部署网络和连接池参数无需更改。
+
 ## 4. 新建业务模块
 
 以 `modules/hello/` 为例，新建以下三个文件；不修改根 Cargo 清单或 core。

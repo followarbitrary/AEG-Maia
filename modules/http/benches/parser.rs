@@ -8,7 +8,15 @@ use maia_module_http::{ExchangeContext, HttpConfig, VARIABLES};
 // The standalone parser compiles types.rs but never constructs a transport.
 // Keep the response-only types opaque here, as they are outside the library.
 #[allow(dead_code)]
+mod cache {
+    pub enum StoredBody {}
+}
+
+#[allow(dead_code)]
 mod handlers {
+    pub enum CacheKind {
+        Ordinary,
+    }
     pub enum Multiplexed {
         Ordinary(super::types::Reply),
     }

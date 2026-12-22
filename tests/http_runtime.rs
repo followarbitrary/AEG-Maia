@@ -1234,6 +1234,42 @@ fn reverse_proxy_relays_early_rejection_and_reports_bad_gateway() {
 }
 
 #[test]
+fn cached_static_files_stream_with_a_small_buffer_budget_and_reset_on_reload() {
+    let directory = TempDirectory::new("static-cache");
+    let site = directory.0.join("site");
+    fs::create_dir(&site).unwrap();
+    let file = site.join("data.bin");
+    let original = vec![b'a'; 128 * 1024];
+    fs::write(&file, &original).unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["*"], |text| {
+        text.replace("access_log = true", "max_buffer_bytes = 32768")
+            + r#"
+[[modules.http.routes]]
+path = "/data.bin"
+static_root = "site"
+cache = { ttl_secs = 60, max_object_bytes = 131072 }
+"#
+    });
+    let get = "GET /data.bin HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n";
+    let cold = runtime.exchange(get, false);
+    assert_eq!(cold.status, 200);
+    assert_eq!(cold.body, original);
+    assert!(!cold.headers.contains_key("age"));
+    fs::write(&file, b"updated").unwrap();
+    let hit = runtime.exchange(get, false);
+    assert_eq!(hit.status, 200);
+    assert!(hit.headers.contains_key("age"));
+    assert_ne!(cold.header("x-request-id"), hit.header("x-request-id"));
+    assert_eq!(hit.body, original);
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    let fresh = runtime.exchange(get, false);
+    assert_eq!(fresh.body, b"updated");
+    assert!(!fresh.headers.contains_key("age"));
+    runtime.stop();
+}
+
+#[test]
 fn static_files_stream_only_from_the_selected_route_root() {
     let directory = TempDirectory::new("static-files");
     let site = directory.0.join("site");

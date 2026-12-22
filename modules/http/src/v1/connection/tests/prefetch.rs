@@ -3,7 +3,7 @@ use crate::ReverseProxyHandler;
 use crate::admission::Admission;
 
 // Model a single short writev which can cross the head/body boundary.
-struct Client(ScriptedIo);
+struct Client(ScriptedIo, usize);
 
 impl ClientIo for Client {}
 
@@ -19,6 +19,7 @@ impl Write for Client {
     }
 
     fn write_vectored(&mut self, bufs: &[io::IoSlice<'_>]) -> io::Result<usize> {
+        self.1 += 1;
         let mut sent = 0;
         for buf in bufs {
             sent += self.write(buf)?;
@@ -35,6 +36,46 @@ impl Write for Client {
 }
 
 #[test]
+fn cached_small_stream_uses_one_vectored_write_for_head_and_body() {
+    struct App;
+    impl Handler for App {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            crate::StreamResponse::new(200, vec![], Some(2), &b"ok"[..]).into()
+        }
+    }
+    let cfg = HttpConfig {
+        routes: vec![crate::RouteConfig {
+            cache: Some(Default::default()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let router = crate::Router::with_handler_factory(&cfg, |_| Ok(Arc::new(App))).unwrap();
+    let now = Instant::now();
+    for tls in [None, Some(test_tls())] {
+        let mut state = State::new(now);
+        state.tls = tls;
+        let mut client = Client(ScriptedIo::new(&request("/").repeat(2)), 0);
+        let result = state.tick(
+            &mut client,
+            &cfg,
+            &router,
+            false,
+            &mut |_| Some("id".into()),
+            now,
+        );
+        assert_eq!(result.logs.len(), 2);
+        let wire = text(&client.0);
+        assert_eq!(wire.matches("\r\n\r\nok").count(), 2);
+        assert_eq!(wire.to_ascii_lowercase().matches("\r\nage: ").count(), 1);
+        assert_eq!(
+            client.1, 1,
+            "only the hit supplies a vectored header and body"
+        );
+    }
+}
+
+#[test]
 fn proxy_prefetch_charges_one_body_and_resumes_short_vectored_writes() {
     check_prefetch(None);
 }
@@ -42,14 +83,18 @@ fn proxy_prefetch_charges_one_body_and_resumes_short_vectored_writes() {
 #[cfg(windows)]
 #[test]
 fn tls_proxy_prefetch_keeps_the_same_budget_and_resumes_short_writes() {
-    check_prefetch(Some(Arc::new(TlsHandshakeInfo {
+    check_prefetch(Some(test_tls()));
+}
+
+fn test_tls() -> Arc<TlsHandshakeInfo> {
+    Arc::new(TlsHandshakeInfo {
         server_name: None,
         negotiated_alpn: None,
         protocol_version: None,
         cipher_suite: None,
         resumed: false,
         client_hello: None,
-    })));
+    })
 }
 
 fn check_prefetch(tls: Option<Arc<TlsHandshakeInfo>>) {
@@ -82,7 +127,7 @@ fn check_prefetch(tls: Option<Arc<TlsHandshakeInfo>>) {
         )));
         state.waker = Some(Waker::noop().clone());
         state.lease = admission.acquire("192.0.2.10:9876".parse().unwrap(), &cfg);
-        let mut client = Client(ScriptedIo::new(&request("/")));
+        let mut client = Client(ScriptedIo::new(&request("/")), 0);
         let drive = |state: &mut State, client: &mut Client| {
             assert!(Instant::now() < now + Duration::from_secs(3));
             state.tick(client, &cfg, &app, false, &mut |_| Some("id".into()), now)

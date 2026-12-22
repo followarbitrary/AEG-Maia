@@ -639,6 +639,37 @@ fn retained_body_must_leave_room_for_stream_framing_and_one_data_fragment() {
 }
 
 #[test]
+fn cached_get_keeps_the_body_and_uses_a_fresh_request_id() {
+    let config = HttpConfig {
+        routes: vec![RouteConfig {
+            cache: Some(Default::default()),
+            body: "ok".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let router = Router::new(&config).unwrap();
+    let mut session = Session::new(config, router);
+    let get = method_head(b"GET", b"/", &[]);
+    for id in [0, 4] {
+        let mut ch = session.open_id(id, &get, true);
+        ch.tick_limited(&mut session, id, 0).unwrap();
+        let fields = response_fields(&mut &ch.drain()[..]);
+        let log = session.logs.last().unwrap();
+        assert_eq!(log.status, 200);
+        assert_eq!(
+            fields.iter().any(|(name, _)| name.as_ref() == b"age"),
+            id == 4
+        );
+        assert!(fields.contains(&(b"x-request-id".into(), log.request_id.as_bytes().to_vec())));
+        ch.tick(&mut session, id + 1).unwrap();
+        assert_eq!(ch.drain(), frame::data(b"ok"));
+        assert!(ch.tx.finish);
+    }
+    assert_ne!(session.logs[0].request_id, session.logs[1].request_id);
+}
+
+#[test]
 fn shared_inline_replies_respect_each_read_allowance_without_per_stream_body_charges() {
     let config = HttpConfig {
         max_buffer_bytes: 10000,

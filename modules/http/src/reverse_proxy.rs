@@ -2,6 +2,8 @@
 //! checking its connection pool. Each socket serves one exchange at a time.
 
 mod balance;
+#[cfg(test)]
+mod cache_tests;
 mod capacity;
 mod dial;
 mod health;
@@ -516,6 +518,10 @@ fn gateway_error(error: io::Error) -> u16 {
 }
 
 impl Exchange for Relay {
+    fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
+        self.decoder.prepare_cache(veto);
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     fn large_http1_uploads(&self) -> bool {
         self.origin.tls.is_none() && self.output.is_empty()

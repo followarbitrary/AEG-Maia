@@ -430,12 +430,21 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Successful responses allow headers to override Content-Type and
 # X-Content-Type-Options (default nosniff). File routes allow up to 58 custom
 # headers, or 59 if X-Content-Type-Options is included in the table.
+# To cache a public GET route, add a cache table inside that route.
+# This also works with proxy and custom routes. Omit it to keep caching off.
+# cache = {} uses 60s, 1024 entries, 8 MiB per route per worker and 64 KiB per body.
+# Budget for headers, indexes and in-flight data as well as cached bodies.
+# Streamed fills need free bytes until complete. A failed fill preserves old hits.
+# Hits skip the handler and disk checks. Old content may last until TTL or reload.
+# Only enable for content that all clients can share.
 # BEGIN OPTIONAL STATIC
 # [[modules.http.routes]]
 # match_type = "prefix"
 # path = "/images/"
 # static_root = "public"
 # END OPTIONAL STATIC
+# Optional on the GET route above, up to 256 KiB per file.
+# cache = { ttl_secs = 60, max_entries = 1024, max_bytes = 8388608, max_object_bytes = 262144 }
 
 # Optional reverse proxy. Start a plain HTTP service on localhost:9000 and
 # uncomment the routes below to forward GET, HEAD and POST requests under /api/.

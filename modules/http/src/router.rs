@@ -243,6 +243,17 @@ impl Handler for GuardedHandler {
         self.inner.begin_body(ctx)
     }
 
+    fn respond_http1(
+        &self,
+        ctx: &HttpContext,
+        payload: &mut Option<crate::cache::StoredBody>,
+    ) -> Reply {
+        match self.policy.checked_path(ctx) {
+            Ok(_) => self.inner.respond_http1(ctx, payload),
+            Err(status) => Router::empty(status).into(),
+        }
+    }
+
     fn respond_multiplexed(&self, ctx: &HttpContext) -> crate::handlers::Multiplexed {
         match self.policy.checked_path(ctx) {
             Ok(_) => self.inner.respond_multiplexed(ctx),
@@ -268,6 +279,8 @@ enum Selection<'a> {
 #[derive(Clone)]
 pub struct Router {
     policy: RequestPolicy,
+    startup: Arc<[Arc<dyn Handler>]>,
+    caches: Vec<Arc<crate::cache::Cache>>,
     server_options: Arc<dyn Handler>,
     not_found: Arc<dyn Handler>,
     routes: BTreeMap<String, Methods>,
@@ -309,6 +322,21 @@ impl Router {
         let mut patterns = Vec::new();
         let mut regex_methods = Vec::new();
         let mut indices = BTreeMap::new();
+        let mut startup = Vec::new();
+        let mut seen = BTreeSet::new();
+        // Each GET shares invalidation with writes to the same path group,
+        // independently of route order and of any shared upstream handler.
+        let caches: BTreeMap<_, _> = config
+            .routes
+            .iter()
+            .filter_map(|route| {
+                let options = route.cache.as_ref()?;
+                Some((
+                    (route.match_type, route.path.as_str()),
+                    crate::cache::Cache::new(options),
+                ))
+            })
+            .collect();
         for (index, route) in config.routes.iter().enumerate() {
             allow.insert(&route.method);
             let methods = match route.match_type {
@@ -325,6 +353,17 @@ impl Router {
                 }
             };
             let handler = build(route).map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+            // Deduplicate before decoration. A single backend can serve both
+            // cached and uncached routes, but only starts once.
+            if seen.insert(Arc::as_ptr(&handler).cast::<()>()) {
+                startup.push(handler.clone());
+            }
+            let handler = match caches.get(&(route.match_type, route.path.as_str())) {
+                Some(cache) if !matches!(route.method.as_str(), "HEAD" | "OPTIONS" | "TRACE") => {
+                    cache.bind(handler)
+                }
+                _ => handler,
+            };
             methods.insert(route.method.clone(), handler);
         }
         if allow.contains("GET") {
@@ -333,6 +372,8 @@ impl Router {
         let allow = allow.into_iter().collect::<Vec<_>>().join(", ");
         Ok(Self {
             policy,
+            startup: startup.into(),
+            caches: caches.into_values().collect(),
             // Allow is optional on OPTIONS. Omit an oversized union instead
             // of emitting an invalid head or advertising a partial list.
             server_options: Fallback::reply(204, (allow.len() <= 8 * 1024).then_some(allow)),
@@ -406,18 +447,11 @@ impl Router {
 
 impl Handler for Router {
     fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
-        let mut seen = BTreeSet::new();
-        for methods in self
-            .routes
-            .values()
-            .chain(&self.prefixes.groups)
-            .chain(&self.regex_methods)
-        {
-            for handler in methods.handlers.values() {
-                if seen.insert(Arc::as_ptr(handler).cast::<()>()) {
-                    handler.on_worker_start(worker)?;
-                }
-            }
+        for cache in &self.caches {
+            cache.start(worker);
+        }
+        for handler in self.startup.iter() {
+            handler.on_worker_start(worker)?;
         }
         Ok(())
     }
@@ -449,6 +483,17 @@ impl Handler for Router {
         match self.select(ctx) {
             Ok(handler) => handler.handle(ctx),
             Err(response) => response,
+        }
+    }
+
+    fn respond_http1(
+        &self,
+        ctx: &HttpContext,
+        payload: &mut Option<crate::cache::StoredBody>,
+    ) -> Reply {
+        match self.select(ctx) {
+            Ok(handler) => handler.respond_http1(ctx, payload),
+            Err(response) => response.into(),
         }
     }
 

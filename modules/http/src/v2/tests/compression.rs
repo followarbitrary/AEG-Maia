@@ -15,6 +15,36 @@ fn blocks(mut wire: &[u8]) -> Vec<&[u8]> {
 }
 
 #[test]
+fn cached_get_uses_the_new_request_id_in_response_headers_and_logs() {
+    let mut client = Client::new();
+    client.cfg.routes.push(crate::RouteConfig {
+        cache: Some(Default::default()),
+        body: "ok".into(),
+        ..Default::default()
+    });
+    let router = crate::Router::new(&client.cfg).unwrap();
+    for (ms, id) in [(0, 1), (2, 3)] {
+        headers(&mut client.peer.input, id, true, b"\x82\x86\x84\x01\x01a");
+        assert!(client.tick_with(ms, &router));
+        assert!(client.tick_with(ms + 1, &router));
+    }
+    let frames = blocks(&client.peer.wire);
+    assert_eq!(frames.len(), 2);
+    assert_ne!(client.logs[0].request_id, client.logs[1].request_id);
+    let mut decoder = hpack::Decoder::default();
+    for (index, block) in frames.into_iter().enumerate() {
+        let fields = decoder.decode(block, 1024).unwrap().unwrap();
+        let id = &client.logs[index].request_id;
+        assert_eq!(fields[0].1, b"200");
+        assert_eq!(
+            fields.iter().any(|(name, _)| name.as_ref() == b"age"),
+            index == 1
+        );
+        assert!(fields.contains(&(b"x-request-id".into(), id.as_bytes().to_vec())));
+    }
+}
+
+#[test]
 fn queued_headers_still_populate_the_table_after_a_stream_reset() {
     let mut client = Client::new();
     assert!(client.tick(0));

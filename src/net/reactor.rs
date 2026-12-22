@@ -233,10 +233,13 @@ impl ConnectionReactor {
     pub(super) fn dispatch(&mut self, notifications: &mut Notifications) -> io::Result<usize> {
         self.service(notifications)?;
         #[cfg(target_os = "linux")]
+        let mut batch = [0; DISPATCH_BUDGET];
+        #[cfg(target_os = "linux")]
         let ready = if let Some(backend) = &mut self.backend {
-            backend.ready()?
+            let count = backend.ready(&mut batch)?;
+            &batch[..count]
         } else {
-            Vec::new()
+            &batch[..0]
         };
         #[cfg(windows)]
         let ready = self.windows_ready()?;
@@ -273,11 +276,7 @@ impl ConnectionReactor {
             ready
         };
         let mut count = 0;
-        #[cfg(windows)]
-        let tokens = ready.iter().copied();
-        #[cfg(not(windows))]
-        let tokens = ready.into_iter();
-        for token in tokens.take(DISPATCH_BUDGET) {
+        for &token in ready.iter().take(DISPATCH_BUDGET) {
             // Reconcile each TLS interest immediately, including disarming
             // writable after all ciphertext drains.
             if self.update(token, true, notifications)? {
@@ -381,7 +380,7 @@ mod sys {
             }
             Ok(())
         }
-        pub(super) fn ready(&mut self) -> io::Result<Vec<u64>> {
+        pub(super) fn ready(&mut self, tokens: &mut [u64; DISPATCH_BUDGET]) -> io::Result<usize> {
             let mut events = [libc::epoll_event { events: 0, u64: 0 }; DISPATCH_BUDGET];
             // SAFETY: array is live and sized exactly as passed. Zero timeout never waits.
             let count =
@@ -389,11 +388,11 @@ mod sys {
             if count < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::Interrupted {
-                    return Ok(Vec::new());
+                    return Ok(0);
                 }
                 return Err(e);
             }
-            let mut tokens = Vec::with_capacity(count as usize);
+            let mut len = 0;
             for event in &events[..count as usize] {
                 if event.u64 == WAKE_TOKEN {
                     // A read consumes all notifications up to this point.
@@ -402,10 +401,11 @@ mod sys {
                         (&signal.0).read_exact(&mut [0; 8])?;
                     }
                 } else {
-                    tokens.push(event.u64);
+                    tokens[len] = event.u64;
+                    len += 1;
                 }
             }
-            Ok(tokens)
+            Ok(len)
         }
     }
 }

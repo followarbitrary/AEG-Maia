@@ -52,6 +52,36 @@ pub(crate) fn generate(request_data: &[u8]) -> Option<String> {
     })
 }
 
+// A busy HTTP/1 turn can need many IDs. Draw independent 32-byte slices in
+// one SystemRandom fill, never keeping leftovers across scheduler turns or workers.
+// Give sparse turns one value at a time. Some wakes only drive responses.
+pub(crate) fn for_turn(count: usize) -> impl FnMut(&[u8]) -> Option<String> {
+    let mut ids = tick_generator(count, |bytes| SystemRandom::new().fill(bytes).is_ok());
+    move |data| ids(data, SystemTime::now())
+}
+
+fn tick_generator(
+    count: usize,
+    mut fill: impl FnMut(&mut [u8]) -> bool,
+) -> impl FnMut(&[u8], SystemTime) -> Option<String> {
+    let mut pool = [[0_u8; 32]; 8];
+    let batch = (count / 2).clamp(1, pool.len());
+    let mut next = batch;
+    move |data, now| {
+        generate_with(data, now, |random| {
+            if next == batch {
+                if !fill(pool[..batch].as_flattened_mut()) {
+                    return false;
+                }
+                next = 0;
+            }
+            *random = pool[next];
+            next += 1;
+            true
+        })
+    }
+}
+
 fn generate_with(
     request_data: &[u8],
     now: SystemTime,
@@ -104,6 +134,47 @@ mod tests {
             true
         })
         .unwrap()
+    }
+
+    #[test]
+    fn tick_ids_consume_distinct_os_bytes_and_discard_failed_refills() {
+        let mut calls = 0;
+        let mut ids = tick_generator(32, |dest| {
+            calls += 1;
+            assert_eq!(dest.len(), 256);
+            for (index, chunk) in dest.chunks_exact_mut(32).enumerate() {
+                chunk.fill((calls * 8 + index) as u8);
+            }
+            calls != 2
+        });
+        for byte in 8..16 {
+            assert_eq!(
+                ids(header_data(REQUEST), UNIX_EPOCH).unwrap(),
+                fixed_id(REQUEST, UNIX_EPOCH, byte)
+            );
+        }
+        assert!(ids(header_data(REQUEST), UNIX_EPOCH).is_none());
+        assert_eq!(
+            ids(header_data(REQUEST), UNIX_EPOCH).unwrap(),
+            fixed_id(REQUEST, UNIX_EPOCH, 24)
+        );
+    }
+
+    #[test]
+    fn sparse_ticks_do_not_overfetch_or_share_random_values_across_turns() {
+        let mut requests = Vec::new();
+        for count in [1, 2, 8, 64] {
+            let mut ids = tick_generator(count, |dest| {
+                requests.push(dest.len());
+                dest.fill(21);
+                true
+            });
+            assert_eq!(
+                ids(header_data(REQUEST), UNIX_EPOCH).unwrap(),
+                fixed_id(REQUEST, UNIX_EPOCH, 21)
+            );
+        }
+        assert_eq!(requests, [32, 32, 128, 256]);
     }
 
     #[test]

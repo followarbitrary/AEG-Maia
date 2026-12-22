@@ -12,6 +12,28 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
 
+#[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+mod stats;
+
+// Compile out both the counters and their conditions in production builds.
+macro_rules! record {
+    ($pool:expr, $name:ident) => {{
+        #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+        if let Some(stats) = &$pool.stats {
+            stats
+                .$name
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }};
+    ($pool:expr, $name:ident, if $condition:expr) => {{
+        #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+        if $condition {
+            record!($pool, $name);
+        }
+    }};
+}
+pub(super) use record;
+
 pub(super) struct Socket {
     pub(super) connection: ConnectedConnection,
     pub(super) endpoint: RemoteEndpoint,
@@ -40,6 +62,8 @@ struct Expiry {
 }
 
 pub(crate) struct Pool {
+    #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+    pub(super) stats: Option<stats::Mapping>,
     timers: TimerService,
     pub(super) limit: usize,
     timeout: Duration,
@@ -51,12 +75,25 @@ pub(crate) struct Pool {
 impl Pool {
     pub(crate) fn new(timers: TimerService, config: &HttpConfig) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+            stats: None,
             timers,
             limit: config.proxy_pool_max_idle,
             timeout: Duration::from_millis(config.proxy_pool_idle_timeout_ms),
             descriptors: capacity::socket_limit(),
             idle: Mutex::new((config.proxy_pool_max_idle != 0).then(IdleQueue::default)),
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+    pub(crate) fn enable_stats(self: &mut Arc<Self>) -> Result<(), String> {
+        if let Some(dir) = std::env::var_os("AEG_MAIA_POOL_STATS_DIR") {
+            let path = std::path::PathBuf::from(dir).join(format!("{}.pool", std::process::id()));
+            let mapping = stats::Mapping::create(&path)
+                .map_err(|e| format!("create proxy pool stats {}: {e}", path.display()))?;
+            Arc::get_mut(self).expect("new worker pool").stats = Some(mapping);
+        }
+        Ok(())
     }
 
     /// Permits include connecting and busy sockets. On Linux, avoid toggling
@@ -74,13 +111,31 @@ impl Pool {
 
     /// In-flight requests include those without a socket. Do not delay
     /// filling a cold pool or wait for returns once draining has begun.
-    pub(super) fn can_recheck(&self) -> bool {
-        self.descriptors.used() >= self.limit
-            && self
-                .idle
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_some()
+    #[cfg(target_os = "linux")]
+    pub(super) fn can_recheck(&self, yields: u8, last_return: &mut u64) -> bool {
+        // Keep an absolute turn bound even under continuous pool activity.
+        if yields >= 10 || self.descriptors.used() < self.limit {
+            return false;
+        }
+        let guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(idle) = guard.as_ref() else {
+            return false;
+        };
+        let progressed = idle.next_id != *last_return;
+        *last_return = idle.next_id;
+        if yields < 3 {
+            return true;
+        }
+        if !idle.entries.is_empty() {
+            return false;
+        }
+        // A burst can consume the entire idle pool before the responses
+        // are ready. For a warmed pool, allow one request and one response
+        // turn per full ready batch, capped at two batches. The return
+        // sequence counts check-ins, not distinct sockets or origins.
+        let batches = (self.limit / crate::CONNECTIONS_PER_TICK).min(2) as u8;
+        let warm = idle.next_id >= self.limit as u64;
+        progressed || (warm && yields < 3 + 2 * batches)
     }
 
     /// A pool hit keeps its existing permit. For a new connection prefer
@@ -96,6 +151,7 @@ impl Pool {
             .as_mut()?
             .entries
             .pop_front()?;
+        record!(self, evict_fd);
         drop(oldest);
         self.descriptors.acquire()
     }
@@ -112,13 +168,23 @@ impl Pool {
         for _ in 0..4 {
             let mut entry = {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+                record!(self, unavailable, if guard.is_none());
                 let idle = &mut guard.as_mut()?.entries;
                 let index = idle.iter().rposition(|entry| {
                     entry.key.as_ref() == key && peers.contains(&entry.socket.endpoint)
-                })?;
-                idle.remove(index)?
+                });
+                #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+                if index.is_none() {
+                    if idle.is_empty() {
+                        record!(self, empty);
+                    } else {
+                        record!(self, unmatched);
+                    }
+                }
+                idle.remove(index?)?
             };
             if Instant::now() >= entry.expires {
+                record!(self, expire_checkout);
                 continue;
             }
             // EOF or unsolicited bytes might already be queued before the worker
@@ -127,14 +193,25 @@ impl Pool {
             let ready = if key.tls.is_some() {
                 socket.is_reusable_tls()
             } else {
-                matches!(socket.read(&mut [0; 1]), Err(e) if e.kind() == ErrorKind::WouldBlock)
+                let result = socket.read(&mut [0; 1]);
+                #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+                match &result {
+                    Ok(0) => record!(self, probe_eof),
+                    Ok(_) => record!(self, probe_data),
+                    Err(e) if e.kind() != ErrorKind::WouldBlock => record!(self, probe_error),
+                    Err(_) => {}
+                }
+                matches!(result, Err(e) if e.kind() == ErrorKind::WouldBlock)
             };
             if !ready {
+                record!(self, probe_tls, if key.tls.is_some());
                 continue;
             }
             socket.watch_io(waker.clone());
+            record!(self, hit);
             return Some(entry.socket);
         }
+        record!(self, probe_limit);
         None
     }
 
@@ -152,7 +229,6 @@ impl Pool {
         let Some(id) = idle.next_id.checked_add(1) else {
             return;
         };
-        idle.next_id = id;
         // The same idle timeout applies to every socket. We take the time
         // under the lock, so later returns cannot expire before older ones.
         // Even an empty pool can reuse its outstanding (earlier) deadline.
@@ -182,6 +258,7 @@ impl Pool {
         );
         if idle.entries.len() >= self.limit {
             idle.entries.pop_front();
+            record!(self, evict_full);
         }
         idle.entries.push_back(Idle {
             key,
@@ -189,6 +266,8 @@ impl Pool {
             expires,
             id,
         });
+        idle.next_id = id;
+        record!(self, put);
     }
 
     fn schedule(self: &Arc<Self>, deadline: Instant) -> Option<Expiry> {
@@ -222,6 +301,7 @@ impl Pool {
             .is_some_and(|entry| Instant::now() >= entry.expires)
         {
             idle.entries.pop_front();
+            record!(self, expire_timer);
         }
         if let Some(first) = idle.entries.front() {
             idle.timer = self.schedule(first.expires);
@@ -241,6 +321,10 @@ impl Pool {
             let entry = &mut idle.entries[index];
             if entry.key.tls.is_some() && entry.socket.connection.is_reusable_tls() {
                 return;
+            }
+            #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+            if let Some(stats) = &self.stats {
+                stats.record_removal(entry);
             }
             idle.entries.remove(index);
         }
@@ -354,6 +438,81 @@ mod idle_tests {
         )
     }
 
+    fn wait_for_fin(socket: &mut Socket, peer: &TcpStream) {
+        peer.shutdown(Shutdown::Write).unwrap();
+        // Ensure FIN reached the reader without dispatching I/O notifications.
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            match socket.connection.read(&mut [0; 1]) {
+                Ok(0) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < end);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result => panic!("expected FIN, got {result:?}"),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+    #[test]
+    fn pool_stats_distinguish_capacity_empty_mismatch_and_fin() {
+        let mut pool = Pool::new(
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: 1,
+                ..Default::default()
+            },
+        );
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("maia-{}-{nonce}.pool", std::process::id()));
+        Arc::get_mut(&mut pool).unwrap().stats = Some(stats::Mapping::create(&path).unwrap());
+        assert!(stats::Mapping::create(&path).is_err());
+        let (first, _peer) = socket(&pool);
+        let (stale, closing) = socket(&pool);
+        let peers = [stale.endpoint];
+        assert!(pool.checkout(&key(), &peers, Waker::noop()).is_none());
+        pool.put(key(), first);
+        assert!(pool.checkout(&key(), &[], Waker::noop()).is_none());
+        pool.put(key(), stale);
+        let mut checked = pool.checkout(&key(), &peers, Waker::noop()).unwrap();
+        wait_for_fin(&mut checked, &closing);
+        pool.put(key(), checked);
+        assert!(pool.checkout(&key(), &peers, Waker::noop()).is_none());
+        let (other, _live) = socket(&pool);
+        pool.put(key(), other);
+        let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
+        pool.remove(id);
+        pool.remove(id); // stale wake does not count again
+        let (mut closed, peer) = socket(&pool);
+        wait_for_fin(&mut closed, &peer);
+        pool.put(key(), closed);
+        let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
+        pool.remove(id);
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let names = std::str::from_utf8(&bytes[..512])
+            .unwrap()
+            .trim_end_matches('\0');
+        let values = bytes[512..]
+            .chunks_exact(8)
+            .map(|v| u64::from_ne_bytes(v.try_into().unwrap()));
+        assert_eq!(names.split_whitespace().count(), values.len());
+        let counts: std::collections::HashMap<_, _> =
+            names.split_whitespace().zip(values).collect();
+        assert_eq!(counts["put"], 5);
+        assert_eq!(counts["empty"], 2);
+        assert_eq!(counts["unmatched"], 1);
+        assert_eq!(counts["evict_full"], 1);
+        assert_eq!(counts["hit"], 1);
+        assert_eq!(counts["probe_eof"], 1);
+        assert_eq!(counts["wake_eof"], 1);
+        assert_eq!(counts["wake_unready"], 1);
+    }
+
     #[test]
     fn checkout_skips_a_late_fin_without_crossing_authorities() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -374,19 +533,7 @@ mod idle_tests {
         let (foreign, _foreign_peer) = pair(&worker.upstreams, &worker.connector, &listener);
         pool.put(other.clone(), foreign);
         let (mut stale, closing_peer) = pair(&worker.upstreams, &worker.connector, &listener);
-        closing_peer.shutdown(Shutdown::Write).unwrap();
-        // Ensure FIN reached the reader without dispatching I/O notifications.
-        let end = Instant::now() + Duration::from_secs(2);
-        loop {
-            match stale.connection.read(&mut [0; 1]) {
-                Ok(0) => break,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    assert!(Instant::now() < end);
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                result => panic!("expected FIN, got {result:?}"),
-            }
-        }
+        wait_for_fin(&mut stale, &closing_peer);
         pool.put(key.clone(), stale);
         assert_eq!(timers.len(), 1);
         let timer = current_timer(pool);
@@ -462,6 +609,145 @@ mod idle_tests {
             assert!(matches!(poll(&mut miss), ExchangePoll::Wait(_)));
             assert!(!miss.dial.reused);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busy_pool_allows_more_rechecks_only_while_sockets_return() {
+        use super::super::{ReverseProxyHandler, tests::test_request};
+        use crate::{Exchange, ExchangePoll};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
+        let handler = ReverseProxyHandler::new(endpoint);
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: 1,
+                ..HttpConfig::default()
+            },
+        );
+        let request = test_request();
+        let busy = handler.start(&request, false).unwrap();
+        let key = busy.origin.key.clone();
+        let pool = &worker.upstreams;
+        let (mut socket, _peer) = pair(pool, &worker.connector, &listener);
+        let poll = |relay: &mut super::super::Relay| {
+            relay
+                .poll_http1(&worker, Waker::noop(), true, &mut None)
+                .unwrap()
+        };
+        // Another exchange consumes every returned socket before this one
+        // gets its next turn. A later return can still avoid a new dial.
+        let mut relay = handler.start(&request, false).unwrap();
+        for _ in 0..4 {
+            assert!(matches!(poll(&mut relay), ExchangePoll::Yield));
+            pool.put(key.clone(), socket);
+            socket = pool.checkout(&key, &[endpoint], Waker::noop()).unwrap();
+        }
+        let mut stalled = handler.start(&request, false).unwrap();
+        for _ in 0..4 {
+            assert!(matches!(poll(&mut stalled), ExchangePoll::Yield));
+            pool.put(key.clone(), socket);
+            socket = pool.checkout(&key, &[endpoint], Waker::noop()).unwrap();
+        }
+        assert!(matches!(poll(&mut stalled), ExchangePoll::Yield));
+        assert!(matches!(poll(&mut stalled), ExchangePoll::Wait(_)));
+        assert!(!stalled.dial.reused);
+
+        let mut bounded = handler.start(&request, false).unwrap();
+        for _ in 0..10 {
+            assert!(matches!(poll(&mut bounded), ExchangePoll::Yield));
+            pool.put(key.clone(), socket);
+            socket = pool.checkout(&key, &[endpoint], Waker::noop()).unwrap();
+        }
+        assert!(matches!(poll(&mut bounded), ExchangePoll::Wait(_)));
+        assert!(!bounded.dial.reused);
+
+        pool.put(key, socket);
+        assert!(matches!(poll(&mut relay), ExchangePoll::Wait(None)));
+        assert!(relay.dial.reused);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rechecks_allow_bounded_request_and_response_batches_after_warmup() {
+        for (batches, turns) in [(1, 5), (2, 7), (4, 7)] {
+            let limit = crate::CONNECTIONS_PER_TICK * batches;
+            let mut pool = Pool::new(
+                TimerService::new(),
+                &HttpConfig {
+                    proxy_pool_max_idle: limit,
+                    ..Default::default()
+                },
+            );
+            Arc::get_mut(&mut pool).unwrap().descriptors = Limit::new(limit);
+            let _sockets: Vec<_> = (0..limit).map(|_| pool.reserve_socket().unwrap()).collect();
+            let count = || {
+                let mut last = 0;
+                (0..=10)
+                    .take_while(|&n| pool.can_recheck(n, &mut last))
+                    .count()
+            };
+            // Merely owning this many permits is not evidence of any returns.
+            assert_eq!(count(), 3);
+            pool.idle.lock().unwrap().as_mut().unwrap().next_id = limit as u64;
+            assert_eq!(count(), turns);
+            pool.close();
+            assert_eq!(count(), 0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rechecks_respect_authority_and_turn_limit_under_unrelated_returns() {
+        use super::super::{ReverseProxyHandler, tests::test_request};
+        use crate::{Exchange, ExchangePoll};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
+        let handler = ReverseProxyHandler::new(endpoint);
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: 1,
+                ..Default::default()
+            },
+        );
+        let pool = &worker.upstreams;
+        let request = test_request();
+        let busy = handler.start(&request, false).unwrap();
+        let other = key();
+        assert_ne!(busy.origin.key, other);
+        let poll = |relay: &mut super::super::Relay| {
+            relay
+                .poll_http1(&worker, Waker::noop(), true, &mut None)
+                .unwrap()
+        };
+        let (mut socket, _peer) = pair(pool, &worker.connector, &listener);
+        let mut miss = handler.start(&request, false).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(poll(&mut miss), ExchangePoll::Yield));
+        }
+        // Same IP and port, but a different virtual host. Its idle socket
+        // cannot justify extending the wait or be handed to this request.
+        pool.put(other.clone(), socket);
+        assert!(matches!(poll(&mut miss), ExchangePoll::Wait(_)));
+        assert!(!miss.dial.reused);
+        socket = pool.checkout(&other, &[endpoint], Waker::noop()).unwrap();
+
+        // Returns consumed by competing requests advance a pool-wide hint.
+        // They cannot push this request past the absolute turn bound.
+        let mut bounded = handler.start(&request, false).unwrap();
+        for _ in 0..10 {
+            assert!(matches!(poll(&mut bounded), ExchangePoll::Yield));
+            pool.put(other.clone(), socket);
+            socket = pool.checkout(&other, &[endpoint], Waker::noop()).unwrap();
+        }
+        assert!(matches!(poll(&mut bounded), ExchangePoll::Wait(_)));
+        assert!(!bounded.dial.reused);
     }
 
     #[cfg(target_os = "linux")]
@@ -674,5 +960,7 @@ mod idle_tests {
         let (b, _peer_b) = socket(&pool);
         pool.put(key(), b);
         assert_eq!(pool.descriptors.used(), 0);
+        // A failed return must not count as warmup or recheck progress.
+        assert_eq!(pool.idle.lock().unwrap().as_ref().unwrap().next_id, 1);
     }
 }

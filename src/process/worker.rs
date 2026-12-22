@@ -325,7 +325,6 @@ pub(super) fn run(
         let mut receive_peer = peer_socket.receiver();
         // The loop owns its callback buffers. Recursive connector calls
         // during delivery still get independent notification storage.
-        #[cfg(windows)]
         let mut notifications = crate::net::Notifications::default();
         let mut last_reclaim = Instant::now();
         loop {
@@ -423,10 +422,7 @@ pub(super) fn run(
                 }
             }
             if ready_tokens.contains(&NETWORK_TOKEN) {
-                #[cfg(windows)]
                 ctx.connector.dispatch_into(&mut notifications)?;
-                #[cfg(target_os = "linux")]
-                ctx.connector.dispatch_network_events()?;
             }
             ready_tokens.retain(|token| *token < UDP_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
@@ -449,10 +445,7 @@ pub(super) fn run(
                 module.tick(&ctx)?;
             }
             // No socket I/O: notice new registrations, writes and handshake timeouts.
-            #[cfg(windows)]
             ctx.connector.service_into(&mut notifications)?;
-            #[cfg(target_os = "linux")]
-            ctx.connector.service_connections()?;
             if draining && registry.modules().iter().all(|m| m.is_drained()) {
                 return Ok(());
             }
@@ -475,11 +468,7 @@ pub(super) fn run(
                 ready_tokens.extend([CONTROL_TOKEN, NETWORK_TOKEN]);
             }
             #[cfg(target_os = "linux")]
-            match poller.wait(timeout_ms) {
-                Ok(tokens) => ready_tokens = tokens,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
+            poller.wait_into(timeout_ms, &mut ready_tokens)?;
         }
     })();
     ctx.accepting.store(false, Ordering::Release);

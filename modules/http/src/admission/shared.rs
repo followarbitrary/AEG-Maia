@@ -262,7 +262,7 @@ impl Shared {
                 }
             };
             let died = guard.owner_died();
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
             let mut hint = 0;
             let result = guard.with_bytes(|bytes| {
                 let mut table = Table::open(bytes, self.capacity, &self.hash, died);
@@ -283,7 +283,7 @@ impl Shared {
                     }
                 }
                 let result = self.refunds.is_empty().then(|| update(&mut table));
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
                 {
                     hint = table.usage_hint();
                 }
@@ -293,7 +293,7 @@ impl Shared {
                 self.failed = true;
                 return Err(AccessError::Failed);
             }
-            #[cfg(windows)]
+            #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
             guard.set_hint(hint);
             return result.ok_or(AccessError::Busy);
         }
@@ -307,7 +307,7 @@ impl Shared {
 
     // A pending refund can leave a lease's local charge below its shared
     // record. Reconcile it under the lock before using the local value.
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
     fn free_hint(&self) -> Option<usize> {
         if self.failed || !self.refunds.is_empty() {
             return None;
@@ -324,7 +324,7 @@ impl Shared {
     }
 
     pub(super) fn available(&mut self, id: usize, _charged: usize) -> usize {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
         if let Some(free) = self.free_hint() {
             return free.saturating_add(_charged);
         }
@@ -342,7 +342,7 @@ impl Shared {
     }
 
     pub(super) fn free_bytes(&mut self) -> usize {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
         if let Some(free) = self.free_hint() {
             return free;
         }
@@ -515,7 +515,7 @@ mod tests {
         (memory, config, first, second)
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_pointer_width = "64"))]
     #[test]
     fn usage_hints_follow_local_budgets_and_never_authorize_growth() {
         let (memory, config, first, second) = workers("v1");
@@ -549,7 +549,7 @@ mod tests {
         assert_eq!(a.buffer_limit(), 768);
     }
 
-    #[cfg(all(windows, target_pointer_width = "64"))]
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn usage_above_the_hint_range_falls_back_to_full_width_accounting() {
         let large = 1usize << 32;

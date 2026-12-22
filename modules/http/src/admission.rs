@@ -89,18 +89,25 @@ impl HttpContext {
 
 impl Admission {
     #[cfg(target_os = "linux")]
-    pub(crate) fn above_share(&self, local: usize, workers: usize) -> bool {
-        // Allow modest variation without penalizing a normal burst. Other
-        // generations can only inflate the estimate and weaken the hint.
-        const SLACK: usize = 4;
-        workers > 1
-            && local > SLACK
-            && self
-                .usage
-                .try_lock()
-                .ok()
-                .and_then(|mut shared| shared.active_connections())
-                .is_some_and(|total| local > total.div_ceil(workers) + SLACK)
+    pub(crate) fn accept_budget(&self, local: usize, workers: usize, budget: usize) -> usize {
+        if workers <= 1 || budget == 0 {
+            return budget;
+        }
+        // A whole batch can overshoot our share even when we start below
+        // it. Only catch up to the observed share. Other generations may
+        // inflate that estimate. Contention still allows one accept.
+        self.usage
+            .try_lock()
+            .ok()
+            .and_then(|mut shared| shared.active_connections())
+            .map_or(1, |total| {
+                let share = total.div_ceil(workers);
+                if local > total / workers {
+                    0
+                } else {
+                    (share - local).clamp(1, budget)
+                }
+            })
     }
 
     pub(crate) fn buffer_hint(&self) -> BufferHint {
@@ -314,7 +321,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn accept_hint_tracks_live_connections_and_skips_contention() {
+    fn accept_hint_limits_batches_to_the_remaining_share_even_on_contention() {
         let admission = Admission::new(1024);
         let config = HttpConfig {
             max_connections_per_ip: 0,
@@ -327,13 +334,21 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        assert!(!admission.above_share(12, 4));
-        assert!(admission.above_share(13, 4));
-        assert!(!admission.above_share(32, 1));
+        assert_eq!(admission.accept_budget(0, 4, 16), 8);
+        assert_eq!(admission.accept_budget(0, 4, 4), 4);
+        assert_eq!(admission.accept_budget(6, 4, 16), 2);
+        assert_eq!(admission.accept_budget(8, 4, 16), 1);
+        assert_eq!(admission.accept_budget(13, 4, 16), 0);
+        assert_eq!(admission.accept_budget(9, 4, 1), 0);
+        assert_eq!(admission.accept_budget(32, 1, 16), 16);
+        leases.truncate(31);
+        assert_eq!(admission.accept_budget(8, 4, 16), 0);
+        assert_eq!(admission.accept_budget(7, 4, 16), 1);
         leases.truncate(24);
-        assert!(admission.above_share(12, 4));
+        assert_eq!(admission.accept_budget(6, 4, 16), 1);
         let _locked = admission.usage.lock().unwrap();
-        assert!(!admission.above_share(12, 4));
+        assert_eq!(admission.accept_budget(12, 4, 16), 1);
+        assert_eq!(admission.accept_budget(0, 4, 16), 1);
     }
 
     #[test]

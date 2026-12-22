@@ -135,21 +135,6 @@ pub(crate) struct Notifications {
 impl Notifications {
     // Both kinds of user code may reenter the connector. Never invoke them with
     // the connection or reactor locked.
-    #[cfg(not(windows))]
-    fn deliver(self) {
-        for (cancelled, callback, outcome) in self.handshakes {
-            if !cancelled.load(Ordering::Acquire) {
-                callback(outcome);
-            }
-        }
-        for (cancelled, waker) in self.ready {
-            if !cancelled.load(Ordering::Acquire) {
-                waker.wake_by_ref();
-            }
-        }
-    }
-
-    #[cfg(windows)]
     fn deliver(&mut self) {
         for (cancelled, callback, outcome) in self.handshakes.drain(..) {
             if !cancelled.load(Ordering::Acquire) {
@@ -162,7 +147,7 @@ impl Notifications {
             }
         }
         // A burst of expired TLS handshakes can exceed the normal dispatch
-        // batch. Do not let its peak allocation persist in a Windows worker.
+        // batch. Do not let its peak allocation persist in the worker.
         if self.handshakes.capacity() > reactor::DISPATCH_BUDGET {
             self.handshakes = Vec::new();
         }

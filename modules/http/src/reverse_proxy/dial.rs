@@ -1,5 +1,6 @@
 //! Resolve a selected origin and acquire a pooled or newly connected socket.
 use super::capacity::Permit;
+use super::pool::record;
 use super::{ExchangeContext, Origin, Socket, Target, gateway_error, local_pressure};
 use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint, ResolveWatch};
 use std::io;
@@ -20,6 +21,8 @@ pub(super) struct Dial {
     descriptor: Option<Permit>,
     pub(super) reused: bool,
     pub(super) pool_yields: u8,
+    #[cfg(target_os = "linux")]
+    last_pool_return: u64,
 }
 
 impl Dial {
@@ -39,6 +42,8 @@ impl Dial {
             descriptor: None,
             reused: false,
             pool_yields: 0,
+            #[cfg(target_os = "linux")]
+            last_pool_return: 0,
         }
     }
 
@@ -54,7 +59,7 @@ impl Dial {
         &mut self,
         origin: &Origin,
         pooled: Option<&super::Selection>,
-        complete_http1: bool,
+        _complete_http1: bool,
         worker: &ExchangeContext,
         waker: &Waker,
     ) -> Result<Option<Socket>, u16> {
@@ -85,6 +90,7 @@ impl Dial {
             // Check the current DNS answer even on a pool hit. Different names
             // may share an IP without sharing an HTTP virtual host.
             if let Some(socket) = worker.upstreams.checkout(&origin.key, peers, waker) {
+                record!(worker.upstreams, recheck_hit, if self.pool_yields != 0);
                 self.pool_yields = 0;
                 self.reused = true;
                 return Ok(Some(socket));
@@ -95,18 +101,23 @@ impl Dial {
             // On Linux, avoid delaying uploads, multiplexed streams or health
             // decisions on managed backends. Preserve Winsock's existing policy.
             let limit = worker.upstreams.limit;
-            if self.pool_yields < 3
-                && limit > 0
-                && selected.in_flight() > limit
-                && (cfg!(windows)
-                    || (cfg!(target_os = "linux")
-                        && complete_http1
-                        && !selected.managed()
-                        && worker.upstreams.can_recheck()))
-            {
+            let saturated = limit > 0 && selected.in_flight() > limit;
+            #[cfg(target_os = "linux")]
+            let recheck = saturated
+                && _complete_http1
+                && !selected.managed()
+                && worker
+                    .upstreams
+                    .can_recheck(self.pool_yields, &mut self.last_pool_return);
+            #[cfg(not(target_os = "linux"))]
+            let recheck = cfg!(windows) && saturated && self.pool_yields < 3;
+            if recheck {
+                record!(worker.upstreams, recheck_start, if self.pool_yields == 0);
+                record!(worker.upstreams, yields);
                 self.pool_yields += 1;
                 return Ok(None);
             }
+            record!(worker.upstreams, recheck_fallback, if self.pool_yields != 0);
             self.pool_yields = 0;
         }
         if self.descriptor.is_none() {
@@ -128,6 +139,7 @@ impl Dial {
                 let options = ConnectOptions::new(timeout)
                     .map_err(|_| 504u16)?
                     .with_tcp_nodelay(true);
+                record!(worker.upstreams, dial_attempt, if pooled.is_some());
                 match worker
                     .connector
                     .connect(ConnectRequest::new(endpoint, options))
@@ -150,6 +162,7 @@ impl Dial {
                     return Ok(None);
                 }
                 Ok(Some(mut connection)) => {
+                    record!(worker.upstreams, dial_success, if pooled.is_some());
                     self.attempt = None;
                     if let Some(tls) = &origin.tls {
                         let timeout = tls.timeout.min(
@@ -174,6 +187,7 @@ impl Dial {
                     }));
                 }
                 Err(error) => {
+                    record!(worker.upstreams, dial_error, if pooled.is_some());
                     self.attempt = None;
                     if local_pressure(&error) {
                         return Err(503);

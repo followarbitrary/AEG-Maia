@@ -89,6 +89,41 @@ fn tls_failure_preserves_local_transport_errno_across_reactor_turns() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn worker_reuses_epoll_and_notification_storage_without_redelivery() {
+    let connector = Connector::new();
+    let mut poller = crate::platform::Poller::new().unwrap();
+    poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+    let (mut conn, mut peer) = pair();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    conn.watch_io(ready.clone().into());
+    connector.register_connection(&conn).unwrap();
+    let mut callbacks = Notifications::default();
+    let mut tokens = Vec::with_capacity(8);
+    let original = tokens.as_ptr();
+    let mut last = None;
+    for expected in 1..=3 {
+        connector.service_into(&mut callbacks).unwrap();
+        peer.write_all(b"a").unwrap();
+        poller.wait_into(1000, &mut tokens).unwrap();
+        assert_eq!(tokens, [42]);
+        assert_eq!(tokens.as_ptr(), original);
+        assert_eq!(connector.dispatch_into(&mut callbacks).unwrap(), 1);
+        assert_eq!(ready.0.load(Ordering::Relaxed), expected);
+        assert!(callbacks.ready.is_empty());
+        assert!(callbacks.ready.capacity() > 0);
+        let ptr = callbacks.ready.as_ptr();
+        assert_eq!(last.get_or_insert(ptr), &ptr);
+        conn.read_exact(&mut [0]).unwrap();
+        poller.wait_into(0, &mut tokens).unwrap();
+        assert!(tokens.is_empty());
+    }
+    callbacks.ready.reserve(reactor::DISPATCH_BUDGET + 1);
+    connector.service_into(&mut callbacks).unwrap();
+    assert_eq!(callbacks.ready.capacity(), 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
     let connector = Connector::new();
     let mut poller = crate::platform::Poller::new().unwrap();

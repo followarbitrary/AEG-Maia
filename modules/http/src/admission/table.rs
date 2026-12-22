@@ -459,7 +459,7 @@ impl<'a> Table<'a> {
         true
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
     pub(super) fn usage_hint(&self) -> u32 {
         // Publish usage, since overlapping generations can have different
         // budgets. Zero means unavailable, including totals at or above 4 GiB - 1.

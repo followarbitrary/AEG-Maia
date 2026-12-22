@@ -415,6 +415,54 @@ fn resetting_the_same_future_tick_keeps_the_pending_links() {
 }
 
 #[test]
+fn resetting_within_a_future_coarse_bucket_keeps_links_and_updates_deadlines() {
+    let origin = Instant::now();
+    let service = TimerService::with_origin(origin);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let first = service
+        .schedule(at(origin, 30_000), None, recording_task(&calls))
+        .unwrap();
+    let second = service
+        .schedule(at(origin, 30_020), None, recording_task(&calls))
+        .unwrap();
+
+    // Both moves stay in the 29_952..30_208 ms bucket. The cascade must
+    // use the new deadlines, even though the links keep their original order.
+    assert_eq!(service.reset_at(first, at(origin, 30_040)), Ok(true));
+    {
+        let state = service.inner.state.lock().unwrap();
+        assert_eq!(
+            state.wheel.entries[&first.sequence].next,
+            Some(second.sequence)
+        );
+        assert_links(&state.wheel);
+    }
+    assert_eq!(service.reset_at(second, at(origin, 29_999)), Ok(true));
+    assert_eq!(service.dispatch_at(at(origin, 29_998), 2), 0);
+    assert_eq!(service.dispatch_at(at(origin, 29_999), 2), 1);
+    assert_eq!(service.dispatch_at(at(origin, 30_039), 2), 0);
+    assert_eq!(service.dispatch_at(at(origin, 30_040), 2), 1);
+    assert_eq!(*calls.lock().unwrap(), [second, first]);
+    assert!(service.is_empty());
+}
+
+#[test]
+fn resetting_near_a_coarse_activation_moves_the_timer_to_the_fine_level() {
+    let origin = Instant::now();
+    let service = TimerService::with_origin(origin);
+    let id = service.schedule_at(at(origin, 30_000), |_| {}).unwrap();
+    let now = at(origin, 29_940);
+    assert_eq!(service.dispatch_at(now, 1), 0);
+    assert_eq!(service.reset_at(id, at(origin, 30_001)), Ok(true));
+    assert_eq!(
+        service.next_timeout_at(now, Duration::from_secs(1)),
+        Duration::from_millis(61)
+    );
+    assert_eq!(service.dispatch_at(at(origin, 30_000), 1), 0);
+    assert_eq!(service.dispatch_at(at(origin, 30_001), 1), 1);
+}
+
+#[test]
 fn resets_keep_identity_move_across_levels_and_invalidate_old_deadlines() {
     let origin = Instant::now();
     let service = TimerService::with_origin(origin);

@@ -162,6 +162,21 @@ struct Signal {
     ready: Ready,
 }
 
+impl Signal {
+    // Carry the request's age into the first wake after parking for its
+    // response. Never restore first-use priority or overwrite a queued wake.
+    fn keep_exchange_order(&self, previous: u64, current: u64) {
+        if previous > UNSEEN {
+            let _ = self.last_served.compare_exchange(
+                current,
+                previous,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+}
+
 impl Wake for Signal {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
@@ -351,7 +366,8 @@ impl Scheduler {
         let batch = &mut batch[..count];
         batch.sort_by_key(|&(stamp, _)| stamp);
         let mut logs = Vec::new();
-        for &(_, id) in batch.iter() {
+        let mut next_id = request_id::for_turn(count);
+        for &(previous, id) in batch.iter() {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
@@ -365,7 +381,13 @@ impl Scheduler {
                 logs: outcomes,
             } = match &mut entry.connection {
                 Connection::Http1(c) => {
-                    c.tick(config, handler, draining, &mut request_id::generate)
+                    let result = c.tick(config, handler, draining, &mut next_id);
+                    if c.entered_proxy_wait() {
+                        entry
+                            .signal
+                            .keep_exchange_order(previous, self.service_order);
+                    }
+                    result
                 }
                 Connection::Http2(c) => c.tick(config, handler, draining),
             };
@@ -391,5 +413,44 @@ impl Drop for Scheduler {
         for entry in self.entries.values_mut() {
             entry.cancel(&self.timers);
         }
+    }
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::*;
+
+    fn served() -> Arc<Signal> {
+        Arc::new(Signal {
+            id: 7,
+            last_served: AtomicU64::new(9),
+            ready: Ready::default(),
+        })
+    }
+
+    #[test]
+    fn proxy_wait_preserves_one_turn_without_reusing_first_service_priority() {
+        for (previous, expected) in [(UNSEEN, 9), (3, 3)] {
+            let signal = served();
+            signal.keep_exchange_order(previous, 9);
+            signal.wake_by_ref();
+            assert_eq!(
+                signal.ready.lock().unwrap().pop_front(),
+                Some((expected, 7))
+            );
+            signal.last_served.store(10, Ordering::Release);
+            signal.wake_by_ref();
+            assert_eq!(signal.ready.lock().unwrap().pop_front(), Some((10, 7)));
+        }
+    }
+
+    #[test]
+    fn concurrent_wake_keeps_its_place_without_a_second_notification() {
+        let signal = served();
+        signal.wake_by_ref();
+        signal.keep_exchange_order(3, 9);
+        signal.wake_by_ref();
+        assert_eq!(signal.last_served.load(Ordering::Acquire), QUEUED);
+        assert_eq!(signal.ready.lock().unwrap().make_contiguous(), &[(9, 7)]);
     }
 }

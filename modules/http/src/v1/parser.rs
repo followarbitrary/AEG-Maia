@@ -5,7 +5,52 @@ use crate::types::{
     forbidden_trailer, is_token, parse_authority_ref, valid_header_value,
 };
 use memchr::{memchr2_iter, memmem};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+
+// One short URI and one initial header allocation per thread. The parser
+// takes ownership before doing any work, including invoking user callbacks.
+thread_local! {
+    static SPARE_HEAD: Cell<(String, Vec<Header>)> = const { Cell::new((String::new(), Vec::new())) };
+}
+
+fn scrub(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    if bytes.capacity() <= 128 {
+        bytes.clear();
+        bytes.resize(bytes.capacity(), 0);
+        bytes.clear();
+        *text = String::from_utf8(bytes).expect("empty string");
+    }
+}
+
+/// Release only data the driver no longer needs for framing or access logs.
+pub(super) fn recycle_head(request: &mut Request) {
+    let mut uri = std::mem::take(&mut request.uri);
+    scrub(&mut uri);
+    let mut headers = std::mem::take(&mut request.headers);
+    // Vec's first push allocates four Header slots. Never pass a larger
+    // capacity to a later small request or retain a large head off-budget.
+    if headers.capacity() == 4 {
+        for field in &mut headers {
+            scrub(&mut field.name);
+            scrub(&mut field.value);
+        }
+    } else {
+        headers = Vec::new();
+    }
+    SPARE_HEAD.set((uri, headers));
+}
+
+fn fill_text(mut spare: String, value: &str) -> String {
+    // Use exactly the capacity this request would have been charged.
+    if spare.capacity() != value.len() {
+        return value.to_owned();
+    }
+    debug_assert!(spare.is_empty());
+    spare.push_str(value);
+    spare
+}
 
 /// Lines from a UTF-8 head whose CRLF framing has already been validated.
 /// Structural byte searches share the architecture backend with validation.
@@ -556,7 +601,8 @@ fn parse_head(
     let mut lines = HeadLines(Some(text));
     let request_line = lines.next().unwrap_or_default();
     let (method, target, version) = parse_request_line(request_line)?;
-    let mut headers = Vec::new();
+    let (uri, mut headers) = SPARE_HEAD.take();
+    let mut fields = 0;
     let mut host = false;
     let mut content_length = None;
     let mut transfer_encoding = None;
@@ -567,7 +613,7 @@ fn parse_head(
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     for line in lines {
-        if headers.len() == MAX_HEADERS {
+        if fields == MAX_HEADERS {
             return Err(error(431, "Too many request headers"));
         }
         if line.starts_with([' ', '\t']) {
@@ -628,10 +674,21 @@ fn parse_head(
                 connection_names.insert(token.to_ascii_lowercase());
             }
         }
-        headers.push(Header {
-            name: name.to_owned(),
-            value: value.to_owned(),
-        });
+        if let Some(field) = headers.get_mut(fields) {
+            field.name = fill_text(std::mem::take(&mut field.name), name);
+            field.value = fill_text(std::mem::take(&mut field.value), value);
+        } else {
+            headers.push(Header {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        fields += 1;
+    }
+    if fields == 0 {
+        headers = Vec::new();
+    } else {
+        headers.truncate(fields);
     }
     if !host {
         if version == Version::Http11 {
@@ -684,7 +741,7 @@ fn parse_head(
                     client_ip: None,
                     tls: None,
                     method: method.to_owned(),
-                    uri: target.into_uri(),
+                    uri: target.into_uri(uri),
                     version,
                     headers,
                     body: Vec::new(),
@@ -1060,12 +1117,12 @@ impl<'a> RequestTarget<'a> {
         })
     }
 
-    fn into_uri(self) -> String {
+    fn into_uri(self, spare: String) -> String {
         // An HTTP(S) URI with an empty path denotes the root resource.
         if self.path_query.is_empty() || self.path_query.starts_with('?') {
             format!("/{}", self.path_query)
         } else {
-            self.path_query.to_owned()
+            fill_text(spare, self.path_query)
         }
     }
 }
@@ -1125,6 +1182,80 @@ mod tests {
 
     fn request_with(headers: &str) -> Vec<u8> {
         format!("POST /path?key=value HTTP/1.1\r\nHost: example.com\r\n{headers}\r\n").into_bytes()
+    }
+
+    #[test]
+    fn small_head_reuse_is_exclusive_and_replaces_all_fields() {
+        let mut first =
+            parsed(b"GET /first HTTP/1.1\r\nHost: old.test\r\nCookie: secret\r\n\r\n").request;
+        let uri = first.uri.as_ptr();
+        let headers = first.headers.as_ptr();
+        let name = first.headers[0].name.as_ptr();
+        let value = first.headers[0].value.as_ptr();
+        recycle_head(&mut first);
+        assert!(first.headers.is_empty() && first.uri.is_empty());
+        let wire = b"GET /other HTTP/1.1\r\nhOsT: new.test\r\n\r\n";
+        let next = parsed(wire).request;
+        assert_eq!(next.uri.as_ptr(), uri);
+        assert_eq!(next.headers.as_ptr(), headers);
+        assert_eq!(next.headers[0].name.as_ptr(), name);
+        assert_eq!(next.headers[0].value.as_ptr(), value);
+        assert_eq!(next.uri, "/other");
+        assert_eq!(next.headers.len(), 1);
+        assert_eq!(next.headers[0].name, "hOsT");
+        assert_eq!(next.host(), Some("new.test"));
+        let concurrent = parsed(wire).request;
+        assert_ne!(next.headers.as_ptr(), concurrent.headers.as_ptr());
+        assert_ne!(next.uri.as_ptr(), concurrent.uri.as_ptr());
+    }
+
+    #[test]
+    fn small_head_reuse_preserves_charges_and_framing() {
+        let mut first = parsed(&request_with("Cookie: private\r\n")).request;
+        recycle_head(&mut first);
+        let mut next = parsed(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").request;
+        assert_eq!(next.uri.capacity(), 1);
+        assert_eq!(next.headers[0].value.capacity(), 1);
+        recycle_head(&mut next);
+        let bare = parsed(b"GET / HTTP/1.0\r\n\r\n").request;
+        assert_eq!(bare.headers.capacity(), 0);
+        let mut first = parsed(&request_with("")).request;
+        recycle_head(&mut first);
+        assert_eq!(status(b"GET / HTTP/1.1\r\n\r\n", LIMITS), 400);
+    }
+
+    #[test]
+    fn small_head_reuse_bounds_storage_and_allows_nested_parsing() {
+        let secret = "x".repeat(129);
+        let wire = format!("GET /{secret} HTTP/1.1\r\nHost: old.test\r\nCookie: {secret}\r\n\r\n");
+        let mut first = parsed(wire.as_bytes()).request;
+        recycle_head(&mut first);
+        let (uri, fields) = SPARE_HEAD.take();
+        assert_eq!(uri.capacity(), 0);
+        assert_eq!(fields[1].value.capacity(), 0);
+        assert!(
+            fields
+                .iter()
+                .all(|h| h.name.is_empty() && h.value.is_empty())
+        );
+        let mut many = parsed(&request_with(&"X: x\r\n".repeat(4))).request;
+        recycle_head(&mut many);
+        assert_eq!(SPARE_HEAD.take().1.capacity(), 0);
+
+        let mut outer = request_with("");
+        let mut initial = parsed(&outer).request;
+        recycle_head(&mut initial);
+        let incoming = RequestParser::default()
+            .parse_buffered(&mut outer, LIMITS, |head, _| {
+                let mut inner = parsed(b"GET /inner HTTP/1.1\r\nHost: nested.test\r\n\r\n").request;
+                assert_ne!(head.context_mut().headers.as_ptr(), inner.headers.as_ptr());
+                recycle_head(&mut inner);
+                Ok(BodyMode::Buffer)
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(incoming.ctx.host(), Some("example.com"));
+        assert_eq!(incoming.ctx.uri, "/path?key=value");
     }
 
     #[test]

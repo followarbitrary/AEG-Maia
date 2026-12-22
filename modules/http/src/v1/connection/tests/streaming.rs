@@ -764,8 +764,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
     }
 }
 
-#[test]
-fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadline() {
+fn proxy_gate() -> (impl Handler, Arc<AtomicBool>) {
     struct Gate(Arc<AtomicBool>);
     impl Handler for Gate {
         fn respond(&self, _: &HttpContext) -> Reply {
@@ -800,6 +799,42 @@ fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadli
         }
     }
 
+    let open = Arc::new(AtomicBool::new(false));
+    (Gate(open.clone()), open)
+}
+
+#[test]
+fn only_the_first_unpipelined_proxy_wait_carries_service_order() {
+    let cfg = HttpConfig {
+        proxy_pool_max_idle: 1,
+        ..HttpConfig::default()
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (gate, _) = proxy_gate();
+    for pipelined in [false, true] {
+        let (stream, _peer) = core_pair(&listener);
+        let exchanges = Arc::new(ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &cfg,
+        ));
+        let mut conn = Connection::new(stream, Instant::now()).with_exchanges(exchanges);
+        conn.watch_io(Waker::noop().clone());
+        // Supply the entire batch so TCP segmentation cannot hide the second head.
+        conn.state.input = request("/first");
+        if pipelined {
+            conn.state.input.extend_from_slice(&request("/second"));
+        }
+        for first in [true, false] {
+            let result = conn.tick(&cfg, &gate, false, &mut |_| Some("id".into()));
+            assert!(result.alive && result.logs.is_empty() && conn.state.waiting);
+            assert_eq!(conn.entered_proxy_wait(), first && !pipelined);
+        }
+    }
+}
+
+#[test]
+fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for (pipeline, pool) in [(false, 1), (true, 1), (true, 0)] {
         let cfg = HttpConfig {
@@ -817,7 +852,7 @@ fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadli
         connector.register_connection(&stream).unwrap();
         let mut conn = Connection::new(stream, Instant::now()).with_exchanges(exchanges);
         conn.watch_io(Waker::noop().clone());
-        let gate = Gate(Arc::new(AtomicBool::new(false)));
+        let (gate, open) = proxy_gate();
         let drive =
             |conn: &mut Connection| conn.tick(&cfg, &gate, false, &mut |_| Some("id".into()));
         let wait_readable = || {
@@ -855,7 +890,7 @@ fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadli
         assert!(conn.state.input.is_empty() && !conn.state.eof);
         assert_eq!(conn.deadline(&cfg), deadline);
         assert_eq!(connector.dispatch_network_events().unwrap(), 0);
-        gate.0.store(true, Ordering::Relaxed);
+        open.store(true, Ordering::Relaxed);
         let done = drive(&mut conn);
         assert_eq!(done.logs.len(), if pipeline { 2 } else { 1 });
         assert!(done.logs.iter().all(|log| log.status == 200));

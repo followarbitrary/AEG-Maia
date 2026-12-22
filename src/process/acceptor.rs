@@ -55,6 +55,8 @@ pub(super) fn listen_tcp(socket: &socket2::Socket) -> io::Result<()> {
 struct AcceptBurst {
     ready: bool,
     full_turns: usize,
+    #[cfg(target_os = "linux")]
+    deferrals: u8,
 }
 
 impl AcceptBurst {
@@ -71,6 +73,18 @@ impl AcceptBurst {
         } else {
             1 << (self.full_turns / 4).min(ACCEPT_BATCH.ilog2() as usize)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn limit(&mut self, budget: usize, hint: usize) -> usize {
+        // The listener is level-triggered. Give less loaded workers a
+        // bounded head start without sleeping or disabling the listener.
+        if hint == 0 && self.deferrals < 3 {
+            self.deferrals += 1;
+            return 0;
+        }
+        self.deferrals = 0;
+        hint.clamp(1, budget)
     }
 
     fn completed(&mut self, accepted: usize, budget: usize) {
@@ -203,13 +217,14 @@ impl Acceptor {
             };
             let workers = ctx.config.process.workers;
             let budget = listener.burst.budget(workers);
-            // Only consult the module when the adaptive burst can be reduced.
             #[cfg(target_os = "linux")]
-            let budget = if workers > 1
-                && budget > 1
-                && registry.modules()[listener.module_index].prefer_single_accept(ctx)
-            {
-                1
+            let budget = if workers > 1 {
+                let hint = registry.modules()[listener.module_index].accept_budget(ctx, budget);
+                let budget = listener.burst.limit(budget, hint);
+                if budget == 0 {
+                    continue;
+                }
+                budget
             } else {
                 budget
             };
@@ -326,6 +341,20 @@ mod burst_tests {
         burst.next_turn();
         assert_eq!(burst.budget(8), 1, "a short batch ends the burst");
         assert_eq!(AcceptBurst::default().budget(1), ACCEPT_BATCH);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_worker_can_defer_but_must_still_service_the_listener() {
+        let mut burst = AcceptBurst::default();
+        for _ in 0..3 {
+            assert_eq!(burst.limit(16, 0), 0);
+        }
+        assert_eq!(burst.limit(16, 0), 1);
+        assert_eq!(burst.limit(16, 0), 0);
+        assert_eq!(burst.limit(16, 3), 3);
+        assert_eq!(burst.limit(2, usize::MAX), 2);
+        assert_eq!(burst.limit(1, 0), 0);
     }
 
     #[test]

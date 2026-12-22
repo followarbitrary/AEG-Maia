@@ -366,6 +366,13 @@ impl Poller {
     }
 
     pub fn wait(&mut self, timeout_ms: i32) -> io::Result<Vec<u64>> {
+        let mut tokens = Vec::new();
+        self.wait_into(timeout_ms, &mut tokens)?;
+        Ok(tokens)
+    }
+
+    pub(crate) fn wait_into(&mut self, timeout_ms: i32, tokens: &mut Vec<u64>) -> io::Result<()> {
+        tokens.clear();
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 128];
         // SAFETY: events has space for exactly the supplied count.
         let count = unsafe {
@@ -380,14 +387,12 @@ impl Poller {
             let error = io::Error::last_os_error();
             // Let the runtime service timers/queues after any interruption.
             if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(Vec::new());
+                return Ok(());
             }
             return Err(error);
         }
-        Ok(events[..count as usize]
-            .iter()
-            .map(|event| event.u64)
-            .collect())
+        tokens.extend(events[..count as usize].iter().map(|event| event.u64));
+        Ok(())
     }
 }
 

@@ -259,16 +259,20 @@ impl TimingWheel {
             }
             return;
         }
-        let delta = deadline.saturating_sub(self.cursor);
-        let (bucket, activation) = if delta == 0 {
-            (READY, self.cursor)
+        let (bucket, activation) = Self::wheel_slot(self.cursor, deadline);
+        self.link_bucket(sequence, bucket, activation);
+    }
+
+    fn wheel_slot(cursor: u64, deadline: u64) -> (usize, u64) {
+        let delta = deadline.saturating_sub(cursor);
+        if delta == 0 {
+            (READY, cursor)
         } else {
             let level = ((63 - delta.leading_zeros()) / 8) as usize;
             let shift = level * 8;
             let slot = ((deadline >> shift) & 255) as usize;
             (level * SLOTS + slot, (deadline >> shift) << shift)
-        };
-        self.link_bucket(sequence, bucket, activation);
+        }
     }
 
     fn link_bucket(&mut self, sequence: u64, bucket: usize, activation: u64) {
@@ -321,14 +325,27 @@ impl TimingWheel {
     }
 
     fn reset(&mut self, sequence: u64, deadline: u64) -> bool {
-        let Some(entry) = self.entries.get(&sequence) else {
+        let Some(entry) = self.entries.get_mut(&sequence) else {
             return false;
         };
-        // Many activity refreshes round up to the same millisecond. Neither
-        // index needs to move a future timer with an unchanged key. Leave due
-        // and READY timers on the normal path to preserve dispatch semantics.
-        if entry.deadline == deadline && deadline > self.observed {
-            return true;
+        if deadline > self.observed {
+            // Neither index needs to move a future timer with an unchanged key.
+            if entry.deadline == deadline {
+                return true;
+            }
+            if self.backend == TimerBackend::Wheel {
+                // A future coarse bucket uses the precise deadline only when
+                // cascading. Check its absolute activation as slots wrap, and
+                // leave buckets awaiting maintenance on the normal path.
+                let (bucket, activation) = Self::wheel_slot(self.cursor, deadline);
+                if bucket == entry.bucket
+                    && activation > self.observed
+                    && self.buckets[bucket].activation == activation
+                {
+                    entry.deadline = deadline;
+                    return true;
+                }
+            }
         }
         self.unlink(sequence);
         self.entries.get_mut(&sequence).unwrap().deadline = deadline;

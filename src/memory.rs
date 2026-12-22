@@ -254,10 +254,19 @@ mod shared {
         #[cfg(windows)]
         held: AtomicBool,
         poisoned: AtomicBool,
-        // Advisory only. Fits the existing tail padding of the Windows lock.
-        #[cfg(windows)]
+        // Advisory only. Occupies existing tail padding on both platforms.
+        #[cfg(any(windows, target_pointer_width = "64"))]
         hint: std::sync::atomic::AtomicU32,
     }
+
+    // Keep the original pthread mutex + poison byte layout and region offsets.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    const _: () = {
+        let alignment = align_of::<libc::pthread_mutex_t>();
+        let bytes = size_of::<libc::pthread_mutex_t>() + size_of::<AtomicBool>();
+        assert!(align_of::<SharedMutex>() == alignment);
+        assert!(size_of::<SharedMutex>() == bytes.next_multiple_of(alignment));
+    };
 
     #[derive(Debug)]
     struct RegionLayout {
@@ -536,10 +545,13 @@ mod shared {
                     .map(|region| region.mutex),
             ) {
                 // SAFETY: repr(C) lock storage is aligned/disjoint and private
-                // during construction; initialize only the atomic field here.
+                // during construction; initialize only the atomic fields here.
                 unsafe {
                     std::ptr::addr_of_mut!((*shared.mutex_storage(offset)).poisoned)
                         .write(AtomicBool::new(false));
+                    #[cfg(target_pointer_width = "64")]
+                    std::ptr::addr_of_mut!((*shared.mutex_storage(offset)).hint)
+                        .write(std::sync::atomic::AtomicU32::new(0));
                 }
                 // SAFETY: each aligned, disjoint interval is exclusively owned;
                 // no thread/process can see the mapping before create returns.
@@ -701,6 +713,23 @@ mod shared {
             Ok(&layout.regions[layout.by_name[index]])
         }
 
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        fn hint(&self, offset: usize) -> &std::sync::atomic::AtomicU32 {
+            // SAFETY: only borrow the initialized atomic field. The adjacent
+            // native mutex may be modified by pthread at any time.
+            unsafe { &*std::ptr::addr_of!((*self.mutex_storage(offset)).hint) }
+        }
+
+        /// A nonzero advisory value from the last completed region update.
+        /// May be stale immediately. Never use a hint to authorize a reservation
+        /// or access the protected bytes without acquiring the region.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        pub fn region_hint(&self, name: &str) -> Option<u32> {
+            let offset = self.region_layout(name).ok()?.mutex;
+            let hint = self.hint(offset).load(Ordering::Acquire);
+            (hint != 0 && !self.poisoned(offset).load(Ordering::Acquire)).then_some(hint)
+        }
+
         /// Borrow named bytes exclusively without blocking a worker.
         /// Busy (including recursion) returns None; an unknown name is InvalidInput.
         /// Owner death grants ownership without repairing bytes. Inspect
@@ -711,8 +740,21 @@ mod shared {
             let Some(lock) = self.try_mutex(region.mutex)? else {
                 return Ok(None);
             };
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let hint = self.hint(region.mutex);
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            let pending_hint = {
+                // Hide the hint for the entire guard lifetime, including when
+                // a dead owner leaked a guard. Accept locks skip this path.
+                let old = hint.swap(0, Ordering::AcqRel);
+                if lock.owner_died { 0 } else { old }
+            };
             Ok(Some(RegionGuard {
                 lock,
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                hint,
+                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+                pending_hint,
                 // SAFETY: validated interval disjoint from locks/atomics/others.
                 data: unsafe { self.inner.mapping.as_ptr().add(region.data) },
                 bytes: region.bytes,
@@ -788,6 +830,10 @@ mod shared {
     #[derive(Debug)]
     pub struct RegionGuard<'a> {
         lock: MutexGuard<'a>,
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        hint: &'a std::sync::atomic::AtomicU32,
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        pending_hint: u32,
         data: *mut u8,
         bytes: usize,
     }
@@ -802,6 +848,13 @@ mod shared {
         /// A normal or already repaired guard is a no-op.
         pub fn make_consistent(&mut self) -> io::Result<()> {
             self.lock.make_consistent()
+        }
+
+        /// Publish a hint on normal release. Zero or another call to
+        /// `with_bytes` invalidates it before publication.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        pub fn set_hint(&mut self, value: u32) {
+            self.pending_hint = value;
         }
 
         /// Access bytes only for the dynamic extent of this closure.
@@ -827,11 +880,22 @@ mod shared {
         /// ```
         pub fn with_bytes<R>(&mut self, operation: impl for<'a> FnOnce(&'a mut [u8]) -> R) -> R {
             // Invalidate before granting mutable access, including on unwind.
-            #[cfg(windows)]
+            #[cfg(any(windows, target_pointer_width = "64"))]
             self.set_hint(0);
             // SAFETY: checked, disjoint region interval and exclusive mutex.
             // No reference can escape this HRTB call, even if guard is leaked.
             operation(unsafe { std::slice::from_raw_parts_mut(self.data, self.bytes) })
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    impl Drop for RegionGuard<'_> {
+        fn drop(&mut self) {
+            // The native lock is still held. Never publish an uncommitted
+            // value on unwind or on an unrepaired owner-death path.
+            if self.pending_hint != 0 && !self.lock.needs_consistent && !std::thread::panicking() {
+                self.hint.store(self.pending_hint, Ordering::Release);
+            }
         }
     }
 
@@ -1255,6 +1319,66 @@ mod shared {
             assert!(shared.try_region("state").unwrap().is_some());
             drop(shared);
             assert!(mapping.upgrade().is_none());
+        }
+
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[test]
+        fn region_hint_is_private_while_locked_and_invalidated_before_mutation() {
+            let shared = SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap();
+            assert_eq!(shared.region_hint("absent"), None);
+            assert_eq!(shared.region_hint("state"), None);
+            let mut guard = shared.try_region("state").unwrap().unwrap();
+            guard.set_hint(u32::MAX);
+            assert_eq!(shared.region_hint("state"), None);
+            drop(guard);
+            assert_eq!(shared.region_hint("state"), Some(u32::MAX));
+            let guard = shared.try_region("state").unwrap().unwrap();
+            assert_eq!(shared.region_hint("state"), None);
+            drop(guard);
+            assert_eq!(shared.region_hint("state"), Some(u32::MAX));
+            let mut guard = shared.try_region("state").unwrap().unwrap();
+            guard.set_hint(17);
+            guard.with_bytes(|bytes| bytes[0] = 1);
+            drop(guard);
+            assert_eq!(shared.region_hint("state"), None);
+            let result = std::panic::catch_unwind(|| {
+                let mut guard = shared.try_region("state").unwrap().unwrap();
+                guard.set_hint(23);
+                panic!("interrupted update");
+            });
+            assert!(result.is_err());
+            assert_eq!(shared.region_hint("state"), None);
+        }
+
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[test]
+        fn abandoned_region_cannot_publish_an_unrepaired_hint() {
+            let shared = SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap();
+            for repair in [true, false] {
+                shared.try_region("state").unwrap().unwrap().set_hint(1);
+                std::thread::scope(|scope| {
+                    // Wait for native thread exit and robust mutex cleanup,
+                    // not just completion of the scoped closure.
+                    scope
+                        .spawn(|| {
+                            let mut guard = shared.try_region("state").unwrap().unwrap();
+                            guard.set_hint(2);
+                            std::mem::forget(guard);
+                        })
+                        .join()
+                        .unwrap();
+                });
+                assert_eq!(shared.region_hint("state"), None);
+                let mut guard = shared.try_region("state").unwrap().unwrap();
+                assert!(guard.owner_died());
+                guard.with_bytes(|bytes| bytes.fill(0));
+                if repair {
+                    guard.make_consistent().unwrap();
+                }
+                guard.set_hint(3);
+                drop(guard);
+                assert_eq!(shared.region_hint("state"), repair.then_some(3));
+            }
         }
 
         fn forgotten_guard_retains_mapping(forget_accept: bool) {

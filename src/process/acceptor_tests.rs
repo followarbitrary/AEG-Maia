@@ -164,6 +164,7 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         listener.burst = AcceptBurst {
             ready: true,
             full_turns: 4,
+            deferrals: 0,
         };
     }
     let _more = [
@@ -184,6 +185,44 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         .dispatch(&[1], &shared, &registry, &ctx, &poller)
         .unwrap();
     assert_eq!(calls.lock().unwrap().len(), 6);
+    // An always-deferring module still gets a turn on the real level-
+    // triggered listener. No new client is needed to rearm readiness.
+    struct Deferred(Arc<AtomicBool>);
+    impl Module for Deferred {
+        fn name(&self) -> &str {
+            "first"
+        }
+        fn accept_budget(&self, _: &WorkerContext, _: usize) -> usize {
+            0
+        }
+        fn on_connection(
+            &self,
+            _: &str,
+            _: AcceptedConnection,
+            _: &WorkerContext,
+        ) -> std::result::Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+    }
+    let received = Arc::new(AtomicBool::new(false));
+    let mut deferred = Registry::new();
+    deferred
+        .register(Arc::new(Deferred(received.clone())))
+        .unwrap();
+    let _waiting = TcpStream::connect(first_address).unwrap();
+    for turn in 1..=4 {
+        let events = poller.wait(1000).unwrap();
+        assert_eq!(events, [1]);
+        acceptor
+            .dispatch(&events, &shared, &deferred, &ctx, &poller)
+            .unwrap();
+        assert_eq!(
+            received.load(std::sync::atomic::Ordering::Relaxed),
+            turn == 4
+        );
+    }
+
     // Repeated activation during resource backoff must not leave a stale retry
     // that would later EPOLL_CTL_ADD an already-registered descriptor.
     let listener = &mut acceptor.listeners[0];

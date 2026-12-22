@@ -60,6 +60,7 @@ pub(crate) struct Connection {
     last_tls_written: u64,
     was_handshaking: bool,
     tls_snapshot_taken: bool,
+    entered_proxy_wait: bool,
 }
 
 impl Connection {
@@ -72,12 +73,17 @@ impl Connection {
             last_tls_written: 0,
             was_handshaking,
             tls_snapshot_taken: false,
+            entered_proxy_wait: false,
         }
     }
 
     pub(crate) fn watch_io(&mut self, waker: Waker) {
         self.state.waker = Some(waker.clone());
         self.stream.watch_io(waker);
+    }
+
+    pub(crate) fn entered_proxy_wait(&self) -> bool {
+        self.entered_proxy_wait
     }
 
     pub(crate) fn yielded(&self) -> bool {
@@ -114,6 +120,7 @@ impl Connection {
         draining: bool,
         next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
     ) -> TickResult {
+        self.entered_proxy_wait = false;
         let now = Instant::now();
         self.state.begin_drain(draining, config, now);
         let handshaking = self.was_handshaking && self.stream.is_handshaking();
@@ -189,6 +196,7 @@ impl Connection {
                 // complete request. Pipelined data or EOF can wake us once,
                 // but cannot rearm or consume input while still waiting.
                 self.stream.set_interest_once(true, false);
+                self.entered_proxy_wait = !self.state.draining;
             } else {
                 self.stream
                     .set_interest(!write && !self.state.waiting, write && !self.state.waiting);
@@ -915,6 +923,9 @@ impl State {
                     self.close_after_write =
                         !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
                     if let Reply::Pending(exchange) = reply {
+                        if !config.access_log {
+                            super::parser::recycle_head(&mut ctx.request);
+                        }
                         self.access_fields.retain_for_response(&mut ctx, config);
                         self.request_started = None;
                         // The completed request gets one head deadline, including

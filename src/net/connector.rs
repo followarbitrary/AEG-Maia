@@ -148,22 +148,9 @@ impl Connector {
 
     /// Maintain handshake deadlines and readiness interests, with no network I/O.
     pub fn service_connections(&self) -> io::Result<()> {
-        #[cfg(windows)]
-        return self.service_into(&mut super::Notifications::default());
-        #[cfg(not(windows))]
-        {
-            let mut notifications = super::Notifications::default();
-            let result = self
-                .reactor
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .service(&mut notifications);
-            notifications.deliver();
-            result
-        }
+        self.service_into(&mut super::Notifications::default())
     }
 
-    #[cfg(windows)]
     pub(crate) fn service_into(&self, notifications: &mut super::Notifications) -> io::Result<()> {
         let result = self
             .reactor
@@ -178,22 +165,9 @@ impl Connector {
     /// Linux workers call this only after the nested epoll becomes readable.
     /// It is also an explicit portable event-loop entry point for tests.
     pub fn dispatch_network_events(&self) -> io::Result<usize> {
-        #[cfg(windows)]
-        return self.dispatch_into(&mut super::Notifications::default());
-        #[cfg(not(windows))]
-        {
-            let mut notifications = super::Notifications::default();
-            let result = self
-                .reactor
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .dispatch(&mut notifications);
-            notifications.deliver();
-            result
-        }
+        self.dispatch_into(&mut super::Notifications::default())
     }
 
-    #[cfg(windows)]
     pub(crate) fn dispatch_into(
         &self,
         notifications: &mut super::Notifications,

@@ -164,6 +164,18 @@ pub trait Module: Send + Sync {
         false
     }
 
+    /// Limit a Linux multi-worker batch before the accept mutex is taken.
+    /// Nonblocking. Return zero to briefly yield to other workers. The
+    /// core bounds consecutive deferrals and ignores increases.
+    #[cfg(target_os = "linux")]
+    fn accept_budget(&self, ctx: &WorkerContext, budget: usize) -> usize {
+        if budget > 1 && self.prefer_single_accept(ctx) {
+            1
+        } else {
+            budget
+        }
+    }
+
     /// Receive a nonblocking connection accepted by the worker core.
     /// `listener` is the module-local name from `ListenerSpec`. Retain unfinished
     /// I/O only in private worker state, never in a shared-memory region.

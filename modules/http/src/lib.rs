@@ -410,6 +410,8 @@ impl Module for HttpModule {
             forwarded_hosts,
             ctx.config.process.workers,
         );
+        #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
+        exchanges.upstreams.enable_stats()?;
         let memory = ctx.shared.clone();
         exchanges.shared = Some(reverse_proxy::SharedWorker::new(
             memory.clone(),
@@ -468,14 +470,22 @@ impl Module for HttpModule {
 
     #[cfg(target_os = "linux")]
     fn prefer_single_accept(&self, ctx: &WorkerContext) -> bool {
-        self.state.try_lock().is_ok_and(|guard| {
-            guard.as_ref().is_some_and(|state| {
-                state.balance_proxy_connections
-                    && state
-                        .admission
-                        .above_share(state.connections.len(), ctx.config.process.workers)
-            })
-        })
+        self.accept_budget(ctx, 2) <= 1
+    }
+
+    #[cfg(target_os = "linux")]
+    fn accept_budget(&self, ctx: &WorkerContext, budget: usize) -> usize {
+        let Ok(guard) = self.state.try_lock() else {
+            return budget;
+        };
+        match guard.as_ref() {
+            Some(state) if state.balance_proxy_connections => state.admission.accept_budget(
+                state.connections.len(),
+                ctx.config.process.workers,
+                budget,
+            ),
+            _ => budget,
+        }
     }
 
     fn on_connection(

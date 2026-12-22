@@ -64,6 +64,113 @@ fn http_context_follows_a_fragmented_upload_and_changes_on_the_next_request() {
 }
 
 #[test]
+fn pipelined_cache_hit_uses_the_second_request_id() {
+    let cfg = HttpConfig {
+        routes: vec![crate::RouteConfig {
+            cache: Some(Default::default()),
+            body: "ok".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let router = crate::Router::new(&cfg).unwrap();
+    let mut io = ScriptedIo::new(&request("/").repeat(2));
+    let mut ids = ["first", "second"].into_iter();
+    let mut next = |_: &[u8]| ids.next().map(str::to_owned);
+    let now = Instant::now();
+    let result = State::new(now).tick(&mut io, &cfg, &router, false, &mut next, now);
+    assert_eq!(result.logs.len(), 2);
+    let wire = text(&io);
+    let (first, second) = wire.split_once("\r\n\r\nok").unwrap();
+    assert!(first.contains("X-Request-Id: first"));
+    assert!(second.contains("X-Request-Id: second"));
+    assert!(!first.to_ascii_lowercase().contains("\r\nage: "));
+    assert!(second.to_ascii_lowercase().contains("\r\nage: "));
+    assert!(second.ends_with("\r\n\r\nok"));
+}
+
+#[test]
+fn cached_stream_sends_the_pinned_slice_through_partial_writes_without_double_charging() {
+    const SIZE: usize = 128 * 1024 + 17;
+    struct App(Arc<[u8]>);
+    impl Handler for App {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            StreamResponse::new(
+                200,
+                vec![],
+                Some(SIZE as u64),
+                io::Cursor::new(self.0.clone()),
+            )
+            .into()
+        }
+    }
+
+    let cfg = HttpConfig {
+        max_buffer_bytes: 4096,
+        routes: vec![crate::RouteConfig {
+            cache: Some(crate::CacheConfig {
+                max_object_bytes: SIZE,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let expected: Arc<[u8]> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    let router =
+        crate::Router::with_handler_factory(&cfg, |_| Ok(Arc::new(App(expected.clone())))).unwrap();
+    let handler = crate::router::GuardedHandler::new(&cfg, Arc::new(router)).unwrap();
+    let now = Instant::now();
+    let mut state = State::new(now);
+    let mut io = ScriptedIo::new(&request("/"));
+    let mut ids = ["miss", "hit", "head"].into_iter();
+    let mut drive = |state: &mut State, io: &mut ScriptedIo| {
+        let mut next = |_: &[u8]| ids.next().map(str::to_owned);
+        assert!(state.tick(io, &cfg, &handler, false, &mut next, now).alive);
+    };
+    while !io.input.is_empty() || !state.output.is_empty() {
+        drive(&mut state, &mut io);
+    }
+    assert!(io.output.ends_with(&expected));
+
+    io.output.clear();
+    io.input.extend(request("/"));
+    io.write_allowance = 307;
+    drive(&mut state, &mut io);
+    let head = state.output.len();
+    let headers = std::str::from_utf8(&io.output[..head]).unwrap();
+    assert!(headers.contains("X-Request-Id: hit"));
+    assert!(headers.to_ascii_lowercase().contains("\r\nage: "));
+    assert!(
+        state.response_body.is_none(),
+        "cache hit used a streaming copy"
+    );
+    let pinned = state.payload.as_ref().unwrap().bytes();
+    assert_eq!(pinned.len(), SIZE);
+    let ptr = pinned.as_ptr();
+    io.write_allowance = usize::MAX;
+    io.write_quantum = 721;
+    while !state.output.is_empty() {
+        assert_eq!(state.payload.as_ref().unwrap().bytes().as_ptr(), ptr);
+        assert!(state.retained_bytes() <= cfg.max_buffer_bytes);
+        let before = io.output.len();
+        drive(&mut state, &mut io);
+        assert!(io.output.len() - before <= IO_BUDGET);
+    }
+    assert_eq!(&io.output[head..], &*expected);
+    assert!(state.payload.is_none());
+
+    io.output.clear();
+    io.input
+        .extend(b"HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    drive(&mut state, &mut io);
+    let wire = text(&io);
+    assert!(wire.contains("X-Request-Id: head"));
+    assert!(wire.contains(&format!("Content-Length: {SIZE}")));
+    assert!(wire.ends_with("\r\n\r\n"));
+}
+
+#[test]
 fn fragmented_uploads_resolve_each_policy_once_and_never_reuse_a_pipeline_route() {
     use crate::router::{GuardedHandler, POLICY_CHECKS};
     let cfg = HttpConfig {

@@ -9,6 +9,7 @@
 mod access;
 mod admission;
 mod byteclass;
+mod cache;
 mod clock;
 pub mod config;
 mod exchange;
@@ -35,7 +36,7 @@ pub mod v2;
 pub mod v3;
 mod wire;
 
-pub use config::{HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig};
+pub use config::{CacheConfig, HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig};
 pub use handlers::RouteHandlers;
 pub use reverse_proxy::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
 pub use router::Router;
@@ -113,6 +114,7 @@ pub struct ExchangeContext {
     checks: Mutex<reverse_proxy::Checks>,
     shared: Option<Arc<reverse_proxy::SharedWorker>>,
     files: static_files::Files,
+    timers: TimerService,
 }
 
 impl ExchangeContext {
@@ -137,7 +139,8 @@ impl ExchangeContext {
             connector,
             resolver: Resolver::default(),
             forwarded_hosts,
-            upstreams: reverse_proxy::Pool::new(timers, config),
+            upstreams: reverse_proxy::Pool::new(timers.clone(), config),
+            timers,
             proxy_limit: reverse_proxy::WorkerLimit::new(config.proxy_max_in_flight),
             checks: Mutex::default(),
             shared: None,

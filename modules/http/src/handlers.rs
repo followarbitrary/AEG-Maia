@@ -14,9 +14,22 @@ pub enum Multiplexed {
     Inline(Response),
 }
 
+// Only handlers that own the representation can opt in. Configuration alone
+// cannot identify a handler supplied by Router::with_handler_factory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CacheKind {
+    Ordinary,
+    Static,
+    Inline,
+}
+
 struct InlineHandler(Response);
 
 impl Handler for InlineHandler {
+    fn cache_kind(&self) -> CacheKind {
+        CacheKind::Inline
+    }
+
     fn begin_body(&self, _ctx: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Discard)
     }
@@ -31,19 +44,23 @@ impl Handler for InlineHandler {
     }
 
     fn respond(&self, ctx: &HttpContext) -> Reply {
-        if !ctx.version.is_multiplexed() {
-            return self.handle(ctx).into();
-        }
-        // The configured body lives for the lifetime of the route. Only a
-        // stream's read buffer needs to be reserved per HTTP/2 or HTTP/3 request.
-        StreamResponse::new(
-            self.0.status,
-            self.0.headers.clone(),
-            Some(self.0.body.len() as u64),
-            Cursor::new(self.0.body.clone()),
-        )
-        .into()
+        inline_reply(ctx, self.handle(ctx))
     }
+}
+
+// Direct calls to Handler::respond cannot pass an Inline hint to the
+// transport. Expose a reader without copying the route's allocation.
+pub(crate) fn inline_reply(ctx: &HttpContext, response: Response) -> Reply {
+    if !ctx.version.is_multiplexed() {
+        return response.into();
+    }
+    StreamResponse::new(
+        response.status,
+        response.headers,
+        Some(response.body.len() as u64),
+        Cursor::new(response.body),
+    )
+    .into()
 }
 
 impl RouteConfig {

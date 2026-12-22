@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
 const MAX_ROUTES: usize = 1024;
+const MAX_CACHE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAMS: usize = 1024;
 const MAX_TRUSTED_PROXIES: usize = 256;
 const MAX_IP_OVERRIDES: usize = 256;
@@ -196,12 +197,61 @@ fn validate_upstream_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Response cache limits for one GET route in one worker.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Maximum freshness lifetime in seconds.
+    pub ttl_secs: u64,
+    pub max_entries: usize,
+    pub max_bytes: usize,
+    /// Maximum response body size eligible for storage.
+    pub max_object_bytes: usize,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            ttl_secs: 60,
+            max_entries: 1024,
+            max_bytes: 8 * 1024 * 1024,
+            max_object_bytes: MAX_RESPONSE_BODY_BYTES,
+        }
+    }
+}
+
+impl CacheConfig {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !(1..=604_800).contains(&self.ttl_secs) {
+            return Err("cache.ttl_secs must be between 1 and 604800".into());
+        }
+        if !(1..=65_536).contains(&self.max_entries) {
+            return Err("cache.max_entries must be between 1 and 65536".into());
+        }
+        if self.max_bytes == 0 || self.max_bytes > isize::MAX as usize {
+            return Err("cache.max_bytes must be between 1 and isize::MAX".into());
+        }
+        if !(1..=MAX_CACHE_OBJECT_BYTES).contains(&self.max_object_bytes) {
+            return Err(format!(
+                "cache.max_object_bytes must be between 1 and {MAX_CACHE_OBJECT_BYTES}"
+            ));
+        }
+        if self.max_object_bytes > self.max_bytes {
+            return Err("cache.max_object_bytes must not exceed cache.max_bytes".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouteConfig {
     pub match_type: MatchType,
     pub path: String,
     pub method: String,
+    /// Omit to disable caching for this route.
+    #[serde(deserialize_with = "deserialize_cache")]
+    pub cache: Option<CacheConfig>,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
     /// HTTP/1.1 origin, e.g. `localhost:9000` or `https://api.example.org`.
@@ -227,6 +277,7 @@ impl Default for RouteConfig {
             match_type: MatchType::Exact,
             path: "/".into(),
             method: "GET".into(),
+            cache: None,
             static_root: None,
             proxy_pass: None,
             proxy_backends: None,
@@ -239,6 +290,15 @@ impl Default for RouteConfig {
             headers: BTreeMap::new(),
         }
     }
+}
+
+// Serde also accepts positional struct fields. In particular, cache = []
+// would silently enable all defaults, so require an explicit TOML table.
+fn deserialize_cache<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CacheConfig>, D::Error> {
+    toml::Table::deserialize(d)?
+        .try_into()
+        .map(Some)
+        .map_err(D::Error::custom)
 }
 
 // Distinct TOML keys can represent the same IPv6 address. Reject conflicting
@@ -511,6 +571,12 @@ impl RouteConfig {
             return Err(format!(
                 "method must be an uppercase ASCII HTTP token of at most {MAX_METHOD_BYTES} bytes (reserved Allow response budget)"
             ));
+        }
+        if let Some(cache) = &self.cache {
+            if self.method != "GET" {
+                return Err("cache requires a GET route".into());
+            }
+            cache.validate()?;
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
         if self.proxy_max_in_flight.is_some() && !inline_proxy {
@@ -929,6 +995,80 @@ mod tests {
     }
 
     #[test]
+    fn cache_is_opt_in_and_bounded_per_get_route() {
+        let config = parse(
+            r#"
+            [[routes]]
+            body = "uncached"
+            [[routes]]
+            path = "/cached"
+            body = "cached"
+            cache = {}
+            [[routes]]
+            path = "/api"
+            proxy_pass = "localhost:80"
+            [routes.cache]
+            ttl_secs = 5
+            "#,
+        )
+        .unwrap();
+        assert!(config.routes[0].cache.is_none());
+        let cache = config.routes[1].cache.as_ref().unwrap();
+        assert_eq!(cache.ttl_secs, 60);
+        assert_eq!(cache.max_entries, 1024);
+        assert_eq!(cache.max_bytes, 8 * 1024 * 1024);
+        assert_eq!(cache.max_object_bytes, 64 * 1024);
+        assert_eq!(config.routes[2].cache.as_ref().unwrap().ttl_secs, 5);
+
+        for settings in [
+            "ttl_secs=1, max_entries=1, max_bytes=1, max_object_bytes=1",
+            "ttl_secs=604800, max_entries=65536, max_bytes=16777216, max_object_bytes=16777216",
+        ] {
+            parse(&format!("[[routes]]\ncache={{ {settings} }}")).unwrap();
+        }
+        for value in ["true", "[]", "[60, 1]"] {
+            assert!(
+                parse(&format!("[[routes]]\ncache={value}")).is_err(),
+                "{value}"
+            );
+        }
+        for settings in [
+            "unknown=1",
+            "ttl_secs='60'",
+            "ttl_secs=0",
+            "ttl_secs=604801",
+            "max_entries=0",
+            "max_entries=65537",
+            "max_bytes=0",
+            "max_object_bytes=0",
+            "max_object_bytes=16777217, max_bytes=33554432",
+            "max_bytes=100, max_object_bytes=101",
+        ] {
+            assert!(
+                parse(&format!("[[routes]]\ncache={{ {settings} }}")).is_err(),
+                "{settings}"
+            );
+        }
+        let too_large = CacheConfig {
+            max_bytes: isize::MAX as usize + 1,
+            ..Default::default()
+        };
+        assert!(too_large.validate().is_err());
+    }
+
+    #[test]
+    fn cache_rejects_non_get_routes() {
+        for fields in [
+            "method='POST'\nbody='inline'",
+            "method='HEAD'\nstatic_root='public'",
+            "method='PUT'\nproxy_pass='localhost:80'",
+        ] {
+            let error = parse(&format!("[[routes]]\n{fields}\ncache={{}}")).unwrap_err();
+            assert!(error.contains("cache") && error.contains("GET"), "{error}");
+        }
+    }
+
+    #[test]
     fn named_upstreams_can_be_shared_by_multiple_routes() {
         for name in ["A", "api.v2_blue-1", &"x".repeat(64)] {
             let text = format!(
@@ -1135,6 +1275,7 @@ mod tests {
     fn static_content_is_selected_per_route_and_validation_never_opens_the_root() {
         let text = "[[routes]]\nmatch_type = \"prefix\"\npath = \"/assets/\"\nstatic_root = \"missing/site\"\n";
         assert!(parse(text).is_ok());
+        assert!(parse(&format!("{text}cache = {{ ttl_secs=15 }}")).is_ok());
         assert!(parse(&format!("{text}method = \"HEAD\"")).is_ok());
         for extra in ["status = 403", "body = \"text\"", "method = \"POST\""] {
             assert!(parse(&format!("{text}{extra}")).is_err(), "{extra}");

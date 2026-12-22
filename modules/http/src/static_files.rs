@@ -43,6 +43,20 @@ pub struct StaticFileHandler {
 }
 
 impl Handler for StaticFileHandler {
+    fn cache_kind(&self) -> crate::handlers::CacheKind {
+        // File selection depends only on the path. Retain variant matching
+        // for routes that explicitly advertise negotiated representations.
+        if self
+            .headers
+            .iter()
+            .any(|field| field.name.eq_ignore_ascii_case("vary"))
+        {
+            crate::handlers::CacheKind::Ordinary
+        } else {
+            crate::handlers::CacheKind::Static
+        }
+    }
+
     fn on_worker_start(&self, worker: &ExchangeContext) -> Result<(), String> {
         file_pool(worker).map(|_| ())
     }
@@ -270,6 +284,26 @@ pub struct Transfer(FileReader);
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 type Transfer = ();
 
+#[cfg(target_os = "linux")]
+pub(crate) fn cached_transfer(
+    worker: &ExchangeContext,
+    waker: &Waker,
+    reader: crate::cache::SnapshotReader,
+    length: u64,
+) -> Result<Box<Transfer>, crate::cache::SnapshotReader> {
+    // Cache hits can always fall back to their ordinary reader if the file
+    // pool is busy. They should not turn an existing response into a 503.
+    let Some(slot) = file_pool(worker).ok().and_then(|pool| pool.reserve().ok()) else {
+        return Err(reader);
+    };
+    Ok(Box::new(Transfer::new(
+        slot,
+        sendfile::Source::Snapshot(reader),
+        length,
+        waker.clone(),
+    )))
+}
+
 impl Open {
     fn open(
         &mut self,
@@ -305,30 +339,21 @@ impl Open {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(transfer) = _transfer.filter(|_| length >= LARGE_BLOCK as u64) {
-            *transfer = Some(Box::new(Transfer::new(slot, file, length, waker.clone())));
-            // The driver only uses this reader on fallback, after replacing
-            // it with the pool reader for the untransferred range.
+            *transfer = Some(Box::new(Transfer::new(
+                slot,
+                sendfile::Source::File(file),
+                length,
+                waker.clone(),
+            )));
+            // Cache admission or an unsupported native send can turn this
+            // transfer into a reader without opening the file again.
             return Ok(ExchangePoll::Ready {
                 response: StreamResponse::new(200, headers, Some(length), io::empty()),
                 buffered_bytes: 0,
             });
         }
         let (block_size, credit) = worker.files.read_block(length);
-        let reader = FileReader {
-            ready: Some((
-                slot,
-                Block {
-                    file,
-                    bytes: Vec::new(),
-                    _credit: credit,
-                },
-            )),
-            pending: None,
-            remaining: length,
-            block_size,
-            offset: 0,
-            waker: waker.clone(),
-        };
+        let reader = FileReader::new(slot, file, length, waker.clone(), block_size, credit);
         #[cfg(windows)]
         if let Some(transfer) = _transfer {
             // The HTTP/1 driver writes straight from this charged pool block.
@@ -362,6 +387,29 @@ struct FileReader {
 }
 
 impl FileReader {
+    fn new(
+        slot: Slot,
+        file: File,
+        remaining: u64,
+        waker: Waker,
+        block_size: usize,
+        credit: Option<LargeBlock>,
+    ) -> Self {
+        let block = Block {
+            file,
+            bytes: Vec::new(),
+            _credit: credit,
+        };
+        Self {
+            ready: Some((slot, block)),
+            pending: None,
+            remaining,
+            block_size,
+            offset: 0,
+            waker,
+        }
+    }
+
     // A short socket write and a small flow-control window both keep the
     // unread suffix pinned. Only submit another read once the block drains.
     fn poll_block(&mut self) -> io::Result<Option<&[u8]>> {
@@ -417,6 +465,11 @@ impl Read for FileReader {
 
 #[cfg(windows)]
 impl Transfer {
+    pub(crate) fn into_cache_reader(self, _: &ExchangeContext) -> (Box<dyn Read + Send>, usize) {
+        let block_size = self.0.block_size;
+        (Box::new(self.0), block_size)
+    }
+
     pub(crate) fn remaining(&self) -> u64 {
         self.0.remaining
     }
@@ -936,6 +989,235 @@ mod tests {
         let (head, charge) = worker.serve(&handler, &request("HEAD", "/file"));
         assert_eq!(head.length, Some(bytes.len() as u64));
         assert_eq!(charge, 0);
+    }
+
+    fn cached_router(
+        dir: &Fixture,
+        cache: crate::CacheConfig,
+        header: Option<(&str, &str)>,
+    ) -> crate::Router {
+        let mut route = crate::RouteConfig {
+            path: "/file.txt".into(),
+            static_root: Some(dir.root()),
+            cache: Some(cache),
+            ..Default::default()
+        };
+        if let Some((name, value)) = header {
+            route.headers.insert(name.into(), value.into());
+        }
+        crate::Router::new(&crate::HttpConfig {
+            routes: vec![route],
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn cached_static_plain_http1_only_replaces_native_transfer_after_admission() {
+        let dir = Fixture::new();
+        let bytes = vec![b'a'; super::LARGE_BLOCK];
+        fs::write(dir.root().join("file.txt"), &bytes).unwrap();
+        let get = request("GET", "/file.txt");
+        for (header, max_bytes, admitted) in [
+            (
+                Some(("Cache-Control", "no-store")),
+                2 * super::LARGE_BLOCK,
+                false,
+            ),
+            // The file fits by itself, but its metadata cannot fit too.
+            (None, super::LARGE_BLOCK, false),
+            (None, 2 * super::LARGE_BLOCK, true),
+        ] {
+            for (max_buffer, block) in [(8192, 4096), (512 * 1024, super::LARGE_BLOCK)] {
+                let worker = Worker::with_budget(max_buffer);
+                let router = cached_router(
+                    &dir,
+                    crate::CacheConfig {
+                        max_bytes,
+                        ..Default::default()
+                    },
+                    header,
+                );
+                let Reply::Pending(mut open) = router.respond(&get) else {
+                    panic!("expected a file lookup");
+                };
+                let mut transfer = None;
+                let mut poll = || {
+                    open.poll_plain_http1(
+                        &worker.ctx,
+                        &worker.signal,
+                        &mut None,
+                        &mut transfer,
+                        &mut None,
+                    )
+                    .unwrap()
+                };
+                assert!(matches!(poll(), ExchangePoll::Wait(None)));
+                worker.wait();
+                let ExchangePoll::Ready {
+                    mut response,
+                    buffered_bytes,
+                } = poll()
+                else {
+                    panic!("expected a completed lookup");
+                };
+                assert_eq!(response.length, Some(bytes.len() as u64));
+                assert_eq!(
+                    transfer.is_none(),
+                    admitted,
+                    "{header:?} budget={max_bytes}"
+                );
+                if admitted {
+                    assert_eq!(buffered_bytes, block);
+                    assert_eq!(worker.body(&mut response), bytes);
+                    assert!(matches!(router.respond(&get), Reply::Stream(_)));
+                } else {
+                    assert_eq!(buffered_bytes, if cfg!(windows) { block } else { 0 });
+                    assert!(matches!(router.respond(&get), Reply::Pending(_)));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cached_large_plain_file_uses_a_snapshot_for_native_hits() {
+        let dir = Fixture::new();
+        let bytes = vec![b'a'; 256 * 1024];
+        let file = dir.root().join("file.txt");
+        fs::write(&file, &bytes).unwrap();
+        let worker = Worker::new();
+        let router = cached_router(
+            &dir,
+            crate::CacheConfig {
+                max_object_bytes: bytes.len(),
+                ..Default::default()
+            },
+            None,
+        );
+        let get = request("GET", "/file.txt");
+        for hit in [false, true] {
+            let mut payload = None;
+            let Reply::Pending(mut open) = router.respond_http1(&get, &mut payload) else {
+                panic!("large hit lost native file transfer")
+            };
+            let mut transfer = None;
+            let mut response = loop {
+                match open
+                    .poll_plain_http1(
+                        &worker.ctx,
+                        &worker.signal,
+                        &mut None,
+                        &mut transfer,
+                        &mut None,
+                    )
+                    .unwrap()
+                {
+                    ExchangePoll::Ready { response, .. } => break response,
+                    ExchangePoll::Wait(None) => worker.wait(),
+                    _ => panic!("unexpected file state"),
+                }
+            };
+            assert_eq!(
+                response
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("Age")),
+                hit
+            );
+            if hit {
+                response.reader = transfer.unwrap().fallback(4096);
+            } else {
+                assert!(transfer.is_none());
+            }
+            assert_eq!(worker.body(&mut response), bytes);
+            fs::write(&file, b"new").unwrap();
+        }
+    }
+
+    #[test]
+    fn cached_static_ignores_incidental_headers_but_respects_vary_and_bypass() {
+        let dir = Fixture::new();
+        fs::write(dir.root().join("file.txt"), b"content").unwrap();
+        let worker = Worker::new();
+        let warm = |header| {
+            let router = cached_router(&dir, Default::default(), header);
+            let (mut first, _) = worker.serve(&router, &request("GET", "/file.txt"));
+            assert_eq!(worker.body(&mut first), b"content");
+            router
+        };
+        let router = warm(None);
+        for i in 0..33 {
+            let mut get = request("GET", "/file.txt");
+            get.request.headers.extend([
+                Header {
+                    name: "Referer".into(),
+                    value: format!("https://example.test/{i}"),
+                },
+                Header {
+                    name: "User-Agent".into(),
+                    value: format!("client/{i}"),
+                },
+            ]);
+            assert!(matches!(router.respond(&get), Reply::Stream(_)));
+        }
+        let mut get = request("GET", "/file.txt");
+        get.request.headers.push(Header {
+            name: "Cookie".into(),
+            value: "session=1".into(),
+        });
+        assert!(matches!(router.respond(&get), Reply::Pending(_)));
+
+        let negotiated = warm(Some(("vArY", "Accept-Encoding")));
+        let mut gzip = request("GET", "/file.txt");
+        gzip.request.headers.push(Header {
+            name: "Accept-Encoding".into(),
+            value: "gzip".into(),
+        });
+        assert!(matches!(negotiated.respond(&gzip), Reply::Pending(_)));
+    }
+
+    #[test]
+    fn cached_static_get_and_implicit_head_skip_the_file_pool() {
+        let dir = Fixture::new();
+        let router = cached_router(&dir, Default::default(), None);
+        let worker = Worker::new();
+        let mut get = request("GET", "/file.txt");
+        assert_eq!(worker.serve(&router, &get).0.status, 404);
+
+        // A missing file must not hide a later successful lookup. Populate
+        // the cache across two asynchronous reads of the same file.
+        let path = dir.root().join("file.txt");
+        let original = vec![b'a'; super::BLOCK + 1];
+        fs::write(&path, &original).unwrap();
+        let (mut first, _) = worker.serve(&router, &get);
+        assert_eq!(first.status, 200);
+        assert_eq!(worker.body(&mut first), original);
+        drop(first);
+
+        fs::write(&path, b"updated").unwrap();
+        worker.while_stalled(|| {
+            for method in ["GET", "HEAD"] {
+                let Reply::Stream(mut hit) = router.respond(&request(method, "/file.txt")) else {
+                    panic!("expected a cache hit for {method}");
+                };
+                assert_eq!(hit.status, 200);
+                // HEAD uses the same representation to compute Content-Length.
+                assert_eq!(hit.length, Some(original.len() as u64));
+                assert_eq!(worker.body(&mut hit), original);
+                assert!(hit.headers.iter().any(|h| {
+                    h.name.eq_ignore_ascii_case("age") && h.value.parse::<u64>().is_ok()
+                }));
+            }
+        });
+
+        get.request.headers.push(Header {
+            name: "Cache-Control".into(),
+            value: "no-cache".into(),
+        });
+        let (mut fresh, _) = worker.serve(&router, &get);
+        assert_eq!(worker.body(&mut fresh), b"updated");
     }
 
     #[test]

@@ -258,9 +258,11 @@ impl ClientIo for CoreConnection {
 impl ClientIo for std::net::TcpStream {}
 
 // Keep ownership until the last short write, without assembling a second
-// contiguous wire image. Charge even shared data against slow clients.
+// contiguous wire image. Cached bodies retain the entry and its route
+// budget through eviction. Other shared bodies charge each connection.
 enum Payload {
     Shared(Arc<[u8]>),
+    Cached(crate::cache::StoredBody),
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Prefetched(Vec<u8>),
 }
@@ -269,6 +271,7 @@ impl Payload {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Shared(bytes) => bytes,
+            Self::Cached(body) => body.as_ref(),
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes,
         }
@@ -277,6 +280,7 @@ impl Payload {
     fn charge(&self) -> usize {
         match self {
             Self::Shared(bytes) => bytes.len(),
+            Self::Cached(_) => 0,
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes.capacity(),
         }
@@ -919,7 +923,8 @@ impl State {
                     let mode = self.parser.take_body_mode();
                     self.parser.reset();
                     let mut ctx = parsed.ctx;
-                    let reply = ctx.finish(handler, mode);
+                    let mut cached = None;
+                    let reply = ctx.finish_http1(handler, mode, &mut cached);
                     self.close_after_write =
                         !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
                     if let Reply::Pending(exchange) = reply {
@@ -934,7 +939,8 @@ impl State {
                         self.pending = Some(Box::new(Pending { ctx, exchange }));
                         continue;
                     }
-                    complete_reply = matches!(reply, Reply::Buffered(_));
+                    complete_reply = cached.is_some() || matches!(reply, Reply::Buffered(_));
+                    self.payload = cached.map(Payload::Cached);
                     self.finish_response(ctx, Ok(reply), None, config, logs, buffer_limit);
                     handled += 1;
                 }

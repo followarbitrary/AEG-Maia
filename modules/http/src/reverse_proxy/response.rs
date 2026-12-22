@@ -7,7 +7,7 @@ use crate::{Header, Http1BodyHint};
 use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Read};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const BLOCK: usize = 8192;
 // Reuse the space needed for the fixed-length counter.
@@ -30,6 +30,8 @@ pub(super) struct Head {
     pub(super) status: u16,
     pub(super) headers: Vec<Header>,
     pub(super) length: Option<u64>,
+    // The cache sees only the forwarded fields and decoded payload.
+    cache_veto: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -59,6 +61,7 @@ pub(super) struct Decoder {
     trailers: usize,
     wire: Vec<u8>,
     growth: Option<Arc<AtomicUsize>>,
+    cache_veto: Option<Arc<AtomicBool>>,
     start: usize,
     scanned: usize,
 }
@@ -78,8 +81,19 @@ impl Decoder {
             trailers: 0,
             wire: Vec::new(),
             growth: None,
+            cache_veto: None,
             start: 0,
             scanned: 0,
+        }
+    }
+
+    pub(super) fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
+        self.cache_veto = Some(veto);
+    }
+
+    fn veto_cache(&mut self) {
+        if let Some(veto) = self.cache_veto.take() {
+            veto.store(true, Ordering::Relaxed);
         }
     }
 
@@ -110,6 +124,7 @@ impl Decoder {
 
     fn record_failure(&mut self, error: &io::Error) {
         if !matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
+            self.veto_cache();
             self.phase = Phase::Failed;
         }
     }
@@ -138,6 +153,9 @@ impl Decoder {
                     return Err(invalid());
                 }
                 continue;
+            }
+            if head.cache_veto {
+                self.veto_cache();
             }
             self.phase = phase;
             if self.start == self.wire.len() {
@@ -379,6 +397,9 @@ impl Decoder {
                 Phase::Trailers => {
                     let line = self.line(input, &mut budget, BLOCK)?;
                     if line.is_empty() {
+                        if self.start != self.wire.len() {
+                            self.veto_cache();
+                        }
                         self.phase = Phase::Done;
                         return Ok(0);
                     }
@@ -387,6 +408,7 @@ impl Decoder {
                         return Err(invalid());
                     }
                     let bytes = line.len() + 2;
+                    self.veto_cache();
                     self.trailers += 1;
                     self.charge_metadata(bytes)?;
                 }
@@ -555,15 +577,17 @@ fn prefetched_head(
     tail: &[u8],
     head_request: bool,
 ) -> io::Result<(Head, Phase, bool, usize)> {
-    let (head, mut phase, mut persistent) = parse_head(bytes, head_request)?;
+    let (mut head, mut phase, mut persistent) = parse_head(bytes, head_request)?;
     let mut keep = tail.len();
     match phase {
         Phase::Done if head.status >= 200 => {
             persistent &= tail.is_empty();
+            head.cache_veto |= !tail.is_empty();
             keep = 0;
         }
         Phase::Fixed(length) if length <= tail.len() as u64 => {
             persistent &= length == tail.len() as u64;
+            head.cache_veto |= length != tail.len() as u64;
             keep = length as usize;
             if keep <= INLINE {
                 let mut body = [0; INLINE];
@@ -606,6 +630,7 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
     let mut nominated = BTreeSet::new();
     let mut length = None;
     let mut chunked = false;
+    let mut cache_veto = false;
     for (index, line) in lines.enumerate() {
         if index >= MAX_FIELDS {
             return Err(invalid());
@@ -636,6 +661,7 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
                 nominated.insert(token.to_ascii_lowercase());
             }
         } else if name.eq_ignore_ascii_case("trailer") {
+            cache_veto = true;
             for token in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                 if !is_token(token) || forbidden_trailer(token) {
                     return Err(invalid());
@@ -655,7 +681,10 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
         return Err(invalid());
     }
     if !nominated.is_empty() {
+        // A Connection option can hide a directive such as Cache-Control.
+        let before = headers.len();
         headers.retain(|h| !nominated.contains(&h.name.to_ascii_lowercase()));
+        cache_veto |= headers.len() != before;
     }
     // Reserve the same five transport fields and bytes as configured routes.
     let bytes: usize = headers
@@ -691,6 +720,7 @@ fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool
             status,
             headers,
             length,
+            cache_veto: cache_veto || matches!(phase, Phase::UntilClose),
         },
         phase,
         persistent,
@@ -748,6 +778,60 @@ mod tests {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
+        }
+    }
+
+    #[test]
+    fn cache_veto_covers_removed_fields_and_unreliable_boundaries() {
+        for (fields, vetoed) in [
+            ("Connection: close\r\nContent-Length: 1\r\n\r\nx", false),
+            ("Connection: unused\r\nContent-Length: 1\r\n\r\nx", false),
+            (
+                "Connection: cache-control\r\nCache-Control: private\r\nContent-Length: 1\r\n\r\nx",
+                true,
+            ),
+            (
+                "Trailer: Vary\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+                true,
+            ),
+            ("Content-Length: 1\r\n\r\nxextra", true),
+            ("\r\nx", true),
+        ] {
+            let wire = format!("HTTP/1.1 200 OK\r\n{fields}");
+            let mut input = wire.as_bytes();
+            let veto = Arc::new(AtomicBool::new(false));
+            let mut decoder = Decoder::new(false);
+            decoder.prepare_cache(veto.clone());
+            let head = decoder.read_head(&mut input).unwrap().unwrap();
+            assert!(head.headers.is_empty());
+            assert_eq!(veto.load(Ordering::Relaxed), vetoed, "{fields:?}");
+            let mut out = [0; 8];
+            assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 1);
+            assert_eq!(out[0], b'x');
+            assert_eq!(decoder.read_body(&mut input, &mut out).unwrap(), 0);
+            assert_eq!(veto.load(Ordering::Relaxed), vetoed);
+        }
+    }
+
+    #[test]
+    fn undeclared_trailers_and_excess_bytes_veto_cache_before_eof() {
+        for (tail, vetoed) in [
+            ("\r\n", false),
+            ("Set-Cookie: secret\r\n\r\n", true),
+            ("\r\nextra", true),
+        ] {
+            let mut input = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n"[..];
+            let mut decoder = Decoder::new(false);
+            let veto = Arc::new(AtomicBool::new(false));
+            decoder.prepare_cache(veto.clone());
+            decoder.read_head(&mut input).unwrap().unwrap();
+            assert!(!veto.load(Ordering::Relaxed));
+            assert_eq!(
+                decoder.read_body(&mut tail.as_bytes(), &mut [0]).unwrap(),
+                0
+            );
+            assert!(decoder.complete());
+            assert_eq!(veto.load(Ordering::Relaxed), vetoed);
         }
     }
 

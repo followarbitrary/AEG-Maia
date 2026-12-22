@@ -467,7 +467,6 @@ impl Selection {
             .used()
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn managed(&self) -> bool {
         self.group.states.is_some()
     }

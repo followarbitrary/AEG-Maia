@@ -1,0 +1,222 @@
+//! Capture only the bytes that the transport actually pulls. Never read ahead,
+//! wait for a cache fill or replace the upstream's readiness and timeout policy.
+
+use super::{Action, store::Reservation};
+use crate::{Exchange, ExchangeContext, ExchangePoll, Http1BodyHint, StreamResponse};
+use std::io::{self, Read};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::task::Waker;
+
+struct Pending {
+    source: Box<dyn Exchange>,
+    action: Option<Action>,
+    veto: Option<Arc<AtomicBool>>,
+}
+
+impl Action {
+    pub(super) fn pending(self, mut source: Box<dyn Exchange>) -> Box<dyn Exchange> {
+        let veto = if let Self::Fill(_) = &self {
+            let veto = Arc::new(AtomicBool::new(false));
+            source.prepare_cache(veto.clone());
+            Some(veto)
+        } else {
+            None
+        };
+        Box::new(Pending {
+            source,
+            action: Some(self),
+            veto,
+        })
+    }
+
+    pub(super) fn capture(
+        self,
+        response: &mut StreamResponse,
+        prefix: &[u8],
+        veto: Option<Arc<AtomicBool>>,
+    ) {
+        let Some(miss) = self.on_status(response.status) else {
+            return;
+        };
+        if veto
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return;
+        }
+        if response
+            .length
+            .is_some_and(|length| prefix.len() as u64 > length)
+        {
+            return;
+        }
+        let Some(slot) = miss.reserve_stream(&response.headers, response.length) else {
+            return;
+        };
+        Capture::attach(slot, response, prefix, veto);
+    }
+}
+
+impl Pending {
+    fn observe(&mut self, mut poll: ExchangePoll, prefix: &[u8]) -> ExchangePoll {
+        if let ExchangePoll::Ready { response, .. } = &mut poll {
+            if let Some(action) = self.action.take() {
+                action.capture(response, prefix, self.veto.take());
+            }
+        }
+        poll
+    }
+}
+
+impl Exchange for Pending {
+    fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+        self.source.chunk(bytes)
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.source.buffered_bytes()
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn large_http1_uploads(&self) -> bool {
+        self.source.large_http1_uploads()
+    }
+
+    fn uses_proxy_timeouts(&self) -> bool {
+        self.source.uses_proxy_timeouts()
+    }
+
+    fn upstream_timeout(&mut self) {
+        self.source.upstream_timeout()
+    }
+
+    fn take_body_timeout(&mut self) -> Option<Arc<AtomicBool>> {
+        self.source.take_body_timeout()
+    }
+
+    fn poll(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+    ) -> Result<ExchangePoll, u16> {
+        let poll = self.source.poll(worker, waker, complete)?;
+        Ok(self.observe(poll, &[]))
+    }
+
+    fn poll_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+        hint: &mut Option<Http1BodyHint>,
+    ) -> Result<ExchangePoll, u16> {
+        let poll = self.source.poll_http1(worker, waker, complete, hint)?;
+        Ok(self.observe(poll, &[]))
+    }
+
+    #[cfg(windows)]
+    fn poll_tls_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        hint: &mut Option<Http1BodyHint>,
+        body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        let poll = self.source.poll_tls_http1(worker, waker, hint, body)?;
+        Ok(self.observe(poll, body.as_deref().unwrap_or_default()))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn poll_plain_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        hint: &mut Option<Http1BodyHint>,
+        file: &mut Option<Box<crate::static_files::Transfer>>,
+        body: &mut Option<Vec<u8>>,
+    ) -> Result<ExchangePoll, u16> {
+        let mut poll = self
+            .source
+            .poll_plain_http1(worker, waker, hint, file, body)?;
+        if file.is_some() {
+            // Keep the native path until both admission and allocation have
+            // succeeded. A rejected file must not pay for a copying reader.
+            if let ExchangePoll::Ready {
+                response,
+                buffered_bytes,
+            } = &mut poll
+            {
+                if let Some(slot) = self
+                    .action
+                    .take()
+                    .and_then(|action| action.on_status(response.status))
+                    .and_then(|miss| miss.reserve_file(&response.headers, response.length))
+                {
+                    (response.reader, *buffered_bytes) =
+                        file.take().unwrap().into_cache_reader(worker);
+                    Capture::attach(slot, response, &[], None);
+                }
+            }
+            return Ok(poll);
+        }
+        Ok(self.observe(poll, body.as_deref().unwrap_or_default()))
+    }
+}
+
+struct Capture {
+    reader: Box<dyn Read + Send>,
+    fill: Option<Reservation>,
+    veto: Option<Arc<AtomicBool>>,
+}
+
+impl Capture {
+    fn attach(
+        mut slot: Reservation,
+        response: &mut StreamResponse,
+        prefix: &[u8],
+        veto: Option<Arc<AtomicBool>>,
+    ) {
+        if (!prefix.is_empty() || response.length == Some(0)) && !slot.append(prefix, false) {
+            return;
+        }
+        response.reader = Box::new(Self {
+            reader: std::mem::replace(&mut response.reader, Box::new(io::empty())),
+            fill: Some(slot),
+            veto,
+        });
+    }
+}
+
+impl Read for Capture {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let result = self.reader.read(out);
+        let Some(slot) = &mut self.fill else {
+            return result;
+        };
+        let keep = !self
+            .veto
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            && match &result {
+                Ok(_) if out.is_empty() => true,
+                Ok(n) if *n <= out.len() => slot.append(&out[..*n], *n == 0),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+        if !keep {
+            self.fill = None;
+        }
+        result
+    }
+}

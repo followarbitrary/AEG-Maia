@@ -164,8 +164,8 @@ impl HttpContext {
         handler: &dyn Handler,
         mode: BodyMode,
     ) -> crate::handlers::Multiplexed {
-        if matches!(mode, BodyMode::Stream(_) | BodyMode::Exchange(_)) {
-            return crate::handlers::Multiplexed::Ordinary(self.finish(handler, mode));
+        if let Some(reply) = self.finish_upload(mode) {
+            return crate::handlers::Multiplexed::Ordinary(reply);
         }
         self.upload_handler
             .take()
@@ -174,16 +174,27 @@ impl HttpContext {
             .respond_multiplexed(self)
     }
 
-    pub(crate) fn finish(&mut self, handler: &dyn Handler, mode: BodyMode) -> Reply {
+    pub(crate) fn finish_http1(
+        &mut self,
+        handler: &dyn Handler,
+        mode: BodyMode,
+        payload: &mut Option<crate::cache::StoredBody>,
+    ) -> Reply {
+        if let Some(reply) = self.finish_upload(mode) {
+            return reply;
+        }
+        self.upload_handler
+            .take()
+            .as_deref()
+            .unwrap_or(handler)
+            .respond_http1(self, payload)
+    }
+
+    fn finish_upload(&self, mode: BodyMode) -> Option<Reply> {
         match mode {
-            BodyMode::Stream(sink) => sink.finish(self),
-            BodyMode::Buffer | BodyMode::Discard => self
-                .upload_handler
-                .take()
-                .as_deref()
-                .unwrap_or(handler)
-                .respond(self),
-            BodyMode::Exchange(exchange) => Reply::Pending(exchange),
+            BodyMode::Stream(sink) => Some(sink.finish(self)),
+            BodyMode::Exchange(exchange) => Some(Reply::Pending(exchange)),
+            BodyMode::Buffer | BodyMode::Discard => None,
         }
     }
 }
@@ -348,6 +359,11 @@ pub trait Exchange: Send {
         self.poll_http1(worker, waker, true, hint)
     }
 
+    // Allow a pending source to keep small bodies on the reader path and
+    // veto storage when decoding reveals information not in the final headers.
+    #[doc(hidden)]
+    fn prepare_cache(&mut self, _veto: Arc<AtomicBool>) {}
+
     /// Heap buffer capacity to charge against the shared HTTP buffer budget.
     fn buffered_bytes(&self) -> usize;
 }
@@ -399,6 +415,12 @@ pub trait BodySink: Send {
 }
 
 pub trait Handler: Send + Sync {
+    // Only built-in handlers may opt into representation-specific cache keys.
+    #[doc(hidden)]
+    fn cache_kind(&self) -> crate::handlers::CacheKind {
+        crate::handlers::CacheKind::Ordinary
+    }
+
     /// Register worker-local background work before the listener starts serving.
     /// Composite handlers should forward this to their children.
     fn on_worker_start(&self, _worker: &crate::ExchangeContext) -> Result<(), String> {
@@ -424,6 +446,17 @@ pub trait Handler: Send + Sync {
     /// effective client and TLS metadata are available. Err rejects the upload.
     fn begin_body(&self, _ctx: &HttpContext) -> Result<BodyMode, u16> {
         Ok(BodyMode::Buffer)
+    }
+
+    // A streamed cache hit can lend its entire body to the HTTP/1 driver.
+    // Forward payload and reply together, keeping the cache charge pinned.
+    #[doc(hidden)]
+    fn respond_http1(
+        &self,
+        ctx: &HttpContext,
+        _payload: &mut Option<crate::cache::StoredBody>,
+    ) -> Reply {
+        self.respond(ctx)
     }
 
     // Preserve the public respond contract for custom handlers. Built-in

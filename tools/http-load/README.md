@@ -106,29 +106,9 @@ python3 split_rx.py eth0 14 eth1 15 -- sleep 60
 
 ## Linux 反代连接池诊断
 
-按上面的 default 装配步骤生成清单后，可单独构建诊断程序。默认构建不含计数器。default 清单的 `module_0` 对应 HTTP 模块，其他装配方案需核对模块编号。
+在隔离的 Linux 回环环境中，[run.py](run.py) 从 `/proc/net/snmp` 读取 TCP 主动打开数，在预热结束、发出 `go` 前和收到 `done` 后各采集一次。下游不重拨且同一网络命名空间没有其他主动建连时，可用 `TcpActiveOpens` 的增量估计新建上游连接数。分机运行时在反代节点按相同时间边界采集。该指标无法区分空池、容量淘汰和对端关闭。
 
-```sh
-cargo build --locked --release --manifest-path target/assembled/default/Cargo.toml \
-  --features module_0/proxy-pool-stats
-export AEG_MAIA_POOL_STATS_DIR="$(mktemp -d)"
-```
-
-在启动服务的同一个 Linux 环境内设置目录，容器内需可写。每次启动用新的私有目录。每个 worker 创建一个 `<pid>.pool`，遇到已存在同名文件会报错。不要在服务运行中覆写或截断文件。未设置变量时不创建文件。
-
-在负载客户端完成预热、发出 `go` 之前读一次，在收尾返回 `done` 后、关闭连接前再读一次。对同一 PID 的两份计数求差。文件前 512 字节是用空格分隔并以零填充的字段名，之后是按字段顺序排列的本机字节序 u64。运行中各字段独立更新，整份快照没有原子性。
-
-```python
-import struct
-from pathlib import Path
-
-def pool_snapshot(directory, pid):
-    data = (Path(directory) / f"{pid}.pool").read_bytes()
-    keys = data[:512].rstrip(b"\0").decode("ascii").split()
-    return dict(zip(keys, struct.unpack(f"={len(keys)}Q", data[512:]), strict=True))
-```
-
-`empty` 包含重新检查，`evict_full` 表示归还时淘汰最旧空闲连接。`probe_eof` 和 `wake_eof` 仅统计明文读到 EOF。启用采集时，已确定移除的明文空闲连接在唤醒回调中多一次非阻塞读，以区分 EOF、意外数据和错误。计数口径和实测见[Linux 反代诊断报告](../../docs/http-proxy-clock-sched-linux.md)与[修复后对照](../../docs/http-proxy-remediation-linux.md)。
+[Linux 反代诊断报告](../../docs/http-proxy-clock-sched-linux.md)与[修复后对照](../../docs/http-proxy-remediation-linux.md)中的逐 worker 连接池计数来自历史诊断构建。当前版本已移除这套计数器，历史实现和字段读取说明见提交 `2bc2a92`。
 
 ## 纯回环运行
 

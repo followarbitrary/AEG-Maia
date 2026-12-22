@@ -410,8 +410,6 @@ impl Module for HttpModule {
             forwarded_hosts,
             ctx.config.process.workers,
         );
-        #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-        exchanges.upstreams.enable_stats()?;
         let memory = ctx.shared.clone();
         exchanges.shared = Some(reverse_proxy::SharedWorker::new(
             memory.clone(),

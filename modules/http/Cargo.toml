@@ -7,10 +7,6 @@ description = "Versioned HTTP service module for aeg-maia"
 
 [workspace]
 
-[features]
-# Linux worker-local diagnostics for reverse proxy load tests.
-proxy-pool-stats = []
-
 [dependencies]
 aeg-maia = { path = "../.." }
 memchr = "2"

@@ -12,28 +12,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
 
-#[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-mod stats;
-
-// Compile out both the counters and their conditions in production builds.
-macro_rules! record {
-    ($pool:expr, $name:ident) => {{
-        #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-        if let Some(stats) = &$pool.stats {
-            stats
-                .$name
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-    }};
-    ($pool:expr, $name:ident, if $condition:expr) => {{
-        #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-        if $condition {
-            record!($pool, $name);
-        }
-    }};
-}
-pub(super) use record;
-
 pub(super) struct Socket {
     pub(super) connection: ConnectedConnection,
     pub(super) endpoint: RemoteEndpoint,
@@ -62,8 +40,6 @@ struct Expiry {
 }
 
 pub(crate) struct Pool {
-    #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-    pub(super) stats: Option<stats::Mapping>,
     timers: TimerService,
     pub(super) limit: usize,
     timeout: Duration,
@@ -75,25 +51,12 @@ pub(crate) struct Pool {
 impl Pool {
     pub(crate) fn new(timers: TimerService, config: &HttpConfig) -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-            stats: None,
             timers,
             limit: config.proxy_pool_max_idle,
             timeout: Duration::from_millis(config.proxy_pool_idle_timeout_ms),
             descriptors: capacity::socket_limit(),
             idle: Mutex::new((config.proxy_pool_max_idle != 0).then(IdleQueue::default)),
         })
-    }
-
-    #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-    pub(crate) fn enable_stats(self: &mut Arc<Self>) -> Result<(), String> {
-        if let Some(dir) = std::env::var_os("AEG_MAIA_POOL_STATS_DIR") {
-            let path = std::path::PathBuf::from(dir).join(format!("{}.pool", std::process::id()));
-            let mapping = stats::Mapping::create(&path)
-                .map_err(|e| format!("create proxy pool stats {}: {e}", path.display()))?;
-            Arc::get_mut(self).expect("new worker pool").stats = Some(mapping);
-        }
-        Ok(())
     }
 
     /// Permits include connecting and busy sockets. On Linux, avoid toggling
@@ -151,7 +114,6 @@ impl Pool {
             .as_mut()?
             .entries
             .pop_front()?;
-        record!(self, evict_fd);
         drop(oldest);
         self.descriptors.acquire()
     }
@@ -168,23 +130,13 @@ impl Pool {
         for _ in 0..4 {
             let mut entry = {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
-                record!(self, unavailable, if guard.is_none());
                 let idle = &mut guard.as_mut()?.entries;
                 let index = idle.iter().rposition(|entry| {
                     entry.key.as_ref() == key && peers.contains(&entry.socket.endpoint)
-                });
-                #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-                if index.is_none() {
-                    if idle.is_empty() {
-                        record!(self, empty);
-                    } else {
-                        record!(self, unmatched);
-                    }
-                }
-                idle.remove(index?)?
+                })?;
+                idle.remove(index)?
             };
             if Instant::now() >= entry.expires {
-                record!(self, expire_checkout);
                 continue;
             }
             // EOF or unsolicited bytes might already be queued before the worker
@@ -193,25 +145,14 @@ impl Pool {
             let ready = if key.tls.is_some() {
                 socket.is_reusable_tls()
             } else {
-                let result = socket.read(&mut [0; 1]);
-                #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-                match &result {
-                    Ok(0) => record!(self, probe_eof),
-                    Ok(_) => record!(self, probe_data),
-                    Err(e) if e.kind() != ErrorKind::WouldBlock => record!(self, probe_error),
-                    Err(_) => {}
-                }
-                matches!(result, Err(e) if e.kind() == ErrorKind::WouldBlock)
+                matches!(socket.read(&mut [0; 1]), Err(e) if e.kind() == ErrorKind::WouldBlock)
             };
             if !ready {
-                record!(self, probe_tls, if key.tls.is_some());
                 continue;
             }
             socket.watch_io(waker.clone());
-            record!(self, hit);
             return Some(entry.socket);
         }
-        record!(self, probe_limit);
         None
     }
 
@@ -258,7 +199,6 @@ impl Pool {
         );
         if idle.entries.len() >= self.limit {
             idle.entries.pop_front();
-            record!(self, evict_full);
         }
         idle.entries.push_back(Idle {
             key,
@@ -267,7 +207,6 @@ impl Pool {
             id,
         });
         idle.next_id = id;
-        record!(self, put);
     }
 
     fn schedule(self: &Arc<Self>, deadline: Instant) -> Option<Expiry> {
@@ -301,7 +240,6 @@ impl Pool {
             .is_some_and(|entry| Instant::now() >= entry.expires)
         {
             idle.entries.pop_front();
-            record!(self, expire_timer);
         }
         if let Some(first) = idle.entries.front() {
             idle.timer = self.schedule(first.expires);
@@ -321,10 +259,6 @@ impl Pool {
             let entry = &mut idle.entries[index];
             if entry.key.tls.is_some() && entry.socket.connection.is_reusable_tls() {
                 return;
-            }
-            #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
-            if let Some(stats) = &self.stats {
-                stats.record_removal(entry);
             }
             idle.entries.remove(index);
         }
@@ -454,63 +388,29 @@ mod idle_tests {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "proxy-pool-stats"))]
     #[test]
-    fn pool_stats_distinguish_capacity_empty_mismatch_and_fin() {
-        let mut pool = Pool::new(
+    fn capacity_eviction_and_late_fin_release_socket_permits() {
+        let pool = Pool::new(
             TimerService::new(),
             &HttpConfig {
                 proxy_pool_max_idle: 1,
                 ..Default::default()
             },
         );
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("maia-{}-{nonce}.pool", std::process::id()));
-        Arc::get_mut(&mut pool).unwrap().stats = Some(stats::Mapping::create(&path).unwrap());
-        assert!(stats::Mapping::create(&path).is_err());
         let (first, _peer) = socket(&pool);
-        let (stale, closing) = socket(&pool);
-        let peers = [stale.endpoint];
+        let (second, closing) = socket(&pool);
+        let peers = [second.endpoint];
         assert!(pool.checkout(&key(), &peers, Waker::noop()).is_none());
         pool.put(key(), first);
         assert!(pool.checkout(&key(), &[], Waker::noop()).is_none());
-        pool.put(key(), stale);
+        assert_eq!(pool.descriptors.used(), 2);
+        pool.put(key(), second);
+        assert_eq!(pool.descriptors.used(), 1);
         let mut checked = pool.checkout(&key(), &peers, Waker::noop()).unwrap();
         wait_for_fin(&mut checked, &closing);
         pool.put(key(), checked);
         assert!(pool.checkout(&key(), &peers, Waker::noop()).is_none());
-        let (other, _live) = socket(&pool);
-        pool.put(key(), other);
-        let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
-        pool.remove(id);
-        pool.remove(id); // stale wake does not count again
-        let (mut closed, peer) = socket(&pool);
-        wait_for_fin(&mut closed, &peer);
-        pool.put(key(), closed);
-        let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
-        pool.remove(id);
-        let bytes = std::fs::read(&path).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let names = std::str::from_utf8(&bytes[..512])
-            .unwrap()
-            .trim_end_matches('\0');
-        let values = bytes[512..]
-            .chunks_exact(8)
-            .map(|v| u64::from_ne_bytes(v.try_into().unwrap()));
-        assert_eq!(names.split_whitespace().count(), values.len());
-        let counts: std::collections::HashMap<_, _> =
-            names.split_whitespace().zip(values).collect();
-        assert_eq!(counts["put"], 5);
-        assert_eq!(counts["empty"], 2);
-        assert_eq!(counts["unmatched"], 1);
-        assert_eq!(counts["evict_full"], 1);
-        assert_eq!(counts["hit"], 1);
-        assert_eq!(counts["probe_eof"], 1);
-        assert_eq!(counts["wake_eof"], 1);
-        assert_eq!(counts["wake_unready"], 1);
+        assert_eq!(pool.descriptors.used(), 0);
     }
 
     #[test]

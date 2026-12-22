@@ -86,7 +86,7 @@
 
 ## 4　双 worker 反复建连 #3
 
-新增可选 Linux 功能 [proxy-pool-stats](../modules/http/src/reverse_proxy/pool/stats.rs)，[构建和读取说明](../tools/http-load/README.md#linux-反代连接池诊断)。默认关闭。单独构建后，按 worker 读取预热结束和收尾结束两次快照做差。客户端关闭前完成取数。两个容量档共做 6 对交替闭环测试，每轮 3 秒、512 条连接、2 worker，池大小为每个 worker 的最大空闲数。所有数据都在启用计数的同一个服务程序上取得。
+本节的[逐 worker 连接池计数](benchmarks/proxy-clock-pool.csv)来自历史 Linux 诊断构建。当前版本已移除这套计数器，历史实现见提交 `2bc2a92`。实验在预热结束和收尾结束时各读取一次快照，在客户端关闭前完成取数，按 worker 求差。两个容量档共做 6 对交替闭环测试，每轮 3 秒、512 条连接、2 worker，池大小为每个 worker 的最大空闲数。所有数据都在启用计数的同一个服务程序上取得。
 
 | 指标 | 每 worker 128 | 每 worker 512 |
 | --- | ---: | ---: |
@@ -112,6 +112,6 @@
 ## 5　数据与验证范围
 
 - 机器为 Apple M3 Pro，Podman 虚拟机 Linux 7.1.3-200.fc44.aarch64，Rust 1.95.0，目标 `aarch64-unknown-linux-musl`。结果适用于本机短时间回环实验，不能推算真实网络、持续容量或多上游生产表现。
-- `runs.csv` 以 group、case、seq、build 区分轮次，时间字段名标明单位。各时钟的外层耗时含预热和收尾，`actual_elapsed_s` 是 Go 计时含清空。空列表示该模式不采集。基线使用 `stock` 和 `base`，`locks` 为临时接入锁探针，`pool` 为可选连接池计数版。逐 worker 和窗口数据限带相应诊断的组。
-- Linux HTTP 模块 Release 单测默认构建通过 683 项，启用计数器通过 684 项，各有 1 个独立共享区竞争基准被忽略。单独复跑容量、空池、错配、FIN 和失效唤醒测试通过。两种配置的 Linux 目标 Clippy 均使用 `-D warnings`，格式及差异检查通过。
+- `runs.csv` 以 group、case、seq、build 区分轮次，时间字段名标明单位。各时钟的外层耗时含预热和收尾，`actual_elapsed_s` 是 Go 计时含清空。空列表示该模式不采集。基线使用 `stock` 和 `base`，`locks` 为临时接入锁探针，`pool` 为当时的连接池计数版。逐 worker 和窗口数据限带相应诊断的组。
+- 当时的 Linux HTTP 模块 Release 单测默认构建通过 683 项，诊断构建通过 684 项，各有 1 个独立共享区竞争基准被忽略。单独复跑容量、空池、错配、FIN 和失效唤醒测试通过。两种配置的 Linux 目标 Clippy 均使用 `-D warnings`，格式及差异检查通过。
 - 下一步优先同步采集宿主 vCPU 线程运行、排队和核心迁移，并在独立 Linux 机器分离压测端与上游验证。保持相同到达率和分位数口径，检查无主动宿主负载时的同步降速是否仍出现。

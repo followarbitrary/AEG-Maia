@@ -1,6 +1,5 @@
 //! Resolve a selected origin and acquire a pooled or newly connected socket.
 use super::capacity::Permit;
-use super::pool::record;
 use super::{ExchangeContext, Origin, Socket, Target, gateway_error, local_pressure};
 use aeg_maia::net::{ConnectOptions, ConnectRequest, Connecting, RemoteEndpoint, ResolveWatch};
 use std::io;
@@ -90,7 +89,6 @@ impl Dial {
             // Check the current DNS answer even on a pool hit. Different names
             // may share an IP without sharing an HTTP virtual host.
             if let Some(socket) = worker.upstreams.checkout(&origin.key, peers, waker) {
-                record!(worker.upstreams, recheck_hit, if self.pool_yields != 0);
                 self.pool_yields = 0;
                 self.reused = true;
                 return Ok(Some(socket));
@@ -112,12 +110,9 @@ impl Dial {
             #[cfg(not(target_os = "linux"))]
             let recheck = cfg!(windows) && saturated && self.pool_yields < 3;
             if recheck {
-                record!(worker.upstreams, recheck_start, if self.pool_yields == 0);
-                record!(worker.upstreams, yields);
                 self.pool_yields += 1;
                 return Ok(None);
             }
-            record!(worker.upstreams, recheck_fallback, if self.pool_yields != 0);
             self.pool_yields = 0;
         }
         if self.descriptor.is_none() {
@@ -139,7 +134,6 @@ impl Dial {
                 let options = ConnectOptions::new(timeout)
                     .map_err(|_| 504u16)?
                     .with_tcp_nodelay(true);
-                record!(worker.upstreams, dial_attempt, if pooled.is_some());
                 match worker
                     .connector
                     .connect(ConnectRequest::new(endpoint, options))
@@ -162,7 +156,6 @@ impl Dial {
                     return Ok(None);
                 }
                 Ok(Some(mut connection)) => {
-                    record!(worker.upstreams, dial_success, if pooled.is_some());
                     self.attempt = None;
                     if let Some(tls) = &origin.tls {
                         let timeout = tls.timeout.min(
@@ -187,7 +180,6 @@ impl Dial {
                     }));
                 }
                 Err(error) => {
-                    record!(worker.upstreams, dial_error, if pooled.is_some());
                     self.attempt = None;
                     if local_pressure(&error) {
                         return Err(503);

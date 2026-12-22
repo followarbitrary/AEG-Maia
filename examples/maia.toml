@@ -166,7 +166,7 @@ listen = ["127.0.0.1:8080"]
 # For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
 # Cleartext clients must use prior knowledge. Test the default address with
 #   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health
-# Maia does not support protocol fallback, h2c Upgrade, CONNECT, WebSocket or push.
+# HTTP/2 does not support fallback, h2c Upgrade, CONNECT, WebSocket or push.
 #
 # For HTTP/3, replace the two active lines above with the next two settings,
 # enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
@@ -358,6 +358,7 @@ access_log_include_query = false
 #   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
 #   status     = final status, 200..599 (default 200).
 #   body       = inline UTF-8 text, <=65536 bytes (default empty).
+#   websocket = true enables the HTTP/1.1 WebSocket echo handler (GET only).
 #   static_root = optional file root for this GET or HEAD route only.
 #   proxy_pass = host:port, http://host[:port] or https://host[:port].
 #   proxy_backends = weighted nodes for this route only.
@@ -396,6 +397,13 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 path = "/health"
 body = "ok\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+# Optional echo endpoint at ws://127.0.0.1:8080/ws (wss:// with TLS).
+# Only on version = "v1". Browser clients must use the same origin.
+# max_body_bytes limits each message. idle_timeout_ms applies after upgrade.
+# [[modules.http.routes]]
+# path = "/ws"
+# websocket = true
 
 [[modules.http.routes]]
 path = "/json"
@@ -474,7 +482,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Maia handles Expect locally, strips client forwarding fields and rebuilds
 # X-Forwarded-For and X-Forwarded-Proto. It adds X-Forwarded-Host only when
 # the request Host matches an explicit allowed_hosts list without "*".
-# CONNECT tunnels and protocol upgrades are unsupported.
+# Proxy routes do not support CONNECT tunnels or protocol upgrades.
 # BEGIN OPTIONAL PROXY
 # [[modules.http.routes]]
 # match_type = "prefix"

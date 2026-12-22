@@ -125,6 +125,7 @@ impl Default for ResponseFraming {
 #[derive(Debug)]
 pub(super) struct Incoming {
     pub ctx: HttpContext,
+    pub websocket: bool,
     pub consumed: usize,
     pub keep_alive: bool,
 }
@@ -420,7 +421,11 @@ impl RequestParser {
         limits: ParseLimits,
     ) -> Result<Option<ParsedRequest>, ParseError> {
         // Standalone parsing does not allocate a request ID or run handlers.
-        let parsed = self.parse_with_head(input, limits, limits.max_body_bytes, |_, _| {
+        let parsed = self.parse_with_head(input, limits, limits.max_body_bytes, |head, _| {
+            // Standalone HTTP parsing cannot take ownership of the upgraded stream.
+            if head.parsed.websocket {
+                return Err(error(501, "Protocol upgrade is not supported"));
+            }
             Ok(BodyMode::Buffer)
         })?;
         Ok(parsed.map(|incoming| ParsedRequest {
@@ -617,6 +622,7 @@ fn parse_head(
     let mut connection_names = BTreeSet::new();
     let mut unsupported_expect = false;
     let mut upgrade = false;
+    let mut websocket = false;
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     for line in lines {
@@ -670,6 +676,7 @@ fn parse_head(
             unsupported_expect |= !value.eq_ignore_ascii_case("100-continue");
         } else if name.eq_ignore_ascii_case("upgrade") {
             upgrade = true;
+            websocket |= value.eq_ignore_ascii_case("websocket");
         } else if name.eq_ignore_ascii_case("connection") {
             for token in value.split(',').map(|v| v.trim_matches([' ', '\t'])) {
                 if !is_token(token) {
@@ -728,8 +735,12 @@ fn parse_head(
     if unsupported_expect {
         return Err(error(417, "Unsupported expectation"));
     }
-    if upgrade {
+    if upgrade && !websocket {
         return Err(error(501, "Protocol upgrade is not supported"));
+    }
+    // Never enter the upload handler or send 100 Continue on an upgrade.
+    if websocket && (transfer_encoding.is_some() || content_length.unwrap_or(0) != 0) {
+        return Err(error(400, "WebSocket upgrade must not carry a body"));
     }
     let body_length = content_length.unwrap_or(0);
     if body_length > limits.max_body_bytes {
@@ -742,6 +753,7 @@ fn parse_head(
     let keep_alive = !connection_close && (version == Version::Http11 || connection_keep_alive);
     Ok(ParsedHead {
         parsed: Incoming {
+            websocket,
             ctx: HttpContext::new(
                 Request {
                     peer_addr: None,

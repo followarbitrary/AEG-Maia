@@ -19,6 +19,8 @@ mod h2_client;
 mod performance;
 #[path = "https_runtime/upstream_tls.rs"]
 mod upstream_tls;
+#[path = "common/websocket.rs"]
+mod websocket;
 
 const WAIT: Duration = Duration::from_secs(10);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -472,6 +474,22 @@ fn tls_client_with_alpn(runtime: &Runtime, alpn: &[&[u8]]) -> TlsClient {
     let client =
         rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
     rustls::StreamOwned::new(client, runtime.connect())
+}
+
+#[test]
+fn websocket_echo_over_verified_tls() {
+    let mut runtime = Runtime::start();
+    runtime.reload(&websocket::configure(configuration(
+        &runtime.directory.0,
+        runtime.address,
+        "ok",
+    )));
+    runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
+    websocket::exercise_echo(BufReader::new(tls_client(&runtime)));
+    runtime.wait_log("|uri=/ws|status=101|TLS|sni=localhost|alpn=http/1.1|");
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
 }
 
 #[test]

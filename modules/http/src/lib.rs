@@ -34,6 +34,7 @@ mod upload;
 pub mod v1;
 pub mod v2;
 pub mod v3;
+pub mod websocket;
 mod wire;
 
 pub use config::{CacheConfig, HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig};

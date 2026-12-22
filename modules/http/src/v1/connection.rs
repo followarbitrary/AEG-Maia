@@ -2,6 +2,8 @@
 //!
 //! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
+mod upgrade;
+
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
 use super::response::{Body, MAX_COALESCED_BODY, encode};
 use crate::ExchangeContext;
@@ -301,7 +303,7 @@ impl ClientIo for std::net::TcpStream {}
 enum Payload {
     Shared(Arc<[u8]>),
     Cached(crate::cache::StoredBody),
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    // A proxy prefix or complete WebSocket payload, already in memory.
     Prefetched(Vec<u8>),
 }
 
@@ -310,7 +312,6 @@ impl Payload {
         match self {
             Self::Shared(bytes) => bytes,
             Self::Cached(body) => body.as_ref(),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes,
         }
     }
@@ -319,7 +320,6 @@ impl Payload {
         match self {
             Self::Shared(bytes) => bytes.len(),
             Self::Cached(_) => 0,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes.capacity(),
         }
     }
@@ -339,6 +339,7 @@ struct State {
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
     pending: Option<Pending>,
+    websocket: Option<Box<upgrade::Socket>>,
     // Waiting pauses downstream I/O until the exchange can make progress.
     waiting: bool,
     wake_at: Option<Instant>,
@@ -380,6 +381,7 @@ impl State {
             exchanges: None,
             waker: None,
             pending: None,
+            websocket: None,
             waiting: false,
             wake_at: None,
             paused: None,
@@ -459,12 +461,20 @@ impl State {
 
     fn io_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         if let Some(start) = self.write_started {
-            return self.write_progress.deadline(
+            let end = self.write_progress.deadline(
                 config,
                 start,
                 self.transport_sent,
                 Some(self.last_activity),
             );
+            return match (&self.websocket, end) {
+                (Some(socket), Some(end)) => Some(socket.deadline(config, end)),
+                _ => end,
+            };
+        }
+        if let Some(socket) = &self.websocket {
+            let idle = self.last_activity + Duration::from_millis(config.idle_timeout_ms);
+            return Some(socket.deadline(config, idle));
         }
         let idle = if self.keep_alive_between_requests() {
             Duration::from_millis(config.effective_keep_alive_timeout_ms())
@@ -493,6 +503,11 @@ impl State {
         self.parser
             .retained_bytes()
             .saturating_add(self.pending.as_ref().map_or(0, Pending::retained_bytes))
+            .saturating_add(
+                self.websocket
+                    .as_deref()
+                    .map_or(0, upgrade::Socket::buffered_bytes),
+            )
     }
 
     fn retained_bytes(&self) -> usize {
@@ -568,6 +583,7 @@ impl State {
             // failure to charge a handler's buffers after the last callback.
             self.drop_body();
             self.pending = None;
+            self.websocket = None;
             self.wake_at = None;
             self.input = Vec::new();
             self.input_start = 0;
@@ -614,7 +630,10 @@ impl State {
                 }
                 return false;
             }
-        } else if !was_waiting && self.io_deadline(config).is_some_and(|end| now >= end) {
+        } else if self.websocket.is_none()
+            && !was_waiting
+            && self.io_deadline(config).is_some_and(|end| now >= end)
+        {
             if self.request_started.is_none() || !self.queue_error(408, config, next_id, logs) {
                 return false;
             }
@@ -644,7 +663,8 @@ impl State {
                 self.write_started.get_or_insert(now);
                 // Headers already in flight cannot be rewritten, but the socket
                 // still closes after that response when draining begins.
-                self.close_after_write |= self.draining && !self.interim;
+                self.close_after_write |=
+                    self.draining && !self.interim && self.websocket.is_none();
                 let tail = self.payload.as_ref().map_or(&[][..], Payload::bytes);
                 let wire_len = self.output.len() + tail.len();
                 if self.written == wire_len {
@@ -812,8 +832,11 @@ impl State {
                         // Keep the parser, absolute read deadline and proxy slot
                         // for the same exchange after flushing 100 Continue.
                         self.interim = false;
-                    } else if let Some(lease) = &mut self.lease {
-                        lease.finish_request();
+                    } else if self.websocket.is_none() {
+                        // Upgraded connections hold the forwarded IP until disconnect.
+                        if let Some(lease) = &mut self.lease {
+                            lease.finish_request();
+                        }
                     }
                     if self.close_after_write {
                         return false;
@@ -889,6 +912,19 @@ impl State {
                 continue;
             }
 
+            if let Some(socket) = &mut self.websocket {
+                if io_left == 0 || attempts_left == 0 {
+                    socket.on_yield();
+                    self.yielded = true;
+                    return true;
+                }
+                attempts_left -= 1;
+                match self.advance_websocket(stream, config, now, &mut io_left, buffer_limit) {
+                    upgrade::Next::Continue => continue,
+                    upgrade::Next::Wait => return true,
+                    upgrade::Next::Closed => return false,
+                }
+            }
             if handled == REQUEST_BUDGET {
                 self.yielded = true;
                 return true;
@@ -992,6 +1028,10 @@ impl State {
                     // activity; budget yields must not strand it on the next tick.
                     let mode = self.parser.take_body_mode();
                     self.parser.reset();
+                    if parsed.websocket {
+                        self.upgrade(parsed.ctx, handler, config, logs, buffer_limit);
+                        continue;
+                    }
                     let mut ctx = parsed.ctx;
                     let mut cached = None;
                     let reply = ctx.finish_http1(handler, mode, &mut cached);
@@ -2046,6 +2086,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     mod sendfile;
     mod streaming;
+    mod websocket;
     #[cfg(windows)]
     mod windows_file;
     mod write;

@@ -68,9 +68,9 @@ pub struct HttpConfig {
     pub max_connections: usize,
     /// Maximum simultaneous HTTP/2 requests on a single connection.
     pub max_concurrent_streams: u32,
-    /// All inbound HTTP/2 or HTTP/3 frames per second, per connection.
+    /// All inbound WebSocket, HTTP/2 or HTTP/3 frames per second, per connection.
     pub max_frames_per_sec: u32,
-    /// Weighted HTTP/2 or HTTP/3 control frames per second, per connection.
+    /// WebSocket or weighted HTTP/2 or HTTP/3 control frames per second, per connection.
     pub max_control_frames_per_sec: u32,
     /// HTTP/2 HEADERS or new peer QUIC streams per second, including refusals.
     pub max_streams_per_sec: u32,
@@ -249,6 +249,8 @@ pub struct RouteConfig {
     pub match_type: MatchType,
     pub path: String,
     pub method: String,
+    /// Serve the built-in HTTP/1.1 WebSocket echo endpoint.
+    pub websocket: bool,
     /// Omit to disable caching for this route.
     #[serde(deserialize_with = "deserialize_cache")]
     pub cache: Option<CacheConfig>,
@@ -277,6 +279,7 @@ impl Default for RouteConfig {
             match_type: MatchType::Exact,
             path: "/".into(),
             method: "GET".into(),
+            websocket: false,
             cache: None,
             static_root: None,
             proxy_pass: None,
@@ -524,6 +527,9 @@ impl HttpConfig {
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
             if matches!(self.version.as_str(), "v2" | "v3") {
+                if route.websocket {
+                    return Err(format!("HTTP routes[{index}]: websocket requires HTTP v1"));
+                }
                 for (name, value) in &route.headers {
                     if !valid_h2_h3_field(name, value) {
                         return Err(format!(
@@ -579,6 +585,18 @@ impl RouteConfig {
             cache.validate()?;
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.websocket
+            && (self.method != "GET"
+                || self.cache.is_some()
+                || self.static_root.is_some()
+                || inline_proxy
+                || self.proxy_upstream.is_some()
+                || self.status != 200
+                || !self.body.is_empty()
+                || !self.headers.is_empty())
+        {
+            return Err("websocket requires a GET route without a cache, files, proxy or configured response".into());
+        }
         if self.proxy_max_in_flight.is_some() && !inline_proxy {
             return Err("proxy_max_in_flight requires proxy_pass or proxy_backends".into());
         }
@@ -700,6 +718,25 @@ mod tests {
 
     fn parse(text: &str) -> Result<HttpConfig, String> {
         HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
+    }
+
+    #[test]
+    fn websocket_requires_a_dedicated_http1_get_route() {
+        let route = "[[routes]]\npath = '/ws'\nwebsocket = true\n";
+        assert!(parse(route).unwrap().routes[0].websocket);
+        assert!(parse(&format!("version = 'v2'\n{route}")).is_err());
+        for option in [
+            "method = 'POST'",
+            "cache = {}",
+            "static_root = '.'",
+            "proxy_pass = 'localhost:9090'",
+            "proxy_upstream = 'backend'",
+            "status = 204",
+            "headers = { Foo = 'bar' }",
+            "body = 'hello'",
+        ] {
+            assert!(parse(&format!("{route}{option}")).is_err(), "{option}");
+        }
     }
 
     #[test]

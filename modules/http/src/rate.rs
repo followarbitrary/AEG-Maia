@@ -1,4 +1,4 @@
-//! Per-connection, one-second burst accounting for HTTP/2 and HTTP/3.
+//! Per-connection, one-second burst accounting for WebSocket, HTTP/2 and HTTP/3.
 use std::time::{Duration, Instant};
 
 #[derive(Default)]

@@ -256,9 +256,38 @@ body = '{"ok":true}'
 headers = { "Content-Type" = "application/json" }
 ```
 
+### WebSocket 服务端
+
+在 `version = "v1"` 的实例中追加一条 GET 路由就能启用 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455.html)。内置处理器逐条回显文本和二进制消息。启用 TLS 后，同一条路由使用 `wss://`。
+
+```toml
+[[modules.http.routes]]
+path = "/ws"
+websocket = true
+```
+
+启动后可在同源页面的浏览器控制台运行以下代码。连接建立后会收到一条“你好”，随后正常关闭。
+
+```js
+const ws = new WebSocket("/ws")
+ws.onopen = () => ws.send("你好")
+ws.onmessage = event => {
+  console.log(event.data)
+  ws.close(1000)
+}
+```
+
+- 握手要求 HTTP/1.1 GET、WebSocket 版本 13 和无请求正文。成功返回 101，并按握手记录一次访问日志。版本不支持时返回 426 和 `Sec-WebSocket-Version: 13`。普通 GET 访问内置回显路由返回 400。其他内置路由不会升级。
+- 握手沿用 `allowed_hosts`、路径规范化和 IP 限额。提供 `Origin` 时，协议、主机和有效端口必须与当前 HTTP 或 HTTPS 请求同源。无 `Origin` 的客户端也可以连接。需要用户身份的业务应在握手回调中单独鉴权。
+- 支持分片消息、UTF-8 校验、客户端掩码、Ping/Pong 和双向关闭握手。每条收发消息受 `max_body_bytes` 限制，默认 64 KiB，分片按合并后的大小计算。接收帧和控制帧分别受 `max_frames_per_sec` 和 `max_control_frames_per_sec` 限制。连接及可信代理转发的客户端 IP 一直占用名额，跨轮缓冲计入 `max_buffer_bytes`。
+- 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001，等待关闭确认最多 5 秒，其他更短的期限仍生效。
+- `websocket = true` 不能与缓存、静态目录、反向代理或自定义响应混用。目前不协商压缩扩展，不支持 WebSocket 反代和 HTTP/2、HTTP/3 扩展 CONNECT。
+
+自定义业务可用 [`Router::with_handler_factory`](modules/http/src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](modules/http/src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `with_protocol` 选择客户端提供的子协议。[Rust 示例及接口](modules/http/src/websocket.rs) 展示了按连接保存状态和响应消息的方式。需要主动推送时实现 `Session::poll_outbound`，队列为空时保存唤醒器并返回 `Action::None`。限制队列长度并通过 `buffered_bytes` 报告保留容量，所有回调都应快速返回。
+
 ### 启用 HTTP/2
 
-将上例的 `[modules.http]` 改为以下配置，保留原有路由。帧解析、HPACK 编解码和流控由 HTTP 模块自行实现。一个实例只运行一个协议版本，暂不支持 `Upgrade: h2c`、CONNECT 隧道、WebSocket 和服务端推送。
+将最小配置中的 `[modules.http]` 改为以下配置，保留普通 HTTP 路由。帧解析、HPACK 编解码和流控由 HTTP 模块自行实现。一个实例只运行一个协议版本。HTTP/2 暂不支持 `Upgrade: h2c`、CONNECT 隧道、WebSocket 和服务端推送。
 
 ```toml
 [modules.http]
@@ -742,7 +771,7 @@ Unix 上可读取文件描述符软上限时，代理套接字预算为软上限
 
 共享连接适用于逐请求认证。带 `Authorization: NTLM` 或 `Authorization: Negotiate` 的请求会绕过共享池。代理不保证多轮认证期间的连接亲和性。
 
-客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 转发该响应后关闭 HTTP/1 连接，或结束相应的 HTTP/2 或 HTTP/3 流。当前不支持 CONNECT 隧道和协议升级。
+客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 转发该响应后关闭 HTTP/1 连接，或结束相应的 HTTP/2 或 HTTP/3 流。反向代理当前不支持 CONNECT 隧道和协议升级。
 
 ### 可信入口代理与共享 NAT 出口
 

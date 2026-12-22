@@ -69,6 +69,9 @@ impl RouteConfig {
     /// A custom [`crate::Router::with_handler_factory`] can delegate here for
     /// any routes that should keep their configured behavior.
     pub fn build_handler(&self) -> Result<Arc<dyn Handler>, String> {
+        if self.websocket {
+            return Ok(Arc::new(crate::websocket::Echo));
+        }
         if self.proxy_upstream.is_some() {
             return Err("named upstreams require HttpConfig::route_handlers().build(route)".into());
         }

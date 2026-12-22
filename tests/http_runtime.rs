@@ -24,6 +24,8 @@ mod shared_limits;
 mod shared_upstreams;
 #[path = "http_runtime/upstreams.rs"]
 mod upstreams;
+#[path = "common/websocket.rs"]
+mod websocket;
 
 const WAIT: Duration = Duration::from_secs(10);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
@@ -595,6 +597,48 @@ fn replace_worker(runtime: &mut Runtime, slot: usize, pid: i32) {
         (logs.matches(&marker).count() == 2 && logs.matches("|HTTP module started|").count() == 3)
             .then_some(())
     });
+}
+
+#[test]
+fn websocket_upgrades_a_reused_connection_and_rejects_invalid_clients() {
+    let mut runtime = Runtime::start_configured("ws", "root", &["localhost"], websocket::configure);
+    let mut client = runtime.connect();
+    client.send("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(client.response(false).status, 200);
+    websocket::exercise_echo(client.0);
+    runtime.wait_log("|status=101|path=/ws|");
+
+    let unsupported = websocket::UPGRADE.replace("Version: 13", "Version: 12");
+    let response = runtime.exchange(&unsupported, false);
+    assert_eq!(response.status, 426);
+    assert_eq!(response.header("sec-websocket-version"), "13");
+
+    let mut invalid = runtime.connect();
+    invalid.send(websocket::UPGRADE);
+    assert_eq!(invalid.response(false).status, 101);
+    invalid.0.get_mut().write_all(&[0x81, 0]).unwrap(); // Unmasked client text.
+    let close = websocket::receive(&mut invalid.0, 8);
+    assert_eq!(&close[..2], &1002_u16.to_be_bytes());
+    invalid.assert_closed();
+    runtime.stop();
+}
+
+#[test]
+fn websocket_reload_closes_open_sessions_and_reaps_the_old_worker() {
+    let mut runtime = Runtime::start_configured("ws-drain", "old", &["*"], websocket::configure);
+    let mut client = runtime.connect();
+    client.send(websocket::UPGRADE);
+    assert_eq!(client.response(false).status, 101);
+
+    runtime.write_config(&configuration(runtime.address, "new", &["*"]));
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    let close = websocket::receive(&mut client.0, 8);
+    assert_eq!(&close[..2], &1001_u16.to_be_bytes());
+    websocket::send(client.0.get_mut(), 0x88, &close);
+    client.assert_closed();
+    runtime.wait_log("master: reaped generation=1 ");
+    runtime.stop();
 }
 
 #[test]

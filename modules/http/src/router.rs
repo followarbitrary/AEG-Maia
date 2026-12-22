@@ -19,7 +19,7 @@ struct Fallback(Response);
 
 impl Fallback {
     fn reply(status: u16, allow: Option<String>) -> Arc<dyn Handler> {
-        let mut response = Router::empty(status);
+        let mut response = Response::empty(status);
         if let Some(value) = allow {
             response.headers.push(Header {
                 name: "Allow".into(),
@@ -225,6 +225,11 @@ impl GuardedHandler {
 }
 
 impl Handler for GuardedHandler {
+    fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
+        self.policy.checked_path(ctx).map_err(Response::empty)?;
+        self.inner.websocket(ctx)
+    }
+
     fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
         self.inner.on_worker_start(worker)
     }
@@ -250,21 +255,21 @@ impl Handler for GuardedHandler {
     ) -> Reply {
         match self.policy.checked_path(ctx) {
             Ok(_) => self.inner.respond_http1(ctx, payload),
-            Err(status) => Router::empty(status).into(),
+            Err(status) => Response::empty(status).into(),
         }
     }
 
     fn respond_multiplexed(&self, ctx: &HttpContext) -> crate::handlers::Multiplexed {
         match self.policy.checked_path(ctx) {
             Ok(_) => self.inner.respond_multiplexed(ctx),
-            Err(status) => crate::handlers::Multiplexed::Ordinary(Router::empty(status).into()),
+            Err(status) => crate::handlers::Multiplexed::Ordinary(Response::empty(status).into()),
         }
     }
 
     fn respond(&self, ctx: &HttpContext) -> Reply {
         match self.policy.checked_path(ctx) {
             Ok(_) => self.inner.respond(ctx),
-            Err(status) => Router::empty(status).into(),
+            Err(status) => Response::empty(status).into(),
         }
     }
 }
@@ -406,14 +411,6 @@ impl Router {
             })
     }
 
-    fn empty(status: u16) -> Response {
-        Response {
-            status,
-            headers: Vec::new(),
-            body: Default::default(),
-        }
-    }
-
     fn lookup(&self, request: &Request) -> Result<Selection<'_>, u16> {
         let path = self.policy.checked_path(request)?;
         if path == "*" {
@@ -438,7 +435,7 @@ impl Router {
     /// Return the selected handler, or the router's own HTTP reply when no
     /// handler applies. A handler's response is always final.
     pub fn select(&self, ctx: &HttpContext) -> Result<&dyn Handler, Response> {
-        match self.lookup(ctx).map_err(Self::empty)? {
+        match self.lookup(ctx).map_err(Response::empty)? {
             Selection::Handler(handler) => Ok(handler.as_ref()),
             Selection::Fallback(handler) => Err(handler.handle(ctx)),
         }
@@ -446,6 +443,10 @@ impl Router {
 }
 
 impl Handler for Router {
+    fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
+        self.select(ctx)?.websocket(ctx)
+    }
+
     fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
         for cache in &self.caches {
             cache.start(worker);

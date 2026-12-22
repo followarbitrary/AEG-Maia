@@ -207,6 +207,17 @@ pub struct Response {
     pub body: Arc<[u8]>,
 }
 
+impl Response {
+    /// An empty response with no application headers.
+    pub fn empty(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Default::default(),
+        }
+    }
+}
+
 /// The worker pulls at most 8 KiB per read. Short synchronous replies and
 /// [already buffered HTTP/1 bodies](Http1BodyHint::Complete) can share the
 /// header write. Subsequent reads wait for the preceding block to drain.
@@ -432,6 +443,14 @@ pub trait Handler: Send + Sync {
     #[doc(hidden)]
     fn cache_kind(&self) -> crate::handlers::CacheKind {
         crate::handlers::CacheKind::Ordinary
+    }
+
+    /// Accept a validated HTTP/1.1 WebSocket handshake or reject it with a
+    /// 4xx or 5xx response. This replaces normal response dispatch for upgrades.
+    /// The request includes transport metadata. Check application permissions
+    /// here before constructing per-connection state.
+    fn websocket(&self, _ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
+        Err(Response::empty(501))
     }
 
     /// Register worker-local background work before the listener starts serving.

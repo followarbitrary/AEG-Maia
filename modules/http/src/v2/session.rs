@@ -30,7 +30,8 @@ pub(super) struct Session {
     pub(super) output: Vec<u8>,
     pub(super) flushing: HashMap<u32, Lease>,
     pub(super) output_deadline: Option<Instant>,
-    // Trailers already in flight at a local reset still affect HPACK.
+    // Late frames following local cancellation or tunnel closure still
+    // consume receive credit and participate in HPACK decoding.
     resets: VecDeque<u32>,
     pub(super) last: u32,
     pub(super) closing: bool,
@@ -85,7 +86,8 @@ impl Session {
     }
 
     pub(super) fn start(&mut self, config: &HttpConfig, now: Instant) {
-        let mut settings = [0; 18];
+        let mut settings = [0; 24];
+        let mut len = 12;
         settings[1] = 3;
         settings[2..6].copy_from_slice(&config.max_concurrent_streams.to_be_bytes());
         settings[7] = 6;
@@ -98,16 +100,23 @@ impl Session {
             .buffer_limit()
             .saturating_sub(super::minimum_buffer_bytes(config));
         let target = (spare / 2).min(MAX_CONNECTION_RECEIVE);
-        if target / 2 > INITIAL_WINDOW as usize {
+        let enlarge = target / 2 > INITIAL_WINDOW as usize;
+        if enlarge {
             self.stream_receive_limit = (target / 2).min(MAX_STREAM_RECEIVE);
             settings[13] = 4;
-            settings[14..].copy_from_slice(&(self.stream_receive_limit as u32).to_be_bytes());
-            push(&mut self.output, SETTINGS, 0, 0, &settings);
+            settings[14..18].copy_from_slice(&(self.stream_receive_limit as u32).to_be_bytes());
+            len = 18;
+        }
+        if crate::websocket::extended::enabled(config) {
+            // RFC 8441 §3. Only advertise Extended CONNECT on opted-in listeners.
+            settings[len..len + 6].copy_from_slice(&[0, 8, 0, 0, 0, 1]);
+            len += 6;
+        }
+        push(&mut self.output, SETTINGS, 0, 0, &settings[..len]);
+        if enlarge {
             // Even streams opened before the SETTINGS ACK can use the new
             // limit. No extra connection credit reaches the wire ahead of it.
             self.grant(0, target - self.receive_window);
-        } else {
-            push(&mut self.output, SETTINGS, 0, 0, &settings[..12]);
         }
         self.settings_deadline = now.checked_add(Duration::from_millis(config.idle_timeout_ms));
     }
@@ -132,8 +141,11 @@ impl Session {
             .write_timeout_ms
             .max(turn.config.body_timeout_ms);
         self.drain_until = turn.now.checked_add(Duration::from_millis(timeout));
-        goaway(&mut self.output, MAX_WINDOW, NO_ERROR);
-        push(&mut self.output, PING, 0, 0, SHUTDOWN_PING);
+        self.streams.drain_websockets();
+        if !self.final_goaway {
+            goaway(&mut self.output, MAX_WINDOW, NO_ERROR);
+            push(&mut self.output, PING, 0, 0, SHUTDOWN_PING);
+        }
     }
 
     fn finish_drain(&mut self) {
@@ -199,11 +211,15 @@ impl Session {
         self.closing = self.streams.is_empty();
     }
 
-    fn reset(&mut self, id: u32, code: u32) {
+    fn remember_closed(&mut self, id: u32) {
         if self.resets.len() == 128 {
             self.resets.pop_front();
         }
         self.resets.push_back(id);
+    }
+
+    fn reset(&mut self, id: u32, code: u32) {
+        self.remember_closed(id);
         reset(&mut self.output, id, code);
     }
 
@@ -296,7 +312,7 @@ impl Session {
             self.grant(frame.id, len - held);
         }
         self.streams.refresh(frame.id, turn.config);
-        self.streams.schedule(frame.id);
+        self.streams.notify(frame.id);
         Ok(())
     }
 
@@ -384,7 +400,13 @@ impl Session {
         self.requests = self.requests.saturating_add(1);
         let max = turn.config.keep_alive_max_requests;
         if !turn.config.keep_alive || (max != 0 && self.requests >= max) {
-            self.drain(turn);
+            // A request-count limit retires the connection for new streams.
+            // Only worker shutdown should put a live tunnel on a drain timer.
+            if self.streams.has_websockets() {
+                self.finish_drain();
+            } else {
+                self.drain(turn);
+            }
         }
         Ok(())
     }
@@ -624,7 +646,13 @@ impl Session {
                     self.reset(id, code);
                 } else {
                     if !stream.ended {
-                        self.reset(id, NO_ERROR);
+                        if stream.is_websocket() {
+                            // A Close response already ended the tunnel. Accept a
+                            // trailing empty END_STREAM without resetting the peer.
+                            self.remember_closed(id);
+                        } else {
+                            self.reset(id, NO_ERROR);
+                        }
                     }
                     // The body and exchange are dropped here. Only the IP
                     // quota remains held through the final downstream flush.

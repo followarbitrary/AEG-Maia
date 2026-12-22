@@ -258,13 +258,23 @@ headers = { "Content-Type" = "application/json" }
 
 ### WebSocket 服务端
 
-在 `version = "v1"` 的实例中追加一条 GET 路由就能启用 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455.html)。内置处理器逐条回显文本和二进制消息。启用 TLS 后，同一条路由使用 `wss://`。
+在任一 HTTP 实例中追加一条 GET 路由就能启用 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455.html)。内置处理器逐条回显文本和二进制消息。启用 TLS 后，同一条路由使用 `wss://`。
 
 ```toml
 [[modules.http.routes]]
 path = "/ws"
 websocket = true
 ```
+
+同一份路由配置适用于三个版本，每个实例只监听其中一个版本。握手由客户端和监听协议决定。
+
+| `version` | 客户端握手 | 成功响应 | 会话范围 |
+| --- | --- | --- | --- |
+| `"v1"` | HTTP/1.1 GET 和 `Upgrade: websocket` | 101 | 整条连接 |
+| `"v2"` | HTTP/2 扩展 CONNECT（[RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html)） | 200 | 单条 HTTP/2 流 |
+| `"v3"` | HTTP/3 扩展 CONNECT（[RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html)） | 200 | 单条 QUIC 双向流 |
+
+配置了 WebSocket 路由时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`。客户端收到后可用 `:method = CONNECT`、`:protocol = websocket`、`:scheme`、`:authority` 和 `:path` 发起握手，省略 `Connection`、`Upgrade`、`Sec-WebSocket-Key` 和 `Content-Length`。成功响应不含 `Sec-WebSocket-Accept`。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。
 
 启动后可在同源页面的浏览器控制台运行以下代码。连接建立后会收到一条“你好”，随后正常关闭。
 
@@ -277,17 +287,17 @@ ws.onmessage = event => {
 }
 ```
 
-- 握手要求 HTTP/1.1 GET、WebSocket 版本 13 和无请求正文。成功返回 101，并按握手记录一次访问日志。版本不支持时返回 426 和 `Sec-WebSocket-Version: 13`。普通 GET 访问内置回显路由返回 400。代理路由需要显式开启升级。
+- 握手要求 `Sec-WebSocket-Version: 13` 且无 HTTP 请求正文。访问日志按握手记录一次，日志与业务回调保留实际方法 `GET` 或 `CONNECT`。版本不支持时返回 426 和 `Sec-WebSocket-Version: 13`。普通 GET 访问内置回显路由返回 400。代理路由需要显式开启升级。
 - 握手沿用 `allowed_hosts`、路径规范化和 IP 限额。提供 `Origin` 时，协议、主机和有效端口必须与当前 HTTP 或 HTTPS 请求同源。无 `Origin` 的客户端也可以连接。需要用户身份的业务应在握手回调中单独鉴权。
 - 支持分片消息、UTF-8 校验、客户端掩码、Ping/Pong 和双向关闭握手。每条收发消息受 `max_body_bytes` 限制，默认 64 KiB，分片按合并后的大小计算。接收帧和控制帧分别受 `max_frames_per_sec` 和 `max_control_frames_per_sec` 限制。连接及可信代理转发的客户端 IP 一直占用名额，跨轮缓冲计入 `max_buffer_bytes`。
-- 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。
-- `websocket = true` 不能与缓存、静态目录或自定义响应混用。可与[反向代理](#websocket-反向代理)组合。目前不协商压缩扩展，不支持 HTTP/2、HTTP/3 扩展 CONNECT。
+- 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。HTTP/1.1 本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。HTTP/2 和 HTTP/3 本地会话在此时发送关闭帧并结束该流。HTTP/3 重载交接 UDP 监听时，旧连接可能直接断开。
+- `websocket = true` 不能与缓存、静态目录或自定义响应混用。可与[反向代理](#websocket-反向代理)组合。目前不协商压缩扩展，不支持通用 CONNECT 隧道。
 
-自定义业务可用 [`Router::with_handler_factory`](modules/http/src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](modules/http/src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `with_protocol` 选择客户端提供的子协议。[Rust 示例及接口](modules/http/src/websocket.rs) 展示了按连接保存状态和响应消息的方式。需要主动推送时实现 `Session::poll_outbound`，队列为空时保存唤醒器并返回 `Action::None`。限制队列长度并通过 `buffered_bytes` 报告保留容量，所有回调都应快速返回。
+自定义业务可用 [`Router::with_handler_factory`](modules/http/src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](modules/http/src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `with_protocol` 选择客户端提供的子协议。[Rust 示例及接口](modules/http/src/websocket.rs) 展示了按会话保存状态和响应消息的方式。需要主动推送时实现 `Session::poll_outbound`，队列为空时保存唤醒器并返回 `Action::None`。限制队列长度并通过 `buffered_bytes` 报告保留容量，所有回调都应快速返回。
 
 ### 启用 HTTP/2
 
-将最小配置中的 `[modules.http]` 改为以下配置，保留普通 HTTP 路由。帧解析、HPACK 编解码和流控由 HTTP 模块自行实现。一个实例只运行一个协议版本。HTTP/2 暂不支持 `Upgrade: h2c`、CONNECT 隧道、WebSocket 和服务端推送。
+将最小配置中的 `[modules.http]` 改为以下配置，保留普通 HTTP 路由。帧解析、HPACK 编解码和流控由 HTTP 模块自行实现。一个实例只运行一个协议版本。HTTP/2 支持 [WebSocket 扩展 CONNECT](#websocket-服务端)，暂不支持 `Upgrade: h2c`、通用 CONNECT 隧道和服务端推送。
 
 ```toml
 [modules.http]
@@ -347,7 +357,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 - 每条连接最多同时接收 100 条双向请求流和 8 条单向流。[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `H3_REQUEST_REJECTED` 拒绝新请求，其他流继续处理。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
 - `max_connections` 和 `max_buffer_bytes` 由同一 master 下的所有 worker 和代共享。缓冲预算包含 HTTP 数据、QPACK 动态表和待确认引用、阻塞的字段块、QUIC 重组与待确认帧、握手数据和首条 ClientHello。自定义处理器返回的 `Reply::Buffered` 正文在读完或取消前按流计入预算。若正文与必要的发送缓冲合计超限，该流可返回 503。配置中的固定响应由路由共享，只计各流实际发送时持有的缓冲。超过连接数或直连 IP 限额时丢弃新连接的 Initial 包。头部和正文期限按流计算，`body_timeout_ms` 包含读头时间。最低读写速率分别按接收的正文和生成的响应正文计。
 - 接收数据、调度通知和流级期限按流唤醒，休眠的上游读取器无需随其他流一起轮询。其余可写流轮流使用连接的发送额度，单次最多排入 8 KiB 流数据。发送窗口随拥塞控制调整，同时受对端流量控制和共享缓冲预算限制。
-- 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或 CONNECT。
+- 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。支持 [WebSocket 扩展 CONNECT](#websocket-服务端)。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或通用 CONNECT 隧道。
 - 正常退出时不再接纳新连接和新请求，已握手的连接发送 GOAWAY，在途请求继续排空，最长为 `body_timeout_ms` 和 `write_timeout_ms` 的较大值。请求、空闲或进程排空期限可能更早到期。**重载成功会关闭旧 QUIC 连接，在途请求可能中断，客户端需要重连。**
 
 QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请 2 MiB 接收缓冲，保留已有的较大缓冲，实际值受内核限制。该内核队列不计入 HTTP 共享缓冲预算。每个持有监听器的 QUIC 服务端复用一组收包缓冲，Linux 为 16 个槽，其他平台为 1 个槽。每槽存放 1473 字节和地址等元数据，最后一个字节用来识别超长包。Linux 在有积压时使用 `recvmmsg`，内核不支持或过滤该调用时回退到单包读取。
@@ -624,7 +634,7 @@ proxy_pass = "localhost:9000"
 
 #### WebSocket 反向代理
 
-在 HTTP/1.1 的 GET 代理路由上设置 `websocket = true`。下例把 `/ws` 和原始查询串转发到本机的 9000 端口。普通 HTTP 请求仍按原代理规则处理。
+在 HTTP/1.1、HTTP/2 或 HTTP/3 实例的 GET 代理路由上设置 `websocket = true`。下例把 `/ws` 和原始查询串转发到本机的 9000 端口。普通 HTTP 请求仍按原代理规则处理。
 
 ```toml
 [[modules.http.routes]]
@@ -634,7 +644,9 @@ proxy_pass = "ws://127.0.0.1:9000"
 ```
 
 - 可选 `proxy_pass`、`proxy_backends` 或 `proxy_upstream`。上游 `ws://` 和 `wss://` 分别沿用 HTTP 和 HTTPS 的端口及 TLS 策略。使用这两种地址的路由都要开启 WebSocket。普通路由与升级路由共用命名上游时，用 `http://`、`https://` 或主机加端口。客户端与上游的 TLS 可独立配置。
-- 握手沿用[服务端](#websocket-服务端)的同源检查。Maia 保留客户端的 `Origin`、密钥和子协议列表，去除扩展提议，按代理规则重建 `Host` 和转发头。如果上游也检查来源，应允许对外服务的源。Maia 校验上游 101 和选定的子协议，通过后才向客户端发送 101。无效的升级响应返回 502，上游的普通 HTTP 拒绝响应按原代理规则转发。
+- 握手沿用[服务端](#websocket-服务端)的同源检查。Maia 保留客户端的 `Origin` 和子协议列表，去除扩展提议，按代理规则重建 `Host` 和转发头。如果上游也检查来源，应允许对外服务的源。
+- 所有上游连接都使用 HTTP/1.1 Upgrade。HTTP/1.1 客户端的密钥直接转发，HTTP/2 和 HTTP/3 的每条扩展 CONNECT 流各自生成一个新的 `Sec-WebSocket-Key`。Maia 校验上游 101、`Sec-WebSocket-Accept` 和选定的子协议，通过后才向 HTTP/1.1 客户端发送 101，向 HTTP/2 或 HTTP/3 客户端发送 200。
+- 无效的升级响应返回 502。对扩展 CONNECT，上游未升级却返回普通 2xx 时也返回 502，避免客户端将其视为握手成功。上游的 3xx、4xx 和 5xx 响应沿用普通代理处理。
 - 每次握手使用独立的上游连接，不使用空闲池。升级后一直占用 worker、组和节点的在途名额，直到连接关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
 - 使用自定义处理器时，可通过 `ReverseProxyHandler::from_authority("wss://api.example.com")?.with_websocket()` 开启升级。
 
@@ -787,7 +799,7 @@ Unix 上可读取文件描述符软上限时，代理套接字预算为软上限
 
 共享连接适用于逐请求认证。带 `Authorization: NTLM` 或 `Authorization: Negotiate` 的请求会绕过共享池。代理不保证多轮认证期间的连接亲和性。
 
-客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 转发该响应后关闭 HTTP/1 连接，或结束相应的 HTTP/2 或 HTTP/3 流。协议升级仅支持显式启用的 HTTP/1.1 WebSocket，不支持 CONNECT 隧道。
+客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 转发该响应后关闭 HTTP/1 连接，或结束相应的 HTTP/2 或 HTTP/3 流。[WebSocket 代理](#websocket-反向代理)需要显式开启，支持 HTTP/1.1 Upgrade 和 HTTP/2、HTTP/3 扩展 CONNECT，不支持通用 CONNECT 隧道。
 
 ### 可信入口代理与共享 NAT 出口
 
@@ -1061,6 +1073,11 @@ cargo test --features runtime-tests --all-targets
 
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
+
+# 可选，用 Go 客户端验证 HTTP/3 WebSocket 回显、WSS 反代及同连接上的普通请求
+mkdir -p target/ws-run
+go build -C tools/http-load -mod=readonly -o ../../target/ws-run/ws-connect ../../tests/common/websocket_connect.go
+cargo test --locked --features runtime-tests --test https_runtime websocket_connect -- --ignored --nocapture
 
 # 可选，单 worker 回环对照默认设置与关闭 TCP_NODELAY 时每批 1、2、16 个请求的延迟中位数
 cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture

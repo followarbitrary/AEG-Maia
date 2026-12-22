@@ -419,7 +419,14 @@ impl Router {
         let Some(methods) = self.methods_for_path(&path) else {
             return Ok(Selection::Fallback(&self.not_found));
         };
-        let handler = methods.handlers.get(&request.method).or_else(|| {
+        // Extended CONNECT addresses the same WebSocket endpoint as an
+        // HTTP/1.1 GET Upgrade. Keep CONNECT visible to callbacks and logs.
+        let method = if request.version.is_multiplexed() && request.method == "CONNECT" {
+            "GET"
+        } else {
+            request.method.as_str()
+        };
+        let handler = methods.handlers.get(method).or_else(|| {
             if request.method == "HEAD" {
                 methods.handlers.get("GET")
             } else {

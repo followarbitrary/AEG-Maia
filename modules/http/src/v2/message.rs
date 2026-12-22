@@ -39,7 +39,16 @@ mod tests {
         length: Option<u64>,
         id: &str,
     ) -> Result<Vec<Header>, u16> {
-        fields::response(status, headers.to_vec(), length, false, id).map(|(fields, _)| {
+        fields::response(
+            status,
+            headers.to_vec(),
+            fields::ResponseMode::Http {
+                length,
+                head_only: false,
+            },
+            id,
+        )
+        .map(|(fields, _)| {
             fields
                 .iter()
                 .map(|(name, value)| Header {

@@ -29,6 +29,8 @@ const SETTINGS: u64 = 4;
 const PUSH_PROMISE: u64 = 5;
 const GOAWAY: u64 = 7;
 const MAX_PUSH_ID: u64 = 13;
+// RFC 9220 §3 setting identifier.
+const ENABLE_CONNECT_PROTOCOL: u64 = 8;
 
 const MAX_SETTINGS_BYTES: u64 = 4096;
 const DATA_BATCH: usize = 8192;
@@ -42,11 +44,15 @@ fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Initial control stream bytes, including the unidirectional stream type.
-pub(super) fn settings(max_header_bytes: usize, blocked_streams: u8) -> Vec<u8> {
+pub(super) fn settings(max_header_bytes: usize, blocked_streams: u8, websocket: bool) -> Vec<u8> {
     let mut payload = vec![1];
     put(qpack::MAX_CAPACITY as u64, &mut payload);
     payload.extend([7, blocked_streams, 6]);
     put(max_header_bytes as u64, &mut payload);
+    if websocket {
+        put(ENABLE_CONNECT_PROTOCOL, &mut payload);
+        put(1, &mut payload);
+    }
     let mut out = vec![0];
     out.extend(frame(SETTINGS, &payload));
     out
@@ -186,6 +192,7 @@ enum Phase {
     #[default]
     Head,
     Body,
+    WebSocket,
     Trailers,
 }
 
@@ -219,6 +226,17 @@ impl RequestStream {
 
     pub(super) fn buffered_bytes(&self) -> usize {
         self.frames.block.capacity()
+    }
+
+    /// The caller leaves this suffix in QUIC. Keep the current DATA frame
+    /// open, even when the offered slice included its last byte. A retry
+    /// resumes the payload without metering the frame a second time.
+    pub(super) fn defer_data(&mut self, bytes: usize) {
+        debug_assert!(self.phase == Phase::WebSocket);
+        if bytes != 0 {
+            self.frames.kind = Some(DATA);
+            self.frames.remaining += bytes as u64;
+        }
     }
 
     /// Supply the previously returned head to check a possible trailer
@@ -272,6 +290,15 @@ impl RequestStream {
                 limits.frame(now, config, kind, left).map_err(Connection)?;
             }
             match kind {
+                // A tunnel has no cumulative HTTP entity limit. The WebSocket
+                // decoder applies max_body_bytes to each reassembled message.
+                DATA if self.phase == Phase::WebSocket => {
+                    let part = self.frames.take(input, DATA_BATCH);
+                    if !part.is_empty() {
+                        return Ok(Some(Event::Data(part)));
+                    }
+                }
+                HEADERS if self.phase == Phase::WebSocket => return Err(Http(400)),
                 DATA if self.phase == Phase::Body => {
                     let total = self.received.checked_add(left).ok_or(Http(413))?;
                     if total > config.max_body_bytes as u64 {
@@ -360,7 +387,11 @@ impl RequestStream {
         }
         if self.phase == Phase::Head {
             let (head, length) = headers::request(fields, config).map_err(Http)?;
-            self.phase = Phase::Body;
+            self.phase = if head.method == "CONNECT" {
+                Phase::WebSocket
+            } else {
+                Phase::Body
+            };
             self.length = length;
             Ok(Event::Head(head, length))
         } else {
@@ -433,6 +464,7 @@ pub(crate) struct Control {
     settings: bool,
     max_push_id: Option<u64>,
     pub(super) goaway: Option<u64>,
+    pub(super) shutdown: bool,
     pub(super) max_field_section_size: u64,
 }
 
@@ -449,6 +481,7 @@ impl Default for Control {
             settings: false,
             max_push_id: None,
             goaway: None,
+            shutdown: false,
             max_field_section_size: u64::MAX,
         }
     }
@@ -565,6 +598,7 @@ impl Control {
                     1 => capacity = value,
                     6 => self.max_field_section_size = value,
                     7 => blocked = value,
+                    ENABLE_CONNECT_PROTOCOL if value > 1 => return Err(SETTINGS_ERROR),
                     _ => {}
                 }
             }
@@ -886,11 +920,11 @@ mod tests {
     #[test]
     fn settings_and_control_are_incremental_and_apply_monotone_limits() {
         assert_eq!(
-            settings(128, 16),
+            settings(128, 16, false),
             [0, 4, 8, 1, 0x50, 0, 7, 16, 6, 0x40, 0x80]
         );
         let bytes = [
-            settings(65536, 0),
+            settings(65536, 0, false),
             frame(0x21, &[0; 8192]),
             frame(MAX_PUSH_ID, &[0]),
             frame(MAX_PUSH_ID, &[3]),
@@ -918,6 +952,8 @@ mod tests {
         assert_eq!(parse(&[0, 4, 1, 6]), Err(FRAME_ERROR));
         assert_eq!(parse(&[0, 4, 4, 6, 1, 6, 2]), Err(SETTINGS_ERROR));
         assert_eq!(parse(&[0, 4, 2, 0x21, 0]), Ok(()));
+        assert_eq!(parse(&[0, 4, 2, 8, 1]), Ok(()));
+        assert_eq!(parse(&[0, 4, 2, 8, 2]), Err(SETTINGS_ERROR));
         assert_eq!(parse(&[0, 4, 0x50, 1]), Err(EXCESSIVE_LOAD));
         for id in [0, 2, 3, 4, 5] {
             assert_eq!(parse(&[0, 4, 2, id, 1]), Err(SETTINGS_ERROR));

@@ -2,7 +2,8 @@
 //!
 //! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
-mod tunnel;
+use crate::websocket::tunnel;
+use crate::wire::ClientIo;
 mod upgrade;
 
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
@@ -272,66 +273,6 @@ impl Pending {
         )
     }
 }
-
-trait ClientIo: Read + Write {
-    #[cfg(target_os = "linux")]
-    const SMALL_SENDFILE: bool = false;
-
-    #[cfg(target_os = "linux")]
-    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write(buf)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
-        self.file_sender()?.send_at(file, offset, len)
-    }
-
-    fn can_park_read(&self) -> bool {
-        !cfg!(target_os = "linux")
-    }
-
-    fn ciphertext_sent(&self) -> Option<u64> {
-        None
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-impl ClientIo for CoreConnection {
-    #[cfg(target_os = "linux")]
-    const SMALL_SENDFILE: bool = true;
-
-    #[cfg(target_os = "linux")]
-    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
-        CoreConnection::write_before_file(self, buf)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
-        CoreConnection::send_file_at(self, file, offset, len)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn can_park_read(&self) -> bool {
-        CoreConnection::can_park_read(self)
-    }
-
-    fn ciphertext_sent(&self) -> Option<u64> {
-        self.is_tls().then(|| self.tls_write_progress())
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
-        CoreConnection::file_sender(self)
-    }
-}
-
-#[cfg(test)]
-impl ClientIo for std::net::TcpStream {}
 
 // Keep ownership until the last short write, without assembling a second
 // contiguous wire image. Cached bodies retain the entry and its route
@@ -1475,21 +1416,31 @@ impl State {
         {
             let result = match (&self.exchanges, &self.waker) {
                 _ if self.draining => Err(503),
-                (Some(worker), Some(waker)) => relay.poll_websocket(worker, waker, ctx, &mut hint),
+                (Some(worker), Some(waker)) => {
+                    relay.poll_websocket(worker, waker, ctx, Some(&mut hint))
+                }
                 _ => Err(500),
             };
             match result {
-                Ok(RelayPoll::Switched { peer, wire, tail }) => {
+                Ok(RelayPoll::Switched {
+                    peer,
+                    headers,
+                    tail,
+                }) => {
                     let pending = self.pending.take().expect("pending WebSocket upgrade");
                     self.paused = None;
                     self.last_activity = now;
-                    self.tunnel = Some(tunnel::Tunnel::new(
-                        peer,
-                        std::mem::take(&mut self.input),
-                        tail,
-                        now,
-                    ));
-                    self.finish_upgrade(pending.ctx, Ok(wire), config, logs, buffer_limit);
+                    let reply = crate::websocket::handshake::proxy_response(&pending.ctx, &headers)
+                        .map_err(crate::Response::empty);
+                    if reply.is_ok() {
+                        self.tunnel = Some(tunnel::Tunnel::new(
+                            peer,
+                            std::mem::take(&mut self.input),
+                            tail,
+                            now,
+                        ));
+                    }
+                    self.finish_upgrade(pending.ctx, reply, config, logs, buffer_limit);
                     return Step::Replied;
                 }
                 Ok(RelayPoll::Http(poll)) => Ok(poll),

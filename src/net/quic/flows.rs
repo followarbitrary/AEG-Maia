@@ -410,6 +410,16 @@ impl<A: Application> Flows<A> {
         self.open.insert(id, control);
     }
 
+    pub(super) fn shutdown(&mut self) {
+        A::shutdown(&mut self.session);
+        // The transport may already have stopped admitting streams. Wake
+        // parked bidirectional applications even in that case.
+        self.ready
+            .pending
+            .extend(self.open.keys().copied().filter(|id| id % 4 == 0));
+        self.drain();
+    }
+
     pub fn drain(&mut self) {
         if !self.draining {
             self.draining = true;

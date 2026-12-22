@@ -228,10 +228,45 @@ impl Streams {
             .min()
     }
 
+    pub(super) fn has_websockets(&self) -> bool {
+        self.entries.values().any(|slot| slot.stream.is_websocket())
+    }
+
+    pub(super) fn drain_websockets(&mut self) {
+        let mut ids = Vec::new();
+        for slot in self.entries.values_mut() {
+            if slot.stream.is_websocket() {
+                slot.stream.draining = true;
+                ids.push(slot.stream.id);
+            }
+        }
+        for id in ids {
+            self.notify(id);
+        }
+    }
+
+    /// A tunnel waiting for send credit can still consume incoming DATA,
+    /// flush its upstream socket or process a worker shutdown notification.
+    pub(super) fn notify(&mut self, id: u32) {
+        self.enqueue(id, true);
+    }
+
     pub(super) fn schedule(&mut self, id: u32) {
+        self.enqueue(id, false);
+    }
+
+    fn enqueue(&mut self, id: u32, notified: bool) {
         let Some(slot) = self.entries.get_mut(&id) else {
             return;
         };
+        if notified && slot.stream.resume_websocket() {
+            if let Some((ticket, true)) = slot.ticket {
+                self.senders.remove(&(ticket, id));
+                self.ready.insert((ticket, id));
+                slot.ticket = Some((ticket, false));
+                return;
+            }
+        }
         if slot.ticket.is_some() {
             return;
         }
@@ -278,7 +313,7 @@ impl Streams {
                     break;
                 };
                 *inbox.live.get_mut(&id).unwrap() = None;
-                self.schedule(id);
+                self.notify(id);
             }
         }
         for _ in 0..budget {
@@ -290,7 +325,7 @@ impl Streams {
             }
             self.timers.pop_first();
             self.entries.get_mut(&id).unwrap().wake = None;
-            self.schedule(id);
+            self.notify(id);
         }
         self.next_ticket
     }

@@ -1,4 +1,4 @@
-//! RFC 6455 server sessions over HTTP/1.1, with optional TLS.
+//! RFC 6455 sessions via HTTP/1.1 Upgrade and HTTP/2 or HTTP/3 extended CONNECT.
 //!
 //! Implement [`Handler::websocket`] to accept a handshake. The worker owns
 //! framing, masking, control frames, deadlines and all socket I/O.
@@ -27,9 +27,12 @@
 //! }
 //! ```
 
+pub(crate) mod extended;
 pub(crate) mod frame;
 pub(crate) mod handshake;
 pub(crate) mod inspect;
+pub(crate) mod local;
+pub(crate) mod tunnel;
 
 use crate::{Handler, HttpContext, Response};
 use std::task::Waker;
@@ -55,7 +58,8 @@ pub enum Action {
     },
 }
 
-/// Per-connection callbacks run on the worker and must return promptly.
+/// Each WebSocket session has its own callbacks, including on multiplexed
+/// streams. Callbacks run on the worker and must return promptly.
 /// Drop releases the session on all exits, including transport errors.
 pub trait Session: Send {
     fn on_message(&mut self, message: Message) -> Action;
@@ -86,7 +90,12 @@ pub struct Upgrade {
 
 pub(crate) enum Target {
     Local(Box<dyn Session>),
-    Proxy(Box<crate::reverse_proxy::Relay>),
+    Proxy {
+        relay: Box<crate::reverse_proxy::Relay>,
+        // Extended CONNECT has no key. Keep the independent HTTP/1.1
+        // challenge until the proxy validates the origin response.
+        upstream: Option<Box<HttpContext>>,
+    },
 }
 
 impl Upgrade {

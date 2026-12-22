@@ -43,6 +43,10 @@ impl<'a> Input<'a> {
     pub fn finished(&self) -> bool {
         self.fin && self.bytes.is_empty()
     }
+    /// True if the end of the current contiguous slice is the stream FIN.
+    pub fn ends_stream(&self) -> bool {
+        self.fin
+    }
     /// FIN may already be known beyond an unresolved gap.
     pub fn has_final_size(&self) -> bool {
         self.known_size
@@ -157,6 +161,9 @@ pub trait Application: Sized {
     }
     /// An incoming stream was rejected or reset before normal completion.
     fn abandon_bidi(_session: &mut Self::Session, _id: u64) {}
+    /// The worker is shutting down. Unlike reaching a request count limit,
+    /// this also asks long-lived streams to complete their closing handshake.
+    fn shutdown(_session: &mut Self::Session) {}
     /// Final notification on the initial stream when draining begins.
     fn drain(_session: &mut Self::Session, _next_bidi: u64) -> Vec<u8> {
         Vec::new()

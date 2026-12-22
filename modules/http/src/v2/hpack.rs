@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 
 const TABLE_LIMIT: usize = 4096;
 const OVERHEAD: usize = 32;
-const MAX_PSEUDO: usize = 4;
+// Extended CONNECT adds :protocol to the four usual request pseudo-fields.
+const MAX_PSEUDO: usize = 5;
 pub(super) const TABLES_RESERVE: usize = 2 * TABLE_LIMIT;
 
 // RFC 7541, Appendix A. Wire indices start at one.
@@ -250,6 +251,7 @@ impl Decoder {
         self.resize(&mut block)?;
         let mut fields = Vec::new();
         let mut pseudo = 0;
+        let mut pseudo_limit = MAX_PSEUDO - 1;
         let mut left = Some(limit);
         while let Some(&tag) = block.first() {
             let insert = tag & 0xc0 == 0x40;
@@ -293,6 +295,9 @@ impl Decoder {
             if left.is_some() {
                 if name.starts_with(b":") {
                     pseudo += 1;
+                    if name.as_ref() == b":protocol" {
+                        pseudo_limit = MAX_PSEUDO;
+                    }
                 } else if fields.len() - pseudo == MAX_HEADERS {
                     left = None;
                 }
@@ -300,7 +305,7 @@ impl Decoder {
             // Keep the first offending pseudo-field for the message
             // layer's stream PROTOCOL_ERROR, then validate HPACK only.
             let emit = left.is_some();
-            if pseudo > MAX_PSEUDO {
+            if pseudo > pseudo_limit {
                 left = None;
             }
             if !insert || cost > self.table.capacity {
@@ -324,7 +329,7 @@ impl Decoder {
             };
             self.table.insert(Entry { name, value });
         }
-        Ok((left.is_some() || pseudo > MAX_PSEUDO).then_some(fields))
+        Ok((left.is_some() || pseudo > pseudo_limit).then_some(fields))
     }
 }
 

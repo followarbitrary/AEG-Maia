@@ -427,6 +427,7 @@ impl Module for HttpModule {
                     || route.proxy_backends.is_some()
                     || route.proxy_upstream.is_some()
             });
+        config.websocket_routes_compiled = websocket::extended::enabled(&config);
         let admission = Admission::shared(
             memory,
             &config,

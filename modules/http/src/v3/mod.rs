@@ -157,11 +157,18 @@ impl quic::Application for Http3 {
         Some(frame::settings(
             self.config.max_header_bytes,
             self.config.http3_qpack_blocked_streams,
+            crate::websocket::extended::enabled(&self.config),
         ))
     }
 
     fn drain(_: &mut Self::Session, next_bidi: u64) -> Vec<u8> {
         frame::goaway(next_bidi)
+    }
+
+    fn shutdown(control: &mut Self::Session) {
+        // A GOAWAY at the configured request limit still allows the final
+        // accepted stream to open. Only worker shutdown asks it to close.
+        control.shutdown = true;
     }
 
     fn draining(control: &Self::Session) -> bool {
@@ -226,7 +233,7 @@ impl quic::Application for Http3 {
     }
 
     fn wants_write(stream: &Self::Bidi) -> bool {
-        stream.sending()
+        stream.wants_write()
     }
 
     fn poll(

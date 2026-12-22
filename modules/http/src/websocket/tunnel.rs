@@ -1,7 +1,9 @@
 //! Each half of the tunnel can make progress while the other is blocked.
 //! Inspect the wire incrementally, retaining only a short write or handshake
 //! read-ahead. A successful TLS write still needs a reactor-driven flush.
-use super::{ClientIo, READ_CHUNK, WriteProgress};
+use crate::scheduler::WriteProgress;
+use crate::wire::ClientIo;
+const READ_CHUNK: usize = 8192;
 use crate::HttpConfig;
 use crate::reverse_proxy::Peer;
 use crate::websocket::inspect::Inspector;
@@ -9,14 +11,14 @@ use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{self, Read, Write};
 use std::time::{Duration, Instant};
 
-pub(super) struct Budget {
+pub(crate) struct Budget {
     bytes: usize,
     attempts: usize,
     limit: usize,
 }
 
 impl Budget {
-    pub(super) fn new(bytes: usize, attempts: usize, limit: usize) -> Self {
+    pub(crate) fn new(bytes: usize, attempts: usize, limit: usize) -> Self {
         Self {
             bytes,
             attempts,
@@ -24,7 +26,7 @@ impl Budget {
         }
     }
 
-    pub(super) fn exhausted(&self) -> bool {
+    pub(crate) fn exhausted(&self) -> bool {
         self.bytes == 0 || self.attempts == 0
     }
 }
@@ -163,7 +165,7 @@ impl Pipe {
     }
 }
 
-pub(super) struct Tunnel {
+pub(crate) struct Tunnel {
     peer: Box<Peer>,
     up: Pipe,
     down: Pipe,
@@ -175,7 +177,7 @@ pub(super) struct Tunnel {
 }
 
 impl Tunnel {
-    pub(super) fn new(
+    pub(crate) fn new(
         peer: Box<Peer>,
         client_tail: Vec<u8>,
         server_tail: Vec<u8>,
@@ -193,14 +195,14 @@ impl Tunnel {
         })
     }
 
-    pub(super) fn buffered_bytes(&self) -> usize {
+    pub(crate) fn buffered_bytes(&self) -> usize {
         self.up
             .data
             .capacity()
             .saturating_add(self.down.data.capacity())
     }
 
-    pub(super) fn interest(&self) -> (bool, bool) {
+    pub(crate) fn interest(&self) -> (bool, bool) {
         (self.read_client, self.down.pending())
     }
 
@@ -218,7 +220,7 @@ impl Tunnel {
         .fold(idle, Instant::min)
     }
 
-    pub(super) fn deadline(&self, cfg: &HttpConfig) -> Instant {
+    pub(crate) fn deadline(&self, cfg: &HttpConfig) -> Instant {
         [
             self.up.write_deadline(cfg),
             self.down.write_deadline(cfg),
@@ -252,7 +254,7 @@ impl Tunnel {
         matches!(conn.flush(), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
     }
 
-    pub(super) fn drive(
+    pub(crate) fn drive(
         &mut self,
         client: &mut impl ClientIo,
         cfg: &HttpConfig,

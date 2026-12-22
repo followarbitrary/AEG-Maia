@@ -362,7 +362,7 @@ impl<A: Application> Connection<A> {
         if handoff || self.handshake.info.is_none() {
             self.closing = Some(Close::Application(A::NO_ERROR));
         } else {
-            self.flows.drain();
+            self.flows.shutdown();
             self.drain_end = Some(now + Duration::from_millis(config.drain_timeout_ms));
         }
     }

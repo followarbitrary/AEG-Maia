@@ -71,6 +71,7 @@ struct TestApp {
 
 #[derive(Default)]
 struct UniOutput {
+    shutting_down: bool,
     instructions: Vec<u8>,
     feedback: Vec<u8>,
 }
@@ -99,6 +100,10 @@ impl Application for TestApp {
 
     fn start(&self, _: &mut Self::Session) -> Option<Vec<u8>> {
         Some(vec![b'C'])
+    }
+
+    fn shutdown(session: &mut Self::Session) {
+        session.shutting_down = true;
     }
 
     fn batch_uni(id: u64) -> bool {
@@ -636,6 +641,26 @@ fn reset_publishes_pending_credit_once_even_when_the_old_timer_fires() {
     s.tick(1);
     assert_eq!(s.flows.max_bidi, 102);
     assert!(s.space.queue.iter().all(|frame| frame.data[0] != 0x12));
+}
+
+#[test]
+fn worker_shutdown_wakes_parked_streams_even_after_admission_stops() {
+    let mut s = Session::new(1 << 20);
+    s.begin(0, SINK);
+    s.begin(4, SINK);
+    s.tick(0);
+    s.delivered();
+    s.flows.drain();
+    s.tick(1);
+    assert!(!s.flows.session.shutting_down);
+    assert_eq!(s.transfer(0).polls, 1);
+    assert_eq!(s.transfer(4).polls, 1);
+
+    s.flows.shutdown();
+    s.tick(2);
+    assert!(s.flows.session.shutting_down);
+    assert_eq!(s.transfer(0).polls, 2);
+    assert_eq!(s.transfer(4).polls, 2);
 }
 
 #[test]

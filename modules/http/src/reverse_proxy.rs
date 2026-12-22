@@ -429,11 +429,17 @@ impl Handler for ReverseProxyHandler {
         if !self.websocket {
             return Err(Response::empty(501));
         }
+        let upstream = ctx
+            .version
+            .is_multiplexed()
+            .then(|| crate::websocket::handshake::upstream_request(ctx))
+            .transpose()
+            .map_err(Response::empty)?;
         let relay = self
-            .prepare_relay(ctx, false, true)
+            .prepare_relay(upstream.as_deref().unwrap_or(ctx), false, true)
             .map_err(Response::empty)?;
         Ok(crate::websocket::Upgrade {
-            target: crate::websocket::Target::Proxy(relay),
+            target: crate::websocket::Target::Proxy { relay, upstream },
             protocol: None,
         })
     }
@@ -515,7 +521,7 @@ pub(crate) enum RelayPoll {
     Http(ExchangePoll),
     Switched {
         peer: Box<Peer>,
-        wire: Vec<u8>,
+        headers: Vec<crate::Header>,
         tail: Vec<u8>,
     },
 }
@@ -799,13 +805,13 @@ impl Relay {
         worker: &ExchangeContext,
         waker: &Waker,
         ctx: &HttpContext,
-        hint: &mut Option<crate::Http1BodyHint>,
+        hint: Option<&mut Option<crate::Http1BodyHint>>,
     ) -> Result<RelayPoll, u16> {
         if self.worker_slot.is_none() {
             self.worker_slot = Some(worker.proxy_limit.acquire()?);
         }
-        let output = Http1Output { hint, body: None };
-        match self.poll_relay(worker, waker, true, Some(output), Some(ctx)) {
+        let output = hint.map(|hint| Http1Output { hint, body: None });
+        match self.poll_relay(worker, waker, true, output, Some(ctx)) {
             Err(status @ 502..=504) => self.on_failure(status).map(RelayPoll::Http),
             result => result,
         }
@@ -887,10 +893,11 @@ impl Relay {
         };
         if let Some(head) = head {
             if head.status == 101 {
-                let ctx = upgrade.filter(|_| sent_all).ok_or(502u16)?;
-                let wire = crate::websocket::handshake::proxy_response(ctx, &head.headers)?;
-                // The driver arms both directions once the downstream 101
-                // has drained. Retain coalesced frames until that boundary.
+                if upgrade.is_none() || !sent_all {
+                    return Err(502);
+                }
+                // The transport emits 101 (Upgrade) or 200 (extended CONNECT)
+                // before forwarding any coalesced frames.
                 socket.set_interest(false, false);
                 let mut selected = self.selected.take().expect("selected websocket backend");
                 selected.record(true, Instant::now());
@@ -902,7 +909,7 @@ impl Relay {
                 });
                 return Ok(RelayPoll::Switched {
                     peer,
-                    wire,
+                    headers: head.headers,
                     tail: self.decoder.take_websocket_tail(),
                 });
             }

@@ -445,10 +445,10 @@ pub trait Handler: Send + Sync {
         crate::handlers::CacheKind::Ordinary
     }
 
-    /// Accept a validated HTTP/1.1 WebSocket handshake or reject it with a
-    /// 4xx or 5xx response. This replaces normal response dispatch for upgrades.
-    /// The request includes transport metadata. Check application permissions
-    /// here before constructing per-connection state.
+    /// Accept an HTTP/1.1 WebSocket Upgrade or an HTTP/2 or HTTP/3 extended
+    /// CONNECT, or reject it with a 4xx or 5xx response. The GET route handles
+    /// both, with the original GET or CONNECT method visible in the context.
+    /// Check application permissions here before constructing session state.
     fn websocket(&self, _ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
         Err(Response::empty(501))
     }

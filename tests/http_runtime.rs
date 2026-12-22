@@ -26,6 +26,8 @@ mod shared_upstreams;
 mod upstreams;
 #[path = "common/websocket.rs"]
 mod websocket;
+#[path = "http_runtime/websocket_connect.rs"]
+mod websocket_connect;
 #[path = "http_runtime/websocket_proxy.rs"]
 mod websocket_proxy;
 

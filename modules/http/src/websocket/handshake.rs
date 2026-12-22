@@ -1,8 +1,9 @@
-//! RFC 6455 opening handshake, after HTTP/1 head and authority validation.
+//! WebSocket opening handshakes after HTTP head and authority validation.
 
 use crate::response::add_header_size;
 use crate::types::{
-    MAX_HEADERS, current_http_date, forbidden_response_header, is_token, valid_header_value,
+    MAX_HEADERS, current_http_date, forbidden_response_header, is_token, parse_authority_ref,
+    valid_header_value,
 };
 use crate::{Header, HttpContext, Version};
 use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY};
@@ -75,6 +76,55 @@ fn valid_extension(offer: &str) -> bool {
         })
 }
 
+pub(crate) fn check_origin(ctx: &HttpContext) -> Result<(), u16> {
+    // Non-browser clients can omit Origin. Never derive the scheme from
+    // untrusted forwarding headers or equate an opaque origin with a host.
+    let Some(origin) = ctx.header("origin") else {
+        return Ok(());
+    };
+    let (scheme, authority) = origin.split_once("://").ok_or(403u16)?;
+    let (expected, port) = if ctx.tls.is_some() {
+        ("https", 443)
+    } else {
+        ("http", 80)
+    };
+    let origin = parse_authority_ref(authority).map_err(|_| 403u16)?;
+    let host = parse_authority_ref(ctx.host().ok_or(400u16)?).map_err(|_| 400u16)?;
+    if !scheme.eq_ignore_ascii_case(expected)
+        || origin.host != host.host
+        || origin.port.unwrap_or(port) != host.port.unwrap_or(port)
+    {
+        return Err(403);
+    }
+    Ok(())
+}
+
+/// Extended CONNECT replaces the HTTP/1.1 nonce and upgrade fields.
+/// Request body metadata cannot delimit the bidirectional DATA stream.
+pub(super) fn validate_extended(ctx: &HttpContext) -> Result<(), u16> {
+    if !ctx.version.is_multiplexed()
+        || ctx.method != "CONNECT"
+        || !ctx.body.is_empty()
+        || single(ctx, "host")?.is_none_or(str::is_empty)
+        || [
+            "connection",
+            "upgrade",
+            "sec-websocket-key",
+            "sec-websocket-accept",
+            "content-length",
+            "transfer-encoding",
+            "trailer",
+            "expect",
+        ]
+        .iter()
+        .any(|name| ctx.header(name).is_some())
+    {
+        return Err(400);
+    }
+    validate_offers(ctx)?;
+    check_origin(ctx)
+}
+
 /// Validate before invoking an application. Origin policy belongs to the route.
 pub(crate) fn validate(ctx: &HttpContext) -> Result<&str, u16> {
     if ctx.version != Version::Http11
@@ -87,8 +137,6 @@ pub(crate) fn validate(ctx: &HttpContext) -> Result<&str, u16> {
         || ["transfer-encoding", "trailer", "expect"]
             .iter()
             .any(|name| ctx.header(name).is_some())
-        || single(ctx, "origin")?
-            .is_some_and(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_graphic() && b != b','))
     {
         return Err(400);
     }
@@ -101,6 +149,16 @@ pub(crate) fn validate(ctx: &HttpContext) -> Result<&str, u16> {
     }
     let key = single(ctx, "sec-websocket-key")?.ok_or(400u16)?;
     if !upgrade || !valid_key(key) {
+        return Err(400);
+    }
+    validate_offers(ctx)?;
+    Ok(key)
+}
+
+fn validate_offers(ctx: &HttpContext) -> Result<(), u16> {
+    if single(ctx, "origin")?
+        .is_some_and(|v| v.is_empty() || !v.bytes().all(|b| b.is_ascii_graphic() && b != b','))
+    {
         return Err(400);
     }
     let mut offered = BTreeSet::new();
@@ -122,27 +180,47 @@ pub(crate) fn validate(ctx: &HttpContext) -> Result<&str, u16> {
         }
         return Err(426);
     }
-    Ok(key)
+    Ok(())
 }
 
 /// RFC 6455 §4.2.2 requires SHA-1 for this fixed challenge response.
 fn accept(key: &str) -> [u8; 28] {
-    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut sha = Context::new(&SHA1_FOR_LEGACY_USE_ONLY);
     sha.update(key.as_bytes());
     sha.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-    // The 20-byte digest has one padding byte in the final base64 block.
-    let mut input = [0; 21];
-    input[..20].copy_from_slice(sha.finish().as_ref());
-    let mut encoded = [0; 28];
-    for (triple, block) in input.chunks_exact(3).zip(encoded.chunks_exact_mut(4)) {
-        let bits = u32::from_be_bytes([0, triple[0], triple[1], triple[2]]);
-        for (byte, shift) in block.iter_mut().zip([18, 12, 6, 0]) {
-            *byte = BASE64[((bits >> shift) & 63) as usize];
+    base64(sha.finish().as_ref())
+}
+
+// Both fixed-size wire fields use standard padded Base64.
+fn base64<const LEN: usize>(input: &[u8]) -> [u8; LEN] {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    debug_assert_eq!(LEN, input.len().div_ceil(3) * 4);
+    let mut encoded = [b'='; LEN];
+    for (chunk, block) in input.chunks(3).zip(encoded.chunks_exact_mut(4)) {
+        let mut triple = [0; 4];
+        triple[1..=chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes(triple);
+        for (byte, shift) in block[..chunk.len() + 1].iter_mut().zip([18, 12, 6, 0]) {
+            *byte = ALPHABET[((bits >> shift) & 63) as usize];
         }
     }
-    encoded[27] = b'=';
     encoded
+}
+
+/// Generate an independent challenge per stream. The proxy encoder creates
+/// the Connection and Upgrade headers and removes unnegotiated extensions.
+pub(crate) fn upstream_request(ctx: &HttpContext) -> Result<Box<HttpContext>, u16> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut nonce = [0; 16];
+    SystemRandom::new().fill(&mut nonce).map_err(|_| 503u16)?;
+    let mut request = ctx.request.clone();
+    request.method = "GET".into();
+    request.version = Version::Http11;
+    request.headers.push(Header {
+        name: "Sec-WebSocket-Key".into(),
+        value: String::from_utf8(base64::<24>(&nonce).into()).expect("ASCII Base64"),
+    });
+    Ok(Box::new(HttpContext::new(request, ctx.request_id.clone())))
 }
 
 pub(crate) fn websocket_field(name: &str) -> bool {

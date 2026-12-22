@@ -2,61 +2,20 @@
 //! There is at most one pending frame. Never resume the HTTP parser.
 
 use super::{ClientIo, Payload, Pending, READ_CHUNK, State, Work};
-use crate::rate::Bucket;
-use crate::types::{current_http_date, parse_authority_ref};
-use crate::websocket::frame::{self, Decoder, Event};
-use crate::websocket::{Action, Message, Session, Target, handshake};
+use crate::types::current_http_date;
+use crate::websocket::frame::{self, Event};
+pub(super) use crate::websocket::local::Socket;
+use crate::websocket::local::Turn;
+use crate::websocket::{Action, Target, handshake};
 use crate::{AccessLog, Handler, HttpConfig, HttpContext, Response};
 use std::io;
 use std::task::Waker;
-use std::time::{Duration, Instant};
-
-pub(super) struct Socket {
-    session: Box<dyn Session>,
-    decoder: Decoder,
-    frames: Bucket,
-    controls: Bucket,
-    // Interleaved control frames cannot reset a fragmented message's deadline.
-    partial: Option<Instant>,
-    close_deadline: Option<Instant>,
-    turn: Turn,
-}
-
-enum Turn {
-    Poll,
-    Read,
-    // A successful push may have more queued work. Give the peer a chance
-    // to send before polling it again, even if the write spanned many ticks.
-    ReadAfterPush,
-}
+use std::time::Instant;
 
 pub(super) enum Next {
     Continue,
     Wait,
     Closed,
-}
-
-fn check_origin(ctx: &HttpContext) -> Result<(), u16> {
-    // Non-browser clients can omit Origin. Never derive the scheme from
-    // untrusted forwarding headers or equate an opaque origin with a host.
-    let Some(origin) = ctx.header("origin") else {
-        return Ok(());
-    };
-    let (scheme, authority) = origin.split_once("://").ok_or(403u16)?;
-    let (expected, port) = if ctx.tls.is_some() {
-        ("https", 443)
-    } else {
-        ("http", 80)
-    };
-    let origin = parse_authority_ref(authority).map_err(|_| 403u16)?;
-    let host = parse_authority_ref(ctx.host().ok_or(400u16)?).map_err(|_| 400u16)?;
-    if !scheme.eq_ignore_ascii_case(expected)
-        || origin.host != host.host
-        || origin.port.unwrap_or(port) != host.port.unwrap_or(port)
-    {
-        return Err(403);
-    }
-    Ok(())
 }
 
 enum Accepted {
@@ -68,111 +27,15 @@ impl Socket {
     fn accept(ctx: &HttpContext, handler: &dyn Handler) -> Result<Accepted, Response> {
         handler.validate_head(ctx).map_err(Response::empty)?;
         let key = handshake::validate(ctx).map_err(Response::empty)?;
-        check_origin(ctx).map_err(Response::empty)?;
+        handshake::check_origin(ctx).map_err(Response::empty)?;
         let upgrade = handler.websocket(ctx)?;
         let session = match upgrade.target {
             Target::Local(session) => session,
-            Target::Proxy(relay) => return Ok(Accepted::Proxy(relay)),
+            Target::Proxy { relay, .. } => return Ok(Accepted::Proxy(relay)),
         };
         let wire =
             handshake::response(ctx, key, upgrade.protocol.as_deref()).map_err(Response::empty)?;
-        Ok(Accepted::Local(
-            Box::new(Self {
-                session,
-                decoder: Decoder::default(),
-                frames: Bucket::default(),
-                controls: Bucket::default(),
-                partial: None,
-                close_deadline: None,
-                turn: Turn::Poll,
-            }),
-            wire,
-        ))
-    }
-
-    pub(super) fn on_yield(&mut self) {
-        // The scheduler merges concurrent wakes. An empty poll is stale
-        // after a yield, but a prior push must still give the peer a turn.
-        if matches!(self.turn, Turn::Read) {
-            self.turn = Turn::Poll;
-        }
-    }
-
-    pub(super) fn buffered_bytes(&self) -> usize {
-        self.decoder
-            .buffered_bytes()
-            .saturating_add(self.session.buffered_bytes())
-    }
-
-    pub(super) fn deadline(&self, config: &HttpConfig, idle: Instant) -> Instant {
-        if let Some(end) = self.close_deadline {
-            return end.min(idle);
-        }
-        let Some(start) = self.partial else {
-            return idle;
-        };
-        idle.min(config.body_deadline(start)).min(
-            config
-                .read_rate_deadline(start, self.decoder.message_bytes() as u64)
-                .unwrap_or(idle),
-        )
-    }
-
-    fn receive(
-        &mut self,
-        input: &mut &[u8],
-        config: &HttpConfig,
-        now: Instant,
-    ) -> Result<Option<Event>, u16> {
-        let event = self.decoder.read(input, config.max_body_bytes)?;
-        if self.decoder.in_progress() {
-            self.partial.get_or_insert(now);
-        } else {
-            self.partial = None;
-        }
-        if let Some(event) = &event {
-            self.frames
-                .charge(now, config.max_frames_per_sec, 1, 1008u16)?;
-            if matches!(event, Event::Ping(_) | Event::Pong(_) | Event::Close(_)) {
-                self.controls
-                    .charge(now, config.max_control_frames_per_sec, 1, 1008u16)?;
-            }
-        }
-        Ok(event)
-    }
-
-    fn send(
-        &mut self,
-        action: Action,
-        config: &HttpConfig,
-        now: Instant,
-        payload: &mut Option<Payload>,
-    ) -> Result<Vec<u8>, u16> {
-        let (op, data) = match action {
-            Action::None => return Ok(Vec::new()),
-            Action::Send(Message::Text(s)) => (frame::TEXT, s.into_bytes()),
-            Action::Send(Message::Binary(bytes)) => (frame::BINARY, bytes),
-            Action::Ping(bytes) if bytes.len() <= 125 => (frame::PING, bytes),
-            Action::Close { code, reason }
-                if frame::valid_close_code(code) && code != 1010 && reason.len() <= 123 =>
-            {
-                let mut payload = code.to_be_bytes().to_vec();
-                payload.extend_from_slice(reason.as_bytes());
-                self.close_deadline =
-                    Some(now + Duration::from_millis(config.idle_timeout_ms.min(5000)));
-                (frame::CLOSE, payload)
-            }
-            _ => return Err(1011),
-        };
-        if op < frame::CLOSE && data.len() > config.max_body_bytes {
-            return Err(1011);
-        }
-        if data.len() > 2048 {
-            let head = frame::header(op, data.len(), 0);
-            *payload = Some(Payload::Prefetched(data));
-            return Ok(head);
-        }
-        Ok(frame::encode(op, &data))
+        Ok(Accepted::Local(Self::new(session), wire))
     }
 }
 
@@ -357,14 +220,7 @@ impl State {
             match result {
                 Err(code) => return self.fail_websocket(code),
                 Ok(Some(Event::Close(payload))) => {
-                    let (code, reason) = match payload.as_slice() {
-                        [a, b, rest @ ..] => (
-                            Some(u16::from_be_bytes([*a, *b])),
-                            std::str::from_utf8(rest).expect("validated reason"),
-                        ),
-                        _ => (None, ""),
-                    };
-                    socket.session.on_close(code, reason);
+                    socket.on_close(&payload);
                     if closing {
                         return Next::Closed;
                     }
@@ -380,8 +236,12 @@ impl State {
             }
         }
         if !matches!(action, Action::None) {
-            self.output = match socket.send(action, config, now, &mut self.payload) {
-                Ok(wire) => wire,
+            let mut tail = None;
+            self.output = match socket.send(action, config, now, &mut tail) {
+                Ok(wire) => {
+                    self.payload = tail.map(Payload::Prefetched);
+                    wire
+                }
                 Err(code) => return self.fail_websocket(code),
             };
         }

@@ -21,6 +21,8 @@ mod performance;
 mod upstream_tls;
 #[path = "common/websocket.rs"]
 mod websocket;
+#[path = "https_runtime/websocket_connect.rs"]
+mod websocket_connect;
 
 const WAIT: Duration = Duration::from_secs(10);
 static SERIAL: AtomicU64 = AtomicU64::new(0);

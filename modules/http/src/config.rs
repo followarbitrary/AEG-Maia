@@ -53,6 +53,10 @@ pub struct HttpConfig {
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
+    /// Derived before the worker discards compiled route definitions.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub websocket_routes_compiled: bool,
     /// Named groups share scheduling and health across routes and workers of the same master.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     /// Maximum simultaneous proxy exchanges in this worker.
@@ -124,6 +128,7 @@ impl Default for HttpConfig {
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
+            websocket_routes_compiled: false,
             upstreams: BTreeMap::new(),
             proxy_max_in_flight: 1024,
             proxy_pool_max_idle: 128,
@@ -249,7 +254,7 @@ pub struct RouteConfig {
     pub match_type: MatchType,
     pub path: String,
     pub method: String,
-    /// Enable HTTP/1.1 WebSocket upgrades. Proxy routes relay to their
+    /// Enable WebSocket Upgrade or extended CONNECT. Proxy routes relay to their
     /// configured upstream. Standalone routes echo messages locally.
     pub websocket: bool,
     /// Omit to disable caching for this route.
@@ -534,9 +539,6 @@ impl HttpConfig {
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
             if matches!(self.version.as_str(), "v2" | "v3") {
-                if route.websocket {
-                    return Err(format!("HTTP routes[{index}]: websocket requires HTTP v1"));
-                }
                 for (name, value) in &route.headers {
                     if !valid_h2_h3_field(name, value) {
                         return Err(format!(
@@ -749,10 +751,10 @@ mod tests {
     }
 
     #[test]
-    fn websocket_requires_an_http1_get_route() {
+    fn websocket_requires_a_get_route() {
         let route = "[[routes]]\npath = '/ws'\nwebsocket = true\n";
         assert!(parse(route).unwrap().routes[0].websocket);
-        assert!(parse(&format!("version = 'v2'\n{route}")).is_err());
+        assert!(parse(&format!("version = 'v2'\n{route}")).unwrap().routes[0].websocket);
         for option in [
             "method = 'POST'",
             "cache = {}",

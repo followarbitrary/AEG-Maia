@@ -175,6 +175,46 @@ func classify(err error) string {
 	case errors.Is(err, invalidResponse):
 		return "invalid_response"
 	default:
+		return classifyQUIC(err)
+	}
+}
+
+func classifyQUIC(err error) string {
+	var transport *quic.TransportError
+	var h3 *http3.Error
+	var stream *quic.StreamError
+	var app *quic.ApplicationError
+	var code http3.ErrCode
+	var remote bool
+	switch {
+	case errors.As(err, &transport):
+		if transport.Remote && transport.ErrorCode == quic.InternalError {
+			return "quic_internal_error"
+		}
+	case errors.As(err, &h3):
+		code, remote = h3.ErrorCode, h3.Remote
+	case errors.As(err, &stream):
+		code, remote = http3.ErrCode(stream.ErrorCode), stream.Remote
+	case errors.As(err, &app):
+		code, remote = http3.ErrCode(app.ErrorCode), app.Remote
+	default:
+		// Match only the exact frame parser diagnostic if the transport
+		// error was flattened to text. A reason string may mention any code.
+		for ; err != nil; err = errors.Unwrap(err) {
+			if err.Error() == "http3: parsing frame failed: INTERNAL_ERROR (remote)" {
+				return "quic_internal_error"
+			}
+		}
+	}
+	if !remote {
+		return "other"
+	}
+	switch code {
+	case http3.ErrCodeRequestRejected:
+		return "h3_request_rejected"
+	case http3.ErrCodeExcessiveLoad:
+		return "h3_excessive_load"
+	default:
 		return "other"
 	}
 }

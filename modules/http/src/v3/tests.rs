@@ -532,6 +532,83 @@ fn incomplete_uploads_charge_shared_capacity_until_cancelled() {
     );
 }
 
+#[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+#[test]
+fn inline_get_with_fin_needs_no_head_reservation_under_contention() {
+    use aeg_maia::memory::SharedMemory;
+    use std::hash::RandomState;
+
+    const REGION: &str = "http::admission";
+    let config = HttpConfig {
+        max_connections: 2,
+        routes: vec![RouteConfig {
+            body: "ok".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let bytes = 4 * 128;
+    let mut spec = crate::admission::region(&config, bytes).unwrap();
+    spec.name = REGION.into();
+    let memory = Arc::new(SharedMemory::create_with_regions(4096 + bytes, &[spec]).unwrap());
+    let admission = Admission::shared(
+        memory.clone(),
+        &config,
+        crate::admission::capacity(bytes),
+        RandomState::new(),
+        0,
+        1,
+    )
+    .unwrap();
+    let router = Router::new(&config).unwrap();
+    let mut session = Session::new(config, router);
+    session.lease = admission
+        .acquire_quic(session.lease.peer_addr, &session.app.config)
+        .unwrap();
+    session.lease.address_validated();
+    let get = method_head(b"GET", b"/", &[]);
+    // Acquire the stream slots before contending with the head reservations.
+    let mut complete = session.open_id(0, &get, true);
+    let mut waiting = session.open_id(4, &get, false);
+    let guard = memory.try_region(REGION).unwrap().unwrap();
+    assert!(
+        session
+            .app
+            .try_open(&session.lease, 8, session.start)
+            .is_pending()
+    );
+    assert_eq!(complete.reply(&mut session, 0, 200), b"ok");
+    assert_eq!(session.logs.len(), 1);
+    // A late FIN would leave the head alive across polls. Without a
+    // reservation the stream must fail before keeping that state.
+    assert!(waiting.reply(&mut session, 0, 503).is_empty());
+    drop(guard);
+    let counts = admission.flush(Arc::default()).unwrap().unwrap();
+    assert_eq!(
+        (
+            counts.busy,
+            counts.buffer,
+            counts.h3_deferred,
+            counts.h2_deferred
+        ),
+        (1, 0, 1, 0)
+    );
+    // The slots are still held. Actual exhaustion is final.
+    assert!(matches!(
+        session.app.try_open(&session.lease, 8, session.start),
+        std::task::Poll::Ready(None)
+    ));
+    drop(complete);
+    assert!(matches!(
+        session.app.try_open(&session.lease, 8, session.start),
+        std::task::Poll::Ready(Some(_))
+    ));
+    assert_eq!(
+        session.lease.buffer_limit(),
+        session.app.config.max_buffer_bytes
+    );
+}
+
 struct Buffered(Arc<[u8]>);
 
 impl Handler for Buffered {
@@ -849,6 +926,32 @@ impl io::Read for Origin {
         }
         Err(io::ErrorKind::WouldBlock.into())
     }
+}
+
+#[test]
+fn get_with_fin_charges_a_pending_response_without_replaying_the_handler() {
+    struct Pending(Origin, Arc<AtomicUsize>);
+    impl Handler for Pending {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Reply::Pending(Box::new(self.0.clone()))
+        }
+    }
+
+    let origin = Origin::default();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut session = Session::new(Default::default(), Pending(origin.clone(), calls.clone()));
+    let budget = session.lease.buffer_limit();
+    let mut get = session.open(&method_head(b"GET", b"/", &[]), true);
+    get.tick(&mut session, 0).unwrap();
+    let free = session.lease.buffer_limit();
+    assert!(free < budget && get.tx.data.is_empty());
+    get.tick(&mut session, 1).unwrap();
+    assert_eq!(session.lease.buffer_limit(), free);
+    origin.ready.store(true, Ordering::Release);
+    assert_eq!(get.reply(&mut session, 2, 413), b"early");
+    assert_eq!(session.lease.buffer_limit(), budget);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -6,7 +6,7 @@ use super::stream::{Outcome, Stream};
 use super::{CHUNK, Turn};
 use super::{hpack, limits::Limits, ready::Streams};
 use crate::HttpConfig;
-use crate::admission::Lease;
+use crate::admission::{Lease, StreamAdmission};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -377,7 +377,10 @@ impl Session {
             // park bytes we can cover even without any new buffer credit.
             let can_defer =
                 self.admission_deferrals < MAX_ADMISSION_DEFERRALS && self.input_fits(unread);
-            match self.lease.try_for_stream(can_defer) {
+            match self
+                .lease
+                .try_for_stream(StreamAdmission::Http2 { can_defer })
+            {
                 Ok(lease) => lease,
                 Err(_) => {
                     self.admission_deferrals += 1;

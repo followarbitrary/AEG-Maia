@@ -668,12 +668,12 @@ impl Module for HttpModule {
                     ),
                 );
             }
-            if counts.h2_deferred != 0 {
+            if counts.h2_deferred != 0 || counts.h3_deferred != 0 {
                 let _ = ctx.logger.info(
                     self.name(),
                     format_args!(
-                        "HTTP stream admission deferred: h2_deferred={}",
-                        counts.h2_deferred
+                        "HTTP stream admission deferred: h2_deferred={} h3_deferred={}",
+                        counts.h2_deferred, counts.h3_deferred
                     ),
                 );
             }

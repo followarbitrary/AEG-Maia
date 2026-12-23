@@ -22,14 +22,29 @@ pub(crate) const STATIC_HTTP1_CHARGE: usize = 2048;
 
 pub(super) fn can_reuse_http1(config: &HttpConfig) -> bool {
     config.supports("v1")
-        && config.max_buffer_bytes / config.max_connections.max(1) >= SMALL_HTTP1_CHARGE * 64
+        && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET
 }
+
+// Reserve one small burst of QUIC transport growth. Allow the same
+// amount of shrink before refunding, at most 1/4 of the budget at capacity.
+const QUIC_HEADROOM: usize = 4096;
+const MIN_AVERAGE_BUDGET: usize = 32 * 1024;
+// Leave a write quantum free for the stream lease when Flows::tick
+// lends rx/tx storage to the application before polling it.
+const MIN_SPARE_BUFFER: usize = aeg_maia::net::quic::WRITE_QUANTUM;
 
 #[derive(Default)]
 pub(crate) struct Refusals {
     pub(crate) busy: u64,
     pub(crate) buffer: u64,
     pub(crate) h2_deferred: u64,
+    pub(crate) h3_deferred: u64,
+}
+
+pub(crate) enum StreamAdmission {
+    Immediate,
+    Http2 { can_defer: bool },
+    Http3,
 }
 
 /// The reservation never ran. Only a caller retaining the original input
@@ -103,8 +118,7 @@ impl BufferHint {
     }
 }
 
-/// Owned by a TCP connection (including TLS setup and shutdown), or by
-/// one HTTP/2 stream through the final downstream flush.
+/// Owned by a TCP or QUIC connection, or by one multiplexed request stream.
 /// Every exit path (failed registration, timeout, drain, peer reset) releases it.
 pub(crate) struct Lease {
     usage: Arc<Mutex<Shared>>,
@@ -118,6 +132,7 @@ pub(crate) struct Lease {
     request_ip: Option<IpAddr>,
     charged: usize,
     reuse_limit: usize,
+    quic_headroom: bool,
 }
 
 impl HttpContext {
@@ -249,6 +264,8 @@ impl Admission {
             request_ip: None,
             charged,
             reuse_limit: 0,
+            quic_headroom: quic
+                && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET,
         };
         if !quic && config.tcp_mode() == Some(crate::TcpMode::Http1) {
             lease.selected_http1(config);
@@ -279,7 +296,7 @@ impl Admission {
 
 impl Lease {
     // Mixed TCP listeners defer this optimization until the codec is known.
-    // Multiplexed connections and their stream leases stay byte-exact.
+    // HTTP/2 and multiplexed stream leases never use this HTTP/1 policy.
     pub(crate) fn selected_http1(&mut self, config: &HttpConfig) {
         if can_reuse_http1(config) {
             self.reuse_limit = self.charged.max(SMALL_HTTP1_CHARGE);
@@ -296,24 +313,27 @@ impl Lease {
     /// Direct clients hold their IP charge on the connection. A proxy can
     /// hold several independent client IPs concurrently on the same socket.
     pub(crate) fn for_stream(&self) -> Option<Self> {
-        self.try_for_stream(false).ok().flatten()
+        self.try_for_stream(StreamAdmission::Immediate)
+            .ok()
+            .flatten()
     }
 
-    pub(crate) fn try_for_stream(&self, defer_busy: bool) -> Result<Option<Self>, Deferred> {
+    pub(crate) fn try_for_stream(&self, policy: StreamAdmission) -> Result<Option<Self>, Deferred> {
         let id = self
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .stream(self.id, defer_busy)?;
-        Ok(id.map(|id| Self {
+            .stream(self.id, policy)?;
+        Ok(id.map(|(id, charged)| Self {
             usage: self.usage.clone(),
             peer_addr: self.peer_addr,
             id,
             trusted_proxy: self.trusted_proxy,
             admitted_head: false,
             request_ip: None,
-            charged: 0,
+            charged,
             reuse_limit: 0,
+            quic_headroom: false,
         }))
     }
 
@@ -382,6 +402,38 @@ impl Lease {
     /// Unlike buffer_limit(), only credit already held by this lease.
     pub(crate) fn covers(&self, bytes: usize) -> bool {
         bytes <= self.charged
+    }
+
+    // QUIC repeatedly moves bytes between stream buffers and recovery
+    // queues. Reuse only the credit already paid for by this connection.
+    pub(crate) fn retain_quic(&mut self, bytes: usize) -> bool {
+        if !self.quic_headroom || bytes == 0 {
+            return self.retain(bytes);
+        }
+        if bytes == self.charged {
+            return true;
+        }
+        if bytes < self.charged {
+            // An unavailable hint doesn't require giving up paid credit.
+            // Sample once, including when refunds are pending on this worker.
+            let free = self
+                .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sample_free_bytes();
+            if free.is_some_and(|n| n < MIN_SPARE_BUFFER) {
+                return self.retain(bytes);
+            }
+            // Keep one burst paid for even after a large refund. Otherwise
+            // the next small ACK or STREAM frame needs the lock again.
+            return self.charged - bytes <= 2 * QUIC_HEADROOM || self.retain(bytes + QUIC_HEADROOM);
+        }
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(charged) = usage.grow(self.id, bytes, QUIC_HEADROOM) else {
+            return false;
+        };
+        self.charged = charged;
+        true
     }
 
     pub(crate) fn retain(&mut self, bytes: usize) -> bool {
@@ -471,6 +523,27 @@ mod tests {
                 config.max_buffer_bytes - 40
             );
             assert!(lease.retain(0));
+        }
+    }
+
+    #[test]
+    fn quic_transport_small_budgets_remain_byte_exact() {
+        use aeg_maia::net::quic::Budget;
+        let config = HttpConfig {
+            version: "v3".into(),
+            max_connections: 4,
+            max_buffer_bytes: 128 * 1024 - 1,
+            ..Default::default()
+        };
+        let admission = Admission::new(config.max_buffer_bytes);
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let mut quic = admission.acquire_quic(peer, &config).unwrap();
+        for bytes in [8192, 8191, 0] {
+            assert!(Budget::retain(&mut quic, bytes));
+            assert_eq!(
+                admission.buffer_hint().free_bytes(),
+                config.max_buffer_bytes - bytes
+            );
         }
     }
 

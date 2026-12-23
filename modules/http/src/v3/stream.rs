@@ -462,8 +462,8 @@ impl Stream {
                     self.head_bytes = http.head_bytes();
                     self.context = Some(http);
                     checked.map_err(Error::Http)?;
-                    self.charge().map_err(Error::Http)?;
                     if websocket {
+                        self.charge().map_err(Error::Http)?;
                         if at_end {
                             return Err(Error::Http(400));
                         }
@@ -479,8 +479,11 @@ impl Stream {
                         return self.poll_opening(ctx);
                     }
                     if at_end {
+                        // A synchronous reply drops the head in this poll.
+                        // Pending exchanges and yields charge it before parking.
                         continue;
                     }
+                    self.charge().map_err(Error::Http)?;
                     self.body_started = Some(ctx.now);
                     if ctx.now >= c.body_deadline(self.started) {
                         return Err(Error::Http(408));

@@ -3,6 +3,7 @@
 use super::flows::{Flows, PathLimits};
 use super::handshake::Handshake;
 use super::packet::{self, Header, Level, put, varint};
+use super::params;
 use super::recovery::{Path, Space};
 use super::{Application, Budget, Cid, Config, Context, Route, Service};
 use rustls::quic::Keys;
@@ -76,12 +77,15 @@ impl<A: Application> Connection<A> {
     ) -> Result<Self, u64> {
         let config = &service.config;
         let idle = config.idle_timeout_ms.max(config.keep_alive_timeout_ms);
+        // Advertise and enforce the same window for the connection's lifetime.
+        let bidi_streams = service.app.max_concurrent_bidi_streams();
+        if !(1..=super::MAX_CONCURRENT_BIDI_STREAMS).contains(&bidi_streams) {
+            return Err(1); // INTERNAL_ERROR
+        }
         let handshake = Handshake::new(
             service.tls.clone(),
-            header.dcid,
-            &local,
             header.scid,
-            idle,
+            params::server(header.dcid, &local, idle, bidi_streams),
             keys,
         )?;
         Ok(Self {
@@ -94,7 +98,7 @@ impl<A: Application> Connection<A> {
             handshake,
             spaces: Default::default(),
             path: Default::default(),
-            flows: Default::default(),
+            flows: Flows::new(bidi_streams),
             started: now,
             activity: now,
             sent_since_receive: false,

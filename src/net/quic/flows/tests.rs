@@ -255,7 +255,7 @@ fn service() -> Service<TestApp> {
 }
 
 fn request() -> (Flows<TestApp>, Space) {
-    let mut flows = Flows::default();
+    let mut flows = Flows::new(100);
     let mut space = Space::default();
     flows
         .open(
@@ -380,6 +380,10 @@ struct Session {
 
 impl Session {
     fn new(budget: usize) -> Self {
+        Self::with_stream_limit(budget, 100)
+    }
+
+    fn with_stream_limit(budget: usize, streams: usize) -> Self {
         let service = service();
         let peer = Peer {
             max_data: 1 << 24,
@@ -388,7 +392,7 @@ impl Session {
             uni_streams: 3,
             ..Default::default()
         };
-        let mut flows = Flows::default();
+        let mut flows = Flows::new(streams);
         flows.start(&peer, &service.app);
         Self {
             flows,
@@ -404,17 +408,19 @@ impl Session {
         }
     }
 
+    fn open(&mut self, id: u64) -> Result<(), Close> {
+        self.flows.open(
+            id,
+            &self.peer,
+            &self.lease,
+            &self.service,
+            self.start,
+            &mut self.space,
+        )
+    }
+
     fn begin(&mut self, id: u64, command: u8) -> u64 {
-        self.flows
-            .open(
-                id,
-                &self.peer,
-                &self.lease,
-                &self.service,
-                self.start,
-                &mut self.space,
-            )
-            .unwrap();
+        self.open(id).unwrap();
         self.flows
             .receive(id, 0, &[command], command == DOWNLOAD)
             .unwrap();
@@ -537,11 +543,7 @@ fn coalescing_waits_for_an_earned_credit_and_batches_it_until_the_first_deadline
     s.tick(0);
     assert_eq!(s.flows.max_bidi, 100);
     assert_eq!(s.next_wake, Some(deadline));
-    assert_eq!(
-        s.flows
-            .open(400, &s.peer, &s.lease, &s.service, s.start, &mut s.space),
-        Err(Close::Transport(4))
-    );
+    assert_eq!(s.open(400), Err(Close::Transport(4)));
     // With no further peer input a single cumulative MAX_STREAMS still
     // goes out. The timer is not postponed by the second and third ACK.
     s.tick(1);
@@ -607,16 +609,41 @@ fn pending_stream_credit_fits_even_when_another_download_fills_the_budget() {
 
 #[test]
 fn scarce_stream_credit_is_replenished_without_waiting_for_a_timer() {
-    let mut s = Session::new(1 << 20);
-    let offset = s.begin(396, UPLOAD);
-    s.flows.receive(396, offset, &[], true).unwrap();
+    for limit in [1, 2, 128, 1024] {
+        let mut s = Session::with_stream_limit(1 << 20, limit);
+        let blocked = 4 * limit as u64;
+        // The last permitted stream implicitly opens all lower ordinals.
+        let offset = s.begin(blocked - 4, UPLOAD);
+        assert_eq!(s.open(blocked), Err(Close::Transport(4)));
+        s.flows.receive(blocked - 4, offset, &[], true).unwrap();
+        s.tick(0);
+        s.delivered();
+        s.tick(0);
+        assert_eq!(s.space.queue.len(), 1);
+        let mut data = &s.space.queue[0].data[..];
+        assert_eq!(varint(&mut data), Some(0x12));
+        assert_eq!(varint(&mut data), Some(limit as u64 + 1));
+        assert!(s.flows.pending_bidi.is_none());
+        s.begin(blocked, UPLOAD);
+        assert_eq!(s.open(blocked + 4), Err(Close::Transport(4)));
+    }
+}
+
+#[test]
+fn stream_credit_batching_uses_half_the_configured_window() {
+    let mut s = Session::with_stream_limit(1 << 20, 8);
+    let offset = s.begin(0, UPLOAD);
+    s.flows.receive(0, offset, &[], true).unwrap();
     s.tick(0);
     s.delivered();
     s.tick(0);
-    assert_eq!(s.flows.max_bidi, 101);
-    assert_eq!(s.space.queue.len(), 1);
-    assert_eq!(s.space.queue[0].data[0], 0x12);
+    assert!(s.flows.pending_bidi.is_some());
+    assert_eq!(s.flows.max_bidi, 8);
+
+    s.begin(12, UPLOAD);
+    s.tick(0);
     assert!(s.flows.pending_bidi.is_none());
+    assert_eq!(s.flows.max_bidi, 9);
 }
 
 #[test]

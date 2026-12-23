@@ -215,7 +215,7 @@ pub fn send_connect(client: &mut H2Client<impl Read + Write>, id: u32, path: &st
     client.frame(1, 4, id, &block);
 }
 
-fn connect(client: &mut H2Client<impl Read + Write>, id: u32, path: &str, tls: bool) {
+pub fn connect(client: &mut H2Client<impl Read + Write>, id: u32, path: &str, tls: bool) {
     send_connect(client, id, path, tls);
     let (kind, flags, stream, response) = next_frame(client);
     assert_eq!((kind, flags, stream), (1, 4, id));
@@ -234,7 +234,7 @@ fn connect(client: &mut H2Client<impl Read + Write>, id: u32, path: &str, tls: b
     }
 }
 
-fn expect_data(client: &mut H2Client<impl Read + Write>, stream: u32, expected: &[u8]) {
+pub fn expect_data(client: &mut H2Client<impl Read + Write>, stream: u32, expected: &[u8]) {
     // HTTP DATA boundaries and WebSocket frame boundaries are independent.
     let mut received = Vec::new();
     for _ in 0..64 {

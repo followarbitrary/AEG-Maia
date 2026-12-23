@@ -254,7 +254,7 @@ fn concurrent_and_sequential_sessions_share_one_verified_connection_per_origin()
         let mut front = configured(
             "v1",
             &routes,
-            "proxy_max_in_flight = 8\nmax_buffer_bytes = 2097152",
+            "proxy_max_in_flight = 8\nmax_concurrent_streams = 8\nmax_buffer_bytes = 2097152",
         );
         // Establish separate downstream connections before sending any
         // request, then race the cold pool without waiting for the first 101.
@@ -319,10 +319,118 @@ fn origin_peers(origin: &Runtime) -> Vec<SocketAddr> {
         .collect()
 }
 
+fn streams_per_connection(origin: &Runtime) -> Vec<usize> {
+    let mut counts = std::collections::BTreeMap::new();
+    for peer in origin_peers(origin) {
+        *counts.entry(peer).or_default() += 1;
+    }
+    let mut counts = counts.into_values().collect::<Vec<_>>();
+    counts.sort_unstable();
+    counts
+}
+
+#[test]
+fn default_upstream_connection_carries_128_live_streams() {
+    check_upstream_capacity("", 128);
+}
+
+#[test]
+fn configured_upstream_connection_carries_256_live_streams() {
+    check_upstream_capacity("max_concurrent_streams = 256", 256);
+}
+
+fn check_upstream_capacity(settings: &str, limit: u32) {
+    for version in ["v2", "v3"] {
+        let mut origin = configured(version, ECHO, settings);
+        let routes = proxy(
+            origin.address,
+            &origin.directory.0.join("cert.pem"),
+            version,
+            &["/ws"],
+        );
+        let mut front = configured("v2", &routes, settings);
+        // One downstream connection avoids a TLS handshake per tunnel.
+        let mut client = h2_client::H2Client::preface(tls_client_with_alpn(&front, &[b"h2"]), true);
+        let advertised = client.exchange_settings(&[]);
+        assert!(
+            advertised
+                .chunks_exact(6)
+                .any(|s| s[..2] == [0, 3] && s[2..] == limit.to_be_bytes())
+        );
+        for id in (1..2 * limit).step_by(2) {
+            websocket::connect(&mut client, id, "/ws", true);
+        }
+
+        // The first downstream connection is full. Start a second one to
+        // exercise the upstream limit while keeping all existing tunnels open.
+        let mut extra = h2_client::H2Client::new(tls_client_with_alpn(&front, &[b"h2"]), true);
+        websocket::connect(&mut extra, 1, "/ws", true);
+
+        // Opening the new connection must leave both ends of the full
+        // connection's stream range usable.
+        let mut data = Vec::new();
+        websocket::send(&mut data, 0x81, b"alive");
+        for id in [1, 2 * limit - 1] {
+            client.frame(0, 0, id, &data);
+            websocket::expect_data(&mut client, id, b"\x81\x05alive");
+        }
+        extra.frame(0, 0, 1, &data);
+        websocket::expect_data(&mut extra, 1, b"\x81\x05alive");
+        drop((client, extra));
+        stop(&mut front);
+        stop(&mut origin);
+        assert_eq!(
+            streams_per_connection(&origin),
+            [1, limit as usize],
+            "{version}"
+        );
+    }
+}
+
+#[test]
+fn proxy_and_origin_stream_limits_split_connections_then_reuse_released_slots() {
+    let limit = "max_concurrent_streams = 2";
+    for version in ["v2", "v3"] {
+        for (local, remote) in [(limit, ""), ("", limit)] {
+            let mut origin = configured(version, ECHO, remote);
+            let routes = proxy(
+                origin.address,
+                &origin.directory.0.join("cert.pem"),
+                version,
+                &["/ws"],
+            );
+            let mut front = configured("v1", &routes, local);
+            let open = || {
+                let mut client = upgrade(&front, "/ws");
+                websocket::switching(&mut client);
+                client
+            };
+            let mut clients = [open(), open(), open(), open()];
+            // Both upstream connections are full. Release just one stream
+            // and exchange a frame on its sibling before opening another.
+            close(&mut clients[0]);
+            websocket::send(clients[1].get_mut(), 0x89, b"alive");
+            assert_eq!(websocket::receive(&mut clients[1], 10), b"alive");
+            clients[0] = open();
+            for client in &mut clients {
+                close(client);
+            }
+            stop(&mut front);
+            stop(&mut origin);
+            assert_eq!(
+                streams_per_connection(&origin),
+                [2, 3],
+                "{version} local={local} remote={remote}"
+            );
+        }
+    }
+}
+
 #[test]
 fn upstream_limits_and_goaway_preserve_existing_tunnels() {
     for (version, settings) in [
         ("v2", "max_concurrent_streams = 1"),
+        ("v3", "max_concurrent_streams = 1"),
         ("v2", "keep_alive_max_requests = 1"),
         ("v3", "keep_alive_max_requests = 1"),
     ] {

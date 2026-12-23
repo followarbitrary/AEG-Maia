@@ -18,7 +18,7 @@ fn integer(out: &mut Vec<u8>, id: u64, value: u64) {
     out[index] = (out.len() - index - 1) as u8;
 }
 
-pub(super) fn server(odcid: &[u8], scid: &[u8], idle_ms: u64) -> Vec<u8> {
+pub(super) fn server(odcid: &[u8], scid: &[u8], idle_ms: u64, bidi_streams: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     bytes(&mut out, 0, odcid);
     integer(&mut out, 1, idle_ms);
@@ -26,7 +26,7 @@ pub(super) fn server(odcid: &[u8], scid: &[u8], idle_ms: u64) -> Vec<u8> {
     integer(&mut out, 4, 524_288); // initial_max_data
     integer(&mut out, 6, 65_536); // initial_max_stream_data_bidi_remote
     integer(&mut out, 7, 65_536); // initial_max_stream_data_uni
-    integer(&mut out, 8, super::MAX_CONCURRENT_BIDI_STREAMS as u64); // initial_max_streams_bidi
+    integer(&mut out, 8, bidi_streams as u64); // initial_max_streams_bidi
     integer(&mut out, 9, 8); // initial_max_streams_uni
     integer(&mut out, 11, 25); // max_ack_delay in milliseconds
     bytes(&mut out, 12, &[]); // disable_active_migration
@@ -119,12 +119,18 @@ pub(super) fn client(mut params: &[u8], scid: &[u8]) -> Option<Peer> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DEFAULT_CONCURRENT_BIDI_STREAMS;
     use super::*;
     use std::collections::BTreeMap;
 
     #[test]
     fn server_advertises_the_receive_limits_and_both_connection_ids() {
-        let encoded = server(b"original", b"server", 10_000);
+        let encoded = server(
+            b"original",
+            b"server",
+            10_000,
+            DEFAULT_CONCURRENT_BIDI_STREAMS,
+        );
         let mut remaining = encoded.as_slice();
         let mut values = BTreeMap::new();
         while !remaining.is_empty() {
@@ -140,7 +146,7 @@ mod tests {
             (4, 524_288),
             (6, 65_536),
             (7, 65_536),
-            (8, 100),
+            (8, 128),
             (9, 8),
             (11, 25),
         ] {

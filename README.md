@@ -304,7 +304,7 @@ ws.onmessage = event => {
 version = "v2"
 listen = ["127.0.0.1:8080"]
 allowed_hosts = ["localhost", "127.0.0.1"]
-max_concurrent_streams = 64
+max_concurrent_streams = 128
 ```
 
 使用 `curl -V` 确认功能列表包含 `HTTP2`。按下表选择一种接入方式，重新检查并运行配置，在另一终端请求 `/health`，应看到 `HTTP/2 200` 和正文 `ok`。
@@ -315,7 +315,7 @@ max_concurrent_streams = 64
 | HTTPS | 按[证书示例](<docs/tls.md#装配与运行>)启用 TLS 并改为监听 `8443`，ALPN 必须协商出 `h2` | `curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health` |
 
 - 每条连接的 HPACK 请求解码表和响应编码表相互独立，容量各为 4096 字节。响应表按对端的 `SETTINGS_HEADER_TABLE_SIZE` 缩小，设为 0 时清空并停用，调高后可恢复，最多 4096 字节。响应只索引日期、内容类型、长度、缓存策略等可复用字段。`Cookie`、`Set-Cookie`、`Authorization` 和 `Proxy-Authorization` 标记为禁止索引，`X-Request-Id` 不入表。
-- 每条 TCP 连接最多同时处理 `max_concurrent_streams` 个流，默认 64，取值 1 到 1024。超过并发上限或[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `REFUSED_STREAM` 拒绝新流。`keep_alive = false` 只接收一个请求，达到 `keep_alive_max_requests` 或进入排空时发送 `GOAWAY`，已接收的流继续处理。
+- 每条 TCP 连接最多同时处理 `max_concurrent_streams` 个流，默认 128，取值 1 到 1024。超过并发上限或[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `REFUSED_STREAM` 拒绝新流。`keep_alive = false` 只接收一个请求，达到 `keep_alive_max_requests` 或进入排空时发送 `GOAWAY`，已接收的流继续处理。
 - `max_header_bytes` 按解压后的字段名和值的字节数加每字段 32 字节累计，包含伪头。HTTP/2 明文配置下限为 166 字节，使用 TLS 时为 167 字节。普通字段最多 64 个，拆分的 Cookie 分别计数，从 `:authority` 补出的 Host 也占一个名额。`:scheme` 须与明文或 TLS 一致。缺少 `:authority` 时使用 `host`，两者并存时主机和有效端口须一致。处理器通过 `Request.version` 读取 `Version::Http2`，通过 `Request.host()` 读取选定的主机和端口。
 - 请求字段名须使用小写，伪头必须先于普通字段。响应字段名自动转为小写。`check` 拒绝路由配置中的 `HTTP2-Settings` 以及首尾含空格或制表符的响应字段值。
 - 请求和响应使用 DATA 传输正文，以 `END_STREAM` 标记结束。`max_body_bytes` 限制正文总字节数，流控同时约束连接和单个流。支持 `Expect: 100-continue`，尾部字段单独校验，不合并到请求头。流级协议错误通过 `RST_STREAM` 处理，连接级协议错误可触发 `GOAWAY`。仅重置且未生成最终响应的流不写访问日志。
@@ -354,7 +354,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 - 地址未验证的 QUIC 握手最多占用 `ceil(max_connections / 2)` 个名额。此上限跨 worker 和代共享，连接总数及直连 IP 限制仍生效。收到并验证 Handshake 包后归还握手名额，连接名额保留至关闭。握手子配额满时丢弃新连接的 Initial，客户端需稍后重试。
 - 传输空闲计时器在成功接收数据包后以及此后第一次成功发出需要确认的数据包时重置。结合对端的非零上限后，空闲期限至少为当前基础探测超时（PTO）的三倍。握手、请求、写入和排空期限分别生效。长连接在握手确认、当前密钥阶段的发送已获确认后，可在接近加密包数上限时主动换钥。
 - 支持 `100 Continue`。DATA 帧的正文分段交付，受 `max_body_bytes` 限制，有 `Content-Length` 时须与实际长度一致。尾部字段仅校验。请求超时可返回 408，响应写入超时重置该流，帧序列或 QPACK 解码错误可关闭整条连接。
-- 每条连接最多同时接收 100 条双向请求流和 8 条单向流。[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `H3_REQUEST_REJECTED` 拒绝新请求，其他流继续处理。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
+- 每条 QUIC 连接最多同时接收 `max_concurrent_streams` 条双向请求流（默认 128，取值 1 到 1024），另允许 8 条单向流。[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `H3_REQUEST_REJECTED` 拒绝新请求，其他流继续处理。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
 - `max_connections` 和 `max_buffer_bytes` 由同一 master 下的所有 worker 和代共享。缓冲预算包含 HTTP 数据、QPACK 动态表和待确认引用、阻塞的字段块、QUIC 重组与待确认帧、握手数据和首条 ClientHello。自定义处理器返回的 `Reply::Buffered` 正文在读完或取消前按流计入预算。若正文与必要的发送缓冲合计超限，该流可返回 503。配置中的固定响应由路由共享，只计各流实际发送时持有的缓冲。超过连接数或直连 IP 限额时丢弃新连接的 Initial 包。头部和正文期限按流计算，`body_timeout_ms` 包含读头时间。最低读写速率分别按接收的正文和生成的响应正文计。
 - 接收数据、调度通知和流级期限按流唤醒，休眠的上游读取器无需随其他流一起轮询。其余可写流轮流使用连接的发送额度，单次最多排入 8 KiB 流数据。发送窗口随拥塞控制调整，同时受对端流量控制和共享缓冲预算限制。
 - 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。支持 [WebSocket 扩展 CONNECT](#websocket-服务端)。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或通用 CONNECT 隧道。
@@ -664,8 +664,8 @@ websocket_upstream_version = "v3"
 - 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
 - 校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 `Sec-WebSocket-Accept`，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，`max_body_bytes` 按每条 WebSocket 消息计算。
 - 普通 HTTP 请求和主动健康检查仍使用 HTTP/1.1。只监听 HTTP/2 或 QUIC 的后端可以使用被动健康检查，无需配置主动探测路径。
-- 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](modules/http/src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配协议、含端口的上游 authority、当前解析结果和 TLS 身份。并发握手可共用一次建连。每条 HTTP/2 连接最多承载 64 个并发会话，HTTP/3 最多 32 个，同时受上游流额度限制。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
-- 最后一个会话结束后，可复用的上游连接与普通 HTTP/1.1 连接共用空闲池容量和过期时间。设 `proxy_pool_max_idle = 0` 可关闭空闲保留，活动连接仍能承载并发会话。HTTP/1.1 Upgrade、NTLM 和 Negotiate 认证使用专用连接。文件描述符和共享协议缓冲按物理连接计费，空闲期间继续计入预算。HTTP/3 每条上游连接预留约 736 KiB，另计各流的实际缓冲。
+- 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](modules/http/src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配协议、含端口的上游 authority、当前解析结果和 TLS 身份。并发握手可共用一次建连。每条连接的并发会话数受 `[modules.http]` 下的 `max_concurrent_streams`（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
+- 最后一个会话结束后，可复用的上游连接与普通 HTTP/1.1 连接共用空闲池容量和过期时间。设 `proxy_pool_max_idle = 0` 可关闭空闲保留，活动连接仍能承载并发会话。HTTP/1.1 Upgrade、NTLM 和 Negotiate 认证使用专用连接。文件描述符和共享协议缓冲按物理连接计费，空闲期间继续计入预算。HTTP/3 的传输窗口预算随并发上限调整。默认 128 条流时，每条上游连接为传输窗口和握手预留约 1.36 MiB，另计流状态和实际缓冲。
 - 每个会话单独占用 worker、组和节点的在途名额，直到会话关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
 - 自定义处理器可调用 `ReverseProxyHandler::from_authority("wss://chat.example.com")?.with_websocket_upstream(WebSocketUpstream::V3)?`。`with_websocket()` 保留默认的 HTTP/1.1 上游握手。
 
@@ -1046,8 +1046,8 @@ region_bytes = 1048576
 注册 HTTP 模块时就预留准入表和上游状态池。即使最初没有 HTTP 监听，也可以在 reload 时启用。两者与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
 
 - `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表在 Linux 占 `48 + 72 × C` 字节，在 Windows 占 `56 + 72 × C` 字节（含共享 IP 哈希种子），另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
-- 启用 HTTP 监听时，`check` 要求 HTTP/1 满足 `max_connections ≤ C`，HTTP/2 满足 `max_connections + max_concurrent_streams ≤ C`，HTTP/3 满足 `max_connections + 100 ≤ C`。无监听时仍预留共享区，跳过容量检查。
-- 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 有共享的 WebSocket 上游连接时，还会从中占用一条记录，汇总这些连接的缓冲。无可用记录时，新建的 WebSocket 上游连接由单个会话独占并计费。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。每条连接的请求流并发上限在 HTTP/2 中由 `max_concurrent_streams` 配置，在 HTTP/3 中固定为 100。
+- 启用 HTTP 监听时，`check` 要求 HTTP/1 满足 `max_connections ≤ C`，HTTP/2 和 HTTP/3 均满足 `max_connections + max_concurrent_streams ≤ C`。无监听时仍预留共享区，跳过容量检查。
+- 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 有共享的 WebSocket 上游连接时，还会从中占用一条记录，汇总这些连接的缓冲。无可用记录时，新建的 WebSocket 上游连接由单个会话独占并计费。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。
 - `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
 - reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。
 

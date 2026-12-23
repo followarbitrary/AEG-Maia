@@ -135,6 +135,12 @@ pub trait Application: Sized {
     /// Minimum space needed to construct one application fragment.
     const MIN_WRITE: usize = 1;
 
+    /// Maximum simultaneous peer-initiated bidirectional streams, 1..=1024.
+    /// Read once per connection, independently of the lifetime request limit.
+    fn max_concurrent_bidi_streams(&self) -> usize {
+        super::DEFAULT_CONCURRENT_BIDI_STREAMS
+    }
+
     /// Initial bytes of the optional server unidirectional stream.
     fn start(&self, _session: &mut Self::Session) -> Option<Vec<u8>> {
         None

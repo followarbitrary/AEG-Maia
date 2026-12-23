@@ -62,18 +62,12 @@ pub(super) struct Handshake {
 impl Handshake {
     pub(super) fn new(
         config: Arc<rustls::ServerConfig>,
-        odcid: &[u8],
-        scid: &[u8],
         client_cid: &[u8],
-        idle_ms: u64,
+        transport_parameters: Vec<u8>,
         initial: quic::Keys,
     ) -> Result<Self, u64> {
-        let mut tls = quic::ServerConnection::new(
-            config,
-            quic::Version::V1,
-            params::server(odcid, scid, idle_ms),
-        )
-        .map_err(|_| INTERNAL_ERROR)?;
+        let mut tls = quic::ServerConnection::new(config, quic::Version::V1, transport_parameters)
+            .map_err(|_| INTERNAL_ERROR)?;
         tls.reject_early_data();
         Ok(Self {
             tls,
@@ -234,6 +228,7 @@ impl Handshake {
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::DEFAULT_CONCURRENT_BIDI_STREAMS;
     use super::super::packet::{self, varint};
     use super::*;
     use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -292,10 +287,8 @@ pub(super) mod tests {
     fn server(config: Arc<rustls::ServerConfig>) -> Handshake {
         Handshake::new(
             config,
-            ORIGINAL,
-            SERVER,
             CLIENT,
-            5000,
+            params::server(ORIGINAL, SERVER, 5000, DEFAULT_CONCURRENT_BIDI_STREAMS),
             packet::initial(ORIGINAL),
         )
         .unwrap()
@@ -359,7 +352,7 @@ pub(super) mod tests {
         assert!(!client.is_handshaking());
         assert_eq!(
             client.quic_transport_parameters().unwrap(),
-            params::server(ORIGINAL, SERVER, 5000)
+            params::server(ORIGINAL, SERVER, 5000, DEFAULT_CONCURRENT_BIDI_STREAMS)
         );
         let info = server.info.as_ref().unwrap();
         assert_eq!(info.server_name.as_deref(), Some("localhost"));

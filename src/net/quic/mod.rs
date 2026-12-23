@@ -64,8 +64,10 @@ fn retry_datagram(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || super::socket_interrupted(error)
 }
 
-/// Concurrent peer-initiated bidirectional streams advertised per connection.
-pub const MAX_CONCURRENT_BIDI_STREAMS: usize = 100;
+/// Default bidirectional stream limit for inbound and outbound connections.
+pub const DEFAULT_CONCURRENT_BIDI_STREAMS: usize = 128;
+/// Largest supported bidirectional stream limit per connection.
+pub const MAX_CONCURRENT_BIDI_STREAMS: usize = 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Route {

@@ -273,7 +273,10 @@ func dial(proto, target string, config *tls.Config, w *workload, verify *h1Verif
 			}
 			conn = tc
 			if proto == "h2" {
-				h, err := new(http2.Transport).NewClientConn(tc)
+				// The client starts with 100 slots until SETTINGS arrives.
+				// Queue excess lanes on this connection during warmup.
+				transport := http2.Transport{StrictMaxConcurrentStreams: true}
+				h, err := transport.NewClientConn(tc)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -521,7 +524,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if flag.NArg() != 0 || *warmup < 0 || *streams < 1 || *streams > 100 || *lanes < 1 || *lanes > 2048 {
+	if flag.NArg() != 0 || *warmup < 0 || *streams < 1 || *streams > 1024 || *lanes < 1 || *lanes > 2048 {
 		log.Fatal("invalid settings")
 	}
 	if *static > 0 {

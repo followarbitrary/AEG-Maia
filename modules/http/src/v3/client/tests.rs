@@ -40,16 +40,19 @@ fn first_request_reserves_id_zero_without_sending_before_settings() {
         .with_root_certificates(rustls::RootCertStore::empty())
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let connection = quic::Client::connect(
+    let limit = 3;
+    let connection = quic::Client::connect_with_stream_limit(
         &connector,
         endpoint,
         Arc::new(tls),
         "localhost".try_into().unwrap(),
         Duration::from_secs(5),
         Waker::noop(),
+        limit,
     )
     .unwrap();
     let mut client = Client::new(connection, Waker::noop()).unwrap();
+    assert_eq!(client.streams.capacity(), limit);
     let waker = Arc::new(Count::default());
     assert_eq!(
         client.open(request(), &waker.clone().into()).unwrap(),

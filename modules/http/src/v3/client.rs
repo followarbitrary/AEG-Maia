@@ -183,6 +183,7 @@ fn send(
 impl Client {
     pub(crate) fn new(mut connection: quic::Client, waker: &Waker) -> io::Result<Self> {
         connection.drive()?;
+        let stream_limit = connection.stream_limit();
         Ok(Self {
             connection,
             waker: waker.clone(),
@@ -193,7 +194,7 @@ impl Client {
             first_opened: false,
             // Reserving the bounded slot array up front keeps its accounting
             // stable if admission rolls back a later stream allocation.
-            streams: Vec::with_capacity(quic::MAX_CLIENT_BIDI_STREAMS),
+            streams: Vec::with_capacity(stream_limit),
             failure: None,
         })
     }
@@ -317,7 +318,7 @@ impl Client {
 
 impl Multiplexer for Client {
     fn open(&mut self, request: Vec<Field>, waker: &Waker) -> io::Result<Option<u64>> {
-        if !self.reusable() || self.streams.len() >= quic::MAX_CLIENT_BIDI_STREAMS {
+        if !self.reusable() || self.streams.len() >= self.connection.stream_limit() {
             return Ok(None);
         }
         let mut stream = Stream::new(&request, waker)?;

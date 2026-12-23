@@ -6,6 +6,7 @@ use super::types::{
     MAX_HEADERS, MAX_METHOD_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, is_token,
     parse_authority, valid_h2_h3_field, valid_header_value,
 };
+use aeg_maia::net::quic::{DEFAULT_CONCURRENT_BIDI_STREAMS, MAX_CONCURRENT_BIDI_STREAMS};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -70,7 +71,8 @@ pub struct HttpConfig {
     pub proxy_response_timeout_ms: Option<u64>,
     /// Concurrent TCP connections across HTTP listeners and workers of the same master.
     pub max_connections: usize,
-    /// Maximum simultaneous HTTP/2 requests on a single connection.
+    /// Concurrent streams per HTTP/2 or HTTP/3 connection, including
+    /// WebSocket origin connections regardless of the listener protocol.
     pub max_concurrent_streams: u32,
     /// All inbound WebSocket, HTTP/2 or HTTP/3 frames per second, per connection.
     pub max_frames_per_sec: u32,
@@ -135,7 +137,7 @@ impl Default for HttpConfig {
             proxy_pool_idle_timeout_ms: 30_000,
             proxy_response_timeout_ms: None,
             max_connections: 1024,
-            max_concurrent_streams: 64,
+            max_concurrent_streams: DEFAULT_CONCURRENT_BIDI_STREAMS as u32,
             max_frames_per_sec: 262_144,
             max_control_frames_per_sec: 16_384,
             max_streams_per_sec: 16_384,
@@ -396,8 +398,10 @@ impl HttpConfig {
                 ));
             }
         }
-        if !(1..=1024).contains(&self.max_concurrent_streams) {
-            return Err("HTTP max_concurrent_streams must be between 1 and 1024".into());
+        if !(1..=MAX_CONCURRENT_BIDI_STREAMS as u32).contains(&self.max_concurrent_streams) {
+            return Err(format!(
+                "HTTP max_concurrent_streams must be between 1 and {MAX_CONCURRENT_BIDI_STREAMS}"
+            ));
         }
         if self.http3_qpack_blocked_streams > 16 {
             return Err("HTTP http3_qpack_blocked_streams must not exceed 16".into());
@@ -1460,6 +1464,27 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_stream_limit_applies_to_listeners_and_websocket_origins() {
+        for listener in [
+            "version = 'v1'",
+            "version = 'v2'",
+            "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}",
+        ] {
+            assert_eq!(parse(listener).unwrap().max_concurrent_streams, 128);
+            for limit in [1, 8, 128, 1024] {
+                let config =
+                    parse(&format!("{listener}\nmax_concurrent_streams = {limit}")).unwrap();
+                assert_eq!(config.max_concurrent_streams, limit);
+            }
+            for limit in [0, 1025] {
+                let error =
+                    parse(&format!("{listener}\nmax_concurrent_streams = {limit}")).unwrap_err();
+                assert!(error.contains("max_concurrent_streams"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn version_and_numeric_limits_are_validated() {
         assert_eq!(parse("version = 'v2'").unwrap().version, "v2");
         assert!(parse("version = 'v3'").unwrap_err().contains("tls"));
@@ -1467,9 +1492,6 @@ mod tests {
         assert!(parse(v3).is_ok());
         assert!(parse(&format!("{v3}\nchunked_response = true")).is_err());
         assert!(parse(&format!("{v3}\n[[routes]]\nheaders = {{ x = ' a' }}")).is_err());
-        assert!(parse("version = 'v2'\nmax_concurrent_streams = 0").is_err());
-        assert!(parse("version = 'v2'\nmax_concurrent_streams = 1025").is_err());
-        assert!(parse("version = 'v2'\nmax_concurrent_streams = 8").is_ok());
         assert!(parse("version = 'v2'\nmax_header_bytes = 128").is_err());
         assert!(parse("version = 'v2'\nmax_header_bytes = 166").is_ok());
         assert!(parse("version = \"HTTP/1.1\"").is_err());

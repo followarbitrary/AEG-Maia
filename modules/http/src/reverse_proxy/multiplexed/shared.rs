@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
-const MAX_H2_STREAMS: usize = 64;
 const MAX_PROBES: usize = 4;
 
 #[derive(Default)]
@@ -321,18 +320,15 @@ impl Shared {
         waker: &Waker,
         probes: &mut usize,
     ) -> io::Result<Option<Stream>> {
-        let max = match self.route.version {
-            WebSocketUpstream::V2 => MAX_H2_STREAMS,
-            WebSocketUpstream::V3 => aeg_maia::net::quic::MAX_CLIENT_BIDI_STREAMS,
-            WebSocketUpstream::V1 => unreachable!(),
-        };
-        let mut state = self.lock();
-        if state.failed || state.users >= max || !state.io.reusable() {
-            return Ok(None);
-        }
         let Some(pool) = self.pool.upgrade() else {
             return Ok(None);
         };
+        let mut state = self.lock();
+        // The worker limits both protocols. The peer can grant fewer
+        // streams, which the transport checks again when reserving a slot.
+        if state.failed || state.users >= pool.stream_limit || !state.io.reusable() {
+            return Ok(None);
+        }
         let idle = state.users == 0;
         *probes -= 1;
         // Consume queued FIN, GOAWAY and new peer limits before committing

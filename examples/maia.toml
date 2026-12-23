@@ -188,7 +188,7 @@ listen = ["127.0.0.1:8080"]
 # on the chosen port for remote clients. Each address has one receiving worker.
 # On a successful reload, clients must reconnect. Connections cannot migrate
 # to a new address or port. The largest accepted UDP payload is 1472 bytes.
-# Each connection allows 100 concurrent request streams and 8 unidirectional
+# Each connection allows 8 unidirectional streams in addition to request
 # streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED
 # while existing streams continue. QPACK allows a 4096-byte request table
 # and up to 16 streams waiting on inserts. Response compression honors the
@@ -196,9 +196,11 @@ listen = ["127.0.0.1:8080"]
 # v2 and v3 keep independent request and response tables per connection.
 # A peer can disable response indexing by advertising a table size of zero.
 
-# v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
-# New streams above this cap or without a shared slot get REFUSED_STREAM.
-# max_concurrent_streams = 64
+# Concurrent request streams per v2 or v3 connection, 1..1024 (default 128).
+# Applies to incoming connections and to WebSocket upstream connections,
+# even with a v1 listener. The upstream may impose a lower limit.
+# v2 rejects excess streams or requests without a shared slot with REFUSED_STREAM.
+# max_concurrent_streams = 128
 # v2 and v3 inbound rates per connection. Each bucket refills continuously up to
 # one second of credit. Rates must be 1..4294967295, never zero. Exceeding
 # any limit closes v2 with ENHANCE_YOUR_CALM or v3 with H3_EXCESSIVE_LOAD.
@@ -229,7 +231,7 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # A successful reload closes old QUIC connections.
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
 # check requires max_connections <= C for v1, or max_connections +
-# max_concurrent_streams <= C for v2, or max_connections + 100 <= C for v3.
+# max_concurrent_streams <= C for both v2 and v3.
 # Without listeners these checks are skipped.
 max_connections = 1024
 # Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted
@@ -419,10 +421,12 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Ordinary HTTP requests and active health probes still use HTTP/1.1.
 # Each session holds its own proxy permits until disconnect. v1 Upgrade
 # uses a private socket. v2 and v3 share compatible connections per worker
-# (up to 64 and 32 live streams respectively, subject to peer limits).
+# up to max_concurrent_streams or the peer's lower limit.
 # The last stream returns the connection to the shared idle pool.
 # Socket and transport buffer budgets apply once per physical connection,
-# including idle time. Allow about 736 KiB per v3 origin plus stream buffers.
+# including idle time. With the default 128 streams, allow about 1.36 MiB
+# per v3 origin connection for transport windows and handshake buffers,
+# plus stream state and application buffers.
 # NTLM and Negotiate requests use private connections.
 # ws and wss are aliases for http and https on websocket-enabled routes.
 # Use proxy_backends or proxy_upstream for multiple backends.

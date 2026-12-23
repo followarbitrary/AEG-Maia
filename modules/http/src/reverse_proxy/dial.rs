@@ -118,13 +118,14 @@ impl Dial {
             .upstreams
             .reserve_socket()
             .ok_or_else(|| worker.proxy_limit.reject())?;
-        let client = aeg_maia::net::quic::Client::connect(
+        let client = aeg_maia::net::quic::Client::connect_with_stream_limit(
             &worker.connector,
             endpoint,
             tls.with_alpn(b"h3"),
             tls.server_name.clone(),
             timeout,
             waker,
+            worker.upstreams.stream_limit,
         )
         .map_err(gateway_error)?;
         Ok(Some((client, permit, endpoint)))

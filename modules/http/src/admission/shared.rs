@@ -25,8 +25,7 @@ pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, St
     // Keep the layout stable across protocol switches. Reserve room for
     // one fully multiplexed connection in addition to connection records.
     let streams = match config.version.as_str() {
-        "v2" => config.max_concurrent_streams as usize,
-        "v3" => aeg_maia::net::quic::MAX_CONCURRENT_BIDI_STREAMS,
+        "v2" | "v3" => config.max_concurrent_streams as usize,
         _ => 0,
     };
     let required = config.max_connections + streams;
@@ -572,7 +571,8 @@ mod layout_tests {
         c.max_concurrent_streams = 1024;
         assert!(region(&c, (65536 + 1024) * BYTES_PER_SLOT).is_ok());
         c.version = "v3".into();
-        c.max_connections = 8192 - aeg_maia::net::quic::MAX_CONCURRENT_BIDI_STREAMS;
+        c.max_concurrent_streams = 17;
+        c.max_connections = 8192 - c.max_concurrent_streams as usize;
         assert_eq!(region(&c, budget).unwrap(), layout);
         c.max_connections += 1;
         assert!(

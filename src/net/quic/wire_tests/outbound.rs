@@ -5,7 +5,9 @@ use crate::net::RemoteEndpoint;
 use std::io::ErrorKind;
 use std::net::UdpSocket;
 
-struct StreamingEcho;
+struct StreamingEcho {
+    max_streams: usize,
+}
 
 impl Application for StreamingEcho {
     type Budget = TestBudget;
@@ -13,6 +15,10 @@ impl Application for StreamingEcho {
     type Session = bool;
     type Uni = ();
     type Bidi = u64;
+
+    fn max_concurrent_bidi_streams(&self) -> usize {
+        self.max_streams
+    }
 
     fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
@@ -72,6 +78,14 @@ struct Pair {
 
 impl Pair {
     fn new() -> Self {
+        Self::with_limit(DEFAULT_CONCURRENT_BIDI_STREAMS)
+    }
+
+    fn with_limit(limit: usize) -> Self {
+        Self::with_limits(limit, DEFAULT_CONCURRENT_BIDI_STREAMS)
+    }
+
+    fn with_limits(limit: usize, max_streams: usize) -> Self {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let remote = RemoteEndpoint::new(socket.local_addr().unwrap()).unwrap();
@@ -83,7 +97,7 @@ impl Pair {
                 ..test_config()
             },
             tls,
-            StreamingEcho,
+            StreamingEcho { max_streams },
             Vec::new(),
             TimerService::new(),
         );
@@ -93,15 +107,17 @@ impl Pair {
             ready: Ready::default(),
             queued: AtomicBool::new(false),
         });
-        let mut client = Client::connect(
+        let mut client = Client::connect_with_stream_limit(
             &connector,
             remote,
             config,
             "localhost".try_into().unwrap(),
             Duration::from_secs(5),
             &signal.clone().into(),
+            limit,
         )
         .unwrap();
+        assert_eq!(client.stream_limit(), limit);
         assert!(client.deadline().is_some());
         assert_eq!(client.open(true).unwrap_err().kind(), ErrorKind::WouldBlock);
         assert_eq!(connector.dispatch_network_events().unwrap(), 0);
@@ -224,16 +240,18 @@ fn outbound_client_reuses_stream_slots_and_acknowledges_individual_fins() {
     fn is_send<T: Send>() {}
     is_send::<Client>();
     let mut pair = Pair::new();
+    let limit = pair.client.stream_limit();
+    assert_eq!(limit, 128);
     let reserved = pair.client.buffered_bytes();
     // Open more than the peer's initial stream credit across several waves.
     for wave in 0..4 {
         let mut ids = Vec::new();
         pair.until(|client| {
-            while ids.len() < MAX_CLIENT_BIDI_STREAMS {
+            while ids.len() < limit {
                 let Some(id) = poll(client.open(true)) else {
                     return false;
                 };
-                assert_eq!(id, 4 * (wave * MAX_CLIENT_BIDI_STREAMS + ids.len()) as u64);
+                assert_eq!(id, 4 * (wave * limit + ids.len()) as u64);
                 ids.push(id);
             }
             true
@@ -265,10 +283,70 @@ fn outbound_client_reuses_stream_slots_and_acknowledges_individual_fins() {
         assert_eq!(pair.client.buffered_bytes(), reserved);
     }
     assert_eq!(pair.server.connections.len(), 1);
-    assert_eq!(pair.events.len(), 4 * MAX_CLIENT_BIDI_STREAMS);
+    assert_eq!(pair.events.len(), 4 * limit);
     drop(pair.client);
     pair.connector.service_connections().unwrap();
     assert!(pair.connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[test]
+fn smaller_limit_reuses_one_slot_and_larger_limit_obeys_peer_credit() {
+    let mut single = Pair::with_limit(1);
+    for id in [0, 4] {
+        assert_eq!(single.client.open(true).unwrap(), id);
+        assert!(poll(single.client.open(true)).is_none());
+        single.client.write(id, MESSAGE).unwrap();
+        single.client.finish(id).unwrap();
+        let mut reply = Vec::new();
+        single.until(|client| read_available(client, id, &mut reply) && client.flushed(id));
+        assert_eq!(reply, MESSAGE);
+        single.client.release(id);
+    }
+    assert_eq!(single.server.connections.len(), 1);
+
+    for peer in [3, 128, 1024] {
+        let mut larger = Pair::with_limits(1024, peer);
+        let reserved = larger.client.buffered_bytes();
+        for n in 0..peer {
+            assert_eq!(larger.client.open(true).unwrap(), n as u64 * 4);
+        }
+        assert!(poll(larger.client.open(true)).is_none());
+        assert!(larger.client.reusable());
+        assert_eq!(larger.client.buffered_bytes(), reserved);
+    }
+}
+
+#[test]
+fn default_receive_window_keeps_the_last_active_reader_moving() {
+    let mut pair = Pair::new();
+    let payload = vec![0x26; 8192];
+    let mut stalled = Vec::new();
+    // Fill 127 receive windows without returning any credit to the peer.
+    for _ in 1..pair.client.stream_limit() {
+        let id = pair.client.open(true).unwrap();
+        stalled.push(id);
+        assert_eq!(pair.client.write(id, &payload).unwrap(), payload.len());
+        pair.client.finish(id).unwrap();
+        pair.until(|client| client.flushed(id));
+    }
+    // Cross several application and connection flow-control updates while
+    // the other responses remain entirely unread.
+    let active = pair.client.open(true).unwrap();
+    for _ in 0..48 {
+        assert_eq!(pair.client.write(active, &payload).unwrap(), payload.len());
+        let mut reply = Vec::new();
+        pair.until(|client| {
+            read_available(client, active, &mut reply);
+            reply.len() == payload.len()
+        });
+        assert_eq!(reply, payload);
+    }
+    for id in stalled {
+        let mut response = Vec::new();
+        pair.until(|client| read_available(client, id, &mut response));
+        assert_eq!(response, payload);
+        pair.client.release(id);
+    }
 }
 
 #[test]
@@ -342,14 +420,15 @@ fn resets_stops_and_late_events_do_not_interfere_with_a_large_sibling() {
 
 #[test]
 fn pending_cancellations_are_bounded_and_slots_reopen_on_ack() {
-    let mut pair = Pair::new();
+    let limit = 3;
+    let mut pair = Pair::with_limit(limit);
     let mut opened = 0;
     while let Some(id) = poll(pair.client.open(true)) {
         pair.client.cancel(id, 42);
         opened += 1;
-        assert!(opened <= 2 * MAX_CLIENT_BIDI_STREAMS);
+        assert!(opened <= 2 * limit);
     }
-    assert_eq!(opened, 2 * MAX_CLIENT_BIDI_STREAMS);
+    assert_eq!(opened, 2 * limit);
     assert!(pair.client.reusable());
     let mut next = None;
     pair.until(|client| {

@@ -82,6 +82,7 @@ pub(crate) struct Pool {
     pub(super) timers: TimerService,
     pub(super) extended: Registry,
     pub(super) limit: usize,
+    pub(super) stream_limit: usize,
     timeout: Duration,
     descriptors: Arc<Limit>,
     // Newest last. None permanently disables returns when the worker drains.
@@ -94,6 +95,7 @@ impl Pool {
             timers,
             extended: Registry::default(),
             limit: config.proxy_pool_max_idle,
+            stream_limit: config.max_concurrent_streams as usize,
             timeout: Duration::from_millis(config.proxy_pool_idle_timeout_ms),
             descriptors: capacity::socket_limit(),
             idle: Mutex::new((config.proxy_pool_max_idle != 0).then(IdleQueue::default)),

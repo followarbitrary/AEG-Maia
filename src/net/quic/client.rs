@@ -17,11 +17,9 @@ use std::time::{Duration, Instant};
 
 const BATCH: usize = 32;
 const PAYLOAD: usize = 1472;
-/// Concurrent local bidirectional streams per outbound connection. The
-/// remote peer's current stream credit can impose a smaller limit.
-pub const MAX_CLIENT_BIDI_STREAMS: usize = 32;
-const STREAM_WINDOW: u32 = 16 * 1024;
-const RECEIVE_WINDOW: u32 = (MAX_CLIENT_BIDI_STREAMS as u32 + 4) * STREAM_WINDOW;
+/// Largest supported limit for [Client::connect_with_stream_limit].
+pub const MAX_CLIENT_BIDI_STREAMS: usize = super::MAX_CONCURRENT_BIDI_STREAMS;
+const WRITE_QUANTUM: usize = 16 * 1024;
 const SEND_WINDOW: u32 = 128 * 1024;
 // quinn retains stopped receivers until the peer supplies a final offset.
 // Rotate after this many early stops even if the peer keeps granting new
@@ -30,6 +28,21 @@ const MAX_EARLY_STOPS: usize = 1024;
 const CRYPTO: usize = 16 * 1024;
 const LOCAL_UNI: usize = 3;
 const REMOTE_UNI: usize = 8;
+
+// For wider pools keep the default payload reservation below 1.5 MiB.
+// quinn-proto may defer advertising MAX_DATA until the application has
+// returned one eighth of its receive window. Leave this much slack beyond
+// every request and peer control stream's allowance so even the last
+// unblocked reader can keep advancing when all its siblings are stalled.
+fn receive_windows(max_streams: usize) -> (u32, u32) {
+    let stream = if max_streams <= 64 {
+        16 * 1024
+    } else {
+        8 * 1024
+    };
+    let total = (max_streams + REMOTE_UNI) as u32 * stream;
+    (stream, total + total.div_ceil(7))
+}
 
 struct Stream {
     id: StreamId,
@@ -59,6 +72,8 @@ pub struct Client {
     deadline: Option<Instant>,
     packet: Vec<u8>,
     streams: Vec<Stream>,
+    stream_limit: usize,
+    receive_window: u32,
     active_bidi: usize,
     early_stops: usize,
     exhausted: bool,
@@ -75,6 +90,32 @@ impl Client {
         timeout: Duration,
         waker: &Waker,
     ) -> io::Result<Self> {
+        Self::connect_with_stream_limit(
+            connector,
+            remote,
+            tls,
+            server_name,
+            timeout,
+            waker,
+            super::DEFAULT_CONCURRENT_BIDI_STREAMS,
+        )
+    }
+
+    /// Start a connection with a local limit on simultaneous requests
+    /// (1 through [MAX_CLIENT_BIDI_STREAMS]). Peer stream credit still
+    /// applies. This limit does not restrict the lifetime request count.
+    pub fn connect_with_stream_limit(
+        connector: &Connector,
+        remote: RemoteEndpoint,
+        tls: Arc<rustls::ClientConfig>,
+        server_name: ServerName<'static>,
+        timeout: Duration,
+        waker: &Waker,
+        max_streams: usize,
+    ) -> io::Result<Self> {
+        if !(1..=MAX_CLIENT_BIDI_STREAMS).contains(&max_streams) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
         let now = Instant::now();
         let deadline = now + ConnectOptions::new(timeout)?.timeout();
         let remote = remote.address();
@@ -89,14 +130,13 @@ impl Client {
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         let crypto = QuicClientConfig::try_from(tls)
             .map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let (stream_window, receive_window) = receive_windows(max_streams);
         let mut transport = TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(0u32.into())
             .max_concurrent_uni_streams((REMOTE_UNI as u32).into())
-            // Leave connection credit for peer control streams even when
-            // downstream backpressure fills all request streams.
-            .stream_receive_window(STREAM_WINDOW.into())
-            .receive_window(RECEIVE_WINDOW.into())
+            .stream_receive_window(stream_window.into())
+            .receive_window(receive_window.into())
             .send_window(SEND_WINDOW.into())
             .send_fairness(true)
             .crypto_buffer_size(CRYPTO)
@@ -132,7 +172,9 @@ impl Client {
             handshake: Some(deadline),
             deadline: None,
             packet: Vec::with_capacity(PAYLOAD),
-            streams: Vec::with_capacity(MAX_CLIENT_BIDI_STREAMS + LOCAL_UNI + REMOTE_UNI),
+            streams: Vec::with_capacity(max_streams + LOCAL_UNI + REMOTE_UNI),
+            stream_limit: max_streams,
+            receive_window,
             active_bidi: 0,
             early_stops: 0,
             exhausted: false,
@@ -300,10 +342,15 @@ impl Client {
         self.deadline
     }
 
+    /// Configured maximum number of active bidirectional request streams.
+    pub fn stream_limit(&self) -> usize {
+        self.stream_limit
+    }
+
     /// Reserve full transport payload windows even while idle. The protocol
     /// does not expose an instantaneous byte count for out-of-order data.
     pub fn buffered_bytes(&self) -> usize {
-        (RECEIVE_WINDOW + SEND_WINDOW) as usize
+        (self.receive_window + SEND_WINDOW) as usize
             + CRYPTO
             + self.packet.capacity()
             + self.alpn.capacity()
@@ -348,8 +395,8 @@ impl Client {
             }
             // Bound both live request state and outstanding FIN/reset state
             // retained by the transport after an owner releases its slot.
-            if self.active_bidi >= MAX_CLIENT_BIDI_STREAMS
-                || self.conn.streams().send_streams() >= 2 * MAX_CLIENT_BIDI_STREAMS + LOCAL_UNI
+            if self.active_bidi >= self.stream_limit
+                || self.conn.streams().send_streams() >= 2 * self.stream_limit + LOCAL_UNI
             {
                 return Err(ErrorKind::WouldBlock.into());
             }
@@ -508,7 +555,7 @@ impl Client {
     /// siblings in the shared send window.
     pub fn write(&mut self, id: u64, buf: &[u8]) -> io::Result<usize> {
         let id = self.send_id(id)?;
-        let buf = &buf[..buf.len().min(STREAM_WINDOW as usize)];
+        let buf = &buf[..buf.len().min(WRITE_QUANTUM)];
         self.conn.send_stream(id).write(buf).map_err(|e| match e {
             WriteError::Blocked => ErrorKind::WouldBlock.into(),
             _ => io::Error::new(ErrorKind::BrokenPipe, e),
@@ -584,6 +631,41 @@ mod tests {
     }
 
     #[test]
+    fn stream_limits_are_validated_before_registration_and_windows_match_the_budget() {
+        let connector = Connector::new();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let remote = RemoteEndpoint::new(peer.local_addr().unwrap()).unwrap();
+        let (_, tls) = configs(ALPN);
+        let connect = |limit| {
+            Client::connect_with_stream_limit(
+                &connector,
+                remote,
+                tls.clone(),
+                "localhost".try_into().unwrap(),
+                Duration::from_secs(5),
+                Waker::noop(),
+                limit,
+            )
+        };
+        for limit in [0, 1025, usize::MAX] {
+            assert!(matches!(connect(limit), Err(e) if e.kind() == ErrorKind::InvalidInput));
+        }
+        assert!(connector.reactor.lock().unwrap().is_empty());
+        for limit in [1, 32, 64, 65, 128, 1024] {
+            let client = connect(limit).unwrap();
+            assert_eq!(client.stream_limit(), limit);
+            let (stream, connection) = receive_windows(limit);
+            // Even if every stream is paused, the connection can always
+            // reach the next QUIC credit-update threshold.
+            assert!(connection - connection / 8 >= stream * (limit + REMOTE_UNI) as u32);
+            assert!(client.buffered_bytes() >= connection as usize + SEND_WINDOW as usize + CRYPTO);
+            if limit == 128 {
+                assert!(client.buffered_bytes() <= 1536 * 1024);
+            }
+        }
+    }
+
+    #[test]
     fn silent_peer_uses_deadline_and_cancel_suppresses_pending_wake() {
         let connector = Connector::new();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -603,6 +685,7 @@ mod tests {
             &signal.clone().into(),
         )
         .unwrap();
+        assert_eq!(client.stream_limit(), 128);
         assert!(!client.drive().unwrap());
         assert!(client.deadline().unwrap() <= client.handshake.unwrap());
         assert_eq!(connector.dispatch_network_events().unwrap(), 0);

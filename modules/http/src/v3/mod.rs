@@ -126,6 +126,10 @@ impl quic::Application for Http3 {
 
     const EXTRA_UNI_STREAMS: u64 = 2;
 
+    fn max_concurrent_bidi_streams(&self) -> usize {
+        self.config.max_concurrent_streams as usize
+    }
+
     fn batch_uni(id: u64) -> bool {
         id == QPACK_DECODER_STREAM
     }

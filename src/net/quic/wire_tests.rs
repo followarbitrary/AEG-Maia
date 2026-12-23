@@ -235,6 +235,10 @@ fn flight() -> Flight {
     let Some(KeyChange::OneRtt { keys: app, .. }) = client.write_hs(&mut finished) else {
         panic!("missing 1-RTT keys")
     };
+    assert_eq!(
+        client.quic_transport_parameters().unwrap(),
+        params::server(ORIGINAL, id, test_config().idle_timeout_ms, 128)
+    );
     let mut datagram = packet::seal(
         Level::Handshake,
         id,

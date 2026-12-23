@@ -278,6 +278,8 @@ proxy_pool_idle_timeout_ms = 30000
 # With at least 32 KiB per configured connection, HTTP/1 can reuse an existing
 # charge up to 512 bytes until the retained buffers are empty or released.
 # At the same threshold, v2 can precharge 512 bytes for the first stream head.
+# Short exchanges can reuse this credit until full release, growth, or a
+# shrink with less than 8 KiB of confirmed shared space remaining.
 # QUIC can reserve 4 KiB for bursts and return excess above 8 KiB of slack
 # down to 4 KiB. Empty buffers release the entire charge. Both reservations
 # count against this limit and must leave at least 8 KiB free.

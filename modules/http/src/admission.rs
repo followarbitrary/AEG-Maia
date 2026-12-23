@@ -132,6 +132,7 @@ pub(crate) struct Lease {
     request_ip: Option<IpAddr>,
     charged: usize,
     reuse_limit: usize,
+    prepaid_head: bool,
     quic_headroom: bool,
 }
 
@@ -264,6 +265,7 @@ impl Admission {
             request_ip: None,
             charged,
             reuse_limit: 0,
+            prepaid_head: false,
             quic_headroom: quic
                 && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET,
         };
@@ -333,6 +335,7 @@ impl Lease {
             request_ip: None,
             charged,
             reuse_limit: 0,
+            prepaid_head: charged != 0,
             quic_headroom: false,
         }))
     }
@@ -444,13 +447,21 @@ impl Lease {
         {
             return true;
         }
-        if !self.usage.lock().unwrap_or_else(|e| e.into_inner()).retain(
-            self.id,
-            self.charged,
-            bytes,
-        ) {
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        // A short HTTP/2 exchange often shrinks twice (decoded head, then
+        // response) before releasing its buffers in the very same turn.
+        // Reuse only the original slot prepayment while space is plentiful.
+        if self.prepaid_head
+            && bytes != 0
+            && bytes < self.charged
+            && usage.free_bytes() >= MIN_SPARE_BUFFER
+        {
+            return true;
+        }
+        if !usage.retain(self.id, self.charged, bytes) {
             return false;
         }
+        self.prepaid_head = false;
         self.charged = bytes;
         true
     }

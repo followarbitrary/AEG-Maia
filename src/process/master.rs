@@ -217,6 +217,11 @@ impl Bindings {
     }
 }
 
+fn control_closed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
+}
+
 struct Child {
     info: PeerInfo,
     channel: Channel,
@@ -274,9 +279,10 @@ impl Child {
         cancel_timer(timers, &mut self.kill_timer);
     }
 
-    fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) {
+    // Only a close racing retirement needs the supervisor to drain replies.
+    fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) -> Option<std::io::Error> {
         if !self.accepts_control() {
-            return;
+            return None;
         }
         let byte_len = match message.encode() {
             Ok(bytes) => bytes.len(),
@@ -286,7 +292,7 @@ impl Child {
                     logger,
                     format_args!("outbox encode failed: {error}"),
                 );
-                return;
+                return None;
             }
         };
         if self.outbox.len() >= MAX_OUTBOX_FRAMES
@@ -295,26 +301,27 @@ impl Child {
             // Reap can broadcast many generations' removals in one batch before
             // the event loop's regular flush. Only evict when an actual send
             // attempt cannot free enough budget, preserving FIFO and accounting.
-            self.flush(poller, logger);
-            if self.channel_failed {
-                return;
+            let closed = self.flush(poller, logger);
+            if closed.is_some() || self.channel_failed {
+                return closed;
             }
         }
         if self.outbox.len() >= MAX_OUTBOX_FRAMES {
             self.fail_channel(poller, logger, "outbox frame limit exceeded (1024 frames)");
-            return;
+            return None;
         }
         if byte_len > MAX_OUTBOX_BYTES.saturating_sub(self.outbox_bytes) {
             self.fail_channel(poller, logger, "outbox byte limit exceeded (1048576 bytes)");
-            return;
+            return None;
         }
         self.outbox.push_back(Queued { message, byte_len });
         self.outbox_bytes += byte_len;
+        None
     }
 
-    fn flush(&mut self, poller: &Poller, logger: &Logger) {
+    fn flush(&mut self, poller: &Poller, logger: &Logger) -> Option<std::io::Error> {
         if !self.accepts_control() {
-            return;
+            return None;
         }
         while let Some(queued) = self.outbox.front() {
             match self.channel.send(&queued.message, None) {
@@ -323,12 +330,16 @@ impl Child {
                 }
                 // Preserve the complete head frame and its byte charge for retry.
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if self.retiring.is_some() && control_closed(&error) => {
+                    return Some(error);
+                }
                 Err(error) => {
                     self.fail_channel(poller, logger, error);
                     break;
                 }
             }
         }
+        None
     }
 
     fn detach_control(&mut self, poller: &Poller) {
@@ -854,22 +865,35 @@ impl Master {
 
     fn queue(&mut self, slot: usize, message: Wire) {
         if let Some(child) = self.children.get_mut(&slot) {
-            child.queue(message, &self.poller, &self.logger);
-            if child.channel_failed {
+            if let Some(error) = child.queue(message, &self.poller, &self.logger) {
+                self.drain_control(slot, Some(error));
+            } else if child.channel_failed {
                 child.cancel_timers(&self.timers);
             }
         }
     }
     fn flush(&mut self) {
+        let mut closed = Vec::new();
         for child in self.children.values_mut() {
-            child.flush(&self.poller, &self.logger);
-            if child.channel_failed {
+            if let Some(error) = child.flush(&self.poller, &self.logger) {
+                closed.push((child.info.slot, error));
+            } else if child.channel_failed {
                 child.cancel_timers(&self.timers);
             }
+        }
+        for (slot, error) in closed {
+            self.drain_control(slot, Some(error));
         }
     }
 
     fn receive(&mut self, slot: usize) {
+        self.drain_control(slot, None);
+    }
+
+    // A peer removal can race a worker closing after its last drain tick.
+    // Even if the write failed, Quiesced may still be in the receive queue.
+    fn drain_control(&mut self, slot: usize, mut close: Option<std::io::Error>) {
+        let mut retried_reset = false;
         loop {
             let packet = match self.children.get(&slot) {
                 Some(c) if c.accepts_control() => c.channel.recv::<Wire>(),
@@ -933,17 +957,30 @@ impl Master {
                         format_args!("master: unexpected binary control frame from slot={slot}"),
                     ),
                 },
-                Ok(None) => return,
-                Err(error) => {
+                // Linux can report the pending reset before delivering
+                // already-queued replies. Probe again once, retaining the
+                // error even if the next read would block.
+                Err(error)
+                    if !retried_reset
+                        && error.kind() == std::io::ErrorKind::ConnectionReset
+                        && self.children[&slot].retiring.is_some()
+                        && !self.children[&slot].quiesced =>
+                {
+                    retried_reset = true;
+                    close = Some(error);
+                }
+                other => {
+                    // A read error (including malformed data) takes priority.
+                    // WouldBlock ends a normal read, but cannot clear a failed write.
+                    let Some(error) = other.err().or(close) else {
+                        return;
+                    };
                     if let Some(c) = self.children.get_mut(&slot) {
-                        // Linux closes the child's control socket in _exit before
-                        // waitpid necessarily sees a zombie. A retiring worker has
-                        // already acknowledged Quit. Let waitpid report its status,
-                        // retaining a bounded fallback even for unlimited drains.
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof
-                            && c.retiring.is_some()
-                            && c.quiesced
-                        {
+                        // Closing SOCK_SEQPACKET with unread peer updates can
+                        // reset the socket instead of reporting EOF. Only after
+                        // Quit was acknowledged may we wait for the exit status
+                        // with a bounded fallback, even during unlimited drains.
+                        if control_closed(&error) && c.retiring.is_some() && c.quiesced {
                             c.awaiting_exit = true;
                             c.detach_control(&self.poller);
                             if c.kill_timer.is_none() {
@@ -2052,6 +2089,97 @@ mod tests {
             assert!(master.children[&1].channel_failed);
             wait_child_exit(master, 1);
         });
+    }
+
+    fn retiring_peer(master: &mut Master) -> Channel {
+        let peer = insert_test_child(master, 0);
+        master.retire(0, Instant::now());
+        master.flush();
+        assert!(matches!(
+            peer.recv::<Wire>().unwrap().unwrap().message,
+            Wire::Quit
+        ));
+        peer
+    }
+
+    fn queue_removal(master: &mut Master) {
+        master.queue(
+            0,
+            Wire::RemovePeer(RemovePeerFrame {
+                peer: PeerKey {
+                    slot: 1,
+                    incarnation: 1,
+                },
+            }),
+        );
+    }
+
+    fn assert_waiting_for_reap(master: &Master) {
+        let child = &master.children[&0];
+        assert!(child.quiesced && child.awaiting_exit);
+        assert!(!child.channel_failed);
+        assert!(child.outbox.is_empty());
+        assert_eq!(child.outbox_bytes, 0);
+        assert!(master.timers.contains(child.kill_timer.unwrap()));
+        assert_child_running(master, 0);
+    }
+
+    #[test]
+    fn retiring_peer_close_with_unread_removal_waits_for_reap() {
+        if isolated_test("retiring_peer_close_with_unread_removal_waits_for_reap") {
+            return;
+        }
+        for read_ack in [true, false] {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let peer = retiring_peer(master);
+                peer.send(&Wire::Quiesced, None).unwrap();
+                if read_ack {
+                    master.receive(0);
+                }
+                // A draining worker must still see peer updates until it exits.
+                queue_removal(master);
+                master.flush();
+                assert!(matches!(
+                    peer.recv::<Wire>().unwrap().unwrap().message,
+                    Wire::RemovePeer(_)
+                ));
+                // The next update races the worker's final close. Linux reports
+                // ECONNRESET instead of EOF when the packet is left unread.
+                queue_removal(master);
+                master.flush();
+                drop(peer);
+                master.receive(0);
+                assert_waiting_for_reap(master);
+            });
+        }
+    }
+
+    #[test]
+    fn retiring_peer_close_during_broadcast_requires_quiesced() {
+        if isolated_test("retiring_peer_close_during_broadcast_requires_quiesced") {
+            return;
+        }
+        for ack in ["received", "pending", "missing"] {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let peer = retiring_peer(master);
+                if ack != "missing" {
+                    peer.send(&Wire::Quiesced, None).unwrap();
+                }
+                if ack == "received" {
+                    master.receive(0);
+                }
+                // The supervisor flushes broadcasts before polling for ACKs.
+                queue_removal(master);
+                drop(peer);
+                master.flush();
+                if ack == "missing" {
+                    assert!(master.children[&0].channel_failed);
+                    wait_child_exit(master, 0);
+                } else {
+                    assert_waiting_for_reap(master);
+                }
+            });
+        }
     }
 
     #[test]

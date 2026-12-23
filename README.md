@@ -459,6 +459,7 @@ body = "matched a numeric item\n"
 ```
 
 - `listen` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1 和 HTTP/2，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
+- Linux 多 worker 同时启用 HTTP/2 和 HTTP/3 时，单个 worker 每轮对每个监听地址最多接收 2 条新 TCP 连接，减少一批长连接集中在同一个 worker 的机会。若 HTTP 监听地址数少于 worker 数，已有 QUIC 连接的 worker 每轮最多接收 1 条。启用 HTTP/1 反代接入均衡的实例沿用原有策略。接入时尚未协商 ALPN，因此混合监听上的 HTTP/1.1 新连接也受影响。已建立的连接仍沿用原来的每轮处理预算。
 - `[modules.http]` 下的 `tcp_nodelay` 默认 `true`，只对 HTTP/1 和 HTTP/2 有效。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
 - `allowed_hosts` 默认 `["*"]`。域名大小写不敏感，支持 IPv4、括号 IPv6 及可选端口。未配置端口时允许请求使用任意端口，配置端口后要求精确匹配。不做 DNS、IDNA 或子域通配。生产部署应显式限制域名。
 - 三个版本允许的请求方法最长为 32 字节，超长方法返回 501。完成请求头解析和客户端限额检查后，HTTP 在读取后续正文或解码 chunk 前检查 Host 白名单和路径。Host 不在白名单时返回 403，已通过协议解析的请求若 Host 或路径非法则返回 400。HTTP/1 请求声明了非零 `Content-Length` 或使用 chunked 时，提前拒绝的响应携带 `Connection: close`，并丢弃剩余输入。HTTP/1 的无正文请求仍遵循 keep-alive 配置。HTTP/2 和 HTTP/3 只结束被拒绝的流。
@@ -1026,7 +1027,7 @@ Linux SIGHUP / Windows reload 事件
 - startup_timeout_ms 限制模块启动及 Ready/Activated 握手。即使 drain_timeout_ms 为 0，退役时仍在启动的补拉进程也受原启动期限约束，直到确认激活或停止接收。
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
-- Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。已确认停止接收新连接的退役 worker 关闭控制通道后，master 以 waitpid 的退出状态为准，并保留 `kill_timeout_ms` 兜底。活跃 worker 的控制通道异常关闭仍立即按故障处理。
+- Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。退役 worker 关闭控制通道时，若仍有未读的成员变更通知，master 可能先遇到连接重置或写入失败。master 会读取已排队的确认消息，只有收到 `Quiesced` 后才等待 waitpid 的退出状态，并保留 `kill_timeout_ms` 兜底。活跃 worker 或未确认退役的 worker 异常断开仍按故障处理。
 - 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 强制终止最老的必要数量排空代，**确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以发送最后的数据报，直至退出。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
 - 更改 `pid_file`、`memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需完整重启 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。

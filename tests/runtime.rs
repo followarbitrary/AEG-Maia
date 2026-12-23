@@ -1708,6 +1708,15 @@ fn forty_eight_workers_start_under_a_1024_descriptor_limit() {
     );
     drop(client);
     runtime.stop();
+    let logs = runtime.master.logs();
+    assert!(!logs.contains("master: channel failure"), "{logs}");
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("master: reaped ") && line.contains(" status=0"))
+            .count(),
+        48,
+        "{logs}"
+    );
 }
 
 // All five routes are exact matches, not a severity threshold. JSON strings and

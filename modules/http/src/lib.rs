@@ -272,6 +272,29 @@ fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, Strin
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn multiplexed_accept_budget(
+    config: &HttpConfig,
+    workers: usize,
+    active_quic: bool,
+    budget: usize,
+) -> usize {
+    // ALPN is still unknown at accept time. A TLS burst can grow the core
+    // batch enough to place a whole group of persistent H2 sockets on one
+    // worker. Limit that burst without reducing service for existing peers.
+    if budget <= 1 || workers <= 1 || !config.supports("v2") || !config.supports("v3") {
+        return budget;
+    }
+    // Each UDP address belongs to one worker. Only favour another worker
+    // when there is one without an HTTP UDP listener. Never defer a ready
+    // accept just because QUIC has a live (possibly idle) connection.
+    if active_quic && config.listen.len() < workers {
+        1
+    } else {
+        budget.min(2)
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn balance_proxy_connections(config: &HttpConfig) -> bool {
     config.supports("v1")
         && config.all_routes().any(|route| {
@@ -522,6 +545,15 @@ impl Module for HttpModule {
                 ctx.config.process.workers,
                 budget,
             ),
+            Some(state) => multiplexed_accept_budget(
+                &state.config,
+                ctx.config.process.workers,
+                state
+                    .quic
+                    .as_ref()
+                    .is_some_and(|s| s.connection_count() != 0),
+                budget,
+            ),
             _ => budget,
         }
     }
@@ -770,6 +802,34 @@ mod tests {
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
+
+    #[test]
+    fn mixed_accept_bursts_share_tcp_without_stalling_an_active_quic_worker() {
+        let mut config = HttpConfig {
+            listen: vec!["127.0.0.1:8443".into()],
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            ..Default::default()
+        };
+        for budget in [0, 1, 2, 4, 8, 16] {
+            assert_eq!(multiplexed_accept_budget(&config, 1, true, budget), budget);
+            assert_eq!(
+                multiplexed_accept_budget(&config, 4, false, budget),
+                budget.min(2)
+            );
+            assert_eq!(
+                multiplexed_accept_budget(&config, 4, true, budget),
+                budget.min(1)
+            );
+        }
+        config.versions = Some(vec!["v2".into(), "v3".into()]);
+        assert_eq!(multiplexed_accept_budget(&config, 2, true, 8), 1);
+        config.listen.push("127.0.0.1:9443".into());
+        assert_eq!(multiplexed_accept_budget(&config, 2, true, 8), 2);
+        for versions in [vec!["v1", "v2"], vec!["v1", "v3"], vec!["v2"], vec!["v3"]] {
+            config.versions = Some(versions.into_iter().map(str::to_owned).collect());
+            assert_eq!(multiplexed_accept_budget(&config, 4, true, 16), 16);
+        }
+    }
 
     #[test]
     fn enabling_quic_keeps_tcp_proxy_accept_balancing_for_site_routes() {

@@ -8,7 +8,7 @@ mod application;
 #[cfg(feature = "quic-client")]
 mod client;
 #[cfg(feature = "quic-client")]
-pub use client::Client;
+pub use client::{Client, MAX_CLIENT_BIDI_STREAMS};
 mod connection;
 mod flows;
 mod handshake;

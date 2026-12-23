@@ -1,4 +1,4 @@
-//! HTTP/3 framing for the dedicated upstream CONNECT stream. Reuse the
+//! HTTP/3 framing for upstream CONNECT streams. Reuse the
 //! server's frame, control and QPACK parsers with the client stream roles.
 use super::*;
 use crate::reverse_proxy::multiplexed::validate_fields;
@@ -12,8 +12,8 @@ mod tests;
 const INVALID: ErrorKind = ErrorKind::InvalidData;
 pub(in crate::v3) static LIMITS: LazyLock<HttpConfig> = LazyLock::new(HttpConfig::default);
 
-/// One request needs no dynamic table. With capacity zero we may omit
-/// both local QPACK streams, while accepting both peer streams (RFC 9204 §4.2).
+/// Independent field sections need no dynamic table. With capacity zero
+/// both local QPACK streams can be omitted (RFC 9204 §4.2).
 pub(in crate::v3) fn preface() -> Vec<u8> {
     settings_with_capacity(MAX_RESPONSE_HEADER_BYTES, 0, 0, false)
 }
@@ -26,10 +26,11 @@ impl Control {
         }
     }
 
-    pub(in crate::v3) fn ready(&self, started: bool, size: u64) -> io::Result<bool> {
-        if self.goaway.is_some_and(|id| !started || id == 0) {
-            return Err(ErrorKind::ConnectionAborted.into());
-        }
+    pub(in crate::v3) fn accepting(&self) -> bool {
+        self.goaway.is_none() && (!self.settings || self.connect_enabled)
+    }
+
+    pub(in crate::v3) fn ready(&self, size: u64) -> io::Result<bool> {
         if !self.settings {
             return Ok(false);
         }

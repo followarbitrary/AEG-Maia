@@ -1,11 +1,11 @@
-//! A dedicated outbound QUIC v1 connection. The worker owns scheduling;
+//! A multiplexed outbound QUIC v1 connection. The worker owns scheduling;
 //! quinn-proto owns packet protection, flow control, ACKs and retransmission.
 use crate::net::{
     ConnectOptions, Connector, RemoteEndpoint, reactor::DatagramWatch, socket_interrupted,
 };
 use quinn_proto::{
     ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig,
-    Event, ReadError, Side, StreamEvent, StreamId, TransportConfig, WriteError,
+    Event, ReadError, Side, StreamEvent, StreamId, TransportConfig, VarInt, WriteError,
     crypto::rustls::{HandshakeData, QuicClientConfig},
 };
 use rustls::pki_types::ServerName;
@@ -17,7 +17,16 @@ use std::time::{Duration, Instant};
 
 const BATCH: usize = 32;
 const PAYLOAD: usize = 1472;
-const WINDOW: u32 = 64 * 1024;
+/// Concurrent local bidirectional streams per outbound connection. The
+/// remote peer's current stream credit can impose a smaller limit.
+pub const MAX_CLIENT_BIDI_STREAMS: usize = 32;
+const STREAM_WINDOW: u32 = 16 * 1024;
+const RECEIVE_WINDOW: u32 = (MAX_CLIENT_BIDI_STREAMS as u32 + 4) * STREAM_WINDOW;
+const SEND_WINDOW: u32 = 128 * 1024;
+// quinn retains stopped receivers until the peer supplies a final offset.
+// Rotate after this many early stops even if the peer keeps granting new
+// streams without ever finishing the previous ones.
+const MAX_EARLY_STOPS: usize = 1024;
 const CRYPTO: usize = 16 * 1024;
 const LOCAL_UNI: usize = 3;
 const REMOTE_UNI: usize = 8;
@@ -26,18 +35,21 @@ struct Stream {
     id: StreamId,
     eof: bool,
     stopped: bool,
+    reset: Option<VarInt>,
     flushed: bool,
 }
 
-/// One nonblocking QUIC connection with one local bidirectional stream,
+/// One nonblocking QUIC connection with reusable bidirectional stream slots,
 /// up to three local unidirectional streams and eight peer unidirectional streams.
-/// All limits are per connection, including streams that have finished.
+/// Call [Self::release] or [Self::cancel] when a request owner goes away.
+/// The connection waker stays registered even when there are no requests.
 ///
 /// Call [Self::drive] on each wake or [Self::deadline], and after stream I/O.
 /// Stream operations report `WouldBlock` while pending. An error from
 /// [Self::drive] is terminal. Dropping the client cancels the UDP watch.
 pub struct Client {
-    io: DatagramWatch,
+    io: Option<DatagramWatch>,
+    peer_close: Option<u64>,
     remote: SocketAddr,
     endpoint: Endpoint,
     handle: ConnectionHandle,
@@ -47,6 +59,9 @@ pub struct Client {
     deadline: Option<Instant>,
     packet: Vec<u8>,
     streams: Vec<Stream>,
+    active_bidi: usize,
+    early_stops: usize,
+    exhausted: bool,
 }
 
 impl Client {
@@ -78,11 +93,12 @@ impl Client {
         transport
             .max_concurrent_bidi_streams(0u32.into())
             .max_concurrent_uni_streams((REMOTE_UNI as u32).into())
-            // A backpressured data stream must leave some connection credit
-            // for the peer's control streams.
-            .stream_receive_window((WINDOW * 3 / 4).into())
-            .receive_window(WINDOW.into())
-            .send_window(WINDOW.into())
+            // Leave connection credit for peer control streams even when
+            // downstream backpressure fills all request streams.
+            .stream_receive_window(STREAM_WINDOW.into())
+            .receive_window(RECEIVE_WINDOW.into())
+            .send_window(SEND_WINDOW.into())
+            .send_fairness(true)
             .crypto_buffer_size(CRYPTO)
             .datagram_receive_buffer_size(None)
             .datagram_send_buffer_size(0)
@@ -106,7 +122,8 @@ impl Client {
         socket.set_nonblocking(true)?;
         socket.connect(remote)?;
         let mut client = Self {
-            io: DatagramWatch::new(connector, socket, waker)?,
+            io: Some(DatagramWatch::new(connector, socket, waker)?),
+            peer_close: None,
             remote,
             endpoint,
             handle,
@@ -115,7 +132,10 @@ impl Client {
             handshake: Some(deadline),
             deadline: None,
             packet: Vec::with_capacity(PAYLOAD),
-            streams: Vec::with_capacity(1 + LOCAL_UNI + REMOTE_UNI),
+            streams: Vec::with_capacity(MAX_CLIENT_BIDI_STREAMS + LOCAL_UNI + REMOTE_UNI),
+            active_bidi: 0,
+            early_stops: 0,
+            exhausted: false,
         };
         client.drive()?;
         Ok(client)
@@ -142,6 +162,13 @@ impl Client {
             match event {
                 Event::ConnectionLost { reason } => {
                     let _ = self.transmit(now);
+                    if let quinn_proto::ConnectionError::ApplicationClosed(close) = &reason {
+                        self.peer_close = Some(close.error_code.into_inner());
+                    }
+                    // A peer can close as soon as its last data is ACKed.
+                    // Retain received data, but stop watching the UDP socket.
+                    self.deadline = None;
+                    self.io = None;
                     return Err(reason.into());
                 }
                 Event::Connected => {
@@ -159,11 +186,17 @@ impl Client {
                 Event::Stream(event) => {
                     match event {
                         StreamEvent::Finished { id } => {
-                            self.stream_mut(id)?.flushed = true;
+                            // An ACK can outlive its request owner. Stream IDs
+                            // never repeat, so it cannot complete a newer one.
+                            if let Some(stream) = self.stream_mut(id) {
+                                stream.flushed = true;
+                            }
                         }
                         StreamEvent::Stopped { id, error_code } => {
                             // STOP_SENDING does not close the receive half.
-                            self.stream_mut(id)?.stopped = true;
+                            if let Some(stream) = self.stream_mut(id) {
+                                stream.stopped = true;
+                            }
                             let _ = self.conn.send_stream(id).reset(error_code);
                         }
                         _ => {}
@@ -183,17 +216,20 @@ impl Client {
             .chain(self.conn.poll_timeout())
             .min();
         if wake {
-            self.io.wake();
+            if let Some(io) = &self.io {
+                io.wake();
+            }
         }
         Ok(self.handshake.is_none())
     }
 
     fn receive(&mut self, now: Instant) -> io::Result<()> {
+        let io = self.io.as_mut().ok_or(ErrorKind::NotConnected)?;
         // A spare byte detects truncation of datagrams beyond the advertised limit.
         let mut buf = [0; PAYLOAD + 1];
         let mut response = Vec::new();
         for _ in 0..BATCH {
-            let n = match self.io.socket().recv(&mut buf) {
+            let n = match io.socket().recv(&mut buf) {
                 Ok(n) if n <= PAYLOAD => n,
                 Ok(_) => continue,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -219,37 +255,44 @@ impl Client {
                 Some(DatagramEvent::ConnectionEvent(_, event)) => self.conn.handle_event(event),
                 Some(DatagramEvent::Response(tx)) => {
                     // Stateless replies to unrelated packets are best effort.
-                    let _ = self.io.socket().send(&response[..tx.size]);
+                    let _ = io.socket().send(&response[..tx.size]);
                 }
                 _ => {}
             }
         }
-        self.io.wake();
+        io.wake();
         Ok(())
     }
 
     fn transmit(&mut self, now: Instant) -> io::Result<()> {
+        let io = self.io.as_mut().ok_or(ErrorKind::NotConnected)?;
         for _ in 0..BATCH {
             // Never advance the protocol past an unsent datagram.
             if self.packet.is_empty() {
                 let Some(tx) = self.conn.poll_transmit(now, 1, &mut self.packet) else {
                     self.packet.clear();
-                    return self.io.writable(false);
+                    return io.writable(false);
                 };
                 self.packet.truncate(tx.size);
             }
-            match self.io.socket().send(&self.packet) {
+            match io.socket().send(&self.packet) {
                 Ok(n) if n == self.packet.len() => self.packet.clear(),
                 Ok(_) => return Err(ErrorKind::WriteZero.into()),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                    return self.io.writable(true);
+                    return io.writable(true);
                 }
                 Err(error) if socket_interrupted(&error) => continue,
                 Err(error) => return Err(error),
             }
         }
-        self.io.wake();
-        self.io.writable(false)
+        io.wake();
+        io.writable(false)
+    }
+
+    /// Peer application close code, if received. The transport is terminal,
+    /// but [Self::read] can still drain bytes received before the close.
+    pub fn peer_close_code(&self) -> Option<u64> {
+        self.peer_close
     }
 
     /// Next required maintenance time, including handshake and loss timers.
@@ -260,7 +303,7 @@ impl Client {
     /// Reserve full transport payload windows even while idle. The protocol
     /// does not expose an instantaneous byte count for out-of-order data.
     pub fn buffered_bytes(&self) -> usize {
-        2 * WINDOW as usize
+        (RECEIVE_WINDOW + SEND_WINDOW) as usize
             + CRYPTO
             + self.packet.capacity()
             + self.alpn.capacity()
@@ -274,11 +317,8 @@ impl Client {
         Ok(())
     }
 
-    fn stream_mut(&mut self, id: StreamId) -> io::Result<&mut Stream> {
-        self.streams
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or(ErrorKind::InvalidInput.into())
+    fn stream_mut(&mut self, id: StreamId) -> Option<&mut Stream> {
+        self.streams.iter_mut().find(|s| s.id == id)
     }
 
     fn track(&mut self, id: StreamId) -> u64 {
@@ -286,27 +326,103 @@ impl Client {
             id,
             eof: false,
             stopped: false,
+            reset: None,
             flushed: false,
         });
         id.into()
     }
 
-    /// Open a local stream when the peer grants stream credit.
+    /// False means the connection should drain without taking new requests.
+    /// A temporary shortage of local slots or peer credit does not retire it.
+    pub fn reusable(&self) -> bool {
+        !self.conn.is_closed() && !self.exhausted && self.early_stops < MAX_EARLY_STOPS
+    }
+
+    /// Open a local stream. A pool may try another connection on `WouldBlock`
+    /// without disturbing any streams already using this one.
     pub fn open(&mut self, bidi: bool) -> io::Result<u64> {
         self.ready()?;
-        let dir = if bidi { Dir::Bi } else { Dir::Uni };
-        let limit = if bidi { 1 } else { LOCAL_UNI };
-        if self
+        let dir = if bidi {
+            if !self.reusable() {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            // Bound both live request state and outstanding FIN/reset state
+            // retained by the transport after an owner releases its slot.
+            if self.active_bidi >= MAX_CLIENT_BIDI_STREAMS
+                || self.conn.streams().send_streams() >= 2 * MAX_CLIENT_BIDI_STREAMS + LOCAL_UNI
+            {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            Dir::Bi
+        } else {
+            if self
+                .streams
+                .iter()
+                .filter(|s| s.id.initiator() == Side::Client && s.id.dir() == Dir::Uni)
+                .count()
+                >= LOCAL_UNI
+            {
+                return Err(ErrorKind::InvalidInput.into());
+            }
+            Dir::Uni
+        };
+        let id = self.conn.streams().open(dir).ok_or(ErrorKind::WouldBlock)?;
+        if bidi {
+            self.active_bidi += 1;
+            self.exhausted = id.index() == (1 << 60) - 1;
+        }
+        Ok(self.track(id))
+    }
+
+    /// Release a completed request. Preserve any pending FIN and its data
+    /// until acknowledged. Stop unread response data if the owner finished
+    /// early. Releasing an already released or non-request stream is a no-op.
+    pub fn release(&mut self, id: u64) {
+        self.retire(id, None);
+    }
+
+    /// Abandon one request with RESET_STREAM and STOP_SENDING, leaving
+    /// siblings untouched. The application error code must fit a QUIC varint.
+    /// A code outside that range falls back to zero.
+    pub fn cancel(&mut self, id: u64, error_code: u64) {
+        self.retire(id, Some(VarInt::from_u64(error_code).unwrap_or_default()));
+    }
+
+    fn retire(&mut self, id: u64, reset: Option<VarInt>) {
+        let Some(index) = self
             .streams
             .iter()
-            .filter(|s| s.id.initiator() == Side::Client && s.id.dir() == dir)
-            .count()
-            >= limit
-        {
-            return Err(ErrorKind::InvalidInput.into());
+            .position(|s| s.id.dir() == Dir::Bi && u64::from(s.id) == id)
+        else {
+            return;
+        };
+        let stream = self.streams.swap_remove(index);
+        self.active_bidi -= 1;
+        if !stream.eof && stream.reset.is_none() {
+            let mut receive = self.conn.recv_stream(stream.id);
+            // An exact-size application read may have consumed the last byte
+            // without ever asking for EOF. Retire those receivers normally.
+            let finished = match receive.read(true) {
+                Ok(mut chunks) => matches!(chunks.next(1), Ok(None) | Err(ReadError::Reset(_))),
+                Err(_) => true,
+            };
+            if !finished && receive.stop(reset.unwrap_or_default()).is_ok() {
+                self.early_stops += 1;
+            }
         }
-        let id = self.conn.streams().open(dir).ok_or(ErrorKind::WouldBlock)?;
-        Ok(self.track(id))
+        if !stream.flushed && !stream.stopped {
+            let mut send = self.conn.send_stream(stream.id);
+            if let Some(code) = reset {
+                let _ = send.reset(code);
+            } else {
+                let _ = send.finish();
+            }
+        }
+        // An owner may release from Drop, with no subsequent application
+        // traffic. Schedule the final control frames and credit updates.
+        if let Some(io) = &self.io {
+            io.wake();
+        }
     }
 
     /// Accept a server-initiated unidirectional stream.
@@ -334,6 +450,12 @@ impl Client {
         if stream.id.initiator() == Side::Client && stream.id.dir() == Dir::Uni {
             return Err(ErrorKind::InvalidInput.into());
         }
+        if let Some(code) = stream.reset {
+            return Err(io::Error::new(
+                ErrorKind::ConnectionReset,
+                ReadError::Reset(code),
+            ));
+        }
         if buf.is_empty() || stream.eof {
             return Ok(0);
         }
@@ -352,8 +474,17 @@ impl Client {
                     break;
                 }
                 Err(ReadError::Blocked) if n > 0 => break,
+                Err(ReadError::Blocked) if self.peer_close.is_some() => {
+                    return Err(ErrorKind::UnexpectedEof.into());
+                }
                 Err(ReadError::Blocked) => return Err(ErrorKind::WouldBlock.into()),
-                Err(error) => return Err(io::Error::new(ErrorKind::ConnectionReset, error)),
+                Err(ReadError::Reset(code)) => {
+                    stream.reset = Some(code);
+                    return Err(io::Error::new(
+                        ErrorKind::ConnectionReset,
+                        ReadError::Reset(code),
+                    ));
+                }
             }
         }
         let _ = chunks.finalize();
@@ -367,15 +498,17 @@ impl Client {
             .iter()
             .find(|s| u64::from(s.id) == id && s.id.initiator() == Side::Client)
             .ok_or(ErrorKind::InvalidInput)?;
-        if stream.stopped {
+        if stream.stopped || self.conn.is_closed() {
             return Err(ErrorKind::BrokenPipe.into());
         }
         Ok(stream.id)
     }
 
-    /// Queue as many bytes as transport and stream credit allow.
+    /// Queue at most one stream quantum so a large write leaves room for
+    /// siblings in the shared send window.
     pub fn write(&mut self, id: u64, buf: &[u8]) -> io::Result<usize> {
         let id = self.send_id(id)?;
+        let buf = &buf[..buf.len().min(STREAM_WINDOW as usize)];
         self.conn.send_stream(id).write(buf).map_err(|e| match e {
             WriteError::Blocked => ErrorKind::WouldBlock.into(),
             _ => io::Error::new(ErrorKind::BrokenPipe, e),
@@ -408,6 +541,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
+        let Some(io) = &self.io else { return };
         if self.conn.is_closed() {
             return;
         }
@@ -416,7 +550,7 @@ impl Drop for Client {
         self.conn.close(now, 0u32.into(), Default::default());
         self.packet.clear();
         if let Some(tx) = self.conn.poll_transmit(now, 1, &mut self.packet) {
-            let _ = self.io.socket().send(&self.packet[..tx.size]);
+            let _ = io.socket().send(&self.packet[..tx.size]);
         }
     }
 }
@@ -476,7 +610,7 @@ mod tests {
 
         // Force a writable notification, then cancel between snapshot and
         // delivery. No stale callback may resurrect the dropped connection.
-        client.io.writable(true).unwrap();
+        client.io.as_mut().unwrap().writable(true).unwrap();
         let mut notes = Notifications::default();
         assert_eq!(
             connector
@@ -487,7 +621,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        client.io.writable(false).unwrap();
+        client.io.as_mut().unwrap().writable(false).unwrap();
         assert_eq!(connector.dispatch_network_events().unwrap(), 0);
         client.handshake = Some(Instant::now());
         assert_eq!(client.drive().unwrap_err().kind(), ErrorKind::TimedOut);

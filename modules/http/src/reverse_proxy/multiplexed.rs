@@ -1,4 +1,5 @@
-//! Per-session extended CONNECT to a dedicated HTTP/2 or HTTP/3 origin.
+//! Extended CONNECT over worker-local, multiplexed HTTP/2 and HTTP/3 origins.
+mod shared;
 use super::{
     ExchangeContext, ExchangePoll, Peer, Permit, Relay, RelayPoll, Socket, gateway_error, request,
 };
@@ -9,22 +10,33 @@ use crate::types::{
 use crate::websocket::handshake;
 use crate::wire::ClientIo;
 use crate::{Header, HttpContext, StreamResponse, WebSocketUpstream};
+use shared::{Checkout, Flight, Route, Signal, Stream, Waiter};
+pub(super) use shared::{Registry, Shared};
 use std::io::{self, Read, Write};
+use std::sync::Arc;
 use std::task::Waker;
 use std::time::Instant;
 
-/// A dedicated upstream owns flow control, headers and DATA framing. The
-/// WebSocket inspector sees only the ordered byte stream in each direction.
-pub(crate) trait Transport: Read + Write + Send {
-    fn poll_head(&mut self) -> io::Result<Option<Vec<Field>>>;
+/// The connection owns framing, compression state and flow control. A
+/// stream remains addressable until release, even after a terminal error,
+/// so retry policy can always check whether any CONNECT bytes were sent.
+/// A drive error is connection-wide. Stream errors surface on stream I/O.
+pub(crate) trait Multiplexer: Send {
+    fn open(&mut self, request: Vec<Field>, waker: &Waker) -> io::Result<Option<u64>>;
+    fn reusable(&self) -> bool;
+    fn release(&mut self, id: u64);
+    fn poll_head(&mut self, id: u64) -> io::Result<Option<Vec<Field>>>;
+    fn read(&mut self, id: u64, buf: &mut [u8]) -> io::Result<usize>;
+    fn write(&mut self, id: u64, buf: &[u8]) -> io::Result<usize>;
+    fn flush(&mut self, id: u64) -> io::Result<()>;
     fn drive(&mut self) -> io::Result<()>;
-    fn interest(&mut self, read: bool, write: bool);
-    fn shutdown(&mut self) -> io::Result<()>;
+    fn interest(&mut self, id: u64, read: bool, write: bool);
+    fn shutdown(&mut self, id: u64) -> io::Result<()>;
     fn buffered_bytes(&self) -> usize;
     fn deadline(&self) -> Option<Instant> {
         None
     }
-    fn started(&self) -> bool;
+    fn started(&self, id: u64) -> bool;
 }
 
 /// Check interim response fields or trailers received from the origin.
@@ -56,11 +68,6 @@ pub(crate) fn validate_fields(fields: &[Field], trailers: bool) -> io::Result<()
 pub(super) const TLS_REQUIRED: &str =
     "WebSocket v3 requires TLS on every backend (wss://, https:// or a TLS policy with host:port)";
 
-pub(super) struct Stream {
-    io: Box<dyn Transport>,
-    _descriptor: Permit,
-}
-
 pub(super) enum Connection {
     Upgrade(Socket),
     Extended(Stream),
@@ -70,28 +77,28 @@ impl Peer {
     pub(crate) fn buffered_bytes(&self) -> usize {
         match &self.socket {
             Connection::Upgrade(_) => 0,
-            Connection::Extended(stream) => stream.io.buffered_bytes(),
+            Connection::Extended(stream) => stream.buffered_bytes(),
         }
     }
 
     pub(crate) fn deadline(&self) -> Option<Instant> {
         match &self.socket {
             Connection::Upgrade(_) => None,
-            Connection::Extended(stream) => stream.io.deadline(),
+            Connection::Extended(stream) => stream.deadline(),
         }
     }
 
     pub(crate) fn set_interest(&mut self, read: bool, write: bool) {
         match &mut self.socket {
             Connection::Upgrade(s) => s.connection.set_interest(read, write),
-            Connection::Extended(stream) => stream.io.interest(read, write),
+            Connection::Extended(stream) => stream.interest(read, write),
         }
     }
 
     pub(crate) fn drive(&mut self) -> io::Result<()> {
         match &mut self.socket {
             Connection::Upgrade(_) => Ok(()),
-            Connection::Extended(stream) => stream.io.drive(),
+            Connection::Extended(stream) => stream.drive(),
         }
     }
 
@@ -103,7 +110,7 @@ impl Peer {
                 }
                 s.connection.flush()
             }
-            Connection::Extended(stream) => stream.io.shutdown(),
+            Connection::Extended(stream) => stream.shutdown(),
         }
     }
 }
@@ -121,7 +128,7 @@ impl Read for Peer {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match &mut self.socket {
             Connection::Upgrade(s) => s.connection.read(buf),
-            Connection::Extended(stream) => stream.io.read(buf),
+            Connection::Extended(stream) => stream.read(buf),
         }
     }
 }
@@ -130,14 +137,14 @@ impl Write for Peer {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match &mut self.socket {
             Connection::Upgrade(s) => s.connection.write(buf),
-            Connection::Extended(stream) => stream.io.write(buf),
+            Connection::Extended(stream) => stream.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match &mut self.socket {
             Connection::Upgrade(s) => s.connection.flush(),
-            Connection::Extended(stream) => stream.io.flush(),
+            Connection::Extended(stream) => stream.flush(),
         }
     }
 }
@@ -246,6 +253,9 @@ pub(super) struct Opening {
     version: WebSocketUpstream,
     fields: Vec<Field>,
     stream: Option<Stream>,
+    flight: Option<Arc<Flight>>,
+    waiting: Option<Waiter>,
+    fresh: bool,
     rejection: Option<Response>,
 }
 
@@ -255,12 +265,18 @@ impl Opening {
             version,
             fields,
             stream: None,
+            flight: None,
+            waiting: None,
+            fresh: false,
             rejection: None,
         })
     }
 
     pub(super) fn cancel(&mut self) {
         self.stream = None;
+        self.flight = None;
+        self.waiting = None;
+        self.fresh = false;
         self.rejection = None;
     }
 
@@ -275,7 +291,7 @@ impl Opening {
                 bytes += header.name.capacity() + header.value.capacity();
             }
         }
-        bytes.saturating_add(self.stream.as_ref().map_or(0, |s| s.io.buffered_bytes()))
+        bytes.saturating_add(self.stream.as_ref().map_or(0, |s| s.buffered_bytes()))
     }
 
     fn request(&self, authority: &str) -> Result<Vec<Field>, u16> {
@@ -296,7 +312,44 @@ impl Opening {
     ) -> Result<Option<ExchangePoll>, u16> {
         let origin = &relay.origin;
         let dial = &mut relay.dial;
-        let (io, permit): (Box<dyn Transport>, Permit) = match self.version {
+        let pool = &worker.upstreams;
+        // DNS completion belongs to the downstream task, including when
+        // connection-bound credentials require a private transport.
+        if self.flight.is_none() && !dial.resolve(origin, worker, waker)? {
+            return Ok(Some(ExchangePoll::Wait(Some(dial.wake_at))));
+        }
+        if relay.poolable && self.flight.is_none() && !self.fresh {
+            if self.waiting.as_ref().is_some_and(Waiter::pending) {
+                return Ok(Some(ExchangePoll::Wait(Some(dial.deadline))));
+            }
+            self.waiting = None;
+            let peers = dial.candidates();
+            let route = Route {
+                key: origin.key.clone(),
+                version: self.version,
+                endpoint: *peers.first().ok_or(502u16)?,
+            };
+            let fields = self.request(&origin.key.authority)?;
+            match pool
+                .extended
+                .checkout(route, peers, &fields, waker)
+                .map_err(gateway_error)?
+            {
+                Checkout::Open(stream) => {
+                    dial.reused = true;
+                    self.stream = Some(stream);
+                    return Ok(None);
+                }
+                Checkout::Dial(flight) => self.flight = Some(flight),
+                Checkout::Wait(waiter) => {
+                    self.waiting = Some(waiter);
+                    return Ok(Some(ExchangePoll::Wait(Some(dial.deadline))));
+                }
+            }
+        }
+        let signal = Arc::new(Signal::default());
+        let notify = Waker::from(signal.clone());
+        let (io, permit, endpoint): (Box<dyn Multiplexer>, Permit, _) = match self.version {
             WebSocketUpstream::V1 => unreachable!("HTTP/1 uses Upgrade"),
             WebSocketUpstream::V2 => {
                 if relay.socket.is_none() {
@@ -315,31 +368,37 @@ impl Opening {
                     }
                 }
                 let socket = relay.socket.take().unwrap();
-                let client = crate::v2::client::Client::new(
-                    socket.connection,
-                    self.request(&origin.key.authority)?,
-                    waker,
-                )
-                .map_err(gateway_error)?;
-                (Box::new(client), socket._descriptor)
+                let client = crate::v2::client::Client::new(socket.connection, &notify)
+                    .map_err(gateway_error)?;
+                (Box::new(client), socket._descriptor, socket.endpoint)
             }
             WebSocketUpstream::V3 => {
-                let Some((connection, permit)) = dial.quic(origin, worker, waker)? else {
+                let Some((connection, permit, endpoint)) = dial.quic(origin, worker, &notify)?
+                else {
                     return Ok(Some(ExchangePoll::Wait(Some(dial.wake_at))));
                 };
-                let client = crate::v3::client::Client::new(
-                    connection,
-                    self.request(&origin.key.authority)?,
-                    waker,
-                )
-                .map_err(gateway_error)?;
-                (Box::new(client), permit)
+                let client =
+                    crate::v3::client::Client::new(connection, &notify).map_err(gateway_error)?;
+                (Box::new(client), permit, endpoint)
             }
         };
-        self.stream = Some(Stream {
-            io,
-            _descriptor: permit,
-        });
+        let route = Route {
+            key: origin.key.clone(),
+            version: self.version,
+            endpoint,
+        };
+        self.stream = Some(
+            Stream::first(
+                worker,
+                route,
+                signal,
+                io,
+                permit,
+                self.request(&origin.key.authority)?,
+                waker,
+            )
+            .map_err(gateway_error)?,
+        );
         Ok(None)
     }
 
@@ -350,6 +409,12 @@ impl Opening {
         waker: &Waker,
         ctx: &HttpContext,
     ) -> Result<RelayPoll, u16> {
+        // A sibling can flush queued HEADERS between our polls. Recheck
+        // commitment before the timeout path makes any failover decision.
+        if !relay.started && self.stream.as_ref().is_some_and(Stream::started) {
+            relay.started = true;
+            self.fields = Vec::new();
+        }
         if !relay.started && Instant::now() >= relay.dial.setup_deadline {
             return Err(504);
         }
@@ -358,13 +423,17 @@ impl Opening {
                 return Ok(RelayPoll::Http(wait));
             }
         }
-        let io = &mut self.stream.as_mut().expect("connected").io;
+        let io = self.stream.as_ref().expect("connected");
         if self.rejection.is_none() {
             let head = io.poll_head();
             // Check commitment even on an error in this same callback.
             if io.started() && !relay.started {
                 relay.started = true;
                 self.fields = Vec::new();
+                if relay.poolable && !relay.dial.reused && head.is_ok() {
+                    io.publish(worker);
+                }
+                self.flight = None;
             }
             let Some(fields) = head.map_err(gateway_error)? else {
                 let mut deadline = io.deadline();
@@ -463,11 +532,15 @@ impl Relay {
         let mut result = opening.poll(self, worker, waker, ctx);
         if matches!(result, Err(502 | 504))
             && !self.started
-            && opening.version == WebSocketUpstream::V3
-            && self.dial.has_next_address()
+            && (self.dial.reused
+                || (opening.version == WebSocketUpstream::V3 && self.dial.has_next_address()))
             && Instant::now() < self.dial.deadline
         {
             opening.cancel();
+            // Retry a stale checkout once, without selecting the same
+            // connection again. A QUIC retry also advances the DNS list.
+            opening.fresh = true;
+            self.dial.reused = false;
             result = Ok(RelayPoll::Http(ExchangePoll::Yield));
         }
         self.opening = Some(opening);

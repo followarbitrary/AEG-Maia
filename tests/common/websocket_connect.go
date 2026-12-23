@@ -15,6 +15,8 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -171,7 +173,12 @@ func serveOrigin() {
 	check(err)
 	defer packet.Close()
 	addr := packet.LocalAddr().String()
+	type connectionID struct{}
+	var connections atomic.Uint64
 	server := http3.Server{
+		ConnContext: func(ctx context.Context, _ quic.Connection) context.Context {
+			return context.WithValue(ctx, connectionID{}, strconv.FormatUint(connections.Add(1), 10))
+		},
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodConnect || r.Proto != "websocket" ||
@@ -189,6 +196,7 @@ func serveOrigin() {
 					log.Fatalf("unexpected %s in CONNECT request", name)
 				}
 			}
+			w.Header().Set("X-Origin-Connection", r.Context().Value(connectionID{}).(string))
 			switch r.URL.RequestURI() {
 			case "/refused":
 				w.WriteHeader(http.StatusForbidden)

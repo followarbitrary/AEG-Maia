@@ -114,6 +114,7 @@ pub struct ExchangeContext {
     pub resolver: Resolver,
     forwarded_hosts: router::HostIndex,
     upstreams: Arc<reverse_proxy::Pool>,
+    upstream_buffers: Option<admission::BufferHint>,
     proxy_limit: Arc<reverse_proxy::WorkerLimit>,
     checks: Mutex<reverse_proxy::Checks>,
     shared: Option<Arc<reverse_proxy::SharedWorker>>,
@@ -144,6 +145,7 @@ impl ExchangeContext {
             resolver: Resolver::default(),
             forwarded_hosts,
             upstreams: reverse_proxy::Pool::new(timers.clone(), config),
+            upstream_buffers: None,
             timers,
             proxy_limit: reverse_proxy::WorkerLimit::new(config.proxy_max_in_flight),
             checks: Mutex::default(),
@@ -446,6 +448,7 @@ impl Module for HttpModule {
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
+        exchanges.upstream_buffers = Some(admission.buffer_hint());
         let mut state = WorkerState {
             #[cfg(target_os = "linux")]
             balance_proxy_connections,

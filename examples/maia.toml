@@ -96,6 +96,9 @@ shared_bytes = 1048576
 # Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
 # one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
+# While WebSocket origins are pooled, each worker uses one such record
+# for the combined upstream buffer charge. With no spare record, new
+# WebSocket transports stay private to one session.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
 # Each registered Echo instance also needs 8 bytes for counters plus lock
 # and alignment space, even when it has no listeners.
@@ -254,7 +257,8 @@ max_connections_per_ip = 64
 # Groups and backend entries below can set tighter limits.
 proxy_max_in_flight = 1024
 # Idle limit across all upstreams is 0..1024 (default 128). Oldest idle sockets
-# are evicted first. Use 0 to close each upstream socket after its response.
+# are evicted first. Use 0 to disable idle retention. Active HTTP/2 and
+# HTTP/3 WebSocket origins can still carry multiple concurrent sessions.
 # Check worker count and the upstream FD budget. Set 32 for the previous limit.
 proxy_pool_max_idle = 128
 # Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).
@@ -408,12 +412,18 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # websocket = true
 
 # Optional WebSocket proxy. Normal HTTP requests use the same upstream.
-# websocket_upstream_version selects the dedicated upstream connection.
+# websocket_upstream_version selects the upstream handshake protocol.
 # v1 (default) uses HTTP/1.1 Upgrade. v2 uses prior knowledge or TLS with h2.
 # v3 requires a TLS origin, QUIC over UDP and ALPN h3. No automatic fallback.
 # v2 and v3 require extended CONNECT support in the upstream SETTINGS.
 # Ordinary HTTP requests and active health probes still use HTTP/1.1.
-# Sessions bypass the idle pool and hold proxy permits until disconnect.
+# Each session holds its own proxy permits until disconnect. v1 Upgrade
+# uses a private socket. v2 and v3 share compatible connections per worker
+# (up to 64 and 32 live streams respectively, subject to peer limits).
+# The last stream returns the connection to the shared idle pool.
+# Socket and transport buffer budgets apply once per physical connection,
+# including idle time. Allow about 736 KiB per v3 origin plus stream buffers.
+# NTLM and Negotiate requests use private connections.
 # ws and wss are aliases for http and https on websocket-enabled routes.
 # Use proxy_backends or proxy_upstream for multiple backends.
 # [[modules.http.routes]]

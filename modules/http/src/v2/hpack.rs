@@ -362,8 +362,9 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    /// One CONNECT per dedicated connection. Disable dynamic indexing in
-    /// the initial block so any peer table-size setting can be honored.
+    /// Keep outgoing CONNECT blocks independent so a queued request can
+    /// be cancelled without invalidating later HPACK references. A zero
+    /// dynamic table honors every peer table-size setting.
     pub(super) fn request(fields: &Fields) -> Vec<u8> {
         let mut encoder = Self::default();
         encoder.table.resize(0);

@@ -1,8 +1,9 @@
-//! Idle HTTP/1.1 sockets belong to one worker. A checked-out socket has a
-//! single owner and is completely absent from this pool until response EOF.
+//! HTTP/1.1 sockets and idle extended-CONNECT transports share one
+//! worker-local expiry and eviction queue. Active transports live outside it.
 
 use super::PoolKey;
 use super::capacity::{self, Limit, Permit};
+use super::multiplexed::{Registry, Shared};
 use crate::HttpConfig;
 use aeg_maia::net::{ConnectedConnection, RemoteEndpoint};
 use aeg_maia::timer::{TimerId, TimerService};
@@ -51,9 +52,14 @@ impl Socket {
     }
 }
 
+enum Resource {
+    Http(Socket),
+    Extended(Arc<Shared>),
+}
+
 struct Idle {
     key: Arc<PoolKey>,
-    socket: Socket,
+    socket: Resource,
     expires: Instant,
     id: u64,
 }
@@ -73,7 +79,8 @@ struct Expiry {
 }
 
 pub(crate) struct Pool {
-    timers: TimerService,
+    pub(super) timers: TimerService,
+    pub(super) extended: Registry,
     pub(super) limit: usize,
     timeout: Duration,
     descriptors: Arc<Limit>,
@@ -85,6 +92,7 @@ impl Pool {
     pub(crate) fn new(timers: TimerService, config: &HttpConfig) -> Arc<Self> {
         Arc::new(Self {
             timers,
+            extended: Registry::default(),
             limit: config.proxy_pool_max_idle,
             timeout: Duration::from_millis(config.proxy_pool_idle_timeout_ms),
             descriptors: capacity::socket_limit(),
@@ -161,13 +169,13 @@ impl Pool {
         // force a fresh dial while another matching socket is idle. Bound
         // work when a whole batch closes before its I/O notifications run.
         for _ in 0..4 {
-            let mut entry = {
+            let entry = {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
                 let idle = &mut guard.as_mut()?.entries;
                 let index = idle.iter().rposition(|entry| {
                     let pooled = entry.key.as_ref();
                     (std::ptr::eq(pooled, key) || pooled == key)
-                        && peers.contains(&entry.socket.endpoint)
+                        && matches!(&entry.socket, Resource::Http(s) if peers.contains(&s.endpoint))
                 })?;
                 idle.remove(index)?
             };
@@ -176,17 +184,43 @@ impl Pool {
             }
             // EOF or unsolicited bytes might already be queued before the worker
             // dispatches the idle waker. TLS must also check buffered records.
-            if entry.socket.connection.try_watch_idle(waker.clone()) {
-                return Some(entry.socket);
+            let Resource::Http(mut http) = entry.socket else {
+                unreachable!()
+            };
+            if http.connection.try_watch_idle(waker.clone()) {
+                return Some(http);
             }
         }
         None
     }
 
-    pub(super) fn put(self: &Arc<Self>, key: Arc<PoolKey>, mut socket: Socket) {
+    pub(super) fn put(self: &Arc<Self>, key: Arc<PoolKey>, socket: Socket) {
         if !socket.connection.can_pool(key.tls.is_some()) {
             return;
         }
+        self.retain(key, Resource::Http(socket));
+    }
+
+    pub(super) fn put_extended(self: &Arc<Self>, key: Arc<PoolKey>, owner: Arc<Shared>) {
+        self.retain(key, Resource::Extended(owner));
+    }
+
+    // Claim this particular idle interval before admitting its first new stream.
+    // A weak reference from a late I/O callback cannot undo eviction or expiry.
+    pub(super) fn take_extended(&self, owner: &Arc<Shared>) -> bool {
+        let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(idle) = guard.as_mut() else {
+            return false;
+        };
+        let Some(index) = idle.entries.iter().position(|entry|
+            matches!(&entry.socket, Resource::Extended(shared) if Arc::ptr_eq(shared, owner))
+        ) else { return false };
+        idle.entries
+            .remove(index)
+            .is_some_and(|entry| entry.expires > Instant::now())
+    }
+
+    fn retain(self: &Arc<Self>, key: Arc<PoolKey>, mut socket: Resource) {
         let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
         let Some(idle) = guard.as_mut() else { return };
         let Some(expires) = Instant::now().checked_add(self.timeout) else {
@@ -215,7 +249,9 @@ impl Pool {
         }
         // Replace the previous client's waker. Only TLS control messages
         // can legitimately arrive while an HTTP connection is idle.
-        socket.watch_idle(self, id);
+        if let Resource::Http(http) = &mut socket {
+            http.watch_idle(self, id);
+        }
         if idle.entries.len() >= self.limit {
             idle.entries.pop_front();
         }
@@ -276,7 +312,10 @@ impl Pool {
         let Some(idle) = guard.as_mut() else { return };
         if let Some(index) = idle.entries.iter().position(|entry| entry.id == id) {
             let entry = &mut idle.entries[index];
-            if entry.key.tls.is_some() && entry.socket.connection.is_reusable_tls() {
+            let Resource::Http(socket) = &mut entry.socket else {
+                return;
+            };
+            if entry.key.tls.is_some() && socket.connection.is_reusable_tls() {
                 return;
             }
             idle.entries.remove(index);
@@ -284,6 +323,7 @@ impl Pool {
     }
 
     pub(crate) fn close(&self) {
+        self.extended.close();
         let idle = self.idle.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(timer) = idle.and_then(|queue| queue.timer) {
             self.timers.cancel(timer.id);

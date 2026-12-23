@@ -29,11 +29,12 @@ fn connect_waits_for_complete_positive_setting_and_peer_header_limit() {
     let mut control = Control::upstream();
     let mut stream = UniStream::default();
     for byte in settings(257, 0, true) {
-        assert!(!control.ready(false, 256).unwrap());
+        assert!(!control.ready(256).unwrap());
         stream.feed(&[byte], false, &mut control).unwrap();
     }
-    assert!(control.ready(false, 257).unwrap());
-    assert!(control.ready(false, 258).is_err());
+    assert!(control.ready(257).unwrap());
+    assert!(control.accepting());
+    assert!(control.ready(258).is_err());
     for payload in [&[][..], &[8, 0]] {
         let mut control = Control::upstream();
         let mut input = vec![0];
@@ -41,7 +42,8 @@ fn connect_waits_for_complete_positive_setting_and_peer_header_limit() {
         UniStream::default()
             .feed(&input, false, &mut control)
             .unwrap();
-        assert!(control.ready(false, 0).is_err());
+        assert!(control.ready(0).is_err());
+        assert!(!control.accepting());
     }
     for payload in [[8, 2].as_slice(), &[8, 1, 8, 1]] {
         let mut input = vec![0];
@@ -61,10 +63,10 @@ fn goaway_and_push_limits_obey_client_stream_ids() {
         .feed(&settings(16_384, 0, true), false, &mut control)
         .unwrap();
     stream.feed(&goaway(4), false, &mut control).unwrap();
-    assert!(control.ready(false, 32).is_err());
-    assert!(control.ready(true, 32).unwrap());
+    assert!(!control.accepting());
+    assert_eq!(control.goaway, Some(4));
     stream.feed(&goaway(0), false, &mut control).unwrap();
-    assert!(control.ready(true, 32).is_err());
+    assert_eq!(control.goaway, Some(0));
     for (illegal, reason) in [
         (goaway(1), ID_ERROR),
         (frame(MAX_PUSH_ID, &[0]), FRAME_UNEXPECTED),

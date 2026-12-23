@@ -206,6 +206,16 @@ impl Shared {
         result
     }
 
+    pub(super) fn upstream_buffers(&mut self) -> Option<usize> {
+        let mut owner = self.owner;
+        let limit = self.stream_limit;
+        let result = self
+            .reserve(|table| table.upstream_buffers(&mut owner, limit))
+            .ok()?;
+        self.owner = owner;
+        result
+    }
+
     pub(super) fn stream(&mut self, parent: usize) -> Option<usize> {
         let limit = self.stream_limit;
         self.reserve(|table| table.stream(parent, limit)).ok()?

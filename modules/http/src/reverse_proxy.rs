@@ -1,5 +1,5 @@
 //! Worker-local HTTP and WebSocket forwarding. Select a configured healthy origin before
-//! checking its connection pool. Each socket serves one exchange at a time.
+//! checking its connection pool. Extended CONNECT streams may share an origin connection.
 
 mod balance;
 #[cfg(test)]
@@ -468,7 +468,7 @@ impl ReverseProxyHandler {
             sent: 0,
             remaining,
             defer_end: streaming && request.version.is_multiplexed(),
-            poolable: !private && !upgrade,
+            poolable: !private && (!upgrade || extended.is_some()),
             ended: false,
         }))
     }

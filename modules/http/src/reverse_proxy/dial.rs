@@ -54,7 +54,7 @@ impl Dial {
         self.descriptor = None;
     }
 
-    fn resolve(
+    pub(super) fn resolve(
         &mut self,
         origin: &Origin,
         worker: &ExchangeContext,
@@ -84,6 +84,10 @@ impl Dial {
         Ok(true)
     }
 
+    pub(super) fn candidates(&self) -> &[RemoteEndpoint] {
+        &self.peers.as_deref().expect("resolved candidates")[self.index..]
+    }
+
     pub(super) fn has_next_address(&self) -> bool {
         self.peers
             .as_ref()
@@ -95,7 +99,7 @@ impl Dial {
         origin: &Origin,
         worker: &ExchangeContext,
         waker: &Waker,
-    ) -> Result<Option<(aeg_maia::net::quic::Client, Permit)>, u16> {
+    ) -> Result<Option<(aeg_maia::net::quic::Client, Permit, RemoteEndpoint)>, u16> {
         if !self.resolve(origin, worker, waker)? {
             return Ok(None);
         }
@@ -123,7 +127,7 @@ impl Dial {
             waker,
         )
         .map_err(gateway_error)?;
-        Ok(Some((client, permit)))
+        Ok(Some((client, permit, endpoint)))
     }
 
     pub(super) fn poll(

@@ -15,6 +15,10 @@ fn helper() -> PathBuf {
 }
 
 fn server(version: &str, routes: &str) -> Runtime {
+    configured(version, routes, "")
+}
+
+fn configured(version: &str, routes: &str, settings: &str) -> Runtime {
     let directory = TempDirectory::new();
     certificates(&directory.0);
     let (address, reservation): (_, std::os::fd::OwnedFd) = if version == "v3" {
@@ -28,6 +32,7 @@ fn server(version: &str, routes: &str) -> Runtime {
     let config = configuration(&directory.0, address, body)
         .replace("version = \"v1\"", &format!("version = \"{version}\""))
         .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
+        .replace("[modules.http]", &format!("[modules.http]\n{settings}"))
         + routes;
     fs::write(directory.0.join("https.toml"), config).unwrap();
     drop(reservation);
@@ -188,16 +193,34 @@ fn independent_h3_origin_negotiates_protocol_pushes_data_and_can_refuse() {
         "{head} {}",
         origin.logs()
     );
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-origin-connection: 1\r\n"),
+        "{head}"
+    );
     let mut body = [0; 6];
     refused.read_exact(&mut body).unwrap();
     assert_eq!(&body, b"denied");
-    let mut client = BufReader::new(tls_client(&front));
-    websocket::start_proxy(client.get_mut());
-    let fields = websocket::switching(&mut client);
-    assert_eq!(fields["sec-websocket-protocol"], "chat.v2");
-    assert_eq!(fields["set-cookie"], "room=1");
-    assert_eq!(websocket::receive(&mut client, 1), b"ready");
-    assert_eq!(websocket::receive(&mut client, 2), b"\x00\xff");
+    let open = || {
+        let mut client = BufReader::new(tls_client(&front));
+        websocket::start_proxy(client.get_mut());
+        let fields = websocket::switching(&mut client);
+        assert_eq!(fields["x-origin-connection"], "1");
+        assert_eq!(fields["sec-websocket-protocol"], "chat.v2");
+        assert_eq!(fields["set-cookie"], "room=1");
+        assert_eq!(websocket::receive(&mut client, 1), b"ready");
+        assert_eq!(websocket::receive(&mut client, 2), b"\x00\xff");
+        client
+    };
+    let mut client = open();
+    let mut others = (0..7).map(|_| open()).collect::<Vec<_>>();
+    for (index, sibling) in others.iter_mut().enumerate() {
+        websocket::send(sibling.get_mut(), 0x82, &vec![index as u8; 40000]);
+    }
+    for (index, sibling) in others.iter_mut().enumerate().rev() {
+        assert!(websocket::receive(sibling, 2) == vec![index as u8; 40000]);
+        close(sibling);
+    }
     for value in 0..3 {
         let bytes = vec![value; 40000];
         websocket::send(client.get_mut(), 0x82, &bytes);
@@ -205,9 +228,177 @@ fn independent_h3_origin_negotiates_protocol_pushes_data_and_can_refuse() {
     }
     websocket::send(client.get_mut(), 0x89, b"ping");
     assert_eq!(websocket::receive(&mut client, 10), b"ping");
-    websocket::send(client.get_mut(), 0x88, &1000u16.to_be_bytes());
-    assert_eq!(websocket::receive(&mut client, 8), 1000u16.to_be_bytes());
-    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+    close(&mut client);
+    close(&mut open());
     origin.assert_running();
     stop(&mut front);
+}
+
+fn close(client: &mut BufReader<TlsClient>) {
+    websocket::send(client.get_mut(), 0x88, &1000u16.to_be_bytes());
+    assert_eq!(websocket::receive(client, 8), 1000u16.to_be_bytes());
+    assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn concurrent_and_sequential_sessions_share_one_verified_connection_per_origin() {
+    for version in ["v2", "v3"] {
+        let mut origin = server(version, ECHO);
+        let routes = proxy(
+            origin.address,
+            &origin.directory.0.join("cert.pem"),
+            version,
+            &["/ws", "/proxy"],
+        );
+        // Eight distinct QUIC window reservations would not fit this budget.
+        let mut front = configured(
+            "v1",
+            &routes,
+            "proxy_max_in_flight = 8\nmax_buffer_bytes = 2097152",
+        );
+        // Establish separate downstream connections before sending any
+        // request, then race the cold pool without waiting for the first 101.
+        let mut clients = (0..8)
+            .map(|_| BufReader::new(tls_client(&front)))
+            .collect::<Vec<_>>();
+        for client in &mut clients {
+            client
+                .get_mut()
+                .write_all(websocket::UPGRADE.as_bytes())
+                .unwrap();
+            client.get_mut().flush().unwrap();
+        }
+        for client in &mut clients {
+            websocket::switching(client);
+        }
+        // The FD is shared, but all eight in-flight permits are occupied.
+        assert!(read_head(&mut upgrade(&front, "/ws")).starts_with("HTTP/1.1 503 "));
+        // Aborting one upgraded downstream should cancel just its stream.
+        drop(clients.pop());
+        for (i, client) in clients.iter_mut().enumerate() {
+            websocket::send(client.get_mut(), 0x82, &vec![i as u8; 40000]);
+        }
+        for (i, client) in clients.iter_mut().enumerate().rev() {
+            assert!(websocket::receive(client, 2) == vec![i as u8; 40000]);
+            close(client);
+        }
+        let mut later = upgrade(&front, "/proxy");
+        websocket::switching(&mut later);
+        websocket::send(later.get_mut(), 0x81, b"after idle");
+        assert_eq!(websocket::receive(&mut later, 1), b"after idle");
+        close(&mut later);
+        stop(&mut front);
+        stop(&mut origin);
+        let peers = origin_peers(&origin);
+        assert!(peers.len() >= 8, "{version} {}", origin.events());
+        assert!(
+            peers.iter().all(|peer| *peer == peers[0]),
+            "{version} {peers:?}"
+        );
+    }
+}
+
+fn origin_peers(origin: &Runtime) -> Vec<SocketAddr> {
+    origin
+        .events()
+        .lines()
+        .filter(|row| {
+            row.contains("|status=200|TLS|")
+                && (row.contains("|uri=/ws|") || row.contains("|uri=/proxy|"))
+        })
+        .map(|row| {
+            row.split_once("|peer=")
+                .unwrap()
+                .1
+                .split('|')
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect()
+}
+
+#[test]
+fn upstream_limits_and_goaway_preserve_existing_tunnels() {
+    for (version, settings) in [
+        ("v2", "max_concurrent_streams = 1"),
+        ("v2", "keep_alive_max_requests = 1"),
+        ("v3", "keep_alive_max_requests = 1"),
+    ] {
+        let mut origin = configured(version, ECHO, settings);
+        let routes = proxy(
+            origin.address,
+            &origin.directory.0.join("cert.pem"),
+            version,
+            &["/ws"],
+        );
+        let mut front = configured("v1", &routes, "proxy_max_in_flight = 2");
+        let mut a = upgrade(&front, "/ws");
+        websocket::switching(&mut a);
+        let mut b = upgrade(&front, "/ws");
+        websocket::switching(&mut b);
+        assert!(read_head(&mut upgrade(&front, "/ws")).starts_with("HTTP/1.1 503 "));
+        close(&mut b);
+        websocket::send(a.get_mut(), 0x81, b"still here");
+        assert_eq!(websocket::receive(&mut a, 1), b"still here");
+        close(&mut a);
+        stop(&mut front);
+        stop(&mut origin);
+        let peers = origin_peers(&origin);
+        assert_eq!(peers.len(), 2, "{version} {settings} {peers:?}");
+        assert_ne!(peers[0], peers[1], "{version} {settings}");
+    }
+}
+
+#[test]
+fn idle_policy_and_tls_trust_are_checked_before_sharing() {
+    let unrelated = TempDirectory::new();
+    certificates(&unrelated.0);
+    for (version, settings) in [
+        ("v2", "proxy_pool_max_idle = 0"),
+        ("v3", "proxy_pool_idle_timeout_ms = 50"),
+    ] {
+        let mut origin = server(version, ECHO);
+        let routes = proxy(
+            origin.address,
+            &origin.directory.0.join("cert.pem"),
+            version,
+            &["/ws"],
+        ) + &proxy(
+            origin.address,
+            &unrelated.0.join("cert.pem"),
+            version,
+            &["/proxy"],
+        );
+        let mut front = configured("v1", &routes, settings);
+        let mut a = upgrade(&front, "/ws");
+        websocket::switching(&mut a);
+        let mut b = upgrade(&front, "/ws");
+        websocket::switching(&mut b);
+        let mut private = BufReader::new(tls_client(&front));
+        let request =
+            websocket::UPGRADE.replace("\r\n\r\n", "\r\nAuthorization: Negotiate token\r\n\r\n");
+        private.get_mut().write_all(request.as_bytes()).unwrap();
+        private.get_mut().flush().unwrap();
+        websocket::switching(&mut private);
+        close(&mut private);
+        let denied = read_head(&mut upgrade(&front, "/proxy"));
+        assert!(denied.starts_with("HTTP/1.1 502 "), "{version} {denied}");
+        close(&mut a);
+        close(&mut b);
+        thread::sleep(Duration::from_millis(150));
+        let mut later = upgrade(&front, "/ws");
+        websocket::switching(&mut later);
+        close(&mut later);
+        stop(&mut front);
+        stop(&mut origin);
+        let peers = origin_peers(&origin);
+        assert_eq!(peers.len(), 4, "{version} {peers:?}");
+        let unique = peers
+            .iter()
+            .copied()
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique.len(), 3, "{version} {peers:?}");
+    }
 }

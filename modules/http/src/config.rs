@@ -248,6 +248,16 @@ impl CacheConfig {
     }
 }
 
+/// WebSocket handshake protocol, independent of the listener.
+/// Ordinary HTTP requests and active health checks still use HTTP/1.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSocketUpstream {
+    V1,
+    V2,
+    V3,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouteConfig {
@@ -257,12 +267,14 @@ pub struct RouteConfig {
     /// Enable WebSocket Upgrade or extended CONNECT. Proxy routes relay to their
     /// configured upstream. Standalone routes echo messages locally.
     pub websocket: bool,
+    /// Defaults to HTTP/1.1 Upgrade. v2 and v3 require extended CONNECT.
+    pub websocket_upstream_version: Option<WebSocketUpstream>,
     /// Omit to disable caching for this route.
     #[serde(deserialize_with = "deserialize_cache")]
     pub cache: Option<CacheConfig>,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
-    /// HTTP/1.1 origin, e.g. `localhost:9000` or `https://api.example.org`.
+    /// Proxy origin, e.g. `localhost:9000` or `https://api.example.org`.
     pub proxy_pass: Option<String>,
     /// A weighted group of origins instead of a single proxy_pass.
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
@@ -286,6 +298,7 @@ impl Default for RouteConfig {
             path: "/".into(),
             method: "GET".into(),
             websocket: false,
+            websocket_upstream_version: None,
             cache: None,
             static_root: None,
             proxy_pass: None,
@@ -554,6 +567,10 @@ impl HttpConfig {
                         "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
                     )
                 })?;
+                if route.websocket_upstream_version == Some(WebSocketUpstream::V3) {
+                    crate::ReverseProxyHandler::validate_quic_group(group)
+                        .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+                }
                 if !route.websocket
                     && group
                         .backends
@@ -604,6 +621,11 @@ impl RouteConfig {
             cache.validate()?;
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.websocket_upstream_version.is_some()
+            && (!self.websocket || (!inline_proxy && self.proxy_upstream.is_none()))
+        {
+            return Err("websocket_upstream_version requires a WebSocket proxy route".into());
+        }
         if !self.websocket
             && (self.proxy_pass.as_deref().is_some_and(websocket_address)
                 || self
@@ -767,6 +789,35 @@ mod tests {
             "body = 'hello'",
         ] {
             assert!(parse(&format!("{route}{option}")).is_err(), "{option}");
+        }
+    }
+
+    #[test]
+    fn websocket_upstream_protocol_is_explicit_and_validated_across_groups() {
+        let route = "[[routes]]\nwebsocket=true\nwebsocket_upstream_version=";
+        for (v, endpoint) in [
+            ("v1", "proxy_pass='ws://localhost'"),
+            ("v2", "proxy_pass='ws://localhost:8000'"),
+            ("v2", "proxy_pass='wss://localhost'"),
+            ("v3", "proxy_pass='wss://localhost'"),
+            ("v3", "proxy_pass='localhost:8443'\nproxy_tls={}"),
+            ("v3", "proxy_backends=[{address='https://localhost'}]"),
+            (
+                "v3",
+                "proxy_upstream='a'\n[upstreams.a]\nbackends=[{address='wss://localhost'}]",
+            ),
+        ] {
+            let cfg = parse(&format!("{route}'{v}'\n{endpoint}")).unwrap();
+            assert!(cfg.routes[0].websocket_upstream_version.is_some());
+        }
+        for config in [
+            "[[routes]]\nwebsocket_upstream_version='v2'\nproxy_pass='localhost:8000'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v2'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v4'\nproxy_pass='wss://localhost'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v3'\nproxy_pass='ws://localhost'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v3'\nproxy_upstream='a'\n[upstreams.a]\nbackends=[{address='localhost:8000'}]",
+        ] {
+            assert!(parse(config).is_err(), "{config}");
         }
     }
 

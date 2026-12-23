@@ -5,6 +5,10 @@
 //! Supply a TLS 1.3 server configuration with the intended ALPN identifiers.
 //! The worker calls [Server::tick] and forwards readiness and drain signals.
 mod application;
+#[cfg(feature = "quic-client")]
+mod client;
+#[cfg(feature = "quic-client")]
+pub use client::Client;
 mod connection;
 mod flows;
 mod handshake;

@@ -139,7 +139,12 @@ impl RouteHandlers<'_> {
         // Opt in per route, even if an ordinary HTTP route shares the same
         // scheduling, health and concurrency state.
         if route.websocket {
-            return Ok(Arc::new(handler.as_ref().clone().with_websocket()));
+            let version = route
+                .websocket_upstream_version
+                .unwrap_or(crate::WebSocketUpstream::V1);
+            return Ok(Arc::new(
+                handler.as_ref().clone().with_websocket_upstream(version)?,
+            ));
         }
         Ok(handler)
     }

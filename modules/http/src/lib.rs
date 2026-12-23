@@ -37,7 +37,10 @@ pub mod v3;
 pub mod websocket;
 mod wire;
 
-pub use config::{CacheConfig, HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig};
+pub use config::{
+    CacheConfig, HttpConfig, MatchType, RouteConfig, TrustedProxy, UpstreamConfig,
+    WebSocketUpstream,
+};
 pub use handlers::RouteHandlers;
 pub use reverse_proxy::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
 pub use router::Router;

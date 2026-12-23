@@ -408,8 +408,11 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # websocket = true
 
 # Optional WebSocket proxy. Normal HTTP requests use the same upstream.
-# Each session opens a dedicated HTTP/1.1 WS or WSS upstream connection.
-# Maia validates the upstream 101 before accepting the downstream handshake.
+# websocket_upstream_version selects the dedicated upstream connection.
+# v1 (default) uses HTTP/1.1 Upgrade. v2 uses prior knowledge or TLS with h2.
+# v3 requires a TLS origin, QUIC over UDP and ALPN h3. No automatic fallback.
+# v2 and v3 require extended CONNECT support in the upstream SETTINGS.
+# Ordinary HTTP requests and active health probes still use HTTP/1.1.
 # Sessions bypass the idle pool and hold proxy permits until disconnect.
 # ws and wss are aliases for http and https on websocket-enabled routes.
 # Use proxy_backends or proxy_upstream for multiple backends.
@@ -417,6 +420,14 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # path = "/chat"
 # websocket = true
 # proxy_pass = "ws://127.0.0.1:9000"
+# websocket_upstream_version = "v2"
+
+# Optional WebSocket proxy over QUIC with system trust roots.
+# [[modules.http.routes]]
+# path = "/events"
+# websocket = true
+# proxy_pass = "wss://chat.example.com:443"
+# websocket_upstream_version = "v3"
 
 [[modules.http.routes]]
 path = "/json"

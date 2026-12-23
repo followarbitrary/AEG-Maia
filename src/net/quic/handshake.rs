@@ -245,10 +245,9 @@ pub(super) mod tests {
     const PARAMETERS: &[u8] = b"\x0f\x06client\x09\x01\x03";
 
     #[allow(deprecated)]
-    pub(in crate::net::quic) fn endpoints(
+    pub(in crate::net::quic) fn configs(
         alpn: &[u8],
-        params: &[u8],
-    ) -> (Arc<rustls::ServerConfig>, quic::ClientConnection) {
+    ) -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let mut roots = rustls::RootCertStore::empty();
@@ -272,8 +271,16 @@ pub(super) mod tests {
         if !alpn.is_empty() {
             config.alpn_protocols = vec![alpn.to_vec()];
         }
+        (server, Arc::new(config))
+    }
+
+    pub(in crate::net::quic) fn endpoints(
+        alpn: &[u8],
+        params: &[u8],
+    ) -> (Arc<rustls::ServerConfig>, quic::ClientConnection) {
+        let (server, config) = configs(alpn);
         let client = quic::ClientConnection::new(
-            Arc::new(config),
+            config,
             quic::Version::V1,
             "localhost".try_into().unwrap(),
             params.to_vec(),

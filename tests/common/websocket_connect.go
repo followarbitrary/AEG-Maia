@@ -9,8 +9,10 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"time"
@@ -110,10 +112,117 @@ func exercise(ctx context.Context, client *http3.ClientConn, path string) {
 	check(res.Body.Close())
 }
 
+// The origin exercises Maia's upstream role using an independent HTTP/3
+// implementation. Only complete masked frames used by the fixture are valid.
+func echoFrames(stream http3.Stream) {
+	check(stream.SetDeadline(time.Now().Add(8 * time.Second)))
+	_, err := stream.Write([]byte("\x81\x05ready"))
+	check(err)
+	for {
+		var header [4]byte
+		_, err := io.ReadFull(stream, header[:2])
+		check(err)
+		op := header[0]
+		n := int(header[1] & 0x7f)
+		if header[1]&0x80 == 0 || n == 127 || (op >= 0x88 && n > 125) {
+			log.Fatalf("invalid masked WebSocket frame %x", header[:2])
+		}
+		header[1] = byte(n)
+		prefix := 2
+		if n == 126 {
+			_, err = io.ReadFull(stream, header[2:])
+			check(err)
+			n = int(binary.BigEndian.Uint16(header[2:]))
+			if n < 126 {
+				log.Fatal("non-minimal frame length")
+			}
+			prefix = 4
+		}
+		var mask [4]byte
+		_, err = io.ReadFull(stream, mask[:])
+		check(err)
+		frame := make([]byte, prefix+n)
+		copy(frame, header[:prefix])
+		_, err = io.ReadFull(stream, frame[prefix:])
+		check(err)
+		for i := 0; i < n; i++ {
+			frame[prefix+i] ^= mask[i%4]
+		}
+		switch op {
+		case 0x81, 0x82, 0x88:
+		case 0x89:
+			frame[0] = 0x8a
+		default:
+			log.Fatalf("unexpected WebSocket opcode %#x", op)
+		}
+		_, err = stream.Write(frame)
+		check(err)
+		if op == 0x88 {
+			check(stream.Close())
+			return
+		}
+	}
+}
+
+func serveOrigin() {
+	cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
+	check(err)
+	packet, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	check(err)
+	defer packet.Close()
+	addr := packet.LocalAddr().String()
+	server := http3.Server{
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodConnect || r.Proto != "websocket" ||
+				r.URL.Scheme != "https" || r.Host != addr || r.TLS.ServerName != "localhost" {
+				log.Fatalf("unexpected CONNECT %s %s %s sni=%q", r.Method, r.Proto, r.URL, r.TLS.ServerName)
+			}
+			require := func(name, expected string) {
+				if v := r.Header.Values(name); len(v) != 1 || v[0] != expected {
+					log.Fatalf("unexpected %s %q", name, v)
+				}
+			}
+			require("Sec-WebSocket-Version", "13")
+			for _, name := range []string{"Connection", "Upgrade", "Sec-WebSocket-Key", "Sec-WebSocket-Accept", "Sec-WebSocket-Extensions", "X-Hop"} {
+				if len(r.Header.Values(name)) != 0 {
+					log.Fatalf("unexpected %s in CONNECT request", name)
+				}
+			}
+			switch r.URL.RequestURI() {
+			case "/refused":
+				w.WriteHeader(http.StatusForbidden)
+				_, err := io.WriteString(w, "denied")
+				check(err)
+				return
+			case "/ws?room=a%20b":
+				require("Sec-WebSocket-Protocol", "chat, chat.v2")
+				require("X-Public", "keep")
+				require("X-Forwarded-For", "127.0.0.1")
+				require("X-Forwarded-Proto", "https")
+			default:
+				log.Fatalf("unexpected request target %s", r.URL.RequestURI())
+			}
+			w.WriteHeader(http.StatusEarlyHints)
+			w.Header().Set("Sec-WebSocket-Protocol", "chat.v2")
+			w.Header().Set("Set-Cookie", "room=1")
+			w.WriteHeader(http.StatusOK)
+			echoFrames(w.(http3.HTTPStreamer).HTTPStream())
+		}),
+	}
+	check(os.WriteFile("origin.addr.tmp", []byte(addr), 0600))
+	check(os.Rename("origin.addr.tmp", "origin.addr"))
+	check(server.Serve(packet))
+}
+
 func main() {
 	log.SetFlags(0)
 	if len(os.Args) != 2 {
-		log.Fatal("usage: ws-connect host:port (run beside cert.pem)")
+		log.Fatal("usage: ws-connect host:port | --origin (run beside cert.pem and key.pem)")
+	}
+	if os.Args[1] == "--origin" {
+		serveOrigin()
+		return
 	}
 	cert, err := os.ReadFile("cert.pem")
 	check(err)

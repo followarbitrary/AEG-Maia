@@ -219,6 +219,10 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.table.retained()
+    }
+
     fn lookup(&self, index: usize) -> Result<(&[u8], &[u8]), ()> {
         let offset = index.checked_sub(1).ok_or(())?;
         if let Some(pair) = STATIC.get(offset) {
@@ -358,6 +362,18 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
+    /// One CONNECT per dedicated connection. Disable dynamic indexing in
+    /// the initial block so any peer table-size setting can be honored.
+    pub(super) fn request(fields: &Fields) -> Vec<u8> {
+        let mut encoder = Self::default();
+        encoder.table.resize(0);
+        let mut out = vec![0x20];
+        for (name, value) in fields {
+            encoder.field(&mut out, name, value);
+        }
+        out
+    }
+
     // Acknowledge each SETTINGS change in order. RFC 7541 §4.2 requires
     // at most two updates before the next block, even across worker turns.
     pub(super) fn set_capacity(&mut self, maximum: u32) {

@@ -69,7 +69,7 @@ fn upgrade_head(reader: &mut impl BufRead, start: &str) -> BTreeMap<String, Stri
     headers
 }
 
-fn switching(client: &mut impl BufRead) -> BTreeMap<String, String> {
+pub fn switching(client: &mut impl BufRead) -> BTreeMap<String, String> {
     let headers = upgrade_head(client, "HTTP/1.1 101 ");
     assert_eq!(
         headers["sec-websocket-accept"],
@@ -188,4 +188,106 @@ pub fn exercise_proxy(
     origin.get_mut().flush().unwrap();
     assert_eq!(receive(client, 8), b"\x03\xe8ok");
     assert_eq!(client.read(&mut [0]).unwrap(), 0);
+}
+
+use super::h2_client::H2Client;
+
+fn next_frame(client: &mut H2Client<impl Read + Write>) -> (u8, u8, u32, Vec<u8>) {
+    for _ in 0..64 {
+        let frame = client.read_frame();
+        // WINDOW_UPDATE can follow the previous stream's END_STREAM.
+        if frame.0 != 8 {
+            return frame;
+        }
+    }
+    panic!("missing HTTP/2 response");
+}
+
+pub fn send_connect(client: &mut H2Client<impl Read + Write>, id: u32, path: &str, tls: bool) {
+    // HPACK literals with static names :method, :authority and :path, an
+    // indexed :scheme and two new names. The request stream stays open.
+    let mut block = b"\x02\x07CONNECT".to_vec();
+    block.push(if tls { 0x87 } else { 0x86 });
+    block.extend_from_slice(b"\x01\x09localhost\x04");
+    block.push(path.len() as u8);
+    block.extend_from_slice(path.as_bytes());
+    block.extend_from_slice(b"\0\x09:protocol\x09websocket\0\x15sec-websocket-version\x0213");
+    client.frame(1, 4, id, &block);
+}
+
+fn connect(client: &mut H2Client<impl Read + Write>, id: u32, path: &str, tls: bool) {
+    send_connect(client, id, path, tls);
+    let (kind, flags, stream, response) = next_frame(client);
+    assert_eq!((kind, flags, stream), (1, 4, id));
+    assert_eq!(response[0], 0x88, "expected :status 200 for {path}");
+    // The response encoder writes literal names for non-static WS fields.
+    for forbidden in [
+        "sec-websocket-key",
+        "sec-websocket-accept",
+        "sec-websocket-extensions",
+    ] {
+        assert!(
+            !response
+                .windows(forbidden.len())
+                .any(|name| name == forbidden.as_bytes())
+        );
+    }
+}
+
+fn expect_data(client: &mut H2Client<impl Read + Write>, stream: u32, expected: &[u8]) {
+    // HTTP DATA boundaries and WebSocket frame boundaries are independent.
+    let mut received = Vec::new();
+    for _ in 0..64 {
+        let (kind, flags, id, bytes) = next_frame(client);
+        assert_eq!((kind, flags, id), (0, 0, stream));
+        received.extend_from_slice(&bytes);
+        assert!(expected.starts_with(&received), "{received:?}");
+        if received.len() == expected.len() {
+            return;
+        }
+    }
+    panic!("missing DATA for stream {stream}");
+}
+
+pub fn exercise_h2(io: impl Read + Write, tls: bool) {
+    let mut client = H2Client::preface(io, tls);
+    let settings = client.exchange_settings(&[]);
+    assert!(settings.chunks_exact(6).any(|s| s == [0, 8, 0, 0, 0, 1]));
+
+    for (id, path) in [(1, "/ws"), (5, "/proxy")] {
+        connect(&mut client, id, path, tls);
+        let mut data = Vec::new();
+        send(&mut data, 0x81, b"hello");
+        send(&mut data, 0x89, b"ping");
+        client.frame(0, 0, id, &data[..3]);
+        // Keep the mask incomplete while another stream exchanges HTTP.
+        client.request(id + 2, "GET", "localhost", "/health");
+        assert_eq!(client.body(id + 2), b"ok\n");
+        client.frame(0, 0, id, &data[3..]);
+        expect_data(&mut client, id, b"\x81\x05hello\x8a\x04ping");
+
+        // Cross the default flow-control window and cumulative HTTP body
+        // limit. Credit is returned for DATA, not whole WebSocket messages.
+        for value in 0..3 {
+            let payload = vec![value; 32000];
+            let mut frame = Vec::new();
+            send(&mut frame, 0x82, &payload);
+            for chunk in frame.chunks(8192) {
+                client.frame(0, 0, id, chunk);
+            }
+            let mut expected = vec![0x82, 126, 0x7d, 0];
+            expected.extend_from_slice(&payload);
+            expect_data(&mut client, id, &expected);
+            for stream in [id, 0] {
+                client.frame(8, 0, stream, &(expected.len() as u32).to_be_bytes());
+            }
+        }
+
+        let mut close = Vec::new();
+        send(&mut close, 0x88, &1000_u16.to_be_bytes());
+        client.frame(0, 1, id, &close);
+        assert_eq!(client.read_body(id, true), b"\x88\x02\x03\xe8");
+    }
+    client.request(9, "GET", "localhost", "/health");
+    assert_eq!(client.body(9), b"ok\n");
 }

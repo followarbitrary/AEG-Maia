@@ -140,7 +140,7 @@ impl Opening {
                         self.paused,
                     ));
                 }
-                let challenge = upstream.as_deref().ok_or(500u16)?;
+                let challenge = upstream.as_deref().unwrap_or(ctx);
                 match relay.poll_websocket(worker, waker, challenge, None)? {
                     RelayPoll::Switched {
                         peer,

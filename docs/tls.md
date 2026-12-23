@@ -15,9 +15,13 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 选择入站 ALPN。反向代理到上游始终使用 HTTP/1.1，出站 TLS 只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
+`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 选择入站 ALPN。普通代理请求和主动探测在出站 TLS 中只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
 
 ## 出站 TLS
+
+[WebSocket 反向代理](../README.md#websocket-反向代理)为每个会话建立独立的上游连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
+
+HTTP 模块启用核心的 `quic-client` 特性，出站 QUIC 由 `quinn-proto` 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每个上游 QUIC 会话向缓冲额度预留收发窗口各 64 KiB 和握手缓冲 16 KiB，另计数据报、HTTP/3 和 WebSocket 缓冲。入站 QUIC 仍由核心的 `Server` 处理。
 
 `Connector` 完成 TCP 建连后已将连接注册到 reactor。[`ReverseProxyHandler`](../modules/http/src/reverse_proxy.rs) 调用 `start_tls_client` 传入 rustls 客户端配置、校验名称和握手期限，通过 `watch_io` 接收通知。`tls_ready()` 仅检查状态，等待期间返回 `Ok(false)`，校验成功返回 `Ok(true)`。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 `flush` 确认密文已发出再接收下一批正文。
 

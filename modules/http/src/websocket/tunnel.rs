@@ -8,7 +8,7 @@ use crate::HttpConfig;
 use crate::reverse_proxy::Peer;
 use crate::websocket::inspect::Inspector;
 use ring::rand::{SecureRandom, SystemRandom};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::time::{Duration, Instant};
 
 pub(crate) struct Budget {
@@ -200,6 +200,7 @@ impl Tunnel {
             .data
             .capacity()
             .saturating_add(self.down.data.capacity())
+            .saturating_add(self.peer.buffered_bytes())
     }
 
     pub(crate) fn interest(&self) -> (bool, bool) {
@@ -225,6 +226,7 @@ impl Tunnel {
             self.up.write_deadline(cfg),
             self.down.write_deadline(cfg),
             self.close_deadline,
+            self.peer.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -246,12 +248,9 @@ impl Tunnel {
     }
 
     fn finish(&mut self) -> bool {
-        let conn = self.peer.connection();
-        if !self.notifying {
-            self.notifying = true;
-            conn.send_close_notify();
-        }
-        matches!(conn.flush(), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
+        let conn = self.peer.as_mut();
+        let first = !std::mem::replace(&mut self.notifying, true);
+        matches!(conn.shutdown(first), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
     }
 
     pub(crate) fn drive(
@@ -262,7 +261,10 @@ impl Tunnel {
         draining: bool,
         budget: &mut Budget,
     ) -> bool {
-        let origin = self.peer.connection();
+        let origin = self.peer.as_mut();
+        if origin.drive().is_err() {
+            return false;
+        }
         self.up.park(origin, &mut self.last_activity, now);
         self.down.park(client, &mut self.last_activity, now);
         if self.close_deadline.is_some_and(|end| now >= end)
@@ -303,7 +305,7 @@ impl Tunnel {
                 } else {
                     (&mut self.down, &self.up)
                 };
-                let origin = self.peer.connection();
+                let origin = self.peer.as_mut();
                 let result = if pipe.pending() {
                     if to_origin {
                         pipe.write(origin, budget, now)
@@ -353,7 +355,7 @@ impl Tunnel {
             }
         }
 
-        let origin = self.peer.connection();
+        let origin = self.peer.as_mut();
         self.up.park(origin, &mut self.last_activity, now);
         self.down.park(client, &mut self.last_activity, now);
         self.read_client = !self.stopping

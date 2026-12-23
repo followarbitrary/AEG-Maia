@@ -1,5 +1,6 @@
 //! HTTP/3 application over the core QUIC server. This module owns HTTP
 //! semantics and policy. It never reads a datagram or handles packet keys.
+pub(crate) mod client;
 mod frame;
 mod headers;
 mod qpack;

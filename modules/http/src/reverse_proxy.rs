@@ -1,4 +1,4 @@
-//! Worker-local HTTP/1.1 forwarding. Select a configured healthy origin before
+//! Worker-local HTTP and WebSocket forwarding. Select a configured healthy origin before
 //! checking its connection pool. Each socket serves one exchange at a time.
 
 mod balance;
@@ -7,6 +7,7 @@ mod cache_tests;
 mod capacity;
 mod dial;
 mod health;
+pub(crate) mod multiplexed;
 mod pool;
 mod request;
 mod response;
@@ -29,7 +30,7 @@ pub use tls::ProxyTlsConfig;
 
 use crate::{
     BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, Reply, Request,
-    Response, StreamResponse,
+    Response, StreamResponse, WebSocketUpstream,
 };
 use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
 pub(crate) use pool::Pool;
@@ -151,13 +152,13 @@ struct Origin {
     max_in_flight: usize,
 }
 
-/// One worker's HTTP/1.1 upstreams. Clones share scheduling and health.
+/// One worker's HTTP and WebSocket upstreams. Clones share scheduling and health.
 /// TLS roots are loaded at construction. DNS and I/O run on the worker.
 /// Only a restrictive worker Host policy bound by `on_worker_start` enables
 /// forwarding matching authorities in X-Forwarded-Host.
 #[derive(Debug, Clone)]
 pub struct ReverseProxyHandler {
-    websocket: bool,
+    websocket: Option<WebSocketUpstream>,
     group: Arc<Group>,
     region: Option<shared::Key>,
     forwarded_hosts: OnceLock<crate::router::HostIndex>,
@@ -225,8 +226,19 @@ impl ReverseProxyHandler {
     /// Allow validated WebSocket upgrades in addition to ordinary HTTP.
     /// Each upgrade uses a fresh upstream connection, never the idle pool.
     pub fn with_websocket(mut self) -> Self {
-        self.websocket = true;
+        self.websocket = Some(WebSocketUpstream::V1);
         self
+    }
+
+    /// Enable WebSocket proxying with a specific upstream handshake protocol.
+    pub fn with_websocket_upstream(mut self, version: WebSocketUpstream) -> Result<Self, String> {
+        if version == WebSocketUpstream::V3
+            && self.group.nodes.iter().any(|node| node.tls.is_none())
+        {
+            return Err(multiplexed::TLS_REQUIRED.into());
+        }
+        self.websocket = Some(version);
+        Ok(self)
     }
 
     /// Connect to a plaintext HTTP endpoint.
@@ -242,7 +254,7 @@ impl ReverseProxyHandler {
             tls: None,
         };
         Self {
-            websocket: false,
+            websocket: None,
             region: None,
             forwarded_hosts: OnceLock::new(),
             worker_limit: OnceLock::new(),
@@ -271,6 +283,16 @@ impl ReverseProxyHandler {
         Ok(())
     }
 
+    pub(crate) fn validate_quic_group(group: &crate::UpstreamConfig) -> Result<(), String> {
+        // Group validation has already ruled out mixed secure/plaintext nodes.
+        let first = group.backends.first().ok_or("empty WebSocket upstream")?;
+        let node = Upstream::parse(&first.address, first.tls.as_ref().or(group.tls.as_ref()))?;
+        if node.tls.is_none() {
+            return Err(multiplexed::TLS_REQUIRED.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_route(route: &crate::RouteConfig) -> Result<(), String> {
         validate_proxy_limit(
             "proxy_max_in_flight",
@@ -278,11 +300,16 @@ impl ReverseProxyHandler {
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
         )?;
-        parse_nodes(
+        let nodes = parse_nodes(
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
             route.proxy_health.as_ref(),
         )?;
+        if route.websocket_upstream_version == Some(WebSocketUpstream::V3)
+            && nodes.iter().any(|node| node.tls.is_none())
+        {
+            return Err(multiplexed::TLS_REQUIRED.into());
+        }
         Ok(())
     }
 
@@ -306,7 +333,13 @@ impl ReverseProxyHandler {
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
         )?;
-        proxy.websocket = route.websocket;
+        if route.websocket {
+            proxy = proxy.with_websocket_upstream(
+                route
+                    .websocket_upstream_version
+                    .unwrap_or(WebSocketUpstream::V1),
+            )?;
+        }
         proxy.region = Some(shared::inline(route));
         Ok(proxy)
     }
@@ -339,7 +372,7 @@ impl ReverseProxyHandler {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            websocket: false,
+            websocket: None,
             region: None,
             forwarded_hosts: OnceLock::new(),
             worker_limit: OnceLock::new(),
@@ -358,7 +391,12 @@ impl ReverseProxyHandler {
         upgrade: bool,
     ) -> Result<Box<Relay>, u16> {
         let now = Instant::now();
-        let prepared = if upgrade {
+        let extended = self
+            .websocket
+            .filter(|&v| upgrade && v != WebSocketUpstream::V1);
+        let prepared = if extended.is_some() {
+            request::prepare_extended(request)?
+        } else if upgrade {
             request::prepare_websocket(request)?
         } else {
             request::prepare(request, streaming)?
@@ -378,7 +416,18 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
-        let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
+        let (output, remaining, host_offset, opening) = if let Some(version) = extended {
+            let fields = prepared.extended(origin.tls.is_some(), self.forwarded_hosts.get())?;
+            (
+                Vec::new(),
+                Some(0),
+                0,
+                Some(multiplexed::Opening::new(version, fields)),
+            )
+        } else {
+            let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
+            (head.bytes, head.remaining, head.host_offset, None)
+        };
         // Connection-bound authentication must not pass an identity to the
         // next client or inherit an existing upstream authentication context.
         let private = request.headers.iter().any(|header| {
@@ -412,11 +461,12 @@ impl ReverseProxyHandler {
             socket: None,
             started: false,
             decoder: Decoder::new(request.method == "HEAD"),
-            host_offset: head.host_offset,
-            head_len: head.bytes.len(),
-            output: head.bytes,
+            opening,
+            host_offset,
+            head_len: output.len(),
+            output,
             sent: 0,
-            remaining: head.remaining,
+            remaining,
             defer_end: streaming && request.version.is_multiplexed(),
             poolable: !private && !upgrade,
             ended: false,
@@ -426,12 +476,8 @@ impl ReverseProxyHandler {
 
 impl Handler for ReverseProxyHandler {
     fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
-        if !self.websocket {
-            return Err(Response::empty(501));
-        }
-        let upstream = ctx
-            .version
-            .is_multiplexed()
+        let version = self.websocket.ok_or_else(|| Response::empty(501))?;
+        let upstream = (version == WebSocketUpstream::V1 && ctx.version.is_multiplexed())
             .then(|| crate::websocket::handshake::upstream_request(ctx))
             .transpose()
             .map_err(Response::empty)?;
@@ -505,16 +551,10 @@ thread_local! {
 
 /// A successful switch retains all four reservations for the socket's lifetime.
 pub(crate) struct Peer {
-    socket: Socket,
+    socket: multiplexed::Connection,
     _worker: Permit,
     _group: Permit,
     _selected: Selection,
-}
-
-impl Peer {
-    pub(crate) fn connection(&mut self) -> &mut aeg_maia::net::ConnectedConnection {
-        &mut self.socket.connection
-    }
 }
 
 pub(crate) enum RelayPoll {
@@ -539,6 +579,7 @@ pub(crate) struct Relay {
     head_len: usize,
     dial: Dial,
     socket: Option<Socket>,
+    opening: Option<Box<multiplexed::Opening>>,
     started: bool,
     decoder: Decoder,
     // Only one receive batch is accepted before the next attempted flush.
@@ -604,7 +645,8 @@ impl Exchange for Relay {
     }
 
     fn buffered_bytes(&self) -> usize {
-        self.output.capacity() + self.decoder.buffered_bytes()
+        (self.output.capacity() + self.decoder.buffered_bytes())
+            .saturating_add(self.opening.as_ref().map_or(0, |o| o.buffered_bytes()))
     }
 
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
@@ -741,6 +783,9 @@ impl Relay {
         }
         self.socket = None;
         self.dial.cancel();
+        if let Some(opening) = &mut self.opening {
+            opening.cancel();
+        }
         self.pending = Some((group, status));
         Ok(ExchangePoll::Yield)
     }
@@ -770,15 +815,17 @@ impl Relay {
         let origin = group.nodes[next.index].clone();
         // The encoder recorded the exact span of the synthetic Host. Retain
         // all other header and body bytes, including buffered chunk framing.
-        let old_len = self.origin.key.authority.len();
-        self.head_len = self.head_len - old_len + origin.key.authority.len();
-        if self.head_len > request::MAX_HEAD_BYTES {
-            return Err(431);
+        if self.opening.is_none() {
+            let old_len = self.origin.key.authority.len();
+            self.head_len = self.head_len - old_len + origin.key.authority.len();
+            if self.head_len > request::MAX_HEAD_BYTES {
+                return Err(431);
+            }
+            self.output.splice(
+                self.host_offset..self.host_offset + old_len,
+                origin.key.authority.bytes(),
+            );
         }
-        self.output.splice(
-            self.host_offset..self.host_offset + old_len,
-            origin.key.authority.bytes(),
-        );
         self.socket = None;
         self.origin = origin;
         self.tried |= 1u64 << next.index;
@@ -838,6 +885,9 @@ impl Relay {
                 return Ok(RelayPoll::Http(wait));
             }
         }
+        if self.opening.is_some() {
+            return self.poll_extended(worker, waker, upgrade.ok_or(500u16)?);
+        }
         let acquiring = self.socket.is_none();
         if acquiring {
             let pooled = self.selected.as_ref().filter(|_| self.poolable);
@@ -845,6 +895,7 @@ impl Relay {
                 &self.origin,
                 pooled,
                 complete && http1.is_some(),
+                false,
                 worker,
                 waker,
             )?;
@@ -902,7 +953,9 @@ impl Relay {
                 let mut selected = self.selected.take().expect("selected websocket backend");
                 selected.record(true, Instant::now());
                 let peer = Box::new(Peer {
-                    socket: self.socket.take().expect("upgraded socket"),
+                    socket: multiplexed::Connection::Upgrade(
+                        self.socket.take().expect("upgraded socket"),
+                    ),
                     _worker: self.worker_slot.take().expect("worker reservation"),
                     _group: self.group_slot.take().expect("group reservation"),
                     _selected: selected,

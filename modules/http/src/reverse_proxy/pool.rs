@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 pub(super) struct Socket {
     pub(super) connection: ConnectedConnection,
     pub(super) endpoint: RemoteEndpoint,
-    _descriptor: Permit,
+    pub(super) _descriptor: Permit,
     idle_wake: Option<Arc<IdleWake>>,
 }
 

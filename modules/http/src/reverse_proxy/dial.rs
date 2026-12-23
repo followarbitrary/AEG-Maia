@@ -12,7 +12,7 @@ use std::time::Instant;
 pub(super) struct Dial {
     pub(super) deadline: Instant,
     pub(super) wake_at: Instant,
-    setup_deadline: Instant,
+    pub(super) setup_deadline: Instant,
     peers: Option<Arc<[RemoteEndpoint]>>,
     resolving: Option<ResolveWatch>,
     index: usize,
@@ -54,19 +54,16 @@ impl Dial {
         self.descriptor = None;
     }
 
-    pub(super) fn poll(
+    fn resolve(
         &mut self,
         origin: &Origin,
-        pooled: Option<&super::Selection>,
-        _complete_http1: bool,
         worker: &ExchangeContext,
         waker: &Waker,
-    ) -> Result<Option<Socket>, u16> {
+    ) -> Result<bool, u16> {
         if Instant::now() >= self.deadline {
             return Err(504);
         }
-        let first = self.peers.is_none();
-        if first {
+        if self.peers.is_none() {
             let candidates = match &origin.target {
                 Target::Fixed(peers) => peers.clone(),
                 Target::Name { host, port } => match worker.resolver.lookup_watched(
@@ -76,13 +73,71 @@ impl Dial {
                     waker,
                     &mut self.resolving,
                 ) {
-                    Ok(None) => return Ok(None),
+                    Ok(None) => return Ok(false),
                     Ok(Some(peers)) => peers,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(503),
                     Err(e) => return Err(gateway_error(e)),
                 },
             };
             self.peers = Some(candidates);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn has_next_address(&self) -> bool {
+        self.peers
+            .as_ref()
+            .is_some_and(|peers| self.index < peers.len())
+    }
+
+    pub(super) fn quic(
+        &mut self,
+        origin: &Origin,
+        worker: &ExchangeContext,
+        waker: &Waker,
+    ) -> Result<Option<(aeg_maia::net::quic::Client, Permit)>, u16> {
+        if !self.resolve(origin, worker, waker)? {
+            return Ok(None);
+        }
+        let tls = origin.tls.as_ref().ok_or(502u16)?;
+        let peers = self.peers.as_ref().expect("resolved");
+        let endpoint = *peers.get(self.index).ok_or(502u16)?;
+        let budget = self
+            .setup_deadline
+            .saturating_duration_since(Instant::now());
+        let timeout = tls.timeout.min(budget) / (peers.len() - self.index) as u32;
+        if timeout.is_zero() {
+            return Err(504);
+        }
+        self.index += 1;
+        let permit = worker
+            .upstreams
+            .reserve_socket()
+            .ok_or_else(|| worker.proxy_limit.reject())?;
+        let client = aeg_maia::net::quic::Client::connect(
+            &worker.connector,
+            endpoint,
+            tls.with_alpn(b"h3"),
+            tls.server_name.clone(),
+            timeout,
+            waker,
+        )
+        .map_err(gateway_error)?;
+        Ok(Some((client, permit)))
+    }
+
+    pub(super) fn poll(
+        &mut self,
+        origin: &Origin,
+        pooled: Option<&super::Selection>,
+        _complete_http1: bool,
+        h2: bool,
+        worker: &ExchangeContext,
+        waker: &Waker,
+    ) -> Result<Option<Socket>, u16> {
+        let first = self.peers.is_none();
+        if !self.resolve(origin, worker, waker)? {
+            return Ok(None);
         }
         let peers = self.peers.as_ref().expect("resolved candidates");
         if let Some(selected) = pooled.filter(|_| first || self.pool_yields != 0) {
@@ -166,7 +221,15 @@ impl Dial {
                             return Err(504);
                         }
                         connection
-                            .start_tls_client(tls.config.clone(), tls.server_name.clone(), timeout)
+                            .start_tls_client(
+                                if h2 {
+                                    tls.with_alpn(b"h2")
+                                } else {
+                                    tls.config.clone()
+                                },
+                                tls.server_name.clone(),
+                                timeout,
+                            )
                             .map_err(gateway_error)?;
                     }
                     connection.watch_io(waker.clone());

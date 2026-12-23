@@ -6,6 +6,13 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
+#[cfg(feature = "quic-client")]
+use std::{
+    net::UdpSocket,
+    sync::atomic::{AtomicBool, Ordering},
+    task::Waker,
+};
+
 // Explicit, standalone polls have no process configuration. Worker polls
 // use the caller's entire, configurable batch without a second limit.
 #[cfg(target_os = "linux")]
@@ -44,10 +51,17 @@ pub(super) struct ConnectionReactor {
     #[cfg(not(target_os = "linux"))]
     cursor: u64,
 }
+enum Source {
+    Tcp {
+        state: Weak<Mutex<ConnectionState>>,
+        #[cfg(windows)]
+        socket: Weak<std::net::TcpStream>,
+    },
+    #[cfg(feature = "quic-client")]
+    Udp(Weak<DatagramState>),
+}
 struct Entry {
-    state: Weak<Mutex<ConnectionState>>,
-    #[cfg(windows)]
-    socket: Weak<std::net::TcpStream>,
+    source: Source,
     interest: (bool, bool),
     deadline: Option<Instant>,
 }
@@ -86,6 +100,18 @@ impl ConnectionReactor {
     pub(super) fn has_pending_changes(&self) -> bool {
         !self.changes.lock().unwrap().is_empty()
     }
+    fn next_token(&mut self) -> io::Result<u64> {
+        self.next_token = self
+            .next_token
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("connection token space exhausted"))?;
+        #[cfg(target_os = "linux")]
+        if self.next_token >= crate::platform::NETWORK_LIMIT - crate::platform::NETWORK_TAG {
+            return Err(io::Error::other("worker network token space exhausted"));
+        }
+        Ok(self.next_token)
+    }
+
     pub(super) fn register(&mut self, connection: &Connection) -> io::Result<()> {
         let mut state = connection.lock();
         if let Some(changes) = state
@@ -101,29 +127,24 @@ impl ConnectionReactor {
                 "connection belongs to another live reactor",
             ));
         }
-        self.next_token = self
-            .next_token
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("connection token space exhausted"))?;
-        #[cfg(target_os = "linux")]
-        if self.next_token >= crate::platform::NETWORK_LIMIT - crate::platform::NETWORK_TAG {
-            return Err(io::Error::other("worker network token space exhausted"));
-        }
+        let token = self.next_token()?;
         self.entries.insert(
-            self.next_token,
+            token,
             Entry {
-                state: Arc::downgrade(&connection.state),
-                #[cfg(windows)]
-                socket: state
-                    .socket()
-                    .map(|s| Arc::downgrade(&s.0))
-                    .unwrap_or_default(),
+                source: Source::Tcp {
+                    state: Arc::downgrade(&connection.state),
+                    #[cfg(windows)]
+                    socket: state
+                        .socket()
+                        .map(|s| Arc::downgrade(&s.0))
+                        .unwrap_or_default(),
+                },
                 interest: (false, false),
                 deadline: None,
             },
         );
         state.registration = Some(Registration {
-            token: self.next_token,
+            token,
             changes: Arc::downgrade(&self.changes),
         });
         state.changed();
@@ -203,7 +224,24 @@ impl ConnectionReactor {
         let Some(entry) = self.entries.get(&token) else {
             return Ok(false);
         };
-        let Some(state) = entry.state.upgrade() else {
+        let state = match &entry.source {
+            Source::Tcp { state, .. } => state,
+            #[cfg(feature = "quic-client")]
+            Source::Udp(state) => {
+                let Some(state) = state
+                    .upgrade()
+                    .filter(|s| !s.watch.cancellation.load(Ordering::Acquire))
+                else {
+                    self.remove(token);
+                    return Ok(false);
+                };
+                if ready {
+                    notifications.ready.push(state.watch.clone());
+                }
+                return Ok(ready);
+            }
+        };
+        let Some(state) = state.upgrade() else {
             self.remove(token);
             return Ok(false);
         };
@@ -249,8 +287,8 @@ impl ConnectionReactor {
                 #[cfg(not(test))]
                 let injected = None;
                 let backend = self.backend()?;
-                let result =
-                    injected.map_or_else(|| backend.interest(socket, token, old, new), Err);
+                let result = injected
+                    .map_or_else(|| backend.interest(socket.0.as_ref(), token, old, new), Err);
                 if let Err(error) = result {
                     let disabled = (false, false);
                     if new == disabled || !registration_pressure(&error) {
@@ -259,7 +297,7 @@ impl ConnectionReactor {
                     // A failed MOD leaves the old watch live. Failing to
                     // remove it is fatal: stale readiness could spin the loop.
                     if old != disabled {
-                        backend.interest(socket, token, old, disabled)?;
+                        backend.interest(socket.0.as_ref(), token, old, disabled)?;
                     }
                     state.failure = Some(error);
                     new = disabled;
@@ -323,11 +361,23 @@ impl ConnectionReactor {
                 if entry.interest == (false, false) {
                     continue;
                 }
-                if let Some(state) = entry.state.upgrade() {
-                    let state = state.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(socket) = state.socket() {
-                        if sys::ready(socket, entry.interest)? {
-                            ready.push(token);
+                match &entry.source {
+                    Source::Tcp { state, .. } => {
+                        if let Some(state) = state.upgrade() {
+                            let state = state.lock().unwrap_or_else(|p| p.into_inner());
+                            if let Some(socket) = state.socket() {
+                                if sys::ready(socket.0.as_ref(), entry.interest)? {
+                                    ready.push(token);
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(feature = "quic-client")]
+                    Source::Udp(state) => {
+                        if let Some(state) = state.upgrade() {
+                            if sys::ready(state.socket.as_ref(), entry.interest)? {
+                                ready.push(token);
+                            }
                         }
                     }
                 }
@@ -353,13 +403,102 @@ impl ConnectionReactor {
         Ok(count)
     }
 }
+// A connected UDP socket is private to its client. Like TCP, it is weakly
+// registered and its token cannot be reused after cancellation. The owner
+// drains a bounded batch on every wake; UDP needs no TLS or timer service here.
+#[cfg(feature = "quic-client")]
+struct DatagramState {
+    socket: Arc<UdpSocket>,
+    watch: Arc<super::IoWatch>,
+}
+
+#[cfg(feature = "quic-client")]
+pub(super) struct DatagramWatch {
+    state: Arc<DatagramState>,
+    registration: Registration,
+    reactor: Arc<Mutex<ConnectionReactor>>,
+    writable: bool,
+}
+
+#[cfg(feature = "quic-client")]
+impl DatagramWatch {
+    pub(super) fn new(
+        connector: &super::Connector,
+        socket: UdpSocket,
+        waker: &Waker,
+    ) -> io::Result<Self> {
+        let state = Arc::new(DatagramState {
+            socket: Arc::new(socket),
+            watch: Arc::new(super::IoWatch {
+                cancellation: Arc::new(AtomicBool::new(false)),
+                waker: waker.clone(),
+            }),
+        });
+        let mut reactor = connector.reactor.lock().unwrap_or_else(|p| p.into_inner());
+        let token = reactor.next_token()?;
+        let interest = (true, false);
+        reactor
+            .backend()?
+            .interest(state.socket.as_ref(), token, (false, false), interest)?;
+        reactor.entries.insert(
+            token,
+            Entry {
+                source: Source::Udp(Arc::downgrade(&state)),
+                interest,
+                deadline: None,
+            },
+        );
+        Ok(Self {
+            state,
+            registration: Registration {
+                token,
+                changes: Arc::downgrade(&reactor.changes),
+            },
+            reactor: connector.reactor.clone(),
+            writable: false,
+        })
+    }
+
+    pub(super) fn socket(&self) -> &UdpSocket {
+        &self.state.socket
+    }
+
+    pub(super) fn wake(&self) {
+        self.state.watch.waker.wake_by_ref();
+    }
+
+    // Keep the read watch active. Enable writes only while the
+    // kernel has rejected a whole datagram with WouldBlock.
+    pub(super) fn writable(&mut self, enabled: bool) -> io::Result<()> {
+        if self.writable == enabled {
+            return Ok(());
+        }
+        let mut reactor = self.reactor.lock().unwrap_or_else(|p| p.into_inner());
+        let token = self.registration.token;
+        let interest = (true, enabled);
+        reactor
+            .backend()?
+            .interest(self.socket(), token, (true, self.writable), interest)?;
+        reactor.entries.get_mut(&token).unwrap().interest = interest;
+        self.writable = enabled;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "quic-client")]
+impl Drop for DatagramWatch {
+    fn drop(&mut self) {
+        self.state.watch.cancellation.store(true, Ordering::Release);
+        self.registration.mark();
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod sys {
     use super::*;
     use std::{
         fs::File,
         io::{Read, Write},
-        net::TcpStream,
         os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         sync::atomic::{AtomicBool, Ordering},
         task::{Wake, Waker},
@@ -496,7 +635,7 @@ mod sys {
         }
         pub(super) fn interest(
             &self,
-            socket: &TcpStream,
+            socket: &impl AsRawFd,
             token: u64,
             old: (bool, bool),
             new: (bool, bool),
@@ -576,7 +715,6 @@ mod sys;
 #[cfg(not(any(target_os = "linux", windows)))]
 mod sys {
     use super::*;
-    use std::net::TcpStream;
     pub(super) struct Backend;
     impl Backend {
         pub(super) fn new() -> io::Result<Self> {
@@ -584,7 +722,7 @@ mod sys {
         }
         pub(super) fn interest(
             &self,
-            _: &TcpStream,
+            _: &impl Sized,
             _: u64,
             _: (bool, bool),
             _: (bool, bool),
@@ -593,8 +731,10 @@ mod sys {
         }
     }
     #[cfg(unix)]
-    pub(super) fn ready(socket: &TcpStream, interest: (bool, bool)) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
+    pub(super) fn ready(
+        socket: &impl std::os::fd::AsRawFd,
+        interest: (bool, bool),
+    ) -> io::Result<bool> {
         let mut fd = libc::pollfd {
             fd: socket.as_raw_fd(),
             events: (if interest.0 { libc::POLLIN } else { 0 })
@@ -609,7 +749,7 @@ mod sys {
         Ok(result > 0)
     }
     #[cfg(not(any(unix, windows)))]
-    pub(super) fn ready(_: &TcpStream, _: (bool, bool)) -> io::Result<bool> {
+    pub(super) fn ready(_: &impl Sized, _: (bool, bool)) -> io::Result<bool> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "readiness backend unavailable",

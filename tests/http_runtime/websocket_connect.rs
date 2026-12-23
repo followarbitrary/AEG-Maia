@@ -1,63 +1,6 @@
 //! RFC 8441 over a prior-knowledge HTTP/2 connection.
 use super::*;
 
-type Client = h2_client::H2Client<TcpStream>;
-
-fn next_frame(client: &mut Client) -> (u8, u8, u32, Vec<u8>) {
-    for _ in 0..64 {
-        let frame = client.read_frame();
-        // WINDOW_UPDATE can follow the previous stream's END_STREAM.
-        if frame.0 != 8 {
-            return frame;
-        }
-    }
-    panic!("missing HTTP/2 response");
-}
-
-fn send_connect(client: &mut Client, id: u32, path: &str) {
-    // HPACK literals with static names :method, :authority and :path, an
-    // indexed :scheme=http and two new names. The request stream stays open.
-    let mut block = b"\x02\x07CONNECT\x86\x01\x09localhost\x04".to_vec();
-    block.push(path.len() as u8);
-    block.extend_from_slice(path.as_bytes());
-    block.extend_from_slice(b"\0\x09:protocol\x09websocket\0\x15sec-websocket-version\x0213");
-    client.frame(1, 4, id, &block);
-}
-
-fn connect(client: &mut Client, id: u32, path: &str) {
-    send_connect(client, id, path);
-    let (kind, flags, stream, response) = next_frame(client);
-    assert_eq!((kind, flags, stream), (1, 4, id));
-    assert_eq!(response[0], 0x88, "expected :status 200 for {path}");
-    // The response encoder writes literal names for non-static WS fields.
-    for forbidden in [
-        "sec-websocket-key",
-        "sec-websocket-accept",
-        "sec-websocket-extensions",
-    ] {
-        assert!(
-            !response
-                .windows(forbidden.len())
-                .any(|name| name == forbidden.as_bytes())
-        );
-    }
-}
-
-fn expect_data(client: &mut Client, stream: u32, expected: &[u8]) {
-    // HTTP DATA boundaries and WebSocket frame boundaries are independent.
-    let mut received = Vec::new();
-    for _ in 0..64 {
-        let (kind, flags, id, bytes) = next_frame(client);
-        assert_eq!((kind, flags, id), (0, 0, stream));
-        received.extend_from_slice(&bytes);
-        assert!(expected.starts_with(&received), "{received:?}");
-        if received.len() == expected.len() {
-            return;
-        }
-    }
-    panic!("missing DATA for stream {stream}");
-}
-
 #[test]
 fn http2_echo_and_http1_proxy_share_the_connection_with_normal_requests() {
     let mut origin = Runtime::start_configured("ws-h2-origin", "root", &["*"], |text| {
@@ -70,48 +13,8 @@ fn http2_echo_and_http1_proxy_share_the_connection_with_normal_requests() {
                 origin.address
             )
     });
-    let mut client = Client::preface(runtime.connect().0.into_inner(), false);
-    let settings = client.exchange_settings(&[]);
-    assert!(settings.chunks_exact(6).any(|s| s == [0, 8, 0, 0, 0, 1]));
-
-    for (id, path) in [(1, "/ws"), (5, "/proxy")] {
-        connect(&mut client, id, path);
-        let mut data = Vec::new();
-        websocket::send(&mut data, 0x81, b"hello");
-        websocket::send(&mut data, 0x89, b"ping");
-        client.frame(0, 0, id, &data[..3]);
-        // Keep the mask incomplete while another stream exchanges HTTP.
-        client.request(id + 2, "GET", "localhost", "/health");
-        assert_eq!(client.body(id + 2), b"ok\n");
-        client.frame(0, 0, id, &data[3..]);
-        expect_data(&mut client, id, b"\x81\x05hello\x8a\x04ping");
-
-        // Cross the default flow-control window and cumulative HTTP body
-        // limit. Credit is returned for DATA, not whole WebSocket messages.
-        for value in 0..3 {
-            let payload = vec![value; 32000];
-            let mut frame = Vec::new();
-            websocket::send(&mut frame, 0x82, &payload);
-            for chunk in frame.chunks(8192) {
-                client.frame(0, 0, id, chunk);
-            }
-            let mut expected = vec![0x82, 126, 0x7d, 0];
-            expected.extend_from_slice(&payload);
-            expect_data(&mut client, id, &expected);
-            for stream in [id, 0] {
-                client.frame(8, 0, stream, &(expected.len() as u32).to_be_bytes());
-            }
-        }
-
-        let mut close = Vec::new();
-        websocket::send(&mut close, 0x88, &1000_u16.to_be_bytes());
-        client.frame(0, 1, id, &close);
-        assert_eq!(client.read_body(id, true), b"\x88\x02\x03\xe8");
-    }
-    client.request(9, "GET", "localhost", "/health");
-    assert_eq!(client.body(9), b"ok\n");
+    websocket::exercise_h2(runtime.connect().0.into_inner(), false);
     origin.wait_log("|method=GET|status=101|path=/proxy|");
-    drop(client);
     runtime.stop();
     origin.stop();
 }
@@ -138,7 +41,7 @@ fn rejected_connects_never_switch_or_share_challenges_and_release_proxy_capacity
             403,
         ),
     ] {
-        send_connect(&mut client, id, "/ws");
+        websocket::send_connect(&mut client, id, "/ws", false);
         let mut peer = accept_upstream(&origin);
         let mut line = String::new();
         peer.0.read_line(&mut line).unwrap();
@@ -160,4 +63,94 @@ fn rejected_connects_never_switch_or_share_challenges_and_release_proxy_capacity
     assert_eq!(client.body(7), b"ok\n");
     drop(client);
     runtime.stop();
+}
+
+#[test]
+fn prior_knowledge_upstream_accepts_both_upgrade_and_extended_connect() {
+    let mut origin = Runtime::start_configured("ws-origin", "root", &["*"], |text| {
+        websocket::configure(http2_config(text))
+            + "\n[[modules.http.routes]]\npath='/proxy'\nwebsocket=true\n"
+    });
+    for h2 in [false, true] {
+        let mut runtime = Runtime::start_configured("ws-proxy", "root", &["localhost"], |text| {
+            let base = if h2 { http2_config(text) } else { text };
+            let mut config = format!(
+                "{base}\n[modules.http.upstreams.chat]\nbackends=[{{address='ws://{}'}}]\n",
+                origin.address
+            );
+            for path in ["/ws", "/proxy"] {
+                config += &format!(
+                    "\n[[modules.http.routes]]\npath='{path}'\nwebsocket=true\nproxy_upstream='chat'\nwebsocket_upstream_version='v2'\n"
+                );
+            }
+            config
+        });
+        if h2 {
+            websocket::exercise_h2(runtime.connect().0.into_inner(), false);
+        } else {
+            websocket::exercise_echo(runtime.connect().0);
+        }
+        runtime.stop();
+    }
+    origin.wait_log("|method=CONNECT|status=200|path=/proxy|");
+    origin.stop();
+}
+
+#[test]
+fn upstream_without_extended_connect_is_not_downgraded() {
+    let mut origin = Runtime::start_configured("ws-off", "root", &["*"], http2_config);
+    let mut runtime = Runtime::start_configured("ws-proxy", "root", &["localhost"], |text| {
+        format!(
+            "{text}\n[[modules.http.routes]]\npath='/ws'\nwebsocket=true\nproxy_pass='ws://{}'\nwebsocket_upstream_version='v2'\nproxy_max_in_flight=1\n",
+            origin.address
+        )
+    });
+    for _ in 0..2 {
+        let response = runtime.exchange(websocket::UPGRADE, false);
+        assert_eq!(response.status, 502);
+    }
+    runtime.stop();
+    origin.stop();
+}
+
+#[test]
+fn failover_is_limited_to_before_the_first_connect_request_byte() {
+    let mut ready = Runtime::start_configured("ws-available", "root", &["*"], |text| {
+        websocket::configure(http2_config(text))
+    });
+    for advertised in [false, true] {
+        let mut first = Runtime::start_configured("ws-first", "root", &["*"], |text| {
+            let mut config = http2_config(text);
+            if advertised {
+                // The peer accepts extended CONNECT but has no /ws route.
+                config += "\n[[modules.http.routes]]\npath='/other'\nwebsocket=true\n";
+            }
+            config
+        });
+        let mut proxy = Runtime::start_configured("ws-failover", "root", &["localhost"], |text| {
+            format!(
+                "{text}\n[[modules.http.routes]]\npath='/ws'\nwebsocket=true\n\
+                websocket_upstream_version='v2'\nproxy_backends=[\
+                {{address='ws://{}', weight=2}},{{address='ws://{}'}}]\n",
+                first.address, ready.address
+            )
+        });
+        if advertised {
+            assert_eq!(proxy.exchange(websocket::UPGRADE, false).status, 404);
+            first.wait_log("|method=CONNECT|status=404|path=/ws|");
+        } else {
+            websocket::exercise_echo(proxy.connect().0);
+            ready.wait_log("|method=CONNECT|status=200|path=/ws|");
+        }
+        proxy.stop();
+        first.stop();
+    }
+    ready.stop();
+    assert_eq!(
+        ready
+            .logs()
+            .matches("|method=CONNECT|status=200|path=/ws|")
+            .count(),
+        1
+    );
 }

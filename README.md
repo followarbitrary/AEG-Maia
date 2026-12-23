@@ -344,9 +344,9 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
-核心的 [`aeg_maia::net::quic::Server`](src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](src/net/quic/flows.rs)。握手和密码运算复用现有 rustls 与 ring，未新增依赖。
+核心的 [`aeg_maia::net::quic::Server`](src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。出站 WebSocket 使用[独立的 QUIC 客户端](src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
 
-[HTTP/3 模块](modules/http/src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](modules/http/src/v3/frame.rs)和 [QPACK](modules/http/src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。代理仍使用 HTTP/1.1 访问上游。
+[HTTP/3 模块](modules/http/src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](modules/http/src/v3/frame.rs)和 [QPACK](modules/http/src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。普通代理请求使用 HTTP/1.1 访问上游。[WebSocket 反向代理](#websocket-反向代理)可独立选择上游协议。
 
 - QPACK 支持静态表、动态表、字面量和 Huffman 解码。每条连接通过 SETTINGS 声明请求动态表容量上限 4096 字节。`[modules.http]` 下的 `http3_qpack_blocked_streams` 默认为 0，客户端只能引用已确认的动态表项。这样可避免插入指令迟迟未到时后续请求一直等待，代价是确认前可能多发送一些字面量。设为 1–16 可允许相应数量的流在原有超时内等待插入，16 为旧行为。响应压缩仍遵循客户端的设置。详见[QPACK 与连接复用复测](docs/http3-performance.md#http-followup)。
 - 响应动态表容量由对端 SETTINGS 决定，上限为 4096 字节，索引字段策略与 HTTP/2 相同。未收到非零容量时只使用静态表和字面量。若对端不允许阻塞，只引用已确认的表项。每条连接最多跟踪 128 个待确认的响应字段块。达到上限或内存、流控额度不足时，可回退到静态表和字面量。响应依赖的编码器指令先于响应头排队，同一轮处理请求产生的解码确认和取消指令合并发送。
@@ -634,21 +634,38 @@ proxy_pass = "localhost:9000"
 
 #### WebSocket 反向代理
 
-在 HTTP/1.1、HTTP/2 或 HTTP/3 实例的 GET 代理路由上设置 `websocket = true`。下例把 `/ws` 和原始查询串转发到本机的 9000 端口。普通 HTTP 请求仍按原代理规则处理。
+在 GET 代理路由上设置 `websocket = true`，用 `websocket_upstream_version` 单独选择上游协议。HTTP/1.1、HTTP/2、HTTP/3 入口都可连接下表中的任意一种上游。
+
+| 路由配置 | 上游传输 | 握手 |
+| --- | --- | --- |
+| `"v1"`（默认） | TCP 或 TLS | HTTP/1.1 GET Upgrade |
+| `"v2"` | TCP 明文直连，或 TLS 协商 `h2` | [HTTP/2 扩展 CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html) |
+| `"v3"` | UDP 上的 QUIC v1，TLS 1.3 协商 `h3` | [HTTP/3 扩展 CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html) |
+
+下例将 `/ws` 和原始查询串转发到本机的明文 HTTP/2 上游，将 `/chat` 转发到使用系统信任根的 HTTP/3 上游。
 
 ```toml
 [[modules.http.routes]]
 path = "/ws"
 websocket = true
 proxy_pass = "ws://127.0.0.1:9000"
+websocket_upstream_version = "v2"
+
+[[modules.http.routes]]
+path = "/chat"
+websocket = true
+proxy_pass = "wss://chat.example.com:443"
+websocket_upstream_version = "v3"
 ```
 
 - 可选 `proxy_pass`、`proxy_backends` 或 `proxy_upstream`。上游 `ws://` 和 `wss://` 分别沿用 HTTP 和 HTTPS 的端口及 TLS 策略。使用这两种地址的路由都要开启 WebSocket。普通路由与升级路由共用命名上游时，用 `http://`、`https://` 或主机加端口。客户端与上游的 TLS 可独立配置。
 - 握手沿用[服务端](#websocket-服务端)的同源检查。Maia 保留客户端的 `Origin` 和子协议列表，去除扩展提议，按代理规则重建 `Host` 和转发头。如果上游也检查来源，应允许对外服务的源。
-- 所有上游连接都使用 HTTP/1.1 Upgrade。HTTP/1.1 客户端的密钥直接转发，HTTP/2 和 HTTP/3 的每条扩展 CONNECT 流各自生成一个新的 `Sec-WebSocket-Key`。Maia 校验上游 101、`Sec-WebSocket-Accept` 和选定的子协议，通过后才向 HTTP/1.1 客户端发送 101，向 HTTP/2 或 HTTP/3 客户端发送 200。
-- 无效的升级响应返回 502。对扩展 CONNECT，上游未升级却返回普通 2xx 时也返回 502，避免客户端将其视为握手成功。上游的 3xx、4xx 和 5xx 响应沿用普通代理处理。
-- 每次握手使用独立的上游连接，不使用空闲池。升级后一直占用 worker、组和节点的在途名额，直到连接关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
-- 使用自定义处理器时，可通过 `ReverseProxyHandler::from_authority("wss://api.example.com")?.with_websocket()` 开启升级。
+- 连接 HTTP/1.1 上游时，Maia 转发 HTTP/1.1 客户端的握手密钥，或为每条入站扩展 CONNECT 流生成新的密钥，并校验上游 101 和 `Sec-WebSocket-Accept`。
+- 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条连接及一条双向流，不跨会话复用连接。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
+- 校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 `Sec-WebSocket-Accept`，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，`max_body_bytes` 按每条 WebSocket 消息计算。
+- 普通 HTTP 请求和主动健康检查仍使用 HTTP/1.1。只监听 HTTP/2 或 QUIC 的后端可以使用被动健康检查，无需配置主动探测路径。
+- WebSocket 连接不进入空闲池。升级后一直占用 worker、组和节点的在途名额，直到连接关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
+- 自定义处理器可调用 `ReverseProxyHandler::from_authority("wss://chat.example.com")?.with_websocket_upstream(WebSocketUpstream::V3)?`。`with_websocket()` 保留默认的 HTTP/1.1 上游握手。
 
 #### 命名上游组
 
@@ -720,7 +737,7 @@ HTTP 使用[跨代共享区](#跨代共享区)保存上游状态。需要跨 wor
 
 #### 上游 TLS
 
-配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
+普通代理配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。WebSocket 上游的 ALPN 由 `websocket_upstream_version` 决定。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
 
 - **默认开启校验**。`verify = true` 时验证证书链、有效期和目标名称。worker 从系统证书库加载信任根，系统没有可用根证书时会报告错误。普通单向 HTTPS 无需配置客户端证书和私钥。
 - **私有 CA**。仅在需要特定信任根时设置 `ca_file`，此时只信任该文件中的 CA。文件限 1 MiB，只包含一个或多个 PEM 证书和空白字符。
@@ -750,7 +767,7 @@ ca_file = "certs/origin-ca.pem"
 - Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP 和入站连接是否使用 TLS 生成 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
 - **只有显式配置不含 `"*"` 的 `allowed_hosts` 且有效 Host 匹配时，代理才生成 `X-Forwarded-Host`。** 默认配置仍允许合法 Host 访问路由，但省略该转发头。若上游使用它生成绝对链接或重定向，请配置明确的域名。白名单只写域名会接受并转发任意合法端口，需要固定端口时请写完整的 `域名:端口`。
 - 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。HTTP/1 请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。HTTP/2 请求含 `Connection` 会触发流级协议错误，HTTP/3 返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
-- 代理到上游均使用 HTTP/1.1。HTTP/2 和 HTTP/3 流式上传保留已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
+- 普通 HTTP 代理到上游使用 HTTP/1.1。HTTP/2 和 HTTP/3 流式上传保留已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
 - 上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O，写入受阻时暂停从另一端拉取正文。明文上游每次就绪只通知一次，重试读写后按需重新订阅，避免客户端受流控限制时反复唤醒 worker。
 - 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
 
@@ -1074,7 +1091,7 @@ cargo test --features runtime-tests --all-targets
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 
-# 可选，用 Go 客户端验证 HTTP/3 WebSocket 回显、WSS 反代及同连接上的普通请求
+# 可选，用独立 Go 客户端和上游验证 HTTP/3 WebSocket 回显、跨版本反代、握手拒绝和双向数据
 mkdir -p target/ws-run
 go build -C tools/http-load -mod=readonly -o ../../target/ws-run/ws-connect ../../tests/common/websocket_connect.go
 cargo test --locked --features runtime-tests --test https_runtime websocket_connect -- --ignored --nocapture

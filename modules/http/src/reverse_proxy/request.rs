@@ -1,4 +1,4 @@
-//! Encode a single upstream HTTP/1.1 request head. The caller forwards the
+//! Encode upstream HTTP/1.1 heads and WebSocket extended CONNECT fields. The caller forwards the
 //! decoded entity with explicit length or fresh chunk boundaries.
 
 use crate::byteclass::{Class, all};
@@ -130,6 +130,17 @@ pub(super) fn prepare_websocket(request: &Request) -> Result<PreparedHead<'_>, u
     prepare_head(request, false, true)
 }
 
+pub(super) fn prepare_extended(request: &Request) -> Result<PreparedHead<'_>, u16> {
+    if request.version == Version::Http11 {
+        return prepare_websocket(request);
+    }
+    if !request.version.is_multiplexed() || request.method != "CONNECT" || !request.body.is_empty()
+    {
+        return Err(400);
+    }
+    prepare_head(request, false, true)
+}
+
 fn prepare_head(
     request: &Request,
     streaming: bool,
@@ -147,7 +158,7 @@ fn prepare_head(
     if bytes > MAX_HEAD_BYTES {
         return Err(431);
     }
-    if request.method.eq_ignore_ascii_case("CONNECT") {
+    if !websocket && request.method.eq_ignore_ascii_case("CONNECT") {
         return Err(501);
     }
     if !is_token(&request.method)
@@ -222,6 +233,51 @@ fn prepare_head(
 }
 
 impl PreparedHead<'_> {
+    /// Supply :authority when the backend is known, including on failover.
+    /// Neither HTTP/1 upgrade fields nor a client challenge cross this hop.
+    pub(super) fn extended(
+        self,
+        secure: bool,
+        forwarded_hosts: Option<&crate::router::HostIndex>,
+    ) -> Result<Vec<crate::fields::Field>, u16> {
+        let request = self.request;
+        let scheme = if secure { "https" } else { "http" };
+        let mut fields: Vec<crate::fields::Field> = vec![
+            (b":method".into(), b"CONNECT".to_vec()),
+            (b":protocol".into(), b"websocket".to_vec()),
+            (b":scheme".into(), scheme.as_bytes().to_vec()),
+            (b":path".into(), request.uri.as_bytes().to_vec()),
+        ];
+        if let Some(ip) = request.client_ip {
+            fields.push((b"x-forwarded-for".into(), ip.to_string().into_bytes()));
+        }
+        let proto = if request.tls.is_some() {
+            "https"
+        } else {
+            "http"
+        };
+        fields.push((b"x-forwarded-proto".into(), proto.as_bytes().to_vec()));
+        if let Some((host, _)) = self
+            .host
+            .filter(|(_, parsed)| forwarded_hosts.is_some_and(|hosts| hosts.matches(parsed)))
+        {
+            fields.push((b"x-forwarded-host".into(), host.as_bytes().to_vec()));
+        }
+        for (Header { name, value }, skip) in request.headers.iter().zip(self.omit) {
+            if skip || replaced(name, true) || name.eq_ignore_ascii_case("sec-websocket-key") {
+                continue;
+            }
+            if !crate::types::valid_h2_h3_field(name, value) {
+                return Err(400);
+            }
+            fields.push((
+                name.to_ascii_lowercase().into_bytes().into(),
+                value.as_bytes().to_vec(),
+            ));
+        }
+        Ok(fields)
+    }
+
     pub(super) fn encode(
         self,
         authority: &str,

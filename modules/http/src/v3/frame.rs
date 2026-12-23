@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::task::Waker;
 use std::time::Instant;
 
+pub(super) mod upstream;
+
 const STREAM_CREATION_ERROR: u64 = 0x103;
 pub(super) const CLOSED_CRITICAL_STREAM: u64 = 0x104;
 const FRAME_UNEXPECTED: u64 = 0x105;
@@ -33,7 +35,7 @@ const MAX_PUSH_ID: u64 = 13;
 const ENABLE_CONNECT_PROTOCOL: u64 = 8;
 
 const MAX_SETTINGS_BYTES: u64 = 4096;
-const DATA_BATCH: usize = 8192;
+pub(super) const DATA_BATCH: usize = 8192;
 
 fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 9);
@@ -45,8 +47,22 @@ fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
 
 /// Initial control stream bytes, including the unidirectional stream type.
 pub(super) fn settings(max_header_bytes: usize, blocked_streams: u8, websocket: bool) -> Vec<u8> {
+    settings_with_capacity(
+        max_header_bytes,
+        qpack::MAX_CAPACITY,
+        blocked_streams,
+        websocket,
+    )
+}
+
+fn settings_with_capacity(
+    max_header_bytes: usize,
+    capacity: usize,
+    blocked_streams: u8,
+    websocket: bool,
+) -> Vec<u8> {
     let mut payload = vec![1];
-    put(qpack::MAX_CAPACITY as u64, &mut payload);
+    put(capacity as u64, &mut payload);
     payload.extend([7, blocked_streams, 6]);
     put(max_header_bytes as u64, &mut payload);
     if websocket {
@@ -88,7 +104,6 @@ pub(super) fn data(bytes: &[u8]) -> Vec<u8> {
     frame(DATA, bytes)
 }
 
-#[cfg(test)]
 pub(super) fn headers(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
     frame(HEADERS, &qpack::encode(fields))
 }
@@ -462,6 +477,9 @@ pub(crate) struct Control {
     blocked: Vec<Waiter>,
     critical: [bool; 4],
     settings: bool,
+    // Only the upstream client consumes the peer's extended CONNECT setting.
+    upstream: bool,
+    connect_enabled: bool,
     max_push_id: Option<u64>,
     pub(super) goaway: Option<u64>,
     pub(super) shutdown: bool,
@@ -479,6 +497,8 @@ impl Default for Control {
             blocked: Vec::new(),
             critical: [false; 4],
             settings: false,
+            upstream: false,
+            connect_enabled: false,
             max_push_id: None,
             goaway: None,
             shutdown: false,
@@ -535,6 +555,11 @@ impl Control {
         let original = bytes.len();
         let before = self.decoder.insert_count();
         while !bytes.is_empty() {
+            // With zero advertised QPACK capacity the only legal encoder
+            // instruction is Set Dynamic Table Capacity(0), a single byte.
+            if self.upstream && encoder && bytes[0] != 0x20 {
+                return Err(QPACK_ENCODER_STREAM_ERROR);
+            }
             let used = if encoder {
                 self.decoder
                     .instruction(bytes)
@@ -599,6 +624,7 @@ impl Control {
                     6 => self.max_field_section_size = value,
                     7 => blocked = value,
                     ENABLE_CONNECT_PROTOCOL if value > 1 => return Err(SETTINGS_ERROR),
+                    ENABLE_CONNECT_PROTOCOL => self.connect_enabled = value == 1,
                     _ => {}
                 }
             }
@@ -611,6 +637,8 @@ impl Control {
             return Err(FRAME_ERROR);
         }
         match kind {
+            GOAWAY if self.upstream && id % 4 != 0 => return Err(ID_ERROR),
+            MAX_PUSH_ID if self.upstream => return Err(FRAME_UNEXPECTED),
             GOAWAY if self.goaway.is_none_or(|previous| id <= previous) => self.goaway = Some(id),
             MAX_PUSH_ID if self.max_push_id.is_none_or(|previous| id >= previous) => {
                 self.max_push_id = Some(id);

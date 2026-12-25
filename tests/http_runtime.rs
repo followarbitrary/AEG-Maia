@@ -628,6 +628,42 @@ fn websocket_upgrades_a_reused_connection_and_rejects_invalid_clients() {
 }
 
 #[test]
+fn websocket_upgrade_after_a_warm_static_get_preserves_pipelined_frames() {
+    let directory = TempDirectory::new("ws-static");
+    let site = directory.0.join("site");
+    fs::create_dir(&site).unwrap();
+    fs::write(site.join("tiny.txt"), b"small file").unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["localhost"], |text| {
+        websocket::configure(text.replace("access_log = true", "access_log = false"))
+            + "\n[[modules.http.routes]]\npath = \"/tiny.txt\"\nstatic_root = \"site\"\n"
+    });
+    let mut client = runtime.connect();
+    let get = "GET /tiny.txt HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    client.send(get);
+    let cold = client.response(false);
+    assert_eq!(cold.status, 200);
+    assert_eq!(cold.body, b"small file");
+
+    // The second GET can use inline sendfile. No further client write
+    // should be needed to drive the upgrade or the first echo.
+    let mut pipeline = format!("{get}{}", websocket::UPGRADE).into_bytes();
+    websocket::send(&mut pipeline, 0x81, b"hello");
+    client.0.get_mut().write_all(&pipeline).unwrap();
+    let warm = client.response(false);
+    assert_eq!(warm.status, 200);
+    assert_eq!(warm.body, cold.body);
+    let upgrade = websocket::switching(&mut client.0);
+    assert_ne!(warm.header("x-request-id"), upgrade["x-request-id"]);
+    assert_eq!(websocket::receive(&mut client.0, 1), b"hello");
+
+    let close = 1000_u16.to_be_bytes();
+    websocket::send(client.0.get_mut(), 0x88, &close);
+    assert_eq!(websocket::receive(&mut client.0, 8), close);
+    client.assert_closed();
+    runtime.stop();
+}
+
+#[test]
 fn websocket_reload_closes_open_sessions_and_reaps_the_old_worker() {
     let mut runtime = Runtime::start_configured("ws-drain", "old", &["*"], websocket::configure);
     let mut client = runtime.connect();

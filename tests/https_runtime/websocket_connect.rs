@@ -98,6 +98,84 @@ fn upgrade_and_h2_clients_use_verified_h2_and_h3_origins() {
     }
 }
 
+fn mixed_sites(origin: &Runtime, version: &str, body: &str) -> Runtime {
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    let (tcp, udp) = reserve_tcp_udp();
+    let address = tcp.local_addr().unwrap();
+    let routes = proxy(
+        origin.address,
+        &origin.directory.0.join("cert.pem"),
+        version,
+        &["/ws", "/proxy"],
+    );
+    // Both sites proxy to the same endpoint with identical TLS policy.
+    // Neither extended CONNECT nor its SETTINGS flag can rely on a global route.
+    let config = sites::mixed_config(&directory.0, address)
+        .replace("body = \"main\"", &format!("body = {body:?}"))
+        + &routes.replace("modules.http.routes", "modules.http.sites.routes");
+    fs::write(directory.0.join("https.toml"), config).unwrap();
+    OpenOptions::new()
+        .append(true)
+        .open(directory.0.join("api.toml"))
+        .unwrap()
+        .write_all(routes.replace("modules.http.routes", "routes").as_bytes())
+        .unwrap();
+    drop((tcp, udp));
+    Runtime::launch(directory, address, &[])
+}
+
+#[test]
+fn mixed_sites_advertise_extended_connect_and_isolate_multiplexed_origins() {
+    for version in ["v2", "v3"] {
+        let mut origin = server(version, ECHO);
+        let mut front = mixed_sites(&origin, version, "ok\n");
+        // Keep a live tunnel from the external site while the main site
+        // opens two extended CONNECT streams on a negotiated H2 connection.
+        let mut api = BufReader::new(tls_client_for(
+            &front,
+            "api.test",
+            "api.pem",
+            &[b"http/1.1"],
+        ));
+        let request = websocket::UPGRADE.replace("Host: localhost", "Host: api.test");
+        api.get_mut().write_all(request.as_bytes()).unwrap();
+        api.get_mut().flush().unwrap();
+        websocket::switching(&mut api);
+        websocket::exercise_h2(tls_client_with_alpn(&front, &[b"http/1.1", b"h2"]), true);
+        close(&mut api);
+        stop(&mut front);
+        stop(&mut origin);
+        assert_eq!(streams_per_connection(&origin), [1, 2], "{version}");
+    }
+}
+
+fn exercise_http3(runtime: &mut Runtime) {
+    let mut client = ManagedChild::spawn(
+        &runtime.directory.0,
+        "ws-connect",
+        helper(),
+        &[&runtime.address.to_string()],
+    );
+    assert!(client.wait().success(), "{}", client.logs());
+    for path in ["/ws", "/proxy"] {
+        runtime.wait_log(&format!(
+            "|uri={path}|status=200|TLS|sni=localhost|alpn=h3|"
+        ));
+    }
+}
+
+#[test]
+#[ignore = "build tests/common/websocket_connect.go with tools/http-load, or set WS_CONNECT_BIN"]
+fn mixed_sites_accept_http3_extended_connect_without_global_websocket_routes() {
+    let mut origin = server("v3", ECHO);
+    let mut front = mixed_sites(&origin, "v3", "ok");
+    exercise_http3(&mut front);
+    stop(&mut front);
+    stop(&mut origin);
+    assert_eq!(streams_per_connection(&origin), [2]);
+}
+
 #[test]
 #[ignore = "build tests/common/websocket_connect.go with tools/http-load, or set WS_CONNECT_BIN"]
 fn http3_echo_and_verified_wss_proxy_share_the_connection_with_normal_requests() {
@@ -114,18 +192,7 @@ fn http3_echo_and_verified_wss_proxy_share_the_connection_with_normal_requests()
             &["/proxy"],
         ));
         let mut runtime = server("v3", &routes);
-        let mut client = ManagedChild::spawn(
-            &runtime.directory.0,
-            "ws-connect",
-            helper(),
-            &[&runtime.address.to_string()],
-        );
-        assert!(client.wait().success(), "{}", client.logs());
-        for path in ["/ws", "/proxy"] {
-            runtime.wait_log(&format!(
-                "|uri={path}|status=200|TLS|sni=localhost|alpn=h3|"
-            ));
-        }
+        exercise_http3(&mut runtime);
         origin.wait_log(&format!(
             "|uri=/proxy|status={status}|TLS|sni=localhost|alpn={alpn}|"
         ));

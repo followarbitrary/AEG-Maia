@@ -436,8 +436,9 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # v2 and v3 require extended CONNECT support in the upstream SETTINGS.
 # Ordinary HTTP requests and active health probes still use HTTP/1.1.
 # Each session holds its own proxy permits until disconnect. v1 Upgrade
-# uses a private socket. v2 and v3 share compatible connections per worker
-# up to max_concurrent_streams or the peer's lower limit.
+# uses a private socket. v2 and v3 share compatible connections within the
+# same worker and site, up to max_concurrent_streams or the peer's lower
+# limit. Sites referencing a global upstream group use the global pool.
 # The last stream returns the connection to the shared idle pool.
 # Socket and transport buffer budgets apply once per physical connection,
 # including idle time. With the default 128 streams, allow about 1.36 MiB

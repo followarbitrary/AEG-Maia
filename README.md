@@ -331,7 +331,7 @@ websocket = true
 | `"v2"` | HTTP/2 扩展 CONNECT（[RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html)） | 200 | 单条 HTTP/2 流 |
 | `"v3"` | HTTP/3 扩展 CONNECT（[RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html)） | 200 | 单条 QUIC 双向流 |
 
-配置了 WebSocket 路由时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`。客户端收到后可用 `:method = CONNECT`、`:protocol = websocket`、`:scheme`、`:authority` 和 `:path` 发起握手，省略 `Connection`、`Upgrade`、`Sec-WebSocket-Key` 和 `Content-Length`。成功响应不含 `Sec-WebSocket-Accept`。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。
+顶层或任一站点配置了 WebSocket 路由时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`。这项能力按连接通告。每次握手仍会先根据请求的主机名和 TLS SNI 选择站点，再匹配该站点的 GET 路由。客户端收到后可用 `:method = CONNECT`、`:protocol = websocket`、`:scheme`、`:authority` 和 `:path` 发起握手，省略 `Connection`、`Upgrade`、`Sec-WebSocket-Key` 和 `Content-Length`。成功响应不含 `Sec-WebSocket-Accept`。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。
 
 启动后可在同源页面的浏览器控制台运行以下代码。连接建立后会收到一条“你好”，随后正常关闭。
 
@@ -728,7 +728,7 @@ websocket_upstream_version = "v3"
 - 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
 - 校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 `Sec-WebSocket-Accept`，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，`max_body_bytes` 按每条 WebSocket 消息计算。
 - 普通 HTTP 请求和主动健康检查仍使用 HTTP/1.1。只监听 HTTP/2 或 QUIC 的后端可以使用被动健康检查，无需配置主动探测路径。
-- 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](modules/http/src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配协议、含端口的上游 authority、当前解析结果和 TLS 身份。并发握手可共用一次建连。每条连接的并发会话数受 `[modules.http]` 下的 `max_concurrent_streams`（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
+- 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](modules/http/src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配[连接池分区](#上游连接池)、协议、含端口的上游 authority、当前解析结果和 TLS 身份。同一站点内的并发握手可共用一次建连。跨站点共享上游连接需显式引用全局组。每条连接的并发会话数受 `[modules.http]` 下的 `max_concurrent_streams`（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
 - 最后一个会话结束后，可复用的上游连接与普通 HTTP/1.1 连接共用空闲池容量和过期时间。设 `proxy_pool_max_idle = 0` 可关闭空闲保留，活动连接仍能承载并发会话。HTTP/1.1 Upgrade、NTLM 和 Negotiate 认证使用专用连接。文件描述符和共享协议缓冲按物理连接计费，空闲期间继续计入预算。HTTP/3 的传输窗口预算随并发上限调整。默认 128 条流时，每条上游连接为传输窗口和握手预留约 1.36 MiB，另计流状态和实际缓冲。
 - 每个会话单独占用 worker、组和节点的在途名额，直到会话关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
 - 自定义处理器可调用 `ReverseProxyHandler::from_authority("wss://chat.example.com")?.with_websocket_upstream(WebSocketUpstream::V3)?`。`with_websocket()` 保留默认的 HTTP/1.1 上游握手。

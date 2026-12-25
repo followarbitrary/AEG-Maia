@@ -986,6 +986,31 @@ mod tests {
     }
 
     #[test]
+    fn websocket_quic_validation_uses_the_same_group_as_site_routing() {
+        let site = r#"
+            [[sites]]
+            server_names = ["chat.test"]
+            [[sites.routes]]
+            websocket = true
+            websocket_upstream_version = "v3"
+            proxy_upstream = "chat"
+        "#;
+        let group = |scheme: &str| format!("backends = [{{address = '{scheme}://origin.test'}}]");
+        for (global, local, valid) in [
+            ("ws", Some("wss"), true),
+            ("wss", Some("ws"), false),
+            ("wss", None, true),
+            ("ws", None, false),
+        ] {
+            let mut text = format!("[upstreams.chat]\n{}{site}", group(global));
+            if let Some(local) = local {
+                text.push_str(&format!("[sites.upstreams.chat]\n{}", group(local)));
+            }
+            assert_eq!(parse(&text).is_ok(), valid, "{text}");
+        }
+    }
+
+    #[test]
     fn websocket_proxy_supports_inline_and_named_groups() {
         for option in [
             "proxy_pass = 'localhost:9090'",
@@ -1629,6 +1654,7 @@ mod tests {
             "version = 'v1'",
             "version = 'v2'",
             "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}",
+            "versions = ['v1','v2','v3']\ntls = {certificate='cert.pem', private_key='key.pem'}",
         ] {
             assert_eq!(parse(listener).unwrap().max_concurrent_streams, 128);
             for limit in [1, 8, 128, 1024] {

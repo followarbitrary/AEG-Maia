@@ -216,7 +216,24 @@ Linux 上，协商和选定协议后的请求处理共用同一个连接槽位�
 
 ### 虚拟主机与独立站点
 
-[可运行的双站点配置](../../examples/http-sites.toml)在主文件中配置 `localhost`，用 `site_files = ["sites/api.toml"]` 引入[独立 API 站点](../../examples/sites/api.toml)。两个站点都提供 `/health`，分别返回 `main` 和 `api`。该示例也使用 8080 和默认 PID 文件。先停止原实例，再用前面构建的程序启动。
+[双站点示例](../../examples/http-sites.toml)使用 [Core 的 `include`](../../README.md#用-include-拆分配置) 分三步导入 HTTP 配置。每次导入都从当前表继续写。
+
+| 文件 | 导入位置 | 导入内容 |
+| --- | --- | --- |
+| [http-sites.toml](../../examples/http-sites.toml) | `[modules.http]` | `include = "http.toml"` 导入全部 HTTP 配置 |
+| [http.toml](../../examples/http.toml) | 第二个 `[[sites]]` | `include = "sites/api.toml"` 填入 API 站点的字段 |
+| [sites/api.toml](../../examples/sites/api.toml) | 文件顶层，仍属于该站点 | `include = "api-routes.toml"` 导入[两条路由](../../examples/sites/api-routes.toml) |
+
+**从旧配置迁移**　已移除 `site_files`，保留该字段会导致配置校验失败。若主文件原来在 `[modules.http]` 下使用 `site_files = ["sites/api.toml"]`，删除该行，在原有站点之后添加以下内容。旧站点文件可以继续从 `server_names` 开始。多个独立站点各写一个表数组元素。
+
+```toml
+[[modules.http.sites]]
+include = "sites/api.toml"
+```
+
+若希望按目录批量导入站点，可在 `[modules.http]` 中写 `include = "sites.d/*.toml"`。采用这种写法时，每个匹配文件都要用 `[[sites]]` 声明站点。请将单独的路由文件放到其他目录，以免同时匹配。
+
+示例中的 `localhost` 和 `api.example.test` 都提供 `/health`，分别返回 `main` 和 `api`。该示例也使用 8080 和默认 PID 文件。先停止原实例，再用前面构建的程序启动。
 
 ```sh
 bin=./target/assembled/http-only/target/release/aeg-maia
@@ -241,11 +258,11 @@ curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:808
 
 **哪些设置属于站点**
 
-- 内联站点使用 `[[modules.http.sites.routes]]`、`[modules.http.sites.upstreams.api]` 和可选的 `[modules.http.sites.tls]`。独立文件每份定义一个站点，从顶层 `server_names` 开始，直接写 `[[routes]]`、`[upstreams.api]` 和 `[tls]`。支持内联响应、静态目录、反向代理和路由缓存。
+- 主文件中可写 `[[modules.http.sites.routes]]`、`[modules.http.sites.upstreams.api]` 和可选的 `[modules.http.sites.tls]`。若在某个站点内导入子文件，子文件中直接写 `[[routes]]`、`[upstreams.api]` 和 `[tls]`。若只拆出一条路由，在该路由的 `[[routes]]` 下写 `include`，子文件直接写 `path`、`body` 等字段。
 - 各站点分别编译路由、方法表和缓存。同名上游优先使用站点内的定义，未定义时可以引用全局组。站点内的独立上游按 `server_names` 中的首个名称区分跨代状态。仅更改域名大小写、尾点、等价的 IPv6 写法或端口前导零时，保留原有的健康状态和调度进度。更换首个名称或增删显式端口会切换到另一组状态。监听、协议、连接额度、缓冲预算、超时和日志策略全局共享。
 - 站点证书用 `certificate` 和 `private_key` 配置，需要全局 TLS 默认证书。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能重复声明在全局 TLS 的 `server_names` 或 `sni` 中。省略站点证书时沿用全局 SNI 规则，使用 `unknown_sni = "reject"` 时须将共用默认证书的域名列入全局 TLS 的 `server_names`。
-- `site_files` 路径相对主配置文件所在目录解析，证书、静态目录等资源路径仍相对启动工作目录。主进程在检查、启动和重载时读取文件，按列表顺序追加到内联站点，worker 使用同一份展开后的快照。修改后执行 `reload`，文件缺失或校验失败时原配置继续生效。文件不支持嵌套引入。
-- 最多 256 个站点，每站最多 256 个名称。站点独立证书和全局 `tls.sni` 合计最多 128 项，另有一份默认证书。全局和各站点合计最多 1024 条路由、1024 个上游组。外部站点文件总计最多 8 MiB，展开后的完整二进制控制帧仍受 256 KiB 限制。
+- 每层 `include` 路径相对当前引用文件所在目录解析，证书、静态目录等资源路径仍相对启动工作目录。修改后检查入口文件，再执行 `reload`。文件缺失或校验失败时原配置继续生效。
+- 最多 256 个站点，每站最多 256 个名称。站点独立证书和全局 `tls.sni` 合计最多 128 项，另有一份默认证书。全局和各站点合计最多 1024 条路由、1024 个上游组。整套配置还受 [Core 的文件与快照限制](../../README.md#用-include-拆分配置)。
 
 ### HTTP/1 传输与限制
 

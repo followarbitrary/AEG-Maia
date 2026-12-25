@@ -56,6 +56,8 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+# Use the same parser as toml, retaining source positions for ordered includes.
+toml_edit = { version = "0.22", features = ["serde"] }
 socket2 = "0.6"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 

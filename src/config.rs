@@ -1,9 +1,11 @@
 //! Strict TOML configuration and validation, performed before workers are started.
 
+mod include;
+
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -130,6 +132,23 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Validate the spelling before absolute() or file_name() can silently
+/// remove a trailing "/." or resolve a drive-relative Windows path.
+pub(crate) fn input_file_name<'a>(
+    path: &'a Path,
+    kind: &str,
+) -> Result<&'a std::ffi::OsStr, String> {
+    #[cfg(windows)]
+    crate::platform::windows::validate_file_path(path, kind)?;
+    path.file_name()
+        .filter(|name| {
+            path.as_os_str()
+                .as_encoded_bytes()
+                .ends_with(name.as_encoded_bytes())
+        })
+        .ok_or_else(|| format!("invalid {kind} file name {path:?}"))
+}
+
 /// Identity of the file actually read by the master. Keeping the identity
 /// instead of the open handle avoids retaining one descriptor per include.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,19 +199,16 @@ impl ConfigSource {
 }
 
 impl Config {
-    /// Load and validate TOML. Relative PID paths are intentionally left untouched;
-    /// the master uses them relative to its startup working directory.
+    /// Expand TOML includes and validate the core settings. Relative PID paths
+    /// are intentionally left relative to the master's startup working directory.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::load_with_source(path.as_ref()).map(|(config, _)| config)
+        Self::load_with_sources(path.as_ref()).map(|(config, ..)| config)
     }
 
-    pub(crate) fn load_with_source(path: &Path) -> Result<(Self, ConfigSource), String> {
-        let read_error = |error| format!("read configuration {}: {error}", path.display());
-        let (mut file, source) = ConfigSource::open(path).map_err(read_error)?;
-        let mut text = String::new();
-        file.read_to_string(&mut text).map_err(read_error)?;
-        let mut config: Self = toml::from_str(&text)
-            .map_err(|error| format!("parse configuration {}: {error}", path.display()))?;
+    pub(crate) fn load_with_sources(
+        path: &Path,
+    ) -> Result<(Self, Vec<ConfigSource>, PathBuf), String> {
+        let (mut config, sources, directory) = include::load(path)?;
         config
             .validate()
             .map_err(|error| format!("invalid configuration {}: {error}", path.display()))?;
@@ -203,7 +219,7 @@ impl Config {
                 .expect("validated socket address")
                 .to_string();
         }
-        Ok((config, source))
+        Ok((config, sources, directory))
     }
 
     pub fn validate(&self) -> Result<(), String> {

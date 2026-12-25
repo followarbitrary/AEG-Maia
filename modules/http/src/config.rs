@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
-pub(crate) const MAX_SITES: usize = 256;
+const MAX_SITES: usize = 256;
 const MAX_ROUTES: usize = 1024;
 const MAX_CACHE_OBJECT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_UPSTREAMS: usize = 1024;

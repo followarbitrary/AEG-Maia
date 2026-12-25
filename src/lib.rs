@@ -41,21 +41,7 @@ fn check_with_sources(
     path: &Path,
     registry: &Registry,
 ) -> Result<(Config, variables::Registry, Vec<ConfigSource>), String> {
-    // Resolve the entry directory once per load. A release symlink may be
-    // switched between loads. Do not follow the final filename here: includes
-    // stay relative to its entry directory even if the file is a symlink.
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let directory = parent
-        .canonicalize()
-        .map_err(|error| format!("read configuration {}: {error}", path.display()))?;
-    let entry = path
-        .file_name()
-        .ok_or_else(|| format!("invalid configuration path {}", path.display()))?;
-    let (mut config, source) = Config::load_with_source(&directory.join(entry))?;
-    let mut sources = vec![source];
+    let (mut config, mut sources, directory) = Config::load_with_sources(path)?;
     for module in registry.modules() {
         if let Some(value) = config.modules.get_mut(module.name()) {
             let inputs = module

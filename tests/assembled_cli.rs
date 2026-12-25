@@ -43,10 +43,30 @@ fn assembled_cli_preserves_help_and_example_checks() {
     let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    let path = root.join("examples/maia.toml");
-    let result = invoke(&["check", "-c", path.to_str().unwrap()]);
-    assert!(result.status.success(), "{:?}", result);
-    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
+    for example in ["examples/maia.toml", "examples/http-sites.toml"] {
+        let path = root.join(example);
+        let result = invoke(&["check", "-c", path.to_str().unwrap()]);
+        assert!(result.status.success(), "{example}: {result:?}");
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+fn check_and_run_reject_directory_suffixes_before_normalizing_the_path() {
+    let scratch = Scratch::new();
+    // Even an incorrectly normalized path must not start a real server.
+    let entry = scratch.0.join("invalid.toml");
+    std::fs::write(&entry, "invalid").unwrap();
+    let path = entry.join(".");
+    for action in ["check", "run"] {
+        let result = invoke(&[action, "-c", path.to_str().unwrap()]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success() && error.contains("invalid configuration file name"),
+            "{action}: {error}"
+        );
+    }
 }
 
 fn enable_optional(text: &str, name: &str) -> String {

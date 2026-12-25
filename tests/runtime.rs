@@ -1408,21 +1408,26 @@ fn startup_rejects_pid_log_aliases_before_overwriting_existing_log() {
 }
 
 #[test]
-fn external_site_files_are_protected_from_pid_and_log_writes() {
+fn nested_includes_are_protected_from_pid_and_log_writes() {
     for pid in [true, false] {
-        let directory = TempDirectory::new("site-collision");
-        let source = directory.0.join("site.toml");
-        let original = "server_names = ['site.test']\n";
+        let directory = TempDirectory::new("include-collision");
+        fs::write(
+            directory.0.join("process.toml"),
+            "listen = []\n[restart]\ninclude = 'restart.toml'\n",
+        )
+        .unwrap();
+        let source = directory.0.join("restart.toml");
+        let original = "max_retries = 1\n";
         fs::write(&source, original).unwrap();
         fs::hard_link(&source, directory.0.join("alias")).unwrap();
         let output = if pid {
-            "[process]\nlisten = []\npid_file = 'alias'"
+            "pid_file = 'alias'"
         } else {
-            "[process]\nlisten = []\n[logging]\ndirectory = '.'\n[logging.outputs]\ninfo = ['file:alias']"
+            "[logging]\ndirectory = '.'\n[logging.outputs]\ninfo = ['file:alias']"
         };
         fs::write(
             directory.0.join("maia.toml"),
-            format!("{output}\n[modules.http]\nsite_files = ['site.toml']"),
+            format!("[process]\ninclude = 'process.toml'\n{output}"),
         )
         .unwrap();
         let mut child = ManagedChild::spawn(&directory.0, "master", &["run", "-c", "maia.toml"]);
@@ -1436,6 +1441,37 @@ fn external_site_files_are_protected_from_pid_and_log_writes() {
         );
         assert_eq!(fs::read_to_string(&source).unwrap(), original);
     }
+}
+
+#[test]
+fn reload_rejects_a_log_alias_of_a_new_nested_include_and_keeps_serving() {
+    let mut runtime = Runtime::start("include-reload-collision", 1);
+    let (mut held, active) = runtime.wait_client_generation(1);
+    let source = runtime.directory.0.join("outputs.toml");
+    let log = runtime.directory.0.join("candidate.log");
+    let original = "info = ['console', 'file:candidate.log']\n";
+    fs::write(&source, original).unwrap();
+    fs::hard_link(&source, &log).unwrap();
+    fs::write(
+        runtime.directory.0.join("logging.toml"),
+        "directory = '.'\n[outputs]\ninclude = 'outputs.toml'\n",
+    )
+    .unwrap();
+    runtime.write_text(config(runtime.address, 1) + "[logging]\ninclude = 'logging.toml'\n");
+    runtime.signal("reload");
+    runtime
+        .wait_log("master: reload rejected: logging file must not refer to the configuration file");
+    assert_eq!(held.request("still active").unwrap().pid, active.pid);
+    assert_eq!(runtime.wait_generation(1).pid, active.pid);
+    assert_eq!(fs::read_to_string(&source).unwrap(), original);
+    drop(held);
+
+    // Removing just the hard link makes the same candidate usable.
+    fs::remove_file(log).unwrap();
+    runtime.signal("reload");
+    runtime.wait_generation(2);
+    runtime.stop();
+    assert_eq!(fs::read_to_string(source).unwrap(), original);
 }
 
 #[test]

@@ -325,6 +325,11 @@ pub fn resolve(options: &Options) -> Result<Assembly, String> {
         }
         for instance in &module.registration.instances {
             validate_identity(instance, "instance")?;
+            if instance == "include" {
+                return Err(format!(
+                    "reserved instance {instance:?}: include is a runtime configuration directive"
+                ));
+            }
             if !instances.insert(instance.clone()) {
                 return Err(format!("duplicate instance {instance:?}"));
             }

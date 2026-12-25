@@ -9,7 +9,7 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 | 跑通第一个请求 | [默认构建计划](builds/default.toml) 和 [带注释的运行配置](examples/maia.toml) |
 | 看懂一个请求经过哪些组件 | [Core 事件循环](#worker-事件循环) → [HTTP 协议入口](modules/http/README.md#模块架构) → [请求处理流程](modules/http/README.md#请求处理流程) |
 | 编写模块 | [装配工具](tools/maia-build/) · [模块契约](src/module.rs) · [新建模块示例](docs/module-assembly.md#4-新建业务模块) |
-| 配置运行时 | [监听](#监听资源归属) · [TLS](docs/tls.md) · [定时器](docs/timer-runtime.md) · [日志](#日志系统) · [IPC 与内存](#ipc-与内存) |
+| 配置运行时 | [用 include 拆分配置](#用-include-拆分配置) · [监听](#监听资源归属) · [TLS](docs/tls.md) · [定时器](docs/timer-runtime.md) · [日志](#日志系统) · [IPC 与内存](#ipc-与内存) |
 | 检查行为和性能 | [进程测试](tests/) · [HTTP 压测工具](tools/http-load/README.md) · [Windows 测试工具](tools/windows-bench/) · [按问题查性能报告](docs/README.md#按问题查性能报告) |
 
 ## 构建与运行
@@ -157,7 +157,7 @@ Linux master 从单线程直接 `fork` 进入 worker Rust 逻辑，不执行 `ex
 
 | 时机 | Core 与模块的约定 |
 | --- | --- |
-| 读取配置 | [加载入口](src/lib.rs)调用 `expand_config` 展开已有配置节。[Registry](src/module.rs) 校验模块、TCP 和 UDP 监听以及共享区声明，注册内置和业务变量，冻结后再检查日志和模块对变量的引用。 |
+| 读取配置 | [Core](src/config.rs) 递归展开 [`include`](#用-include-拆分配置)，[加载入口](src/lib.rs)再对已有模块配置节调用 `expand_config`。[Registry](src/module.rs) 校验模块、TCP 和 UDP 监听以及共享区声明，注册内置和业务变量，冻结后再检查日志和模块对变量的引用。 |
 | 启动 worker | `start` 按注册顺序执行，在这里创建业务状态、订阅和必要线程。若某模块启动失败，先对它调用 `stop`，再逆序停止已启动的模块。 |
 | 接收业务 | `Activate` 启用 TCP 接收。UDP 接收权由 master 单独授予。业务代码通过 `WorkerContext` 使用网络、定时器和共享区。 |
 | 优雅退出 | `Quit` 撤下 TCP 监听，按注册逆序调用 `quiesce`。模块保留在途请求所需资源，排空后由 Core 逆序调用 `stop`。模块应在返回前回收自己的线程。 |
@@ -242,7 +242,45 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 | `max_draining_generations` | 2 | 同时排空的代数上限 |
 | `draining_overflow` | `reject` | 达到上限时拒绝重载 |
 
-主配置和站点配置都必须是普通文件。每次检查、启动或重载时，master 先解析入口所在目录，再从该目录读取主配置及相对引用的站点文件。可以将整套 TOML 放在同一个版本目录，原子切换目录软链接后执行 `reload`。只切换主文件软链接时，相对引用仍从入口所在目录解析。PID 文件的相对路径仍以启动工作目录为准。
+### 用 include 拆分配置
+
+在运行配置的任意表中写 `include`，Core 会把子文件的根表合入**写下这行的表**。可用于文件顶层、普通表、内联表和表数组中的单个元素。每个文件都要能独立解析为 TOML。子文件中只写当前位置需要的字段，省去外层表名。
+
+例如，将 HTTP 配置放进 `http/main.toml`，再单独管理路由，三个文件可以这样写。
+
+```toml
+# maia.toml
+[process]
+listen = []
+
+[modules.http]
+include = "http/main.toml"
+```
+
+```toml
+# http/main.toml
+listen = ["127.0.0.1:8080"]
+include = "routes/*.toml"
+```
+
+```toml
+# http/routes/health.toml
+[[routes]]
+path = "/health"
+body = "ok\n"
+```
+
+展开后，`/health` 属于 `[[modules.http.routes]]`。若把 `http/main.toml` 中的 `include` 移到该文件的某个 `[[sites]]` 下，路由就只属于这个站点。可运行的[双站点示例](examples/http-sites.toml)演示了[模块、站点和路由的嵌套导入](modules/http/README.md#虚拟主机与独立站点)。
+
+- `include` 是保留键。同一文件的同一张表只写一次。模块实例不能命名为 `include`。可用单个路径或非空路径数组，例如 `include = ["base.toml", "routes/*.toml"]`。Core 按列表顺序逐项展开，先处理完当前文件的所有嵌套引用。
+- **同名表递归合并，同名数组按书写顺序拼接**，包括表数组。上例若在 `include` 后再写 `[[routes]]`，本地路由排在导入的路由之后。标量重复或类型冲突会报错，不允许用后一个文件覆盖前一个文件的值。
+- 支持绝对路径。相对路径从**写下该条 `include` 的文件所在目录**解析。PID、证书和静态目录等资源路径仍按各自原有规则处理。
+- 通配符只用于文件名，`*` 匹配零个或多个字符，`?` 匹配单个字符。匹配区分大小写，不递归扫描子目录。每个模式的结果按文件名排序。没有匹配项或匹配到无法用 UTF-8 表示的文件名时，整次加载失败。
+- 一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。[控制协议](src/ipc.rs)另限制模块配置值的深度为 32 层，完整 `Init` 帧不超过 256 KiB。
+
+`check`、启动和 `reload` 都重新读取整套配置。主文件和子文件都必须是普通文件，不能用作 PID 文件或日志输出。`check` 不打开这些输出文件。master 在启动时检查 PID 文件和日志的实际文件身份，重载时检查候选日志输出。worker 只接收展开后的快照。修改子文件后，先对**入口文件**执行 `check -c`，再发送 `-s reload`。文件缺失、循环引用或校验失败会拒绝重载，原有进程继续服务。
+
+每次加载只解析一次入口所在目录。每个导入路径也会在读取文件或列出匹配项之前解析所在目录。若文件本身是软链接，其相对引用从链接所在目录解析。需要整套配置同时切换时，将文件放在同一版本目录，使用相对引用，原子切换入口目录软链接后执行 `reload`。逐个修改文件时，不保证所有文件来自同一版本。
 
 ### 重载时序
 

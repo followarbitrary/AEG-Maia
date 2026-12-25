@@ -117,7 +117,7 @@ fn mixed_sites(origin: &Runtime, version: &str, body: &str) -> Runtime {
     fs::write(directory.0.join("https.toml"), config).unwrap();
     OpenOptions::new()
         .append(true)
-        .open(directory.0.join("api.toml"))
+        .open(directory.0.join("sites/api.toml"))
         .unwrap()
         .write_all(routes.replace("modules.http.routes", "routes").as_bytes())
         .unwrap();

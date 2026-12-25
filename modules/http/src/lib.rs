@@ -12,6 +12,8 @@ mod byteclass;
 mod cache;
 mod clock;
 pub mod config;
+#[cfg(test)]
+mod config_includes;
 mod exchange;
 mod fields;
 mod handlers;
@@ -28,7 +30,6 @@ mod response;
 mod reverse_proxy;
 pub mod router;
 mod scheduler;
-mod site_files;
 mod static_files;
 mod timeout;
 pub mod tls;
@@ -357,14 +358,6 @@ fn validate_proxy_files(
 impl Module for HttpModule {
     fn name(&self) -> &str {
         "http"
-    }
-
-    fn expand_config(
-        &self,
-        value: &mut toml::Value,
-        directory: &std::path::Path,
-    ) -> Result<Vec<aeg_maia::config::ConfigSource>, String> {
-        site_files::expand(value, directory)
     }
 
     fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {

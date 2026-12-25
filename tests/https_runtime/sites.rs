@@ -1,18 +1,9 @@
 use super::*;
 
-fn write_api_site(directory: &Path, body: &str) {
+fn write_api_health(directory: &Path, body: &str) {
     fs::write(
-        directory.join("api.toml"),
-        format!(
-            r#"server_names = ["api.test"]
-[tls]
-certificate = "api.pem"
-private_key = "api-key.pem"
-[[routes]]
-path = "/health"
-body = "{body}"
-"#
-        ),
+        directory.join("sites/health.toml"),
+        format!("[[routes]]\npath = '/health'\nbody = {body:?}\n"),
     )
     .unwrap();
 }
@@ -21,16 +12,25 @@ pub(super) fn mixed_config(directory: &Path, address: SocketAddr) -> String {
     let cert = rcgen::generate_simple_self_signed(vec!["api.test".into()]).unwrap();
     fs::write(directory.join("api.pem"), cert.cert.pem()).unwrap();
     fs::write(directory.join("api-key.pem"), cert.key_pair.serialize_pem()).unwrap();
-    write_api_site(directory, "api");
+    fs::create_dir(directory.join("sites")).unwrap();
+    fs::write(
+        directory.join("sites/api.toml"),
+        r#"server_names = ["api.test"]
+include = "health.toml"
+[tls]
+certificate = "api.pem"
+private_key = "api-key.pem"
+"#,
+    )
+    .unwrap();
+    write_api_health(directory, "api");
     configuration(directory, address, "main")
-        .replace(
-            "version = \"v1\"",
-            "versions = ['v1', 'v2', 'v3']\nsite_files = ['api.toml']",
-        )
+        .replace("version = \"v1\"", "versions = ['v1', 'v2', 'v3']")
         .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
         .replace(
             "[[modules.http.routes]]",
-            "[[modules.http.sites]]\nserver_names = ['localhost']\n[[modules.http.sites.routes]]",
+            "[[modules.http.sites]]\ninclude = 'sites/api.toml'\n\
+             [[modules.http.sites]]\nserver_names = ['localhost']\n[[modules.http.sites.routes]]",
         )
 }
 
@@ -92,15 +92,17 @@ fn mixed_tls_negotiates_alpn_and_reloads_an_independent_site() {
     assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
     assert!(response.ends_with("\r\n\r\nmain"), "{response}");
 
-    // Only the external site changes. A broken replacement cannot displace it.
-    write_api_site(&runtime.directory.0, "updated");
+    // Only the nested route file changes. A broken replacement must leave
+    // the last successfully loaded route active.
+    write_api_health(&runtime.directory.0, "updated");
     runtime.master.signal(libc::SIGHUP);
     runtime.wait_log("|master: active generation=2|");
     runtime.health("main");
     check_http2(&mut runtime, "updated");
-    fs::write(runtime.directory.0.join("api.toml"), "server_names = [").unwrap();
+    fs::write(runtime.directory.0.join("sites/health.toml"), "routes = [").unwrap();
     runtime.master.signal(libc::SIGHUP);
-    runtime.wait_log("master: reload rejected:");
+    let events = runtime.wait_log("master: reload rejected:");
+    assert!(events.contains("health.toml"), "{events}");
     check_http2(&mut runtime, "updated");
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());

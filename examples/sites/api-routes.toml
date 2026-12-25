@@ -1,0 +1,11 @@
+# Routes for the site that includes this file.
+[[routes]]
+path = "/health"
+body = "api\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[routes]]
+path = "/version"
+body = '{"service":"api","version":1}'
+headers = { "Content-Type" = "application/json" }
+cache = { ttl_secs = 30 }

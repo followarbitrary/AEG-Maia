@@ -305,6 +305,23 @@ fn windows_console_break_drains_through_the_master() {
 }
 
 #[test]
+fn windows_check_and_run_reject_ambiguous_config_paths_before_resolution() {
+    let rt = Runtime::new();
+    let name = format!("missing-maia-{}.toml", std::process::id());
+    for path in [format!("C:{name}"), format!(r"\{name}")] {
+        for action in ["check", "run"] {
+            let out = rt.command().args([action, "-c", &path]).output().unwrap();
+            assert!(!out.status.success(), "{action} accepted {path}");
+            let error = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                error.contains("ambiguous Windows configuration path"),
+                "{action} {path}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn windows_pid_alias_does_not_overwrite_the_configuration() {
     let rt = Runtime::new();
     let config = "[process]\nlisten=[]\n";

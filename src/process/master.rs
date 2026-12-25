@@ -4,7 +4,7 @@ use super::{
     worker,
 };
 use crate::{
-    config::{Config, ConfigSource, DrainingOverflow},
+    config::{Config, DrainingOverflow},
     ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
@@ -23,6 +23,7 @@ use std::{
 use {
     super::require_single_thread,
     crate::{
+        config::ConfigSource,
         peer::linux::PeerNamespace,
         platform::{Channel, Poller, Signals, reset_worker_signals},
     },
@@ -435,6 +436,7 @@ struct Master {
 pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     #[cfg(target_os = "linux")]
     require_single_thread()?;
+    crate::config::input_file_name(path, "configuration")?;
     // Freeze the entry's CWD, not its symlink target: every reload follows the
     // current entry. PID/log relative paths retain their existing CWD semantics.
     let path = std::path::absolute(path)?;

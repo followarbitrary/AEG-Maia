@@ -8,7 +8,7 @@
 
 | 文档 | 从这里开始 |
 |---|---|
-| [Core 运行时](../README.md#core-架构) | [装配与启动](../README.md#从装配到启动) · [事件循环](../README.md#worker-事件循环) · [重载时序](../README.md#重载时序) · [IPC 与内存](../README.md#ipc-与内存) |
+| [Core 运行时](../README.md#core-架构) | [装配与启动](../README.md#从装配到启动) · [事件循环](../README.md#worker-事件循环) · [用 include 拆分配置](../README.md#用-include-拆分配置) · [重载时序](../README.md#重载时序) · [IPC 与内存](../README.md#ipc-与内存) |
 | [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
 | [HTTP 模块](../modules/http/README.md) | [协议入口](../modules/http/README.md#模块架构) · [请求流程](../modules/http/README.md#请求处理流程) · [换代与排空](../modules/http/README.md#换代与排空) · [缓存和上游](../modules/http/README.md#缓存和上游请求时序) |
 | [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [双站点示例](../examples/http-sites.toml) · [配置与换代](../README.md#配置与换代) |

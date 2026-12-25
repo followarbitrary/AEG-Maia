@@ -112,7 +112,8 @@ pub trait Module: Send + Sync {
     fn name(&self) -> &str;
 
     /// Expand module-specific file references into the master configuration
-    /// before validation. Called once per file load (including reload), never
+    /// after core `include` expansion and before module validation.
+    /// Called once per configuration load (including reload), never
     /// on a worker snapshot. Use [ConfigSource::open](crate::config::ConfigSource::open)
     /// and return all input identities for PID and log conflict checks.
     /// Retain no live resources.
@@ -263,7 +264,7 @@ impl Registry {
     }
 
     /// Register an inert business module. Duplicate/empty names, `::`, and the
-    /// core-reserved name `logging` are rejected.
+    /// core-reserved names `logging` and `include` are rejected.
     /// This runs in the master and must obey the direct-fork safety contract.
     pub fn register(&mut self, module: Arc<dyn Module>) -> Result<(), String> {
         let name = module.name();
@@ -272,6 +273,9 @@ impl Registry {
         }
         if name == "logging" {
             return Err("module name logging is reserved for core logging".into());
+        }
+        if name == "include" {
+            return Err("module name include is reserved for configuration imports".into());
         }
         if name.contains("::") {
             return Err("module name must not contain ::".into());
@@ -621,6 +625,20 @@ mod tests {
             "{error}"
         );
         assert!(registry.modules().is_empty());
+    }
+
+    #[test]
+    fn include_is_reserved_as_an_exact_instance_name() {
+        let mut registry = Registry::new();
+        let error = registry.register(Arc::new(Named("include"))).unwrap_err();
+        assert!(
+            error.contains("reserved") && error.contains("include"),
+            "{error}"
+        );
+        assert!(registry.modules().is_empty());
+        for name in ["Include", "include_extra"] {
+            registry.register(Arc::new(Named(name))).unwrap();
+        }
     }
 
     struct MetadataOverride {

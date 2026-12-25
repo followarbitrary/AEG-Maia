@@ -18,8 +18,8 @@
 # Do not add a [modules.NAME] table unless that module is compiled into the binary.
 # For core-only: remove ALL module tables and use the generic logging format below.
 #
-# Relative site_files use the main configuration's directory. PID, logging,
-# certificate and static file paths use the startup working directory.
+# A relative include path starts in the directory of the file containing it.
+# PID, logging, certificate and static file paths use the startup working directory.
 # Time values are milliseconds unless the option explicitly ends in _secs.
 # All documented numeric ranges include both endpoints.
 # Values below are example choices; comments distinguish them from code defaults.
@@ -171,7 +171,7 @@ listen = ["127.0.0.1:8080"]
 # To share this TCP port, replace version above with versions = ["v1", "v2"].
 # Cleartext selects HTTP/2 by its preface. TLS prefers h2, then http/1.1.
 # With TLS, versions = ["v1", "v2", "v3"] also binds UDP on the same port.
-# For inline and external virtual hosts see examples/http-sites.toml.
+# For nested includes at HTTP, site and route level, see examples/http-sites.toml.
 # For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
 # Cleartext clients must use prior knowledge. Test the default address with
 #   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health

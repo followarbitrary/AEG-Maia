@@ -1,0 +1,23 @@
+# Included under [modules.http] by http-sites.toml.
+listen = ["127.0.0.1:8080"]
+versions = ["v1", "v2"]
+allowed_hosts = ["localhost", "api.example.test"]
+
+# To enable all three versions, add "v3" to versions, prepare the two
+# certificate pairs, then uncomment the TLS tables here and in sites/api.toml.
+# [tls]
+# certificate = "certs/localhost.pem"
+# private_key = "certs/localhost-key.pem"
+# server_names = ["localhost"]
+# unknown_sni = "reject"
+# missing_sni = "reject"
+
+[[sites]]
+server_names = ["localhost"]
+
+[[sites.routes]]
+path = "/health"
+body = "main\n"
+
+[[sites]]
+include = "sites/api.toml"

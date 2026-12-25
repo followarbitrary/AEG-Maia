@@ -199,6 +199,23 @@ fn duplicate_paths_ids_and_instances_are_rejected() {
 }
 
 #[test]
+fn include_is_reserved_as_an_exact_instance_name_only() {
+    let fixture = Fixture::new();
+    let manifest = fixture.first.join("module.toml");
+    let options = fixture.options(&[&fixture.first]);
+    put(
+        &manifest,
+        &metadata("include", "register", &["Include", "include_extra"]),
+    );
+    assert_eq!(resolve(&options).unwrap().modules[0].id, "include");
+    put(
+        &manifest,
+        &metadata("first", "register", &["first", "include"]),
+    );
+    rejects(resolve(&options), "reserved instance \"include\"");
+}
+
+#[test]
 fn logging_is_reserved_and_unsafe_identity_or_entry_is_rejected() {
     let fixture = Fixture::new();
     for id in ["logging", "", " leading", "namespace::id"] {

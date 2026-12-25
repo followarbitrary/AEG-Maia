@@ -13,6 +13,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "toml",
+ "toml_edit",
  "windows-sys 0.61.2",
 ]
 

@@ -5,6 +5,7 @@
 #   curl -i http://localhost:8080/health
 #   aeg-maia -s reload -p aeg-maia.pid
 #   aeg-maia -s stop -p aeg-maia.pid
+# To restart a running master instead of stopping it, use
 #   aeg-maia -s restart -p aeg-maia.pid -c examples/maia.toml
 #
 # Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.
@@ -17,7 +18,8 @@
 # Do not add a [modules.NAME] table unless that module is compiled into the binary.
 # For core-only: remove ALL module tables and use the generic logging format below.
 #
-# All relative paths use the startup working directory, NOT this file's directory.
+# Relative site_files use the main configuration's directory. PID, logging,
+# certificate and static file paths use the startup working directory.
 # Time values are milliseconds unless the option explicitly ends in _secs.
 # All documented numeric ranges include both endpoints.
 # Values below are example choices; comments distinguish them from code defaults.
@@ -190,8 +192,9 @@ listen = ["127.0.0.1:8080"]
 #
 # All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
 # on the chosen port for remote clients. Each address has one receiving worker.
-# On a successful reload, clients must reconnect. Connections cannot migrate
-# to a new address or port. The largest accepted UDP payload is 1472 bytes.
+# After GOAWAY, use a new connection for new requests. Accepted streams
+# drain on their original connection. Clients cannot migrate to a new
+# address or port. The largest accepted UDP payload is 1472 bytes.
 # Each connection allows 8 unidirectional streams in addition to request
 # streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED
 # while existing streams continue. QPACK allows a 4096-byte request table
@@ -231,8 +234,8 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # Connection, IP and buffer limits span all listeners and workers under one master,
 # including draining generations.
 # On reload, new workers apply the new limits to the combined usage.
-# Lowering a limit leaves in-flight TCP requests under their original settings.
-# A successful reload closes old QUIC connections.
+# In-flight TCP requests and accepted QUIC streams keep their original
+# settings and continue to count against the shared limits while draining.
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
 # check requires max_connections <= C for v1, or max_connections +
 # max_concurrent_streams <= C for both v2 and v3.

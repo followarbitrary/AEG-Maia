@@ -30,7 +30,7 @@ manifest = "../modules/echo/module.toml"
 - `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
 - 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
 - [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
-- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时选择 `version = "v1"`（默认）、[`"v2"`](../README.md#启用-http2) 或 [`"v3"`](../README.md#启用-http3)。也可以用 [`versions` 同时启用多个协议](../README.md#多协议共存与-alpn)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须配置 `[modules.http.tls]`，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
+- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时选择 `version = "v1"`（默认）、[`"v2"`](../modules/http/README.md#启用-http2) 或 [`"v3"`](../modules/http/README.md#启用-http3)。也可以用 [`versions` 同时启用多个协议](../modules/http/README.md#多协议共存与-alpn)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须配置 `[modules.http.tls]`，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
 - 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
 - 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
 
@@ -252,9 +252,9 @@ cargo test --locked --manifest-path tools/maia-build/Cargo.toml
 ```sh
 # Linux，先准备与运行平台匹配的应用
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
-cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/https --release
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
-export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/https/target/release/aeg-maia"
+export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
 cargo test --locked --features runtime-tests --all-targets
 # 另行验证 HTTP/3，curl -V 须包含 HTTP3
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored

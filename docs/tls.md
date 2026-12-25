@@ -19,19 +19,19 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 
 ## 出站 TLS
 
-[WebSocket 反向代理](../README.md#websocket-反向代理)按上游协议选择连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
+[WebSocket 反向代理](../modules/http/README.md#websocket-反向代理)按上游协议选择连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
 
-HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，每个 WebSocket 会话使用独立的扩展 CONNECT 流。复用要求[连接池分区](../README.md#上游连接池)、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
+HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，每个 WebSocket 会话使用独立的扩展 CONNECT 流。复用要求[连接池分区](../modules/http/README.md#上游连接池)、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
 
 HTTP 模块启用核心的 `quic-client` 特性，出站 QUIC 由 `quinn-proto` 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 `max_concurrent_streams` 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。多个 WebSocket 会话共享同一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 `Server` 处理。
 
 `Connector` 完成 TCP 建连后已将连接注册到 reactor。[`ReverseProxyHandler`](../modules/http/src/reverse_proxy.rs) 调用 `start_tls_client` 传入 rustls 客户端配置、校验名称和握手期限，通过 `watch_io` 接收通知。`tls_ready()` 仅检查状态，等待期间返回 `Ok(false)`，校验成功返回 `Ok(true)`。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 `flush` 确认密文已发出再接收下一批正文。
 
-普通 HTTP/1.1 上游连接只有在请求和响应均完整结束后才可回池。[连接池](../modules/http/src/reverse_proxy/pool.rs)在入池时调用 `can_pool()`，取出时调用 `try_watch_idle()`，检查通过后才将就绪通知交给新请求。空闲 TLS 连接收到通知时，`is_reusable_tls()` 会复查 TLS 记录边界、未读数据、待写密文、关闭状态及底层套接字。连接池还校验配置的上游地址、当前 DNS 候选、证书名称、校验开关、信任根策略和客户端证书身份。配置示例见 [上游 TLS](../README.md#上游-tls)。
+普通 HTTP/1.1 上游连接只有在请求和响应均完整结束后才可回池。[连接池](../modules/http/src/reverse_proxy/pool.rs)在入池时调用 `can_pool()`，取出时调用 `try_watch_idle()`，检查通过后才将就绪通知交给新请求。空闲 TLS 连接收到通知时，`is_reusable_tls()` 会复查 TLS 记录边界、未读数据、待写密文、关闭状态及底层套接字。连接池还校验配置的上游地址、当前 DNS 候选、证书名称、校验开关、信任根策略和客户端证书身份。配置示例见 [上游 TLS](../modules/http/README.md#上游-tls)。
 
 出站默认使用系统信任根并认证后端。`ca_file` 将信任范围限定为指定的 PEM 证书包。双向 TLS 还需设置 `client_cert` 与 `client_key`。`verify = false` 仍校验握手签名，但无法确认后端身份。
 
-使用 `proxy_pass` 或 `proxy_backends` 时，继续在路由上配置 `proxy_tls`。使用 `proxy_upstream` 时，在[命名上游组](../README.md#命名上游组)的 `tls` 表中设置相同字段，引用路由不能覆盖它。下例假定两个节点都持有覆盖 `api.example.com` 的服务端证书。HTTP Host 仍取选中节点的地址和端口。
+使用 `proxy_pass` 或 `proxy_backends` 时，继续在路由上配置 `proxy_tls`。使用 `proxy_upstream` 时，在[命名上游组](../modules/http/README.md#命名上游组)的 `tls` 表中设置相同字段，引用路由不能覆盖它。下例假定两个节点都持有覆盖 `api.example.com` 的服务端证书。HTTP Host 仍取选中节点的地址和端口。
 
 ```toml
 [modules.http.upstreams.api]
@@ -58,7 +58,7 @@ proxy_upstream = "api"
 
 节点的 `tls = { ... }` 会**完整替换**所在组或路由的策略。仅设置节点级 `server_name` 时，其余字段会采用默认值，包括系统信任根和不发送客户端证书。若仍需私有 CA 或双向认证，请在节点上重新指定相应文件。组内禁止混用明文和 TLS 节点。
 
-[主动健康检查](../README.md#负载均衡和健康检查)使用与业务请求相同的节点 TLS 策略。所有代的 worker 按上游组和节点协调探测，多条路由引用同一命名组时共用探测结果。连接池、TLS 连接和凭据仍留在各 worker 内。上游状态按 TLS 配置区分，文件按路径识别。在原路径替换证书后 reload，新代重新加载凭据，同时沿用原组的轮询进度和健康状态。
+[主动健康检查](../modules/http/README.md#负载均衡和健康检查)使用与业务请求相同的节点 TLS 策略。所有代的 worker 按上游组和节点协调探测，多条路由引用同一命名组时共用探测结果。连接池、TLS 连接和凭据仍留在各 worker 内。上游状态按 TLS 配置区分，文件按路径识别。在原路径替换证书后 reload，新代重新加载凭据，同时沿用原组的轮询进度和健康状态。
 
 ## TCP 入站 TLS
 
@@ -91,7 +91,7 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)配置 TLS 1.3 和 ALPN `h3`，将服务端配置交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束，禁用 0-RTT。
 
-证书、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载时已接纳的请求仍由原 QUIC 连接处理，详见 [HTTP/3 运行限制](../README.md#启用-http3)。
+证书、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载时已接纳的请求仍由原 QUIC 连接处理，详见 [HTTP/3 运行限制](../modules/http/README.md#启用-http3)。
 
 ## rustls 与 OpenSSL 的选择
 
@@ -154,9 +154,9 @@ handshake_timeout_ms = 10000
 `[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。尚不支持入站 mTLS 或自动签证。
 
 - `version = "v1"` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
-- `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../README.md#启用-http2>)，不支持 HTTP/1.1 升级。
+- `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../modules/http/README.md#启用-http2>)，不支持 HTTP/1.1 升级。
 - `version = "v3"` 只监听 UDP，要求 TLS 1.3 和 ALPN `h3`。
-- [多协议模式](../README.md#多协议共存与-alpn)使用 `versions = ["v1", "v2", "v3"]` 替换 `version`。TCP 按服务端优先级选择 `h2`、`http/1.1`，缺少 ALPN 时使用 HTTP/1。QUIC 仅使用 `h3`。两种传输共享证书选择器，Session 缓存独立。
+- [多协议模式](../modules/http/README.md#多协议共存与-alpn)使用 `versions = ["v1", "v2", "v3"]` 替换 `version`。TCP 按服务端优先级选择 `h2`、`http/1.1`，缺少 ALPN 时使用 HTTP/1。QUIC 仅使用 `h3`。两种传输共享证书选择器，Session 缓存独立。
 - SNI 在握手时选择证书。`allowed_hosts` 在握手后按各请求的 Host 或 HTTP/2、HTTP/3 的 `:authority` 独立校验。
 
 ## Session 策略
@@ -179,7 +179,7 @@ tls13_tickets = 2      # 0..=8
 
 ## HTTP SNI 证书选择
 
-HTTP/1、HTTP/2 和 HTTP/3 共用 HTTP 模块的域名策略和选证书逻辑。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。所有证书映射统一检查名称冲突。
+HTTP/1、HTTP/2 和 HTTP/3 共用 HTTP 模块的域名策略和选证书逻辑。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../modules/http/README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。所有证书映射统一检查名称冲突。
 
 ```toml
 [modules.http.tls]

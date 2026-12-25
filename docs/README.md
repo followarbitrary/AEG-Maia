@@ -1,6 +1,6 @@
 # AEG Maia 文档
 
-[项目首页](../README.md) · [配置示例](../examples/maia.toml) · [压测工具](../tools/http-load/README.md) · [实验数据](benchmarks/)
+[项目首页](../README.md) · [Core 架构](../README.md#core-架构) · [HTTP 模块](../modules/http/README.md) · [配置示例](../examples/maia.toml) · [压测工具](../tools/http-load/README.md) · [实验数据](benchmarks/)
 
 配置与运行约束见开发指南。性能报告按场景归档，保留当时的版本、测试环境、指标定义和回退记录。复测时先对齐拓扑、协议与到达方式，再比较同批数据。
 
@@ -8,11 +8,13 @@
 
 | 文档 | 从这里开始 |
 |---|---|
+| [Core 运行时](../README.md#core-架构) | [装配与启动](../README.md#从装配到启动) · [事件循环](../README.md#worker-事件循环) · [重载时序](../README.md#重载时序) · [IPC 与内存](../README.md#ipc-与内存) |
 | [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
-| [HTTP 模块](../README.md#http-模块) | [多协议共存与 ALPN](../README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../README.md#虚拟主机与独立站点) · [双站点示例](../examples/http-sites.toml) · [配置与换代](../README.md#配置与换代) |
+| [HTTP 模块](../modules/http/README.md) | [协议入口](../modules/http/README.md#模块架构) · [请求流程](../modules/http/README.md#请求处理流程) · [换代与排空](../modules/http/README.md#换代与排空) · [缓存和上游](../modules/http/README.md#缓存和上游请求时序) |
+| [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [双站点示例](../examples/http-sites.toml) · [配置与换代](../README.md#配置与换代) |
 | [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [SNI](tls.md#http-sni-证书选择) · [HTTP/3 入站](tls.md#http3-入站-tls) |
-| [WebSocket 服务端](../README.md#websocket-服务端) | [反向代理与连接复用](../README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../README.md#http-容量规划) |
+| [WebSocket 服务端](../modules/http/README.md#websocket-服务端) | [反向代理与连接复用](../modules/http/README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../modules/http/README.md#http-容量规划) |
 | [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |
 
 ## 按问题查性能报告

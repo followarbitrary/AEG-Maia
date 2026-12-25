@@ -206,7 +206,8 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 - UDP 通过 `fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String>` 申报。core 单独校验 UDP 名称和地址，master 绑定后按本代 worker 顺序轮流分配，每个地址仅有一个接收方。
 - 在 `start` 中调用 `ctx.connector.udp_listener(self.name(), name)` 获取 [`DatagramSocket`](../src/net/datagram.rs)。未分配给本 worker 的监听返回 `None`。在 `tick` 中有界调用 `recv_from`、`send_to`。通配地址监听可用 `recv_from_local` 取得目的 IP，再用 `send_from_to` 从该 IP 回复。
 - 使用 QUIC 的模块在 `start` 中调用 `ctx.connector.quic_server`，由核心将本 worker 分配给该模块的 UDP 监听交给 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)，在 `tick` 中驱动服务端。核心负责数据报收发、握手、连接和流调度。模块实现 `Application` 接口，定义自己的协议和配额策略。可参考 [HTTP/3 实现](../modules/http/src/v3/mod.rs)。
-- 使用 TCP 的事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 将就绪通知送入自己的工作队列。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
+- 使用 TCP 的事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 接收就绪通知。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
+- Linux 上，模块可在同步网络唤醒时调用 [`aeg_maia::net::dispatch_ready(name, id)`](../src/net/direct.rs)。返回 `true` 时，核心按就绪顺序将连接 ID 交给对应模块的 `Module::on_network_ready`，模块须校验槽位代数。返回 `false` 时，模块须自行将任务排入工作队列。Linux 已连接 TCP 使用边沿触发，读写尚未到达 `WouldBlock` 就用完预算时，也须主动安排续跑。
 - 如果 `tick` 用完预算后还有可立即执行的工作，模块的 `has_pending_work()` 应返回 `true`，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 `false`，避免忙等。默认实现返回 `false`。HTTP 的[调度器](<../modules/http/src/scheduler.rs>)演示了就绪去重、定时器清理和排空唤醒。
 - 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
 - 使用 `ctx.logger` 在锁外记录日志。变量在调用线程求值，worker 的日志线程批量写入已渲染的记录。队列满时丢弃新记录并返回 `WouldBlock`，可通过 `dropped_records()` 和 `failed_batches()` 查看累计丢弃条数及写入失败批次。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。

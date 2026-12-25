@@ -121,6 +121,13 @@ impl Negotiation {
             if n < v2::PREFACE.len() && v2::PREFACE.starts_with(&buf[..n]) {
                 self.last = now;
                 self.matched = n;
+                // A short prefix and FIN may share a Linux read edge. Unless
+                // the transport confirms it drained the edge, probe again on
+                // the next turn without waiting for a new event or a timeout.
+                #[cfg(target_os = "linux")]
+                if !self.socket.can_park_read() {
+                    initial.waker.wake_by_ref();
+                }
                 return Some(Connection::Negotiating(Some(self)));
             }
             initial.started = self.started;

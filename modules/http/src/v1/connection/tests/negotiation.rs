@@ -7,6 +7,7 @@ struct Mixed {
     config: HttpConfig,
     connector: Connector,
     scheduler: Scheduler,
+    id: u64,
     timers: TimerService,
     handler: TestHandler,
     admission: Admission,
@@ -44,7 +45,7 @@ impl Mixed {
             accepted -= Duration::from_millis(config.idle_timeout_ms + 1);
         }
         connector.register_connection(&stream).unwrap();
-        scheduler
+        let id = scheduler
             .insert(
                 scheduler::Connection::negotiate(
                     stream,
@@ -60,6 +61,7 @@ impl Mixed {
             config,
             connector,
             scheduler,
+            id,
             timers,
             handler: TestHandler::new(),
             admission,
@@ -88,6 +90,67 @@ impl Mixed {
             matches!(self.peer.peek(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
     }
+}
+
+#[test]
+fn direct_network_batch_selects_http1_once_and_continues_the_pipeline() {
+    let mut io = Mixed::new(None);
+    io.peer
+        .write_all(&request("/pipe").repeat(REQUEST_BUDGET + 1))
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !io.scheduler.has_pending_work() {
+        io.connector.dispatch_network_events().unwrap();
+        assert!(Instant::now() < end, "missing read edge");
+    }
+    // Coalesce the queued wake and both direct reports for the same socket.
+    let logs = io
+        .scheduler
+        .network_ready(&[io.id, io.id], &io.config, &io.handler, false)
+        .unwrap();
+    assert_eq!(logs.len(), REQUEST_BUDGET);
+    assert!(io.scheduler.has_pending_work());
+    assert_eq!(
+        io.scheduler
+            .tick(&io.config, &io.handler, false)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(io.handler.count(), REQUEST_BUDGET + 1);
+    assert!(!io.scheduler.has_pending_work());
+    assert_eq!(io.timers.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_preface_and_fin_release_the_lease_without_a_timer_wake() {
+    let mut io = Mixed::new(None);
+    io.peer.write_all(b"PRI ").unwrap();
+    io.peer.shutdown(std::net::Shutdown::Write).unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    // FIN may share the prefix's EPOLLET notification or arrive separately.
+    // Never dispatch timers or manufacture another read notification here.
+    while !io.scheduler.is_empty() {
+        io.connector.dispatch_network_events().unwrap();
+        if io.scheduler.has_pending_work() {
+            assert!(
+                io.scheduler
+                    .tick(&io.config, &io.handler, false)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert!(Instant::now() < end, "partial preface parked after FIN");
+        std::thread::yield_now();
+    }
+    assert!(io.timers.is_empty());
+    assert_eq!(io.handler.count(), 0);
+    assert!(
+        io.admission
+            .acquire(io.peer.local_addr().unwrap(), &io.config)
+            .is_some()
+    );
 }
 
 #[test]

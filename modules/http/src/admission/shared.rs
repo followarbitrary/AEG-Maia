@@ -631,6 +631,71 @@ mod layout_tests {
     }
 
     #[test]
+    fn static_routes_in_sites_precharge_only_plain_http1_connections() {
+        let mut config = static_config();
+        config.sites.push(crate::SiteConfig {
+            server_names: vec!["assets.test".into()],
+            routes: std::mem::take(&mut config.routes),
+            ..Default::default()
+        });
+        let peer = "192.0.2.1:1".parse().unwrap();
+        let budget = config.max_buffer_bytes;
+        let mut secure_config = config.clone();
+        config.versions = Some(vec!["v1".into()]);
+        let plain = static_worker(&config);
+        config.sites.clear();
+        let mut tcp = plain.acquire(peer, &config).unwrap();
+        assert!(tcp.retain(40));
+        assert_eq!(
+            plain.buffer_hint().free_bytes(),
+            budget - STATIC_HTTP1_CHARGE
+        );
+        drop(tcp);
+        assert_eq!(plain.buffer_hint().free_bytes(), budget);
+
+        secure_config.versions = Some(vec!["v1".into(), "v3".into()]);
+        secure_config.tls = Some(crate::HttpTlsConfig::default());
+        let secure = static_worker(&secure_config);
+        secure_config.sites.clear();
+        let mut quic = secure.acquire_quic(peer, &secure_config).unwrap();
+        let tls = secure.acquire(peer, &secure_config).unwrap();
+        assert_eq!(secure.buffer_hint().free_bytes(), budget);
+        assert!(quic.retain(286));
+        assert!(quic.retain(40));
+        assert_eq!(secure.buffer_hint().free_bytes(), budget - 40);
+        drop((tls, quic));
+        assert_eq!(secure.buffer_hint().free_bytes(), budget);
+    }
+
+    #[test]
+    fn static_routes_never_precharge_an_http2_capable_listener() {
+        for versions in [vec!["v2".into()], vec!["v1".into(), "v2".into()]] {
+            let mut config = static_config();
+            config.versions = Some(versions);
+            let admission = static_worker(&config);
+            let hint = admission.buffer_hint();
+            let budget = config.max_buffer_bytes;
+            let mut tcp = admission
+                .acquire("192.0.2.1:1".parse().unwrap(), &config)
+                .unwrap();
+            assert_eq!(hint.free_bytes(), budget);
+            assert!(tcp.retain(286));
+            assert!(tcp.retain(40));
+            assert_eq!(hint.free_bytes(), budget - 40);
+            if config.supports("v1") {
+                // Selecting H1 permits reuse of up to 512 already charged bytes.
+                tcp.selected_http1(&config);
+                assert!(tcp.retain(286));
+                assert!(tcp.retain(40));
+                assert_eq!(hint.free_bytes(), budget - 286);
+                assert!(tcp.retain(1152));
+                assert!(tcp.retain(40));
+                assert_eq!(hint.free_bytes(), budget - 40);
+            }
+        }
+    }
+
+    #[test]
     fn static_credit_is_optional_and_http1_only() {
         for version in ["v1", "v2", "v3"] {
             let mut config = static_config();

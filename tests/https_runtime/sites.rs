@@ -56,7 +56,10 @@ fn mixed_tls_negotiates_alpn_and_reloads_an_independent_site() {
     let address = tcp.local_addr().unwrap();
     fs::write(
         directory.0.join("https.toml"),
-        mixed_config(&directory.0, address),
+        // A one-event poll batch must still deliver both ALPN outcomes and
+        // continue driving the mixed listener across a site-only reload.
+        mixed_config(&directory.0, address)
+            .replace("[process]", "[process]\nnetwork_event_batch = 1"),
     )
     .unwrap();
     drop((tcp, udp));

@@ -114,7 +114,9 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 从仓库根目录执行：
 
-[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令用 `target/assembled/http-tls` 避开旧的 `target/assembled/https` 产物。生成证书后，在[统一配置](<../examples/maia.toml>)中启用 OPTIONAL TLS 段并将 `modules.http.listen` 改为 `["127.0.0.1:8443"]`。默认 `version = "v1"`，要启用 TCP 上的 HTTP/2 请改成 `"v2"`。启用 UDP 上的 HTTP/3 时改成 `"v3"`，并保留 `chunked_response = false`。无需启用 OPTIONAL ECHO 和 OPTIONAL SNI。只改端口或构建计划不会启用 TLS。
+[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令用 `target/assembled/http-tls` 避开旧的 `target/assembled/https` 产物。生成证书后，在[统一配置](<../examples/maia.toml>)中启用 OPTIONAL TLS 段并将 `modules.http.listen` 改为 `["127.0.0.1:8443"]`。无需启用 OPTIONAL ECHO 和 OPTIONAL SNI。只改端口或构建计划不会启用 TLS。
+
+要在同一端口验证三个协议，将 `version = "v1"` **替换为** `versions = ["v1", "v2", "v3"]`，保留 `chunked_response = false`。TCP 上通过 ALPN 协商 HTTP/1.1 或 HTTP/2，UDP 上通过 QUIC 提供 HTTP/3。单独验证某个协议时保留 `version`，按需设为 `"v1"`、`"v2"` 或 `"v3"`。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
@@ -123,7 +125,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.p
 # 按上文编辑 examples/maia.toml，再检查并启动服务。
 ./target/assembled/http-tls/target/release/aeg-maia check -c examples/maia.toml
 ./target/assembled/http-tls/target/release/aeg-maia run -c examples/maia.toml
-# 在另一终端按版本选择一条命令，使用示例证书校验服务端。
+# 在另一终端依次运行三条命令，核对响应状态行中的协议版本。单协议模式只运行对应命令。
 # v1
 curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2，curl -V 应列出 HTTP2，响应状态行应为 HTTP/2 200。
@@ -171,7 +173,7 @@ tls13_tickets = 2      # 0..=8
 
 `enabled = false` 同时禁用服务器 Session 缓存和新 ticket 签发。`tls13_tickets = 0` 只控制 TLS 1.3 新 ticket 数量，不表示禁用 TLS 1.2 Session。当前使用有状态恢复，显式关闭无状态 ticket 加密器；`lifetime_secs` 是本地缓存保留时间，不修改 rustls 向客户端声明的 ticket lifetime，实际恢复还受协议和客户端限制。
 
-同一 worker 的连接共享该配置的缓存，TCP 可用于 TLS 1.2 和 1.3 恢复，QUIC 仅使用 TLS 1.3。不同配置实例、worker 和代的缓存相互隔离，不持久化会话。重载会建立新缓存。跨 SNI 恢复仍须通过 rustls 的服务名校验。
+同一 worker 内，HTTP/1 和 HTTP/2 共用 TCP 的 Session 缓存，可恢复 TLS 1.2 和 1.3 会话。QUIC 使用独立的缓存，仅恢复 TLS 1.3 会话。不同配置实例、worker 和代的缓存相互隔离，不持久化会话。重载会建立新缓存。跨 SNI 恢复仍须通过 rustls 的服务名校验。
 
 容量满时采用 FIFO 淘汰；读取不刷新插入次序或 TTL，替换同一个 key 则重新计时。到期项在访问缓存时清理，不启动额外线程或定时器。
 

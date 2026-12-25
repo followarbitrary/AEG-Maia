@@ -2,7 +2,7 @@
 use crate::net::TlsHandshakeInfo;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::task::Waker;
+use std::task::{Poll, Waker};
 use std::time::Instant;
 
 /// Per-connection reservation. A worker may share one pool with other
@@ -228,6 +228,12 @@ pub trait Application: Sized {
     /// Allocate application state for one incoming bidirectional stream.
     /// Returning None rejects only this stream, without invoking poll.
     fn open(&self, budget: &Self::Budget, id: u64, now: Instant) -> Option<Self::Bidi>;
+    /// Return Pending only if no reservation ran. The transport retains
+    /// the original input and retries on bounded later turns, with the
+    /// original start time. The last attempt uses open directly.
+    fn try_open(&self, budget: &Self::Budget, id: u64, now: Instant) -> Poll<Option<Self::Bidi>> {
+        Poll::Ready(self.open(budget, id, now))
+    }
     /// Request a bounded first write allowance when FIN is available, before
     /// the application has indicated that a response is ready. This early
     /// write is offered only while a separate MAX_STREAMS update is pending.

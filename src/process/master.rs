@@ -4,7 +4,7 @@ use super::{
     worker,
 };
 use crate::{
-    config::{Config, DrainingOverflow},
+    config::{Config, ConfigSource, DrainingOverflow},
     ipc::Packet,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
@@ -105,9 +105,17 @@ pub(super) fn run_worker(
 // Compare opened files, not names: hard links and symlinks must not turn the
 // PID file or current configuration into log text. Opening never writes or truncates.
 #[cfg(target_os = "linux")]
-fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path) -> Result<()> {
+fn validate_logs(logger: &Logger, pid: &PidFile, configs: &[ConfigSource]) -> Result<()> {
+    validate_log_fds(logger.file_fds(), pid, configs)
+}
+
+#[cfg(target_os = "linux")]
+fn validate_log_fds(
+    log_fds: Vec<RawFd>,
+    pid_file: &PidFile,
+    configs: &[ConfigSource],
+) -> Result<()> {
     let pid_metadata = pid_file.file.metadata()?;
-    let config_metadata = std::fs::metadata(config_path)?;
     for fd in log_fds {
         let mut metadata: libc::stat = unsafe { std::mem::zeroed() };
         if unsafe { libc::fstat(fd, &mut metadata) } != 0 {
@@ -116,7 +124,10 @@ fn validate_log_fds(log_fds: Vec<RawFd>, pid_file: &PidFile, config_path: &Path)
         if metadata.st_dev == pid_metadata.dev() && metadata.st_ino == pid_metadata.ino() {
             return Err("logging file must not refer to the PID file".into());
         }
-        if metadata.st_dev == config_metadata.dev() && metadata.st_ino == config_metadata.ino() {
+        if configs
+            .iter()
+            .any(|source| source.id == (metadata.st_dev, metadata.st_ino))
+        {
             return Err("logging file must not refer to the configuration file".into());
         }
     }
@@ -210,6 +221,11 @@ impl Bindings {
     }
 }
 
+fn control_closed(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    matches!(error.kind(), UnexpectedEof | ConnectionReset | BrokenPipe)
+}
+
 struct Child {
     info: PeerInfo,
     channel: Channel,
@@ -271,9 +287,10 @@ impl Child {
         cancel_timer(timers, &mut self.kill_timer);
     }
 
-    fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) {
+    // Only a close racing retirement needs the supervisor to drain replies.
+    fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) -> Option<std::io::Error> {
         if !self.accepts_control() {
-            return;
+            return None;
         }
         let byte_len = match message.encode() {
             Ok(bytes) => bytes.len(),
@@ -283,7 +300,7 @@ impl Child {
                     logger,
                     format_args!("outbox encode failed: {error}"),
                 );
-                return;
+                return None;
             }
         };
         if self.outbox.len() >= MAX_OUTBOX_FRAMES
@@ -292,26 +309,27 @@ impl Child {
             // Reap can broadcast many generations' removals in one batch before
             // the event loop's regular flush. Only evict when an actual send
             // attempt cannot free enough budget, preserving FIFO and accounting.
-            self.flush(poller, logger);
-            if self.channel_failed {
-                return;
+            let closed = self.flush(poller, logger);
+            if closed.is_some() || self.channel_failed {
+                return closed;
             }
         }
         if self.outbox.len() >= MAX_OUTBOX_FRAMES {
             self.fail_channel(poller, logger, "outbox frame limit exceeded (1024 frames)");
-            return;
+            return None;
         }
         if byte_len > MAX_OUTBOX_BYTES.saturating_sub(self.outbox_bytes) {
             self.fail_channel(poller, logger, "outbox byte limit exceeded (1048576 bytes)");
-            return;
+            return None;
         }
         self.outbox.push_back(Queued { message, byte_len });
         self.outbox_bytes += byte_len;
+        None
     }
 
-    fn flush(&mut self, poller: &Poller, logger: &Logger) {
+    fn flush(&mut self, poller: &Poller, logger: &Logger) -> Option<std::io::Error> {
         if !self.accepts_control() {
-            return;
+            return None;
         }
         while let Some(queued) = self.outbox.front() {
             match self.channel.send(&queued.message, None) {
@@ -320,12 +338,16 @@ impl Child {
                 }
                 // Preserve the complete head frame and its byte charge for retry.
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(error) if self.retiring.is_some() && control_closed(&error) => {
+                    return Some(error);
+                }
                 Err(error) => {
                     self.fail_channel(poller, logger, error);
                     break;
                 }
             }
         }
+        None
     }
 
     fn detach_control(&mut self, poller: &Poller) {
@@ -413,7 +435,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     // Freeze the entry's CWD, not its symlink target: every reload follows the
     // current entry. PID/log relative paths retain their existing CWD semantics.
     let path = std::path::absolute(path)?;
-    let (config, variables) = crate::check_with_variables(&path, &registry)?;
+    let (config, variables, sources) = crate::check_with_sources(&path, &registry)?;
     let config = Arc::new(config);
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
@@ -422,20 +444,15 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let _signal_mask = super::SignalMask::save()?;
     #[cfg(target_os = "linux")]
     let signals = Signals::new()?;
-    let pid_file = PidFile::acquire(&config.process.pid_file, &path)?;
+    let pid_file = PidFile::prepare(&config.process.pid_file, &sources)?;
     #[cfg(windows)]
     let poller = Poller::new(&pid_file)?;
     // Linux workers inherit these sinks. Windows workers reopen and verify them.
     let logger =
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
-    #[cfg(target_os = "linux")]
-    validate_log_fds(logger.file_fds(), &pid_file, &path)?;
-    #[cfg(windows)]
-    {
-        validate_logs(&logger, &pid_file, &path)?;
-        // Do not overwrite an existing log that aliases the PID path.
-        pid_file.publish()?;
-    }
+    validate_logs(&logger, &pid_file, &sources)?;
+    // Do not overwrite an existing log that aliases the PID path.
+    pid_file.publish()?;
     #[cfg(target_os = "linux")]
     let poller = Poller::new()?;
     #[cfg(target_os = "linux")]
@@ -511,21 +528,8 @@ impl Master {
             .take(config.process.workers)
             .collect();
         let bindings = Arc::new(Bindings::plan(&self.registry, &config, &slots)?);
-        // Encode the complete binary frame, including its header, before any fork.
-        if Wire::Init(InitFrame {
-            config: Box::new((*config).clone()),
-            worker: WorkerIdentity {
-                slot: usize::MAX,
-                generation: u64::MAX,
-                incarnation: u64::MAX,
-            },
-        })
-        .encode()?
-        .len()
-            > crate::ipc::MAX_FRAME_SIZE
-        {
-            return Err("configuration snapshot is too large for a binary control frame".into());
-        }
+        // check_with_sources already encoded this immutable worker snapshot
+        // before any preparation or deferral of the generation.
         // Bind new listener addresses transactionally. Existing descriptors remain open.
         let mut added = Vec::new();
         for binding in &bindings.tcp {
@@ -929,22 +933,35 @@ impl Master {
 
     fn queue(&mut self, slot: usize, message: Wire) {
         if let Some(child) = self.children.get_mut(&slot) {
-            child.queue(message, &self.poller, &self.logger);
-            if child.channel_failed {
+            if let Some(error) = child.queue(message, &self.poller, &self.logger) {
+                self.drain_control(slot, Some(error));
+            } else if child.channel_failed {
                 child.cancel_timers(&self.timers);
             }
         }
     }
     fn flush(&mut self) {
+        let mut closed = Vec::new();
         for child in self.children.values_mut() {
-            child.flush(&self.poller, &self.logger);
-            if child.channel_failed {
+            if let Some(error) = child.flush(&self.poller, &self.logger) {
+                closed.push((child.info.slot, error));
+            } else if child.channel_failed {
                 child.cancel_timers(&self.timers);
             }
+        }
+        for (slot, error) in closed {
+            self.drain_control(slot, Some(error));
         }
     }
 
     fn receive(&mut self, slot: usize) {
+        self.drain_control(slot, None);
+    }
+
+    // A peer removal can race a worker closing after its last drain tick.
+    // Even if the write failed, Quiesced may still be in the receive queue.
+    fn drain_control(&mut self, slot: usize, mut close: Option<std::io::Error>) {
+        let mut retried_reset = false;
         loop {
             let packet = match self.children.get(&slot) {
                 Some(c) if c.accepts_control() => c.channel.recv::<Wire>(),
@@ -1019,17 +1036,30 @@ impl Master {
                         format_args!("master: unexpected binary control frame from slot={slot}"),
                     ),
                 },
-                Ok(None) => return,
-                Err(error) => {
+                // Linux can report the pending reset before delivering
+                // already-queued replies. Probe again once, retaining the
+                // error even if the next read would block.
+                Err(error)
+                    if !retried_reset
+                        && error.kind() == std::io::ErrorKind::ConnectionReset
+                        && self.children[&slot].retiring.is_some()
+                        && !self.children[&slot].quiesced =>
+                {
+                    retried_reset = true;
+                    close = Some(error);
+                }
+                other => {
+                    // A read error (including malformed data) takes priority.
+                    // WouldBlock ends a normal read, but cannot clear a failed write.
+                    let Some(error) = other.err().or(close) else {
+                        return;
+                    };
                     if let Some(c) = self.children.get_mut(&slot) {
-                        // Linux closes the child's control socket in _exit before
-                        // waitpid necessarily sees a zombie. A retiring worker has
-                        // already acknowledged Quit. Let waitpid report its status,
-                        // retaining a bounded fallback even for unlimited drains.
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof
-                            && c.retiring.is_some()
-                            && c.quiesced
-                        {
+                        // Closing SOCK_SEQPACKET with unread peer updates can
+                        // reset the socket instead of reporting EOF. Only after
+                        // Quit was acknowledged may we wait for the exit status
+                        // with a bounded fallback, even during unlimited drains.
+                        if control_closed(&error) && c.retiring.is_some() && c.quiesced {
                             c.awaiting_exit = true;
                             c.detach_control(&self.poller);
                             if c.kill_timer.is_none() {
@@ -1073,7 +1103,8 @@ impl Master {
             return;
         }
         let result = (|| -> Result<()> {
-            let (candidate, variables) = crate::check_with_variables(&self.path, &self.registry)?;
+            let (candidate, variables, sources) =
+                crate::check_with_sources(&self.path, &self.registry)?;
             let candidate = Arc::new(candidate);
             if candidate.timer.backend != self.config.timer.backend {
                 return Err("timer.backend is immutable until master restart".into());
@@ -1085,10 +1116,7 @@ impl Master {
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&candidate.logging, variables)?;
-            #[cfg(target_os = "linux")]
-            validate_log_fds(logger.file_fds(), &self.pid_file, &self.path)?;
-            #[cfg(windows)]
-            validate_logs(&logger, &self.pid_file, &self.path)?;
+            validate_logs(&logger, &self.pid_file, &sources)?;
             if self.draining.len() >= candidate.process.max_draining_generations {
                 match candidate.process.draining_overflow {
                     DrainingOverflow::Reject => {
@@ -1223,6 +1251,7 @@ impl Master {
             .map(|b| b.address)
             .collect();
         let mut held = BTreeSet::new();
+        let mut messages = Vec::new();
         for c in self
             .children
             .values_mut()
@@ -1243,7 +1272,7 @@ impl Master {
             }
             if !release.is_empty() && c.udp_release.is_none() {
                 c.udp_release = Some(release.clone());
-                c.queue(Wire::UdpRelease(release), &self.poller, &self.logger);
+                messages.push((c.info.slot, Wire::UdpRelease(release)));
             }
         }
         for (slot, assigned) in &self.bindings.udp {
@@ -1264,9 +1293,14 @@ impl Master {
                         .any(|binding| held.contains(&binding.address))
                 {
                     c.udp_granted = true;
-                    c.queue(Wire::UdpOwnership(true), &self.poller, &self.logger);
+                    messages.push((*slot, Wire::UdpOwnership(true)));
                 }
             }
+        }
+        // An inline flush on a full outbox may see a retiring worker
+        // close. Use the supervisor queue so it drains any final replies.
+        for (slot, message) in messages {
+            self.queue(slot, message);
         }
     }
 
@@ -1983,8 +2017,13 @@ mod tests {
             deferred_reload: None,
             timers: TimerService::with_backend(backend),
             supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
-            pid_file: PidFile::acquire(&dir.0.join("master.pid"), &path).unwrap(),
+            pid_file: PidFile::prepare(
+                &dir.0.join("master.pid"),
+                &[ConfigSource::open(&path).unwrap().1],
+            )
+            .unwrap(),
         };
+        master.pid_file.publish().unwrap();
         test(&mut master)
         // Master drops first, shutting down timers and reaping every owned PID,
         // even on assertion failure; only then is this thread's mask restored.
@@ -2200,6 +2239,97 @@ mod tests {
             assert!(master.children[&1].channel_failed);
             wait_child_exit(master, 1);
         });
+    }
+
+    fn retiring_peer(master: &mut Master) -> Channel {
+        let peer = insert_test_child(master, 0);
+        master.retire(0, Instant::now());
+        master.flush();
+        assert!(matches!(
+            peer.recv::<Wire>().unwrap().unwrap().message,
+            Wire::Quit
+        ));
+        peer
+    }
+
+    fn queue_removal(master: &mut Master) {
+        master.queue(
+            0,
+            Wire::RemovePeer(RemovePeerFrame {
+                peer: PeerKey {
+                    slot: 1,
+                    incarnation: 1,
+                },
+            }),
+        );
+    }
+
+    fn assert_waiting_for_reap(master: &Master) {
+        let child = &master.children[&0];
+        assert!(child.quiesced && child.awaiting_exit);
+        assert!(!child.channel_failed);
+        assert!(child.outbox.is_empty());
+        assert_eq!(child.outbox_bytes, 0);
+        assert!(master.timers.contains(child.kill_timer.unwrap()));
+        assert_child_running(master, 0);
+    }
+
+    #[test]
+    fn retiring_peer_close_with_unread_removal_waits_for_reap() {
+        if isolated_test("retiring_peer_close_with_unread_removal_waits_for_reap") {
+            return;
+        }
+        for read_ack in [true, false] {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let peer = retiring_peer(master);
+                peer.send(&Wire::Quiesced, None).unwrap();
+                if read_ack {
+                    master.receive(0);
+                }
+                // A draining worker must still see peer updates until it exits.
+                queue_removal(master);
+                master.flush();
+                assert!(matches!(
+                    peer.recv::<Wire>().unwrap().unwrap().message,
+                    Wire::RemovePeer(_)
+                ));
+                // The next update races the worker's final close. Linux reports
+                // ECONNRESET instead of EOF when the packet is left unread.
+                queue_removal(master);
+                master.flush();
+                drop(peer);
+                master.receive(0);
+                assert_waiting_for_reap(master);
+            });
+        }
+    }
+
+    #[test]
+    fn retiring_peer_close_during_broadcast_requires_quiesced() {
+        if isolated_test("retiring_peer_close_during_broadcast_requires_quiesced") {
+            return;
+        }
+        for ack in ["received", "pending", "missing"] {
+            with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+                let peer = retiring_peer(master);
+                if ack != "missing" {
+                    peer.send(&Wire::Quiesced, None).unwrap();
+                }
+                if ack == "received" {
+                    master.receive(0);
+                }
+                // The supervisor flushes broadcasts before polling for ACKs.
+                queue_removal(master);
+                drop(peer);
+                master.flush();
+                if ack == "missing" {
+                    assert!(master.children[&0].channel_failed);
+                    wait_child_exit(master, 0);
+                } else {
+                    assert_waiting_for_reap(master);
+                }
+            });
+        }
     }
 
     #[test]
@@ -2721,6 +2851,42 @@ mod tests {
     }
 
     #[test]
+    fn udp_release_flush_handles_retiring_peer_close() {
+        if isolated_test("udp_release_flush_handles_retiring_peer_close") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            // An old generation retained a removed listener. A later reload
+            // wants the same address while the old worker is exiting.
+            let peer = retiring_peer(master);
+            master
+                .registry
+                .register(Arc::new(TestDatagrams(vec![SocketAddr::from((
+                    [127, 0, 0, 1],
+                    8443,
+                ))])))
+                .unwrap();
+            let child = master.children.get_mut(&0).unwrap();
+            child.bindings =
+                Arc::new(Bindings::plan(&master.registry, &master.config, &[0]).unwrap());
+            child.udp_granted = true;
+            child.udp_retained.insert(0);
+            master.bindings =
+                Arc::new(Bindings::plan(&master.registry, &master.config, &[1]).unwrap());
+            peer.send(&Wire::Quiesced, None).unwrap();
+            master.receive(0);
+            for _ in 0..MAX_OUTBOX_FRAMES {
+                queue_removal(master);
+            }
+            drop(peer);
+            // Enqueuing UdpRelease must handle the close from the inline
+            // flush without relying on a subsequent poll or regular flush.
+            master.grant_udp();
+            assert_waiting_for_reap(master);
+        });
+    }
+
+    #[test]
     fn udp_handoff_only_waits_for_conflicting_receivers() {
         if isolated_test("udp_handoff_only_waits_for_conflicting_receivers") {
             return;
@@ -2976,7 +3142,9 @@ mod tests {
             let result = (|| -> Result<()> {
                 let _signal_mask = crate::process::SignalMask::save()?;
                 let signals = Signals::new()?;
-                let _pid = PidFile::acquire(&dir.0.join("master.pid"), &config)?;
+                let pid =
+                    PidFile::prepare(&dir.0.join("master.pid"), &[ConfigSource::open(&config)?.1])?;
+                pid.publish()?;
                 let mask = crate::process::SignalMask::save()?.0;
                 for signal in [libc::SIGHUP, libc::SIGQUIT, libc::SIGTERM, libc::SIGWINCH] {
                     assert_eq!(unsafe { libc::sigismember(&mask, signal) }, 1);
@@ -3007,6 +3175,24 @@ mod tests {
     }
 
     #[test]
+    fn retargeting_after_load_does_not_release_the_input_inode_for_output() {
+        let directory = TestDir::new("config-output-alias");
+        let main = directory.0.join("main.toml");
+        let alias = directory.0.join("output");
+        std::fs::write(&main, "# original").unwrap();
+        std::fs::hard_link(&main, &alias).unwrap();
+        let (_, _, inputs) = crate::check_with_sources(&main, &Registry::new()).unwrap();
+        let next = directory.0.join("next.toml");
+        std::fs::write(&next, "# replacement").unwrap();
+        std::fs::rename(next, &main).unwrap();
+        assert!(PidFile::prepare(&alias, &inputs).is_err());
+        let pid = PidFile::prepare(&directory.0.join("master.pid"), &inputs).unwrap();
+        let log = std::fs::File::open(&alias).unwrap();
+        assert!(validate_log_fds(vec![log.as_raw_fd()], &pid, &inputs).is_err());
+        assert_eq!(std::fs::read_to_string(alias).unwrap(), "# original");
+    }
+
+    #[test]
     fn absolute_config_entry_follows_retargeted_symlink_and_protects_current_inode() {
         use std::os::unix::fs::symlink;
         let dir = TestDir::new("config-entry");
@@ -3026,19 +3212,23 @@ mod tests {
                 .workers,
             1
         );
-        let pid = PidFile::acquire(&dir.0.join("master.pid"), &path).unwrap();
+        let pid = PidFile::prepare(
+            &dir.0.join("master.pid"),
+            &[ConfigSource::open(&path).unwrap().1],
+        )
+        .unwrap();
         std::fs::remove_file(&entry).unwrap();
         symlink(&second, &entry).unwrap();
-        let candidate = crate::check(&path, &Registry::new()).unwrap();
+        let (candidate, _, sources) = crate::check_with_sources(&path, &Registry::new()).unwrap();
         assert_eq!(candidate.process.workers, 2);
         assert_eq!(
             candidate.process.pid_file,
             Config::default().process.pid_file
         );
         let current = std::fs::File::open(&second).unwrap();
-        assert!(validate_log_fds(vec![current.as_raw_fd()], &pid, &path).is_err());
+        assert!(validate_log_fds(vec![current.as_raw_fd()], &pid, &sources).is_err());
         let old = std::fs::File::open(&first).unwrap();
-        validate_log_fds(vec![old.as_raw_fd()], &pid, &path).unwrap();
+        validate_log_fds(vec![old.as_raw_fd()], &pid, &sources).unwrap();
     }
 
     #[test]
@@ -3330,6 +3520,7 @@ mod tests {
         let config_path = dir.join("maia.toml");
         std::fs::write(&pid_path, "123\n").unwrap();
         std::fs::write(&config_path, "# preserved configuration\n").unwrap();
+        let sources = [ConfigSource::open(&config_path).unwrap().1];
         let pid_file = PidFile {
             file: OpenOptions::new()
                 .read(true)
@@ -3345,7 +3536,7 @@ mod tests {
             for alias in [protected, &hard, &symbolic] {
                 let log = OpenOptions::new().append(true).open(alias).unwrap();
                 let error =
-                    validate_log_fds(vec![log.as_raw_fd()], &pid_file, &config_path).unwrap_err();
+                    validate_log_fds(vec![log.as_raw_fd()], &pid_file, &sources).unwrap_err();
                 assert!(error.to_string().contains(if label == "pid" {
                     "PID file"
                 } else {
@@ -3358,8 +3549,8 @@ mod tests {
             .append(true)
             .open(dir.join("runtime.log"))
             .unwrap();
-        validate_log_fds(vec![separate.as_raw_fd()], &pid_file, &config_path).unwrap();
-        validate_log_fds(Vec::new(), &pid_file, &config_path).unwrap();
+        validate_log_fds(vec![separate.as_raw_fd()], &pid_file, &sources).unwrap();
+        validate_log_fds(Vec::new(), &pid_file, &sources).unwrap();
         assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), "123\n");
         assert_eq!(
             std::fs::read_to_string(&config_path).unwrap(),

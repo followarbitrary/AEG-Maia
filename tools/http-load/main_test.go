@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -12,6 +13,10 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/http3"
+	"golang.org/x/net/http2"
 )
 
 func TestFixtureAddress(t *testing.T) {
@@ -419,6 +424,79 @@ func TestClassifyError(t *testing.T) {
 		if got := classify(err); got != want {
 			t.Errorf("classify(%v) = %s, want %s", err, got, want)
 		}
+	}
+}
+
+func TestSummaryCountsHTTP2RefusedStreams(t *testing.T) {
+	refused := http2.StreamError{StreamID: 1, Code: http2.ErrCodeRefusedStream}
+	results := []result{
+		{failure: refused},
+		{failure: fmt.Errorf("read body: %w", refused)},
+		{failure: http2.StreamError{StreamID: 3, Code: http2.ErrCodeCancel}},
+		{failure: statusError(503)},
+	}
+	counts := summarize(results, 1, 0, 0, time.Second, time.Second)["error_counts"].(map[string]int)
+	if counts["h2_refused_stream"] != 2 || counts["other"] != 1 || counts["http_503"] != 1 {
+		t.Fatalf("unexpected error counts: %v", counts)
+	}
+}
+
+func TestClassifyRemoteQUICErrors(t *testing.T) {
+	const frameError = "http3: parsing frame failed: INTERNAL_ERROR (remote)"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{&quic.TransportError{Remote: true, ErrorCode: quic.InternalError, ErrorMessage: "closed"}, "quic_internal_error"},
+		{errors.New(frameError), "quic_internal_error"},
+		{&quic.TransportError{ErrorCode: quic.InternalError}, "other"},
+		{&quic.TransportError{Remote: true, ErrorCode: quic.FlowControlError, ErrorMessage: frameError}, "other"},
+		{&http3.Error{Remote: true, ErrorCode: http3.ErrCodeInternalError}, "other"},
+		{&quic.ApplicationError{Remote: true, ErrorCode: 1}, "other"},
+		{errors.New("http3: parsing frame failed: INTERNAL_ERROR (local)"), "other"},
+		{errors.New("http3: parsing frame failed: H3_INTERNAL_ERROR (remote)"), "other"},
+		{errors.New("unrelated: " + frameError), "other"},
+		{errors.New(frameError + " trailing"), "other"},
+	} {
+		for _, err := range []error{tc.err, fmt.Errorf("read response: %w", tc.err)} {
+			if got := classify(err); got != tc.want {
+				t.Errorf("classify(%v) = %s, want %s", err, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestSummaryCountsRemoteHTTP3Errors(t *testing.T) {
+	var results []result
+	for code, class := range map[http3.ErrCode]string{
+		http3.ErrCodeRequestRejected: "h3_request_rejected",
+		http3.ErrCodeExcessiveLoad:   "h3_excessive_load",
+		http3.ErrCodeRequestCanceled: "other",
+	} {
+		for _, remote := range []bool{true, false} {
+			want := class
+			if !remote {
+				want = "other"
+			}
+			for _, err := range []error{
+				&http3.Error{Remote: remote, ErrorCode: code},
+				&quic.StreamError{Remote: remote, ErrorCode: quic.StreamErrorCode(code)},
+				&quic.ApplicationError{Remote: remote, ErrorCode: quic.ApplicationErrorCode(code)},
+			} {
+				for _, failure := range []error{err, fmt.Errorf("read response: %w", err)} {
+					if got := classify(failure); got != want {
+						t.Errorf("classify(%v) = %s, want %s", failure, got, want)
+					}
+					results = append(results, result{failure: failure})
+				}
+			}
+		}
+	}
+	results = append(results, result{failure: statusError(503)}, result{failure: &quic.TransportError{Remote: true, ErrorCode: quic.InternalError}})
+	counts := summarize(results, 1, 0, 0, time.Second, time.Second)["error_counts"].(map[string]int)
+	if counts["h3_request_rejected"] != 6 || counts["h3_excessive_load"] != 6 || counts["other"] != 24 ||
+		counts["http_503"] != 1 || counts["quic_internal_error"] != 1 {
+		t.Fatalf("unexpected error counts: %v", counts)
 	}
 }
 

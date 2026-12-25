@@ -15,13 +15,13 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 选择入站 ALPN。普通代理请求和主动探测在出站 TLS 中只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
+`Connection::start_tls_server` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 或 `versions` 选择入站 ALPN。普通代理请求和主动探测在出站 TLS 中只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
 
 ## 出站 TLS
 
 [WebSocket 反向代理](../README.md#websocket-反向代理)按上游协议选择连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
 
-HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，每个 WebSocket 会话使用独立的扩展 CONNECT 流。复用要求协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
+HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，每个 WebSocket 会话使用独立的扩展 CONNECT 流。复用要求[连接池分区](../README.md#上游连接池)、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
 
 HTTP 模块启用核心的 `quic-client` 特性，出站 QUIC 由 `quinn-proto` 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 `max_concurrent_streams` 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。多个 WebSocket 会话共享同一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 `Server` 处理。
 
@@ -89,7 +89,7 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 ## HTTP/3 入站 TLS
 
-`version = "v3"` 时，[HTTP 模块](../modules/http/src/tls.rs)配置 TLS 1.3 和 ALPN `h3`，将服务端配置交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束，禁用 0-RTT。
+启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)配置 TLS 1.3 和 ALPN `h3`，将服务端配置交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束，禁用 0-RTT。
 
 证书、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载时已接纳的请求仍由原 QUIC 连接处理，详见 [HTTP/3 运行限制](../README.md#启用-http3)。
 
@@ -114,7 +114,9 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 从仓库根目录执行：
 
-[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令用 `target/assembled/http-tls` 避开旧的 `target/assembled/https` 产物。生成证书后，在[统一配置](<../examples/maia.toml>)中启用 OPTIONAL TLS 段并将 `modules.http.listen` 改为 `["127.0.0.1:8443"]`。默认 `version = "v1"`，要启用 TCP 上的 HTTP/2 请改成 `"v2"`。启用 UDP 上的 HTTP/3 时改成 `"v3"`，并保留 `chunked_response = false`。无需启用 OPTIONAL ECHO 和 OPTIONAL SNI。只改端口或构建计划不会启用 TLS。
+[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令用 `target/assembled/http-tls` 避开旧的 `target/assembled/https` 产物。生成证书后，在[统一配置](<../examples/maia.toml>)中启用 OPTIONAL TLS 段并将 `modules.http.listen` 改为 `["127.0.0.1:8443"]`。无需启用 OPTIONAL ECHO 和 OPTIONAL SNI。只改端口或构建计划不会启用 TLS。
+
+要在同一端口验证三个协议，将 `version = "v1"` **替换为** `versions = ["v1", "v2", "v3"]`，保留 `chunked_response = false`。TCP 上通过 ALPN 协商 HTTP/1.1 或 HTTP/2，UDP 上通过 QUIC 提供 HTTP/3。单独验证某个协议时保留 `version`，按需设为 `"v1"`、`"v2"` 或 `"v3"`。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
@@ -123,7 +125,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.p
 # 按上文编辑 examples/maia.toml，再检查并启动服务。
 ./target/assembled/http-tls/target/release/aeg-maia check -c examples/maia.toml
 ./target/assembled/http-tls/target/release/aeg-maia run -c examples/maia.toml
-# 在另一终端按版本选择一条命令，使用示例证书校验服务端。
+# 在另一终端依次运行三条命令，核对响应状态行中的协议版本。单协议模式只运行对应命令。
 # v1
 curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2，curl -V 应列出 HTTP2，响应状态行应为 HTTP/2 200。
@@ -154,6 +156,7 @@ handshake_timeout_ms = 10000
 - `version = "v1"` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
 - `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../README.md#启用-http2>)，不支持 HTTP/1.1 升级。
 - `version = "v3"` 只监听 UDP，要求 TLS 1.3 和 ALPN `h3`。
+- [多协议模式](../README.md#多协议共存与-alpn)使用 `versions = ["v1", "v2", "v3"]` 替换 `version`。TCP 按服务端优先级选择 `h2`、`http/1.1`，缺少 ALPN 时使用 HTTP/1。QUIC 仅使用 `h3`。两种传输共享证书选择器，Session 缓存独立。
 - SNI 在握手时选择证书。`allowed_hosts` 在握手后按各请求的 Host 或 HTTP/2、HTTP/3 的 `:authority` 独立校验。
 
 ## Session 策略
@@ -170,13 +173,13 @@ tls13_tickets = 2      # 0..=8
 
 `enabled = false` 同时禁用服务器 Session 缓存和新 ticket 签发。`tls13_tickets = 0` 只控制 TLS 1.3 新 ticket 数量，不表示禁用 TLS 1.2 Session。当前使用有状态恢复，显式关闭无状态 ticket 加密器；`lifetime_secs` 是本地缓存保留时间，不修改 rustls 向客户端声明的 ticket lifetime，实际恢复还受协议和客户端限制。
 
-同一 worker 的连接共享该配置的缓存，TCP 可用于 TLS 1.2 和 1.3 恢复，QUIC 仅使用 TLS 1.3。不同配置实例、worker 和代的缓存相互隔离，不持久化会话。重载会建立新缓存。跨 SNI 恢复仍须通过 rustls 的服务名校验。
+同一 worker 内，HTTP/1 和 HTTP/2 共用 TCP 的 Session 缓存，可恢复 TLS 1.2 和 1.3 会话。QUIC 使用独立的缓存，仅恢复 TLS 1.3 会话。不同配置实例、worker 和代的缓存相互隔离，不持久化会话。重载会建立新缓存。跨 SNI 恢复仍须通过 rustls 的服务名校验。
 
 容量满时采用 FIFO 淘汰；读取不刷新插入次序或 TTL，替换同一个 key 则重新计时。到期项在访问缓存时清理，不启动额外线程或定时器。
 
 ## HTTP SNI 证书选择
 
-HTTP/1、HTTP/2 和 HTTP/3 共用 HTTP 模块的域名策略和选证书逻辑。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书放在 `sni` 列表中。
+HTTP/1、HTTP/2 和 HTTP/3 共用 HTTP 模块的域名策略和选证书逻辑。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。所有证书映射统一检查名称冲突。
 
 ```toml
 [modules.http.tls]
@@ -194,7 +197,7 @@ private_key = "certs/api-key.pem"
 
 目前只支持精确 ASCII DNS 名匹配，大小写不敏感；不支持通配符、尾随点、IP、端口或隐式后缀匹配。需要国际化域名时显式提供合法 ASCII A-label，不做自动 IDNA 转换。规范化后重复或冲突名称、缺少名称的 SNI 项会被拒绝；check 会加载验证所有证书/私钥，不只校验默认证书。实际部署仍须确保证书 SAN 覆盖配置名称，客户端执行证书验证。
 
-`unknown_sni = reject` 只接受显式名称映射；空 `server_names` 不代表接受任意名称。`missing_sni` 独立决定无 SNI 客户端能否使用默认证书。未配置新选项时均为 fallback，兼容旧单证书行为。SNI 不是 HTTP Host：证书选择在 HTTP 解析前完成，Host 路由/允许列表仍独立生效。严格拒绝无 SNI 后，直接访问 IP 的客户端通常会失败，应使用域名或 curl `--resolve`。
+`unknown_sni = reject` 只接受显式名称映射；空 `server_names` 不代表接受任意名称。`missing_sni` 独立决定无 SNI 客户端能否使用默认证书。未配置新选项时均为 fallback，兼容旧单证书行为。握手阶段先用 SNI 选择证书，收到请求后再检查 Host 允许列表。配置虚拟主机时还会检查 SNI 和 Host 是否属于同一站点，跨站请求返回 421。严格拒绝无 SNI 后，直接访问 IP 的客户端通常会失败，应使用域名或 curl `--resolve`。
 
 ## TLS 与业务上下文
 

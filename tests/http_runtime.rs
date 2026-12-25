@@ -2507,6 +2507,36 @@ fn http2_config(text: String) -> String {
 }
 
 #[test]
+fn mixed_plaintext_selects_protocol_per_connection_and_site_per_request() {
+    let mut runtime = Runtime::start_configured("mixed", "", &["*"], |text| {
+        let (settings, _) = text.split_once("[[modules.http.routes]]").unwrap();
+        settings.replace("version = \"v1\"", "versions = ['v1', 'v2']")
+            + r#"
+[[modules.http.sites]]
+server_names = ["one.test"]
+[[modules.http.sites.routes]]
+body = "first"
+[[modules.http.sites]]
+server_names = ["two.test"]
+[[modules.http.sites.routes]]
+body = "second"
+"#
+    });
+    let mut http1 = runtime.connect();
+    let mut http2 = runtime.connect_h2();
+    for (id, host, expected) in [(1, "one.test", "first"), (3, "TWO.test:80", "second")] {
+        http1.send(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+        http2.request(id, "GET", host, "/");
+        assert_eq!(http1.response(false).body, expected.as_bytes());
+        assert_eq!(http2.body(id), expected.as_bytes());
+    }
+    http1.send("GET / HTTP/1.1\r\nHost: unknown.test\r\n\r\n");
+    assert_eq!(http1.response(false).status, 421);
+    drop((http1, http2));
+    runtime.stop();
+}
+
+#[test]
 fn http2_plaintext_does_not_dispatch_http1_or_upgrade_requests() {
     let mut runtime = Runtime::start_configured("h2-preface", "root", &["*"], http2_config);
     for extra in [

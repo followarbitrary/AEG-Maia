@@ -10,7 +10,7 @@
 # Active profile: plain HTTP on loopback:8080, no Echo listeners, no certificates needed.
 # Works with builds/default.toml and builds/http-only.toml (also builds/https.toml).
 # Build plans under builds/ select compiled modules; they are NOT runtime configs.
-# For HTTP/2 or HTTP/3, select a protocol in section 5. Configure TLS in section 8.
+# Select one or more HTTP versions in section 5. Configure TLS in section 8.
 # Sections 6 and 7 include optional static files, reverse proxies and Echo.
 # To enable an OPTIONAL block, remove the leading "# " from its settings only.
 # Leave the BEGIN and END markers commented.
@@ -159,17 +159,21 @@ error = ["console", "file:error.log"]
 # 5. HTTP service (the only active business configuration in this example)
 # ============================================================================
 [modules.http]
-# All listeners in this instance use one protocol. The default is HTTP/1.0
+# All listeners use the same protocol set. The default is HTTP/1.0
 # and HTTP/1.1 over TCP. No listeners are configured unless you set listen.
 # Use unique numeric IPv4:port or [IPv6]:port addresses with nonzero ports.
 # Keep loopback for local testing. Wildcard addresses expose all interfaces.
 version = "v1"
 listen = ["127.0.0.1:8080"]
 
+# To share this TCP port, replace version above with versions = ["v1", "v2"].
+# Cleartext selects HTTP/2 by its preface. TLS prefers h2, then http/1.1.
+# With TLS, versions = ["v1", "v2", "v3"] also binds UDP on the same port.
+# For inline and external virtual hosts see examples/http-sites.toml.
 # For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
 # Cleartext clients must use prior knowledge. Test the default address with
 #   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health
-# HTTP/2 does not support fallback, h2c Upgrade, general CONNECT or push.
+# Maia does not support h2c Upgrade, general CONNECT or push.
 # HTTP/2 and HTTP/3 advertise extended CONNECT when a WebSocket route exists.
 #
 # For HTTP/3, replace the two active lines above with the next two settings,
@@ -232,7 +236,7 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
 # check requires max_connections <= C for v1, or max_connections +
 # max_concurrent_streams <= C for both v2 and v3.
-# Without listeners these checks are skipped.
+# Mixed listeners must satisfy every enabled check. Skip these checks if listen is empty.
 max_connections = 1024
 # Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted
 # proxies count each active request or stream until the response is flushed
@@ -254,7 +258,9 @@ max_connections_per_ip = 64
 # Each value is 0..65536. Zero exempts that IP from the per-IP limit.
 # Use IPv4 keys for IPv4-mapped addresses. Overrides never grant proxy trust.
 # max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
-# All proxy routes and clients in this worker share one upstream idle pool.
+# All proxy routes in this worker share the idle pool capacity. Site-local
+# upstreams reuse sockets only within their site. Global groups can share
+# sockets across sites that explicitly reference the same group.
 # In-flight proxy requests per worker, including reused sockets (1..65536).
 # Groups and backend entries below can set tighter limits.
 proxy_max_in_flight = 1024
@@ -273,6 +279,16 @@ proxy_pool_idle_timeout_ms = 30000
 # Total retained HTTP input, parser and output buffers across all workers in bytes.
 # With at least 32 KiB per configured connection, HTTP/1 can reuse an existing
 # charge up to 512 bytes until the retained buffers are empty or released.
+# Under the same budget threshold, a cleartext v1-only instance with a static
+# route in any site or at the top level can reserve 2 KiB per connection on
+# accept if at least half the budget stays free. Mixed TCP listeners skip
+# this reservation and enable HTTP/1 credit reuse only after negotiation.
+# At the same threshold, v2 can precharge 512 bytes for the first stream head.
+# Short exchanges can reuse this credit until full release, growth, or a
+# shrink with less than 8 KiB of confirmed shared space remaining.
+# QUIC can reserve 4 KiB for bursts and return excess above 8 KiB of slack
+# down to 4 KiB. Empty buffers release the entire charge. Both reservations
+# count against this limit and must leave at least 8 KiB free.
 # Excludes TLS library state, socket buffers and temporary allocations.
 # v2 reserves 16 KiB per connection (8 KiB each for HPACK and reusable output).
 # Input, header fragments, queued DATA and extra HPACK/output capacity are billed separately.
@@ -330,7 +346,7 @@ keep_alive_timeout_ms = 15000
 keep_alive_max_requests = 0
 # The default false uses Content-Length. Set true for buffered HTTP/1.1 chunks up to 8 KiB.
 # HTTP/1.0 falls back to Content-Length. HTTP/2 ignores this option and uses DATA
-# and END_STREAM for both buffered and streamed responses. HTTP/3 requires false.
+# and END_STREAM for both buffered and streamed responses. v3 without v1 requires false.
 # HEAD sends no chunks/terminator; 204/304 have no body framing; 205 uses Content-Length: 0.
 chunked_response = false
 # Log handled requests including error responses. A v2 stream reset before
@@ -420,8 +436,9 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # v2 and v3 require extended CONNECT support in the upstream SETTINGS.
 # Ordinary HTTP requests and active health probes still use HTTP/1.1.
 # Each session holds its own proxy permits until disconnect. v1 Upgrade
-# uses a private socket. v2 and v3 share compatible connections per worker
-# up to max_concurrent_streams or the peer's lower limit.
+# uses a private socket. v2 and v3 share compatible connections within the
+# same worker and site, up to max_concurrent_streams or the peer's lower
+# limit. Sites referencing a global upstream group use the global pool.
 # The last stream returns the connection to the shared idle pool.
 # Socket and transport buffer budgets apply once per physical connection,
 # including idle time. With the default 128 streams, allow about 1.36 MiB
@@ -472,8 +489,8 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # directory and enable OPTIONAL STATIC. Each worker opens the route's
 # root at startup. Use a public directory that untrusted users cannot modify.
 # No listings, symlinks or files with multiple hard links. Two file threads
-# per worker handle lookups and reads. Up to 128 active transfers or jobs
-# share the pool. New requests receive 503 at capacity.
+# per worker handle lookups and reads. The pool allows 128 active transfers
+# or jobs and up to 384 waiting requests. A full wait queue results in 503.
 # The full path is preserved. GET /images/a.png reads public/images/a.png.
 # GET /images/ reads public/images/index.html. HEAD sends only the headers.
 # Requires GET or HEAD, status 200 and an empty body (all defaults).
@@ -666,12 +683,12 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # 8. TLS is optional for HTTP/1 and HTTP/2 and required for HTTP/3
 # ============================================================================
 # 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
-# 2) In section 5, set version to "v1", "v2" or "v3" and set listen to
+# 2) Set version or versions in section 5 and set listen to
 #    ["127.0.0.1:8443"] for the commands below. Keep one [modules.http] table.
 # 3) Enable OPTIONAL TLS. Leave OPTIONAL SNI commented unless serving another name.
 # 4) Validate with aeg-maia check, then start the server with aeg-maia run
-#    as shown at the top. In a second terminal, use the command for the selected
-#    version. Expect status 200 and body "ok".
+#    as shown at the top. In a second terminal, run one command per enabled
+#    version. Check the protocol, status 200 and body "ok".
 # v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 # v3    curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
@@ -710,13 +727,14 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # session.capacity: 1..65536, default 256 (validated even when disabled).
 # session.lifetime_secs: 1..604800, default 86400; local cache TTL, not ticket lifetime.
 # session.tls13_tickets: 0..8, default 2; 0 alone does NOT disable TLS 1.2 sessions.
-# Caches are worker/config/generation-private, FIFO/TTL bounded, not persistent/shared.
+# TCP and QUIC have separate FIFO/TTL caches per worker, config and generation.
 # No 0-RTT; do not assume sessions survive reload. Certificates are not auto-watched.
 # Replace files atomically, then reload; invalid candidates keep the active generation.
 
-# Extra SNI certificates are optional (at most 128 entries). Enable TLS above first.
+# Extra SNI entries and site certificates share a limit of 128 in total.
+# Enable TLS above first.
 # Each entry needs nonempty server_names plus its own certificate/private_key paths.
-# Names must be unique across default/extra entries after case normalization.
+# Names must be unique across default, extra and site certificates after case normalization.
 # check validates every PEM pair; operators must ensure SAN covers the configured names.
 # If serving this hostname, also add api.example.test to modules.http.allowed_hosts ABOVE.
 # BEGIN OPTIONAL SNI

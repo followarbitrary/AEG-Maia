@@ -1,0 +1,17 @@
+# One site per file. The server names also select the optional SNI certificate.
+server_names = ["api.example.test"]
+
+# [tls]
+# certificate = "certs/api.pem"
+# private_key = "certs/api-key.pem"
+
+[[routes]]
+path = "/health"
+body = "api\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+[[routes]]
+path = "/version"
+body = '{"service":"api","version":1}'
+headers = { "Content-Type" = "application/json" }
+cache = { ttl_secs = 30 }

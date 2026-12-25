@@ -12,24 +12,30 @@ const PARAMS: &[u8] = b"\x0f\x06client\x09\x01\x03\x04\x02\x60\x00\x05\x02\x60\x
 const MESSAGE: &[u8] = b"\x00\xffping";
 
 use std::sync::atomic::AtomicUsize;
-struct TestBudget(Arc<AtomicUsize>);
+
+#[derive(Default)]
+struct TestBudget {
+    validations: Arc<AtomicUsize>,
+    busy: Arc<AtomicBool>,
+}
 
 impl Budget for TestBudget {
     fn validated(&mut self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.validations.fetch_add(1, Ordering::Relaxed);
     }
     fn buffer_limit(&self) -> usize {
         1 << 20
     }
 
     fn retain(&mut self, bytes: usize) -> bool {
-        bytes <= self.buffer_limit()
+        !self.busy.load(Ordering::Relaxed) && bytes <= self.buffer_limit()
     }
 }
 
 #[derive(Default)]
 struct Echo {
     validations: Arc<AtomicUsize>,
+    busy: Arc<AtomicBool>,
     streams: AtomicUsize,
     resets: AtomicUsize,
     uni_time: Mutex<Option<Instant>>,
@@ -191,19 +197,23 @@ fn flight() -> Flight {
     )
     .unwrap();
     let validations = server.service.app.validations.clone();
+    let busy = server.service.app.busy.clone();
     let mut admissions = 0;
     let mut admit = |peer| {
         assert_eq!(peer, route.peer);
         admissions += 1;
-        Some(TestBudget(validations.clone()))
+        Some(TestBudget {
+            validations: validations.clone(),
+            busy: busy.clone(),
+        })
     };
     server.receive(&mut admit, route, &wire[..1199], now);
     wire[100] ^= 1;
     server.receive(&mut admit, route, &wire, now);
-    assert!(server.connections.is_empty());
+    assert_eq!(server.connection_count(), 0);
     wire[100] ^= 1;
     server.receive(&mut admit, route, &wire, now);
-    assert_eq!(server.connections.len(), 1);
+    assert_eq!(server.connection_count(), 1);
     assert_eq!(admissions, 1);
     let flight = drive(&mut server, &mut events, now);
     assert!(events.is_empty());
@@ -339,6 +349,42 @@ fn authenticated_packet_cannot_revive_an_expired_connection() {
     let late = now + Duration::from_secs(4);
     server.receive(&mut |_| None, route, &ping, late);
     assert_expired(&mut server, late);
+}
+
+#[test]
+fn budget_failure_does_not_replace_a_transport_close() {
+    // A PING needs normal accounting. A server-only HANDSHAKE_DONE from
+    // the client already closed the connection with PROTOCOL_VIOLATION.
+    for (frame, expected) in [(1, 1), (0x1e, 10)] {
+        let Flight {
+            mut server,
+            route,
+            datagram,
+            app,
+            now,
+        } = flight();
+        server.receive(&mut |_| None, route, &datagram, now);
+        server.service.app.busy.store(true, Ordering::Relaxed);
+        let id = server.connections.keys().next().unwrap();
+        let packet = packet::seal(Level::Application, id, CLIENT, 1, &[frame], &app.local).unwrap();
+        server.receive(&mut |_| None, route, &packet, now);
+        let conn = &mut server.connections.values_mut().next().unwrap().conn;
+        let mut reply = Vec::new();
+        let next = conn.drive(
+            &server.service,
+            |data| {
+                reply.extend_from_slice(data);
+                Ok(data.len())
+            },
+            now,
+            Waker::noop(),
+            &mut Vec::new(),
+        );
+        assert!(next.is_none());
+        let header = packet::parse(&reply, CLIENT.len()).unwrap();
+        let (_, bytes) = packet::open(&header, &app.remote, 0).unwrap();
+        assert_eq!(&bytes[..2], &[0x1c, expected]);
+    }
 }
 
 #[test]

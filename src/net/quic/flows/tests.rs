@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 struct Reservation {
     free: Rc<Cell<usize>>,
     held: usize,
+    busy: Cell<bool>,
+    attempts: Cell<usize>,
 }
 
 impl Reservation {
@@ -22,6 +24,8 @@ impl Reservation {
         Self {
             free: Rc::new(Cell::new(limit)),
             held: 0,
+            busy: Cell::default(),
+            attempts: Cell::default(),
         }
     }
 
@@ -29,6 +33,8 @@ impl Reservation {
         Self {
             free: self.free.clone(),
             held: 0,
+            busy: Cell::default(),
+            attempts: Cell::default(),
         }
     }
 }
@@ -75,6 +81,8 @@ struct UniOutput {
     shutting_down: bool,
     instructions: Vec<u8>,
     feedback: Vec<u8>,
+    observed: usize,
+    abandoned: Vec<u64>,
 }
 
 struct Transfer {
@@ -123,8 +131,31 @@ impl Application for TestApp {
         stream.copied().ok_or(CONTROL_STOPPED)
     }
 
+    fn on_stream(&self, session: &mut UniOutput, _: Instant) -> Result<(), u64> {
+        session.observed += 1;
+        Ok(())
+    }
+
+    fn abandon_bidi(session: &mut UniOutput, id: u64) {
+        session.abandoned.push(id);
+    }
+
+    fn try_open(
+        &self,
+        budget: &Reservation,
+        id: u64,
+        now: Instant,
+    ) -> std::task::Poll<Option<Transfer>> {
+        if budget.busy.get() {
+            budget.attempts.set(budget.attempts.get() + 1);
+            return std::task::Poll::Pending;
+        }
+        std::task::Poll::Ready(self.open(budget, id, now))
+    }
+
     fn open(&self, budget: &Reservation, id: u64, _: Instant) -> Option<Transfer> {
-        if budget.free.get() == 0 {
+        budget.attempts.set(budget.attempts.get() + 1);
+        if budget.busy.get() || budget.free.get() == 0 {
             return None;
         }
         Some(Transfer {
@@ -1242,6 +1273,106 @@ fn acknowledged_local_fin_preserves_incoming_bytes_until_peer_fin() {
     assert_eq!(s.uploads, vec![(0, 6)]);
     assert!(s.delivered().is_empty(), "no second FIN");
     assert!(!s.flows.open.contains_key(&0));
+}
+
+#[test]
+fn deferred_open_keeps_original_input_and_counts_only_one_request() {
+    let mut s = Session::new(12_500);
+    s.service.config.max_bidi_total = 1;
+    s.lease.busy.set(true);
+    s.begin(0, UPLOAD);
+    s.begin(0, UPLOAD);
+    s.flows.receive(0, 4, b"def", true).unwrap();
+    assert!(s.tick(0) > 0);
+    assert!(s.flows.open[&0].buffered() >= 4);
+    assert_eq!(s.flows.bidi_count, 0);
+    assert!(!s.flows.draining);
+    assert_eq!(s.lease.attempts.get(), 1);
+    s.flows.receive(0, 1, b"abc", false).unwrap();
+    assert!(s.tick(1) > 0);
+    s.lease.busy.set(false);
+    s.tick(2);
+    s.tick(3);
+    assert_eq!(s.uploads, [(0, 6)]);
+    assert_eq!(s.flows.session.observed, 1);
+    assert_eq!(s.flows.bidi_count, 1);
+    assert_eq!(s.flows.next_bidi, 4);
+    assert!(s.flows.draining);
+    assert!(s.flows.session.abandoned.is_empty());
+    assert_eq!(s.lease.attempts.get(), 3);
+}
+
+#[test]
+fn deferred_open_can_be_cancelled_or_drained_without_dispatch() {
+    let mut s = Session::new(12_500);
+    s.lease.busy.set(true);
+    s.begin(0, UPLOAD);
+    s.begin(4, UPLOAD);
+    s.flows.receive(4, 1, b"payload", true).unwrap();
+    s.tick(0);
+    assert!(s.flows.session.abandoned.is_empty());
+    s.flows.cancel(&mut s.space, 0, Some(5)).unwrap();
+    s.flows.drain();
+    s.lease.busy.set(false);
+    s.tick(1);
+    assert_eq!(s.flows.session.abandoned, [0, 4]);
+    assert_eq!(s.lease.attempts.get(), 2);
+    assert_eq!(s.flows.next_bidi, 0);
+    s.delivered(); // Acknowledge the control preface before checking drain.
+    assert!(s.flows.drained());
+    assert_eq!(s.flows.consumed, 13);
+    assert!(s.uploads.is_empty());
+}
+
+#[test]
+fn deferred_open_batches_credit_if_the_pool_fills_before_retry() {
+    let mut s = Session::new(12_500);
+    s.lease.busy.set(true);
+    for id in [0, 4] {
+        s.begin(id, DOWNLOAD);
+    }
+    s.tick(0);
+    s.delivered();
+    s.lease.busy.set(false);
+    let mut other = s.lease.child();
+    assert!(other.retain(other.buffer_limit()));
+    // The pool is now genuinely full. Leave room for the reset frames
+    // in the transport reservation without releasing any shared credit.
+    let extra = 256;
+    assert!(other.retain(other.held - extra));
+    assert!(s.lease.retain(s.lease.held + extra));
+    s.tick(1);
+    assert_eq!(s.flows.session.abandoned, [0, 4]);
+    assert_eq!(s.lease.attempts.get(), 4);
+    assert_eq!(s.flows.max_bidi, 100);
+    assert_eq!(s.flows.pending_bidi.as_ref().unwrap().limit, 102);
+    drop(other);
+    s.tick(2);
+    assert_eq!(s.flows.max_bidi, 102);
+    assert_eq!(s.flows.bidi_count, 0);
+}
+
+#[test]
+fn deferred_open_exhaustion_rejects_once_and_waits_for_final_size() {
+    let mut s = Session::new(12_500);
+    s.lease.busy.set(true);
+    s.begin(0, UPLOAD);
+    for ms in 0..4 {
+        assert!(s.tick(ms) > 0);
+        assert!(s.flows.session.abandoned.is_empty());
+    }
+    s.tick(4);
+    assert_eq!(s.lease.attempts.get(), 5);
+    assert_eq!(s.flows.session.abandoned, [0]);
+    assert!(matches!(s.flows.open[&0].role, Role::Discard));
+    assert_eq!(s.flows.open[&0].buffered(), 0);
+    s.flows.receive(0, 1, b"more", true).unwrap();
+    s.tick(5);
+    s.tick(6); // Expire the normal MAX_STREAMS batching delay.
+    assert_eq!(s.flows.max_bidi, 101);
+    assert_eq!(s.flows.consumed, 5);
+    assert_eq!(s.flows.session.abandoned, [0]);
+    assert!(s.uploads.is_empty());
 }
 
 #[test]

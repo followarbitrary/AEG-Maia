@@ -401,6 +401,7 @@ mod idle_tests {
 
     fn key() -> Arc<PoolKey> {
         Arc::new(PoolKey {
+            site: None,
             authority: "pool.test".into(),
             tls: None,
         })
@@ -477,10 +478,12 @@ mod idle_tests {
         let worker = ExchangeContext::new(Connector::new(), timers.clone(), &HttpConfig::default());
         let pool = &worker.upstreams;
         let key = Arc::new(PoolKey {
+            site: None,
             authority: "a.example".into(),
             tls: None,
         });
         let other = Arc::new(PoolKey {
+            site: None,
             authority: "b.example".into(),
             tls: None,
         });

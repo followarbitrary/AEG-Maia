@@ -80,6 +80,16 @@ impl Connection {
         }
     }
 
+    pub(crate) fn negotiated(mut self, initial: crate::negotiation::Initial) -> Self {
+        self.state.waker = Some(initial.waker);
+        self.state.tls = initial.tls;
+        self.tls_snapshot_taken = true;
+        self.state.request_started = initial.started;
+        self.state.prefetched = initial.read_this_turn;
+        self.state.input = initial.input;
+        self
+    }
+
     pub(crate) fn watch_io(&mut self, waker: Waker) {
         self.state.waker = Some(waker.clone());
         self.stream.watch_io(waker);
@@ -312,6 +322,7 @@ struct State {
     tls: Option<Arc<TlsHandshakeInfo>>,
     input: Vec<u8>,
     input_start: usize,
+    prefetched: usize,
     parser: RequestParser,
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
@@ -355,6 +366,7 @@ impl State {
             tls: None,
             input: Vec::new(),
             input_start: 0,
+            prefetched: 0,
             parser: RequestParser::default(),
             exchanges: None,
             waker: None,
@@ -662,8 +674,9 @@ impl State {
             .max_header_bytes
             .saturating_add(config.max_body_bytes)
             .saturating_add(READ_CHUNK);
-        let mut io_left = IO_BUDGET;
-        let mut attempts_left = IO_ATTEMPT_BUDGET;
+        let prefetched = std::mem::take(&mut self.prefetched);
+        let mut io_left = IO_BUDGET - prefetched;
+        let mut attempts_left = IO_ATTEMPT_BUDGET - usize::from(prefetched != 0);
         let mut handled = 0;
         let mut complete_reply = false;
         loop {
@@ -2230,6 +2243,7 @@ mod tests {
     }
 
     mod limits;
+    mod negotiation;
     mod phases;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     mod prefetch;

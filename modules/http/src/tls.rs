@@ -1,5 +1,6 @@
 //! HTTP-specific TLS policy built on the protocol-neutral core transport.
 
+use crate::{HttpConfig, config::TcpMode};
 use aeg_maia::net::tls::{SessionPolicy, configure_sessions, load_certified_key, rustls};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -176,15 +177,12 @@ impl HttpTlsConfig {
         self.load().map(|_| ())
     }
 
-    /// Load once per worker and apply HTTP ALPN, SNI and core session policies.
+    /// Load a standalone HTTP/1 server.
     pub fn load(&self) -> Result<Arc<rustls::ServerConfig>, String> {
-        self.load_for_version("v1")
+        self.server(self.resolver()?, vec![b"http/1.1".to_vec()], false)
     }
 
-    pub(crate) fn load_for_version(
-        &self,
-        version: &str,
-    ) -> Result<Arc<rustls::ServerConfig>, String> {
+    fn resolver(&self) -> Result<Arc<HttpCertResolver>, String> {
         self.validate_structure()?;
         let default = load_certified_key(&self.certificate, &self.private_key)
             .map_err(|e| format!("HTTP tls: {e}"))?;
@@ -199,33 +197,90 @@ impl HttpTlsConfig {
                 names.insert(normalize_server_name(name)?, key.clone());
             }
         }
-        let resolver = HttpCertResolver {
+        Ok(Arc::new(HttpCertResolver {
             default,
             names,
             unknown: self.unknown_sni,
             missing: self.missing_sni,
-        };
+        }))
+    }
+
+    fn server(
+        &self,
+        resolver: Arc<HttpCertResolver>,
+        protocols: Vec<Vec<u8>>,
+        quic: bool,
+    ) -> Result<Arc<rustls::ServerConfig>, String> {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let quic_versions = [&rustls::version::TLS13];
         let mut server = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(if version == "v3" {
+            .with_protocol_versions(if quic {
                 &quic_versions
             } else {
                 rustls::DEFAULT_VERSIONS
             })
             .map_err(|e| format!("HTTP TLS versions: {e}"))?
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(resolver));
-        server.alpn_protocols = vec![match version {
-            "v3" => b"h3".to_vec(),
-            "v2" => b"h2".to_vec(),
-            "v1" => b"http/1.1".to_vec(),
-            _ => return Err(format!("unsupported HTTP TLS version {version}")),
-        }];
+            .with_cert_resolver(resolver);
+        server.alpn_protocols = protocols;
         configure_sessions(&mut server, &self.session.policy())
             .map_err(|e| format!("HTTP tls.session: {e}"))?;
         Ok(Arc::new(server))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Servers {
+    pub tcp: Option<(Arc<rustls::ServerConfig>, std::time::Duration)>,
+    pub quic: Option<Arc<rustls::ServerConfig>>,
+}
+
+impl HttpConfig {
+    /// Site certificates participate in the same exact SNI index and
+    /// duplicate checks as the legacy tls.sni entries.
+    pub(super) fn effective_tls(&self) -> Result<Option<HttpTlsConfig>, String> {
+        let mut tls = self.tls.clone();
+        for (index, site) in self.sites.iter().enumerate() {
+            let Some(pair) = &site.tls else { continue };
+            let server = tls
+                .as_mut()
+                .ok_or_else(|| format!("HTTP sites[{index}].tls requires [modules.http.tls]"))?;
+            for name in &site.server_names {
+                normalize_server_name(name).map_err(|e| format!("HTTP sites[{index}]: {e}"))?;
+            }
+            server.sni.push(SniCertificateConfig {
+                server_names: site.server_names.clone(),
+                certificate: pair.certificate.clone(),
+                private_key: pair.private_key.clone(),
+            });
+        }
+        Ok(tls)
+    }
+
+    pub(super) fn load_tls(&self) -> Result<Servers, String> {
+        let Some(tls) = self.effective_tls()? else {
+            return Ok(Servers::default());
+        };
+        // Load each PEM pair once. TCP and QUIC share the immutable resolver,
+        // but have separate ALPN offers, version policies and session stores.
+        let resolver = tls.resolver()?;
+        let mut servers = Servers::default();
+        if let Some(mode) = self.tcp_mode() {
+            let alpn = match mode {
+                TcpMode::Http1 => vec![b"http/1.1".to_vec()],
+                TcpMode::Http2 => vec![b"h2".to_vec()],
+                TcpMode::Negotiate => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
+            };
+            servers.tcp = Some((
+                tls.server(resolver.clone(), alpn, false)?,
+                std::time::Duration::from_millis(tls.handshake_timeout_ms),
+            ));
+        }
+        if self.supports("v3") {
+            servers.quic = Some(tls.server(resolver, vec![b"h3".to_vec()], true)?);
+        }
+        Ok(servers)
     }
 }
 

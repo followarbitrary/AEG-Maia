@@ -1,7 +1,7 @@
 //! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
 use super::table::{self, Owner, Table};
-use super::{Refusals, STATIC_HTTP1_CHARGE, can_reuse_http1};
+use super::{Deferred, Refusals, STATIC_HTTP1_CHARGE, StreamAdmission, can_reuse_http1};
 use crate::HttpConfig;
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use std::collections::BTreeMap;
@@ -20,14 +20,19 @@ pub(crate) fn capacity(bytes: usize) -> usize {
     (bytes / BYTES_PER_SLOT).min(131_072)
 }
 
-pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, String> {
-    let capacity = capacity(bytes);
+fn stream_reserve(config: &HttpConfig) -> usize {
     // Keep the layout stable across protocol switches. Reserve room for
     // one fully multiplexed connection in addition to connection records.
-    let streams = match config.version.as_str() {
-        "v2" | "v3" => config.max_concurrent_streams as usize,
-        _ => 0,
-    };
+    if config.supports("v2") || config.supports("v3") {
+        config.max_concurrent_streams as usize
+    } else {
+        0
+    }
+}
+
+pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, String> {
+    let capacity = capacity(bytes);
+    let streams = stream_reserve(config);
     let required = config.max_connections + streams;
     if !config.listen.is_empty() && required > capacity {
         return Err(format!(
@@ -75,6 +80,7 @@ pub(super) struct Shared {
     owner: Owner,
     capacity: usize,
     stream_limit: usize,
+    precharge_h2: bool,
     budget: usize,
     static_http1: bool,
     clock: (Instant, u64),
@@ -84,6 +90,9 @@ pub(super) struct Shared {
     retry_left: Duration,
     refusals: Refusals,
     last_report: Option<Instant>,
+    last_deferral: Option<Instant>,
+    #[cfg(test)]
+    probes: usize,
 }
 
 impl Shared {
@@ -137,13 +146,13 @@ impl Shared {
             },
             capacity,
             stream_limit: capacity.saturating_sub(config.max_connections),
+            precharge_h2: config.max_buffer_bytes / config.max_connections.max(1)
+                >= super::MIN_AVERAGE_BUDGET,
             budget: config.max_buffer_bytes,
             static_http1: can_reuse_http1(config)
+                && !config.supports("v2")
                 && config.tls.is_none()
-                && config
-                    .routes
-                    .iter()
-                    .any(|route| route.static_root.is_some()),
+                && config.all_routes().any(|route| route.static_root.is_some()),
             clock: crate::clock::origin(),
             reaped: Arc::default(),
             refunds: BTreeMap::new(),
@@ -151,6 +160,9 @@ impl Shared {
             retry_left: RETRY_BUDGET,
             refusals: Refusals::default(),
             last_report: None,
+            last_deferral: None,
+            #[cfg(test)]
+            probes: 0,
         }
     }
 
@@ -190,7 +202,8 @@ impl Shared {
                 // Use the same region lock as the connection reservation.
                 // Leave at least half the budget for demand-driven growth,
                 // including other workers and overlapping generations.
-                let charged = if static_http1
+                let charged = if !unverified
+                    && static_http1
                     && table.free_bytes(budget) >= budget / 2 + STATIC_HTTP1_CHARGE
                     && table.retain(id, budget, STATIC_HTTP1_CHARGE)
                 {
@@ -215,15 +228,71 @@ impl Shared {
         result
     }
 
-    pub(super) fn stream(&mut self, parent: usize) -> Option<usize> {
+    pub(super) fn stream(
+        &mut self,
+        parent: usize,
+        policy: StreamAdmission,
+    ) -> Result<Option<(usize, usize)>, Deferred> {
         let limit = self.stream_limit;
-        self.reserve(|table| table.stream(parent, limit)).ok()?
+        let budget = self.budget;
+        let precharge = self.precharge_h2 && matches!(policy, StreamAdmission::Http2 { .. });
+        let allocate = |table: &mut Table<'_>| {
+            let id = table.stream(parent, limit)?;
+            // HTTP/2 queues decoded heads before polling them. Pay for
+            // the first small head while we still own the slot lock.
+            const HEAD: usize = 512;
+            let charge = if precharge
+                && table.free_bytes(budget) >= HEAD + super::MIN_SPARE_BUFFER
+                && table.retain(id, budget, HEAD)
+            {
+                HEAD
+            } else {
+                0
+            };
+            Some((id, charge))
+        };
+        // Once the worker's retry budget is spent, don't spin and yield
+        // for every stream in a receive batch. The final attempt still
+        // gets the full probe sequence.
+        let can_defer = matches!(
+            policy,
+            StreamAdmission::Http3 | StreamAdmission::Http2 { can_defer: true }
+        );
+        let result = if can_defer && self.retry_left.is_zero() {
+            self.access_bounded(1, allocate)
+        } else {
+            self.try_reserve(allocate)
+        };
+        match result {
+            Ok(id) => Ok(id),
+            Err(AccessError::Failed) => Ok(None),
+            Err(AccessError::Busy) => {
+                let deferred = match policy {
+                    StreamAdmission::Immediate | StreamAdmission::Http2 { can_defer: false } => {
+                        self.refusals.busy = self.refusals.busy.saturating_add(1);
+                        return Ok(None);
+                    }
+                    StreamAdmission::Http2 { can_defer: true } => &mut self.refusals.h2_deferred,
+                    StreamAdmission::Http3 => &mut self.refusals.h3_deferred,
+                };
+                *deferred = deferred.saturating_add(1);
+                Err(Deferred)
+            }
+        }
+    }
+
+    fn reserve<T>(&mut self, update: impl FnMut(&mut Table<'_>) -> T) -> Result<T, AccessError> {
+        let result = self.try_reserve(update);
+        if matches!(result, Err(AccessError::Busy)) {
+            self.refusals.busy = self.refusals.busy.saturating_add(1);
+        }
+        result
     }
 
     // Only an unexecuted operation can be busy. In particular Ok(false)
     // or Ok(None) is a real refusal, and a failed repair is terminal even
     // if the update already ran. Never replay the operation in either case.
-    fn reserve<T>(
+    fn try_reserve<T>(
         &mut self,
         mut update: impl FnMut(&mut Table<'_>) -> T,
     ) -> Result<T, AccessError> {
@@ -239,14 +308,11 @@ impl Shared {
             }
             self.retry_left = self.retry_left.saturating_sub(start.elapsed());
         }
-        if matches!(result, Err(AccessError::Busy)) {
-            self.refusals.busy = self.refusals.busy.saturating_add(1);
-        }
         result
     }
 
-    // Hints and refunds use the short path only. Deferred refunds remain
-    // charged and are applied before the next reservation on this worker.
+    // Reservations get a bounded sequence of probes before the extra
+    // per-turn retry budget. Hints and per-request refunds only probe once.
     fn access<T>(&mut self, update: impl FnOnce(&mut Table<'_>) -> T) -> Result<T, AccessError> {
         self.access_bounded(64, update)
     }
@@ -274,6 +340,10 @@ impl Shared {
             }
         };
         for attempt in 1..=attempts {
+            #[cfg(test)]
+            {
+                self.probes += 1;
+            }
             let mut guard = match memory.try_region(NAME) {
                 Ok(Some(guard)) => guard,
                 Ok(None) => {
@@ -360,7 +430,7 @@ impl Shared {
         let budget = self.budget;
         // Do not synthesize a zero limit for an idle keep-alive during
         // contention. Growth must still be committed by retain() this turn.
-        self.access(|table| table.available(id, budget))
+        self.access_bounded(1, |table| table.available(id, budget))
             .unwrap_or(budget)
     }
 
@@ -370,15 +440,19 @@ impl Shared {
             .ok()
     }
 
-    pub(super) fn free_bytes(&mut self) -> usize {
+    pub(super) fn sample_free_bytes(&mut self) -> Option<usize> {
         #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
         if let Some(free) = self.free_hint() {
-            return free;
+            return Some(free);
         }
         let budget = self.budget;
-        // Optional growth cannot justify retrying or assuming spare capacity.
         self.access_bounded(1, |table| table.free_bytes(budget))
-            .unwrap_or(0)
+            .ok()
+    }
+
+    pub(super) fn free_bytes(&mut self) -> usize {
+        // Optional growth cannot justify retrying or assuming spare capacity.
+        self.sample_free_bytes().unwrap_or(0)
     }
 
     pub(super) fn validated(&mut self, id: usize) {
@@ -388,23 +462,45 @@ impl Shared {
     }
 
     pub(super) fn release(&mut self, id: usize, close: bool) {
-        if self.access(|table| table.release(id, close)).is_err() {
+        // A deferred refund stays charged until the next successful access.
+        // Never yield the worker while returning capacity to a busy table.
+        if self
+            .access_bounded(1, |table| table.release(id, close))
+            .is_err()
+        {
             let refund = self.refunds.entry(id).or_default();
             refund.close |= close;
             refund.finish = true;
         }
     }
 
-    pub(super) fn retain(&mut self, id: usize, old: usize, bytes: usize) -> bool {
+    pub(super) fn grow(&mut self, id: usize, bytes: usize, extra: usize) -> Option<usize> {
         let budget = self.budget;
-        if bytes > old {
-            let result = self.reserve(|table| table.retain(id, budget, bytes));
-            if result == Ok(false) {
-                self.refusals.buffer = self.refusals.buffer.saturating_add(1);
-            }
-            return result.unwrap_or(false);
+        let result = self.reserve(|table| {
+            // Choose optional headroom under the same lock as the charge.
+            // Never reject a real allocation merely because the extra won't fit.
+            let charge = if extra != 0
+                && table.available(id, budget).saturating_sub(bytes)
+                    >= extra + super::MIN_SPARE_BUFFER
+            {
+                bytes + extra
+            } else {
+                bytes
+            };
+            table.retain(id, budget, charge).then_some(charge)
+        });
+        if result == Ok(None) {
+            self.refusals.buffer = self.refusals.buffer.saturating_add(1);
         }
-        match self.access(|table| table.retain(id, budget, bytes)) {
+        result.ok().flatten()
+    }
+
+    pub(super) fn retain(&mut self, id: usize, old: usize, bytes: usize) -> bool {
+        if bytes > old {
+            return self.grow(id, bytes, 0).is_some();
+        }
+        let budget = self.budget;
+        match self.access_bounded(1, |table| table.retain(id, budget, bytes)) {
             Ok(result) => result,
             Err(AccessError::Busy) => {
                 self.refunds.entry(id).or_default().shrink = Some(bytes);
@@ -436,17 +532,33 @@ impl Shared {
             return Err("HTTP admission region unavailable".into());
         }
         // Report per worker without needing the very lock that was busy.
-        if self.refusals.busy != 0 || self.refusals.buffer != 0 {
-            let now = Instant::now();
-            if self
-                .last_report
-                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(1))
-            {
-                self.last_report = Some(now);
-                return Ok(Some(std::mem::take(&mut self.refusals)));
-            }
+        let refused = self.refusals.busy != 0 || self.refusals.buffer != 0;
+        let deferred = self.refusals.h2_deferred != 0 || self.refusals.h3_deferred != 0;
+        if !refused && !deferred {
+            return Ok(None);
         }
-        Ok(None)
+        // A deferred request may still fail on a later tick. Never let an
+        // informational message suppress the first actual refusal warning.
+        let now = Instant::now();
+        let due = |last: Option<Instant>| {
+            last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+        };
+        let mut report = Refusals::default();
+        if refused && due(self.last_report) {
+            self.last_report = Some(now);
+            report.busy = std::mem::take(&mut self.refusals.busy);
+            report.buffer = std::mem::take(&mut self.refusals.buffer);
+        }
+        if deferred && due(self.last_deferral) {
+            self.last_deferral = Some(now);
+            report.h2_deferred = std::mem::take(&mut self.refusals.h2_deferred);
+            report.h3_deferred = std::mem::take(&mut self.refusals.h3_deferred);
+        }
+        Ok((report.busy != 0
+            || report.buffer != 0
+            || report.h2_deferred != 0
+            || report.h3_deferred != 0)
+            .then_some(report))
     }
 }
 
@@ -519,6 +631,71 @@ mod layout_tests {
     }
 
     #[test]
+    fn static_routes_in_sites_precharge_only_plain_http1_connections() {
+        let mut config = static_config();
+        config.sites.push(crate::SiteConfig {
+            server_names: vec!["assets.test".into()],
+            routes: std::mem::take(&mut config.routes),
+            ..Default::default()
+        });
+        let peer = "192.0.2.1:1".parse().unwrap();
+        let budget = config.max_buffer_bytes;
+        let mut secure_config = config.clone();
+        config.versions = Some(vec!["v1".into()]);
+        let plain = static_worker(&config);
+        config.sites.clear();
+        let mut tcp = plain.acquire(peer, &config).unwrap();
+        assert!(tcp.retain(40));
+        assert_eq!(
+            plain.buffer_hint().free_bytes(),
+            budget - STATIC_HTTP1_CHARGE
+        );
+        drop(tcp);
+        assert_eq!(plain.buffer_hint().free_bytes(), budget);
+
+        secure_config.versions = Some(vec!["v1".into(), "v3".into()]);
+        secure_config.tls = Some(crate::HttpTlsConfig::default());
+        let secure = static_worker(&secure_config);
+        secure_config.sites.clear();
+        let mut quic = secure.acquire_quic(peer, &secure_config).unwrap();
+        let tls = secure.acquire(peer, &secure_config).unwrap();
+        assert_eq!(secure.buffer_hint().free_bytes(), budget);
+        assert!(quic.retain(286));
+        assert!(quic.retain(40));
+        assert_eq!(secure.buffer_hint().free_bytes(), budget - 40);
+        drop((tls, quic));
+        assert_eq!(secure.buffer_hint().free_bytes(), budget);
+    }
+
+    #[test]
+    fn static_routes_never_precharge_an_http2_capable_listener() {
+        for versions in [vec!["v2".into()], vec!["v1".into(), "v2".into()]] {
+            let mut config = static_config();
+            config.versions = Some(versions);
+            let admission = static_worker(&config);
+            let hint = admission.buffer_hint();
+            let budget = config.max_buffer_bytes;
+            let mut tcp = admission
+                .acquire("192.0.2.1:1".parse().unwrap(), &config)
+                .unwrap();
+            assert_eq!(hint.free_bytes(), budget);
+            assert!(tcp.retain(286));
+            assert!(tcp.retain(40));
+            assert_eq!(hint.free_bytes(), budget - 40);
+            if config.supports("v1") {
+                // Selecting H1 permits reuse of up to 512 already charged bytes.
+                tcp.selected_http1(&config);
+                assert!(tcp.retain(286));
+                assert!(tcp.retain(40));
+                assert_eq!(hint.free_bytes(), budget - 286);
+                assert!(tcp.retain(1152));
+                assert!(tcp.retain(40));
+                assert_eq!(hint.free_bytes(), budget - 40);
+            }
+        }
+    }
+
+    #[test]
     fn static_credit_is_optional_and_http1_only() {
         for version in ["v1", "v2", "v3"] {
             let mut config = static_config();
@@ -580,6 +757,14 @@ mod layout_tests {
                 .unwrap_err()
                 .contains("memory.region_bytes")
         );
+        c.versions = Some(vec!["v1".into(), "v2".into(), "v3".into()]);
+        for limit in [16, 1024] {
+            c.max_concurrent_streams = limit;
+            c.max_connections = 8192 - limit as usize;
+            assert_eq!(region(&c, budget).unwrap(), layout);
+            c.max_connections += 1;
+            assert!(region(&c, budget).is_err());
+        }
         assert_eq!(capacity(usize::MAX), 131072);
     }
 }
@@ -615,7 +800,7 @@ mod tests {
     fn workers_with_config(
         config: HttpConfig,
     ) -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
-        let slots = config.max_connections + if config.version == "v2" { 2 } else { 0 };
+        let slots = config.max_connections + stream_reserve(&config);
         let mut spec = region(&config, slots * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(
@@ -783,6 +968,208 @@ mod tests {
             .acquire("192.0.2.2:1".parse().unwrap(), &config)
             .unwrap();
         assert_eq!(other.buffer_limit(), budget - 40);
+    }
+
+    #[test]
+    fn advisory_reads_and_refunds_do_not_spin_behind_a_busy_owner() {
+        let (memory, config, first, second) = workers("v1");
+        let mut a = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let b = first
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(a.retain(800));
+        let probes = || first.usage.lock().unwrap().probes;
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        let before = probes();
+        assert_eq!(a.buffer_limit(), config.max_buffer_bytes);
+        assert!(a.retain(400));
+        drop(b);
+        assert_eq!(probes() - before, 3);
+        assert_eq!(first.usage.lock().unwrap().retry_left, RETRY_BUDGET);
+        drop(guard);
+        assert_eq!(second.buffer_hint().free_bytes(), 224);
+        first.flush(Arc::default()).unwrap();
+        assert_eq!(second.buffer_hint().free_bytes(), 624);
+        assert!(
+            second
+                .acquire("192.0.2.2:1".parse().unwrap(), &config)
+                .is_some()
+        );
+    }
+
+    #[cfg(any(windows, target_pointer_width = "64"))]
+    #[test]
+    fn http2_reuses_prepaid_bytes_until_zero_growth_or_pressure() {
+        let budget = 128 * 1024;
+        let (_memory, config, first, second) = workers_with_limits("v2", budget, 4);
+        let tcp = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        let open = || {
+            tcp.try_for_stream(StreamAdmission::Http2 { can_defer: true })
+                .ok()
+                .flatten()
+                .unwrap()
+        };
+        let mut stream = open();
+        let probes = || first.usage.lock().unwrap().probes;
+        let before = probes();
+        for bytes in [394, 2, 511] {
+            assert!(stream.retain(bytes));
+            assert_eq!(other.buffer_limit(), budget - 512);
+        }
+        assert_eq!(probes(), before);
+        assert!(stream.retain(0));
+        assert_eq!(other.buffer_limit(), budget);
+        assert!(stream.retain(32));
+        assert_eq!(other.buffer_limit(), budget - 32);
+        drop(stream);
+        let mut stream = open();
+        assert!(stream.retain(513));
+        assert!(stream.retain(32));
+        assert_eq!(other.buffer_limit(), budget - 32);
+        drop(stream);
+        let mut stream = open();
+        assert!(other.retain(budget - 512));
+        assert!(stream.retain(42));
+        assert_eq!(other.buffer_limit(), budget - 42);
+        assert!(other.retain(budget - 42));
+        assert!(!stream.retain(43));
+    }
+
+    #[test]
+    fn http2_stream_debits_the_first_small_head_with_the_slot_when_possible() {
+        let budget = 128 * 1024;
+        let (memory, config, first, second) = workers_with_limits("v2", budget, 4);
+        let tcp = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut stream = tcp
+            .try_for_stream(StreamAdmission::Http2 { can_defer: true })
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(other.buffer_limit(), budget - 512);
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(stream.retain(394));
+        assert!(!stream.retain(395));
+        drop(stream);
+        drop(guard);
+        first.flush(Arc::default()).unwrap();
+        assert!(other.retain(budget - 394));
+        let mut stream = tcp
+            .try_for_stream(StreamAdmission::Http2 { can_defer: true })
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(other.buffer_limit(), budget);
+        assert!(stream.retain(394));
+        assert!(!stream.retain(395));
+    }
+
+    #[test]
+    fn quic_transport_reuses_only_paid_credit_and_honors_pending_refunds() {
+        use aeg_maia::net::quic::Budget;
+        let budget = 128 * 1024;
+        let (memory, config, first, second) = workers_with_limits("v3", budget, 4);
+        let mut quic = first
+            .acquire_quic("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(Budget::retain(&mut quic, 8192));
+        assert_eq!(other.buffer_limit(), budget - 12288);
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        for bytes in [8191, 8193, 4096, 12288] {
+            assert!(Budget::retain(&mut quic, bytes));
+        }
+        assert_eq!(first.usage.lock().unwrap().retry_left, RETRY_BUDGET);
+        assert!(!Budget::retain(&mut quic, 12289));
+        // A queued shrink immediately revokes local credit, even before
+        // the other worker can spend the refund.
+        assert!(Budget::retain(&mut quic, 4095));
+        assert!(!Budget::retain(&mut quic, 8192));
+        assert!(Budget::retain(&mut quic, 8191));
+        drop(guard);
+        assert_eq!(other.buffer_limit(), budget - 12288);
+        first.flush(Arc::default()).unwrap();
+        assert_eq!(other.buffer_limit(), budget - 8191);
+        assert!(Budget::retain(&mut quic, 8192));
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(Budget::retain(&mut quic, 0));
+        assert!(!Budget::retain(&mut quic, 1));
+        drop(guard);
+        first.flush(Arc::default()).unwrap();
+        assert!(other.retain(budget));
+        assert!(!Budget::retain(&mut quic, 1));
+    }
+
+    #[test]
+    fn quic_transport_leaves_room_for_the_stream_when_lending_rx() {
+        use aeg_maia::net::quic::Budget;
+        let budget = 128 * 1024;
+        for reserve_first in [false, true] {
+            let (_memory, config, first, second) = workers_with_limits("v3", budget, 4);
+            let mut quic = first
+                .acquire_quic("192.0.2.1:1".parse().unwrap(), &config)
+                .unwrap();
+            let mut other = second
+                .acquire("192.0.2.2:1".parse().unwrap(), &config)
+                .unwrap();
+            let mut stream = quic.for_stream().unwrap();
+            if reserve_first {
+                assert!(Budget::retain(&mut quic, 8192));
+                assert_eq!(stream.buffer_limit(), budget - 12288);
+            }
+            assert!(other.retain(budget - 12288));
+            if !reserve_first {
+                assert!(Budget::retain(&mut quic, 8192));
+                assert_eq!(stream.buffer_limit(), 4096);
+            }
+            // Flows::tick lends the current stream's receive capacity
+            // to the application before polling it.
+            assert!(Budget::retain(&mut quic, 7680));
+            assert_eq!(stream.buffer_limit(), 4608);
+            assert!(stream.retain(4608));
+            assert!(!stream.retain(4609));
+        }
+    }
+
+    #[test]
+    fn quic_transport_extra_credit_is_optional_and_visible_across_generations() {
+        use aeg_maia::net::quic::Budget;
+        let budget = 128 * 1024;
+        let (_memory, config, first, second) = workers_with_limits("v3", budget, 4);
+        let mut quic = first
+            .acquire_quic("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        let mut other = second
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(other.retain(budget - 10239));
+        assert!(Budget::retain(&mut quic, 8192));
+        assert_eq!(other.buffer_limit(), budget - 8192);
+        assert!(first.flush(Arc::default()).unwrap().is_none());
+        assert!(other.retain(budget - 8192));
+        assert!(!Budget::retain(&mut quic, 8193));
+        let counts = first.flush(Arc::default()).unwrap().unwrap();
+        assert_eq!((counts.busy, counts.buffer), (0, 1));
+        assert!(other.retain(0));
+        assert!(Budget::retain(&mut quic, 8193));
+        second.usage.lock().unwrap().budget = 10240;
+        assert_eq!(other.buffer_limit(), 0);
+        assert!(!other.retain(1));
+        drop(quic);
+        assert!(other.retain(10240));
     }
 
     #[test]

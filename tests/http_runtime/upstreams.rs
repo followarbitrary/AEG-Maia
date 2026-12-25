@@ -70,6 +70,123 @@ proxy_backends = [
 }
 
 #[test]
+fn mixed_sites_isolate_same_named_upstreams_and_inherit_the_global_group() {
+    let [one, two, shared] = std::array::from_fn(|_| Origin::new("127.0.0.1"));
+    let mut runtime = Runtime::start_configured("site-upstreams", "root", &["*"], |text| {
+        let mut config = text.replace("version = \"v1\"", "versions = ['v1', 'v2']");
+        config.push_str(&format!(
+            r#"
+[modules.http.upstreams.backend]
+max_in_flight = 1
+backends = [{{ address = "{}" }}]
+[[modules.http.sites]]
+server_names = ["shared.test"]
+[[modules.http.sites.routes]]
+proxy_upstream = "backend"
+"#,
+            shared.authority
+        ));
+        for (host, origin) in [("one.test", &one), ("two.test", &two)] {
+            config.push_str(&format!(
+                r#"
+[[modules.http.sites]]
+server_names = ["{host}"]
+[modules.http.sites.upstreams.backend]
+max_in_flight = 1
+backends = [{{ address = "{}" }}]
+[[modules.http.sites.routes]]
+proxy_upstream = "backend"
+"#,
+                origin.authority
+            ));
+        }
+        config
+    });
+    // Hold all three exchanges open on one connection. A shared limit or a
+    // reused group handler would prevent one of the origins seeing its GET.
+    let mut h2 = runtime.connect_h2();
+    let pending = [
+        (1, "one.test", one),
+        (3, "two.test", two),
+        (5, "shared.test", shared),
+    ]
+    .map(|(id, host, origin)| {
+        h2.request(id, "GET", host, "/");
+        let (peer, _) = upstream_request(&origin.listener, "GET /");
+        (id, peer)
+    });
+    for (id, mut peer) in pending {
+        peer.send(&format!("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{id}"));
+        assert_eq!(h2.body(id), id.to_string().as_bytes());
+    }
+    drop(h2);
+    runtime.stop();
+}
+
+#[test]
+fn same_origin_sockets_stay_with_the_site_or_explicit_global_group() {
+    let origin = Origin::new("127.0.0.1");
+    let mut runtime = Runtime::start_configured("site-pool", "root", &["*"], |text| {
+        let mut config = text.replace("version = \"v1\"", "versions = ['v1', 'v2']");
+        config.push_str(&format!(
+            r#"
+[modules.http.upstreams.common]
+backends = [{{address = "{0}"}}]
+"#,
+            origin.authority
+        ));
+        for name in ["one", "two"] {
+            config.push_str(&format!(
+                r#"
+[[modules.http.sites]]
+server_names = ["{name}.test", "alias.{name}.test"]
+[modules.http.sites.upstreams.local]
+backends = [{{address = "{addr}"}}]
+[[modules.http.sites.routes]]
+path = "/named"
+proxy_upstream = "local"
+[[modules.http.sites.routes]]
+path = "/direct"
+proxy_pass = "{addr}"
+[[modules.http.sites.routes]]
+path = "/shared"
+proxy_upstream = "common"
+"#,
+                addr = origin.authority
+            ));
+        }
+        config
+    });
+
+    // All three scopes target the same IP, port and Host. Only aliases of
+    // the same site or references to the same global group can reuse a socket.
+    let mut peers = [None, None, None];
+    for (host, path, scope) in [
+        ("one.test", "/named", 0),
+        ("two.test", "/direct", 1),
+        ("one.test", "/shared", 2),
+        ("alias.one.test", "/direct", 0),
+        ("two.test", "/named", 1),
+        ("two.test", "/shared", 2),
+    ] {
+        let mut c = runtime.connect();
+        c.send(&format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        ));
+        let peer = peers[scope].get_or_insert_with(|| accept_upstream(&origin.listener));
+        read_upstream_request(peer, &format!("GET {path}"), &origin.authority);
+        peer.send(&format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{scope}"
+        ));
+        let response = c.response(false);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, scope.to_string().as_bytes());
+    }
+    origin.assert_no_connection();
+    runtime.stop();
+}
+
+#[test]
 fn reverse_proxy_smooth_weighted_round_robin_selects_before_pool_checkout() {
     let origins = [Origin::new("127.0.0.1"), Origin::new("localhost")];
     let mut runtime = balanced("GET", &origins[0].authority, &origins[1].authority, "");

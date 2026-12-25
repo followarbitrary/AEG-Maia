@@ -583,7 +583,12 @@ impl Stream {
                     self.head_bytes = http.head_bytes();
                     self.context = Some(http);
                     checked.map_err(Error::Http)?;
-                    self.charge().map_err(Error::Http)?;
+                    // A synchronous reply to HEADERS with FIN drops the head
+                    // in this poll. Pending phases and exchanges charge before
+                    // parking. Open uploads and CONNECT need the credit now.
+                    if !at_end || websocket {
+                        self.charge().map_err(Error::Http)?;
+                    }
                     if websocket {
                         return self.start_connect(rx, ctx);
                     }

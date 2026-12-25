@@ -18,7 +18,8 @@ pub mod process;
 pub mod timer;
 pub mod variables;
 
-use config::Config;
+use config::{Config, ConfigSource};
+use ipc::{ControlMessage, InitFrame, Packet, WorkerIdentity};
 use module::Registry;
 use std::path::Path;
 
@@ -33,11 +34,52 @@ pub fn check_with_variables(
     path: impl AsRef<Path>,
     registry: &Registry,
 ) -> Result<(Config, variables::Registry), String> {
-    let config = Config::load(path)?;
+    check_with_sources(path.as_ref(), registry).map(|(config, variables, _)| (config, variables))
+}
+
+fn check_with_sources(
+    path: &Path,
+    registry: &Registry,
+) -> Result<(Config, variables::Registry, Vec<ConfigSource>), String> {
+    // Resolve the entry directory once per load. A release symlink may be
+    // switched between loads. Do not follow the final filename here: includes
+    // stay relative to its entry directory even if the file is a symlink.
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let directory = parent
+        .canonicalize()
+        .map_err(|error| format!("read configuration {}: {error}", path.display()))?;
+    let entry = path
+        .file_name()
+        .ok_or_else(|| format!("invalid configuration path {}", path.display()))?;
+    let (mut config, source) = Config::load_with_source(&directory.join(entry))?;
+    let mut sources = vec![source];
+    for module in registry.modules() {
+        if let Some(value) = config.modules.get_mut(module.name()) {
+            let inputs = module
+                .expand_config(value, &directory)
+                .map_err(|error| format!("module {:?}: {error}", module.name()))?;
+            sources.extend(inputs);
+        }
+    }
+    // Check the complete Init frame, including expanded module values, before
+    // check, startup or reload can accept a snapshot that workers cannot read.
+    ControlMessage::Init(InitFrame {
+        config: Box::new(config.clone()),
+        worker: WorkerIdentity {
+            slot: usize::MAX,
+            generation: u64::MAX,
+            incarnation: u64::MAX,
+        },
+    })
+    .encode()
+    .map_err(|e| format!("configuration snapshot: {e}"))?;
     let variables = registry.validate_with_variables(&config)?;
     #[cfg(any(target_os = "linux", windows))]
     shared_layout(&config, registry)?;
-    Ok((config, variables))
+    Ok((config, variables, sources))
 }
 
 /// Preflight and allocation must use exactly the same native layout and limit.

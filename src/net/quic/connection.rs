@@ -202,6 +202,11 @@ impl<A: Application> Connection<A> {
     }
 
     fn check_budget(&mut self) {
+        // A failed poll may have lent a stream's buffers to the application.
+        // Don't compact partial accounting or mask the original close code.
+        if self.closing.is_some() || self.gone {
+            return;
+        }
         let bytes = self.handshake.buffered_bytes()
             + self.spaces.iter().map(Space::buffered).sum::<usize>();
         if !self.flows.retain(&mut self.lease, bytes) {
@@ -379,7 +384,7 @@ impl<A: Application> Connection<A> {
 
     pub fn drain(&mut self, now: Instant, config: &Config) {
         if self.handshake.info.is_none() {
-            self.closing = Some(Close::Application(A::NO_ERROR));
+            self.closing.get_or_insert(Close::Application(A::NO_ERROR));
         } else {
             self.worker_draining = true;
             self.flows.shutdown();

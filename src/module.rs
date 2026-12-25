@@ -111,6 +111,19 @@ pub struct WorkerContext {
 pub trait Module: Send + Sync {
     fn name(&self) -> &str;
 
+    /// Expand module-specific file references into the master configuration
+    /// before validation. Called once per file load (including reload), never
+    /// on a worker snapshot. Use [ConfigSource::open](crate::config::ConfigSource::open)
+    /// and return all input identities for PID and log conflict checks.
+    /// Retain no live resources.
+    fn expand_config(
+        &self,
+        _config: &mut toml::Value,
+        _directory: &std::path::Path,
+    ) -> Result<Vec<crate::config::ConfigSource>, String> {
+        Ok(Vec::new())
+    }
+
     /// Called during configuration validation. Do not start threads or acquire resources.
     fn validate(&self, _config: Option<&toml::Value>) -> Result<(), String> {
         Ok(())

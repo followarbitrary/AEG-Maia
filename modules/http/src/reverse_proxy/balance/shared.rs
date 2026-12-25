@@ -29,9 +29,13 @@ pub(in crate::reverse_proxy) fn named(name: &str, group: &crate::UpstreamConfig)
     key(format!("upstream {name:?} {group:?}"))
 }
 
-pub(in crate::reverse_proxy) fn inline(route: &crate::RouteConfig) -> Key {
+pub(in crate::reverse_proxy) fn inline(
+    route: &crate::RouteConfig,
+    site: Option<&crate::SiteConfig>,
+) -> Key {
     key(format!(
-        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        site.and_then(crate::SiteConfig::upstream_identity),
         route.match_type,
         route.method,
         route.path,
@@ -51,18 +55,21 @@ fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, usize> {
         return groups;
     }
     let mut used = BTreeSet::new();
-    for route in &config.routes {
+    for route in config.all_routes() {
         if let Some(name) = &route.proxy_upstream {
-            if used.insert(name) {
-                let group = &config.upstreams[name];
-                if group.backends.len() > 1 || group.health.is_some() {
-                    groups.insert(named(name, group), group.backends.len());
-                }
+            let crate::config::ResolvedUpstream {
+                key: name, group, ..
+            } = config
+                .resolve_upstream(config.site_for_route(route), name)
+                .expect("validated upstream");
+            if (group.backends.len() > 1 || group.health.is_some()) && !used.contains(&name) {
+                groups.insert(named(&name, group), group.backends.len());
+                used.insert(name);
             }
         } else {
             let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
             if nodes > 1 || route.proxy_health.is_some() {
-                groups.insert(inline(route), nodes);
+                groups.insert(inline(route, config.site_for_route(route)), nodes);
             }
         }
     }
@@ -373,6 +380,70 @@ mod tests {
     }
 
     #[test]
+    fn site_identity_separates_shared_named_and_inline_groups_across_reordering() {
+        let site = r#"
+            [[sites]]
+            server_names = ["first.test"]
+            [sites.upstreams.api]
+            backends = [{address="localhost:8001"}, {address="localhost:8002"}]
+            [[sites.routes]]
+            proxy_upstream = "api"
+            [[sites.routes]]
+            path = "/inline"
+            proxy_pass = "localhost:8001"
+            proxy_health = { path = "/health" }
+        "#;
+        let text = format!(
+            "listen = ['127.0.0.1:8080']\n{site}{}",
+            site.replace("first", "second")
+        );
+        let mut config = HttpConfig::parse(Some(&text.parse().unwrap())).unwrap();
+        let groups = requested(&config);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups.values().sum::<usize>(), 6);
+        config.sites.reverse();
+        assert_eq!(requested(&config), groups);
+    }
+
+    #[test]
+    fn equivalent_primary_site_names_reuse_both_upstream_keys_on_reload() {
+        let value = toml::from_str(
+            r#"
+            listen = ["127.0.0.1:8080"]
+            [[sites]]
+            server_names = ["api.test"]
+            [sites.upstreams.api]
+            backends = [{address="localhost:8001"}, {address="localhost:8002"}]
+            [[sites.routes]]
+            proxy_upstream = "api"
+            [[sites.routes]]
+            path = "/inline"
+            proxy_pass = "localhost:8001"
+            proxy_health = {path = "/health"}
+            "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&value)).unwrap();
+        let mut groups = |name: &str| {
+            config.sites[0].server_names[0] = name.to_owned();
+            config.validate().unwrap();
+            let keys = requested(&config);
+            assert_eq!(keys.len(), 2);
+            keys
+        };
+        for (name, equivalent) in [
+            ("api.test", "API.test."),
+            ("api.test:443", "API.test.:0443"),
+            ("[::1]:80", "[0:0::1]:080"),
+        ] {
+            assert_eq!(groups(name), groups(equivalent), "{name}");
+        }
+        assert_ne!(groups("api.test"), groups("api.test:443"));
+        assert_ne!(groups("[::1]:80"), groups("[::1:80]"));
+        assert_ne!(groups("*"), groups("api.test"));
+    }
+
+    #[test]
     fn pool_layout_is_fixed_and_only_referenced_managed_groups_need_blocks() {
         let value = toml::from_str(
             r#"
@@ -406,8 +477,8 @@ mod tests {
         let groups = requested(&config);
         assert_eq!(groups.len(), 3);
         assert_eq!(groups[&named("api", &config.upstreams["api"])], 2);
-        assert_eq!(groups[&inline(&config.routes[3])], 1);
-        assert_eq!(groups[&inline(&config.routes[4])], 2);
+        assert_eq!(groups[&inline(&config.routes[3], None)], 1);
+        assert_eq!(groups[&inline(&config.routes[4], None)], 2);
         // Three groups, five nodes and two workers.
         let bytes = BLOCK * 10;
         let plan = regions(&config, bytes, 2).unwrap();
@@ -480,7 +551,7 @@ mod tests {
         )
         .unwrap();
         let proxy =
-            crate::ReverseProxyHandler::from_named("api", &config.upstreams["api"]).unwrap();
+            crate::ReverseProxyHandler::from_named("api", &config.upstreams["api"], None).unwrap();
         proxy.group.bind(&worker, &proxy.region.unwrap()).unwrap();
         proxy.group
     }

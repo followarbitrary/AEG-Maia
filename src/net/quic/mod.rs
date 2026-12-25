@@ -536,6 +536,12 @@ impl<A: Application> Server<A> {
         }
     }
 
+    /// Live connections on this worker, including pending handshakes.
+    /// Multiplexed streams do not consume additional connection slots.
+    pub fn connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
     pub fn is_drained(&self) -> bool {
         self.connections.is_empty()
             && !self.sockets.iter().any(|socket| {

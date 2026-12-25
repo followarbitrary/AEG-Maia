@@ -16,7 +16,8 @@ use crate::scheduler::{TickResult, rate_deadline};
 use crate::types::AccessFields;
 use crate::{AccessLog, ExchangeContext, Handler, HttpConfig};
 use aeg_maia::net::{Connection as Socket, TlsHandshakeInfo};
-use session::Session;
+pub(crate) use frame::PREFACE;
+use session::{FrameStatus, Session};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::task::Waker;
@@ -97,9 +98,9 @@ impl Input {
         self.storage.capacity()
     }
 
-    fn trim_excess(&mut self) {
+    fn trim_excess(&mut self, minimum: usize) {
         self.compact();
-        self.storage.truncate(self.end.max(CHUNK));
+        self.storage.truncate(self.end.max(minimum));
         self.storage.shrink_to_fit();
     }
 
@@ -135,12 +136,20 @@ impl Input {
         let stop = self.storage.len().min(self.end + limit);
         let n = socket.read(&mut self.storage[self.end..stop])?;
         self.end += n;
+        // A mixed listener hands over an exact-sized prefetch, sometimes
+        // just the preface. Grow on the first full read so a batch of small
+        // frames does not require a syscall per frame. Idle peers stay small.
+        if n != 0 && self.end < CHUNK && self.end == self.storage.len() {
+            self.storage.reserve_exact(CHUNK - self.end);
+            self.storage.resize(CHUNK, 0);
+        }
         Ok(n)
     }
 }
 
 struct Transport {
     input: Input,
+    prefetched: usize,
     preface: bool,
     eof: bool,
     reading: Option<Instant>,
@@ -171,6 +180,16 @@ impl Connection {
             started: false,
             close_notify: false,
         }
+    }
+
+    pub(crate) fn negotiated(mut self, initial: crate::negotiation::Initial) -> Self {
+        self.waker = initial.waker;
+        self.tls = initial.tls;
+        self.io.reading = initial.started;
+        self.io.prefetched = initial.read_this_turn;
+        self.io.input.end = initial.input.len();
+        self.io.input.storage = initial.input;
+        self
     }
 
     pub(crate) fn watch_io(&mut self, waker: Waker) {
@@ -214,7 +233,9 @@ impl Connection {
                     logs,
                 };
             }
-            self.tls = self.socket.tls_info().map(Arc::new);
+            if self.tls.is_none() {
+                self.tls = self.socket.tls_info().map(Arc::new);
+            }
             if config.tls.is_some()
                 && self
                     .tls
@@ -289,6 +310,7 @@ impl Transport {
     fn new(now: Instant) -> Self {
         Self {
             input: Input::default(),
+            prefetched: 0,
             preface: true,
             eof: false,
             reading: None,
@@ -388,8 +410,9 @@ impl Transport {
         } else {
             STREAM_BUDGET / 2
         };
-        let mut reads = IO_BUDGET;
-        let mut calls = FRAME_BUDGET;
+        let prefetched = std::mem::take(&mut self.prefetched);
+        let mut reads = IO_BUDGET - prefetched;
+        let mut calls = FRAME_BUDGET - usize::from(prefetched != 0);
         let mut resume_read = false;
         while !session.closing && !self.eof && session.output.len() < IO_BUDGET {
             let mut offset = 0;
@@ -430,13 +453,28 @@ impl Transport {
                     }
                 };
                 let len = 9 + frame.payload.len();
-                offset += len;
                 frames += 1;
                 accepted += usize::from(frame.kind == frame::HEADERS);
-                if let Err(code) = session.frame(frame, started, turn) {
-                    session.error(code);
-                    break;
+                match session.frame(frame, started, bytes.len(), turn) {
+                    Ok(FrameStatus::Consumed) => {}
+                    Ok(FrameStatus::Deferred) => {
+                        // Earlier CONTINUATION fragments can now occupy
+                        // part of the lease previously held by this input.
+                        if !session.input_fits(self.input.capacity()) {
+                            self.input.consume(offset);
+                            offset = 0;
+                            self.input.trim_excess(0);
+                        }
+                        resume_read = true;
+                        break;
+                    }
+                    Err(code) => {
+                        offset += len;
+                        session.error(code);
+                        break;
+                    }
                 }
+                offset += len;
                 if session.in_headers() {
                     self.read_size += len as u64;
                 } else {
@@ -515,6 +553,18 @@ impl Transport {
         {
             return true;
         }
+        // A fully consumed prefetch is optional when the connection is
+        // idle. Never trade the receive buffer for queued output or HPACK
+        // growth. Those must fit under the ordinary limits below.
+        if !pending
+            && session.streams.is_empty()
+            && table_extra == 0
+            && self.input.is_empty()
+            && self.input.capacity() != 0
+        {
+            self.input = Input::default();
+            return session.lease.retain(base + output_extra);
+        }
         // Geometric growth can leave substantial slack even in a pending
         // batch. Compact only under pressure and charge the actual capacity.
         let compact_output = output_extra != 0 && session.output.len() < session.output.capacity();
@@ -523,7 +573,7 @@ impl Transport {
             return false;
         }
         if compact_input {
-            self.input.trim_excess();
+            self.input.trim_excess(CHUNK);
         }
         if table_extra != 0 {
             session.hpack.compact();

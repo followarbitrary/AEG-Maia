@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 mod h2_client;
 #[path = "https_runtime/performance.rs"]
 mod performance;
+#[path = "https_runtime/sites.rs"]
+mod sites;
 #[path = "https_runtime/upstream_tls.rs"]
 mod upstream_tls;
 #[path = "common/websocket.rs"]
@@ -278,6 +280,10 @@ impl Runtime {
         )
         .unwrap();
         drop(reservation);
+        Self::launch(directory, address, env)
+    }
+
+    fn launch(directory: TempDirectory, address: SocketAddr, env: &[(&str, &str)]) -> Self {
         let master = ManagedChild::spawn_with_env(
             &directory.0,
             "master",
@@ -314,9 +320,9 @@ impl Runtime {
     }
     fn health(&mut self, expected: &str) {
         self.master.assert_running();
-        // Count only successful health records, not malformed-request access logs
-        // or a previous curl's record. Every invocation starts a fresh TLS client.
-        const ACCESS: &str = "|uri=/health|status=200|TLS|";
+        // One fresh curl connection. Exclude concurrent probes of other sites
+        // and protocols as well as records from earlier requests.
+        const ACCESS: &str = "|uri=/health|status=200|TLS|sni=localhost|alpn=http/1.1|";
         let previous = self
             .events()
             .lines()
@@ -383,10 +389,6 @@ impl Runtime {
                 .filter(|line| line.contains(ACCESS))
                 .nth(previous)
             {
-                assert!(
-                    access.contains("|TLS|sni=localhost|alpn=http/1.1|"),
-                    "missing negotiated SNI/ALPN: {access}"
-                );
                 assert!(
                     access.contains("|version=TLSv1.2|") || access.contains("|version=TLSv1.3|"),
                     "missing negotiated TLS version: {access}"
@@ -460,7 +462,11 @@ fn tls_client(runtime: &Runtime) -> TlsClient {
 }
 
 fn tls_client_with_alpn(runtime: &Runtime, alpn: &[&[u8]]) -> TlsClient {
-    let certs = fs::read(runtime.directory.0.join("cert.pem")).unwrap();
+    tls_client_for(runtime, "localhost", "cert.pem", alpn)
+}
+
+fn tls_client_for(runtime: &Runtime, host: &'static str, ca: &str, alpn: &[&[u8]]) -> TlsClient {
+    let certs = fs::read(runtime.directory.0.join(ca)).unwrap();
     let mut roots = rustls::RootCertStore::empty();
     for cert in aeg_maia::net::tls::parse_certificates(&certs).unwrap() {
         roots.add(cert).unwrap();
@@ -473,8 +479,7 @@ fn tls_client_with_alpn(runtime: &Runtime, alpn: &[&[u8]]) -> TlsClient {
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
-    let client =
-        rustls::ClientConnection::new(config.into(), "localhost".try_into().unwrap()).unwrap();
+    let client = rustls::ClientConnection::new(config.into(), host.try_into().unwrap()).unwrap();
     rustls::StreamOwned::new(client, runtime.connect())
 }
 
@@ -844,9 +849,19 @@ fn verified_https_close_handshake_timeout_reload_and_graceful_quit() {
 }
 
 fn http3_client(runtime: &Runtime, path: &str, options: &[&str]) -> ManagedChild {
+    http3_client_for(runtime, "localhost", "cert.pem", path, options)
+}
+
+fn http3_client_for(
+    runtime: &Runtime,
+    host: &str,
+    ca: &str,
+    path: &str,
+    options: &[&str],
+) -> ManagedChild {
     let port = runtime.address.port();
-    let resolve = format!("localhost:{port}:127.0.0.1");
-    let url = format!("https://localhost:{port}{path}");
+    let resolve = format!("{host}:{port}:127.0.0.1");
+    let url = format!("https://{host}:{port}{path}");
     let mut args = vec![
         "--disable",
         "--silent",
@@ -857,7 +872,7 @@ fn http3_client(runtime: &Runtime, path: &str, options: &[&str]) -> ManagedChild
         "--max-time",
         "6",
         "--cacert",
-        "cert.pem",
+        ca,
         "--resolve",
         &resolve,
         "--write-out",
@@ -868,6 +883,17 @@ fn http3_client(runtime: &Runtime, path: &str, options: &[&str]) -> ManagedChild
     ManagedChild::spawn(&runtime.directory.0, "http3", "curl", &args)
 }
 
+fn reserve_tcp_udp() -> (TcpListener, std::net::UdpSocket) {
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
+            Ok(udp) => break (tcp, udp),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("{error}"),
+        }
+    }
+}
+
 // The normal HTTPS suite also runs on systems whose curl only supports TCP.
 // Exercise a separate client implementation with no HTTP/1 fallback.
 #[test]
@@ -875,14 +901,7 @@ fn http3_client(runtime: &Runtime, path: &str, options: &[&str]) -> ManagedChild
 fn http3_verified_reload_and_udp_only_listener() {
     let directory = TempDirectory::new();
     certificates(&directory.0);
-    let (tcp, reservation) = loop {
-        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
-        match std::net::UdpSocket::bind(tcp.local_addr().unwrap()) {
-            Ok(udp) => break (tcp, udp),
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
-            Err(error) => panic!("{error}"),
-        }
-    };
+    let (tcp, reservation) = reserve_tcp_udp();
     // Retain the TCP listener on the same address throughout both generations.
     let address = tcp.local_addr().unwrap();
     // Cross several congestion and stream windows, including a short last batch.
@@ -909,17 +928,7 @@ fn http3_verified_reload_and_udp_only_listener() {
     )
     .unwrap();
     drop(reservation);
-    let master = ManagedChild::spawn(
-        &directory.0,
-        "master",
-        binary(),
-        &["run", "-c", "https.toml"],
-    );
-    let mut runtime = Runtime {
-        master,
-        directory,
-        address,
-    };
+    let mut runtime = Runtime::launch(directory, address, &[]);
     for (generation, expected) in [(1, "initial"), (2, "reloaded")] {
         if generation == 2 {
             runtime.reload(&config(&runtime.directory.0, "reloaded\n"));
@@ -988,6 +997,29 @@ fn http3_verified_reload_and_udp_only_listener() {
     assert!(curl.wait().success(), "{}", curl.logs());
     assert_eq!(curl.stdout(), "back-to-udp\n3 200");
 
+    // Keep UDP live while enabling both TCP protocols on the same port.
+    runtime.reload(&sites::mixed_config(&runtime.directory.0, address));
+    runtime.wait_log("|master: active generation=5|");
+    runtime.health("main");
+    sites::check_http2(&mut runtime, "api");
+    let mut curl = http3_client_for(&runtime, "api.test", "api.pem", "/health", &["--fail"]);
+    assert!(curl.wait().success(), "{}", curl.logs());
+    assert_eq!(curl.stdout(), "api3 200");
+    runtime.wait_log("|status=200|TLS|sni=api.test|alpn=h3|version=TLSv1.3|");
+
+    // curl sends the URL's SNI with the overridden HTTP/3 :authority.
+    // This stream cannot switch from the API certificate to the main site.
+    let mut cross_site = http3_client_for(
+        &runtime,
+        "api.test",
+        "api.pem",
+        "/health",
+        &["--header", "Host: localhost"],
+    );
+    assert!(cross_site.wait().success(), "{}", cross_site.logs());
+    assert_eq!(cross_site.stdout(), "3 421");
+    runtime.wait_log("|status=421|TLS|sni=api.test|alpn=h3|");
+
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());
     let events = runtime.events();
@@ -995,10 +1027,15 @@ fn http3_verified_reload_and_udp_only_listener() {
         .lines()
         .filter(|line| line.contains("|uri=/health|status=200|") && line.contains("|alpn=h3|"))
         .collect();
-    assert_eq!(records.len(), 3, "{events}");
+    assert_eq!(records.len(), 4, "{events}");
     for record in records {
+        let host = if record.contains("LOG|5|") {
+            "api.test"
+        } else {
+            "localhost"
+        };
         assert!(
-            record.contains("|sni=localhost|alpn=h3|version=TLSv1.3|"),
+            record.contains(&format!("|sni={host}|alpn=h3|version=TLSv1.3|")),
             "{record}"
         );
         assert!(!record.contains("private"));

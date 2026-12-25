@@ -391,3 +391,70 @@ fn sessions_resume_only_for_same_sni_and_same_worker_configuration() {
         assert_eq!(disabled.handshake_kind(), Some(rustls::HandshakeKind::Full));
     }
 }
+
+#[test]
+fn mixed_protocols_keep_alpn_and_sessions_separate_and_share_the_sni_resolver() {
+    let default = Fixture::new();
+    let other = Fixture::new();
+    let mut config = default.config();
+    let table = config
+        .modules
+        .get_mut("http")
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    table.insert(
+        "sites".into(),
+        toml::Value::Array(vec![toml::Value::Table(toml::toml! {
+            server_names = ["other.example"]
+            [tls]
+            certificate = (other.tls.certificate.clone())
+            private_key = (other.tls.private_key.clone())
+        })]),
+    );
+    let registry = http_registry();
+    for versions in [
+        vec!["v1", "v3"],
+        vec!["v2", "v3"],
+        vec!["v1", "v2", "v3"],
+        vec!["v2", "v1"],
+    ] {
+        config
+            .modules
+            .get_mut("http")
+            .unwrap()
+            .as_table_mut()
+            .unwrap()
+            .insert("versions".into(), toml::Value::try_from(&versions).unwrap());
+        let tcp = registry.listener_plan(&config).unwrap();
+        let udp = registry.udp_listener_plan(&config).unwrap();
+        assert_eq!(tcp.len(), 1);
+        assert_eq!(udp.len(), usize::from(versions.contains(&"v3")));
+        let servers = HttpConfig::parse(config.modules.get("http"))
+            .unwrap()
+            .load_tls()
+            .unwrap();
+        let (server, _) = servers.tcp.unwrap();
+        assert_eq!(servers.quic.is_some(), !udp.is_empty());
+        if let Some(quic) = servers.quic {
+            assert_eq!(udp[0].address, tcp[0].address);
+            assert_eq!(quic.alpn_protocols, [b"h3".to_vec()]);
+            assert!(Arc::ptr_eq(&quic.cert_resolver, &server.cert_resolver));
+            assert!(!Arc::ptr_eq(&quic.session_storage, &server.session_storage));
+        }
+        let mut client = client_config(&[&other], true);
+        Arc::make_mut(&mut client)
+            .alpn_protocols
+            .push(b"h2".to_vec());
+        let (tls, _) = handshake(server.clone(), client, "other.example").unwrap();
+        let expected: &[u8] = if versions.contains(&"v2") {
+            b"h2"
+        } else {
+            b"http/1.1"
+        };
+        assert_eq!(tls.alpn_protocol(), Some(expected));
+        let mut unsupported = client_config(&[&other], true);
+        Arc::make_mut(&mut unsupported).alpn_protocols = vec![b"h3".to_vec()];
+        assert!(handshake(server, unsupported, "other.example").is_err());
+    }
+}

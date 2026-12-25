@@ -53,6 +53,9 @@ enum Target {
 // to match, even when two routes resolve to the same socket address.
 #[derive(Debug, PartialEq, Eq)]
 struct PoolKey {
+    // Site-local proxies share idle sockets only within their site.
+    // Explicit global groups use the worker's original, unscoped pool.
+    site: Option<Arc<str>>,
     authority: String,
     tls: Option<tls::TlsKey>,
 }
@@ -120,7 +123,12 @@ impl Upstream {
         }
     }
 
-    fn build(self, weight: u16, max_in_flight: usize) -> Result<Origin, String> {
+    fn build(
+        self,
+        weight: u16,
+        max_in_flight: usize,
+        site: Option<Arc<str>>,
+    ) -> Result<Origin, String> {
         let authority = self.authority();
         let tls = self.tls.map(|policy| policy.load(&self.host)).transpose()?;
         let target = match self.peer {
@@ -132,6 +140,7 @@ impl Upstream {
         };
         Ok(Origin {
             key: Arc::new(PoolKey {
+                site,
                 authority,
                 tls: tls.as_ref().map(|client| client.key.clone()),
             }),
@@ -245,6 +254,7 @@ impl ReverseProxyHandler {
     pub fn new(upstream: RemoteEndpoint) -> Self {
         let origin = Origin {
             key: Arc::new(PoolKey {
+                site: None,
                 authority: upstream.address().to_string(),
                 tls: None,
             }),
@@ -313,8 +323,13 @@ impl ReverseProxyHandler {
         Ok(())
     }
 
-    pub(crate) fn from_named(name: &str, config: &crate::UpstreamConfig) -> Result<Self, String> {
-        let mut proxy = Self::from_backends_with_limit(
+    pub(crate) fn from_named(
+        name: &str,
+        config: &crate::UpstreamConfig,
+        site: Option<&crate::SiteConfig>,
+    ) -> Result<Self, String> {
+        let mut proxy = Self::build_in_site(
+            site,
             &config.backends,
             config.tls.as_ref(),
             config.health.as_ref(),
@@ -324,8 +339,12 @@ impl ReverseProxyHandler {
         Ok(proxy)
     }
 
-    pub(crate) fn from_route(route: &crate::RouteConfig) -> Result<Self, String> {
-        let mut proxy = Self::from_backends_with_limit(
+    pub(crate) fn from_route(
+        route: &crate::RouteConfig,
+        site: Option<&crate::SiteConfig>,
+    ) -> Result<Self, String> {
+        let mut proxy = Self::build_in_site(
+            site,
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
             route.proxy_health.as_ref(),
@@ -340,7 +359,7 @@ impl ReverseProxyHandler {
                     .unwrap_or(WebSocketUpstream::V1),
             )?;
         }
-        proxy.region = Some(shared::inline(route));
+        proxy.region = Some(shared::inline(route, site));
         Ok(proxy)
     }
 
@@ -361,13 +380,34 @@ impl ReverseProxyHandler {
         health: Option<&ProxyHealthConfig>,
         max_in_flight: usize,
     ) -> Result<Self, String> {
+        Self::build_in_site(None, backends, options, health, max_in_flight)
+    }
+
+    fn build_in_site(
+        site: Option<&crate::SiteConfig>,
+        backends: &[ProxyBackend],
+        options: Option<&ProxyTlsConfig>,
+        health: Option<&ProxyHealthConfig>,
+        max_in_flight: usize,
+    ) -> Result<Self, String> {
         validate_proxy_limit("max_in_flight", max_in_flight)?;
+        // The pool never crosses a worker generation. A validated primary
+        // name is unique within this config and shared by all aliases.
+        let scope: Option<Arc<str>> = match site {
+            Some(site) => Some(Arc::from(
+                site.server_names
+                    .first()
+                    .ok_or("proxy site requires a server name")?
+                    .as_str(),
+            )),
+            None => None,
+        };
         let nodes = parse_nodes(backends, options, health)?
             .into_iter()
             .zip(backends)
             .enumerate()
             .map(|(index, (node, backend))| {
-                node.build(backend.weight, backend.max_in_flight)
+                node.build(backend.weight, backend.max_in_flight, scope.clone())
                     .map_err(|e| format!("proxy backend [{index}]: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -1625,7 +1665,8 @@ mod tests {
             aeg_maia::timer::TimerService::new(),
             &config,
         );
-        let handler = ReverseProxyHandler::from_named("api", &config.upstreams["api"]).unwrap();
+        let handler =
+            ReverseProxyHandler::from_named("api", &config.upstreams["api"], None).unwrap();
         let other = ReverseProxyHandler::from_authority("localhost:80").unwrap();
         handler.on_worker_start(&worker).unwrap();
         other.on_worker_start(&worker).unwrap();

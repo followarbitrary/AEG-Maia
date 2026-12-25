@@ -8,7 +8,7 @@ use super::recovery::{Frame, Space};
 use super::{Action, Application, Budget, Context, Output, Service};
 use ready::Ready;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::task::Waker;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 const WINDOW: u64 = 65536;
@@ -245,8 +245,18 @@ impl SendBuffer {
     }
 }
 
+// No application state exists until admission succeeds. Park just the
+// retry metadata on the slow path. The normal flow owns and bills all rx.
+const OPEN_RETRIES: u8 = 4;
+struct Opening {
+    started: Instant,
+    limit: usize,
+    turns: u8,
+}
+
 enum Role<A: Application> {
     Bidi(Box<A::Bidi>),
+    Admitting(Box<Opening>),
     Uni(A::Uni),
     Control,
     // Keep only flow control state until the peer supplies a final size.
@@ -571,7 +581,7 @@ impl<A: Application> Flows<A> {
                     return Ok(());
                 }
             }
-            if matches!(flow.role, Role::Bidi(_)) {
+            if matches!(flow.role, Role::Bidi(_) | Role::Admitting(_)) {
                 if !flow.stopped {
                     A::abandon_bidi(&mut self.session, id);
                 }
@@ -683,32 +693,89 @@ impl<A: Application> Flows<A> {
             self.open
                 .insert(id, Flow::new(Role::Uni(Default::default()), 0));
         } else {
-            let accepted = if self.draining {
-                None
+            let result = if self.draining {
+                Poll::Ready(None)
             } else {
-                service.app.open(lease, id, now)
+                service.app.try_open(lease, id, now)
             };
-            let Some(stream) = accepted else {
-                A::abandon_bidi(&mut self.session, id);
-                command(space, &[4, id, A::REJECTED, 0]);
-                command(space, &[5, id, A::REJECTED]);
-                // Rejected streams still consume connection credit. Keep
-                // their offsets until FIN or RESET_STREAM establishes size.
-                let mut flow = Flow::new(Role::Discard, 0);
-                flow.stopped = true;
-                self.open.insert(id, flow);
-                return Ok(());
-            };
-            self.open
-                .insert(id, Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data));
-            self.next_bidi = self.next_bidi.max(id + 4).min((1 << 62) - 4);
-            self.bidi_count += 1;
             let limit = service.config.max_bidi_total;
-            if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
-                self.drain();
+            match result {
+                Poll::Ready(Some(stream)) => {
+                    self.open
+                        .insert(id, Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data));
+                    self.accepted(id, limit);
+                }
+                Poll::Ready(None) => {
+                    self.reject(space, id);
+                    // Still track offsets until FIN or RESET_STREAM.
+                    let mut flow = Flow::new(Role::Discard, 0);
+                    flow.stopped = true;
+                    self.open.insert(id, flow);
+                }
+                Poll::Pending => {
+                    let opening = Opening {
+                        started: now,
+                        limit,
+                        turns: 0,
+                    };
+                    self.open.insert(
+                        id,
+                        Flow::new(Role::Admitting(Box::new(opening)), peer.bidi_data),
+                    );
+                }
             }
         }
         Ok(())
+    }
+
+    fn accepted(&mut self, id: u64, limit: usize) {
+        self.next_bidi = self.next_bidi.max(id + 4).min((1 << 62) - 4);
+        self.bidi_count += 1;
+        if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
+            self.drain();
+        }
+    }
+
+    fn reject(&mut self, space: &mut Space, id: u64) {
+        A::abandon_bidi(&mut self.session, id);
+        command(space, &[4, id, A::REJECTED, 0]);
+        command(space, &[5, id, A::REJECTED]);
+    }
+
+    fn retry_open(&mut self, id: u64, space: &mut Space, ctx: &Context<'_, A>, lease: &A::Budget) {
+        let flow = self.open.get_mut(&id).expect("pending stream");
+        let Role::Admitting(opening) = &mut flow.role else {
+            unreachable!()
+        };
+        let result = if self.draining {
+            Poll::Ready(None)
+        } else if opening.turns == 0 {
+            // The receive batch already tried this stream in this turn.
+            Poll::Pending
+        } else if opening.turns == OPEN_RETRIES {
+            Poll::Ready(ctx.app.open(lease, id, opening.started))
+        } else {
+            ctx.app.try_open(lease, id, opening.started)
+        };
+        match result {
+            Poll::Ready(Some(stream)) => {
+                let limit = opening.limit;
+                if A::wants_write(&stream) {
+                    self.ready.writers.insert(id);
+                }
+                flow.role = Role::Bidi(Box::new(stream));
+                self.accepted(id, limit);
+            }
+            Poll::Ready(None) => {
+                self.reject(space, id);
+                self.retire(space, id, Some(ctx.now));
+            }
+            Poll::Pending => {
+                opening.turns += 1;
+                self.ready.pending.insert(id);
+                ctx.waker.wake_by_ref();
+            }
+        }
     }
 
     pub fn receive(&mut self, id: u64, offset: u64, bytes: &[u8], fin: bool) -> Result<(), u64> {
@@ -809,6 +876,7 @@ impl<A: Application> Flows<A> {
     ) -> Result<(), Close> {
         let mut finished = Vec::new();
         let mut reset = Vec::new();
+        let mut admitting = Vec::new();
         let mut ready = self.ready.take(ctx.now);
         // Deliver control before request callbacks in the same turn.
         for &id in &ready {
@@ -845,6 +913,7 @@ impl<A: Application> Flows<A> {
                     self.buffered = self.buffered - before + flow.buffered();
                 }
                 Role::Discard if flow.rx.has_final_size() => finished.push(id),
+                Role::Admitting(_) => admitting.push(id),
                 Role::Bidi(stream) if A::wants_write(stream) => {
                     // Count resumed readers in the same turn, before sharing
                     // the congestion window among eligible senders.
@@ -866,6 +935,10 @@ impl<A: Application> Flows<A> {
         }
         if A::draining(&self.session) {
             self.drain();
+        }
+        // Honor GOAWAY and local drain before dispatching parked requests.
+        for id in admitting {
+            self.retry_open(id, space, ctx, lease);
         }
         self.publish_credit(space, ctx);
         self.controls(space, peer, ctx, lease, base, ControlPhase::Start)?;

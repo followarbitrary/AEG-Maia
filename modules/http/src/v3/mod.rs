@@ -8,13 +8,13 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
-use crate::admission::Lease;
+use crate::admission::{Lease, StreamAdmission};
 use crate::types::AccessFields;
 use crate::{AccessLog, ExchangeContext, Handler, HttpConfig, WorkerState};
 use aeg_maia::module::WorkerContext;
 use aeg_maia::net::{TlsHandshakeInfo, quic, tls::rustls};
 use std::sync::Arc;
-use std::task::Waker;
+use std::task::{Poll, Waker};
 use std::time::Instant;
 
 pub(super) type Server = quic::Server<Http3>;
@@ -73,7 +73,7 @@ impl quic::Budget for Lease {
         self.buffer_limit()
     }
     fn retain(&mut self, bytes: usize) -> bool {
-        self.retain(bytes)
+        self.retain_quic(bytes)
     }
 }
 
@@ -234,6 +234,13 @@ impl quic::Application for Http3 {
 
     fn open(&self, lease: &Lease, id: u64, now: Instant) -> Option<Self::Bidi> {
         Some(stream::Stream::new(lease.for_stream()?, id, now))
+    }
+
+    fn try_open(&self, lease: &Lease, id: u64, now: Instant) -> Poll<Option<Self::Bidi>> {
+        match lease.try_for_stream(StreamAdmission::Http3) {
+            Ok(stream) => Poll::Ready(stream.map(|lease| stream::Stream::new(lease, id, now))),
+            Err(_) => Poll::Pending,
+        }
     }
 
     fn wants_initial_write(&self) -> bool {

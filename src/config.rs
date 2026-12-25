@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -128,13 +130,67 @@ impl Default for MemoryConfig {
     }
 }
 
+/// Identity of the file actually read by the master. Keeping the identity
+/// instead of the open handle avoids retaining one descriptor per include.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigSource {
+    #[cfg(unix)]
+    pub(crate) id: (u64, u64),
+    #[cfg(windows)]
+    pub(crate) id: crate::platform::windows::FileId,
+}
+
+impl ConfigSource {
+    /// Open a regular configuration input. Read the returned file directly
+    /// and return its identity from the module's expansion hook.
+    pub fn open(path: &Path) -> io::Result<(File, Self)> {
+        #[cfg(windows)]
+        crate::platform::windows::validate_file_path(path, "configuration")
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // A FIFO substituted for the path must not block the supervisor.
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::other(
+                "configuration input must be a regular file",
+            ));
+        }
+        #[cfg(unix)]
+        let id = {
+            use std::os::unix::fs::MetadataExt;
+            (metadata.dev(), metadata.ino())
+        };
+        #[cfg(windows)]
+        let id = crate::platform::windows::file_id(&file)?;
+        Ok((
+            file,
+            Self {
+                #[cfg(any(unix, windows))]
+                id,
+            },
+        ))
+    }
+}
+
 impl Config {
     /// Load and validate TOML. Relative PID paths are intentionally left untouched;
     /// the master uses them relative to its startup working directory.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .map_err(|error| format!("read configuration {}: {error}", path.display()))?;
+        Self::load_with_source(path.as_ref()).map(|(config, _)| config)
+    }
+
+    pub(crate) fn load_with_source(path: &Path) -> Result<(Self, ConfigSource), String> {
+        let read_error = |error| format!("read configuration {}: {error}", path.display());
+        let (mut file, source) = ConfigSource::open(path).map_err(read_error)?;
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(read_error)?;
         let mut config: Self = toml::from_str(&text)
             .map_err(|error| format!("parse configuration {}: {error}", path.display()))?;
         config
@@ -147,7 +203,7 @@ impl Config {
                 .expect("validated socket address")
                 .to_string();
         }
-        Ok(config)
+        Ok((config, source))
     }
 
     pub fn validate(&self) -> Result<(), String> {

@@ -543,6 +543,7 @@ mod tests {
     fn route(port: u16) -> Route {
         Route {
             key: Arc::new(PoolKey {
+                site: None,
                 authority: "example.test".into(),
                 tls: None,
             }),
@@ -585,10 +586,15 @@ mod tests {
         assert!(matches!(checkout(other), Checkout::Dial(_)));
         let mut other = primary.clone();
         other.key = Arc::new(PoolKey {
+            site: None,
             authority: "other.test".into(),
             tls: None,
         });
         assert!(matches!(checkout(other), Checkout::Dial(_)));
+        // An identical origin in another site cannot join this dial.
+        let mut local = route(80);
+        Arc::get_mut(&mut local.key).unwrap().site = Some("api.test".into());
+        assert!(matches!(checkout(local), Checkout::Dial(_)));
         drop(leader);
         assert!(!waiter.pending());
         assert_eq!(count.0.load(Ordering::Relaxed), 1);

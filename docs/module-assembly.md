@@ -30,7 +30,7 @@ manifest = "../modules/echo/module.toml"
 - `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
 - 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
 - [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
-- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时选择 `version = "v1"`（默认）、[`"v2"`](../README.md#启用-http2) 或 [`"v3"`](../README.md#启用-http3)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须配置 `[modules.http.tls]`，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
+- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时选择 `version = "v1"`（默认）、[`"v2"`](../README.md#启用-http2) 或 [`"v3"`](../README.md#启用-http3)。也可以用 [`versions` 同时启用多个协议](../README.md#多协议共存与-alpn)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须配置 `[modules.http.tls]`，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
 - 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
 - 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
 
@@ -197,6 +197,8 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 
 Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执行文件和命令行参数启动各个 worker，装配工具生成的入口会自动处理。自定义入口必须能再次进入 `aeg_maia::run` 并构造等价的注册表。Windows worker 从控制管道接收配置快照，再执行模块校验、变量注册与共享区规划。声明结果必须在各进程间一致，启动时不要覆盖核心保留的 `AEG_MAIA_WORKER_BOOTSTRAP` 环境变量。
 
+- `Module::expand_config` 在每次读取主配置时执行，可将模块引用的外部配置文件展开到当前 TOML 表。每次加载时解析一次入口文件的父目录，传给模块作为相对路径的基准。入口文件本身是软链接时仍以链接所在目录为准。下一次重载会重新解析入口。
+- 使用 `config::ConfigSource::open` 打开普通文件，从返回的文件句柄读取内容，将所有输入的 `ConfigSource` 返回给核心。核心按实际读取的文件身份检查 PID 和日志冲突。模块在回调结束前释放文件句柄。展开完成后再进行控制帧预检和模块校验，worker 直接接收展开后的快照。
 - 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
 - `start` 在 worker 内初始化私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 启动后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
@@ -204,7 +206,8 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 - UDP 通过 `fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String>` 申报。core 单独校验 UDP 名称和地址，master 绑定后按本代 worker 顺序轮流分配，每个地址仅有一个接收方。
 - 在 `start` 中调用 `ctx.connector.udp_listener(self.name(), name)` 获取 [`DatagramSocket`](../src/net/datagram.rs)。未分配给本 worker 的监听返回 `None`。在 `tick` 中有界调用 `recv_from`、`send_to`。通配地址监听可用 `recv_from_local` 取得目的 IP，再用 `send_from_to` 从该 IP 回复。
 - 使用 QUIC 的模块在 `start` 中调用 `ctx.connector.quic_server`，由核心将本 worker 分配给该模块的 UDP 监听交给 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)，在 `tick` 中驱动服务端。核心负责数据报收发、握手、连接和流调度。模块实现 `Application` 接口，定义自己的协议和配额策略。可参考 [HTTP/3 实现](../modules/http/src/v3/mod.rs)。
-- 使用 TCP 的事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 将就绪通知送入自己的工作队列。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
+- 使用 TCP 的事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 接收就绪通知。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
+- Linux 上，模块可在同步网络唤醒时调用 [`aeg_maia::net::dispatch_ready(name, id)`](../src/net/direct.rs)。返回 `true` 时，核心按就绪顺序将连接 ID 交给对应模块的 `Module::on_network_ready`，模块须校验槽位代数。返回 `false` 时，模块须自行将任务排入工作队列。Linux 已连接 TCP 使用边沿触发，读写尚未到达 `WouldBlock` 就用完预算时，也须主动安排续跑。
 - 如果 `tick` 用完预算后还有可立即执行的工作，模块的 `has_pending_work()` 应返回 `true`，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 `false`，避免忙等。默认实现返回 `false`。HTTP 的[调度器](<../modules/http/src/scheduler.rs>)演示了就绪去重、定时器清理和排空唤醒。
 - 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
 - 使用 `ctx.logger` 在锁外记录日志。变量在调用线程求值，worker 的日志线程批量写入已渲染的记录。队列满时丢弃新记录并返回 `WouldBlock`，可通过 `dropped_records()` 和 `failed_batches()` 查看累计丢弃条数及写入失败批次。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。

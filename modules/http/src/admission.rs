@@ -21,15 +21,35 @@ const SMALL_HTTP1_CHARGE: usize = 512;
 pub(crate) const STATIC_HTTP1_CHARGE: usize = 2048;
 
 pub(super) fn can_reuse_http1(config: &HttpConfig) -> bool {
-    config.version == "v1"
-        && config.max_buffer_bytes / config.max_connections.max(1) >= SMALL_HTTP1_CHARGE * 64
+    config.supports("v1")
+        && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET
 }
+
+// Reserve one small burst of QUIC transport growth. Allow the same
+// amount of shrink before refunding, at most 1/4 of the budget at capacity.
+const QUIC_HEADROOM: usize = 4096;
+const MIN_AVERAGE_BUDGET: usize = 32 * 1024;
+// Leave a write quantum free for the stream lease when Flows::tick
+// lends rx/tx storage to the application before polling it.
+const MIN_SPARE_BUFFER: usize = aeg_maia::net::quic::WRITE_QUANTUM;
 
 #[derive(Default)]
 pub(crate) struct Refusals {
     pub(crate) busy: u64,
     pub(crate) buffer: u64,
+    pub(crate) h2_deferred: u64,
+    pub(crate) h3_deferred: u64,
 }
+
+pub(crate) enum StreamAdmission {
+    Immediate,
+    Http2 { can_defer: bool },
+    Http3,
+}
+
+/// The reservation never ran. Only a caller retaining the original input
+/// and bounding the number of later attempts may opt into deferral.
+pub(crate) struct Deferred;
 
 pub(crate) struct Admission {
     usage: Arc<Mutex<Shared>>,
@@ -98,8 +118,7 @@ impl BufferHint {
     }
 }
 
-/// Owned by a TCP connection (including TLS setup and shutdown), or by
-/// one HTTP/2 stream through the final downstream flush.
+/// Owned by a TCP or QUIC connection, or by one multiplexed request stream.
 /// Every exit path (failed registration, timeout, drain, peer reset) releases it.
 pub(crate) struct Lease {
     usage: Arc<Mutex<Shared>>,
@@ -113,6 +132,8 @@ pub(crate) struct Lease {
     request_ip: Option<IpAddr>,
     charged: usize,
     reuse_limit: usize,
+    prepaid_head: bool,
+    quic_headroom: bool,
 }
 
 impl HttpContext {
@@ -129,6 +150,7 @@ impl HttpContext {
         worker: Option<&crate::ExchangeContext>,
     ) -> Result<(), u16> {
         let phases = worker.map(|w| &w.phases).filter(|p| p.extended());
+        self.pending_tls = tls;
         let result = lease
             .as_deref_mut()
             .map_or(Ok(()), |lease| lease.admit_head(config, &self.headers))
@@ -143,7 +165,7 @@ impl HttpContext {
             self.request.peer_addr = Some(lease.peer_addr);
             self.request.client_ip = Some(lease.client_ip());
         }
-        self.request.tls = tls;
+        self.request.tls = self.pending_tls.take();
         if let Some(engine) = phases {
             engine.observe(self);
             result?;
@@ -216,6 +238,19 @@ impl Admission {
     }
 
     pub(crate) fn acquire(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
+        self.acquire_transport(peer_addr, config, false)
+    }
+
+    pub(crate) fn acquire_quic(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
+        self.acquire_transport(peer_addr, config, true)
+    }
+
+    fn acquire_transport(
+        &self,
+        peer_addr: SocketAddr,
+        config: &HttpConfig,
+        quic: bool,
+    ) -> Option<Lease> {
         let ip = peer_addr.ip().to_canonical();
         // Pooled proxies reserve TCP capacity here and IP capacity at each head.
         let trusted_proxy = config.is_trusted_proxy(ip);
@@ -227,9 +262,9 @@ impl Admission {
                 (!trusted_proxy).then_some(ip),
                 config.connection_limit_for(ip),
                 config.max_connections,
-                config.version == "v3",
+                quic,
             )?;
-        Some(Lease {
+        let mut lease = Lease {
             usage: self.usage.clone(),
             peer_addr,
             id,
@@ -237,12 +272,15 @@ impl Admission {
             admitted_head: false,
             request_ip: None,
             charged,
-            reuse_limit: if can_reuse_http1(config) {
-                charged.max(SMALL_HTTP1_CHARGE)
-            } else {
-                0
-            },
-        })
+            reuse_limit: 0,
+            prepaid_head: false,
+            quic_headroom: quic
+                && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET,
+        };
+        if !quic && config.tcp_mode() == Some(crate::TcpMode::Http1) {
+            lease.selected_http1(config);
+        }
+        Some(lease)
     }
 
     /// The first rejection is visible immediately. Subsequent warnings aggregate
@@ -267,6 +305,14 @@ impl Admission {
 }
 
 impl Lease {
+    // Mixed TCP listeners defer this optimization until the codec is known.
+    // HTTP/2 and multiplexed stream leases never use this HTTP/1 policy.
+    pub(crate) fn selected_http1(&mut self, config: &HttpConfig) {
+        if can_reuse_http1(config) {
+            self.reuse_limit = self.charged.max(SMALL_HTTP1_CHARGE);
+        }
+    }
+
     pub(crate) fn address_validated(&mut self) {
         self.usage
             .lock()
@@ -277,21 +323,29 @@ impl Lease {
     /// Direct clients hold their IP charge on the connection. A proxy can
     /// hold several independent client IPs concurrently on the same socket.
     pub(crate) fn for_stream(&self) -> Option<Self> {
+        self.try_for_stream(StreamAdmission::Immediate)
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn try_for_stream(&self, policy: StreamAdmission) -> Result<Option<Self>, Deferred> {
         let id = self
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .stream(self.id)?;
-        Some(Self {
+            .stream(self.id, policy)?;
+        Ok(id.map(|(id, charged)| Self {
             usage: self.usage.clone(),
             peer_addr: self.peer_addr,
             id,
             trusted_proxy: self.trusted_proxy,
             admitted_head: false,
             request_ip: None,
-            charged: 0,
+            charged,
             reuse_limit: 0,
-        })
+            prepaid_head: charged != 0,
+            quic_headroom: false,
+        }))
     }
 
     /// Run exactly once per validated head, before accepting any body data.
@@ -356,6 +410,43 @@ impl Lease {
             .available(self.id, self.charged)
     }
 
+    /// Unlike buffer_limit(), only credit already held by this lease.
+    pub(crate) fn covers(&self, bytes: usize) -> bool {
+        bytes <= self.charged
+    }
+
+    // QUIC repeatedly moves bytes between stream buffers and recovery
+    // queues. Reuse only the credit already paid for by this connection.
+    pub(crate) fn retain_quic(&mut self, bytes: usize) -> bool {
+        if !self.quic_headroom || bytes == 0 {
+            return self.retain(bytes);
+        }
+        if bytes == self.charged {
+            return true;
+        }
+        if bytes < self.charged {
+            // An unavailable hint doesn't require giving up paid credit.
+            // Sample once, including when refunds are pending on this worker.
+            let free = self
+                .usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sample_free_bytes();
+            if free.is_some_and(|n| n < MIN_SPARE_BUFFER) {
+                return self.retain(bytes);
+            }
+            // Keep one burst paid for even after a large refund. Otherwise
+            // the next small ACK or STREAM frame needs the lock again.
+            return self.charged - bytes <= 2 * QUIC_HEADROOM || self.retain(bytes + QUIC_HEADROOM);
+        }
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(charged) = usage.grow(self.id, bytes, QUIC_HEADROOM) else {
+            return false;
+        };
+        self.charged = charged;
+        true
+    }
+
     pub(crate) fn retain(&mut self, bytes: usize) -> bool {
         // Never extend local credit past the shared record. A full release
         // and a shrink from a large allocation must go back to the table.
@@ -364,13 +455,21 @@ impl Lease {
         {
             return true;
         }
-        if !self.usage.lock().unwrap_or_else(|e| e.into_inner()).retain(
-            self.id,
-            self.charged,
-            bytes,
-        ) {
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        // A short HTTP/2 exchange often shrinks twice (decoded head, then
+        // response) before releasing its buffers in the very same turn.
+        // Reuse only the original slot prepayment while space is plentiful.
+        if self.prepaid_head
+            && bytes != 0
+            && bytes < self.charged
+            && usage.free_bytes() >= MIN_SPARE_BUFFER
+        {
+            return true;
+        }
+        if !usage.retain(self.id, self.charged, bytes) {
             return false;
         }
+        self.prepaid_head = false;
         self.charged = bytes;
         true
     }
@@ -423,6 +522,74 @@ mod tests {
     }
 
     #[test]
+    fn mixed_tcp_quic_and_stream_charges_remain_exact_before_http1_selection() {
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            max_connections: 8,
+            max_buffer_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let admission = Admission::new(config.max_buffer_bytes);
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let mut tcp = admission.acquire(peer, &config).unwrap();
+        let mut stream = tcp.for_stream().unwrap();
+        let mut quic = admission.acquire_quic(peer, &config).unwrap();
+        for lease in [&mut tcp, &mut stream, &mut quic] {
+            assert!(lease.retain(286));
+            assert!(lease.retain(40));
+            assert_eq!(
+                admission.buffer_hint().free_bytes(),
+                config.max_buffer_bytes - 40
+            );
+            assert!(lease.retain(0));
+        }
+    }
+
+    #[test]
+    fn quic_transport_small_budgets_remain_byte_exact() {
+        use aeg_maia::net::quic::Budget;
+        let config = HttpConfig {
+            version: "v3".into(),
+            max_connections: 4,
+            max_buffer_bytes: 128 * 1024 - 1,
+            ..Default::default()
+        };
+        let admission = Admission::new(config.max_buffer_bytes);
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let mut quic = admission.acquire_quic(peer, &config).unwrap();
+        for bytes in [8192, 8191, 0] {
+            assert!(Budget::retain(&mut quic, bytes));
+            assert_eq!(
+                admission.buffer_hint().free_bytes(),
+                config.max_buffer_bytes - bytes
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_transports_share_total_capacity_but_only_quic_uses_handshake_slots() {
+        let admission = Admission::new(1024);
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            max_connections: 2,
+            ..Default::default()
+        };
+        let peer = "192.0.2.15:443".parse().unwrap();
+        let first = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
+        let tcp = admission.acquire(peer, &config).unwrap();
+        assert!(admission.acquire(peer, &config).is_none());
+        drop(first);
+        let quic = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire(peer, &config).is_none());
+        drop((quic, tcp));
+        let a = admission.acquire(peer, &config).unwrap();
+        let b = admission.acquire(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
+        drop((a, b));
+    }
+
+    #[test]
     fn unvalidated_quic_handshakes_share_a_subquota_until_verified_or_dropped() {
         use aeg_maia::net::quic::Budget;
         let admission = Admission::new(1024);
@@ -432,16 +599,16 @@ mod tests {
             ..Default::default()
         };
         let peer = "192.0.2.15:443".parse().unwrap();
-        let mut first = admission.acquire(peer, &config).unwrap();
-        assert!(admission.acquire(peer, &config).is_none());
+        let mut first = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
         first.validated();
-        let pending = admission.acquire(peer, &config).unwrap();
-        assert!(admission.acquire(peer, &config).is_none());
+        let pending = admission.acquire_quic(peer, &config).unwrap();
+        assert!(admission.acquire_quic(peer, &config).is_none());
         drop(pending);
-        assert!(admission.acquire(peer, &config).is_some());
+        assert!(admission.acquire_quic(peer, &config).is_some());
         drop(first);
         config.max_connections = 1;
-        assert!(admission.acquire(peer, &config).is_some());
+        assert!(admission.acquire_quic(peer, &config).is_some());
     }
 
     #[test]

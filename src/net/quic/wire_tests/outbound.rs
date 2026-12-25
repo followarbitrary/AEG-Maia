@@ -186,7 +186,7 @@ impl Pair {
                 local: None,
             };
             self.server.receive(
-                &mut |_| Some(TestBudget(Default::default())),
+                &mut |_| Some(TestBudget::default()),
                 route,
                 &datagram[..n],
                 now,

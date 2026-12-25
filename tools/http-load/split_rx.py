@@ -12,7 +12,7 @@ def read(path):
     return path.read_text().strip()
 
 
-def plan(root, front, back):
+def plan(root, front, back, *, per_interface=False, defer_irqs=False):
     if sys.platform != "linux" or any(
         read(root / "sys/devices/system/cpu" / name) != "0-3" for name in ("present", "online")
     ):
@@ -38,7 +38,15 @@ def plan(root, front, back):
         affinity = base / "smp_affinity_list"
         read(base / "effective_affinity_list")
         rps = net / "queues/rx-0/rps_cpus"
-        changes.extend([(affinity, read(affinity), str(cpu)), (rps, read(rps), "c")])
+        # Keep hardware interrupts on CPUs 0 and 1 regardless of RX steering.
+        mask = ("4", "8")[cpu] if per_interface else "c"
+        changes.extend([(affinity, read(affinity), str(cpu)), (rps, read(rps), mask)])
+        if defer_irqs:
+            # NAPI software coalescing. Set the repoll timer (ns) before
+            # enabling deferral so reverse-order cleanup undoes it last.
+            for key, value in (("gro_flush_timeout", "150000"), ("napi_defer_hard_irqs", "2")):
+                path = net / key
+                changes.append((path, read(path), value))
     return changes
 
 
@@ -92,7 +100,17 @@ def run(changes, command):
 
 
 def main(argv, root=Path("/")):
-    parser = argparse.ArgumentParser(usage="%(prog)s FRONT IRQ BACK IRQ [-- COMMAND ...]")
+    parser = argparse.ArgumentParser(
+        usage="%(prog)s [--per-interface-rps] [--defer-irqs] FRONT IRQ BACK IRQ [-- COMMAND ...]"
+    )
+    parser.add_argument(
+        "--per-interface-rps", action="store_true",
+        help="steer front RX to CPU 2 and back RX to CPU 3 (default: share both CPUs)",
+    )
+    parser.add_argument(
+        "--defer-irqs", action="store_true",
+        help="use 150 us NAPI repoll and two empty polls on both interfaces for high load",
+    )
     for name in ("front", "back"):
         parser.add_argument(name)
         parser.add_argument(name + "_irq", type=int)
@@ -101,7 +119,8 @@ def main(argv, root=Path("/")):
     if sep == len(argv) - 1:
         parser.error("missing command after --")
     try:
-        changes = plan(root, (args.front, args.front_irq), (args.back, args.back_irq))
+        changes = plan(root, (args.front, args.front_irq), (args.back, args.back_irq),
+                       per_interface=args.per_interface_rps, defer_irqs=args.defer_irqs)
         for path, old, value in changes:
             print(f"{path}: {old} -> {value}", file=sys.stderr, flush=True)
         return 0 if sep == len(argv) else run(changes, argv[sep + 1:])

@@ -746,11 +746,32 @@ func summarize(results []result, count int, rate, scheduled int64, duration, ela
 	return summary
 }
 
+// Accumulate exact request-nanoseconds as whole windows plus a remainder.
+// Even a valid plan can have more than MaxInt64 request-nanoseconds in total.
+type windowArea struct {
+	whole int64
+	rest  time.Duration
+}
+
+// span is clipped to [0, duration]. Compare first to avoid overflowing rest.
+func (a *windowArea) add(span, duration time.Duration) {
+	if a.rest >= duration-span {
+		a.whole++
+		a.rest -= duration - span
+	} else {
+		a.rest += span
+	}
+}
+
+func (a windowArea) mean(duration time.Duration) float64 {
+	return float64(a.whole) + float64(a.rest)/float64(duration)
+}
+
 // Integrate queue depth over the timed window from the original per-lane
 // samples. Each request contributes only its overlap with the window, even
 // if it starts or finishes during drain. No sampling timer is needed.
 func windowBacklog(summary map[string]any, results []result, rate int64, duration time.Duration) {
-	var waiting, active float64
+	var serial, pool, dispatch, waiting, active, total windowArea
 	var inFlight, blocked, ready, poolBlocked int64
 	var shared bool
 	for lane, r := range results {
@@ -766,9 +787,11 @@ func windowBacklog(summary map[string]any, results []result, rate int64, duratio
 		} else {
 			shared = true
 		}
+		var previousEnd time.Duration
 		for i, elapsed := range r.planned {
 			seq := r.sequence(lane, len(results), i)
-			remaining := duration - arrivalOffset(seq, rate)
+			due := arrivalOffset(seq, rate)
+			remaining := duration - due
 			if r.claims != nil && r.lag[i] >= remaining {
 				// An unstarted slot was either assigned to a connection
 				// before the deadline or was still waiting for the pool.
@@ -779,8 +802,23 @@ func windowBacklog(summary map[string]any, results []result, rate int64, duratio
 				}
 			}
 			wait := min(r.lag[i], remaining)
-			waiting += float64(wait)
-			active += float64(min(elapsed, remaining) - wait)
+			complete := min(elapsed, remaining)
+			// A fixed slot cannot start before its immediate predecessor
+			// finishes. With a shared schedule it waits for its claim instead.
+			// Clip both at the deadline, even if an entire lane drains late.
+			var unavailable time.Duration
+			if r.claims == nil {
+				unavailable = max(0, previousEnd-due)
+				serial.add(unavailable, duration)
+				previousEnd = due + complete
+			} else {
+				unavailable = min(r.claims[i].poolWait, remaining)
+				pool.add(unavailable, duration)
+			}
+			dispatch.add(wait-unavailable, duration)
+			waiting.add(wait, duration)
+			active.add(complete-wait, duration)
+			total.add(complete, duration)
 			// Match record: starts must precede the deadline, while
 			// completions exactly at the deadline are already counted.
 			if r.lag[i] < remaining && elapsed > remaining {
@@ -794,9 +832,12 @@ func windowBacklog(summary map[string]any, results []result, rate int64, duratio
 	summary["in_flight_at_deadline"] = inFlight
 	summary["serial_blocked_at_deadline"] = blocked
 	summary["ready_at_deadline"] = ready
-	summary["unstarted_mean"] = waiting / float64(duration)
-	summary["in_flight_mean"] = active / float64(duration)
-	summary["backlog_mean"] = (waiting + active) / float64(duration)
+	summary["serial_blocked_mean"] = serial.mean(duration)
+	summary["pool_blocked_mean"] = pool.mean(duration)
+	summary["ready_mean"] = dispatch.mean(duration)
+	summary["unstarted_mean"] = waiting.mean(duration)
+	summary["in_flight_mean"] = active.mean(duration)
+	summary["backlog_mean"] = total.mean(duration)
 }
 
 type requestInterval struct {

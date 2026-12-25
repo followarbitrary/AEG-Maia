@@ -61,6 +61,76 @@ class SplitRxTests(unittest.TestCase):
         self.restored()
 
     @patch("split_rx.subprocess.run")
+    def test_per_interface_rps_keeps_irqs_and_restores_both_masks(self, command):
+        args = ["--per-interface-rps", *self.args]
+        self.assertEqual(split_rx.main(args, self.root), 0)
+        command.assert_not_called()
+        self.restored()
+
+        def child(argv):
+            self.assertEqual(argv, ["child"])
+            self.assertEqual([split_rx.read(p) for p, _, _ in self.changes], ["0", "4", "1", "8"])
+            return split_rx.subprocess.CompletedProcess(argv, 37)
+
+        command.side_effect = child
+        self.assertEqual(split_rx.main(args + ["--", "child"], self.root), 37)
+        self.restored()
+
+    def napi_defaults(self):
+        paths = {}
+        for n in range(2):
+            net = self.root / f"sys/class/net/eth{n}"
+            for key, value in (("gro_flush_timeout", 10000 * n), ("napi_defer_hard_irqs", n)):
+                self.put(net / key, str(value))
+                paths[net / key] = str(value)
+        return paths
+
+    @patch("split_rx.subprocess.run")
+    def test_deferred_irqs_are_opt_in_and_restored(self, command):
+        paths = self.napi_defaults()
+        args = ["--defer-irqs", *self.args]
+        self.assertEqual(split_rx.main(args, self.root), 0)
+        command.assert_not_called()
+        self.assertEqual({p: split_rx.read(p) for p in paths}, paths)
+
+        def child(argv):
+            self.assertEqual([split_rx.read(p) for p, _, _ in self.changes], ["0", "c", "1", "c"])
+            self.assertEqual([split_rx.read(p) for p in paths], ["150000", "2"] * 2)
+            return split_rx.subprocess.CompletedProcess(argv, 37)
+
+        command.side_effect = child
+        self.assertEqual(split_rx.main(args + ["--", "child"], self.root), 37)
+        self.assertEqual({p: split_rx.read(p) for p in paths}, paths)
+        self.restored()
+
+    @patch("split_rx.subprocess.run")
+    def test_deferred_irqs_roll_back_both_interfaces_on_last_write_failure(self, command):
+        paths = self.napi_defaults()
+        changes = split_rx.plan(self.root, ("eth0", 14), ("eth1", 15), defer_irqs=True)
+        write = Path.write_text
+
+        def fail(path, value):
+            if path == self.root / "sys/class/net/eth1/napi_defer_hard_irqs" and value == "2\n":
+                self.assertEqual([split_rx.read(p) for p in paths], ["150000", "2", "150000", "1"])
+                raise OSError("cannot defer IRQs")
+            return write(path, value)
+
+        with patch.object(Path, "write_text", fail), self.assertRaisesRegex(OSError, "cannot defer"):
+            split_rx.run(changes, ["child"])
+        command.assert_not_called()
+        self.assertEqual({p: split_rx.read(p) for p in paths}, paths)
+        self.restored()
+
+    @patch("split_rx.subprocess.run")
+    def test_deferred_irqs_fail_before_writing_on_unsupported_kernel(self, command):
+        args = ["--defer-irqs", *self.args, "--", "child"]
+        with patch.object(Path, "write_text") as write, self.assertRaises(SystemExit):
+            split_rx.main(args, self.root)
+        write.assert_not_called()
+        command.assert_not_called()
+        self.restored()
+
+    @patch("split_rx.subprocess.run")
     def test_interruption_and_child_error(self, command):
         for sig in (signal.SIGTERM, signal.SIGINT):
             handler = signal.getsignal(sig)

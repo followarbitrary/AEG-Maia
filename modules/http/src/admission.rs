@@ -14,9 +14,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 // A pending HTTP/1 proxy exchange typically retains a few hundred bytes.
-// Reuse only an existing charge. Even at max_connections, the slack is
-// bounded to 1/64 of the configured budget. Small budgets stay byte-exact.
+// Reuse only an existing charge. A static file needs room for a 1 KiB read
+// alongside the request and reply headers. Even at max_connections, slack
+// is bounded to 1/64 of the budget for proxies and 1/16 for static sites.
 const SMALL_HTTP1_CHARGE: usize = 512;
+pub(crate) const STATIC_HTTP1_CHARGE: usize = 2048;
+
+pub(super) fn can_reuse_http1(config: &HttpConfig) -> bool {
+    config.version == "v1"
+        && config.max_buffer_bytes / config.max_connections.max(1) >= SMALL_HTTP1_CHARGE * 64
+}
 
 #[derive(Default)]
 pub(crate) struct Refusals {
@@ -53,7 +60,7 @@ pub(crate) struct Lease {
     // Preserve the requested identity for logging even when admission fails.
     request_ip: Option<IpAddr>,
     charged: usize,
-    reuse_small_charge: bool,
+    reuse_limit: usize,
 }
 
 impl HttpContext {
@@ -152,7 +159,7 @@ impl Admission {
         let ip = peer_addr.ip().to_canonical();
         // Pooled proxies reserve TCP capacity here and IP capacity at each head.
         let trusted_proxy = config.is_trusted_proxy(ip);
-        let id = self
+        let (id, charged) = self
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -169,10 +176,12 @@ impl Admission {
             trusted_proxy,
             admitted_head: false,
             request_ip: None,
-            charged: 0,
-            reuse_small_charge: config.version == "v1"
-                && config.max_buffer_bytes / config.max_connections.max(1)
-                    >= SMALL_HTTP1_CHARGE * 64,
+            charged,
+            reuse_limit: if can_reuse_http1(config) {
+                charged.max(SMALL_HTTP1_CHARGE)
+            } else {
+                0
+            },
         })
     }
 
@@ -221,7 +230,7 @@ impl Lease {
             admitted_head: false,
             request_ip: None,
             charged: 0,
-            reuse_small_charge: false,
+            reuse_limit: 0,
         })
     }
 
@@ -273,6 +282,11 @@ impl Lease {
             .unwrap_or_else(|| self.peer_addr.ip().to_canonical())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn has_static_credit(&self) -> bool {
+        self.reuse_limit == STATIC_HTTP1_CHARGE && self.charged == STATIC_HTTP1_CHARGE
+    }
+
     /// A per-turn hint. Recheck the actual capacity atomically in retain()
     /// before keeping any buffers across turns, even if another worker grew.
     pub(crate) fn buffer_limit(&self) -> usize {
@@ -286,10 +300,7 @@ impl Lease {
         // Never extend local credit past the shared record. A full release
         // and a shrink from a large allocation must go back to the table.
         if self.charged == bytes
-            || (self.reuse_small_charge
-                && bytes != 0
-                && bytes < self.charged
-                && self.charged <= SMALL_HTTP1_CHARGE)
+            || (bytes != 0 && bytes < self.charged && self.charged <= self.reuse_limit)
         {
             return true;
         }

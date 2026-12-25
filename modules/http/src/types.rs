@@ -343,6 +343,19 @@ pub trait Exchange: Send {
         self.poll_http1(worker, waker, true, hint)
     }
 
+    // The connection already holds a small, reusable buffer charge. An
+    // optional file read can use it even if the global free-space hint is
+    // temporarily unavailable. The driver still checks actual retention.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[doc(hidden)]
+    fn http1_static_credit(&mut self) {}
+
+    // Only the native plaintext transport opts in. Cache fills and
+    // wrappers keep their reader unless they explicitly support this path.
+    #[cfg(target_os = "linux")]
+    #[doc(hidden)]
+    fn allow_small_sendfile(&mut self) {}
+
     // On Ready, the plaintext driver can take a pinned file or a fixed
     // response prefix. The reader supplies the remainder. Wrappers
     // implementing only poll_http1 retain their complete reader.
@@ -633,6 +646,38 @@ pub(crate) struct AuthorityRef<'a> {
 }
 
 pub(crate) fn parse_authority_ref(value: &str) -> Result<AuthorityRef<'_>, String> {
+    if is_normalized_dns_name(value) {
+        return Ok(AuthorityRef {
+            host: Cow::Borrowed(value),
+            port: None,
+        });
+    }
+    parse_general_authority(value)
+}
+
+// A bare lowercase name is checked at parsing, routing and forwarding. Validate
+// it in one pass. Requiring a letter leaves all numeric literals to the IP parser.
+fn is_normalized_dns_name(value: &str) -> bool {
+    if value.len() > 253 {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let valid_end = |label: &[u8]| (1..=63).contains(&label.len()) && !label.ends_with(b"-");
+    let mut start = 0;
+    let mut has_letter = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        match byte {
+            b'a'..=b'z' => has_letter = true,
+            b'0'..=b'9' => {}
+            b'-' if i > start => {}
+            b'.' if valid_end(&bytes[start..i]) => start = i + 1,
+            _ => return false,
+        }
+    }
+    has_letter && valid_end(&bytes[start..])
+}
+
+fn parse_general_authority(value: &str) -> Result<AuthorityRef<'_>, String> {
     if value.is_empty()
         || !value.is_ascii()
         || value
@@ -984,6 +1029,53 @@ mod tests {
                 byte == b'\t' || !byte.is_ascii_control(),
                 "byte {byte}"
             );
+        }
+    }
+
+    #[test]
+    fn normalized_dns_fast_path_matches_general_authority_parser() {
+        fn check(raw: &str) {
+            let fields = |parsed: AuthorityRef<'_>| {
+                let borrowed = matches!(parsed.host, Cow::Borrowed(_));
+                (parsed.host.into_owned(), parsed.port, borrowed)
+            };
+            assert_eq!(
+                parse_authority_ref(raw).map(fields),
+                parse_general_authority(raw).map(fields),
+                "{raw:?}"
+            );
+        }
+
+        for raw in ["localhost", "edge-1.example", "123.a--b.9"] {
+            assert!(is_normalized_dns_name(raw));
+            check(raw);
+        }
+        for raw in [
+            "",
+            "a.",
+            "A",
+            "a:80",
+            "127.0.0.1",
+            "127.1",
+            "[::1]",
+            "例.test",
+        ] {
+            assert!(!is_normalized_dns_name(raw));
+            check(raw);
+        }
+        for byte in 0..=127u8 {
+            for (left, right) in [("", "a"), ("a", "b"), ("a", ""), ("a.", "b"), ("a", ".b")] {
+                check(&format!("{left}{}{right}", char::from(byte)));
+            }
+        }
+        for len in [63, 64] {
+            let label = "a".repeat(len);
+            check(&format!("{label}.b"));
+            check(&format!("b.{label}"));
+        }
+        let prefix = format!("{}.", "a".repeat(63)).repeat(3);
+        for len in [61, 62] {
+            check(&format!("{prefix}{}", "b".repeat(len)));
         }
     }
 

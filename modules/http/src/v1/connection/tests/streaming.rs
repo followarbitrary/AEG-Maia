@@ -911,7 +911,7 @@ fn proxy_gate() -> (impl Handler, Arc<AtomicBool>) {
 }
 
 #[test]
-fn only_the_first_unpipelined_proxy_wait_carries_service_order() {
+fn repeated_proxy_wait_preserves_the_unread_pipeline() {
     let cfg = HttpConfig {
         proxy_pool_max_idle: 1,
         ..HttpConfig::default()
@@ -932,10 +932,15 @@ fn only_the_first_unpipelined_proxy_wait_carries_service_order() {
         if pipelined {
             conn.state.input.extend_from_slice(&request("/second"));
         }
-        for first in [true, false] {
+        for _ in 0..2 {
             let result = conn.tick(&cfg, &gate, false, &mut |_| Some("id".into()));
             assert!(result.alive && result.logs.is_empty() && conn.state.waiting);
-            assert_eq!(conn.entered_proxy_wait(), first && !pipelined);
+            let unread = &conn.state.input[conn.state.input_start..];
+            if pipelined {
+                assert_eq!(unread, request("/second"));
+            } else {
+                assert!(unread.is_empty());
+            }
         }
     }
 }
@@ -1313,13 +1318,14 @@ fn short_proxy_write_parks_only_if_no_buffered_pipeline_needs_work() {
         assert_eq!(done.logs.len(), usize::from(buffered));
         assert_eq!(io.write_calls, if buffered { 2 } else { 1 });
         if !buffered {
-            assert_eq!(io.read_calls, 0, "no speculative keep-alive read");
+            // An edge-triggered watch needs a terminating WouldBlock.
+            assert_eq!(io.read_calls, usize::from(cfg!(target_os = "linux")));
         }
     }
 }
 
 #[test]
-fn completed_proxy_write_rearms_a_fired_one_shot_for_the_next_request() {
+fn completed_proxy_write_handles_unread_data_after_a_fired_one_shot() {
     let cfg = HttpConfig::default();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let connector = Connector::new();
@@ -1331,7 +1337,7 @@ fn completed_proxy_write_rearms_a_fired_one_shot_for_the_next_request() {
     let wait = || {
         let end = Instant::now() + Duration::from_secs(2);
         while connector.dispatch_network_events().unwrap() == 0 {
-            assert!(Instant::now() < end, "missing level-triggered read");
+            assert!(Instant::now() < end, "missing downstream notification");
             std::thread::yield_now();
         }
     };
@@ -1343,11 +1349,17 @@ fn completed_proxy_write_rearms_a_fired_one_shot_for_the_next_request() {
     let drive =
         |conn: &mut Connection| conn.tick(&cfg, &handler, false, &mut |_| Some("id".into()));
     let first = drive(&mut conn);
-    assert!(first.alive && first.logs.is_empty() && !conn.yielded());
-    wait();
-    let second = drive(&mut conn);
-    assert!(second.alive);
-    assert_eq!(second.logs.len(), 1);
+    assert!(first.alive && !conn.yielded());
+    if cfg!(target_os = "linux") {
+        // No notification is guaranteed for the unread suffix of the edge.
+        assert_eq!(first.logs.len(), 1);
+    } else {
+        assert!(first.logs.is_empty());
+        wait();
+        let second = drive(&mut conn);
+        assert!(second.alive);
+        assert_eq!(second.logs.len(), 1);
+    }
     peer.shutdown(Shutdown::Write).unwrap();
     wait();
     assert!(!drive(&mut conn).alive);
@@ -1950,4 +1962,92 @@ fn pending_exchange_releases_upload_and_keeps_only_requested_log_data() {
         assert_eq!(ctx.headers.len(), usize::from(access_log));
         assert!(state.request_storage() < 256);
     }
+}
+
+#[test]
+fn parked_exchange_checks_memory_once_per_boundary() {
+    use std::sync::atomic::AtomicUsize;
+    struct PendingReply(Arc<AtomicUsize>);
+    impl Handler for PendingReply {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            Reply::Pending(Box::new(Self(self.0.clone())))
+        }
+    }
+    impl Exchange for PendingReply {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn buffered_bytes(&self) -> usize {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        fn poll(&mut self, _: &ExchangeContext, _: &Waker, _: bool) -> Result<ExchangePoll, u16> {
+            Ok(ExchangePoll::Wait(None))
+        }
+    }
+    let cfg = HttpConfig::default();
+    let now = Instant::now();
+    let mut state = State::new(now);
+    state.exchanges = Some(Arc::new(ExchangeContext::new(
+        Connector::new(),
+        TimerService::new(),
+        &cfg,
+    )));
+    state.waker = Some(Waker::noop().clone());
+    let mut client = ScriptedIo::new(&request("/pending"));
+    let handler = PendingReply(Arc::default());
+    for _ in 0..2 {
+        assert!(tick(&mut state, &mut client, &cfg, &handler, false, now).alive);
+        assert!(state.waiting);
+        // Check the limit before/after polling, plus at most one final charge.
+        assert!(handler.0.swap(0, Ordering::Relaxed) <= 3);
+    }
+}
+
+#[test]
+fn completed_unlogged_request_recycles_only_empty_exact_size_strings() {
+    type Snapshot = (usize, usize, String, String);
+    struct Inspect(std::sync::Mutex<Vec<Snapshot>>);
+    impl Handler for Inspect {
+        fn handle(&self, ctx: &HttpContext) -> Response {
+            self.0.lock().unwrap().push((
+                ctx.method.as_ptr() as usize,
+                ctx.request_id.as_ptr() as usize,
+                ctx.method.clone(),
+                ctx.request_id.clone(),
+            ));
+            Response {
+                status: 200,
+                headers: vec![],
+                body: Default::default(),
+            }
+        }
+    }
+    let handler = Inspect(Default::default());
+    let cfg = HttpConfig {
+        access_log: false,
+        ..HttpConfig::default()
+    };
+    let now = Instant::now();
+    let mut state = State::new(now);
+    let mut io=ScriptedIo::new(b"GET /one HTTP/1.1\r\nHost: x\r\n\r\nPUT /two HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
+    assert!(
+        state
+            .tick(
+                &mut io,
+                &cfg,
+                &handler,
+                false,
+                &mut crate::request_id::for_turn(2),
+                now
+            )
+            .alive
+    );
+    let seen = handler.0.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0, seen[1].0);
+    assert_eq!(seen[0].1, seen[1].1);
+    assert_eq!(seen[0].2, "GET");
+    assert_eq!(seen[1].2, "PUT");
+    assert_ne!(seen[0].3, seen[1].3);
 }

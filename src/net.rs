@@ -6,6 +6,8 @@
 
 mod connector;
 mod datagram;
+mod direct;
+pub use direct::dispatch_ready;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sendfile;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -127,23 +129,41 @@ type Completion = (
     HandshakeCallback,
     Result<TlsHandshakeInfo, TlsFailure>,
 );
+// Queue one Arc per wake. All generations of a socket's watch share the
+// cancellation flag so closing it suppresses even a previous owner's wakes.
+struct IoWatch {
+    cancellation: Arc<AtomicBool>,
+    waker: Waker,
+}
 #[derive(Default)]
 pub(crate) struct Notifications {
     handshakes: Vec<Completion>,
-    ready: Vec<(Arc<AtomicBool>, Arc<Waker>)>,
+    ready: Vec<Arc<IoWatch>>,
+    #[cfg(target_os = "linux")]
+    direct: direct::Batch,
+    #[cfg(target_os = "linux")]
+    ready_limit: usize,
 }
 impl Notifications {
     // Both kinds of user code may reenter the connector. Never invoke them with
     // the connection or reactor locked.
     fn deliver(&mut self) {
+        self.deliver_handshakes();
+        self.deliver_ready();
+    }
+
+    fn deliver_handshakes(&mut self) {
         for (cancelled, callback, outcome) in self.handshakes.drain(..) {
             if !cancelled.load(Ordering::Acquire) {
                 callback(outcome);
             }
         }
-        for (cancelled, waker) in self.ready.drain(..) {
-            if !cancelled.load(Ordering::Acquire) {
-                waker.wake_by_ref();
+    }
+
+    fn deliver_ready(&mut self) {
+        for watch in self.ready.drain(..) {
+            if !watch.cancellation.load(Ordering::Acquire) {
+                watch.waker.wake_by_ref();
             }
         }
         // A burst of expired TLS handshakes can exceed the normal dispatch
@@ -151,9 +171,39 @@ impl Notifications {
         if self.handshakes.capacity() > reactor::DISPATCH_BUDGET {
             self.handshakes = Vec::new();
         }
-        if self.ready.capacity() > reactor::DISPATCH_BUDGET {
+        #[cfg(target_os = "linux")]
+        let limit = self.ready_limit.max(reactor::DISPATCH_BUDGET);
+        #[cfg(not(target_os = "linux"))]
+        let limit = reactor::DISPATCH_BUDGET;
+        if self.ready.capacity() > limit {
             self.ready = Vec::new();
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deliver_network(&mut self, count: usize) {
+        // Handshake completions are user callbacks, not socket wakers.
+        self.deliver_handshakes();
+        self.ready_limit = self.ready_limit.max(count.next_power_of_two());
+        let mut batch = std::mem::take(&mut self.direct);
+        batch.capture(|| self.deliver_ready());
+        self.direct = batch;
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dispatch_modules(
+        &mut self,
+        registry: &crate::module::Registry,
+        ctx: &crate::module::WorkerContext,
+    ) -> Result<(), String> {
+        self.direct.visit(|name, ids| {
+            let module = registry
+                .modules()
+                .iter()
+                .find(|m| m.name() == name)
+                .ok_or_else(|| format!("unknown network module {name}"))?;
+            module.on_network_ready(ids, ctx)
+        })
     }
 }
 // Pin sockets during Windows polling and off-thread file sends without
@@ -192,9 +242,13 @@ enum Transport {
 pub(super) struct ConnectionState {
     transport: Option<Transport>,
     registration: Option<reactor::Registration>,
-    waker: Option<Arc<Waker>>,
+    watch: Option<Arc<IoWatch>>,
     plain_interest: (bool, bool),
     plain_once: bool,
+    #[cfg(target_os = "linux")]
+    read_drained: bool,
+    #[cfg(target_os = "linux")]
+    terminal_edge: bool,
     callback: Option<HandshakeCallback>,
     outcome: Option<Result<TlsHandshakeInfo, TlsFailure>>,
     failure: Option<io::Error>,
@@ -226,6 +280,26 @@ impl ConnectionState {
             None => Ok(()),
         }
     }
+    fn idle_transport(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.terminal_edge {
+            return false;
+        }
+        if self.cancelled || self.failure.is_some() {
+            return false;
+        }
+        let socket = match &mut self.transport {
+            Some(Transport::Plain(socket)) => socket,
+            Some(Transport::Tls(stream)) => {
+                if !stream.idle_client() {
+                    return false;
+                }
+                stream.get_ref()
+            }
+            None => return false,
+        };
+        matches!(socket.peek(&mut [0; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+    }
     fn info(&self) -> Option<TlsHandshakeInfo> {
         match self.transport.as_ref()? {
             Transport::Tls(s) if !s.is_handshaking() && self.failure.is_none() => {
@@ -241,10 +315,11 @@ impl ConnectionState {
             _ => None,
         }
     }
-    fn advance(&mut self, ready: bool, notifications: &mut Notifications) {
+    fn advance(&mut self, ready: bool, notifications: &mut Notifications) -> bool {
         if self.cancelled {
-            return;
+            return false;
         }
+        let mut retry = false;
         // The reactor reconciles interests before delivering notifications.
         if ready && self.plain_once {
             self.plain_interest = (false, false);
@@ -253,7 +328,7 @@ impl ConnectionState {
         if self.failure.is_none() {
             if let Some(Transport::Tls(tls)) = &mut self.transport {
                 let result = if ready {
-                    tls.poll_io()
+                    tls.poll_bounded().map(|again| retry = again)
                 } else {
                     tls.check_timeout()
                 };
@@ -282,11 +357,13 @@ impl ConnectionState {
             }
         }
         if notify {
-            if let Some(waker) = &self.waker {
-                notifications
-                    .ready
-                    .push((self.cancellation.clone(), waker.clone()));
-            }
+            self.notify_ready(notifications);
+        }
+        retry
+    }
+    fn notify_ready(&self, notifications: &mut Notifications) {
+        if let Some(watch) = &self.watch {
+            notifications.ready.push(watch.clone());
         }
     }
     fn interest(&self) -> (bool, bool) {
@@ -324,9 +401,13 @@ impl Connection {
             state: std::sync::Arc::new(std::sync::Mutex::new(ConnectionState {
                 transport: Some(Transport::Plain(stream)),
                 registration: None,
-                waker: None,
+                watch: None,
                 plain_interest: (false, false),
                 plain_once: false,
+                #[cfg(target_os = "linux")]
+                read_drained: false,
+                #[cfg(target_os = "linux")]
+                terminal_edge: false,
                 callback: None,
                 outcome: None,
                 failure: None,
@@ -349,19 +430,39 @@ impl Connection {
     pub fn origin(&self) -> ConnectionOrigin {
         self.origin
     }
-    /// Arrange level-triggered notifications after registration with the worker
+    /// Arrange readiness notifications (edge-triggered on Linux) after registration with the worker
     /// connector. Plain connections start read-only. TLS derives its interests
     /// from the engine and also wakes on handshake failure without socket I/O.
     /// The waker runs outside core locks and should enqueue bounded module work.
     pub fn watch_io(&mut self, waker: Waker) {
+        Self::install_watch(self.lock(), waker);
+    }
+
+    /// Hand an idle connection to a new I/O owner only if a nonblocking
+    /// peek finds no EOF, errors or data, including buffered TLS records.
+    /// A failed check leaves the previous watch and any queued bytes intact.
+    /// The caller must independently verify application framing before reuse.
+    pub fn try_watch_idle(&mut self, waker: Waker) -> bool {
         let mut state = self.lock();
+        if !state.idle_transport() {
+            return false;
+        }
+        Self::install_watch(state, waker);
+        true
+    }
+
+    fn install_watch(mut state: std::sync::MutexGuard<'_, ConnectionState>, waker: Waker) {
         // Pooled sockets change owners twice per exchange. Reuse private
         // storage, but never redirect a notification already queued for
         // the previous owner. Both paths drop user wakers after unlocking.
-        let previous = if let Some(slot) = state.waker.as_mut().and_then(Arc::get_mut) {
-            (Some(std::mem::replace(slot, waker)), None)
+        let previous = if let Some(slot) = state.watch.as_mut().and_then(Arc::get_mut) {
+            (Some(std::mem::replace(&mut slot.waker, waker)), None)
         } else {
-            (None, state.waker.replace(Arc::new(waker)))
+            let watch = Arc::new(IoWatch {
+                cancellation: state.cancellation.clone(),
+                waker,
+            });
+            (None, state.watch.replace(watch))
         };
         // The reactor reads the current waker at dispatch. Handing a pooled
         // socket to a new owner need not queue another interest update.
@@ -376,7 +477,8 @@ impl Connection {
         drop(previous);
     }
 
-    /// Change the plaintext socket interests. Arm writable only when blocked
+    /// Linux readiness is edge-triggered. Drain to WouldBlock or explicitly
+    /// reschedule unfinished I/O before yielding. Arm writable only when blocked
     /// on a write, since a socket with send space is continuously writable.
     /// TLS ciphertext interests remain under reactor control.
     pub fn set_interest(&mut self, readable: bool, writable: bool) {
@@ -538,20 +640,41 @@ impl Connection {
         }
     }
 
+    /// A Linux TCP short read exhausted that edge. A coalesced close/error
+    /// or any subsequent readiness notification requires a fresh read.
+    #[cfg(target_os = "linux")]
+    pub fn can_park_read(&self) -> bool {
+        let state = self.lock();
+        state.read_drained
+            && state.plain_interest.0
+            && state.registration.is_some()
+            && !state.terminal_edge
+            && state.failure.is_none()
+            && matches!(state.transport, Some(Transport::Plain(_)))
+    }
+
+    /// Check the transport before returning a fully framed response to
+    /// an idle pool. Checkout must still verify that the socket is idle.
+    pub fn can_pool(&self, tls: bool) -> bool {
+        let mut state = self.lock();
+        #[cfg(target_os = "linux")]
+        if state.terminal_edge {
+            return false;
+        }
+        if tls {
+            matches!(state.transport, Some(Transport::Tls(_))) && state.idle_transport()
+        } else {
+            state.failure.is_none() && matches!(state.transport, Some(Transport::Plain(_)))
+        }
+    }
+
     /// Snapshot whether an outbound TLS client has no pending data, partial
     /// records or shutdown. A single nonblocking peek checks for unread wire
     /// bytes or EOF. The caller must also verify application framing and check
     /// again before assigning an idle socket to a new exchange.
     pub fn is_reusable_tls(&self) -> bool {
         let mut state = self.lock();
-        if state.failure.is_some() {
-            return false;
-        }
-        let Some(Transport::Tls(stream)) = &mut state.transport else {
-            return false;
-        };
-        stream.idle_client()
-            && matches!(stream.get_ref().peek(&mut [0; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        matches!(state.transport, Some(Transport::Tls(_))) && state.idle_transport()
     }
 
     pub fn tls_info(&self) -> Option<TlsHandshakeInfo> {
@@ -600,7 +723,7 @@ impl Connection {
 }
 impl Drop for Connection {
     fn drop(&mut self) {
-        let (callback, transport, waker) = {
+        let (callback, transport, watch) = {
             let mut state = self.lock();
             state.cancelled = true;
             state.changed();
@@ -610,12 +733,12 @@ impl Drop for Connection {
             (
                 state.callback.take(),
                 state.transport.take(),
-                state.waker.take(),
+                state.watch.take(),
             )
         };
         // Captured callback objects may themselves reenter a connector or drop connections.
         drop(callback);
-        drop(waker);
+        drop(watch);
         drop(transport);
     }
 }
@@ -624,7 +747,15 @@ impl Read for Connection {
         let mut state = self.lock();
         state.check_failure()?;
         match &mut state.transport {
-            Some(Transport::Plain(s)) => s.read(buf),
+            Some(Transport::Plain(s)) => {
+                let result = s.read(buf);
+                #[cfg(target_os = "linux")]
+                {
+                    // Only stream sockets have the short-read guarantee.
+                    state.read_drained = matches!(result, Ok(n) if n != 0 && n < buf.len());
+                }
+                result
+            }
             Some(Transport::Tls(s)) => {
                 let result = s.read(buf);
                 state.changed();
@@ -637,7 +768,14 @@ impl Read for Connection {
         let mut state = self.lock();
         state.check_failure()?;
         match &mut state.transport {
-            Some(Transport::Plain(s)) => s.read_vectored(bufs),
+            Some(Transport::Plain(s)) => {
+                let result = s.read_vectored(bufs);
+                #[cfg(target_os = "linux")]
+                {
+                    state.read_drained = false;
+                }
+                result
+            }
             Some(Transport::Tls(s)) => {
                 let result = s.read_vectored(bufs);
                 state.changed();

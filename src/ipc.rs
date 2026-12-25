@@ -1,10 +1,11 @@
-//! Portable, bounded version-4 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-5 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 4 adds region_bytes (u64) after
-//! shared_bytes in Init's configuration snapshot. It retains the v3 timer backend
-//! byte before modules and requires zero fd_count/flags/reserved, including
+//! flags:u16, reserved:u32. Version 5 adds network_event_batch (u64) after
+//! workers in Init's configuration snapshot. It retains the v4 region_bytes
+//! field after shared_bytes and the v3 timer backend byte before modules.
+//! All messages require zero fd_count/flags/reserved, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
 //! Message kinds 1..=10 follow `ControlMessage`
@@ -27,7 +28,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 4;
+pub const FRAME_VERSION: u16 = 5;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -388,6 +389,7 @@ impl Encoder {
     fn config(&mut self, config: &Config) -> io::Result<()> {
         let p = &config.process;
         self.usize(p.workers)?;
+        self.usize(p.network_event_batch)?;
         self.strings(&p.listen)?;
         self.path(&p.pid_file)?;
         self.u64(p.startup_timeout_ms)?;
@@ -630,6 +632,7 @@ impl<'a> Decoder<'a> {
 
     fn config(&mut self) -> io::Result<Config> {
         let workers = self.usize()?;
+        let network_event_batch = self.usize()?;
         let listen = self.strings()?;
         let pid_file = self.path()?;
         let startup_timeout_ms = self.u64()?;
@@ -649,6 +652,7 @@ impl<'a> Decoder<'a> {
         };
         let process = ProcessConfig {
             workers,
+            network_event_batch,
             listen,
             pid_file,
             startup_timeout_ms,
@@ -792,6 +796,7 @@ mod tests {
     fn custom_config() -> Config {
         let mut c = Config::default();
         c.process.workers = 3;
+        c.process.network_event_batch = 37;
         c.process.listen = vec!["[::1]:8181".into(), "127.0.0.1:9191".into()];
         c.process.pid_file = PathBuf::from("run/custom.pid");
         c.process.startup_timeout_ms = 1001;
@@ -874,6 +879,10 @@ mod tests {
                 panic!("wrong variant")
             };
             assert_eq!(decoded.config.modules, config.modules);
+            assert_eq!(
+                decoded.config.process.network_event_batch,
+                config.process.network_event_batch
+            );
             assert_eq!(decoded.config.process.pid_file, config.process.pid_file);
             assert_eq!(decoded.config.logging.directory, config.logging.directory);
             assert_eq!(decoded.config.timer.backend, config.timer.backend);
@@ -895,7 +904,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 5, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -909,11 +918,24 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 4, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 5, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
         );
+    }
+
+    #[test]
+    fn init_network_event_batch_is_a_checked_u64_after_workers() {
+        let bytes = init(custom_config()).encode().unwrap();
+        // Worker identity (slot, generation, incarnation) and process.workers.
+        let offset = HEADER_SIZE + 4 * 8;
+        assert_eq!(&bytes[offset..offset + 8], &37u64.to_le_bytes());
+        for size in [0, 65_537, u64::MAX] {
+            let mut invalid = bytes.clone();
+            invalid[offset..offset + 8].copy_from_slice(&size.to_le_bytes());
+            invalid_frame(&invalid);
+        }
     }
 
     #[test]
@@ -1054,7 +1076,7 @@ mod tests {
                 incarnation: 1,
             }),
         ] {
-            for version in [0, 1, 2, 3, FRAME_VERSION + 1, u16::MAX] {
+            for version in [0, 1, 2, 3, 4, FRAME_VERSION + 1, u16::MAX] {
                 let mut bytes = message.encode().unwrap();
                 bytes[4..6].copy_from_slice(&version.to_le_bytes());
                 assert_eq!(

@@ -85,6 +85,11 @@ impl Exchange for Pending {
         self.source.large_http1_uploads()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn http1_static_credit(&mut self) {
+        self.source.http1_static_credit();
+    }
+
     fn uses_proxy_timeouts(&self) -> bool {
         self.source.uses_proxy_timeouts()
     }

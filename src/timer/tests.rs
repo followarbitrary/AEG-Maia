@@ -1164,6 +1164,63 @@ fn drain_budgeted(
 }
 
 #[test]
+fn empty_ready_queue_distinguishes_partial_and_finished_cascades_at_the_same_tick() {
+    let origin = Instant::now();
+    let service = TimerService::with_origin(origin);
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let first = service
+        .schedule(at(origin, 257), None, recording_task(&calls))
+        .unwrap();
+    let second = service
+        .schedule(at(origin, 258), None, recording_task(&calls))
+        .unwrap();
+    // Both deadlines cascade at 256. Each turn uses its entire move budget,
+    // but only the first must keep the poller awake.
+    let now = at(origin, 256);
+    for (pending, wait_ms) in [(true, 0), (false, 1)] {
+        let stats = service.dispatch_with_budget_at(now, work_budget(1, 1));
+        assert!(!stats.busy);
+        assert_eq!((stats.maintenance, stats.callbacks), (1, 0));
+        assert_eq!(stats.has_pending, pending);
+        assert_eq!(
+            service.next_timeout_at(now, Duration::from_secs(1)),
+            Duration::from_millis(wait_ms)
+        );
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    assert_eq!(service.dispatch_at(at(origin, 257), 1), 1);
+    assert_eq!(service.dispatch_at(at(origin, 258), 1), 1);
+    assert_eq!(*calls.lock().unwrap(), [first, second]);
+}
+
+#[test]
+fn empty_ready_queue_keeps_due_siblings_when_maintenance_cannot_progress() {
+    for backend in [TimerBackend::Wheel, TimerBackend::RbTree] {
+        let origin = Instant::now();
+        let service = TimerService::with_origin_backend(origin, backend);
+        let now = at(origin, 1);
+        for _ in 0..2 {
+            service.schedule_at(now, |_| {}).unwrap();
+        }
+        let first = service.dispatch_with_budget_at(now, work_budget(1, 1));
+        assert_eq!(first.callbacks, 1);
+        // The cursor has reached the cutoff, but a sibling is still due.
+        let blocked = service.dispatch_with_budget_at(now, work_budget(0, 1));
+        assert!(!blocked.busy);
+        assert_eq!((blocked.maintenance, blocked.callbacks), (0, 0));
+        assert!(blocked.has_pending);
+        assert_eq!(
+            service.next_timeout_at(now, Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        let last = service.dispatch_with_budget_at(now, work_budget(1, 1));
+        assert_eq!(last.callbacks, 1);
+        assert!(!last.has_pending);
+        assert!(service.is_empty());
+    }
+}
+
+#[test]
 fn dispatch_budget_bitmap_selection_skips_current_coarse_slot_from_next_revolution() {
     let origin = Instant::now();
     let service = TimerService::with_origin(origin);

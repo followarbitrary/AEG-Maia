@@ -60,7 +60,6 @@ pub(crate) struct Connection {
     last_tls_written: u64,
     was_handshaking: bool,
     tls_snapshot_taken: bool,
-    entered_proxy_wait: bool,
 }
 
 impl Connection {
@@ -73,17 +72,12 @@ impl Connection {
             last_tls_written: 0,
             was_handshaking,
             tls_snapshot_taken: false,
-            entered_proxy_wait: false,
         }
     }
 
     pub(crate) fn watch_io(&mut self, waker: Waker) {
         self.state.waker = Some(waker.clone());
         self.stream.watch_io(waker);
-    }
-
-    pub(crate) fn entered_proxy_wait(&self) -> bool {
-        self.entered_proxy_wait
     }
 
     pub(crate) fn yielded(&self) -> bool {
@@ -113,6 +107,7 @@ impl Connection {
         self.state.deadline(config)
     }
 
+    #[cfg(test)]
     pub(crate) fn tick(
         &mut self,
         config: &HttpConfig,
@@ -120,8 +115,17 @@ impl Connection {
         draining: bool,
         next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
     ) -> TickResult {
-        self.entered_proxy_wait = false;
-        let now = Instant::now();
+        self.tick_at(config, handler, draining, next_id, Instant::now())
+    }
+
+    pub(crate) fn tick_at(
+        &mut self,
+        config: &HttpConfig,
+        handler: &dyn Handler,
+        draining: bool,
+        next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
+        now: Instant,
+    ) -> TickResult {
         self.state.begin_drain(draining, config, now);
         let handshaking = self.was_handshaking && self.stream.is_handshaking();
         if self.was_handshaking && !handshaking {
@@ -196,7 +200,6 @@ impl Connection {
                 // complete request. Pipelined data or EOF can wake us once,
                 // but cannot rearm or consume input while still waiting.
                 self.stream.set_interest_once(true, false);
-                self.entered_proxy_wait = !self.state.draining;
             } else {
                 self.stream
                     .set_interest(!write && !self.state.waiting, write && !self.state.waiting);
@@ -241,6 +244,23 @@ impl Pending {
 }
 
 trait ClientIo: Read + Write {
+    #[cfg(target_os = "linux")]
+    const SMALL_SENDFILE: bool = false;
+
+    #[cfg(target_os = "linux")]
+    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
+        self.file_sender()?.send_at(file, offset, len)
+    }
+
+    fn can_park_read(&self) -> bool {
+        !cfg!(target_os = "linux")
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
         Err(io::ErrorKind::Unsupported.into())
@@ -248,6 +268,24 @@ trait ClientIo: Read + Write {
 }
 
 impl ClientIo for CoreConnection {
+    #[cfg(target_os = "linux")]
+    const SMALL_SENDFILE: bool = true;
+
+    #[cfg(target_os = "linux")]
+    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
+        CoreConnection::write_before_file(self, buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
+        CoreConnection::send_file_at(self, file, offset, len)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn can_park_read(&self) -> bool {
+        CoreConnection::can_park_read(self)
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
         CoreConnection::file_sender(self)
@@ -300,7 +338,7 @@ struct State {
     parser: RequestParser,
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
-    pending: Option<Box<Pending>>,
+    pending: Option<Pending>,
     // Waiting pauses downstream I/O until the exchange can make progress.
     waiting: bool,
     wake_at: Option<Instant>,
@@ -411,6 +449,14 @@ impl State {
             .is_some_and(|p| p.exchange.uses_proxy_timeouts())
     }
 
+    fn keep_alive_between_requests(&self) -> bool {
+        !self.closed
+            && self.output.is_empty()
+            && self.pending.is_none()
+            && self.requests_handled > 0
+            && self.input.is_empty()
+    }
+
     fn io_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         if let Some(start) = self.write_started {
             return self.write_progress.deadline(
@@ -420,12 +466,7 @@ impl State {
                 Some(self.last_activity),
             );
         }
-        let idle = if !self.closed
-            && self.output.is_empty()
-            && self.pending.is_none()
-            && self.requests_handled > 0
-            && self.input.is_empty()
-        {
+        let idle = if self.keep_alive_between_requests() {
             Duration::from_millis(config.effective_keep_alive_timeout_ms())
         } else {
             config.response_wait(self.waiting_for_proxy_head())
@@ -451,7 +492,7 @@ impl State {
     fn request_storage(&self) -> usize {
         self.parser
             .retained_bytes()
-            .saturating_add(self.pending.as_deref().map_or(0, Pending::retained_bytes))
+            .saturating_add(self.pending.as_ref().map_or(0, Pending::retained_bytes))
     }
 
     fn retained_bytes(&self) -> usize {
@@ -631,7 +672,18 @@ impl State {
                         attempts_left -= 1;
                         #[cfg(windows)]
                         let result = file.poll(stream, io_left);
-                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        #[cfg(target_os = "linux")]
+                        let inline = file.inline();
+                        #[cfg(target_os = "linux")]
+                        let result = if inline {
+                            file.send_small(io_left, |file, at, len| {
+                                stream.send_file_at(file, at, len)
+                            })
+                            .map(Some)
+                        } else {
+                            file.poll(|| stream.file_sender())
+                        };
+                        #[cfg(target_os = "macos")]
                         let result = file.poll(|| stream.file_sender());
                         if matches!(result, Ok(None)) {
                             self.write_progress.wait_for_source(now);
@@ -645,14 +697,19 @@ impl State {
                             Ok(Some(n)) => {
                                 self.transport_sent = self.transport_sent.saturating_add(n as u64);
                                 self.last_activity = now;
-                                // Windows writes on the worker. Native sendfile runs
-                                // off-thread and can exceed this turn's byte budget.
+                                // Every inline short write consumes this turn's budget.
+                                // Off-thread batches may exceed it on completion.
                                 #[cfg(windows)]
                                 {
                                     io_left -= n;
                                 }
+                                #[cfg(target_os = "linux")]
+                                if inline || file.remaining() == 0 {
+                                    io_left = io_left.saturating_sub(n);
+                                    complete_reply |= inline && file.remaining() == 0;
+                                }
                                 if file.remaining() == 0 {
-                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    #[cfg(target_os = "macos")]
                                     {
                                         io_left = io_left.saturating_sub(n);
                                     }
@@ -764,9 +821,8 @@ impl State {
                     self.write_started = None;
                     self.write_progress = WriteProgress::default();
                     self.transport_sent = 0;
-                    // After a buffered or coalesced response, let the level-triggered
-                    // read watch pick up the next request or FIN. Buffered
-                    // pipeline bytes, TLS and budget yields still need drive().
+                    // Only a confirmed drained TCP edge permits parking
+                    // without a final EAGAIN. FIN and TLS still need drive().
                     if std::mem::take(&mut complete_reply)
                         && self.waker.is_some()
                         && self.tls.is_none()
@@ -776,6 +832,7 @@ impl State {
                         && handled < REQUEST_BUDGET
                         && io_left > 0
                         && attempts_left > 0
+                        && stream.can_park_read()
                     {
                         return true;
                     }
@@ -792,7 +849,20 @@ impl State {
                 attempts_left -= 1;
                 let header = self.output.len();
                 let write = if end <= header {
-                    stream.write(&self.output[self.written..end])
+                    let head = &self.output[self.written..end];
+                    #[cfg(target_os = "linux")]
+                    let more = io_left > head.len()
+                        && attempts_left > 0
+                        && self.file.as_ref().is_some_and(|file| file.inline());
+                    #[cfg(target_os = "linux")]
+                    let result = if more {
+                        stream.write_before_file(head)
+                    } else {
+                        stream.write(head)
+                    };
+                    #[cfg(not(target_os = "linux"))]
+                    let result = stream.write(head);
+                    result
                 } else if self.written >= header {
                     stream.write(&tail[self.written - header..end - header])
                 } else {
@@ -936,7 +1006,23 @@ impl State {
                         // The completed request gets one head deadline, including
                         // any remaining setup. Partial upstream heads never renew it.
                         self.last_activity = now;
-                        self.pending = Some(Box::new(Pending { ctx, exchange }));
+                        let pending = Pending { ctx, exchange };
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        let pending = {
+                            let mut pending = pending;
+                            #[cfg(target_os = "linux")]
+                            if S::SMALL_SENDFILE
+                                && self.tls.is_none()
+                                && pending.ctx.method == "GET"
+                            {
+                                pending.exchange.allow_small_sendfile();
+                            }
+                            if self.lease.as_ref().is_some_and(Lease::has_static_credit) {
+                                pending.exchange.http1_static_credit();
+                            }
+                            pending
+                        };
+                        self.pending = Some(pending);
                         continue;
                     }
                     complete_reply = cached.is_some() || matches!(reply, Reply::Buffered(_));
@@ -965,15 +1051,17 @@ impl State {
                         self.last_activity = now;
                         continue;
                     }
-                    if self.retained_bytes() > buffer_limit {
+                    let mut retained = self.retained_bytes();
+                    if retained > buffer_limit {
                         // Release consumed wire bytes and spare decoded body
                         // capacity before rejecting an incomplete request.
                         self.input.shrink_to_fit();
                         if let Some(excess) = self.retained_bytes().checked_sub(buffer_limit) {
                             self.parser.trim_body_capacity(excess);
                         }
+                        retained = self.retained_bytes();
                     }
-                    if self.retained_bytes() > buffer_limit && self.pending.is_none() {
+                    if retained > buffer_limit && self.pending.is_none() {
                         if !self.queue_error(503, config, next_id, logs) {
                             return false;
                         }
@@ -981,7 +1069,7 @@ impl State {
                     }
                     if send_continue {
                         const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-                        if buffer_limit - self.retained_bytes() < CONTINUE.len() {
+                        if buffer_limit - retained < CONTINUE.len() {
                             if !self.queue_error(503, config, next_id, logs) {
                                 return false;
                             }
@@ -996,7 +1084,14 @@ impl State {
                     if self.pending.is_some() || self.parser.exchange().is_some() {
                         let expired =
                             was_waiting && self.io_deadline(config).is_some_and(|end| now >= end);
-                        match self.advance_exchange(config, now, expired, buffer_limit, logs) {
+                        match self.advance_exchange(
+                            config,
+                            now,
+                            expired,
+                            retained > buffer_limit,
+                            buffer_limit,
+                            logs,
+                        ) {
                             Step::Receive => {}
                             Step::Wait => return true,
                             Step::Close => return false,
@@ -1168,9 +1263,25 @@ impl State {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn fallback_file(&mut self, buffer_limit: usize) -> bool {
+        // A small native send may be rejected after writing the head.
+        // Fit both the source block and output inside existing credit.
+        #[cfg(target_os = "linux")]
+        let buffer_limit = if self.file.as_ref().is_some_and(|f| f.small_file())
+            && self.lease.as_ref().is_some_and(Lease::has_static_credit)
+        {
+            buffer_limit.min(crate::admission::STATIC_HTTP1_CHARGE)
+        } else {
+            buffer_limit
+        };
         let available = buffer_limit.saturating_sub(self.input.capacity());
         let size = (available / 2)
-            .min(READ_CHUNK)
+            .min(
+                self.file
+                    .as_ref()
+                    .expect("active transfer")
+                    .remaining()
+                    .min(READ_CHUNK as u64) as usize,
+            )
             .min(available.saturating_sub(self.output.capacity()));
         if size == 0 {
             return false;
@@ -1235,6 +1346,7 @@ impl State {
         config: &HttpConfig,
         now: Instant,
         expired: bool,
+        over_budget: bool,
         buffer_limit: usize,
         logs: &mut Vec<AccessLog>,
     ) -> Step {
@@ -1247,7 +1359,7 @@ impl State {
                 None => self.parser.exchange(),
             };
             Err(crate::timeout::exchange_timeout(exchange, self.paused))
-        } else if self.retained_bytes() > buffer_limit {
+        } else if over_budget {
             Err(503)
         } else {
             self.poll_exchange(&mut hint)
@@ -1397,6 +1509,11 @@ impl State {
             self.close_after_write = true;
             (self.output, status) = error_response(503, ctx.version, head, Some(&ctx.request_id));
         }
+        if !config.access_log {
+            super::parser::recycle_method(ctx.request.method);
+            crate::request_id::recycle(ctx.request_id);
+            return;
+        }
         self.access_fields.record(
             logs,
             config,
@@ -1496,6 +1613,10 @@ impl State {
                     self.close_after_write,
                     Some(&ctx.request_id),
                 )?;
+                #[cfg(target_os = "linux")]
+                if self.file.as_ref().is_some_and(|file| file.small_file()) {
+                    crate::static_files::recycle_fields(response.headers);
+                }
                 let mut remaining = response.length;
                 if let Some(payload) = &self.payload {
                     let size = payload.bytes().len() as u64;
@@ -1980,10 +2101,11 @@ mod tests {
         let result = tick(&mut state, &mut io, &cfg, &handler, false, now);
         assert!(result.alive && !state.yielded && !state.waiting);
         assert_eq!(io.write_calls, 2);
-        assert_eq!(io.read_calls, 1);
+        let reads = if cfg!(target_os = "linux") { 2 } else { 1 };
+        assert_eq!(io.read_calls, reads);
         io.input.extend(request("/three"));
         assert!(tick(&mut state, &mut io, &cfg, &handler, false, now).alive);
-        assert_eq!((io.write_calls, io.read_calls), (3, 2));
+        assert_eq!((io.write_calls, io.read_calls), (3, 2 * reads));
         io.eof = true;
         assert!(!tick(&mut state, &mut io, &cfg, &handler, false, now).alive);
     }
@@ -2427,8 +2549,8 @@ mod tests {
             connector.dispatch_network_events().unwrap();
             assert!(Instant::now() < deadline);
         }
-        // Repeated level-triggered notifications must coalesce. Otherwise one
-        // connection could consume multiple 32 KiB budgets in a single turn.
+        // Repeated notifications must coalesce, including a portable reactor
+        // reporting the same read more than once before dispatch.
         for _ in 0..4 {
             connector.dispatch_network_events().unwrap();
         }
@@ -2473,7 +2595,7 @@ mod tests {
     }
 
     #[test]
-    fn ready_batch_serves_a_returning_keep_alive_before_a_just_served_peer() {
+    fn portable_notifications_preserve_delivery_order_regardless_of_previous_service() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut scheduler = Scheduler::new(TimerService::new());
         let config = HttpConfig::default();
@@ -2503,11 +2625,257 @@ mod tests {
         }
         notify(&mut hot, "/hot");
         notify(&mut returning, "/returning");
-        let logs = scheduler.tick(&config, &handler, false).unwrap();
+        let now = Instant::now();
+        let logs = scheduler
+            .tick_with_clock(&config, &handler, false, || now)
+            .unwrap();
         assert_eq!(
             logs.iter().map(AccessLog::path).collect::<Vec<_>>(),
-            [Some("/returning"), Some("/hot")]
+            [Some("/hot"), Some("/returning")]
         );
+        assert!(!scheduler.has_pending_work());
+    }
+
+    // Confirm the peer has data in the socket without dispatching a
+    // standalone connector notification. The worker supplies IDs directly.
+    fn slot_with_input(
+        scheduler: &mut Scheduler,
+        listener: &TcpListener,
+        config: &HttpConfig,
+        input: &[u8],
+    ) -> (u64, TcpStream) {
+        let (mut stream, mut peer) = core_pair(listener);
+        peer.write_all(input).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stream.try_watch_idle(Waker::noop().clone()) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let id = scheduler
+            .insert(Connection::new(stream, Instant::now()), config)
+            .unwrap();
+        (id, peer)
+    }
+
+    #[test]
+    fn extending_http1_deadline_keeps_an_earlier_wakeup_without_polling_io() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let config = HttpConfig {
+            idle_timeout_ms: 250,
+            keep_alive_timeout_ms: Some(60000),
+            ..HttpConfig::default()
+        };
+        let handler = TestHandler::new();
+        let (id, mut peer) = slot_with_input(&mut scheduler, &listener, &config, &request("/one"));
+        assert_eq!(
+            scheduler
+                .network_ready(&[id], &config, &handler, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(timers.next_timeout(Duration::from_secs(60)) <= Duration::from_secs(1));
+        peer.write_all(&request("/two")).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while timers.dispatch(64) == 0 {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+        assert_eq!(handler.count(), 1);
+        assert_eq!(timers.len(), 1);
+        assert_eq!(
+            scheduler
+                .network_ready(&[id], &config, &handler, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(handler.count(), 2);
+    }
+
+    #[test]
+    fn shorter_keep_alive_is_armed_immediately_and_shutdown_invalidates_alarm() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let config = HttpConfig {
+            idle_timeout_ms: 60_000,
+            keep_alive_timeout_ms: Some(250),
+            ..HttpConfig::default()
+        };
+        let handler = TestHandler::new();
+        let (id, _peer) = slot_with_input(&mut scheduler, &listener, &config, &request("/one"));
+        scheduler
+            .network_ready(&[id], &config, &handler, false)
+            .unwrap();
+        assert!(timers.next_timeout(Duration::from_secs(60)) <= Duration::from_secs(1));
+        timers.shutdown();
+        let config = HttpConfig {
+            keep_alive_timeout_ms: Some(60_000),
+            ..config
+        };
+        assert!(
+            scheduler
+                .network_ready(&[id], &config, &handler, false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn direct_network_batch_preserves_order_across_the_continuation_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut scheduler = Scheduler::new(TimerService::new());
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let mut sockets = Vec::new();
+        for n in 0..=crate::CONNECTIONS_PER_TICK {
+            sockets.push(slot_with_input(
+                &mut scheduler,
+                &listener,
+                &config,
+                &request(&format!("/{n}")),
+            ));
+        }
+        assert!(!scheduler.has_pending_work());
+        let ids = sockets.iter().rev().map(|(id, _)| *id).collect::<Vec<_>>();
+        let logs = scheduler
+            .network_ready(&ids, &config, &handler, false)
+            .unwrap();
+        assert_eq!(logs.len(), sockets.len());
+        for (n, log) in logs.iter().rev().enumerate() {
+            assert_eq!(log.path().unwrap(), format!("/{n}"));
+        }
+        assert!(!scheduler.has_pending_work());
+    }
+
+    #[test]
+    fn direct_duplicate_socket_wakes_preserve_pipeline_budget_and_continuation() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut scheduler = Scheduler::new(TimerService::new());
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let (id, _peer) = slot_with_input(
+            &mut scheduler,
+            &listener,
+            &config,
+            &request("/pipe").repeat(REQUEST_BUDGET + 1),
+        );
+        // A timer was already pending before the client and upstream socket
+        // woke the same exchange in the current kernel batch.
+        scheduler.wake_all();
+        let logs = scheduler
+            .network_ready(&[id, id], &config, &handler, false)
+            .unwrap();
+        assert_eq!(logs.len(), REQUEST_BUDGET);
+        assert!(scheduler.has_pending_work());
+        assert_eq!(scheduler.tick(&config, &handler, false).unwrap().len(), 1);
+        assert!(!scheduler.has_pending_work());
+    }
+
+    #[test]
+    fn reused_slot_rejects_late_network_and_timer_wakes() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let (old, _old_peer) = slot_with_input(
+            &mut scheduler,
+            &listener,
+            &config,
+            b"GET /old HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
+        );
+        scheduler.wake_all();
+        assert_eq!(
+            scheduler
+                .network_ready(&[old], &config, &handler, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(scheduler.is_empty() && timers.is_empty());
+        let (new, _new_peer) =
+            slot_with_input(&mut scheduler, &listener, &config, &request("/new"));
+        assert_eq!(old as u16, new as u16);
+        assert_ne!(old, new);
+        assert!(
+            scheduler
+                .network_ready(&[old], &config, &handler, false)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+        assert_eq!(handler.count(), 1);
+        assert_eq!(timers.len(), 1);
+        let logs = scheduler
+            .network_ready(&[new], &config, &handler, false)
+            .unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].path(), Some("/new"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn one_read_edge_drains_short_pipeline_reads_and_fin() {
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.waker = Some(Waker::noop().clone());
+        let mut io = ScriptedIo::new(&request("/one"));
+        io.input.extend(request("/two"));
+        io.read_quantum = request("/one").len();
+        io.eof = true;
+        let result = tick(
+            &mut state,
+            &mut io,
+            &HttpConfig::default(),
+            &TestHandler::new(),
+            false,
+            now,
+        );
+        assert!(!result.alive);
+        assert_eq!(io.read_calls, 3);
+        assert_eq!(io.write_calls, 2);
+        assert_eq!(
+            result.logs.iter().map(AccessLog::path).collect::<Vec<_>>(),
+            [Some("/one"), Some("/two")]
+        );
+    }
+
+    #[test]
+    fn scheduler_budget_yields_without_losing_a_wake_during_drain() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let timers = TimerService::new();
+        let mut scheduler = Scheduler::new(timers.clone());
+        let mut peers = Vec::new();
+        for _ in 0..3 {
+            let (stream, peer) = core_pair(&listener);
+            scheduler
+                .insert(Connection::new(stream, Instant::now()), &config)
+                .unwrap();
+            peers.push(peer);
+        }
+        scheduler.wake_all();
+        let mut next = Instant::now();
+        scheduler
+            .tick_with_clock(&config, &handler, true, || {
+                let now = next;
+                next += Duration::from_millis(2);
+                now
+            })
+            .unwrap();
+        assert_eq!(scheduler.len(), 2);
+        assert_eq!(timers.len(), 2);
+        assert!(scheduler.has_pending_work());
+        scheduler.wake_all();
+        scheduler
+            .tick_with_clock(&config, &handler, true, || next)
+            .unwrap();
+        assert!(scheduler.is_empty() && timers.is_empty());
         assert!(!scheduler.has_pending_work());
     }
 
@@ -2563,7 +2931,10 @@ mod tests {
         scheduler.wake_all();
         scheduler.wake_all();
         assert!(scheduler.has_pending_work());
-        scheduler.tick(&config, &handler, true).unwrap();
+        let now = Instant::now();
+        scheduler
+            .tick_with_clock(&config, &handler, true, || now)
+            .unwrap();
         assert_eq!(scheduler.len(), 1);
         assert_eq!(timers.len(), 1);
         assert!(scheduler.has_pending_work());

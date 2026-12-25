@@ -414,9 +414,12 @@ impl TimingWheel {
                 .is_some_and(|(_, tick)| tick <= self.observed)
     }
 
-    fn advance(&mut self, budget: DispatchBudget, started: Instant) -> usize {
+    // Return the move count and the pending-work snapshot under this lock.
+    // The wheel already knows whether it stopped inside a due bucket.
+    fn advance(&mut self, budget: DispatchBudget, started: Instant) -> (usize, bool) {
         if self.backend == TimerBackend::RbTree {
-            return self.rb_advance(budget, started);
+            let moved = self.rb_advance(budget, started);
+            return (moved, self.has_pending());
         }
         let mut moved = 0;
         while let Some((bucket, activation)) = self.next_activation() {
@@ -427,7 +430,7 @@ impl TimingWheel {
                 if moved >= budget.max_maintenance || started.elapsed() >= budget.max_duration {
                     // Do not jump to observed or detach the rest of this bucket.
                     // Its links, occupancy and activation survive the next turn.
-                    return moved;
+                    return (moved, true);
                 }
                 self.cursor = activation;
                 self.unlink(sequence);
@@ -436,7 +439,7 @@ impl TimingWheel {
             }
         }
         self.cursor = self.observed;
-        moved
+        (moved, self.buckets[READY].head.is_some())
     }
 }
 
@@ -700,7 +703,18 @@ impl TimerService {
                 };
             }
             state.wheel.observe(now);
-            state.wheel.advance(budget, started)
+            let (moved, has_pending) = state.wheel.advance(budget, started);
+            // No callback can change this snapshot before we unlock. Avoid
+            // relocking for an empty queue and scanning the wheel again.
+            if state.wheel.buckets[READY].head.is_none() {
+                return DispatchStats {
+                    maintenance: moved,
+                    has_pending,
+                    elapsed: started.elapsed(),
+                    ..DispatchStats::default()
+                };
+            }
+            moved
         };
         let mut count = 0;
         while count < budget.max_callbacks && started.elapsed() < budget.max_duration {

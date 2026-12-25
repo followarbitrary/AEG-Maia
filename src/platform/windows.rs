@@ -162,7 +162,7 @@ pub(crate) struct Channel {
     pipe: OwnedHandle,
     child: Option<Child>,
     verified: Cell<bool>,
-    // Boot records must precede the first v4 Init frame, including on retries.
+    // Boot records must precede the first Init frame, including on retries.
     bootstrap: RefCell<VecDeque<Vec<u8>>>,
 }
 
@@ -501,7 +501,7 @@ mod tests {
         let encoded = frame.encode().unwrap();
         assert_eq!(encoded.len(), MAX_FRAME_SIZE);
         // Each record fills one pipe quota. Retrying must never resend a
-        // successful record or publish the v4 frame ahead of the bootstrap.
+        // successful record or publish the Init frame ahead of the bootstrap.
         server
             .bootstrap
             .borrow_mut()

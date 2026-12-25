@@ -341,10 +341,16 @@ impl<S: Read + Write> TlsStream<S> {
     /// Lack of readiness is not an error. `Read`, `Write`, `flush`, and timeout
     /// checks never drive network I/O; `Connection` encapsulates this interface.
     pub fn poll_io(&mut self) -> io::Result<()> {
+        self.poll_bounded().map(|_| ())
+    }
+
+    /// True when a budget or interruption prevented draining an edge.
+    pub(super) fn poll_bounded(&mut self) -> io::Result<bool> {
         self.check_timeout()?;
+        let mut retry = false;
         let mut read_budget = IO_BUDGET;
         let mut write_budget = IO_BUDGET;
-        for _ in 0..IO_ROUNDS {
+        for round in 0..IO_ROUNDS {
             let mut progressed = false;
             if self.connection.wants_write() && write_budget > 0 {
                 let mut writer = LimitedWriter {
@@ -363,9 +369,8 @@ impl<S: Read + Write> TlsStream<S> {
                         self.bytes_written = self.bytes_written.wrapping_add(n as u64);
                         progressed = true;
                     }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || super::socket_interrupted(&e) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if super::socket_interrupted(&e) => retry = true,
                     Err(e) => return self.fail(e),
                 }
             }
@@ -398,17 +403,18 @@ impl<S: Read + Write> TlsStream<S> {
                             ));
                         }
                     }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::WouldBlock
-                            || super::socket_interrupted(&e) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) if super::socket_interrupted(&e) => retry = true,
                     Err(e) => return self.fail(e),
                 }
             }
             if !progressed {
                 break;
             }
+            retry |= round + 1 == IO_ROUNDS;
         }
-        self.check_timeout()
+        self.check_timeout()?;
+        Ok(retry || read_budget == 0 || write_budget == 0)
     }
 
     /// Queue a TLS close-notify. The core reactor must poll to send it.

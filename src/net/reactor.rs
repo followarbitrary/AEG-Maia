@@ -6,6 +6,11 @@ use std::{
     sync::{Arc, Mutex, Weak},
     time::Instant,
 };
+// Explicit, standalone polls have no process configuration. Worker polls
+// use the caller's entire, configurable batch without a second limit.
+#[cfg(target_os = "linux")]
+pub(super) const DISPATCH_BUDGET: usize = crate::config::DEFAULT_NETWORK_EVENT_BATCH;
+#[cfg(not(target_os = "linux"))]
 pub(super) const DISPATCH_BUDGET: usize = 64;
 // Application I/O only marks changed tokens. The worker consumes these after
 // each turn without visiting idle connections or nesting the reactor lock in
@@ -100,6 +105,10 @@ impl ConnectionReactor {
             .next_token
             .checked_add(1)
             .ok_or_else(|| io::Error::other("connection token space exhausted"))?;
+        #[cfg(target_os = "linux")]
+        if self.next_token >= crate::platform::NETWORK_LIMIT - crate::platform::NETWORK_TAG {
+            return Err(io::Error::other("worker network token space exhausted"));
+        }
         self.entries.insert(
             self.next_token,
             Entry {
@@ -127,9 +136,37 @@ impl ConnectionReactor {
         Ok(self.backend.as_mut().unwrap())
     }
     #[cfg(target_os = "linux")]
-    pub(super) fn fd(&mut self) -> io::Result<std::os::fd::RawFd> {
-        Ok(self.backend()?.fd())
+    pub(super) fn attach_worker_poller(
+        &mut self,
+        epoll: Arc<std::os::fd::OwnedFd>,
+    ) -> io::Result<()> {
+        if self.backend.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "reactor already attached",
+            ));
+        }
+        self.backend = Some(sys::Backend::worker(epoll));
+        Ok(())
     }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn dispatch_ready(
+        &mut self,
+        tokens: &[u64],
+        notifications: &mut Notifications,
+    ) -> io::Result<usize> {
+        let mut dispatched = 0;
+        for &token in tokens {
+            if token == 0 {
+                self.backend.as_ref().unwrap().drain_signal()?;
+            } else if self.update(token, true, notifications)? {
+                dispatched += 1;
+            }
+        }
+        Ok(dispatched)
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     pub(super) fn worker_waker(&mut self) -> io::Result<std::task::Waker> {
         self.backend()?.worker_waker()
@@ -158,6 +195,11 @@ impl ConnectionReactor {
         ready: bool,
         notifications: &mut Notifications,
     ) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        let (token, terminal) = (
+            token & !crate::platform::NETWORK_TAG,
+            token & crate::platform::NETWORK_TAG != 0,
+        );
         let Some(entry) = self.entries.get(&token) else {
             return Ok(false);
         };
@@ -170,14 +212,37 @@ impl ConnectionReactor {
             self.remove(token);
             return Ok(false);
         }
+        #[cfg(target_os = "linux")]
+        if ready {
+            state.read_drained = false;
+            state.terminal_edge |= terminal;
+        }
+        // A plaintext event on an unchanged watch only
+        // needs notification. Leave one-shot disarming, interest changes,
+        // errors and TLS handshake progress to the full update below.
+        if ready
+            && !state.plain_once
+            && state.failure.is_none()
+            && matches!(state.transport, Some(super::Transport::Plain(_)))
+            && state.plain_interest == entry.interest
+            && entry.interest != (false, false)
+        {
+            state.notify_ready(notifications);
+            return Ok(true);
+        }
         if ready && state.interest() == (false, false) {
             return Ok(false);
         }
-        state.advance(ready, notifications);
+        let retry = state.advance(ready, notifications);
         let old = entry.interest;
         let previous_deadline = entry.deadline;
         let mut new = state.interest();
-        if new != old {
+        // A bounded TLS driver may stop before EAGAIN. MOD asks epoll
+        // to re-evaluate a still-ready descriptor even with the same mask.
+        let upgraded =
+            !ready && previous_deadline.is_none() && state.handshake_deadline().is_some();
+        if new != old || (cfg!(target_os = "linux") && (retry || upgraded) && new != (false, false))
+        {
             if let Some(socket) = state.socket() {
                 #[cfg(test)]
                 let injected = self.next_interest_error.take();
@@ -296,29 +361,99 @@ mod sys {
         io::{Read, Write},
         net::TcpStream,
         os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        sync::atomic::{AtomicBool, Ordering},
         task::{Wake, Waker},
     };
 
     // Connection tokens start at one. A single eventfd counter coalesces
-    // completions and keeps the outer worker epoll readable until dispatch.
+    // completions in the same poller as the registered TCP sockets.
     const WAKE_TOKEN: u64 = 0;
-    struct Signal(File);
+    struct Signal {
+        file: File,
+        pending: AtomicBool,
+    }
 
     impl Wake for Signal {
         fn wake(self: Arc<Self>) {
             self.wake_by_ref();
         }
         fn wake_by_ref(self: &Arc<Self>) {
-            // A saturated nonblocking counter is already readable.
-            let _ = (&self.0).write_all(&1u64.to_ne_bytes());
+            // Work is published before wake. Only the first producer in
+            // a burst needs to make the descriptor readable.
+            if !self.pending.swap(true, Ordering::AcqRel) {
+                if let Err(error) = (&self.file).write_all(&1u64.to_ne_bytes()) {
+                    // A saturated counter is already readable.
+                    if error.kind() != io::ErrorKind::WouldBlock {
+                        self.pending.store(false, Ordering::Release);
+                    }
+                }
+            }
         }
     }
 
+    #[test]
+    fn completion_burst_writes_eventfd_once_until_drained() {
+        let mut backend = Backend::new().unwrap();
+        let wake = backend.worker_waker().unwrap();
+        for _ in 0..32 {
+            wake.wake_by_ref();
+        }
+        let mut value = [0; 8];
+        (&backend.signal.as_ref().unwrap().file)
+            .read_exact(&mut value)
+            .unwrap();
+        assert_eq!(u64::from_ne_bytes(value), 1);
+        backend.drain_signal().unwrap();
+        wake.wake();
+        (&backend.signal.as_ref().unwrap().file)
+            .read_exact(&mut value)
+            .unwrap();
+        assert_eq!(u64::from_ne_bytes(value), 1);
+    }
+
+    #[test]
+    fn notifications_racing_with_rearm_are_seen_by_this_or_the_next_tick() {
+        use std::sync::atomic::AtomicUsize;
+        let mut backend = Backend::new().unwrap();
+        let wake = backend.worker_waker().unwrap();
+        let work = AtomicUsize::new(0);
+        const JOBS: usize = 8192;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for job in 1..=JOBS {
+                    work.store(job, Ordering::Relaxed);
+                    wake.wake_by_ref();
+                }
+            });
+            let mut event = libc::epoll_event { events: 0, u64: 0 };
+            loop {
+                // SAFETY: one writable event and a live epoll descriptor.
+                let n = unsafe { libc::epoll_wait(backend.fd(), &mut event, 1, 3000) };
+                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                assert_eq!(n, 1, "worker stalled");
+                backend.drain_signal().unwrap();
+                if work.load(Ordering::Relaxed) == JOBS {
+                    break;
+                }
+            }
+        });
+    }
+
     pub(super) struct Backend {
-        epoll: OwnedFd,
+        epoll: Arc<OwnedFd>,
+        tag: u64,
         signal: Option<Arc<Signal>>,
     }
     impl Backend {
+        pub(super) fn worker(epoll: Arc<OwnedFd>) -> Self {
+            Self {
+                epoll,
+                tag: crate::platform::NETWORK_TAG,
+                signal: None,
+            }
+        }
         pub(super) fn new() -> io::Result<Self> {
             // SAFETY: epoll_create1 takes no pointers; returned fd is newly owned.
             let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -326,7 +461,8 @@ mod sys {
                 return Err(io::Error::last_os_error());
             }
             Ok(Self {
-                epoll: unsafe { OwnedFd::from_raw_fd(fd) },
+                epoll: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+                tag: 0,
                 signal: None,
             })
         }
@@ -343,10 +479,13 @@ mod sys {
                 return Err(io::Error::last_os_error());
             }
             // SAFETY: the successful eventfd call transfers a fresh descriptor.
-            let signal = Arc::new(Signal(unsafe { File::from_raw_fd(fd) }));
+            let signal = Arc::new(Signal {
+                file: unsafe { File::from_raw_fd(fd) },
+                pending: AtomicBool::new(false),
+            });
             let mut event = libc::epoll_event {
-                events: libc::EPOLLIN as u32,
-                u64: WAKE_TOKEN,
+                events: (libc::EPOLLIN | libc::EPOLLET) as u32,
+                u64: self.tag | WAKE_TOKEN,
             };
             // SAFETY: both descriptors are live and event is initialized.
             if unsafe { libc::epoll_ctl(self.fd(), libc::EPOLL_CTL_ADD, fd, &mut event) } < 0 {
@@ -370,9 +509,14 @@ mod sys {
                 libc::EPOLL_CTL_MOD
             };
             let mut event = libc::epoll_event {
-                events: (if new.0 { libc::EPOLLIN } else { 0 }
+                events: (libc::EPOLLET
+                    | if new.0 {
+                        libc::EPOLLIN | libc::EPOLLRDHUP
+                    } else {
+                        0
+                    }
                     | if new.1 { libc::EPOLLOUT } else { 0 }) as u32,
-                u64: token,
+                u64: self.tag | token,
             };
             // SAFETY: socket remains owned under its state lock, event is initialized.
             if unsafe { libc::epoll_ctl(self.fd(), op, socket.as_raw_fd(), &mut event) } < 0 {
@@ -380,7 +524,26 @@ mod sys {
             }
             Ok(())
         }
+        pub(super) fn drain_signal(&self) -> io::Result<()> {
+            if let Some(signal) = &self.signal {
+                match (&signal.file).read_exact(&mut [0; 8]) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    result => result?,
+                }
+                // Re-arm after the read and before the worker checks its
+                // queues. A racing wake either publishes into this tick
+                // through the exchange or writes a fresh event for the next.
+                signal.pending.swap(false, Ordering::AcqRel);
+            }
+            Ok(())
+        }
+
         pub(super) fn ready(&mut self, tokens: &mut [u64; DISPATCH_BUDGET]) -> io::Result<usize> {
+            // A module explicitly polling a worker connector must never
+            // consume control, listener or other modules' events.
+            if self.tag != 0 {
+                return Ok(0);
+            }
             let mut events = [libc::epoll_event { events: 0, u64: 0 }; DISPATCH_BUDGET];
             // SAFETY: array is live and sized exactly as passed. Zero timeout never waits.
             let count =
@@ -397,11 +560,9 @@ mod sys {
                 if event.u64 == WAKE_TOKEN {
                     // A read consumes all notifications up to this point.
                     // The next module tick processes the published work.
-                    if let Some(signal) = &self.signal {
-                        (&signal.0).read_exact(&mut [0; 8])?;
-                    }
+                    self.drain_signal()?;
                 } else {
-                    tokens[len] = event.u64;
+                    tokens[len] = crate::platform::network_event(event.u64, event.events);
                     len += 1;
                 }
             }

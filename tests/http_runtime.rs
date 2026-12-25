@@ -1859,6 +1859,54 @@ fn small_response_pipeline_latency() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn worker_edge_batches_drive_pipelines_and_fin_across_slot_reuse() {
+    // A tiny poll batch forces many waits. A larger one may cross the old
+    // 64-connection boundary. Each write also exceeds one HTTP/1 turn.
+    for batch in [1, 97] {
+        let mut runtime = Runtime::start_configured("edge-batch", "ok", &["localhost"], |text| {
+            text.replace(
+                "workers = 1",
+                &format!("workers = 1\nnetwork_event_batch = {batch}"),
+            )
+            .replace(
+                "max_connections = 128",
+                "max_connections = 128\nmax_connections_per_ip = 128",
+            )
+            .replace("access_log = true", "access_log = false")
+        });
+        let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        let pipeline = request.repeat(9);
+        for _ in 0..2 {
+            let mut clients: Vec<_> = (0..72).map(|_| runtime.connect()).collect();
+            for client in &mut clients {
+                client.send(request);
+            }
+            for client in &mut clients {
+                assert_eq!(client.response(false).body, b"ok");
+            }
+            for client in clients.iter_mut().rev() {
+                client.send(&pipeline);
+                client
+                    .0
+                    .get_ref()
+                    .shutdown(std::net::Shutdown::Write)
+                    .unwrap();
+            }
+            for mut client in clients {
+                for _ in 0..9 {
+                    let response = client.response(false);
+                    assert_eq!(response.status, 200);
+                    assert_eq!(response.body, b"ok");
+                }
+                client.assert_closed();
+            }
+        }
+        runtime.stop();
+    }
+}
+
 #[test]
 fn chunked_body_fits_the_worker_budget_without_relaxing_capacity_limits() {
     let body = "x".repeat(8192);

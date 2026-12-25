@@ -22,6 +22,7 @@ pub fn register(registry: &mut aeg_maia::module::Registry) -> Result<(), String>
 
 // Each response is one line followed by the request bytes.
 const MAX_PENDING_BYTES: usize = 256 * 1024;
+const READ_HIGH_WATER: usize = MAX_PENDING_BYTES / 2;
 const IO_BUDGET: usize = 64 * 1024;
 const CONNECTIONS_PER_TICK: usize = 64;
 
@@ -93,6 +94,16 @@ impl Signal {
             ready,
             queued: AtomicBool::new(false),
         })
+    }
+
+    fn resume_io(self: &Arc<Self>, readable: bool, received: usize, sent: usize, pending: usize) {
+        // Reads precede writes, so pending + sent is the exact size when
+        // reading stopped. Crossing below the high-water mark can leave the
+        // socket continuously readable, with no new edge to resume us.
+        let read_yielded = received == IO_BUDGET || pending + sent >= READ_HIGH_WATER;
+        if (readable && read_yielded) || (pending != 0 && sent == IO_BUDGET) {
+            self.wake_by_ref();
+        }
     }
 }
 
@@ -393,8 +404,9 @@ impl Connection {
         // Bound CPU and memory per connection per tick. Slow peers cannot grow
         // an unlimited response queue or block another worker connection.
         let mut received = 0;
-        while !self.eof && received < IO_BUDGET && self.output.len() < MAX_PENDING_BYTES / 2 {
-            match self.stream.read(scratch) {
+        while !self.eof && received < IO_BUDGET && self.output.len() < READ_HIGH_WATER {
+            let end = scratch.len().min(IO_BUDGET - received);
+            match self.stream.read(&mut scratch[..end]) {
                 Ok(0) => {
                     self.eof = true;
                     break;
@@ -446,12 +458,10 @@ impl Connection {
                 Err(_) => return false,
             }
         }
-        // Readiness is level-triggered. A budget yield will wake again if
-        // the kernel has more data or room for queued output.
-        self.stream.set_interest(
-            !self.eof && self.output.len() < MAX_PENDING_BYTES / 2,
-            !self.output.is_empty(),
-        );
+        let readable = !self.eof && self.output.len() < READ_HIGH_WATER;
+        self.stream.set_interest(readable, !self.output.is_empty());
+        self.signal
+            .resume_io(readable, received, sent, self.output.len());
         !(self.eof && self.output.is_empty())
     }
 }
@@ -471,6 +481,39 @@ mod tests {
         }
         second.wake_by_ref();
         assert_eq!(*ready.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn edge_triggered_budget_yields_resume_once_and_would_block_parks() {
+        let ready = Ready::default();
+        let signal = Signal::new(7, ready.clone());
+        for (readable, received, sent, pending) in [
+            (true, IO_BUDGET, 0, 0),           // unread bytes may remain
+            (false, 0, IO_BUDGET, 1),          // EOF with a partial write
+            (true, IO_BUDGET, IO_BUDGET, 1),   // both budgets exhausted
+            (true, 0, 1, READ_HIGH_WATER - 1), // read resumed after backpressure
+        ] {
+            signal.resume_io(readable, received, sent, pending);
+            assert_eq!(*ready.lock().unwrap(), [7]);
+            signal.wake_by_ref(); // an overlapping network event must coalesce
+            assert_eq!(*ready.lock().unwrap(), [7]);
+            ready.lock().unwrap().clear();
+            signal.queued.store(false, Ordering::Release);
+            signal.resume_io(true, 0, 0, pending);
+            assert!(ready.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn edge_triggered_backpressure_eof_and_complete_writes_do_not_spin() {
+        let ready = Ready::default();
+        let signal = Signal::new(1, ready.clone());
+        signal.resume_io(false, IO_BUDGET, 0, READ_HIGH_WATER);
+        signal.resume_io(false, 0, 1, READ_HIGH_WATER);
+        signal.resume_io(false, 0, 1, READ_HIGH_WATER - 1);
+        signal.resume_io(true, 0, IO_BUDGET, 0);
+        signal.resume_io(true, 1, 1, 1);
+        assert!(ready.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -148,7 +148,7 @@ impl Connector {
 
     /// Maintain handshake deadlines and readiness interests, with no network I/O.
     pub fn service_connections(&self) -> io::Result<()> {
-        self.service_into(&mut super::Notifications::default())
+        super::direct::standalone(|| self.service_into(&mut super::Notifications::default()))
     }
 
     pub(crate) fn service_into(&self, notifications: &mut super::Notifications) -> io::Result<()> {
@@ -161,11 +161,11 @@ impl Connector {
         result
     }
 
-    /// Dispatch at most 64 genuinely ready connections without blocking.
-    /// Linux workers call this only after the nested epoll becomes readable.
+    /// Dispatch a bounded batch of ready connections without blocking.
+    /// On Linux the worker owns the wait. A standalone connector polls its own sockets.
     /// It is also an explicit portable event-loop entry point for tests.
     pub fn dispatch_network_events(&self) -> io::Result<usize> {
-        self.dispatch_into(&mut super::Notifications::default())
+        super::direct::standalone(|| self.dispatch_into(&mut super::Notifications::default()))
     }
 
     pub(crate) fn dispatch_into(
@@ -182,8 +182,29 @@ impl Connector {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn reactor_fd(&self) -> io::Result<std::os::fd::RawFd> {
-        self.reactor.lock().unwrap_or_else(|p| p.into_inner()).fd()
+    pub(crate) fn attach_worker_poller(
+        &self,
+        epoll: std::sync::Arc<std::os::fd::OwnedFd>,
+    ) -> io::Result<()> {
+        self.reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .attach_worker_poller(epoll)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn dispatch_ready_into(
+        &self,
+        tokens: &[u64],
+        notifications: &mut super::Notifications,
+    ) -> io::Result<usize> {
+        let result = self
+            .reactor
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .dispatch_ready(tokens, notifications);
+        notifications.deliver_network(tokens.len());
+        result
     }
 
     /// Notify the worker loop after posting background work to a module's

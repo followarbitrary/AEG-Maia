@@ -5,6 +5,7 @@ use std::io;
 use std::mem::{self, size_of};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::ptr;
+use std::sync::Arc;
 
 /// Maximum complete binary IPC frame size, including its codec header.
 pub const MAX_PACKET: usize = crate::ipc::MAX_FRAME_SIZE;
@@ -299,10 +300,37 @@ fn collect_descriptors(header: &libc::msghdr) -> io::Result<Vec<OwnedFd>> {
     Ok(descriptors)
 }
 
-/// Level-triggered read readiness. Outbound queues are flushed by the runtime.
-#[derive(Debug)]
+// A worker shares one epoll instance with its connection reactor. Control
+// and listeners occupy the low range. The top three values remain reserved
+// for worker lifecycle sources, including datagram and peer notifications.
+pub(crate) const NETWORK_TAG: u64 = 1 << 63;
+pub(crate) const NETWORK_LIMIT: u64 = u64::MAX - 2;
+
+// Once separated from listener/control tokens the tag bit is free. Carry
+// terminal status with the ID so a short read cannot hide a coalesced FIN.
+pub(crate) fn network_event(token: u64, events: u32) -> u64 {
+    let terminal = (libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR) as u32;
+    if events & terminal == 0 {
+        token
+    } else {
+        token | NETWORK_TAG
+    }
+}
+
+/// Process-local epoll. Control and listening sockets use level readiness.
+/// A worker's connection reactor registers its edge-triggered sockets directly.
 pub struct Poller {
-    fd: OwnedFd,
+    fd: Arc<OwnedFd>,
+    events: Vec<libc::epoll_event>,
+}
+
+impl std::fmt::Debug for Poller {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt.debug_struct("Poller")
+            .field("fd", &self.fd)
+            .field("batch", &self.events.len())
+            .finish()
+    }
 }
 
 impl Poller {
@@ -314,8 +342,20 @@ impl Poller {
         }
         // SAFETY: epoll_create1 returned a fresh descriptor.
         Ok(Self {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            fd: Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }),
+            events: vec![libc::epoll_event { events: 0, u64: 0 }; 128],
         })
+    }
+
+    pub(crate) fn shared_fd(&self) -> Arc<OwnedFd> {
+        self.fd.clone()
+    }
+
+    /// Apply the validated worker batch once, after receipt of its Init frame.
+    pub(crate) fn set_event_batch(&mut self, count: usize) {
+        debug_assert!(count > 0 && count <= i32::MAX as usize);
+        self.events
+            .resize(count, libc::epoll_event { events: 0, u64: 0 });
     }
 
     pub fn add(&self, fd: RawFd, token: u64) -> io::Result<()> {
@@ -373,7 +413,33 @@ impl Poller {
 
     pub(crate) fn wait_into(&mut self, timeout_ms: i32, tokens: &mut Vec<u64>) -> io::Result<()> {
         tokens.clear();
-        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 128];
+        tokens.extend(self.poll(timeout_ms)?.iter().map(|event| event.u64));
+        Ok(())
+    }
+
+    /// Split a single kernel batch, preserving return order within each class.
+    /// Token zero on the connection side denotes its eventfd, never control.
+    pub(crate) fn wait_worker(
+        &mut self,
+        timeout_ms: i32,
+        other: &mut Vec<u64>,
+        network: &mut Vec<u64>,
+    ) -> io::Result<()> {
+        other.clear();
+        network.clear();
+        for event in self.poll(timeout_ms)? {
+            let token = event.u64;
+            if (NETWORK_TAG..NETWORK_LIMIT).contains(&token) {
+                network.push(network_event(token - NETWORK_TAG, event.events));
+            } else {
+                other.push(token);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll(&mut self, timeout_ms: i32) -> io::Result<&[libc::epoll_event]> {
+        let events = &mut self.events;
         // SAFETY: events has space for exactly the supplied count.
         let count = unsafe {
             libc::epoll_wait(
@@ -387,12 +453,11 @@ impl Poller {
             let error = io::Error::last_os_error();
             // Let the runtime service timers/queues after any interruption.
             if error.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
+                return Ok(&[]);
             }
             return Err(error);
         }
-        tokens.extend(events[..count as usize].iter().map(|event| event.u64));
-        Ok(())
+        Ok(&events[..count as usize])
     }
 }
 
@@ -1092,6 +1157,122 @@ mod tests {
         };
         assert_eq!(frame.message, "x".repeat(MAX_PACKET - overhead));
         assert!(received.fd.is_none());
+    }
+
+    #[test]
+    fn worker_batch_counts_control_and_network_events_together() {
+        let mut poller = Poller::new().unwrap();
+        let mut channels = Vec::new();
+        for token in std::iter::once(0).chain((1..=64).map(|n| NETWORK_TAG + n)) {
+            let (sender, receiver) = Channel::pair().unwrap();
+            poller.add(receiver.as_raw_fd(), token).unwrap();
+            sender.send(&ControlMessage::Ready, None).unwrap();
+            channels.push((sender, receiver));
+        }
+        let (mut other, mut network) = (Vec::new(), Vec::new());
+        // All watches stay level-ready while we change the configured cap.
+        for limit in [65, 3, 1, 128] {
+            poller.set_event_batch(limit);
+            poller.wait_worker(0, &mut other, &mut network).unwrap();
+            assert_eq!(other.len() + network.len(), limit.min(channels.len()));
+            if limit >= channels.len() {
+                assert_eq!(other, [0]);
+                assert_eq!(network.len(), 64);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_drains_edge_triggered_events_at_the_configured_batch_size() {
+        let mut poller = Poller::new().unwrap();
+        let mut channels = Vec::new();
+        let batch = 65;
+        poller.set_event_batch(batch);
+        let count = (2 * batch + 1) as u64;
+        for token in 1..=count {
+            let (sender, receiver) = Channel::pair().unwrap();
+            let mut event = libc::epoll_event {
+                events: (libc::EPOLLIN | libc::EPOLLET) as u32,
+                u64: NETWORK_TAG + token,
+            };
+            // SAFETY: the receiver and the event are live for this call.
+            assert_eq!(
+                unsafe {
+                    libc::epoll_ctl(
+                        poller.as_raw_fd(),
+                        libc::EPOLL_CTL_ADD,
+                        receiver.as_raw_fd(),
+                        &mut event,
+                    )
+                },
+                0
+            );
+            sender.send(&ControlMessage::Ready, None).unwrap();
+            channels.push((sender, receiver));
+        }
+        let mut other = Vec::new();
+        let mut network = Vec::new();
+        let mut seen = Vec::new();
+        // Each socket receives a single edge. Even after a slow turn the
+        // next wait should fetch a full batch of the remaining ready sockets.
+        for expected in [batch, batch, 1, 0] {
+            poller.wait_worker(0, &mut other, &mut network).unwrap();
+            assert!(other.is_empty());
+            assert_eq!(network.len(), expected);
+            seen.extend_from_slice(&network);
+            if seen.len() == batch {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=count).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn worker_epoll_splits_a_bounded_batch_without_reordering_network_edges() {
+        let mut poller = Poller::new().unwrap();
+        let tokens = [
+            NETWORK_TAG + 7,
+            0,
+            NETWORK_TAG + 2,
+            NETWORK_LIMIT,
+            1,
+            NETWORK_TAG,
+            u64::MAX,
+            NETWORK_LIMIT - 1,
+            NETWORK_TAG + 4,
+        ];
+        let mut channels = Vec::new();
+        for token in tokens {
+            let (sender, receiver) = Channel::pair().unwrap();
+            poller.add(receiver.as_raw_fd(), token).unwrap();
+            sender.send(&ControlMessage::Ready, None).unwrap();
+            channels.push((sender, receiver));
+        }
+        let (mut other, mut network) = (Vec::new(), Vec::new());
+        // These channel watches remain readable until consumed. Compare to
+        // the raw kernel result, without assuming a particular epoll order.
+        for batch in [1, 3, tokens.len()] {
+            poller.set_event_batch(batch);
+            poller.wait_worker(100, &mut other, &mut network).unwrap();
+            assert_eq!(other.len() + network.len(), batch);
+            let raw = poller.events.iter().map(|event| event.u64);
+            assert!(network.iter().copied().eq(raw.clone().filter_map(|token| {
+                (token >> 63 == 1 && token < NETWORK_LIMIT).then_some(token & !NETWORK_TAG)
+            })));
+            assert!(
+                other
+                    .iter()
+                    .copied()
+                    .eq(raw.filter(|&token| matches!(token, 0 | 1 | NETWORK_LIMIT | u64::MAX)))
+            );
+        }
+        assert_eq!((network.len(), other.len()), (5, 4));
+        for (_, receiver) in &channels {
+            receiver.recv::<ControlMessage>().unwrap().unwrap();
+        }
+        poller.wait_worker(0, &mut other, &mut network).unwrap();
+        assert!(network.is_empty() && other.is_empty());
     }
 
     #[test]

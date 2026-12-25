@@ -1,14 +1,14 @@
-//! Worker-private HTTP scheduling. Network notifications, timers and budget
-//! continuations all enqueue the same non-reused connection ID.
+//! Linux network batches address worker-private connection slots directly.
+//! Only deferred work and portable event loops need the continuation queue.
 use crate::{AccessLog, CONNECTIONS_PER_TICK, Handler, HttpConfig, request_id, v1, v2};
 #[cfg(windows)]
 use aeg_maia::memory::ConnectionTableReclaim;
 use aeg_maia::timer::{TimerError, TimerId, TimerService};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::{ErrorKind, Read};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 use std::task::Wake;
 use std::time::{Duration, Instant};
@@ -150,31 +150,26 @@ impl WriteProgress {
     }
 }
 
-// The queue owns the service stamp while a signal is pending. A new
-// connection has never been served and precedes previously served peers.
-const QUEUED: u64 = 0;
-const UNSEEN: u64 = 1;
-type Ready = Arc<Mutex<VecDeque<(u64, u64)>>>;
+const TURN_TIME: Duration = Duration::from_millis(1);
+
+#[derive(Default)]
+struct Continuations {
+    queue: Mutex<VecDeque<u64>>,
+    pending: AtomicBool,
+}
+
+// An I/O callback can satisfy an already queued timer or budget wake. Leave
+// its ID in the queue, but ignore it unless a later wake requests another turn.
+const IDLE: u8 = 0;
+const QUEUED: u8 = 1;
+const SATISFIED: u8 = 2;
+// Earlier timeout checks must never replace an actual I/O or handler wake.
+const TIMER_ONLY: u8 = 3;
 
 struct Signal {
     id: u64,
-    last_served: AtomicU64,
-    ready: Ready,
-}
-
-impl Signal {
-    // Carry the request's age into the first wake after parking for its
-    // response. Never restore first-use priority or overwrite a queued wake.
-    fn keep_exchange_order(&self, previous: u64, current: u64) {
-        if previous > UNSEEN {
-            let _ = self.last_served.compare_exchange(
-                current,
-                previous,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
-    }
+    continuation: AtomicU8,
+    ready: Arc<Continuations>,
 }
 
 impl Wake for Signal {
@@ -183,13 +178,31 @@ impl Wake for Signal {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        let stamp = self.last_served.swap(QUEUED, Ordering::AcqRel);
-        if stamp != QUEUED {
-            self.ready
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push_back((stamp, self.id));
+        if aeg_maia::net::dispatch_ready("http", self.id) {
+            return;
         }
+        if self.continuation.swap(QUEUED, Ordering::AcqRel) == IDLE {
+            self.enqueue();
+        }
+    }
+}
+
+impl Signal {
+    fn notify_timer(&self) {
+        let previous =
+            self.continuation
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    matches!(state, IDLE | SATISFIED).then_some(TIMER_ONLY)
+                });
+        if previous == Ok(IDLE) {
+            self.enqueue();
+        }
+    }
+
+    fn enqueue(&self) {
+        let mut queue = self.ready.queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.push_back(self.id);
+        self.ready.pending.store(true, Ordering::Release);
     }
 }
 
@@ -221,56 +234,161 @@ impl Connection {
     }
 }
 
+struct Alarm {
+    id: TimerId,
+    at: Instant,
+    // Shutdown drops pending callbacks without notifying the connection.
+    pending: std::sync::Weak<()>,
+}
+
 struct Entry {
     connection: Connection,
     signal: Arc<Signal>,
-    timer: Option<TimerId>,
+    timer: Option<Alarm>,
+    last_batch: u64,
 }
 
 impl Entry {
-    fn arm(&mut self, timers: &TimerService, deadline: Option<Instant>) -> Result<(), TimerError> {
-        let Some(deadline) = deadline else {
+    fn arm(
+        &mut self,
+        timers: &TimerService,
+        config: &HttpConfig,
+        now: Instant,
+    ) -> Result<(), TimerError> {
+        let Some(deadline) = self.connection.deadline(config) else {
             self.cancel(timers);
             return Ok(());
         };
-        if let Some(id) = self.timer {
-            if timers.reset_at(id, deadline)? {
+        // Keep one early check as an HTTP/1 connection alternates between
+        // waiting for the origin and waiting for its next request. Shorter
+        // deadlines still take effect immediately. An early check only
+        // refreshes the alarm without polling the exchange or doing socket I/O.
+        if let Some(alarm) = &mut self.timer {
+            if matches!(self.connection, Connection::Http1(_))
+                && now < alarm.at
+                && alarm.at <= deadline
+                && alarm.pending.strong_count() != 0
+            {
+                return Ok(());
+            }
+            if timers.reset_at(alarm.id, deadline)? {
+                alarm.at = deadline;
                 return Ok(());
             }
         }
-        // A one-shot timer that fired before this turn must be replaced.
         let signal = self.signal.clone();
-        self.timer = Some(timers.schedule_at(deadline, move |_| signal.wake_by_ref())?);
+        let live = Arc::new(());
+        let pending = Arc::downgrade(&live);
+        let id = timers.schedule_at(deadline, move |_| {
+            let _live = &live;
+            signal.notify_timer();
+        })?;
+        self.timer = Some(Alarm {
+            id,
+            at: deadline,
+            pending,
+        });
         Ok(())
     }
 
     fn cancel(&mut self, timers: &TimerService) {
-        if let Some(id) = self.timer.take() {
-            timers.cancel(id);
+        if let Some(alarm) = self.timer.take() {
+            timers.cancel(alarm.id);
+        }
+    }
+}
+
+// HTTP admission supports at most 65,536 simultaneous connections. Reserve
+// the low 16 bits for the slot and never reuse a generation on this worker.
+const PAGE_SIZE: usize = 16;
+
+#[derive(Default)]
+struct Page {
+    slots: Option<Box<[Option<Entry>]>>,
+    live: usize,
+}
+
+#[derive(Default)]
+struct ConnectionPool {
+    pages: Vec<Page>,
+    free: Vec<u16>,
+    generation: u64,
+}
+
+impl ConnectionPool {
+    fn len(&self) -> usize {
+        self.pages.len() * PAGE_SIZE - self.free.len()
+    }
+
+    // Reserve no slot until commit: a failed timer registration leaves the
+    // free list untouched, but any wake it emitted cannot alias a later slot.
+    fn next_id(&mut self) -> Result<u64, String> {
+        if self.free.is_empty() {
+            let base = u16::try_from(self.pages.len() * PAGE_SIZE)
+                .map_err(|_| "HTTP connection pool full")?;
+            self.free
+                .extend((0..PAGE_SIZE as u16).rev().map(|i| base + i));
+            self.pages.push(Page::default());
+        }
+        self.generation = self
+            .generation
+            .checked_add(1 << u16::BITS)
+            .ok_or("HTTP connection ID exhausted")?;
+        Ok(self.generation | u64::from(*self.free.last().unwrap()))
+    }
+
+    fn insert(&mut self, entry: Entry) {
+        let slot = usize::from(self.free.pop().unwrap());
+        debug_assert_eq!(slot, entry.signal.id as u16 as usize);
+        let page = &mut self.pages[slot / PAGE_SIZE];
+        let slots = page
+            .slots
+            .get_or_insert_with(|| std::iter::repeat_with(|| None).take(PAGE_SIZE).collect());
+        slots[slot % PAGE_SIZE] = Some(entry);
+        page.live += 1;
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut Entry> {
+        let slot = id as u16 as usize;
+        let page = self.pages.get_mut(slot / PAGE_SIZE)?;
+        let entry = page.slots.as_mut()?[slot % PAGE_SIZE].as_mut()?;
+        (entry.signal.id == id).then_some(entry)
+    }
+
+    // Only called after validating the generation in get_mut.
+    fn release(&mut self, id: u64) {
+        let slot = id as u16 as usize;
+        let page = &mut self.pages[slot / PAGE_SIZE];
+        page.slots.as_mut().unwrap()[slot % PAGE_SIZE] = None;
+        page.live -= 1;
+        self.free.push(slot as u16);
+        // Retain the first page for sparse traffic, release empty burst pages.
+        if page.live == 0 && slot >= PAGE_SIZE {
+            page.slots = None;
         }
     }
 }
 
 pub(super) struct Scheduler {
     timers: TimerService,
-    ready: Ready,
-    entries: HashMap<u64, Entry>,
+    ready: Arc<Continuations>,
+    pending: VecDeque<u64>,
+    pool: ConnectionPool,
+    batch: u64,
     #[cfg(windows)]
     reclaim: ConnectionTableReclaim,
-    next_id: u64,
-    service_order: u64,
 }
 
 impl Scheduler {
     pub(super) fn new(timers: TimerService) -> Self {
         Self {
             timers,
-            ready: Ready::default(),
-            entries: HashMap::new(),
+            ready: Arc::default(),
+            pending: VecDeque::new(),
+            pool: ConnectionPool::default(),
+            batch: 0,
             #[cfg(windows)]
             reclaim: ConnectionTableReclaim::default(),
-            next_id: 0,
-            service_order: UNSEEN,
         }
     }
 
@@ -278,14 +396,11 @@ impl Scheduler {
         &mut self,
         connection: impl Into<Connection>,
         config: &HttpConfig,
-    ) -> Result<(), String> {
-        self.next_id = self
-            .next_id
-            .checked_add(1)
-            .ok_or("HTTP connection ID exhausted")?;
+    ) -> Result<u64, String> {
+        let id = self.pool.next_id()?;
         let signal = Arc::new(Signal {
-            id: self.next_id,
-            last_served: AtomicU64::new(UNSEEN),
+            id,
+            continuation: AtomicU8::new(IDLE),
             ready: self.ready.clone(),
         });
         let mut connection = connection.into();
@@ -293,41 +408,82 @@ impl Scheduler {
             Connection::Http1(c) => c.watch_io(signal.clone().into()),
             Connection::Http2(c) => c.watch_io(signal.clone().into()),
         }
-        let deadline = connection.deadline(config);
         let mut entry = Entry {
             connection,
             signal,
             timer: None,
+            last_batch: 0,
         };
         entry
-            .arm(&self.timers, deadline)
+            .arm(&self.timers, config, Instant::now())
             .map_err(|e| e.to_string())?;
-        self.entries.insert(self.next_id, entry);
-        Ok(())
+        self.pool.insert(entry);
+        Ok(id)
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.pool.len()
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub(super) fn has_pending_work(&self) -> bool {
-        !self
-            .ready
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty()
+        !self.pending.is_empty() || self.ready.pending.load(Ordering::Acquire)
     }
 
     pub(super) fn wake_all(&self) {
         // Only a lifecycle transition needs to visit idle keep-alives.
-        for entry in self.entries.values() {
-            entry.signal.wake_by_ref();
+        for page in &self.pool.pages {
+            if let Some(slots) = &page.slots {
+                for entry in slots.iter().flatten() {
+                    entry.signal.wake_by_ref();
+                }
+            }
         }
+    }
+
+    pub(crate) fn network_ready(
+        &mut self,
+        ids: &[u64],
+        config: &HttpConfig,
+        handler: &dyn Handler,
+        draining: bool,
+    ) -> Result<Vec<AccessLog>, String> {
+        let mut logs = Vec::new();
+        let mut next_id = request_id::for_turn(ids.len());
+        self.batch = self.batch.wrapping_add(1);
+        // Process the entire kernel batch in delivery order. Client and
+        // upstream readiness can target the same exchange within one poll.
+        for &id in ids {
+            let Some(entry) = self.pool.get_mut(id) else {
+                continue;
+            };
+            if entry.last_batch == self.batch {
+                continue;
+            }
+            entry.last_batch = self.batch;
+            if matches!(
+                entry.signal.continuation.load(Ordering::Acquire),
+                QUEUED | TIMER_ONLY
+            ) {
+                entry.signal.continuation.swap(SATISFIED, Ordering::AcqRel);
+            }
+            let outcome = entry.drive(
+                &self.timers,
+                config,
+                handler,
+                draining,
+                &mut next_id,
+                Instant::now(),
+            )?;
+            logs.extend(outcome.logs);
+            if !outcome.alive {
+                self.pool.release(id);
+            }
+        }
+        Ok(logs)
     }
 
     pub(super) fn tick(
@@ -336,121 +492,150 @@ impl Scheduler {
         handler: &dyn Handler,
         draining: bool,
     ) -> Result<Vec<AccessLog>, String> {
-        // Entries are large and inline. Rehash only after a sustained drop.
-        // Queue items and timers reference IDs, so moving entries is safe.
+        self.tick_with_clock(config, handler, draining, Instant::now)
+    }
+
+    pub(crate) fn tick_with_clock(
+        &mut self,
+        config: &HttpConfig,
+        handler: &dyn Handler,
+        draining: bool,
+        mut now: impl FnMut() -> Instant,
+    ) -> Result<Vec<AccessLog>, String> {
         #[cfg(windows)]
         if let Some(target) = self
             .reclaim
-            .target(self.entries.len(), self.entries.capacity())
+            .target(self.pool.len(), self.pending.capacity())
         {
-            self.entries.shrink_to(target);
+            self.pending.shrink_to(target);
             self.ready
+                .queue
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .shrink_to(target);
         }
-        // Snapshot the queue length so a hot stream cannot consume a second
-        // budget until the worker has checked control and network events.
-        let mut batch = [(0, 0); CONNECTIONS_PER_TICK];
-        let count = {
-            let mut ready = self.ready.lock().unwrap_or_else(|p| p.into_inner());
-            let count = ready.len().min(batch.len());
-            for (slot, item) in batch.iter_mut().zip(ready.drain(..count)) {
-                *slot = item;
+        if self.pending.is_empty() {
+            if !self.ready.pending.load(Ordering::Acquire) {
+                return Ok(Vec::new());
             }
-            count
-        };
-        // A keep-alive that just missed a poll can otherwise wait behind
-        // the same hot peers twice. Keep FIFO admission and break ties in
-        // notification order, including first use. Never sort under the lock.
-        let batch = &mut batch[..count];
-        batch.sort_by_key(|&(stamp, _)| stamp);
+            let mut queue = self.ready.queue.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::swap(&mut *queue, &mut self.pending);
+            self.ready.pending.store(false, Ordering::Release);
+        }
+        // Keep callbacks and budget continuations bounded. A reentrant wake
+        // goes to the next snapshot, never back into the current batch.
+        let start = now();
+        let count = self.pending.len().min(CONNECTIONS_PER_TICK);
         let mut logs = Vec::new();
         let mut next_id = request_id::for_turn(count);
-        for &(previous, id) in batch.iter() {
-            let Some(entry) = self.entries.get_mut(&id) else {
-                continue;
-            };
-            self.service_order = self.service_order.saturating_add(1);
-            entry
-                .signal
-                .last_served
-                .store(self.service_order, Ordering::Release);
-            let TickResult {
-                alive,
-                logs: outcomes,
-            } = match &mut entry.connection {
-                Connection::Http1(c) => {
-                    let result = c.tick(config, handler, draining, &mut next_id);
-                    if c.entered_proxy_wait() {
-                        entry
-                            .signal
-                            .keep_exchange_order(previous, self.service_order);
-                    }
-                    result
-                }
-                Connection::Http2(c) => c.tick(config, handler, draining),
-            };
-            logs.extend(outcomes);
-            if !alive {
-                entry.cancel(&self.timers);
-                self.entries.remove(&id);
-                continue;
+        for index in 0..count {
+            let current = now();
+            if index != 0 && current.saturating_duration_since(start) >= TURN_TIME {
+                break;
             }
-            entry
-                .arm(&self.timers, entry.connection.deadline(config))
-                .map_err(|e| e.to_string())?;
-            if matches!(&entry.connection, Connection::Http1(c) if c.yielded()) {
-                entry.signal.wake_by_ref();
+            let id = self.pending.pop_front().unwrap();
+            let Some(entry) = self.pool.get_mut(id) else {
+                continue;
+            };
+            match entry.signal.continuation.swap(IDLE, Ordering::AcqRel) {
+                TIMER_ONLY
+                    if matches!(entry.connection, Connection::Http1(_))
+                        && entry
+                            .connection
+                            .deadline(config)
+                            .is_some_and(|at| at > current) =>
+                {
+                    entry
+                        .arm(&self.timers, config, current)
+                        .map_err(|e| e.to_string())?;
+                    continue;
+                }
+                QUEUED | TIMER_ONLY => {}
+                _ => continue,
+            }
+            let outcome = entry.drive(
+                &self.timers,
+                config,
+                handler,
+                draining,
+                &mut next_id,
+                current,
+            )?;
+            logs.extend(outcome.logs);
+            if !outcome.alive {
+                self.pool.release(id);
             }
         }
         Ok(logs)
     }
 }
 
+impl Entry {
+    fn drive(
+        &mut self,
+        timers: &TimerService,
+        config: &HttpConfig,
+        handler: &dyn Handler,
+        draining: bool,
+        next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
+        now: Instant,
+    ) -> Result<TickResult, String> {
+        let result = match &mut self.connection {
+            Connection::Http1(c) => c.tick_at(config, handler, draining, next_id, now),
+            Connection::Http2(c) => c.tick_at(config, handler, draining, now),
+        };
+        if result.alive {
+            self.arm(timers, config, now).map_err(|e| e.to_string())?;
+            if matches!(&self.connection, Connection::Http1(c) if c.yielded()) {
+                self.signal.wake_by_ref();
+            }
+        } else {
+            self.cancel(timers);
+        }
+        Ok(result)
+    }
+}
+
 impl Drop for Scheduler {
     fn drop(&mut self) {
-        for entry in self.entries.values_mut() {
-            entry.cancel(&self.timers);
+        for page in &mut self.pool.pages {
+            if let Some(slots) = &mut page.slots {
+                for entry in slots.iter_mut().flatten() {
+                    entry.cancel(&self.timers);
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod order_tests {
+mod tests {
     use super::*;
 
-    fn served() -> Arc<Signal> {
-        Arc::new(Signal {
-            id: 7,
-            last_served: AtomicU64::new(9),
-            ready: Ready::default(),
-        })
-    }
-
     #[test]
-    fn proxy_wait_preserves_one_turn_without_reusing_first_service_priority() {
-        for (previous, expected) in [(UNSEEN, 9), (3, 3)] {
-            let signal = served();
-            signal.keep_exchange_order(previous, 9);
+    fn timeout_check_never_masks_real_work_or_duplicates_a_queued_id() {
+        for timer_first in [true, false] {
+            let ready = Arc::new(Continuations::default());
+            let signal = Arc::new(Signal {
+                id: 42,
+                continuation: AtomicU8::new(IDLE),
+                ready: ready.clone(),
+            });
+            if timer_first {
+                signal.notify_timer();
+                assert_eq!(signal.continuation.load(Ordering::Acquire), TIMER_ONLY);
+            }
             signal.wake_by_ref();
-            assert_eq!(
-                signal.ready.lock().unwrap().pop_front(),
-                Some((expected, 7))
-            );
-            signal.last_served.store(10, Ordering::Release);
+            signal.notify_timer();
+            assert_eq!(signal.continuation.load(Ordering::Acquire), QUEUED);
+            // A direct turn has consumed the work, but its queue slot is
+            // still present. An alarm may reclaim that slot for a recheck.
+            signal.continuation.store(SATISFIED, Ordering::Release);
+            signal.notify_timer();
+            assert_eq!(signal.continuation.load(Ordering::Acquire), TIMER_ONLY);
             signal.wake_by_ref();
-            assert_eq!(signal.ready.lock().unwrap().pop_front(), Some((10, 7)));
+            assert_eq!(signal.continuation.load(Ordering::Acquire), QUEUED);
+            assert_eq!(*ready.queue.lock().unwrap(), [42]);
         }
-    }
-
-    #[test]
-    fn concurrent_wake_keeps_its_place_without_a_second_notification() {
-        let signal = served();
-        signal.wake_by_ref();
-        signal.keep_exchange_order(3, 9);
-        signal.wake_by_ref();
-        assert_eq!(signal.last_served.load(Ordering::Acquire), QUEUED);
-        assert_eq!(signal.ready.lock().unwrap().make_contiguous(), &[(9, 7)]);
     }
 }

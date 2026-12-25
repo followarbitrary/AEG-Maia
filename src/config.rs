@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 pub const MAX_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
 /// Minimum configured size for the persistent shared mapping.
 pub const MIN_SHARED_BYTES: usize = 4 * 1_024;
+/// Number of ready events a worker can fetch per network poll by default.
+pub const DEFAULT_NETWORK_EVENT_BATCH: usize = 512;
+/// Bound the event buffer allocated by each worker.
+pub const MAX_NETWORK_EVENT_BATCH: usize = 65_536;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -39,6 +43,8 @@ impl Default for TimerConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessConfig {
     pub workers: usize,
+    /// Upper bound on ready events per worker network poll.
+    pub network_event_batch: usize,
     /// Compatibility defaults consumed by the demo module when declaring listeners.
     /// The core binds only module-registered ListenerSpec addresses; [] is allowed.
     pub listen: Vec<String>,
@@ -56,6 +62,7 @@ impl Default for ProcessConfig {
     fn default() -> Self {
         Self {
             workers: 2,
+            network_event_batch: DEFAULT_NETWORK_EVENT_BATCH,
             listen: vec!["127.0.0.1:8080".into()],
             pid_file: PathBuf::from("aeg-maia.pid"),
             startup_timeout_ms: 5_000,
@@ -187,6 +194,11 @@ impl Config {
         let process = &self.process;
         if !(1..=256).contains(&process.workers) {
             return Err("process.workers must be between 1 and 256".into());
+        }
+        if !(1..=MAX_NETWORK_EVENT_BATCH).contains(&process.network_event_batch) {
+            return Err(format!(
+                "process.network_event_batch must be between 1 and {MAX_NETWORK_EVENT_BATCH}"
+            ));
         }
         let mut addresses = BTreeSet::new();
         for address in &process.listen {
@@ -387,6 +399,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         let empty_timer: Config = toml::from_str("[timer]\n").unwrap();
         assert_eq!(empty_timer.timer.backend, config.timer.backend);
         assert_eq!(config.process.workers, 2);
+        assert_eq!(config.process.network_event_batch, 512);
         assert_eq!(config.logging.directory, std::env::temp_dir().join("maia"));
         assert_eq!(config.process.listen, ["127.0.0.1:8080"]);
         assert_eq!(config.process.pid_file, PathBuf::from("aeg-maia.pid"));
@@ -404,6 +417,28 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.memory.shared_bytes, 1_024 * 1_024);
         assert_eq!(config.memory.region_bytes, 1_024 * 1_024);
         assert!(config.modules.is_empty());
+    }
+
+    #[test]
+    fn network_event_batch_is_bounded_and_reaches_the_worker() {
+        let omitted: Config = toml::from_str("[process]\nworkers = 1").unwrap();
+        assert_eq!(omitted.process.network_event_batch, 512);
+        for size in [1, 37, 512, MAX_NETWORK_EVENT_BATCH] {
+            let config: Config =
+                toml::from_str(&format!("[process]\nnetwork_event_batch = {size}")).unwrap();
+            config.validate().unwrap();
+            assert_eq!(worker_snapshot(&config).process.network_event_batch, size);
+        }
+        for size in [0, MAX_NETWORK_EVENT_BATCH + 1] {
+            let config: Config =
+                toml::from_str(&format!("[process]\nnetwork_event_batch = {size}")).unwrap();
+            assert!(
+                config
+                    .validate()
+                    .unwrap_err()
+                    .contains("process.network_event_batch")
+            );
+        }
     }
 
     #[test]
@@ -519,6 +554,8 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
             "[process.restart]\nwindows_ms = 2",
             "[memory]\nshared_byte = 4096",
             "[process]\nworkers = -1",
+            "[process]\nnetwork_event_batch = -1",
+            "[process]\nnetwork_event_batch = \"512\"",
             "[process]\ndraining_overflow = \"terminate-oldest\"",
         ] {
             assert!(toml::from_str::<Config>(text).is_err(), "accepted {text}");

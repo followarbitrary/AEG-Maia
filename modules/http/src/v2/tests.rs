@@ -137,6 +137,47 @@ impl Client {
 }
 
 #[test]
+fn edge_triggered_frame_and_write_budgets_wake_without_another_socket_event() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+
+    #[derive(Default)]
+    struct Ready(AtomicBool);
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    let ready = Arc::new(Ready::default());
+    let waker = Waker::from(ready.clone());
+    let mut client = Client::new();
+    assert!(client.tick(0));
+    // Exactly one read can deliver more complete frames than a turn admits.
+    for _ in 0..FRAME_BUDGET {
+        push(&mut client.peer.input, 0xfa, 0, 0, &[]);
+    }
+    headers(&mut client.peer.input, 1, true, POST);
+    assert!(client.tick_watched(1, &App, &waker));
+    assert!(client.peer.input.is_empty() && client.logs.is_empty());
+    assert!(ready.0.swap(false, Ordering::AcqRel));
+    assert!(client.tick_watched(2, &App, &waker));
+    assert_eq!(client.logs.len(), 1);
+    assert!(client.session.output.is_empty());
+    ready.0.store(false, Ordering::Release);
+    // A partial flush due to our quota must not wait for another EPOLLOUT.
+    while client.session.output.len() <= IO_BUDGET {
+        push(&mut client.session.output, PING, ACK, 0, &[0; 8]);
+    }
+    assert!(client.tick_watched(3, &App, &waker));
+    assert_eq!(client.io.written, IO_BUDGET);
+    assert!(ready.0.swap(false, Ordering::AcqRel));
+    assert!(client.tick_watched(4, &App, &waker));
+    assert!(client.session.output.is_empty());
+    assert!(!ready.0.load(Ordering::Acquire));
+}
+
+#[test]
 fn partial_data_counts_towards_both_frame_and_upload_rates() {
     let mut client = Client::new();
     headers(&mut client.peer.input, 1, false, POST);

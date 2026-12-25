@@ -287,13 +287,21 @@ pub(super) fn run(
         }
     }
     let _timers = TimerShutdown(&ctx.timers);
-    // Construct the nested readiness descriptor only in the worker, after fork.
+    #[cfg(windows)]
     const NETWORK_TOKEN: u64 = u64::MAX - 1;
     // Datagram readiness only needs to wake this loop; modules poll the
     // assigned sockets during tick. Never route these events to the acceptor.
+    #[cfg(target_os = "linux")]
+    const UDP_TOKEN: u64 = crate::platform::NETWORK_LIMIT;
+    #[cfg(windows)]
     const UDP_TOKEN: u64 = u64::MAX - 2;
     #[cfg(target_os = "linux")]
-    poller.add(ctx.connector.reactor_fd()?, NETWORK_TOKEN)?;
+    {
+        // Attach before module startup so even the first connector and
+        // completion eventfd registrations go into the worker's epoll.
+        poller.set_event_batch(ctx.config.process.network_event_batch);
+        ctx.connector.attach_worker_poller(poller.shared_fd())?;
+    }
     // Reserve UDP watches before Ready. Registration failures must leave the
     // active generation intact. Only a later ownership grant enables EPOLLIN.
     #[cfg(target_os = "linux")]
@@ -316,7 +324,12 @@ pub(super) fn run(
         let mut draining = false;
         // Master may already have queued peer updates behind Init.
         #[cfg(target_os = "linux")]
-        let mut ready_tokens = poller.wait(0)?;
+        let (mut ready_tokens, mut network_tokens) = {
+            let mut ready = Vec::new();
+            let mut network = Vec::with_capacity(ctx.config.process.network_event_batch);
+            poller.wait_worker(0, &mut ready, &mut network)?;
+            (ready, network)
+        };
         #[cfg(windows)]
         let mut ready_tokens = vec![CONTROL_TOKEN, NETWORK_TOKEN];
         #[cfg(windows)]
@@ -421,6 +434,15 @@ pub(super) fn run(
                     }
                 }
             }
+            #[cfg(target_os = "linux")]
+            if !network_tokens.is_empty() {
+                // Every edge returned by this wait must reach the reactor.
+                // Module callbacks can reenter the connector after it unlocks.
+                ctx.connector
+                    .dispatch_ready_into(&network_tokens, &mut notifications)?;
+                notifications.dispatch_modules(registry, &ctx)?;
+            }
+            #[cfg(windows)]
             if ready_tokens.contains(&NETWORK_TOKEN) {
                 ctx.connector.dispatch_into(&mut notifications)?;
             }
@@ -468,7 +490,7 @@ pub(super) fn run(
                 ready_tokens.extend([CONTROL_TOKEN, NETWORK_TOKEN]);
             }
             #[cfg(target_os = "linux")]
-            poller.wait_into(timeout_ms, &mut ready_tokens)?;
+            poller.wait_worker(timeout_ms, &mut ready_tokens, &mut network_tokens)?;
         }
     })();
     ctx.accepting.store(false, Ordering::Release);
@@ -523,6 +545,35 @@ mod tests {
             pid: 100 + incarnation as i32,
             generation,
             incarnation,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worker_eventfd_and_control_use_the_same_wait_without_token_collisions() {
+        let (master, worker) = Channel::pair().unwrap();
+        let mut poller = Poller::new().unwrap();
+        poller.add(worker.as_raw_fd(), CONTROL_TOKEN).unwrap();
+        let connector = Connector::new();
+        connector.attach_worker_poller(poller.shared_fd()).unwrap();
+        let wake = connector.worker_waker().unwrap();
+        let mut notifications = crate::net::Notifications::default();
+        let (mut other, mut network) = (Vec::new(), Vec::new());
+        for _ in 0..2 {
+            master.send(&Wire::Quit, None).unwrap();
+            wake.wake_by_ref();
+            poller.wait_worker(100, &mut other, &mut network).unwrap();
+            assert_eq!(other, [CONTROL_TOKEN]);
+            assert_eq!(network, [0]);
+            assert!(matches!(
+                worker.recv::<Wire>().unwrap().unwrap().message,
+                Wire::Quit
+            ));
+            connector
+                .dispatch_ready_into(&network, &mut notifications)
+                .unwrap();
+            poller.wait_worker(0, &mut other, &mut network).unwrap();
+            assert!(other.is_empty() && network.is_empty());
         }
     }
 

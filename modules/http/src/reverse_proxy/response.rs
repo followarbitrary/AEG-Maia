@@ -557,7 +557,8 @@ fn text(bytes: &[u8]) -> io::Result<&str> {
 }
 
 fn field(line: &str) -> io::Result<(&str, &str)> {
-    let (name, value) = line.split_once(':').ok_or_else(invalid)?;
+    let colon = memchr::memchr(b':', line.as_bytes()).ok_or_else(invalid)?;
+    let (name, value) = (&line[..colon], &line[colon + 1..]);
     if !is_token(name) || !valid_header_value(value) {
         return Err(invalid());
     }
@@ -609,21 +610,27 @@ fn prefetched_head(
 fn parse_head(bytes: &[u8], head_request: bool) -> io::Result<(Head, Phase, bool)> {
     // scan_frame has already rejected bare CR and LF.
     let mut lines = text(bytes)?.lines();
-    let (version, rest) = lines
-        .next()
-        .unwrap_or_default()
-        .split_once(' ')
-        .ok_or_else(invalid)?;
-    let (code, reason) = rest.split_once(' ').ok_or_else(invalid)?;
-    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
-        || code.len() != 3
-        || !code.bytes().all(|b| b.is_ascii_digit())
-        || !valid_header_value(reason)
-    {
+    // Both supported versions have a fixed-width status prefix. Check
+    // both spaces and all three ASCII digits before slicing the reason.
+    let line = lines.next().ok_or_else(invalid)?;
+    let (version, rest) = line.split_at_checked(8).ok_or_else(invalid)?;
+    let [
+        b' ',
+        hundreds @ b'1'..=b'5',
+        tens @ b'0'..=b'9',
+        ones @ b'0'..=b'9',
+        b' ',
+        ..,
+    ] = *rest.as_bytes()
+    else {
         return Err(invalid());
-    }
-    let status = code.parse::<u16>().map_err(|_| invalid())?;
-    if !(100..=599).contains(&status) || status == 101 {
+    };
+    let status =
+        u16::from(hundreds - b'0') * 100 + u16::from(tens - b'0') * 10 + u16::from(ones - b'0');
+    if !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+        || status == 101
+        || !valid_header_value(&rest[5..])
+    {
         return Err(invalid());
     }
     let mut headers = Vec::new();
@@ -1421,6 +1428,12 @@ mod tests {
             "HTTP/1.1 100 Continue\r\n\r\n",
             "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\n\r\n",
             "HTTP/2 200 OK\r\n\r\n",
+            "HTTP/1.1 200\r\n\r\n",
+            "HTTP/1.1 2000 OK\r\n\r\n",
+            "HTTP/1.1  200 OK\r\n\r\n",
+            "HTTP/1.1 099 invalid\r\n\r\n",
+            "HTTP/1.é 200 OK\r\n\r\n",
+            "HTTP/1.1 20é OK\r\n\r\n",
             "HTTP/1.1 600 bad\r\n\r\n",
             "HTTP/1.1 2xx bad\r\n\r\n",
             "HTTP/1.1 200 OK\r\n Bad: folding\r\n\r\n",

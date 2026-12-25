@@ -735,7 +735,8 @@ impl Relay {
                 return Ok(wait);
             }
         }
-        if self.socket.is_none() {
+        let acquiring = self.socket.is_none();
+        if acquiring {
             let pooled = self.selected.as_ref().filter(|_| self.poolable);
             self.socket = self.dial.poll(
                 &self.origin,
@@ -861,6 +862,13 @@ impl Relay {
                 Err(e) => return Err(gateway_error(e)),
             }
             if self.sent < end {
+                // A successful short write is progress, not EAGAIN. A
+                // continuously writable edge-triggered socket need not
+                // signal again. Retry on a bounded continuation first.
+                #[cfg(target_os = "linux")]
+                if self.origin.tls.is_none() {
+                    return Ok(ExchangePoll::Yield);
+                }
                 socket.set_interest_once(true, true);
                 return Ok(ExchangePoll::Wait(None));
             }
@@ -894,7 +902,12 @@ impl Relay {
         // notification. Keep the read watch through fragmented heads and
         // pool handoff. Other waits can be stalled by downstream pressure.
         if complete && http1.is_some() {
-            socket.set_interest(true, false);
+            // Dial and pool checkout both install a persistent read watch.
+            // A first plaintext write that completed without yielding hasn't
+            // changed it. A resumed write may still have a one-shot watch.
+            if !acquiring || self.origin.tls.is_some() {
+                socket.set_interest(true, false);
+            }
         } else {
             socket.set_interest_once(true, false);
         }
@@ -948,7 +961,7 @@ impl Drop for UpstreamBody {
     fn drop(&mut self) {
         // The transport may drop without a final read for HEAD, zero length
         // and the last fixed-length block. Cancellation never implies EOF.
-        if let Some(attempt) = self.selected.take() {
+        if let Some(attempt) = self.selected.take().filter(Selection::managed) {
             if self.decoder.complete() {
                 attempt.report(true, Instant::now());
             } else if self
@@ -1136,6 +1149,90 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn partial_plain_upload_yields_until_blocked_and_observes_early_response() {
+        use std::os::fd::AsRawFd;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Keep the upstream receive window small and don't read the upload.
+        let window: libc::c_int = 4096;
+        // SAFETY: the listener is live and window has the requested size.
+        let rc = unsafe {
+            libc::setsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                std::ptr::from_ref(&window).cast(),
+                std::mem::size_of_val(&window) as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        let handler =
+            ReverseProxyHandler::new(RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap());
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let mut request = test_request();
+        request.method = "POST".into();
+        let bytes = 8 * 1024 * 1024;
+        request.headers.push(crate::Header {
+            name: "Content-Length".into(),
+            value: bytes.to_string(),
+        });
+        let mut relay = handler.start(&request, true).unwrap();
+        relay.output.reserve_exact(bytes);
+        let chunk = [b'x'; 8192];
+        for _ in 0..bytes / chunk.len() {
+            relay.chunk(&chunk).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let poll = |r: &mut Relay| {
+            r.poll_http1(&worker, Waker::noop(), true, &mut None)
+                .unwrap()
+        };
+        let ready = || {
+            while worker.connector.dispatch_network_events().unwrap() == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        let mut sent = 0;
+        loop {
+            assert!(Instant::now() < deadline);
+            match poll(&mut relay) {
+                ExchangePoll::Wait(Some(_)) => ready(),
+                ExchangePoll::Yield => {
+                    assert!(relay.sent > sent && relay.sent < relay.output.len());
+                    sent = relay.sent;
+                }
+                ExchangePoll::Wait(None) => {
+                    assert!(sent > 0 && sent == relay.sent);
+                    break;
+                }
+                _ => panic!("expected a partial upload"),
+            }
+        }
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
+        ready();
+        loop {
+            assert!(Instant::now() < deadline);
+            match poll(&mut relay) {
+                ExchangePoll::Ready { response, .. } => {
+                    assert_eq!(response.status, 413);
+                    break;
+                }
+                ExchangePoll::Wait(None) => ready(),
+                ExchangePoll::Yield => continue,
+                _ => panic!("expected the early response"),
+            }
+        }
+    }
+
+    #[test]
     fn http1_response_head_stays_readable_but_body_waits_are_one_shot() {
         use std::sync::atomic::AtomicUsize;
 
@@ -1183,12 +1280,14 @@ mod tests {
             .unwrap();
         peer.set_nodelay(true).unwrap();
 
-        // Before the response head is complete, unread data stays ready.
+        // A persistent read watch receives an edge for each fragment on
+        // Linux. Other backends repeat readiness while data remains unread.
         peer.write_all(b"H").unwrap();
         wait_ready();
         let before = counter.0.load(Ordering::Relaxed);
-        assert_eq!(dispatch(), 1);
-        assert_eq!(counter.0.load(Ordering::Relaxed), before + 1);
+        let repeat = usize::from(!cfg!(target_os = "linux"));
+        assert_eq!(dispatch(), repeat);
+        assert_eq!(counter.0.load(Ordering::Relaxed), before + repeat);
         assert!(matches!(poll(), ExchangePoll::Wait(None)));
         assert_eq!(dispatch(), 0);
         peer.write_all(b"TTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")

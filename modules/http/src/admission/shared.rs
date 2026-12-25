@@ -1,7 +1,7 @@
 //! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
-use super::Refusals;
 use super::table::{self, Owner, Table};
+use super::{Refusals, STATIC_HTTP1_CHARGE, can_reuse_http1};
 use crate::HttpConfig;
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use std::collections::BTreeMap;
@@ -77,6 +77,7 @@ pub(super) struct Shared {
     capacity: usize,
     stream_limit: usize,
     budget: usize,
+    static_http1: bool,
     clock: (Instant, u64),
     reaped: Arc<BTreeMap<usize, u64>>,
     refunds: BTreeMap<usize, Refund>,
@@ -138,6 +139,12 @@ impl Shared {
             capacity,
             stream_limit: capacity.saturating_sub(config.max_connections),
             budget: config.max_buffer_bytes,
+            static_http1: can_reuse_http1(config)
+                && config.tls.is_none()
+                && config
+                    .routes
+                    .iter()
+                    .any(|route| route.static_root.is_some()),
             clock: crate::clock::origin(),
             reaped: Arc::default(),
             refunds: BTreeMap::new(),
@@ -171,15 +178,28 @@ impl Shared {
         limit: usize,
         max_connections: usize,
         unverified: bool,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let mut owner = self.owner;
+        let (budget, static_http1) = (self.budget, self.static_http1);
         let result = self
             .reserve(|table| {
-                if unverified {
+                let id = if unverified {
                     table.acquire_handshake(&mut owner, ip, limit, max_connections)
                 } else {
                     table.acquire(&mut owner, ip, limit, max_connections)
-                }
+                }?;
+                // Use the same region lock as the connection reservation.
+                // Leave at least half the budget for demand-driven growth,
+                // including other workers and overlapping generations.
+                let charged = if static_http1
+                    && table.free_bytes(budget) >= budget / 2 + STATIC_HTTP1_CHARGE
+                    && table.retain(id, budget, STATIC_HTTP1_CHARGE)
+                {
+                    STATIC_HTTP1_CHARGE
+                } else {
+                    0
+                };
+                Some((id, charged))
             })
             .ok()?;
         self.owner = owner;
@@ -424,6 +444,95 @@ impl Shared {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+    use crate::admission::Admission;
+
+    fn static_worker(config: &HttpConfig) -> Admission {
+        let slots = config.max_connections;
+        Admission::with_usage(Shared::open(
+            Storage::Fixture(vec![0; table::size(slots)]),
+            slots,
+            config,
+            RandomState::new(),
+            0,
+            1,
+        ))
+    }
+
+    pub(super) fn static_config() -> HttpConfig {
+        HttpConfig {
+            max_connections: 4,
+            max_buffer_bytes: 4 * 32 * 1024,
+            routes: vec![
+                crate::RouteConfig::default(),
+                crate::RouteConfig {
+                    path: "/assets/".into(),
+                    static_root: Some("www".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn static_http1_credit_survives_route_compilation_and_counts_against_the_budget() {
+        let mut config = static_config();
+        let admission = static_worker(&config);
+        // The worker discards the parsed routes after building its handlers.
+        config.routes.clear();
+        let hint = admission.buffer_hint();
+        let budget = config.max_buffer_bytes;
+        let mut a = admission
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        assert_eq!(hint.free_bytes(), budget - 2048);
+        for retained in [40, 1152, 1400, 40, 1152] {
+            assert!(a.retain(retained));
+            assert_eq!(hint.free_bytes(), budget - 2048);
+        }
+        assert!(a.retain(0));
+        assert_eq!(hint.free_bytes(), budget);
+        assert!(a.retain(4096));
+        assert!(a.retain(40));
+        assert_eq!(hint.free_bytes(), budget - 40);
+        // The bytes would fit, but spare credit must yield to actual demand.
+        assert!(a.retain(budget / 2));
+        let mut b = admission
+            .acquire("192.0.2.2:1".parse().unwrap(), &config)
+            .unwrap();
+        assert_eq!(hint.free_bytes(), budget / 2);
+        assert!(a.retain(budget - 1024));
+        assert_eq!(hint.free_bytes(), 1024);
+        assert!(!b.retain(1025));
+        assert!(b.retain(1024));
+        drop((a, b));
+        assert_eq!(hint.free_bytes(), budget);
+    }
+
+    #[test]
+    fn static_credit_is_optional_and_http1_only() {
+        for version in ["v1", "v2", "v3"] {
+            let mut config = static_config();
+            config.version = version.into();
+            if version == "v1" {
+                config.max_buffer_bytes -= 1;
+            }
+            let admission = static_worker(&config);
+            let mut lease = admission
+                .acquire("192.0.2.1:1".parse().unwrap(), &config)
+                .unwrap();
+            assert_eq!(
+                admission.buffer_hint().free_bytes(),
+                config.max_buffer_bytes
+            );
+            assert!(lease.retain(1152));
+            assert!(lease.retain(40));
+            assert_eq!(
+                admission.buffer_hint().free_bytes(),
+                config.max_buffer_bytes - 40
+            );
+        }
+    }
 
     #[test]
     fn multiplexed_versions_reserve_stream_slots_and_keep_layout_stable_across_reload() {
@@ -490,7 +599,13 @@ mod tests {
             trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
             ..Default::default()
         };
-        let slots = max_connections + if version == "v2" { 2 } else { 0 };
+        workers_with_config(config)
+    }
+
+    fn workers_with_config(
+        config: HttpConfig,
+    ) -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
+        let slots = config.max_connections + if config.version == "v2" { 2 } else { 0 };
         let mut spec = region(&config, slots * BYTES_PER_SLOT).unwrap();
         spec.name = NAME.into();
         let memory = Arc::new(
@@ -601,6 +716,31 @@ mod tests {
         let counts = first.flush(Arc::default()).unwrap().unwrap();
         assert_eq!((counts.busy, counts.buffer), (2, 1));
         assert!(first.flush(Arc::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn static_http1_exchanges_need_no_region_lock_until_the_credit_is_exceeded() {
+        let (memory, mut config, first, second) =
+            workers_with_config(layout_tests::static_config());
+        config.routes.clear();
+        let mut a = first
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        assert_eq!(
+            second.buffer_hint().free_bytes(),
+            config.max_buffer_bytes - 2048
+        );
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        for bytes in [1152, 1400, 40, 1152, 2048] {
+            assert!(a.retain(bytes));
+        }
+        assert_eq!(first.usage.lock().unwrap().retry_left, RETRY_BUDGET);
+        assert!(!a.retain(2049));
+        drop(a);
+        drop(guard);
+        let counts = first.flush(Arc::default()).unwrap().unwrap();
+        assert_eq!((counts.busy, counts.buffer), (1, 0));
+        assert_eq!(second.buffer_hint().free_bytes(), config.max_buffer_bytes);
     }
 
     #[test]

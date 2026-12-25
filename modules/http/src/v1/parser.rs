@@ -11,6 +11,7 @@ use std::collections::BTreeSet;
 // One short URI and one initial header allocation per thread. The parser
 // takes ownership before doing any work, including invoking user callbacks.
 thread_local! {
+    static SPARE_METHOD: Cell<String> = const { Cell::new(String::new()) };
     static SPARE_HEAD: Cell<(String, Vec<Header>)> = const { Cell::new((String::new(), Vec::new())) };
 }
 
@@ -40,6 +41,12 @@ pub(super) fn recycle_head(request: &mut Request) {
         headers = Vec::new();
     }
     SPARE_HEAD.set((uri, headers));
+}
+
+// Unlike headers, the method is used through final response framing.
+pub(super) fn recycle_method(mut method: String) {
+    scrub(&mut method);
+    SPARE_METHOD.set(method);
 }
 
 fn fill_text(mut spare: String, value: &str) -> String {
@@ -740,7 +747,7 @@ fn parse_head(
                     peer_addr: None,
                     client_ip: None,
                     tls: None,
-                    method: method.to_owned(),
+                    method: fill_text(SPARE_METHOD.take(), method),
                     uri: target.into_uri(uri),
                     version,
                     headers,

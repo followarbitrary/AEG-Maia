@@ -430,6 +430,10 @@ mod tests {
             pool: Mutex::new(Some(pool)),
         };
         let connector = crate::net::Connector::new();
+        #[cfg(target_os = "linux")]
+        let mut poller = crate::platform::Poller::new().unwrap();
+        #[cfg(target_os = "linux")]
+        connector.attach_worker_poller(poller.shared_fd()).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let mut watches = [None, None, None];
         for (index, watch) in watches.iter_mut().enumerate() {
@@ -446,17 +450,17 @@ mod tests {
         drop(watches[1].take());
         assert_eq!(shared.state.lock().unwrap().queue.len(), 1);
         #[cfg(target_os = "linux")]
-        let mut poller = {
-            let mut poller = crate::platform::Poller::new().unwrap();
-            poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
-            assert!(poller.wait(0).unwrap().is_empty());
-            poller
-        };
+        assert!(poller.wait(0).unwrap().is_empty());
         shared.complete("localhost".into(), Err(io::Error::from_raw_os_error(24)));
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(poller.wait(1000).unwrap(), [42]);
-            assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+            assert_eq!(poller.wait(1000).unwrap(), [crate::platform::NETWORK_TAG]);
+            assert_eq!(
+                connector
+                    .dispatch_ready_into(&[0], &mut crate::net::Notifications::default())
+                    .unwrap(),
+                0
+            );
             assert!(poller.wait(0).unwrap().is_empty());
         }
         let mut signals = rx.try_iter().collect::<Vec<_>>();

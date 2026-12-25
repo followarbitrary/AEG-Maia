@@ -1,6 +1,6 @@
 //! One file pool per HTTP worker, shared across all static roots.
+use std::collections::VecDeque;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::Waker;
@@ -8,11 +8,58 @@ use std::thread::{self, JoinHandle};
 
 pub(super) const THREADS: usize = 2;
 pub(super) const CAPACITY: usize = 128;
+// A short burst can concentrate on one worker. Keep at most three more
+// batches waiting for admission. They do not hold a file, job or body.
+const MAX_WAITING: usize = 3 * CAPACITY;
 type Job = Box<dyn FnOnce() + Send>;
+
+type Ticket = Arc<Mutex<Option<Waker>>>;
+
+#[derive(Default)]
+struct Admission {
+    active: usize,
+    queue: VecDeque<Ticket>,
+}
+
+impl Admission {
+    // Transfer ownership directly, so a new request cannot steal a slot
+    // between waking an existing waiter and its next poll.
+    fn release(&mut self) -> Option<Waker> {
+        if let Some(ticket) = self.queue.pop_front() {
+            return ticket.lock().unwrap_or_else(|p| p.into_inner()).take();
+        }
+        self.active -= 1;
+        None
+    }
+}
+
+pub(super) struct Waiting {
+    admission: Arc<Mutex<Admission>>,
+    ticket: Option<Ticket>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket.take() else {
+            return; // The request has taken ownership of its slot.
+        };
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(i) = admission.queue.iter().position(|t| Arc::ptr_eq(t, &ticket)) {
+            admission.queue.remove(i);
+            return;
+        }
+        // Cancelled after handoff, before the worker could poll this request.
+        let next = admission.release();
+        drop(admission);
+        if let Some(waker) = next {
+            waker.wake();
+        }
+    }
+}
 
 pub(super) struct Pool {
     jobs: Option<Arc<SyncSender<Job>>>,
-    active: Arc<AtomicUsize>,
+    admission: Arc<Mutex<Admission>>,
     threads: Vec<JoinHandle<()>>,
 }
 
@@ -21,7 +68,7 @@ impl Pool {
         let (jobs, rx) = sync_channel::<Job>(CAPACITY);
         let mut pool = Self {
             jobs: Some(Arc::new(jobs)),
-            active: Arc::default(),
+            admission: Arc::default(),
             threads: vec![],
         };
         let rx = Arc::new(Mutex::new(rx));
@@ -53,16 +100,63 @@ impl Pool {
 
     // Reserve capacity before lookup. Only one task can own this slot at a
     // time, so a busy queue cannot truncate a previously accepted transfer.
+    fn slot(&self) -> Slot {
+        Slot {
+            jobs: Arc::downgrade(self.jobs.as_ref().unwrap()),
+            admission: self.admission.clone(),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn reserve(&self) -> Result<Slot, u16> {
-        let active = self.active.fetch_add(1, Ordering::Relaxed);
-        if active >= CAPACITY {
-            self.active.fetch_sub(1, Ordering::Relaxed);
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if admission.active == CAPACITY {
             return Err(503);
         }
-        Ok(Slot {
-            jobs: Arc::downgrade(self.jobs.as_ref().unwrap()),
-            active: self.active.clone(),
-        })
+        admission.active += 1;
+        Ok(self.slot())
+    }
+
+    pub(super) fn reserve_or_wait(
+        &self,
+        waiting: &mut Option<Waiting>,
+        waker: &Waker,
+    ) -> Result<Option<Slot>, u16> {
+        // A handoff is only valid in the pool that granted it. Return its
+        // capacity there if an exchange is polled in a different context.
+        if waiting
+            .as_ref()
+            .is_some_and(|wait| !Arc::ptr_eq(&wait.admission, &self.admission))
+        {
+            *waiting = None;
+        }
+        if let Some(wait) = waiting {
+            let ticket = wait.ticket.as_ref().unwrap();
+            let mut signal = ticket.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(current) = signal.as_mut() {
+                current.clone_from(waker);
+                return Ok(None);
+            }
+            drop(signal);
+            wait.ticket = None;
+            *waiting = None;
+            return Ok(Some(self.slot()));
+        }
+        let mut admission = self.admission.lock().unwrap_or_else(|p| p.into_inner());
+        if admission.active < CAPACITY {
+            admission.active += 1;
+            return Ok(Some(self.slot()));
+        }
+        if admission.queue.len() == MAX_WAITING {
+            return Err(503);
+        }
+        let ticket = Arc::new(Mutex::new(Some(waker.clone())));
+        admission.queue.push_back(ticket.clone());
+        *waiting = Some(Waiting {
+            admission: self.admission.clone(),
+            ticket: Some(ticket),
+        });
+        Ok(None)
     }
 }
 
@@ -79,12 +173,19 @@ impl Drop for Pool {
 
 pub(super) struct Slot {
     jobs: Weak<SyncSender<Job>>,
-    active: Arc<AtomicUsize>,
+    admission: Arc<Mutex<Admission>>,
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::Relaxed);
+        let next = self
+            .admission
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .release();
+        if let Some(waker) = next {
+            waker.wake();
+        }
     }
 }
 

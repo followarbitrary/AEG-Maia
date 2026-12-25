@@ -200,6 +200,13 @@ pub trait Module: Send + Sync {
         Err("module has no peer message handler".into())
     }
 
+    /// Handle consecutive socket wakes in OS readiness order. Only modules
+    /// opting in via [`crate::net::dispatch_ready`] receive these IDs. Validate
+    /// slot generations and arrange a continuation if an I/O budget runs out.
+    fn on_network_ready(&self, _ids: &[u64], _ctx: &WorkerContext) -> Result<(), String> {
+        Err("module has no direct network handler".into())
+    }
+
     /// Perform bounded/nonblocking work, including polling core Connector attempts.
     /// Never accept or bypass core network ownership with raw socket syscalls.
     fn tick(&self, _ctx: &WorkerContext) -> Result<(), String> {

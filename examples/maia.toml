@@ -30,6 +30,10 @@
 [process]
 # Worker process count: 1..256; default 2.
 workers = 2
+# Maximum ready events per Linux worker epoll wait, from 1 to 65536 (default 512).
+# The worker returns as soon as events are ready. Larger batches use more memory.
+# Control and network events share this limit on every wait, including after a slow batch.
+network_event_batch = 512
 # Legacy PRIMARY Echo listener template, NOT a core or HTTP listener list.
 # Code default is ["127.0.0.1:8080"]; [] prevents Echo from taking HTTP's port.
 # Numeric IP:port only, nonzero ports, no duplicates. Modules declare actual sockets.

@@ -13,21 +13,67 @@ pub struct FileSender {
     state: Weak<Mutex<ConnectionState>>,
 }
 
-impl Connection {
-    /// Reserve a plaintext socket for an off-thread file transfer. The caller
-    /// serializes writes and handles readiness through the owning connection.
-    /// An outstanding sender prevents upgrading this socket to TLS.
-    pub fn file_sender(&mut self) -> io::Result<FileSender> {
-        let state = self.lock();
-        state.check_failure()?;
-        let Some(Transport::Plain(socket)) = &state.transport else {
+impl ConnectionState {
+    fn available_file_socket(&self) -> io::Result<&Arc<TcpStream>> {
+        if self.cancelled {
+            return Err(io::ErrorKind::NotConnected.into());
+        }
+        self.check_failure()?;
+        let Some(Transport::Plain(socket)) = &self.transport else {
             return Err(io::ErrorKind::Unsupported.into());
         };
         if Arc::weak_count(&socket.0) != 0 {
             return Err(io::Error::other("file transfer in progress"));
         }
+        Ok(&socket.0)
+    }
+}
+
+impl Connection {
+    /// Write a plaintext header immediately followed by an in-turn file send.
+    /// The hint applies to this write only and does not change socket options.
+    #[cfg(target_os = "linux")]
+    pub fn write_before_file(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let state = self.lock();
+        state.check_failure()?;
+        let Some(Transport::Plain(socket)) = &state.transport else {
+            return Err(io::ErrorKind::Unsupported.into());
+        };
+        // SAFETY: the lock pins the nonblocking socket and bytes is a live
+        // readable slice. No pointers are retained after send returns.
+        let n = unsafe {
+            libc::send(
+                socket.0.as_raw_fd(),
+                bytes.as_ptr().cast(),
+                bytes.len(),
+                libc::MSG_MORE | libc::MSG_NOSIGNAL,
+            )
+        };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+
+    /// Make one in-turn sendfile attempt on a warm plaintext transfer.
+    /// See [`FileSender::send_at`] for backpressure and page fault constraints.
+    #[cfg(target_os = "linux")]
+    pub fn send_file_at(&mut self, file: &File, offset: u64, len: usize) -> io::Result<usize> {
+        // The exclusive borrow prevents upgrades while sending. Pin the socket
+        // under the state lock, then release the lock before touching the file.
+        let pinned = self.lock().available_file_socket()?.clone();
+        FileSender::send_pinned(&pinned, file, offset, len)
+    }
+
+    /// Reserve a plaintext socket for an off-thread file transfer. The caller
+    /// serializes writes and handles readiness through the owning connection.
+    /// An outstanding sender prevents upgrading this socket to TLS.
+    pub fn file_sender(&mut self) -> io::Result<FileSender> {
+        let state = self.lock();
+        let socket = state.available_file_socket()?;
         Ok(FileSender {
-            socket: Arc::downgrade(&socket.0),
+            socket: Arc::downgrade(socket),
             state: Arc::downgrade(&self.state),
         })
     }
@@ -36,7 +82,8 @@ impl Connection {
 impl FileSender {
     /// Make one bounded sendfile attempt, without changing the file cursor.
     /// Socket writes are nonblocking, but a file page fault can block. Use a
-    /// file thread. Retry WouldBlock only after write readiness. Keep the
+    /// file thread unless the caller accepts this risk for warm files.
+    /// Retry WouldBlock only after write readiness. Keep the
     /// source contents immutable until clients have consumed the file.
     pub fn send_at(&mut self, file: &File, offset: u64, len: usize) -> io::Result<usize> {
         // A queued or idle job must not delay close (including epoll
@@ -51,6 +98,10 @@ impl FileSender {
             state.check_failure()?;
             self.socket.upgrade().ok_or(io::ErrorKind::NotConnected)?
         };
+        Self::send_pinned(&pinned, file, offset, len)
+    }
+
+    fn send_pinned(pinned: &TcpStream, file: &File, offset: u64, len: usize) -> io::Result<usize> {
         if len == 0 {
             return Ok(0);
         }
@@ -115,6 +166,41 @@ mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::net::TcpListener;
     use std::time::{Duration, Instant};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inline_send_checks_ownership_and_hands_partial_transfer_to_worker() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut connection = Connection::new(stream);
+        let path = std::env::temp_dir().join(format!("maia-inline-{}", std::process::id()));
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.write_all(b"abcdefgh").unwrap();
+        assert_eq!(connection.send_file_at(&file, 1, 3).unwrap(), 3);
+        let mut sender = connection.file_sender().unwrap();
+        assert!(connection.send_file_at(&file, 4, 1).is_err());
+        assert_eq!(sender.send_at(&file, 4, 2).unwrap(), 2);
+        drop(sender);
+        assert_eq!(connection.send_file_at(&file, 6, 2).unwrap(), 2);
+        let mut received = [0; 7];
+        peer.read_exact(&mut received).unwrap();
+        assert_eq!(&received, b"bcdefgh");
+        assert_eq!(file.stream_position().unwrap(), 8);
+        connection.lock().failure = Some(io::ErrorKind::ConnectionAborted.into());
+        assert_eq!(
+            connection.send_file_at(&file, 0, 1).unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
 
     #[test]
     fn explicit_offsets_survive_backpressure_and_cancel_on_connection_drop() {

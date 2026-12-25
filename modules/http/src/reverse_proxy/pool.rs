@@ -7,6 +7,7 @@ use crate::HttpConfig;
 use aeg_maia::net::{ConnectedConnection, RemoteEndpoint};
 use aeg_maia::timer::{TimerId, TimerService};
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Wake, Waker};
@@ -15,7 +16,39 @@ use std::time::{Duration, Instant};
 pub(super) struct Socket {
     pub(super) connection: ConnectedConnection,
     pub(super) endpoint: RemoteEndpoint,
-    pub(super) _descriptor: Permit,
+    _descriptor: Permit,
+    idle_wake: Option<Arc<IdleWake>>,
+}
+
+impl Socket {
+    pub(super) fn new(
+        connection: ConnectedConnection,
+        endpoint: RemoteEndpoint,
+        descriptor: Permit,
+    ) -> Self {
+        Self {
+            connection,
+            endpoint,
+            _descriptor: descriptor,
+            idle_wake: None,
+        }
+    }
+
+    fn watch_idle(&mut self, pool: &Arc<Pool>, id: u64) {
+        // Checkout replaced the connection's waker. A notification still
+        // queued in the reactor must retain its original pool and idle ID.
+        match self.idle_wake.as_mut().and_then(Arc::get_mut) {
+            Some(wake) if wake.pool.as_ptr() == Arc::as_ptr(pool) => wake.id = id,
+            _ => {
+                self.idle_wake = Some(Arc::new(IdleWake {
+                    pool: Arc::downgrade(pool),
+                    id,
+                }));
+            }
+        }
+        let wake = self.idle_wake.as_ref().expect("installed idle wake");
+        self.connection.watch_io(wake.clone().into());
+    }
 }
 
 struct Idle {
@@ -132,7 +165,9 @@ impl Pool {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
                 let idle = &mut guard.as_mut()?.entries;
                 let index = idle.iter().rposition(|entry| {
-                    entry.key.as_ref() == key && peers.contains(&entry.socket.endpoint)
+                    let pooled = entry.key.as_ref();
+                    (std::ptr::eq(pooled, key) || pooled == key)
+                        && peers.contains(&entry.socket.endpoint)
                 })?;
                 idle.remove(index)?
             };
@@ -141,25 +176,15 @@ impl Pool {
             }
             // EOF or unsolicited bytes might already be queued before the worker
             // dispatches the idle waker. TLS must also check buffered records.
-            let socket = &mut entry.socket.connection;
-            let ready = if key.tls.is_some() {
-                socket.is_reusable_tls()
-            } else {
-                matches!(socket.read(&mut [0; 1]), Err(e) if e.kind() == ErrorKind::WouldBlock)
-            };
-            if !ready {
-                continue;
+            if entry.socket.connection.try_watch_idle(waker.clone()) {
+                return Some(entry.socket);
             }
-            socket.watch_io(waker.clone());
-            return Some(entry.socket);
         }
         None
     }
 
     pub(super) fn put(self: &Arc<Self>, key: Arc<PoolKey>, mut socket: Socket) {
-        if socket.connection.is_tls() != key.tls.is_some()
-            || (key.tls.is_some() && !socket.connection.is_reusable_tls())
-        {
+        if !socket.connection.can_pool(key.tls.is_some()) {
             return;
         }
         let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
@@ -190,13 +215,7 @@ impl Pool {
         }
         // Replace the previous client's waker. Only TLS control messages
         // can legitimately arrive while an HTTP connection is idle.
-        socket.connection.watch_io(
-            Arc::new(IdleWake {
-                pool: Arc::downgrade(self),
-                id,
-            })
-            .into(),
-        );
+        socket.watch_idle(self, id);
         if idle.entries.len() >= self.limit {
             idle.entries.pop_front();
         }
@@ -363,11 +382,7 @@ mod idle_tests {
             std::thread::yield_now();
         };
         (
-            Socket {
-                endpoint,
-                connection,
-                _descriptor: pool.reserve_socket().unwrap(),
-            },
+            Socket::new(connection, endpoint, pool.reserve_socket().unwrap()),
             peer,
         )
     }
@@ -778,6 +793,53 @@ mod idle_tests {
     }
 
     #[test]
+    fn shared_pool_key_still_checks_peers_and_equivalent_keys_can_reuse() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (socket, _peer) = socket(&pool);
+        let peers = [socket.endpoint];
+        let shared = key();
+        pool.put(shared.clone(), socket);
+        assert!(pool.checkout(&shared, &[], Waker::noop()).is_none());
+        let equivalent = key();
+        assert!(!Arc::ptr_eq(&shared, &equivalent));
+        let checked = pool.checkout(&equivalent, &peers, Waker::noop()).unwrap();
+        pool.put(shared.clone(), checked);
+        assert!(pool.checkout(&shared, &peers, Waker::noop()).is_some());
+    }
+
+    #[test]
+    fn reuse_keeps_the_idle_wake_but_releases_each_request_waker() {
+        struct Request;
+        impl Wake for Request {
+            fn wake(self: Arc<Self>) {
+                panic!("unexpected request wake");
+            }
+        }
+
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let (socket, _peer) = socket(&pool);
+        let peers = [socket.endpoint];
+        let key = key();
+        pool.put(key.clone(), socket);
+        let mut allocation = None;
+        for id in 1..=3 {
+            let request = Arc::new(Request);
+            let checked = pool
+                .checkout(&key, &peers, &Waker::from(request.clone()))
+                .unwrap();
+            assert_eq!(Arc::strong_count(&request), 2);
+            let wake = checked.idle_wake.as_ref().unwrap();
+            let address = Arc::as_ptr(wake);
+            assert_eq!(address, *allocation.get_or_insert(address));
+            assert_eq!(wake.id, id);
+            pool.put(key.clone(), checked);
+            assert_eq!(Arc::strong_count(&request), 1);
+        }
+        pool.close();
+        assert_eq!(Arc::weak_count(&pool), 0);
+    }
+
+    #[test]
     fn late_read_wake_and_early_timer_cannot_retire_a_reused_socket() {
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (a, _peer) = socket(&pool);
@@ -785,13 +847,12 @@ mod idle_tests {
         pool.put(key(), a);
         let first = current_timer(&pool);
         let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
-        let stale = Arc::new(IdleWake {
-            pool: Arc::downgrade(&pool),
-            id,
-        });
         let checked = pool.checkout(&key(), &[endpoint], Waker::noop()).unwrap();
+        // Keep an actual notification from the previous idle interval alive.
+        let stale = checked.idle_wake.as_ref().unwrap().clone();
         pool.put(key(), checked);
         assert_eq!(current_timer(&pool), first);
+        assert_eq!(stale.id, id);
         stale.wake();
         // Simulate the old deadline arriving before the new idle interval ends.
         assert!(pool.timers.cancel(first));

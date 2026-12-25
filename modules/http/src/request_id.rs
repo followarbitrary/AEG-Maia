@@ -5,6 +5,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Length of the hex-encoded, 128-bit request ID.
 pub(crate) const ID_BYTES: usize = 32;
+// Only the empty hex output buffer is reusable. Random material and the
+// digest are generated independently for every request.
+thread_local! {
+    static SPARE: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+}
+
+pub(crate) fn recycle(mut id: String) {
+    if id.capacity() == ID_BYTES {
+        id.clear();
+        SPARE.set(id);
+    }
+}
+
 const HEADER_SCAN_LIMIT: usize = 1024;
 const HEADER_SAMPLE_BYTES: usize = 256;
 
@@ -64,7 +77,9 @@ fn tick_generator(
     count: usize,
     mut fill: impl FnMut(&mut [u8]) -> bool,
 ) -> impl FnMut(&[u8], SystemTime) -> Option<String> {
-    let mut pool = [[0_u8; 32]; 8];
+    // A full turn typically serves both requests and responses. Bound the
+    // read even on longer turns and refill only when another ID is needed.
+    let mut pool = [[0_u8; 32]; 16];
     let batch = (count / 2).clamp(1, pool.len());
     let mut next = batch;
     move |data, now| {
@@ -110,7 +125,8 @@ fn generate_with(
     hash.update(&(sample.len() as u64).to_be_bytes());
     hash.update(sample);
     let hash = hash.finish();
-    let mut id = String::with_capacity(ID_BYTES);
+    let mut id = SPARE.take();
+    id.reserve_exact(ID_BYTES);
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &byte in &hash.as_ref()[..ID_BYTES / 2] {
         id.push(HEX[(byte >> 4) as usize] as char);
@@ -141,13 +157,13 @@ mod tests {
         let mut calls = 0;
         let mut ids = tick_generator(32, |dest| {
             calls += 1;
-            assert_eq!(dest.len(), 256);
+            assert_eq!(dest.len(), 512);
             for (index, chunk) in dest.chunks_exact_mut(32).enumerate() {
-                chunk.fill((calls * 8 + index) as u8);
+                chunk.fill((calls * 16 + index) as u8);
             }
             calls != 2
         });
-        for byte in 8..16 {
+        for byte in 16..32 {
             assert_eq!(
                 ids(header_data(REQUEST), UNIX_EPOCH).unwrap(),
                 fixed_id(REQUEST, UNIX_EPOCH, byte)
@@ -156,14 +172,14 @@ mod tests {
         assert!(ids(header_data(REQUEST), UNIX_EPOCH).is_none());
         assert_eq!(
             ids(header_data(REQUEST), UNIX_EPOCH).unwrap(),
-            fixed_id(REQUEST, UNIX_EPOCH, 24)
+            fixed_id(REQUEST, UNIX_EPOCH, 48)
         );
     }
 
     #[test]
     fn sparse_ticks_do_not_overfetch_or_share_random_values_across_turns() {
         let mut requests = Vec::new();
-        for count in [1, 2, 8, 64] {
+        for count in [1, 2, 8, 16, 32, 64] {
             let mut ids = tick_generator(count, |dest| {
                 requests.push(dest.len());
                 dest.fill(21);
@@ -174,7 +190,7 @@ mod tests {
                 fixed_id(REQUEST, UNIX_EPOCH, 21)
             );
         }
-        assert_eq!(requests, [32, 32, 128, 256]);
+        assert_eq!(requests, [32, 32, 128, 256, 512, 512]);
     }
 
     #[test]

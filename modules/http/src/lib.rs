@@ -419,7 +419,6 @@ impl Module for HttpModule {
             &config,
             ctx,
         )?);
-        // Compiled routes and shared response bodies now belong to the handler.
         #[cfg(target_os = "linux")]
         let balance_proxy_connections = config.version == "v1"
             && config.routes.iter().any(|route| {
@@ -427,8 +426,6 @@ impl Module for HttpModule {
                     || route.proxy_backends.is_some()
                     || route.proxy_upstream.is_some()
             });
-        config.routes = Vec::new();
-        config.upstreams.clear();
         let admission = Admission::shared(
             memory,
             &config,
@@ -437,6 +434,10 @@ impl Module for HttpModule {
             ctx.slot,
             ctx.incarnation,
         )?;
+        // Admission has recorded whether HTTP/1 can serve static files.
+        // Compiled routes and shared response bodies now belong to the handler.
+        config.routes = Vec::new();
+        config.upstreams.clear();
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
@@ -568,6 +569,27 @@ impl Module for HttpModule {
                 &state.config,
             )
         }
+        .map(|_| ())
+    }
+
+    fn on_network_ready(&self, ids: &[u64], ctx: &WorkerContext) -> Result<(), String> {
+        let logs = {
+            let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
+            let state = guard.as_mut().ok_or("HTTP module has not started")?;
+            state.connections.network_ready(
+                ids,
+                &state.config,
+                state.handler.as_ref(),
+                state.draining,
+            )?
+        };
+        // As with callbacks in tick, never invoke log resolvers under the state lock.
+        for access in logs {
+            let _ = ctx
+                .logger
+                .info_with_context(self.name(), "HTTP request handled", &access);
+        }
+        Ok(())
     }
 
     fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {

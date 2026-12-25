@@ -89,10 +89,46 @@ fn tls_failure_preserves_local_transport_errno_across_reactor_turns() {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn nested_standalone_poll_cannot_route_into_the_worker_batch() {
+    struct Standalone(AtomicUsize);
+    impl std::task::Wake for Standalone {
+        fn wake(self: Arc<Self>) {
+            assert!(!super::dispatch_ready("http", 7));
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    let connector = Connector::new();
+    let (mut conn, mut peer) = pair();
+    let wake = Arc::new(Standalone(AtomicUsize::new(0)));
+    conn.watch_io(wake.clone().into());
+    connector.register_connection(&conn).unwrap();
+    peer.write_all(b"ok").unwrap();
+    let mut batch = super::direct::Batch::default();
+    batch.capture(|| {
+        assert!(super::dispatch_ready("http", 1));
+        let end = Instant::now() + Duration::from_secs(2);
+        while wake.0.load(Ordering::Relaxed) == 0 {
+            connector.dispatch_network_events().unwrap();
+            assert!(Instant::now() < end);
+        }
+        assert!(super::dispatch_ready("http", 2));
+    });
+    let mut seen = Vec::new();
+    batch
+        .visit(|_, ids| {
+            seen.extend_from_slice(ids);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(seen, [1, 2]);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn worker_reuses_epoll_and_notification_storage_without_redelivery() {
     let connector = Connector::new();
     let mut poller = crate::platform::Poller::new().unwrap();
-    poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+    connector.attach_worker_poller(poller.shared_fd()).unwrap();
     let (mut conn, mut peer) = pair();
     let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
     conn.watch_io(ready.clone().into());
@@ -105,9 +141,13 @@ fn worker_reuses_epoll_and_notification_storage_without_redelivery() {
         connector.service_into(&mut callbacks).unwrap();
         peer.write_all(b"a").unwrap();
         poller.wait_into(1000, &mut tokens).unwrap();
-        assert_eq!(tokens, [42]);
+        assert_eq!(tokens, [crate::platform::NETWORK_TAG | 1]);
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
         assert_eq!(tokens.as_ptr(), original);
-        assert_eq!(connector.dispatch_into(&mut callbacks).unwrap(), 1);
+        assert_eq!(
+            connector.dispatch_ready_into(&[1], &mut callbacks).unwrap(),
+            1
+        );
         assert_eq!(ready.0.load(Ordering::Relaxed), expected);
         assert!(callbacks.ready.is_empty());
         assert!(callbacks.ready.capacity() > 0);
@@ -127,7 +167,7 @@ fn worker_reuses_epoll_and_notification_storage_without_redelivery() {
 fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
     let connector = Connector::new();
     let mut poller = crate::platform::Poller::new().unwrap();
-    poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
+    connector.attach_worker_poller(poller.shared_fd()).unwrap();
     let wake = connector.worker_waker().unwrap();
     assert!(wake.will_wake(&connector.worker_waker().unwrap()));
     assert!(poller.wait(0).unwrap().is_empty());
@@ -137,8 +177,13 @@ fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
     })
     .join()
     .unwrap();
-    assert_eq!(poller.wait(1000).unwrap(), [42]);
-    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    assert_eq!(poller.wait(1000).unwrap(), [crate::platform::NETWORK_TAG]);
+    assert_eq!(
+        connector
+            .dispatch_ready_into(&[0], &mut Notifications::default())
+            .unwrap(),
+        0
+    );
     assert!(poller.wait(0).unwrap().is_empty());
 }
 
@@ -426,8 +471,15 @@ fn dropped_registration_tokens_never_alias_new_connections() {
 }
 
 #[test]
-fn bounded_dispatch_resumes_all_ready_connections_and_nested_epoll_stays_ready() {
+fn bounded_dispatch_resumes_all_ready_connections_from_one_poller() {
     let connector = Connector::new();
+    #[cfg(target_os = "linux")]
+    let mut poller = {
+        let mut poller = crate::platform::Poller::new().unwrap();
+        poller.set_event_batch(79);
+        connector.attach_worker_poller(poller.shared_fd()).unwrap();
+        poller
+    };
     let (server, mut client) = config();
     let mut hello = Vec::new();
     client.write_tls(&mut hello).unwrap();
@@ -444,27 +496,27 @@ fn bounded_dispatch_resumes_all_ready_connections_and_nested_epoll_stays_ready()
         peers.push(peer);
     }
     connector.service_connections().unwrap();
-    #[cfg(target_os = "linux")]
-    let mut outer = {
-        let poller = crate::platform::Poller::new().unwrap();
-        poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
-        poller
-    };
     let deadline = Instant::now() + Duration::from_secs(5);
     while connections
         .iter()
         .any(|connection| connection.io_progress() == 0)
     {
         #[cfg(target_os = "linux")]
-        assert_eq!(
-            outer.wait(100).unwrap(),
-            vec![42],
-            "nested LT epoll lost ready work after a bounded dispatch"
-        );
-        #[cfg(windows)]
-        connector.wait_windows(&[], 100).unwrap();
-        let dispatched = connector.dispatch_network_events().unwrap();
-        assert!(dispatched <= 64);
+        {
+            let (mut other, mut network) = (Vec::new(), Vec::new());
+            poller.wait_worker(100, &mut other, &mut network).unwrap();
+            assert!(other.is_empty() && !network.is_empty() && network.len() <= 79);
+            let n = connector
+                .dispatch_ready_into(&network, &mut Notifications::default())
+                .unwrap();
+            assert_eq!(n, network.len());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            #[cfg(windows)]
+            connector.wait_windows(&[], 100).unwrap();
+            assert!(connector.dispatch_network_events().unwrap() <= reactor::DISPATCH_BUDGET);
+        }
         assert!(Instant::now() < deadline, "ready connections starved");
     }
     assert!(
@@ -564,6 +616,10 @@ fn deferred_registration_pressure_wakes_tls_and_preserves_other_connections() {
 #[cfg(unix)]
 fn failed_rearm_disarms_old_interest_and_cancellation_suppresses_queued_wakes() {
     let connector = Connector::new();
+    #[cfg(target_os = "linux")]
+    let mut poller = crate::platform::Poller::new().unwrap();
+    #[cfg(target_os = "linux")]
+    connector.attach_worker_poller(poller.shared_fd()).unwrap();
     let (mut connection, mut peer) = pair();
     let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
     connector.register_connection(&connection).unwrap();
@@ -584,8 +640,6 @@ fn failed_rearm_disarms_old_interest_and_cancellation_suppresses_queued_wakes() 
     peer.write_all(b"y").unwrap();
     #[cfg(target_os = "linux")]
     {
-        let mut poller = crate::platform::Poller::new().unwrap();
-        poller.add(connector.reactor_fd().unwrap(), 42).unwrap();
         assert!(
             poller.wait(0).unwrap().is_empty(),
             "stale watch would spin the worker"
@@ -615,11 +669,36 @@ fn invalid_reactor_interest_errors_still_propagate() {
 }
 
 #[test]
+fn queued_wakes_share_cancellation_across_watch_handoffs() {
+    let (mut connection, _peer) = pair();
+    let first = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let second = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let mut queued = Notifications::default();
+    for owner in [&first, &second] {
+        connection.watch_io(owner.clone().into());
+        let state = connection.lock();
+        let owners = Arc::strong_count(&state.cancellation);
+        state.notify_ready(&mut queued);
+        state.notify_ready(&mut queued);
+        assert_eq!(
+            Arc::strong_count(&state.cancellation),
+            owners,
+            "queued notifications must share the watch's cancellation handle"
+        );
+    }
+    assert_eq!(queued.ready.len(), 4);
+    drop(connection);
+    queued.deliver();
+    assert_eq!(first.0.load(Ordering::Relaxed), 0);
+    assert_eq!(second.0.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn watch_handoff_reuses_private_storage_but_preserves_queued_notifications() {
     let (mut connection, _peer) = pair();
     let current = Arc::new(ReadyCounter(AtomicUsize::new(0)));
     let next = Arc::new(ReadyCounter(AtomicUsize::new(0)));
-    let storage = |conn: &Connection| Arc::as_ptr(conn.lock().waker.as_ref().unwrap());
+    let storage = |conn: &Connection| Arc::as_ptr(conn.lock().watch.as_ref().unwrap());
     connection.watch_io(Waker::noop().clone());
     let initial = storage(&connection);
     connection.watch_io(current.clone().into());
@@ -639,6 +718,41 @@ fn watch_handoff_reuses_private_storage_but_preserves_queued_notifications() {
 }
 
 #[test]
+fn idle_handoff_checks_without_consuming_bytes_or_redirecting_a_failed_watch() {
+    let connector = Connector::new();
+    let (mut connection, mut peer) = pair();
+    let current = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let next = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&connection).unwrap();
+    assert!(connection.try_watch_idle(current.clone().into()));
+    peer.write_all(b"q").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for expected in 1..=2 {
+        while current.0.load(Ordering::Relaxed) < expected {
+            assert!(Instant::now() < deadline);
+            connector.dispatch_network_events().unwrap();
+        }
+        assert!(!connection.try_watch_idle(next.clone().into()));
+        #[cfg(target_os = "linux")]
+        assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+        let mut byte = [0];
+        connection.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, *b"q");
+        if expected == 1 {
+            peer.write_all(b"q").unwrap();
+        }
+    }
+    assert_eq!(next.0.load(Ordering::Relaxed), 0);
+    assert!(connection.try_watch_idle(next.clone().into()));
+    drop(peer);
+    while next.0.load(Ordering::Relaxed) == 0 {
+        assert!(Instant::now() < deadline);
+        connector.dispatch_network_events().unwrap();
+    }
+    assert!(!connection.try_watch_idle(current.into()));
+}
+
+#[test]
 fn replacing_plain_waker_keeps_read_watch_without_requeuing_maintenance() {
     let connector = Connector::new();
     let (mut connection, mut peer) = pair();
@@ -652,16 +766,32 @@ fn replacing_plain_waker_keeps_read_watch_without_requeuing_maintenance() {
     assert!(!connector.reactor.lock().unwrap().has_pending_changes());
     peer.write_all(b"a").unwrap();
     let end = Instant::now() + Duration::from_secs(2);
-    while next.0.load(Ordering::Relaxed) < 2 {
-        assert!(
-            Instant::now() < end,
-            "replacement must restore level triggering"
+    for expected in 1..=2 {
+        while next.0.load(Ordering::Relaxed) < expected {
+            assert!(Instant::now() < end);
+            connector.dispatch_network_events().unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            connector.dispatch_network_events().unwrap(),
+            0,
+            "no LT redelivery"
         );
-        connector.dispatch_network_events().unwrap();
+        connection.read_exact(&mut [0]).unwrap();
+        if expected == 1 {
+            peer.write_all(b"b").unwrap();
+        }
     }
     assert_eq!(old.0.load(Ordering::Relaxed), 0);
 
     // An already fired one-shot was disarmed and must be installed again.
+    peer.write_all(b"c").unwrap();
+    // A successful peer write need not be visible on this socket yet.
+    // Wait without consuming the byte or dispatching another notification.
+    while !matches!(connection.lock().socket().unwrap().peek(&mut [0]), Ok(1)) {
+        assert!(Instant::now() < end);
+        std::thread::yield_now();
+    }
     connection.set_interest_once(true, false);
     assert_eq!(connector.dispatch_network_events().unwrap(), 1);
     assert_eq!(connector.dispatch_network_events().unwrap(), 0);
@@ -727,6 +857,83 @@ fn registration_is_idempotent_and_does_not_keep_the_reactor_alive() {
         assert!(Instant::now() < deadline);
     }
     assert_eq!(ready.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn upgrading_plain_read_interest_rearms_an_unread_client_hello() {
+    let connector = Connector::new();
+    let (mut connection, mut peer) = pair();
+    let (server, mut client) = config();
+    let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    connector.register_connection(&connection).unwrap();
+    connection.watch_io(ready.clone().into());
+    connector.service_connections().unwrap();
+
+    // Consume the plaintext edge without reading the ClientHello. Upgrading
+    // keeps the same read mask and the peer sends no further bytes.
+    let mut hello = Vec::new();
+    client.write_tls(&mut hello).unwrap();
+    peer.write_all(&hello).unwrap();
+    drive_until(&connector, || ready.0.load(Ordering::Relaxed) != 0);
+    assert_eq!(connector.dispatch_network_events().unwrap(), 0);
+    connection
+        .start_tls_server(server, Duration::from_secs(5))
+        .unwrap();
+    connector.service_connections().unwrap();
+    assert_eq!(connection.io_progress(), 0);
+    drive_until(&connector, || connection.client_hello().is_some());
+    assert!(connection.io_progress() > 0);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn plain_short_read_can_park_until_a_new_edge_unless_fin_was_coalesced() {
+    use std::os::fd::AsRawFd;
+
+    for fin in [false, true] {
+        let connector = Connector::new();
+        let (mut conn, mut peer) = pair();
+        connector.register_connection(&conn).unwrap();
+        conn.watch_io(Waker::noop().clone());
+        connector.service_connections().unwrap();
+        peer.write_all(b"x").unwrap();
+        if fin {
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            // Wait for FIN without consuming the data or the epoll edge.
+            let mut pollfd = libc::pollfd {
+                fd: conn.lock().socket().unwrap().as_raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            };
+            // SAFETY: conn owns the live socket and pollfd is a single valid entry.
+            assert_eq!(unsafe { libc::poll(&mut pollfd, 1, 5000) }, 1);
+            assert_ne!(pollfd.revents & libc::POLLRDHUP, 0);
+        }
+        let wait_for_edge = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while connector.dispatch_network_events().unwrap() == 0 {
+                assert!(Instant::now() < deadline, "missing read edge");
+                std::thread::yield_now();
+            }
+        };
+        wait_for_edge();
+        let mut buf = [0; 8];
+        assert_eq!(conn.read(&mut buf).unwrap(), 1);
+        assert_eq!(buf[0], b'x');
+        assert_eq!(conn.can_park_read(), !fin);
+        assert_eq!(conn.can_pool(false), !fin);
+        if fin {
+            assert_eq!(conn.read(&mut buf).unwrap(), 0);
+        } else {
+            peer.write_all(b"y").unwrap();
+            wait_for_edge();
+            assert!(!conn.can_park_read());
+            assert_eq!(conn.read(&mut buf).unwrap(), 1);
+            assert_eq!(buf[0], b'y');
+            assert!(conn.can_park_read());
+        }
+    }
 }
 
 #[test]
@@ -1034,6 +1241,7 @@ fn one_shot_plain_interest_waits_for_rearm_even_if_socket_stays_ready() {
     assert_eq!(connector.dispatch_network_events().unwrap(), 0);
     conn.watch_io(ready.clone().into());
     assert_eq!(connector.dispatch_network_events().unwrap(), 1);
-    assert_eq!(connector.dispatch_network_events().unwrap(), 1);
-    assert_eq!(ready.0.load(Ordering::Relaxed), 4);
+    let repeated = usize::from(!cfg!(target_os = "linux"));
+    assert_eq!(connector.dispatch_network_events().unwrap(), repeated);
+    assert_eq!(ready.0.load(Ordering::Relaxed), 3 + repeated);
 }

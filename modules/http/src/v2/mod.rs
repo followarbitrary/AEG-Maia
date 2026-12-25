@@ -198,14 +198,14 @@ impl Connection {
             .min()
     }
 
-    pub(crate) fn tick(
+    pub(crate) fn tick_at(
         &mut self,
         config: &HttpConfig,
         handler: &dyn Handler,
         draining: bool,
+        now: Instant,
     ) -> TickResult {
         let mut logs = Vec::new();
-        let now = Instant::now();
         if !self.started {
             if self.socket.is_handshaking() || draining {
                 return TickResult {

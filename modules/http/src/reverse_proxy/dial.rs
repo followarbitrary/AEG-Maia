@@ -170,14 +170,13 @@ impl Dial {
                             .map_err(gateway_error)?;
                     }
                     connection.watch_io(waker.clone());
-                    return Ok(Some(Socket {
+                    return Ok(Some(Socket::new(
                         connection,
                         endpoint,
-                        _descriptor: self
-                            .descriptor
+                        self.descriptor
                             .take()
                             .expect("connect reserved a descriptor"),
-                    }));
+                    )));
                 }
                 Err(error) => {
                     self.attempt = None;

@@ -1,5 +1,5 @@
 //! Windows re-enters the host program for each worker. The process lifecycle,
-//! policies, v4 control messages and module event loop are shared with Linux.
+//! policies, control messages and module event loop are shared with Linux.
 #[path = "acceptor.rs"]
 mod acceptor;
 #[path = "master.rs"]

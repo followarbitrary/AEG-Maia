@@ -1,5 +1,7 @@
 //! Serve files under an open directory without following links.
 
+#[cfg(target_os = "linux")]
+mod hot;
 mod pool;
 #[cfg(windows)]
 mod windows;
@@ -39,7 +41,36 @@ use {
 pub struct StaticFileHandler {
     #[cfg(any(unix, windows))]
     root: Arc<File>,
+    #[cfg(target_os = "linux")]
+    pub(crate) local_sendfile: bool,
     headers: Arc<[Header]>,
+    exact_path: Option<Arc<str>>,
+}
+
+// One spare pair per worker thread. The wire encoder has copied the fields
+// before they return here. Never share storage with a live response.
+#[cfg(any(target_os = "linux", test))]
+thread_local! {
+    static DEFAULT_FIELDS: std::cell::Cell<Vec<Header>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn recycle_fields(mut fields: Vec<Header>) {
+    let [kind, options] = fields.as_slice() else {
+        return;
+    };
+    if fields.capacity() == 2
+        && kind.name == "Content-Type"
+        && options.name == "X-Content-Type-Options"
+        && options.value == "nosniff"
+        && kind.value.capacity() <= 64
+        && fields
+            .iter()
+            .all(|h| h.name.capacity() == h.name.len() && h.value.capacity() == h.value.len())
+    {
+        fields[0].value.clear();
+        DEFAULT_FIELDS.set(fields);
+    }
 }
 
 impl Handler for StaticFileHandler {
@@ -77,12 +108,18 @@ impl Handler for StaticFileHandler {
             }
             .into();
         }
-        match crate::matcher::normalize_path(ctx.path()) {
+        let mut handler = self.clone();
+        match handler.take_path(ctx.path()) {
             Some(path) => Reply::Pending(Box::new(Open {
-                handler: self.clone(),
-                path: path.into(),
+                handler,
+                path,
                 head: ctx.method == "HEAD",
+                waiting: None,
                 pending: None,
+                prefetch: 0,
+                credited: false,
+                #[cfg(target_os = "linux")]
+                direct: false,
             })),
             None => Response {
                 status: 400,
@@ -105,8 +142,11 @@ impl StaticFileHandler {
             .open(root.components().as_path())
             .map_err(|error| format!("HTTP static_root {}: {error}", root.display()))?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            local_sendfile: hot::supported(&file),
             root: Arc::new(file),
             headers: Arc::default(),
+            exact_path: None,
         })
     }
 
@@ -118,6 +158,7 @@ impl StaticFileHandler {
         Ok(Self {
             root: Arc::new(file),
             headers: Arc::default(),
+            exact_path: None,
         })
     }
 
@@ -131,7 +172,34 @@ impl StaticFileHandler {
         self
     }
 
+    pub(crate) fn with_exact_path(mut self, path: &str) -> Self {
+        self.exact_path = Some(path.into());
+        self
+    }
+
+    // Move the configured path from the per-request clone. A custom router
+    // can delegate a different target, so normalize and compare every time.
+    fn take_path(&mut self, path: &str) -> Option<Arc<str>> {
+        let normalized = crate::matcher::normalize_path(path)?;
+        Some(match self.exact_path.take() {
+            Some(shared) if *shared == *normalized => shared,
+            _ => normalized.into(),
+        })
+    }
+
     fn headers(&self, mime: &'static str) -> Vec<Header> {
+        #[cfg(any(target_os = "linux", test))]
+        if self.headers.is_empty() {
+            let mut fields = DEFAULT_FIELDS.take();
+            if let Some(kind) = fields.first_mut() {
+                if kind.value.capacity() != mime.len() {
+                    kind.value = mime.to_owned();
+                } else {
+                    kind.value.push_str(mime);
+                }
+                return fields;
+            }
+        }
         let mut headers = Vec::with_capacity(self.headers.len() + 2);
         headers.extend_from_slice(&self.headers);
         for (name, value) in [
@@ -175,9 +243,45 @@ const BLOCK: usize = 8192;
 const LARGE_BLOCK: usize = 64 * 1024;
 type Opened = (File, u64, &'static str);
 
+// Keep room for both sets of headers within the 2 KiB static lease.
+const PREFETCH: usize = 1024;
+enum Lookup {
+    Missing,
+    Stream(Opened),
+    Complete(Vec<u8>, &'static str),
+}
+
+impl StaticFileHandler {
+    fn open_body(
+        &self,
+        path: &str,
+        prefetch: usize,
+        #[cfg(target_os = "linux")] candidate: Option<hot::Candidate>,
+    ) -> Result<Lookup, u16> {
+        let Some((mut file, length, mime)) = self.lookup(path) else {
+            return Ok(Lookup::Missing);
+        };
+        if length == 0 || length > prefetch as u64 {
+            return Ok(Lookup::Stream((file, length, mime)));
+        }
+        // Read the same validated descriptor before waking the worker.
+        // A short file fails before the response head can be committed.
+        let mut bytes = vec![0; length as usize];
+        file.read_exact(&mut bytes).map_err(|_| 500u16)?;
+        #[cfg(target_os = "linux")]
+        if let Some(candidate) = candidate {
+            candidate.record(&file, bytes.len());
+        }
+        Ok(Lookup::Complete(bytes, mime))
+    }
+}
+
 pub(super) struct Files {
     pool: OnceLock<Result<Pool, String>>,
+    #[cfg(target_os = "linux")]
+    recent: OnceLock<Arc<hot::Recent>>,
     block_size: usize,
+    prefetch: bool,
     large_blocks: Arc<AtomicUsize>,
     pub(super) budget: Option<crate::admission::BufferHint>,
 }
@@ -186,7 +290,10 @@ impl Files {
     pub(super) fn new(config: &crate::HttpConfig, workers: usize) -> Self {
         Self {
             pool: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            recent: OnceLock::new(),
             budget: None,
+            prefetch: crate::admission::can_reuse_http1(config),
             // Leave at least half of even a small budget for transport I/O.
             block_size: (config.max_buffer_bytes / 2).clamp(1, BLOCK),
             // At most one eighth of the generation's buffer budget can be in
@@ -241,7 +348,12 @@ struct Open {
     handler: StaticFileHandler,
     path: Arc<str>,
     head: bool,
-    pending: Option<Pending<Option<Opened>>>,
+    waiting: Option<pool::Waiting>,
+    pending: Option<Pending<Result<Lookup, u16>>>,
+    prefetch: usize,
+    credited: bool,
+    #[cfg(target_os = "linux")]
+    direct: bool,
 }
 
 impl Exchange for Open {
@@ -249,8 +361,18 @@ impl Exchange for Open {
         Err(500) // Static handlers discard the request body before respond.
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn http1_static_credit(&mut self) {
+        self.credited = true;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn allow_small_sendfile(&mut self) {
+        self.direct = true;
+    }
+
     fn buffered_bytes(&self) -> usize {
-        self.path.len()
+        self.path.len().saturating_add(self.prefetch)
     }
 
     fn poll(
@@ -259,7 +381,7 @@ impl Exchange for Open {
         waker: &Waker,
         _: bool,
     ) -> Result<ExchangePoll, u16> {
-        self.open(worker, waker, None)
+        self.open(worker, waker, None, None)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -269,9 +391,9 @@ impl Exchange for Open {
         waker: &Waker,
         _: &mut Option<crate::Http1BodyHint>,
         file: &mut Option<Box<Transfer>>,
-        _body: &mut Option<Vec<u8>>,
+        body: &mut Option<Vec<u8>>,
     ) -> Result<ExchangePoll, u16> {
-        self.open(worker, waker, Some(file))
+        self.open(worker, waker, Some(file), Some(body))
     }
 }
 
@@ -310,25 +432,108 @@ impl Open {
         worker: &ExchangeContext,
         waker: &Waker,
         _transfer: Option<&mut Option<Box<Transfer>>>,
+        body: Option<&mut Option<Vec<u8>>>,
     ) -> Result<ExchangePoll, u16> {
+        #[cfg(target_os = "linux")]
+        let candidate = || {
+            (self.direct && self.handler.local_sendfile && !self.head && worker.files.prefetch)
+                .then(|| {
+                    hot::Candidate::new(
+                        worker.files.recent.get_or_init(Arc::default),
+                        &self.handler.root,
+                        &self.path,
+                    )
+                })
+        };
         let Some(task) = &self.pending else {
-            let slot = file_pool(worker).map_err(|_| 503u16)?.reserve()?;
+            let pool = file_pool(worker).map_err(|_| 503u16)?;
+            let Some(slot) = pool.reserve_or_wait(&mut self.waiting, waker)? else {
+                return Ok(ExchangePoll::Wait(None));
+            };
+            #[cfg(target_os = "linux")]
+            let warm = candidate();
+            #[cfg(target_os = "linux")]
+            if let (Some(hint), Some(out)) = (warm.as_ref(), _transfer) {
+                if let Some(((file, length, mime), observation)) =
+                    hint.lookup(&self.handler.root, &self.path)
+                {
+                    *out = Some(Box::new(Transfer::small(
+                        slot,
+                        file,
+                        length,
+                        waker.clone(),
+                        observation,
+                    )));
+                    return Ok(ExchangePoll::Ready {
+                        response: StreamResponse::new(
+                            200,
+                            self.handler.headers(mime),
+                            Some(length),
+                            io::empty(),
+                        ),
+                        buffered_bytes: 0,
+                    });
+                }
+            }
             let handler = self.handler.clone();
             let path = self.path.clone();
+            // Charge the worst case only while the job can hold a body.
+            // Waiters and other protocols keep their original accounting.
+            let prefetch = if cfg!(any(target_os = "linux", target_os = "macos"))
+                && worker.files.prefetch
+                && body.is_some()
+                && !self.head
+                // A connection admitted under memory pressure may have
+                // received no extra credit. Keep lookup cheap in that case.
+                && (self.credited || worker.files.budget.as_ref().is_none_or(|budget| budget.free_bytes() >= 2 * PREFETCH))
+            {
+                PREFETCH
+            } else {
+                0
+            };
+            self.prefetch = prefetch;
             self.pending = Some(
-                slot.submit(waker, move || handler.lookup(&path))
-                    .map_err(|_| 503u16)?,
+                slot.submit(waker, move || {
+                    handler.open_body(
+                        &path,
+                        prefetch,
+                        #[cfg(target_os = "linux")]
+                        warm,
+                    )
+                })
+                .map_err(|_| 503u16)?,
             );
             return Ok(ExchangePoll::Wait(None));
         };
         let Some((slot, opened)) = task.take(waker) else {
             return Ok(ExchangePoll::Wait(None));
         };
-        let Some((file, length, mime)) = opened else {
-            return Ok(ExchangePoll::Ready {
-                response: StreamResponse::new(404, vec![], Some(0), io::empty()),
-                buffered_bytes: 0,
-            });
+        self.prefetch = 0;
+        let (file, length, mime) = match opened? {
+            Lookup::Missing => {
+                return Ok(ExchangePoll::Ready {
+                    response: StreamResponse::new(404, vec![], Some(0), io::empty()),
+                    buffered_bytes: 0,
+                });
+            }
+            Lookup::Stream(opened) => opened,
+            Lookup::Complete(bytes, mime) => {
+                let headers = self.handler.headers(mime);
+                let length = Some(bytes.len() as u64);
+                if let Some(body) = body {
+                    // The HTTP/1 payload owns and charges this allocation and
+                    // can write it alongside the head, even after short writes.
+                    *body = Some(bytes);
+                    return Ok(ExchangePoll::Ready {
+                        response: StreamResponse::new(200, headers, length, io::empty()),
+                        buffered_bytes: 0,
+                    });
+                }
+                return Ok(ExchangePoll::Ready {
+                    buffered_bytes: bytes.capacity(),
+                    response: StreamResponse::new(200, headers, length, io::Cursor::new(bytes)),
+                });
+            }
         };
         let headers = self.handler.headers(mime);
         if self.head || length == 0 {
@@ -354,6 +559,14 @@ impl Open {
         }
         let (block_size, credit) = worker.files.read_block(length);
         let reader = FileReader::new(slot, file, length, waker.clone(), block_size, credit);
+        #[cfg(target_os = "linux")]
+        let reader = if length <= block_size as u64 {
+            let mut reader = reader;
+            reader.ready.as_mut().unwrap().1.candidate = candidate();
+            reader
+        } else {
+            reader
+        };
         #[cfg(windows)]
         if let Some(transfer) = _transfer {
             // The HTTP/1 driver writes straight from this charged pool block.
@@ -375,6 +588,8 @@ struct Block {
     file: File,
     bytes: Vec<u8>,
     _credit: Option<LargeBlock>,
+    #[cfg(target_os = "linux")]
+    candidate: Option<hot::Candidate>,
 }
 
 struct FileReader {
@@ -399,6 +614,8 @@ impl FileReader {
             file,
             bytes: Vec::new(),
             _credit: credit,
+            #[cfg(target_os = "linux")]
+            candidate: None,
         };
         Self {
             ready: Some((slot, block)),
@@ -436,6 +653,10 @@ impl FileReader {
                     .file
                     .read_exact(&mut block.bytes)
                     .map_err(io::Error::other)?;
+                #[cfg(target_os = "linux")]
+                if let Some(candidate) = block.candidate.take() {
+                    candidate.record(&block.file, block.bytes.len());
+                }
                 Ok(block)
             })?);
             return Ok(None);
@@ -502,13 +723,19 @@ impl Transfer {
 }
 
 #[cfg(unix)]
-fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File, u64)> {
+fn open_flags(directory_only: bool) -> libc::c_int {
     // A FIFO must never stall the file pool before we can check its file type.
     let mut flags =
         libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY;
     if directory_only {
         flags |= libc::O_DIRECTORY;
     }
+    flags
+}
+
+#[cfg(unix)]
+fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File, u64)> {
+    let flags = open_flags(directory_only);
     // SAFETY: directory is live, name is NUL-terminated, no create mode is needed.
     let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
     if fd < 0 {
@@ -527,8 +754,15 @@ fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File,
 // once and check the actual bytes passed to the platform's child lookup.
 #[cfg(any(unix, windows))]
 fn component(part: &str) -> Option<CString> {
-    let mut input = part.bytes();
     let mut name = Vec::with_capacity(part.len() + 1);
+    decode_component(part, |byte| name.push(byte))?;
+    CString::new(name).ok()
+}
+
+#[cfg(any(unix, windows))]
+fn decode_component(part: &str, mut put: impl FnMut(u8)) -> Option<()> {
+    let mut input = part.bytes();
+    let mut first = true;
     while let Some(byte) = input.next() {
         let byte = if byte == b'%' {
             let hi = char::from(input.next()?).to_digit(16)?;
@@ -537,15 +771,16 @@ fn component(part: &str) -> Option<CString> {
         } else {
             byte
         };
-        if byte.is_ascii_control() || matches!(byte, b'/' | b'\\' | b'%' | b'?' | b'#') {
+        if (first && byte == b'.')
+            || byte.is_ascii_control()
+            || matches!(byte, b'/' | b'\\' | b'%' | b'?' | b'#')
+        {
             return None;
         }
-        name.push(byte);
+        put(byte);
+        first = false;
     }
-    if name.is_empty() || name.starts_with(b".") {
-        return None;
-    }
-    CString::new(name).ok()
+    (!first).then_some(())
 }
 
 #[cfg(any(unix, windows))]
@@ -832,6 +1067,45 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn tiny_plain_file_finishes_with_one_job_and_owns_the_original_bytes() {
+        let dir = Fixture::new();
+        let data = vec![0x7e; 1024];
+        let name = dir.root().join("tiny");
+        fs::write(&name, &data).unwrap();
+        let worker = Worker::new();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let Reply::Pending(mut open) = handler.respond(&request("GET", "/tiny")) else {
+            panic!("missing lookup")
+        };
+        let mut body = None;
+        let mut file = None;
+        let poll = open
+            .poll_plain_http1(&worker.ctx, &worker.signal, &mut None, &mut file, &mut body)
+            .unwrap();
+        assert!(matches!(poll, ExchangePoll::Wait(None)));
+        assert_eq!(open.buffered_bytes(), "/tiny".len() + 1024);
+        worker.wait();
+        fs::write(&name, b"changed").unwrap();
+        let poll = open
+            .poll_plain_http1(&worker.ctx, &worker.signal, &mut None, &mut file, &mut body)
+            .unwrap();
+        let ExchangePoll::Ready {
+            mut response,
+            buffered_bytes,
+        } = poll
+        else {
+            panic!("unexpected second job");
+        };
+        assert_eq!(body.as_deref(), Some(data.as_slice()));
+        assert_eq!(response.length, Some(1024));
+        assert_eq!(buffered_bytes, 0);
+        assert!(file.is_none());
+        assert_eq!(response.reader.read(&mut [0; 1]).unwrap(), 0);
+        assert!(worker.ready.try_recv().is_err());
+    }
+
     #[test]
     fn stalled_file_threads_defer_both_lookup_and_read_without_blocking_the_worker() {
         let dir = Fixture::new();
@@ -867,7 +1141,7 @@ mod tests {
     }
 
     #[test]
-    fn full_pool_rejects_new_lookups_before_headers_and_recovers_on_drop() {
+    fn full_pool_queues_lookups_before_headers_and_recovers_on_drop() {
         let dir = Fixture::new();
         fs::write(dir.root().join("file"), b"abc").unwrap();
         let handler = StaticFileHandler::open(&dir.root()).unwrap();
@@ -876,6 +1150,17 @@ mod tests {
         let mut responses = Vec::new();
         for _ in 0..super::pool::CAPACITY {
             responses.push(worker.serve(&handler, &request).0);
+        }
+        let mut waiters = Vec::new();
+        for _ in 0..(512 - super::pool::CAPACITY) {
+            let Reply::Pending(mut queued) = handler.respond(&request) else {
+                panic!("expected a pending lookup");
+            };
+            assert!(matches!(
+                queued.poll(&worker.ctx, &worker.signal, true),
+                Ok(ExchangePoll::Wait(None))
+            ));
+            waiters.push(queued);
         }
         let Reply::Pending(mut denied) = handler.respond(&request) else {
             panic!("expected a pending lookup");
@@ -894,7 +1179,131 @@ mod tests {
         reader.read_exact(&mut bytes).unwrap();
         assert_eq!(&bytes, b"abc");
         drop(reader);
+        worker.wait();
+        let mut first = waiters.remove(0);
+        assert!(matches!(
+            first.poll(&worker.ctx, &worker.signal, true).unwrap(),
+            ExchangePoll::Wait(None)
+        ));
+        worker.wait();
+        let ExchangePoll::Ready { response, .. } =
+            first.poll(&worker.ctx, &worker.signal, true).unwrap()
+        else {
+            panic!("expected the first waiting lookup to complete");
+        };
+        assert_eq!(response.status, 200);
+        drop(waiters);
+        drop(response);
         assert_eq!(worker.serve(&handler, &request).0.status, 200);
+    }
+
+    #[test]
+    fn cancelling_a_granted_lookup_passes_its_slot_to_the_next_live_waiter() {
+        let dir = Fixture::new();
+        fs::write(dir.root().join("file"), b"abc").unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let worker = Worker::new();
+        let pool = super::file_pool(&worker.ctx).unwrap();
+        let mut slots: Vec<_> = (0..super::pool::CAPACITY)
+            .map(|_| pool.reserve().unwrap())
+            .collect();
+        let (tx, rx) = mpsc::channel();
+        let signal = Waker::from(Arc::new(Signal(tx)));
+        let queue = || {
+            let Reply::Pending(mut open) = handler.respond(&request("GET", "/file")) else {
+                panic!("expected a pending lookup");
+            };
+            assert!(matches!(
+                open.poll(&worker.ctx, &worker.signal, true),
+                Ok(ExchangePoll::Wait(None))
+            ));
+            open
+        };
+        let mut first = queue();
+        let cancelled = queue();
+        let mut last = queue();
+        assert!(matches!(
+            first.poll(&worker.ctx, &signal, true),
+            Ok(ExchangePoll::Wait(None))
+        ));
+        drop(cancelled);
+        drop(slots.pop());
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(worker.ready.try_recv().is_err());
+        assert!(pool.reserve().is_err());
+        drop(first);
+        worker.wait();
+        assert!(pool.reserve().is_err());
+        assert!(matches!(
+            last.poll(&worker.ctx, &worker.signal, true),
+            Ok(ExchangePoll::Wait(None))
+        ));
+        worker.wait();
+        assert!(matches!(
+            last.poll(&worker.ctx, &worker.signal, true),
+            Ok(ExchangePoll::Ready { .. })
+        ));
+        assert!(pool.reserve().is_ok());
+        assert!(worker.ready.try_recv().is_err());
+    }
+
+    #[test]
+    fn waiting_lookup_cannot_claim_capacity_from_another_worker() {
+        let worker = Worker::new();
+        let other = Worker::new();
+        let pool = super::file_pool(&worker.ctx).unwrap();
+        let other_pool = super::file_pool(&other.ctx).unwrap();
+        let mut slots: Vec<_> = (0..super::pool::CAPACITY)
+            .map(|_| pool.reserve().unwrap())
+            .collect();
+        let _other_slots: Vec<_> = (0..super::pool::CAPACITY)
+            .map(|_| other_pool.reserve().unwrap())
+            .collect();
+        let mut waiting = None;
+        assert!(
+            pool.reserve_or_wait(&mut waiting, &worker.signal)
+                .unwrap()
+                .is_none()
+        );
+        drop(slots.pop());
+        worker.wait();
+        let result = other_pool.reserve_or_wait(&mut waiting, &other.signal);
+        assert!(matches!(result, Ok(None)));
+        assert!(pool.reserve().is_ok());
+    }
+
+    #[test]
+    fn cancelled_in_flight_job_wakes_a_waiter_when_the_file_thread_finishes() {
+        let worker = Worker::new();
+        let pool = super::file_pool(&worker.ctx).unwrap();
+        let _held: Vec<_> = (1..super::pool::CAPACITY)
+            .map(|_| pool.reserve().unwrap())
+            .collect();
+        let (started, ready) = mpsc::channel();
+        let (release, stop) = mpsc::channel::<()>();
+        let pending = pool
+            .reserve()
+            .unwrap()
+            .submit(Waker::noop(), move || {
+                started.send(()).unwrap();
+                let _ = stop.recv();
+            })
+            .unwrap();
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        let mut waiting = None;
+        assert!(matches!(
+            pool.reserve_or_wait(&mut waiting, &worker.signal),
+            Ok(None)
+        ));
+        drop(pending);
+        assert!(worker.ready.try_recv().is_err());
+        release.send(()).unwrap();
+        worker.wait();
+        assert!(matches!(
+            pool.reserve_or_wait(&mut waiting, &worker.signal),
+            Ok(Some(_))
+        ));
+        assert!(waiting.is_none());
     }
 
     #[test]
@@ -935,6 +1344,44 @@ mod tests {
         drop(credit);
         assert_eq!(files.read_block(65536).0, 65536);
         assert_eq!(super::Files::new(&cfg, 3).read_block(65536).0, 8192);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn optional_prefetch_does_not_displace_a_small_response_when_nearly_full() {
+        let dir = Fixture::new();
+        fs::write(dir.root().join("a"), b"a").unwrap();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let config = crate::HttpConfig::default();
+        let mut worker = Worker::new();
+        let admission = crate::admission::Admission::new(config.max_buffer_bytes);
+        worker.ctx.files.budget = Some(admission.buffer_hint());
+        let mut other = admission
+            .acquire("192.0.2.1:1".parse().unwrap(), &config)
+            .unwrap();
+        assert!(other.retain(config.max_buffer_bytes - 768));
+        let Reply::Pending(mut open) = handler.respond(&request("GET", "/a")) else {
+            panic!()
+        };
+        let mut body = None;
+        let poll = open
+            .poll_plain_http1(&worker.ctx, &worker.signal, &mut None, &mut None, &mut body)
+            .unwrap();
+        assert!(matches!(poll, ExchangePoll::Wait(None)));
+        assert_eq!(open.buffered_bytes(), "/a".len());
+        worker.wait();
+        let ExchangePoll::Ready {
+            mut response,
+            buffered_bytes,
+        } = open
+            .poll_plain_http1(&worker.ctx, &worker.signal, &mut None, &mut None, &mut body)
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(body.is_none());
+        assert_eq!(buffered_bytes, 1);
+        assert_eq!(worker.body_with_waits(&mut response).0, b"a");
     }
 
     #[test]
@@ -1253,6 +1700,45 @@ mod tests {
             panic!("invalid path must be rejected");
         };
         assert_eq!(invalid.status, 400);
+    }
+
+    #[test]
+    fn exact_static_path_reuses_only_the_matching_normalized_target() {
+        let dir = Fixture::new();
+        let handler = StaticFileHandler::open(&dir.root())
+            .unwrap()
+            .with_exact_path("/a");
+        let path = handler.clone().take_path("/%61").unwrap();
+        assert!(Arc::ptr_eq(&path, handler.exact_path.as_ref().unwrap()));
+        assert_eq!(
+            &*handler.clone().take_path("/different").unwrap(),
+            "/different"
+        );
+        assert!(handler.clone().take_path("/%2e%2e/a").is_none());
+    }
+
+    #[test]
+    fn recycled_static_fields_are_exclusive_and_refresh_the_mime() {
+        let dir = Fixture::new();
+        let handler = StaticFileHandler::open(&dir.root()).unwrap();
+        let first = handler.headers("image/png");
+        let ptr = first.as_ptr();
+        let value = first[0].value.as_ptr();
+        super::recycle_fields(first);
+        let reused = handler.headers("image/gif");
+        assert_eq!(reused.as_ptr(), ptr);
+        assert_eq!(reused[0].value.as_ptr(), value);
+        assert_eq!(reused[0].value, "image/gif");
+        let concurrent = handler.headers("application/json");
+        assert_ne!(concurrent.as_ptr(), ptr);
+        assert_eq!(reused[0].value, "image/gif");
+        super::recycle_fields(reused);
+        let mut custom = handler.headers("text/plain");
+        assert_eq!(custom[0].value, "text/plain");
+        custom[1].value = "custom".into();
+        super::recycle_fields(custom);
+        assert!(super::DEFAULT_FIELDS.take().is_empty());
+        assert_eq!(handler.headers("image/png")[1].value, "nosniff");
     }
 
     #[test]

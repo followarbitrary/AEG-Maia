@@ -1,0 +1,35 @@
+# AEG Maia 文档
+
+[项目首页](../README.md) · [配置示例](../examples/maia.toml) · [压测工具](../tools/http-load/README.md) · [实验数据](benchmarks/)
+
+配置与运行约束见开发指南。性能报告按场景归档，保留当时的版本、测试环境、指标定义和回退记录。复测时先对齐拓扑、协议与到达方式，再比较同批数据。
+
+## 开发与运行
+
+| 文档 | 从这里开始 |
+|---|---|
+| [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
+| [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [SNI](tls.md#http-sni-证书选择) · [HTTP/3 入站](tls.md#http3-入站-tls) |
+| [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |
+
+## 按问题查性能报告
+
+| 想查什么 | 报告与定位 | 数据 |
+|---|---|---|
+| bj-02 上的小文件、503 和截止波动 | [静态文件](http-static.md) · [选择速率](http-static.md#http-static-bj-parameters) · [准入与 EOF](http-static.md#http-static-bj-optimized) · [sendfile](http-static.md#http-static-bj-sendfile) | [静态文件各批次](benchmarks/static/) |
+| 20 万 RPS 持续 15 秒时请求在哪里等待 | [Linux 分机反代](http-proxy-linux.md) · [逐请求链路](http-proxy-linux.md#http-proxy-chain-linux) · [worker 限批](http-proxy-linux.md#http-proxy-recovery-linux) · [Nginx](http-proxy-linux.md#http-proxy-nginx-linux) | [分段记录](benchmarks/proxy/chain/) · [配对复测](benchmarks/proxy/recovery/) |
+| 低并发长尾、连接复用与容量边界 | [反代基线](http-proxy-baselines.md) · [4 vCPU](http-proxy-baselines.md#http-proxy-four-cpu) · [连接池](http-proxy-baselines.md#http-proxy-clock-sched-linux) · [分机容量](http-proxy-baselines.md#http-proxy-capacity-linux) | [回环与分机实验](benchmarks/proxy/) |
+| 解析、复制、流控与发压端成本 | [HTTP/1 与 HTTP/2](http-measurements.md) · [头部扫描](http-measurements.md#http-parser-performance) · [大文件传输](http-measurements.md#http-copy-sendfile) · [客户端](http-measurements.md#http-h1-client) | [HTTP 数据](benchmarks/http/) |
+| QUIC、合并短响应与上传尾延迟 | [HTTP/3](http3-performance.md) · [接收窗口](http3-performance.md#h3-window) · [小响应](http3-performance.md#h3-small) · [P99.9](http3-performance.md#http3-p999-investigation) | [HTTP/3 数据](benchmarks/http3/) |
+| Linux 多协议容量与 CPU 亲和性 | [Linux 负载](linux-performance.md) · [混合流量](linux-performance.md#linux-mix) · [绑核上传](linux-performance.md#linux-pinned-upload) · [生产定时器基准](linux-performance.md#linux-components) | [Linux 数据](benchmarks/linux/) · [历史定时器数据](benchmarks/timer/) |
+| Windows 短连接、私有内存与重载 | [Windows 负载](windows-performance.md) · [并发与重载](windows-performance.md#windows-load) · [内存与小预算](windows-performance.md#windows-memory) · [突发建连](windows-performance.md#windows-performance-comparison) | [Windows 数据](benchmarks/windows/) |
+
+### 看懂积压
+
+- **平均积压**描述整个窗口中平均有多少笔到期计划尚未完成。**截止积压**只看最后一个时刻，可能遗漏中途已恢复的尖峰。指标的计时边界和错误处理以各批报告为准。
+- 固定派发时，一条连接的前序请求会阻塞后续计划。共享派发把一部分等待转到领取计划之前。比较两者时同时看未发、在途和总积压。
+- [按秒查看不同 CPU 和速率](benchmarks/static/tuning/static-tuning.html) 与 [逐毫秒查看截止前 50 ms](benchmarks/static/deadline/static-deadline.html) 是两份独立的离线页面。代码托管平台若仅显示源码，下载后用浏览器打开。
+
+### 追溯原始数据
+
+CSV、JSON 和图表按实验分组，文件名沿用各批次的标识。反代实验中，[同连接排队](benchmarks/proxy/serial/)、[内核与负载](benchmarks/proxy/kernel/)、[epoll](benchmarks/proxy/epoll/)、[NAPI](benchmarks/proxy/napi/) 和 [worker](benchmarks/proxy/worker/) 分开保存。带相同组号的记录只在同一实验内配对。报告中引用的独立复测包和临时插桩程序不随源码分发。

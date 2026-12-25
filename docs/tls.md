@@ -1,5 +1,7 @@
 # 核心 SSL/TLS 与业务协议适配
 
+[返回文档目录](README.md) · [出站 TLS](#出站-tls) · [入站 TLS](#tcp-入站-tls) · [证书与启动](#装配与运行) · [Session](#session-策略) · [SNI](#http-sni-证书选择)
+
 ## 分层设计
 
 TCP 入站和出站 TLS 共享核心层的 `aeg_maia::net::tls` 和 `Connection`，握手与密文收发均由 reactor 驱动。HTTP 模块通过 `[modules.http.tls]` 为监听端选择服务端证书。出站 TLS 策略可以配置在代理路由、命名上游组或单个节点上。其他协议可以独立配置证书和 ALPN。

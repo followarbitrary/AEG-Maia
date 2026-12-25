@@ -4,6 +4,8 @@ AEG Maia 是采用 Rust 2024 版的薄核心模块系统，生产构建支持 **
 
 > Linux 和 Windows 均支持原生多进程运行。Linux 从单线程 master 直接 `fork`，Windows 由 master 启动同一可执行文件的独立 worker 进程。两个平台共用进程监督、模块生命周期和换代策略。
 
+[文档目录](docs/README.md) · [模块开发](docs/module-assembly.md) · [TLS](docs/tls.md) · [定时器](docs/timer-runtime.md) · [性能报告](docs/README.md#按问题查性能报告)
+
 ## 构建与运行
 
 在仓库根目录执行。构建工具和业务模块是独立 crate；根目录 `cargo build` 只构建 core，不会生成应用程序。完整的新模块开发、清单格式和构建选项见[模块开发与编译装配](<docs/module-assembly.md>)。
@@ -53,15 +55,11 @@ Linux master 在发布 PID 前已屏蔽并接管控制信号，因此启动期�
 
 ## Windows 运行方式
 
-参见[Windows HTTP 压测与优化对比](docs/windows-performance-comparison.md)，包含成功吞吐量、响应延迟、连接失败和 CPU、内存占用。
-
-[Windows 内存优化实测](docs/windows-memory.md)记录了反代上传和下载、静态文件、HTTP 与 HTTPS 的新旧版对比，以及连接突增后进程释放的内存。
-
-[Windows 并发与负载复测](docs/windows-load.md)覆盖 1 到 1,024 条长连接、反代上传和下载、静态文件及 HTTPS，附逐轮吞吐、P99、CPU 和私有内存数据。
+[Windows 性能报告](docs/windows-performance.md)汇总 [1 到 1,024 并发与重载](docs/windows-performance.md#windows-load)、[内存回收与小缓冲预算](docs/windows-performance.md#windows-memory)和[突发建连与反代池](docs/windows-performance.md#windows-performance-comparison)的逐轮结果和复现方法。
 
 - [TCP 接收](src/process/acceptor.rs)使用 Winsock 的 `SOMAXCONN_HINT(4096)` 请求监听队列容量，提供程序不支持时回退到原来的 1024 参数。实际队列容量由系统决定。
 - [Windows 进程入口](src/process/windows.rs)为每次启动创建独立的本机消息管道，双方检查内核报告的对端 PID。master 把 worker 加入带 `KILL_ON_JOB_CLOSE` 的 Job Object 后才发送启动数据，master 异常退出时由系统清理已加入的进程。宿主需要允许创建子进程并加入该作业。
-- Windows worker 以相同参数重新进入程序，按传入的 v4 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。即使日志被改名，补拉进程仍写入本代原文件，成功 reload 后才切换到新路径。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
+- Windows worker 以相同参数重新进入程序，按传入的 v5 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。即使日志被改名，补拉进程仍写入本代原文件，成功 reload 后才切换到新路径。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
 - [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，UDP 每个地址只有一个接收方。
 - [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。每轮最多派发 64 条连接。全量轮询发现至少 128 条连接就绪时，最多保留后续 3 个完整批次的连接编号。随后每轮按当前订阅的读写事件复查一批，超时设为 0，同时检查监听、UDP 和后台唤醒。网络等待上限为 10 ms。
 - [worker](src/process/worker.rs) 每轮优先处理控制管道。正常接收业务时，若首次检查 [peer 邮箱](src/peer/windows.rs)未读到消息，100 微秒内可跳过重复检查，该轮网络等待上限降到 1 ms。一次用完 16 次接收机会时，下一轮零等待。启动和排空期间每轮均检查邮箱。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。这些是等待参数，实际响应时间还受系统调度和回调影响。
@@ -79,7 +77,7 @@ Linux master 在发布 PID 前已屏蔽并接管控制信号，因此启动期�
 - [变量](<src/variables.rs>)：配置期注册的统一变量表、不可变快照与运行期Context/Scope动态求值。
 - [日志](<src/logging.rs>) 是 core 内置服务，按等级路由到 console、file 或 null。master 同步写入，worker 使用进程私有的有界队列批量写入。
 - [网络接口](<src/net.rs>)提供 TCP 共享监听和[连接接收](<src/process/acceptor.rs>)、[UDP 收发](<src/net/datagram.rs>)、[QUIC v1 服务端](src/net/quic/mod.rs)、域名解析和主动连接。
-  - Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每批接收 1 条连接开始，连续 4 次接满后将批量翻倍，最多 16 条。监听空闲或未接满时重置，单 worker 始终每批最多接收 16 条。连接分配、CPU 和吞吐量对照见 [Linux 绑核上传复测](docs/linux-pinned-upload.md)。
+  - Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每批接收 1 条连接开始，连续 4 次接满后将批量翻倍，最多 16 条。监听空闲或未接满时重置，单 worker 始终每批最多接收 16 条。连接分配、CPU 和吞吐量对照见 [Linux 绑核上传复测](docs/linux-performance.md#linux-pinned-upload)。
 - [二进制控制帧](<src/ipc.rs>)：版本头、类型化payload、显式定长数值/有界变长数据编解码。
 - [Windows 后端](src/platform/windows.rs)提供 Job Object、命名管道和套接字复制。
 - [Linux后端](src/platform/linux.rs)：socketpair、SCM_RIGHTS、epoll、signalfd。
@@ -99,13 +97,14 @@ master: 按装配顺序注册业务模块 -> validate -> listener_plan/udp_liste
          -> 准备日志/监听socket/共享映射
          -> 私有timers监督startup / drain / kill / restart backoff
 worker: 创建独立timers -> start -> Ready -> Activate(启用监听)
-        -> TCP 就绪 -> Accept Mutex -> accept -> 释放锁 -> on_connection
+        -> 已连接 TCP 就绪 -> reactor -> on_network_ready（Linux 上选择直接派发的模块）
+        -> TCP 监听就绪 -> Accept Mutex -> accept -> 释放锁 -> on_connection
         -> 获得 UDP 接收权 -> UDP 就绪 -> 模块在 tick 中处理数据报或驱动 QUIC 服务端
         -> timers(到期回调) -> tick(存量业务)
         -> QUIT(移除 TCP 监听事件) -> quiesce -> timers/tick -> is_drained -> stop -> timers.shutdown
 ```
 
-模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`udp_listeners` 和 `shared_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心通过 epoll 或 WSAPoll 统一处理监听事件和 accept。HTTP/1 和 HTTP/2 的明文及 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。模块在 tick 中有界处理业务协议。
+模块 trait 为 `Send + Sync`，仍需遵守 fork 安全约束。构造器、名称查询、`validate`、`register_variables`、`validate_variables`、`listeners`、`udp_listeners` 和 `shared_regions` 都在 master 侧执行，不能创建 socket、运行资源或后台线程，不得带着已持有的锁跨 fork。`start` 在 worker 内创建业务状态、事件订阅及必要线程，`stop` 必须释放资源并等待模块线程退出。worker 回调应有界、非阻塞，慢回调会阻塞该 worker 的控制处理。核心通过 epoll 或 WSAPoll 统一处理监听事件和 accept。HTTP/1 和 HTTP/2 的明文及 TLS 连接都注册到核心 reactor。明文读写由就绪通知驱动，TLS 的握手与密文收发由核心推进。Linux 的 HTTP 模块通过 `on_network_ready` 处理普通网络事件，通过 `tick` 处理续跑和维护。
 
 ### 监听资源归属
 
@@ -212,7 +211,7 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 // stats.maintenance / stats.callbacks / stats.has_pending / stats.busy / stats.elapsed
 ```
 
-当前双后端的设计、预算单位与验证方式见[定时器运行时设计](<docs/timer-runtime.md>)。旧版 Wheel / Box LLRB 的方法与历史实测保留在[队列对照](<docs/timer-queues.md>)及[单热点续期对照](<docs/timer-hot-reset.md>)，原始 CSV 不变；它们**不是新生产 RB 或本轮 intrusive 改造的性能数据**，也不替代真实 TCP/HTTP 尾延迟压测。
+详见[定时器运行时](docs/timer-runtime.md)。旧版时间轮与 Box LLRB 的[维护预算](docs/timer-runtime.md#timer-queues)和[单热点续期](docs/timer-runtime.md#timer-hot-reset)实验单列，生产双后端实测见 [Linux 组件基准](docs/linux-performance.md#linux-components)。
 
 ## 核心 TLS 与 HTTP 内部 HTTPS 适配
 
@@ -282,7 +281,7 @@ max_concurrent_streams = 64
 - 请求字段名须使用小写，伪头必须先于普通字段。响应字段名自动转为小写。`check` 拒绝路由配置中的 `HTTP2-Settings` 以及首尾含空格或制表符的响应字段值。
 - 请求和响应使用 DATA 传输正文，以 `END_STREAM` 标记结束。`max_body_bytes` 限制正文总字节数，流控同时约束连接和单个流。支持 `Expect: 100-continue`，尾部字段单独校验，不合并到请求头。流级协议错误通过 `RST_STREAM` 处理，连接级协议错误可触发 `GOAWAY`。仅重置且未生成最终响应的流不写访问日志。
 
-HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接的可用缓冲额度中扣除最低配置预算，再取余量的一半作为连接窗口目标，最多 512 KiB。目标达到 128 KiB 时，单流窗口取目标的一半，最多 128 KiB。否则两者都沿用 65,535 字节。服务器先发送流窗口设置，再用 `WINDOW_UPDATE` 增加连接额度。窗口包含 DATA 填充，不预分配内存。实际排队的数据仍受共享预算限制。单流用尽自己的窗口后，其他流仍可使用剩余的连接额度。详见[HTTP 内存复制和静态文件压测](docs/http-copy-sendfile.md)、[HTTP 分阶段优化与实测](docs/http-optimization.md)、[后续复测](docs/http-followup.md)、[HTTP/1 客户端及 wrk 对照](docs/http-h1-client.md)和[单并行度与就绪调度复测](docs/http-h1-scheduling.md)。
+HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接的可用缓冲额度中扣除最低配置预算，再取余量的一半作为连接窗口目标，最多 512 KiB。目标达到 128 KiB 时，单流窗口取目标的一半，最多 128 KiB。否则两者都沿用 65,535 字节。服务器先发送流窗口设置，再用 `WINDOW_UPDATE` 增加连接额度。窗口包含 DATA 填充，不预分配内存。实际排队的数据仍受共享预算限制。单流用尽自己的窗口后，其他流仍可使用剩余的连接额度。详见 [HTTP/1 与 HTTP/2 性能实测](docs/http-measurements.md)中的[流控与选路](docs/http-measurements.md#http-optimization)、[内存复制与文件传输](docs/http-measurements.md#http-copy-sendfile)。
 
 #### HTTP/2 入站速率限制
 
@@ -310,7 +309,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 
 [HTTP/3 模块](modules/http/src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](modules/http/src/v3/frame.rs)和 [QPACK](modules/http/src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。代理仍使用 HTTP/1.1 访问上游。
 
-- QPACK 支持静态表、动态表、字面量和 Huffman 解码。每条连接通过 SETTINGS 声明请求动态表容量上限 4096 字节。`[modules.http]` 下的 `http3_qpack_blocked_streams` 默认为 0，客户端只能引用已确认的动态表项。这样可避免插入指令迟迟未到时后续请求一直等待，代价是确认前可能多发送一些字面量。设为 1–16 可允许相应数量的流在原有超时内等待插入，16 为旧行为。响应压缩仍遵循客户端的设置。详见[HTTP 性能复测](docs/http-followup.md)。
+- QPACK 支持静态表、动态表、字面量和 Huffman 解码。每条连接通过 SETTINGS 声明请求动态表容量上限 4096 字节。`[modules.http]` 下的 `http3_qpack_blocked_streams` 默认为 0，客户端只能引用已确认的动态表项。这样可避免插入指令迟迟未到时后续请求一直等待，代价是确认前可能多发送一些字面量。设为 1–16 可允许相应数量的流在原有超时内等待插入，16 为旧行为。响应压缩仍遵循客户端的设置。详见[QPACK 与连接复用复测](docs/http3-performance.md#http-followup)。
 - 响应动态表容量由对端 SETTINGS 决定，上限为 4096 字节，索引字段策略与 HTTP/2 相同。未收到非零容量时只使用静态表和字面量。若对端不允许阻塞，只引用已确认的表项。每条连接最多跟踪 128 个待确认的响应字段块。达到上限或内存、流控额度不足时，可回退到静态表和字面量。响应依赖的编码器指令先于响应头排队，同一轮处理请求产生的解码确认和取消指令合并发送。
 - 要求 `:scheme` 为 `https`，`:authority` 和 `Host` 至少提供一个，同时提供时必须相同。请求头和尾部分别受 `max_header_bytes` 限制，按解压后的字段名与值加每项 32 字节计算，包含伪头。配置下限为 167 字节，默认值为 16384 字节。
 - 地址未验证的 QUIC 握手最多占用 `ceil(max_connections / 2)` 个名额。此上限跨 worker 和代共享，连接总数及直连 IP 限制仍生效。收到并验证 Handshake 包后归还握手名额，连接名额保留至关闭。握手子配额满时丢弃新连接的 Initial，客户端需稍后重试。
@@ -326,11 +325,11 @@ QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请 2 M
 
 每轮先收最多 8 个包。此时若只有一条连接就绪，先处理该连接的输入和 ACK，否则本轮可继续接收到 64 个包。每条连接每轮最多发 16 个包。本轮发出的应用层数据报累计达到 8 KiB 时，检查一次发送队首。若下一个待发送帧来自已排入 FIN 且总长度不超过 8 KiB 的请求流，连接提前让出本轮并重新排队。队首是重传帧、控制帧或大响应尾部时仍沿用原发包上限。
 
-请求已收完、响应正文已在内存中且流控、调度和缓冲额度都足够时，跨多个包的同步响应可一次排入头部与正文。STREAM 帧可各多带最多 64 字节以分摊短尾，单流每轮仍最多排入 8 KiB。该路径不提前读取异步正文，也不需要开启下方的小响应选项。详见[HTTP/3 P99.9 排查与分段实测](docs/http3-p999-investigation.md)。
+请求已收完、响应正文已在内存中且流控、调度和缓冲额度都足够时，跨多个包的同步响应可一次排入头部与正文。STREAM 帧可各多带最多 64 字节以分摊短尾，单流每轮仍最多排入 8 KiB。该路径不提前读取异步正文，也不需要开启下方的小响应选项。详见[HTTP/3 P99.9 排查与分段实测](docs/http3-performance.md#http3-p999-investigation)。
 
-QUIC 请求流的接收窗口从 64 KiB 起步，连接从 512 KiB 起步。接收方持续快速消费、测到往返时延且有足够共享预算时，窗口可逐步增至单流 1 MiB、连接 2 MiB。控制流保持原窗口。额度按需发放，不预分配这些字节。已公布的额度无法收回，预算骤减时仍可能因实际缓存超限而关闭连接。发送端仅在链路繁忙、有 RTT 样本时提高原 256 KiB 的拥塞窗口上限，最高 2 MiB，丢包仍触发退避。每个包号空间有 4096 个已跟踪的在途包时暂停普通数据发送，超时探测可以临时超过此门限。详见[HTTP 性能对比](docs/http-performance.md)。
+QUIC 请求流的接收窗口从 64 KiB 起步，连接从 512 KiB 起步。接收方持续快速消费、测到往返时延且有足够共享预算时，窗口可逐步增至单流 1 MiB、连接 2 MiB。控制流保持原窗口。额度按需发放，不预分配这些字节。已公布的额度无法收回，预算骤减时仍可能因实际缓存超限而关闭连接。发送端仅在链路繁忙、有 RTT 样本时提高原 256 KiB 的拥塞窗口上限，最高 2 MiB，丢包仍触发退避。每个包号空间有 4096 个已跟踪的在途包时暂停普通数据发送，超时探测可以临时超过此门限。详见[文件传输与窗口复测](docs/http3-performance.md#h3-window)。
 
-`[modules.http]` 下的 `http3_coalesce_small_responses` 默认 `false`。开启后，若有待发送的双向流额度更新，且流控、发送与内存额度允许，同步响应的头部、定长正文及分帧开销合计不超过 1 KiB 时可在同一轮入队。这类小响应在没有待发额度时仍分轮发送，不等待定时器。无论开关是否启用，正常完成的双向流都会合并发送 `MAX_STREAMS`。从第一条流释放额度起，目标间隔为 1 ms，剩余额度降至一半或更低时立即入队。详见[短响应回环复测](docs/http-tail-performance.md)和[高并发、RTT 与丢包测试](docs/http-concurrency.md)。建议用目标客户端测量尾延迟后再开启。大文件窗口调整独立生效。
+`[modules.http]` 下的 `http3_coalesce_small_responses` 默认 `false`。开启后，若有待发送的双向流额度更新，且流控、发送与内存额度允许，同步响应的头部、定长正文及分帧开销合计不超过 1 KiB 时可在同一轮入队。这类小响应在没有待发额度时仍分轮发送，不等待定时器。无论开关是否启用，正常完成的双向流都会合并发送 `MAX_STREAMS`。从第一条流释放额度起，目标间隔为 1 ms，剩余额度降至一半或更低时立即入队。详见[短响应回环复测](docs/http3-performance.md#h3-small)和[高并发、RTT 与丢包测试](docs/http3-performance.md#http-concurrency)。建议用目标客户端测量尾延迟后再开启。大文件窗口调整独立生效。
 
 #### HTTP/3 入站速率限制
 
@@ -393,21 +392,23 @@ body = "matched a numeric item\n"
 - reload 可调整上述限额和 worker 数量。新 worker 按新配置检查所有代的实际占用，旧 worker 按原配置完成在途请求。下调限额本身不会强制断开在途连接。HTTP/3 换代时仍需重连。比如旧代还占用 80 条连接时将上限调到 64，新代要等总数降到 63 才能再接纳一条。提高 `max_connections` 或 `max_concurrent_streams` 前请核对[共享区容量](#http-容量规划)。
 - `max_header_bytes` 默认 16384，最多 64 个普通头字段。`max_body_bytes` 默认 65536，`idle_timeout_ms` 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统按协议生成正文长度、传输编码、连接控制和请求 ID 字段，配置不得覆写帧边界或逐跳头。
 - `max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，仅明文 HTTP/1 尝试一次非阻塞 503 后关闭。明文 HTTP/2 和尚未完成 TLS 握手的 TCP 连接直接关闭，HTTP/3 丢弃新连接的 Initial 包。同一 master 下每秒最多写一条 HTTP 接入拒绝告警，后续拒绝计数合并到下一条告警。QUIC 按批累计本地连接上限与共享准入拒绝的尝试次数，重试会重复计数。可信反向代理和共享 NAT 出口的配置见下文。
-- `max_buffer_bytes` 默认 67108864（64 MiB），限制同一 master 下所有 worker 跨轮保留的 HTTP 输入、解析和输出缓冲总容量。当每个连接平均可用的配置预算达到 32 KiB 时，HTTP/1 可复用已登记的不超过 512 B 的额度，避免在等待上游和空闲之间反复增减。占用清零、连接关闭或从大于 512 B 的占用缩小时归还额度。小预算及 HTTP/2、HTTP/3 仍按实际容量记账。若旧代占用已超过新预算，新代可用额度为 0。[HTTP/3](#启用-http3) 的 QUIC 缓冲和首条 ClientHello 也计入该预算。预算不覆盖[路由响应缓存](#路由响应缓存)、内核套接字、QUIC 服务端固定收包槽、TLS 库的内部状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。HTTP/1 超预算时尽力返回 503 并关闭。内置 HTTP/1 反代分块响应的解码缓冲起始为 1 KiB 或与响应头一同读入的剩余字节数，取较大值。较长的元数据行先申请额度再扩容，最多 8 KiB。已经发出响应头后若额度不足则终止传输。
+- `max_buffer_bytes` 默认 67108864（64 MiB），限制同一 master 下所有 worker 跨轮保留的 HTTP 输入、解析和输出缓冲总容量。当配置预算除以连接上限至少为 32 KiB 时，HTTP/1 通常可复用已登记的不超过 512 B 的额度。若明文 HTTP/1 配置含静态文件路由，且计费后仍有至少一半预算可用，则接入时在同一把锁内为该连接登记 2 KiB 可复用额度。混合站点的所有连接都适用，单代配置下这部分预留最多占总预算的 1/16。占用清零、连接关闭或从超过可复用上限的占用缩小时归还相应额度。小预算及 HTTP/2、HTTP/3 仍按实际容量记账。若旧代占用已超过新预算，新代可用额度为 0。[HTTP/3](#启用-http3) 的 QUIC 缓冲和首条 ClientHello 也计入该预算。预算不覆盖[路由响应缓存](#路由响应缓存)、内核套接字、QUIC 服务端固定收包槽、TLS 库的内部状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。HTTP/1 超预算时尽力返回 503 并关闭。内置 HTTP/1 反代分块响应的解码缓冲起始为 1 KiB 或与响应头一同读入的剩余字节数，取较大值。较长的元数据行先申请额度再扩容，最多 8 KiB。已经发出响应头后若额度不足则终止传输。
 - Windows HTTP/1 反代可直接接管超过 4 KiB 的定长响应预读正文。较短的部分预读正文交给读取器消费，释放后即归还额度。HTTP、QUIC 连接表及轮询数组容量达到 64 且占用持续两秒不超过四分之一时，worker 会尝试缩容。进程将内存归还给系统的时机还取决于分配器。
 - Linux 和 Windows 的 HTTP/1 定长上传在请求头解析完成、上游允许继续接收后，可以从接收块直接交给转发器。流水线请求仍由解析器处理。两端都是明文的内置反代在上一批写完后可将后续单批增至 24 KiB，受剩余正文长度、可用缓冲和每轮 32 KiB 读写总限额约束。首批、TLS 和分块编码仍按最多 8 KiB 读取。Windows 每个读线程复用 24 KiB 接收块，另可缓存一块已发完的 24 KiB 上传缓冲。短写时待发块仍归连接持有并计费。
 - HTTP/2 每条连接固定预留 16 KiB，其中 8 KiB 用于 HPACK 收发两张动态表，8 KiB 用于可复用发送缓冲。输入缓冲、头部块分片、排队的 DATA 以及动态表和发送缓冲超出预留的部分按实际容量另计。自定义处理器的 `Reply::Buffered` 正文按每流保留的完整长度计入，内置路由共享的内联正文无需逐流重复计费。每流定长正文的读取空间按正文长度和 8 KiB 的较小值预留，未知长度按 8 KiB 预留。连接预留失败时关闭连接，单流缓冲不足时尽力向该流返回 503。
 - HTTP/2 的 `check` 为一条连接、完整接收窗口、头部块、帧和小响应留出空间，要求 `max_buffer_bytes` 至少为 `107016 + max(max_header_bytes, 16384)` 字节。默认头部上限下最低为 123,400 字节。
 - 每个请求从首字节开始计时。`header_timeout_ms` 默认 5000，`body_timeout_ms` 默认 30000，后者包含读头耗时。读写进展只刷新空闲计时，不推迟绝对期限。HTTP/1 和 HTTP/2 的头部和请求体分别经过 `min_read_grace_ms`（默认 2000）后检查平均速率。`min_read_bytes_per_sec` 默认 128，设为 0 仅停用速率检查。chunked 请求体只计实体字节。HTTP/3 只检查正文读取速率。HTTP/1 请求未收完就超时或速率过低时返回 408 并关闭。HTTP/2 每个流独立计时。流或连接的接收窗口耗尽时，暂停受影响流的正文最低读速率计时，窗口更新刷出或对端已使用新额度时恢复。与上游等待重叠的时间只扣除一次。空闲和绝对期限仍生效。上传超时可单独向该流返回 408，连接前言、帧或头部块接收超时会关闭连接。
 - 每个响应从入队所在轮次开始计时，`write_timeout_ms`（默认 30000）涵盖错误响应和 TLS 刷写。经过 `min_write_grace_ms`（默认 2000）后，检查本次响应的平均发送速率。`min_write_bytes_per_sec` 默认 128，设为 0 只停用速率检查。两个时间配置均接受 1 到 86400000 毫秒。HTTP/3 按流检查生成的正文速率。HTTP/1 和 HTTP/2 按实际写入套接字的字节计数，HTTPS 包括 TLS 记录开销，接收数据和排队的明文不算发送进展。HTTP/2 还按流检查 DATA 发送进度，单流超时可重置该流。连接写入超时或速率过低时直接关闭连接。异步读取器在等待上游或磁盘数据时暂停最低写速率计时。客户端写阻塞、TLS 刷写和等待流控窗口期间已有数据可发送时仍检查写速率。详见[上游响应超时](#上游响应超时)。
-- HTTP/1 和 HTTP/2 每轮最多处理 64 个就绪连接，每条连接按 32 KiB 的 I/O 预算推进。文件线程上的原生发送单独按批次限制。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮网络轮询零等待，已缓冲的流水请求无需额外网络事件。
+- Linux worker 在同一个 epoll 上等待控制、监听、已连接 TCP 和后台唤醒事件。已连接 TCP 使用边沿触发（ET）。HTTP/1 和 HTTP/2 在 worker 私有的分页连接池内复用槽位，使用代数校验迟到事件。普通网络事件保持 epoll 返回顺序，直接交给 HTTP，不再进入就绪队列排序。同一批内的上下游事件命中同一连接时合并处理。每次等待的事件数上限由 `process.network_event_batch` 控制，默认 512。控制、监听和 UDP 保留各自的处理预算和触发方式。
+- 定时器、异步完成、排空和预算耗尽后的续跑仍使用独立队列，每轮最多处理 64 项，达到 1 ms 后在两条连接之间让出。首项保证推进，单次回调耗时可能超过预算。自定义 TCP 模块应读写至 `WouldBlock`，提前让出时必须主动续跑。Windows 沿用原生等待机制。
+- HTTP/1 和 HTTP/2 每条连接按 32 KiB 的 I/O 预算推进。文件线程上的原生发送单独按批次限制。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮网络轮询零等待，已缓冲的流水请求无需额外网络事件。
 - QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 和 HTTP/3 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 连接按旧快照排空，旧 QUIC 连接关闭。
 - Windows 上刚写完响应的 HTTP/1 长连接在排空时会短暂等待客户端紧接着发来的请求。定时器在最后一次活动后 50 毫秒唤醒连接，仍受更早的超时限制。唤醒后再检查一次套接字，仍无数据就关闭。旧 worker 最多再处理一个请求，回复时声明 `Connection: close`。从未处理过请求的空闲连接立即关闭。
 - HTTP/1 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
 - HTTP 各版本共用 token、URI 和字段值的字节校验。HTTP/2、HTTP/3 在一次扫描中校验普通字段名的合法字符和小写约束。x86_64 使用 SSSE3，AArch64 使用 NEON。长度从 8 字节起启用向量查表，所有加载均在切片内完成。更短的输入和不支持相应指令的 CPU 走标量路径。
   HPACK 和 QPACK 遇到以连续五位短码开头的 Huffman 字符串时，每组 5 字节可解出 8 个字符。其余内容由共享状态表每步读取 4 位，并校验结束符和填充。可用 `cargo bench --manifest-path modules/http/Cargo.toml --bench huffman` 测量解码耗时。
   HTTP/1 解析器的请求行空格、完整头部的 CRLF 分行及字段冒号也直接调用架构搜索后端：x86_64 使用 SSE2，较长输入在检测到 AVX2 后使用32字节扫描；AArch64 使用 NEON。结构解码仅在有界头部已通过 CRLF / UTF-8 校验后进行，不扫描正文或 pipeline 后继。
-  解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-parser-performance.md>)。
+  解析微基准：`cargo bench --manifest-path modules/http/Cargo.toml --bench parser`，覆盖完整头部、长 URI、多头字段和1/64/1024字节分片；分类器标量/原生 SIMD 对照使用 `--bench byteclass`。这是纯解析耗时，不代表 TCP/HTTP 端到端吞吐。实现边界与本机前后对照见[解析性能说明](<docs/http-measurements.md#http-parser-performance>)。
 
 ### 访问日志与请求 ID
 
@@ -553,9 +554,12 @@ headers = { "Cache-Control" = "public, max-age=3600" }
 - 只允许 `GET`（默认）和 `HEAD`，`status` 必须为 200，`body` 必须为空。可省略这三个字段。文件按打开时的长度流式发送，HEAD 保留 Content-Length 并省略正文。
 - 成功响应默认按扩展名设置 `Content-Type`，未知类型使用 `application/octet-stream`，并附上 `X-Content-Type-Options: nosniff`。路由的 `headers` 可以覆盖这两项。默认给 `X-Content-Type-Options` 预留一个位置，至多配置 58 个响应头。显式配置该头时，上限为 59 个。
 - 文件服务支持 Unix 和 Windows。Windows 从打开的根目录句柄逐段查找，拒绝重解析点、备用数据流及短文件名别名。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。打开后检查文件描述符，硬链接计数不为 1 的文件返回 404。
-- 每个启用文件服务的 worker 都有两个文件线程，供该 worker 上的所有静态路由共享。文件线程负责查找文件、读取元数据、执行原生文件发送和分块读取正文。`StaticFileHandler::respond` 对合法路径返回 `Reply::Pending`。最多同时保留 128 个文件任务或正在发送的文件流，名额耗尽时新请求返回 503。HEAD 不读正文。
+- 每个启用文件服务的 worker 都有两个文件线程，供该 worker 上的所有静态路由共享。首次读取、常规文件查找和大文件发送由文件线程负责。符合下述条件的 Linux 热小文件可由 HTTP worker 直接发送。`StaticFileHandler::respond` 对合法路径返回 `Reply::Pending`。每个 worker 最多同时保留 128 个文件任务或正在发送的文件流。另有最多 384 个请求可按到达顺序等候名额，等候时不打开文件、不分配正文，取消时移出队列或转交名额。等候沿用原响应头超时，等候队列也满时返回 503。HEAD 不读正文。
+- Linux 明文 HTTP/1 的内置静态文件处理器在本地 ext 系列、XFS、Btrfs、tmpfs 上可直接发送 1 B 至 8 KiB 的热文件。要求内核允许 `openat2(RESOLVE_CACHED)`，配置预算每连接至少 32 KiB。每个 worker 最多保留 64 条热文件提示。首次完整读取后有效期为 1 秒。提示生效满半秒后，若单次发送完整文件且记录未变化、未过期，可续期。每次请求都从根目录重新打开并校验文件身份、时间、类型和链接数。路径超过 8 段、跨挂载、文件已变化、需要响应缓存填充或查找无法立即完成时，仍交给文件线程。
+- 热文件响应头用 `MSG_MORE` 提示紧接着有正文，同一轮通过 `sendfile` 发送，短写按实际进度计入 32 KiB 读写预算。写阻塞等待套接字就绪。记录过期时后续发送改交文件池，内核不支持时从同一文件当前偏移分块读取。近期读过的页仍可能被回收，缺页可能暂时阻塞 worker。发布文件时应原子替换，避免原地修改。见 [bj-02 小文件 sendfile 对照](docs/http-static.md#http-static-bj-sendfile)和[截止积压复测](docs/http-static.md#http-static-bj-deadline)。
+- Linux 和 macOS 明文 HTTP/1 未走上述路径的 1 B 至 1 KiB GET 可在查找时读完正文。要求配置预算每连接至少 32 KiB，且连接已有 2 KiB 可复用额度或可用缓冲充足。查找任务按最多 1 KiB 正文记账。完成后 HTTP/1 接管同一块内存，与响应头一起向量写出，短写从原偏移继续。Linux 上，同一个 worker 的多个完成通知在读取前只写一次 `eventfd`。见 [bj-02 静态文件优化与 Nginx 对照](docs/http-static.md#http-static-bj-optimized)。
 - Linux 和 macOS 的明文 HTTP/1 对至少 64 KiB 且无需填充缓存的文件自动使用原生 `sendfile`。响应头发送完毕后，每次在文件线程上提交至多 256 KiB，同一连接只保留一个任务。短写按实际发送字节推进，套接字不可写时等待写就绪。文件系统不支持时，从已校验的同一文件句柄和当前偏移回退到普通块读取。遇到文件提前结束或不可恢复的读写错误时关闭连接。发布新版本请先写新文件，再原子替换路径，避免原地改写客户端仍在接收的数据。macOS 仅支持库和独立传输测试，完整多进程运行时支持 Linux 和 Windows。
-- 小文件、TLS、HTTP/2、HTTP/3 及其他平台使用文件线程池分块读取。GET 按实际读取块容量计入缓冲预算。普通块最多 8 KiB，且不超过配置预算的一半。文件达到 64 KiB 时，若共享缓冲余量至少为 128 KiB 且有大块名额，则改用 64 KiB 块。每个 worker 的大块名额为 `max_buffer_bytes / 8 / workers / 65536` 向下取整。名额用完、共享表忙或余量不足时沿用普通块。余量检查只提供选择块大小的依据，并发请求仍可能在最终记账时耗尽预算。
+- 其余文件、TLS、HTTP/2、HTTP/3 及其他平台使用文件线程池分块读取。GET 按实际读取块容量计入缓冲预算。普通块最多 8 KiB，且不超过配置预算的一半。文件达到 64 KiB 时，若共享缓冲余量至少为 128 KiB 且有大块名额，则改用 64 KiB 块。每个 worker 的大块名额为 `max_buffer_bytes / 8 / workers / 65536` 向下取整。名额用完、共享表忙或余量不足时沿用普通块。余量检查只提供选择块大小的依据，并发请求仍可能在最终记账时耗尽预算。
 - Windows 明文 HTTP/1 直接从文件线程池返回的块写入套接字，与同一轮的其他读写共用 32 KiB 限额。短写后保留未发送部分，整块发送完才提交下一次读取。TLS、HTTP/2 和 HTTP/3 仍通过原有读取器传输。
 - 使用仅含公开文件的本地目录，禁止不可信用户写入。目录索引和编码别名可能指向同一文件，例如 `/pub:one/` 与 `/pub%3Aone/index.html`。精确路由仅约束匹配的 URI，受限资源应移出公开根目录，并在最终资源上统一授权。链接计数检查不能替代目录权限。取消请求可以释放排队的读取数据，已经进入内核的文件操作需要等待返回。慢存储可能占满文件线程或延长停机时间。
 
@@ -866,7 +870,7 @@ Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用�
 
 ## 配置与换代
 
-完整配置见[示例](examples/maia.toml)。时间字段单位为毫秒。默认：workers=2，startup_timeout_ms=5000，drain_timeout_ms=0，kill_timeout_ms=5000，max_draining_generations=2，draining_overflow=reject。
+完整配置见[示例](examples/maia.toml)。时间字段单位为毫秒。默认值为 workers=2，network_event_batch=512，startup_timeout_ms=5000，drain_timeout_ms=0，kill_timeout_ms=5000，max_draining_generations=2，draining_overflow=reject。
 配置入口保存为基于启动工作目录的绝对路径，不固定启动时的软链接目标；每次 reload 重新打开该入口，因此可以原子切换配置文件或配置目录软链接。PID 文件的相对路径仍以启动工作目录解析，不改为相对配置文件目录。
 
 ```text
@@ -887,6 +891,7 @@ Linux SIGHUP / Windows reload 事件
 - **reload 成功仅表示已发出重载请求**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号和 Windows 自动重置事件都可能合并重复请求；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
 - reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
 - `timer.backend` 只能在完整启动时选择；同值可正常 reload，不同值明确拒绝，需完整重启 master，不对 Master 或任何 Worker 迁移 live timers。
+- `process.network_event_batch` 指定 Linux worker 每次 epoll 等待最多返回的事件总数，取值 1 到 65536，默认 512。控制和网络事件共用上限。已有事件就立即返回，无需等满批次。上一轮耗时不改变下一次等待的上限，未返回的就绪事件留在内核，已取出的事件全部分发。调大此值会增加每个 worker 的事件缓冲区占用，reload 后由新一代 worker 使用新值。详见 [Linux worker 限批与截止积压复测](docs/http-proxy-linux.md#http-proxy-recovery-linux)。
 - startup_timeout_ms 限制模块启动及 Ready/Activated 握手。即使 drain_timeout_ms 为 0，退役时仍在启动的补拉进程也受原启动期限约束，直到确认激活或停止接收。
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
@@ -912,19 +917,19 @@ Linux SIGHUP / Windows reload 事件
 
 ### 通信 fd
 
-本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端使用相同的 v4 控制帧和 peer 数据格式。
+本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端使用相同的 v5 控制帧和 peer 数据格式。
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v4](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照保留 v3 引入的定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。新增的 `UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予 UDP 接收权，不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v5](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予 UDP 接收权，不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
-InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。v1 到 v3 控制帧及旧 JSON 帧都会被拒绝。
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。v1 到 v4 控制帧及旧 JSON 帧都会被拒绝。
 
 worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。`WorkerContext::incarnation` 标识本次启动，`PeerDirectory::reaped()` 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v4，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
+PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v5，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
@@ -972,7 +977,7 @@ region_bytes = 1048576
 
 准入表记录连接和流的归属、IP 计数、保留的缓冲容量和拒绝告警计数。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，禁用自动补拉时也能回收。只有申请新额度时遇到锁竞争或尚有待归还的额度，才在快速尝试后继续让出 CPU 并重试。同一 worker 相邻两次刷新之间共用 2 ms 的额外重试软预算。真实超限直接拒绝，共享区故障交给 worker 错误处理。重试耗尽仍拒绝新增占用，未能归还的额度继续计费，后续分批处理。重试只涉及准入表，不会重发上游请求。
 
-出现登记失败时，worker 每秒最多汇总一次 `HTTP reservations refused`。其中 `admission_busy` 统计繁忙导致的申请失败，`buffer_limit` 统计共享表拒绝的缓冲增额。两者均按申请次数计数。连接和 IP 容量限制仍独立生效。多 worker 反代回归场景及测试结果见[反代与短响应复测](docs/http-proxy-retest.md)。
+出现登记失败时，worker 每秒最多汇总一次 `HTTP reservations refused`。其中 `admission_busy` 统计繁忙导致的申请失败，`buffer_limit` 统计共享表拒绝的缓冲增额。两者均按申请次数计数。连接和 IP 容量限制仍独立生效。多 worker 反代回归场景及测试结果见[反代与短响应复测](docs/http-proxy-baselines.md#http-proxy-retest)。
 
 ### 共享区访问与恢复
 

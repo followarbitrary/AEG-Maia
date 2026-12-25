@@ -1,0 +1,16 @@
+name,build,quiet,image,count,sample_pct
+profile01-A,full,0,[vdso],11003,12.088286
+profile01-A,full,0,full,80019,87.911714
+profile01-B,nglike,0,ld-musl-aarch64.so.1,32689,27.260825
+profile01-B,nglike,0,libcrypto.so.3,10883,9.075822
+profile01-B,nglike,0,nginx,76340,63.663353
+profile02-A,full,1,[vdso],10889,12.111673
+profile02-A,full,1,full,79016,87.888327
+profile02-B,nglike,1,ld-musl-aarch64.so.1,32653,27.197914
+profile02-B,nglike,1,libcrypto.so.3,11087,9.23478
+profile02-B,nglike,1,nginx,76317,63.567306
+idtrace01-B,nglike,1,ld-musl-aarch64.so.1,33217,27.789676
+idtrace01-B,nglike,1,libcrypto.so.3,10104,8.453108
+idtrace01-B,nglike,1,nginx,76209,63.757216
+idtrace01-A,ngfixed,1,ld-musl-aarch64.so.1,29143,27.668806
+idtrace01-A,ngfixed,1,nginx,76185,72.331194

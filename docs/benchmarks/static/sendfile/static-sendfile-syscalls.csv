@@ -1,0 +1,4 @@
+series,build,requests,sha256,file.openat,file.fstat,file.close,file.read,file.pread64,file.sendfile,event.write,event.read,tcp.sendto,tcp.writev,tcp.sendmsg,event.eventfd2,tcp.close,event.close,file.openat2,file.cached_lookup,tcp.msg_more
+final,nginx,200,7770ca3406b8d5ad731a42fb765e6509d9a4c205ff73b3c07a7c309e7d7175af,200,200,200,0,0,200,0,0,0,200,0,8,6,0,0,0,0
+final,old,200,777b1ac4ca5dc251b60af90fdba5b7209a43d8d17a68cedfe94a6f419263f3c7,200,200,200,200,0,0,200,200,0,200,0,4,14,4,0,0,0
+final,optimized,200,f559a3a656b7b9dbe09f68827e68e34f493c7c409b3f6f864fd482160b9154a9,1,201,200,1,0,199,1,1,199,1,0,4,14,4,199,199,199

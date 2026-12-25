@@ -1,0 +1,140 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 565" width="1120" height="565" role="img"><title>bj-02 六组静态文件测试。平均积压、截止积压与完成速率</title><rect width="1120" height="565" fill="#f5f7f9"/><g font-family="Inter, PingFang SC, Microsoft YaHei, sans-serif" fill="#162d42">
+<text x="31" y="41" font-size="26" fill="#163247" text-anchor="start" font-weight="700">同一台 bj-02 上的静态文件测试</text>
+<text x="32" y="72" font-size="15" fill="#50647a" text-anchor="start" font-weight="400">6 组串行对照    /    每轮 300 万笔计划    /    512 条长连接    /    1 KiB 文件</text>
+<rect x="706" y="37" width="10" height="10" fill="#aa511d"/>
+<text x="727" y="47" font-size="15" fill="#163247" text-anchor="start" font-weight="400">Maia 原版</text>
+<circle cx="849" cy="42" r="6" fill="#007969"/>
+<text x="865" y="47" font-size="15" fill="#163247" text-anchor="start" font-weight="400">Maia 最终版</text>
+<path d="M987 35l7 13h-14z" fill="#2d59ab"/>
+<text x="1003" y="47" font-size="15" fill="#163247" text-anchor="start" font-weight="400">Nginx</text>
+<rect x="26" y="102" width="346" height="410" rx="12" fill="white"/>
+<text x="44" y="138" font-size="20" fill="#163247" text-anchor="start" font-weight="650">平均积压</text>
+<text x="44" y="163" font-size="14" fill="#52677c" text-anchor="start" font-weight="400">万笔 · 越低越好</text>
+<path d="M83 188L83 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="83" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">130</text>
+<path d="M148 188L148 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="148" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">133</text>
+<path d="M213 188L213 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="213" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">136</text>
+<path d="M278 188L278 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="278" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">139</text>
+<path d="M343 188L343 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="343" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">142</text>
+<text x="42" y="218" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">01</text>
+<path d="M108.8863103438335 213L290.2370182740001 213" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="285.24" y="208" width="10" height="10" fill="#aa511d"/>
+<circle cx="208.34" cy="213" r="6" fill="#007969"/>
+<path d="M108.89 206l7 13h-14z" fill="#2d59ab"/>
+<text x="42" y="264" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">02</text>
+<path d="M95.04716061466684 259L290.11238161466633 259" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="285.11" y="254" width="10" height="10" fill="#aa511d"/>
+<circle cx="212.88" cy="259" r="6" fill="#007969"/>
+<path d="M95.05 252l7 13h-14z" fill="#2d59ab"/>
+<text x="42" y="310" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">03</text>
+<path d="M96.69301916883335 305L288.37979861750046 305" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="283.38" y="300" width="10" height="10" fill="#aa511d"/>
+<circle cx="223.21" cy="305" r="6" fill="#007969"/>
+<path d="M96.69 298l7 13h-14z" fill="#2d59ab"/>
+<text x="42" y="356" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">04</text>
+<path d="M96.27082324316635 351L297.9984721061662 351" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="293.0" y="346" width="10" height="10" fill="#aa511d"/>
+<circle cx="224.02" cy="351" r="6" fill="#007969"/>
+<path d="M96.27 344l7 13h-14z" fill="#2d59ab"/>
+<text x="42" y="402" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">05</text>
+<path d="M95.6563740680001 397L290.7374501475001 397" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="285.74" y="392" width="10" height="10" fill="#aa511d"/>
+<circle cx="213.49" cy="397" r="6" fill="#007969"/>
+<path d="M95.66 390l7 13h-14z" fill="#2d59ab"/>
+<text x="42" y="448" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">06</text>
+<path d="M98.57408804033334 443L291.1720771801671 443" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="286.17" y="438" width="10" height="10" fill="#aa511d"/>
+<circle cx="207.86" cy="443" r="6" fill="#007969"/>
+<path d="M98.57 436l7 13h-14z" fill="#2d59ab"/>
+<rect x="387" y="102" width="346" height="410" rx="12" fill="white"/>
+<text x="405" y="138" font-size="20" fill="#163247" text-anchor="start" font-weight="650">截止积压</text>
+<text x="405" y="163" font-size="14" fill="#52677c" text-anchor="start" font-weight="400">万笔 · 越低越好</text>
+<path d="M444 188L444 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="444" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">260</text>
+<path d="M509 188L509 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="509" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">265</text>
+<path d="M574 188L574 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="574" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">270</text>
+<path d="M639 188L639 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="639" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">275</text>
+<path d="M704 188L704 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="704" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">280</text>
+<text x="403" y="218" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">01</text>
+<path d="M464.8299000000002 213L690.8179999999999 213" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="685.82" y="208" width="10" height="10" fill="#aa511d"/>
+<circle cx="595.46" cy="213" r="6" fill="#007969"/>
+<path d="M464.83 206l7 13h-14z" fill="#2d59ab"/>
+<text x="403" y="264" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">02</text>
+<path d="M457.33800000000014 259L688.0854 259" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="683.09" y="254" width="10" height="10" fill="#aa511d"/>
+<circle cx="597.74" cy="259" r="6" fill="#007969"/>
+<path d="M457.34 252l7 13h-14z" fill="#2d59ab"/>
+<text x="403" y="310" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">03</text>
+<path d="M456.9245999999997 305L688.2751999999997 305" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="683.28" y="300" width="10" height="10" fill="#aa511d"/>
+<circle cx="605.88" cy="305" r="6" fill="#007969"/>
+<path d="M456.92 298l7 13h-14z" fill="#2d59ab"/>
+<text x="403" y="356" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">04</text>
+<path d="M457.84499999999997 351L698.5724999999998 351" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="693.57" y="346" width="10" height="10" fill="#aa511d"/>
+<circle cx="602.01" cy="351" r="6" fill="#007969"/>
+<path d="M457.84 344l7 13h-14z" fill="#2d59ab"/>
+<text x="403" y="402" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">05</text>
+<path d="M458.157 397L690.1134000000002 397" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="685.11" y="392" width="10" height="10" fill="#aa511d"/>
+<circle cx="597.47" cy="397" r="6" fill="#007969"/>
+<path d="M458.16 390l7 13h-14z" fill="#2d59ab"/>
+<text x="403" y="448" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">06</text>
+<path d="M473.9091000000001 443L692.2298000000002 443" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="687.23" y="438" width="10" height="10" fill="#aa511d"/>
+<circle cx="590.93" cy="443" r="6" fill="#007969"/>
+<path d="M473.91 436l7 13h-14z" fill="#2d59ab"/>
+<rect x="748" y="102" width="346" height="410" rx="12" fill="white"/>
+<text x="766" y="138" font-size="20" fill="#163247" text-anchor="start" font-weight="650">完成速率</text>
+<text x="766" y="163" font-size="14" fill="#52677c" text-anchor="start" font-weight="400">千笔 / 秒 · 越高越好</text>
+<path d="M805 188L805 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="805" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">13</text>
+<path d="M870 188L870 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="870" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">17</text>
+<path d="M935 188L935 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="935" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">21</text>
+<path d="M1000 188L1000 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="1000" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">25</text>
+<path d="M1065 188L1065 468" stroke="#dee5ec" stroke-width="1"/>
+<text x="1065" y="490" font-size="14" fill="#5b7183" text-anchor="middle" font-weight="400">29</text>
+<text x="764" y="218" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">01</text>
+<path d="M821.40166666125 213L1009.72508333875 213" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="816.4" y="208" width="10" height="10" fill="#aa511d"/>
+<circle cx="900.86" cy="213" r="6" fill="#007969"/>
+<path d="M1009.73 206l7 13h-14z" fill="#2d59ab"/>
+<text x="764" y="264" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">02</text>
+<path d="M823.67883333875 259L1015.96833333875 259" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="818.68" y="254" width="10" height="10" fill="#aa511d"/>
+<circle cx="898.97" cy="259" r="6" fill="#007969"/>
+<path d="M1015.97 252l7 13h-14z" fill="#2d59ab"/>
+<text x="764" y="310" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">03</text>
+<path d="M823.5206666612501 305L1016.3128333387499 305" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="818.52" y="300" width="10" height="10" fill="#aa511d"/>
+<circle cx="892.18" cy="305" r="6" fill="#007969"/>
+<path d="M1016.31 298l7 13h-14z" fill="#2d59ab"/>
+<text x="764" y="356" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">04</text>
+<path d="M814.93958333875 351L1015.5458333387501 351" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="809.94" y="346" width="10" height="10" fill="#aa511d"/>
+<circle cx="895.41" cy="351" r="6" fill="#007969"/>
+<path d="M1015.55 344l7 13h-14z" fill="#2d59ab"/>
+<text x="764" y="402" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">05</text>
+<path d="M821.98883333875 397L1015.2858333387501 397" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="816.99" y="392" width="10" height="10" fill="#aa511d"/>
+<circle cx="899.2" cy="397" r="6" fill="#007969"/>
+<path d="M1015.29 390l7 13h-14z" fill="#2d59ab"/>
+<text x="764" y="448" font-size="14" fill="#54697c" text-anchor="start" font-weight="400">06</text>
+<path d="M820.22516666125 443L1002.15908333875 443" stroke="#b3c1cc" stroke-width="2"/>
+<rect x="815.23" y="438" width="10" height="10" fill="#aa511d"/>
+<circle cx="904.64" cy="443" r="6" fill="#007969"/>
+<path d="M1002.16 436l7 13h-14z" fill="#2d59ab"/>
+<text x="30" y="546" font-size="14" fill="#52677c" text-anchor="start" font-weight="400">每行是同一组内的三次测试。横轴按观测范围显示，积压包含到期但尚未发出的请求。</text>
+</g></svg>

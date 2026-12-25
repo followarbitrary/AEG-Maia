@@ -1,0 +1,7 @@
+name,build,client,matched,connections,usable,client_max_min_rtt_us,client_shift_us,proxy_max_min_rtt_us,proxy_shift_us,logged,warmup,overlap_upstream,near_boundary,drain,overlap_outer,timing_disagreement
+join01-X,stagebefore,23426,23426,512,23426,206.0,114.508,232.0,35.424,24127,701,10,3,9,4,2
+join01-Y,stageafter,23427,23427,512,23427,216.0,35.299,302.0,51.549,24107,680,9,1,8,8,1
+join02-X,stagebefore,23408,23408,512,23408,202.0,6.008,297.0,85.591,24097,689,11,1,4,9,
+join02-Y,stageafter,23491,23491,512,23491,242.0,-87.076,252.0,45.133,24153,662,2,,3,6,4
+phase01-T,stage,0,0,512,23418,213.0,38.799,200.0,22.924,24118,700,16,,3,,
+sched01-S,stagesched,23438,23438,512,23438,204.0,-221.742,204.0,-247.659,24081,643,7,,35,6,7

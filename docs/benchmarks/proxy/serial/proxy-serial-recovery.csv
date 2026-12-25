@@ -1,0 +1,5 @@
+arm,sample,slow,mean_debt,unresolved,median_resolved_ms,full_followup,within_800ms,pending_pct_800ms
+A,main,177,2550.559322,26,837,174,69,60.344828
+A,quiet,156,2664.833333,25,750,153,65,57.51634
+B,main,182,2652.807692,48,590.5,166,76,54.216867
+B,quiet,157,2265.961783,40,573,141,70,50.35461

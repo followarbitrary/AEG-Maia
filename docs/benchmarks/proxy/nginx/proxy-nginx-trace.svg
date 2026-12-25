@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="590" viewBox="0 0 1260 590" role="img" aria-labelledby="title desc">
+<title id="title">同样每秒 20 万个计划，15 秒内积压的变化</title>
+<desc id="desc">每秒末计划数减已校验响应数。上下游固定。两图纵轴刻度不同，粗线显示跨轮算术均值。细线为各轮。</desc>
+<style>text{font:18px system-ui,"PingFang SC",sans-serif;fill:#31465a;font-variant-numeric:tabular-nums}.title{font-size:30px;fill:#132636;font-weight:670}.b{font-size:22px;font-weight:650}.n{font-size:22px;font-weight:650}.s{font-size:16px}</style>
+<rect width="1260" height="590" fill="#f5f7fa"/>
+<text x="38" y="50" class="title">20 万 RPS × 15 秒 · 逐秒末积压</text>
+<text x="38" y="88">6 对低干扰分机实测 · 粗线为跨轮均值，细线为各轮 · 单位为笔</text>
+<rect x="910" y="35" width="310" height="49" rx="8" fill="#ffedce"/><text x="1065" y="67" text-anchor="middle" style="fill:#733900;font-weight:bold">两图纵轴刻度不同</text>
+<g transform="translate(32,113)"><rect width="588" height="423" rx="10" fill="#fff"/><text class="b" x="25" y="42">Maia</text><text class="n" x="560" y="42" text-anchor="end" style="fill:#006d75">截止均值 971.5</text>
+<path d="M91 355.0h462" stroke="#d0dbe1"/><text class="s" x="81" y="360.0" text-anchor="end">0</text>
+<path d="M91 293.75h462" stroke="#d0dbe1"/><text class="s" x="81" y="298.75" text-anchor="end">3,000</text>
+<path d="M91 232.5h462" stroke="#d0dbe1"/><text class="s" x="81" y="237.5" text-anchor="end">6,000</text>
+<path d="M91 171.25h462" stroke="#d0dbe1"/><text class="s" x="81" y="176.25" text-anchor="end">9,000</text>
+<path d="M91 110.0h462" stroke="#d0dbe1"/><text class="s" x="81" y="115.0" text-anchor="end">12,000</text>
+<text class="s" x="91.0" y="382" text-anchor="middle">0</text>
+<text class="s" x="183.4" y="382" text-anchor="middle">3</text>
+<text class="s" x="275.8" y="382" text-anchor="middle">6</text>
+<text class="s" x="368.2" y="382" text-anchor="middle">9</text>
+<text class="s" x="460.6" y="382" text-anchor="middle">12</text>
+<text class="s" x="553.0" y="382" text-anchor="middle">15</text>
+<text class="s" x="322" y="407" text-anchor="middle">计时秒数</text>
+<polyline points="91.00,355.00 121.80,349.59 152.60,348.06 183.40,337.50 214.20,347.55 245.00,341.46 275.80,337.95 306.60,330.36 337.40,337.16 368.20,347.51 399.00,349.67 429.80,343.83 460.60,349.12 491.40,340.28 522.20,346.92 553.00,342.97" stroke="#006d75" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,336.85 152.60,330.72 183.40,324.52 214.20,345.96 245.00,324.29 275.80,328.56 306.60,347.40 337.40,314.80 368.20,344.79 399.00,348.85 429.80,332.81 460.60,346.47 491.40,331.17 522.20,330.64 553.00,319.09" stroke="#006d75" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,344.63 152.60,343.77 183.40,348.20 214.20,335.03 245.00,340.03 275.80,346.83 306.60,349.20 337.40,347.53 368.20,345.59 399.00,346.36 429.80,347.59 460.60,339.26 491.40,346.69 522.20,337.56 553.00,341.18" stroke="#006d75" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,344.67 152.60,347.87 183.40,331.91 214.20,347.22 245.00,342.65 275.80,341.04 306.60,338.22 337.40,344.18 368.20,342.14 399.00,340.85 429.80,340.87 460.60,329.70 491.40,343.83 522.20,347.02 553.00,346.65" stroke="#006d75" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,340.24 152.60,343.79 183.40,341.40 214.20,343.24 245.00,277.19 275.80,252.90 306.60,135.56 337.40,339.83 368.20,205.33 399.00,269.60 429.80,299.32 460.60,347.75 491.40,349.77 522.20,348.59 553.00,347.12" stroke="#006d75" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,343.95 152.60,348.26 183.40,341.63 214.20,349.59 245.00,350.24 275.80,345.47 306.60,343.83 337.40,351.10 368.20,343.20 399.00,336.11 429.80,336.79 460.60,349.04 491.40,347.79 522.20,344.79 553.00,313.98" stroke="#006d75" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,343.32 152.60,343.75 183.40,337.53 214.20,344.76 245.00,329.31 275.80,325.46 306.60,307.43 337.40,339.10 368.20,321.42 399.00,331.91 429.80,333.54 460.60,343.56 491.40,343.26 522.20,342.59 553.00,335.17" stroke="#006d75" stroke-width="3.6" stroke-opacity="1" fill="none" stroke-linejoin="round"/>
+<circle cx="121.8" cy="343.32166666666666" r="4.8" fill="#006d75" stroke="white"/>
+<circle cx="245.0" cy="329.3124305555556" r="4.8" fill="#006d75" stroke="white"/>
+<circle cx="399.0" cy="331.90875" r="4.8" fill="#006d75" stroke="white"/>
+<circle cx="553.0" cy="335.16520833333334" r="4.8" fill="#006d75" stroke="white"/>
+</g>
+<g transform="translate(642,113)"><rect width="588" height="423" rx="10" fill="#fff"/><text class="b" x="25" y="42">Nginx 1.28.0</text><text class="n" x="560" y="42" text-anchor="end" style="fill:#ae4218">截止均值 158,330.3</text>
+<path d="M91 355.0h462" stroke="#d0dbe1"/><text class="s" x="81" y="360.0" text-anchor="end">0</text>
+<path d="M91 293.75h462" stroke="#d0dbe1"/><text class="s" x="81" y="298.75" text-anchor="end">50,000</text>
+<path d="M91 232.5h462" stroke="#d0dbe1"/><text class="s" x="81" y="237.5" text-anchor="end">100,000</text>
+<path d="M91 171.25h462" stroke="#d0dbe1"/><text class="s" x="81" y="176.25" text-anchor="end">150,000</text>
+<path d="M91 110.0h462" stroke="#d0dbe1"/><text class="s" x="81" y="115.0" text-anchor="end">200,000</text>
+<text class="s" x="91.0" y="382" text-anchor="middle">0</text>
+<text class="s" x="183.4" y="382" text-anchor="middle">3</text>
+<text class="s" x="275.8" y="382" text-anchor="middle">6</text>
+<text class="s" x="368.2" y="382" text-anchor="middle">9</text>
+<text class="s" x="460.6" y="382" text-anchor="middle">12</text>
+<text class="s" x="553.0" y="382" text-anchor="middle">15</text>
+<text class="s" x="322" y="407" text-anchor="middle">计时秒数</text>
+<polyline points="91.00,355.00 121.80,321.06 152.60,314.34 183.40,308.19 214.20,293.03 245.00,289.26 275.80,282.18 306.60,270.32 337.40,254.28 368.20,251.25 399.00,238.79 429.80,232.01 460.60,223.53 491.40,205.77 522.20,180.72 553.00,162.88" stroke="#ae4218" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,342.53 152.60,335.78 183.40,315.49 214.20,297.32 245.00,294.47 275.80,293.95 306.60,280.15 337.40,275.14 368.20,272.26 399.00,246.46 429.80,216.07 460.60,204.42 491.40,192.26 522.20,162.36 553.00,152.87" stroke="#ae4218" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,331.65 152.60,317.50 183.40,304.96 214.20,291.59 245.00,280.44 275.80,271.84 306.60,252.36 337.40,235.84 368.20,225.90 399.00,210.01 429.80,184.63 460.60,175.47 491.40,163.80 522.20,149.47 553.00,139.46" stroke="#ae4218" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,323.41 152.60,313.76 183.40,298.92 214.20,285.15 245.00,271.56 275.80,264.18 306.60,249.12 337.40,234.18 368.20,228.54 399.00,215.14 429.80,203.24 460.60,195.92 491.40,180.91 522.20,171.50 553.00,159.85" stroke="#ae4218" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,332.02 152.60,318.17 183.40,307.07 214.20,288.14 245.00,277.49 275.80,272.50 306.60,257.62 337.40,247.53 368.20,237.03 399.00,222.06 429.80,208.97 460.60,193.73 491.40,177.06 522.20,161.32 553.00,141.53" stroke="#ae4218" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,340.75 152.60,334.66 183.40,312.79 214.20,303.34 245.00,291.70 275.80,282.80 306.60,273.90 337.40,270.70 368.20,260.92 399.00,248.62 429.80,246.08 460.60,237.95 491.40,223.77 522.20,222.88 553.00,209.69" stroke="#ae4218" stroke-width="1.5" stroke-opacity="0.23" fill="none" stroke-linejoin="round"/>
+<polyline points="91.00,355.00 121.80,331.90 152.60,322.37 183.40,307.90 214.20,293.10 245.00,284.15 275.80,277.91 306.60,263.91 337.40,252.94 368.20,245.98 399.00,230.18 429.80,215.17 460.60,205.17 491.40,190.60 522.20,174.71 553.00,161.05" stroke="#ae4218" stroke-width="3.6" stroke-opacity="1" fill="none" stroke-linejoin="round"/>
+<circle cx="121.8" cy="331.9046666666667" r="4.8" fill="#ae4218" stroke="white"/>
+<circle cx="245.0" cy="284.1523291666667" r="4.8" fill="#ae4218" stroke="white"/>
+<circle cx="399.0" cy="230.17964583333332" r="4.8" fill="#ae4218" stroke="white"/>
+<circle cx="553.0" cy="161.04534166666664" r="4.8" fill="#ae4218" stroke="white"/>
+</g>
+<text x="38" y="569">每条连接每 2.56 ms 安排一笔。积压包含等待上一笔、可发未发和在途请求。排空时间另计。</text></svg>

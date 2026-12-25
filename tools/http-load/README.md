@@ -1,8 +1,8 @@
 # HTTP 压测
 
-单独复测 Linux 固定 CPU 的反代上传时，可用 [pinned-upload.sh](pinned-upload.sh)。它在压测客户端预热完成后采集各 worker 的连接分布，在计时窗口两端采集 CPU 计数。环境、命令及结果见[绑核上传复测](../../docs/linux-pinned-upload.md)。
+单独复测 Linux 固定 CPU 的反代上传时，可用 [pinned-upload.sh](pinned-upload.sh)。它在压测客户端预热完成后采集各 worker 的连接分布，在计时窗口两端采集 CPU 计数。环境、命令及结果见[绑核上传复测](../../docs/linux-performance.md#linux-pinned-upload)。
 
-`run.py` 只对容器本地的 Maia 实例发请求。明文 HTTP/1.1 反代也可用 Go 程序[分机运行](#linux-分机运行)。`inline` 直接访问明文 HTTP/1.1 内联路由，`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。实测数据见[HTTP 高并发压测](../../docs/http-concurrency.md)。
+`run.py` 只对容器本地的 Maia 实例发请求。明文 HTTP/1.1 反代也可用 Go 程序[分机运行](#linux-分机运行)。`inline` 直接访问明文 HTTP/1.1 内联路由，`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。分别参见 [HTTP/1 与 HTTP/2 实测](../../docs/http-measurements.md)和 [HTTP/3 高并发压测](../../docs/http3-performance.md#http-concurrency)。
 
 模拟上游（`-proto origin`）使用每条连接独立的缓冲区读取请求行和请求头，分片跳过超长请求头，所有连接共用只读响应。这样可以减少逐请求分配和上游垃圾回收对回环压测的影响。比较代理版本时应固定模拟上游和压测客户端的二进制，单独更换上游的试验应另列结果。
 
@@ -23,9 +23,15 @@ done
 cp tools/http-load/*.py "$out/"
 ```
 
+## bj-02 静态文件压测
+
+在 bj-02 同机测试 1 KiB 静态文件时，日常回归用 16,000 RPS，容量验证用 20,000 RPS，观察积压恢复用 22,000 RPS。每档 512 条固定串行连接、4 个 worker、15 秒，Maia 与 Nginx 逐个运行，选档各测 3 轮。保留 200,000 RPS 作为过载对照。见[选档依据](../../docs/http-static.md#http-static-bj-parameters)和[每档六组的稳定性复测](../../docs/http-static.md#http-static-bj-deadline)。这些实验到点停发，使用单独的发压器副本，窗口后只收取在途响应。
+
+这组参数用于同机静态文件测试。下文分机反代的目标速率与测试方法保持不变。
+
 ## Linux 分机运行
 
-在 ARM64 Linux 上对比静态构建时，可按[装配说明](../../docs/module-assembly.md#linux-arm64-静态构建的读钟优化)生成优化版。保留原版，固定客户端、上游、IRQ、接收分流和每个 worker 的连接池上限，只替换反代可执行文件。[持续处理能力报告](../../docs/http-proxy-capacity-linux.md)列出了 20 万 RPS 持续 15 秒的逐轮结果。
+在 ARM64 Linux 上对比静态构建时，可按[装配说明](../../docs/module-assembly.md#linux-arm64-静态构建的读钟优化)生成优化版。保留原版，固定客户端、上游、IRQ、接收分流和每个 worker 的连接池上限，只替换反代可执行文件。[持续处理能力报告](../../docs/http-proxy-baselines.md#http-proxy-capacity-linux)列出了 20 万 RPS 持续 15 秒的逐轮结果。
 
 示例在隔离测试网内使用三台 Linux 节点。压测端 `10.77.1.1` 和上游 `10.77.2.2` 各用 2 vCPU 和同一份 `client`。反代用 4 vCPU，分别经 `10.77.1.2` 和 `10.77.2.1` 接入两段网络。三台虚拟机若共用宿主，物理 CPU 竞争仍可能影响结果。
 
@@ -75,7 +81,9 @@ GOMAXPROCS=2 ./client -proto h1 -target 10.77.1.2:8080 -c 512 \
 
 ### HTTP/1.1 定速请求派发
 
-参见[Linux 三机对照与逐请求日志](../../docs/http-proxy-stages-linux.md)。该报告分开比较了代理调度变化与压测端派发变化。
+参见[Linux 三机对照与逐请求日志](../../docs/http-proxy-baselines.md#http-proxy-stages-linux)。该报告分开比较了代理调度变化与压测端派发变化。
+
+[Linux 反代 CPU 和积压复测](../../docs/http-proxy-linux.md#http-proxy-kernel-linux)另有固定反代二进制的派发对照。比较两种派发时，请同时看 `backlog_mean` 和 `serial_blocked_mean + pool_blocked_mean`。共享派发中第一项等待恒为零，等候领取的计划仍属于积压。
 
 上面的 Go 客户端默认使用 `-h1-dispatch=fixed`。要单独观察慢连接对后续请求的影响，保持反代、上游、客户端二进制和其他参数相同，再运行一轮共享派发。照常在 `ready` 和 `done` 后分别输入 `go` 和 `quit`。
 
@@ -102,13 +110,34 @@ python3 split_rx.py eth0 14 eth1 15 -- sleep 60
 
 第一行只预览。第二行需写入权限，在子命令期间把两个 IRQ 分别交给 CPU 0、1，并将两张卡的 `rx-0/rps_cpus` 设为十六进制 `c`，让 CPU 2、3 分担接收处理。在这 60 秒内从另一终端运行一轮压测。工具在子命令前后校验实际 IRQ 亲和性和 RPS 掩码，退出、报错或收到 SIGINT、SIGTERM 时尝试恢复原值。请保留预览，遇到强制终止或恢复失败时人工核对。工具不调整 irqbalance 等服务，避免其他程序同时改写这些设置。分散中断不能保证独占宿主物理核心。
 
-复现[三机反代对照](../../docs/http-proxy-split-linux.md)时，基线保持上文配置和原始网卡设置。优化组在同一个反代二进制上将 `proxy_pool_max_idle` 从 128 改为 256，再在分流生效期间执行同样的压测。这个参数按 worker 计，4 个 worker 的空闲保留上限合计从 512 增到 1,024。先检查上游和文件描述符预算，避免把这组容量直接作为其他业务的默认值。
+要单独比较接收分流的 CPU 成本，可以在两条命令中都给脚本加 `--per-interface-rps`。此时 IRQ 位置不变，前端网卡的掩码为 `4`（CPU 2），上游网卡为 `8`（CPU 3）。只在测试期间使用，前后端流量不对称时要同时检查每核负载、软中断耗时和积压。[分机复测](../../docs/http-proxy-linux.md#http-proxy-io-linux)列出了两种模式的对照。
+
+```sh
+python3 split_rx.py --per-interface-rps eth0 14 eth1 15
+python3 split_rx.py --per-interface-rps eth0 14 eth1 15 -- sleep 60
+```
+
+复现[三机反代对照](../../docs/http-proxy-baselines.md#http-proxy-split-linux)时，基线保持上文配置和原始网卡设置。优化组在同一个反代二进制上将 `proxy_pool_max_idle` 从 128 改为 256，再在分流生效期间执行同样的压测。这个参数按 worker 计，4 个 worker 的空闲保留上限合计从 512 增到 1,024。先检查上游和文件描述符预算，避免把这组容量直接作为其他业务的默认值。
+
+### 对照 20 万 RPS 持续 15 秒的积压
+
+复现[积压对照报告](../../docs/http-proxy-linux.md#http-proxy-napi-linux)时，两组都把上面示例的 `proxy_pool_max_idle` 设为 256，保持 4 个 worker、相同的反代程序和中断分流，客户端显式指定 `-h1-dispatch=fixed`。先确认两张网卡的 `gro_flush_timeout` 和 `napi_defer_hard_irqs` 初始值均为 0。每轮重新启动服务，等网卡设置生效后再预热。以下命令从 `tools/http-load` 执行，按实际路径替换程序与配置文件。
+
+```sh
+python3 split_rx.py --defer-irqs eth0 14 eth1 15
+python3 split_rx.py eth0 14 eth1 15 -- /path/to/load-default run -c /path/to/load.toml
+python3 split_rx.py --defer-irqs eth0 14 eth1 15 -- /path/to/load-default run -c /path/to/load.toml
+```
+
+第一行仅预览。后两行分别用于 A 和 B，逐轮运行，每轮排空后停止反代，等待脚本退出并恢复设置再启动下一轮。A 不读写 NAPI 参数。B 在两张卡上设置 `gro_flush_timeout=150000`（150 微秒）和 `napi_defer_hard_irqs=2`，启用 [NAPI 软件中断合并](https://docs.kernel.org/networking/napi.html#software-irq-coalescing)。缺少设备属性时脚本在写入前报错。恢复范围仅限读到的设备级设置，已有按 NAPI 实例定制的机器不适用。
+
+这个选项会影响两张网卡的全部流量，低并发下可能增加等待。不要与 `--per-interface-rps` 一起用于本组对照。每轮核对 300 万次成功、零错误和零漏发，比较 `backlog_mean` 和 `backlog_at_deadline`，并单列排空时间与低并发延迟。
 
 ## Linux 反代连接池诊断
 
 在隔离的 Linux 回环环境中，[run.py](run.py) 从 `/proc/net/snmp` 读取 TCP 主动打开数，在预热结束、发出 `go` 前和收到 `done` 后各采集一次。下游不重拨且同一网络命名空间没有其他主动建连时，可用 `TcpActiveOpens` 的增量估计新建上游连接数。分机运行时在反代节点按相同时间边界采集。该指标无法区分空池、容量淘汰和对端关闭。
 
-[Linux 反代诊断报告](../../docs/http-proxy-clock-sched-linux.md)与[修复后对照](../../docs/http-proxy-remediation-linux.md)中的逐 worker 连接池计数来自历史诊断构建。当前版本已移除这套计数器，历史实现和字段读取说明见提交 `2bc2a92`。
+[Linux 反代诊断报告](../../docs/http-proxy-baselines.md#http-proxy-clock-sched-linux)与[修复后对照](../../docs/http-proxy-baselines.md#http-proxy-remediation-linux)中的逐 worker 连接池计数来自历史诊断构建。当前版本已移除这套计数器，历史实现和字段读取说明见提交 `2bc2a92`。
 
 ## 纯回环运行
 
@@ -147,13 +176,13 @@ maia_loopback --modes inline --pipeline 204 --concurrency 1 32
 
 Go 客户端在开始屏障前按每路请求量预留延迟样本空间。闭环按预热速度估算，各路合计最多预留 1,048,576 个实际延迟样本。定速按计划量分摊，实际延迟、计划延迟和发起滞后三组数组各最多预留 4,194,304 个元素，合计最多 96 MiB 样本数据。20 万 RPS、15 秒、512 路时，默认每路每组预留 5,860 个元素，避免在计时阶段集中扩容。共享派发额外记录序号和等待领取的时长，每个样本增加 16 字节。为容纳不均匀的连接负载，每路预留量增加约 25%，本例为 7,325 个样本，仍受相同的总样本数上限约束，合计最多预留 160 MiB。预留上限只约束初始容量，超出后仍会扩容并记录全部样本，汇总也需额外内存。比较服务端版本时请固定客户端版本。
 
-HTTP/2 和 HTTP/3 响应校验复用临时缓冲。HTTP/3 定长上传仅用于返回一个最终响应的 `/bench`。客户端在独立请求流上并行收发，按 8 KiB 的原分帧大小直接写入共享正文，校验完整响应，并等待本地写入和关闭写端都成功后才计入成功数。服务端在收到完整正文后才返回成功。若服务端提前拒绝，阻塞写入会被中断。详见 [HTTP/3 P99.9 排查](../../docs/http3-p999-investigation.md)。
+HTTP/2 和 HTTP/3 响应校验复用临时缓冲。HTTP/3 定长上传仅用于返回一个最终响应的 `/bench`。客户端在独立请求流上并行收发，按 8 KiB 的原分帧大小直接写入共享正文，校验完整响应，并等待本地写入和关闭写端都成功后才计入成功数。服务端在收到完整正文后才返回成功。若服务端提前拒绝，阻塞写入会被中断。详见 [HTTP/3 P99.9 排查](../../docs/http3-performance.md#http3-p999-investigation)。
 
 在 `tools/http-load` 目录执行 `CGO_ENABLED=0 go test -mod=readonly ./...` 和 `python3 -B -m unittest` 可检查文件校验、上传分帧、流水线及指标统计。
 
 ### HTTP/1 满载尾延迟
 
-沿用纯回环命令，将最后一行换为以下参数，可在同一个服务端上比较响应校验开销。短请求头共 40 B，加 `--h1-head-bytes 1024` 可发送 1 KiB 的完整请求头。推荐同一环境交替测量至少 6 轮，区分吞吐、客户端 CPU 时间、P99 和 P99.9。见[调度与响应解析实测](../../docs/http-h1-client.md)。
+沿用纯回环命令，将最后一行换为以下参数，可在同一个服务端上比较响应校验开销。短请求头共 40 B，加 `--h1-head-bytes 1024` 可发送 1 KiB 的完整请求头。推荐同一环境交替测量至少 6 轮，区分吞吐、客户端 CPU 时间、P99 和 P99.9。见[调度与响应解析实测](../../docs/http-measurements.md#http-h1-client)。
 
 ```sh
     load --modes inline --concurrency 32 --duration 1500 --rounds 6 --isolate-cpus --client-procs 2 --h1-parser auto
@@ -164,7 +193,7 @@ HTTP/2 和 HTTP/3 响应校验复用临时缓冲。HTTP/3 定长上传仅用于�
 - `h1_parser`、`h1_head_bytes` 和 `h1_fallbacks` 分别记录解析策略、实际头部大小和计时阶段自动回退次数。`stdlib` 下回退次数为零。旧版客户端使用标准库，不提供回退计数。`tls`、HTTP/2 和 HTTP/3 沿用原解析方式。
 - 仅运行 `inline` 时不启动模拟上游，绑核要求为 worker 数加客户端 CPU 数。可用 `--rate 130000` 对比相同到达速率。更改客户端并行度、亲和性或解析策略后需分开报告结果。
 
-复测单并行度下的[吞吐及 wrk 长请求 P95](../../docs/http-h1-scheduling.md)时，保持 `GOMAXPROCS=1`，用下面两行分别测试单核与原先的双核亲和性。去掉 `--h1-head-bytes 1024` 可复测短请求。
+复测单并行度下的[吞吐及 wrk 长请求 P95](../../docs/http-measurements.md#http-h1-scheduling)时，保持 `GOMAXPROCS=1`，用下面两行分别测试单核与原先的双核亲和性。去掉 `--h1-head-bytes 1024` 可复测短请求。
 
 ```sh
     load --modes inline --concurrency 32 --duration 1500 --rounds 6 --isolate-cpus --client-procs 1 --client-cpus 1 --h1-head-bytes 1024
@@ -179,7 +208,7 @@ HTTP/2 和 HTTP/3 响应校验复用临时缓冲。HTTP/3 定长上传仅用于�
     load --modes h1 --workers 1 --pool 128 --concurrency 32 --duration 2700 --rounds 8 --client-procs 1 --origin-procs 2
 ```
 
-[4 vCPU 配对复测](../../docs/http-proxy-four-cpu-followup.md)也包含单条 HTTP/2 连接的测法，使用 `--modes h2 --concurrency 32 --streams 32`。
+[4 vCPU 配对复测](../../docs/http-proxy-baselines.md#http-proxy-four-cpu-followup)也包含单条 HTTP/2 连接的测法，使用 `--modes h2 --concurrency 32 --streams 32`。
 
 ### 隔离 worker、客户端和上游
 
@@ -203,7 +232,7 @@ podman run --rm --pull=never --network=none \
     --pool 128 --concurrency 32 --duration 2700 --rounds 6
 ```
 
-仅对比绑核时，去掉 `--isolate-cpus` 和 `--origin-cpus 1`，保留两项并行度参数。复测共享 CPU 的默认 2/2 时，四项都去掉，结果单列。分配亲和性无法保证宿主独占物理核心。建连前绑核可能改变连接在各 worker 的分布，需分开报告。见[原 4 vCPU 复测](../../docs/http-proxy-four-cpu.md)和[反代 CPU 隔离复测](../../docs/http-proxy-isolation.md)。
+仅对比绑核时，去掉 `--isolate-cpus` 和 `--origin-cpus 1`，保留两项并行度参数。复测共享 CPU 的默认 2/2 时，四项都去掉，结果单列。分配亲和性无法保证宿主独占物理核心。建连前绑核可能改变连接在各 worker 的分布，需分开报告。见[原 4 vCPU 复测](../../docs/http-proxy-baselines.md#http-proxy-four-cpu)和[反代 CPU 隔离复测](../../docs/http-proxy-baselines.md#http-proxy-isolation)。
 
 ## 网络损伤矩阵
 
@@ -253,6 +282,14 @@ maia_http_load --modes on --concurrency 224 --rtt 0 --loss 0 --duration 22000 --
 
 ## 固定速率与积压
 
+[20 万 RPS 持续 15 秒的全链路排查](../../docs/http-proxy-linux.md#http-proxy-chain-linux)给出了固定 512 条连接的实测分解。可以用其中四笔连续请求核对串行阻塞怎样传到下一笔。诊断版额外记录三端收包、调度、连接池和写回时间，标准压测程序保持原有报文与计时路径。
+
+[Linux worker 前后对照](../../docs/http-proxy-linux.md#http-proxy-worker-linux)在相同网络参数下分别比较两版代理，列出上一轮处理、本批分发、平均积压和 15 秒截止积压。三台虚拟机和两核单机的结果分列。
+
+[截止积压回退复测](../../docs/http-proxy-linux.md#http-proxy-recovery-linux)按毫秒重建上轮回退的 8 对，分别对照连续限批、只限一轮和固定配置上限。报告将插桩得到的等待时间与无插桩测得的积压分开统计。
+
+[Nginx 与 Maia 的 Linux 分机对照](../../docs/http-proxy-linux.md#http-proxy-nginx-linux)将 20 万 RPS 的积压分到固定连接、发起和在途三个阶段，同时核对 16 万 RPS、闭环吞吐、响应头和缓冲配置。跨代理复测使用随报告提供的压测副本，避免不同响应头顺序使一方回退到通用解析。
+
 例如固定双 worker、每个 worker 最多 128 条空闲上游连接，按每秒 72,000 次请求运行 5 秒。切换 `--pool 32`、`96` 和 `128` 可对照新建上游连接与尾延迟。
 
 ```sh
@@ -273,12 +310,13 @@ maia_http_load --modes h1 --concurrency 128 --workers 2 --pool 128 --rate 72000 
   - 默认派发下，`serial_blocked_at_deadline` 是未发起且前序请求尚未完成的数量。`ready_at_deadline` 是未发起但无前序请求或前序已完成的数量，每条串行通道最多一个。两者之和为 `unstarted_at_deadline`。这里的可发只表示不再等待前序请求，无法据此判定线程是否得到了调度。恰好在截止时发起的请求归入未发起。
   - `shared` 下，`pool_blocked_at_deadline` 是截止前尚未被客户端连接领取的计划数，恰在截止时领取也归入此项。`ready_at_deadline` 只计截止前已领取但未发起的数量。`unstarted_at_deadline = pool_blocked_at_deadline + ready_at_deadline`，`serial_blocked_at_deadline` 恒为零。跨模式应比较总积压、未发起和在途数量，单看串行阻塞清零无法判断等待是否改善。
   - `unstarted_mean` 和 `in_flight_mean` 分别是已到计划时刻但尚未发起、已发起但尚未完成的时间加权平均请求数。`backlog_mean` 是两者之和。在途时间包含客户端、网络、代理和上游的耗时。
+  - `serial_blocked_mean` 统计固定派发中等待同一连接前序请求完成的平均计划数。`pool_blocked_mean` 统计共享派发中等待客户端连接领取的平均计划数。两种模式中未适用的一项为零。`ready_mean` 统计前序已完成或已领取、但尚未实际发出的平均计划数。三项之和为 `unstarted_mean`。只积分每段与计时窗口重叠的部分，排空后计算。三者都在压测端计量，不能直接当作反代内部队列深度。
   - 测量结束后用每条请求的原始时间重建两个区间，截去窗口外的部分，分别累加区间长度再除以窗口时长。例如 5 ms 窗口内累计等待发起 4.5 请求毫秒、在途 7 请求毫秒，平均积压为 2.3 个请求。比较多轮时可同时看均值和截止快照，区分持续积压和临近截止的突发波动。
 - `error_counts` 按 HTTP 状态（如 `http_503`）、`eof`、`reset`、`timeout`、`invalid_response`、`other` 统计计时和收尾阶段的错误。建连与预热失败的分类见标准错误。`TcpActiveOpens` 是隔离环境预热后至收尾的 TCP 主动打开数，可在下游不重拨时估计反代新建上游连接数。
 
 ### 对齐定速积压与 vCPU 唤醒延迟
 
-Go 客户端默认输出 `ge_50ms` 和 `ge_100ms`。计数包含收尾阶段的成功请求，按实际发起至完整校验耗时判断，等于阈值也计入。整轮累计数可能重复计算同一连接上的多次慢请求。计划延迟可以在没有任何 50 ms 请求时超过 200 ms，见[原始样本与复现时间线](../../docs/http-proxy-stallprobe.md)。
+Go 客户端默认输出 `ge_50ms` 和 `ge_100ms`。计数包含收尾阶段的成功请求，按实际发起至完整校验耗时判断，等于阈值也计入。整轮累计数可能重复计算同一连接上的多次慢请求。计划延迟可以在没有任何 50 ms 请求时超过 200 ms，见[原始样本与复现时间线](../../docs/http-proxy-baselines.md#http-proxy-stallprobe)。
 
 下面的诊断命令需要本目录新版客户端和 `stallprobe.py`。仅在需要时间线的定速轮启用 `--stall-probe`，并保留关闭该开关的对照。探针会增加调度开销。不要同时运行独立探针。
 

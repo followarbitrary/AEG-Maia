@@ -1,0 +1,155 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1152" height="550" viewBox="0 0 1152 550" role="img"><title>静态小文件发送，六组串行测试</title><rect width="100%" height="100%" fill="#f2f5f7"/><g font-family="Inter, PingFang SC, Microsoft YaHei, sans-serif" fill="#233342">
+<text x="27" y="40" text-anchor="start" font-size="25" fill="#203449" font-weight="700">1 KiB 文件直接发送前后</text>
+<text x="27" y="68" text-anchor="start" font-size="15" fill="#5c6978" font-weight="400">bj-02   /   HTTP/1.1   /   512 条长连接   /   每轮 15 秒</text>
+<rect x="720" y="38" width="10" height="10" fill="#b65b22"/>
+<text x="740" y="48" text-anchor="start" font-size="15" fill="#b65b22" font-weight="600">Maia 上轮版</text>
+<circle cx="869" cy="43" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<text x="884" y="48" text-anchor="start" font-size="15" fill="#007867" font-weight="600">Maia 直发版</text>
+<path d="M1013,36l7,13h-14z" fill="#3759b5"/>
+<text x="1028" y="48" text-anchor="start" font-size="15" fill="#3759b5" font-weight="600">Nginx</text>
+<rect x="20" y="92" width="363" height="404" rx="11" fill="#fff"/>
+<text x="40" y="127" text-anchor="start" font-size="18" fill="#203449" font-weight="600">平均积压</text>
+<text x="362" y="127" text-anchor="end" font-size="14" fill="#5c6978" font-weight="400">万笔 · 越低越好</text>
+<path d="M76.0,154L76.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="76.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">128</text>
+<path d="M145.5,154L145.5,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="145.5" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">131</text>
+<path d="M215.0,154L215.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="215.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">134</text>
+<path d="M284.5,154L284.5,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="284.5" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">137</text>
+<path d="M354.0,154L354.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="354.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">140</text>
+<text x="36" y="182" text-anchor="start" font-size="14" fill="#657685" font-weight="400">01</text>
+<path d="M100.43,177L247.06,177" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="242.06" y="172" width="10" height="10" fill="#b65b22"/>
+<circle cx="100.43" cy="177" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M141.74,170l7,13h-14z" fill="#3759b5"/>
+<text x="36" y="224" text-anchor="start" font-size="14" fill="#657685" font-weight="400">02</text>
+<path d="M100.01,219L247.22,219" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="242.22" y="214" width="10" height="10" fill="#b65b22"/>
+<circle cx="100.01" cy="219" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M152.42,212l7,13h-14z" fill="#3759b5"/>
+<text x="36" y="266" text-anchor="start" font-size="14" fill="#657685" font-weight="400">03</text>
+<path d="M102.24,261L250.21,261" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="245.21" y="256" width="10" height="10" fill="#b65b22"/>
+<circle cx="102.24" cy="261" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M124.05,254l7,13h-14z" fill="#3759b5"/>
+<text x="36" y="308" text-anchor="start" font-size="14" fill="#657685" font-weight="400">04</text>
+<path d="M109.87,303L249.27,303" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="244.27" y="298" width="10" height="10" fill="#b65b22"/>
+<circle cx="109.87" cy="303" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M157.48,296l7,13h-14z" fill="#3759b5"/>
+<text x="36" y="350" text-anchor="start" font-size="14" fill="#657685" font-weight="400">05</text>
+<path d="M105.49,345L249.69,345" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="244.69" y="340" width="10" height="10" fill="#b65b22"/>
+<circle cx="105.49" cy="345" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M127.41,338l7,13h-14z" fill="#3759b5"/>
+<text x="36" y="392" text-anchor="start" font-size="14" fill="#657685" font-weight="400">06</text>
+<path d="M105.95,387L260.18,387" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="255.18" y="382" width="10" height="10" fill="#b65b22"/>
+<circle cx="105.95" cy="387" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M134.82,380l7,13h-14z" fill="#3759b5"/>
+<path d="M38,448L365,448" stroke="#e1e7eb" stroke-width="1"/>
+<text x="39" y="477" text-anchor="start" font-size="14" fill="#203449" font-weight="400">新 / 旧</text>
+<text x="123" y="477" text-anchor="middle" font-size="17" fill="#007867" font-weight="650">-4.67%</text>
+<text x="204" y="477" text-anchor="start" font-size="14" fill="#203449" font-weight="400">新 / Nginx</text>
+<text x="336" y="477" text-anchor="middle" font-size="17" fill="#007867" font-weight="650">-1.18%</text>
+<rect x="393" y="92" width="363" height="404" rx="11" fill="#fff"/>
+<text x="413" y="127" text-anchor="start" font-size="18" fill="#203449" font-weight="600">截止积压</text>
+<text x="735" y="127" text-anchor="end" font-size="14" fill="#5c6978" font-weight="400">万笔 · 越低越好</text>
+<path d="M449.0,154L449.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="449.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">257</text>
+<path d="M518.5,154L518.5,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="518.5" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">261</text>
+<path d="M588.0,154L588.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="588.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">265</text>
+<path d="M657.5,154L657.5,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="657.5" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">269</text>
+<path d="M727.0,154L727.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="727.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">273</text>
+<text x="409" y="182" text-anchor="start" font-size="14" fill="#657685" font-weight="400">01</text>
+<path d="M464.24,177L692.35,177" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="687.35" y="172" width="10" height="10" fill="#b65b22"/>
+<circle cx="464.24" cy="177" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M523.5,170l7,13h-14z" fill="#3759b5"/>
+<text x="409" y="224" text-anchor="start" font-size="14" fill="#657685" font-weight="400">02</text>
+<path d="M462.33,219L684.18,219" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="679.18" y="214" width="10" height="10" fill="#b65b22"/>
+<circle cx="462.33" cy="219" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M528.79,212l7,13h-14z" fill="#3759b5"/>
+<text x="409" y="266" text-anchor="start" font-size="14" fill="#657685" font-weight="400">03</text>
+<path d="M465.21,261L689.17,261" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="684.17" y="256" width="10" height="10" fill="#b65b22"/>
+<circle cx="465.21" cy="261" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M500.56,254l7,13h-14z" fill="#3759b5"/>
+<text x="409" y="308" text-anchor="start" font-size="14" fill="#657685" font-weight="400">04</text>
+<path d="M473.5,303L687.63,303" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="682.63" y="298" width="10" height="10" fill="#b65b22"/>
+<circle cx="473.5" cy="303" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M546.92,296l7,13h-14z" fill="#3759b5"/>
+<text x="409" y="350" text-anchor="start" font-size="14" fill="#657685" font-weight="400">05</text>
+<path d="M491.59,345L688.09,345" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="683.09" y="340" width="10" height="10" fill="#b65b22"/>
+<circle cx="491.59" cy="345" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M504.22,338l7,13h-14z" fill="#3759b5"/>
+<text x="409" y="392" text-anchor="start" font-size="14" fill="#657685" font-weight="400">06</text>
+<path d="M493.08,387L701.59,387" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="696.59" y="382" width="10" height="10" fill="#b65b22"/>
+<circle cx="493.08" cy="387" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M509.99,380l7,13h-14z" fill="#3759b5"/>
+<path d="M411,448L738,448" stroke="#e1e7eb" stroke-width="1"/>
+<text x="412" y="477" text-anchor="start" font-size="14" fill="#203449" font-weight="400">新 / 旧</text>
+<text x="496" y="477" text-anchor="middle" font-size="17" fill="#007867" font-weight="650">-4.58%</text>
+<text x="577" y="477" text-anchor="start" font-size="14" fill="#203449" font-weight="400">新 / Nginx</text>
+<text x="709" y="477" text-anchor="middle" font-size="17" fill="#007867" font-weight="650">-0.97%</text>
+<rect x="766" y="92" width="363" height="404" rx="11" fill="#fff"/>
+<text x="786" y="127" text-anchor="start" font-size="18" fill="#203449" font-weight="600">完成速率</text>
+<text x="1108" y="127" text-anchor="end" font-size="14" fill="#5c6978" font-weight="400">千笔 / 秒 · 越高越好</text>
+<path d="M822.0,154L822.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="822.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">18</text>
+<path d="M891.5,154L891.5,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="891.5" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">21</text>
+<path d="M961.0,154L961.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="961.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">24</text>
+<path d="M1030.5,154L1030.5,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="1030.5" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">27</text>
+<path d="M1100.0,154L1100.0,411" stroke="#e1e7eb" stroke-width="1"/>
+<text x="1100.0" y="433" text-anchor="middle" font-size="14" fill="#6a7d8e" font-weight="400">30</text>
+<text x="782" y="182" text-anchor="start" font-size="14" fill="#657685" font-weight="400">01</text>
+<path d="M852.8,177L1055.56,177" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="847.8" y="172" width="10" height="10" fill="#b65b22"/>
+<circle cx="1055.56" cy="177" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M1002.89,170l7,13h-14z" fill="#3759b5"/>
+<text x="782" y="224" text-anchor="start" font-size="14" fill="#657685" font-weight="400">02</text>
+<path d="M860.07,219L1057.26,219" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="855.07" y="214" width="10" height="10" fill="#b65b22"/>
+<circle cx="1057.26" cy="219" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M998.19,212l7,13h-14z" fill="#3759b5"/>
+<text x="782" y="266" text-anchor="start" font-size="14" fill="#657685" font-weight="400">03</text>
+<path d="M855.63,261L1054.7,261" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="850.63" y="256" width="10" height="10" fill="#b65b22"/>
+<circle cx="1054.7" cy="261" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M1023.28,254l7,13h-14z" fill="#3759b5"/>
+<text x="782" y="308" text-anchor="start" font-size="14" fill="#657685" font-weight="400">04</text>
+<path d="M857.0,303L1047.34,303" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="852.0" y="298" width="10" height="10" fill="#b65b22"/>
+<circle cx="1047.34" cy="303" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M982.07,296l7,13h-14z" fill="#3759b5"/>
+<text x="782" y="350" text-anchor="start" font-size="14" fill="#657685" font-weight="400">05</text>
+<path d="M856.59,345L1031.25,345" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="851.59" y="340" width="10" height="10" fill="#b65b22"/>
+<circle cx="1031.25" cy="345" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M1020.03,338l7,13h-14z" fill="#3759b5"/>
+<text x="782" y="392" text-anchor="start" font-size="14" fill="#657685" font-weight="400">06</text>
+<path d="M844.59,387L1029.93,387" stroke="#b4c4cd" stroke-width="2"/>
+<rect x="839.59" y="382" width="10" height="10" fill="#b65b22"/>
+<circle cx="1029.93" cy="387" r="6" fill="#007867" stroke="#fff" stroke-width="1"/>
+<path d="M1014.9,380l7,13h-14z" fill="#3759b5"/>
+<path d="M784,448L1111,448" stroke="#e1e7eb" stroke-width="1"/>
+<text x="785" y="477" text-anchor="start" font-size="14" fill="#203449" font-weight="400">新 / 旧</text>
+<text x="869" y="477" text-anchor="middle" font-size="17" fill="#007867" font-weight="650">+42.62%</text>
+<text x="950" y="477" text-anchor="start" font-size="14" fill="#203449" font-weight="400">新 / Nginx</text>
+<text x="1082" y="477" text-anchor="middle" font-size="17" fill="#007867" font-weight="650">+6.50%</text>
+<text x="27" y="527" text-anchor="start" font-size="14" fill="#52677b" font-weight="400">每行是同组的三个独立窗口。横轴按观测区间显示，底部百分比为直发版相对参照版本的六轮均值变化。</text>
+</g></svg>

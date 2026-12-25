@@ -1,5 +1,7 @@
 # 模块开发与编译装配
 
+[返回文档目录](README.md) · [构建命令](#3-generate--check--build) · [锁文件](#锁文件和离线构建) · [开发模块](#4-新建业务模块) · [验证与交付](#验证与交付)
+
 本文命令从仓库根目录执行。先读[项目边界与运行配置](<../README.md>)；模块契约以 [Module / Registry](<../src/module.rs>) 为准。这里的“模块”是编译期链接的可信 Rust crate，不是动态库插件、运行期包管理器或 OS 安全沙箱。
 
 ## 1. 三层职责
@@ -101,7 +103,7 @@ cargo run --locked --offline --manifest-path tools/maia-build/Cargo.toml -- buil
 
 ### Linux ARM64 静态构建的读钟优化
 
-`aarch64-unknown-linux-musl` 的静态程序使用链接时选入的 libc。在只提供 GNU 哈希表的内核 vDSO 上，如果旧运行库没能解析时钟入口，计时可能频繁进入内核。可在独立诊断轮用 `perf stat -e syscalls:sys_enter_clock_gettime -p "$worker_pids" -- sleep 15` 观测预热后的 worker，`worker_pids` 是逗号分隔的 PID。实际是否能走 vDSO 取决于部署内核和时钟源。[分机报告](http-proxy-capacity-linux.md) 给出了复测条件、对照和适用范围。
+`aarch64-unknown-linux-musl` 的静态程序使用链接时选入的 libc。在只提供 GNU 哈希表的内核 vDSO 上，如果旧运行库没能解析时钟入口，计时可能频繁进入内核。可在独立诊断轮用 `perf stat -e syscalls:sys_enter_clock_gettime -p "$worker_pids" -- sleep 15` 观测预热后的 worker，`worker_pids` 是逗号分隔的 PID。实际是否能走 vDSO 取决于部署内核和时钟源。[分机报告](http-proxy-baselines.md#http-proxy-capacity-linux) 给出了复测条件、对照和适用范围。
 
 [可选构建脚本](../tools/maia-build/musl_release.py) 使用本地 musl 1.2.6 源码及 [Rust 构建脚本采用的三项维护补丁](https://github.com/rust-lang/rust/blob/44a7763b6610270a7523d5227a113f729d1fefa8/src/ci/docker/scripts/musl.sh)。运行前安装 Python 3.12+、GNU Make、patch、LLVM 的 clang / llvm-ar / llvm-ranlib 和带 rust-lld 的 Rust 工具链。下面使用已有装配产物和锁文件，首次生成时执行前两条 Cargo 命令。对比测试应让两版共用同一份应用锁文件。
 
@@ -226,7 +228,7 @@ UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取
 
 模块通过 `Module::shared_regions` 声明[跨代共享区](<../README.md#跨代共享区>)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、锁和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、`memory.shared_bytes` 或 `memory.region_bytes` 均需完整重启 master。
 
-`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v4 的配置快照包含定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。peer 业务数据协议保持不变。
+`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v5 的配置快照包含 `process.network_event_batch`、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。peer 业务数据协议保持不变。
 
 ## 验证与交付
 

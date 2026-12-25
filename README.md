@@ -64,7 +64,7 @@ Linux master 在发布 PID 前已屏蔽并接管控制信号，因此启动期�
 - [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。每轮最多派发 64 条连接。全量轮询发现至少 128 条连接就绪时，最多保留后续 3 个完整批次的连接编号。随后每轮按当前订阅的读写事件复查一批，超时设为 0，同时检查监听、UDP 和后台唤醒。网络等待上限为 10 ms。
 - [worker](src/process/worker.rs) 每轮优先处理控制管道。正常接收业务时，若首次检查 [peer 邮箱](src/peer/windows.rs)未读到消息，100 微秒内可跳过重复检查，该轮网络等待上限降到 1 ms。一次用完 16 次接收机会时，下一轮零等待。启动和排空期间每轮均检查邮箱。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。这些是等待参数，实际响应时间还受系统调度和回调影响。
 - [共享区](src/memory/shared/windows.rs)由分页文件支持，master 在换代期间保留映射与互斥量。Windows 用 `WAIT_ABANDONED` 识别持锁线程异常终止，业务区仍需修复后调用 `make_consistent`。每个 worker 的直连邮箱有 8 个本机管道实例，忙时发送方收到 `WouldBlock`。
-- `-s stop`、前台 Ctrl+C 和 Ctrl+Break 都由 master 协调优雅排空。Windows 在有限排空期限耗尽后调用 `TerminateProcess`，`kill_timeout_ms` 仍用于确认退出的兜底。正常重载保留旧代的在途 TCP 请求，HTTP/3 客户端需要重连。
+- `-s stop`、前台 Ctrl+C 和 Ctrl+Break 都由 master 协调优雅排空。Windows 在有限排空期限耗尽后调用 `TerminateProcess`，`kill_timeout_ms` 仍用于确认退出的兜底。正常重载由旧代继续处理在途 TCP 请求和已接纳的 HTTP/3 流。GOAWAY 后的新请求使用新连接。
 
 ## 边界与结构
 
@@ -223,6 +223,8 @@ TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收�
 
 HTTP 模块由独立的 `maia-module-http` 包提供，经所选模块清单的注册入口加入应用，默认无监听。[HTTP/1](<modules/http/src/v1/mod.rs>)、[HTTP/2](<modules/http/src/v2/mod.rs>) 和 [HTTP/3](<modules/http/src/v3/mod.rs>) 共用[配置](<modules/http/src/config.rs>)、[请求、响应和 Handler 接口](<modules/http/src/types.rs>)及[路由器](<modules/http/src/router.rs>)。`[modules.http]` 下的 `version` 对全部监听生效，默认 `"v1"` 接受 HTTP/1.0 和 HTTP/1.1，`"v2"` 仅接受 HTTP/2，`"v3"` 仅接受 HTTP/3。
 
+三个协议使用同一套[九阶段请求引擎](docs/http-phase-engine.md)。可在 `[modules.http]` 下设置 `phase_modules`，通过 reload 增删已编入的子模块实例或改变排序。默认空列表保留原有处理路径。每个 worker 按本代快照冻结执行表，挂起中的请求由原表恢复。参见[尾延迟与上传吞吐](docs/http-phase-tail.md)和 [HTTP/3 竞争与换代复测](docs/http3-competition.md)。
+
 [统一运行配置](<examples/maia.toml>) 同时适用于默认构建和仅包含 HTTP 的构建。默认在 `127.0.0.1:8080` 提供明文 HTTP 服务。同一文件中还提供了静态文件、反向代理、Echo、TLS、会话缓存和额外 SNI 证书的配置示例，取消相应注释后才会启用。以下命令用于单独构建、检查和运行 HTTP 服务。
 
 ```sh
@@ -290,7 +292,7 @@ ws.onmessage = event => {
 - 握手要求 `Sec-WebSocket-Version: 13` 且无 HTTP 请求正文。访问日志按握手记录一次，日志与业务回调保留实际方法 `GET` 或 `CONNECT`。版本不支持时返回 426 和 `Sec-WebSocket-Version: 13`。普通 GET 访问内置回显路由返回 400。代理路由需要显式开启升级。
 - 握手沿用 `allowed_hosts`、路径规范化和 IP 限额。提供 `Origin` 时，协议、主机和有效端口必须与当前 HTTP 或 HTTPS 请求同源。无 `Origin` 的客户端也可以连接。需要用户身份的业务应在握手回调中单独鉴权。
 - 支持分片消息、UTF-8 校验、客户端掩码、Ping/Pong 和双向关闭握手。每条收发消息受 `max_body_bytes` 限制，默认 64 KiB，分片按合并后的大小计算。接收帧和控制帧分别受 `max_frames_per_sec` 和 `max_control_frames_per_sec` 限制。连接及可信代理转发的客户端 IP 一直占用名额，跨轮缓冲计入 `max_buffer_bytes`。
-- 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。HTTP/1.1 本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。HTTP/2 和 HTTP/3 本地会话在此时发送关闭帧并结束该流。HTTP/3 重载交接 UDP 监听时，旧连接可能直接断开。
+- 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。HTTP/1.1 本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。HTTP/2 和 HTTP/3 本地会话在此时发送关闭帧并结束该流。HTTP/3 重载交接 UDP 监听时，由原 worker 处理已建立会话的关闭握手，仍受排空期限约束。
 - `websocket = true` 不能与缓存、静态目录或自定义响应混用。可与[反向代理](#websocket-反向代理)组合。目前不协商压缩扩展，不支持通用 CONNECT 隧道。
 
 自定义业务可用 [`Router::with_handler_factory`](modules/http/src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](modules/http/src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `with_protocol` 选择客户端提供的子协议。[Rust 示例及接口](modules/http/src/websocket.rs) 展示了按会话保存状态和响应消息的方式。需要主动推送时实现 `Session::poll_outbound`，队列为空时保存唤醒器并返回 `Action::None`。限制队列长度并通过 `buffered_bytes` 报告保留容量，所有回调都应快速返回。
@@ -358,7 +360,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 - `max_connections` 和 `max_buffer_bytes` 由同一 master 下的所有 worker 和代共享。缓冲预算包含 HTTP 数据、QPACK 动态表和待确认引用、阻塞的字段块、QUIC 重组与待确认帧、握手数据和首条 ClientHello。自定义处理器返回的 `Reply::Buffered` 正文在读完或取消前按流计入预算。若正文与必要的发送缓冲合计超限，该流可返回 503。配置中的固定响应由路由共享，只计各流实际发送时持有的缓冲。超过连接数或直连 IP 限额时丢弃新连接的 Initial 包。头部和正文期限按流计算，`body_timeout_ms` 包含读头时间。最低读写速率分别按接收的正文和生成的响应正文计。
 - 接收数据、调度通知和流级期限按流唤醒，休眠的上游读取器无需随其他流一起轮询。其余可写流轮流使用连接的发送额度，单次最多排入 8 KiB 流数据。发送窗口随拥塞控制调整，同时受对端流量控制和共享缓冲预算限制。
 - 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。支持 [WebSocket 扩展 CONNECT](#websocket-服务端)。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或通用 CONNECT 隧道。
-- 正常退出时不再接纳新连接和新请求，已握手的连接发送 GOAWAY，在途请求继续排空，最长为 `body_timeout_ms` 和 `write_timeout_ms` 的较大值。请求、空闲或进程排空期限可能更早到期。**重载成功会关闭旧 QUIC 连接，在途请求可能中断，客户端需要重连。**
+- 正常退出或重载时，旧代停止接纳新连接和新请求，向已握手的连接发送 GOAWAY。已接纳的流继续使用原连接，旧 worker 负责处理正文、响应、重传和确认。同址换代时新接收方根据服务端 CID 将旧流的数据报转交原 worker。无接替者的旧 QUIC 地址保留接收权直至排空或再次交接。新请求应在新连接上发送。详见[换代边界与实测](docs/http-phase-engine.md#http3-旧流如何完成)。
 
 QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请 2 MiB 接收缓冲，保留已有的较大缓冲，实际值受内核限制。该内核队列不计入 HTTP 共享缓冲预算。每个持有监听器的 QUIC 服务端复用一组收包缓冲，Linux 为 16 个槽，其他平台为 1 个槽。每槽存放 1473 字节和地址等元数据，最后一个字节用来识别超长包。Linux 在有积压时使用 `recvmmsg`，内核不支持或过滤该调用时回退到单包读取。
 
@@ -428,7 +430,7 @@ body = "matched a numeric item\n"
 ### HTTP 资源限额与超时
 
 - **同一 master 下的所有 HTTP 监听和 worker 共用 TCP 与 QUIC 连接总数、IP 配额和缓冲预算**，包括补拉进程和正在排空的旧代。默认 `max_connections = 1024`，配置 4 个 worker 也只接纳 1024 条连接。任何 worker 都可使用空闲名额。曾按 worker 数拆分限额的部署，请按整个实例的目标配置总连接数、单 IP 限额和缓冲预算。
-- reload 可调整上述限额和 worker 数量。新 worker 按新配置检查所有代的实际占用，旧 worker 按原配置完成在途请求。下调限额本身不会强制断开在途连接。HTTP/3 换代时仍需重连。比如旧代还占用 80 条连接时将上限调到 64，新代要等总数降到 63 才能再接纳一条。提高 `max_connections` 或 `max_concurrent_streams` 前请核对[共享区容量](#http-容量规划)。
+- reload 可调整上述限额和 worker 数量。新 worker 按新配置检查所有代的实际占用，旧 worker 按原配置完成在途请求。下调限额本身不会强制断开在途连接。HTTP/3 的在途连接也继续计费。比如旧代还占用 80 条连接时将上限调到 64，新代要等总数降到 63 才能再接纳一条。提高 `max_connections` 或 `max_concurrent_streams` 前请核对[共享区容量](#http-容量规划)。
 - `max_header_bytes` 默认 16384，最多 64 个普通头字段。`max_body_bytes` 默认 65536，`idle_timeout_ms` 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多59项/15872字节，为系统头预留5项/512字节，最终响应头总计最多64项/16KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统按协议生成正文长度、传输编码、连接控制和请求 ID 字段，配置不得覆写帧边界或逐跳头。
 - `max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，仅明文 HTTP/1 尝试一次非阻塞 503 后关闭。明文 HTTP/2 和尚未完成 TLS 握手的 TCP 连接直接关闭，HTTP/3 丢弃新连接的 Initial 包。同一 master 下每秒最多写一条 HTTP 接入拒绝告警，后续拒绝计数合并到下一条告警。QUIC 按批累计本地连接上限与共享准入拒绝的尝试次数，重试会重复计数。可信反向代理和共享 NAT 出口的配置见下文。
 - `max_buffer_bytes` 默认 67108864（64 MiB），限制同一 master 下所有 worker 跨轮保留的 HTTP 输入、解析和输出缓冲总容量。当配置预算除以连接上限至少为 32 KiB 时，HTTP/1 通常可复用已登记的不超过 512 B 的额度。若明文 HTTP/1 配置含静态文件路由，且计费后仍有至少一半预算可用，则接入时在同一把锁内为该连接登记 2 KiB 可复用额度。混合站点的所有连接都适用，单代配置下这部分预留最多占总预算的 1/16。占用清零、连接关闭或从超过可复用上限的占用缩小时归还相应额度。小预算及 HTTP/2、HTTP/3 仍按实际容量记账。若旧代占用已超过新预算，新代可用额度为 0。[HTTP/3](#启用-http3) 的 QUIC 缓冲和首条 ClientHello 也计入该预算。预算不覆盖[路由响应缓存](#路由响应缓存)、内核套接字、QUIC 服务端固定收包槽、TLS 库的内部状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。HTTP/1 超预算时尽力返回 503 并关闭。内置 HTTP/1 反代分块响应的解码缓冲起始为 1 KiB 或与响应头一同读入的剩余字节数，取较大值。较长的元数据行先申请额度再扩容，最多 8 KiB。已经发出响应头后若额度不足则终止传输。
@@ -441,7 +443,7 @@ body = "matched a numeric item\n"
 - Linux worker 在同一个 epoll 上等待控制、监听、已连接 TCP 和后台唤醒事件。已连接 TCP 使用边沿触发（ET）。HTTP/1 和 HTTP/2 在 worker 私有的分页连接池内复用槽位，使用代数校验迟到事件。普通网络事件保持 epoll 返回顺序，直接交给 HTTP，不再进入就绪队列排序。同一批内的上下游事件命中同一连接时合并处理。每次等待的事件数上限由 `process.network_event_batch` 控制，默认 512。控制、监听和 UDP 保留各自的处理预算和触发方式。
 - 定时器、异步完成、排空和预算耗尽后的续跑仍使用独立队列，每轮最多处理 64 项，达到 1 ms 后在两条连接之间让出。首项保证推进，单次回调耗时可能超过预算。自定义 TCP 模块应读写至 `WouldBlock`，提前让出时必须主动续跑。Windows 沿用原生等待机制。
 - HTTP/1 和 HTTP/2 每条连接按 32 KiB 的 I/O 预算推进。文件线程上的原生发送单独按批次限制。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮网络轮询零等待，已缓冲的流水请求无需额外网络事件。
-- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 和 HTTP/3 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 连接按旧快照排空，旧 QUIC 连接关闭。
+- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。HTTP/3 排空保护时间为头部和正文期限中的较大值，加上空闲、有效上游响应和写出期限。新确认的响应流数据会刷新此保护时间，各阶段自身期限不变。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 请求和已接纳的 QUIC 请求流按旧快照排空。
 - Windows 上刚写完响应的 HTTP/1 长连接在排空时会短暂等待客户端紧接着发来的请求。定时器在最后一次活动后 50 毫秒唤醒连接，仍受更早的超时限制。唤醒后再检查一次套接字，仍无数据就关闭。旧 worker 最多再处理一个请求，回复时声明 `Connection: close`。从未处理过请求的空闲连接立即关闭。
 - HTTP/1 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
 - HTTP 各版本共用 token、URI 和字段值的字节校验。HTTP/2、HTTP/3 在一次扫描中校验普通字段名的合法字符和小写约束。x86_64 使用 SSSE3，AArch64 使用 NEON。长度从 8 字节起启用向量查表，所有加载均在切片内完成。更短的输入和不支持相应指令的 CPU 走标量路径。
@@ -957,12 +959,12 @@ Linux SIGHUP / Windows reload 事件
   -> master通过channel发送配置快照，worker不读配置文件
   -> 全部Ready，发送Activate
   -> 全部确认 Activated（新 worker 已能接收 TCP 连接）
-  -> 收回旧代 UDP 接收权，向旧代发送 QUIT，进入不可回滚阶段
+  -> 收回需要交接的 UDP 接收权，向旧代发送 QUIT，进入不可回滚阶段
   -> 旧代停止 accept，确认 Quiesced 并开始排空
-  -> 旧接收方确认 Quiesced 或退出后，授予新 worker 相应的 UDP 接收权
+  -> 旧接收方确认释放冲突地址或退出后，授予新 worker 相应的 UDP 接收权
 ```
 
-同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按 worker 交接接收权。同一 worker 分到的地址一起等待所有冲突地址释放，其他 worker 可独立接收。交接时不会迁移 QUIC 连接状态。
+同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按 worker 交接接收权。同一 worker 分到的地址一起等待所有冲突地址释放，其他 worker 可独立接收。QUIC 连接和密钥留在旧进程，已交接地址上的旧流通过 worker 间的直接通道接收数据报。
 
 - **reload 成功仅表示已发出重载请求**，不表示配置有效或换代完成；结果看 master 标准错误日志。标准 Unix 信号和 Windows 自动重置事件都可能合并重复请求；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
 - reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
@@ -973,7 +975,7 @@ Linux SIGHUP / Windows reload 事件
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
 - Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。已确认停止接收新连接的退役 worker 关闭控制通道后，master 以 waitpid 的退出状态为准，并保留 `kill_timeout_ms` 兜底。活跃 worker 的控制通道异常关闭仍立即按故障处理。
 - 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 强制终止最老的必要数量排空代，**确认退出后**才继续建立新代。强制策略可能丢连接。
-- 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以发送最后的数据报，直至退出。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
+- 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以继续发送数据报，未交接的 QUIC 地址还可接收在途请求数据和 ACK。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
 - 更改 `pid_file`、`memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需完整重启 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
 - Linux 上 Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux 使用 PDEATHSIG，Windows 使用 Job Object 清理 master 异常退出时遗留的 worker。
@@ -997,7 +999,7 @@ Linux SIGHUP / Windows reload 事件
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v5](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予 UDP 接收权，不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v5](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 完成按地址释放后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。这些消息均不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 

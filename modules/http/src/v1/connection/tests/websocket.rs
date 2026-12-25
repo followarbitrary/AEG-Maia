@@ -23,6 +23,55 @@ fn opened(cfg: &HttpConfig, now: Instant) -> (State, ScriptedIo) {
 }
 
 #[test]
+fn rewritten_upgrade_waits_for_access_before_consuming_a_coalesced_frame() {
+    for deny in [false, true] {
+        let mut cfg = HttpConfig {
+            routes: vec![RouteConfig {
+                path: "/ws".into(),
+                websocket: true,
+                ..Default::default()
+            }],
+            phase_modules: vec![
+                toml::from_str("name='rewrite'\noptions={from='/alias',to='/ws'}").unwrap(),
+                toml::from_str("name='delay'\noptions={path='/ws',ms=10}").unwrap(),
+            ],
+            ..Default::default()
+        };
+        if deny {
+            cfg.phase_modules
+                .push(toml::from_str("name='deny'\noptions={path='/ws'}").unwrap());
+        }
+        let router = Router::new(&cfg).unwrap();
+        let mut worker = ExchangeContext::new(Connector::new(), TimerService::new(), &cfg);
+        worker.phases = crate::phase::PhaseEngine::compile(&cfg, &[]).unwrap();
+        let now = Instant::now();
+        let mut state = State::new(now);
+        state.exchanges = Some(Arc::new(worker));
+        state.waker = Some(Waker::noop().clone());
+        let head = REQUEST.replace("/ws", "/alias");
+        let mut io = ScriptedIo::new(&[head.as_bytes(), HELLO].concat());
+        let blocked = tick(&mut state, &mut io, &cfg, &router, false, now);
+        assert!(blocked.alive && blocked.logs.is_empty() && io.output.is_empty());
+        assert!(state.websocket.is_none() && state.waiting);
+
+        let later = now + Duration::from_millis(10);
+        let done = tick(&mut state, &mut io, &cfg, &router, false, later);
+        assert_eq!(done.logs.len(), 1);
+        if deny {
+            assert!(!done.alive && state.websocket.is_none());
+            assert_eq!(done.logs[0].status, 403);
+            assert!(text(&io).starts_with("HTTP/1.1 403 "));
+            assert!(text(&io).contains("Connection: close\r\n"));
+        } else {
+            assert!(done.alive && state.websocket.is_some());
+            assert_eq!(done.logs[0].status, 101);
+            assert!(io.output.starts_with(b"HTTP/1.1 101 "));
+            assert!(io.output.ends_with(b"\r\n\r\n\x81\x05Hello"));
+        }
+    }
+}
+
+#[test]
 fn only_matched_routes_upgrade_and_origin_must_match_the_transport() {
     let cfg = HttpConfig {
         keep_alive: false,

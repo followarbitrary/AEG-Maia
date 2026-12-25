@@ -58,6 +58,8 @@ pub struct HttpConfig {
     #[doc(hidden)]
     #[serde(skip)]
     pub websocket_routes_compiled: bool,
+    /// Enabled instances, in declaration order within a priority.
+    pub phase_modules: Vec<crate::PhaseConfig>,
     /// Named groups share scheduling and health across routes and workers of the same master.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     /// Maximum simultaneous proxy exchanges in this worker.
@@ -131,6 +133,7 @@ impl Default for HttpConfig {
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
             websocket_routes_compiled: false,
+            phase_modules: Vec::new(),
             upstreams: BTreeMap::new(),
             proxy_max_in_flight: 1024,
             proxy_pool_max_idle: 128,

@@ -388,7 +388,7 @@ impl Streams {
         turn: &Turn<'_>,
     ) -> (&'a mut Stream, Option<&'a Waker>) {
         let slot = self.entries.get_mut(&id).unwrap();
-        if slot.stream.is_exchange() && slot.waker.is_none() {
+        if slot.waker.is_none() && slot.stream.needs_waker() {
             let inbox = self.inbox.get_or_insert_with(Default::default);
             inbox
                 .lock()

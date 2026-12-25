@@ -13,6 +13,7 @@ use crate::{BodyMode, Header, HttpContext, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
 use std::io;
 use std::sync::atomic::Ordering;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 enum Reply {
@@ -85,7 +86,13 @@ impl Stream {
     }
 
     pub(super) fn blocked(&self) -> bool {
-        self.decoder.blocked() || self.opening.is_some()
+        self.decoder.blocked() || self.opening.is_some() || self.phase_pending()
+    }
+
+    fn phase_pending(&self) -> bool {
+        self.context
+            .as_ref()
+            .is_some_and(HttpContext::phase_pending)
     }
 
     pub(super) fn sending(&self) -> bool {
@@ -100,6 +107,33 @@ impl Stream {
                 .socket
                 .as_ref()
                 .is_some_and(|socket| socket.wants_write())
+    }
+
+    // The transport has already queued HEADERS separately. This path must
+    // never resume an exchange or pull a reader outside the normal poll.
+    pub(super) fn take_buffered_fin(
+        &mut self,
+        limit: usize,
+    ) -> Option<std::collections::VecDeque<u8>> {
+        if !self.complete || self.info.asynchronous || self.sent != 0 {
+            return None;
+        }
+        let source = self.source.as_ref()?;
+        let Body::Bytes(bytes) = &source.body else {
+            return None;
+        };
+        if source.length != Some(bytes.len() as u64)
+            || bytes.len() > BODY_CHUNK
+            || frame::data_size(bytes.len()) > limit
+        {
+            return None;
+        }
+        let mut data = std::collections::VecDeque::new();
+        frame::append_data(&mut data, bytes);
+        self.sent = bytes.len() as u64;
+        self.source = None;
+        self.lease.retain(0);
+        Some(data)
     }
 
     /// A zero allowance still advances the upload, response head and deadlines.
@@ -197,8 +231,81 @@ impl Stream {
         if self.context.is_none() {
             return self.started + Duration::from_millis(config.header_timeout_ms);
         }
+        // HEADERS with FIN can wait for Access without starting an upload.
+        let complete = self.complete || (self.body_started.is_none() && self.phase_pending());
         self.mode
-            .request_deadline(config, self.started, self.last_progress, self.complete)
+            .request_deadline(config, self.started, self.last_progress, complete)
+    }
+
+    // Return false while the access task owns the next wake. Keep any DATA
+    // in QUIC until the application can select a body consumer.
+    fn poll_access(&mut self, ctx: &mut Turn<'_>) -> Result<bool, Error> {
+        let http = self.context.as_mut().expect("decoded request");
+        if http.phase_pending() {
+            let poll = http.poll_phase(ctx.exchanges, ctx.waker, ctx.now, ctx.handler);
+            self.head_bytes = http.head_bytes();
+            match poll {
+                Poll::Pending => return Ok(false), // tick_limited charges before parking.
+                Poll::Ready(result) => result.map_err(Error::Http)?,
+            }
+            self.charge().map_err(Error::Http)?;
+            self.last_progress = ctx.now;
+        }
+        Ok(true)
+    }
+
+    fn start_body(
+        &mut self,
+        tx: &mut Output,
+        ctx: &mut Turn<'_>,
+        length: Option<u64>,
+        has_final_size: bool,
+    ) -> Result<bool, Error> {
+        if !self.poll_access(ctx)? {
+            return Ok(false);
+        }
+        // An initially open stream has an upload even if a bare FIN arrived
+        // during the wait. Start the rate clock only when delivery is enabled.
+        let Some(start) = &mut self.body_started else {
+            return Ok(true);
+        };
+        *start = ctx.now;
+        let http = self.context.as_mut().unwrap();
+        let expect = http.header("expect").is_some() && length != Some(0) && !has_final_size;
+        self.mode = http
+            .begin_body(ctx.handler, length.map(|n| n as usize))
+            .map_err(Error::Http)?;
+        self.charge().map_err(Error::Http)?;
+        if expect {
+            if ctx.control.max_field_section_size < 42 {
+                return Err(Error::Http(417));
+            }
+            debug_assert!(tx.data.is_empty());
+            tx.data = frame::continue_response();
+        }
+        Ok(true)
+    }
+
+    fn start_connect(
+        &mut self,
+        rx: &Input<'_>,
+        ctx: &mut Turn<'_>,
+    ) -> Result<Option<Reply>, Error> {
+        if rx.finished() {
+            return Err(Error::Http(400));
+        }
+        if ctx.control.shutdown {
+            return Err(Error::Http(503));
+        }
+        if !self.poll_access(ctx)? {
+            return Ok(None);
+        }
+        let http = self.context.as_mut().expect("admitted CONNECT");
+        self.opening = Some(Opening::after_phases(http, ctx.handler, ctx.now));
+        // Transfer the phase rejection budget to the opening.
+        self.head_bytes = http.head_bytes();
+        self.charge().map_err(Error::Http)?;
+        self.poll_opening(ctx)
     }
 
     fn poll_opening(&mut self, ctx: &mut Turn<'_>) -> Result<Option<Reply>, Error> {
@@ -350,6 +457,15 @@ impl Stream {
         }
         let c = ctx.config;
         if ctx.now >= self.request_deadline(c) {
+            if self.phase_pending() {
+                return Err(Error::Http(
+                    if self.body_started.is_some() && ctx.now >= c.body_deadline(self.started) {
+                        408
+                    } else {
+                        504
+                    },
+                ));
+            }
             return Err(Error::Http(self.mode.request_timeout(
                 c,
                 self.started,
@@ -358,6 +474,14 @@ impl Stream {
                 self.paused,
                 false,
             )));
+        }
+        if self.phase_pending() {
+            if self.context.as_ref().unwrap().method == "CONNECT" {
+                return self.start_connect(rx, ctx);
+            }
+            if !self.start_body(tx, ctx, self.decoder.content_length(), rx.has_final_size())? {
+                return Ok(None);
+            }
         }
         for _ in 0..32 {
             // Receive permits another upload fragment. The upstream remains
@@ -453,54 +577,24 @@ impl Stream {
                         Some(ctx.tls.clone()),
                         ctx.handler,
                         !at_end && !websocket,
+                        Some(ctx.exchanges),
                     );
-                    let expect = http.header("expect").is_some()
-                        && length != Some(0)
-                        && !rx.has_final_size();
-                    // Only the body can grow after admission. Avoid walking
-                    // every header for each short DATA fragment.
+                    // Recalculate after a phase poll, never for each short DATA fragment.
                     self.head_bytes = http.head_bytes();
                     self.context = Some(http);
                     checked.map_err(Error::Http)?;
                     self.charge().map_err(Error::Http)?;
                     if websocket {
-                        if at_end {
-                            return Err(Error::Http(400));
-                        }
-                        if ctx.control.shutdown {
-                            return Err(Error::Http(503));
-                        }
-                        self.opening = Some(Opening::new(
-                            self.context.as_ref().unwrap(),
-                            ctx.handler,
-                            ctx.now,
-                        ));
-                        self.charge().map_err(Error::Http)?;
-                        return self.poll_opening(ctx);
+                        return self.start_connect(rx, ctx);
                     }
-                    if at_end {
-                        continue;
-                    }
-                    self.body_started = Some(ctx.now);
-                    if ctx.now >= c.body_deadline(self.started) {
-                        return Err(Error::Http(408));
-                    }
-                    // An open stream starts an upload even if its next event
-                    // is a FIN without any DATA.
-                    self.mode = self
-                        .context
-                        .as_mut()
-                        .unwrap()
-                        .begin_body(ctx.handler, length.map(|n| n as usize))
-                        .map_err(Error::Http)?;
-                    self.charge().map_err(Error::Http)?;
-                    if expect {
-                        if ctx.control.max_field_section_size < 42 {
-                            return Err(Error::Http(417));
+                    if !at_end {
+                        if ctx.now >= c.body_deadline(self.started) {
+                            return Err(Error::Http(408));
                         }
-                        // This is the first output on a new request stream.
-                        debug_assert!(tx.data.is_empty());
-                        tx.data = frame::continue_response();
+                        self.body_started = Some(ctx.now);
+                    }
+                    if !self.start_body(tx, ctx, length, rx.has_final_size())? {
+                        return Ok(None);
                     }
                 }
                 Some(Event::Data(data)) => {
@@ -653,16 +747,26 @@ impl Stream {
             tx.data.reserve_exact(bytes.len() + extra);
             tx.data.extend(bytes);
         }
-        let context = self.context.take();
         self.head_bytes = 0;
-        ctx.fields.record(
-            ctx.logs,
-            ctx.config,
-            status,
-            || context.ok_or(rejection_id),
-            Some(&self.lease),
-            Some(ctx.tls),
-        );
+        // The request must be released before waiting for response credit.
+        // Drop it in place when neither access logging nor Phase Log needs it.
+        if ctx.config.access_log
+            || self
+                .context
+                .as_ref()
+                .is_some_and(|http| http.phases.is_some())
+        {
+            ctx.fields.record(
+                ctx.logs,
+                ctx.config,
+                status,
+                || self.context.take().ok_or(rejection_id),
+                Some(&self.lease),
+                Some(ctx.tls),
+            );
+        } else {
+            self.context = None;
+        }
         self.writing = Some(ctx.now);
         match reply {
             Reply::Http(res) => {

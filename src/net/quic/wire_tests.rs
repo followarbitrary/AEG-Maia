@@ -580,7 +580,11 @@ fn receive_yields_early_only_for_one_ready_connection() {
         let address = server.sockets[0].local_addr().unwrap();
         // Synthetic readiness isolates scheduling from the packet parser.
         for id in 0..queued {
-            server.ready.lock().unwrap().push_back([id; 8]);
+            server
+                .ready
+                .lock()
+                .unwrap()
+                .push_back([id; size_of::<Cid>()]);
         }
         for _ in 0..=FEEDBACK_BATCH {
             client.send_to(&[0], address).unwrap();
@@ -969,3 +973,105 @@ fn only_successful_ack_eliciting_sends_refresh_transport_idle() {
 
 #[cfg(feature = "quic-client")]
 mod outbound;
+
+#[test]
+fn draining_extends_only_for_newly_delivered_response_frames() {
+    for acknowledge_response in [false, true] {
+        let Flight {
+            mut server,
+            route,
+            datagram,
+            app,
+            now,
+        } = flight();
+        let mut events = Vec::new();
+        server.service.config.drain_timeout_ms = 100;
+        server.receive(&mut |_| None, route, &datagram, now);
+        let replies = drive(&mut server, &mut events, now);
+        let stream = if acknowledge_response { 0 } else { 3 };
+        let number = replies
+            .iter()
+            .find_map(|data| {
+                let h = packet::parse(data, CLIENT.len())?;
+                let (pn, bytes) = packet::open(&h, &app.remote, 0)?;
+                let frame = bytes.strip_prefix(&[2, 0, 0, 0, 0]).unwrap_or(&bytes);
+                (matches!(frame.first(), Some(14 | 15)) && frame[1] == stream).then_some(pn)
+            })
+            .expect("stream frame");
+        let (&id, entry) = server.connections.iter_mut().next().unwrap();
+        entry.conn.drain(now, &server.service.config);
+        let ack = [2, u8::try_from(number).unwrap(), 0, 0, 0, 1]; // ACK followed by PING
+        let send = |pn, ms, server: &mut Server<Echo>| {
+            let packet =
+                packet::seal(Level::Application, &id, CLIENT, pn, &ack, &app.local).unwrap();
+            server.receive(
+                &mut |_| None,
+                route,
+                &packet,
+                now + Duration::from_millis(ms),
+            );
+        };
+        send(1, 70, &mut server);
+        if acknowledge_response {
+            // The response made progress but the initial control stream still
+            // needs an ACK. Its wait outlives the original 100 ms cap.
+            drive(&mut server, &mut events, now + Duration::from_millis(110));
+            send(2, 140, &mut server);
+            assert_expired(&mut server, now + Duration::from_millis(175));
+        } else {
+            assert_expired(&mut server, now + Duration::from_millis(105));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
+    use crate::{
+        module::{PeerDirectory, PeerInfo},
+        peer::PeerTransport,
+    };
+    struct Offline;
+    impl PeerDirectory for Offline {
+        fn peers(&self) -> Vec<PeerInfo> {
+            Vec::new()
+        }
+    }
+    impl PeerTransport for Offline {
+        fn try_send(&self, _: &PeerInfo, _: &str, _: &[u8]) -> io::Result<()> {
+            panic!("no peers available")
+        }
+    }
+    for previous in [false, true] {
+        let (connector, _poller, _initial) = linux_receivers();
+        connector.install_quic_handoff(
+            (0..2)
+                .map(|i| Handoff {
+                    label: 10 + i,
+                    previous: if previous && i == 0 {
+                        vec![Target {
+                            label: 1,
+                            generation: 1,
+                            slot: 1,
+                            index: 0,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                })
+                .collect(),
+            Arc::new(Offline),
+            Arc::new(Offline),
+        );
+        let (tls, _) = endpoints(ALPN, PARAMS);
+        let server = connector.quic_server(
+            "quic",
+            test_config(),
+            tls,
+            Echo::default(),
+            TimerService::new(),
+        );
+        assert_eq!(server.forward_previous, previous);
+        assert!(server.sockets.iter().all(|s| s.relay().unwrap().in_use()));
+    }
+}

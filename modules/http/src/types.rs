@@ -87,7 +87,8 @@ pub struct HttpContext {
     /// X-Request-Id header, if supplied, is just a client-provided header.
     pub request_id: String,
     // Retain the selected route across a fragmented upload without re-routing.
-    upload_handler: Option<Arc<dyn Handler>>,
+    pub(crate) upload_handler: Option<Arc<dyn Handler>>,
+    pub(crate) phases: Option<Box<crate::phase::RequestState>>,
 }
 
 impl std::fmt::Debug for HttpContext {
@@ -114,12 +115,13 @@ impl HttpContext {
             request,
             request_id,
             upload_handler: None,
+            phases: None,
         }
     }
 
     /// Only the buffered body can grow after the head has been admitted.
     pub(crate) fn head_bytes(&self) -> usize {
-        self.method.capacity()
+        let bytes = self.method.capacity()
             + self.uri.capacity()
             + self.request_id.capacity()
             + self.headers.capacity() * size_of::<Header>()
@@ -127,7 +129,8 @@ impl HttpContext {
                 .headers
                 .iter()
                 .map(|h| h.name.capacity() + h.value.capacity())
-                .sum::<usize>()
+                .sum::<usize>();
+        bytes.saturating_add(self.phases.as_ref().map_or(0, |state| state.bytes()))
     }
 
     pub(crate) fn prepare_upload(&mut self, handler: &dyn Handler) -> Result<(), u16> {
@@ -139,11 +142,28 @@ impl HttpContext {
         self.upload_handler = None;
     }
 
+    pub(crate) fn has_phase_reply(&self) -> bool {
+        self.phases
+            .as_ref()
+            .is_some_and(|state| state.reply.is_some())
+    }
+
+    pub(crate) fn take_phase_reply(&mut self) -> Option<Reply> {
+        self.phases
+            .as_mut()?
+            .reply
+            .take()
+            .map(|reply| reply.into_inner().unwrap())
+    }
+
     pub(crate) fn begin_body(
         &mut self,
         handler: &dyn Handler,
         length: Option<usize>,
     ) -> Result<BodyMode, u16> {
+        if self.has_phase_reply() {
+            return Ok(BodyMode::Discard);
+        }
         let mode = self
             .upload_handler
             .as_deref()
@@ -190,7 +210,10 @@ impl HttpContext {
             .respond_http1(self, payload)
     }
 
-    fn finish_upload(&self, mode: BodyMode) -> Option<Reply> {
+    fn finish_upload(&mut self, mode: BodyMode) -> Option<Reply> {
+        if let Some(reply) = self.take_phase_reply() {
+            return Some(reply);
+        }
         match mode {
             BodyMode::Stream(sink) => Some(sink.finish(self)),
             BodyMode::Exchange(exchange) => Some(Reply::Pending(exchange)),
@@ -439,6 +462,16 @@ pub trait BodySink: Send {
 }
 
 pub trait Handler: Send + Sync {
+    // The outer worker dispatcher enforces policy before module callbacks.
+    #[doc(hidden)]
+    fn check_target(&self, _ctx: &HttpContext) -> Result<(), u16> {
+        Ok(())
+    }
+    #[doc(hidden)]
+    fn select_target(&self, _ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
+        Ok(None)
+    }
+
     // Only built-in handlers may opt into representation-specific cache keys.
     #[doc(hidden)]
     fn cache_kind(&self) -> crate::handlers::CacheKind {

@@ -21,7 +21,7 @@ use aeg_maia::net::{Connection as CoreConnection, TlsHandshakeInfo};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Waker;
+use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 const IO_BUDGET: usize = 32 * 1024;
@@ -403,6 +403,14 @@ impl State {
 
     fn read_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         let start = self.request_started?;
+        if self.parser.head_pending() {
+            // The head is complete. Access blocks all reads, so only the
+            // absolute upload deadline can still be charged to the client.
+            return self
+                .parser
+                .pending_upload()
+                .then(|| config.body_deadline(start));
+        }
         let (absolute, phase, bytes) = match self.body_started {
             Some(body) => (
                 Some(config.body_deadline(start)),
@@ -617,6 +625,17 @@ impl State {
                     }
                 }
                 return false;
+            }
+        } else if self.parser.head_pending() {
+            // An expired request wins over a simultaneous access wake.
+            let expired = self.read_deadline(config).is_some_and(|end| now >= end)
+                || self.drain_deadline.is_some_and(|end| now >= end);
+            if expired || self.io_deadline(config).is_some_and(|end| now >= end) {
+                let status = if expired { 408 } else { 504 };
+                if !self.queue_error(status, config, next_id, logs) {
+                    return false;
+                }
+                self.last_activity = now;
             }
         } else if self.websocket.is_none()
             && self.tunnel.is_none()
@@ -942,42 +961,67 @@ impl State {
                         let length = head.body_length();
                         let has_body = length != Some(0);
                         let ctx = head.context_mut();
-                        let Some(id) = next_id(crate::request_id::parsed_head(raw)) else {
-                            entropy_failed = true;
-                            return Err(ParseError {
-                                status: 500,
-                                message: "Request ID unavailable",
-                            });
-                        };
-                        ctx.request_id = id;
-                        ctx.admit(
-                            config,
-                            self.lease.as_mut(),
-                            self.tls.clone(),
-                            handler,
-                            has_body,
-                        )
-                        .map_err(|status| ParseError {
+                        let rejected = |status| ParseError {
                             status,
                             message: "Request head rejected",
-                        })?;
-                        if !has_body {
-                            return Ok(BodyMode::Buffer);
+                        };
+                        if let Some(raw) = raw {
+                            let Some(id) = next_id(crate::request_id::parsed_head(raw)) else {
+                                entropy_failed = true;
+                                return Err(ParseError {
+                                    status: 500,
+                                    message: "Request ID unavailable",
+                                });
+                            };
+                            ctx.request_id = id;
+                            ctx.admit(
+                                config,
+                                self.lease.as_mut(),
+                                self.tls.clone(),
+                                handler,
+                                has_body,
+                                self.exchanges.as_deref(),
+                            )
+                            .map_err(rejected)?;
                         }
                         // The deadline applies even if the final header fragment
                         // contains the entire body.
-                        if self
-                            .request_started
-                            .is_some_and(|start| self.last_read >= config.body_deadline(start))
+                        if has_body
+                            && self
+                                .request_started
+                                .is_some_and(|start| self.last_read >= config.body_deadline(start))
                         {
                             return Err(ParseError {
                                 status: 408,
                                 message: "Request timeout",
                             });
                         }
+                        if ctx.phase_pending() {
+                            let (worker, waker) = self
+                                .exchanges
+                                .as_deref()
+                                .zip(self.waker.as_ref())
+                                .ok_or_else(|| rejected(500))?;
+                            let Poll::Ready(result) = ctx.poll_phase(worker, waker, now, handler)
+                            else {
+                                return Ok(Poll::Pending);
+                            };
+                            result.map_err(rejected)?;
+                            if ctx.head_bytes() > buffer_limit {
+                                return Err(rejected(503));
+                            }
+                            if raw.is_none() {
+                                self.last_activity = now;
+                                self.body_started = has_body.then_some(now);
+                            }
+                        }
+                        if !has_body {
+                            return Ok(Poll::Ready(BodyMode::Buffer));
+                        }
                         send_continue =
                             ctx.version == Version::Http11 && ctx.header("expect").is_some();
                         ctx.begin_body(handler, length)
+                            .map(Poll::Ready)
                             .map_err(|status| ParseError {
                                 status,
                                 message: "Upload rejected",
@@ -1028,20 +1072,32 @@ impl State {
                     // activity; budget yields must not strand it on the next tick.
                     let mode = self.parser.take_body_mode();
                     self.parser.reset();
+                    let mut ctx = parsed.ctx;
                     if parsed.websocket {
                         self.last_activity = now;
-                        self.upgrade(parsed.ctx, handler, config, logs, buffer_limit);
-                        continue;
+                        if !ctx.has_phase_reply() {
+                            self.upgrade(ctx, handler, config, logs, buffer_limit);
+                            continue;
+                        }
+                        // A phase answered the handshake. Discard any early
+                        // frames and close after the ordinary HTTP response.
+                        self.input = Vec::new();
+                        self.input_start = 0;
+                        self.request_started = None;
                     }
-                    let mut ctx = parsed.ctx;
                     let mut cached = None;
                     let reply = ctx.finish_http1(handler, mode, &mut cached);
-                    self.close_after_write =
-                        !config.keep_alive || !parsed.keep_alive || self.draining || self.eof;
+                    self.close_after_write = parsed.websocket
+                        || !config.keep_alive
+                        || !parsed.keep_alive
+                        || self.draining
+                        || self.eof;
+                    // After dispatch only the access log can still need the URI
+                    // and headers. Phase Log owns its request ID independently.
+                    if !config.access_log {
+                        super::parser::recycle_head(&mut ctx.request);
+                    }
                     if let Reply::Pending(exchange) = reply {
-                        if !config.access_log {
-                            super::parser::recycle_head(&mut ctx.request);
-                        }
                         self.access_fields.retain_for_response(&mut ctx, config);
                         self.request_started = None;
                         // The completed request gets one head deadline, including
@@ -1110,6 +1166,10 @@ impl State {
                             return false;
                         }
                         continue;
+                    }
+                    if self.parser.head_pending() {
+                        self.waiting = true;
+                        return true;
                     }
                     if send_continue {
                         const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -1526,7 +1586,7 @@ impl State {
 
     fn finish_response(
         &mut self,
-        ctx: HttpContext,
+        mut ctx: HttpContext,
         reply: Result<Reply, u16>,
         source: Option<AsyncSource>,
         config: &HttpConfig,
@@ -1601,6 +1661,9 @@ impl State {
             (self.output, status) = error_response(503, ctx.version, head, Some(&ctx.request_id));
         }
         if !config.access_log {
+            // This fast path bypasses AccessFields::record. Log still needs
+            // the committed status, including any encoding or budget failure.
+            ctx.finish_phases(status);
             super::parser::recycle_method(ctx.request.method);
             crate::request_id::recycle(ctx.request_id);
             return;
@@ -2131,7 +2194,43 @@ mod tests {
         String::from_utf8(io.output.clone()).unwrap()
     }
 
+    #[test]
+    fn synchronous_upload_reuses_scrubbed_heads_only_when_logging_is_disabled() {
+        let now = Instant::now();
+        let mut config = HttpConfig::parse(Some(
+            &toml::from_str("routes = [{method='POST', path='/bench', body='ok'}]").unwrap(),
+        ))
+        .unwrap();
+        let router = crate::Router::new(&config).unwrap();
+        let mut state = State::new(now);
+        let mut wire =
+            b"POST /bench HTTP/1.1\r\nHost: example.test\r\nContent-Length: 4096\r\n\r\n".to_vec();
+        wire.resize(wire.len() + 4096, b'x');
+        for enabled in [false, true] {
+            config.access_log = enabled;
+            let mut io = ScriptedIo::new(&wire);
+            let result = tick(&mut state, &mut io, &config, &router, false, now);
+            assert!(result.alive && text(&io).starts_with("HTTP/1.1 200 "));
+            let (uri, fields) = crate::v1::parser::take_spare_head();
+            if enabled {
+                assert_eq!(result.logs[0].uri.as_deref(), Some("/bench"));
+                assert_eq!(result.logs[0].http_host.as_deref(), Some("example.test"));
+                assert_eq!((uri.capacity(), fields.capacity()), (0, 0));
+            } else {
+                assert!(result.logs.is_empty());
+                assert!(uri.is_empty() && uri.capacity() == "/bench".len());
+                assert_eq!(fields.len(), 2);
+                assert!(
+                    fields
+                        .iter()
+                        .all(|h| h.name.is_empty() && h.value.is_empty())
+                );
+            }
+        }
+    }
+
     mod limits;
+    mod phases;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     mod prefetch;
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]

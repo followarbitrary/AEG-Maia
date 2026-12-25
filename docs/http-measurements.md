@@ -1,6 +1,6 @@
 # HTTP/1 与 HTTP/2 性能实测
 
-[返回文档目录](README.md) · [请求解析](#http-parser-performance) · [预算与短响应](#http-performance) · [流控与选路](#http-optimization) · [拷贝与文件](#http-copy-sendfile) · [客户端开销](#http-h1-client) · [调度](#http-h1-scheduling) · [复测](#reproduce)
+[返回文档目录](README.md) · [请求解析](#http-parser-performance) · [预算与短响应](#http-performance) · [流控与选路](#http-optimization) · [拷贝与文件](#http-copy-sendfile) · [客户端开销](#http-h1-client) · [调度](#http-h1-scheduling) · [复测](#reproduce) · [阶段重构后的尾延迟与上传](http-phase-tail.md)
 
 **先确定测量边界。** 解析微基准可以解释长头分片开销。比较服务端版本时，要固定同一个客户端和校验策略。判断积压时，还要固定请求到达率，分别统计到期后尚未发起和已发起未完成的请求。后两项在[分机反代](http-proxy-linux.md)和[静态小文件](http-static.md)中单列。[HTTP/3 实测](http3-performance.md)单独讨论 QPACK、短响应合并与传输尾延迟。
 

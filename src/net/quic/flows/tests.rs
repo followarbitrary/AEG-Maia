@@ -63,6 +63,7 @@ const FEEDBACK: u8 = b'F';
 const WAIT_FOR_CONTROL: u8 = b'W';
 const PAUSING_UPLOAD: u8 = b'P';
 const DOWNLOAD: u8 = b'D';
+const BRIEF: u8 = b'B';
 const CONTROL_STOPPED: u64 = 42;
 const READ_QUANTUM: usize = 6400;
 struct TestApp {
@@ -153,6 +154,14 @@ impl Application for TestApp {
         stream.remaining > 0
     }
 
+    fn take_buffered_fin(stream: &mut Transfer, limit: usize) -> Option<VecDeque<u8>> {
+        if stream.command == Some(BRIEF) && limit >= stream.remaining {
+            let n = std::mem::take(&mut stream.remaining);
+            return Some(vec![7; n].into());
+        }
+        None
+    }
+
     fn poll(
         session: &mut Self::Session,
         stream: &mut Transfer,
@@ -181,6 +190,14 @@ impl Application for TestApp {
             };
             input.consume(1);
             stream.command = Some(command);
+            if command == BRIEF {
+                input.consume(input.available().len());
+                // Charge application storage only after the input is lent to poll.
+                assert!(stream.budget.retain(stream.remaining));
+                stream.remaining = 4;
+                output.data.push_back(b'K');
+                return Ok(Action::StopReceiving);
+            }
             if command == DOWNLOAD {
                 stream.remaining = 1 << 20;
                 output.data.push_back(b'K');
@@ -203,7 +220,7 @@ impl Application for TestApp {
         }
         if stream.command == Some(SINK) {
             input.consume(input.available().len());
-        } else if stream.command == Some(DOWNLOAD) {
+        } else if matches!(stream.command, Some(DOWNLOAD | BRIEF)) {
             if ctx.allowance > 0 {
                 assert!(output.data.is_empty());
                 let n = ctx.allowance.min(stream.remaining);
@@ -1488,4 +1505,118 @@ fn stop_at_fin_keeps_the_response_alive_on_a_late_reset() {
     s.flows.cancel(&mut s.space, 0, Some(1)).unwrap();
     assert!(s.flows.open[&0].stopped);
     assert!(s.delivered().contains(&(0, 1)));
+}
+
+#[test]
+fn buffered_fin_is_a_separate_reliable_frame_with_two_slots_and_full_credit() {
+    for (window, stream, connection, budget, immediate) in [
+        (2048, 5, 5, 4096, true),
+        (1024, 5, 5, 4096, false),
+        (2048, 4, 5, 4096, false),
+        (2048, 5, 4, 4096, false),
+        (2048, 5, 5, 2 * FRAME_OVERHEAD + 4, false),
+    ] {
+        let mut s = Session::new(4096);
+        s.tick(0);
+        s.delivered();
+        s.window = window;
+        s.peer.bidi_data = stream;
+        s.peer.max_data = s.flows.tx_total + connection;
+        let offset = s.begin(0, BRIEF);
+        s.flows.receive(0, offset, &[], true).unwrap();
+        s.transfer(0).remaining = 4096 - budget;
+        let wakes = s.tick(1);
+        assert_eq!(s.transfer(0).polls, 1);
+        assert_eq!(s.flows.open[&0].tx.fin_queued, immediate);
+        assert_eq!(s.space.queue[0].data[0], 0x0e);
+        if immediate {
+            assert_eq!(wakes, 0);
+            assert_eq!(s.space.queue[1].data, [0x0f, 0, 1, 4, 7, 7, 7, 7]);
+            assert!(!s.flows.open[&0].complete());
+            // ACKing FIN first must not retire the prefix on a draining stream.
+            s.flows.drain();
+            let prefix = s.space.queue.pop_front().unwrap();
+            let fin = s.space.queue.pop_front().unwrap();
+            s.flows.acknowledge(0, fin.data.len());
+            assert!(!s.flows.drained());
+            assert!(!s.flows.open[&0].complete());
+            s.flows.acknowledge(0, prefix.data.len());
+            assert!(s.flows.open[&0].complete());
+            s.tick(2);
+            assert!(!s.flows.open.contains_key(&0));
+            assert!(s.flows.drained());
+        } else {
+            assert!(wakes > 0);
+            assert_eq!(s.delivered(), [(0, 1)]);
+            assert!(s.transfer(0).budget.retain(0));
+            s.flows.credit(0, 5).unwrap();
+            s.peer.max_data += 4;
+            s.tick(2);
+            assert_eq!(s.delivered(), [(0, 4)]);
+        }
+    }
+}
+
+#[test]
+fn delayed_uploads_keep_writer_wakes_and_finish_during_drain() {
+    let mut s = Session::new(65536);
+    s.tick(0);
+    s.delivered();
+    for (id, bytes) in [
+        (0, FRAME_BYTES),
+        (4, FRAME_BYTES),
+        (8, FRAME_BYTES - 1),
+        (12, FRAME_BYTES),
+    ] {
+        let offset = s.begin(id, BRIEF);
+        s.flows.receive(id, offset, &vec![0; bytes], true).unwrap();
+    }
+
+    // The one-frame request can finish in this turn.
+    // Large uploads retain their source and writer notification.
+    let wakes = s.tick(1);
+    assert_eq!(s.delivered(), [(0, 1), (4, 1), (8, 1), (8, 4), (12, 1)]);
+    assert!(wakes > 0);
+    for id in [0, 4, 12] {
+        assert_eq!(s.transfer(id).remaining, 4);
+        assert_eq!(s.transfer(id).polls, 1);
+    }
+    s.flows.drain();
+    s.tick(4);
+    assert_eq!(s.delivered(), [(0, 4), (4, 4), (12, 4)]);
+    assert!(!s.flows.drained());
+    s.tick(5);
+    assert!(s.flows.drained());
+}
+
+#[test]
+fn timely_upload_burst_keeps_all_short_replies_in_one_turn() {
+    let mut s = Session::new(65536);
+    s.tick(0);
+    s.delivered();
+    for id in [0, 4] {
+        let offset = s.begin(id, BRIEF);
+        s.flows
+            .receive(id, offset, &[0; FRAME_BYTES], true)
+            .unwrap();
+    }
+    assert_eq!(s.tick(0), 0);
+    assert_eq!(s.delivered(), [(0, 1), (0, 4), (4, 1), (4, 4)]);
+}
+
+#[test]
+fn upload_pacing_expires_without_a_timer_and_ignores_idle_periods() {
+    let mut pacing = UploadPacing::default();
+    let start = Instant::now();
+    let turn = |us| start + Duration::from_micros(us);
+    assert!(!pacing.on_turn(turn(0)));
+    assert!(!pacing.on_turn(turn(999)));
+    assert!(pacing.on_turn(turn(1_999)));
+    for i in 1..32 {
+        assert!(pacing.on_turn(turn(1_999 + 500 * i)));
+    }
+    assert!(!pacing.on_turn(turn(17_999)));
+    assert!(!pacing.on_turn(turn(33_999)));
+    assert!(pacing.on_turn(turn(34_999)));
+    assert!(!pacing.on_turn(turn(100_000)));
 }

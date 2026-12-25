@@ -331,6 +331,35 @@ struct PendingCredit {
     frame: Vec<u8>,
 }
 
+// Responding to every upload with two back-to-back packets can start the
+// next burst of uploads before a multiplexed connection gets another turn.
+// Under contention this makes a request more likely to span two long gaps.
+// Use the existing dispatch clock, without a per-stream clock or a timer.
+#[derive(Default)]
+struct UploadPacing {
+    previous: Option<Instant>,
+    delayed: Option<Instant>,
+}
+
+impl UploadPacing {
+    // A scheduling hint, independent of flow control and network deadlines.
+    // Ignore ordinary short turns and gaps long enough to be idle. Let a
+    // delay affect nearby turns only, so that prompt service recovers quickly.
+    const GAP: Duration = Duration::from_millis(1);
+    const WINDOW: Duration = Duration::from_millis(16);
+
+    fn on_turn(&mut self, now: Instant) -> bool {
+        if let Some(previous) = self.previous.replace(now) {
+            let gap = now.saturating_duration_since(previous);
+            if (Self::GAP..Self::WINDOW).contains(&gap) {
+                self.delayed = Some(now);
+            }
+        }
+        self.delayed
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::WINDOW)
+    }
+}
+
 pub(super) struct Flows<A: Application> {
     open: BTreeMap<u64, Flow<A>>,
     ready: Ready,
@@ -352,6 +381,7 @@ pub(super) struct Flows<A: Application> {
     bidi_count: usize,
     next_bidi: u64,
     next_send: u64,
+    upload_pacing: UploadPacing,
     // Connection-owned stream storage only. The application owns its own reservations.
     buffered: usize,
     pub draining: bool,
@@ -376,6 +406,7 @@ impl<A: Application> Flows<A> {
             bidi_count: 0,
             next_bidi: 0,
             next_send: 0,
+            upload_pacing: UploadPacing::default(),
             buffered: 0,
             draining: false,
         }
@@ -857,6 +888,7 @@ impl<A: Application> Flows<A> {
         candidates.sort_unstable();
         let start = candidates.partition_point(|id| *id < self.next_send);
         let transport_base = base;
+        let defer_uploads = self.upload_pacing.on_turn(ctx.now);
         for &id in candidates[start..].iter().chain(&candidates[..start]) {
             let base = transport_base + A::session_buffered(&self.session);
             for sid in Self::extra_ids().filter(|&sid| !A::batch_uni(sid)) {
@@ -934,6 +966,7 @@ impl<A: Application> Flows<A> {
             let waker = flow
                 .waker
                 .get_or_insert_with(|| self.ready.register(id, ctx.waker));
+            let first_write = tx.offset == 0 && tx.output.data.is_empty();
             let mut turn = Context {
                 app: ctx.app,
                 tls: ctx.tls,
@@ -1022,7 +1055,7 @@ impl<A: Application> Flows<A> {
             };
             let base = transport_base + A::session_buffered(&self.session);
             if action != Action::Reset {
-                let Role::Bidi(stream) = &flow.role else {
+                let Role::Bidi(stream) = &mut flow.role else {
                     unreachable!()
                 };
                 let tx = &mut flow.tx;
@@ -1030,7 +1063,43 @@ impl<A: Application> Flows<A> {
                 let queued = if slots != 0 && tx.pending() {
                     let used = base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
                     let available = lease.buffer_limit().saturating_sub(used);
-                    tx.queue(id, space, &mut self.tx_total, peer, slots, available)
+                    let queued = tx.queue(id, space, &mut self.tx_total, peer, slots, available);
+                    // Keep the frames separately ACKable. Only use the spare slot
+                    // after a complete first write, with the entire reply inside
+                    // one scheduling unit. Recheck memory after queuing the prefix.
+                    // After a long dispatch gap, let the normal writer finish
+                    // replies to multi-frame requests. The prefix is already
+                    // queued and the writer will be rearmed below.
+                    if first_write
+                        && (!defer_uploads || flow.rx.high() <= FRAME_BYTES as u64)
+                        && slots > 1
+                        && queued.progress
+                        && !tx.fin_queued
+                        && !tx.pending()
+                        && tx.offset < FRAME_BYTES as u64
+                        && flow.rx.finished()
+                        && A::wants_write(stream)
+                    {
+                        let used =
+                            base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
+                        let free = lease.buffer_limit().saturating_sub(used);
+                        let limit = tx
+                            .credit(peer, self.tx_total)
+                            .min(FRAME_BYTES as u64 - tx.offset)
+                            as usize;
+                        let limit = limit.min(free.saturating_sub(FRAME_OVERHEAD));
+                        if limit != 0 {
+                            if let Some(data) = A::take_buffered_fin(stream, limit) {
+                                if data.len() > limit {
+                                    return Err(Close::Application(A::OVERLOADED));
+                                }
+                                tx.output = Output { data, finish: true };
+                                tx.queue(id, space, &mut self.tx_total, peer, 1, free);
+                                debug_assert!(tx.fin_queued);
+                            }
+                        }
+                    }
+                    queued
                 } else {
                     Queued::default()
                 };

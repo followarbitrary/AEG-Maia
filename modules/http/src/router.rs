@@ -230,6 +230,15 @@ impl Handler for GuardedHandler {
         self.inner.websocket(ctx)
     }
 
+    fn check_target(&self, ctx: &HttpContext) -> Result<(), u16> {
+        self.policy.checked_path(ctx).map(|_| ())
+    }
+
+    fn select_target(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
+        self.check_target(ctx)?;
+        Ok(Some(self.inner.clone()))
+    }
+
     fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
         self.inner.on_worker_start(worker)
     }
@@ -452,6 +461,16 @@ impl Router {
 impl Handler for Router {
     fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
         self.select(ctx)?.websocket(ctx)
+    }
+
+    fn check_target(&self, ctx: &HttpContext) -> Result<(), u16> {
+        self.policy.checked_path(ctx).map(|_| ())
+    }
+
+    fn select_target(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
+        match self.lookup(ctx)? {
+            Selection::Handler(h) | Selection::Fallback(h) => Ok(Some(h.clone())),
+        }
     }
 
     fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {

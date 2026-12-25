@@ -186,7 +186,7 @@ fn outgoing(
     if payload.len() > MAX_PEER_PAYLOAD {
         return Err(invalid_input("peer payload exceeds 16 KiB"));
     }
-    if !peers.peers().contains(target) {
+    if peers.peer(target.slot).as_ref() != Some(target) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "unknown or stale peer identity",
@@ -207,7 +207,10 @@ fn incoming(
     if &frame.destination != own {
         return Err(invalid_data("peer destination identity mismatch"));
     }
-    if frame.sender.pid != pid || &frame.sender == own || !peers.peers().contains(&frame.sender) {
+    if frame.sender.pid != pid
+        || &frame.sender == own
+        || peers.peer(frame.sender.slot).as_ref() != Some(&frame.sender)
+    {
         return Err(invalid_data(
             "unauthenticated or stale peer sender identity",
         ));

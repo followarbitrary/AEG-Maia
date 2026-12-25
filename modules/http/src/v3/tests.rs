@@ -1012,6 +1012,7 @@ fn buffered_reply_credit_never_pulls_a_reader_or_overwrites_continue() {
     let mut s = Session::new(Default::default(), Reader);
     let mut ch = s.open(&method_head(b"GET", b"/", &[]), true);
     ch.tick(&mut s, 0).unwrap();
+    assert!(Http3::take_buffered_fin(&mut ch.stream, 8192).is_none());
     assert!(ch.stream.sending() && !ch.tx.finish);
 
     let mut s = Session::new(Default::default(), Echo);
@@ -1454,6 +1455,7 @@ fn minimum_header_size_must_accommodate_a_basic_https_request() {
 }
 
 mod compression;
+mod phases;
 mod websocket;
 
 crate::parity::tests!();
@@ -1478,4 +1480,29 @@ fn run_parity(case: crate::parity::Case) {
         std::mem::take(&mut session.logs)
     });
     check_fields(&log, &response_fields(&mut channel.drain().as_slice()));
+}
+
+#[test]
+fn separate_data_fin_requires_a_complete_synchronous_body_and_exact_credit() {
+    let mut session = Session::new(HttpConfig::default(), Buffered(b"ok".as_slice().into()));
+    let mut ch = session.open(&method_head(b"GET", b"/", &[]), true);
+    ch.tick(&mut session, 0).unwrap();
+    let bytes = ch.drain();
+    let mut wire = bytes.as_slice();
+    assert_eq!(response_fields(&mut wire)[0].1, b"200");
+    assert!(wire.is_empty());
+    assert!(Http3::take_buffered_fin(&mut ch.stream, 3).is_none());
+    assert!(ch.stream.sending());
+    assert_eq!(
+        session.lease.buffer_limit(),
+        session.app.config.max_buffer_bytes - 2
+    );
+    let data = Http3::take_buffered_fin(&mut ch.stream, 4).unwrap();
+    assert_eq!(Vec::from(data), frame::data(b"ok"));
+    assert!(!ch.stream.sending());
+    assert!(Http3::take_buffered_fin(&mut ch.stream, 4).is_none());
+    assert_eq!(
+        session.lease.buffer_limit(),
+        session.app.config.max_buffer_bytes
+    );
 }

@@ -1,6 +1,6 @@
 # HTTP/3 连接复用、短响应与尾延迟
 
-[返回文档目录](README.md) · [第二次 GET 的 408](#http-followup) · [短响应合并](#h3-small) · [并发与限流](#http-concurrency) · [文件传输](#h3-window) · [上传](#http3-tail-upload) · [P99.9](#http3-p999-investigation) · [复测](#h3-reproduce)
+[返回文档目录](README.md) · [第二次 GET 的 408](#http-followup) · [短响应合并](#h3-small) · [并发与限流](#http-concurrency) · [文件传输](#h3-window) · [上传](#http3-tail-upload) · [P99.9](#http3-p999-investigation) · [复测](#h3-reproduce) · [阶段重构后的短响应](http3-phase-tail.md) · [CPU 竞争与旧流验证](http3-competition.md)
 
 **建议保留两个默认值。** `http3_qpack_blocked_streams = 0` 让客户端等插入确认后再引用动态表项。`http3_coalesce_small_responses = false` 避免在未知客户端上引入额外的短响应时序变化。高并发短响应服务可按客户端和每连接并发分组验证合并收益，同时观察 P99.9、限流和 UDP 接收错误。大响应的分帧与窗口优化独立生效。
 

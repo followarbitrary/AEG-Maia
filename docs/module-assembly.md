@@ -224,11 +224,13 @@ pid_file = "aeg-maia-core.pid"
 
 运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。`reload` 在 Linux 上发送 SIGHUP，在 Windows 上触发同一会话内的命名事件。master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
 
-UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回旧代接收权。新 worker 在其所有冲突地址的旧接收方确认 `Quiesced` 或退出后开始接收。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
+HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参数和调整执行顺序。每个 worker 按本代配置生成只读的[阶段执行表](http-phase-engine.md#初始化和资源所有权)，旧请求在原表上恢复。
+
+UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回冲突地址和普通 UDP 的旧代接收权。旧 QUIC 地址无人接手时，原 worker 继续接收在途数据，直至排空或新一代重新启用该地址。新 worker 在其所有冲突地址的旧接收方确认释放或退出后开始接收。相同地址和模块的旧连接数据报经核心保留的 `core::quic` peer 目标直接交回所属 worker。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
 
 模块通过 `Module::shared_regions` 声明[跨代共享区](<../README.md#跨代共享区>)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、锁和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、`memory.shared_bytes` 或 `memory.region_bytes` 均需完整重启 master。
 
-`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v5 的配置快照包含 `process.network_event_batch`、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。peer 业务数据协议保持不变。
+`timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v5 的配置快照包含 `process.network_event_batch`、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。peer 业务数据协议保持不变。
 
 ## 验证与交付
 

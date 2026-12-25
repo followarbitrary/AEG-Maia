@@ -671,7 +671,7 @@ mod tests {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
         let remote = RemoteEndpoint::new(peer.local_addr().unwrap()).unwrap();
         let signal = Arc::new(Signal {
-            id: [0; 8],
+            id: Default::default(),
             ready: Ready::default(),
             queued: AtomicBool::new(false),
         });

@@ -128,6 +128,118 @@ fn extended_connect_requires_an_advertised_route_and_an_open_request_stream() {
         .reply(&mut s, 0, 400);
 }
 
+fn phased(deny: bool) -> Session {
+    let mut cfg = config();
+    cfg.phase_modules = vec![
+        toml::from_str("name='rewrite'\noptions={from='/alias',to='/ws'}").unwrap(),
+        toml::from_str("name='delay'\noptions={path='/ws',ms=10}").unwrap(),
+    ];
+    if deny {
+        cfg.phase_modules
+            .push(toml::from_str("name='deny'\noptions={path='/ws'}").unwrap());
+    }
+    let mut s = session(cfg);
+    Arc::get_mut(&mut s.app.exchanges).unwrap().phases =
+        crate::phase::PhaseEngine::compile(&s.app.config, &[]).unwrap();
+    s
+}
+
+#[test]
+fn rewritten_connect_waits_for_access_before_opening_and_drains_after_goaway() {
+    let mut s = phased(false);
+    let head = method_head(
+        b"CONNECT",
+        b"/alias",
+        &[
+            (b":protocol", b"websocket"),
+            (b"sec-websocket-version", b"13"),
+        ],
+    );
+    let data = frame::data(&masked(0x81, b"ok"));
+    let mut stream = s.open(&[head, data.clone()].concat(), false);
+    stream.tick_limited(&mut s, 0, 0).unwrap();
+    assert!(Http3::receive_blocked(&stream.stream));
+    assert!(stream.drain().is_empty() && s.logs.is_empty());
+    assert_eq!(stream.rx, data);
+    let mut health = s.open_id(4, &method_head(b"GET", b"/health", &[]), true);
+    assert_eq!(health.reply(&mut s, 1, 200), b"ok");
+
+    let _ = Http3::drain(&mut s.control, 8);
+    stream.tick_limited(&mut s, 10, 0).unwrap();
+    let output = stream.drain();
+    let mut input = output.as_slice();
+    let fields = response_fields(&mut input);
+    assert_eq!(fields[0], (b":status".into(), b"200".to_vec()));
+    assert!(input.is_empty() && !stream.tx.finish);
+    assert!(!Http3::receive_blocked(&stream.stream));
+    assert!(s.app.exchanges.timers.is_empty());
+    assert_eq!(stream.rx, data);
+    assert_eq!(pump(&mut stream, &mut s, 11, 10), b"\x81\x02ok");
+    Http3::shutdown(&mut s.control);
+    assert_eq!(pump(&mut stream, &mut s, 12, 10), b"\x88\x02\x03\xe9");
+    assert_eq!(s.logs.len(), 2);
+}
+
+#[test]
+fn delayed_connect_does_not_upgrade_on_access_denial_or_worker_shutdown() {
+    for (shutdown, ms, status) in [(false, 10, 403), (true, 1, 503)] {
+        let mut s = phased(!shutdown);
+        let mut stream = s.open(&connect(&[]), false);
+        stream.tick(&mut s, 0).unwrap();
+        assert_eq!(s.app.exchanges.timers.len(), 1);
+        assert!(stream.drain().is_empty() && s.logs.is_empty());
+        if shutdown {
+            Http3::shutdown(&mut s.control);
+        }
+        stream.reply(&mut s, ms, status);
+        assert!(s.app.exchanges.timers.is_empty());
+        assert_eq!(s.logs.len(), 1);
+    }
+}
+
+#[test]
+fn connect_phase_response_is_charged_once_and_cannot_open_a_tunnel() {
+    #[derive(Clone)]
+    struct Claim(u16);
+    impl crate::HttpSubmodule for Claim {
+        fn name(&self) -> &'static str {
+            "claim"
+        }
+
+        fn register(
+            &self,
+            _: &toml::Table,
+            phases: &mut crate::PhaseRegistry,
+        ) -> Result<(), String> {
+            phases.register(crate::Phase::Content, 0, Arc::new(self.clone()))
+        }
+    }
+    impl crate::PhaseHandler for Claim {
+        fn handle(&self, _: crate::Phase, _: &HttpContext) -> crate::PhaseAction {
+            let mut response = Response::empty(self.0);
+            response.body = vec![42; 4608].into();
+            crate::PhaseAction::Respond(Reply::Buffered(response))
+        }
+    }
+
+    for (claimed, expected) in [(403, 403), (200, 500)] {
+        let mut cfg = config();
+        // A single copy of the response fits alongside the request head.
+        cfg.max_buffer_bytes = 8192;
+        cfg.phase_modules = vec![toml::from_str("name='claim'").unwrap()];
+        let mut s = session(cfg);
+        Arc::get_mut(&mut s.app.exchanges).unwrap().phases =
+            crate::phase::PhaseEngine::compile(&s.app.config, &[Box::new(Claim(claimed))]).unwrap();
+        let body = s.open(&connect(&[]), false).reply(&mut s, 0, expected);
+        if expected == 403 {
+            assert_eq!(body, vec![42; 4608]);
+        } else {
+            assert!(body.is_empty());
+        }
+        assert_eq!(s.lease.buffer_limit(), 8192);
+    }
+}
+
 #[test]
 fn five_pseudo_fields_allow_the_full_regular_field_budget() {
     // Explicit Host prevents synthesizing an extra field for :authority.

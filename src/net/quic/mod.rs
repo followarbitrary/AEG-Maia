@@ -16,6 +16,10 @@ mod packet;
 mod params;
 mod reassembly;
 mod recovery;
+mod relay;
+pub(super) use relay::Relay;
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) use relay::{Handoff, RELAY_MODULE, Target};
 #[cfg(test)]
 mod wire_tests;
 
@@ -40,7 +44,8 @@ use std::sync::{
 use std::task::{Wake, Waker};
 use std::time::Instant;
 
-type Cid = [u8; 8];
+// Keep 8 random bytes per connection in addition to the listener label.
+type Cid = [u8; 16];
 type Ready = Arc<Mutex<VecDeque<Cid>>>;
 const BATCH: usize = 64;
 // Give a lone busy connection an ACK and a chance to consume input
@@ -136,6 +141,7 @@ pub struct Server<A: Application> {
     sockets: Vec<DatagramSocket>,
     datagrams: Vec<Datagram>,
     queues_prepared: bool,
+    forward_previous: bool,
     cursor: usize,
     timers: TimerService,
     ready: Ready,
@@ -185,11 +191,20 @@ impl<A: Application> Server<A> {
         sockets: Vec<DatagramSocket>,
         timers: TimerService,
     ) -> Self {
+        // Handoff plans are fixed before module startup. Avoid a relay lookup
+        // per packet in the initial generation. Still attach every listener
+        // so that a later generation can return traffic to this worker.
+        let mut forward_previous = false;
+        for relay in sockets.iter().filter_map(DatagramSocket::relay) {
+            relay.attach();
+            forward_previous |= relay.has_routes();
+        }
         Self {
             service: Service { config, tls, app },
             datagrams: Vec::new(),
             sockets,
             queues_prepared: false,
+            forward_previous,
             cursor: 0,
             timers,
             ready: Ready::default(),
@@ -281,8 +296,17 @@ impl<A: Application> Server<A> {
                     .secure_random
                     .fill(&mut id)
                     .is_err()
-                    || self.connections.contains_key(&id)
                 {
+                    return;
+                }
+                if let Some(relay) = self
+                    .sockets
+                    .get(route.socket)
+                    .and_then(DatagramSocket::relay)
+                {
+                    id[8..].copy_from_slice(&relay.label());
+                }
+                if self.connections.contains_key(&id) {
                     return;
                 }
                 let Ok(conn) = Connection::new(&self.service, route, id, &header, keys, lease, now)
@@ -332,7 +356,18 @@ impl<A: Application> Server<A> {
             let mut burst = self.more && self.sockets.len() == 1;
             while budget != 0 {
                 let limit = if burst { slots.len().min(budget) } else { 1 };
-                match self.sockets[index].recv_batch(&mut slots[..limit]) {
+                let socket = &self.sockets[index];
+                let from_inbox = self.draining && !socket.is_receiving();
+                let received = if from_inbox {
+                    if let Some(relay) = socket.relay() {
+                        relay.receive(&mut slots[0])
+                    } else {
+                        break;
+                    }
+                } else {
+                    socket.recv_batch(&mut slots[..limit])
+                };
+                match received {
                     Ok(count) => {
                         // The ownership lock is released before invoking any
                         // application code. Oversized datagrams still cost a slot.
@@ -340,6 +375,14 @@ impl<A: Application> Server<A> {
                         burst = count == limit;
                         for slot in &mut slots[..count] {
                             if slot.len >= slot.bytes.len() {
+                                continue;
+                            }
+                            // Use the source of this batch even if ownership changed
+                            // after recv_batch. Never route an inbox packet twice.
+                            if self.forward_previous
+                                && !from_inbox
+                                && self.sockets[index].relay().is_some_and(|r| r.forward(slot))
+                            {
                                 continue;
                             }
                             let data = &mut slot.bytes[..slot.len];
@@ -488,14 +531,16 @@ impl<A: Application> Server<A> {
         self.draining = true;
         let now = Instant::now();
         for entry in self.connections.values_mut() {
-            let handoff = !self.sockets[entry.conn.route.socket].is_receiving();
-            entry.conn.drain(handoff, now, &self.service.config);
+            entry.conn.drain(now, &self.service.config);
             entry.signal.wake_by_ref();
         }
     }
 
     pub fn is_drained(&self) -> bool {
         self.connections.is_empty()
+            && !self.sockets.iter().any(|socket| {
+                socket.is_receiving() && socket.relay().is_some_and(Relay::serves_previous)
+            })
     }
 }
 

@@ -110,13 +110,21 @@ impl Channel {
             ));
         }
         let bytes = msg.encode()?;
+        self.send_encoded(&bytes, fd.as_slice())
+    }
+
+    pub(crate) fn send_control(&self, frame: &crate::ipc::EncodedControl) -> io::Result<()> {
+        self.send_encoded(frame.bytes(), &[])
+    }
+
+    fn send_encoded(&self, bytes: &[u8], descriptors: &[RawFd]) -> io::Result<()> {
         if bytes.len() > MAX_PACKET {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "IPC packet exceeds MAX_PACKET",
             ));
         }
-        send_packet(self.as_raw_fd(), &bytes, fd.as_slice())
+        send_packet(self.as_raw_fd(), bytes, descriptors)
     }
 
     /// Receive one packet. None means WouldBlock; peer EOF is UnexpectedEof.

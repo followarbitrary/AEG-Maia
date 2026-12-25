@@ -5,7 +5,6 @@ use crate::types::{is_token, valid_header_value};
 use crate::v1::parser::parse_parameters;
 use crate::websocket::handshake;
 use crate::{Header, Http1BodyHint, HttpContext};
-use std::collections::BTreeSet;
 use std::io::{self, ErrorKind, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -646,6 +645,48 @@ fn prefetched_head(
     Ok((head, phase, persistent, keep))
 }
 
+// The head remains borrowed until filtering is complete. Common options
+// never allocate. Keep other nominations sorted for bounded lookup without
+// creating a lowercase copy of every response header.
+#[derive(Default)]
+struct ConnectionOptions<'a> {
+    close: bool,
+    keep_alive: bool,
+    upgrade: bool,
+    names: Vec<&'a str>,
+}
+
+impl<'a> ConnectionOptions<'a> {
+    fn len(&self) -> usize {
+        self.names.len() + self.close as usize + self.keep_alive as usize + self.upgrade as usize
+    }
+
+    fn find(&self, token: &str) -> Result<usize, usize> {
+        self.names.binary_search_by(|name| {
+            name.bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .cmp(token.bytes().map(|b| b.to_ascii_lowercase()))
+        })
+    }
+
+    fn insert(&mut self, token: &'a str) {
+        if token.eq_ignore_ascii_case("close") {
+            self.close = true;
+        } else if token.eq_ignore_ascii_case("keep-alive") {
+            self.keep_alive = true;
+        } else if token.eq_ignore_ascii_case("upgrade") {
+            self.upgrade = true;
+        } else if let Err(i) = self.find(token) {
+            self.names.insert(i, token);
+        }
+    }
+
+    fn drops(&self, name: &str) -> bool {
+        // Keep-Alive and Upgrade are always stripped by hop_by_hop().
+        (self.close && name.eq_ignore_ascii_case("close")) || self.find(name).is_ok()
+    }
+}
+
 fn parse_head(
     bytes: &[u8],
     head_request: bool,
@@ -679,7 +720,7 @@ fn parse_head(
     }
     let mut has_upgrade = false;
     let mut headers = Vec::new();
-    let mut nominated = BTreeSet::new();
+    let mut nominated = ConnectionOptions::default();
     let mut length = None;
     let mut chunked = false;
     let mut cache_veto = false;
@@ -714,7 +755,7 @@ fn parse_head(
                 {
                     return Err(invalid());
                 }
-                nominated.insert(token.to_ascii_lowercase());
+                nominated.insert(token);
             }
         } else if switching && name.eq_ignore_ascii_case("upgrade") {
             if has_upgrade || !value.eq_ignore_ascii_case("websocket") {
@@ -744,14 +785,14 @@ fn parse_head(
     {
         return Err(invalid());
     }
-    if !nominated.is_empty() {
+    if nominated.close || !nominated.names.is_empty() {
         // A Connection option can hide a directive such as Cache-Control.
         let before = headers.len();
-        headers.retain(|h| !nominated.contains(&h.name.to_ascii_lowercase()));
+        headers.retain(|h| !nominated.drops(&h.name));
         cache_veto |= headers.len() != before;
     }
     if switching {
-        if !has_upgrade || !nominated.contains("upgrade") || nominated.contains("close") {
+        if !has_upgrade || !nominated.upgrade || nominated.close {
             return Err(invalid());
         }
         verify_websocket(websocket.ok_or_else(invalid)?, &mut headers)?;
@@ -768,7 +809,7 @@ fn parse_head(
     // A 205 has no content but, unlike 204 and 304, still needs an explicit
     // zero length for persistence on non-HEAD requests.
     let persistent = version == "HTTP/1.1"
-        && !nominated.contains("close")
+        && !nominated.close
         && (head_request
             || status < 200
             || matches!(status, 204 | 304)
@@ -830,6 +871,23 @@ mod tests {
     use super::*;
     use crate::websocket::handshake::tests::{handshake, header};
     use std::io::{ErrorKind, Read};
+
+    #[test]
+    fn borrowed_connection_tokens_keep_cross_line_filtering_and_distinct_limit() {
+        let head = b"HTTP/1.1 200 OK\r\nX-A: A\r\nConnection: Keep-Alive, x-a, X-b\r\nProxy-Connection: X-A, close\r\nX-B: B\r\nClose: yes\r\nOther: still here\r\nContent-Length: 0";
+        let (head, _, persistent) = parse_head(head, false, None).unwrap();
+        assert!(!persistent);
+        assert!(head.cache_veto);
+        assert_eq!(head.headers.len(), 1);
+        assert_eq!(head.headers[0].name, "Other");
+        let mut opts = String::from("HTTP/1.1 204 OK\r\nConnection: keep-alive, KEEP-ALIVE, close");
+        for i in 2..MAX_FIELDS {
+            opts.push_str(&format!(", X-{i}"));
+        }
+        assert!(parse_head(opts.as_bytes(), false, None).is_ok());
+        opts.push_str(", one-too-many");
+        assert!(parse_head(opts.as_bytes(), false, None).is_err());
+    }
 
     // Enforce the same nonblocking contract as a reactor socket. A ready turn
     // may contain many bytes, a single byte or no data at all.

@@ -91,6 +91,8 @@ struct Incoming {
     error: Option<u16>,
     expected: Option<usize>,
     received: usize,
+    // Already in request.body, but still holding receive-window credit.
+    buffered_credit: usize,
     partial: usize,
     data: VecDeque<u8>,
     complete: bool,
@@ -153,6 +155,7 @@ impl Stream {
             error,
             expected,
             received: 0,
+            buffered_credit: 0,
             partial: 0,
             data: VecDeque::new(),
             complete: end,
@@ -195,7 +198,7 @@ impl Stream {
 
     pub(super) fn queued(&self) -> usize {
         match &self.phase {
-            Phase::Request(input) => input.data.len(),
+            Phase::Request(input) => input.data.len() + input.buffered_credit,
             Phase::Response(_) => 0,
             Phase::WebSocket(ws) => ws.data.len(),
         }
@@ -246,6 +249,18 @@ impl Stream {
             // The full frame is already validated. Leave queued() unchanged
             // so the session immediately returns credit, including padding.
             input.received = len;
+            input.last_progress = turn.now;
+        } else if !bytes.is_empty()
+            && matches!(input.mode, BodyMode::Buffer)
+            && !input.phase_pending()
+            && !input.is_connect()
+            && input.data.is_empty()
+        {
+            // Access can suspend before choosing the upload mode. Drain any
+            // DATA queued during that wait before appending directly.
+            if let Err(status) = input.buffer(bytes, turn.config, &mut self.lease) {
+                input.error = Some(status);
+            }
             input.last_progress = turn.now;
         } else if !bytes.is_empty() {
             let queued = input.data.len();
@@ -676,6 +691,13 @@ impl Incoming {
             }
         }
         if !self.complete {
+            if self.buffered_credit != 0 {
+                // Keep the same per-turn quantum and window-update timing
+                // as the streaming path, without moving the bytes again.
+                self.buffered_credit = self.buffered_credit.saturating_sub(CHUNK);
+                self.last_progress = turn.now;
+                return Ok(Poll::Ready(None));
+            }
             if !self.data.is_empty() {
                 self.consume(turn.config, lease)?;
                 self.last_progress = turn.now;
@@ -711,6 +733,29 @@ impl Incoming {
         turn.fields.retain_for_response(ctx, turn.config);
         self.head_bytes = ctx.head_bytes();
         self.charge(lease)
+    }
+
+    fn buffer(&mut self, bytes: &[u8], config: &HttpConfig, lease: &mut Lease) -> Result<(), u16> {
+        let body = &mut self.context.as_mut().unwrap().request.body;
+        let capacity = body.capacity();
+        let limit = self
+            .expected
+            .unwrap_or(config.max_body_bytes)
+            .min(self.mode.body_limit());
+        self.mode.deliver(body, bytes, limit, || {
+            lease.buffer_limit().saturating_sub(self.head_bytes)
+        })?;
+        if body.capacity() != capacity
+            && !lease.retain(self.head_bytes.saturating_add(body.capacity()))
+        {
+            // The shared budget may have changed since buffer_limit().
+            body.truncate(self.received);
+            body.shrink_to(capacity);
+            return Err(503);
+        }
+        self.received += bytes.len();
+        self.buffered_credit += bytes.len();
+        Ok(())
     }
 
     fn consume(&mut self, config: &HttpConfig, lease: &mut Lease) -> Result<(), u16> {

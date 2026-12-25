@@ -9,7 +9,7 @@ pub use session::{SessionPolicy, configure_sessions};
 use rustls::pki_types::pem::{self, PemObject};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, IoSlice, Read, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -436,11 +436,11 @@ impl<S: Read + Write> Read for TlsStream<S> {
     }
 }
 
-impl<S: Read + Write> Write for TlsStream<S> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
+impl<S: Read + Write> TlsStream<S> {
+    fn write_plaintext(
+        &mut self,
+        write: impl FnOnce(&mut rustls::Writer<'_>) -> io::Result<usize>,
+    ) -> io::Result<usize> {
         self.check_timeout()?;
         if self.local_closed {
             return Err(io::Error::new(
@@ -451,10 +451,26 @@ impl<S: Read + Write> Write for TlsStream<S> {
         if self.is_handshaking() {
             return Err(would_block());
         }
-        match self.connection.writer().write(buf) {
+        match write(&mut self.connection.writer()) {
             Ok(0) => Err(would_block()),
             result => result,
         }
+    }
+}
+
+impl<S: Read + Write> Write for TlsStream<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.write_plaintext(|writer| writer.write(buf))
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        if bufs.iter().all(|buf| buf.is_empty()) {
+            return Ok(0);
+        }
+        self.write_plaintext(|writer| writer.write_vectored(bufs))
     }
 
     /// Inspect pending TLS output only; never read, write, or flush the transport.
@@ -549,6 +565,34 @@ impl<S: Write> Write for LimitedWriter<'_, S> {
             return Err(would_block());
         }
         let n = self.io.write(&bytes[..limit])?;
+        self.remaining -= n;
+        Ok(n)
+    }
+
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        let Some(first) = bufs.iter().position(|slice| !slice.is_empty()) else {
+            return Ok(0);
+        };
+        let bufs = &bufs[first..];
+        if bufs.len() == 1 || bufs[0].len() >= self.remaining {
+            return self.write(&bufs[0]);
+        }
+        // Most rustls batches fit in the remaining budget. Only construct a
+        // temporary descriptor list when the budget cuts through a record.
+        let mut left = self.remaining;
+        let mut count = 0;
+        while count < bufs.len() && bufs[count].len() <= left {
+            left -= bufs[count].len();
+            count += 1;
+        }
+        let n = if count == bufs.len() || left == 0 || count >= 64 {
+            self.io.write_vectored(&bufs[..count])?
+        } else {
+            let mut prefix = [IoSlice::new(&[]); 64];
+            prefix[..count].copy_from_slice(&bufs[..count]);
+            prefix[count] = IoSlice::new(&bufs[count][..left]);
+            self.io.write_vectored(&prefix[..=count])?
+        };
         self.remaining -= n;
         Ok(n)
     }

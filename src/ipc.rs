@@ -177,23 +177,54 @@ impl FrameHeader {
     }
 }
 
+// The supervisor and validation preflight already own the configuration.
+// Borrow it directly, using exactly the wire format of an owned Init.
+pub(crate) fn encode_init(config: &Config, worker: &WorkerIdentity) -> io::Result<Vec<u8>> {
+    let mut w = Encoder::new();
+    w.usize(worker.slot)?;
+    w.u64(worker.generation)?;
+    w.u64(worker.incarnation)?;
+    w.config(config)?;
+    // Check bounded structure first: Config::validate recursively visits TOML.
+    config.validate().map_err(invalid)?;
+    w.finish(1)
+}
+
+/// A complete descriptor-free control frame. Keep the backing allocation
+/// exactly as large as the outbox charge, including across send retries.
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) struct EncodedControl(Box<[u8]>);
+
+#[cfg(any(target_os = "linux", windows, test))]
+impl EncodedControl {
+    pub(crate) fn message(message: &ControlMessage) -> io::Result<Self> {
+        if message.descriptor_count() != 0 {
+            return Err(invalid("control frame requires a descriptor"));
+        }
+        Ok(Self(message.encode()?.into_boxed_slice()))
+    }
+
+    pub(crate) fn init(config: &Config, worker: &WorkerIdentity) -> io::Result<Self> {
+        Ok(Self(encode_init(config, worker)?.into_boxed_slice()))
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 impl Packet for ControlMessage {
     fn descriptor_count(&self) -> usize {
         0
     }
 
     fn encode(&self) -> io::Result<Vec<u8>> {
+        if let Self::Init(frame) = self {
+            return encode_init(&frame.config, &frame.worker);
+        }
         let mut w = Encoder::new();
         let kind = match self {
-            Self::Init(frame) => {
-                w.usize(frame.worker.slot)?;
-                w.u64(frame.worker.generation)?;
-                w.u64(frame.worker.incarnation)?;
-                w.config(&frame.config)?;
-                // Check bounded structure first: Config::validate recursively visits TOML.
-                frame.config.validate().map_err(invalid)?;
-                1
-            }
+            Self::Init(_) => unreachable!(),
             Self::Ready => 2,
             Self::Activate => 3,
             Self::Activated => 4,
@@ -862,6 +893,30 @@ mod tests {
         c.modules
             .insert("primitive".into(), toml::Value::Boolean(true));
         c
+    }
+
+    #[test]
+    fn queued_frames_reuse_the_borrowed_snapshot_and_wire_encoding() {
+        let init = init(custom_config());
+        let ControlMessage::Init(frame) = &init else {
+            unreachable!()
+        };
+        let queued = EncodedControl::init(&frame.config, &frame.worker).unwrap();
+        assert_eq!(queued.bytes(), init.encode().unwrap());
+        assert_eq!(
+            queued.bytes(),
+            EncodedControl::message(&init).unwrap().bytes()
+        );
+        assert_eq!(
+            queued.bytes(),
+            ControlMessage::decode(queued.bytes())
+                .unwrap()
+                .encode()
+                .unwrap()
+        );
+        let mut invalid = custom_config();
+        invalid.process.workers = 0;
+        assert!(EncodedControl::init(&invalid, &frame.worker).is_err());
     }
 
     #[test]

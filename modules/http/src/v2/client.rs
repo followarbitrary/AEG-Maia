@@ -8,7 +8,7 @@ mod tests;
 
 use super::frame::*;
 use super::{CHUNK, FRAME_BUDGET, Fields, IO_BUDGET, Input, hpack};
-use crate::reverse_proxy::multiplexed::{Multiplexer, validate_fields};
+use crate::reverse_proxy::multiplexed::{Multiplexer, RequestFields, validate_fields};
 use crate::types::MAX_RESPONSE_HEADER_BYTES;
 use aeg_maia::net::ConnectedConnection;
 use session::{Session, WriteWait};
@@ -130,7 +130,7 @@ impl Client {
 }
 
 impl Multiplexer for Client {
-    fn open(&mut self, request: Fields, waker: &Waker) -> io::Result<Option<u64>> {
+    fn open(&mut self, request: RequestFields<'_>, waker: &Waker) -> io::Result<Option<u64>> {
         if !self.reusable() {
             return Ok(None);
         }
@@ -157,12 +157,7 @@ impl Multiplexer for Client {
     fn poll_head(&mut self, id: u64) -> io::Result<Option<Fields>> {
         self.session.get(id as u32)?.read_wait = false;
         self.pump()?;
-        let stream = self.session.get(id as u32)?;
-        if stream.status.is_some() && stream.head.is_none() {
-            return Err(INVALID.into());
-        }
-        stream.read_wait = stream.head.is_none();
-        Ok(stream.head.take())
+        self.session.take_head(id as u32)
     }
 
     fn read(&mut self, id: u64, out: &mut [u8]) -> io::Result<usize> {
@@ -175,18 +170,7 @@ impl Multiplexer for Client {
         if stream.data.is_empty() && !stream.remote_end {
             self.pump()?;
         }
-        let stream = self.session.get(id)?;
-        if stream.data.is_empty() {
-            if stream.remote_end {
-                return Ok(0);
-            }
-            stream.read_wait = true;
-            return Err(BLOCKED.into());
-        }
-        let n = stream.data.read(out)?;
-        if stream.data.capacity() > MAX_FRAME && stream.data.is_empty() {
-            stream.data = Default::default();
-        }
+        let n = self.session.read(id, out)?;
         if self.session.consumed(id, n) {
             // The bytes have already been delivered. A terminal socket
             // error is sticky and will surface on the next operation.
@@ -229,13 +213,7 @@ impl Multiplexer for Client {
     }
 
     fn interest(&mut self, id: u64, read: bool, write: bool) {
-        if let Ok(stream) = self.session.get(id as u32) {
-            stream.read_wait = read;
-            if !write {
-                stream.write_wait = WriteWait::None;
-            }
-        }
-        self.session.notify();
+        self.session.interest(id as u32, read, write);
         self.arm();
     }
 

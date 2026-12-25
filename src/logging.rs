@@ -26,7 +26,6 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-#[cfg(any(target_os = "linux", windows, test))]
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -322,7 +321,13 @@ enum Alignment {
 #[derive(Debug)]
 enum Part {
     Literal(String),
-    Field(String, Option<(Alignment, usize)>),
+    Field(String, FieldFormat),
+}
+
+#[derive(Debug)]
+struct FieldFormat {
+    alignment: Option<(Alignment, usize)>,
+    cache_slot: Option<usize>,
 }
 
 fn is_control(ch: char) -> bool {
@@ -385,7 +390,13 @@ fn parse_template(template: &str) -> Result<Vec<Part>, String> {
                     }
                 };
                 validate_field_name(name)?;
-                parts.push(Part::Field(name.into(), alignment));
+                parts.push(Part::Field(
+                    name.into(),
+                    FieldFormat {
+                        alignment,
+                        cache_slot: None,
+                    },
+                ));
             }
             '}' => return Err("unmatched closing brace in log format".into()),
             ch => literal.push(ch),
@@ -393,6 +404,21 @@ fn parse_template(template: &str) -> Result<Vec<Part>, String> {
     }
     if !literal.is_empty() {
         parts.push(Part::Literal(literal));
+    }
+    // Compile a dense slot only for names reused within a record.
+    let mut first = BTreeMap::<&str, &mut Option<usize>>::new();
+    let mut slots = 0;
+    for part in &mut parts {
+        if let Part::Field(name, field) = part {
+            if let Some(previous) = first.get_mut(name.as_str()) {
+                field.cache_slot = Some(*previous.get_or_insert_with(|| {
+                    slots += 1;
+                    slots - 1
+                }));
+            } else {
+                first.insert(name, &mut field.cache_slot);
+            }
+        }
     }
     Ok(parts)
 }
@@ -879,40 +905,46 @@ impl Logger {
     }
 
     fn render_context(&self, context: &RecordContext<'_>) -> io::Result<String> {
-        // Cache resolved and escaped strings, not callback tables split by kind.
-        let mut values = BTreeMap::<&str, String>::new();
-        let mut record = BoundedText::new();
+        let mut values = Vec::<Option<Cow<'_, str>>>::new();
+        let capacity = match self.inner.parts.as_slice() {
+            [Part::Literal(text)] => text.len() + 1,
+            _ => 128,
+        };
+        let mut record = BoundedText {
+            text: String::with_capacity(capacity),
+            full: false,
+        };
         for part in &self.inner.parts {
             if record.full || record.text.len() == MAX_TEXT_BYTES {
                 break;
             }
             match part {
                 Part::Literal(text) => record.push(text),
-                Part::Field(name, alignment) => {
-                    if !values.contains_key(name.as_str()) {
-                        let value = self
-                            .variables()
+                Part::Field(name, field) => {
+                    let resolve = || {
+                        self.variables()
                             .resolve(name, context)
-                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-                        let escaped = escape_display(value.as_deref().unwrap_or("-"))?;
-                        values.insert(name, escaped);
-                    }
-                    let text = values.get(name.as_str()).unwrap();
-                    let padding = alignment
-                        .map(|(_, n)| n.saturating_sub(text.chars().count()))
-                        .unwrap_or(0);
-                    let left = match alignment {
-                        Some((Alignment::Right, _)) => padding,
-                        Some((Alignment::Center, _)) => padding / 2,
-                        _ => 0,
+                            .map(|v| v.unwrap_or(Cow::Borrowed("-")))
+                            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
                     };
-                    for _ in 0..left {
-                        record.push(" ");
+                    let Some(slot) = field.cache_slot else {
+                        let value = resolve()?;
+                        if field.alignment.is_none() {
+                            // Formatting a str can fail only at the record bound.
+                            let _ = EscapedText(&mut record).write_str(&value);
+                        } else {
+                            record.aligned(&escaped_value(value)?, field.alignment);
+                        }
+                        continue;
+                    };
+                    if slot >= values.len() {
+                        values.resize_with(slot + 1, || None);
                     }
-                    record.push(text);
-                    for _ in left..padding {
-                        record.push(" ");
-                    }
+                    let text = match &mut values[slot] {
+                        Some(value) => value,
+                        empty => empty.insert(escaped_value(resolve()?)?),
+                    };
+                    record.aligned(text, field.alignment);
                 }
             }
         }
@@ -1091,6 +1123,24 @@ impl BoundedText {
             self.full = true;
         }
     }
+
+    fn aligned(&mut self, text: &str, alignment: Option<(Alignment, usize)>) {
+        let padding = alignment
+            .map(|(_, n)| n.saturating_sub(text.chars().count()))
+            .unwrap_or(0);
+        let left = match alignment {
+            Some((Alignment::Right, _)) => padding,
+            Some((Alignment::Center, _)) => padding / 2,
+            _ => 0,
+        };
+        for _ in 0..left {
+            self.push(" ");
+        }
+        self.push(text);
+        for _ in left..padding {
+            self.push(" ");
+        }
+    }
 }
 
 impl fmt::Write for BoundedText {
@@ -1104,10 +1154,26 @@ impl fmt::Write for BoundedText {
     }
 }
 
-struct EscapedText(BoundedText);
+fn unescaped(text: &str) -> bool {
+    text.len() <= MAX_TEXT_BYTES && !text.chars().any(|ch| ch == '\\' || is_control(ch))
+}
 
-impl fmt::Write for EscapedText {
+fn escaped_value(value: Cow<'_, str>) -> io::Result<Cow<'_, str>> {
+    if unescaped(&value) {
+        Ok(value)
+    } else {
+        escape_display(value).map(Cow::Owned)
+    }
+}
+
+struct EscapedText<'a>(&'a mut BoundedText);
+
+impl fmt::Write for EscapedText<'_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        if unescaped(text) {
+            self.0.push(text);
+            return if self.0.full { Err(fmt::Error) } else { Ok(()) };
+        }
         for ch in text.chars() {
             match ch {
                 '\n' => self.0.push("\\n"),
@@ -1129,14 +1195,15 @@ impl fmt::Write for EscapedText {
 }
 
 fn escape_display(value: impl fmt::Display) -> io::Result<String> {
-    let mut escaped = EscapedText(BoundedText::new());
-    if fmt::write(&mut escaped, format_args!("{value}")).is_err() && !escaped.0.full {
+    let mut escaped = BoundedText::new();
+    if fmt::write(&mut EscapedText(&mut escaped), format_args!("{value}")).is_err() && !escaped.full
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "log message Display failed",
         ));
     }
-    Ok(escaped.0.text)
+    Ok(escaped.text)
 }
 
 fn unix_millis(time: SystemTime) -> i128 {
@@ -1170,7 +1237,13 @@ fn utc_timestamp(unix_ms: i128) -> String {
     let minute = daytime / 60_000 % 60;
     let second = daytime / 1000 % 60;
     let millis = daytime % 1000;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+    let mut timestamp = String::with_capacity(24);
+    write!(
+        timestamp,
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
+    )
+    .expect("writing to String cannot fail");
+    timestamp
 }
 
 #[cfg(test)]
@@ -1408,6 +1481,24 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn only_repeated_fields_use_cache_slots_even_when_reordered() {
+        let format = "{message}|{target}|{target:>4}|{level}|{message:<5}";
+        let parts = parse_template(format).unwrap();
+        let slots: Vec<_> = parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Field(_, field) => Some(field.cache_slot),
+                Part::Literal(_) => None,
+            })
+            .collect();
+        assert_eq!(slots[0], slots[4]);
+        assert_eq!(slots[1], slots[2]);
+        assert_ne!(slots[0], slots[1]);
+        assert_eq!(slots[3], None);
+        assert_eq!(render(format, "x\n猫"), "x\\n猫|业务|  业务|INFO|x\\n猫 \n");
     }
 
     #[test]

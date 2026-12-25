@@ -1,6 +1,6 @@
 //! A worker owns one registry. Active streams and the idle queue hold
 //! strong references. The registry and the reactor never pin a descriptor.
-use super::{Field, Multiplexer, WebSocketUpstream};
+use super::{Field, Multiplexer, RequestFields, WebSocketUpstream};
 use crate::admission::{BufferHint, UpstreamBuffers};
 use crate::reverse_proxy::{Permit, Pool, PoolKey};
 use aeg_maia::net::RemoteEndpoint;
@@ -83,7 +83,7 @@ impl Registry {
         &self,
         route: Route,
         peers: &[RemoteEndpoint],
-        fields: &[Field],
+        fields: RequestFields<'_>,
         waker: &Waker,
     ) -> io::Result<Checkout> {
         let mut index = self.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -143,7 +143,19 @@ pub(super) struct Signal(Mutex<Listeners>);
 #[derive(Default)]
 struct Listeners {
     active: Vec<(u64, Waker)>,
-    idle: Option<Arc<IdleDriver>>,
+    driver: Option<Arc<Driver>>,
+}
+
+impl Listeners {
+    fn wake_all(&self) {
+        for (_, waker) in &self.active {
+            waker.wake_by_ref();
+        }
+    }
+
+    fn arm(&self, when: Instant) -> bool {
+        self.driver.as_ref().is_some_and(|driver| driver.arm(when))
+    }
 }
 
 impl Wake for Signal {
@@ -153,25 +165,24 @@ impl Wake for Signal {
 
     fn wake_by_ref(self: &Arc<Self>) {
         let listeners = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        for (_, waker) in &listeners.active {
-            waker.wake_by_ref();
-        }
-        if let Some(idle) = &listeners.idle {
-            idle.arm(Instant::now());
+        // A single tunnel drives its own connection. Shared sockets use
+        // one worker callback, independent of downstream backpressure.
+        if !listeners.arm(Instant::now()) {
+            listeners.wake_all();
         }
     }
 }
 
-// Even without an application stream, the connection still owes control
-// frames, ACKs and QUIC retransmissions. Keep one timer per idle interval.
-// A late callback cannot drive a checked-out or subsequently returned socket.
-struct IdleDriver {
+// Coalesce readiness and transport deadlines onto a single worker timer.
+// Idle connections still owe control frames, ACKs and QUIC retransmissions.
+// A weak callback can never pin a checked-out or evicted connection.
+struct Driver {
     owner: Weak<Shared>,
     timers: TimerService,
     next: Mutex<Option<(Instant, TimerId)>>,
 }
 
-impl IdleDriver {
+impl Driver {
     fn arm(self: &Arc<Self>, when: Instant) -> bool {
         let mut next = self.next.lock().unwrap_or_else(|p| p.into_inner());
         if next.is_some_and(|(at, _)| at <= when) {
@@ -204,25 +215,32 @@ impl IdleDriver {
         drop(next);
         if !owner
             .listeners()
-            .idle
+            .driver
             .as_ref()
             .is_some_and(|driver| Arc::ptr_eq(driver, self))
         {
             return;
         }
+        // GOAWAY prevents reuse but in-flight streams keep their driver.
+        let idle = state.users == 0;
         if state.drive().is_err()
-            || !state.io.reusable()
+            || (idle && !state.io.reusable())
             || state.io.deadline().is_some_and(|d| !self.arm(d))
         {
-            owner.listeners().idle = None;
-            if let Some(pool) = owner.pool.upgrade() {
-                pool.take_extended(&owner);
+            let mut listeners = owner.listeners();
+            listeners.driver = None;
+            listeners.wake_all();
+            drop(listeners);
+            if idle {
+                if let Some(pool) = owner.pool.upgrade() {
+                    pool.take_extended(&owner);
+                }
             }
         }
     }
 }
 
-impl Drop for IdleDriver {
+impl Drop for Driver {
     fn drop(&mut self) {
         if let Some((_, id)) = self
             .next
@@ -273,7 +291,7 @@ impl State {
         result
     }
 
-    fn open(&mut self, fields: Vec<Field>, waker: &Waker) -> io::Result<Option<u64>> {
+    fn open(&mut self, fields: RequestFields<'_>, waker: &Waker) -> io::Result<Option<u64>> {
         let Some(id) = self.io.open(fields, waker)? else {
             return Ok(None);
         };
@@ -306,6 +324,14 @@ impl Shared {
         self.signal.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn driver(self: &Arc<Self>, pool: &Pool) -> Arc<Driver> {
+        Arc::new(Driver {
+            owner: Arc::downgrade(self),
+            timers: pool.timers.clone(),
+            next: Mutex::default(),
+        })
+    }
+
     fn attach(self: &Arc<Self>, id: u64, waker: &Waker) -> Stream {
         self.listeners().active.push((id, waker.clone()));
         Stream {
@@ -316,7 +342,7 @@ impl Shared {
 
     fn try_open(
         self: &Arc<Self>,
-        fields: &[Field],
+        fields: RequestFields<'_>,
         waker: &Waker,
         probes: &mut usize,
     ) -> io::Result<Option<Stream>> {
@@ -336,27 +362,35 @@ impl Shared {
         if state.drive().is_err() || !state.io.reusable() {
             if idle {
                 pool.take_extended(self);
-                self.listeners().idle = None;
-            } else {
-                self.signal.wake_by_ref();
+                self.listeners().driver = None;
+            } else if state.failed {
+                // GOAWAY already notified the excluded streams.
+                self.listeners().wake_all();
             }
             return Ok(None);
         }
         // An idle origin may need a later MAX_STREAMS or SETTINGS before
         // taking new work. Keep its original expiry and control driver until
         // a slot has actually been reserved. open() never writes to the wire.
-        let opened = state.open(fields.to_vec(), waker);
+        let opened = state.open(fields, waker);
         if idle {
             if let Ok(Some(id)) = opened {
-                self.listeners().idle = None;
+                self.listeners().driver = None;
                 if !pool.take_extended(self) {
                     state.io.release(id);
                     state.users -= 1;
                     return Ok(None);
                 }
-            } else if let Some(driver) = &self.listeners().idle {
+            } else if let Some(driver) = &self.listeners().driver {
                 driver.arm(Instant::now());
             }
+        }
+        if state.users == 2 && matches!(opened, Ok(Some(_))) {
+            let mut listeners = self.listeners();
+            listeners.driver = Some(self.driver(&pool));
+            // Cover in-flight readiness previously routed to the sole
+            // listener, even if that downstream is now backpressured.
+            listeners.arm(Instant::now());
         }
         Ok(opened?.map(|id| self.attach(id, waker)))
     }
@@ -368,12 +402,8 @@ impl Shared {
         if !state.published || pool.limit == 0 || !state.io.reusable() {
             return;
         }
-        let driver = Arc::new(IdleDriver {
-            owner: Arc::downgrade(self),
-            timers: pool.timers.clone(),
-            next: Mutex::default(),
-        });
-        self.listeners().idle = Some(driver.clone());
+        let driver = self.driver(&pool);
+        self.listeners().driver = Some(driver.clone());
         if driver.arm(Instant::now()) {
             pool.put_extended(self.route.key.clone(), self.clone());
         }
@@ -392,7 +422,7 @@ impl Stream {
         signal: Arc<Signal>,
         io: Box<dyn Multiplexer>,
         permit: Permit,
-        fields: Vec<Field>,
+        fields: RequestFields<'_>,
         waker: &Waker,
     ) -> io::Result<Self> {
         let account = worker
@@ -454,7 +484,7 @@ impl Stream {
         let result = op(state.io.as_mut(), self.id);
         if let Err(error) = state.charge() {
             state.failed = true;
-            self.owner.signal.wake_by_ref();
+            self.owner.listeners().wake_all();
             return Err(error);
         }
         result
@@ -465,7 +495,7 @@ impl Stream {
         let failed = state.failed;
         let result = state.drive();
         if !failed && state.failed {
-            self.owner.signal.wake_by_ref();
+            self.owner.listeners().wake_all();
         }
         result
     }
@@ -475,7 +505,13 @@ impl Stream {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.owner.lock().io.deadline()
+        let state = self.owner.lock();
+        // Move shared deadlines to the driver. When only one user remains
+        // it is explicitly woken to resume handling its own deadlines.
+        state
+            .io
+            .deadline()
+            .filter(|&at| state.users < 2 || !self.owner.listeners().arm(at))
     }
 
     pub(super) fn buffered_bytes(&self) -> usize {
@@ -515,21 +551,28 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         let mut state = self.owner.lock();
-        self.owner
-            .listeners()
-            .active
-            .retain(|(id, _)| *id != self.id);
         state.users -= 1;
+        {
+            let mut listeners = self.owner.listeners();
+            listeners.active.retain(|(id, _)| *id != self.id);
+            if state.users == 1 {
+                listeners.driver = None;
+                listeners.wake_all();
+            }
+        }
         state.io.release(self.id);
         if state.failed {
             return;
         }
-        if state.drive().is_err() || state.users != 0 {
-            // Releasing stream credit or queuing a reset may unblock another
-            // stream even without a new edge on the socket.
-            self.owner.signal.wake_by_ref();
-        } else {
+        if state.drive().is_err() {
+            self.owner.listeners().wake_all();
+        } else if state.users == 0 {
             self.owner.park(&mut state);
+        } else if state.users > 1 {
+            // A reset can advance the next QUIC retransmission deadline.
+            if let Some(at) = state.io.deadline() {
+                self.owner.listeners().arm(at);
+            }
         }
     }
 }
@@ -540,7 +583,7 @@ mod tests {
     use crate::admission::Admission;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn route(port: u16) -> Route {
+    pub(super) fn route(port: u16) -> Route {
         Route {
             key: Arc::new(PoolKey {
                 site: None,
@@ -618,5 +661,154 @@ mod tests {
         assert_eq!(hint.free_bytes(), 724);
         drop(second);
         assert_eq!(hint.free_bytes(), 1024);
+    }
+}
+
+#[cfg(test)]
+mod driver_tests {
+    use super::*;
+    use crate::{ExchangeContext, HttpConfig};
+    use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Count(AtomicUsize);
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn read_frame(peer: &mut TcpStream) -> u8 {
+        let mut header = [0; 9];
+        peer.read_exact(&mut header).unwrap();
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+        peer.read_exact(&mut vec![0; len as usize]).unwrap();
+        header[3]
+    }
+
+    #[test]
+    fn shared_readiness_drives_once_and_wakes_only_the_ready_tunnel() {
+        let timers = TimerService::new();
+        let connector = Connector::new();
+        let worker =
+            ExchangeContext::new(connector.clone(), timers.clone(), &HttpConfig::default());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let route = super::tests::route(listener.local_addr().unwrap().port());
+        let mut attempt = connector
+            .connect(ConnectRequest::new(
+                route.endpoint,
+                ConnectOptions::default().with_tcp_nodelay(true),
+            ))
+            .unwrap();
+        let mut peer = listener.accept().unwrap().0;
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.set_nodelay(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        let socket = loop {
+            if let Some(socket) = attempt.poll().unwrap() {
+                break socket;
+            }
+            assert!(Instant::now() < end);
+        };
+        let signal = Arc::new(Signal::default());
+        let client = crate::v2::client::Client::new(socket, &signal.clone().into()).unwrap();
+        let fields: &[(&[u8], &[u8])] =
+            &[(b":method", b"CONNECT"), (b":authority", b"example.test")];
+        let counters: Vec<_> = (0..128).map(|_| Arc::new(Count::default())).collect();
+        let first = Stream::first(
+            &worker,
+            route.clone(),
+            signal.clone(),
+            Box::new(client),
+            worker.upstreams.reserve_socket().unwrap(),
+            fields,
+            &counters[0].clone().into(),
+        )
+        .unwrap();
+        assert!(first.poll_head().unwrap().is_none());
+        let mut preface = [0; 24];
+        peer.read_exact(&mut preface).unwrap();
+        assert_eq!(read_frame(&mut peer), 4);
+        peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1])
+            .unwrap();
+        while !first.started() {
+            assert!(first.poll_head().unwrap().is_none());
+            assert!(Instant::now() < end);
+        }
+        assert_eq!(read_frame(&mut peer), 4);
+        assert_eq!(read_frame(&mut peer), 1);
+        first.publish(&worker);
+        let mut streams = vec![first];
+        for count in &counters[1..] {
+            let Checkout::Open(stream) = worker
+                .upstreams
+                .extended
+                .checkout(
+                    route.clone(),
+                    &[route.endpoint],
+                    fields,
+                    &count.clone().into(),
+                )
+                .unwrap()
+            else {
+                panic!("pool miss")
+            };
+            stream.drive().unwrap();
+            assert_eq!(read_frame(&mut peer), 1);
+            assert_eq!(read_frame(&mut peer), 8);
+            streams.push(stream);
+        }
+        let mut heads = Vec::new();
+        for s in &streams {
+            heads.extend([0, 0, 1, 1, 4, 0, 0, 0, s.id as u8, 0x88]);
+        }
+        peer.write_all(&heads).unwrap();
+        for stream in &streams {
+            while stream.poll_head().unwrap().is_none() {
+                assert!(Instant::now() < end);
+            }
+            stream.interest(true, false);
+        }
+        timers.dispatch(10);
+        for count in &counters {
+            count.0.store(0, Ordering::Relaxed);
+        }
+        peer.write_all(&[0, 0, 1, 0, 0, 0, 0, 0, 123, b'A'])
+            .unwrap();
+        signal.wake_by_ref();
+        signal.wake_by_ref();
+        assert!(counters.iter().all(|c| c.0.load(Ordering::Relaxed) == 0));
+        while counters[61].0.load(Ordering::Relaxed) == 0 {
+            timers.dispatch(1);
+            connector.dispatch_network_events().unwrap();
+            assert!(Instant::now() < end);
+        }
+        for (i, count) in counters.iter().enumerate() {
+            assert_eq!(count.0.load(Ordering::Relaxed), usize::from(i == 61));
+        }
+        let mut out = [0];
+        assert_eq!(streams[61].read(&mut out).unwrap(), 1);
+        assert_eq!(out, [b'A']);
+        streams.truncate(2);
+        timers.dispatch(10);
+        // A shared close deadline belongs to the driver, then returns to
+        // the sole survivor when the other streams are cancelled.
+        assert_eq!(
+            streams[0].shutdown().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(streams[0].deadline().is_none());
+        assert_eq!(timers.len(), 1);
+        signal.wake_by_ref();
+        streams.truncate(1);
+        assert!(streams[0].deadline().is_some());
+        let prior = counters[0].0.load(Ordering::Relaxed);
+        signal.wake_by_ref();
+        assert_eq!(counters[0].0.load(Ordering::Relaxed), prior + 1);
+        assert_eq!(timers.dispatch(10), 0);
     }
 }

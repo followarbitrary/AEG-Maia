@@ -3,7 +3,7 @@
 //! `cargo bench --manifest-path modules/http/Cargo.toml --bench parser`.
 //! Incremental cases include appending into a preallocated receive buffer.
 
-use maia_module_http::{ExchangeContext, HttpConfig, VARIABLES, websocket};
+use maia_module_http::{ExchangeContext, HttpConfig, VARIABLES, router, websocket};
 
 // The standalone parser compiles types.rs but never constructs a transport.
 // Keep the response-only types opaque here, as they are outside the library.

@@ -500,3 +500,30 @@ fn configured_body_is_sliced_at_window_edges_without_a_staging_allocation() {
         assert_eq!(cursor, text.len());
     });
 }
+
+#[test]
+fn buffered_upload_queues_credit_without_a_second_payload_copy() {
+    with_stream(
+        &Buffered(Arc::default()),
+        false,
+        4 * CHUNK,
+        |stream, turn, _| {
+            stream.data(&[1; CHUNK], false, turn).unwrap();
+            stream.data(&[2; 37], true, turn).unwrap();
+            assert_eq!(stream.queued(), CHUNK + 37);
+            let Phase::Request(input) = &stream.phase else {
+                panic!()
+            };
+            assert_eq!(input.data.capacity(), 0);
+            let body = &input.context.as_ref().unwrap().body;
+            assert_eq!(body[..CHUNK], [1; CHUNK]);
+            assert_eq!(body[CHUNK..], [2; 37]);
+            for remaining in [37, 0] {
+                stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
+                assert_eq!(stream.queued(), remaining);
+            }
+            stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
+            assert_eq!(turn.logs[0].status, 200);
+        },
+    );
+}

@@ -29,7 +29,6 @@ pub use packet::{put, varint};
 
 use super::datagram::{RECEIVE_BATCH, Received};
 use super::{Connector, DatagramSocket};
-#[cfg(windows)]
 use crate::memory::ConnectionTableReclaim;
 use crate::timer::{TimerId, TimerService};
 use connection::Connection;
@@ -147,7 +146,6 @@ pub struct Server<A: Application> {
     ready: Ready,
     ready_ids: Vec<Cid>,
     connections: HashMap<Cid, Entry<A>>,
-    #[cfg(windows)]
     reclaim: ConnectionTableReclaim,
     // Client-chosen Initial CIDs are meaningful only on their original path.
     initial: HashMap<(Route, Vec<u8>), Cid>,
@@ -210,7 +208,6 @@ impl<A: Application> Server<A> {
             ready: Ready::default(),
             ready_ids: Vec::new(),
             connections: HashMap::new(),
-            #[cfg(windows)]
             reclaim: ConnectionTableReclaim::default(),
             initial: HashMap::new(),
             draining: false,
@@ -464,7 +461,6 @@ impl<A: Application> Server<A> {
         received.map_err(|e| format!("QUIC UDP receive: {e}"))?;
         // Both indices hold one entry per live connection. Their keys and
         // queued signals stay valid when large inline connections move.
-        #[cfg(windows)]
         if let Some(target) = self.reclaim.target(
             self.connections.len(),
             self.connections.capacity().max(self.initial.capacity()),

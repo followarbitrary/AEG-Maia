@@ -1121,3 +1121,32 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
         assert!(server.sockets.iter().all(|s| s.relay().unwrap().in_use()));
     }
 }
+
+#[test]
+fn idle_ticks_reclaim_drained_connection_tables_after_a_grace_period() {
+    let (tls, _) = endpoints(ALPN, PARAMS);
+    let mut server = Server::new(
+        test_config(),
+        tls,
+        Echo::default(),
+        Vec::new(),
+        TimerService::new(),
+    );
+    server.connections.reserve(256);
+    server.initial.reserve(256);
+    server.ready.lock().unwrap().reserve(256);
+    server.tick(|_| None).unwrap();
+    assert!(server.connections.capacity() >= 256);
+    // Model a full grace period without sleeping on the test thread.
+    let mut policy = ConnectionTableReclaim::default();
+    assert_eq!(
+        policy.target_at(0, server.connections.capacity(), || Instant::now()
+            - Duration::from_secs(2)),
+        None
+    );
+    server.reclaim = policy;
+    server.tick(|_| None).unwrap();
+    assert_eq!(server.connections.capacity(), 0);
+    assert_eq!(server.initial.capacity(), 0);
+    assert_eq!(server.ready.lock().unwrap().capacity(), 0);
+}

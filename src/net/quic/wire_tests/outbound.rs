@@ -484,3 +484,35 @@ fn final_data_remains_readable_after_peer_closes_an_acknowledged_connection() {
     assert!(read_available(&mut pair.client, id, &mut reply));
     assert_eq!(reply, b"last");
 }
+
+#[test]
+fn stream_callbacks_notify_the_active_request_among_idle_siblings() {
+    let mut pair = Pair::new();
+    for i in 0..128 {
+        assert_eq!(pair.client.open(true).unwrap(), 4 * i);
+    }
+    let id = 4 * 87;
+    pair.client.write(id, b"active").unwrap();
+    pair.client.finish(id).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut events = Vec::new();
+    let mut reply = Vec::new();
+    let mut eof = false;
+    loop {
+        let now = Instant::now();
+        assert!(now < end);
+        pair.service_peer(now);
+        pair.client
+            .drive_with_streams(|ready| events.push(ready))
+            .unwrap();
+        if !events.is_empty() {
+            assert!(events.drain(..).all(|ready| ready == id));
+            eof |= read_available(&mut pair.client, id, &mut reply);
+            if eof && pair.client.flushed(id) {
+                break;
+            }
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(reply, b"active");
+}

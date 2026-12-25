@@ -13,14 +13,14 @@ impl Wake for Count {
     }
 }
 
-fn request() -> Vec<Field> {
-    vec![
-        (b":method".into(), b"CONNECT".to_vec()),
-        (b":protocol".into(), b"websocket".to_vec()),
-        (b":scheme".into(), b"https".to_vec()),
-        (b":authority".into(), b"example.test".to_vec()),
-        (b":path".into(), b"/ws".to_vec()),
-        (b"sec-websocket-version".into(), b"13".to_vec()),
+fn request() -> RequestFields<'static> {
+    &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"example.test"),
+        (b":path", b"/socket"),
+        (b"sec-websocket-version", b"13"),
     ]
 }
 
@@ -87,7 +87,7 @@ fn decreasing_goaway_only_wakes_unsent_or_rejected_streams_once() {
         .iter()
         .enumerate()
         .map(|(i, count)| {
-            let mut stream = Stream::new(&request(), &count.clone().into()).unwrap();
+            let mut stream = Stream::new(request(), &count.clone().into()).unwrap();
             stream.id = 4 * i as u64;
             stream.started = i != 1;
             stream
@@ -112,8 +112,8 @@ fn decreasing_goaway_only_wakes_unsent_or_rejected_streams_once() {
 #[test]
 fn blocked_data_and_malformed_response_leave_sibling_sections_independent() {
     let mut control = Control::upstream();
-    let mut first = Stream::new(&request(), Waker::noop()).unwrap();
-    let mut other = Stream::new(&request(), Waker::noop()).unwrap();
+    let mut first = Stream::new(request(), Waker::noop()).unwrap();
+    let mut other = Stream::new(request(), Waker::noop()).unwrap();
     other.id = 4;
     let head = frame::headers(&[(b":status", b"200")]);
     let wire = [head, frame::data(b"first")].concat();

@@ -7,7 +7,7 @@ use super::frame::{
     upstream::{self, LIMITS, Reply, Response},
 };
 use crate::fields::Field;
-use crate::reverse_proxy::multiplexed::Multiplexer;
+use crate::reverse_proxy::multiplexed::{Multiplexer, RequestFields};
 use aeg_maia::net::quic;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -30,7 +30,10 @@ pub(crate) struct Client {
     control_open: bool,
     preface: VecDeque<u8>,
     first_opened: bool,
+    // Local bidirectional IDs always increase. Preserve this order so
+    // event routing can use binary search without a second allocation.
     streams: Vec<Stream>,
+    stream_bytes: usize,
     failure: Option<ErrorKind>,
 }
 
@@ -46,11 +49,7 @@ struct Stream {
 }
 
 impl Stream {
-    fn new(request: &[Field], waker: &Waker) -> io::Result<Self> {
-        let fields: Vec<_> = request
-            .iter()
-            .map(|(name, value)| (name.as_ref(), value.as_slice()))
-            .collect();
+    fn new(fields: RequestFields<'_>, waker: &Waker) -> io::Result<Self> {
         let size = fields
             .iter()
             .map(|(n, v)| 32 + n.len() + v.len())
@@ -63,7 +62,7 @@ impl Stream {
             waker: waker.clone(),
             request_size: size as u64,
             started: false,
-            output: frame::headers(&fields).into(),
+            output: frame::headers(fields).into(),
             response: Response::default(),
             local_end: false,
             failure: None,
@@ -195,6 +194,7 @@ impl Client {
             // Reserving the bounded slot array up front keeps its accounting
             // stable if admission rolls back a later stream allocation.
             streams: Vec::with_capacity(stream_limit),
+            stream_bytes: 0,
             failure: None,
         })
     }
@@ -242,9 +242,17 @@ impl Client {
         if self.connection.peer_close_code() == Some(NO_ERROR) {
             return Ok(false);
         }
-        let result = self.connection.drive();
+        let streams = &self.streams;
+        let result = self.connection.drive_with_streams(|id| {
+            if let Ok(index) = streams.binary_search_by_key(&id, |s| s.id) {
+                streams[index].waker.wake_by_ref();
+            }
+        });
         if self.first_opened && self.connection.peer_close_code() == Some(NO_ERROR) {
-            self.waker.wake_by_ref();
+            // Every remaining receive half can now drain through FIN.
+            for stream in streams {
+                stream.waker.wake_by_ref();
+            }
             return Ok(false);
         }
         result
@@ -296,15 +304,17 @@ impl Client {
         id: u64,
         op: impl FnOnce(&mut Stream, &mut quic::Client, &mut Control) -> io::Result<T>,
     ) -> io::Result<T> {
-        let stream = self
+        let index = self
             .streams
-            .iter_mut()
-            .find(|s| s.id == id)
-            .ok_or(INVALID)?;
+            .binary_search_by_key(&id, |s| s.id)
+            .map_err(|_| INVALID)?;
+        let stream = &mut self.streams[index];
         if let Some(kind) = self.failure.or(stream.failure) {
             return Err(kind.into());
         }
+        let before = stream.buffered_bytes();
         let result = op(stream, &mut self.connection, &mut self.control);
+        self.stream_bytes = self.stream_bytes - before + stream.buffered_bytes();
         if let Err(error) = &result {
             if !matches!(error.kind(), BLOCKED | ErrorKind::Interrupted) {
                 stream.failure = Some(error.kind());
@@ -317,11 +327,11 @@ impl Client {
 }
 
 impl Multiplexer for Client {
-    fn open(&mut self, request: Vec<Field>, waker: &Waker) -> io::Result<Option<u64>> {
+    fn open(&mut self, request: RequestFields<'_>, waker: &Waker) -> io::Result<Option<u64>> {
         if !self.reusable() || self.streams.len() >= self.connection.stream_limit() {
             return Ok(None);
         }
-        let mut stream = Stream::new(&request, waker)?;
+        let mut stream = Stream::new(request, waker)?;
         if self.first_opened {
             if stream.request_size > self.control.max_field_section_size {
                 return Ok(None);
@@ -337,6 +347,7 @@ impl Multiplexer for Client {
         }
         // The very first request reserves ID 0 during TLS and SETTINGS.
         let id = stream.id;
+        self.stream_bytes += stream.buffered_bytes();
         self.streams.push(stream);
         Ok(Some(id))
     }
@@ -346,10 +357,11 @@ impl Multiplexer for Client {
     }
 
     fn release(&mut self, id: u64) {
-        let Some(index) = self.streams.iter().position(|s| s.id == id) else {
+        let Ok(index) = self.streams.binary_search_by_key(&id, |s| s.id) else {
             return;
         };
-        let stream = self.streams.swap_remove(index);
+        let stream = self.streams.remove(index);
+        self.stream_bytes -= stream.buffered_bytes();
         if stream.local_end && stream.output.is_empty() && stream.failure.is_none() {
             self.connection.release(id);
         } else {
@@ -359,7 +371,11 @@ impl Multiplexer for Client {
 
     fn poll_head(&mut self, id: u64) -> io::Result<Option<Vec<Field>>> {
         self.drive()?;
-        let stream = self.streams.iter().find(|s| s.id == id).ok_or(INVALID)?;
+        let index = self
+            .streams
+            .binary_search_by_key(&id, |s| s.id)
+            .map_err(|_| INVALID)?;
+        let stream = &self.streams[index];
         if let Some(kind) = stream.failure {
             return Err(kind.into());
         }
@@ -422,11 +438,7 @@ impl Multiplexer for Client {
                 .sum::<usize>()
             + self.preface.capacity()
             + self.streams.capacity() * size_of::<Stream>()
-            + self
-                .streams
-                .iter()
-                .map(Stream::buffered_bytes)
-                .sum::<usize>()
+            + self.stream_bytes
     }
 
     fn deadline(&self) -> Option<Instant> {
@@ -434,7 +446,9 @@ impl Multiplexer for Client {
     }
 
     fn started(&self, id: u64) -> bool {
-        self.streams.iter().any(|s| s.id == id && s.started)
+        self.streams
+            .binary_search_by_key(&id, |s| s.id)
+            .is_ok_and(|index| self.streams[index].started)
     }
 
     fn read(&mut self, id: u64, bytes: &mut [u8]) -> io::Result<usize> {

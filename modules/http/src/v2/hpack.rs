@@ -365,7 +365,7 @@ impl Encoder {
     /// Keep outgoing CONNECT blocks independent so a queued request can
     /// be cancelled without invalidating later HPACK references. A zero
     /// dynamic table honors every peer table-size setting.
-    pub(super) fn request(fields: &Fields) -> Vec<u8> {
+    pub(super) fn request(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut encoder = Self::default();
         encoder.table.resize(0);
         let mut out = vec![0x20];

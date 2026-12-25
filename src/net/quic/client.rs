@@ -186,6 +186,17 @@ impl Client {
     /// Process a bounded batch in each direction. True means the handshake
     /// succeeded and the negotiated ALPN matches the requested protocol.
     pub fn drive(&mut self) -> io::Result<bool> {
+        self.drive_inner(None)
+    }
+
+    /// Drive like [Self::drive], routing individual bidirectional stream
+    /// events to their current owners instead of waking the entire endpoint.
+    /// The connection waker still handles handshake, control and UDP events.
+    pub fn drive_with_streams(&mut self, mut ready: impl FnMut(u64)) -> io::Result<bool> {
+        self.drive_inner(Some(&mut ready))
+    }
+
+    fn drive_inner(&mut self, mut ready: Option<&mut dyn FnMut(u64)>) -> io::Result<bool> {
         let now = Instant::now();
         if self.handshake.is_some_and(|at| now >= at) {
             return Err(ErrorKind::TimedOut.into());
@@ -226,6 +237,17 @@ impl Client {
                     wake = true;
                 }
                 Event::Stream(event) => {
+                    let target = match &event {
+                        StreamEvent::Readable { id }
+                        | StreamEvent::Writable { id }
+                        | StreamEvent::Finished { id }
+                        | StreamEvent::Stopped { id, .. }
+                            if id.dir() == Dir::Bi =>
+                        {
+                            Some(*id)
+                        }
+                        _ => None,
+                    };
                     match event {
                         StreamEvent::Finished { id } => {
                             // An ACK can outlive its request owner. Stream IDs
@@ -243,7 +265,11 @@ impl Client {
                         }
                         _ => {}
                     }
-                    wake = true;
+                    if let (Some(id), Some(notify)) = (target, ready.as_mut()) {
+                        notify(id.into());
+                    } else {
+                        wake = true;
+                    }
                 }
                 _ => {}
             }
@@ -364,18 +390,35 @@ impl Client {
         Ok(())
     }
 
+    // A small ordered array gives logarithmic lookups for every read,
+    // write and stream event while preserving the fixed reservation.
+    fn index(&self, id: u64) -> Option<usize> {
+        self.streams
+            .binary_search_by_key(&id, |s| u64::from(s.id))
+            .ok()
+    }
+
     fn stream_mut(&mut self, id: StreamId) -> Option<&mut Stream> {
-        self.streams.iter_mut().find(|s| s.id == id)
+        let index = self.index(id.into())?;
+        Some(&mut self.streams[index])
     }
 
     fn track(&mut self, id: StreamId) -> u64 {
-        self.streams.push(Stream {
-            id,
-            eof: false,
-            stopped: false,
-            reset: None,
-            flushed: false,
-        });
+        // Bidirectional IDs increase monotonically; control streams may
+        // still be accepted between them.
+        let index = self
+            .streams
+            .partition_point(|s| u64::from(s.id) < u64::from(id));
+        self.streams.insert(
+            index,
+            Stream {
+                id,
+                eof: false,
+                stopped: false,
+                reset: None,
+                flushed: false,
+            },
+        );
         id.into()
     }
 
@@ -437,13 +480,12 @@ impl Client {
 
     fn retire(&mut self, id: u64, reset: Option<VarInt>) {
         let Some(index) = self
-            .streams
-            .iter()
-            .position(|s| s.id.dir() == Dir::Bi && u64::from(s.id) == id)
+            .index(id)
+            .filter(|&i| self.streams[i].id.dir() == Dir::Bi)
         else {
             return;
         };
-        let stream = self.streams.swap_remove(index);
+        let stream = self.streams.remove(index);
         self.active_bidi -= 1;
         if !stream.eof && stream.reset.is_none() {
             let mut receive = self.conn.recv_stream(stream.id);
@@ -489,11 +531,8 @@ impl Client {
     /// Read in stream order. Zero indicates EOF for a nonempty destination.
     pub fn read(&mut self, id: u64, buf: &mut [u8]) -> io::Result<usize> {
         self.ready()?;
-        let stream = self
-            .streams
-            .iter_mut()
-            .find(|s| u64::from(s.id) == id)
-            .ok_or(ErrorKind::InvalidInput)?;
+        let index = self.index(id).ok_or(ErrorKind::InvalidInput)?;
+        let stream = &mut self.streams[index];
         if stream.id.initiator() == Side::Client && stream.id.dir() == Dir::Uni {
             return Err(ErrorKind::InvalidInput.into());
         }
@@ -540,11 +579,11 @@ impl Client {
 
     fn send_id(&self, id: u64) -> io::Result<StreamId> {
         self.ready()?;
-        let stream = self
-            .streams
-            .iter()
-            .find(|s| u64::from(s.id) == id && s.id.initiator() == Side::Client)
+        let index = self
+            .index(id)
+            .filter(|&i| self.streams[i].id.initiator() == Side::Client)
             .ok_or(ErrorKind::InvalidInput)?;
+        let stream = &self.streams[index];
         if stream.stopped || self.conn.is_closed() {
             return Err(ErrorKind::BrokenPipe.into());
         }
@@ -573,16 +612,13 @@ impl Client {
 
     /// Has the peer requested cancellation of this stream's send half?
     pub fn stopped(&self, id: u64) -> bool {
-        self.streams
-            .iter()
-            .any(|s| u64::from(s.id) == id && s.stopped)
+        self.index(id).is_some_and(|i| self.streams[i].stopped)
     }
 
     /// True only after acknowledgement of all stream data and FIN.
     pub fn flushed(&self, id: u64) -> bool {
-        self.streams
-            .iter()
-            .any(|s| u64::from(s.id) == id && s.flushed && !s.stopped)
+        self.index(id)
+            .is_some_and(|i| self.streams[i].flushed && !self.streams[i].stopped)
     }
 }
 

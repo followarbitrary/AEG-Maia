@@ -2,13 +2,17 @@
 //! the connection. Individual bad responses and stream resets do not.
 
 use super::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const WINDOW: usize = INITIAL_WINDOW as usize;
 
 pub(super) struct Session {
     streams: BTreeMap<u32, Stream>,
+    stream_bytes: usize,
+    // Only writers with stream credit can be waiting for shared capacity.
+    blocked: BTreeSet<u32>,
+    deadlines: BTreeSet<(Instant, u32)>,
     next: u32,
     last_sent: u32,
     goaway: Option<u32>,
@@ -29,7 +33,7 @@ pub(super) struct Session {
 }
 
 pub(super) struct Stream {
-    waker: Waker,
+    pub(super) waker: Waker,
     pub(super) read_wait: bool,
     pub(super) write_wait: WriteWait,
     pub(super) pending: bool,
@@ -182,6 +186,9 @@ impl Session {
         output.push(0, Kind::Control, preface);
         Self {
             streams: BTreeMap::new(),
+            stream_bytes: 0,
+            blocked: BTreeSet::new(),
+            deadlines: BTreeSet::new(),
             next: 1,
             last_sent: 0,
             goaway: None,
@@ -222,7 +229,11 @@ impl Session {
         Ok(stream)
     }
 
-    pub(super) fn open(&mut self, request: Fields, waker: &Waker) -> io::Result<Option<u32>> {
+    pub(super) fn open(
+        &mut self,
+        request: RequestFields<'_>,
+        waker: &Waker,
+    ) -> io::Result<Option<u32>> {
         if !self.reusable()
             || (!self.enabled && !self.streams.is_empty())
             || self.streams.len() >= self.concurrent as usize
@@ -240,6 +251,8 @@ impl Session {
         }
         let id = self.next;
         self.next += 2;
+        let encoded = hpack::Encoder::request(request);
+        self.stream_bytes += encoded.capacity();
         self.streams.insert(
             id,
             Stream {
@@ -247,7 +260,7 @@ impl Session {
                 read_wait: false,
                 write_wait: WriteWait::None,
                 pending: true,
-                request: Some(hpack::Encoder::request(&request)),
+                request: Some(encoded),
                 request_size: size,
                 started: false,
                 error: None,
@@ -271,6 +284,7 @@ impl Session {
     fn start(&mut self, id: u32) {
         let stream = self.streams.get_mut(&id).unwrap();
         let request = stream.request.take().unwrap();
+        self.stream_bytes -= request.capacity();
         if stream.request_size > self.header_limit || self.concurrent == 0 {
             self.fail(id, INVALID, None);
             return;
@@ -338,9 +352,10 @@ impl Session {
     }
 
     pub(super) fn flushed(&mut self) {
-        for id in self.unflushed.drain(..) {
+        while let Some(id) = self.unflushed.pop() {
             if let Some(stream) = self.streams.get_mut(&id) {
                 stream.pending = false;
+                self.notify_writer(id);
             }
         }
     }
@@ -360,6 +375,7 @@ impl Session {
     pub(super) fn write(&mut self, id: u32, bytes: &[u8]) -> io::Result<usize> {
         if !self.writable(id)? {
             self.get(id)?.write_wait = WriteWait::Data;
+            self.notify_writer(id);
             return Err(BLOCKED.into());
         }
         let stream = self.streams.get_mut(&id).unwrap();
@@ -396,23 +412,24 @@ impl Session {
             return Ok(());
         }
         stream.read_wait = true;
-        stream
-            .closing
-            .get_or_insert(now + Duration::from_millis(250));
+        if stream.closing.is_none() {
+            let at = now + Duration::from_millis(250);
+            stream.closing = Some(at);
+            self.deadlines.insert((at, id));
+        }
         Err(BLOCKED.into())
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.streams.values().filter_map(|s| s.closing).min()
+        self.deadlines.first().map(|&(at, _)| at)
     }
 
     pub(super) fn expire(&mut self, now: Instant) {
-        let expired: Vec<_> = self
-            .streams
-            .iter()
-            .filter_map(|(&id, s)| s.closing.is_some_and(|at| at <= now).then_some(id))
-            .collect();
-        for id in expired {
+        while let Some(&(at, id)) = self.deadlines.first() {
+            if at > now {
+                break;
+            }
+            self.deadlines.pop_first();
             self.fail(id, ErrorKind::TimedOut, Some(CANCEL));
         }
     }
@@ -426,51 +443,94 @@ impl Session {
         self.receive.release(0, n, &mut self.output) || update
     }
 
-    pub(super) fn notify(&mut self) {
-        for stream in self.streams.values_mut() {
-            let read = stream.read_wait
-                && (stream.head.is_some() || !stream.data.is_empty() || stream.remote_end);
-            let write = !stream.pending
-                && match stream.write_wait {
-                    WriteWait::None => false,
-                    WriteWait::Data => {
-                        self.send > self.reserved
-                            && stream.send > 0
-                            && self.output.retained < IO_BUDGET
-                    }
-                    WriteWait::Flush => true,
-                };
-            if read || write {
-                if read {
-                    stream.read_wait = false;
-                }
-                if write {
-                    stream.write_wait = WriteWait::None;
-                }
-                stream.waker.wake_by_ref();
+    pub(super) fn interest(&mut self, id: u32, read: bool, write: bool) {
+        if let Ok(stream) = self.get(id) {
+            stream.read_wait = read;
+            stream.notify_reader();
+            if !write {
+                stream.write_wait = WriteWait::None;
+                self.blocked.remove(&id);
             }
         }
     }
 
+    fn notify_writer(&mut self, id: u32) {
+        let Some(stream) = self.streams.get_mut(&id) else {
+            return;
+        };
+        if stream.pending || stream.error.is_some() {
+            return;
+        }
+        match stream.write_wait {
+            WriteWait::None => return,
+            WriteWait::Data if stream.send <= 0 => return,
+            WriteWait::Data if self.send <= self.reserved || self.output.retained >= IO_BUDGET => {
+                self.blocked.insert(id);
+                return;
+            }
+            WriteWait::Data | WriteWait::Flush => {}
+        }
+        stream.write_wait = WriteWait::None;
+        stream.waker.wake_by_ref();
+    }
+
+    pub(super) fn notify(&mut self) {
+        if self.send > self.reserved && self.output.retained < IO_BUDGET {
+            while let Some(id) = self.blocked.pop_first() {
+                self.notify_writer(id);
+            }
+        }
+    }
+
+    pub(super) fn take_head(&mut self, id: u32) -> io::Result<Option<Fields>> {
+        let stream = self.get(id)?;
+        if stream.status.is_some() && stream.head.is_none() {
+            return Err(INVALID.into());
+        }
+        stream.read_wait = stream.head.is_none();
+        let head = stream.head.take();
+        self.stream_bytes -= head.as_ref().map_or(0, fields_bytes);
+        Ok(head)
+    }
+
+    pub(super) fn read(&mut self, id: u32, out: &mut [u8]) -> io::Result<usize> {
+        let stream = self.get(id)?;
+        if stream.data.is_empty() {
+            if stream.remote_end {
+                return Ok(0);
+            }
+            stream.read_wait = true;
+            return Err(BLOCKED.into());
+        }
+        let n = stream.data.read(out)?;
+        if stream.data.capacity() > MAX_FRAME && stream.data.is_empty() {
+            let freed = std::mem::take(&mut stream.data).capacity();
+            self.stream_bytes -= freed;
+        }
+        Ok(n)
+    }
+
     pub(super) fn buffered_bytes(&self) -> usize {
-        let mut bytes = self.output.retained
+        self.output.retained
             + self.output.queue.capacity() * size_of::<Batch>()
             + self.unflushed.capacity() * size_of::<u32>()
             + self.decoder.buffered_bytes()
-            + self.block.as_ref().map_or(0, |b| b.bytes.capacity());
-        for stream in self.streams.values() {
-            bytes += size_of::<Stream>() + size_of::<u32>() + stream.data.capacity();
-            if let Some(request) = &stream.request {
-                bytes += request.capacity();
-            }
-            if let Some(fields) = &stream.head {
-                bytes += fields.capacity() * size_of::<crate::fields::Field>();
-                for (name, value) in fields {
-                    bytes += name.len() + value.capacity();
-                }
-            }
-        }
-        bytes
+            + self.block.as_ref().map_or(0, |b| b.bytes.capacity())
+            + self.streams.len() * (size_of::<Stream>() + size_of::<u32>())
+            + self.stream_bytes
+            + self.blocked.len() * size_of::<u32>()
+            + self.deadlines.len() * size_of::<(Instant, u32)>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_accounted(&self) {
+        assert_eq!(
+            self.stream_bytes,
+            self.streams
+                .values()
+                .map(Stream::buffered_bytes)
+                .sum::<usize>()
+        );
     }
 }
 
@@ -489,8 +549,12 @@ impl Session {
         let Some(stream) = self.streams.get_mut(&id).filter(|s| s.error.is_none()) else {
             return;
         };
+        self.stream_bytes -= stream.buffered_bytes();
+        self.blocked.remove(&id);
         stream.error = Some(error);
-        stream.closing = None;
+        if let Some(at) = stream.closing.take() {
+            self.deadlines.remove(&(at, id));
+        }
         stream.head = None;
         stream.request = None;
         let unread = std::mem::take(&mut stream.data).len();
@@ -503,6 +567,11 @@ impl Session {
         let Some(stream) = self.streams.remove(&id) else {
             return;
         };
+        self.stream_bytes -= stream.buffered_bytes();
+        self.blocked.remove(&id);
+        if let Some(at) = stream.closing {
+            self.deadlines.remove(&(at, id));
+        }
         if self.eof {
             return;
         }
@@ -521,6 +590,8 @@ impl Session {
         // A final refusal or Close may be coalesced with the physical FIN.
         // Keep completed responses readable while retiring the connection.
         self.eof = true;
+        self.deadlines.clear();
+        self.blocked.clear();
         self.output = Output::default();
         for stream in self.streams.values_mut() {
             stream.closing = None;
@@ -566,13 +637,21 @@ impl Session {
         if !self.enabled {
             return Err(INVALID.into());
         }
-        for stream in self.streams.values_mut().filter(|s| s.error.is_none()) {
+        let mut restored = Vec::new();
+        for (&id, stream) in self.streams.iter_mut().filter(|(_, s)| s.error.is_none()) {
             if stream.send + peak - self.initial_window > i64::from(MAX_WINDOW) {
                 return Err(INVALID.into());
             }
+            let before = stream.send;
             stream.send += initial - self.initial_window;
+            if before <= 0 && stream.send > 0 && matches!(stream.write_wait, WriteWait::Data) {
+                restored.push(id);
+            }
         }
         self.initial_window = initial;
+        for id in restored {
+            self.notify_writer(id);
+        }
         self.output.control(SETTINGS, ACK, 0, &[]);
         if first {
             if let Some(&id) = self.streams.keys().next() {
@@ -652,6 +731,7 @@ impl Session {
                         );
                     } else {
                         stream.send += add;
+                        self.notify_writer(id);
                     }
                 }
             }
@@ -686,11 +766,17 @@ impl Session {
                 self.fail(id, INVALID, Some(FLOW_CONTROL_ERROR));
             } else {
                 stream.receive.remaining -= size;
+                let before = stream.data.capacity();
                 stream.data.extend(bytes);
                 stream.remote_end = f.flags & END_STREAM != 0;
+                stream.notify_reader();
+                let growth = stream.data.capacity() - before;
                 if stream.remote_end {
-                    stream.closing = None;
+                    if let Some(at) = stream.closing.take() {
+                        self.deadlines.remove(&(at, id));
+                    }
                 }
+                self.stream_bytes += growth;
                 self.consumed(id, size - bytes.len());
                 return Ok(());
             }
@@ -739,16 +825,53 @@ impl Session {
             self.fail(id, INVALID, Some(ENHANCE_YOUR_CALM));
             return Ok(());
         };
+        let had_head = stream.head.is_some();
         if block.dependent || stream.headers(fields, block.end).is_err() {
             self.fail(id, INVALID, Some(PROTOCOL_ERROR));
-        } else if stream.status.is_some_and(|s| s >= 300) {
-            self.end(id);
+        } else {
+            stream.notify_reader();
+            let rejection = stream.status.is_some_and(|s| s >= 300);
+            let added = if had_head {
+                0
+            } else {
+                stream.head.as_ref().map_or(0, fields_bytes)
+            };
+            if stream.remote_end {
+                if let Some(at) = stream.closing.take() {
+                    self.deadlines.remove(&(at, id));
+                }
+            }
+            self.stream_bytes += added;
+            if rejection {
+                self.end(id);
+            }
         }
         Ok(())
     }
 }
 
+fn fields_bytes(fields: &Fields) -> usize {
+    fields.capacity() * size_of::<crate::fields::Field>()
+        + fields
+            .iter()
+            .map(|(name, value)| name.len() + value.capacity())
+            .sum::<usize>()
+}
+
 impl Stream {
+    fn buffered_bytes(&self) -> usize {
+        self.data.capacity()
+            + self.request.as_ref().map_or(0, Vec::capacity)
+            + self.head.as_ref().map_or(0, fields_bytes)
+    }
+
+    fn notify_reader(&mut self) {
+        if self.read_wait && (self.head.is_some() || !self.data.is_empty() || self.remote_end) {
+            self.read_wait = false;
+            self.waker.wake_by_ref();
+        }
+    }
+
     fn headers(&mut self, fields: Fields, end: bool) -> io::Result<()> {
         if self.remote_end || self.status.is_some_and(|s| s < 300) {
             return Err(INVALID.into());

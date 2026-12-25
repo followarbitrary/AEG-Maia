@@ -50,7 +50,12 @@ pub(super) fn register(
             } else {
                 Phase::Rewrite
             };
-            registry.register(phase, 0, Arc::new(rule))
+            registry.register_filtered(
+                phase,
+                0,
+                Arc::new(Action::Rewrite(rule.to)),
+                Some(rule.from),
+            )
         }
         "deny" => {
             let rule: Deny = value.try_into().map_err(parse_error)?;
@@ -60,7 +65,12 @@ pub(super) fn register(
             if rule.status.is_some_and(|s| !(400..=599).contains(&s)) {
                 return Err("deny.status must be 400..=599".into());
             }
-            registry.register(Phase::Access, 0, Arc::new(rule))
+            registry.register_filtered(
+                Phase::Access,
+                0,
+                Arc::new(Action::Deny(rule.status.unwrap_or(403))),
+                rule.path,
+            )
         }
         "delay" => {
             let rule: Delay = value.try_into().map_err(parse_error)?;
@@ -70,45 +80,34 @@ pub(super) fn register(
             if !(1..=60000).contains(&rule.ms) {
                 return Err("delay.ms must be 1..=60000".into());
             }
-            registry.register(Phase::Access, 0, Arc::new(rule))
+            registry.register_filtered(
+                Phase::Access,
+                0,
+                Arc::new(Action::Delay(Duration::from_millis(rule.ms))),
+                rule.path,
+            )
         }
         _ => Err(format!("unknown implementation {kind:?}")),
     }
 }
 
-fn matches(ctx: &HttpContext, path: &str) -> bool {
-    crate::matcher::normalize_path(ctx.path()).as_deref() == Some(path)
+// The engine tests the path before invoking a built-in action.
+enum Action {
+    Rewrite(String),
+    Deny(u16),
+    Delay(Duration),
 }
 
-impl PhaseHandler for Rewrite {
-    fn handle(&self, _: Phase, ctx: &HttpContext) -> PhaseAction {
-        if matches(ctx, &self.from) {
-            PhaseAction::Reroute(self.to.clone())
-        } else {
-            PhaseAction::Next
+impl PhaseHandler for Action {
+    fn handle(&self, _: Phase, _: &HttpContext) -> PhaseAction {
+        match self {
+            Self::Rewrite(to) => PhaseAction::Reroute(to.clone()),
+            Self::Deny(status) => PhaseAction::Reject(*status),
+            Self::Delay(delay) => PhaseAction::Suspend(Box::new(Sleep {
+                delay: *delay,
+                timer: None,
+            })),
         }
-    }
-}
-
-impl PhaseHandler for Deny {
-    fn handle(&self, _: Phase, ctx: &HttpContext) -> PhaseAction {
-        if self.path.as_ref().is_none_or(|p| matches(ctx, p)) {
-            PhaseAction::Reject(self.status.unwrap_or(403))
-        } else {
-            PhaseAction::Next
-        }
-    }
-}
-
-impl PhaseHandler for Delay {
-    fn handle(&self, _: Phase, ctx: &HttpContext) -> PhaseAction {
-        if self.path.as_ref().is_some_and(|p| !matches(ctx, p)) {
-            return PhaseAction::Next;
-        }
-        PhaseAction::Suspend(Box::new(Sleep {
-            delay: Duration::from_millis(self.ms),
-            timer: None,
-        }))
     }
 }
 

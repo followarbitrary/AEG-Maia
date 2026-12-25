@@ -7,7 +7,7 @@ use super::multiplexed::{Registry, Shared};
 use crate::HttpConfig;
 use aeg_maia::net::{ConnectedConnection, RemoteEndpoint};
 use aeg_maia::timer::{TimerId, TimerService};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
 use std::io::{ErrorKind, Read};
 use std::sync::{Arc, Mutex, Weak};
@@ -64,9 +64,162 @@ struct Idle {
     id: u64,
 }
 
+#[cfg(test)]
+thread_local! {
+    static KEY_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// For small pools a bounded reverse walk is cheaper than maintaining both
+// indexes. Once more sockets arrive, keep just the newest unindexed: it is
+// often checked out immediately, without hashing or shifting other entries.
+const SMALL_POOL: usize = 64;
+
+#[derive(Default)]
+struct Entries {
+    recent: VecDeque<Idle>,
+    // Increasing idle IDs also give global expiry and eviction order.
+    older: BTreeMap<u64, Indexed>,
+    latest: HashMap<IdleTarget, u64>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum IdleTarget {
+    Http(Arc<PoolKey>, RemoteEndpoint),
+    // The entry retains a strong reference while its address is indexed.
+    Extended(usize),
+}
+
+impl Idle {
+    fn matches_http(&self, key: &PoolKey, peers: &[RemoteEndpoint]) -> bool {
+        #[cfg(test)]
+        KEY_CHECKS.set(KEY_CHECKS.get() + 1);
+        let pooled = self.key.as_ref();
+        (std::ptr::eq(pooled, key) || pooled == key)
+            && matches!(&self.socket, Resource::Http(s) if peers.contains(&s.endpoint))
+    }
+
+    fn target(&self) -> IdleTarget {
+        match &self.socket {
+            Resource::Http(s) => IdleTarget::Http(self.key.clone(), s.endpoint),
+            Resource::Extended(owner) => IdleTarget::Extended(Arc::as_ptr(owner) as usize),
+        }
+    }
+}
+
+// Link sockets sharing an endpoint in order of return. An idle wake can
+// unlink a middle entry without scanning its siblings or any other origin.
+struct Indexed {
+    idle: Idle,
+    previous: Option<u64>,
+    next: Option<u64>,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.older.len() + self.recent.len()
+    }
+
+    fn front(&self) -> Option<&Idle> {
+        self.older
+            .first_key_value()
+            .map(|(_, node)| &node.idle)
+            .or(self.recent.front())
+    }
+
+    fn pop_front(&mut self) -> Option<Idle> {
+        if let Some((&id, _)) = self.older.first_key_value() {
+            return self.remove(id);
+        }
+        self.recent.pop_front()
+    }
+
+    fn push_back(&mut self, idle: Idle) {
+        if self.recent.len() == SMALL_POOL || !self.older.is_empty() {
+            self.index_recent();
+        }
+        self.recent.push_back(idle);
+    }
+
+    fn index_recent(&mut self) {
+        while let Some(idle) = self.recent.pop_front() {
+            let previous = self.latest.insert(idle.target(), idle.id);
+            if let Some(id) = previous {
+                self.older.get_mut(&id).unwrap().next = Some(idle.id);
+            }
+            self.older.insert(
+                idle.id,
+                Indexed {
+                    idle,
+                    previous,
+                    next: None,
+                },
+            );
+        }
+    }
+
+    fn get_mut(&mut self, id: u64) -> Option<&mut Idle> {
+        self.recent
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .or_else(|| self.older.get_mut(&id).map(|node| &mut node.idle))
+    }
+
+    fn remove(&mut self, id: u64) -> Option<Idle> {
+        if let Some(i) = self.recent.iter().position(|entry| entry.id == id) {
+            return self.recent.remove(i);
+        }
+        let node = self.older.remove(&id)?;
+        if let Some(previous) = node.previous {
+            self.older.get_mut(&previous).unwrap().next = node.next;
+        }
+        if let Some(next) = node.next {
+            self.older.get_mut(&next).unwrap().previous = node.previous;
+        } else if let Some(previous) = node.previous {
+            *self.latest.get_mut(&node.idle.target()).unwrap() = previous;
+        } else {
+            self.latest.remove(&node.idle.target());
+        }
+        if self.older.is_empty() {
+            self.latest = HashMap::new();
+        }
+        Some(node.idle)
+    }
+
+    fn take_http(&mut self, key: &Arc<PoolKey>, peers: &[RemoteEndpoint]) -> Option<Idle> {
+        if let Some(i) = self
+            .recent
+            .iter()
+            .rposition(|entry| entry.matches_http(key, peers))
+        {
+            return self.recent.remove(i);
+        }
+        if self.older.is_empty() {
+            return None;
+        }
+        // Prefer the newest eligible socket globally, irrespective of DNS order.
+        let id = peers
+            .iter()
+            .filter_map(|peer| self.latest.get(&IdleTarget::Http(key.clone(), *peer)))
+            .copied()
+            .max()?;
+        self.remove(id)
+    }
+
+    fn take_extended(&mut self, owner: &Arc<Shared>) -> Option<Idle> {
+        if let Some(i) = self.recent.iter().rposition(|entry|
+            matches!(&entry.socket, Resource::Extended(shared) if Arc::ptr_eq(shared, owner))) {
+            return self.recent.remove(i);
+        }
+        let id = *self
+            .latest
+            .get(&IdleTarget::Extended(Arc::as_ptr(owner) as usize))?;
+        self.remove(id)
+    }
+}
+
 #[derive(Default)]
 struct IdleQueue {
-    entries: VecDeque<Idle>,
+    entries: Entries,
     next_id: u64,
     timer: Option<Expiry>,
 }
@@ -132,7 +285,7 @@ impl Pool {
         if yields < 3 {
             return true;
         }
-        if !idle.entries.is_empty() {
+        if idle.entries.len() != 0 {
             return false;
         }
         // A burst can consume the entire idle pool before the responses
@@ -163,7 +316,7 @@ impl Pool {
 
     pub(super) fn checkout(
         &self,
-        key: &PoolKey,
+        key: &Arc<PoolKey>,
         peers: &[RemoteEndpoint],
         waker: &Waker,
     ) -> Option<Socket> {
@@ -173,13 +326,7 @@ impl Pool {
         for _ in 0..4 {
             let entry = {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
-                let idle = &mut guard.as_mut()?.entries;
-                let index = idle.iter().rposition(|entry| {
-                    let pooled = entry.key.as_ref();
-                    (std::ptr::eq(pooled, key) || pooled == key)
-                        && matches!(&entry.socket, Resource::Http(s) if peers.contains(&s.endpoint))
-                })?;
-                idle.remove(index)?
+                guard.as_mut()?.entries.take_http(key, peers)?
             };
             if Instant::now() >= entry.expires {
                 continue;
@@ -214,11 +361,8 @@ impl Pool {
         let Some(idle) = guard.as_mut() else {
             return false;
         };
-        let Some(index) = idle.entries.iter().position(|entry|
-            matches!(&entry.socket, Resource::Extended(shared) if Arc::ptr_eq(shared, owner))
-        ) else { return false };
         idle.entries
-            .remove(index)
+            .take_extended(owner)
             .is_some_and(|entry| entry.expires > Instant::now())
     }
 
@@ -312,15 +456,14 @@ impl Pool {
     fn remove(&self, id: u64) {
         let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
         let Some(idle) = guard.as_mut() else { return };
-        if let Some(index) = idle.entries.iter().position(|entry| entry.id == id) {
-            let entry = &mut idle.entries[index];
+        if let Some(entry) = idle.entries.get_mut(id) {
             let Resource::Http(socket) = &mut entry.socket else {
                 return;
             };
             if entry.key.tls.is_some() && socket.connection.is_reusable_tls() {
                 return;
             }
-            idle.entries.remove(index);
+            idle.entries.remove(id);
         }
     }
 
@@ -444,6 +587,85 @@ mod idle_tests {
                 result => panic!("expected FIN, got {result:?}"),
             }
         }
+    }
+
+    #[test]
+    fn indexed_checkout_skips_unrelated_authorities_and_preserves_eviction_order() {
+        let pool = Pool::new(
+            TimerService::new(),
+            &HttpConfig {
+                proxy_pool_max_idle: SMALL_POOL + 1,
+                ..Default::default()
+            },
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = Connector::new();
+        let name = |i| {
+            Arc::new(PoolKey {
+                site: None,
+                authority: format!("site-{i}.test"),
+                tls: None,
+            })
+        };
+        let mut peers = Vec::new();
+        for i in 0..=SMALL_POOL {
+            let (socket, peer) = pair(&pool, &connector, &listener);
+            peers.push(peer);
+            pool.put(name(i), socket);
+        }
+        let endpoints = [RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap()];
+        KEY_CHECKS.set(0);
+        let checked = pool.checkout(&name(8), &endpoints, Waker::noop()).unwrap();
+        assert!(
+            KEY_CHECKS.get() <= 2,
+            "unexpected pool scan: {}",
+            KEY_CHECKS.get()
+        );
+        assert_eq!(
+            checked.connection.local_addr().unwrap(),
+            peers[8].peer_addr().unwrap()
+        );
+        pool.put(name(8), checked);
+        let (next, _peer) = pair(&pool, &connector, &listener);
+        pool.put(name(SMALL_POOL + 1), next);
+        assert!(pool.checkout(&name(0), &endpoints, Waker::noop()).is_none());
+        for i in 1..=SMALL_POOL + 1 {
+            assert!(pool.checkout(&name(i), &endpoints, Waker::noop()).is_some());
+        }
+        assert_eq!(pool.descriptors.used(), 0);
+    }
+
+    #[test]
+    fn newest_matching_endpoint_wins_and_middle_notification_unlinks_once() {
+        let pool = Pool::new(TimerService::new(), &HttpConfig::default());
+        let a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connector = Connector::new();
+        let mut peers = Vec::new();
+        for listener in [&a, &a, &a, &b, &b] {
+            let (socket, peer) = pair(&pool, &connector, listener);
+            peers.push(peer);
+            pool.put(key(), socket);
+        }
+        let a = RemoteEndpoint::new(a.local_addr().unwrap()).unwrap();
+        let b = RemoteEndpoint::new(b.local_addr().unwrap()).unwrap();
+        pool.idle
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .entries
+            .index_recent();
+        pool.remove(2);
+        pool.remove(2);
+        for (endpoints, i) in [(&[a][..], 2), (&[a, b], 4), (&[a, b], 3), (&[a], 0)] {
+            let socket = pool.checkout(&key(), endpoints, Waker::noop()).unwrap();
+            assert_eq!(
+                socket.connection.local_addr().unwrap(),
+                peers[i].peer_addr().unwrap()
+            );
+        }
+        assert_eq!(pool.descriptors.used(), 0);
     }
 
     #[test]
@@ -891,7 +1113,16 @@ mod idle_tests {
         let endpoint = a.endpoint;
         pool.put(key(), a);
         let first = current_timer(&pool);
-        let id = pool.idle.lock().unwrap().as_ref().unwrap().entries[0].id;
+        let id = pool
+            .idle
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .entries
+            .front()
+            .unwrap()
+            .id;
         let checked = pool.checkout(&key(), &[endpoint], Waker::noop()).unwrap();
         // Keep an actual notification from the previous idle interval alive.
         let stale = checked.idle_wake.as_ref().unwrap().clone();
@@ -927,7 +1158,8 @@ mod idle_tests {
         let first = current_timer(&pool);
         {
             let mut guard = pool.idle.lock().unwrap();
-            for entry in &mut guard.as_mut().unwrap().entries {
+            let entries = &mut guard.as_mut().unwrap().entries;
+            for entry in &mut entries.recent {
                 entry.expires = past;
             }
         }

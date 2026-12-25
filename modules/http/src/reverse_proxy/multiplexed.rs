@@ -17,12 +17,15 @@ use std::sync::Arc;
 use std::task::Waker;
 use std::time::Instant;
 
+type RequestField<'a> = (&'a [u8], &'a [u8]);
+pub(crate) type RequestFields<'a> = &'a [RequestField<'a>];
+
 /// The connection owns framing, compression state and flow control. A
 /// stream remains addressable until release, even after a terminal error,
 /// so retry policy can always check whether any CONNECT bytes were sent.
 /// A drive error is connection-wide. Stream errors surface on stream I/O.
 pub(crate) trait Multiplexer: Send {
-    fn open(&mut self, request: Vec<Field>, waker: &Waker) -> io::Result<Option<u64>>;
+    fn open(&mut self, request: RequestFields<'_>, waker: &Waker) -> io::Result<Option<u64>>;
     fn reusable(&self) -> bool;
     fn release(&mut self, id: u64);
     fn poll_head(&mut self, id: u64) -> io::Result<Option<Vec<Field>>>;
@@ -294,9 +297,19 @@ impl Opening {
         bytes.saturating_add(self.stream.as_ref().map_or(0, |s| s.buffered_bytes()))
     }
 
-    fn request(&self, authority: &str) -> Result<Vec<Field>, u16> {
-        let mut fields = self.fields.clone();
-        fields.insert(0, (b":authority".into(), authority.as_bytes().to_vec()));
+    // Retain the original fields for failover; both encoders borrow the
+    // exact same payloads, including when checkout probes multiple sockets.
+    fn request<'a>(
+        original: &'a [Field],
+        authority: &'a str,
+    ) -> Result<Vec<RequestField<'a>>, u16> {
+        let mut fields = Vec::with_capacity(original.len() + 1);
+        fields.push((b":authority".as_slice(), authority.as_bytes()));
+        fields.extend(
+            original
+                .iter()
+                .map(|(name, value)| (name.as_ref(), value.as_slice())),
+        );
         let size: usize = fields.iter().map(|(k, v)| k.len() + v.len() + 32).sum();
         if size > request::MAX_HEAD_BYTES {
             return Err(431);
@@ -318,6 +331,7 @@ impl Opening {
         if self.flight.is_none() && !dial.resolve(origin, worker, waker)? {
             return Ok(Some(ExchangePoll::Wait(Some(dial.wake_at))));
         }
+        let mut request = None;
         if relay.poolable && self.flight.is_none() && !self.fresh {
             if self.waiting.as_ref().is_some_and(Waiter::pending) {
                 return Ok(Some(ExchangePoll::Wait(Some(dial.deadline))));
@@ -329,7 +343,7 @@ impl Opening {
                 version: self.version,
                 endpoint: *peers.first().ok_or(502u16)?,
             };
-            let fields = self.request(&origin.key.authority)?;
+            let fields = Self::request(&self.fields, &origin.key.authority)?;
             match pool
                 .extended
                 .checkout(route, peers, &fields, waker)
@@ -340,7 +354,10 @@ impl Opening {
                     self.stream = Some(stream);
                     return Ok(None);
                 }
-                Checkout::Dial(flight) => self.flight = Some(flight),
+                Checkout::Dial(flight) => {
+                    self.flight = Some(flight);
+                    request = Some(fields);
+                }
                 Checkout::Wait(waiter) => {
                     self.waiting = Some(waiter);
                     return Ok(Some(ExchangePoll::Wait(Some(dial.deadline))));
@@ -387,17 +404,13 @@ impl Opening {
             version: self.version,
             endpoint,
         };
+        let fields = match request {
+            Some(fields) => fields,
+            None => Self::request(&self.fields, &origin.key.authority)?,
+        };
         self.stream = Some(
-            Stream::first(
-                worker,
-                route,
-                signal,
-                io,
-                permit,
-                self.request(&origin.key.authority)?,
-                waker,
-            )
-            .map_err(gateway_error)?,
+            Stream::first(worker, route, signal, io, permit, &fields, waker)
+                .map_err(gateway_error)?,
         );
         Ok(None)
     }
@@ -580,8 +593,14 @@ mod tests {
             .unwrap();
         let opening = Opening::new(WebSocketUpstream::V3, request);
         for authority in ["server.example:443", "[::1]:8443"] {
+            let request = Opening::request(&opening.fields, authority).unwrap();
+            assert_eq!(request[0].1.as_ptr(), authority.as_ptr());
+            for ((name, value), (n, v)) in request[1..].iter().zip(&opening.fields) {
+                assert_eq!(name.as_ptr(), n.as_ptr());
+                assert_eq!(value.as_ptr(), v.as_ptr());
+            }
             assert_eq!(
-                opening.request(authority).unwrap(),
+                request,
                 fields(&[
                     (":authority", authority),
                     (":method", "CONNECT"),
@@ -593,6 +612,9 @@ mod tests {
                     ("sec-websocket-protocol", "chat, chat.v2"),
                     ("x-public", "keep")
                 ])
+                .iter()
+                .map(|(n, v)| (n.as_ref(), v.as_slice()))
+                .collect::<Vec<_>>()
             );
         }
     }

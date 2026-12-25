@@ -99,6 +99,12 @@ struct Entry {
     value: Vec<u8>,
     inserted: Instant,
 }
+
+impl Entry {
+    fn expired(&self, now: Instant, lifetime: Duration) -> bool {
+        now.saturating_duration_since(self.inserted) >= lifetime
+    }
+}
 #[derive(Default)]
 struct CacheState {
     entries: BTreeMap<u64, Entry>,
@@ -107,15 +113,21 @@ struct CacheState {
 }
 
 impl CacheState {
-    fn remove(&mut self, order: u64) -> Option<Vec<u8>> {
+    // Keep a burst of idle expirations off the next handshake's critical path.
+    const EXPIRY_BATCH: usize = 16;
+
+    fn remove(&mut self, order: u64) -> Option<Entry> {
         let entry = self.entries.remove(&order)?;
         self.keys.remove(&entry.key);
-        Some(entry.value)
+        Some(entry)
     }
 
     fn expire(&mut self, now: Instant, lifetime: Duration) {
-        while let Some((&order, entry)) = self.entries.first_key_value() {
-            if now.saturating_duration_since(entry.inserted) < lifetime {
+        for _ in 0..Self::EXPIRY_BATCH {
+            let Some((&order, entry)) = self.entries.first_key_value() else {
+                break;
+            };
+            if !entry.expired(now, lifetime) {
                 break;
             }
             self.remove(order);
@@ -168,14 +180,21 @@ impl CacheState {
 
     fn get(&mut self, key: &[u8], now: Instant, lifetime: Duration) -> Option<Vec<u8>> {
         self.expire(now, lifetime);
-        let order = self.keys.get(key)?;
-        Some(self.entries.get(order)?.value.clone())
+        let order = *self.keys.get(key)?;
+        let entry = self.entries.get(&order)?;
+        // A hit may lie past this turn's bounded FIFO sweep.
+        if entry.expired(now, lifetime) {
+            self.remove(order);
+            return None;
+        }
+        Some(entry.value.clone())
     }
 
     fn take(&mut self, key: &[u8], now: Instant, lifetime: Duration) -> Option<Vec<u8>> {
         self.expire(now, lifetime);
         let order = *self.keys.get(key)?;
-        self.remove(order)
+        let entry = self.remove(order)?;
+        (!entry.expired(now, lifetime)).then_some(entry.value)
     }
 }
 

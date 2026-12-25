@@ -99,6 +99,7 @@ pub trait PhaseHandler: Send + Sync {
 }
 
 struct Entry {
+    path: Option<String>,
     phase: Phase,
     priority: i16,
     handler: Arc<dyn PhaseHandler>,
@@ -120,10 +121,21 @@ impl PhaseRegistry {
         priority: i16,
         handler: Arc<dyn PhaseHandler>,
     ) -> Result<(), String> {
+        self.register_filtered(phase, priority, handler, None)
+    }
+
+    fn register_filtered(
+        &mut self,
+        phase: Phase,
+        priority: i16,
+        handler: Arc<dyn PhaseHandler>,
+        path: Option<String>,
+    ) -> Result<(), String> {
         if self.entries[self.first..].iter().any(|e| e.phase == phase) {
             return Err(format!("duplicate {phase:?} registration"));
         }
         self.entries.push(Entry {
+            path,
             phase,
             priority: self.priority.unwrap_or(priority),
             handler,
@@ -144,6 +156,7 @@ impl PhaseRegistry {
         let log = self.entries.partition_point(|e| e.phase < Phase::Log);
         let observers = self.entries.drain(log..).map(|e| e.handler).collect();
         PhaseEngine {
+            last_filter: self.entries.iter().rposition(|e| e.path.is_some()),
             entries: self.entries.into_boxed_slice(),
             routing,
             observers,
@@ -158,6 +171,7 @@ impl PhaseRegistry {
 #[derive(Default)]
 pub(crate) struct PhaseEngine {
     entries: Box<[Entry]>,
+    last_filter: Option<usize>,
     routing: usize,
     observers: Arc<[Arc<dyn PhaseHandler>]>,
     startup: Box<[Arc<dyn PhaseHandler>]>,
@@ -260,39 +274,68 @@ impl PhaseEngine {
         handler: &dyn Handler,
         upload: bool,
         mut pc: usize,
+        mut normalized: Option<String>,
     ) -> Result<(), u16> {
         // On first entry validate the original host and target before any extension.
         // The selection itself is non-overridable, even with no Routing observers.
-        if pc == 0 {
-            handler.check_target(ctx)?;
-        }
+        let target = if pc == 0 {
+            let mut target = handler.phase_target(ctx)?;
+            normalized = match &mut target {
+                Some(checked) => checked.normalized.take(),
+                // Standalone handlers can opt out of the worker dispatcher.
+                None => match crate::matcher::normalize_path(ctx.path()) {
+                    Some(std::borrow::Cow::Owned(path)) => Some(path),
+                    _ => None,
+                },
+            };
+            target
+        } else {
+            // Only Access can suspend, after all selections and rewrites.
+            None
+        };
         let mut rewrites = 0;
+        let mut path = normalized.as_deref().unwrap_or_else(|| ctx.request.path());
         loop {
             if pc == self.routing {
-                ctx.upload_handler = handler.select_target(ctx)?;
+                ctx.upload_handler = match &target {
+                    Some(checked) => Some(checked.select(ctx, path)),
+                    None => handler.select_target(ctx)?,
+                };
             }
             if pc == self.entries.len() {
                 break;
             }
             let entry = &self.entries[pc];
             pc += 1;
+            if entry.path.as_deref().is_some_and(|filter| filter != path) {
+                continue;
+            }
             match entry.handler.handle(entry.phase, ctx) {
                 PhaseAction::Next => {}
                 PhaseAction::Reject(status) => return Err(error_status(status)),
-                PhaseAction::Reroute(path)
+                PhaseAction::Reroute(rewritten)
                     if matches!(entry.phase, Phase::ServerRewrite | Phase::Rewrite) =>
                 {
                     if rewrites == MAX_REWRITES {
                         return Err(500);
                     }
                     rewrites += 1;
-                    ctx.rewrite(path, self.max_header_bytes)?;
+                    ctx.rewrite(rewritten, self.max_header_bytes)?;
+                    // rewrite only accepts an already canonical path.
+                    normalized = None;
+                    path = ctx.request.path();
                     if entry.phase == Phase::Rewrite {
                         pc = self.routing;
                     }
                 }
                 PhaseAction::Suspend(task) if entry.phase == Phase::Access => {
-                    ctx.phase_state().waiting = Some(Mutex::new(Waiting { task, pc, upload }));
+                    ctx.phase_state().waiting = Some(Mutex::new(Waiting {
+                        task,
+                        pc,
+                        upload,
+                        normalized: normalized
+                            .filter(|_| self.last_filter.is_some_and(|i| i >= pc)),
+                    }));
                     return Ok(());
                 }
                 PhaseAction::Respond(reply)
@@ -329,6 +372,7 @@ fn valid_name(s: &str) -> bool {
 }
 
 struct Waiting {
+    normalized: Option<String>,
     task: Box<dyn Continuation>,
     pc: usize,
     upload: bool,
@@ -374,7 +418,10 @@ impl RequestState {
             bytes += observer.id.capacity();
         }
         if let Some(waiting) = &self.waiting {
-            bytes = bytes.saturating_add(waiting.lock().unwrap().task.buffered_bytes());
+            let waiting = waiting.lock().unwrap();
+            bytes = bytes
+                .saturating_add(waiting.task.buffered_bytes())
+                .saturating_add(waiting.normalized.as_ref().map_or(0, String::capacity));
         }
         if let Some(reply) = &self.reply {
             let reply = reply.lock().unwrap();
@@ -438,7 +485,7 @@ impl HttpContext {
         handler: &dyn Handler,
         upload: bool,
     ) -> Result<(), u16> {
-        let result = engine.run(self, handler, upload, 0);
+        let result = engine.run(self, handler, upload, 0, None);
         self.phase_result(result, upload)
     }
 
@@ -478,7 +525,13 @@ impl HttpContext {
                     );
                 }
                 Poll::Ready(Ok(())) => {
-                    let result = worker.phases.run(self, handler, waiting.upload, waiting.pc);
+                    let result = worker.phases.run(
+                        self,
+                        handler,
+                        waiting.upload,
+                        waiting.pc,
+                        waiting.normalized,
+                    );
                     self.phase_result(result, waiting.upload)?;
                 }
             }

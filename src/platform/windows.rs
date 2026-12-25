@@ -312,6 +312,16 @@ impl Channel {
         if descriptor.is_some() || message.descriptor_count() != 0 {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        self.flush_bootstrap()?;
+        self.write(&message.encode()?)
+    }
+
+    pub(crate) fn send_control(&self, frame: &crate::ipc::EncodedControl) -> io::Result<()> {
+        self.flush_bootstrap()?;
+        self.write(frame.bytes())
+    }
+
+    fn flush_bootstrap(&self) -> io::Result<()> {
         if !self.connected()? {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -320,7 +330,7 @@ impl Channel {
             self.write(record)?;
             startup.pop_front();
         }
-        self.write(&message.encode()?)
+        Ok(())
     }
 
     fn read<T>(&self, decode: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<Option<T>> {

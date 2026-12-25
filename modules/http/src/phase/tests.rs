@@ -422,3 +422,63 @@ fn consecutive_suspensions_keep_the_route_and_advance_exactly_once() {
     };
     assert_eq!(&*reply.body, b"content");
 }
+
+#[test]
+fn phases_share_the_checked_target_and_reselect_after_rewrite() {
+    for (modules, expected) in [
+        ("{name='deny',options={path='/to'}}", 200),
+        ("{name='deny',options={path='/from'}}", 403),
+        (
+            "{name='rewrite',options={from='/from',to='/to'}}, {name='deny',options={path='/to'}}",
+            403,
+        ),
+    ] {
+        let c = config(modules);
+        let (w, router) = (worker(&c), Router::new(&c).unwrap());
+        crate::router::POLICY_CHECKS.set(0);
+        assert_eq!(dispatch(&w, &router, &c, "/fr%6Fm?q=x"), expected);
+        assert_eq!(crate::router::POLICY_CHECKS.get(), 1);
+    }
+}
+
+#[test]
+fn suspended_access_retains_the_normalized_path_until_the_last_rule() {
+    let c =
+        config("{name='delay',options={ms=1,path='/from'}}, {name='deny',options={path='/from'}}");
+    let (worker, router) = (worker(&c), Router::new(&c).unwrap());
+    let mut ctx = request("/fr%6Fm?q=value");
+    crate::router::POLICY_CHECKS.set(0);
+    ctx.admit(&c, None, None, &router, false, Some(&worker))
+        .unwrap();
+    let now = Instant::now();
+    assert!(
+        ctx.poll_phase(&worker, Waker::noop(), now, &router)
+            .is_pending()
+    );
+    assert_eq!(
+        ctx.poll_phase(
+            &worker,
+            Waker::noop(),
+            now + Duration::from_millis(5),
+            &router
+        ),
+        Poll::Ready(Ok(()))
+    );
+    assert_eq!(ctx.request.uri, "/fr%6Fm?q=value");
+    let Reply::Buffered(r) = ctx.finish_http1(&router, BodyMode::Buffer, &mut None) else {
+        panic!()
+    };
+    assert_eq!(r.status, 403);
+    assert_eq!(crate::router::POLICY_CHECKS.get(), 1);
+}
+
+#[test]
+fn suspended_access_drops_the_decoded_path_after_the_last_filter() {
+    let c = config("{name='delay',options={ms=1,path='/from'}}");
+    let (worker, router) = (worker(&c), Router::new(&c).unwrap());
+    let mut ctx = request("/fr%6Fm");
+    ctx.admit(&c, None, None, &router, false, Some(&worker))
+        .unwrap();
+    let waiting = ctx.phases.as_ref().unwrap().waiting.as_ref().unwrap();
+    assert!(waiting.lock().unwrap().normalized.is_none());
+}

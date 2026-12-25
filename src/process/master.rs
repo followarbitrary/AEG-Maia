@@ -1,11 +1,11 @@
 use super::{
     PidFile, Result,
-    protocol::{FailureFrame, InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
+    protocol::{FailureFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
     worker,
 };
 use crate::{
     config::{Config, ConfigSource, DrainingOverflow},
-    ipc::Packet,
+    ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
     module::{PeerInfo, Registry},
@@ -186,11 +186,6 @@ fn cancel_timer(timers: &TimerService, timer: &mut Option<TimerId>) {
     }
 }
 
-struct Queued {
-    message: Wire,
-    byte_len: usize,
-}
-
 /// Freeze UDP assignments alongside listener declarations. Supervisor slots
 /// span generations, so even the first worker may be far from slot zero.
 /// A replacement for the same slot always inherits the same assignments.
@@ -229,7 +224,7 @@ fn control_closed(error: &std::io::Error) -> bool {
 struct Child {
     info: PeerInfo,
     channel: Channel,
-    outbox: VecDeque<Queued>,
+    outbox: VecDeque<EncodedControl>,
     outbox_bytes: usize,
     config: Arc<Config>,
     bindings: Arc<Bindings>,
@@ -288,12 +283,17 @@ impl Child {
     }
 
     // Only a close racing retirement needs the supervisor to drain replies.
-    fn queue(&mut self, message: Wire, poller: &Poller, logger: &Logger) -> Option<std::io::Error> {
+    fn enqueue(
+        &mut self,
+        frame: std::io::Result<EncodedControl>,
+        poller: &Poller,
+        logger: &Logger,
+    ) -> Option<std::io::Error> {
         if !self.accepts_control() {
             return None;
         }
-        let byte_len = match message.encode() {
-            Ok(bytes) => bytes.len(),
+        let frame = match frame {
+            Ok(frame) => frame,
             Err(error) => {
                 self.fail_channel(
                     poller,
@@ -303,6 +303,7 @@ impl Child {
                 return None;
             }
         };
+        let byte_len = frame.bytes().len();
         if self.outbox.len() >= MAX_OUTBOX_FRAMES
             || byte_len > MAX_OUTBOX_BYTES.saturating_sub(self.outbox_bytes)
         {
@@ -322,7 +323,7 @@ impl Child {
             self.fail_channel(poller, logger, "outbox byte limit exceeded (1048576 bytes)");
             return None;
         }
-        self.outbox.push_back(Queued { message, byte_len });
+        self.outbox.push_back(frame);
         self.outbox_bytes += byte_len;
         None
     }
@@ -332,9 +333,9 @@ impl Child {
             return None;
         }
         while let Some(queued) = self.outbox.front() {
-            match self.channel.send(&queued.message, None) {
+            match self.channel.send_control(queued) {
                 Ok(()) => {
-                    self.outbox_bytes -= self.outbox.pop_front().unwrap().byte_len;
+                    self.outbox_bytes -= self.outbox.pop_front().unwrap().bytes().len();
                 }
                 // Preserve the complete head frame and its byte charge for retry.
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
@@ -408,6 +409,8 @@ struct Master {
     shared: Arc<SharedMemory>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
     udp_listeners: BTreeMap<SocketAddr, UdpSocket>,
+    // Only transitions that remove a plan or release an owner need a sweep.
+    listeners_dirty: bool,
     // Re-evaluate address conflicts once per batch of ownership changes.
     udp_changed: bool,
     bindings: Arc<Bindings>,
@@ -481,6 +484,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         shared,
         listeners: BTreeMap::new(),
         udp_listeners: BTreeMap::new(),
+        listeners_dirty: false,
         udp_changed: false,
         bindings: Arc::default(),
         children: BTreeMap::new(),
@@ -897,16 +901,16 @@ impl Master {
         #[cfg(target_os = "linux")]
         self.poller
             .add(self.children[&slot].channel.as_raw_fd(), slot as u64 + 1)?;
-        self.queue(
+        self.enqueue(
             slot,
-            Wire::Init(InitFrame {
-                config: Box::new((*config).clone()),
-                worker: WorkerIdentity {
+            EncodedControl::init(
+                &config,
+                &WorkerIdentity {
                     slot,
                     generation,
                     incarnation,
                 },
-            }),
+            ),
         );
         // Linux binds the mailbox before fork. Windows workers create theirs
         // during startup, so publish those identities only on Ready.
@@ -932,8 +936,12 @@ impl Master {
     }
 
     fn queue(&mut self, slot: usize, message: Wire) {
+        self.enqueue(slot, EncodedControl::message(&message));
+    }
+
+    fn enqueue(&mut self, slot: usize, frame: std::io::Result<EncodedControl>) {
         if let Some(child) = self.children.get_mut(&slot) {
-            if let Some(error) = child.queue(message, &self.poller, &self.logger) {
+            if let Some(error) = child.enqueue(frame, &self.poller, &self.logger) {
                 self.drain_control(slot, Some(error));
             } else if child.channel_failed {
                 child.cancel_timers(&self.timers);
@@ -1005,6 +1013,7 @@ impl Master {
                     Wire::Quiesced => {
                         if let Some(c) = self.children.get_mut(&slot) {
                             if c.retiring.is_some() {
+                                self.listeners_dirty |= !c.quiesced;
                                 c.quiesced = true;
                                 cancel_timer(&self.timers, &mut c.startup_timer);
                                 self.udp_changed |= c.udp_granted || self.stopping;
@@ -1201,6 +1210,7 @@ impl Master {
         self.logger = pending.logger;
         self.config = pending.config;
         self.bindings = pending.bindings;
+        self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
         self.ever_active = true;
         if let Some(old) = previous {
@@ -1368,6 +1378,7 @@ impl Master {
     }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
+            self.listeners_dirty = true;
             self.timers.cancel(pending.startup_timer);
             self.logger.report(
                 Level::Warn,
@@ -1397,6 +1408,7 @@ impl Master {
                 continue;
             };
             let mut child = self.children.remove(&slot).unwrap();
+            self.listeners_dirty = true;
             let pid = child.info.pid;
             // A replacement can be the only survivor; it cannot rely on
             // seeing the RemovePeer frame sent to already-running workers.
@@ -1652,36 +1664,39 @@ impl Master {
     }
 
     fn cleanup_listeners(&mut self) {
-        let spawning = || {
-            std::iter::once(&self.bindings)
-                .filter(|_| !self.stopping)
-                .chain(self.pending.iter().map(|p| &p.bindings))
-        };
-        self.listeners.retain(|address, _| {
-            spawning()
-                .chain(
-                    self.children
-                        .values()
-                        .filter(|c| !c.quiesced)
-                        .map(|c| &c.bindings),
-                )
-                .any(|plan| plan.tcp.iter().any(|b| b.address == *address))
-        });
+        if !std::mem::take(&mut self.listeners_dirty) {
+            return;
+        }
+        let mut tcp = BTreeSet::new();
+        let mut udp = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        for plan in std::iter::once(&self.bindings)
+            .filter(|_| !self.stopping)
+            .chain(self.pending.iter().map(|p| &p.bindings))
+        {
+            seen.insert(Arc::as_ptr(plan));
+            tcp.extend(plan.tcp.iter().map(|b| b.address));
+            udp.extend(plan.udp.values().flatten().map(|b| b.address));
+        }
         // A quiesced UDP worker retains its socket for final sends. Keep a
         // reusable master descriptor until the last such worker exits, even if
         // a reload temporarily removes and then re-adds this address.
-        self.udp_listeners.retain(|address, _| {
-            spawning().any(|plan| plan.udp.values().flatten().any(|b| b.address == *address))
-                || self.children.values().any(|c| {
-                    c.bindings
-                        .udp
-                        .get(&c.info.slot)
-                        .is_some_and(|assigned| assigned.iter().any(|b| b.address == *address))
-                })
-        });
+        for c in self.children.values() {
+            // Every worker shares its generation's TCP plan.
+            if !c.quiesced && seen.insert(Arc::as_ptr(&c.bindings)) {
+                tcp.extend(c.bindings.tcp.iter().map(|b| b.address));
+            }
+            if let Some(assigned) = c.bindings.udp.get(&c.info.slot) {
+                udp.extend(assigned.iter().map(|b| b.address));
+            }
+        }
+        self.listeners.retain(|address, _| tcp.contains(address));
+        self.udp_listeners
+            .retain(|address, _| udp.contains(address));
     }
     fn stop(&mut self, fast: bool) {
         self.stopping = true;
+        self.listeners_dirty = true;
         self.deferred_reload = None;
         for (_, restart) in std::mem::take(&mut self.restarts) {
             self.timers.cancel(restart.timer);
@@ -1788,6 +1803,18 @@ impl Drop for Master {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use crate::ipc::{InitFrame, Packet};
+
+    impl Child {
+        fn queue(
+            &mut self,
+            message: Wire,
+            poller: &Poller,
+            logger: &Logger,
+        ) -> Option<std::io::Error> {
+            self.enqueue(EncodedControl::message(&message), poller, logger)
+        }
+    }
 
     struct TestDir(PathBuf);
     impl TestDir {
@@ -2001,6 +2028,7 @@ mod tests {
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
             listeners: BTreeMap::new(),
             udp_listeners: BTreeMap::new(),
+            listeners_dirty: false,
             udp_changed: false,
             bindings: Arc::default(),
             children: BTreeMap::new(),
@@ -2952,6 +2980,49 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_releases_tcp_at_quiescence_and_udp_only_after_reap() {
+        if isolated_test("cleanup_releases_tcp_at_quiescence_and_udp_only_after_reap") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let peer = insert_test_child(master, 0);
+            let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let tcp_addr = tcp.local_addr().unwrap();
+            let udp_addr = udp.local_addr().unwrap();
+            let binding = |address| ListenerBinding {
+                name: "old".into(),
+                module: "test".into(),
+                address,
+            };
+            master.listeners.insert(tcp_addr, tcp);
+            master.udp_listeners.insert(udp_addr, udp);
+            master.children.get_mut(&0).unwrap().bindings = Arc::new(Bindings {
+                tcp: vec![binding(tcp_addr)],
+                udp: BTreeMap::from([(0, vec![binding(udp_addr)])]),
+                ..Bindings::default()
+            });
+            master.listeners_dirty = true;
+            master.reap();
+            assert!(!master.listeners_dirty);
+            assert!(master.listeners.contains_key(&tcp_addr));
+            assert!(master.udp_listeners.contains_key(&udp_addr));
+            master.retire(0, Instant::now());
+            peer.send(&Wire::Quiesced, None).unwrap();
+            master.receive(0);
+            assert!(master.listeners_dirty);
+            master.reap();
+            assert!(!master.listeners_dirty);
+            assert!(master.listeners.is_empty());
+            assert!(master.udp_listeners.contains_key(&udp_addr));
+            master.children.get_mut(&0).unwrap().kill();
+            wait_child_exit(master, 0);
+            master.reap();
+            assert!(master.udp_listeners.is_empty());
+        });
+    }
+
+    #[test]
     fn udp_bind_failure_keeps_active_sockets_and_rolls_back_new_ones() {
         if isolated_test("udp_bind_failure_keeps_active_sockets_and_rolls_back_new_ones") {
             return;
@@ -3274,7 +3345,9 @@ mod tests {
         expected.push(Wire::Quit.encode().unwrap());
         child.queue(Wire::Quit, &poller, &logger);
         let charged = expected.iter().map(Vec::len).sum::<usize>();
+        let queued = child.outbox.front().unwrap().bytes().as_ptr();
         child.flush(&poller, &logger);
+        assert_eq!(queued, child.outbox.front().unwrap().bytes().as_ptr());
         assert!(!child.channel_failed);
         assert_eq!(child.outbox.len(), expected.len());
         assert_eq!(child.outbox_bytes, charged);
@@ -3297,7 +3370,7 @@ mod tests {
                 child
                     .outbox
                     .iter()
-                    .map(|frame| frame.byte_len)
+                    .map(|frame| frame.bytes().len())
                     .sum::<usize>()
             );
             while let Some(packet) = peer.recv::<Wire>().unwrap() {
@@ -3373,7 +3446,7 @@ mod tests {
                     child
                         .outbox
                         .iter()
-                        .map(|frame| frame.byte_len)
+                        .map(|frame| frame.bytes().len())
                         .sum::<usize>()
                 );
             }

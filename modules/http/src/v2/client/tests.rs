@@ -1,22 +1,34 @@
 use super::*;
 use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector, RemoteEndpoint};
 use std::net::{TcpListener, TcpStream};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::task::Wake;
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+struct Calls(AtomicUsize);
+
+impl Wake for Calls {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 const ID: u32 = 1;
 const ENABLE: &[u8] = &[0, 8, 0, 0, 0, 1];
 
-fn request() -> Fields {
-    [
-        (":method", "CONNECT"),
-        (":protocol", "websocket"),
-        (":scheme", "https"),
-        (":authority", "origin.example"),
-        (":path", "/socket"),
-        ("sec-websocket-version", "13"),
+fn request() -> RequestFields<'static> {
+    &[
+        (b":method", b"CONNECT"),
+        (b":protocol", b"websocket"),
+        (b":scheme", b"https"),
+        (b":authority", b"origin.example"),
+        (b":path", b"/socket"),
+        (b"sec-websocket-version", b"13"),
     ]
-    .map(|(name, value)| (name.as_bytes().to_vec().into(), value.as_bytes().to_vec()))
-    .into()
 }
 
 fn frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Frame<'_> {
@@ -135,20 +147,7 @@ fn loopback_waits_for_stream_credit_while_delivering_data_and_acknowledging_ping
 
 #[test]
 fn reverse_read_restoring_credit_reschedules_a_stalled_writer_once() {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-    use std::task::Wake;
-
-    struct Counter(AtomicUsize);
-    impl Wake for Counter {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    let calls = Arc::new(Counter(AtomicUsize::new(0)));
+    let calls = Arc::new(Calls::default());
     let (mut client, mut peer) = loopback(&calls.clone().into(), &[]);
     assert_eq!(client.write(1, b"x").unwrap_err().kind(), BLOCKED);
     client.interest(1, true, true);
@@ -205,6 +204,9 @@ fn connected() -> Session {
             .unwrap()
             .unwrap(),
         request()
+            .iter()
+            .map(|&(name, value)| (name.to_vec().into(), value.to_vec()))
+            .collect::<Fields>()
     );
     session.sent(1);
     assert!(session.started(ID));
@@ -224,7 +226,7 @@ fn ready(session: &mut Session, id: u32) {
     session
         .frame(&frame(HEADERS, END_HEADERS, id, b"\x88"))
         .unwrap();
-    assert_eq!(session.get(id).unwrap().head.take().unwrap()[0].1, b"200");
+    assert_eq!(session.take_head(id).unwrap().unwrap()[0].1, b"200");
 }
 
 #[test]
@@ -311,7 +313,7 @@ fn shared_hpack_context_survives_a_reset_mid_header_block() {
     session
         .frame(&frame(HEADERS, END_HEADERS, 3, b"\x88\xbe"))
         .unwrap();
-    let reply = session.get(3).unwrap().head.take().unwrap();
+    let reply = session.take_head(3).unwrap().unwrap();
     assert_eq!(reply[1].0.as_ref(), b"x");
     assert_eq!(reply[1].1, b"y");
 }
@@ -322,7 +324,7 @@ fn rejected_connect_returns_data_then_validates_trailers() {
     session
         .frame(&frame(HEADERS, END_HEADERS, ID, b"\x08\x03403"))
         .unwrap();
-    assert_eq!(session.get(ID).unwrap().head.take().unwrap()[0].1, b"403");
+    assert_eq!(session.take_head(ID).unwrap().unwrap()[0].1, b"403");
     let wire = send_next(&mut session);
     assert_eq!(
         parse(&wire).unwrap().unwrap(),
@@ -427,9 +429,9 @@ fn release_removes_unsent_requests_and_finishes_a_partially_sent_header_block() 
     assert!(session.buffered_bytes() <= charged);
     assert!(session.output.is_empty());
 
-    let mut fields = request();
-    fields.push((b"x-large".into(), vec![b'a'; MAX_FRAME]));
-    assert_eq!(session.open(fields, Waker::noop()).unwrap(), Some(5));
+    let mut fields = request().to_vec();
+    fields.push((b"x-large", &[b'a'; MAX_FRAME]));
+    assert_eq!(session.open(&fields, Waker::noop()).unwrap(), Some(5));
     let wire = session.output.front().unwrap().to_vec();
     assert_eq!(parse(&wire).unwrap().unwrap().flags, 0);
     session.sent(1);
@@ -616,4 +618,108 @@ fn shutdown_awaits_a_separate_end_stream_but_bounds_an_unresponsive_peer() {
         frame(RST_STREAM, 0, ID, &CANCEL.to_be_bytes())
     );
     assert!(session.writable(3).unwrap());
+}
+
+#[test]
+fn data_wakes_only_the_waiting_reader_and_retained_bytes_follow_capacity() {
+    let mut session = connected();
+    let counters: Vec<_> = (0..128).map(|_| Arc::new(Calls::default())).collect();
+    for (i, count) in counters.iter().enumerate() {
+        let id = 1 + 2 * i as u32;
+        if i > 0 {
+            another(&mut session, id);
+        }
+        ready(&mut session, id);
+        session.get(id).unwrap().waker = count.clone().into();
+        session.interest(id, true, false);
+    }
+    session.assert_accounted();
+    let payload = [12; MAX_FRAME];
+    for _ in 0..2 {
+        session.frame(&frame(DATA, 0, 123, &payload)).unwrap();
+        session.notify();
+        session.assert_accounted();
+    }
+    for (i, count) in counters.iter().enumerate() {
+        assert_eq!(count.0.load(Ordering::Relaxed), usize::from(i == 61));
+    }
+    session.release(123);
+    session.assert_accounted();
+    for id in (1..256).step_by(2) {
+        session.release(id);
+        session.assert_accounted();
+    }
+}
+
+#[test]
+fn connection_credit_wakes_waiting_writers_and_skips_cancelled_ones() {
+    let mut session = connected();
+    ready(&mut session, ID);
+    let counters: Vec<_> = (0..3).map(|_| Arc::new(Calls::default())).collect();
+    for (id, count) in [3, 5, 7].into_iter().zip(&counters) {
+        another(&mut session, id);
+        ready(&mut session, id);
+        session.get(id).unwrap().waker = count.clone().into();
+    }
+    let mut remaining = INITIAL_WINDOW as usize;
+    while remaining != 0 {
+        let n = session.write(ID, &[0; MAX_FRAME]).unwrap();
+        remaining -= n;
+        send_next(&mut session);
+    }
+    for id in [3, 5, 7] {
+        assert_eq!(session.write(id, b"x").unwrap_err().kind(), BLOCKED);
+    }
+    session.release(5);
+    session.notify();
+    assert!(
+        counters
+            .iter()
+            .all(|counter| counter.0.load(Ordering::Relaxed) == 0)
+    );
+    session
+        .frame(&frame(WINDOW_UPDATE, 0, 0, &2_u32.to_be_bytes()))
+        .unwrap();
+    session.notify();
+    session.notify();
+    for (i, count) in counters.iter().enumerate() {
+        assert_eq!(count.0.load(Ordering::Relaxed), usize::from(i != 1));
+    }
+    assert_eq!(session.write(3, b"a").unwrap(), 1);
+    assert_eq!(session.write(7, b"b").unwrap(), 1);
+    session.assert_accounted();
+}
+
+#[test]
+fn receive_accounting_releases_large_buffers_heads_and_failed_streams() {
+    let mut session = connected();
+    another(&mut session, 3);
+    session
+        .frame(&frame(HEADERS, END_HEADERS, ID, b"\x88"))
+        .unwrap();
+    session
+        .frame(&frame(HEADERS, END_HEADERS, 3, b"\x88"))
+        .unwrap();
+    session.assert_accounted();
+    session.take_head(ID).unwrap().unwrap();
+    session.assert_accounted();
+    for id in [ID, 3] {
+        for _ in 0..2 {
+            session
+                .frame(&frame(DATA, 0, id, &[42; MAX_FRAME]))
+                .unwrap();
+            session.assert_accounted();
+        }
+    }
+    let mut out = vec![0u8; MAX_FRAME * 2];
+    let n = session.read(ID, &mut out).unwrap();
+    assert_eq!(n, out.len());
+    session.consumed(ID, n);
+    session.assert_accounted();
+    session
+        .frame(&frame(RST_STREAM, 0, 3, &CANCEL.to_be_bytes()))
+        .unwrap();
+    session.assert_accounted();
+    session.release(3);
+    session.assert_accounted();
 }

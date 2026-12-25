@@ -51,7 +51,7 @@ enum Target {
 
 // The HTTP virtual host, verified server identity and trust roots all have
 // to match, even when two routes resolve to the same socket address.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 struct PoolKey {
     // Site-local proxies share idle sockets only within their site.
     // Explicit global groups use the worker's original, unscoped pool.

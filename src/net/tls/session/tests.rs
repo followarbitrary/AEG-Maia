@@ -116,6 +116,30 @@ fn ttl_exact_boundary_checked_by_get_take_and_put_without_sleep() {
 }
 
 #[test]
+fn expired_backlog_is_incremental_and_never_returns_a_stale_target() {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(1);
+    let mut state = CacheState::default();
+    for i in 0..128 {
+        state.put(vec![i], vec![i], now, 128, ttl);
+    }
+    let later = now + ttl;
+    assert_eq!(state.get(&[127], later, ttl), None);
+    assert!(state.entries.len() > 64);
+    assert!(!state.keys.contains_key(&[127][..]));
+    assert_eq!(state.take(&[126], later, ttl), None);
+    assert_eq!(state.entries.len(), state.keys.len());
+    state.put(vec![125], vec![42], later, 128, ttl);
+    assert_eq!(state.get(&[125], later, ttl), Some(vec![42]));
+    for _ in 0..128 {
+        state.get(&[0], later, ttl);
+    }
+    assert_eq!(state.entries.len(), 1);
+    assert_eq!(state.take(&[125], later, ttl), Some(vec![42]));
+    assert!(state.keys.is_empty());
+}
+
+#[test]
 fn replacement_refreshes_ttl_and_indexes_never_accumulate_tombstones() {
     let mut state = CacheState::default();
     let now = Instant::now();

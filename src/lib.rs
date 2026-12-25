@@ -19,7 +19,7 @@ pub mod timer;
 pub mod variables;
 
 use config::{Config, ConfigSource};
-use ipc::{ControlMessage, InitFrame, Packet, WorkerIdentity};
+use ipc::WorkerIdentity;
 use module::Registry;
 use std::path::Path;
 
@@ -66,15 +66,14 @@ fn check_with_sources(
     }
     // Check the complete Init frame, including expanded module values, before
     // check, startup or reload can accept a snapshot that workers cannot read.
-    ControlMessage::Init(InitFrame {
-        config: Box::new(config.clone()),
-        worker: WorkerIdentity {
+    ipc::encode_init(
+        &config,
+        &WorkerIdentity {
             slot: usize::MAX,
             generation: u64::MAX,
             incarnation: u64::MAX,
         },
-    })
-    .encode()
+    )
     .map_err(|e| format!("configuration snapshot: {e}"))?;
     let variables = registry.validate_with_variables(&config)?;
     #[cfg(any(target_os = "linux", windows))]

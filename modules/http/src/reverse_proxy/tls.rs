@@ -44,7 +44,7 @@ impl Default for ProxyTlsConfig {
 }
 
 /// A pooled socket carries both the trust decision and the client identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct TlsKey {
     name: ServerName<'static>,
     verify: bool,

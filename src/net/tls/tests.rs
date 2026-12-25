@@ -376,6 +376,89 @@ fn encrypted_round_trip_with_partial_io_and_clean_close() {
 }
 
 #[test]
+fn vectored_plaintext_uses_one_record_and_respects_backpressure() {
+    use std::io::IoSlice;
+    let fixture = Fixture::new();
+    let (io, mut peer) = pair(usize::MAX);
+    let counts = io.counts.clone();
+    let mut server =
+        TlsStream::new(io, fixture.profile.load().unwrap(), Duration::from_secs(10)).unwrap();
+    let mut client = fixture.client();
+    let parts = [
+        IoSlice::new(b"head"),
+        IoSlice::new(b""),
+        IoSlice::new(b"body"),
+    ];
+    assert_eq!(server.write_vectored(&[]).unwrap(), 0);
+    assert_eq!(
+        server.write_vectored(&parts).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    handshake(&mut server, &mut client, &mut peer);
+    let before = counts.borrow().writes;
+    assert_eq!(server.write_vectored(&parts).unwrap(), 8);
+    assert_eq!(counts.borrow().writes, before);
+    server.poll_io().unwrap();
+    assert_eq!(counts.borrow().writes, before + 1);
+    client_poll(&mut client, &mut peer);
+    let mut received = [0; 8];
+    client.reader().read_exact(&mut received).unwrap();
+    assert_eq!(&received, b"headbody");
+
+    let large = vec![7; BUFFER_LIMIT * 2];
+    let written = server
+        .write_vectored(&[IoSlice::new(b"h"), IoSlice::new(&large)])
+        .unwrap();
+    assert!(written > 1 && written <= BUFFER_LIMIT);
+    assert_eq!(
+        server.write_vectored(&parts).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    server.send_close_notify();
+    assert_eq!(
+        server.write_vectored(&parts).unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
+fn limited_ciphertext_vectors_honor_budget_short_writes_and_would_block() {
+    use std::io::IoSlice;
+    let parts = [
+        IoSlice::new(b""),
+        IoSlice::new(b"abc"),
+        IoSlice::new(b"def"),
+    ];
+    let mut buffer = Vec::new();
+    let mut writer = LimitedWriter {
+        io: &mut buffer,
+        remaining: 5,
+    };
+    assert_eq!(writer.write_vectored(&parts).unwrap(), 5);
+    assert_eq!(writer.remaining, 0);
+    assert_eq!(
+        writer.write_vectored(&parts).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(buffer, b"abcde");
+
+    let (mut io, _) = pair(2);
+    let mut writer = LimitedWriter {
+        io: &mut io,
+        remaining: 7,
+    };
+    writer.io.outgoing.borrow_mut().blocked = true;
+    assert_eq!(
+        writer.write_vectored(&parts).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(writer.remaining, 7);
+    writer.io.outgoing.borrow_mut().blocked = false;
+    assert_eq!(writer.write_vectored(&parts).unwrap(), 2);
+    assert_eq!(writer.remaining, 5);
+}
+
+#[test]
 fn slow_ciphertext_writer_has_bounded_buffer_and_flush_pending() {
     let fixture = Fixture::new();
     let (server_io, mut client_io) = pair(usize::MAX);

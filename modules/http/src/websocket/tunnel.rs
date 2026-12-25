@@ -1,15 +1,24 @@
 //! Each half of the tunnel can make progress while the other is blocked.
 //! Inspect the wire incrementally, retaining only a short write or handshake
 //! read-ahead. A successful TLS write still needs a reactor-driven flush.
-use crate::scheduler::WriteProgress;
-use crate::wire::ClientIo;
-const READ_CHUNK: usize = 8192;
 use crate::HttpConfig;
 use crate::reverse_proxy::Peer;
+use crate::scheduler::WriteProgress;
 use crate::websocket::inspect::Inspector;
+use crate::wire::ClientIo;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::time::{Duration, Instant};
+
+const READ_CHUNK: usize = 8192;
+
+// Keep at most one spare per direction on a worker. An idle tunnel holds
+// neither block. Keep a block for the whole drive turn so repeated reads
+// and writes do not need to touch thread-local storage for every frame.
+thread_local! {
+    static SPARES: [Cell<Vec<u8>>; 2] = const { [Cell::new(Vec::new()), Cell::new(Vec::new())] };
+}
 
 pub(crate) struct Budget {
     bytes: usize,
@@ -33,7 +42,11 @@ impl Budget {
 
 struct Pipe {
     inspector: Inspector,
+    spare_slot: usize,
+    // The receive block stays initialized across reads. Only the prefix
+    // ending at `filled` belongs to this read and may reach the inspector.
     data: Vec<u8>,
+    filled: usize,
     pos: usize,
     started: Option<Instant>,
     tls_start: Option<u64>,
@@ -44,6 +57,8 @@ impl Pipe {
     fn new(masked: bool, data: Vec<u8>) -> Self {
         Self {
             inspector: Inspector::new(masked),
+            spare_slot: usize::from(masked),
+            filled: data.len(),
             data,
             pos: 0,
             started: None,
@@ -53,15 +68,15 @@ impl Pipe {
     }
 
     fn pending(&self) -> bool {
-        !self.data.is_empty()
+        self.filled != 0
     }
 
     fn check(&mut self, cfg: &HttpConfig, now: Instant) -> Result<(), u16> {
         if self.pending() && self.started.is_none() {
-            match self.inspector.inspect(&self.data, cfg, now) {
-                Ok(n) => self.data.truncate(n),
+            match self.inspector.inspect(&self.data[..self.filled], cfg, now) {
+                Ok(n) => self.filled = n,
                 Err(code) => {
-                    self.data.clear();
+                    self.filled = 0;
                     return Err(code);
                 }
             }
@@ -75,18 +90,36 @@ impl Pipe {
         src: &mut impl Read,
         budget: &mut Budget,
         spare: usize,
-        buf: &mut [u8; READ_CHUNK],
     ) -> io::Result<usize> {
+        debug_assert!(!self.pending());
         let len = READ_CHUNK.min(budget.bytes).min(spare);
         budget.attempts -= 1;
-        let n = src.read(&mut buf[..len])?;
-        budget.bytes -= n;
-        if self.data.capacity() > spare {
-            self.data = Vec::new();
+        if self.data.capacity() < len {
+            self.data = SPARES.with(|slots| slots[self.spare_slot].take());
         }
-        self.data.reserve_exact(n);
-        self.data.extend_from_slice(&buf[..n]);
+        if self.data.len() < len {
+            self.data.resize(READ_CHUNK, 0);
+        }
+        let n = src.read(&mut self.data[..len])?;
+        if n > len {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        budget.bytes -= n;
+        self.filled = n;
+        if n != 0 && self.data.capacity() > spare {
+            // Keep room for traffic in the opposite direction.
+            self.data.truncate(n);
+            self.data.shrink_to_fit();
+        }
         Ok(n)
+    }
+
+    fn release(&mut self) {
+        debug_assert!(!self.pending());
+        let data = std::mem::take(&mut self.data);
+        if data.capacity() == READ_CHUNK {
+            SPARES.with(|slots| slots[self.spare_slot].set(data));
+        }
     }
 
     fn write(
@@ -96,11 +129,11 @@ impl Pipe {
         now: Instant,
     ) -> io::Result<()> {
         budget.attempts -= 1;
-        if self.pos < self.data.len() {
+        if self.pos < self.filled {
             if self.pos == 0 && self.tls_start.is_none() {
                 self.tls_start = dst.ciphertext_sent();
             }
-            let end = self.data.len().min(self.pos + budget.bytes);
+            let end = self.filled.min(self.pos + budget.bytes);
             let count = dst.write(&self.data[self.pos..end])?;
             if count == 0 {
                 return Err(io::ErrorKind::WriteZero.into());
@@ -112,7 +145,7 @@ impl Pipe {
             }
         } else {
             dst.flush()?;
-            self.data.clear();
+            self.filled = 0;
             self.pos = 0;
             if let Some(started) = self.started.take() {
                 self.inspector
@@ -126,8 +159,13 @@ impl Pipe {
 
     fn park(&mut self, dst: &impl ClientIo, last_activity: &mut Instant, now: Instant) {
         if !self.pending() {
-            self.data = Vec::new();
-        } else if let Some(start) = self.tls_start {
+            self.release();
+            return;
+        }
+        // Do not retain a full receive block across turns for a small frame.
+        self.data.truncate(self.filled);
+        self.data.shrink_to_fit();
+        if let Some(start) = self.tls_start {
             let sent = dst.ciphertext_sent().unwrap_or(start).wrapping_sub(start);
             if self.sent != sent {
                 *last_activity = now;
@@ -146,6 +184,7 @@ impl Pipe {
         if self.inspector.closed() || !self.inspector.at_boundary() {
             return;
         }
+        self.data.truncate(self.filled);
         self.data.reserve_exact(if masked { 8 } else { 4 });
         let payload = code.to_be_bytes();
         if masked {
@@ -161,6 +200,7 @@ impl Pipe {
             self.data.extend_from_slice(&[0x88, 2]);
             self.data.extend_from_slice(&payload);
         }
+        self.filled = self.data.len();
         self.started.get_or_insert(now);
     }
 }
@@ -248,6 +288,8 @@ impl Tunnel {
     }
 
     fn finish(&mut self) -> bool {
+        self.up.release();
+        self.down.release();
         let conn = self.peer.as_mut();
         let first = !std::mem::replace(&mut self.notifying, true);
         matches!(conn.shutdown(first), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted))
@@ -285,7 +327,6 @@ impl Tunnel {
             self.stop(cfg, now, Some(1001));
         }
 
-        let mut buf = [0; READ_CHUNK];
         loop {
             if self.up.inspector.closed() || self.down.inspector.closed() {
                 self.bound_close(cfg, now);
@@ -321,9 +362,9 @@ impl Tunnel {
                         continue;
                     }
                     let read = if to_origin {
-                        pipe.read(client, budget, spare, &mut buf)
+                        pipe.read(client, budget, spare)
                     } else {
-                        pipe.read(origin, budget, spare, &mut buf)
+                        pipe.read(origin, budget, spare)
                     };
                     match read {
                         Ok(0) => {
@@ -383,4 +424,167 @@ fn room(limit: usize, other: &Pipe) -> usize {
         0
     };
     limit.saturating_sub(used).min(limit.div_ceil(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct ShortRead(usize);
+
+    impl Read for ShortRead {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.0 = out.as_ptr() as usize;
+            out[..3].copy_from_slice(b"\x82\x01x");
+            Ok(3)
+        }
+    }
+
+    #[test]
+    fn tunnel_reads_directly_into_pending_data_and_charges_only_received_bytes() {
+        let mut pipe = Pipe::new(false, Vec::new());
+        let mut budget = Budget::new(8192, 2, 16384);
+        let mut source = ShortRead::default();
+        assert_eq!(pipe.read(&mut source, &mut budget, 8192).unwrap(), 3);
+        assert_eq!(source.0, pipe.data.as_ptr() as usize);
+        assert_eq!(&pipe.data[..pipe.filled], b"\x82\x01x");
+        assert_eq!((budget.bytes, budget.attempts), (8189, 1));
+    }
+
+    #[derive(Default)]
+    struct Destination {
+        out: Vec<u8>,
+        allowance: usize,
+        block_flush: bool,
+    }
+
+    impl Read for Destination {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+    }
+
+    impl io::Write for Destination {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if self.allowance == 0 {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let n = self.allowance.min(data.len());
+            self.out.extend_from_slice(&data[..n]);
+            self.allowance -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.block_flush {
+                Err(io::ErrorKind::WouldBlock.into())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl ClientIo for Destination {}
+
+    #[test]
+    fn blocked_write_and_flush_preserve_only_the_received_frame_until_completion() {
+        let mut pipe = Pipe::new(false, Vec::new());
+        let mut budget = Budget::new(16384, 8, 16384);
+        let mut dst = Destination {
+            allowance: 1,
+            block_flush: true,
+            ..Default::default()
+        };
+        let now = Instant::now();
+        let mut activity = now;
+        let mut source = ShortRead::default();
+        pipe.read(&mut source, &mut budget, READ_CHUNK).unwrap();
+        pipe.check(&HttpConfig::default(), now).unwrap();
+        pipe.write(&mut dst, &mut budget, now).unwrap();
+        assert_eq!(
+            pipe.write(&mut dst, &mut budget, now).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        pipe.park(&dst, &mut activity, now);
+        assert_eq!(pipe.pos, 1);
+        assert_eq!(pipe.data.capacity(), 3);
+        dst.allowance = READ_CHUNK;
+        pipe.write(&mut dst, &mut budget, now).unwrap();
+        assert_eq!(
+            pipe.write(&mut dst, &mut budget, now).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(pipe.pending());
+        assert_eq!(pipe.started, Some(now));
+        dst.block_flush = false;
+        pipe.write(&mut dst, &mut budget, now).unwrap();
+        assert_eq!(dst.out, b"\x82\x01x");
+        assert!(!pipe.pending());
+        assert!(pipe.started.is_none());
+        pipe.park(&dst, &mut activity, now);
+        assert_eq!(pipe.data.capacity(), 0);
+        assert_eq!((budget.bytes, budget.attempts), (16384 - 6, 2));
+    }
+
+    #[test]
+    fn blocked_read_keeps_budget_and_tight_lease_leaves_room_for_other_direction() {
+        let mut pipe = Pipe::new(false, Vec::new());
+        let mut budget = Budget::new(32, 4, 6);
+        let mut blocked = Destination::default();
+        assert_eq!(
+            pipe.read(&mut blocked, &mut budget, 3).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(!pipe.pending());
+        let now = Instant::now();
+        let mut activity = now;
+        pipe.park(&blocked, &mut activity, now);
+        assert_eq!(pipe.data.capacity(), 0);
+        assert_eq!((budget.bytes, budget.attempts), (32, 3));
+        let mut input = &b"\x82\x01xmore"[..];
+        assert_eq!(pipe.read(&mut input, &mut budget, 3).unwrap(), 3);
+        assert_eq!(input, b"more");
+        assert_eq!(pipe.data.capacity(), 3);
+        assert_eq!(room(budget.limit, &pipe), 3);
+    }
+
+    #[test]
+    fn short_reads_recycle_initialized_storage_and_forward_only_fresh_bytes() {
+        let mut pipe = Pipe::new(false, Vec::new());
+        let mut budget = Budget::new(READ_CHUNK * 4, 12, 16384);
+        let mut dst = Destination {
+            allowance: READ_CHUNK * 2,
+            ..Default::default()
+        };
+        let mut source = ShortRead::default();
+        let now = Instant::now();
+        let mut activity = now;
+        let config = HttpConfig::default();
+        let mut frame = [0xaa; READ_CHUNK];
+        frame[..4].copy_from_slice(&[0x82, 126, 0x1f, 0xfc]);
+        pipe.read(&mut &frame[..], &mut budget, READ_CHUNK).unwrap();
+        let ptr = pipe.data.as_ptr() as usize;
+        pipe.check(&config, now).unwrap();
+        pipe.write(&mut dst, &mut budget, now).unwrap();
+        pipe.write(&mut dst, &mut budget, now).unwrap();
+        assert_eq!(dst.out, frame);
+        assert_eq!(pipe.data.len(), READ_CHUNK);
+
+        for _ in 0..2 {
+            pipe.read(&mut source, &mut budget, READ_CHUNK).unwrap();
+            assert_eq!(source.0, ptr);
+            pipe.check(&config, now).unwrap();
+            pipe.write(&mut dst, &mut budget, now).unwrap();
+            pipe.write(&mut dst, &mut budget, now).unwrap();
+            pipe.park(&dst, &mut activity, now);
+            assert_eq!(pipe.data.capacity(), 0);
+            SPARES.with(|slots| {
+                let data = slots[pipe.spare_slot].take();
+                assert_eq!(data.len(), READ_CHUNK);
+                slots[pipe.spare_slot].set(data);
+            });
+        }
+        assert_eq!(&dst.out[READ_CHUNK..], b"\x82\x01x\x82\x01x");
+    }
 }

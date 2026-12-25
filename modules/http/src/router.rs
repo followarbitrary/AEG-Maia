@@ -225,6 +225,37 @@ impl RequestPolicy {
     }
 }
 
+// Only the path can change before Routing. Retain a reference to the
+// checked site's table and take ownership only of decoded paths.
+#[doc(hidden)]
+pub struct PhaseTarget<'a> {
+    pub(crate) normalized: Option<String>,
+    routes: PhaseRoutes<'a>,
+}
+
+enum PhaseRoutes<'a> {
+    Table(&'a RouteTable),
+    Custom(&'a Arc<dyn Handler>),
+}
+
+impl PhaseTarget<'_> {
+    pub(crate) fn select(&self, ctx: &HttpContext, path: &str) -> Arc<dyn Handler> {
+        match self.routes {
+            PhaseRoutes::Table(table) => match table.lookup(ctx, path) {
+                Selection::Handler(h) | Selection::Fallback(h) => h.clone(),
+            },
+            PhaseRoutes::Custom(h) => h.clone(),
+        }
+    }
+}
+
+fn decoded_path(path: Cow<'_, str>) -> Option<String> {
+    match path {
+        Cow::Owned(path) => Some(path),
+        Cow::Borrowed(_) => None,
+    }
+}
+
 /// Custom dispatch preserves the same module-wide checks as the router.
 pub(crate) struct GuardedHandler {
     policy: RequestPolicy,
@@ -241,6 +272,14 @@ impl GuardedHandler {
 }
 
 impl Handler for GuardedHandler {
+    fn phase_target(&self, ctx: &HttpContext) -> Result<Option<PhaseTarget<'_>>, u16> {
+        let (_, path) = self.policy.checked_target(ctx)?;
+        Ok(Some(PhaseTarget {
+            normalized: decoded_path(path),
+            routes: PhaseRoutes::Custom(&self.inner),
+        }))
+    }
+
     fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
         self.policy.checked_target(ctx).map_err(Response::empty)?;
         self.inner.websocket(ctx)
@@ -376,12 +415,26 @@ impl Router {
 
     fn lookup(&self, request: &HttpContext) -> Result<Selection<'_>, u16> {
         let (site, path) = self.policy.checked_target(request)?;
-        let table = &self.tables[site];
-        if path == "*" {
-            return Ok(Selection::Fallback(&table.server_options));
+        Ok(self.tables[site].lookup(request, &path))
+    }
+
+    /// Return the selected handler, or the router's own HTTP reply when no
+    /// handler applies. A handler's response is always final.
+    pub fn select(&self, ctx: &HttpContext) -> Result<&dyn Handler, Response> {
+        match self.lookup(ctx).map_err(Response::empty)? {
+            Selection::Handler(handler) => Ok(handler.as_ref()),
+            Selection::Fallback(handler) => Err(handler.handle(ctx)),
         }
-        let Some(methods) = table.methods_for_path(&path) else {
-            return Ok(Selection::Fallback(&table.not_found));
+    }
+}
+
+impl RouteTable {
+    fn lookup(&self, request: &HttpContext, path: &str) -> Selection<'_> {
+        if path == "*" {
+            return Selection::Fallback(&self.server_options);
+        }
+        let Some(methods) = self.methods_for_path(path) else {
+            return Selection::Fallback(&self.not_found);
         };
         // Extended CONNECT addresses the same WebSocket endpoint as an
         // HTTP/1.1 GET Upgrade. Keep CONNECT visible to callbacks and logs.
@@ -397,23 +450,12 @@ impl Router {
                 None
             }
         });
-        Ok(match handler {
+        match handler {
             Some(handler) => Selection::Handler(handler),
             None => Selection::Fallback(&methods.not_allowed),
-        })
-    }
-
-    /// Return the selected handler, or the router's own HTTP reply when no
-    /// handler applies. A handler's response is always final.
-    pub fn select(&self, ctx: &HttpContext) -> Result<&dyn Handler, Response> {
-        match self.lookup(ctx).map_err(Response::empty)? {
-            Selection::Handler(handler) => Ok(handler.as_ref()),
-            Selection::Fallback(handler) => Err(handler.handle(ctx)),
         }
     }
-}
 
-impl RouteTable {
     fn new(
         configured: &[RouteConfig],
         build: &mut impl FnMut(&RouteConfig) -> Result<Arc<dyn Handler>, String>,
@@ -500,6 +542,14 @@ impl RouteTable {
 }
 
 impl Handler for Router {
+    fn phase_target(&self, ctx: &HttpContext) -> Result<Option<PhaseTarget<'_>>, u16> {
+        let (site, path) = self.policy.checked_target(ctx)?;
+        Ok(Some(PhaseTarget {
+            normalized: decoded_path(path),
+            routes: PhaseRoutes::Table(&self.tables[site]),
+        }))
+    }
+
     fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
         self.select(ctx)?.websocket(ctx)
     }

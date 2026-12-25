@@ -484,6 +484,17 @@ pub trait Handler: Send + Sync {
         Ok(None)
     }
 
+    // The worker can retain the validated site until the Routing phase.
+    // Custom dispatchers retain the separate check_target/select_target calls.
+    #[doc(hidden)]
+    fn phase_target(
+        &self,
+        ctx: &HttpContext,
+    ) -> Result<Option<crate::router::PhaseTarget<'_>>, u16> {
+        self.check_target(ctx)?;
+        Ok(None)
+    }
+
     // Only built-in handlers may opt into representation-specific cache keys.
     #[doc(hidden)]
     fn cache_kind(&self) -> crate::handlers::CacheKind {

@@ -17,7 +17,6 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
 /// Hysteresis for worker-local connection tables that store connections inline.
 /// Call once per worker turn, including idle turns, with the current table usage.
 #[derive(Default)]
@@ -25,7 +24,6 @@ pub struct ConnectionTableReclaim {
     sparse_since: Option<Instant>,
 }
 
-#[cfg(windows)]
 impl ConnectionTableReclaim {
     /// Return a target for `shrink_to` after two seconds at or below one quarter
     /// occupancy. Keep spare slots for the next burst. A drained large table
@@ -35,7 +33,7 @@ impl ConnectionTableReclaim {
         self.target_at(len, capacity, Instant::now)
     }
 
-    fn target_at(
+    pub(crate) fn target_at(
         &mut self,
         len: usize,
         capacity: usize,
@@ -1643,7 +1641,6 @@ pub use shared::{AcceptGuard, RegionGuard, SharedMemory};
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn sparse_connection_tables_shrink_only_after_sustained_low_usage() {
         let mut policy = ConnectionTableReclaim::default();

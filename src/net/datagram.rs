@@ -53,9 +53,42 @@ struct Datagram {
     // Serialize revocation with recv_from, even on module-created threads.
     // The old worker acknowledges handoff only after the final receive returns.
     receiving: Mutex<bool>,
+    relay: std::sync::OnceLock<super::quic::Relay>,
 }
 
 impl DatagramSocket {
+    pub(super) fn relay(&self) -> Option<&super::quic::Relay> {
+        self.0.relay.get()
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn install_relay(&self, relay: super::quic::Relay) {
+        self.0.relay.set(relay).expect("single worker bootstrap");
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn set_receiving(
+        &self,
+        enabled: bool,
+        #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
+        #[cfg(target_os = "linux")] token: u64,
+    ) -> io::Result<()> {
+        let mut receiving = self
+            .0
+            .receiving
+            .lock()
+            .map_err(|_| io::Error::other("UDP receiver poisoned"))?;
+        if *receiving != enabled {
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::fd::AsRawFd;
+                poller.set_readable(self.0.socket.as_raw_fd(), token, enabled)?;
+            }
+            *receiving = enabled;
+        }
+        Ok(())
+    }
+
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.0.socket.local_addr()
     }
@@ -217,6 +250,7 @@ impl Connector {
                         packet_reader: Default::default(),
                         local_ip,
                         receiving: Mutex::new(false),
+                        relay: Default::default(),
                     })),
                 )
             })
@@ -224,14 +258,64 @@ impl Connector {
         self
     }
 
+    // Revoke selected reads before acknowledging handoff. Non-QUIC modules
+    // keep their original revoke-on-reload behavior on removed addresses.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn release_udp(
+        &self,
+        indices: &[usize],
+        #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
+        #[cfg(target_os = "linux")] token: u64,
+    ) -> io::Result<()> {
+        if indices.last().is_some_and(|i| *i >= self.udp.len()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for (index, (_, socket)) in self.udp.iter().enumerate() {
+            if socket.relay().is_some_and(|relay| relay.in_use())
+                && indices.binary_search(&index).is_err()
+            {
+                continue;
+            }
+            socket.set_receiving(
+                false,
+                #[cfg(target_os = "linux")]
+                poller,
+                #[cfg(target_os = "linux")]
+                token,
+            )?;
+        }
+        Ok(())
+    }
+
+    // A graceful stop racing with reload still needs one reader for the
+    // previous QUIC owners. Other modules must never restart after quiesce.
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn grant_final_quic(
+        &self,
+        #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
+        #[cfg(target_os = "linux")] token: u64,
+    ) -> io::Result<()> {
+        for (_, socket) in self.udp.iter() {
+            if socket
+                .relay()
+                .is_some_and(|relay| relay.in_use() && relay.serves_previous())
+            {
+                socket.set_receiving(
+                    true,
+                    #[cfg(target_os = "linux")]
+                    poller,
+                    #[cfg(target_os = "linux")]
+                    token,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_windows_udp_ownership(&self, enabled: bool) -> io::Result<()> {
         for (_, handle) in self.udp.iter() {
-            *handle
-                .0
-                .receiving
-                .lock()
-                .map_err(|_| io::Error::other("UDP receiver poisoned"))? = enabled;
+            handle.set_receiving(enabled)?;
         }
         Ok(())
     }
@@ -264,13 +348,8 @@ impl Connector {
         poller: &crate::platform::Poller,
         token: u64,
     ) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
         for (_, handle) in self.udp.iter() {
-            let mut receiving = handle.0.receiving.lock().unwrap_or_else(|p| p.into_inner());
-            if *receiving != enabled {
-                poller.set_readable(handle.0.socket.as_raw_fd(), token, enabled)?;
-                *receiving = enabled;
-            }
+            handle.set_receiving(enabled, poller, token)?;
         }
         Ok(())
     }

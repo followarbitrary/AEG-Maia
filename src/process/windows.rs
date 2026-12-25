@@ -357,6 +357,7 @@ struct Snapshot {
     namespace: String,
     tcp: Vec<ListenerBinding>,
     udp: Vec<ListenerBinding>,
+    handoff: Vec<crate::net::quic::Handoff>,
     peers: Vec<PeerInfo>,
     reaped: BTreeMap<usize, u64>,
     logs: Vec<LogFile>,
@@ -374,6 +375,7 @@ fn spawn_worker<'a>(
     incarnation: u64,
     tcp: impl Iterator<Item = (&'a ListenerBinding, &'a TcpListener)>,
     udp: impl Iterator<Item = (&'a ListenerBinding, &'a UdpSocket)>,
+    handoff: Vec<crate::net::quic::Handoff>,
     live: impl Iterator<Item = PeerInfo>,
     reaped: &BTreeMap<usize, u64>,
     logger: &Logger,
@@ -384,6 +386,7 @@ fn spawn_worker<'a>(
         namespace: namespace.0.clone(),
         tcp,
         udp,
+        handoff,
         peers: live.collect(),
         reaped: reaped.clone(),
         logs: logger
@@ -474,7 +477,10 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
         return Err("invalid worker listener count".into());
     }
     let _winsock = Winsock::start()?;
-    let mut listeners = worker::Listeners::default();
+    let mut listeners = worker::Listeners {
+        handoff: snapshot.handoff,
+        ..Default::default()
+    };
     for binding in snapshot.tcp {
         let socket = TcpListener::from(import(&channel.initial(deadline)?)?);
         if socket.local_addr()? != binding.address {

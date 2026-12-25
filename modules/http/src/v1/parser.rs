@@ -7,12 +7,18 @@ use crate::types::{
 use memchr::{memchr2_iter, memmem};
 use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::task::Poll;
 
 // One short URI and one initial header allocation per thread. The parser
 // takes ownership before doing any work, including invoking user callbacks.
 thread_local! {
     static SPARE_METHOD: Cell<String> = const { Cell::new(String::new()) };
     static SPARE_HEAD: Cell<(String, Vec<Header>)> = const { Cell::new((String::new(), Vec::new())) };
+}
+
+#[cfg(test)]
+pub(super) fn take_spare_head() -> (String, Vec<Header>) {
+    SPARE_HEAD.take()
 }
 
 fn scrub(text: &mut String) {
@@ -188,6 +194,7 @@ pub(super) struct RequestParser {
     request_line_start: usize,
     request_line_done: bool,
     head: Option<ParsedHead>,
+    head_pending: bool,
     receiver: Receiver,
     framing: Option<ResponseFraming>,
     #[cfg(test)]
@@ -207,6 +214,7 @@ impl RequestParser {
         self.request_line_start = 0;
         self.request_line_done = false;
         self.head = None;
+        self.head_pending = false;
         self.receiver = Receiver::default();
         self.framing = None;
     }
@@ -234,6 +242,18 @@ impl RequestParser {
         self.head.as_ref().map(|head| head.head_length)
     }
 
+    pub(super) fn head_pending(&self) -> bool {
+        self.head_pending
+    }
+
+    pub(super) fn pending_upload(&self) -> bool {
+        self.head_pending
+            && self
+                .head
+                .as_ref()
+                .is_some_and(|head| head.body_length() != Some(0))
+    }
+
     /// Limit geometric growth to this request when its final size is known.
     pub(super) fn expected_length(&self) -> Option<usize> {
         let head = self.head.as_ref()?;
@@ -244,7 +264,10 @@ impl RequestParser {
     /// contribute to meeting the minimum transfer rate.
     pub(super) fn body_bytes(&self, input_len: usize) -> usize {
         self.head.as_ref().map_or(0, |head| {
-            if head.chunks.is_some() || !matches!(self.receiver.mode, BodyMode::Buffer) {
+            if self.head_pending
+                || head.chunks.is_some()
+                || !matches!(self.receiver.mode, BodyMode::Buffer)
+            {
                 self.receiver.decoded
             } else {
                 input_len.saturating_sub(head.head_length)
@@ -354,19 +377,23 @@ impl RequestParser {
         limits: ParseLimits,
         on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
     ) -> Result<Option<Incoming>, ParseError> {
-        self.parse_at(input, &mut 0, limits, on_head)
+        self.parse_at(input, &mut 0, limits, |head, raw| {
+            on_head(head, raw.unwrap()).map(Poll::Ready)
+        })
     }
 
     /// The transport owns a mutable receive buffer. After incremental decoding,
     /// discard consumed chunk frames, keeping the original head for sampling
     /// and any unfinished line for the next read. The body moves directly to
     /// the handler on completion. The public slice parser retains wire offsets.
+    /// Only the first head callback receives raw bytes. After Pending, retry
+    /// the callback on wake even when the input has not changed.
     pub(super) fn parse_at(
         &mut self,
         input: &mut Vec<u8>,
         start: &mut usize,
         limits: ParseLimits,
-        on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
+        on_head: impl FnOnce(&mut ParsedHead, Option<&[u8]>) -> Result<Poll<BodyMode>, ParseError>,
     ) -> Result<Option<Incoming>, ParseError> {
         let result =
             self.parse_with_head(&input[*start..], limits, MAX_BUFFERED_BODY_BYTES, on_head)?;
@@ -381,11 +408,15 @@ impl RequestParser {
                 let mut bytes = head.parsed.ctx.head_bytes();
                 if let Some(chunks) = &head.chunks {
                     for name in chunks.declared.iter().chain(&chunks.connection_names) {
-                        bytes += size_of::<String>() + name.capacity();
+                        bytes = bytes.saturating_add(size_of::<String>() + name.capacity());
                     }
                 }
                 bytes
             });
+            if self.head_pending {
+                // Neither the body nor any pipelined suffix has been consumed.
+                return Ok(None);
+            }
             if let Some(chunks) = &mut head.chunks {
                 let keep_from = match chunks.phase {
                     ChunkPhase::Size | ChunkPhase::Trailers => chunks.line_start,
@@ -426,7 +457,7 @@ impl RequestParser {
             if head.parsed.websocket {
                 return Err(error(501, "Protocol upgrade is not supported"));
             }
-            Ok(BodyMode::Buffer)
+            Ok(Poll::Ready(BodyMode::Buffer))
         })?;
         Ok(parsed.map(|incoming| ParsedRequest {
             request: incoming.ctx.request,
@@ -440,9 +471,9 @@ impl RequestParser {
         input: &[u8],
         mut limits: ParseLimits,
         buffered_limit: usize,
-        on_head: impl FnOnce(&mut ParsedHead, &[u8]) -> Result<BodyMode, ParseError>,
+        on_head: impl FnOnce(&mut ParsedHead, Option<&[u8]>) -> Result<Poll<BodyMode>, ParseError>,
     ) -> Result<Option<Incoming>, ParseError> {
-        if input.len() == self.last_input_length {
+        if input.len() == self.last_input_length && !self.head_pending {
             return Ok(None);
         }
         self.last_input_length = input.len();
@@ -450,6 +481,7 @@ impl RequestParser {
         {
             self.parse_passes += 1;
         }
+        let mut raw = None;
         if self.head.is_none() {
             #[cfg(test)]
             {
@@ -471,12 +503,26 @@ impl RequestParser {
                 head: head.parsed.ctx.method == "HEAD",
             });
             // A rejection must retain the same ID seen by the validation callback.
-            let head = self.head.insert(head);
-            self.receiver.mode = on_head(head, &input[..head.head_length])?;
+            raw = Some(&input[..head.head_length]);
+            self.head = Some(head);
         }
         let Some(head) = self.head.as_mut() else {
             return Ok(None);
         };
+        if raw.is_some() || self.head_pending {
+            // A pending callback may change how much request state it owns.
+            head.header_capacity = None;
+            match on_head(head, raw)? {
+                Poll::Pending => {
+                    self.head_pending = true;
+                    return Ok(None);
+                }
+                Poll::Ready(mode) => {
+                    self.head_pending = false;
+                    self.receiver.mode = mode;
+                }
+            }
+        }
         if matches!(self.receiver.mode, BodyMode::Buffer) {
             limits.max_body_bytes = limits.max_body_bytes.min(buffered_limit);
             if head.parsed.consumed - head.head_length > limits.max_body_bytes {
@@ -1275,6 +1321,46 @@ mod tests {
             .unwrap();
         assert_eq!(incoming.ctx.host(), Some("example.com"));
         assert_eq!(incoming.ctx.uri, "/path?key=value");
+    }
+
+    #[test]
+    fn paused_head_preserves_the_complete_body_and_pipeline_across_wakes() {
+        for (framing, body) in [
+            ("Content-Length: 3", "abc"),
+            ("Transfer-Encoding: chunked", "3\r\nabc\r\n0\r\n\r\n"),
+        ] {
+            let mut parser = RequestParser::default();
+            let head = request_with(&format!("{framing}\r\n"));
+            let suffix = b"GET /next HTTP/1.0\r\n\r\n";
+            let wire = [&head[..], body.as_bytes(), suffix].concat();
+            let mut input = [b"done".as_slice(), &wire].concat();
+            let mut start = 4;
+            for first in [true, false] {
+                let pending = parser
+                    .parse_at(&mut input, &mut start, LIMITS, |head_ctx, raw| {
+                        assert_eq!(raw, first.then_some(head.as_slice()));
+                        assert!(head_ctx.context_mut().body.is_empty());
+                        Ok(Poll::Pending)
+                    })
+                    .unwrap();
+                assert!(pending.is_none());
+                assert!(parser.head_pending());
+                assert_eq!(parser.body_bytes(input.len()), 0);
+                assert!(parser.retained_bytes() > 0);
+                assert_eq!(&input[start..], &wire);
+            }
+            let complete = parser
+                .parse_at(&mut input, &mut start, LIMITS, |_, raw| {
+                    assert!(raw.is_none());
+                    Ok(Poll::Ready(BodyMode::Buffer))
+                })
+                .unwrap()
+                .unwrap();
+            assert!(!parser.head_pending());
+            assert_eq!(parser.head_passes, 1);
+            assert_eq!(&complete.ctx.body, b"abc");
+            assert_eq!(&input[start + complete.consumed..], suffix);
+        }
     }
 
     #[test]

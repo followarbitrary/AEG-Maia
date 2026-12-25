@@ -1,0 +1,324 @@
+use super::*;
+use crate::admission::Admission;
+use crate::{Continuation, PhaseAction};
+use std::sync::Mutex;
+use std::task::Poll;
+
+#[derive(Default)]
+struct Gate {
+    starts: AtomicUsize,
+    drops: AtomicUsize,
+    buffered: AtomicUsize,
+    result: Mutex<Option<Result<(), u16>>>,
+    waker: Mutex<Option<Waker>>,
+}
+
+impl Gate {
+    fn complete(&self, result: Result<(), u16>) {
+        *self.result.lock().unwrap() = Some(result);
+        let signal = self.waker.lock().unwrap().take().unwrap();
+        signal.wake();
+    }
+}
+
+struct Wait(Arc<Gate>);
+
+impl Continuation for Wait {
+    fn poll(&mut self, _: &ExchangeContext, waker: &Waker, _: Instant) -> Poll<Result<(), u16>> {
+        if let Some(done) = self.0.result.lock().unwrap().take() {
+            return Poll::Ready(done);
+        }
+        *self.0.waker.lock().unwrap() = Some(waker.clone());
+        Poll::Pending
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.0.buffered.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.0.waker.lock().unwrap().take();
+        self.0.drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn gated(now: Instant, cfg: &HttpConfig) -> (State, Arc<Gate>) {
+    let gate = Arc::new(Gate::default());
+    let mut worker = ExchangeContext::new(Connector::new(), TimerService::new(), cfg);
+    let shared = gate.clone();
+    crate::phase::test_access(&mut worker, move |ctx| {
+        if ctx.path() != "/wait" {
+            return PhaseAction::Next;
+        }
+        assert!(ctx.body.is_empty());
+        shared.starts.fetch_add(1, Ordering::Relaxed);
+        PhaseAction::Suspend(Box::new(Wait(shared.clone())))
+    });
+    let mut state = State::new(now);
+    state.exchanges = Some(Arc::new(worker));
+    state.waker = Some(Waker::noop().clone());
+    (state, gate)
+}
+
+const EXPECT: &[u8] =
+    b"POST /wait HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n";
+
+#[test]
+fn phase_log_sees_final_status_before_request_id_reuse_without_access_logging() {
+    #[derive(Clone, Default)]
+    struct Observer(Arc<Mutex<Vec<Option<u16>>>>);
+
+    impl crate::HttpSubmodule for Observer {
+        fn name(&self) -> &'static str {
+            "observer"
+        }
+
+        fn register(
+            &self,
+            _: &toml::Table,
+            phases: &mut crate::PhaseRegistry,
+        ) -> Result<(), String> {
+            phases.register(crate::Phase::Log, 0, Arc::new(self.clone()))
+        }
+    }
+
+    impl crate::PhaseHandler for Observer {
+        fn log(&self, record: crate::PhaseLog<'_>) {
+            assert_eq!(record.request_id, "transport-id");
+            self.0.lock().unwrap().push(record.status);
+        }
+    }
+
+    let now = Instant::now();
+    let cfg = HttpConfig {
+        access_log: false,
+        phase_modules: vec![toml::from_str("name = 'observer'").unwrap()],
+        ..Default::default()
+    };
+    let observer = Observer::default();
+    let mut worker = ExchangeContext::new(Connector::new(), TimerService::new(), &cfg);
+    worker.phases =
+        crate::phase::PhaseEngine::compile(&cfg, &[Box::new(observer.clone())]).unwrap();
+    let mut state = State::new(now);
+    state.exchanges = Some(Arc::new(worker));
+    let mut app = TestHandler::new();
+    for invalid in [false, true] {
+        app.invalid = invalid;
+        let mut io = ScriptedIo::new(&request("/log"));
+        let result = tick(&mut state, &mut io, &cfg, &app, false, now);
+        assert!(result.logs.is_empty());
+    }
+    assert_eq!(*observer.0.lock().unwrap(), [Some(200), Some(500)]);
+}
+
+#[test]
+fn resumed_access_delivers_same_packet_body_then_pipeline_before_parking() {
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let app = TestHandler::new();
+    let (mut state, gate) = gated(now, &cfg);
+    let mut io = ScriptedIo::new(EXPECT);
+    io.input.extend(b"abc");
+    io.input.extend(request("/next"));
+    let mut ids = ["first", "second"].into_iter();
+    let mut drive = |state: &mut State, io: &mut ScriptedIo| {
+        state.tick(
+            io,
+            &cfg,
+            &app,
+            false,
+            &mut |_| ids.next().map(String::from),
+            now,
+        )
+    };
+    let blocked = drive(&mut state, &mut io);
+    assert!(blocked.alive && blocked.logs.is_empty() && state.waiting);
+    assert_eq!(io.read_calls, 1);
+    assert!(io.input.is_empty());
+    assert!(io.output.is_empty());
+    assert_eq!(app.count(), 0);
+    gate.complete(Ok(()));
+    let done = drive(&mut state, &mut io);
+    assert!(done.alive && !state.waiting);
+    // ScriptedIo cannot confirm a drained Linux read edge. Only a final
+    // WouldBlock probe is needed after both buffered replies are flushed.
+    assert_eq!(io.read_calls, if cfg!(target_os = "linux") { 2 } else { 1 });
+    assert_eq!(gate.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(gate.drops.load(Ordering::Relaxed), 1);
+    assert_eq!(app.count(), 2);
+    assert_eq!(done.logs.len(), 2);
+    assert_eq!(done.logs[0].request_id, "first");
+    assert_eq!(done.logs[1].request_id, "second");
+    let wire = text(&io);
+    assert!(!wire.contains("100 Continue"));
+    assert!(wire.contains("\r\n\r\nabcHTTP/1.1 200 "));
+    assert!(wire.ends_with("/next"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn access_wake_drains_the_remaining_read_edge_and_fin() {
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let app = TestHandler::new();
+    let (mut state, gate) = gated(now, &cfg);
+    let first = request("/wait");
+    let mut io = ScriptedIo::new(&first);
+    io.input.extend(request("/next"));
+    io.read_quantum = first.len();
+    io.eof = true;
+
+    let blocked = tick(&mut state, &mut io, &cfg, &app, false, now);
+    assert!(blocked.alive && state.waiting && blocked.logs.is_empty());
+    assert_eq!(io.read_calls, 1);
+    assert!(!io.input.is_empty());
+    gate.complete(Ok(()));
+    let done = tick(&mut state, &mut io, &cfg, &app, false, now);
+    assert!(!done.alive);
+    assert_eq!(io.read_calls, 3);
+    assert_eq!(io.write_calls, 2);
+    assert_eq!(
+        done.logs.iter().map(AccessLog::path).collect::<Vec<_>>(),
+        [Some("/wait"), Some("/next")]
+    );
+}
+
+#[test]
+fn suspended_access_keeps_proxy_lease_and_defers_continue_and_upload_rate_clock() {
+    let now = Instant::now();
+    let cfg = HttpConfig {
+        trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+        max_connections_per_ip: 1,
+        min_read_grace_ms: 50,
+        body_timeout_ms: 2_000,
+        ..HttpConfig::default()
+    };
+    let app = TestHandler::new();
+    let (mut state, gate) = gated(now, &cfg);
+    let admission = Admission::new(cfg.max_buffer_bytes);
+    let client = "192.0.2.1:88".parse().unwrap();
+    state.lease = admission.acquire("10.0.0.1:90".parse().unwrap(), &cfg);
+    let mut io = ScriptedIo::new(&EXPECT[..EXPECT.len() - 2]);
+    io.input.extend(b"X-Forwarded-For: 192.0.2.1\r\n\r\n");
+    let initial = tick(&mut state, &mut io, &cfg, &app, false, now);
+    assert!(initial.alive && initial.logs.is_empty() && state.waiting);
+    assert_eq!(state.deadline(&cfg), Some(cfg.body_deadline(now)));
+    assert!(admission.acquire(client, &cfg).is_none());
+    let later = now + Duration::from_millis(500);
+    assert!(tick(&mut state, &mut io, &cfg, &app, false, later).alive);
+    assert!(io.output.is_empty());
+    assert_eq!(io.read_calls, 1);
+    gate.complete(Ok(()));
+    assert!(tick(&mut state, &mut io, &cfg, &app, false, later).alive);
+    assert_eq!(text(&io), "HTTP/1.1 100 Continue\r\n\r\n");
+    assert!(admission.acquire(client, &cfg).is_none());
+    io.input.extend(b"abc");
+    let done = tick(&mut state, &mut io, &cfg, &app, false, later);
+    assert_eq!(done.logs.len(), 1);
+    assert_eq!(done.logs[0].status, 200);
+    assert_eq!(done.logs[0].client_ip, Some(client.ip()));
+    assert_eq!(text(&io).matches("100 Continue").count(), 1);
+    assert!(admission.acquire(client, &cfg).is_some());
+}
+
+#[test]
+fn access_waker_resumes_bodyless_denial_and_preserves_the_next_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (stream, _peer) = core_pair(&listener);
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let app = TestHandler::new();
+    let (mut state, gate) = gated(now, &cfg);
+    // Preload the pipeline so the only event after suspension is the
+    // continuation's notification through the real connection scheduler.
+    state.input = request("/wait");
+    state.input.extend(request("/next"));
+    state.request_started = Some(now);
+    let mut conn = Connection::new(stream, now);
+    conn.state = state;
+    let mut scheduler = Scheduler::new(TimerService::new());
+    scheduler.insert(conn, &cfg).unwrap();
+    scheduler.wake_all();
+    assert!(scheduler.tick(&cfg, &app, false).unwrap().is_empty());
+    assert!(!scheduler.has_pending_work());
+    gate.complete(Err(403));
+    assert!(scheduler.has_pending_work());
+    let logs = scheduler.tick(&cfg, &app, false).unwrap();
+    assert_eq!(
+        logs.iter().map(|r| r.status).collect::<Vec<_>>(),
+        [403, 200]
+    );
+    assert_ne!(logs[0].request_id, logs[1].request_id);
+    assert_eq!(app.count(), 1);
+    assert!(!scheduler.has_pending_work());
+}
+
+#[test]
+fn access_denial_closes_before_unconsumed_upload_and_pipeline() {
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let app = TestHandler::new();
+    let (mut state, gate) = gated(now, &cfg);
+    let mut io = ScriptedIo::new(EXPECT);
+    io.input.extend(b"abc");
+    io.input.extend(request("/next"));
+    assert!(tick(&mut state, &mut io, &cfg, &app, false, now).alive);
+    gate.complete(Err(403));
+    let done = tick(&mut state, &mut io, &cfg, &app, false, now);
+    assert!(!done.alive);
+    assert_eq!(done.logs.len(), 1);
+    assert_eq!(done.logs[0].status, 403);
+    assert!(text(&io).starts_with("HTTP/1.1 403 "));
+    assert_eq!(app.count(), 0);
+}
+
+#[test]
+fn access_timeout_precedes_late_success_and_cancels_the_task_once() {
+    let now = Instant::now();
+    let cfg = HttpConfig {
+        header_timeout_ms: 1,
+        body_timeout_ms: 10,
+        idle_timeout_ms: 20,
+        ..HttpConfig::default()
+    };
+    let app = TestHandler::new();
+    for (wire, ms, status) in [(request("/wait"), 20, 504), (EXPECT.to_vec(), 10, 408)] {
+        let (mut state, gate) = gated(now, &cfg);
+        let mut io = ScriptedIo::new(&wire);
+        assert!(tick(&mut state, &mut io, &cfg, &app, false, now).alive);
+        let deadline = now + Duration::from_millis(ms);
+        assert_eq!(state.deadline(&cfg), Some(deadline));
+        gate.complete(Ok(()));
+        let done = tick(&mut state, &mut io, &cfg, &app, false, deadline);
+        assert!(!done.alive);
+        assert_eq!(done.logs.len(), 1);
+        assert_eq!(done.logs[0].status, status);
+        assert_eq!(gate.drops.load(Ordering::Relaxed), 1);
+        assert_eq!(app.count(), 0);
+        assert!(!text(&io).contains("100 Continue"));
+    }
+}
+
+#[test]
+fn paused_access_recharges_growth_and_releases_on_drop() {
+    let now = Instant::now();
+    let cfg = HttpConfig::default();
+    let app = TestHandler::new();
+    for grow in [true, false] {
+        let (mut state, gate) = gated(now, &cfg);
+        let mut io = ScriptedIo::new(&request("/wait"));
+        assert!(tick(&mut state, &mut io, &cfg, &app, false, now).alive);
+        if grow {
+            gate.buffered.store(cfg.max_buffer_bytes, Ordering::Relaxed);
+            let done = tick(&mut state, &mut io, &cfg, &app, false, now);
+            assert!(!done.alive);
+            assert_eq!(done.logs[0].status, 503);
+        }
+        drop(state);
+        assert_eq!(gate.drops.load(Ordering::Relaxed), 1);
+        assert!(gate.waker.lock().unwrap().is_none());
+        assert_eq!(app.count(), 0);
+    }
+}

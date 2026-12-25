@@ -9,10 +9,16 @@ struct StreamingEcho {
     max_streams: usize,
 }
 
+#[derive(Default)]
+struct EchoSession {
+    ready: bool,
+    draining: bool,
+}
+
 impl Application for StreamingEcho {
     type Budget = TestBudget;
     type Event = u64;
-    type Session = bool;
+    type Session = EchoSession;
     type Uni = ();
     type Bidi = u64;
 
@@ -20,16 +26,25 @@ impl Application for StreamingEcho {
         self.max_streams
     }
 
-    fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
+    fn start(&self, _: &mut EchoSession) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
     }
 
-    fn receive_uni(ready: &mut bool, stream: &mut (), bytes: &[u8], fin: bool) -> Result<(), u64> {
-        Echo::receive_uni(ready, stream, bytes, fin)
+    fn receive_uni(
+        session: &mut EchoSession,
+        stream: &mut (),
+        bytes: &[u8],
+        fin: bool,
+    ) -> Result<(), u64> {
+        Echo::receive_uni(&mut session.ready, stream, bytes, fin)
     }
 
     fn open(&self, _: &TestBudget, id: u64, _: Instant) -> Option<u64> {
         Some(id)
+    }
+
+    fn draining(session: &EchoSession) -> bool {
+        session.draining
     }
 
     fn wants_write(_: &u64) -> bool {
@@ -37,18 +52,23 @@ impl Application for StreamingEcho {
     }
 
     fn poll(
-        ready: &mut bool,
+        session: &mut EchoSession,
         id: &mut u64,
         input: &mut Input<'_>,
         output: &mut Output,
         ctx: &mut Context<'_, Self>,
     ) -> Result<Action, u64> {
-        assert!(*ready, "control preface before first request");
+        assert!(session.ready, "control preface before first request");
         assert_eq!(ctx.tls.server_name.as_deref(), Some("localhost"));
         assert_eq!(ctx.tls.negotiated_alpn.as_deref(), Some(ALPN));
         assert_eq!(ctx.tls.protocol_version, Some(0x0304));
         if input.available() == b"reset" {
             return Ok(Action::Reset);
+        }
+        // A protocol-requested close sends CONNECTION_CLOSE after ACKs.
+        // Worker retirement instead closes silently to protect pending reads.
+        if input.available() == b"last" {
+            session.draining = true;
         }
         let stop = input.available() == b"stop";
         output.data.extend(input.available());
@@ -103,7 +123,7 @@ impl Pair {
         );
         let connector = Connector::new();
         let signal = Arc::new(Signal {
-            id: [0; 8],
+            id: Default::default(),
             ready: Ready::default(),
             queued: AtomicBool::new(false),
         });
@@ -445,11 +465,6 @@ fn final_data_remains_readable_after_peer_closes_an_acknowledged_connection() {
     assert_eq!(pair.client.write(id, b"last").unwrap(), 4);
     pair.client.finish(id).unwrap();
     pair.until(|client| client.flushed(id));
-    let entry = pair.server.connections.values_mut().next().unwrap();
-    entry
-        .conn
-        .drain(false, Instant::now(), &pair.server.service.config);
-    entry.signal.wake_by_ref();
     // Drive ACKs, deliberately postponing the application read until after
     // the server sees the last ACK and sends CONNECTION_CLOSE.
     let end = Instant::now() + Duration::from_secs(5);

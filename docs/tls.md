@@ -91,7 +91,7 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 `version = "v3"` 时，[HTTP 模块](../modules/http/src/tls.rs)配置 TLS 1.3 和 ALPN `h3`，将服务端配置交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束，禁用 0-RTT。
 
-证书、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载会关闭旧 QUIC 连接，详见 [HTTP/3 运行限制](../README.md#启用-http3)。
+证书、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载时已接纳的请求仍由原 QUIC 连接处理，详见 [HTTP/3 运行限制](../README.md#启用-http3)。
 
 ## rustls 与 OpenSSL 的选择
 
@@ -210,7 +210,7 @@ HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_vers
 
 TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。握手失败或 QUIC 协议错误直接断开时也可能没有 HTTP 记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
-证书不自动热监控。替换文件后显式 reload，候选校验失败时保留旧代。成功后新 worker 加载新证书，旧 TCP 连接在旧代排空，旧 QUIC 连接需要重连。检查与 worker 加载之间文件变化仍可能导致新 worker 启动失败，应原子替换文件并保留回退版本。
+证书不自动热监控。替换文件后显式 reload，候选校验失败时保留旧代。成功后新 worker 加载新证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用旧证书的握手快照完成排空。检查与 worker 加载之间文件变化仍可能导致新 worker 启动失败，应原子替换文件并保留回退版本。
 
 ```sh
 ./target/assembled/http-tls/target/release/aeg-maia -s reload -p aeg-maia.pid

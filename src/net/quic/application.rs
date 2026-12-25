@@ -241,6 +241,14 @@ pub trait Application: Sized {
         false
     }
     fn wants_write(stream: &Self::Bidi) -> bool;
+    /// Optionally finish a short reply with a separate reliable STREAM frame
+    /// in the same turn as the first frame. Return the entire buffered suffix
+    /// only if it fits in `limit` bytes. Never read a source or wait for I/O.
+    /// On None, keep the stream ready for its normal write callback.
+    fn take_buffered_fin(_stream: &mut Self::Bidi, _limit: usize) -> Option<VecDeque<u8>> {
+        None
+    }
+
     fn poll(
         session: &mut Self::Session,
         stream: &mut Self::Bidi,

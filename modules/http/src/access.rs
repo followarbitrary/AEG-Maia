@@ -18,10 +18,14 @@ impl AccessFields {
         lease: Option<&Lease>,
         tls: Option<&Arc<TlsHandshakeInfo>>,
     ) {
+        let mut request = request();
+        if let Ok(ctx) = &mut request {
+            ctx.finish_phases(status);
+        }
         if !config.access_log {
             return;
         }
-        logs.push(match request() {
+        logs.push(match request {
             Ok(ctx) => self.capture(ctx, status, config.access_log_include_query),
             Err(request_id) => AccessLog {
                 peer_addr: lease.map(|lease| lease.peer_addr),

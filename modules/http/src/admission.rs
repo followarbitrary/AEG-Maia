@@ -126,12 +126,14 @@ impl HttpContext {
         tls: Option<Arc<TlsHandshakeInfo>>,
         handler: &dyn Handler,
         upload: bool,
+        worker: Option<&crate::ExchangeContext>,
     ) -> Result<(), u16> {
+        let phases = worker.map(|w| &w.phases).filter(|p| p.extended());
         let result = lease
             .as_deref_mut()
             .map_or(Ok(()), |lease| lease.admit_head(config, &self.headers))
             .and_then(|()| {
-                if upload {
+                if upload && phases.is_none() {
                     self.prepare_upload(handler)
                 } else {
                     Ok(())
@@ -142,7 +144,13 @@ impl HttpContext {
             self.request.client_ip = Some(lease.client_ip());
         }
         self.request.tls = tls;
-        result
+        if let Some(engine) = phases {
+            engine.observe(self);
+            result?;
+            self.run_phases(engine, handler, upload)
+        } else {
+            result
+        }
     }
 }
 

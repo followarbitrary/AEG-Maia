@@ -1,7 +1,9 @@
 //! HTTP byte streams and small, exactly sized HTTP/1 wire buffers.
 use aeg_maia::net::Connection as CoreConnection;
 use std::cell::Cell;
-use std::io::{self, Read, Write};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::io;
+use std::io::{Read, Write};
 use std::thread::LocalKey;
 
 /// A raw HTTP/1 connection or an individual WebSocket DATA stream.

@@ -63,6 +63,8 @@ pub(super) struct Connection<A: Application> {
     closing: Option<Close>,
     gone: bool,
     drain_end: Option<Instant>,
+    worker_draining: bool,
+    retire_after: Option<Instant>,
 }
 
 impl<A: Application> Connection<A> {
@@ -108,6 +110,8 @@ impl<A: Application> Connection<A> {
             closing: None,
             gone: false,
             drain_end: None,
+            worker_draining: false,
+            retire_after: None,
         })
     }
 
@@ -235,6 +239,17 @@ impl<A: Application> Connection<A> {
                         .ok_or(ENCODING)?
                     {
                         self.flows.acknowledge(id, bytes);
+                        // Recovery reports a delivery once, even across PTO
+                        // copies. Only response progress can renew an active
+                        // drain, never control traffic or an expired deadline.
+                        if self.flows.draining
+                            && id & 3 == 0
+                            && bytes != 0
+                            && self.drain_end.is_some_and(|end| now < end)
+                        {
+                            self.drain_end =
+                                Some(now + Duration::from_millis(service.config.drain_timeout_ms));
+                        }
                     }
                 }
                 4 | 5 => {
@@ -362,10 +377,11 @@ impl<A: Application> Connection<A> {
         Ok(())
     }
 
-    pub fn drain(&mut self, handoff: bool, now: Instant, config: &Config) {
-        if handoff || self.handshake.info.is_none() {
+    pub fn drain(&mut self, now: Instant, config: &Config) {
+        if self.handshake.info.is_none() {
             self.closing = Some(Close::Application(A::NO_ERROR));
         } else {
+            self.worker_draining = true;
             self.flows.shutdown();
             self.drain_end = Some(now + Duration::from_millis(config.drain_timeout_ms));
         }
@@ -408,14 +424,33 @@ impl<A: Application> Connection<A> {
                     self.closing = Some(code);
                 }
                 next = ctx.next.unwrap_or(next);
-                if self.flows.draining {
+                if self.flows.draining && self.closing.is_none() {
                     let end = *self.drain_end.get_or_insert_with(|| {
                         now + Duration::from_millis(config.drain_timeout_ms)
                     });
-                    if self.flows.drained() || now >= end {
+                    let drained = self.flows.drained();
+                    if drained && self.worker_draining && self.flows.idle() {
+                        // GOAWAY and all response FINs have been acknowledged.
+                        // A transport ACK does not mean the application has read
+                        // the data. An immediate CONNECTION_CLOSE can discard it.
+                        // Service straggling packets for one bounded PTO, then
+                        // retire silently. Peer close or timeout still wins.
+                        let retire = *self.retire_after.get_or_insert_with(|| {
+                            let delay = self
+                                .path
+                                .pto()
+                                .clamp(Duration::from_millis(10), Duration::from_millis(250));
+                            end.min(now + delay)
+                        });
+                        if now >= retire {
+                            return None;
+                        }
+                        next = next.min(retire);
+                    } else if drained || now >= end {
                         self.closing = Some(Close::Application(A::NO_ERROR));
+                    } else {
+                        next = next.min(end);
                     }
-                    next = next.min(end);
                 }
             }
             self.check_budget();

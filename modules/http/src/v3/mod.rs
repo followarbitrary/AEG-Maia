@@ -41,7 +41,14 @@ pub(super) fn start(
             .handshake_timeout_ms,
         idle_timeout_ms: c.idle_timeout_ms,
         keep_alive_timeout_ms: c.effective_keep_alive_timeout_ms(),
-        drain_timeout_ms: c.write_timeout_ms.max(c.body_timeout_ms),
+        // A stream admitted before GOAWAY may still need to finish its upload,
+        // run access checks, wait for an upstream, then deliver its response.
+        // The stage deadlines still apply. Only acknowledged response data
+        // refreshes this additional guard against a non-reading peer.
+        drain_timeout_ms: c.header_timeout_ms.max(c.body_timeout_ms)
+            + c.idle_timeout_ms
+            + c.effective_proxy_response_timeout_ms()
+            + c.write_timeout_ms,
         max_bidi_total: if c.keep_alive {
             c.keep_alive_max_requests
         } else {
@@ -239,6 +246,13 @@ impl quic::Application for Http3 {
 
     fn wants_write(stream: &Self::Bidi) -> bool {
         stream.wants_write()
+    }
+
+    fn take_buffered_fin(
+        stream: &mut Self::Bidi,
+        limit: usize,
+    ) -> Option<std::collections::VecDeque<u8>> {
+        stream.take_buffered_fin(limit)
     }
 
     fn poll(

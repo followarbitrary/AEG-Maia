@@ -19,6 +19,7 @@ mod huffman;
 mod matcher;
 #[cfg(test)]
 mod parity;
+pub mod phase;
 mod proxy;
 mod rate;
 mod request_id;
@@ -42,6 +43,10 @@ pub use config::{
     WebSocketUpstream,
 };
 pub use handlers::RouteHandlers;
+pub use phase::{
+    Continuation, HttpSubmodule, Phase, PhaseAction, PhaseConfig, PhaseHandler, PhaseLog,
+    PhaseRegistry,
+};
 pub use reverse_proxy::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
 pub use router::Router;
 pub use static_files::StaticFileHandler;
@@ -104,6 +109,7 @@ pub struct HttpModule {
     // table derives its shared IP hash salt from this private seed.
     admission_hash: std::hash::RandomState,
     handler_factory: Option<Box<HandlerFactory>>,
+    submodules: Vec<Box<dyn HttpSubmodule>>,
     state: Mutex<Option<WorkerState>>,
 }
 
@@ -120,6 +126,7 @@ pub struct ExchangeContext {
     shared: Option<Arc<reverse_proxy::SharedWorker>>,
     files: static_files::Files,
     timers: TimerService,
+    phases: phase::PhaseEngine,
 }
 
 impl ExchangeContext {
@@ -143,6 +150,7 @@ impl ExchangeContext {
         Self {
             connector,
             resolver: Resolver::default(),
+            phases: phase::PhaseEngine::default(),
             forwarded_hosts,
             upstreams: reverse_proxy::Pool::new(timers.clone(), config),
             upstream_buffers: None,
@@ -173,6 +181,8 @@ struct WorkerState {
     #[cfg(windows)]
     rejected: Vec<(Instant, AcceptedConnection)>,
     quic: Option<v3::Server>,
+    // Stop after draining/dropping requests and before dropping worker services.
+    _phase_modules: phase::Started,
     exchanges: Arc<ExchangeContext>,
     admission: Admission,
     draining: bool,
@@ -217,6 +227,13 @@ impl HttpModule {
     /// Construct an inert module. Runtime state is created only by worker start.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Add a statically linked implementation to the HTTP catalog. Configuration
+    /// selects enabled instances. The same catalog must be built in each process.
+    pub fn with_submodule(mut self, module: impl HttpSubmodule + 'static) -> Self {
+        self.submodules.push(Box::new(module));
+        self
     }
 
     /// Replace configured routing with a fork-safe handler. Module-wide host,
@@ -269,6 +286,7 @@ impl Module for HttpModule {
 
     fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {
         let config = HttpConfig::parse(config)?;
+        phase::PhaseEngine::compile(&config, &self.submodules)?;
         if let Some(tls) = &config.tls {
             tls.load_for_version(&config.version)?;
         }
@@ -394,6 +412,7 @@ impl Module for HttpModule {
 
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut config = HttpConfig::parse(ctx.config.modules.get(self.name()))?;
+        let phases = phase::PhaseEngine::compile(&config, &self.submodules)?;
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = !config.listen.is_empty();
         let custom = self
@@ -419,6 +438,7 @@ impl Module for HttpModule {
             forwarded_hosts,
             ctx.config.process.workers,
         );
+        exchanges.phases = phases;
         let memory = ctx.shared.clone();
         exchanges.shared = Some(reverse_proxy::SharedWorker::new(
             memory.clone(),
@@ -442,14 +462,21 @@ impl Module for HttpModule {
             ctx.incarnation,
         )?;
         // Admission has recorded whether HTTP/1 can serve static files.
-        // Compiled routes and shared response bodies now belong to the handler.
+        // The handler and phase engine now own the compiled configuration.
         config.routes = Vec::new();
+        config.phase_modules = Vec::new();
         config.upstreams.clear();
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
         exchanges.upstream_buffers = Some(admission.buffer_hint());
+        let phase_modules = if enabled {
+            exchanges.phases.start(ctx, &exchanges)?
+        } else {
+            phase::Started::default()
+        };
         let mut state = WorkerState {
+            _phase_modules: phase_modules,
             #[cfg(target_os = "linux")]
             balance_proxy_connections,
             quic: None,
@@ -710,15 +737,9 @@ impl Module for HttpModule {
     }
 
     fn stop(&self, ctx: &WorkerContext) {
-        let enabled = self
-            .state
-            .lock()
-            .map(|mut state| {
-                state
-                    .take()
-                    .is_some_and(|state| !state.config.listen.is_empty())
-            })
-            .unwrap_or(false);
+        // Let request destructors and submodule stop callbacks run outside the lock.
+        let state = self.state.lock().ok().and_then(|mut state| state.take());
+        let enabled = state.is_some_and(|state| !state.config.listen.is_empty());
         if enabled {
             let _ = ctx.logger.info(self.name(), "HTTP module stopped");
         }

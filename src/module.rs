@@ -48,6 +48,12 @@ pub struct PeerInfo {
 pub trait PeerDirectory: Send + Sync {
     fn peers(&self) -> Vec<PeerInfo>;
 
+    /// Current identity in one slot. Implementations can avoid cloning the
+    /// entire directory for each direct datagram.
+    fn peer(&self, slot: usize) -> Option<PeerInfo> {
+        self.peers().into_iter().find(|peer| peer.slot == slot)
+    }
+
     /// Latest incarnation the master has confirmed exited in each slot.
     /// A missing live peer alone does not prove exit. Only reclaim resources
     /// whose owner incarnation is at most this value for the same slot.

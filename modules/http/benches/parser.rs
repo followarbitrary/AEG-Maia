@@ -8,6 +8,18 @@ use maia_module_http::{ExchangeContext, HttpConfig, VARIABLES, websocket};
 // The standalone parser compiles types.rs but never constructs a transport.
 // Keep the response-only types opaque here, as they are outside the library.
 #[allow(dead_code)]
+mod phase {
+    pub struct RequestState {
+        pub reply: Option<std::sync::Mutex<super::types::Reply>>,
+    }
+    impl RequestState {
+        pub fn bytes(&self) -> usize {
+            unreachable!("the standalone parser never starts request processing")
+        }
+    }
+}
+
+#[allow(dead_code)]
 mod cache {
     pub enum StoredBody {}
 }

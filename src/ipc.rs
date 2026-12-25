@@ -8,7 +8,7 @@
 //! All messages require zero fd_count/flags/reserved, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
-//! Message kinds 1..=10 follow `ControlMessage`
+//! Message kinds 1..=12 follow `ControlMessage`
 //! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
@@ -86,6 +86,11 @@ pub enum ControlMessage {
     Failed(FailureFrame),
     /// Grant a committed worker UDP reads, or revoke before reload quiescence.
     UdpOwnership(bool),
+    /// Release selected UDP listener indices on a retiring worker. The
+    /// worker echoes the exact sorted set after disabling its receive watches.
+    UdpRelease(Vec<usize>),
+    /// Stop admissions now but finish the committed UDP handoff before exit.
+    QuitAwaitUdp,
 }
 
 /// Parsed wire header, not a native-memory or ABI representation.
@@ -106,7 +111,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        1..=10 => Ok(0),
+        1..=12 => Ok(0),
         _ => Err(invalid("unknown control message kind")),
     }
 }
@@ -214,6 +219,17 @@ impl Packet for ControlMessage {
                 w.u8(u8::from(*enabled))?;
                 10
             }
+            Self::UdpRelease(indices) => {
+                if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
+                    return Err(invalid("unordered UDP listener indices"));
+                }
+                w.count(indices.len())?;
+                for &index in indices {
+                    w.usize(index)?;
+                }
+                11
+            }
+            Self::QuitAwaitUdp => 12,
         };
         w.finish(kind)
     }
@@ -266,6 +282,19 @@ impl Packet for ControlMessage {
                 1 => true,
                 _ => return Err(invalid("invalid UDP ownership flag")),
             }),
+            11 => {
+                let count = r.count(8)?;
+                let mut indices = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let i = r.usize()?;
+                    if indices.last().is_some_and(|&n| n >= i) {
+                        return Err(invalid("unordered UDP listener indices"));
+                    }
+                    indices.push(i);
+                }
+                Self::UdpRelease(indices)
+            }
+            12 => Self::QuitAwaitUdp,
             _ => return Err(invalid("unknown control message kind")),
         };
         if !r.remaining().is_empty() {
@@ -860,6 +889,8 @@ mod tests {
                 message: "worker failed: 世界\0\n".into(),
             }),
             ControlMessage::UdpOwnership(true),
+            ControlMessage::UdpRelease(vec![0, 2, 9]),
+            ControlMessage::QuitAwaitUdp,
         ];
         for (index, message) in messages.iter().enumerate() {
             roundtrip(message);
@@ -982,6 +1013,17 @@ mod tests {
         let payload_len = u32::try_from(missing.len() - HEADER_SIZE).unwrap();
         missing[8..12].copy_from_slice(&payload_len.to_le_bytes());
         invalid_frame(&missing);
+    }
+
+    #[test]
+    fn udp_release_requires_bounded_sorted_unique_indices() {
+        for indices in [vec![3, 1], vec![3, 3], (0..=MAX_COLLECTION_ITEMS).collect()] {
+            assert!(ControlMessage::UdpRelease(indices).encode().is_err());
+        }
+        roundtrip(&ControlMessage::UdpRelease(vec![]));
+        let mut duplicate = ControlMessage::UdpRelease(vec![2, 3]).encode().unwrap();
+        duplicate[HEADER_SIZE + 12] = 2;
+        invalid_frame(&duplicate);
     }
 
     #[test]

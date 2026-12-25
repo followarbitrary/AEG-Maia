@@ -10,6 +10,18 @@ const MAX_PENDING: usize = 128;
 
 type Entry = (Box<[u8]>, Box<[u8]>);
 
+// Narrow the search for generated fields using RFC 9204 Appendix A.
+// Application fields and names in disjoint ranges still use the full table.
+fn candidates(name: &[u8]) -> std::ops::Range<usize> {
+    match name {
+        b"content-length" => 4..5,
+        b"date" => 6..7,
+        b"content-type" => 44..55,
+        b"x-request-id" => 0..0,
+        _ => 0..STATIC.len(),
+    }
+}
+
 fn integer_len(bits: u8, value: usize) -> usize {
     let mask = (1 << bits) - 1;
     if value < mask {
@@ -188,12 +200,20 @@ impl Encoder {
         }
         // Most sections have two single-byte prefix integers. Reserve them
         // up front so only extended prefixes need to move the field lines.
-        let mut out = Vec::with_capacity((fields.len() + 2).max(8));
+        // Final responses include a literal 32-byte request ID. Leave room
+        // for the other generated fields and the HTTP/3 frame prefix too.
+        let initial = if matches!(fields.last(), Some((b"x-request-id", _))) {
+            128
+        } else {
+            8
+        };
+        let mut out = Vec::with_capacity((fields.len() + 2).max(initial));
         out.extend_from_slice(&[0, 0]);
         'field: for &(name, value) in fields {
             let secret = sensitive(name);
             let mut static_name = None;
-            for (index, &(key, data)) in STATIC.iter().enumerate() {
+            for index in candidates(name) {
+                let (key, data) = STATIC[index];
                 if key != name {
                     continue;
                 }
@@ -271,6 +291,13 @@ impl Encoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_ranges_keep_every_static_match() {
+        for (index, &(name, _)) in STATIC.iter().enumerate() {
+            assert!(candidates(name).contains(&index));
+        }
+    }
 
     const A: (&[u8], &[u8]) = (b"server", b"a");
     const B: (&[u8], &[u8]) = (b"server", b"b");

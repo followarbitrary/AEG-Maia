@@ -29,7 +29,24 @@ pub(crate) enum Opened {
 }
 
 impl Opening {
-    pub(crate) fn new(ctx: &HttpContext, handler: &dyn Handler, now: Instant) -> Box<Self> {
+    pub(crate) fn after_phases(
+        ctx: &mut HttpContext,
+        handler: &dyn Handler,
+        now: Instant,
+    ) -> Box<Self> {
+        // CONNECT success commits a tunnel. Only the validated WebSocket
+        // handshake can do that. A phase may instead send a final rejection.
+        if let Some(reply) = ctx.take_phase_reply() {
+            let response = match reply {
+                crate::Reply::Buffered(response) => response,
+                _ => Response::empty(500),
+            };
+            return Self::from_request(Err(response), now);
+        }
+        Self::new(ctx, handler, now)
+    }
+
+    fn new(ctx: &HttpContext, handler: &dyn Handler, now: Instant) -> Box<Self> {
         let request = handler
             .validate_head(ctx)
             .and_then(|()| handshake::validate_extended(ctx))
@@ -44,6 +61,10 @@ impl Opening {
                 response
             })
             .and_then(|()| handler.websocket(ctx));
+        Self::from_request(request, now)
+    }
+
+    fn from_request(request: Result<Upgrade, Response>, now: Instant) -> Box<Self> {
         Box::new(Self {
             request: Some(request),
             started: now,

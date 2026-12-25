@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 mod capacity;
 #[path = "http_runtime/h2_client.rs"]
 mod h2_client;
+#[path = "http_runtime/phases.rs"]
+mod phases;
 #[path = "http_runtime/proxy_contention.rs"]
 mod proxy_contention;
 #[path = "http_runtime/shared_limits.rs"]

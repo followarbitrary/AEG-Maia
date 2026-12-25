@@ -1,5 +1,28 @@
 # HTTP 压测
 
+## HTTP 阶段执行与换代
+
+[HTTP 阶段引擎对比](../../docs/http-phase-engine.md#如何复测) 使用 [phases.py](phases.py) 在相同 CPU 分配下交替运行重构前后的二进制。另有 [HTTP/3 换代测试](reload/h3_linux_test.go)，让上游阻塞原连接上的并发流，新连接收到新代响应后再放行旧流。
+
+[尾延迟与上传复测](../../docs/http-phase-tail.md)使用 [tail.py](tail.py)。在独立 Linux 回环环境中准备同一 Go 客户端 `client` 和两个服务端程序 `before`、`optimized`。`focus` 还需要初次重构的 `phase`。在该目录或通过 `--bin` 指定目录运行。
+
+```sh
+python3 tail.py --bin /lab --suite focus --rounds 8 --ms 2000 >focus.csv
+python3 tail.py --bin /lab --suite coverage --rounds 4 --ms 1500 >coverage.csv
+python3 tail.py --bin /lab --suite h3-tail --rounds 8 --ms 2200 >h3-tail.csv
+python3 tail.py --bin /lab --suite h3-cpu --competitors 3 --rounds 8 --ms 1500 >h3-cpu.csv
+```
+
+- `focus` 测 HTTP/1 4 KiB POST 闭环和 HTTP/2、HTTP/3 GET 定速 10000 次/秒。每四轮平衡一次各版本的执行位置和相邻次序。`repeat` 从 `before` 启动独立进程并重新建连，供估计同一二进制的波动。
+- `coverage` 补齐三个协议的 GET、4 KiB POST 在闭环和定速下剩余九组负载。成对交替运行 `before` 和 `optimized`。
+- [`h3-tail`](../../docs/http3-phase-tail.md) 只比较 HTTP/3 闭环 GET、闭环 4 KiB POST 和每秒 10000 次 4 KiB POST。使用重构前的 `before` 和本轮的 `optimized`，交替先后次序。
+- [`h3-cpu`](../../docs/http3-competition.md) 只测 HTTP/3 闭环 4 KiB POST。交替启动 `before` 和 `optimized`，共用 `client`，每次建立 4 个连接，每个连接 4 路并发，校验两字节响应。需至少 3 个可用 CPU。首个 CPU 运行 Worker 及 `--competitors` 个持续占用 CPU 的普通优先级进程，后两个运行客户端。竞争进程覆盖全部轮次，退出时回收。默认 0 个，仅在隔离的压测环境中增加。记录的 `UdpOutDatagrams` 包括同一网络命名空间内两端的发包量。
+- `main_runqueue_ns`、`main_slices` 是窗口两端 Linux `/proc/<pid>/task/<pid>/schedstat` 的差，统计所有 Worker 主线程在运行队列中等待的纳秒数和运行次数。等待不含主动休眠，宿主机未调度虚拟 CPU 的时间也无法靠这个指标完整区分。字段值为零时请检查内核是否提供调度统计。
+- `p99_us` 从实际发起请求开始计时。`planned_p99_us` 从预定到达开始计时，包含前次请求阻塞和客户端调度时间。`planned_tail_*` 仅分解按计划耗时排序的慢请求。各分位值对应的请求可能不同，不能直接相减分解耗时。
+- [固定速率与积压](#固定速率与积压)中的 `serial_blocked_mean`、`pool_blocked_mean`、`ready_mean` 和 `unstarted_mean` 也写入 `phases.py` 和 `tail.py` 的定速 CSV，配合 `in_flight_mean` 和 `backlog_mean` 查看。旧客户端缺少的新增指标留空，不能按零计入统计。
+
+## 场景与协议
+
 单独复测 Linux 固定 CPU 的反代上传时，可用 [pinned-upload.sh](pinned-upload.sh)。它在压测客户端预热完成后采集各 worker 的连接分布，在计时窗口两端采集 CPU 计数。环境、命令及结果见[绑核上传复测](../../docs/linux-performance.md#linux-pinned-upload)。
 
 `run.py` 只对容器本地的 Maia 实例发请求。明文 HTTP/1.1 反代也可用 Go 程序[分机运行](#linux-分机运行)。`inline` 直接访问明文 HTTP/1.1 内联路由，`h1` 通过 HTTP/1.1 反代访问定长上游，`tls`（HTTPS HTTP/1.1）、`h2` 和 HTTP/3 命中内联路由。默认均校验 200 和两字节正文 `ok`。用 `off` 和 `on` 在相同 HTTP/3 负载下比较合并开关。两种协议的服务路径不同。分别参见 [HTTP/1 与 HTTP/2 实测](../../docs/http-measurements.md)和 [HTTP/3 高并发压测](../../docs/http3-performance.md#http-concurrency)。

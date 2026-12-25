@@ -103,9 +103,12 @@ def static_fixture(size):
 
 
 @contextlib.contextmanager
-def server(mode, default_rate, body_bytes, workers, pool, *, streams=32, static_root=None, upload_bytes=0):
+def server(mode, default_rate, body_bytes, workers, pool, *, streams=32, static_root=None, upload_bytes=0,
+           prepare=None):
     binary, text = config(mode, default_rate, body_bytes, workers, pool,
                           streams=streams, static_root=static_root, upload_bytes=upload_bytes)
+    if prepare is not None:
+        binary, text = prepare(binary, text)
     Path("load.toml").write_text(text)
     with open("events", "w+") as log:
         proc = sp.Popen(["./" + binary, "run", "-c", "load.toml"], stdout=log, stderr=log)
@@ -129,16 +132,19 @@ def server(mode, default_rate, body_bytes, workers, pool, *, streams=32, static_
 
 def worker_cpu(pids):
     # Maia keeps its worker and static file threads alive across both barriers.
-    main = files = total = 0
+    main = files = total = waiting = slices = 0
     for pid in pids:
         for task in Path(f"/proc/{pid}/task").iterdir():
-            ns = int((task / "schedstat").read_text().split()[0])
+            ns, wait, runs = map(int, (task / "schedstat").read_text().split()[:3])
             total += ns
             if task.name == str(pid):
                 main += ns
+                waiting += wait
+                slices += runs
             elif (task / "comm").read_text().strip() == "maia-static":
                 files += ns
-    return {"cpu_ns": main, "file_cpu_ns": files, "worker_cpu_ns": total}
+    return {"cpu_ns": main, "file_cpu_ns": files, "worker_cpu_ns": total,
+            "main_runqueue_ns": waiting, "main_slices": slices}
 
 
 def worker_memory(pids):

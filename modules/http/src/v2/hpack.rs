@@ -386,22 +386,25 @@ impl Encoder {
     }
 
     pub(super) fn encode(&mut self, status: u16, headers: &[Header]) -> Vec<u8> {
+        let mut out = Vec::new();
         self.encode_fields(
+            &mut out,
             status,
             headers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
-        )
+        );
+        out
     }
 
     pub(super) fn encode_fields<'a>(
         &mut self,
+        out: &mut Vec<u8>,
         status: u16,
         headers: impl Iterator<Item = (&'a str, &'a str)>,
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
+    ) {
         if let Some(smallest) = self.smallest.take() {
-            put_integer(&mut out, smallest, 5, 0x20);
+            put_integer(out, smallest, 5, 0x20);
             if smallest != self.table.capacity {
-                put_integer(&mut out, self.table.capacity, 5, 0x20);
+                put_integer(out, self.table.capacity, 5, 0x20);
             }
         }
         let digits = crate::response::Decimal::new(u64::from(status));
@@ -413,12 +416,11 @@ impl Encoder {
             out.push(0x80 | (i + 1) as u8);
         } else {
             out.push(8); // Literal with indexed name :status.
-            put_value(&mut out, status.as_bytes());
+            put_value(out, status.as_bytes());
         }
         for (name, value) in headers {
-            self.field(&mut out, name.as_bytes(), value.as_bytes());
+            self.field(out, name.as_bytes(), value.as_bytes());
         }
-        out
     }
 
     fn field(&mut self, out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
@@ -445,7 +447,12 @@ impl Encoder {
                 return;
             }
         }
-        let index = STATIC.iter().position(|&(n, _)| n == name);
+        // Every final response carries this literal, absent from RFC 7541 Appendix A.
+        let index = if name == b"x-request-id" {
+            None
+        } else {
+            STATIC.iter().position(|&(n, _)| n == name)
+        };
         if let Some(i) = index.filter(|&i| !sensitive && STATIC[i].1 == value) {
             out.push(0x80 | (i + 1) as u8);
             return;

@@ -104,6 +104,10 @@ impl PeerDirectory for PeerTable {
         self.state().entries.values().cloned().collect()
     }
 
+    fn peer(&self, slot: usize) -> Option<PeerInfo> {
+        self.state().entries.get(&slot).cloned()
+    }
+
     fn reaped(&self) -> Arc<BTreeMap<usize, u64>> {
         self.state().reaped.clone()
     }
@@ -197,6 +201,7 @@ pub(super) enum Exit {
 pub(super) struct Listeners {
     pub(super) tcp: Vec<(ListenerBinding, TcpListener)>,
     pub(super) udp: Vec<(ListenerBinding, UdpSocket)>,
+    pub(super) handoff: Vec<crate::net::quic::Handoff>,
 }
 
 pub(super) fn run(
@@ -239,6 +244,7 @@ pub(super) fn run(
         .modules()
         .iter()
         .map(|m| m.name().to_owned())
+        .chain(std::iter::once(crate::net::quic::RELAY_MODULE.to_owned()))
         .collect();
     #[cfg(target_os = "linux")]
     let peer_socket = Arc::new(peer_inbox.into_transport(identity, peers.clone(), modules));
@@ -259,6 +265,8 @@ pub(super) fn run(
         Duration::from_millis(config.memory.pool_idle_ms),
     );
     let timer_backend = config.timer.backend;
+    let connector = Connector::new().with_udp_listeners(listeners.udp);
+    connector.install_quic_handoff(listeners.handoff, peers.clone(), peer_socket.clone());
     let ctx = WorkerContext {
         slot,
         generation,
@@ -273,7 +281,7 @@ pub(super) fn run(
         pool,
         shared,
         // Worker-local outbound connections are created only after fork.
-        connector: Connector::new().with_udp_listeners(listeners.udp),
+        connector,
         accepting: AtomicBool::new(false),
         peers: peers.clone(),
         peer_transport: peer_socket.clone(),
@@ -322,6 +330,7 @@ pub(super) fn run(
     let result = (|| -> Result<()> {
         let mut outgoing = VecDeque::from([Wire::Ready]);
         let mut draining = false;
+        let mut awaiting_udp = false;
         // Master may already have queued peer updates behind Init.
         #[cfg(target_os = "linux")]
         let (mut ready_tokens, mut network_tokens) = {
@@ -351,6 +360,15 @@ pub(super) fn run(
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
+                    Wire::UdpOwnership(true) if awaiting_udp => {
+                        ctx.connector.grant_final_quic(
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                            #[cfg(target_os = "linux")]
+                            UDP_TOKEN,
+                        )?;
+                        awaiting_udp = false;
+                    }
                     Wire::UdpOwnership(enabled)
                         if !draining && ctx.accepting.load(Ordering::Acquire) =>
                     {
@@ -360,7 +378,18 @@ pub(super) fn run(
                         ctx.connector
                             .set_udp_ownership(enabled, &poller, UDP_TOKEN)?;
                     }
-                    Wire::Quit if !draining => {
+                    Wire::UdpRelease(indices) => {
+                        ctx.connector.release_udp(
+                            &indices,
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                            #[cfg(target_os = "linux")]
+                            UDP_TOKEN,
+                        )?;
+                        outgoing.push_back(Wire::UdpRelease(indices));
+                    }
+                    Wire::Quit | Wire::QuitAwaitUdp if !draining => {
+                        awaiting_udp = matches!(message, Wire::QuitAwaitUdp);
                         draining = true;
                         ctx.accepting.store(false, Ordering::Release);
                         acceptor.quiesce(
@@ -423,6 +452,12 @@ pub(super) fn run(
                         Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(error) => return Err(error.into()),
                     };
+                    if target == crate::net::quic::RELAY_MODULE {
+                        if draining && message.sender.generation > generation {
+                            ctx.connector.deliver_quic(message.payload);
+                        }
+                        continue;
+                    }
                     if let Some(module) = registry.modules().iter().find(|m| m.name() == target) {
                         if let Err(error) = module.on_peer_message(message, &ctx) {
                             ctx.logger.report(
@@ -468,7 +503,7 @@ pub(super) fn run(
             }
             // No socket I/O: notice new registrations, writes and handshake timeouts.
             ctx.connector.service_into(&mut notifications)?;
-            if draining && registry.modules().iter().all(|m| m.is_drained()) {
+            if draining && !awaiting_udp && registry.modules().iter().all(|m| m.is_drained()) {
                 return Ok(());
             }
             if last_reclaim.elapsed() >= Duration::from_millis(100) {

@@ -9,6 +9,7 @@
 | 文档 | 从这里开始 |
 |---|---|
 | [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
+| [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [SNI](tls.md#http-sni-证书选择) · [HTTP/3 入站](tls.md#http3-入站-tls) |
 | [WebSocket 服务端](../README.md#websocket-服务端) | [反向代理与连接复用](../README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../README.md#http-容量规划) |
 | [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |
@@ -21,6 +22,7 @@
 | 20 万 RPS 持续 15 秒时请求在哪里等待 | [Linux 分机反代](http-proxy-linux.md) · [逐请求链路](http-proxy-linux.md#http-proxy-chain-linux) · [worker 限批](http-proxy-linux.md#http-proxy-recovery-linux) · [Nginx](http-proxy-linux.md#http-proxy-nginx-linux) | [分段记录](benchmarks/proxy/chain/) · [配对复测](benchmarks/proxy/recovery/) |
 | 低并发长尾、连接复用与容量边界 | [反代基线](http-proxy-baselines.md) · [4 vCPU](http-proxy-baselines.md#http-proxy-four-cpu) · [连接池](http-proxy-baselines.md#http-proxy-clock-sched-linux) · [分机容量](http-proxy-baselines.md#http-proxy-capacity-linux) | [回环与分机实验](benchmarks/proxy/) |
 | 解析、复制、流控与发压端成本 | [HTTP/1 与 HTTP/2](http-measurements.md) · [头部扫描](http-measurements.md#http-parser-performance) · [大文件传输](http-measurements.md#http-copy-sendfile) · [客户端](http-measurements.md#http-h1-client) | [HTTP 数据](benchmarks/http/) |
+| HTTP 阶段重构、上传与 CPU 竞争 | [初次重构](http-phase-engine.md#初次重构性能对比) · [跨协议复测](http-phase-tail.md) · [HTTP/3 短响应](http3-phase-tail.md) · [同核竞争](http3-competition.md) | [阶段实验数据](benchmarks/phases/) |
 | QUIC、合并短响应与上传尾延迟 | [HTTP/3](http3-performance.md) · [接收窗口](http3-performance.md#h3-window) · [小响应](http3-performance.md#h3-small) · [P99.9](http3-performance.md#http3-p999-investigation) | [HTTP/3 数据](benchmarks/http3/) |
 | Linux 多协议容量与 CPU 亲和性 | [Linux 负载](linux-performance.md) · [混合流量](linux-performance.md#linux-mix) · [绑核上传](linux-performance.md#linux-pinned-upload) · [生产定时器基准](linux-performance.md#linux-components) | [Linux 数据](benchmarks/linux/) · [历史定时器数据](benchmarks/timer/) |
 | Windows 短连接、私有内存与重载 | [Windows 负载](windows-performance.md) · [并发与重载](windows-performance.md#windows-load) · [内存与小预算](windows-performance.md#windows-memory) · [突发建连](windows-performance.md#windows-performance-comparison) | [Windows 数据](benchmarks/windows/) |

@@ -2,11 +2,11 @@ use super::*;
 use crate::websocket::{Action, Echo, Message, Session as WebSocketSession, Upgrade};
 
 // Literal CONNECT and :protocol, then http, /, authority a, version 13.
-const CONNECT: &[u8] = b"\x02\x07CONNECT\x00\x09:protocol\x09websocket\x86\x84\x01\x01a\x00\x15sec-websocket-version\x0213";
-const TEXT: &[u8] = b"\x81\x82\x01\x02\x03\x04ni";
+pub(super) const CONNECT: &[u8] = b"\x02\x07CONNECT\x00\x09:protocol\x09websocket\x86\x84\x01\x01a\x00\x15sec-websocket-version\x0213";
+pub(super) const TEXT: &[u8] = b"\x81\x82\x01\x02\x03\x04ni";
 const CLOSE: &[u8] = b"\x88\x82\x01\x02\x03\x04\x02\xea";
 
-fn enabled(mut client: Client) -> Client {
+pub(super) fn enabled(mut client: Client) -> Client {
     client.cfg.routes.push(crate::RouteConfig {
         websocket: true,
         ..Default::default()
@@ -24,7 +24,7 @@ fn frames(mut wire: &[u8]) -> impl Iterator<Item = Frame<'_>> {
     })
 }
 
-fn data(client: &Client, id: u32) -> Vec<u8> {
+pub(super) fn data(client: &Client, id: u32) -> Vec<u8> {
     frames(&client.peer.wire)
         .filter(|f| f.kind == DATA && f.id == id)
         .flat_map(|f| f.payload.iter().copied())

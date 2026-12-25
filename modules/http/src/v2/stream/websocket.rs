@@ -1,7 +1,7 @@
 //! RFC 8441 maps a WebSocket to one HTTP/2 stream. Keep the same stream
 //! waker, receive-credit accounting and lease across the 200 response.
 
-use super::{CHUNK, Incoming, Lease, Opened, Turn, WebSocket, extended, frame, hpack};
+use super::{CHUNK, Incoming, Lease, Opened, Turn, WebSocket, extended, frame};
 use crate::Header;
 
 impl Incoming {
@@ -31,8 +31,8 @@ impl Incoming {
         socket: Box<extended::Socket>,
         turn: &mut Turn<'_>,
         lease: &mut Lease,
-        encoder: &mut hpack::Encoder,
-    ) -> Result<(Vec<u8>, WebSocket), u16> {
+        encode: impl FnOnce(crate::fields::ResponseFields<'_>),
+    ) -> Result<WebSocket, u16> {
         let ctx = self.context.as_ref().expect("admitted CONNECT");
         let (fields, _) = crate::fields::response(
             200,
@@ -48,9 +48,9 @@ impl Incoming {
         if !ws.charge(lease) {
             return Err(503);
         }
-        let block = encoder.encode_fields(200, fields.iter());
+        encode(fields);
         self.log(turn, lease, 200);
-        Ok((block, ws))
+        Ok(ws)
     }
 }
 

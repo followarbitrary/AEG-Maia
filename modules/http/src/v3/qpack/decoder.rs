@@ -264,7 +264,11 @@ impl Decoder {
         }
         let base = base(&mut block, required)?;
         let mut largest = 0;
-        let mut fields = Vec::new();
+        // A short request usually has four pseudo-fields plus a few
+        // regular fields. Every field costs at least one wire byte and
+        // OVERHEAD decoded bytes. Never size the list from a large section.
+        let slots = 8.min(block.len()).min(max_bytes / OVERHEAD);
+        let mut fields = Vec::with_capacity(slots);
         let mut left = max_bytes;
         while let Some(&tag) = block.first() {
             // Extended CONNECT adds :protocol to the four ordinary pseudo-fields.
@@ -347,6 +351,16 @@ mod tests {
 
     fn section(decoder: &Decoder, bytes: &[u8]) -> Result<Fields, Error> {
         decoder.decode(bytes, decoder.required(bytes)?, 1024)
+    }
+
+    #[test]
+    fn short_indexed_section_never_needs_more_slots_than_encoded_fields() {
+        // A static index occupies at least one byte. The prefix contributes
+        // no fields and should not increase the initial list reservation.
+        let block = b"\0\0\xd1\xd7\xc1\xdf\xc4";
+        let fields = section(&Decoder::default(), block).unwrap();
+        assert_eq!(fields.len(), 5);
+        assert!(fields.capacity() <= block.len() - 2);
     }
 
     #[test]

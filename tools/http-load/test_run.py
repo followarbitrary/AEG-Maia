@@ -334,8 +334,8 @@ class LoopbackTests(unittest.TestCase):
         client.returncode = 0
         client.communicate.return_value = ('{"errors": 0, "ok": 1}', "")
         read_text.side_effect = [
-            "Tcp: ActiveOpens\nTcp: 10", "100", "21", "maia-static\n", "8", "other", "0 " * 16,
-            "Tcp: ActiveOpens\nTcp: 17", "112", "50", "maia-static\n", "9", "other", "0 " * 16,
+            "Tcp: ActiveOpens\nTcp: 10", "100 20 4", "21 9 2", "maia-static\n", "8 0 0", "other", "0 " * 16,
+            "Tcp: ActiveOpens\nTcp: 17", "112 27 8", "50 11 3", "maia-static\n", "9 0 0", "other", "0 " * 16,
             "VmHWM: 190 kB\nVmRSS: 100 kB",
         ]
         with (
@@ -363,6 +363,8 @@ class LoopbackTests(unittest.TestCase):
         self.assertEqual(row["cpu_ns"], 12)
         self.assertEqual(row["file_cpu_ns"], 29)
         self.assertEqual(row["worker_cpu_ns"], 42)
+        self.assertEqual(row["main_runqueue_ns"], 7)
+        self.assertEqual(row["main_slices"], 4)
         self.assertEqual((row["rss_kib"], row["rss_hwm_kib"]), (100, 190))
         self.assertNotIn("failure", row)
         self.assertNotIn("up_packets", row)

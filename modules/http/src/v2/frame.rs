@@ -121,6 +121,28 @@ pub(super) fn push(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, data: &[u8])
     out.extend_from_slice(data);
 }
 
+/// Append the common single-frame response directly to the connection queue.
+/// Oversized HPACK sections still use the same CONTINUATION framing below.
+pub(super) fn response_headers(
+    out: &mut Vec<u8>,
+    id: u32,
+    end: bool,
+    encode: impl FnOnce(&mut Vec<u8>),
+) {
+    let start = out.len();
+    let flags = END_HEADERS | if end { END_STREAM } else { 0 };
+    push(out, HEADERS, flags, id, &[]);
+    encode(out);
+    let len = out.len() - start - 9;
+    if len <= MAX_FRAME {
+        out[start..start + 3].copy_from_slice(&(len as u32).to_be_bytes()[1..]);
+    } else {
+        let block = out.split_off(start + 9);
+        out.truncate(start);
+        headers(out, id, end, &block);
+    }
+}
+
 pub(super) fn headers(out: &mut Vec<u8>, id: u32, end: bool, block: &[u8]) {
     let mut kind = HEADERS;
     let mut flags = if end { END_STREAM } else { 0 };
@@ -190,6 +212,20 @@ mod tests {
         assert_eq!(frame.fragment(), Err(PROTOCOL_ERROR));
         frame.payload = b"\0\0\0";
         assert_eq!(frame.fragment(), Err(FRAME_SIZE_ERROR));
+    }
+
+    #[test]
+    fn in_place_response_matches_framing_after_queued_bytes() {
+        for len in [1, 127, MAX_FRAME, MAX_FRAME + 1, 2 * MAX_FRAME + 5] {
+            for end in [false, true] {
+                let block: Vec<_> = (0..len).map(|n| n as u8).collect();
+                let mut expected = b"queued".to_vec();
+                let mut wire = expected.clone();
+                headers(&mut expected, 9, end, &block);
+                response_headers(&mut wire, 9, end, |out| out.extend_from_slice(&block));
+                assert_eq!(wire, expected);
+            }
+        }
     }
 
     #[test]

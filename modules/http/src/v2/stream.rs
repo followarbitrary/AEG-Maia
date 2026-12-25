@@ -44,10 +44,47 @@ struct WebSocket {
     waiting_window: bool,
 }
 
+// A rejected request can be reset while waiting behind another stream's
+// output. Keep its ID inline and defer Log until HEADERS or cancellation.
+#[derive(Default)]
+struct RejectedHead {
+    id: [u8; request_id::ID_BYTES],
+    observers: Option<crate::phase::LogObservers>,
+}
+
+impl RejectedHead {
+    fn new(id: &str) -> Self {
+        Self {
+            id: id.as_bytes().try_into().expect("fixed-length request ID"),
+            observers: None,
+        }
+    }
+
+    fn id(&self) -> &str {
+        std::str::from_utf8(&self.id).expect("hex request ID")
+    }
+
+    fn finish(&mut self, status: Option<u16>) {
+        if let Some(observers) = self.observers.take() {
+            observers.notify(self.id(), status);
+        }
+    }
+}
+
+impl Drop for RejectedHead {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+impl std::fmt::Debug for RejectedHead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("RejectedHead").field(&self.id()).finish()
+    }
+}
+
 struct Incoming {
-    // A rejected head may wait behind other streams with no buffer budget.
-    // Keep just the generated ID inline if the head cannot be parsed or kept.
-    context: Result<HttpContext, [u8; request_id::ID_BYTES]>,
+    context: Result<HttpContext, RejectedHead>,
     head_bytes: usize,
     mode: BodyMode,
     opening: Option<Box<Opening>>,
@@ -103,11 +140,10 @@ impl Stream {
             .as_ref()
             .map_or(&[][..], |(r, _)| r.path().as_bytes());
         let request_id = request_id::generate(sample).ok_or(frame::INTERNAL_ERROR)?;
-        let inline_id = |id: &str| id.as_bytes().try_into().expect("fixed-length request ID");
         let (context, expected, error) = match decoded {
             Ok((_, Some(n))) if end && n != 0 => return Err(frame::PROTOCOL_ERROR),
             Ok((request, length)) => (Ok(HttpContext::new(request, request_id)), length, None),
-            Err(status) => (Err(inline_id(&request_id)), None, Some(status)),
+            Err(status) => (Err(RejectedHead::new(&request_id)), None, Some(status)),
         };
         let mut incoming = Incoming {
             context,
@@ -139,7 +175,9 @@ impl Stream {
             if let Ok(ctx) = &mut incoming.context {
                 ctx.clear_upload();
                 if !lease.retain(incoming.head_bytes) {
-                    incoming.context = Err(inline_id(&ctx.request_id));
+                    let mut rejected = RejectedHead::new(&ctx.request_id);
+                    rejected.observers = ctx.take_phase_observers();
+                    incoming.context = Err(rejected);
                     incoming.head_bytes = 0;
                 }
             }
@@ -171,7 +209,9 @@ impl Stream {
         if let Phase::Request(input) = &mut self.phase {
             if bytes > input.partial {
                 input.partial = bytes;
-                input.last_progress = now;
+                if !input.phase_pending() {
+                    input.last_progress = now;
+                }
             }
         }
     }
@@ -200,8 +240,7 @@ impl Stream {
             return Err(frame::PROTOCOL_ERROR);
         }
         // A tunnel has a per-message limit, not a lifetime DATA limit.
-        if input.opening.is_none() && len > turn.config.max_body_bytes.min(input.mode.body_limit())
-        {
+        if !input.is_connect() && len > turn.config.max_body_bytes.min(input.mode.body_limit()) {
             input.error = Some(413);
         } else if !bytes.is_empty() && matches!(input.mode, BodyMode::Discard) {
             // The full frame is already validated. Leave queued() unchanged
@@ -219,7 +258,11 @@ impl Stream {
                 input.data.shrink_to(capacity);
                 input.error = Some(503);
             }
-            input.last_progress = turn.now;
+            // Only the phase can make progress while delivery is suspended.
+            // Queuing DATA must not keep the access task alive indefinitely.
+            if !input.phase_pending() {
+                input.last_progress = turn.now;
+            }
         }
         Ok(())
     }
@@ -295,7 +338,8 @@ impl Stream {
 
     pub(super) fn is_websocket(&self) -> bool {
         matches!(&self.phase, Phase::WebSocket(_))
-            || matches!(&self.phase, Phase::Request(input) if input.opening.is_some())
+            || matches!(&self.phase, Phase::Request(input) if input.opening.is_some()
+                || (input.phase_pending() && input.is_connect()))
     }
 
     pub(super) fn resume_websocket(&mut self) -> bool {
@@ -308,6 +352,10 @@ impl Stream {
     pub(super) fn is_exchange(&self) -> bool {
         self.is_websocket()
             || matches!(&self.phase, Phase::Request(input) if matches!(input.mode, BodyMode::Exchange(_)))
+    }
+
+    pub(super) fn needs_waker(&self) -> bool {
+        self.is_exchange() || matches!(&self.phase, Phase::Request(input) if input.phase_pending())
     }
 
     pub(super) fn advance(
@@ -344,13 +392,18 @@ impl Stream {
             };
         }
         if let Phase::Request(input) = &mut self.phase {
-            let reply = if input.opening.is_some() && input.error.is_none() {
+            let reply = if self.draining && input.is_connect() && input.phase_pending() {
+                Err(503)
+            } else if input.opening.is_some() && input.error.is_none() {
                 match input.open(turn, &mut self.lease, self.draining) {
                     Ok(Opened::Pending) => return Outcome::Pending,
                     Ok(Opened::Ready(headers, socket)) => {
-                        match input.switch(headers, socket, turn, &mut self.lease, encoder) {
-                            Ok((block, ws)) => {
-                                frame::headers(out, self.id, false, &block);
+                        match input.switch(headers, socket, turn, &mut self.lease, |fields| {
+                            frame::response_headers(out, self.id, false, |out| {
+                                encoder.encode_fields(out, 200, fields.iter());
+                            });
+                        }) {
+                            Ok(ws) => {
                                 self.phase = Phase::WebSocket(ws);
                                 return Outcome::Progress;
                             }
@@ -361,7 +414,9 @@ impl Stream {
                     Err(status) => Err(status),
                 }
             } else {
-                match input.progress(turn, &mut self.lease, self.ended) {
+                match input.progress(turn, &mut self.lease, self.ended, || {
+                    frame::headers(out, self.id, false, &encoder.encode(100, &[]));
+                }) {
                     Ok(Poll::Pending) => return Outcome::Pending,
                     Ok(Poll::Ready(None)) => return Outcome::Progress,
                     Ok(Poll::Ready(Some(reply))) => Ok(reply),
@@ -372,8 +427,7 @@ impl Stream {
             input.opening = None;
             // Commit HPACK state only for the chosen response, after the
             // body lease succeeds and immediately before queuing its frames.
-            let (block, body) = input.reply(reply, turn, &mut self.lease, encoder);
-            frame::headers(out, self.id, body.is_none(), &block);
+            let body = input.reply(reply, turn, &mut self.lease, encoder, self.id, out);
             let Some((response, source)) = body else {
                 return Outcome::Finished;
             };
@@ -418,26 +472,47 @@ impl Stream {
     }
 
     pub(super) fn expects_continue(&self) -> bool {
-        matches!(&self.phase, Phase::Request(i) if !self.ended && i.error.is_none() && i.opening.is_none() && i.expected != Some(0)
-            && i.context.as_ref().is_ok_and(|r| r.header("expect").is_some()))
+        matches!(&self.phase, Phase::Request(i)
+            if !self.ended && i.error.is_none() && !i.phase_pending() && i.expects_continue())
     }
 }
 
 impl Incoming {
+    // Only extended CONNECT survives request decoding. It is a tunnel even
+    // before Access resumes and the opening handshake can start.
+    fn is_connect(&self) -> bool {
+        self.context.as_ref().is_ok_and(|r| r.method == "CONNECT")
+    }
+
+    fn phase_pending(&self) -> bool {
+        self.context.as_ref().is_ok_and(HttpContext::phase_pending)
+    }
+
+    fn expects_continue(&self) -> bool {
+        !self.is_connect()
+            && self.expected != Some(0)
+            && self
+                .context
+                .as_ref()
+                .is_ok_and(|r| r.header("expect").is_some())
+    }
+
     fn begin(&mut self, lease: &mut Lease, turn: &Turn<'_>) -> Result<(), u16> {
         let ctx = self.context.as_mut().expect("decoded request");
         let extended = ctx.method == "CONNECT";
+        let upload = !self.complete && !extended;
         let validation = ctx.admit(
             turn.config,
             Some(lease),
             turn.tls.clone(),
             turn.handler,
-            !self.complete && !extended,
+            upload,
+            Some(turn.worker),
         );
-        // The upload can grow the body but cannot mutate the request head.
+        // Cache the charge between callbacks. Access tasks can grow on poll.
         self.head_bytes = ctx.head_bytes();
         validation?;
-        if !self.complete && turn.now >= turn.config.body_deadline(self.started) {
+        if upload && turn.now >= turn.config.body_deadline(self.started) {
             return Err(408);
         }
         self.charge(lease)?;
@@ -445,8 +520,23 @@ impl Incoming {
             if self.complete {
                 return Err(400);
             }
-            let ctx = self.context.as_ref().expect("admitted CONNECT");
-            self.opening = Some(Opening::new(ctx, turn.handler, turn.now));
+            // CONNECT has no HTTP body. Access uses the response wait
+            // deadline while Stream::ended tracks the tunnel independently.
+            self.complete = true;
+        }
+        if self.phase_pending() {
+            // The session installs the per-stream waker only after insertion.
+            self.update_rate_pause(turn.rate_now);
+            return Ok(());
+        }
+        self.begin_content(lease, turn)
+    }
+
+    fn begin_content(&mut self, lease: &mut Lease, turn: &Turn<'_>) -> Result<(), u16> {
+        if self.is_connect() {
+            let ctx = self.context.as_mut().expect("admitted CONNECT");
+            self.opening = Some(Opening::after_phases(ctx, turn.handler, turn.now));
+            self.head_bytes = ctx.head_bytes();
             self.charge(lease)?;
         } else if !self.complete {
             self.mode = self
@@ -481,7 +571,7 @@ impl Incoming {
     // The connection-wide rate clock already excludes connection stalls.
     // Exclude the union of upstream waits and stream stalls exactly once.
     fn update_rate_pause(&mut self, now: Instant) {
-        if self.window_blocked || self.paused.is_some() {
+        if self.window_blocked || self.paused.is_some() || self.phase_pending() {
             self.rate_paused.get_or_insert(now);
         } else if let Some(start) = self.rate_paused.take() {
             self.rate_start += now.saturating_duration_since(start);
@@ -505,6 +595,7 @@ impl Incoming {
         turn: &Turn<'_>,
         lease: &mut Lease,
         ended: bool,
+        send_continue: impl FnOnce(),
     ) -> Result<Poll<Option<Final>>, u16> {
         if let Some(status) = self.error {
             return Err(status);
@@ -515,6 +606,15 @@ impl Incoming {
                 .rate_deadline(turn.config)
                 .is_some_and(|at| at <= turn.rate_now)
         {
+            if self.phase_pending() {
+                return Err(
+                    if !self.complete && turn.now >= turn.config.body_deadline(self.started) {
+                        408
+                    } else {
+                        504
+                    },
+                );
+            }
             return Err(self.mode.request_timeout(
                 turn.config,
                 self.started,
@@ -523,6 +623,27 @@ impl Incoming {
                 self.paused,
                 turn.write_blocked,
             ));
+        }
+        if self.phase_pending() {
+            let ctx = self.context.as_mut().unwrap();
+            let poll = ctx.poll_phase(turn.worker, turn.waker, turn.now, turn.handler);
+            self.head_bytes = ctx.head_bytes();
+            self.charge(lease)?;
+            match poll {
+                Poll::Pending => return Ok(Poll::Pending),
+                Poll::Ready(result) => result?,
+            }
+            self.last_progress = turn.now;
+            self.update_rate_pause(turn.rate_now);
+            // END_STREAM may have arrived while suspended. An open HEADERS
+            // still owns one upload, but the peer no longer needs a 100.
+            self.begin_content(lease, turn)?;
+            if self.opening.is_some() {
+                return Ok(Poll::Ready(None));
+            }
+            if !ended && self.expects_continue() {
+                send_continue();
+            }
         }
         if let BodyMode::Exchange(exchange) = &mut self.mode {
             let poll = exchange.poll(turn.worker, turn.waker, self.complete)?;
@@ -626,10 +747,12 @@ impl Incoming {
         turn: &mut Turn<'_>,
         lease: &mut Lease,
         encoder: &mut hpack::Encoder,
-    ) -> (Vec<u8>, Option<Final>) {
+        stream_id: u32,
+        out: &mut Vec<u8>,
+    ) -> Option<Final> {
         let (id, head) = match &self.context {
             Ok(ctx) => (ctx.request_id.as_str(), ctx.method == "HEAD"),
-            Err(id) => (std::str::from_utf8(id).expect("hex request ID"), false),
+            Err(rejected) => (rejected.id(), false),
         };
         let result = reply.and_then(|(mut response, source)| {
             let (headers, body) = crate::fields::response(
@@ -668,23 +791,32 @@ impl Incoming {
             (status, headers, None)
         });
         // The ID still belongs to the request until the access log takes it.
-        let block = encoder.encode_fields(status, headers.iter());
+        frame::response_headers(out, stream_id, body.is_none(), |out| {
+            encoder.encode_fields(out, status, headers.iter());
+        });
         self.log(turn, lease, status);
-        (block, body)
+        body
     }
 
     fn log(&mut self, turn: &mut Turn<'_>, lease: &Lease, status: u16) {
-        turn.fields.record(
-            turn.logs,
-            turn.config,
-            status,
-            || {
-                std::mem::replace(&mut self.context, Err([0; request_id::ID_BYTES]))
-                    .map_err(|id| String::from_utf8(id.into()).expect("hex request ID"))
-            },
-            Some(lease),
-            turn.tls.as_ref(),
-        );
+        if let Err(rejected) = &mut self.context {
+            rejected.finish(Some(status));
+        }
+        // advance replaces or removes Incoming on this turn. If neither log
+        // can run, drop the context in place and leave rejection IDs inline.
+        if turn.config.access_log || self.context.as_ref().is_ok_and(|ctx| ctx.phases.is_some()) {
+            turn.fields.record(
+                turn.logs,
+                turn.config,
+                status,
+                || {
+                    std::mem::replace(&mut self.context, Err(RejectedHead::default()))
+                        .map_err(|rejected| rejected.id().to_owned())
+                },
+                Some(lease),
+                turn.tls.as_ref(),
+            );
+        }
     }
 }
 

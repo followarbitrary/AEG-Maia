@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "quinn-proto",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

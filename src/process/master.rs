@@ -4,7 +4,7 @@ use super::{
     worker,
 };
 use crate::{
-    config::{Config, DrainingOverflow},
+    config::{Config, ConfigFingerprint, DrainingOverflow},
     ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
@@ -377,10 +377,22 @@ impl Child {
         self.kill();
     }
 }
+
+enum ReloadMode {
+    Force,
+    IfChanged,
+}
+
+// Keep these together even if the generation is deferred. The files may
+// have changed again by the time its workers are started or activated.
+struct Candidate {
+    config: Arc<Config>,
+    fingerprint: ConfigFingerprint,
+    logger: Logger,
+}
 struct Pending {
     generation: u64,
-    logger: Logger,
-    config: Arc<Config>,
+    candidate: Candidate,
     startup_timer: TimerId,
     // Final commit guard only: dispatch's clock snapshot (and wheel rounding)
     // must not let activation cross the aggregate hard startup boundary.
@@ -399,6 +411,7 @@ struct Master {
     path: PathBuf,
     registry: Registry,
     config: Arc<Config>,
+    fingerprint: ConfigFingerprint,
     logger: Logger,
     // PidFile is explicitly last: no new master until all workers are reaped.
     #[cfg(target_os = "linux")]
@@ -427,7 +440,7 @@ struct Master {
     next_incarnation: u64,
     stopping: bool,
     ever_active: bool,
-    deferred_reload: Option<(Arc<Config>, Logger)>,
+    deferred_reload: Option<Candidate>,
     timers: TimerService,
     supervisor_inbox: SupervisorInbox,
     pid_file: PidFile,
@@ -440,7 +453,10 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     // Freeze the entry's CWD, not its symlink target: every reload follows the
     // current entry. PID/log relative paths retain their existing CWD semantics.
     let path = std::path::absolute(path)?;
-    let (config, variables, sources) = crate::check_with_sources(&path, &registry)?;
+    let mut sources = Vec::new();
+    let loaded = Config::load_with_sources(&path, &mut sources)?;
+    let fingerprint = loaded.fingerprint;
+    let (config, variables) = crate::validate_loaded(loaded, &registry, &mut sources)?;
     let config = Arc::new(config);
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
@@ -477,6 +493,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         path,
         registry,
         config: config.clone(),
+        fingerprint,
         logger: logger.clone(),
         #[cfg(target_os = "linux")]
         signals,
@@ -508,7 +525,11 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
         pid_file,
     };
-    master.begin_generation(config, logger)?;
+    master.begin_generation(Candidate {
+        config,
+        fingerprint,
+        logger,
+    })?;
     master.event_loop()
 }
 
@@ -527,14 +548,15 @@ impl Master {
         Ok(())
     }
 
-    fn begin_generation(&mut self, config: Arc<Config>, logger: Logger) -> Result<()> {
+    fn begin_generation(&mut self, candidate: Candidate) -> Result<()> {
+        let config = candidate.config.clone();
         self.check_shared_layout(&config)?;
         let slots: Vec<_> = (0..)
             .filter(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
             .take(config.process.workers)
             .collect();
         let bindings = Arc::new(Bindings::plan(&self.registry, &config, &slots)?);
-        // check_with_sources already encoded this immutable worker snapshot
+        // validate_loaded already encoded this immutable worker snapshot
         // before any preparation or deferral of the generation.
         // Bind new listener addresses transactionally. Existing descriptors remain open.
         let mut added = Vec::new();
@@ -619,8 +641,7 @@ impl Master {
         );
         self.pending = Some(Pending {
             generation,
-            logger: logger.with_context("master", None, None),
-            config: config.clone(),
+            candidate,
             startup_timer,
             startup_deadline,
             bindings: bindings.clone(),
@@ -635,7 +656,7 @@ impl Master {
                 self.abort_pending("startup timeout");
                 return Ok(());
             }
-            let logger = self.pending.as_ref().unwrap().logger.clone();
+            let logger = self.pending.as_ref().unwrap().candidate.logger.clone();
             if let Err(error) =
                 self.spawn(slot, generation, config.clone(), bindings.clone(), logger)
             {
@@ -763,8 +784,8 @@ impl Master {
         close_fds.extend(self.listeners.values().map(AsRawFd::as_raw_fd));
         close_fds.extend(self.udp_listeners.values().map(AsRawFd::as_raw_fd));
         for supervisor_logger in std::iter::once(&self.logger)
-            .chain(self.pending.as_ref().map(|pending| &pending.logger))
-            .chain(self.deferred_reload.as_ref().map(|(_, logger)| logger))
+            .chain(self.pending.iter().map(|p| &p.candidate.logger))
+            .chain(self.deferred_reload.iter().map(|c| &c.logger))
         {
             close_fds.extend(supervisor_logger.file_fds());
         }
@@ -1093,7 +1114,7 @@ impl Master {
         }
     }
 
-    fn reload(&mut self) {
+    fn reload(&mut self, mode: ReloadMode) {
         if self.stopping || self.pending.is_some() || self.deferred_reload.is_some() {
             self.logger.report(
                 Level::Warn,
@@ -1113,31 +1134,60 @@ impl Master {
             );
             return;
         }
+        let mut sources = Vec::new();
+        let loaded = Config::load_with_sources(&self.path, &mut sources);
+        // A file may have been relinked to an active log since activation,
+        // even with identical bytes. Neither the skip nor a parse failure
+        // may append a diagnostic to that input. Use the console only.
+        if let Err(error) = validate_logs(&self.logger, &self.pid_file, &sources) {
+            Logger::default().report(
+                Level::Warn,
+                "master",
+                format_args!("master: reload rejected: {error}"),
+            );
+            return;
+        }
         let result = (|| -> Result<()> {
-            let (candidate, variables, sources) =
-                crate::check_with_sources(&self.path, &self.registry)?;
-            let candidate = Arc::new(candidate);
-            if candidate.timer.backend != self.config.timer.backend {
+            let loaded = loaded?;
+            let fingerprint = loaded.fingerprint;
+            // Skip before module hooks, reopening logs or evicting a draining
+            // generation. Never re-read the files between comparison and use.
+            if matches!(mode, ReloadMode::IfChanged) && fingerprint == self.fingerprint {
+                self.logger.report(
+                    Level::Info,
+                    "master",
+                    "master: reload skipped: configuration unchanged",
+                );
+                return Ok(());
+            }
+            let (config, variables) = crate::validate_loaded(loaded, &self.registry, &mut sources)?;
+            if config.timer.backend != self.config.timer.backend {
                 return Err("timer.backend is immutable until master restart".into());
             }
-            self.check_shared_layout(&candidate)?;
-            if candidate.process.pid_file != self.config.process.pid_file {
+            self.check_shared_layout(&config)?;
+            if config.process.pid_file != self.config.process.pid_file {
                 return Err("pid_file is immutable until master restart".into());
             }
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
-            let logger = LoggingModule::prepare(&candidate.logging, variables)?;
+            let logger = LoggingModule::prepare(&config.logging, variables)?
+                .with_context("master", None, None);
             validate_logs(&logger, &self.pid_file, &sources)?;
-            if self.draining.len() >= candidate.process.max_draining_generations {
-                match candidate.process.draining_overflow {
+            let candidate = Candidate {
+                config: Arc::new(config),
+                fingerprint,
+                logger,
+            };
+            let process = &candidate.config.process;
+            if self.draining.len() >= process.max_draining_generations {
+                match process.draining_overflow {
                     DrainingOverflow::Reject => {
                         return Err("draining generation limit reached".into());
                     }
                     DrainingOverflow::TerminateOldest => {
                         // Kill first, but keep tracking until waitpid confirms exit. Do not
                         // exceed the bound just because SIGKILL has been sent.
-                        let count =
-                            self.draining.len() - candidate.process.max_draining_generations + 1;
+                        let count = self.draining.len() - process.max_draining_generations + 1;
                         let oldest: Vec<_> = self.draining.keys().copied().take(count).collect();
                         for c in self
                             .children
@@ -1148,9 +1198,9 @@ impl Master {
                             c.kill();
                         }
                         self.reap();
-                        if self.draining.len() >= candidate.process.max_draining_generations {
+                        if self.draining.len() >= process.max_draining_generations {
                             // Defer this validated candidate until the oldest is reaped.
-                            self.deferred_reload = Some((candidate, logger));
+                            self.deferred_reload = Some(candidate);
                             self.logger.report(Level::Warn, "master", format_args!(
                                 "master: reload waiting for oldest draining generation={oldest:?}"
                             ));
@@ -1159,7 +1209,7 @@ impl Master {
                     }
                 }
             }
-            self.begin_generation(candidate, logger)
+            self.begin_generation(candidate)
         })();
         if let Err(error) = result {
             self.logger.report(
@@ -1181,7 +1231,7 @@ impl Master {
             .filter(|(_, c)| c.info.generation == generation)
             .map(|(s, _)| *s)
             .collect();
-        if members.len() != pending.config.process.workers {
+        if members.len() != pending.candidate.config.process.workers {
             self.abort_pending("worker exited during startup");
             return;
         }
@@ -1209,8 +1259,9 @@ impl Master {
         let pending = self.pending.take().unwrap();
         self.timers.cancel(pending.startup_timer);
         let previous = self.active.replace(generation);
-        self.logger = pending.logger;
-        self.config = pending.config;
+        self.logger = pending.candidate.logger;
+        self.config = pending.candidate.config;
+        self.fingerprint = pending.candidate.fingerprint;
         self.bindings = pending.bindings;
         self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
@@ -1652,10 +1703,10 @@ impl Master {
             && self
                 .deferred_reload
                 .as_ref()
-                .is_some_and(|(c, _)| self.draining.len() < c.process.max_draining_generations)
+                .is_some_and(|c| self.draining.len() < c.config.process.max_draining_generations)
         {
-            let (config, logger) = self.deferred_reload.take().unwrap();
-            if let Err(error) = self.begin_generation(config, logger) {
+            let candidate = self.deferred_reload.take().unwrap();
+            if let Err(error) = self.begin_generation(candidate) {
                 self.logger.report(
                     Level::Warn,
                     "master",
@@ -1729,14 +1780,18 @@ impl Master {
                 };
                 for token in events {
                     if token == 0 {
-                        for signal in self.signals.drain()? {
-                            match signal {
-                                libc::SIGHUP => self.reload(),
-                                libc::SIGQUIT => self.stop(false),
-                                libc::SIGTERM | libc::SIGINT => self.stop(true),
-                                libc::SIGCHLD => {}
-                                _ => {}
-                            }
+                        // Signal numbers are not control priorities. Do not
+                        // launch workers when a stop is in the same batch.
+                        // A forced reload also covers any conditional request.
+                        let signals = self.signals.drain()?;
+                        if signals.contains(&libc::SIGTERM) || signals.contains(&libc::SIGINT) {
+                            self.stop(true);
+                        } else if signals.contains(&libc::SIGQUIT) {
+                            self.stop(false);
+                        } else if signals.contains(&libc::SIGHUP) {
+                            self.reload(ReloadMode::Force);
+                        } else if signals.contains(&libc::SIGUSR1) {
+                            self.reload(ReloadMode::IfChanged);
                         }
                     } else {
                         self.receive((token - 1) as usize);
@@ -1748,7 +1803,8 @@ impl Master {
                 // Control pipes are nonblocking. Check all children at least once
                 // per supervision turn, independent of Win32's 64-handle wait limit.
                 match self.poller.wait(timeout_ms as u32)? {
-                    Some(super::Control::Reload) => self.reload(),
+                    Some(super::Control::Reload) => self.reload(ReloadMode::Force),
+                    Some(super::Control::ReloadIfChanged) => self.reload(ReloadMode::IfChanged),
                     Some(super::Control::Stop) => self.stop(false),
                     None => {}
                 }
@@ -2024,6 +2080,7 @@ mod tests {
             path: path.clone(),
             registry: Registry::new(),
             config,
+            fingerprint: [1; 32],
             logger,
             signals,
             poller,
@@ -2057,6 +2114,14 @@ mod tests {
         test(&mut master)
         // Master drops first, shutting down timers and reaping every owned PID,
         // even on assertion failure; only then is this thread's mask restored.
+    }
+
+    fn test_candidate(master: &Master) -> Candidate {
+        Candidate {
+            config: master.config.clone(),
+            logger: master.logger.clone(),
+            fingerprint: [2; 32],
+        }
     }
 
     fn insert_test_child(master: &mut Master, slot: usize) -> Channel {
@@ -2207,8 +2272,7 @@ mod tests {
                 let current = future_event(master, SupervisorAction::PendingStartup(1));
                 master.pending = Some(Pending {
                     generation: 1,
-                    logger: master.logger.clone(),
-                    config: master.config.clone(),
+                    candidate: test_candidate(master),
                     startup_timer: current,
                     startup_deadline: Instant::now() + Duration::from_secs(60),
                     bindings: master.bindings.clone(),
@@ -2638,7 +2702,10 @@ mod tests {
                 (changed_regions, "region_bytes"),
             ] {
                 let error = master
-                    .begin_generation(Arc::new(candidate), master.logger.clone())
+                    .begin_generation(Candidate {
+                        config: Arc::new(candidate),
+                        ..test_candidate(master)
+                    })
                     .unwrap_err();
                 assert!(
                     error
@@ -2647,6 +2714,14 @@ mod tests {
                     "{error}"
                 );
             }
+            // A failure after waiting for an old generation to exit must not
+            // advance the baseline either.
+            let mut deferred = test_candidate(master);
+            Arc::make_mut(&mut deferred.config).memory.shared_bytes += 4096;
+            master.deferred_reload = Some(deferred);
+            master.progress_deferred_reload();
+            assert!(master.deferred_reload.is_none());
+            assert_eq!(master.fingerprint, [1; 32]);
             assert!(master.pending.is_none());
             assert_eq!(master.next_generation, 2);
             assert_eq!(master.shared.counter(), 7);
@@ -2823,8 +2898,7 @@ mod tests {
 
             master.pending = Some(Pending {
                 generation: 2,
-                logger: master.logger.clone(),
-                config: master.config.clone(),
+                candidate: test_candidate(master),
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
                 startup_deadline: Instant::now() + Duration::from_secs(60),
                 bindings: master.children[&1].bindings.clone(),
@@ -3047,7 +3121,7 @@ mod tests {
                 ])))
                 .unwrap();
             let error = master
-                .begin_generation(master.config.clone(), master.logger.clone())
+                .begin_generation(test_candidate(master))
                 .unwrap_err()
                 .to_string();
             assert!(error.contains("bind UDP"), "{error}");
@@ -3080,8 +3154,7 @@ mod tests {
                 original.store(0, 7).unwrap();
                 master.pending = Some(Pending {
                     generation: 2,
-                    logger: master.logger.clone(),
-                    config: master.config.clone(),
+                    candidate: test_candidate(master),
                     startup_timer: startup,
                     startup_deadline: Instant::now() + Duration::from_secs(60),
                     bindings: master.bindings.clone(),
@@ -3089,6 +3162,7 @@ mod tests {
                 });
                 master.progress_pending();
                 assert_eq!(master.active, Some(2));
+                assert_eq!(master.fingerprint, [2; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
                 assert_eq!(master.shared.counter(), 7);
                 assert!(master.pending.is_none());
@@ -3114,8 +3188,7 @@ mod tests {
             child.fail_channel(&master.poller, &master.logger, "broken pipe");
             master.pending = Some(Pending {
                 generation: 2,
-                logger: master.logger.clone(),
-                config: master.config.clone(),
+                candidate: test_candidate(master),
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
                 startup_deadline: Instant::now() + Duration::from_secs(10),
                 bindings: master.bindings.clone(),
@@ -3148,8 +3221,7 @@ mod tests {
                 original.store(0, 7).unwrap();
                 master.pending = Some(Pending {
                     generation: 2,
-                    logger: master.logger.clone(),
-                    config: master.config.clone(),
+                    candidate: test_candidate(master),
                     startup_timer: startup,
                     startup_deadline: Instant::now() - Duration::from_secs(1),
                     bindings: master.bindings.clone(),
@@ -3158,6 +3230,7 @@ mod tests {
                 assert!(!master.dispatch_supervisor());
                 master.progress_pending();
                 assert_eq!(master.active, Some(1));
+                assert_eq!(master.fingerprint, [1; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
                 assert_eq!(master.shared.counter(), 7);
                 assert!(master.pending.is_none());

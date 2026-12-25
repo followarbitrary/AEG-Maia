@@ -296,6 +296,16 @@ impl Runtime {
         ]);
         assert!(status.success(), "{command}: {logs}");
     }
+    fn assert_reload_skipped(&mut self, active: &Reply) {
+        const SKIP: &str = "master: reload skipped: configuration unchanged";
+        let previous = self.master.logs().matches(SKIP).count();
+        self.signal("reload-if-changed");
+        poll("unchanged reload acknowledgement", || {
+            self.master.assert_running();
+            (self.master.logs().matches(SKIP).count() > previous).then_some(())
+        });
+        assert_eq!(self.wait_generation(active.generation).pid, active.pid);
+    }
     fn connect(&self) -> Client {
         Client::connect(self.address).unwrap()
     }
@@ -590,6 +600,153 @@ fn generations_reload_respawn_shared_memory_and_graceful_stop() {
         "pidfile must persist to preserve its lock inode"
     );
     assert!(!aeg_maia::process::is_master_running(&runtime.pidfile()));
+}
+
+#[test]
+fn reload_if_changed_compares_entry_bytes_and_preserves_forced_reload() {
+    let mut runtime = Runtime::start("conditional-reload", 1);
+    let first = runtime.wait_generation(1);
+    runtime.assert_reload_skipped(&first);
+    let entry = runtime.directory.0.join("maia.toml");
+    let next = runtime.directory.0.join("next.toml");
+    fs::copy(&entry, &next).unwrap();
+    fs::rename(next, entry).unwrap();
+    runtime.assert_reload_skipped(&first);
+    runtime.wait_children(vec![first.pid]);
+
+    runtime.write_text(config(runtime.address, 1) + "# same settings, new bytes\n");
+    runtime.signal("reload-if-changed");
+    let second = runtime.wait_generation(2);
+    runtime.wait_reaped(first.pid);
+    runtime.assert_reload_skipped(&second);
+    runtime.signal("reload");
+    let third = runtime.wait_generation(3);
+    assert_ne!(third.pid, second.pid);
+    runtime.stop();
+}
+
+#[test]
+fn reload_if_changed_yields_to_stop_or_forced_reload_in_the_same_batch() {
+    let mut runtime = Runtime::start("pending-controls", 1);
+    let master = runtime.master.id();
+    let first = runtime.wait_generation(1);
+
+    // Hold the master until both requests are pending in signalfd.
+    send_signal(master, libc::SIGSTOP);
+    wait_stopped(master);
+    runtime.signal("reload-if-changed");
+    runtime.signal("reload");
+    send_signal(master, libc::SIGCONT);
+    runtime.wait_generation(2);
+    runtime.wait_reaped(first.pid);
+
+    // With changed inputs the conditional request alone would fork workers.
+    runtime.write_config(2);
+    send_signal(master, libc::SIGSTOP);
+    wait_stopped(master);
+    runtime.signal("reload-if-changed");
+    send_signal(master, libc::SIGTERM);
+    send_signal(master, libc::SIGCONT);
+    assert!(runtime.master.wait().success());
+    let logs = runtime.master.logs();
+    assert!(!logs.contains("master: spawned generation=3 "), "{logs}");
+    assert!(!logs.contains("master: reload rejected:"), "{logs}");
+    assert!(!logs.contains("master: reload skipped:"), "{logs}");
+}
+
+#[test]
+fn reload_if_changed_does_not_log_into_a_relinked_input() {
+    let mut runtime = Runtime::start("relinked-include", 1);
+    let first = runtime.wait_generation(1);
+    let input = runtime.directory.0.join("extra.toml");
+    let log = runtime.directory.0.join("active.log");
+    let original = "# empty fragment\n";
+    fs::write(&input, original).unwrap();
+    runtime.write_text(
+        config(runtime.address, 1)
+            + r#"
+[logging]
+directory = "."
+include = "extra.toml"
+[logging.outputs]
+info = ["file:active.log", "console"]
+warn = ["file:active.log", "console"]
+"#,
+    );
+    runtime.signal("reload");
+    let second = runtime.wait_generation(2);
+    runtime.wait_reaped(first.pid);
+
+    // The bytes are unchanged, but both the skip and rejection log routes
+    // would now append to the very file the master just read.
+    fs::remove_file(&input).unwrap();
+    fs::hard_link(&log, &input).unwrap();
+    for (index, bytes) in [original, "broken = [", "# different\n"]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(&input, bytes).unwrap();
+        runtime.signal("reload-if-changed");
+        let logs = poll("reload decision", || {
+            let logs = runtime.master.logs();
+            (logs.matches("master: reload rejected:").count() > index
+                || logs.contains("master: reload skipped:"))
+            .then_some(logs)
+        });
+        assert_eq!(fs::read_to_string(&input).unwrap(), bytes);
+        assert_eq!(
+            logs.matches("logging file must not refer to the configuration file")
+                .count(),
+            index + 1
+        );
+        assert_eq!(runtime.wait_generation(2).pid, second.pid);
+    }
+    fs::remove_file(&input).unwrap();
+    fs::write(&input, original).unwrap();
+    runtime.assert_reload_skipped(&second);
+    runtime.stop();
+}
+
+#[test]
+fn reload_if_changed_tracks_nested_globs_against_the_active_generation() {
+    let mut runtime = Runtime::start("conditional-includes", 1);
+    let first = runtime.wait_generation(1);
+    let conf = runtime.directory.0.join("conf");
+    let outputs = conf.join("outputs");
+    fs::create_dir_all(&outputs).unwrap();
+    fs::write(
+        conf.join("logging.toml"),
+        "[outputs]\ninclude = 'outputs/*.toml'\n",
+    )
+    .unwrap();
+    let file = outputs.join("a.toml");
+    let original = "info = ['console'] # v1\n";
+    fs::write(&file, original).unwrap();
+    runtime.write_text(config(runtime.address, 1) + "[logging]\ninclude = 'conf/logging.toml'\n");
+    // A forced reload replaces the baseline even when the settings are equivalent.
+    runtime.signal("reload");
+    let second = runtime.wait_generation(2);
+    runtime.wait_reaped(first.pid);
+    runtime.assert_reload_skipped(&second);
+
+    fs::write(&file, "info = [").unwrap();
+    runtime.signal("reload-if-changed");
+    runtime.wait_log("master: reload rejected:");
+    assert_eq!(runtime.wait_generation(2).pid, second.pid);
+    fs::write(&file, original).unwrap();
+    runtime.assert_reload_skipped(&second);
+
+    // Neither a same-length comment edit nor a rename changes the parsed settings.
+    fs::write(&file, original.replace("v1", "v2")).unwrap();
+    runtime.signal("reload-if-changed");
+    let third = runtime.wait_generation(3);
+    runtime.wait_reaped(second.pid);
+    fs::rename(file, outputs.join("b.toml")).unwrap();
+    runtime.signal("reload-if-changed");
+    let fourth = runtime.wait_generation(4);
+    runtime.wait_reaped(third.pid);
+    runtime.assert_reload_skipped(&fourth);
+    runtime.stop();
 }
 
 #[test]
@@ -940,6 +1097,8 @@ fn startup_timeout_rolls_back_without_quiescing_the_active_generation() {
             .contains("worker: draining generation=1")
     );
     runtime.write_config(1);
+    // A rolled-back candidate must not become the comparison baseline.
+    runtime.assert_reload_skipped(&original);
     runtime.signal("reload");
     let promoted = runtime.wait_generation(3);
     assert!(promoted.shared > still_active.shared);
@@ -959,6 +1118,7 @@ fn draining_generation_limit_rejects_then_allows_reload_after_client_drain() {
     runtime.write_text(limited);
     runtime.signal("reload");
     let (mut active, second) = runtime.wait_client_generation(2);
+    runtime.assert_reload_skipped(&second);
     runtime.signal("reload");
     runtime.wait_log("master: reload rejected: draining generation limit reached");
     assert_eq!(
@@ -1002,7 +1162,7 @@ fn draining_generation_limit_rejects_then_allows_reload_after_client_drain() {
 #[test]
 fn draining_generation_limit_terminates_only_the_oldest_before_promoting() {
     let mut runtime = Runtime::start("drain-terminate-oldest", 1);
-    let (oldest, original) = runtime.wait_client_generation(1);
+    let (mut oldest, original) = runtime.wait_client_generation(1);
     let limited = config(runtime.address, 1)
         .replace(
             "max_draining_generations = 2",
@@ -1015,6 +1175,8 @@ fn draining_generation_limit_terminates_only_the_oldest_before_promoting() {
     runtime.write_text(limited);
     runtime.signal("reload");
     let (mut second_client, second) = runtime.wait_client_generation(2);
+    runtime.assert_reload_skipped(&second);
+    assert_eq!(oldest.request("still draining").unwrap().pid, original.pid);
     runtime.signal("reload");
     let (third_client, third) = runtime.wait_client_generation(3);
     assert_signaled(runtime.wait_reaped(original.pid), libc::SIGKILL);
@@ -1303,6 +1465,7 @@ fn published_startup_pid_has_control_signals_blocked_and_queues_cli_reload() {
     let blocked = signal_mask(&status, "SigBlk:");
     for signal in [
         libc::SIGHUP,
+        libc::SIGUSR1,
         libc::SIGQUIT,
         libc::SIGTERM,
         libc::SIGINT,

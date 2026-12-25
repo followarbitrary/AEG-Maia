@@ -213,7 +213,7 @@ HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_vers
 
 TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。握手失败或 QUIC 协议错误直接断开时也可能没有 HTTP 记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
-证书不自动热监控。替换文件后显式 reload，候选校验失败时保留旧代。成功后新 worker 加载新证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用旧证书的握手快照完成排空。检查与 worker 加载之间文件变化仍可能导致新 worker 启动失败，应原子替换文件并保留回退版本。
+证书不自动热监控。替换证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 加载新证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用旧证书的握手快照完成排空。检查与 worker 加载之间文件变化仍可能导致新 worker 启动失败，应原子替换文件并保留回退版本。
 
 ```sh
 ./target/assembled/http-tls/target/release/aeg-maia -s reload -p aeg-maia.pid

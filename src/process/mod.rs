@@ -20,6 +20,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub enum Control {
     Reload,
     Stop,
+    ReloadIfChanged,
 }
 
 /// Sends a signal only. A successful reload command does not imply config acceptance.
@@ -47,6 +48,7 @@ pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String
             pid,
             match command {
                 Control::Reload => libc::SIGHUP,
+                Control::ReloadIfChanged => libc::SIGUSR1,
                 Control::Stop => libc::SIGQUIT,
             },
         )?;

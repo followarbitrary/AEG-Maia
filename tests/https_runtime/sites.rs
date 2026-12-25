@@ -97,13 +97,20 @@ fn mixed_tls_negotiates_alpn_and_reloads_an_independent_site() {
     write_api_health(&runtime.directory.0, "updated");
     runtime.master.signal(libc::SIGHUP);
     runtime.wait_log("|master: active generation=2|");
+    runtime.wait_log("master: reaped generation=1 ");
     runtime.health("main");
     check_http2(&mut runtime, "updated");
+    write_api_health(&runtime.directory.0, "conditional");
+    runtime.master.signal(libc::SIGUSR1);
+    runtime.wait_log("|master: active generation=3|");
+    runtime.wait_log("master: reaped generation=2 ");
+    runtime.health("main");
+    check_http2(&mut runtime, "conditional");
     fs::write(runtime.directory.0.join("sites/health.toml"), "routes = [").unwrap();
     runtime.master.signal(libc::SIGHUP);
     let events = runtime.wait_log("master: reload rejected:");
     assert!(events.contains("health.toml"), "{events}");
-    check_http2(&mut runtime, "updated");
+    check_http2(&mut runtime, "conditional");
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());
 }

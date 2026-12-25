@@ -18,7 +18,7 @@ pub mod process;
 pub mod timer;
 pub mod variables;
 
-use config::{Config, ConfigSource};
+use config::{Config, ConfigSource, LoadedConfig};
 use ipc::WorkerIdentity;
 use module::Registry;
 use std::path::Path;
@@ -41,7 +41,22 @@ fn check_with_sources(
     path: &Path,
     registry: &Registry,
 ) -> Result<(Config, variables::Registry, Vec<ConfigSource>), String> {
-    let (mut config, mut sources, directory) = Config::load_with_sources(path)?;
+    let mut sources = Vec::new();
+    let loaded = Config::load_with_sources(path, &mut sources)?;
+    let (config, variables) = validate_loaded(loaded, registry, &mut sources)?;
+    Ok((config, variables, sources))
+}
+
+fn validate_loaded(
+    loaded: LoadedConfig,
+    registry: &Registry,
+    sources: &mut Vec<ConfigSource>,
+) -> Result<(Config, variables::Registry), String> {
+    let LoadedConfig {
+        mut config,
+        directory,
+        ..
+    } = loaded;
     for module in registry.modules() {
         if let Some(value) = config.modules.get_mut(module.name()) {
             let inputs = module
@@ -64,7 +79,7 @@ fn check_with_sources(
     let variables = registry.validate_with_variables(&config)?;
     #[cfg(any(target_os = "linux", windows))]
     shared_layout(&config, registry)?;
-    Ok((config, variables, sources))
+    Ok((config, variables))
 }
 
 /// Preflight and allocation must use exactly the same native layout and limit.

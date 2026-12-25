@@ -134,6 +134,7 @@ fn validate_logs(logger: &Logger, pid: &PidFile, configs: &[ConfigSource]) -> Re
 pub enum Control {
     Reload,
     Stop,
+    ReloadIfChanged,
 }
 
 fn pid_file(path: &Path, create: bool) -> io::Result<File> {
@@ -298,6 +299,7 @@ impl Drop for ConsoleHandler {
 struct Poller {
     stop: OwnedHandle,
     reload: OwnedHandle,
+    reload_if_changed: OwnedHandle,
     _console: ConsoleHandler,
 }
 impl Poller {
@@ -316,10 +318,12 @@ impl Poller {
         };
         let stop = create(Control::Stop)?;
         let reload = create(Control::Reload)?;
+        let reload_if_changed = create(Control::ReloadIfChanged)?;
         INTERRUPTED.store(false, Ordering::Release);
         Ok(Self {
             stop,
             reload,
+            reload_if_changed,
             _console: ConsoleHandler::install(),
         })
     }
@@ -328,11 +332,19 @@ impl Poller {
         if INTERRUPTED.swap(false, Ordering::AcqRel) {
             return Ok(Some(Control::Stop));
         }
-        let events = [self.stop.as_raw_handle(), self.reload.as_raw_handle()];
-        // SAFETY: both handles remain live through this bounded synchronous wait.
-        match unsafe { WaitForMultipleObjects(2, events.as_ptr(), 0, timeout_ms) } {
+        // Wait-any selects the first signalled handle. A stop takes precedence
+        // over either reload, and an unconditional reload takes precedence over a check.
+        let events = [
+            self.stop.as_raw_handle(),
+            self.reload.as_raw_handle(),
+            self.reload_if_changed.as_raw_handle(),
+        ];
+        // SAFETY: all handles remain live through this bounded synchronous wait.
+        match unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, timeout_ms) }
+        {
             WAIT_OBJECT_0 => Ok(Some(Control::Stop)),
             1 => Ok(Some(Control::Reload)),
+            2 => Ok(Some(Control::ReloadIfChanged)),
             WAIT_TIMEOUT => Ok(None),
             _ => Err(io::Error::last_os_error()),
         }
@@ -514,4 +526,25 @@ pub fn run(path: &Path, registry: Registry) -> std::result::Result<(), String> {
         Err(e) => Err(e.into()),
     }
     .map_err(|e| e.to_string())
+}
+
+#[test]
+fn pending_controls_prioritize_stop_then_unconditional_reload() {
+    let path =
+        std::env::temp_dir().join(format!("maia-control-{}.pid", Namespace::new().unwrap().0));
+    let pid = PidFile::prepare(&path, &[]).unwrap();
+    let poller = Poller::new(&pid).unwrap();
+    pid.publish().unwrap();
+    for command in [Control::ReloadIfChanged, Control::Reload, Control::Stop] {
+        assert_eq!(control(&path, command).unwrap(), std::process::id() as i32);
+    }
+    assert!(matches!(poller.wait(0).unwrap(), Some(Control::Stop)));
+    assert!(matches!(poller.wait(0).unwrap(), Some(Control::Reload)));
+    assert!(matches!(
+        poller.wait(0).unwrap(),
+        Some(Control::ReloadIfChanged)
+    ));
+    assert!(poller.wait(0).unwrap().is_none());
+    drop(pid);
+    std::fs::remove_file(path).unwrap();
 }

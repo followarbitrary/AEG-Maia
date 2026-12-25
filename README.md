@@ -78,8 +78,12 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 | 命令 | 配置和进程行为 |
 | --- | --- |
 | `check -c PATH` / `run -c PATH` | 读取指定配置。`run` 使用其中的 `process.pid_file`。 |
-| `-s reload` / `-s stop` | 通过 `-p PIDFILE` 指定控制目标。这两条命令不读取 TOML，重载时由 master 重新读取启动时的配置路径。 |
+| `-s reload-if-changed` | [按配置变化重载](#按配置变化重载)。配置文件和通配符匹配列表均未变化时，保留当前 worker。 |
+| `-s reload` | 强制重载。即使配置未变，也会尝试换代。适用于在原路径替换 TLS 证书等情况。 |
+| `-s stop` | 请求所有代优雅退出。 |
 | `-s restart` | `-p` 指向旧 master，`-c` 指定新服务的配置。若旧进程已经退出，使用 `run`。 |
+
+两种重载和 `stop` 都通过 `-p PIDFILE` 选择目标。控制端不读取 `-c` 指定的配置。重载时，master 异步读取启动时的配置路径。
 
 Linux 用 `flock` 独占 PID 文件，子进程关闭继承的锁 fd。Windows 用 `LockFileEx` 锁住 PID 正文外的一个字节，worker 不继承锁。持锁期间控制端可以读取 PID。**请保留 PID 文件**，控制端通过锁判断 master 是否仍在运行，避免向陈旧 PID 发送信号。Linux master 在发布 PID 前已接管控制信号。查看[重载日志](#重载时序)确认 worker 已就绪。
 
@@ -278,13 +282,26 @@ body = "ok\n"
 - 通配符只用于文件名，`*` 匹配零个或多个字符，`?` 匹配单个字符。匹配区分大小写，不递归扫描子目录。每个模式的结果按文件名排序。没有匹配项或匹配到无法用 UTF-8 表示的文件名时，整次加载失败。
 - 一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。[控制协议](src/ipc.rs)另限制模块配置值的深度为 32 层，完整 `Init` 帧不超过 256 KiB。
 
-`check`、启动和 `reload` 都重新读取整套配置。主文件和子文件都必须是普通文件，不能用作 PID 文件或日志输出。`check` 不打开这些输出文件。master 在启动时检查 PID 文件和日志的实际文件身份，重载时检查候选日志输出。worker 只接收展开后的快照。修改子文件后，先对**入口文件**执行 `check -c`，再发送 `-s reload`。文件缺失、循环引用或校验失败会拒绝重载，原有进程继续服务。
+`check`、启动和两种重载都会读取整套配置。主文件和子文件都必须是普通文件，不能用作 PID 文件或日志输出。`check` 不打开这些输出文件。master 在启动时检查 PID 文件和日志的实际文件身份，准备新代时检查候选日志输出。worker 只接收展开后的快照。修改子文件后，先对**入口文件**执行 `check -c`，再发送 `-s reload-if-changed`。文件缺失、循环引用或校验失败会拒绝重载，原有进程继续服务。
 
 每次加载只解析一次入口所在目录。每个导入路径也会在读取文件或列出匹配项之前解析所在目录。若文件本身是软链接，其相对引用从链接所在目录解析。需要整套配置同时切换时，将文件放在同一版本目录，使用相对引用，原子切换入口目录软链接后执行 `reload`。逐个修改文件时，不保证所有文件来自同一版本。
 
+### 按配置变化重载
+
+升级时先用新版本重启 master，使它能识别新指令。使用 Rust API 的程序如对 `process::Control` 做穷举匹配，需补上 `Control::ReloadIfChanged` 分支。
+
+整套配置写好后，执行 `aeg-maia -s reload-if-changed -p aeg-maia.pid`。master 收到命令后，将磁盘上的配置与**当前活跃代**比较。
+
+- 比较主文件和通过 `include` 递归导入的所有文件的原始字节。改动注释或空白也算变化。仅修改时间戳或在原路径替换为相同内容会跳过换代。
+- 比较每个通配符的匹配列表。匹配文件的名称、数量或顺序变化都会触发重载，即使内容相同。
+
+没有变化时，master 保留当前代，并以 `info` 级别记录 `master: reload skipped: configuration unchanged`。这次请求会跳过模块校验，不会重新打开日志文件或终止正在排空的旧代。只有新代成功激活后才更新比较基准，强制重载也一样。候选配置被拒绝或新代回滚时，仍以原活跃代为准。
+
+比较范围只包括上述 TOML 配置输入。若仅替换了证书、私钥等外部资源，请执行 `-s reload`。两种重载都遵守[重载限制](#重载限制与退出策略)。如果主文件或子文件与当前打开的日志文件指向同一文件，即使内容未变，master 也会拒绝本次重载，并将冲突报告写到标准错误输出。
+
 ### 重载时序
 
-下面以新旧两代共用同一个 TCP 和 UDP 地址为例。`-s reload` 在 Linux 发送 SIGHUP，在 Windows 触发命名事件。后续的校验和换代由 [master](src/process/master.rs) 异步完成。
+Linux 上，`-s reload` 发送 `SIGHUP`，`-s reload-if-changed` 发送 `SIGUSR1`。Windows 上两条命令分别触发对应的命名事件。下图展示 [master](src/process/master.rs) 异步执行换代的过程，以新旧两代共用同一个 TCP 和 UDP 地址为例。
 
 ```mermaid
 sequenceDiagram
@@ -315,7 +332,7 @@ sequenceDiagram
 
 ### 重载限制与退出策略
 
-- 标准 Unix 信号和 Windows 自动重置事件都可能合并重复请求；正在启动或已有延迟 reload 时，新 reload 拒绝并记日志，不无限排队。
+- 标准 Unix 信号和 Windows 自动重置事件都可能合并重复请求。多个控制请求同时待处理时，停止优先于重载，强制重载优先于按需重载。Linux 对同一批信号只执行优先级最高的操作。正在启动或已有延迟重载时，master 拒绝后续重载请求并记日志。
 - reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
 - `timer.backend` 只能在完整启动时选择；同值可正常 reload，不同值明确拒绝，需完整重启 master，不对 Master 或任何 Worker 迁移 live timers。
 - `process.network_event_batch` 指定 Linux worker 每次 epoll 等待最多返回的事件总数，取值 1 到 65536，默认 512。控制和网络事件共用上限。已有事件就立即返回，无需等满批次。上一轮耗时不改变下一次等待的上限，未返回的就绪事件留在内核，已取出的事件全部分发。调大此值会增加每个 worker 的事件缓冲区占用，reload 后由新一代 worker 使用新值。详见 [Linux worker 限批与截止积压复测](docs/http-proxy-linux.md#http-proxy-recovery-linux)。
@@ -323,7 +340,7 @@ sequenceDiagram
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
 - drain_timeout_ms=0：无限排空，不自动 terminate，也不触发 kill 倒计时。
 - Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。退役 worker 关闭控制通道时，若仍有未读的成员变更通知，master 可能先遇到连接重置或写入失败。master 会读取已排队的确认消息，只有收到 `Quiesced` 后才等待 waitpid 的退出状态，并保留 `kill_timeout_ms` 兜底。活跃 worker 或未确认退役的 worker 异常断开仍按故障处理。
-- 达到 draining 上限时，reject 拒绝 reload；terminate_oldest 强制终止最老的必要数量排空代，**确认退出后**才继续建立新代。强制策略可能丢连接。
+- 需要换代且达到排空代数上限时，`reject` 拒绝重载。`terminate_oldest` 从最老的排空代开始强制终止，**确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以继续发送数据报，未交接的 QUIC 地址还可接收在途请求数据和 ACK。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
 - 更改 `pid_file`、`memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需完整重启 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
 - Linux 上 Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。

@@ -39,7 +39,9 @@ impl Drop for Scratch {
 fn assembled_cli_preserves_help_and_example_checks() {
     let help = invoke(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("USAGE:"));
+    let usage = String::from_utf8_lossy(&help.stdout);
+    assert!(usage.contains("USAGE:"));
+    assert!(usage.contains("reload-if-changed"));
     let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
@@ -48,6 +50,35 @@ fn assembled_cli_preserves_help_and_example_checks() {
         let result = invoke(&["check", "-c", path.to_str().unwrap()]);
         assert!(result.status.success(), "{example}: {result:?}");
         assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
+    }
+}
+
+#[test]
+fn reload_commands_ignore_invalid_configuration_and_target_the_pid_file() {
+    let scratch = Scratch::new();
+    let config = scratch.0.join("invalid.toml");
+    std::fs::write(&config, "invalid").unwrap();
+    let pid = scratch.0.join("unlocked.pid");
+    std::fs::write(&pid, "0\n").unwrap();
+    for command in ["reload", "reload-if-changed"] {
+        let result = invoke(&[
+            "-s",
+            command,
+            "-p",
+            pid.to_str().unwrap(),
+            "-c",
+            config.to_str().unwrap(),
+        ]);
+        let error = String::from_utf8_lossy(&result.stderr);
+        let expected = if cfg!(any(target_os = "linux", windows)) {
+            "pid file is not locked by a running master"
+        } else {
+            "Unsupported"
+        };
+        assert!(
+            !result.status.success() && error.contains(expected),
+            "{command}: {error}"
+        );
     }
 }
 

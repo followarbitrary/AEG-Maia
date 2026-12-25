@@ -69,9 +69,12 @@ backoff_ms = 100
 # Retry delay cap: 0..86400000; default 5000; must be >= backoff_ms.
 max_backoff_ms = 5000
 
-# reload sends SIGHUP on Linux or signals an event on Windows. Check logs for the result.
+# reload (Linux SIGHUP) always requests a new worker generation.
+# reload-if-changed (Linux SIGUSR1) skips it when the main file, included
+# file contents and ordered glob matches are unchanged.
+# On Windows each command signals a named event. Check master logs for the result.
 # stop requests a graceful drain. restart waits for stop, then starts a NEW foreground master.
-# reload/stop do not read -c or discover pid_file from TOML: use -p for a custom path.
+# Neither reload command nor stop reads -c. Use -p for a custom PID file.
 # Changing timer.backend, pid_file, memory.shared_bytes, memory.region_bytes
 # or the shared region layout requires a full master restart.
 
@@ -732,7 +735,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # session.tls13_tickets: 0..8, default 2; 0 alone does NOT disable TLS 1.2 sessions.
 # TCP and QUIC have separate FIFO/TTL caches per worker, config and generation.
 # No 0-RTT; do not assume sessions survive reload. Certificates are not auto-watched.
-# Replace files atomically, then reload; invalid candidates keep the active generation.
+# Replace files atomically, then use -s reload. reload-if-changed does not track certificate files.
 
 # Extra SNI entries and site certificates share a limit of 128 in total.
 # Enable TLS above first.

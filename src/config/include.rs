@@ -5,9 +5,10 @@ mod paths;
 #[cfg(test)]
 mod tests;
 
-use super::{Config, ConfigSource};
+use super::{ConfigSource, LoadedConfig};
+use ring::digest;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use toml_edit::{Array, DocumentMut, ImDocument, InlineTable, Item, Table, TableLike, Value};
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -15,7 +16,7 @@ const MAX_INCLUDES: usize = 1024;
 const MAX_INCLUDE_DEPTH: usize = 32;
 const MAX_DEPTH: usize = 64;
 
-pub(super) fn load(path: &Path) -> Result<(Config, Vec<ConfigSource>, PathBuf), String> {
+pub(super) fn load(path: &Path, sources: &mut Vec<ConfigSource>) -> Result<LoadedConfig, String> {
     // Resolve the release directory once. If the entry itself is a symlink,
     // relative references still use the directory containing the link.
     let entry = super::input_file_name(path, "configuration")?;
@@ -26,9 +27,10 @@ pub(super) fn load(path: &Path) -> Result<(Config, Vec<ConfigSource>, PathBuf), 
         .canonicalize()
         .map_err(|e| format!("read configuration {}: {e}", path.display()))?;
     let mut loader = Loader {
-        sources: Vec::new(),
+        sources,
         active: Vec::new(),
         remaining: MAX_BYTES,
+        fingerprint: digest::Context::new(&digest::SHA256),
     };
     let entry = directory.join(entry);
     let doc = loader.enter(&entry)?;
@@ -44,7 +46,16 @@ pub(super) fn load(path: &Path) -> Result<(Config, Vec<ConfigSource>, PathBuf), 
         toml_edit::de::from_document(doc)
     }
     .map_err(|e| format!("parse configuration {}: {e}", path.display()))?;
-    Ok((config, loader.sources, directory))
+    Ok(LoadedConfig {
+        config,
+        directory,
+        fingerprint: loader
+            .fingerprint
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 length"),
+    })
 }
 
 fn needs_expansion(table: &dyn TableLike, depth: usize) -> bool {
@@ -69,15 +80,16 @@ fn needs_expansion(table: &dyn TableLike, depth: usize) -> bool {
         })
 }
 
-struct Loader {
+struct Loader<'a> {
     // Keep every identity for PID/log checks. Only the active chain is a
     // cycle: two distinct sites may deliberately share a route fragment.
-    sources: Vec<ConfigSource>,
+    sources: &'a mut Vec<ConfigSource>,
     active: Vec<ConfigSource>,
     remaining: u64,
+    fingerprint: digest::Context,
 }
 
-impl Loader {
+impl Loader<'_> {
     fn enter(&mut self, path: &Path) -> Result<ImDocument<String>, String> {
         // The entry file counts towards bytes, but not the include limits.
         if self.active.len() > MAX_INCLUDE_DEPTH {
@@ -91,6 +103,7 @@ impl Loader {
         }
         let read_error = |e| format!("read configuration {}: {e}", path.display());
         let (file, source) = ConfigSource::open(path).map_err(read_error)?;
+        self.sources.push(source);
         if self.active.contains(&source) {
             return Err(format!("include cycle at {}", path.display()));
         }
@@ -103,9 +116,12 @@ impl Loader {
             .remaining
             .checked_sub(bytes as u64)
             .ok_or_else(|| format!("configuration exceeds 8 MiB at {}", path.display()))?;
+        // Hash the bytes actually parsed, with explicit file boundaries. A
+        // same-content replacement or touch must not trigger a new generation.
+        self.fingerprint.update(&bytes.to_le_bytes());
+        self.fingerprint.update(text.as_bytes());
         let doc = ImDocument::parse(text)
             .map_err(|e| format!("parse configuration {}: {e}", path.display()))?;
-        self.sources.push(source);
         self.active.push(source);
         Ok(doc)
     }
@@ -120,7 +136,17 @@ impl Loader {
         // Validate the entire list first, so an earlier missing file cannot
         // hide an invalid entry or cause needless I/O for an oversized list.
         let mut expand = |name: &str| {
-            for path in paths::resolve(dir, name, MAX_INCLUDES + 1 - self.sources.len())? {
+            let paths = paths::resolve(dir, name, MAX_INCLUDES + 1 - self.sources.len())?;
+            // Parent text already records the pattern. Include each expansion's
+            // count and ordered names, independent of the physical release dir.
+            self.fingerprint.update(&paths.len().to_le_bytes());
+            for path in paths {
+                let file = path
+                    .file_name()
+                    .expect("resolved file name")
+                    .as_encoded_bytes();
+                self.fingerprint.update(&file.len().to_le_bytes());
+                self.fingerprint.update(file);
                 let doc = self.enter(&path)?;
                 let parent = path.parent().expect("resolved file has an absolute parent");
                 self.table(doc.as_table(), target, parent, depth)

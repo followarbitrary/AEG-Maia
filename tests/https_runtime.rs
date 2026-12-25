@@ -708,6 +708,37 @@ fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
 }
 
 #[test]
+fn reload_if_changed_leaves_external_tls_files_to_forced_reload() {
+    let mut runtime = Runtime::start();
+    // A missing key would fail module validation. The live worker still has
+    // its original credentials and unchanged TOML must skip that validation.
+    fs::remove_file(runtime.directory.0.join("key.pem")).unwrap();
+    runtime.master.signal(libc::SIGUSR1);
+    runtime.wait_log("master: reload skipped: configuration unchanged");
+    runtime.health("initial\n");
+    runtime.master.signal(libc::SIGHUP);
+    let events = runtime.wait_log("master: reload rejected:");
+    assert!(
+        events
+            .lines()
+            .any(|line| line.contains("master: reload rejected:") && line.contains("key.pem")),
+        "{events}"
+    );
+    assert!(!events.contains("master: spawned generation=2"), "{events}");
+
+    // Replace both credentials at the same paths. A fresh verified client
+    // trusts the new certificate only after the forced reload succeeds.
+    certificates(&runtime.directory.0);
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_log("|master: active generation=2|");
+    // The old worker may still accept TCP until it processes Quit.
+    runtime.wait_log("master: reaped generation=1 ");
+    runtime.health("initial\n");
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
 fn verified_https_close_handshake_timeout_reload_and_graceful_quit() {
     let mut runtime = Runtime::start();
     runtime.health("initial\n");

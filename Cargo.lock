@@ -9,6 +9,7 @@ dependencies = [
  "libc",
  "quinn-proto",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

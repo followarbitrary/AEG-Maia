@@ -198,28 +198,44 @@ impl ConfigSource {
     }
 }
 
+pub(crate) type ConfigFingerprint = [u8; 32];
+
+/// The entry directory and fingerprint are private to the master. Neither
+/// belongs in the worker's serialized configuration.
+pub(crate) struct LoadedConfig {
+    pub config: Config,
+    pub directory: PathBuf,
+    #[cfg_attr(not(any(target_os = "linux", windows, test)), allow(dead_code))]
+    pub fingerprint: ConfigFingerprint,
+}
+
 impl Config {
     /// Expand TOML includes and validate the core settings. Relative PID paths
     /// are intentionally left relative to the master's startup working directory.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
-        Self::load_with_sources(path.as_ref()).map(|(config, ..)| config)
+        Self::load_with_sources(path.as_ref(), &mut Vec::new()).map(|loaded| loaded.config)
     }
 
+    /// Retain opened identities even on failure. Reload diagnostics must not
+    /// be written through a log handle that now aliases an input.
     pub(crate) fn load_with_sources(
         path: &Path,
-    ) -> Result<(Self, Vec<ConfigSource>, PathBuf), String> {
-        let (mut config, sources, directory) = include::load(path)?;
-        config
+        sources: &mut Vec<ConfigSource>,
+    ) -> Result<LoadedConfig, String> {
+        sources.clear();
+        let mut loaded = include::load(path, sources)?;
+        loaded
+            .config
             .validate()
             .map_err(|error| format!("invalid configuration {}: {error}", path.display()))?;
         // Canonical keys ensure equivalent IPv6 spellings reuse the same listener.
-        for address in &mut config.process.listen {
+        for address in &mut loaded.config.process.listen {
             *address = address
                 .parse::<SocketAddr>()
                 .expect("validated socket address")
                 .to_string();
         }
-        Ok((config, sources, directory))
+        Ok(loaded)
     }
 
     pub fn validate(&self) -> Result<(), String> {

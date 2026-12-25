@@ -1,6 +1,6 @@
 //! Reusable command-line frontend for applications supplying business modules.
 //! The factory runs only for check, run, or the new master in restart.
-//! Help, reload, and stop never construct a registry or validate configuration.
+//! Help, both reload commands, and stop never construct a registry or validate configuration.
 use crate::module::Registry;
 use std::env;
 use std::ffi::OsString;
@@ -11,7 +11,7 @@ const HELP: &str = "aeg-maia - foreground modular worker runtime
 USAGE:
   aeg-maia run [-c PATH]
   aeg-maia check [-c PATH]
-  aeg-maia -s reload|stop|restart [-c PATH] [-p PIDFILE]
+  aeg-maia -s reload|reload-if-changed|stop|restart [-c PATH] [-p PIDFILE]
   aeg-maia --help
 
 OPTIONS:
@@ -21,13 +21,15 @@ OPTIONS:
   -h, --help   Show this help
 
 CONTROL (Linux and Windows):
-  reload       Request reload; the master validates configuration asynchronously
-  stop         Gracefully drain every generation
-  restart      Stop, wait for the old master to exit, then run in this foreground
-               process. -p selects ONLY the old master; the new master uses the
-               pid_file from -c. This is not a reload.
+  reload             Reload even if the TOML files are unchanged (e.g. new TLS keys)
+  reload-if-changed  Reload only if TOML contents or include matches changed
+  stop               Gracefully drain every generation
+  restart            Stop, wait for exit, then run in this foreground process.
+                     -p selects the old master.
 
-run also uses process.pid_file from the configuration, relative to the current
+Both reload commands are asynchronous. The master reads its own configuration.
+Only run, check, and restart use -c. Run and restart use process.pid_file from
+that configuration for the new master. Relative PID paths use the current
 directory. Run and control require Linux or Windows.
 ";
 
@@ -37,6 +39,7 @@ enum Action {
     Run,
     Check,
     Reload,
+    ReloadIfChanged,
     Stop,
     Restart,
 }
@@ -66,12 +69,16 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
             Some("run") => set_action(&mut action, Action::Run)?,
             Some("check") => set_action(&mut action, Action::Check)?,
             Some("-s") => {
-                let command = args.next().ok_or("-s requires reload, stop, or restart")?;
-                let command = match command.to_str() {
+                let command = match args.next().as_deref().and_then(|arg| arg.to_str()) {
                     Some("reload") => Action::Reload,
+                    Some("reload-if-changed") => Action::ReloadIfChanged,
                     Some("stop") => Action::Stop,
                     Some("restart") => Action::Restart,
-                    _ => return Err("-s requires reload, stop, or restart".into()),
+                    _ => {
+                        return Err(
+                            "-s requires reload, reload-if-changed, stop, or restart".into()
+                        );
+                    }
                 };
                 set_action(&mut action, command)?;
             }
@@ -90,7 +97,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
-    let action = action.ok_or("expected run, check, or -s reload|stop|restart")?;
+    let action =
+        action.ok_or("expected run, check, or -s reload|reload-if-changed|stop|restart")?;
     if pid_file.is_some() && matches!(action, Action::Run | Action::Check) {
         return Err(
             "-p is only supported for control commands; set process.pid_file for run".into(),
@@ -132,17 +140,20 @@ fn execute(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
                 Err("Unsupported: run requires Linux or Windows".into())
             }
         }
-        Action::Reload | Action::Stop | Action::Restart => control(args, make_registry),
+        Action::Reload | Action::ReloadIfChanged | Action::Stop | Action::Restart => {
+            control(args, make_registry)
+        }
     }
 }
 
 #[cfg(any(target_os = "linux", windows))]
 fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> Result<(), String> {
     use crate::process::{self, Control};
-    let command = if args.action == Action::Reload {
-        Control::Reload
-    } else {
-        Control::Stop
+    let command = match args.action {
+        Action::Reload => Control::Reload,
+        Action::ReloadIfChanged => Control::ReloadIfChanged,
+        Action::Stop | Action::Restart => Control::Stop,
+        Action::Help | Action::Run | Action::Check => unreachable!("expected a control command"),
     };
     // A restart launches a foreground master. Its workers re-enter the
     // same command line and must never send Stop to that new master.
@@ -150,7 +161,7 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
     if args.action == Action::Restart && process::is_worker() {
         return crate::run(&args.config, make_registry()?);
     }
-    // In particular, reload must never open or validate the configuration here.
+    // Both reload modes leave configuration reads and validation to the master.
     process::control(&args.pid_file, command)?;
     if args.action == Action::Restart {
         // The persistent pidfile is unlocked only after every old worker exits.
@@ -171,7 +182,7 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
 }
 
 /// Run the shared CLI with an inert, fork-safe business-module registry factory.
-/// The factory is not called for help, reload, or stop.
+/// Help, stop, and both reload commands skip the registry factory.
 pub fn main(make_registry: fn() -> Result<Registry, String>) -> std::process::ExitCode {
     match parse_arguments(env::args_os().skip(1)).and_then(|args| execute(args, make_registry)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -217,6 +228,26 @@ mod tests {
     }
 
     #[test]
+    fn conditional_reload_is_a_distinct_control_command() {
+        let args = parse(&[
+            "-s",
+            "reload-if-changed",
+            "-p",
+            "other.pid",
+            "-c",
+            "unused.toml",
+        ])
+        .unwrap();
+        assert_eq!(args.action, Action::ReloadIfChanged);
+        assert_eq!(args.pid_file, PathBuf::from("other.pid"));
+        assert!(parse(&["-s", "reload", "-s", "reload-if-changed"]).is_err());
+        for invalid in [&["-s"][..], &["-s", "maybe-reload"], &["-p", "other.pid"]] {
+            let error = parse(invalid).unwrap_err();
+            assert!(error.contains("reload-if-changed"), "{error}");
+        }
+    }
+
+    #[test]
     fn help_does_not_construct_a_registry() {
         fn forbidden_factory() -> Result<Registry, String> {
             panic!("help must not construct a registry");
@@ -246,6 +277,7 @@ mod tests {
         for args in [
             &["run"][..],
             &["-s", "reload"][..],
+            &["-s", "reload-if-changed"][..],
             &["-s", "stop"][..],
             &["-s", "restart"][..],
         ] {

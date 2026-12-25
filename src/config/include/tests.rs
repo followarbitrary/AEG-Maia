@@ -1,4 +1,4 @@
-use super::Config;
+use crate::config::{Config, ConfigFingerprint};
 use crate::module::Registry;
 use std::fs;
 use std::path::PathBuf;
@@ -28,12 +28,75 @@ impl Files {
     fn load(&self, main: &str) -> Result<Config, String> {
         Config::load(self.write("main.toml", main))
     }
+
+    fn fingerprint(&self, entry: &str) -> ConfigFingerprint {
+        Config::load_with_sources(&self.0.join(entry), &mut Vec::new())
+            .unwrap()
+            .fingerprint
+    }
 }
 
 impl Drop for Files {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn fingerprint_tracks_file_boundaries_and_glob_membership_not_metadata() {
+    let files = Files::new();
+    files.write("main.toml", "include = 'parts/*.toml'\n");
+    let a = files.write("parts/a.toml", "# one\n");
+    let b = files.write("parts/b.toml", "# two\n");
+    let fingerprint = || files.fingerprint("main.toml");
+    let original = fingerprint();
+
+    // Same concatenated text, different file boundaries.
+    files.write("parts/a.toml", "# one\n# two\n");
+    files.write("parts/b.toml", "");
+    assert_ne!(fingerprint(), original);
+    fs::remove_file(&a).unwrap();
+    files.write("parts/a.toml", "# one\n");
+    files.write("parts/b.toml", "# two\n");
+    assert_eq!(fingerprint(), original);
+
+    files.write("parts/ignored.txt", "unrelated");
+    assert_eq!(fingerprint(), original);
+    fs::rename(&b, files.0.join("parts/c.toml")).unwrap();
+    assert_ne!(fingerprint(), original);
+}
+
+#[test]
+fn fingerprint_distinguishes_identical_glob_names_in_different_directories() {
+    let files = Files::new();
+    files.write("main.toml", "include = ['a/*.toml', 'b/*.toml']");
+    files.write("a/1.toml", "");
+    let middle = files.write("a/2.toml", "");
+    files.write("b/3.toml", "");
+    let fingerprint = || files.fingerprint("main.toml");
+    let original = fingerprint();
+    // The flattened sequence of names and bytes stays the same.
+    fs::rename(middle, files.0.join("b/2.toml")).unwrap();
+    assert_ne!(fingerprint(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn fingerprint_follows_release_symlinks_without_counting_the_physical_directory() {
+    use std::os::unix::fs::symlink;
+    let files = Files::new();
+    for name in ["v1", "v2"] {
+        files.write(&format!("{name}/main.toml"), "include = 'parts/*.toml'");
+        files.write(&format!("{name}/parts/options.toml"), "# same\n");
+    }
+    symlink("v1", files.0.join("current")).unwrap();
+    let fingerprint = || files.fingerprint("current/main.toml");
+    let original = fingerprint();
+    symlink("v2", files.0.join("next")).unwrap();
+    fs::rename(files.0.join("next"), files.0.join("current")).unwrap();
+    assert_eq!(fingerprint(), original);
+    files.write("v2/parts/options.toml", "# edit\n");
+    assert_ne!(fingerprint(), original);
 }
 
 #[test]

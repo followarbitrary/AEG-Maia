@@ -200,7 +200,7 @@ cargo run --manifest-path tools/maia-build/Cargo.toml -- build --module modules/
 Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执行文件和命令行参数启动各个 worker，装配工具生成的入口会自动处理。自定义入口必须能再次进入 `aeg_maia::run` 并构造等价的注册表。Windows worker 从控制管道接收配置快照，再执行模块校验、变量注册与共享区规划。声明结果必须在各进程间一致，启动时不要覆盖核心保留的 `AEG_MAIA_WORKER_BOOTSTRAP` 环境变量。
 
 - Core 在解析运行配置时递归展开 [`include`](../README.md#用-include-拆分配置)。任何模块都可以直接拆分 TOML，无需实现额外回调。模块不能将 `include` 用作业务字段。
-- 如需处理模块特有的外部文件，可实现 `Module::expand_config`。每次加载时，回调收到已经合并的模块配置和**入口文件**所在目录。用 `config::ConfigSource::open` 打开普通文件，从返回的句柄读取内容，在回调结束前释放句柄。将所有额外输入的 `ConfigSource` 返回给核心。核心按实际读取的文件身份检查 PID 和日志冲突。展开完成后再进行控制帧预检和模块校验，worker 直接接收展开后的快照。
+- 如需处理模块特有的外部文件，可实现 `Module::expand_config`。回调收到已经合并的模块配置和**入口文件**所在目录。`reload-if-changed` 发现配置输入未变时会跳过此回调。用 `config::ConfigSource::open` 打开普通文件，从返回的句柄读取内容，在回调结束前释放句柄。将所有额外输入的 `ConfigSource` 返回给核心。核心按实际读取的文件身份检查 PID 和日志冲突。展开完成后再进行控制帧预检和模块校验，worker 直接接收展开后的快照。
 - 构造器、`name`、注册函数、`validate`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
 - `start` 在 worker 内初始化私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 启动后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
@@ -227,7 +227,7 @@ pid_file = "aeg-maia-core.pid"
 
 `process.listen` 只是 Echo 主实例的兼容模板，core 不直接据此绑定端口；业务未编入时不要期待这一字段自动生成服务器。配置检查不打开日志文件，也不保证运行时资源可取得。
 
-运行 CLI 的 `check -c PATH` 检查配置；工具的 `check` 只做生成工程的 Cargo 检查。`reload` 在 Linux 上发送 SIGHUP，在 Windows 上触发同一会话内的命名事件。master 在当前编译模块集合内验证新配置、准备并切换 generation；不能安装/卸载业务 crate。变更模块组合需要新装配产物和完整 master 重启。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
+运行 CLI 的 `check -c PATH` 检查配置。装配工具的 `check` 只做生成工程的 Cargo 检查。使用 [`-s reload-if-changed`](../README.md#按配置变化重载) 可在入口文件、递归导入文件和通配符匹配列表均未变化时跳过换代。仅更新模块自行读取的外部资源时，请用 `-s reload` 强制重载。两条命令都由 master 异步处理。更改模块组合需重新装配并完整重启 master。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
 
 HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参数和调整执行顺序。每个 worker 按本代配置生成只读的[阶段执行表](http-phase-engine.md#初始化和资源所有权)，旧请求在原表上恢复。
 

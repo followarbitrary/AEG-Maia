@@ -164,6 +164,49 @@ fn fetch(addr: SocketAddr, path: &str) -> String {
 }
 
 #[test]
+fn windows_reload_if_changed_tracks_nested_inputs_and_preserves_forced_reload() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    let conf = rt.dir.join("conf");
+    fs::create_dir(&conf).unwrap();
+    fs::write(conf.join("base.toml"), "workers=1\ninclude='listen.toml'\n").unwrap();
+    let leaf = conf.join("listen.toml");
+    let original = format!("listen=['{addr}']\n");
+    fs::write(&leaf, &original).unwrap();
+    rt.start("[process]\ninclude='conf/base.toml'\n");
+    let first = echo_pid(&echo(&mut connect(addr)));
+    let assert_skipped = || {
+        const SKIP: &str = "master: reload skipped: configuration unchanged";
+        let previous = rt.logs().matches(SKIP).count();
+        rt.control("reload-if-changed");
+        rt.wait_for(SKIP, || rt.logs().matches(SKIP).count() > previous);
+        let line = echo(&mut connect(addr));
+        assert!(line.contains("generation=1 "), "{line}");
+        assert_eq!(echo_pid(&line), first);
+    };
+    assert_skipped();
+    fs::write(&leaf, "listen=[").unwrap();
+    rt.control("reload-if-changed");
+    rt.wait_log("master: reload rejected:");
+    let replacement = conf.join("replacement.toml");
+    fs::write(&replacement, original).unwrap();
+    fs::rename(replacement, &leaf).unwrap();
+    assert_skipped();
+
+    let next = address();
+    fs::write(&leaf, format!("listen=['{next}']\n")).unwrap();
+    rt.control("reload-if-changed");
+    rt.wait_log("master: active generation=2");
+    rt.wait_log("master: reaped generation=1");
+    assert!(echo(&mut connect(next)).contains("generation=2 "));
+    rt.control("reload");
+    rt.wait_log("master: active generation=3");
+    rt.wait_log("master: reaped generation=2");
+    assert!(echo(&mut connect(next)).contains("generation=3 "));
+    rt.stop();
+}
+
+#[test]
 fn windows_rejects_conflicts_rolls_back_and_drains_across_reload() {
     let mut rt = Runtime::new();
     let addr = address();

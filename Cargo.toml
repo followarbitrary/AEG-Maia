@@ -53,6 +53,7 @@ quic-client = ["dep:quinn-proto"]
 [dependencies]
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"], optional = true }
 libc = "0.2"
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

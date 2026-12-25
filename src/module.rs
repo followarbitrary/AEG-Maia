@@ -113,8 +113,9 @@ pub trait Module: Send + Sync {
 
     /// Expand module-specific file references into the master configuration
     /// after core `include` expansion and before module validation.
-    /// Called once per configuration load (including reload), never
-    /// on a worker snapshot. Use [ConfigSource::open](crate::config::ConfigSource::open)
+    /// Skipped when reload-if-changed finds identical core inputs. Module
+    /// resources alone require a forced reload. Never called on a worker
+    /// snapshot. Use [ConfigSource::open](crate::config::ConfigSource::open)
     /// and return all input identities for PID and log conflict checks.
     /// Retain no live resources.
     fn expand_config(

@@ -20,6 +20,7 @@ pub(crate) fn field_name(name: Cow<'_, [u8]>) -> Cow<'static, [u8]> {
         b":scheme" => Cow::Borrowed(b":scheme"),
         b":authority" => Cow::Borrowed(b":authority"),
         b":path" => Cow::Borrowed(b":path"),
+        b":protocol" => Cow::Borrowed(b":protocol"),
         _ => Cow::Owned(name.into_owned()),
     }
 }
@@ -59,6 +60,7 @@ struct Pseudo {
     scheme: Option<String>,
     authority: Option<String>,
     path: Option<String>,
+    protocol: Option<String>,
 }
 
 impl Pseudo {
@@ -68,6 +70,7 @@ impl Pseudo {
             ":scheme" => &mut self.scheme,
             ":authority" => &mut self.authority,
             ":path" => &mut self.path,
+            ":protocol" => &mut self.protocol,
             _ => return Err(Error::Malformed),
         };
         if slot.is_some() || value.is_empty() {
@@ -187,7 +190,24 @@ pub(crate) fn request(
         .map(parse_authority_ref)
         .transpose()
         .map_err(|_| Error::Malformed)?;
-    if method == "CONNECT" && !h3 {
+    // Ordinary CONNECT never reaches a route. Only an advertised WebSocket
+    // extended CONNECT can enter the multiplexed WebSocket stream driver.
+    let extended = if let Some(name) = pseudo.protocol {
+        if method != "CONNECT"
+            || !is_token(&name)
+            || authority.is_none()
+            || !crate::websocket::extended::enabled(config)
+        {
+            return Err(Error::Malformed);
+        }
+        if name != "websocket" {
+            return Err(Error::Status(501));
+        }
+        true
+    } else {
+        false
+    };
+    if !extended && method == "CONNECT" && !h3 {
         if pseudo.scheme.is_some()
             || pseudo.path.is_some()
             || authority.and_then(|a| a.port).is_none()
@@ -196,7 +216,7 @@ pub(crate) fn request(
         }
         return Err(Error::Status(501));
     }
-    if h3 && (method == "CONNECT" || method.len() > MAX_METHOD_BYTES) {
+    if h3 && ((!extended && method == "CONNECT") || method.len() > MAX_METHOD_BYTES) {
         return Err(Error::Status(501));
     }
     let scheme = pseudo.scheme.ok_or(Error::Malformed)?;
@@ -214,7 +234,10 @@ pub(crate) fn request(
     {
         return Err(Error::Status(400));
     }
-    if !h3 && (method.eq_ignore_ascii_case("CONNECT") || method.len() > MAX_METHOD_BYTES) {
+    if !h3
+        && ((!extended && method.eq_ignore_ascii_case("CONNECT"))
+            || method.len() > MAX_METHOD_BYTES)
+    {
         return Err(Error::Status(501));
     }
     let mut host = None;
@@ -385,13 +408,26 @@ impl ResponseFields<'_> {
     }
 }
 
+/// A successful extended CONNECT has DATA, but no HTTP representation.
+/// In particular it cannot inherit a default Content-Type or Content-Length.
+pub(crate) enum ResponseMode {
+    Http {
+        length: Option<u64>,
+        head_only: bool,
+    },
+    WebSocket,
+}
+
 pub(crate) fn response(
     status: u16,
     mut headers: Vec<Header>,
-    length: Option<u64>,
-    head_only: bool,
+    mode: ResponseMode,
     request_id: &str,
 ) -> Result<(ResponseFields<'_>, bool), u16> {
+    let (length, head_only) = match mode {
+        ResponseMode::Http { length, head_only } => (length, head_only),
+        ResponseMode::WebSocket => (None, false),
+    };
     strip_request_ids(&mut headers).map_err(|_| 500u16)?;
     let fields = Head::new(
         status,
@@ -408,7 +444,11 @@ pub(crate) fn response(
     let output = ResponseFields {
         application: headers,
         date: fields.date,
-        content_type: fields.content_type,
+        content_type: if matches!(mode, ResponseMode::WebSocket) {
+            None
+        } else {
+            fields.content_type
+        },
         length: fields.length.map(crate::response::Decimal::new),
         id: request_id,
     };

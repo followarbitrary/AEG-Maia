@@ -48,7 +48,7 @@ impl Backend {
     }
     pub(super) fn interest(
         &self,
-        _: &TcpStream,
+        _: &impl AsRawSocket,
         _: u64,
         _: (bool, bool),
         _: (bool, bool),
@@ -80,12 +80,38 @@ fn watch(socket: &impl AsRawSocket, read: bool, write: bool) -> WSAPOLLFD {
     }
 }
 
+enum Pin {
+    Tcp(Arc<TcpStream>),
+    #[cfg(feature = "quic-client")]
+    Udp(Arc<UdpSocket>),
+}
+
+impl super::Source {
+    fn pin(&self) -> Option<Pin> {
+        match self {
+            Self::Tcp { socket, .. } => socket.upgrade().map(Pin::Tcp),
+            #[cfg(feature = "quic-client")]
+            Self::Udp(state) => Some(Pin::Udp(state.upgrade()?.socket.clone())),
+        }
+    }
+}
+
+impl AsRawSocket for Pin {
+    fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
+        match self {
+            Self::Tcp(socket) => socket.as_raw_socket(),
+            #[cfg(feature = "quic-client")]
+            Self::Udp(socket) => socket.as_raw_socket(),
+        }
+    }
+}
+
 // Reuse scratch storage across worker turns. Each active wait pins only the
 // sockets it actually watches. No connection or reactor lock spans the wait.
 #[derive(Default)]
 struct PollSet {
     fds: Vec<WSAPOLLFD>,
-    connections: Vec<(u64, Arc<TcpStream>, (bool, bool))>,
+    connections: Vec<(u64, Pin, (bool, bool))>,
     signal: Option<Arc<Signal>>,
     reclaim: crate::memory::ConnectionTableReclaim,
     hints: VecDeque<u64>,
@@ -122,7 +148,7 @@ impl PollSet {
         }
         let first = fds.len();
         for (_, socket, (read, write)) in &self.connections {
-            fds.push(watch(socket.as_ref(), *read, *write));
+            fds.push(watch(socket, *read, *write));
         }
         if fds.is_empty() {
             // WSAPoll with no valid sockets is an error.
@@ -212,7 +238,7 @@ impl ConnectionReactor {
                     if entry.interest == (false, false) {
                         return None;
                     }
-                    Some((token, entry.socket.upgrade()?, entry.interest))
+                    Some((token, entry.source.pin()?, entry.interest))
                 }));
             return poll;
         }
@@ -225,9 +251,7 @@ impl ConnectionReactor {
                 ))
                 .chain(self.entries.range(..=self.cursor))
                 .filter(|(_, entry)| entry.interest != (false, false))
-                .filter_map(|(&token, entry)| {
-                    Some((token, entry.socket.upgrade()?, entry.interest))
-                }),
+                .filter_map(|(&token, entry)| Some((token, entry.source.pin()?, entry.interest))),
         );
         poll
     }

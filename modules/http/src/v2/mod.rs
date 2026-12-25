@@ -2,6 +2,7 @@
 //! The wire codec, HPACK, flow control and stream dispatch use only std
 //! and the existing core transport. No second reactor or executor.
 
+pub(crate) mod client;
 mod frame;
 mod hpack;
 mod limits;

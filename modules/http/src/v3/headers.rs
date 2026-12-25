@@ -40,14 +40,13 @@ impl ResponseError {
 pub(super) fn response<T>(
     status: u16,
     headers: Vec<Header>,
-    length: Option<u64>,
-    head_only: bool,
+    mode: fields::ResponseMode,
     request_id: &str,
     max_field_section_size: u64,
     encode: impl FnOnce(&[(&[u8], &[u8])]) -> T,
 ) -> Result<(T, bool), ResponseError> {
-    let (headers, send_body) = fields::response(status, headers, length, head_only, request_id)
-        .map_err(|_| ResponseError::Invalid)?;
+    let (headers, send_body) =
+        fields::response(status, headers, mode, request_id).map_err(|_| ResponseError::Invalid)?;
     let status_text = crate::response::Decimal::new(u64::from(status));
     let status = (b":status".as_slice(), status_text.as_str().as_bytes());
     // Keep the common short field list on the stack. Allocate a spill
@@ -274,8 +273,7 @@ mod tests {
         super::response(
             status,
             headers,
-            length,
-            head_only,
+            fields::ResponseMode::Http { length, head_only },
             request_id,
             max_field_section_size,
             super::super::frame::headers,
@@ -311,8 +309,10 @@ mod tests {
             let (encoded, send) = super::response(
                 200,
                 headers,
-                Some(u64::MAX),
-                false,
+                fields::ResponseMode::Http {
+                    length: Some(u64::MAX),
+                    head_only: false,
+                },
                 &id,
                 u64::MAX,
                 |fields| {

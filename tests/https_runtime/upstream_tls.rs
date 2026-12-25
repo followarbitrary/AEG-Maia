@@ -614,3 +614,52 @@ fn reverse_proxy_tls_handshake_deadline_returns_504() {
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());
 }
+
+#[test]
+fn websocket_proxy_verifies_wss_origin_identity_and_trust_before_upgrade() {
+    let mut runtime = Runtime::start();
+    let origin = Origin::signed(&runtime.directory.0, None);
+    issue_ca(&runtime.directory.0, "other.pem");
+    let address = origin.listener.local_addr().unwrap();
+    let mut routes = String::new();
+    for (path, name, ca) in [
+        ("/ws", "origin.test", "ca.pem"),
+        ("/wrong-name", "wrong.test", "ca.pem"),
+        ("/wrong-ca", "origin.test", "other.pem"),
+    ] {
+        routes.push_str(&format!(
+            "\n[[modules.http.routes]]\npath = '{path}'\nwebsocket = true\n\
+             proxy_pass = 'wss://{address}'\n\
+             proxy_tls = {{ ca_file = '{ca}', server_name = '{name}' }}\n"
+        ));
+    }
+    install_routes(&mut runtime, &routes);
+
+    for (path, name) in [("/wrong-name", "wrong.test"), ("/wrong-ca", "origin.test")] {
+        let mut client = tls_client(&runtime);
+        client
+            .write_all(
+                websocket::UPGRADE
+                    .replace("/ws ", &format!("{path} "))
+                    .as_bytes(),
+            )
+            .unwrap();
+        client.flush().unwrap();
+        origin.expect_rejected_cert(name);
+        let head = read_head(&mut BufReader::new(client));
+        assert!(head.starts_with("HTTP/1.1 502 "), "{head}");
+    }
+
+    let mut client = BufReader::new(tls_client(&runtime));
+    websocket::start_proxy(client.get_mut());
+    let mut peer = origin.accept();
+    websocket::exercise_proxy(&mut client, &mut peer, address, "https");
+    assert_eq!(peer.get_ref().conn.server_name(), Some("origin.test"));
+    assert_eq!(
+        peer.get_ref().conn.alpn_protocol(),
+        Some(b"http/1.1".as_slice())
+    );
+    runtime.wait_log("|uri=/ws|status=101|TLS|sni=localhost|alpn=http/1.1|");
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}

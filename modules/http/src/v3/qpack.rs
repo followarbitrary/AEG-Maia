@@ -237,7 +237,9 @@ mod tests {
 
     #[test]
     fn bounds_the_number_of_materialized_fields() {
-        let fields = vec![(&b"x"[..], &b"a"[..]); crate::types::MAX_HEADERS + 5];
+        let mut fields = vec![(&b"x"[..], &b"a"[..]); crate::types::MAX_HEADERS + 5];
+        assert_eq!(decode(&encode(&fields), 65536).unwrap().len(), fields.len());
+        fields.push((b"x", b"a"));
         assert_eq!(decode(&encode(&fields), 65536), Err(Error::TooLarge));
     }
 

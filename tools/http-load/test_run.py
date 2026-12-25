@@ -77,6 +77,17 @@ class LoadConfigTests(unittest.TestCase):
         self.assertEqual((row["errors"], row["missing"]), (0, 3))
         self.assertEqual((row["warmup_errors"], row["warmup_missing"]), (1, 1))
 
+    def test_streams_follow_multiplexed_connection_limits(self):
+        for mode in ("h2", "on", "off"):
+            for streams in (128, 1024):
+                with self.subTest(mode=mode, streams=streams):
+                    args = run.parse_args(["--modes", mode, "--streams", str(streams)])
+                    _, text = run.config(mode, False, 2, streams=args.streams)
+                    if streams == 128:
+                        self.assertNotIn("max_concurrent_streams", text)
+                    else:
+                        self.assertIn(f"max_concurrent_streams = {streams}\n", text)
+
     def test_invalid_runners_rejected_before_starting(self):
         for flags in [
             ["--workers", "0"],
@@ -86,7 +97,8 @@ class LoadConfigTests(unittest.TestCase):
             ["--isolate-cpus", "--client-cpus", "3"],
             ["--origin-procs", "-1"],
             ["--client-procs", "1", "--curl-requests", "3", "--modes", "on"],
-            ["--modes", "h2", "--streams", "65"],
+            ["--modes", "h2", "--streams", "0"],
+            ["--modes", "off", "--streams", "1025"],
             ["--pool", "1025"],
             ["--rate", "-1"],
             ["--stall-probe"],

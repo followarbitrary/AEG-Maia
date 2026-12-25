@@ -1,0 +1,787 @@
+//! Shared HTTP/2 protocol state. A framing or compression failure invalidates
+//! the connection. Individual bad responses and stream resets do not.
+
+use super::*;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+const WINDOW: usize = INITIAL_WINDOW as usize;
+
+pub(super) struct Session {
+    streams: BTreeMap<u32, Stream>,
+    next: u32,
+    last_sent: u32,
+    goaway: Option<u32>,
+    eof: bool,
+    enabled: bool,
+    acknowledged: bool,
+    concurrent: u32,
+    header_limit: usize,
+    initial_window: i64,
+    send: i64,
+    reserved: i64,
+    receive: Receive,
+    peak: usize,
+    decoder: hpack::Decoder,
+    block: Option<Block>,
+    pub(super) output: Output,
+    unflushed: Vec<u32>,
+}
+
+pub(super) struct Stream {
+    waker: Waker,
+    pub(super) read_wait: bool,
+    pub(super) write_wait: WriteWait,
+    pub(super) pending: bool,
+    request: Option<Vec<u8>>,
+    request_size: usize,
+    started: bool,
+    error: Option<ErrorKind>,
+    send: i64,
+    receive: Receive,
+    informational: usize,
+    pub(super) head: Option<Fields>,
+    pub(super) status: Option<u16>,
+    pub(super) local_end: bool,
+    pub(super) remote_end: bool,
+    closing: Option<Instant>,
+    pub(super) data: VecDeque<u8>,
+}
+
+pub(super) enum WriteWait {
+    None,
+    Data,
+    Flush,
+}
+
+struct Block {
+    id: u32,
+    bytes: Vec<u8>,
+    end: bool,
+    dependent: bool,
+    frames: usize,
+}
+
+// Keep one update in flight per window. Count the grant only after the
+// complete frame has been accepted by the socket.
+struct Receive {
+    remaining: usize,
+    released: usize,
+    updating: bool,
+}
+
+impl Receive {
+    fn new() -> Self {
+        Self {
+            remaining: WINDOW,
+            released: 0,
+            updating: false,
+        }
+    }
+
+    fn release(&mut self, id: u32, n: usize, output: &mut Output) -> bool {
+        self.released += n;
+        if self.updating || self.released == 0 || (self.released < MAX_FRAME && self.remaining != 0)
+        {
+            return false;
+        }
+        self.updating = true;
+        let n = std::mem::take(&mut self.released);
+        let mut frame = Vec::with_capacity(13);
+        credit(&mut frame, id, n);
+        output.push(id, Kind::Grant(n), frame);
+        true
+    }
+
+    fn granted(&mut self, id: u32, n: usize, output: &mut Output) {
+        self.remaining += n;
+        self.updating = false;
+        self.release(id, 0, output);
+    }
+}
+
+// One batch per header block ensures cancellation cannot split a
+// HEADERS/CONTINUATION sequence. No stream may queue a second DATA frame
+// before its first has been handed to the transport.
+enum Kind {
+    Control,
+    Headers,
+    Data(usize),
+    Grant(usize),
+}
+
+struct Batch {
+    id: u32,
+    kind: Kind,
+    bytes: Vec<u8>,
+    offset: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Output {
+    queue: VecDeque<Batch>,
+    retained: usize,
+}
+
+impl Output {
+    pub(super) fn front(&self) -> Option<&[u8]> {
+        self.queue.front().map(|b| &b.bytes[b.offset..])
+    }
+
+    pub(super) fn starting(&self) -> bool {
+        self.queue
+            .front()
+            .is_some_and(|b| b.offset == 0 && matches!(b.kind, Kind::Headers))
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    fn push(&mut self, id: u32, kind: Kind, bytes: Vec<u8>) {
+        self.retained += bytes.capacity();
+        self.queue.push_back(Batch {
+            id,
+            kind,
+            bytes,
+            offset: 0,
+        });
+    }
+
+    fn control(&mut self, kind: u8, flags: u8, id: u32, payload: &[u8]) {
+        let mut bytes = Vec::with_capacity(9 + payload.len());
+        push(&mut bytes, kind, flags, id, payload);
+        self.push(0, Kind::Control, bytes);
+    }
+
+    fn cancel(&mut self, id: u32) -> usize {
+        let mut refund = 0;
+        self.queue.retain(|b| {
+            if b.id != id || b.offset != 0 {
+                return true;
+            }
+            self.retained -= b.bytes.capacity();
+            if let Kind::Data(n) = b.kind {
+                refund += n;
+            }
+            false
+        });
+        refund
+    }
+}
+
+impl Session {
+    pub(super) fn new() -> Self {
+        let mut output = Output::default();
+        let mut preface = PREFACE.to_vec();
+        let mut settings = [0; 12];
+        settings[1] = 2; // SETTINGS_ENABLE_PUSH = 0
+        settings[7] = 6;
+        settings[8..].copy_from_slice(&(MAX_RESPONSE_HEADER_BYTES as u32).to_be_bytes());
+        push(&mut preface, SETTINGS, 0, 0, &settings);
+        output.push(0, Kind::Control, preface);
+        Self {
+            streams: BTreeMap::new(),
+            next: 1,
+            last_sent: 0,
+            goaway: None,
+            eof: false,
+            enabled: false,
+            acknowledged: false,
+            concurrent: u32::MAX,
+            header_limit: usize::MAX,
+            initial_window: INITIAL_WINDOW.into(),
+            send: INITIAL_WINDOW.into(),
+            reserved: 0,
+            receive: Receive::new(),
+            peak: 1,
+            decoder: hpack::Decoder::default(),
+            block: None,
+            output,
+            unflushed: Vec::new(),
+        }
+    }
+
+    pub(super) fn reusable(&self) -> bool {
+        !self.eof && self.goaway.is_none() && self.next <= MAX_WINDOW
+    }
+
+    pub(super) fn can_read(&self) -> bool {
+        !self.eof && self.output.retained < IO_BUDGET
+    }
+
+    pub(super) fn started(&self, id: u32) -> bool {
+        self.streams.get(&id).is_some_and(|s| s.started)
+    }
+
+    pub(super) fn get(&mut self, id: u32) -> io::Result<&mut Stream> {
+        let stream = self.streams.get_mut(&id).ok_or(ErrorKind::NotConnected)?;
+        if let Some(error) = stream.error {
+            return Err(error.into());
+        }
+        Ok(stream)
+    }
+
+    pub(super) fn open(&mut self, request: Fields, waker: &Waker) -> io::Result<Option<u32>> {
+        if !self.reusable()
+            || (!self.enabled && !self.streams.is_empty())
+            || self.streams.len() >= self.concurrent as usize
+        {
+            return Ok(None);
+        }
+        let size = request.iter().try_fold(0usize, |total, (name, value)| {
+            total
+                .checked_add(32 + name.len() + value.len())
+                .filter(|n| *n <= 64 * 1024)
+                .ok_or(INVALID)
+        })?;
+        if request.is_empty() || size > self.header_limit {
+            return Err(INVALID.into());
+        }
+        let id = self.next;
+        self.next += 2;
+        self.streams.insert(
+            id,
+            Stream {
+                waker: waker.clone(),
+                read_wait: false,
+                write_wait: WriteWait::None,
+                pending: true,
+                request: Some(hpack::Encoder::request(&request)),
+                request_size: size,
+                started: false,
+                error: None,
+                send: self.initial_window,
+                receive: Receive::new(),
+                informational: 0,
+                head: None,
+                status: None,
+                local_end: false,
+                remote_end: false,
+                closing: None,
+                data: VecDeque::new(),
+            },
+        );
+        if self.enabled {
+            self.start(id);
+        }
+        Ok(Some(id))
+    }
+
+    fn start(&mut self, id: u32) {
+        let stream = self.streams.get_mut(&id).unwrap();
+        let request = stream.request.take().unwrap();
+        if stream.request_size > self.header_limit || self.concurrent == 0 {
+            self.fail(id, INVALID, None);
+            return;
+        }
+        let mut bytes = Vec::with_capacity(request.len() + 9 * request.len().div_ceil(MAX_FRAME));
+        headers(&mut bytes, id, false, &request);
+        self.output.push(id, Kind::Headers, bytes);
+    }
+
+    pub(super) fn sent(&mut self, n: usize) {
+        let batch = self.output.queue.front_mut().unwrap();
+        let id = batch.id;
+        if batch.offset == 0 {
+            match batch.kind {
+                Kind::Headers => {
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        stream.started = true;
+                    }
+                }
+                Kind::Data(n) => {
+                    // A reservation cannot create room for WINDOW_UPDATE
+                    // until this DATA frame actually starts transmission.
+                    self.reserved -= n as i64;
+                    self.send -= n as i64;
+                    if let Some(stream) = self.streams.get_mut(&id) {
+                        stream.send -= n as i64;
+                    }
+                }
+                _ => {}
+            }
+        }
+        batch.offset += n;
+        if batch.offset < batch.bytes.len() {
+            return;
+        }
+        let batch = self.output.queue.pop_front().unwrap();
+        self.output.retained -= batch.bytes.capacity();
+        match batch.kind {
+            Kind::Control => {}
+            Kind::Headers => {
+                // Expand connection credit only after committing HEADERS.
+                // Dropping an unadmitted stream must leave no queued grant.
+                if self.streams.len() > self.peak {
+                    let extra = self.streams.len() - self.peak;
+                    self.peak = self.streams.len();
+                    self.receive.release(0, extra * WINDOW, &mut self.output);
+                }
+                self.last_sent = id;
+                if let Some(stream) = self.streams.get_mut(&id) {
+                    stream.pending = false;
+                }
+            }
+            Kind::Data(_) => self.unflushed.push(id),
+            Kind::Grant(n) if id == 0 => self.receive.granted(0, n, &mut self.output),
+            Kind::Grant(n) => {
+                if let Some(stream) = self.streams.get_mut(&id) {
+                    stream.receive.granted(id, n, &mut self.output);
+                }
+            }
+        }
+    }
+
+    pub(super) fn needs_flush(&self) -> bool {
+        !self.unflushed.is_empty()
+    }
+
+    pub(super) fn flushed(&mut self) {
+        for id in self.unflushed.drain(..) {
+            if let Some(stream) = self.streams.get_mut(&id) {
+                stream.pending = false;
+            }
+        }
+    }
+
+    pub(super) fn writable(&mut self, id: u32) -> io::Result<bool> {
+        if self.eof {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        let room = self.send > self.reserved && self.output.retained < IO_BUDGET;
+        let stream = self.get(id)?;
+        if stream.local_end || stream.status.is_none() {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        Ok(room && !stream.pending && stream.send > 0)
+    }
+
+    pub(super) fn write(&mut self, id: u32, bytes: &[u8]) -> io::Result<usize> {
+        if !self.writable(id)? {
+            self.get(id)?.write_wait = WriteWait::Data;
+            return Err(BLOCKED.into());
+        }
+        let stream = self.streams.get_mut(&id).unwrap();
+        let n = bytes
+            .len()
+            .min(MAX_FRAME)
+            .min((self.send - self.reserved).min(stream.send) as usize);
+        stream.write_wait = WriteWait::None;
+        self.reserved += n as i64;
+        stream.pending = true;
+        let mut frame = Vec::with_capacity(n + 9);
+        push(&mut frame, DATA, 0, id, &bytes[..n]);
+        self.output.push(id, Kind::Data(n), frame);
+        Ok(n)
+    }
+
+    pub(super) fn end(&mut self, id: u32) {
+        let stream = self.streams.get_mut(&id).unwrap();
+        if !stream.local_end {
+            let mut frame = Vec::with_capacity(9);
+            push(&mut frame, DATA, END_STREAM, id, &[]);
+            self.output.push(id, Kind::Data(0), frame);
+            stream.pending = true;
+            stream.local_end = true;
+        }
+    }
+
+    // A Close frame may be followed by a separate empty END_STREAM only
+    // after the peer sees ours. Give that final frame a short grace period
+    // without holding an upgraded downstream open for the full idle timeout.
+    pub(super) fn finish(&mut self, id: u32, now: Instant) -> io::Result<()> {
+        let stream = self.get(id)?;
+        if stream.remote_end || !stream.data.is_empty() {
+            return Ok(());
+        }
+        stream.read_wait = true;
+        stream
+            .closing
+            .get_or_insert(now + Duration::from_millis(250));
+        Err(BLOCKED.into())
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.streams.values().filter_map(|s| s.closing).min()
+    }
+
+    pub(super) fn expire(&mut self, now: Instant) {
+        let expired: Vec<_> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, s)| s.closing.is_some_and(|at| at <= now).then_some(id))
+            .collect();
+        for id in expired {
+            self.fail(id, ErrorKind::TimedOut, Some(CANCEL));
+        }
+    }
+
+    pub(super) fn consumed(&mut self, id: u32, n: usize) -> bool {
+        if self.eof {
+            return false;
+        }
+        let stream = self.streams.get_mut(&id).unwrap();
+        let update = !stream.remote_end && stream.receive.release(id, n, &mut self.output);
+        self.receive.release(0, n, &mut self.output) || update
+    }
+
+    pub(super) fn notify(&mut self) {
+        for stream in self.streams.values_mut() {
+            let read = stream.read_wait
+                && (stream.head.is_some() || !stream.data.is_empty() || stream.remote_end);
+            let write = !stream.pending
+                && match stream.write_wait {
+                    WriteWait::None => false,
+                    WriteWait::Data => {
+                        self.send > self.reserved
+                            && stream.send > 0
+                            && self.output.retained < IO_BUDGET
+                    }
+                    WriteWait::Flush => true,
+                };
+            if read || write {
+                if read {
+                    stream.read_wait = false;
+                }
+                if write {
+                    stream.write_wait = WriteWait::None;
+                }
+                stream.waker.wake_by_ref();
+            }
+        }
+    }
+
+    pub(super) fn buffered_bytes(&self) -> usize {
+        let mut bytes = self.output.retained
+            + self.output.queue.capacity() * size_of::<Batch>()
+            + self.unflushed.capacity() * size_of::<u32>()
+            + self.decoder.buffered_bytes()
+            + self.block.as_ref().map_or(0, |b| b.bytes.capacity());
+        for stream in self.streams.values() {
+            bytes += size_of::<Stream>() + size_of::<u32>() + stream.data.capacity();
+            if let Some(request) = &stream.request {
+                bytes += request.capacity();
+            }
+            if let Some(fields) = &stream.head {
+                bytes += fields.capacity() * size_of::<crate::fields::Field>();
+                for (name, value) in fields {
+                    bytes += name.len() + value.capacity();
+                }
+            }
+        }
+        bytes
+    }
+}
+
+impl Session {
+    fn cancel(&mut self, id: u32, reason: Option<u32>) {
+        // A partially transmitted frame must finish. Entirely unsent DATA
+        // can return its reservation to the other streams.
+        self.reserved -= self.output.cancel(id) as i64;
+        if let Some(reason) = reason {
+            self.output
+                .control(RST_STREAM, 0, id, &reason.to_be_bytes());
+        }
+    }
+
+    fn fail(&mut self, id: u32, error: ErrorKind, reason: Option<u32>) {
+        let Some(stream) = self.streams.get_mut(&id).filter(|s| s.error.is_none()) else {
+            return;
+        };
+        stream.error = Some(error);
+        stream.closing = None;
+        stream.head = None;
+        stream.request = None;
+        let unread = std::mem::take(&mut stream.data).len();
+        stream.waker.wake_by_ref();
+        self.cancel(id, reason);
+        self.receive.release(0, unread, &mut self.output);
+    }
+
+    pub(super) fn release(&mut self, id: u32) {
+        let Some(stream) = self.streams.remove(&id) else {
+            return;
+        };
+        if self.eof {
+            return;
+        }
+        // Completed rejections can still have a queued empty END_STREAM.
+        // Leave it in order. An abandoned stream needs a reset instead.
+        if stream.error.is_none() && !(stream.remote_end && stream.local_end) {
+            self.cancel(id, stream.started.then_some(CANCEL));
+            if !stream.started {
+                self.output.queue.shrink_to_fit();
+            }
+        }
+        self.receive.release(0, stream.data.len(), &mut self.output);
+    }
+
+    pub(super) fn eof(&mut self) {
+        // A final refusal or Close may be coalesced with the physical FIN.
+        // Keep completed responses readable while retiring the connection.
+        self.eof = true;
+        self.output = Output::default();
+        for stream in self.streams.values_mut() {
+            stream.closing = None;
+            if !stream.remote_end && stream.error.is_none() {
+                stream.error = Some(ErrorKind::UnexpectedEof);
+            }
+            stream.waker.wake_by_ref();
+        }
+    }
+
+    fn settings(&mut self, f: &Frame<'_>) -> io::Result<()> {
+        if f.flags & ACK != 0 {
+            if !self.enabled || self.acknowledged {
+                return Err(INVALID.into());
+            }
+            self.acknowledged = true;
+            return Ok(());
+        }
+        let first = !self.enabled;
+        let limits = (self.concurrent, self.header_limit);
+        let mut initial = self.initial_window;
+        let mut peak = initial;
+        for field in f.payload.chunks_exact(6) {
+            let value = number(&field[2..]);
+            match u16::from_be_bytes([field[0], field[1]]) {
+                2 if value != 0 => return Err(INVALID.into()),
+                3 => self.concurrent = value,
+                4 => {
+                    initial = value.into();
+                    peak = peak.max(initial);
+                    if value > MAX_WINDOW {
+                        return Err(INVALID.into());
+                    }
+                }
+                5 if !(16_384..=16_777_215).contains(&value) => return Err(INVALID.into()),
+                6 => self.header_limit = value as usize,
+                8 if value == 1 => self.enabled = true,
+                8 if self.enabled || value != 0 => return Err(INVALID.into()),
+                9 if value > 1 => return Err(INVALID.into()),
+                _ => {}
+            }
+        }
+        if !self.enabled {
+            return Err(INVALID.into());
+        }
+        for stream in self.streams.values_mut().filter(|s| s.error.is_none()) {
+            if stream.send + peak - self.initial_window > i64::from(MAX_WINDOW) {
+                return Err(INVALID.into());
+            }
+            stream.send += initial - self.initial_window;
+        }
+        self.initial_window = initial;
+        self.output.control(SETTINGS, ACK, 0, &[]);
+        if first {
+            if let Some(&id) = self.streams.keys().next() {
+                self.start(id);
+            }
+        } else if self.concurrent < limits.0 || self.header_limit < limits.1 {
+            // A reduced limit never cancels a stream already on the wire.
+            let mut used = 0;
+            let mut refused = Vec::new();
+            for (&id, stream) in self.streams.iter().filter(|(_, s)| s.error.is_none()) {
+                if !stream.started
+                    && (used >= self.concurrent || stream.request_size > self.header_limit)
+                {
+                    refused.push(id);
+                } else {
+                    used += 1;
+                }
+            }
+            for id in refused {
+                self.fail(id, INVALID, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn goaway(&mut self, payload: &[u8]) -> io::Result<()> {
+        let last = number(payload) & MAX_WINDOW;
+        if self.goaway.is_some_and(|prior| last > prior) {
+            return Err(INVALID.into());
+        }
+        self.goaway = Some(last);
+        let excluded: Vec<_> = self
+            .streams
+            .iter()
+            .filter_map(|(&id, s)| (id > last || !s.started).then_some(id))
+            .collect();
+        for id in excluded {
+            self.fail(id, ErrorKind::ConnectionAborted, None);
+        }
+        Ok(())
+    }
+
+    pub(super) fn frame(&mut self, f: &Frame<'_>) -> io::Result<()> {
+        let id = f.id;
+        if self.block.is_some() != (f.kind == CONTINUATION)
+            || self.block.as_ref().is_some_and(|b| b.id != id)
+            || (!self.enabled && f.kind != SETTINGS)
+            || (matches!(
+                f.kind,
+                HEADERS | DATA | CONTINUATION | WINDOW_UPDATE | RST_STREAM
+            ) && id != 0
+                && (id % 2 == 0 || id > self.last_sent))
+        {
+            return Err(INVALID.into());
+        }
+        match f.kind {
+            SETTINGS => self.settings(f)?,
+            HEADERS | CONTINUATION => self.headers(f)?,
+            DATA => self.data(f)?,
+            WINDOW_UPDATE => {
+                let add = i64::from(number(f.payload) & MAX_WINDOW);
+                if id == 0 {
+                    if add == 0 || self.send + add > i64::from(MAX_WINDOW) {
+                        return Err(INVALID.into());
+                    }
+                    self.send += add;
+                } else if let Ok(stream) = self.get(id) {
+                    if add == 0 || stream.send + add > i64::from(MAX_WINDOW) {
+                        self.fail(
+                            id,
+                            INVALID,
+                            Some(if add == 0 {
+                                PROTOCOL_ERROR
+                            } else {
+                                FLOW_CONTROL_ERROR
+                            }),
+                        );
+                    } else {
+                        stream.send += add;
+                    }
+                }
+            }
+            PING if f.flags & ACK == 0 => self.output.control(PING, ACK, 0, f.payload),
+            PRIORITY if f.payload.len() != 5 || number(f.payload) & MAX_WINDOW == id => {
+                self.fail(id, INVALID, Some(PROTOCOL_ERROR));
+            }
+            // A server may cancel an unnecessary upload with NO_ERROR
+            // after sending the complete final HTTP response.
+            RST_STREAM
+                if number(f.payload) != NO_ERROR
+                    || !self.streams.get(&id).is_some_and(|s| s.remote_end) =>
+            {
+                self.fail(id, ErrorKind::ConnectionReset, None);
+            }
+            GOAWAY => self.goaway(f.payload)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn data(&mut self, f: &Frame<'_>) -> io::Result<()> {
+        let id = f.id;
+        let (bytes, _) = f.fragment().map_err(|_| INVALID)?;
+        let size = f.payload.len();
+        self.receive.remaining = self.receive.remaining.checked_sub(size).ok_or(INVALID)?;
+        // Even a cancelled stream's in-flight DATA spends connection credit.
+        if let Ok(stream) = self.get(id) {
+            if stream.status.is_none() || stream.remote_end {
+                self.fail(id, INVALID, Some(PROTOCOL_ERROR));
+            } else if size > stream.receive.remaining {
+                self.fail(id, INVALID, Some(FLOW_CONTROL_ERROR));
+            } else {
+                stream.receive.remaining -= size;
+                stream.data.extend(bytes);
+                stream.remote_end = f.flags & END_STREAM != 0;
+                if stream.remote_end {
+                    stream.closing = None;
+                }
+                self.consumed(id, size - bytes.len());
+                return Ok(());
+            }
+        }
+        self.receive.release(0, size, &mut self.output);
+        Ok(())
+    }
+
+    fn headers(&mut self, f: &Frame<'_>) -> io::Result<()> {
+        let id = f.id;
+        let block = self.block.get_or_insert_with(|| Block {
+            id,
+            bytes: Vec::new(),
+            end: f.flags & END_STREAM != 0,
+            dependent: false,
+            frames: 0,
+        });
+        let fragment = if f.kind == HEADERS {
+            let (bytes, dependent) = f.fragment().map_err(|_| INVALID)?;
+            block.dependent = dependent;
+            bytes
+        } else {
+            f.payload
+        };
+        block.frames += 1;
+        if block.frames > FRAME_BUDGET
+            || block.bytes.len() + fragment.len() > MAX_RESPONSE_HEADER_BYTES
+        {
+            return Err(INVALID.into());
+        }
+        block.bytes.extend_from_slice(fragment);
+        if f.flags & END_HEADERS == 0 {
+            return Ok(());
+        }
+        let block = self.block.take().unwrap();
+        // Decode even after a local reset, including a reset between
+        // CONTINUATIONs. Every stream shares one HPACK dynamic table.
+        let fields = self
+            .decoder
+            .decode(&block.bytes, MAX_RESPONSE_HEADER_BYTES)
+            .map_err(|_| INVALID)?;
+        let Ok(stream) = self.get(id) else {
+            return Ok(());
+        };
+        let Some(fields) = fields else {
+            self.fail(id, INVALID, Some(ENHANCE_YOUR_CALM));
+            return Ok(());
+        };
+        if block.dependent || stream.headers(fields, block.end).is_err() {
+            self.fail(id, INVALID, Some(PROTOCOL_ERROR));
+        } else if stream.status.is_some_and(|s| s >= 300) {
+            self.end(id);
+        }
+        Ok(())
+    }
+}
+
+impl Stream {
+    fn headers(&mut self, fields: Fields, end: bool) -> io::Result<()> {
+        if self.remote_end || self.status.is_some_and(|s| s < 300) {
+            return Err(INVALID.into());
+        }
+        if self.status.is_some() {
+            if !end {
+                return Err(INVALID.into());
+            }
+            validate_fields(&fields, true)?;
+            self.remote_end = true;
+            return Ok(());
+        }
+        let Some(((name, value), rest)) = fields.split_first() else {
+            return Err(INVALID.into());
+        };
+        if name.as_ref() != b":status" || value.len() != 3 || !value.iter().all(u8::is_ascii_digit)
+        {
+            return Err(INVALID.into());
+        }
+        match value[0] {
+            b'1' if value != b"101" && !end && self.informational < 8 => {
+                validate_fields(rest, false)?;
+                self.informational += 1;
+                return Ok(());
+            }
+            b'2' if !end => {}
+            b'3'..=b'5' => {}
+            _ => return Err(INVALID.into()),
+        }
+        // Final fields are validated by the common H2/H3 proxy handshake.
+        self.status = Some(std::str::from_utf8(value).unwrap().parse().unwrap());
+        self.head = Some(fields);
+        self.remote_end = end;
+        Ok(())
+    }
+}

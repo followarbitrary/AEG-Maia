@@ -2,12 +2,17 @@
 //!
 //! TLS is transparent here: only the core reactor drives encrypted network I/O.
 
+use crate::websocket::tunnel;
+use crate::wire::ClientIo;
+mod upgrade;
+
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
 use super::response::{Body, MAX_COALESCED_BODY, encode};
 use crate::ExchangeContext;
 use crate::admission::Lease;
 use crate::config::HttpConfig;
 use crate::exchange::{Pause, Progress};
+use crate::reverse_proxy::{Relay, RelayPoll};
 use crate::scheduler::{TickResult, WriteProgress};
 use crate::types::{
     AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, HttpContext, Reply, Version,
@@ -183,7 +188,10 @@ impl Connection {
             .tick(&mut self.stream, config, handler, draining, next_id, now);
         if result.alive {
             let write = !self.state.output.is_empty();
-            if self.state.waiting
+            if let Some(tunnel) = self.state.tunnel.as_ref().filter(|_| !write) {
+                let (read, write) = tunnel.interest();
+                self.stream.set_interest(read, write);
+            } else if self.state.waiting
                 && !was_waiting
                 && !write
                 && self.state.tls.is_none()
@@ -230,7 +238,30 @@ enum Step {
 // Synchronous handlers have no outstanding exchange and pay no request allocation.
 struct Pending {
     ctx: HttpContext,
-    exchange: Box<dyn Exchange>,
+    exchange: Work,
+}
+
+// Only the validated HTTP/1.1 upgrade path can transfer a live socket.
+// Ordinary Exchange implementations can never switch protocols.
+enum Work {
+    Http(Box<dyn Exchange>),
+    WebSocket(Box<Relay>),
+}
+
+impl Work {
+    fn as_ref(&self) -> &dyn Exchange {
+        match self {
+            Self::Http(exchange) => exchange.as_ref(),
+            Self::WebSocket(relay) => relay.as_ref(),
+        }
+    }
+
+    fn as_mut(&mut self) -> &mut (dyn Exchange + 'static) {
+        match self {
+            Self::Http(exchange) => exchange.as_mut(),
+            Self::WebSocket(relay) => relay.as_mut(),
+        }
+    }
 }
 
 impl Pending {
@@ -238,62 +269,10 @@ impl Pending {
         crate::upload::retained_bytes(
             self.ctx.head_bytes(),
             Some(&self.ctx),
-            self.exchange.buffered_bytes(),
+            self.exchange.as_ref().buffered_bytes(),
         )
     }
 }
-
-trait ClientIo: Read + Write {
-    #[cfg(target_os = "linux")]
-    const SMALL_SENDFILE: bool = false;
-
-    #[cfg(target_os = "linux")]
-    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.write(buf)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
-        self.file_sender()?.send_at(file, offset, len)
-    }
-
-    fn can_park_read(&self) -> bool {
-        !cfg!(target_os = "linux")
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-}
-
-impl ClientIo for CoreConnection {
-    #[cfg(target_os = "linux")]
-    const SMALL_SENDFILE: bool = true;
-
-    #[cfg(target_os = "linux")]
-    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
-        CoreConnection::write_before_file(self, buf)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
-        CoreConnection::send_file_at(self, file, offset, len)
-    }
-
-    #[cfg(target_os = "linux")]
-    fn can_park_read(&self) -> bool {
-        CoreConnection::can_park_read(self)
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
-        CoreConnection::file_sender(self)
-    }
-}
-
-#[cfg(test)]
-impl ClientIo for std::net::TcpStream {}
 
 // Keep ownership until the last short write, without assembling a second
 // contiguous wire image. Cached bodies retain the entry and its route
@@ -301,7 +280,7 @@ impl ClientIo for std::net::TcpStream {}
 enum Payload {
     Shared(Arc<[u8]>),
     Cached(crate::cache::StoredBody),
-    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    // A proxy prefix or complete WebSocket payload, already in memory.
     Prefetched(Vec<u8>),
 }
 
@@ -310,7 +289,6 @@ impl Payload {
         match self {
             Self::Shared(bytes) => bytes,
             Self::Cached(body) => body.as_ref(),
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes,
         }
     }
@@ -319,7 +297,6 @@ impl Payload {
         match self {
             Self::Shared(bytes) => bytes.len(),
             Self::Cached(_) => 0,
-            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Self::Prefetched(bytes) => bytes.capacity(),
         }
     }
@@ -339,6 +316,8 @@ struct State {
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
     pending: Option<Pending>,
+    websocket: Option<Box<upgrade::Socket>>,
+    tunnel: Option<Box<tunnel::Tunnel>>,
     // Waiting pauses downstream I/O until the exchange can make progress.
     waiting: bool,
     wake_at: Option<Instant>,
@@ -380,6 +359,8 @@ impl State {
             exchanges: None,
             waker: None,
             pending: None,
+            websocket: None,
+            tunnel: None,
             waiting: false,
             wake_at: None,
             paused: None,
@@ -446,7 +427,7 @@ impl State {
     fn waiting_for_proxy_head(&self) -> bool {
         self.pending
             .as_ref()
-            .is_some_and(|p| p.exchange.uses_proxy_timeouts())
+            .is_some_and(|p| p.exchange.as_ref().uses_proxy_timeouts())
     }
 
     fn keep_alive_between_requests(&self) -> bool {
@@ -459,12 +440,23 @@ impl State {
 
     fn io_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         if let Some(start) = self.write_started {
-            return self.write_progress.deadline(
+            let end = self.write_progress.deadline(
                 config,
                 start,
                 self.transport_sent,
                 Some(self.last_activity),
             );
+            return match (&self.websocket, end) {
+                (Some(socket), Some(end)) => Some(socket.deadline(config, end)),
+                _ => end,
+            };
+        }
+        if let Some(tunnel) = &self.tunnel {
+            return Some(tunnel.deadline(config));
+        }
+        if let Some(socket) = &self.websocket {
+            let idle = self.last_activity + Duration::from_millis(config.idle_timeout_ms);
+            return Some(socket.deadline(config, idle));
         }
         let idle = if self.keep_alive_between_requests() {
             Duration::from_millis(config.effective_keep_alive_timeout_ms())
@@ -493,6 +485,16 @@ impl State {
         self.parser
             .retained_bytes()
             .saturating_add(self.pending.as_ref().map_or(0, Pending::retained_bytes))
+            .saturating_add(
+                self.tunnel
+                    .as_deref()
+                    .map_or(0, tunnel::Tunnel::buffered_bytes),
+            )
+            .saturating_add(
+                self.websocket
+                    .as_deref()
+                    .map_or(0, upgrade::Socket::buffered_bytes),
+            )
     }
 
     fn retained_bytes(&self) -> usize {
@@ -568,6 +570,8 @@ impl State {
             // failure to charge a handler's buffers after the last callback.
             self.drop_body();
             self.pending = None;
+            self.tunnel = None;
+            self.websocket = None;
             self.wake_at = None;
             self.input = Vec::new();
             self.input_start = 0;
@@ -614,7 +618,11 @@ impl State {
                 }
                 return false;
             }
-        } else if !was_waiting && self.io_deadline(config).is_some_and(|end| now >= end) {
+        } else if self.websocket.is_none()
+            && self.tunnel.is_none()
+            && !was_waiting
+            && self.io_deadline(config).is_some_and(|end| now >= end)
+        {
             if self.request_started.is_none() || !self.queue_error(408, config, next_id, logs) {
                 return false;
             }
@@ -644,7 +652,10 @@ impl State {
                 self.write_started.get_or_insert(now);
                 // Headers already in flight cannot be rewritten, but the socket
                 // still closes after that response when draining begins.
-                self.close_after_write |= self.draining && !self.interim;
+                self.close_after_write |= self.draining
+                    && !self.interim
+                    && self.websocket.is_none()
+                    && self.tunnel.is_none();
                 let tail = self.payload.as_ref().map_or(&[][..], Payload::bytes);
                 let wire_len = self.output.len() + tail.len();
                 if self.written == wire_len {
@@ -812,8 +823,11 @@ impl State {
                         // Keep the parser, absolute read deadline and proxy slot
                         // for the same exchange after flushing 100 Continue.
                         self.interim = false;
-                    } else if let Some(lease) = &mut self.lease {
-                        lease.finish_request();
+                    } else if self.websocket.is_none() && self.tunnel.is_none() {
+                        // Upgraded connections hold the forwarded IP until disconnect.
+                        if let Some(lease) = &mut self.lease {
+                            lease.finish_request();
+                        }
                     }
                     if self.close_after_write {
                         return false;
@@ -889,6 +903,28 @@ impl State {
                 continue;
             }
 
+            if let Some(tunnel) = &mut self.tunnel {
+                if self.drain_deadline.is_some_and(|end| now >= end) {
+                    return false;
+                }
+                let mut budget = tunnel::Budget::new(io_left, attempts_left, buffer_limit);
+                let alive = tunnel.drive(stream, config, now, self.draining, &mut budget);
+                self.yielded = budget.exhausted();
+                return alive;
+            }
+            if let Some(socket) = &mut self.websocket {
+                if io_left == 0 || attempts_left == 0 {
+                    socket.on_yield();
+                    self.yielded = true;
+                    return true;
+                }
+                attempts_left -= 1;
+                match self.advance_websocket(stream, config, now, &mut io_left, buffer_limit) {
+                    upgrade::Next::Continue => continue,
+                    upgrade::Next::Wait => return true,
+                    upgrade::Next::Closed => return false,
+                }
+            }
             if handled == REQUEST_BUDGET {
                 self.yielded = true;
                 return true;
@@ -992,6 +1028,11 @@ impl State {
                     // activity; budget yields must not strand it on the next tick.
                     let mode = self.parser.take_body_mode();
                     self.parser.reset();
+                    if parsed.websocket {
+                        self.last_activity = now;
+                        self.upgrade(parsed.ctx, handler, config, logs, buffer_limit);
+                        continue;
+                    }
                     let mut ctx = parsed.ctx;
                     let mut cached = None;
                     let reply = ctx.finish_http1(handler, mode, &mut cached);
@@ -1006,7 +1047,10 @@ impl State {
                         // The completed request gets one head deadline, including
                         // any remaining setup. Partial upstream heads never renew it.
                         self.last_activity = now;
-                        let pending = Pending { ctx, exchange };
+                        let pending = Pending {
+                            ctx,
+                            exchange: Work::Http(exchange),
+                        };
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
                         let pending = {
                             let mut pending = pending;
@@ -1015,10 +1059,10 @@ impl State {
                                 && self.tls.is_none()
                                 && pending.ctx.method == "GET"
                             {
-                                pending.exchange.allow_small_sendfile();
+                                pending.exchange.as_mut().allow_small_sendfile();
                             }
                             if self.lease.as_ref().is_some_and(Lease::has_static_credit) {
-                                pending.exchange.http1_static_credit();
+                                pending.exchange.as_mut().http1_static_credit();
                             }
                             pending
                         };
@@ -1311,7 +1355,7 @@ impl State {
             #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Some(pending) if self.tls.is_none() && pending.ctx.method != "HEAD" => {
                 let mut body = None;
-                let poll = pending.exchange.poll_plain_http1(
+                let poll = pending.exchange.as_mut().poll_plain_http1(
                     worker,
                     waker,
                     hint,
@@ -1328,11 +1372,15 @@ impl State {
                 let mut body = None;
                 let poll = pending
                     .exchange
+                    .as_mut()
                     .poll_tls_http1(worker, waker, hint, &mut body)?;
                 self.payload = body.map(Payload::Prefetched);
                 Ok(poll)
             }
-            Some(pending) => pending.exchange.poll_http1(worker, waker, true, hint),
+            Some(pending) => pending
+                .exchange
+                .as_mut()
+                .poll_http1(worker, waker, true, hint),
             None => self
                 .parser
                 .exchange()
@@ -1361,6 +1409,43 @@ impl State {
             Err(crate::timeout::exchange_timeout(exchange, self.paused))
         } else if over_budget {
             Err(503)
+        } else if let Some(Pending {
+            ctx,
+            exchange: Work::WebSocket(relay),
+        }) = self.pending.as_mut()
+        {
+            let result = match (&self.exchanges, &self.waker) {
+                _ if self.draining => Err(503),
+                (Some(worker), Some(waker)) => {
+                    relay.poll_websocket(worker, waker, ctx, Some(&mut hint))
+                }
+                _ => Err(500),
+            };
+            match result {
+                Ok(RelayPoll::Switched {
+                    peer,
+                    headers,
+                    tail,
+                }) => {
+                    let pending = self.pending.take().expect("pending WebSocket upgrade");
+                    self.paused = None;
+                    self.last_activity = now;
+                    let reply = crate::websocket::handshake::proxy_response(&pending.ctx, &headers)
+                        .map_err(crate::Response::empty);
+                    if reply.is_ok() {
+                        self.tunnel = Some(tunnel::Tunnel::new(
+                            peer,
+                            std::mem::take(&mut self.input),
+                            tail,
+                            now,
+                        ));
+                    }
+                    self.finish_upgrade(pending.ctx, reply, config, logs, buffer_limit);
+                    return Step::Replied;
+                }
+                Ok(RelayPoll::Http(poll)) => Ok(poll),
+                Err(status) => Err(status),
+            }
         } else {
             self.poll_exchange(&mut hint)
         };
@@ -1412,6 +1497,12 @@ impl State {
         };
         self.paused = None;
         let ctx = if let Some(pending) = self.pending.take() {
+            if matches!(pending.exchange, Work::WebSocket(_)) {
+                // Rejected upgrade. Any client read-ahead is frame data, never
+                // another HTTP request, even for a persistent origin response.
+                self.input = Vec::new();
+                self.input_start = 0;
+            }
             self.request_started = (!self.input.is_empty()).then_some(self.last_read);
             pending.ctx
         } else {
@@ -2046,6 +2137,7 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     mod sendfile;
     mod streaming;
+    mod websocket;
     #[cfg(windows)]
     mod windows_file;
     mod write;

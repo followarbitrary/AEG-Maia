@@ -1,0 +1,475 @@
+//! Outbound extended CONNECT streams on one worker-owned HTTP/3 connection.
+//! UDP readiness, control streams and timers outlive any individual tunnel.
+//! Each stream owns its framing, bounded read-ahead and pending write.
+
+use super::frame::{
+    self, Control, UniStream,
+    upstream::{self, LIMITS, Reply, Response},
+};
+use crate::fields::Field;
+use crate::reverse_proxy::multiplexed::Multiplexer;
+use aeg_maia::net::quic;
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::task::Waker;
+use std::time::Instant;
+
+#[cfg(test)]
+mod tests;
+
+const CONTROL: u64 = 2;
+const H3_REQUEST_CANCELLED: u64 = 0x10c;
+const BLOCKED: ErrorKind = ErrorKind::WouldBlock;
+const INVALID: ErrorKind = ErrorKind::InvalidData;
+
+pub(crate) struct Client {
+    connection: quic::Client,
+    waker: Waker,
+    control: Control,
+    peer: Vec<(u64, UniStream)>,
+    control_open: bool,
+    preface: VecDeque<u8>,
+    first_opened: bool,
+    streams: Vec<Stream>,
+    failure: Option<ErrorKind>,
+}
+
+struct Stream {
+    id: u64,
+    waker: Waker,
+    request_size: u64,
+    started: bool,
+    output: VecDeque<u8>,
+    response: Response,
+    local_end: bool,
+    failure: Option<ErrorKind>,
+}
+
+impl Stream {
+    fn new(request: &[Field], waker: &Waker) -> io::Result<Self> {
+        let fields: Vec<_> = request
+            .iter()
+            .map(|(name, value)| (name.as_ref(), value.as_slice()))
+            .collect();
+        let size = fields
+            .iter()
+            .map(|(n, v)| 32 + n.len() + v.len())
+            .sum::<usize>();
+        if fields.is_empty() || size > 64 * 1024 {
+            return Err(INVALID.into());
+        }
+        Ok(Self {
+            id: 0,
+            waker: waker.clone(),
+            request_size: size as u64,
+            started: false,
+            output: frame::headers(&fields).into(),
+            response: Response::default(),
+            local_end: false,
+            failure: None,
+        })
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        self.output.capacity() + self.response.buffered_bytes()
+    }
+
+    /// A server GOAWAY names the first request it will not process. Older
+    /// in-flight requests continue, but no new request may start.
+    fn goaway(&mut self, cutoff: u64) -> bool {
+        if self.failure.is_some() || (self.started && self.id < cutoff) {
+            return false;
+        }
+        self.failure = Some(ErrorKind::ConnectionAborted);
+        self.waker.wake_by_ref();
+        true
+    }
+
+    fn receive(
+        &mut self,
+        connection: &mut quic::Client,
+        control: &mut Control,
+        output: &mut [u8],
+    ) -> io::Result<Reply> {
+        self.response.receive(
+            control,
+            |bytes| connection.read(self.id, bytes),
+            output,
+            &self.waker,
+        )
+    }
+
+    fn finish_request(&mut self, connection: &mut quic::Client) -> io::Result<()> {
+        if !self.local_end && !connection.stopped(self.id) && connection.peer_close_code().is_none()
+        {
+            connection.finish(self.id)?;
+            self.local_end = true;
+        }
+        Ok(())
+    }
+
+    fn head(
+        &mut self,
+        connection: &mut quic::Client,
+        control: &mut Control,
+    ) -> io::Result<Vec<Field>> {
+        if !self.response.awaiting_head() {
+            return Err(INVALID.into());
+        }
+        if !self.output.is_empty() {
+            self.started |= send(
+                &mut self.output,
+                |bytes| connection.write(self.id, bytes),
+                &self.waker,
+            )?;
+            if !self.output.is_empty() {
+                return Err(BLOCKED.into());
+            }
+            self.output = VecDeque::new();
+        }
+        let Reply::Head(head) = self.receive(connection, control, &mut [])? else {
+            return Err(INVALID.into());
+        };
+        if !self.response.established() {
+            // A refusal ends the request side. STOP_SENDING need not prevent
+            // us from reading its response body through FIN.
+            self.finish_request(connection)?;
+        }
+        Ok(head)
+    }
+
+    fn flush(&mut self, connection: &mut quic::Client) -> io::Result<()> {
+        if !self.output.is_empty() {
+            if !self.response.established() {
+                return Err(INVALID.into());
+            }
+            send(
+                &mut self.output,
+                |b| connection.write(self.id, b),
+                &self.waker,
+            )?;
+        }
+        if !self.output.is_empty() {
+            return Err(BLOCKED.into());
+        }
+        Ok(())
+    }
+}
+
+/// One bounded write. Preserve even a partially emitted frame prefix, and
+/// only self-wake on progress: transport credit events resume blocked writes.
+fn send(
+    pending: &mut VecDeque<u8>,
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    waker: &Waker,
+) -> io::Result<bool> {
+    match write(pending.as_slices().0) {
+        Ok(0) => Err(ErrorKind::WriteZero.into()),
+        Ok(n) => {
+            if n == pending.len() {
+                // Reset the ring's start so the next DATA frame is contiguous.
+                pending.clear();
+            } else {
+                pending.drain(..n);
+                waker.wake_by_ref();
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == BLOCKED => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+impl Client {
+    pub(crate) fn new(mut connection: quic::Client, waker: &Waker) -> io::Result<Self> {
+        connection.drive()?;
+        let stream_limit = connection.stream_limit();
+        Ok(Self {
+            connection,
+            waker: waker.clone(),
+            control: Control::upstream(),
+            peer: Vec::new(),
+            control_open: false,
+            preface: upstream::preface().into(),
+            first_opened: false,
+            // Reserving the bounded slot array up front keeps its accounting
+            // stable if admission rolls back a later stream allocation.
+            streams: Vec::with_capacity(stream_limit),
+            failure: None,
+        })
+    }
+
+    /// The QUIC client bounds the total number of peer streams. Each gets
+    /// a bounded share even if an unknown extension stream never goes idle.
+    fn controls(&mut self) -> io::Result<()> {
+        if self.connection.stopped(CONTROL) {
+            return Err(INVALID.into());
+        }
+        let now = Instant::now();
+        loop {
+            match self.connection.accept_uni() {
+                Ok(id) => self.peer.push((id, UniStream::default())),
+                Err(e) if e.kind() == BLOCKED => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let mut scratch = [0; 4096];
+        for (id, stream) in &mut self.peer {
+            for i in 0..4 {
+                let n = match self.connection.read(*id, &mut scratch) {
+                    Err(e) if e.kind() == BLOCKED => break,
+                    result => result?,
+                };
+                stream
+                    .feed_at(&scratch[..n], n == 0, &mut self.control, &LIMITS, now)
+                    .map_err(|_| INVALID)?;
+                if n == 0 {
+                    break;
+                }
+                if i == 3 {
+                    self.waker.wake_by_ref();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // The origin can send H3_NO_ERROR immediately after the transport
+    // ACKs its final DATA, before the tunnel has read the WebSocket Close.
+    // Drain that buffered data. A missing FIN still fails the stream.
+    fn drive_transport(&mut self) -> io::Result<bool> {
+        const NO_ERROR: u64 = <super::Http3 as quic::Application>::NO_ERROR;
+        if self.connection.peer_close_code() == Some(NO_ERROR) {
+            return Ok(false);
+        }
+        let result = self.connection.drive();
+        if self.first_opened && self.connection.peer_close_code() == Some(NO_ERROR) {
+            self.waker.wake_by_ref();
+            return Ok(false);
+        }
+        result
+    }
+
+    fn service(&mut self) -> io::Result<()> {
+        if !self.drive_transport()? {
+            return Ok(());
+        }
+        if !self.control_open {
+            match self.connection.open(false) {
+                Ok(CONTROL) => self.control_open = true,
+                Ok(_) => return Err(INVALID.into()),
+                Err(e) if e.kind() == BLOCKED => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.control_open && !self.preface.is_empty() {
+            send(
+                &mut self.preface,
+                |bytes| self.connection.write(CONTROL, bytes),
+                &self.waker,
+            )?;
+        }
+        let previous = self.control.goaway;
+        self.controls()?;
+        if let Some(cutoff) = self.control.goaway.filter(|&id| Some(id) != previous) {
+            for stream in &mut self.streams {
+                if stream.goaway(cutoff) {
+                    self.connection.cancel(stream.id, H3_REQUEST_CANCELLED);
+                }
+            }
+        }
+        self.drive_transport()?;
+        Ok(())
+    }
+
+    fn fail(&mut self, error: &io::Error) {
+        if self.failure.is_none() {
+            self.failure = Some(error.kind());
+            self.waker.wake_by_ref();
+        }
+    }
+
+    /// Failures from the UDP/QUIC driver are shared. A malformed response,
+    /// reset or stopped request only terminates its own stream.
+    fn stream_io<T>(
+        &mut self,
+        id: u64,
+        op: impl FnOnce(&mut Stream, &mut quic::Client, &mut Control) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let stream = self
+            .streams
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or(INVALID)?;
+        if let Some(kind) = self.failure.or(stream.failure) {
+            return Err(kind.into());
+        }
+        let result = op(stream, &mut self.connection, &mut self.control);
+        if let Err(error) = &result {
+            if !matches!(error.kind(), BLOCKED | ErrorKind::Interrupted) {
+                stream.failure = Some(error.kind());
+                self.connection.cancel(id, H3_REQUEST_CANCELLED);
+            }
+        }
+        self.drive_transport().inspect_err(|e| self.fail(e))?;
+        result
+    }
+}
+
+impl Multiplexer for Client {
+    fn open(&mut self, request: Vec<Field>, waker: &Waker) -> io::Result<Option<u64>> {
+        if !self.reusable() || self.streams.len() >= self.connection.stream_limit() {
+            return Ok(None);
+        }
+        let mut stream = Stream::new(&request, waker)?;
+        if self.first_opened {
+            if stream.request_size > self.control.max_field_section_size {
+                return Ok(None);
+            }
+            // Pool checkout has driven pending GOAWAY and MAX_STREAMS.
+            // A temporary shortage of peer credit is not retirement.
+            stream.id = match self.connection.open(true) {
+                Err(e) if e.kind() == BLOCKED => return Ok(None),
+                result => result?,
+            };
+        } else if !self.streams.is_empty() {
+            return Ok(None);
+        }
+        // The very first request reserves ID 0 during TLS and SETTINGS.
+        let id = stream.id;
+        self.streams.push(stream);
+        Ok(Some(id))
+    }
+
+    fn reusable(&self) -> bool {
+        self.failure.is_none() && self.control.accepting() && self.connection.reusable()
+    }
+
+    fn release(&mut self, id: u64) {
+        let Some(index) = self.streams.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let stream = self.streams.swap_remove(index);
+        if stream.local_end && stream.output.is_empty() && stream.failure.is_none() {
+            self.connection.release(id);
+        } else {
+            self.connection.cancel(id, H3_REQUEST_CANCELLED);
+        }
+    }
+
+    fn poll_head(&mut self, id: u64) -> io::Result<Option<Vec<Field>>> {
+        self.drive()?;
+        let stream = self.streams.iter().find(|s| s.id == id).ok_or(INVALID)?;
+        if let Some(kind) = stream.failure {
+            return Err(kind.into());
+        }
+        if !self.control.ready(stream.request_size)? || !self.preface.is_empty() {
+            return Ok(None);
+        }
+        if !self.first_opened {
+            match self.connection.open(true) {
+                Ok(0) => self.first_opened = true,
+                Ok(_) => return Err(INVALID.into()),
+                Err(e) if e.kind() == BLOCKED => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        match self.stream_io(id, Stream::head) {
+            Err(e) if e.kind() == BLOCKED => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
+    fn drive(&mut self) -> io::Result<()> {
+        if let Some(kind) = self.failure {
+            return Err(kind.into());
+        }
+        self.service().inspect_err(|e| self.fail(e))
+    }
+
+    fn interest(&mut self, _id: u64, _read: bool, _write: bool) {
+        // Keep UDP readable for ACKs and control traffic. Only read() can
+        // release a given stream's receive credit, including its read-ahead.
+    }
+
+    fn shutdown(&mut self, id: u64) -> io::Result<()> {
+        self.drive()?;
+        self.stream_io(id, |stream, connection, _| {
+            stream.flush(connection)?;
+            stream.finish_request(connection)?;
+            if connection.stopped(id) {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            if connection.peer_close_code().is_some() {
+                return Err(ErrorKind::NotConnected.into());
+            }
+            if !connection.flushed(id) {
+                return Err(BLOCKED.into());
+            }
+            Ok(())
+        })
+    }
+
+    fn buffered_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.connection.buffered_bytes()
+            + self.control.buffered_bytes()
+            + self.peer.capacity() * size_of::<(u64, UniStream)>()
+            + self
+                .peer
+                .iter()
+                .map(|(_, stream)| stream.buffered_bytes())
+                .sum::<usize>()
+            + self.preface.capacity()
+            + self.streams.capacity() * size_of::<Stream>()
+            + self
+                .streams
+                .iter()
+                .map(Stream::buffered_bytes)
+                .sum::<usize>()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.connection.deadline()
+    }
+
+    fn started(&self, id: u64) -> bool {
+        self.streams.iter().any(|s| s.id == id && s.started)
+    }
+
+    fn read(&mut self, id: u64, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.stream_io(id, |stream, connection, control| {
+            match stream.receive(connection, control, bytes)? {
+                Reply::Data(n) => Ok(n),
+                Reply::Head(_) => Err(INVALID.into()),
+            }
+        })
+    }
+
+    fn write(&mut self, id: u64, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.stream_io(id, |stream, connection, _| {
+            if !stream.response.established() || stream.local_end {
+                return Err(ErrorKind::BrokenPipe.into());
+            }
+            stream.flush(connection)?;
+            let n = bytes.len().min(frame::DATA_BATCH);
+            frame::append_data(&mut stream.output, &bytes[..n]);
+            send(
+                &mut stream.output,
+                |b| connection.write(id, b),
+                &stream.waker,
+            )?;
+            Ok(n)
+        })
+    }
+
+    fn flush(&mut self, id: u64) -> io::Result<()> {
+        self.stream_io(id, |stream, connection, _| stream.flush(connection))
+    }
+}

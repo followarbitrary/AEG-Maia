@@ -342,6 +342,8 @@ pub(super) struct Flows<A: Application> {
     rx_window: ReceiveWindow<CONNECTION_WINDOW, { 2 << 20 }>,
     consumed: u64,
     tx_total: u64,
+    // The initial window stays fixed while MAX_STREAMS grows cumulatively.
+    bidi_window: u64,
     max_bidi: u64,
     // Only max_bidi is advertised. Pending credit is never permission to
     // open a new stream early.
@@ -355,8 +357,8 @@ pub(super) struct Flows<A: Application> {
     pub draining: bool,
 }
 
-impl<A: Application> Default for Flows<A> {
-    fn default() -> Self {
+impl<A: Application> Flows<A> {
+    pub(super) fn new(bidi_streams: usize) -> Self {
         Self {
             open: BTreeMap::new(),
             ready: Ready::default(),
@@ -367,7 +369,8 @@ impl<A: Application> Default for Flows<A> {
             rx_window: Default::default(),
             consumed: 0,
             tx_total: 0,
-            max_bidi: super::MAX_CONCURRENT_BIDI_STREAMS as u64,
+            bidi_window: bidi_streams as u64,
+            max_bidi: bidi_streams as u64,
             pending_bidi: None,
             max_uni: 8,
             bidi_count: 0,
@@ -408,6 +411,16 @@ impl<A: Application> Flows<A> {
         control.tx.output.data = initial.into();
         self.buffered += control.buffered();
         self.open.insert(id, control);
+    }
+
+    pub(super) fn shutdown(&mut self) {
+        A::shutdown(&mut self.session);
+        // The transport may already have stopped admitting streams. Wake
+        // parked bidirectional applications even in that case.
+        self.ready
+            .pending
+            .extend(self.open.keys().copied().filter(|id| id % 4 == 0));
+        self.drain();
     }
 
     pub fn drain(&mut self) {
@@ -604,7 +617,7 @@ impl<A: Application> Flows<A> {
             return;
         };
         let remaining = self.max_bidi - self.opened[0].next;
-        if remaining > super::MAX_CONCURRENT_BIDI_STREAMS as u64 / 2 && ctx.now < credit.deadline {
+        if remaining > self.bidi_window / 2 && ctx.now < credit.deadline {
             ctx.wake_at(credit.deadline);
         } else {
             self.send_credit(space, 0);

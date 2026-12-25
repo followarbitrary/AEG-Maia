@@ -1,6 +1,69 @@
-//! Small, exactly sized HTTP/1 wire buffers. One spare per direction.
+//! HTTP byte streams and small, exactly sized HTTP/1 wire buffers.
+use aeg_maia::net::Connection as CoreConnection;
 use std::cell::Cell;
+use std::io::{self, Read, Write};
 use std::thread::LocalKey;
+
+/// A raw HTTP/1 connection or an individual WebSocket DATA stream.
+pub(crate) trait ClientIo: Read + Write {
+    #[cfg(target_os = "linux")]
+    const SMALL_SENDFILE: bool = false;
+
+    #[cfg(target_os = "linux")]
+    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.write(buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
+        self.file_sender()?.send_at(file, offset, len)
+    }
+
+    fn can_park_read(&self) -> bool {
+        !cfg!(target_os = "linux")
+    }
+
+    fn ciphertext_sent(&self) -> Option<u64> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+impl ClientIo for CoreConnection {
+    #[cfg(target_os = "linux")]
+    const SMALL_SENDFILE: bool = true;
+
+    #[cfg(target_os = "linux")]
+    fn write_before_file(&mut self, buf: &[u8]) -> io::Result<usize> {
+        CoreConnection::write_before_file(self, buf)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send_file_at(&mut self, file: &std::fs::File, offset: u64, len: usize) -> io::Result<usize> {
+        CoreConnection::send_file_at(self, file, offset, len)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn can_park_read(&self) -> bool {
+        CoreConnection::can_park_read(self)
+    }
+
+    fn ciphertext_sent(&self) -> Option<u64> {
+        self.is_tls().then(|| self.tls_write_progress())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn file_sender(&mut self) -> io::Result<aeg_maia::net::FileSender> {
+        CoreConnection::file_sender(self)
+    }
+}
+
+#[cfg(test)]
+impl ClientIo for std::net::TcpStream {}
 
 type Slot = LocalKey<Cell<Vec<u8>>>;
 thread_local! {

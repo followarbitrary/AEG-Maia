@@ -1,5 +1,6 @@
 //! HTTP/3 application over the core QUIC server. This module owns HTTP
 //! semantics and policy. It never reads a datagram or handles packet keys.
+pub(crate) mod client;
 mod frame;
 mod headers;
 mod qpack;
@@ -125,6 +126,10 @@ impl quic::Application for Http3 {
 
     const EXTRA_UNI_STREAMS: u64 = 2;
 
+    fn max_concurrent_bidi_streams(&self) -> usize {
+        self.config.max_concurrent_streams as usize
+    }
+
     fn batch_uni(id: u64) -> bool {
         id == QPACK_DECODER_STREAM
     }
@@ -157,11 +162,18 @@ impl quic::Application for Http3 {
         Some(frame::settings(
             self.config.max_header_bytes,
             self.config.http3_qpack_blocked_streams,
+            crate::websocket::extended::enabled(&self.config),
         ))
     }
 
     fn drain(_: &mut Self::Session, next_bidi: u64) -> Vec<u8> {
         frame::goaway(next_bidi)
+    }
+
+    fn shutdown(control: &mut Self::Session) {
+        // A GOAWAY at the configured request limit still allows the final
+        // accepted stream to open. Only worker shutdown asks it to close.
+        control.shutdown = true;
     }
 
     fn draining(control: &Self::Session) -> bool {
@@ -226,7 +238,7 @@ impl quic::Application for Http3 {
     }
 
     fn wants_write(stream: &Self::Bidi) -> bool {
-        stream.sending()
+        stream.wants_write()
     }
 
     fn poll(

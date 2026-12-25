@@ -96,6 +96,9 @@ shared_bytes = 1048576
 # Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
 # one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
+# While WebSocket origins are pooled, each worker uses one such record
+# for the combined upstream buffer charge. With no spare record, new
+# WebSocket transports stay private to one session.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
 # Each registered Echo instance also needs 8 bytes for counters plus lock
 # and alignment space, even when it has no listeners.
@@ -166,7 +169,8 @@ listen = ["127.0.0.1:8080"]
 # For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
 # Cleartext clients must use prior knowledge. Test the default address with
 #   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health
-# Maia does not support protocol fallback, h2c Upgrade, CONNECT, WebSocket or push.
+# HTTP/2 does not support fallback, h2c Upgrade, general CONNECT or push.
+# HTTP/2 and HTTP/3 advertise extended CONNECT when a WebSocket route exists.
 #
 # For HTTP/3, replace the two active lines above with the next two settings,
 # enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
@@ -184,7 +188,7 @@ listen = ["127.0.0.1:8080"]
 # on the chosen port for remote clients. Each address has one receiving worker.
 # On a successful reload, clients must reconnect. Connections cannot migrate
 # to a new address or port. The largest accepted UDP payload is 1472 bytes.
-# Each connection allows 100 concurrent request streams and 8 unidirectional
+# Each connection allows 8 unidirectional streams in addition to request
 # streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED
 # while existing streams continue. QPACK allows a 4096-byte request table
 # and up to 16 streams waiting on inserts. Response compression honors the
@@ -192,9 +196,11 @@ listen = ["127.0.0.1:8080"]
 # v2 and v3 keep independent request and response tables per connection.
 # A peer can disable response indexing by advertising a table size of zero.
 
-# v2 only. Concurrent streams per TCP connection, 1..1024 (default 64).
-# New streams above this cap or without a shared slot get REFUSED_STREAM.
-# max_concurrent_streams = 64
+# Concurrent request streams per v2 or v3 connection, 1..1024 (default 128).
+# Applies to incoming connections and to WebSocket upstream connections,
+# even with a v1 listener. The upstream may impose a lower limit.
+# v2 rejects excess streams or requests without a shared slot with REFUSED_STREAM.
+# max_concurrent_streams = 128
 # v2 and v3 inbound rates per connection. Each bucket refills continuously up to
 # one second of credit. Rates must be 1..4294967295, never zero. Exceeding
 # any limit closes v2 with ENHANCE_YOUR_CALM or v3 with H3_EXCESSIVE_LOAD.
@@ -225,7 +231,7 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # A successful reload closes old QUIC connections.
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
 # check requires max_connections <= C for v1, or max_connections +
-# max_concurrent_streams <= C for v2, or max_connections + 100 <= C for v3.
+# max_concurrent_streams <= C for both v2 and v3.
 # Without listeners these checks are skipped.
 max_connections = 1024
 # Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted
@@ -253,7 +259,8 @@ max_connections_per_ip = 64
 # Groups and backend entries below can set tighter limits.
 proxy_max_in_flight = 1024
 # Idle limit across all upstreams is 0..1024 (default 128). Oldest idle sockets
-# are evicted first. Use 0 to close each upstream socket after its response.
+# are evicted first. Use 0 to disable idle retention. Active HTTP/2 and
+# HTTP/3 WebSocket origins can still carry multiple concurrent sessions.
 # Check worker count and the upstream FD budget. Set 32 for the previous limit.
 proxy_pool_max_idle = 128
 # Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).
@@ -348,7 +355,7 @@ access_log_include_query = false
 # ============================================================================
 # 6. HTTP routes (up to 1024)
 # ============================================================================
-# Router::new reuses a handler for all references to a named group in this worker.
+# Router::new shares scheduling and limits for a named group in this worker.
 # In a custom worker factory, create one set of handlers with config.route_handlers().
 # Use Router::with_handler_factory to override selected routes and call
 # handlers.build(route) for the rest. See modules/http/examples/streaming.rs.
@@ -358,6 +365,7 @@ access_log_include_query = false
 #   method     = uppercase ASCII token, 1..32 bytes (default GET; lowercase rejected).
 #   status     = final status, 200..599 (default 200).
 #   body       = inline UTF-8 text, <=65536 bytes (default empty).
+#   websocket = true enables WebSocket echo or proxy on a GET route.
 #   static_root = optional file root for this GET or HEAD route only.
 #   proxy_pass = host:port, http://host[:port] or https://host[:port].
 #   proxy_backends = weighted nodes for this route only.
@@ -396,6 +404,44 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 path = "/health"
 body = "ok\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+# Optional echo endpoint at ws://127.0.0.1:8080/ws (wss:// with TLS).
+# v1 uses GET Upgrade (101). v2 and v3 use extended CONNECT (200) per stream.
+# Keep the route method set to GET. Browser clients must use the same origin.
+# max_body_bytes limits each message. idle_timeout_ms applies after upgrade.
+# [[modules.http.routes]]
+# path = "/ws"
+# websocket = true
+
+# Optional WebSocket proxy. Normal HTTP requests use the same upstream.
+# websocket_upstream_version selects the upstream handshake protocol.
+# v1 (default) uses HTTP/1.1 Upgrade. v2 uses prior knowledge or TLS with h2.
+# v3 requires a TLS origin, QUIC over UDP and ALPN h3. No automatic fallback.
+# v2 and v3 require extended CONNECT support in the upstream SETTINGS.
+# Ordinary HTTP requests and active health probes still use HTTP/1.1.
+# Each session holds its own proxy permits until disconnect. v1 Upgrade
+# uses a private socket. v2 and v3 share compatible connections per worker
+# up to max_concurrent_streams or the peer's lower limit.
+# The last stream returns the connection to the shared idle pool.
+# Socket and transport buffer budgets apply once per physical connection,
+# including idle time. With the default 128 streams, allow about 1.36 MiB
+# per v3 origin connection for transport windows and handshake buffers,
+# plus stream state and application buffers.
+# NTLM and Negotiate requests use private connections.
+# ws and wss are aliases for http and https on websocket-enabled routes.
+# Use proxy_backends or proxy_upstream for multiple backends.
+# [[modules.http.routes]]
+# path = "/chat"
+# websocket = true
+# proxy_pass = "ws://127.0.0.1:9000"
+# websocket_upstream_version = "v2"
+
+# Optional WebSocket proxy over QUIC with system trust roots.
+# [[modules.http.routes]]
+# path = "/events"
+# websocket = true
+# proxy_pass = "wss://chat.example.com:443"
+# websocket_upstream_version = "v3"
 
 [[modules.http.routes]]
 path = "/json"
@@ -461,7 +507,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # The worker resolves names on demand. It caches successes for 60s and failures
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
 # share a 5s deadline. Requests are never replayed after writing starts.
-# Maia sends HTTP/1.1 and Connection: keep-alive upstream. Streamed v2 and v3
+# Ordinary requests use HTTP/1.1 and Connection: keep-alive. Streamed v2 and v3
 # uploads keep their declared Content-Length. Maia holds the last byte (the
 # final header LF for zero length) until it validates the trailers and receives
 # END_STREAM for v2 or QUIC FIN for v3. For unknown lengths, it uses chunked
@@ -474,7 +520,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Maia handles Expect locally, strips client forwarding fields and rebuilds
 # X-Forwarded-For and X-Forwarded-Proto. It adds X-Forwarded-Host only when
 # the request Host matches an explicit allowed_hosts list without "*".
-# CONNECT tunnels and protocol upgrades are unsupported.
+# Only explicit WebSocket routes accept upgrades or extended CONNECT.
 # BEGIN OPTIONAL PROXY
 # [[modules.http.routes]]
 # match_type = "prefix"

@@ -129,7 +129,7 @@ fn response_table_uses_peer_settings_and_acknowledgments() {
     s.app.start(&mut s.control).unwrap();
     assert_eq!(Http3::take_uni(&mut s.control, 7), [2]);
     assert_eq!(Http3::take_uni(&mut s.control, 11), [3]);
-    feed_uni(&mut s, &frame::settings(16384, 16));
+    feed_uni(&mut s, &frame::settings(16384, 16, false));
     let mut ch = s.open(&head(b"/", &[]), true);
     ch.tick(&mut s, 0).unwrap();
     let bytes = ch.drain();
@@ -159,7 +159,7 @@ fn blocked_request_slots_are_bounded_and_released_on_abandonment() {
         let mut s = with_blocking(limit);
         assert_eq!(
             s.app.start(&mut s.control),
-            Some(frame::settings(s.app.config.max_header_bytes, limit))
+            Some(frame::settings(s.app.config.max_header_bytes, limit, false))
         );
         let mut channels = Vec::new();
         let next = 4 * u64::from(limit);
@@ -205,7 +205,7 @@ fn new_table_entries_must_fit_alongside_the_buffered_response() {
         ..Default::default()
     };
     let mut s = Session::new(config, Buffered(vec![5; 4096].into()));
-    feed_uni(&mut s, &frame::settings(16384, 16));
+    feed_uni(&mut s, &frame::settings(16384, 16, false));
     let mut ch = s.open(&method_head(b"GET", b"/", &[]), true);
     ch.tick(&mut s, 0).unwrap();
     assert_eq!(s.logs[0].status, 200);
@@ -222,8 +222,10 @@ fn early_error_reserves_cancellation_before_committing_headers() {
     let (header, _) = super::super::headers::response(
         400,
         vec![],
-        Some(0),
-        false,
+        crate::fields::ResponseMode::Http {
+            length: Some(0),
+            head_only: false,
+        },
         &"a".repeat(32),
         u64::MAX,
         frame::headers,

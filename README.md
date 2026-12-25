@@ -256,16 +256,55 @@ body = '{"ok":true}'
 headers = { "Content-Type" = "application/json" }
 ```
 
+### WebSocket 服务端
+
+在任一 HTTP 实例中追加一条 GET 路由就能启用 [WebSocket](https://www.rfc-editor.org/rfc/rfc6455.html)。内置处理器逐条回显文本和二进制消息。启用 TLS 后，同一条路由使用 `wss://`。
+
+```toml
+[[modules.http.routes]]
+path = "/ws"
+websocket = true
+```
+
+同一份路由配置适用于三个版本，每个实例只监听其中一个版本。握手由客户端和监听协议决定。
+
+| `version` | 客户端握手 | 成功响应 | 会话范围 |
+| --- | --- | --- | --- |
+| `"v1"` | HTTP/1.1 GET 和 `Upgrade: websocket` | 101 | 整条连接 |
+| `"v2"` | HTTP/2 扩展 CONNECT（[RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html)） | 200 | 单条 HTTP/2 流 |
+| `"v3"` | HTTP/3 扩展 CONNECT（[RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html)） | 200 | 单条 QUIC 双向流 |
+
+配置了 WebSocket 路由时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`。客户端收到后可用 `:method = CONNECT`、`:protocol = websocket`、`:scheme`、`:authority` 和 `:path` 发起握手，省略 `Connection`、`Upgrade`、`Sec-WebSocket-Key` 和 `Content-Length`。成功响应不含 `Sec-WebSocket-Accept`。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。
+
+启动后可在同源页面的浏览器控制台运行以下代码。连接建立后会收到一条“你好”，随后正常关闭。
+
+```js
+const ws = new WebSocket("/ws")
+ws.onopen = () => ws.send("你好")
+ws.onmessage = event => {
+  console.log(event.data)
+  ws.close(1000)
+}
+```
+
+- 握手要求 `Sec-WebSocket-Version: 13` 且无 HTTP 请求正文。访问日志按握手记录一次，日志与业务回调保留实际方法 `GET` 或 `CONNECT`。版本不支持时返回 426 和 `Sec-WebSocket-Version: 13`。普通 GET 访问内置回显路由返回 400。代理路由需要显式开启升级。
+- 握手沿用 `allowed_hosts`、路径规范化和 IP 限额。提供 `Origin` 时，协议、主机和有效端口必须与当前 HTTP 或 HTTPS 请求同源。无 `Origin` 的客户端也可以连接。需要用户身份的业务应在握手回调中单独鉴权。
+- 支持分片消息、UTF-8 校验、客户端掩码、Ping/Pong 和双向关闭握手。每条收发消息受 `max_body_bytes` 限制，默认 64 KiB，分片按合并后的大小计算。接收帧和控制帧分别受 `max_frames_per_sec` 和 `max_control_frames_per_sec` 限制。连接及可信代理转发的客户端 IP 一直占用名额，跨轮缓冲计入 `max_buffer_bytes`。
+- 升级后使用 `idle_timeout_ms`（默认 15 秒）。需要长期空闲连接时可调大该值，或让应用定期通信。分片和未收完的帧受 `body_timeout_ms` 和最低读速率约束，写帧沿用 HTTP 的写期限和速率限制。空闲超时或 worker 排空时尝试发送 1001。HTTP/1.1 本地会话等待关闭确认最多 5 秒，其他更短的期限仍生效。HTTP/2 和 HTTP/3 本地会话在此时发送关闭帧并结束该流。HTTP/3 重载交接 UDP 监听时，旧连接可能直接断开。
+- `websocket = true` 不能与缓存、静态目录或自定义响应混用。可与[反向代理](#websocket-反向代理)组合。目前不协商压缩扩展，不支持通用 CONNECT 隧道。
+
+自定义业务可用 [`Router::with_handler_factory`](modules/http/src/router.rs) 为目标路由绑定实现了 [`Handler::websocket`](modules/http/src/types.rs) 的处理器。返回 `Err(Response::empty(403))` 可拒绝握手，返回 `Ok(Upgrade::new(session))` 则创建独立会话。可用 `with_protocol` 选择客户端提供的子协议。[Rust 示例及接口](modules/http/src/websocket.rs) 展示了按会话保存状态和响应消息的方式。需要主动推送时实现 `Session::poll_outbound`，队列为空时保存唤醒器并返回 `Action::None`。限制队列长度并通过 `buffered_bytes` 报告保留容量，所有回调都应快速返回。
+
 ### 启用 HTTP/2
 
-将上例的 `[modules.http]` 改为以下配置，保留原有路由。帧解析、HPACK 编解码和流控由 HTTP 模块自行实现。一个实例只运行一个协议版本，暂不支持 `Upgrade: h2c`、CONNECT 隧道、WebSocket 和服务端推送。
+将最小配置中的 `[modules.http]` 改为以下配置，保留普通 HTTP 路由。帧解析、HPACK 编解码和流控由 HTTP 模块自行实现。一个实例只运行一个协议版本。HTTP/2 支持 [WebSocket 扩展 CONNECT](#websocket-服务端)，暂不支持 `Upgrade: h2c`、通用 CONNECT 隧道和服务端推送。
 
 ```toml
 [modules.http]
 version = "v2"
 listen = ["127.0.0.1:8080"]
 allowed_hosts = ["localhost", "127.0.0.1"]
-max_concurrent_streams = 64
+max_concurrent_streams = 128
 ```
 
 使用 `curl -V` 确认功能列表包含 `HTTP2`。按下表选择一种接入方式，重新检查并运行配置，在另一终端请求 `/health`，应看到 `HTTP/2 200` 和正文 `ok`。
@@ -276,7 +315,7 @@ max_concurrent_streams = 64
 | HTTPS | 按[证书示例](<docs/tls.md#装配与运行>)启用 TLS 并改为监听 `8443`，ALPN 必须协商出 `h2` | `curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health` |
 
 - 每条连接的 HPACK 请求解码表和响应编码表相互独立，容量各为 4096 字节。响应表按对端的 `SETTINGS_HEADER_TABLE_SIZE` 缩小，设为 0 时清空并停用，调高后可恢复，最多 4096 字节。响应只索引日期、内容类型、长度、缓存策略等可复用字段。`Cookie`、`Set-Cookie`、`Authorization` 和 `Proxy-Authorization` 标记为禁止索引，`X-Request-Id` 不入表。
-- 每条 TCP 连接最多同时处理 `max_concurrent_streams` 个流，默认 64，取值 1 到 1024。超过并发上限或[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `REFUSED_STREAM` 拒绝新流。`keep_alive = false` 只接收一个请求，达到 `keep_alive_max_requests` 或进入排空时发送 `GOAWAY`，已接收的流继续处理。
+- 每条 TCP 连接最多同时处理 `max_concurrent_streams` 个流，默认 128，取值 1 到 1024。超过并发上限或[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `REFUSED_STREAM` 拒绝新流。`keep_alive = false` 只接收一个请求，达到 `keep_alive_max_requests` 或进入排空时发送 `GOAWAY`，已接收的流继续处理。
 - `max_header_bytes` 按解压后的字段名和值的字节数加每字段 32 字节累计，包含伪头。HTTP/2 明文配置下限为 166 字节，使用 TLS 时为 167 字节。普通字段最多 64 个，拆分的 Cookie 分别计数，从 `:authority` 补出的 Host 也占一个名额。`:scheme` 须与明文或 TLS 一致。缺少 `:authority` 时使用 `host`，两者并存时主机和有效端口须一致。处理器通过 `Request.version` 读取 `Version::Http2`，通过 `Request.host()` 读取选定的主机和端口。
 - 请求字段名须使用小写，伪头必须先于普通字段。响应字段名自动转为小写。`check` 拒绝路由配置中的 `HTTP2-Settings` 以及首尾含空格或制表符的响应字段值。
 - 请求和响应使用 DATA 传输正文，以 `END_STREAM` 标记结束。`max_body_bytes` 限制正文总字节数，流控同时约束连接和单个流。支持 `Expect: 100-continue`，尾部字段单独校验，不合并到请求头。流级协议错误通过 `RST_STREAM` 处理，连接级协议错误可触发 `GOAWAY`。仅重置且未生成最终响应的流不写访问日志。
@@ -305,9 +344,9 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
-核心的 [`aeg_maia::net::quic::Server`](src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](src/net/quic/flows.rs)。握手和密码运算复用现有 rustls 与 ring，未新增依赖。
+核心的 [`aeg_maia::net::quic::Server`](src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。出站 WebSocket 使用[独立的 QUIC 客户端](src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
 
-[HTTP/3 模块](modules/http/src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](modules/http/src/v3/frame.rs)和 [QPACK](modules/http/src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。代理仍使用 HTTP/1.1 访问上游。
+[HTTP/3 模块](modules/http/src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](modules/http/src/v3/frame.rs)和 [QPACK](modules/http/src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。普通代理请求使用 HTTP/1.1 访问上游。[WebSocket 反向代理](#websocket-反向代理)可独立选择上游协议。
 
 - QPACK 支持静态表、动态表、字面量和 Huffman 解码。每条连接通过 SETTINGS 声明请求动态表容量上限 4096 字节。`[modules.http]` 下的 `http3_qpack_blocked_streams` 默认为 0，客户端只能引用已确认的动态表项。这样可避免插入指令迟迟未到时后续请求一直等待，代价是确认前可能多发送一些字面量。设为 1–16 可允许相应数量的流在原有超时内等待插入，16 为旧行为。响应压缩仍遵循客户端的设置。详见[QPACK 与连接复用复测](docs/http3-performance.md#http-followup)。
 - 响应动态表容量由对端 SETTINGS 决定，上限为 4096 字节，索引字段策略与 HTTP/2 相同。未收到非零容量时只使用静态表和字面量。若对端不允许阻塞，只引用已确认的表项。每条连接最多跟踪 128 个待确认的响应字段块。达到上限或内存、流控额度不足时，可回退到静态表和字面量。响应依赖的编码器指令先于响应头排队，同一轮处理请求产生的解码确认和取消指令合并发送。
@@ -315,10 +354,10 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 - 地址未验证的 QUIC 握手最多占用 `ceil(max_connections / 2)` 个名额。此上限跨 worker 和代共享，连接总数及直连 IP 限制仍生效。收到并验证 Handshake 包后归还握手名额，连接名额保留至关闭。握手子配额满时丢弃新连接的 Initial，客户端需稍后重试。
 - 传输空闲计时器在成功接收数据包后以及此后第一次成功发出需要确认的数据包时重置。结合对端的非零上限后，空闲期限至少为当前基础探测超时（PTO）的三倍。握手、请求、写入和排空期限分别生效。长连接在握手确认、当前密钥阶段的发送已获确认后，可在接近加密包数上限时主动换钥。
 - 支持 `100 Continue`。DATA 帧的正文分段交付，受 `max_body_bytes` 限制，有 `Content-Length` 时须与实际长度一致。尾部字段仅校验。请求超时可返回 408，响应写入超时重置该流，帧序列或 QPACK 解码错误可关闭整条连接。
-- 每条连接最多同时接收 100 条双向请求流和 8 条单向流。[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `H3_REQUEST_REJECTED` 拒绝新请求，其他流继续处理。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
+- 每条 QUIC 连接最多同时接收 `max_concurrent_streams` 条双向请求流（默认 128，取值 1 到 1024），另允许 8 条单向流。[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `H3_REQUEST_REJECTED` 拒绝新请求，其他流继续处理。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
 - `max_connections` 和 `max_buffer_bytes` 由同一 master 下的所有 worker 和代共享。缓冲预算包含 HTTP 数据、QPACK 动态表和待确认引用、阻塞的字段块、QUIC 重组与待确认帧、握手数据和首条 ClientHello。自定义处理器返回的 `Reply::Buffered` 正文在读完或取消前按流计入预算。若正文与必要的发送缓冲合计超限，该流可返回 503。配置中的固定响应由路由共享，只计各流实际发送时持有的缓冲。超过连接数或直连 IP 限额时丢弃新连接的 Initial 包。头部和正文期限按流计算，`body_timeout_ms` 包含读头时间。最低读写速率分别按接收的正文和生成的响应正文计。
 - 接收数据、调度通知和流级期限按流唤醒，休眠的上游读取器无需随其他流一起轮询。其余可写流轮流使用连接的发送额度，单次最多排入 8 KiB 流数据。发送窗口随拥塞控制调整，同时受对端流量控制和共享缓冲预算限制。
-- 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或 CONNECT。
+- 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。支持 [WebSocket 扩展 CONNECT](#websocket-服务端)。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或通用 CONNECT 隧道。
 - 正常退出时不再接纳新连接和新请求，已握手的连接发送 GOAWAY，在途请求继续排空，最长为 `body_timeout_ms` 和 `write_timeout_ms` 的较大值。请求、空闲或进程排空期限可能更早到期。**重载成功会关闭旧 QUIC 连接，在途请求可能中断，客户端需要重连。**
 
 QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请 2 MiB 接收缓冲，保留已有的较大缓冲，实际值受内核限制。该内核队列不计入 HTTP 共享缓冲预算。每个持有监听器的 QUIC 服务端复用一组收包缓冲，Linux 为 16 个槽，其他平台为 1 个槽。每槽存放 1473 字节和地址等元数据，最后一个字节用来识别超长包。Linux 在有积压时使用 `recvmmsg`，内核不支持或过滤该调用时回退到单包读取。
@@ -593,6 +632,43 @@ proxy_pass = "localhost:9000"
 
 自定义路由工厂可用 `ReverseProxyHandler::from_authority("https://api.example.com")?` 创建处理器。需要指定证书名称或 CA 时调用 `ReverseProxyHandler::from_upstream(peer, Some(&policy))?`，其中 `policy` 为 [`ProxyTlsConfig`](<modules/http/src/reverse_proxy/tls.rs>)。已有 `RemoteEndpoint` 时可用 `ReverseProxyHandler::new(upstream)` 创建明文 HTTP 处理器。
 
+#### WebSocket 反向代理
+
+在 GET 代理路由上设置 `websocket = true`，用 `websocket_upstream_version` 单独选择上游协议。HTTP/1.1、HTTP/2、HTTP/3 入口都可连接下表中的任意一种上游。
+
+| 路由配置 | 上游传输 | 握手 |
+| --- | --- | --- |
+| `"v1"`（默认） | TCP 或 TLS | HTTP/1.1 GET Upgrade |
+| `"v2"` | TCP 明文直连，或 TLS 协商 `h2` | [HTTP/2 扩展 CONNECT](https://www.rfc-editor.org/rfc/rfc8441.html) |
+| `"v3"` | UDP 上的 QUIC v1，TLS 1.3 协商 `h3` | [HTTP/3 扩展 CONNECT](https://www.rfc-editor.org/rfc/rfc9220.html) |
+
+下例将 `/ws` 和原始查询串转发到本机的明文 HTTP/2 上游，将 `/chat` 转发到使用系统信任根的 HTTP/3 上游。
+
+```toml
+[[modules.http.routes]]
+path = "/ws"
+websocket = true
+proxy_pass = "ws://127.0.0.1:9000"
+websocket_upstream_version = "v2"
+
+[[modules.http.routes]]
+path = "/chat"
+websocket = true
+proxy_pass = "wss://chat.example.com:443"
+websocket_upstream_version = "v3"
+```
+
+- 可选 `proxy_pass`、`proxy_backends` 或 `proxy_upstream`。上游 `ws://` 和 `wss://` 分别沿用 HTTP 和 HTTPS 的端口及 TLS 策略。使用这两种地址的路由都要开启 WebSocket。普通路由与升级路由共用命名上游时，用 `http://`、`https://` 或主机加端口。客户端与上游的 TLS 可独立配置。
+- 握手沿用[服务端](#websocket-服务端)的同源检查。Maia 保留客户端的 `Origin` 和子协议列表，去除扩展提议，按代理规则重建 `Host` 和转发头。如果上游也检查来源，应允许对外服务的源。
+- 连接 HTTP/1.1 上游时，Maia 转发 HTTP/1.1 客户端的握手密钥，或为每条入站扩展 CONNECT 流生成新的密钥，并校验上游 101 和 `Sec-WebSocket-Accept`。
+- 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
+- 校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 `Sec-WebSocket-Accept`，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，`max_body_bytes` 按每条 WebSocket 消息计算。
+- 普通 HTTP 请求和主动健康检查仍使用 HTTP/1.1。只监听 HTTP/2 或 QUIC 的后端可以使用被动健康检查，无需配置主动探测路径。
+- 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](modules/http/src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配协议、含端口的上游 authority、当前解析结果和 TLS 身份。并发握手可共用一次建连。每条连接的并发会话数受 `[modules.http]` 下的 `max_concurrent_streams`（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
+- 最后一个会话结束后，可复用的上游连接与普通 HTTP/1.1 连接共用空闲池容量和过期时间。设 `proxy_pool_max_idle = 0` 可关闭空闲保留，活动连接仍能承载并发会话。HTTP/1.1 Upgrade、NTLM 和 Negotiate 认证使用专用连接。文件描述符和共享协议缓冲按物理连接计费，空闲期间继续计入预算。HTTP/3 的传输窗口预算随并发上限调整。默认 128 条流时，每条上游连接为传输窗口和握手预留约 1.36 MiB，另计流状态和实际缓冲。
+- 每个会话单独占用 worker、组和节点的在途名额，直到会话关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
+- 自定义处理器可调用 `ReverseProxyHandler::from_authority("wss://chat.example.com")?.with_websocket_upstream(WebSocketUpstream::V3)?`。`with_websocket()` 保留默认的 HTTP/1.1 上游握手。
+
 #### 命名上游组
 
 在 `[modules.http.upstreams.api]` 定义一次后端列表，再用 `proxy_upstream = "api"` 引用。下例让 GET、HEAD 和 POST 共用轮询进度与健康状态。两个后端都需提供 `GET /health`，正常时返回 2xx。
@@ -663,7 +739,7 @@ HTTP 使用[跨代共享区](#跨代共享区)保存上游状态。需要跨 wor
 
 #### 上游 TLS
 
-配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
+普通代理配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。WebSocket 上游的 ALPN 由 `websocket_upstream_version` 决定。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
 
 - **默认开启校验**。`verify = true` 时验证证书链、有效期和目标名称。worker 从系统证书库加载信任根，系统没有可用根证书时会报告错误。普通单向 HTTPS 无需配置客户端证书和私钥。
 - **私有 CA**。仅在需要特定信任根时设置 `ca_file`，此时只信任该文件中的 CA。文件限 1 MiB，只包含一个或多个 PEM 证书和空白字符。
@@ -693,7 +769,7 @@ ca_file = "certs/origin-ca.pem"
 - Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP 和入站连接是否使用 TLS 生成 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
 - **只有显式配置不含 `"*"` 的 `allowed_hosts` 且有效 Host 匹配时，代理才生成 `X-Forwarded-Host`。** 默认配置仍允许合法 Host 访问路由，但省略该转发头。若上游使用它生成绝对链接或重定向，请配置明确的域名。白名单只写域名会接受并转发任意合法端口，需要固定端口时请写完整的 `域名:端口`。
 - 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。HTTP/1 请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。HTTP/2 请求含 `Connection` 会触发流级协议错误，HTTP/3 返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
-- 代理到上游均使用 HTTP/1.1。HTTP/2 和 HTTP/3 流式上传保留已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
+- 普通 HTTP 代理到上游使用 HTTP/1.1。HTTP/2 和 HTTP/3 流式上传保留已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
 - 上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O，写入受阻时暂停从另一端拉取正文。明文上游每次就绪只通知一次，重试读写后按需重新订阅，避免客户端受流控限制时反复唤醒 worker。
 - 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
 
@@ -733,16 +809,16 @@ Unix 上可读取文件描述符软上限时，代理套接字预算为软上限
 
 | 字段 | 默认值 | 范围 | 行为 |
 | --- | --- | --- | --- |
-| `proxy_pool_max_idle` | 128 | 0 到 1024 | 每个 worker 的空闲上游连接总数上限。池满时淘汰最早进入空闲状态的连接。设为 0 时响应结束后直接关闭上游连接。新默认值按需保留连接，较原默认值每个 worker 最多多占 96 个空闲套接字。文件描述符或上游连接紧张时可显式设为 32。 |
+| `proxy_pool_max_idle` | 128 | 0 到 1024 | 每个 worker 的空闲上游连接总数上限。池满时淘汰最早进入空闲状态的连接。设为 0 时不保留空闲连接。新默认值按需保留连接，较原默认值每个 worker 最多多占 96 个空闲套接字。文件描述符或上游连接紧张时可显式设为 32。 |
 | `proxy_pool_idle_timeout_ms` | 30000 | 1 到 86400000 | 上游连接的最长空闲时间，单位为毫秒。 |
 
-代理向上游发送 HTTP/1.1 和 `Connection: keep-alive`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，除本地资源不足外，代理会尝试新建连接。
+普通代理请求向上游发送 HTTP/1.1 和 `Connection: keep-alive`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，除本地资源不足外，代理会尝试新建连接。
 
-每次从池中取连接时，代理最多检查 4 个匹配项，跳过已过期或失效的连接。Windows 上若未找到可复用的连接，且选中上游的在途请求数超过非零空闲池上限，代理会在新建连接前最多让出 3 轮调度，再次检查池中是否已有归还的连接。等待计入原连接期限，禁用池时直接建连。
+普通 HTTP/1.1 请求每次从池中取连接时，代理最多检查 4 个匹配项，跳过已过期或失效的连接。Windows 上若未找到可复用的连接，且选中上游的在途请求数超过非零空闲池上限，代理会在新建连接前最多让出 3 轮调度，再次检查池中是否已有归还的连接。等待计入原连接期限，禁用池时直接建连。
 
 共享连接适用于逐请求认证。带 `Authorization: NTLM` 或 `Authorization: Negotiate` 的请求会绕过共享池。代理不保证多轮认证期间的连接亲和性。
 
-客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 转发该响应后关闭 HTTP/1 连接，或结束相应的 HTTP/2 或 HTTP/3 流。当前不支持 CONNECT 隧道和协议升级。
+客户端的 HTTP 或 HTTPS 连接按独立的 keep-alive 策略复用。若上游在客户端上传完成前给出最终响应，Maia 转发该响应后关闭 HTTP/1 连接，或结束相应的 HTTP/2 或 HTTP/3 流。[WebSocket 代理](#websocket-反向代理)需要显式开启，支持 HTTP/1.1 Upgrade 和 HTTP/2、HTTP/3 扩展 CONNECT，不支持通用 CONNECT 隧道。
 
 ### 可信入口代理与共享 NAT 出口
 
@@ -970,8 +1046,8 @@ region_bytes = 1048576
 注册 HTTP 模块时就预留准入表和上游状态池。即使最初没有 HTTP 监听，也可以在 reload 时启用。两者与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
 
 - `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表在 Linux 占 `48 + 72 × C` 字节，在 Windows 占 `56 + 72 × C` 字节（含共享 IP 哈希种子），另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
-- 启用 HTTP 监听时，`check` 要求 HTTP/1 满足 `max_connections ≤ C`，HTTP/2 满足 `max_connections + max_concurrent_streams ≤ C`，HTTP/3 满足 `max_connections + 100 ≤ C`。无监听时仍预留共享区，跳过容量检查。
-- 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，最多容纳 7168 个在途请求流。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。每条连接的请求流并发上限在 HTTP/2 中由 `max_concurrent_streams` 配置，在 HTTP/3 中固定为 100。
+- 启用 HTTP 监听时，`check` 要求 HTTP/1 满足 `max_connections ≤ C`，HTTP/2 和 HTTP/3 均满足 `max_connections + max_concurrent_streams ≤ C`。无监听时仍预留共享区，跳过容量检查。
+- 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 有共享的 WebSocket 上游连接时，还会从中占用一条记录，汇总这些连接的缓冲。无可用记录时，新建的 WebSocket 上游连接由单个会话独占并计费。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。
 - `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
 - reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。
 
@@ -1016,6 +1092,11 @@ cargo test --features runtime-tests --all-targets
 
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
+
+# 可选，用独立 Go 客户端和上游验证 HTTP/3 WebSocket 回显、跨版本反代、握手拒绝和双向数据
+mkdir -p target/ws-run
+go build -C tools/http-load -mod=readonly -o ../../target/ws-run/ws-connect ../../tests/common/websocket_connect.go
+cargo test --locked --features runtime-tests --test https_runtime websocket_connect -- --ignored --nocapture
 
 # 可选，单 worker 回环对照默认设置与关闭 TCP_NODELAY 时每批 1、2、16 个请求的延迟中位数
 cargo test --release --features runtime-tests --test http_runtime small_response_pipeline_latency -- --ignored --nocapture

@@ -369,6 +369,18 @@ impl<'a> Table<'a> {
         }
     }
 
+    // A worker's upstream buffers can outlive the downstream connection
+    // that opened them. Use one spare stream record, without an IP charge.
+    pub(super) fn upstream_buffers(&mut self, worker: &mut Owner, limit: usize) -> Option<usize> {
+        let id = self.index(FREE);
+        if id == 0 || self.index(STREAMS) >= limit {
+            return None;
+        }
+        let owner = self.owner(worker)?;
+        self.allocate(id, owner, 0, true);
+        Some(id)
+    }
+
     pub(super) fn stream(&mut self, parent: usize, limit: usize) -> Option<usize> {
         let id = self.index(FREE);
         if id == 0 || self.index(STREAMS) >= limit || !(1..=self.capacity).contains(&parent) {

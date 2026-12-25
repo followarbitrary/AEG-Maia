@@ -40,7 +40,59 @@ pub(crate) struct Admission {
 /// charges. A lease must still reserve the chosen capacity before retaining it.
 pub(crate) struct BufferHint(Arc<Mutex<Shared>>);
 
+/// A single charge for the worker's multiplexed origin connections. Only
+/// the physical transport owns these buffers, including between sessions.
+pub(crate) struct UpstreamBuffers {
+    usage: Arc<Mutex<Shared>>,
+    id: usize,
+    total: Mutex<usize>,
+}
+
+impl UpstreamBuffers {
+    pub(crate) fn resize(&self, old: usize, new: usize) -> bool {
+        if old == new {
+            return true;
+        }
+        let mut total = self.total.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(next) = (*total - old).checked_add(new) else {
+            return false;
+        };
+        if !self
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(self.id, *total, next)
+        {
+            return false;
+        }
+        *total = next;
+        true
+    }
+}
+
+impl Drop for UpstreamBuffers {
+    fn drop(&mut self) {
+        self.usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .release(self.id, true);
+    }
+}
+
 impl BufferHint {
+    pub(crate) fn upstream_buffers(&self) -> Option<Arc<UpstreamBuffers>> {
+        let id = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .upstream_buffers()?;
+        Some(Arc::new(UpstreamBuffers {
+            usage: self.0.clone(),
+            id,
+            total: Mutex::new(0),
+        }))
+    }
+
     pub(crate) fn free_bytes(&self) -> usize {
         self.0.try_lock().map_or(0, |mut usage| usage.free_bytes())
     }

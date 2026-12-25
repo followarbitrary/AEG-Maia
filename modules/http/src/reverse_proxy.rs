@@ -1,5 +1,5 @@
-//! Worker-local HTTP/1.1 forwarding. Select a configured healthy origin before
-//! checking its connection pool. Each socket serves one exchange at a time.
+//! Worker-local HTTP and WebSocket forwarding. Select a configured healthy origin before
+//! checking its connection pool. Extended CONNECT streams may share an origin connection.
 
 mod balance;
 #[cfg(test)]
@@ -7,6 +7,7 @@ mod cache_tests;
 mod capacity;
 mod dial;
 mod health;
+pub(crate) mod multiplexed;
 mod pool;
 mod request;
 mod response;
@@ -29,7 +30,7 @@ pub use tls::ProxyTlsConfig;
 
 use crate::{
     BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, Reply, Request,
-    Response, StreamResponse,
+    Response, StreamResponse, WebSocketUpstream,
 };
 use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
 pub(crate) use pool::Pool;
@@ -66,16 +67,20 @@ struct Upstream {
 impl Upstream {
     fn parse(value: &str, options: Option<&ProxyTlsConfig>) -> Result<Self, String> {
         let (authority, default_port, tls) = match value.split_once("://") {
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("https") => {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") =>
+            {
                 (rest, Some(443), Some(options.cloned().unwrap_or_default()))
             }
-            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("http") => {
+            Some((scheme, rest))
+                if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("ws") =>
+            {
                 if options.is_some() {
-                    return Err("proxy_tls conflicts with http://".into());
+                    return Err("proxy_tls conflicts with a plaintext upstream".into());
                 }
                 (rest, Some(80), None)
             }
-            Some(_) => return Err("expected an http or https upstream".into()),
+            Some(_) => return Err("expected an http, https, ws or wss upstream".into()),
             None => (value, None, options.cloned()),
         };
         let parsed = crate::types::parse_authority(authority)?;
@@ -147,12 +152,13 @@ struct Origin {
     max_in_flight: usize,
 }
 
-/// One worker's HTTP/1.1 upstreams. Clones share scheduling and health.
+/// One worker's HTTP and WebSocket upstreams. Clones share scheduling and health.
 /// TLS roots are loaded at construction. DNS and I/O run on the worker.
 /// Only a restrictive worker Host policy bound by `on_worker_start` enables
 /// forwarding matching authorities in X-Forwarded-Host.
 #[derive(Debug, Clone)]
 pub struct ReverseProxyHandler {
+    websocket: Option<WebSocketUpstream>,
     group: Arc<Group>,
     region: Option<shared::Key>,
     forwarded_hosts: OnceLock<crate::router::HostIndex>,
@@ -217,6 +223,24 @@ fn parse_nodes(
 }
 
 impl ReverseProxyHandler {
+    /// Allow validated WebSocket upgrades in addition to ordinary HTTP.
+    /// Each upgrade uses a fresh upstream connection, never the idle pool.
+    pub fn with_websocket(mut self) -> Self {
+        self.websocket = Some(WebSocketUpstream::V1);
+        self
+    }
+
+    /// Enable WebSocket proxying with a specific upstream handshake protocol.
+    pub fn with_websocket_upstream(mut self, version: WebSocketUpstream) -> Result<Self, String> {
+        if version == WebSocketUpstream::V3
+            && self.group.nodes.iter().any(|node| node.tls.is_none())
+        {
+            return Err(multiplexed::TLS_REQUIRED.into());
+        }
+        self.websocket = Some(version);
+        Ok(self)
+    }
+
     /// Connect to a plaintext HTTP endpoint.
     pub fn new(upstream: RemoteEndpoint) -> Self {
         let origin = Origin {
@@ -230,6 +254,7 @@ impl ReverseProxyHandler {
             tls: None,
         };
         Self {
+            websocket: None,
             region: None,
             forwarded_hosts: OnceLock::new(),
             worker_limit: OnceLock::new(),
@@ -238,6 +263,8 @@ impl ReverseProxyHandler {
     }
 
     /// Accept `host:port`, `http://host[:port]` or `https://host[:port]`.
+    /// The `ws` and `wss` aliases select the same transports as HTTP and HTTPS.
+    /// Call [`Self::with_websocket`] to enable upgrades on the handler.
     pub fn from_authority(value: &str) -> Result<Self, String> {
         Self::from_upstream(value, None)
     }
@@ -256,6 +283,16 @@ impl ReverseProxyHandler {
         Ok(())
     }
 
+    pub(crate) fn validate_quic_group(group: &crate::UpstreamConfig) -> Result<(), String> {
+        // Group validation has already ruled out mixed secure/plaintext nodes.
+        let first = group.backends.first().ok_or("empty WebSocket upstream")?;
+        let node = Upstream::parse(&first.address, first.tls.as_ref().or(group.tls.as_ref()))?;
+        if node.tls.is_none() {
+            return Err(multiplexed::TLS_REQUIRED.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_route(route: &crate::RouteConfig) -> Result<(), String> {
         validate_proxy_limit(
             "proxy_max_in_flight",
@@ -263,11 +300,16 @@ impl ReverseProxyHandler {
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
         )?;
-        parse_nodes(
+        let nodes = parse_nodes(
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
             route.proxy_health.as_ref(),
         )?;
+        if route.websocket_upstream_version == Some(WebSocketUpstream::V3)
+            && nodes.iter().any(|node| node.tls.is_none())
+        {
+            return Err(multiplexed::TLS_REQUIRED.into());
+        }
         Ok(())
     }
 
@@ -291,6 +333,13 @@ impl ReverseProxyHandler {
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
         )?;
+        if route.websocket {
+            proxy = proxy.with_websocket_upstream(
+                route
+                    .websocket_upstream_version
+                    .unwrap_or(WebSocketUpstream::V1),
+            )?;
+        }
         proxy.region = Some(shared::inline(route));
         Ok(proxy)
     }
@@ -323,6 +372,7 @@ impl ReverseProxyHandler {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            websocket: None,
             region: None,
             forwarded_hosts: OnceLock::new(),
             worker_limit: OnceLock::new(),
@@ -331,8 +381,26 @@ impl ReverseProxyHandler {
     }
 
     fn start(&self, request: &Request, streaming: bool) -> Result<Box<Relay>, u16> {
+        self.prepare_relay(request, streaming, false)
+    }
+
+    fn prepare_relay(
+        &self,
+        request: &Request,
+        streaming: bool,
+        upgrade: bool,
+    ) -> Result<Box<Relay>, u16> {
         let now = Instant::now();
-        let prepared = request::prepare(request, streaming)?;
+        let extended = self
+            .websocket
+            .filter(|&v| upgrade && v != WebSocketUpstream::V1);
+        let prepared = if extended.is_some() {
+            request::prepare_extended(request)?
+        } else if upgrade {
+            request::prepare_websocket(request)?
+        } else {
+            request::prepare(request, streaming)?
+        };
         let bound = self.worker_limit.get();
         let worker_slot = bound.map(|limit| limit.acquire()).transpose()?;
         // The request keeps its group slot while waiting for shared state
@@ -348,7 +416,18 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
-        let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
+        let (output, remaining, host_offset, opening) = if let Some(version) = extended {
+            let fields = prepared.extended(origin.tls.is_some(), self.forwarded_hosts.get())?;
+            (
+                Vec::new(),
+                Some(0),
+                0,
+                Some(multiplexed::Opening::new(version, fields)),
+            )
+        } else {
+            let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
+            (head.bytes, head.remaining, head.host_offset, None)
+        };
         // Connection-bound authentication must not pass an identity to the
         // next client or inherit an existing upstream authentication context.
         let private = request.headers.iter().any(|header| {
@@ -382,19 +461,35 @@ impl ReverseProxyHandler {
             socket: None,
             started: false,
             decoder: Decoder::new(request.method == "HEAD"),
-            host_offset: head.host_offset,
-            head_len: head.bytes.len(),
-            output: head.bytes,
+            opening,
+            host_offset,
+            head_len: output.len(),
+            output,
             sent: 0,
-            remaining: head.remaining,
+            remaining,
             defer_end: streaming && request.version.is_multiplexed(),
-            poolable: !private,
+            poolable: !private && (!upgrade || extended.is_some()),
             ended: false,
         }))
     }
 }
 
 impl Handler for ReverseProxyHandler {
+    fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
+        let version = self.websocket.ok_or_else(|| Response::empty(501))?;
+        let upstream = (version == WebSocketUpstream::V1 && ctx.version.is_multiplexed())
+            .then(|| crate::websocket::handshake::upstream_request(ctx))
+            .transpose()
+            .map_err(Response::empty)?;
+        let relay = self
+            .prepare_relay(upstream.as_deref().unwrap_or(ctx), false, true)
+            .map_err(Response::empty)?;
+        Ok(crate::websocket::Upgrade {
+            target: crate::websocket::Target::Proxy { relay, upstream },
+            protocol: None,
+        })
+    }
+
     fn on_worker_start(&self, worker: &ExchangeContext) -> Result<(), String> {
         let hosts = self
             .forwarded_hosts
@@ -454,7 +549,24 @@ thread_local! {
     static UPLOAD_BATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
-struct Relay {
+/// A successful switch retains all four reservations for the socket's lifetime.
+pub(crate) struct Peer {
+    socket: multiplexed::Connection,
+    _worker: Permit,
+    _group: Permit,
+    _selected: Selection,
+}
+
+pub(crate) enum RelayPoll {
+    Http(ExchangePoll),
+    Switched {
+        peer: Box<Peer>,
+        headers: Vec<crate::Header>,
+        tail: Vec<u8>,
+    },
+}
+
+pub(crate) struct Relay {
     origin: Arc<Origin>,
     selected: Option<Selection>,
     worker_slot: Option<Permit>,
@@ -467,6 +579,7 @@ struct Relay {
     head_len: usize,
     dial: Dial,
     socket: Option<Socket>,
+    opening: Option<Box<multiplexed::Opening>>,
     started: bool,
     decoder: Decoder,
     // Only one receive batch is accepted before the next attempted flush.
@@ -532,7 +645,8 @@ impl Exchange for Relay {
     }
 
     fn buffered_bytes(&self) -> usize {
-        self.output.capacity() + self.decoder.buffered_bytes()
+        (self.output.capacity() + self.decoder.buffered_bytes())
+            .saturating_add(self.opening.as_ref().map_or(0, |o| o.buffered_bytes()))
     }
 
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
@@ -669,6 +783,9 @@ impl Relay {
         }
         self.socket = None;
         self.dial.cancel();
+        if let Some(opening) = &mut self.opening {
+            opening.cancel();
+        }
         self.pending = Some((group, status));
         Ok(ExchangePoll::Yield)
     }
@@ -698,15 +815,17 @@ impl Relay {
         let origin = group.nodes[next.index].clone();
         // The encoder recorded the exact span of the synthetic Host. Retain
         // all other header and body bytes, including buffered chunk framing.
-        let old_len = self.origin.key.authority.len();
-        self.head_len = self.head_len - old_len + origin.key.authority.len();
-        if self.head_len > request::MAX_HEAD_BYTES {
-            return Err(431);
+        if self.opening.is_none() {
+            let old_len = self.origin.key.authority.len();
+            self.head_len = self.head_len - old_len + origin.key.authority.len();
+            if self.head_len > request::MAX_HEAD_BYTES {
+                return Err(431);
+            }
+            self.output.splice(
+                self.host_offset..self.host_offset + old_len,
+                origin.key.authority.bytes(),
+            );
         }
-        self.output.splice(
-            self.host_offset..self.host_offset + old_len,
-            origin.key.authority.bytes(),
-        );
         self.socket = None;
         self.origin = origin;
         self.tried |= 1u64 << next.index;
@@ -722,6 +841,37 @@ impl Relay {
         complete: bool,
         http1: Option<Http1Output<'_>>,
     ) -> Result<ExchangePoll, u16> {
+        match self.poll_relay(worker, waker, complete, http1, None)? {
+            RelayPoll::Http(poll) => Ok(poll),
+            RelayPoll::Switched { .. } => unreachable!("HTTP decoder rejects 101"),
+        }
+    }
+
+    pub(crate) fn poll_websocket(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        ctx: &HttpContext,
+        hint: Option<&mut Option<crate::Http1BodyHint>>,
+    ) -> Result<RelayPoll, u16> {
+        if self.worker_slot.is_none() {
+            self.worker_slot = Some(worker.proxy_limit.acquire()?);
+        }
+        let output = hint.map(|hint| Http1Output { hint, body: None });
+        match self.poll_relay(worker, waker, true, output, Some(ctx)) {
+            Err(status @ 502..=504) => self.on_failure(status).map(RelayPoll::Http),
+            result => result,
+        }
+    }
+
+    fn poll_relay(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+        http1: Option<Http1Output<'_>>,
+        upgrade: Option<&HttpContext>,
+    ) -> Result<RelayPoll, u16> {
         if complete && !self.ended {
             match self.remaining {
                 Some(0) => {}
@@ -732,8 +882,11 @@ impl Relay {
         }
         if let Some((group, status)) = self.pending.take() {
             if let Some(wait) = self.select_pending(worker, group, status)? {
-                return Ok(wait);
+                return Ok(RelayPoll::Http(wait));
             }
+        }
+        if self.opening.is_some() {
+            return self.poll_extended(worker, waker, upgrade.ok_or(500u16)?);
         }
         let acquiring = self.socket.is_none();
         if acquiring {
@@ -742,16 +895,17 @@ impl Relay {
                 &self.origin,
                 pooled,
                 complete && http1.is_some(),
+                false,
                 worker,
                 waker,
             )?;
             if self.dial.pool_yields != 0 {
-                return Ok(ExchangePoll::Yield);
+                return Ok(RelayPoll::Http(ExchangePoll::Yield));
             }
             if self.socket.is_none() {
                 // DNS publication and TCP readiness wake the exchange. The
                 // timer bounds the current attempt, including address fallback.
-                return Ok(ExchangePoll::Wait(Some(self.dial.wake_at)));
+                return Ok(RelayPoll::Http(ExchangePoll::Wait(Some(self.dial.wake_at))));
             }
         }
         let socket = &mut self.socket.as_mut().expect("connected").connection;
@@ -761,7 +915,7 @@ impl Relay {
             && self.origin.tls.is_some()
             && !socket.tls_ready().map_err(gateway_error)?
         {
-            return Ok(ExchangePoll::Wait(None));
+            return Ok(RelayPoll::Http(ExchangePoll::Wait(None)));
         }
         let sent_all = complete
             && self.output.is_empty()
@@ -769,7 +923,10 @@ impl Relay {
         // Read early rejections even when the upload is blocked, but never
         // accept a response before sending any part of the current request.
         let head = if self.started {
-            let result = self.decoder.read_head(socket);
+            let result = match upgrade {
+                Some(ctx) => self.decoder.read_websocket_head(socket, ctx),
+                None => self.decoder.read_head(socket),
+            };
             // An early final head may arrive in several fragments. Remember
             // its first bytes even if the last CRLF follows a full upload.
             if !sent_all && self.decoder.has_partial_head() {
@@ -777,13 +934,38 @@ impl Relay {
             }
             match result {
                 Ok(head) => head,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(ExchangePoll::Yield),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(RelayPoll::Http(ExchangePoll::Yield));
+                }
                 Err(e) => return Err(gateway_error(e)),
             }
         } else {
             None
         };
         if let Some(head) = head {
+            if head.status == 101 {
+                if upgrade.is_none() || !sent_all {
+                    return Err(502);
+                }
+                // The transport emits 101 (Upgrade) or 200 (extended CONNECT)
+                // before forwarding any coalesced frames.
+                socket.set_interest(false, false);
+                let mut selected = self.selected.take().expect("selected websocket backend");
+                selected.record(true, Instant::now());
+                let peer = Box::new(Peer {
+                    socket: multiplexed::Connection::Upgrade(
+                        self.socket.take().expect("upgraded socket"),
+                    ),
+                    _worker: self.worker_slot.take().expect("worker reservation"),
+                    _group: self.group_slot.take().expect("group reservation"),
+                    _selected: selected,
+                });
+                return Ok(RelayPoll::Switched {
+                    peer,
+                    headers: head.headers,
+                    tail: self.decoder.take_websocket_tail(),
+                });
+            }
             let mut selected = self.selected.take();
             if head.status >= 500 {
                 if let Some(attempt) = &mut selected {
@@ -828,10 +1010,10 @@ impl Relay {
                     .then(|| (worker.upstreams.clone(), self.origin.key.clone())),
                 decoder: std::mem::replace(&mut self.decoder, Decoder::new(false)),
             };
-            return Ok(ExchangePoll::Ready {
+            return Ok(RelayPoll::Http(ExchangePoll::Ready {
                 buffered_bytes: body.decoder.buffered_bytes(),
                 response: StreamResponse::new(head.status, head.headers, head.length, body),
-            });
+            }));
         }
         // HTTP/2 and HTTP/3 can deliver trailers after the declared length.
         // Until the stream ends and they validate, withhold the byte that
@@ -845,10 +1027,12 @@ impl Relay {
                     self.started = true;
                     self.sent += n;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(ExchangePoll::Yield),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(RelayPoll::Http(ExchangePoll::Yield));
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     socket.set_interest_once(true, true);
-                    return Ok(ExchangePoll::Wait(None));
+                    return Ok(RelayPoll::Http(ExchangePoll::Wait(None)));
                 }
                 Err(e) if local_pressure(&e) => return Err(503),
                 // The peer can close between the pool probe and our write.
@@ -856,7 +1040,7 @@ impl Relay {
                 _ if self.dial.reused && !self.started => {
                     self.dial.reused = false;
                     self.socket = None;
-                    return Ok(ExchangePoll::Yield);
+                    return Ok(RelayPoll::Http(ExchangePoll::Yield));
                 }
                 Ok(_) => return Err(502),
                 Err(e) => return Err(gateway_error(e)),
@@ -867,10 +1051,10 @@ impl Relay {
                 // signal again. Retry on a bounded continuation first.
                 #[cfg(target_os = "linux")]
                 if self.origin.tls.is_none() {
-                    return Ok(ExchangePoll::Yield);
+                    return Ok(RelayPoll::Http(ExchangePoll::Yield));
                 }
                 socket.set_interest_once(true, true);
-                return Ok(ExchangePoll::Wait(None));
+                return Ok(RelayPoll::Http(ExchangePoll::Wait(None)));
             }
             if !hold {
                 self.output.clear();
@@ -892,9 +1076,11 @@ impl Relay {
             match socket.flush() {
                 Ok(()) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    return Ok(ExchangePoll::Wait(None));
+                    return Ok(RelayPoll::Http(ExchangePoll::Wait(None)));
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => return Ok(ExchangePoll::Yield),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(RelayPoll::Http(ExchangePoll::Yield));
+                }
                 Err(e) => return Err(gateway_error(e)),
             }
         }
@@ -913,9 +1099,9 @@ impl Relay {
         }
         if complete {
             crate::wire::release(&crate::wire::REQUEST, std::mem::take(&mut self.output));
-            Ok(ExchangePoll::Wait(None))
+            Ok(RelayPoll::Http(ExchangePoll::Wait(None)))
         } else {
-            Ok(ExchangePoll::Receive)
+            Ok(RelayPoll::Http(ExchangePoll::Receive))
         }
     }
 }

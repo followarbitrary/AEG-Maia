@@ -11,7 +11,8 @@ use std::collections::VecDeque;
 
 const TABLE_LIMIT: usize = 4096;
 const OVERHEAD: usize = 32;
-const MAX_PSEUDO: usize = 4;
+// Extended CONNECT adds :protocol to the four usual request pseudo-fields.
+const MAX_PSEUDO: usize = 5;
 pub(super) const TABLES_RESERVE: usize = 2 * TABLE_LIMIT;
 
 // RFC 7541, Appendix A. Wire indices start at one.
@@ -218,6 +219,10 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
+    pub(super) fn buffered_bytes(&self) -> usize {
+        self.table.retained()
+    }
+
     fn lookup(&self, index: usize) -> Result<(&[u8], &[u8]), ()> {
         let offset = index.checked_sub(1).ok_or(())?;
         if let Some(pair) = STATIC.get(offset) {
@@ -250,6 +255,7 @@ impl Decoder {
         self.resize(&mut block)?;
         let mut fields = Vec::new();
         let mut pseudo = 0;
+        let mut pseudo_limit = MAX_PSEUDO - 1;
         let mut left = Some(limit);
         while let Some(&tag) = block.first() {
             let insert = tag & 0xc0 == 0x40;
@@ -293,6 +299,9 @@ impl Decoder {
             if left.is_some() {
                 if name.starts_with(b":") {
                     pseudo += 1;
+                    if name.as_ref() == b":protocol" {
+                        pseudo_limit = MAX_PSEUDO;
+                    }
                 } else if fields.len() - pseudo == MAX_HEADERS {
                     left = None;
                 }
@@ -300,7 +309,7 @@ impl Decoder {
             // Keep the first offending pseudo-field for the message
             // layer's stream PROTOCOL_ERROR, then validate HPACK only.
             let emit = left.is_some();
-            if pseudo > MAX_PSEUDO {
+            if pseudo > pseudo_limit {
                 left = None;
             }
             if !insert || cost > self.table.capacity {
@@ -324,7 +333,7 @@ impl Decoder {
             };
             self.table.insert(Entry { name, value });
         }
-        Ok((left.is_some() || pseudo > MAX_PSEUDO).then_some(fields))
+        Ok((left.is_some() || pseudo > pseudo_limit).then_some(fields))
     }
 }
 
@@ -353,6 +362,19 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
+    /// Keep outgoing CONNECT blocks independent so a queued request can
+    /// be cancelled without invalidating later HPACK references. A zero
+    /// dynamic table honors every peer table-size setting.
+    pub(super) fn request(fields: &Fields) -> Vec<u8> {
+        let mut encoder = Self::default();
+        encoder.table.resize(0);
+        let mut out = vec![0x20];
+        for (name, value) in fields {
+            encoder.field(&mut out, name, value);
+        }
+        out
+    }
+
     // Acknowledge each SETTINGS change in order. RFC 7541 §4.2 requires
     // at most two updates before the next block, even across worker turns.
     pub(super) fn set_capacity(&mut self, maximum: u32) {

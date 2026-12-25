@@ -8,7 +8,7 @@ description = "Versioned HTTP service module for aeg-maia"
 [workspace]
 
 [dependencies]
-aeg-maia = { path = "../.." }
+aeg-maia = { path = "../..", features = ["quic-client"] }
 httpdate = "1.0.3"
 memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }

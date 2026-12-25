@@ -10,6 +10,7 @@
 |---|---|
 | [模块开发与编译装配](module-assembly.md) | [选择模块](module-assembly.md#2-显式选择业务与顺序) · [离线构建](module-assembly.md#锁文件和离线构建) · [生命周期](module-assembly.md#必须遵守的-fork--生命周期契约) · [验证与交付](module-assembly.md#验证与交付) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [SNI](tls.md#http-sni-证书选择) · [HTTP/3 入站](tls.md#http3-入站-tls) |
+| [WebSocket 服务端](../README.md#websocket-服务端) | [反向代理与连接复用](../README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../README.md#http-容量规划) |
 | [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |
 
 ## 按问题查性能报告

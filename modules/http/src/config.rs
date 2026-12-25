@@ -6,6 +6,7 @@ use super::types::{
     MAX_HEADERS, MAX_METHOD_BYTES, MAX_RESPONSE_BODY_BYTES, MAX_RESPONSE_HEADER_BYTES, is_token,
     parse_authority, valid_h2_h3_field, valid_header_value,
 };
+use aeg_maia::net::quic::{DEFAULT_CONCURRENT_BIDI_STREAMS, MAX_CONCURRENT_BIDI_STREAMS};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -53,6 +54,10 @@ pub struct HttpConfig {
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
+    /// Derived before the worker discards compiled route definitions.
+    #[doc(hidden)]
+    #[serde(skip)]
+    pub websocket_routes_compiled: bool,
     /// Named groups share scheduling and health across routes and workers of the same master.
     pub upstreams: BTreeMap<String, UpstreamConfig>,
     /// Maximum simultaneous proxy exchanges in this worker.
@@ -66,11 +71,12 @@ pub struct HttpConfig {
     pub proxy_response_timeout_ms: Option<u64>,
     /// Concurrent TCP connections across HTTP listeners and workers of the same master.
     pub max_connections: usize,
-    /// Maximum simultaneous HTTP/2 requests on a single connection.
+    /// Concurrent streams per HTTP/2 or HTTP/3 connection, including
+    /// WebSocket origin connections regardless of the listener protocol.
     pub max_concurrent_streams: u32,
-    /// All inbound HTTP/2 or HTTP/3 frames per second, per connection.
+    /// All inbound WebSocket, HTTP/2 or HTTP/3 frames per second, per connection.
     pub max_frames_per_sec: u32,
-    /// Weighted HTTP/2 or HTTP/3 control frames per second, per connection.
+    /// WebSocket or weighted HTTP/2 or HTTP/3 control frames per second, per connection.
     pub max_control_frames_per_sec: u32,
     /// HTTP/2 HEADERS or new peer QUIC streams per second, including refusals.
     pub max_streams_per_sec: u32,
@@ -124,13 +130,14 @@ impl Default for HttpConfig {
             tls: None,
             allowed_hosts: vec!["*".into()],
             routes: Vec::new(),
+            websocket_routes_compiled: false,
             upstreams: BTreeMap::new(),
             proxy_max_in_flight: 1024,
             proxy_pool_max_idle: 128,
             proxy_pool_idle_timeout_ms: 30_000,
             proxy_response_timeout_ms: None,
             max_connections: 1024,
-            max_concurrent_streams: 64,
+            max_concurrent_streams: DEFAULT_CONCURRENT_BIDI_STREAMS as u32,
             max_frames_per_sec: 262_144,
             max_control_frames_per_sec: 16_384,
             max_streams_per_sec: 16_384,
@@ -243,18 +250,33 @@ impl CacheConfig {
     }
 }
 
+/// WebSocket handshake protocol, independent of the listener.
+/// Ordinary HTTP requests and active health checks still use HTTP/1.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSocketUpstream {
+    V1,
+    V2,
+    V3,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RouteConfig {
     pub match_type: MatchType,
     pub path: String,
     pub method: String,
+    /// Enable WebSocket Upgrade or extended CONNECT. Proxy routes relay to their
+    /// configured upstream. Standalone routes echo messages locally.
+    pub websocket: bool,
+    /// Defaults to HTTP/1.1 Upgrade. v2 and v3 require extended CONNECT.
+    pub websocket_upstream_version: Option<WebSocketUpstream>,
     /// Omit to disable caching for this route.
     #[serde(deserialize_with = "deserialize_cache")]
     pub cache: Option<CacheConfig>,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
-    /// HTTP/1.1 origin, e.g. `localhost:9000` or `https://api.example.org`.
+    /// Proxy origin, e.g. `localhost:9000` or `https://api.example.org`.
     pub proxy_pass: Option<String>,
     /// A weighted group of origins instead of a single proxy_pass.
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
@@ -277,6 +299,8 @@ impl Default for RouteConfig {
             match_type: MatchType::Exact,
             path: "/".into(),
             method: "GET".into(),
+            websocket: false,
+            websocket_upstream_version: None,
             cache: None,
             static_root: None,
             proxy_pass: None,
@@ -320,6 +344,12 @@ fn deserialize_ip_limits<'de, D: Deserializer<'de>>(
         }
     }
     Ok(limits)
+}
+
+fn websocket_address(address: &str) -> bool {
+    address.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss")
+    })
 }
 
 impl HttpConfig {
@@ -368,8 +398,10 @@ impl HttpConfig {
                 ));
             }
         }
-        if !(1..=1024).contains(&self.max_concurrent_streams) {
-            return Err("HTTP max_concurrent_streams must be between 1 and 1024".into());
+        if !(1..=MAX_CONCURRENT_BIDI_STREAMS as u32).contains(&self.max_concurrent_streams) {
+            return Err(format!(
+                "HTTP max_concurrent_streams must be between 1 and {MAX_CONCURRENT_BIDI_STREAMS}"
+            ));
         }
         if self.http3_qpack_blocked_streams > 16 {
             return Err("HTTP http3_qpack_blocked_streams must not exceed 16".into());
@@ -534,9 +566,23 @@ impl HttpConfig {
                 }
             }
             if let Some(name) = &route.proxy_upstream {
-                if !self.upstreams.contains_key(name) {
-                    return Err(format!(
+                let group = self.upstreams.get(name).ok_or_else(|| {
+                    format!(
                         "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
+                    )
+                })?;
+                if route.websocket_upstream_version == Some(WebSocketUpstream::V3) {
+                    crate::ReverseProxyHandler::validate_quic_group(group)
+                        .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+                }
+                if !route.websocket
+                    && group
+                        .backends
+                        .iter()
+                        .any(|node| websocket_address(&node.address))
+                {
+                    return Err(format!(
+                        "HTTP routes[{index}]: ws and wss upstreams require websocket = true"
                     ));
                 }
             }
@@ -579,6 +625,34 @@ impl RouteConfig {
             cache.validate()?;
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.websocket_upstream_version.is_some()
+            && (!self.websocket || (!inline_proxy && self.proxy_upstream.is_none()))
+        {
+            return Err("websocket_upstream_version requires a WebSocket proxy route".into());
+        }
+        if !self.websocket
+            && (self.proxy_pass.as_deref().is_some_and(websocket_address)
+                || self
+                    .proxy_backends
+                    .iter()
+                    .flatten()
+                    .any(|node| websocket_address(&node.address)))
+        {
+            return Err("ws and wss upstreams require websocket = true".into());
+        }
+        if self.websocket
+            && (self.method != "GET"
+                || self.cache.is_some()
+                || self.static_root.is_some()
+                || self.status != 200
+                || !self.body.is_empty()
+                || !self.headers.is_empty())
+        {
+            return Err(
+                "websocket requires a GET route without a cache, files or configured response"
+                    .into(),
+            );
+        }
         if self.proxy_max_in_flight.is_some() && !inline_proxy {
             return Err("proxy_max_in_flight requires proxy_pass or proxy_backends".into());
         }
@@ -700,6 +774,71 @@ mod tests {
 
     fn parse(text: &str) -> Result<HttpConfig, String> {
         HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
+    }
+
+    #[test]
+    fn websocket_requires_a_get_route() {
+        let route = "[[routes]]\npath = '/ws'\nwebsocket = true\n";
+        assert!(parse(route).unwrap().routes[0].websocket);
+        assert!(parse(&format!("version = 'v2'\n{route}")).unwrap().routes[0].websocket);
+        for option in [
+            "method = 'POST'",
+            "cache = {}",
+            "static_root = '.'",
+            "proxy_pass = 'ws://localhost:9090/path'",
+            "proxy_pass = 'ws://localhost:9090'\nproxy_tls = {}",
+            "proxy_pass = 'wss://localhost:9090'\ncache = {}",
+            "status = 204",
+            "headers = { Foo = 'bar' }",
+            "body = 'hello'",
+        ] {
+            assert!(parse(&format!("{route}{option}")).is_err(), "{option}");
+        }
+    }
+
+    #[test]
+    fn websocket_upstream_protocol_is_explicit_and_validated_across_groups() {
+        let route = "[[routes]]\nwebsocket=true\nwebsocket_upstream_version=";
+        for (v, endpoint) in [
+            ("v1", "proxy_pass='ws://localhost'"),
+            ("v2", "proxy_pass='ws://localhost:8000'"),
+            ("v2", "proxy_pass='wss://localhost'"),
+            ("v3", "proxy_pass='wss://localhost'"),
+            ("v3", "proxy_pass='localhost:8443'\nproxy_tls={}"),
+            ("v3", "proxy_backends=[{address='https://localhost'}]"),
+            (
+                "v3",
+                "proxy_upstream='a'\n[upstreams.a]\nbackends=[{address='wss://localhost'}]",
+            ),
+        ] {
+            let cfg = parse(&format!("{route}'{v}'\n{endpoint}")).unwrap();
+            assert!(cfg.routes[0].websocket_upstream_version.is_some());
+        }
+        for config in [
+            "[[routes]]\nwebsocket_upstream_version='v2'\nproxy_pass='localhost:8000'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v2'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v4'\nproxy_pass='wss://localhost'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v3'\nproxy_pass='ws://localhost'",
+            "[[routes]]\nwebsocket=true\nwebsocket_upstream_version='v3'\nproxy_upstream='a'\n[upstreams.a]\nbackends=[{address='localhost:8000'}]",
+        ] {
+            assert!(parse(config).is_err(), "{config}");
+        }
+    }
+
+    #[test]
+    fn websocket_proxy_supports_inline_and_named_groups() {
+        for option in [
+            "proxy_pass = 'localhost:9090'",
+            "proxy_pass = 'http://origin.test'",
+            "proxy_pass = 'ws://origin.test'",
+            "proxy_pass = 'wss://origin.test'",
+            "proxy_backends = [{address='wss://example.test'}, {address='https://other.test'}]",
+            "proxy_upstream = 'backend'\n[upstreams.backend]\nbackends = [{address='ws://example.test'}]",
+        ] {
+            let cfg = parse(&format!("[[routes]]\nwebsocket = true\n{option}")).unwrap();
+            assert!(cfg.routes[0].websocket);
+        }
+        assert!(parse("[[routes]]\nproxy_pass = 'ws://example.test'").is_err());
     }
 
     #[test]
@@ -1325,6 +1464,27 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_stream_limit_applies_to_listeners_and_websocket_origins() {
+        for listener in [
+            "version = 'v1'",
+            "version = 'v2'",
+            "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}",
+        ] {
+            assert_eq!(parse(listener).unwrap().max_concurrent_streams, 128);
+            for limit in [1, 8, 128, 1024] {
+                let config =
+                    parse(&format!("{listener}\nmax_concurrent_streams = {limit}")).unwrap();
+                assert_eq!(config.max_concurrent_streams, limit);
+            }
+            for limit in [0, 1025] {
+                let error =
+                    parse(&format!("{listener}\nmax_concurrent_streams = {limit}")).unwrap_err();
+                assert!(error.contains("max_concurrent_streams"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn version_and_numeric_limits_are_validated() {
         assert_eq!(parse("version = 'v2'").unwrap().version, "v2");
         assert!(parse("version = 'v3'").unwrap_err().contains("tls"));
@@ -1332,9 +1492,6 @@ mod tests {
         assert!(parse(v3).is_ok());
         assert!(parse(&format!("{v3}\nchunked_response = true")).is_err());
         assert!(parse(&format!("{v3}\n[[routes]]\nheaders = {{ x = ' a' }}")).is_err());
-        assert!(parse("version = 'v2'\nmax_concurrent_streams = 0").is_err());
-        assert!(parse("version = 'v2'\nmax_concurrent_streams = 1025").is_err());
-        assert!(parse("version = 'v2'\nmax_concurrent_streams = 8").is_ok());
         assert!(parse("version = 'v2'\nmax_header_bytes = 128").is_err());
         assert!(parse("version = 'v2'\nmax_header_bytes = 166").is_ok());
         assert!(parse("version = \"HTTP/1.1\"").is_err());

@@ -6,6 +6,7 @@ use crate::admission::Lease;
 use crate::exchange::{Pause, Progress, Source};
 use crate::response::{Body, Outbound, StreamReply, error_status, invalid_response};
 use crate::scheduler::BodyRead;
+use crate::websocket::extended::{self, Opened, Opening};
 use crate::{BodyMode, HttpConfig, HttpContext, request_id};
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -27,12 +28,20 @@ pub(super) struct Stream {
     // WINDOW_UPDATE has been accepted by the transport.
     pub(super) uncredited: usize,
     pub(super) ended: bool,
+    pub(super) draining: bool,
     phase: Phase,
 }
 
 enum Phase {
     Request(Box<Incoming>),
     Response(Outgoing),
+    WebSocket(WebSocket),
+}
+
+struct WebSocket {
+    socket: Box<extended::Socket>,
+    data: VecDeque<u8>,
+    waiting_window: bool,
 }
 
 struct Incoming {
@@ -41,6 +50,7 @@ struct Incoming {
     context: Result<HttpContext, [u8; request_id::ID_BYTES]>,
     head_bytes: usize,
     mode: BodyMode,
+    opening: Option<Box<Opening>>,
     error: Option<u16>,
     expected: Option<usize>,
     received: usize,
@@ -103,6 +113,7 @@ impl Stream {
             context,
             head_bytes: 0,
             mode: BodyMode::Buffer,
+            opening: None,
             error,
             expected,
             received: 0,
@@ -124,6 +135,7 @@ impl Stream {
             // An early rejection can wait behind another stream's output.
             // Release any exchange and keep log fields only if they fit.
             incoming.mode = BodyMode::Discard;
+            incoming.opening = None;
             if let Ok(ctx) = &mut incoming.context {
                 ctx.clear_upload();
                 if !lease.retain(incoming.head_bytes) {
@@ -138,6 +150,7 @@ impl Stream {
             window,
             uncredited: 0,
             ended: end,
+            draining: false,
             phase: Phase::Request(Box::new(incoming)),
         })
     }
@@ -146,6 +159,7 @@ impl Stream {
         match &self.phase {
             Phase::Request(input) => input.data.len(),
             Phase::Response(_) => 0,
+            Phase::WebSocket(ws) => ws.data.len(),
         }
     }
 
@@ -167,6 +181,9 @@ impl Stream {
             return Err(frame::STREAM_CLOSED);
         }
         self.ended = end;
+        if let Phase::WebSocket(ws) = &mut self.phase {
+            return ws.enqueue(bytes, &mut self.lease);
+        }
         let Phase::Request(input) = &mut self.phase else {
             // The handler has already issued an early final response.
             return Ok(());
@@ -182,7 +199,9 @@ impl Stream {
         if input.expected.is_some_and(|n| len > n || (end && len != n)) {
             return Err(frame::PROTOCOL_ERROR);
         }
-        if len > turn.config.max_body_bytes.min(input.mode.body_limit()) {
+        // A tunnel has a per-message limit, not a lifetime DATA limit.
+        if input.opening.is_none() && len > turn.config.max_body_bytes.min(input.mode.body_limit())
+        {
             input.error = Some(413);
         } else if !bytes.is_empty() && matches!(input.mode, BodyMode::Discard) {
             // The full frame is already validated. Leave queued() unchanged
@@ -206,6 +225,10 @@ impl Stream {
     }
 
     pub(super) fn trailers(&mut self, fields: Option<Fields>, turn: &Turn<'_>) -> Result<(), u32> {
+        // RFC 9113 §8.5 permits no additional HEADERS on a CONNECT tunnel.
+        if self.is_websocket() {
+            return Err(frame::PROTOCOL_ERROR);
+        }
         self.data(&[], true, turn)?;
         if let Phase::Request(input) = &mut self.phase {
             if let Ok(request) = input.context.as_ref() {
@@ -226,7 +249,7 @@ impl Stream {
         let end = self.timeout_deadline(config);
         match &self.phase {
             Phase::Request(input) => input.wake_at.map_or(end, |wake| wake.min(end)),
-            Phase::Response(_) => end,
+            Phase::Response(_) | Phase::WebSocket(_) => end,
         }
     }
 
@@ -234,13 +257,14 @@ impl Stream {
         match &self.phase {
             Phase::Request(input) => input.deadline(config),
             Phase::Response(output) => output.deadline(config),
+            Phase::WebSocket(ws) => ws.socket.deadline(config),
         }
     }
 
     pub(super) fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         match &self.phase {
             Phase::Request(input) => input.rate_deadline(config),
-            Phase::Response(_) => None,
+            Phase::Response(_) | Phase::WebSocket(_) => None,
         }
     }
 
@@ -261,13 +285,29 @@ impl Stream {
     }
 
     pub(super) fn wants_window(&self) -> bool {
+        if let Phase::WebSocket(ws) = &self.phase {
+            return ws.waiting_window;
+        }
         matches!(&self.phase, Phase::Response(output)
             if !output.source.progress.waiting()
                 && (output.remaining.is_some() || output.offset < output.pending.len()))
     }
 
+    pub(super) fn is_websocket(&self) -> bool {
+        matches!(&self.phase, Phase::WebSocket(_))
+            || matches!(&self.phase, Phase::Request(input) if input.opening.is_some())
+    }
+
+    pub(super) fn resume_websocket(&mut self) -> bool {
+        match &mut self.phase {
+            Phase::WebSocket(ws) => std::mem::take(&mut ws.waiting_window),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_exchange(&self) -> bool {
-        matches!(&self.phase, Phase::Request(input) if matches!(input.mode, BodyMode::Exchange(_)))
+        self.is_websocket()
+            || matches!(&self.phase, Phase::Request(input) if matches!(input.mode, BodyMode::Exchange(_)))
     }
 
     pub(super) fn advance(
@@ -278,13 +318,58 @@ impl Stream {
         encoder: &mut hpack::Encoder,
     ) -> Outcome {
         let capacity = self.window.min(*conn_window).max(0) as usize;
-        if let Phase::Request(input) = &mut self.phase {
-            let reply = match input.progress(turn, &mut self.lease, self.ended) {
-                Ok(Poll::Pending) => return Outcome::Pending,
-                Ok(Poll::Ready(None)) => return Outcome::Progress,
-                Ok(Poll::Ready(Some(reply))) => Ok(reply),
-                Err(status) => Err(status),
+        if let Phase::WebSocket(ws) = &mut self.phase {
+            let step = ws.drive(turn, self.ended, self.draining, capacity.min(CHUNK));
+            if !step.finished && !ws.charge(&mut self.lease) {
+                return Outcome::Reset(frame::ENHANCE_YOUR_CALM);
+            }
+            if !step.output.is_empty() || step.finished {
+                frame::push(
+                    out,
+                    frame::DATA,
+                    u8::from(step.finished),
+                    self.id,
+                    &step.output,
+                );
+                self.window -= step.output.len() as i64;
+                *conn_window -= step.output.len() as i64;
+            }
+            if step.finished {
+                return Outcome::Finished;
+            }
+            return if step.consumed > 0 || !step.output.is_empty() {
+                Outcome::Progress
+            } else {
+                Outcome::Pending
             };
+        }
+        if let Phase::Request(input) = &mut self.phase {
+            let reply = if input.opening.is_some() && input.error.is_none() {
+                match input.open(turn, &mut self.lease, self.draining) {
+                    Ok(Opened::Pending) => return Outcome::Pending,
+                    Ok(Opened::Ready(headers, socket)) => {
+                        match input.switch(headers, socket, turn, &mut self.lease, encoder) {
+                            Ok((block, ws)) => {
+                                frame::headers(out, self.id, false, &block);
+                                self.phase = Phase::WebSocket(ws);
+                                return Outcome::Progress;
+                            }
+                            Err(status) => Err(status),
+                        }
+                    }
+                    Ok(Opened::Rejected(response, source)) => Ok((response, source)),
+                    Err(status) => Err(status),
+                }
+            } else {
+                match input.progress(turn, &mut self.lease, self.ended) {
+                    Ok(Poll::Pending) => return Outcome::Pending,
+                    Ok(Poll::Ready(None)) => return Outcome::Progress,
+                    Ok(Poll::Ready(Some(reply))) => Ok(reply),
+                    Err(status) => Err(status),
+                }
+            };
+            // A refused CONNECT follows the ordinary early-response path.
+            input.opening = None;
             // Commit HPACK state only for the chosen response, after the
             // body lease succeeds and immediately before queuing its frames.
             let (block, body) = input.reply(reply, turn, &mut self.lease, encoder);
@@ -327,13 +412,13 @@ impl Stream {
     pub(super) fn absolute_write_deadline(&self, turn: &Turn<'_>) -> Instant {
         let start = match &self.phase {
             Phase::Response(response) => response.started,
-            Phase::Request(_) => turn.now,
+            Phase::Request(_) | Phase::WebSocket(_) => turn.now,
         };
         start + Duration::from_millis(turn.config.write_timeout_ms)
     }
 
     pub(super) fn expects_continue(&self) -> bool {
-        matches!(&self.phase, Phase::Request(i) if !self.ended && i.error.is_none() && i.expected != Some(0)
+        matches!(&self.phase, Phase::Request(i) if !self.ended && i.error.is_none() && i.opening.is_none() && i.expected != Some(0)
             && i.context.as_ref().is_ok_and(|r| r.header("expect").is_some()))
     }
 }
@@ -341,12 +426,13 @@ impl Stream {
 impl Incoming {
     fn begin(&mut self, lease: &mut Lease, turn: &Turn<'_>) -> Result<(), u16> {
         let ctx = self.context.as_mut().expect("decoded request");
+        let extended = ctx.method == "CONNECT";
         let validation = ctx.admit(
             turn.config,
             Some(lease),
             turn.tls.clone(),
             turn.handler,
-            !self.complete,
+            !self.complete && !extended,
         );
         // The upload can grow the body but cannot mutate the request head.
         self.head_bytes = ctx.head_bytes();
@@ -355,7 +441,14 @@ impl Incoming {
             return Err(408);
         }
         self.charge(lease)?;
-        if !self.complete {
+        if extended {
+            if self.complete {
+                return Err(400);
+            }
+            let ctx = self.context.as_ref().expect("admitted CONNECT");
+            self.opening = Some(Opening::new(ctx, turn.handler, turn.now));
+            self.charge(lease)?;
+        } else if !self.complete {
             self.mode = self
                 .context
                 .as_mut()
@@ -372,11 +465,15 @@ impl Incoming {
             self.context.as_ref().ok(),
             self.mode.exchange_bytes(),
         )
-        .saturating_add(self.data.capacity());
+        .saturating_add(self.data.capacity())
+        .saturating_add(self.opening.as_deref().map_or(0, Opening::buffered_bytes));
         lease.retain(bytes).then_some(()).ok_or(503)
     }
 
     fn deadline(&self, config: &HttpConfig) -> Instant {
+        if let Some(opening) = &self.opening {
+            return opening.deadline(config);
+        }
         self.mode
             .request_deadline(config, self.started, self.last_progress, self.complete)
     }
@@ -392,7 +489,7 @@ impl Incoming {
     }
 
     fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        if self.complete || self.rate_paused.is_some() {
+        if self.complete || self.rate_paused.is_some() || self.opening.is_some() {
             return None;
         }
         config.read_rate_deadline(
@@ -538,8 +635,10 @@ impl Incoming {
             let (headers, body) = crate::fields::response(
                 response.status,
                 std::mem::take(&mut response.headers),
-                response.length,
-                head,
+                crate::fields::ResponseMode::Http {
+                    length: response.length,
+                    head_only: head,
+                },
                 id,
             )
             .map_err(|_| invalid_response(source.asynchronous))?;
@@ -556,12 +655,25 @@ impl Incoming {
         });
         let (status, headers, body) = result.unwrap_or_else(|status| {
             let status = error_status(status);
-            let (headers, _) = crate::fields::response(status, Vec::new(), Some(0), false, id)
-                .expect("validated internal error");
+            let (headers, _) = crate::fields::response(
+                status,
+                Vec::new(),
+                crate::fields::ResponseMode::Http {
+                    length: Some(0),
+                    head_only: false,
+                },
+                id,
+            )
+            .expect("validated internal error");
             (status, headers, None)
         });
         // The ID still belongs to the request until the access log takes it.
         let block = encoder.encode_fields(status, headers.iter());
+        self.log(turn, lease, status);
+        (block, body)
+    }
+
+    fn log(&mut self, turn: &mut Turn<'_>, lease: &Lease, status: u16) {
         turn.fields.record(
             turn.logs,
             turn.config,
@@ -573,9 +685,10 @@ impl Incoming {
             Some(lease),
             turn.tls.as_ref(),
         );
-        (block, body)
     }
 }
+
+mod websocket;
 
 impl Outgoing {
     fn deadline(&self, config: &HttpConfig) -> Instant {

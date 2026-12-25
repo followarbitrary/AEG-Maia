@@ -163,6 +163,68 @@ fn worker_reuses_epoll_and_notification_storage_without_redelivery() {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", feature = "quic-client"))]
+fn worker_dispatches_tcp_and_quic_on_the_same_edge_triggered_poller() {
+    use std::net::UdpSocket;
+
+    let connector = Connector::new();
+    let mut poller = crate::platform::Poller::new().unwrap();
+    poller.set_event_batch(1);
+    connector.attach_worker_poller(poller.shared_fd()).unwrap();
+
+    let (mut tcp, mut peer) = pair();
+    let tcp_ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    tcp.watch_io(tcp_ready.clone().into());
+    connector.register_connection(&tcp).unwrap();
+    connector.service_connections().unwrap();
+
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.connect(sender.local_addr().unwrap()).unwrap();
+    udp.set_nonblocking(true).unwrap();
+    let udp_ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
+    let watch = reactor::DatagramWatch::new(&connector, udp, &udp_ready.clone().into()).unwrap();
+    let addr = watch.socket().local_addr().unwrap();
+
+    let (mut other, mut network) = (Vec::new(), Vec::new());
+    let mut notifications = Notifications::default();
+    for round in 1..=2 {
+        peer.write_all(b"t").unwrap();
+        sender.send_to(b"u", addr).unwrap();
+        // Both registrations must survive a worker batch boundary. Leave
+        // both sockets unread until both edges have been dispatched.
+        for _ in 0..2 {
+            poller.wait_worker(1000, &mut other, &mut network).unwrap();
+            assert!(other.is_empty());
+            assert_eq!(
+                connector
+                    .dispatch_ready_into(&network, &mut notifications)
+                    .unwrap(),
+                1
+            );
+        }
+        assert_eq!(tcp_ready.0.load(Ordering::Relaxed), round);
+        assert_eq!(udp_ready.0.load(Ordering::Relaxed), round);
+        assert!(poller.wait(0).unwrap().is_empty());
+        tcp.read_exact(&mut [0]).unwrap();
+        assert_eq!(watch.socket().recv(&mut [0]).unwrap(), 1);
+    }
+
+    // A datagram can become ready just before its last session closes.
+    sender.send_to(b"u", addr).unwrap();
+    poller.wait_worker(1000, &mut other, &mut network).unwrap();
+    assert_eq!(network.len(), 1);
+    drop(watch);
+    assert_eq!(
+        connector
+            .dispatch_ready_into(&network, &mut notifications)
+            .unwrap(),
+        0
+    );
+    assert_eq!(udp_ready.0.load(Ordering::Relaxed), 2);
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn background_completions_wake_the_worker_and_do_not_count_as_connections() {
     let connector = Connector::new();

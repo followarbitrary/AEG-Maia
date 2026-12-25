@@ -1,4 +1,4 @@
-//! HTTP/1.1 client TLS for a configured upstream.
+//! Client TLS for a configured upstream.
 
 use aeg_maia::net::tls::{load_certified_key, parse_certificates, rustls};
 use ring::digest::{Context, SHA256, digest};
@@ -59,6 +59,15 @@ pub(super) struct ClientTls {
     pub(super) server_name: ServerName<'static>,
     pub(super) config: Arc<rustls::ClientConfig>,
     pub(super) timeout: Duration,
+}
+
+impl ClientTls {
+    // Keep the HTTP/1.1 pool and health probe configuration unchanged.
+    pub(super) fn with_alpn(&self, protocol: &[u8]) -> Arc<rustls::ClientConfig> {
+        let mut config = (*self.config).clone();
+        config.alpn_protocols = vec![protocol.to_vec()];
+        Arc::new(config)
+    }
 }
 
 impl ProxyTlsConfig {

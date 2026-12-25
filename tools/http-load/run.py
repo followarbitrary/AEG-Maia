@@ -31,7 +31,7 @@ def shape(rtt, loss):
         )
 
 
-def config(mode, default_rate, body_bytes, workers=1, pool=1024, *, static_root=None, upload_bytes=0):
+def config(mode, default_rate, body_bytes, workers=1, pool=1024, *, streams=32, static_root=None, upload_bytes=0):
     base = f"""[process]
 workers = {workers}
 listen = []
@@ -68,8 +68,11 @@ proxy_max_in_flight = 2048
     if mode == "inline":
         return "load-default", base + 'version = "v1"\n' + route
     version = {"tls": "v1", "h2": "v2", "off": "v3", "on": "v3"}[mode]
-    if version in ("v2", "v3") and not default_rate:
-        base += "max_streams_per_sec = 1000000\n"
+    if version in ("v2", "v3"):
+        if streams > 128:
+            base += f"max_concurrent_streams = {streams}\n"
+        if not default_rate:
+            base += "max_streams_per_sec = 1000000\n"
     return (
         "load-https",
         base
@@ -100,9 +103,9 @@ def static_fixture(size):
 
 
 @contextlib.contextmanager
-def server(mode, default_rate, body_bytes, workers, pool, *, static_root=None, upload_bytes=0):
+def server(mode, default_rate, body_bytes, workers, pool, *, streams=32, static_root=None, upload_bytes=0):
     binary, text = config(mode, default_rate, body_bytes, workers, pool,
-                          static_root=static_root, upload_bytes=upload_bytes)
+                          streams=streams, static_root=static_root, upload_bytes=upload_bytes)
     Path("load.toml").write_text(text)
     with open("events", "w+") as log:
         proc = sp.Popen(["./" + binary, "run", "-c", "load.toml"], stdout=log, stderr=log)
@@ -353,7 +356,7 @@ def run_matrix(args, static_root):
                                 row["cpu_affinity"] = plan
                             with server(
                                 mode, args.default_rate, args.body_bytes, args.workers, args.pool,
-                                static_root=static_root, upload_bytes=args.upload_bytes,
+                                streams=args.streams, static_root=static_root, upload_bytes=args.upload_bytes,
                             ) as pids:
                                 if args.curl_requests:
                                     probe = sp.run(
@@ -527,11 +530,9 @@ def parse_args(argv=None):
         parser.error("curl requires on/off modes, at most 64 processes, 2-byte body and rate 0")
     if (
         not 1 <= min(args.concurrency) <= max(args.concurrency) <= 2048
-        or not 1 <= args.streams <= 100
+        or not 1 <= args.streams <= 1024
     ):
-        parser.error("concurrency 1..2048 and streams 1..100 required")
-    if "h2" in args.modes and args.streams > 64:
-        parser.error("HTTP/2 allows at most 64 concurrent streams per connection")
+        parser.error("concurrency 1..2048 and streams 1..1024 required")
     if min(args.rtt) < 0 or any(not math.isfinite(x) or not 0 <= x < 100 for x in args.loss):
         parser.error("invalid network conditions")
     return args

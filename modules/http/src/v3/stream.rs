@@ -8,11 +8,17 @@ use crate::admission::Lease;
 use crate::exchange::{Pause, Progress, Source};
 use crate::response::{Body, Outbound, StreamReply, error_status};
 use crate::scheduler::BodyRead;
-use crate::{BodyMode, HttpContext, StreamResponse, request_id};
+use crate::websocket::extended::{self, Opened, Opening, Socket};
+use crate::{BodyMode, Header, HttpContext, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
 use std::io;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
+
+enum Reply {
+    Http(Outbound),
+    WebSocket(Vec<Header>, Box<Socket>),
+}
 
 pub(crate) struct Stream {
     decoder: frame::RequestStream,
@@ -30,6 +36,8 @@ pub(crate) struct Stream {
     info: Source,
     sent: u64,
     source: Option<Outbound>,
+    opening: Option<Box<Opening>>,
+    socket: Option<Box<Socket>>,
     // Inline, so an EOF probe requires no heap reservation or send credit.
     lookahead: Option<u8>,
     pub reset: bool,
@@ -53,6 +61,8 @@ impl Stream {
             info: Source::default(),
             sent: 0,
             source: None,
+            opening: None,
+            socket: None,
             lookahead: None,
             reset: false,
         }
@@ -65,16 +75,31 @@ impl Stream {
             self.mode.exchange_bytes(),
         )
         .saturating_add(self.decoder.buffered_bytes())
+        .saturating_add(
+            self.opening
+                .as_ref()
+                .map_or(0, |opening| opening.buffered_bytes()),
+        )
         .saturating_add(self.info.buffered);
         self.lease.retain(bytes).then_some(()).ok_or(503)
     }
 
     pub(super) fn blocked(&self) -> bool {
-        self.decoder.blocked()
+        self.decoder.blocked() || self.opening.is_some()
     }
 
     pub(super) fn sending(&self) -> bool {
         self.source.is_some()
+    }
+
+    pub(super) fn wants_write(&self) -> bool {
+        // A tunnel writer still needs the receive direction. Keep it off the
+        // send queue between messages until its session or the peer wakes us.
+        self.sending()
+            || self
+                .socket
+                .as_ref()
+                .is_some_and(|socket| socket.wants_write())
     }
 
     /// A zero allowance still advances the upload, response head and deadlines.
@@ -85,6 +110,9 @@ impl Stream {
         ctx: &mut Turn<'_>,
         max_body_read: usize,
     ) -> Result<(), u64> {
+        if self.socket.is_some() {
+            return self.poll_socket(rx, tx, ctx, max_body_read);
+        }
         if self.writing.is_none() {
             let result = self.receive(rx, tx, ctx);
             let status = match result {
@@ -101,13 +129,22 @@ impl Stream {
             if let Some(status) = status {
                 self.mode = BodyMode::default();
                 self.source = None;
+                self.opening = None;
                 self.info = Source::default();
                 let status = error_status(status);
                 let response = StreamResponse::new(status, Vec::new(), Some(0), io::empty());
-                if self.respond(response.into(), tx, ctx).is_err() {
+                if self.respond(Reply::Http(response.into()), tx, ctx).is_err() {
                     self.reset = true;
                 }
             }
+        }
+        if let Some(socket) = &self.socket {
+            // Commit the opening HEADERS first. Coalesced DATA stays in QUIC
+            // and the session gets an initial outbound poll on a fresh turn.
+            ctx.wake_at(socket.deadline(ctx.config));
+            ctx.wake_at(self.write_deadline(ctx.now, tx, ctx.config));
+            ctx.waker.wake_by_ref();
+            return Ok(());
         }
         if let Some(start) = self.writing {
             if ctx.now >= self.write_deadline(start, tx, ctx.config) {
@@ -141,13 +178,22 @@ impl Stream {
             // Only acknowledgments remain, including for a HEAD response.
             return start + Duration::from_millis(config.write_timeout_ms);
         }
+        // Tunnel writes use a fresh clock for each bounded output batch.
+        let sent = if self.socket.is_some() {
+            self.sent.saturating_sub(tx.data.len() as u64)
+        } else {
+            self.sent
+        };
         self.info
             .progress
-            .deadline(config, start, self.sent, None)
+            .deadline(config, start, sent, None)
             .expect("bounded HTTP/3 response timeout")
     }
 
     fn request_deadline(&self, config: &crate::HttpConfig) -> Instant {
+        if let Some(opening) = &self.opening {
+            return opening.deadline(config);
+        }
         if self.context.is_none() {
             return self.started + Duration::from_millis(config.header_timeout_ms);
         }
@@ -155,12 +201,153 @@ impl Stream {
             .request_deadline(config, self.started, self.last_progress, self.complete)
     }
 
+    fn poll_opening(&mut self, ctx: &mut Turn<'_>) -> Result<Option<Reply>, Error> {
+        let opening = self.opening.as_mut().expect("pending CONNECT");
+        let result = opening
+            .poll(
+                self.context.as_ref().expect("admitted CONNECT"),
+                ctx.exchanges,
+                ctx.waker,
+                ctx.config,
+                ctx.now,
+                ctx.control.shutdown,
+            )
+            .map_err(Error::Http)?;
+        let reply = match result {
+            Opened::Pending => return Ok(None),
+            Opened::Rejected(response, source) => {
+                self.info = source;
+                Reply::Http(response)
+            }
+            Opened::Ready(headers, socket) => Reply::WebSocket(headers, socket),
+        };
+        self.opening = None;
+        Ok(Some(reply))
+    }
+
+    // Offer at most one DATA batch per turn. An application pause never
+    // moves the unconsumed suffix into a second receive buffer or grants
+    // transport credit for bytes still waiting on the upstream.
+    fn poll_socket(
+        &mut self,
+        rx: &mut Input<'_>,
+        tx: &mut Output,
+        ctx: &mut Turn<'_>,
+        allowance: usize,
+    ) -> Result<(), u64> {
+        if tx.data.is_empty() {
+            self.writing = None;
+        } else if let Some(start) = self.writing {
+            if ctx.now >= self.write_deadline(start, tx, ctx.config) {
+                self.reset = true;
+                return Ok(());
+            }
+        }
+
+        let mut input = rx.available();
+        let before = input.len();
+        let event = self.decoder.next_at(
+            &mut input,
+            ctx.config,
+            None,
+            ctx.control,
+            ctx.now,
+            ctx.waker,
+        );
+        let data = match event {
+            Ok(Some(Event::Data(data))) => data,
+            Ok(None) => &[][..],
+            Err(Error::Connection(code)) => return Err(code),
+            Err(Error::Http(_)) | Ok(Some(_)) => {
+                // After a successful CONNECT only this stream can be reset.
+                self.reset = true;
+                return Ok(());
+            }
+        };
+        let end = input.is_empty() && rx.ends_stream();
+        if end {
+            if let Err(Error::Connection(code)) = self.decoder.finish() {
+                return Err(code);
+            }
+        }
+        let parsed = before - input.len();
+        let socket = self.socket.as_mut().expect("active CONNECT");
+        let was_waiting = socket.wants_write();
+        let capacity = if tx.data.is_empty() {
+            allowance.min(BODY_CHUNK)
+        } else {
+            0
+        };
+        let step = socket.drive(
+            data,
+            end,
+            capacity,
+            extended::Turn {
+                cfg: ctx.config,
+                now: ctx.now,
+                waker: ctx.waker,
+                draining: ctx.control.shutdown,
+            },
+        );
+        let deferred = data.len() - step.consumed;
+        self.decoder.defer_data(deferred);
+        rx.consume(parsed - deferred);
+        if !step.output.is_empty() {
+            frame::append_data(&mut tx.data, &step.output);
+            self.writing = Some(ctx.now);
+            self.sent = tx.data.len() as u64;
+        }
+        let held = if step.finished {
+            0
+        } else {
+            socket.buffered_bytes()
+        };
+        // QUIC lends the current receive and transmit buffers during poll.
+        // Leave space for the unread tail and the reliable STREAM envelope.
+        let queued = tx
+            .data
+            .capacity()
+            .max(Output::queued_capacity(tx.data.len()));
+        if held
+            .saturating_add(queued)
+            .saturating_add(rx.available().len())
+            > self.lease.buffer_limit()
+            || !self.lease.retain(held)
+        {
+            self.reset = true;
+            return Ok(());
+        }
+        if step.finished {
+            self.socket = None;
+            tx.finish = true;
+            self.writing.get_or_insert(ctx.now);
+        } else {
+            ctx.wake_at(socket.deadline(ctx.config));
+            // A previously idle stream gets zero allowance. Ask for one
+            // further turn when it first has bytes ready, then let QUIC
+            // resume it on credit or socket readiness.
+            if parsed > deferred
+                || !step.output.is_empty()
+                || (!was_waiting && socket.wants_write())
+            {
+                ctx.waker.wake_by_ref();
+            }
+        }
+        if let Some(start) = self.writing {
+            ctx.wake_at(self.write_deadline(start, tx, ctx.config));
+        }
+        Ok(())
+    }
+
     fn receive(
         &mut self,
         rx: &mut Input<'_>,
         tx: &mut Output,
         ctx: &mut Turn<'_>,
-    ) -> Result<Option<Outbound>, Error> {
+    ) -> Result<Option<Reply>, Error> {
+        if self.opening.is_some() {
+            return self.poll_opening(ctx);
+        }
         let c = ctx.config;
         if ctx.now >= self.request_deadline(c) {
             return Err(Error::Http(self.mode.request_timeout(
@@ -202,7 +389,7 @@ impl Stream {
                     }
                     Progress::Ready(response, info) => {
                         self.info = info;
-                        return Ok(Some(response.into()));
+                        return Ok(Some(Reply::Http(response.into())));
                     }
                 }
             }
@@ -223,7 +410,7 @@ impl Stream {
                 match StreamReply::try_from(reply).map_err(Error::Http)? {
                     StreamReply::Ready(response, source) => {
                         self.info = source;
-                        return Ok(Some(response));
+                        return Ok(Some(Reply::Http(response)));
                     }
                     StreamReply::Pending(exchange) => {
                         ctx.fields.retain_for_response(http, ctx.config);
@@ -259,12 +446,13 @@ impl Stream {
                     // FIN immediately after HEADERS needs no upload callbacks.
                     // finish() still rejects a promised but missing body.
                     let at_end = rx.finished();
+                    let websocket = http.method == "CONNECT";
                     let checked = http.admit(
                         c,
                         Some(&mut self.lease),
                         Some(ctx.tls.clone()),
                         ctx.handler,
-                        !at_end,
+                        !at_end && !websocket,
                     );
                     let expect = http.header("expect").is_some()
                         && length != Some(0)
@@ -275,6 +463,21 @@ impl Stream {
                     self.context = Some(http);
                     checked.map_err(Error::Http)?;
                     self.charge().map_err(Error::Http)?;
+                    if websocket {
+                        if at_end {
+                            return Err(Error::Http(400));
+                        }
+                        if ctx.control.shutdown {
+                            return Err(Error::Http(503));
+                        }
+                        self.opening = Some(Opening::new(
+                            self.context.as_ref().unwrap(),
+                            ctx.handler,
+                            ctx.now,
+                        ));
+                        self.charge().map_err(Error::Http)?;
+                        return self.poll_opening(ctx);
+                    }
                     if at_end {
                         continue;
                     }
@@ -339,7 +542,7 @@ impl Stream {
 
     fn respond(
         &mut self,
-        mut res: Outbound,
+        mut reply: Reply,
         tx: &mut Output,
         ctx: &mut Turn<'_>,
     ) -> Result<(), u16> {
@@ -353,13 +556,30 @@ impl Stream {
                 (&rejection_id, false)
             }
         };
+        let (status, fields, mode) = match &mut reply {
+            Reply::Http(res) => (
+                res.status,
+                std::mem::take(&mut res.headers),
+                crate::fields::ResponseMode::Http {
+                    length: res.length,
+                    head_only: head,
+                },
+            ),
+            Reply::WebSocket(fields, socket) => {
+                self.info.buffered = socket.buffered_bytes();
+                (
+                    200,
+                    std::mem::take(fields),
+                    crate::fields::ResponseMode::WebSocket,
+                )
+            }
+        };
         let limit = self.lease.buffer_limit();
         let available = limit.saturating_sub(self.info.buffered);
         let (bytes, body) = headers::response(
-            res.status,
-            std::mem::take(&mut res.headers),
-            res.length,
-            head,
+            status,
+            fields,
+            mode,
             id,
             ctx.control.max_field_section_size,
             |fields| {
@@ -383,7 +603,7 @@ impl Stream {
         // An early final response also queues a decoder-stream cancellation.
         // Measure the real allocation and the envelope alongside HEADERS.
         let feedback = ctx.control.feedback.len();
-        if !self.complete {
+        if !self.complete && matches!(reply, Reply::Http(_)) {
             ctx.control.cancel(self.decoder.id);
         }
         // The transport's existing reservation already includes session state
@@ -403,7 +623,11 @@ impl Stream {
         // A lone STREAM+FIN may leave the peer waiting on a delayed ACK.
         // Keep that case behind the existing small-response opt-in. Larger
         // complete replies can share the HEADERS turn without polling a reader.
-        let inline = res.length.filter(|&n| {
+        let length = match &reply {
+            Reply::Http(res) => res.length,
+            Reply::WebSocket(..) => None,
+        };
+        let inline = length.filter(|&n| {
             if !body || self.info.asynchronous || n > BODY_CHUNK as u64 {
                 return false;
             }
@@ -412,7 +636,7 @@ impl Stream {
             let buffered = self.complete
                 && total > Output::MAX_FRAME_PAYLOAD
                 && total <= ctx.buffered_reply_credit
-                && matches!(res.body, Body::Bytes(_));
+                && matches!(&reply, Reply::Http(res) if matches!(res.body, Body::Bytes(_)));
             (small || buffered)
                 && source_bytes.saturating_add(Output::queued_capacity(total)) <= limit
         });
@@ -434,15 +658,24 @@ impl Stream {
         ctx.fields.record(
             ctx.logs,
             ctx.config,
-            res.status,
+            status,
             || context.ok_or(rejection_id),
             Some(&self.lease),
             Some(ctx.tls),
         );
-        self.decoder = Default::default();
         self.writing = Some(ctx.now);
-        tx.finish = !body;
-        self.source = body.then_some(res);
+        match reply {
+            Reply::Http(res) => {
+                self.decoder = Default::default();
+                tx.finish = !body;
+                self.source = body.then_some(res);
+            }
+            Reply::WebSocket(_, socket) => {
+                self.socket = Some(socket);
+                self.info.buffered = 0;
+                self.sent = tx.data.len() as u64;
+            }
+        }
         if let Some(n) = inline {
             self.produce(tx, ctx, n as usize);
         }

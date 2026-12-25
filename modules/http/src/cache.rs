@@ -176,6 +176,10 @@ impl Cached {
 }
 
 impl Handler for Cached {
+    fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
+        self.inner.websocket(ctx)
+    }
+
     fn on_worker_start(&self, worker: &ExchangeContext) -> Result<(), String> {
         self.cache.start(worker);
         self.inner.on_worker_start(worker)

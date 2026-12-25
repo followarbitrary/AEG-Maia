@@ -267,7 +267,9 @@ impl Decoder {
         let mut fields = Vec::new();
         let mut left = max_bytes;
         while let Some(&tag) = block.first() {
-            if fields.len() >= crate::types::MAX_HEADERS + 4 {
+            // Extended CONNECT adds :protocol to the four ordinary pseudo-fields.
+            // HTTP validation still counts regular fields independently.
+            if fields.len() >= crate::types::MAX_HEADERS + 5 {
                 return Err(Error::TooLarge);
             }
             left = left.checked_sub(OVERHEAD).ok_or(Error::TooLarge)?;

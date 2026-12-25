@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, VecDeque};
 use std::task::Waker;
 use std::time::Instant;
 
+pub(super) mod upstream;
+
 const STREAM_CREATION_ERROR: u64 = 0x103;
 pub(super) const CLOSED_CRITICAL_STREAM: u64 = 0x104;
 const FRAME_UNEXPECTED: u64 = 0x105;
@@ -29,9 +31,11 @@ const SETTINGS: u64 = 4;
 const PUSH_PROMISE: u64 = 5;
 const GOAWAY: u64 = 7;
 const MAX_PUSH_ID: u64 = 13;
+// RFC 9220 §3 setting identifier.
+const ENABLE_CONNECT_PROTOCOL: u64 = 8;
 
 const MAX_SETTINGS_BYTES: u64 = 4096;
-const DATA_BATCH: usize = 8192;
+pub(super) const DATA_BATCH: usize = 8192;
 
 fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 9);
@@ -42,11 +46,29 @@ fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Initial control stream bytes, including the unidirectional stream type.
-pub(super) fn settings(max_header_bytes: usize, blocked_streams: u8) -> Vec<u8> {
+pub(super) fn settings(max_header_bytes: usize, blocked_streams: u8, websocket: bool) -> Vec<u8> {
+    settings_with_capacity(
+        max_header_bytes,
+        qpack::MAX_CAPACITY,
+        blocked_streams,
+        websocket,
+    )
+}
+
+fn settings_with_capacity(
+    max_header_bytes: usize,
+    capacity: usize,
+    blocked_streams: u8,
+    websocket: bool,
+) -> Vec<u8> {
     let mut payload = vec![1];
-    put(qpack::MAX_CAPACITY as u64, &mut payload);
+    put(capacity as u64, &mut payload);
     payload.extend([7, blocked_streams, 6]);
     put(max_header_bytes as u64, &mut payload);
+    if websocket {
+        put(ENABLE_CONNECT_PROTOCOL, &mut payload);
+        put(1, &mut payload);
+    }
     let mut out = vec![0];
     out.extend(frame(SETTINGS, &payload));
     out
@@ -82,7 +104,6 @@ pub(super) fn data(bytes: &[u8]) -> Vec<u8> {
     frame(DATA, bytes)
 }
 
-#[cfg(test)]
 pub(super) fn headers(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
     frame(HEADERS, &qpack::encode(fields))
 }
@@ -186,6 +207,7 @@ enum Phase {
     #[default]
     Head,
     Body,
+    WebSocket,
     Trailers,
 }
 
@@ -219,6 +241,17 @@ impl RequestStream {
 
     pub(super) fn buffered_bytes(&self) -> usize {
         self.frames.block.capacity()
+    }
+
+    /// The caller leaves this suffix in QUIC. Keep the current DATA frame
+    /// open, even when the offered slice included its last byte. A retry
+    /// resumes the payload without metering the frame a second time.
+    pub(super) fn defer_data(&mut self, bytes: usize) {
+        debug_assert!(self.phase == Phase::WebSocket);
+        if bytes != 0 {
+            self.frames.kind = Some(DATA);
+            self.frames.remaining += bytes as u64;
+        }
     }
 
     /// Supply the previously returned head to check a possible trailer
@@ -272,6 +305,15 @@ impl RequestStream {
                 limits.frame(now, config, kind, left).map_err(Connection)?;
             }
             match kind {
+                // A tunnel has no cumulative HTTP entity limit. The WebSocket
+                // decoder applies max_body_bytes to each reassembled message.
+                DATA if self.phase == Phase::WebSocket => {
+                    let part = self.frames.take(input, DATA_BATCH);
+                    if !part.is_empty() {
+                        return Ok(Some(Event::Data(part)));
+                    }
+                }
+                HEADERS if self.phase == Phase::WebSocket => return Err(Http(400)),
                 DATA if self.phase == Phase::Body => {
                     let total = self.received.checked_add(left).ok_or(Http(413))?;
                     if total > config.max_body_bytes as u64 {
@@ -360,7 +402,11 @@ impl RequestStream {
         }
         if self.phase == Phase::Head {
             let (head, length) = headers::request(fields, config).map_err(Http)?;
-            self.phase = Phase::Body;
+            self.phase = if head.method == "CONNECT" {
+                Phase::WebSocket
+            } else {
+                Phase::Body
+            };
             self.length = length;
             Ok(Event::Head(head, length))
         } else {
@@ -431,8 +477,12 @@ pub(crate) struct Control {
     blocked: Vec<Waiter>,
     critical: [bool; 4],
     settings: bool,
+    // Only the upstream client consumes the peer's extended CONNECT setting.
+    upstream: bool,
+    connect_enabled: bool,
     max_push_id: Option<u64>,
     pub(super) goaway: Option<u64>,
+    pub(super) shutdown: bool,
     pub(super) max_field_section_size: u64,
 }
 
@@ -447,8 +497,11 @@ impl Default for Control {
             blocked: Vec::new(),
             critical: [false; 4],
             settings: false,
+            upstream: false,
+            connect_enabled: false,
             max_push_id: None,
             goaway: None,
+            shutdown: false,
             max_field_section_size: u64::MAX,
         }
     }
@@ -502,6 +555,11 @@ impl Control {
         let original = bytes.len();
         let before = self.decoder.insert_count();
         while !bytes.is_empty() {
+            // With zero advertised QPACK capacity the only legal encoder
+            // instruction is Set Dynamic Table Capacity(0), a single byte.
+            if self.upstream && encoder && bytes[0] != 0x20 {
+                return Err(QPACK_ENCODER_STREAM_ERROR);
+            }
             let used = if encoder {
                 self.decoder
                     .instruction(bytes)
@@ -565,6 +623,8 @@ impl Control {
                     1 => capacity = value,
                     6 => self.max_field_section_size = value,
                     7 => blocked = value,
+                    ENABLE_CONNECT_PROTOCOL if value > 1 => return Err(SETTINGS_ERROR),
+                    ENABLE_CONNECT_PROTOCOL => self.connect_enabled = value == 1,
                     _ => {}
                 }
             }
@@ -577,6 +637,8 @@ impl Control {
             return Err(FRAME_ERROR);
         }
         match kind {
+            GOAWAY if self.upstream && id % 4 != 0 => return Err(ID_ERROR),
+            MAX_PUSH_ID if self.upstream => return Err(FRAME_UNEXPECTED),
             GOAWAY if self.goaway.is_none_or(|previous| id <= previous) => self.goaway = Some(id),
             MAX_PUSH_ID if self.max_push_id.is_none_or(|previous| id >= previous) => {
                 self.max_push_id = Some(id);
@@ -886,11 +948,11 @@ mod tests {
     #[test]
     fn settings_and_control_are_incremental_and_apply_monotone_limits() {
         assert_eq!(
-            settings(128, 16),
+            settings(128, 16, false),
             [0, 4, 8, 1, 0x50, 0, 7, 16, 6, 0x40, 0x80]
         );
         let bytes = [
-            settings(65536, 0),
+            settings(65536, 0, false),
             frame(0x21, &[0; 8192]),
             frame(MAX_PUSH_ID, &[0]),
             frame(MAX_PUSH_ID, &[3]),
@@ -918,6 +980,8 @@ mod tests {
         assert_eq!(parse(&[0, 4, 1, 6]), Err(FRAME_ERROR));
         assert_eq!(parse(&[0, 4, 4, 6, 1, 6, 2]), Err(SETTINGS_ERROR));
         assert_eq!(parse(&[0, 4, 2, 0x21, 0]), Ok(()));
+        assert_eq!(parse(&[0, 4, 2, 8, 1]), Ok(()));
+        assert_eq!(parse(&[0, 4, 2, 8, 2]), Err(SETTINGS_ERROR));
         assert_eq!(parse(&[0, 4, 0x50, 1]), Err(EXCESSIVE_LOAD));
         for id in [0, 2, 3, 4, 5] {
             assert_eq!(parse(&[0, 4, 2, id, 1]), Err(SETTINGS_ERROR));

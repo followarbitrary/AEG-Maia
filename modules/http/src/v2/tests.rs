@@ -118,6 +118,10 @@ impl Client {
     }
 
     fn tick_watched(&mut self, ms: u64, handler: &dyn Handler, waker: &Waker) -> bool {
+        self.tick_mode(ms, handler, waker, false)
+    }
+
+    fn tick_mode(&mut self, ms: u64, handler: &dyn Handler, waker: &Waker, draining: bool) -> bool {
         let mut turn = Turn {
             write_blocked: false,
             rate_now: self.start + Duration::from_millis(ms),
@@ -132,7 +136,7 @@ impl Client {
             waker,
         };
         self.io
-            .drive(&mut self.peer, &mut self.session, &mut turn, false)
+            .drive(&mut self.peer, &mut self.session, &mut turn, draining)
     }
 }
 
@@ -560,6 +564,7 @@ fn idle_connections_fit_the_default_connection_limit_without_reserving_unreceive
 mod compression;
 mod receive;
 mod regression;
+mod websocket;
 
 #[test]
 fn header_quota_survives_turns_and_limits_only_the_offending_connection() {

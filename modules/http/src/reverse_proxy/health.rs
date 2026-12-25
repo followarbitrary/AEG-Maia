@@ -65,6 +65,7 @@ impl Probe {
             setup_deadline: deadline,
             dial: Dial::new(now, deadline, 1),
             socket: None,
+            opening: None,
             started: false,
             decoder: Decoder::new(false),
             output,

@@ -227,13 +227,24 @@ impl Channel {
         elapsed_ms: u64,
         max: usize,
     ) -> Result<(), u64> {
+        self.poll_limited(session, elapsed_ms, max, Waker::noop())
+            .map(|_| ())
+    }
+
+    fn poll_limited(
+        &mut self,
+        session: &mut Session,
+        elapsed_ms: u64,
+        max: usize,
+        waker: &Waker,
+    ) -> Result<quic::Action, u64> {
         let now = session.start + Duration::from_millis(elapsed_ms);
         let mut ctx = quic::Context::new(
             &session.app,
             &session.tls,
             &mut session.logs,
             now,
-            Waker::noop(),
+            waker,
             now + Duration::from_secs(60),
         );
         ctx.allowance = if max == 0 {
@@ -255,7 +266,7 @@ impl Channel {
         );
         let consumed = self.rx.len() - input.available().len();
         self.rx.drain(..consumed);
-        result.map(|_| ())
+        result
     }
 
     fn drain(&mut self) -> Vec<u8> {
@@ -611,8 +622,10 @@ fn retained_body_must_leave_room_for_stream_framing_and_one_data_fragment() {
     let (header, _) = super::headers::response(
         200,
         vec![],
-        Some(4096),
-        false,
+        crate::fields::ResponseMode::Http {
+            length: Some(4096),
+            head_only: false,
+        },
         &"a".repeat(32),
         u64::MAX,
         frame::headers,
@@ -1248,7 +1261,7 @@ fn control_stream_and_shutdown_codes_belong_to_http3() {
     let mut uni = frame::UniStream::default();
     assert_eq!(
         s.app.start(&mut control),
-        Some(frame::settings(s.app.config.max_header_bytes, 0))
+        Some(frame::settings(s.app.config.max_header_bytes, 0, false))
     );
     assert_eq!(Http3::reset_uni(None), Err(frame::CLOSED_CRITICAL_STREAM));
     assert!(Http3::reset_uni(Some(&uni)).is_ok());
@@ -1256,7 +1269,7 @@ fn control_stream_and_shutdown_codes_belong_to_http3() {
         .receive_uni_at(
             &mut control,
             &mut uni,
-            &frame::settings(1024, 16),
+            &frame::settings(1024, 16, false),
             false,
             s.start,
         )
@@ -1441,6 +1454,7 @@ fn minimum_header_size_must_accommodate_a_basic_https_request() {
 }
 
 mod compression;
+mod websocket;
 
 crate::parity::tests!();
 

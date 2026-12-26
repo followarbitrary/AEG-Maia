@@ -147,9 +147,9 @@ pub trait Module: Send + Sync {
         Ok(Vec::new())
     }
 
-    /// Declare every explicit outbound TLS policy, including unused or
-    /// overridden entries. Core preloads files without opening a platform
-    /// trust store. Resolve transport handles in `start` via `WorkerContext::tls`.
+    /// Declare outbound policies and their transport/ALPN variants, including
+    /// implicit defaults. Core prepares them before the generation starts.
+    /// Resolve prebuilt handles in `start` via `WorkerContext::tls`.
     fn client_tls_policies(
         &self,
         _config: Option<&toml::Value>,

@@ -285,7 +285,9 @@ proxy_upstream = "secure"
 
 #[test]
 fn reverse_proxy_tls_keeps_unverified_connections_out_of_verified_routes() {
-    let mut runtime = Runtime::start();
+    let mut runtime = runtime_with_private_system_trust();
+    // The verified route must have usable trust roots even on minimal images.
+    issue_ca(&runtime.directory.0, "ca.pem");
     let key = KeyPair::generate().unwrap();
     let leaf = CertificateParams::new(vec!["origin.test".into()])
         .unwrap()
@@ -374,17 +376,7 @@ fn authenticated_request(runtime: &Runtime, origin: &Origin, client_cert: &Certi
     pooled
 }
 
-#[test]
-fn same_generation_respawn_keeps_proxy_trust_and_client_identity_without_pem_files() {
-    let mut runtime = Runtime::start();
-    let (origin, client_cert) = install_mutual_tls_origin(&mut runtime);
-    drop(authenticated_request(&runtime, &origin, &client_cert));
-
-    // Remove only the upstream trust anchor and client identity. The proxy's
-    // inbound HTTPS listener and the independent mTLS origin stay available.
-    for file in ["ca.pem", "client.pem", "client-key.pem"] {
-        fs::remove_file(runtime.directory.0.join(file)).unwrap();
-    }
+fn respawn_proxy_worker(runtime: &mut Runtime) {
     let spawned = "master: spawned generation=2 ";
     let worker: i32 = runtime
         .events()
@@ -405,10 +397,77 @@ fn same_generation_respawn_keeps_proxy_trust_and_client_identity_without_pem_fil
     let events = runtime.wait_log(" incarnation=3|");
     assert_eq!(events.matches(spawned).count(), 2, "{events}");
     runtime.health("ok");
+}
+
+#[test]
+fn same_generation_respawn_keeps_proxy_trust_and_client_identity_without_pem_files() {
+    let mut runtime = Runtime::start();
+    let (origin, client_cert) = install_mutual_tls_origin(&mut runtime);
+    drop(authenticated_request(&runtime, &origin, &client_cert));
+
+    // Remove only the upstream trust anchor and client identity. The proxy's
+    // inbound HTTPS listener and the independent mTLS origin stay available.
+    for file in ["ca.pem", "client.pem", "client-key.pem"] {
+        fs::remove_file(runtime.directory.0.join(file)).unwrap();
+    }
+    respawn_proxy_worker(&mut runtime);
 
     // A replacement cannot use the previous worker's pooled connection.
     // Verify the original leaf on a new connection at the upstream server.
     drop(authenticated_request(&runtime, &origin, &client_cert));
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+fn runtime_with_private_system_trust() -> Runtime {
+    // Scope both overrides to the assembled child. Its only system trust
+    // anchor is the temporary ca.pem created before installing proxy routes.
+    let runtime =
+        Runtime::start_with_env(&[("SSL_CERT_FILE", "ca.pem"), ("SSL_CERT_DIR", "empty-certs")]);
+    fs::create_dir(runtime.directory.0.join("empty-certs")).unwrap();
+    runtime
+}
+
+#[test]
+fn same_generation_respawn_keeps_system_trust_for_implicit_https() {
+    let mut runtime = runtime_with_private_system_trust();
+    let origin = Origin::signed(&runtime.directory.0, None);
+    let address = origin.listener.local_addr().unwrap();
+    install_routes(
+        &mut runtime,
+        &format!("\n[[modules.http.routes]]\npath = '/system'\nproxy_pass = 'https://{address}'\n"),
+    );
+
+    // No proxy_tls block. Each worker must establish its own verified TLS
+    // connection using the roots chosen for this generation.
+    let fresh_connection = |runtime: &Runtime| {
+        let client = request(runtime, "/system");
+        let mut peer = origin.accept();
+        origin.serve(&mut peer, "/system", "127.0.0.1", None);
+        expect_status(client, 200);
+        peer
+    };
+    drop(fresh_connection(&runtime));
+    fs::remove_file(runtime.directory.0.join("ca.pem")).unwrap();
+    respawn_proxy_worker(&mut runtime);
+    let mut pooled = fresh_connection(&runtime);
+
+    // A new generation must load its own roots. Reject it before spawning
+    // workers and keep serving over the existing generation's TLS connection.
+    runtime.master.signal(libc::SIGHUP);
+    let events = runtime.wait_log("master: reload rejected:");
+    assert!(events.contains("no usable system roots"), "{events}");
+    assert!(
+        !events.contains("master: spawned generation=3 "),
+        "{events}"
+    );
+    let next = request(&runtime, "/system");
+    origin.serve(&mut pooled, "/system", "127.0.0.1", None);
+    expect_status(next, 200);
+    assert_eq!(
+        origin.listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());
 }
@@ -446,9 +505,7 @@ fn reverse_proxy_tls_requires_and_isolates_client_identity() {
 
 #[test]
 fn system_trust_applies_to_active_probes_and_requests_and_is_replaced_by_private_ca() {
-    // Give only this child process a private system trust store. No route CA
-    // or client identity is needed for the first HTTPS backend.
-    let mut runtime = Runtime::start_with_env(&[("SSL_CERT_FILE", "ca.pem")]);
+    let mut runtime = runtime_with_private_system_trust();
     let origin = Origin::signed(&runtime.directory.0, None);
     issue_ca(&runtime.directory.0, "other.pem");
     let port = origin.listener.local_addr().unwrap().port();

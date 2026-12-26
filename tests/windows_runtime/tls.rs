@@ -164,13 +164,13 @@ fn upstream_credentials(runtime: &Runtime) -> (rustls::ServerConfig, rcgen::Cert
     (server, proxy)
 }
 
+fn control(runtime: &Runtime, action: &str) {
+    let command = runtime.command().args(["-s", action]).spawn().unwrap();
+    runtime.wait_child_exit(command);
+}
+
 #[test]
 fn https_proxy_reloads_ca_and_client_identity_at_unchanged_paths() {
-    fn control(runtime: &Runtime, action: &str) {
-        let command = runtime.command().args(["-s", action]).spawn().unwrap();
-        runtime.wait_child_exit(command);
-    }
-
     let mut runtime = Runtime::new();
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     origin.set_nonblocking(true).unwrap();
@@ -200,10 +200,16 @@ proxy_tls = {{ server_name = "origin.test", ca_file = "ca.pem", client_cert = "c
             runtime.wait_log("master: active generation=2");
             runtime.wait_log("master: reaped generation=1");
         }
-        let mut client = connect(addr);
-        client
-            .write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        let request = |sequence: u8| {
+            let mut client = connect(addr);
+            write!(
+                client,
+                "GET /api?n={sequence} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            )
             .unwrap();
+            client
+        };
+        let first = request(1);
         let mut accepted = None;
         runtime.wait_for("HTTPS upstream connection", || match origin.accept() {
             Ok((socket, _)) => {
@@ -220,30 +226,106 @@ proxy_tls = {{ server_name = "origin.test", ca_file = "ca.pem", client_cert = "c
         socket.set_write_timeout(Some(TIMEOUT)).unwrap();
         let tls = rustls::ServerConnection::new(server.into()).unwrap();
         let mut peer = BufReader::new(rustls::StreamOwned::new(tls, socket));
-        let mut request = String::new();
-        while !request.ends_with("\r\n\r\n") {
-            assert!(peer.read_line(&mut request).unwrap() > 0);
-            assert!(request.len() <= 16384);
-        }
-        assert!(request.starts_with("GET /api HTTP/1.1\r\n"), "{request}");
-        let tls = peer.get_mut();
-        assert_eq!(tls.conn.server_name(), Some("origin.test"));
-        assert_eq!(tls.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
-        assert_eq!(tls.conn.peer_certificates().unwrap()[0], *proxy.der());
-        write!(
-            tls,
-            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{generation}"
-        )
-        .unwrap();
-        tls.flush().unwrap();
-        let mut response = String::new();
-        client.read_to_string(&mut response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
-        assert!(
-            response.ends_with(&format!("\r\n\r\n{generation}")),
-            "{response}"
+        // Separate downstream connections must reuse the same live upstream
+        // TLS stream. Submit the second request only after the first EOF.
+        let mut serve = |mut client: TcpStream, sequence: u8| {
+            let mut head = String::new();
+            while !head.ends_with("\r\n\r\n") {
+                assert!(peer.read_line(&mut head).unwrap() > 0);
+                assert!(head.len() <= 16384);
+            }
+            assert!(
+                head.starts_with(&format!("GET /api?n={sequence} HTTP/1.1\r\n")),
+                "{head}"
+            );
+            assert!(
+                head.to_ascii_lowercase()
+                    .contains("\r\nconnection: keep-alive\r\n")
+            );
+            let tls = peer.get_mut();
+            assert_eq!(tls.conn.server_name(), Some("origin.test"));
+            assert_eq!(tls.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+            assert_eq!(tls.conn.peer_certificates().unwrap()[0], *proxy.der());
+            write!(
+                tls,
+                "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{generation}-{sequence}"
+            )
+            .unwrap();
+            tls.flush().unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(
+                response.ends_with(&format!("\r\n\r\n{generation}-{sequence}")),
+                "{response}"
+            );
+        };
+        serve(first, 1);
+        serve(request(2), 2);
+        assert_eq!(
+            origin.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
         );
     }
+    control(&runtime, "stop");
+    runtime.wait_exit();
+}
+
+#[test]
+fn replacement_worker_rejects_changed_system_trust_until_reload() {
+    let mut runtime = Runtime::new();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    let upstream = origin.local_addr().unwrap();
+    let addr = address();
+    // An implicit HTTPS policy must pin the generation's system roots even
+    // before any upstream connection is opened.
+    runtime.write(&format!(
+        r#"
+[process]
+listen = []
+workers = 1
+[process.restart]
+max_retries = 1
+[modules.http]
+listen = ["{addr}"]
+[[modules.http.routes]]
+path = "/api"
+proxy_pass = "https://{upstream}"
+[[modules.http.routes]]
+path = "/health"
+body = "ready"
+"#
+    ));
+    // Restrict the system trust override to this master and its children.
+    certificates(&runtime);
+    runtime.child = Some(
+        runtime
+            .command()
+            .arg("run")
+            .env("SSL_CERT_FILE", runtime.dir.join("cert.pem"))
+            .env_remove("SSL_CERT_DIR")
+            .stderr(fs::File::create(runtime.dir.join("stderr.log")).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    runtime.wait_log("master: active generation=1");
+    let pid = runtime
+        .logs()
+        .split_once("master: spawned generation=1 slot=0 pid=")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    certificates(&runtime);
+    super::windows::crash_worker(pid);
+    runtime.wait_log("differ from the validated generation");
+    runtime.wait_log("master: restart limit exhausted slot=0 generation=1");
+    control(&runtime, "reload");
+    runtime.wait_log("master: active generation=2");
+    assert_eq!(super::fetch(addr, "/health"), "ready");
     control(&runtime, "stop");
     runtime.wait_exit();
 }

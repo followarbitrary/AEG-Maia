@@ -28,12 +28,12 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 
 ## 出站 TLS
 
-[Core 的客户端上下文](../src/net/tls/client.rs)由同一个 `TlsContextManager` 管理。可复用的 `rustls::ClientConfig` 对应 `SSL_CTX`，worker 为每条新连接创建的 TLS 握手实例对应 `SSL`。HTTP 提供上游配置、选择协议并控制连接池和超时。
+**每种 TLS 策略对应可复用的上下文，每条新建的 TLS 连接对应独立的握手实例。** [Core 的客户端上下文](../src/net/tls/client.rs)由 `TlsContextManager` 管理。以 TCP 为例，`rustls::ClientConfig` 对应 `SSL_CTX`，`rustls::ClientConnection` 对应 `SSL`。
 
-1. HTTP 通过 `Module::client_tls_policies` 声明路由、站点、命名组和节点上的显式策略。即使某个组未被引用，或策略被节点覆盖，Core 也会校验相应文件。每次构建管理器时，Core 按 CA 路径和客户端证书与私钥的路径组合去重。
-2. Linux master 保存解析后的 CA 和客户端身份。同代补拉的 worker 继承这份材料，无需重新打开文件。Windows worker 重新读取显式文件，核对 CA 文件和公开证书链的摘要，并检查私钥与证书是否匹配。需要系统信任根的 worker 首次绑定相应策略时才读取系统证书库。如果找不到可用的信任根，该 worker 启动失败。
-3. worker 构建代理路由时，[HTTP 适配层](../modules/http/src/reverse_proxy/tls.rs)通过 `ctx.tls.client_tcp` 和 `ctx.tls.client_quic` 取得句柄。Core 按校验开关、CA 内容、客户端证书链、传输协议和 ALPN 复用上下文。TCP 支持 TLS 1.2 和 1.3，QUIC 只启用 TLS 1.3。不同上下文、worker 和配置代各有独立的会话缓存。
-4. 目标名称和握手期限由连接使用。新建连接时直接使用已选好的句柄，无需访问文件或再次查询上下文管理器。复用已建立的连接还需满足站点、目标地址、校验名称等连接池条件。
+1. [HTTP 模块](../modules/http/src/reverse_proxy/tls.rs)通过 `Module::client_tls_policies` 声明上游 TLS 策略，包括没有显式配置 `proxy_tls` 的 HTTPS 和 WSS。节点策略整体覆盖继承策略。未引用的组和被完全覆盖的策略仍校验显式文件，无需为它们加载系统信任根。
+2. master 在启动和重载时通过 Core 预建上下文。校验开关、CA 内容、客户端证书链、传输协议和 ALPN 相同的策略共用一个模板。TCP 的 `http/1.1` 与 `h2` 分别使用 TLS 1.2 或 1.3，QUIC 的 `h3` 只用 TLS 1.3。目标名称和握手期限由连接使用，无需为每个域名或请求创建上下文。需要系统信任根时，Core 在本轮配置校验中加载一次。若没有可用根证书，`check`、启动或本次重载会失败。
+3. Linux worker 在 `fork` 后继承本代上下文，复用校验器和客户端证书解析器，重置私有会话缓存。同代补拉也沿用原模板，无需再次读取系统根和显式 PEM 文件。Windows worker 按与入站相同的流程从配置快照重建，在就绪前核对显式 CA、公开证书链和实际使用的系统信任锚摘要。私钥和 TLS 对象不通过 IPC 传输。
+4. worker 启动时通过 `ctx.tls.client_tcp` 和 `ctx.tls.client_quic` 取出预建句柄。缺失策略会导致绑定失败。[拨号流程](../modules/http/src/reverse_proxy/dial.rs)先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。
 
 [WebSocket 反向代理](../modules/http/README.md#websocket-反向代理)按上游协议选择连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
 
@@ -225,7 +225,7 @@ HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_vers
 
 TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。握手失败或 QUIC 协议错误直接断开时也可能没有 HTTP 记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
-证书不自动热监控。替换 CA、证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 使用新代的证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用原握手快照完成排空。Windows 同代补拉仍需读取匹配的 PEM 文件。轮换证书时建议使用版本化路径，保留旧文件直到旧代退出。
+证书不自动热监控。替换 CA、证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 使用新代的证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用原握手快照完成排空。Windows 同代补拉仍需读取匹配的 PEM 文件，使用系统信任库时还要求有效信任锚集合与本代一致。轮换证书时建议使用版本化路径，保留旧文件直到旧代退出。
 
 ```sh
 ./target/assembled/http-tls/target/release/aeg-maia -s reload -p aeg-maia.pid

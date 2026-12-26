@@ -64,7 +64,7 @@ use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, WorkerContext};
-use aeg_maia::net::tls::{ClientTlsDeclaration, TcpTlsContext, TlsContextSpec};
+use aeg_maia::net::tls::{ClientTlsDeclaration, TcpTlsContext, TlsContextManager, TlsContextSpec};
 use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
 use aeg_maia::timer::TimerService;
 use aeg_maia::variables::RegistryBuilder;
@@ -325,48 +325,6 @@ fn balance_proxy_connections(config: &HttpConfig) -> bool {
         })
 }
 
-fn declare_proxy_tls(
-    declarations: &mut Vec<ClientTlsDeclaration>,
-    prefix: &str,
-    upstreams: &std::collections::BTreeMap<String, UpstreamConfig>,
-    routes: &[RouteConfig],
-) {
-    let mut declare = |location, policy: &ProxyTlsConfig| {
-        declarations.push(ClientTlsDeclaration {
-            location,
-            policy: policy.clone(),
-        });
-    };
-    for (name, group) in upstreams {
-        if let Some(policy) = &group.tls {
-            declare(format!("{prefix}upstreams[{name:?}].tls"), policy);
-        }
-        for (index, node) in group.backends.iter().enumerate() {
-            if let Some(policy) = &node.tls {
-                declare(
-                    format!("{prefix}upstreams[{name:?}].backends[{index}].tls"),
-                    policy,
-                );
-            }
-        }
-    }
-    for (index, route) in routes.iter().enumerate() {
-        if let Some(policy) = &route.proxy_tls {
-            declare(format!("{prefix}routes[{index}].proxy_tls"), policy);
-        }
-        if let Some(nodes) = &route.proxy_backends {
-            for (node, backend) in nodes.iter().enumerate() {
-                if let Some(policy) = &backend.tls {
-                    declare(
-                        format!("{prefix}routes[{index}].proxy_backends[{node}].tls"),
-                        policy,
-                    );
-                }
-            }
-        }
-    }
-}
-
 impl Module for HttpModule {
     fn name(&self) -> &str {
         "http"
@@ -376,10 +334,7 @@ impl Module for HttpModule {
         for spec in self.validate_and_declare_tls(config)? {
             spec.validate()?;
         }
-        for declaration in self.client_tls_policies(config)? {
-            declaration.validate()?;
-        }
-        Ok(())
+        TlsContextManager::validate_clients(self.client_tls_policies(config)?)
     }
 
     fn validate_and_declare_tls(
@@ -395,20 +350,7 @@ impl Module for HttpModule {
         &self,
         config: Option<&toml::Value>,
     ) -> Result<Vec<ClientTlsDeclaration>, String> {
-        let config = HttpConfig::parse(config)?;
-        // Include unused groups and policies overridden by individual backends.
-        // Their explicit credentials must still pass check before activation.
-        let mut declarations = Vec::new();
-        declare_proxy_tls(&mut declarations, "", &config.upstreams, &config.routes);
-        for (index, site) in config.sites.iter().enumerate() {
-            declare_proxy_tls(
-                &mut declarations,
-                &format!("sites[{index}]."),
-                &site.upstreams,
-                &site.routes,
-            );
-        }
-        Ok(declarations)
+        reverse_proxy::tls_declarations(&HttpConfig::parse(config)?)
     }
 
     fn register_variables(
@@ -968,6 +910,81 @@ mod tests {
         );
     }
 
+    fn assert_http_protocols(declaration: &ClientTlsDeclaration) {
+        use aeg_maia::net::tls::ClientTlsProtocol::{Quic, Tcp};
+        assert_eq!(
+            declaration.protocols,
+            [
+                Tcp(b"http/1.1".to_vec()),
+                Tcp(b"h2".to_vec()),
+                Quic(b"h3".to_vec())
+            ],
+            "{}",
+            declaration.location,
+        );
+    }
+
+    #[test]
+    fn implicit_upstream_tls_is_declared_for_bound_https_and_wss_only() {
+        let config = toml::from_str(
+            r#"
+            [upstreams.fallback]
+            backends = [{address="https://global.test"}]
+            [upstreams.shadowed]
+            backends = [{address="https://unused.test"}]
+            [[routes]]
+            proxy_pass = "HTTPS://origin.test"
+            [[routes]]
+            path = "/plain"
+            proxy_pass = "http://plain.test"
+            [[routes]]
+            path = "/socket"
+            websocket = true
+            proxy_backends = [{address="wSs://socket.test"}]
+            [[sites]]
+            server_names = ["site.test"]
+            [sites.upstreams.shadowed]
+            backends = [{address="wss://site-socket.test"}]
+            [[sites.routes]]
+            proxy_upstream = "shadowed"
+            websocket = true
+            [[sites.routes]]
+            path = "/shared"
+            proxy_upstream = "fallback"
+            [[sites.routes]]
+            path = "/local"
+            proxy_pass = "https://local.test"
+            "#,
+        )
+        .unwrap();
+        let declarations = HttpModule::new()
+            .client_tls_policies(Some(&config))
+            .unwrap();
+        let mut locations = declarations
+            .iter()
+            .map(|d| d.location.as_str())
+            .collect::<Vec<_>>();
+        locations.sort_unstable();
+        assert_eq!(
+            locations,
+            [
+                "routes[0].proxy_pass",
+                "routes[2].proxy_backends[0].address",
+                "sites[0].routes[2].proxy_pass",
+                "sites[0].upstreams[\"shadowed\"].backends[0].address",
+                "upstreams[\"fallback\"].backends[0].address",
+            ]
+        );
+        assert!(
+            declarations
+                .iter()
+                .all(|d| d.policy.verify && d.policy.ca_file.is_none())
+        );
+        for declaration in declarations {
+            assert_http_protocols(&declaration);
+        }
+    }
+
     #[test]
     fn upstream_declarations_cover_unused_and_overridden_policies_without_io() {
         let config = toml::from_str(
@@ -997,6 +1014,12 @@ mod tests {
             .map(|d| (d.policy.ca_file.as_deref().unwrap(), d.location.as_str()))
             .collect();
         assert_eq!(locations.len(), 7);
+        for declaration in &declarations {
+            match declaration.policy.ca_file.as_deref().unwrap() {
+                "route.pem" | "backend.pem" => assert_http_protocols(declaration),
+                _ => assert!(declaration.protocols.is_empty(), "{}", declaration.location),
+            }
+        }
         assert_eq!(locations["unused.pem"], "upstreams[\"unused\"].tls");
         assert_eq!(
             locations["node.pem"],

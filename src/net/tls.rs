@@ -3,8 +3,8 @@
 
 mod client;
 pub use client::{
-    ClientTlsContext, ClientTlsDeclaration, ClientTlsKey, ClientTlsPolicy, QuicClientTlsContext,
-    TcpClientTlsContext,
+    ClientTlsContext, ClientTlsDeclaration, ClientTlsKey, ClientTlsPolicy, ClientTlsProtocol,
+    QuicClientTlsContext, TcpClientTlsContext,
 };
 mod context;
 pub use context::{

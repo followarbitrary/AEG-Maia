@@ -27,6 +27,7 @@ pub(crate) use capacity::WorkerLimit;
 use dial::Dial;
 pub(crate) use health::Checks;
 pub use tls::ProxyTlsConfig;
+pub(crate) use tls::declarations as tls_declarations;
 
 use crate::{
     BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, Reply, Request,

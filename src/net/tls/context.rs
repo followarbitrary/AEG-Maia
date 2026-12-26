@@ -329,6 +329,7 @@ struct Contexts {
 
 /// Contexts are scoped to one configuration generation. There is no global
 /// lookup or shared memory. Modules resolve typed handles once at startup.
+/// `Default` is reserved for standalone callers without a registry or master.
 #[derive(Default)]
 pub struct TlsContextManager {
     modules: BTreeMap<String, BTreeMap<String, Contexts>>,
@@ -366,7 +367,7 @@ impl TlsContextManager {
     }
 
     /// Windows workers reopen files. Bind the public certificate contents
-    /// and explicit trust bundles to the generation in deterministic order.
+    /// and trust anchors to the generation in deterministic order.
     #[cfg(any(windows, test))]
     pub(crate) fn certificate_digest(&self) -> [u8; 32] {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
@@ -386,6 +387,8 @@ impl TlsContextManager {
     /// Instantiate a worker from a prepared template. Linux calls this after
     /// fork. Reuse the immutable resolver and give each transport a new cache.
     /// Windows creates the manager directly from the validated worker snapshot.
+    /// Only registered templates are inherited. A standalone manager contributes
+    /// no outbound declarations to the worker.
     pub fn for_worker(&self) -> Result<Self, String> {
         let mut modules = self.modules.clone();
         for contexts in modules

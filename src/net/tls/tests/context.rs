@@ -211,6 +211,11 @@ impl Module for Outbound {
         let declaration = ClientTlsDeclaration {
             location: "peers[0].tls".into(),
             policy: self.0.clone(),
+            protocols: vec![
+                ClientTlsProtocol::Tcp(b"stream".to_vec()),
+                ClientTlsProtocol::Tcp(b"other".to_vec()),
+                ClientTlsProtocol::Quic(b"datagram".to_vec()),
+            ],
         };
         Ok(vec![declaration.clone(), declaration])
     }
@@ -275,8 +280,54 @@ fn client_materials_follow_the_generation_and_sessions_follow_the_worker() {
     );
     let worker = template.for_worker().unwrap();
     let another = template.for_worker().unwrap();
+    for manager in [&template, &worker] {
+        assert!(
+            manager
+                .client_tcp(&policy, "localhost", b"datagram")
+                .is_err()
+        );
+        assert!(
+            manager
+                .client_quic(&policy, "localhost", b"stream")
+                .is_err()
+        );
+        assert!(
+            manager
+                .client_tcp(&policy, "localhost", b"undeclared")
+                .is_err()
+        );
+        let changed = ClientTlsPolicy {
+            verify: false,
+            ..policy.clone()
+        };
+        assert!(
+            manager
+                .client_tcp(&changed, "localhost", b"stream")
+                .is_err()
+        );
+    }
+    let template_quic = template
+        .client_quic(&policy, "localhost", b"datagram")
+        .unwrap();
+    let worker_quic = worker
+        .client_quic(&policy, "localhost", b"datagram")
+        .unwrap();
+    assert!(Arc::ptr_eq(
+        &template_quic.client_config().client_auth_cert_resolver,
+        &worker_quic.client_config().client_auth_cert_resolver
+    ));
     let a = worker.client_tcp(&policy, "localhost", b"stream").unwrap();
     let b = another.client_tcp(&policy, "localhost", b"stream").unwrap();
+    let master = template
+        .client_tcp(&policy, "localhost", b"stream")
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(
+            &master.client_config().client_auth_cert_resolver,
+            &a.client_config().client_auth_cert_resolver
+        ),
+        "worker must inherit the compiled client identity resolver"
+    );
     assert_eq!(a.key(), b.key());
     assert!(!Arc::ptr_eq(a.client_config(), b.client_config()));
     // Exercise actual resumption against the original server. The trust bundle
@@ -346,5 +397,29 @@ fn client_contexts_share_policy_but_separate_transport_alpn_and_trust() {
     for invalid in [&[][..], &[1; 256]] {
         assert!(tls.client_tcp(&policy, "one.test", invalid).is_err());
         assert!(tls.client_quic(&policy, "one.test", invalid).is_err());
+    }
+}
+
+#[test]
+fn registered_client_lookups_cannot_create_undeclared_contexts() {
+    let (_, master) = Registry::new()
+        .validate_with_contexts(&Config::default())
+        .unwrap();
+    let policy = ClientTlsPolicy {
+        verify: false,
+        ..Default::default()
+    };
+    let worker = master.for_worker().unwrap();
+    for manager in [&master, &worker] {
+        assert!(
+            manager
+                .client_tcp(&policy, "test.example", b"stream")
+                .is_err()
+        );
+        assert!(
+            manager
+                .client_quic(&policy, "test.example", b"datagram")
+                .is_err()
+        );
     }
 }

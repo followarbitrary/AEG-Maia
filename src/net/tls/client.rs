@@ -10,7 +10,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::fs::File;
 use std::io::Read;
 use std::net::IpAddr;
@@ -196,18 +196,40 @@ fn system_roots() -> Result<Arc<rustls::RootCertStore>, String> {
     Ok(Arc::new(roots))
 }
 
-/// One explicit policy and its diagnostic path in the declaring module.
+/// A separate client configuration offering one ALPN on one transport.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ClientTlsProtocol {
+    Tcp(Vec<u8>),
+    Quic(Vec<u8>),
+}
+
+impl ClientTlsProtocol {
+    fn alpn(&self) -> &[u8] {
+        match self {
+            Self::Tcp(alpn) | Self::Quic(alpn) => alpn,
+        }
+    }
+
+    fn validate_alpn(alpn: &[u8]) -> Result<(), String> {
+        if !(1..=255).contains(&alpn.len()) {
+            return Err("client TLS ALPN identifier must contain 1..=255 bytes".into());
+        }
+        Ok(())
+    }
+}
+
+/// A policy and its diagnostic path in the declaring module.
 #[derive(Clone, Debug)]
 pub struct ClientTlsDeclaration {
     pub location: String,
     pub policy: ClientTlsPolicy,
+    /// Empty for a shadowed policy whose explicit files still need validation.
+    pub protocols: Vec<ClientTlsProtocol>,
 }
 
 impl ClientTlsDeclaration {
     pub fn validate(&self) -> Result<(), String> {
-        self.policy
-            .validate_files()
-            .map_err(|e| format!("{}.{e}", self.location))
+        TlsContextManager::validate_clients(vec![self.clone()])
     }
 }
 
@@ -220,6 +242,7 @@ struct Material<T> {
 /// use their contents, so an in-place certificate rotation changes identity.
 #[derive(Default)]
 struct Materials {
+    system: Option<Arc<rustls::RootCertStore>>,
     roots: BTreeMap<String, Material<rustls::RootCertStore>>,
     identities: BTreeMap<(String, String), Material<CertifiedKey>>,
 }
@@ -263,7 +286,7 @@ impl Materials {
         Ok(())
     }
 
-    fn resolve(&self, policy: &ClientTlsPolicy) -> Result<Credentials, String> {
+    fn resolve(&self, policy: &ClientTlsPolicy) -> Result<Credentials<'_>, String> {
         let roots = policy
             .ca_file
             .as_ref()
@@ -289,16 +312,16 @@ impl Materials {
                 ca_sha256: roots.map(|ca| ca.sha256),
                 client_sha256: client.map(|id| id.sha256),
             },
-            roots: roots.map(|ca| ca.value.clone()),
-            client: client.map(|id| id.value.clone()),
+            roots: roots.map(|ca| &ca.value).or(self.system.as_ref()),
+            client: client.map(|id| &id.value),
         })
     }
 }
 
-struct Credentials {
+struct Credentials<'a> {
     trust: TrustKey,
-    roots: Option<Arc<rustls::RootCertStore>>,
-    client: Option<Arc<CertifiedKey>>,
+    roots: Option<&'a Arc<rustls::RootCertStore>>,
+    client: Option<&'a Arc<CertifiedKey>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -341,96 +364,145 @@ impl<const QUIC: bool> ClientTlsContext<QUIC> {
     }
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ConfigKey {
     trust: TrustKey,
-    quic: bool,
-    alpn: Vec<u8>,
+    protocol: ClientTlsProtocol,
 }
 
-#[derive(Default)]
-struct ClientCache {
-    standalone: Materials,
-    system: Option<Result<Arc<rustls::RootCertStore>, String>>,
-    configs: HashMap<ConfigKey, Arc<rustls::ClientConfig>>,
-}
-
-impl ClientCache {
-    fn system_roots(&mut self) -> Result<Arc<rustls::RootCertStore>, String> {
-        self.system.get_or_insert_with(system_roots).clone()
-    }
-
-    fn config(
-        &mut self,
-        key: ConfigKey,
-        creds: Credentials,
-    ) -> Result<Arc<rustls::ClientConfig>, String> {
-        if let Some(config) = self.configs.get(&key) {
-            return Ok(config.clone());
-        }
+impl Credentials<'_> {
+    fn build(&self, protocol: &ClientTlsProtocol) -> Result<Arc<rustls::ClientConfig>, String> {
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let algorithms = provider.signature_verification_algorithms;
         let quic_versions = [&rustls::version::TLS13];
         let builder = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(if key.quic {
-                &quic_versions
-            } else {
-                rustls::DEFAULT_VERSIONS
+            .with_protocol_versions(match protocol {
+                ClientTlsProtocol::Tcp(_) => rustls::DEFAULT_VERSIONS,
+                ClientTlsProtocol::Quic(_) => &quic_versions,
             })
             .map_err(|e| format!("client TLS versions: {e}"))?;
-        let builder = if key.trust.verify {
-            builder.with_root_certificates(match creds.roots {
-                Some(roots) => roots,
-                None => self.system_roots()?,
-            })
+        let builder = if self.trust.verify {
+            builder
+                .with_root_certificates(self.roots.ok_or("missing client TLS trust roots")?.clone())
         } else {
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SignatureOnly(algorithms)))
         };
-        // Each builder creates its own session store. Cloning a ClientConfig
-        // and changing the ALPN would also clone its resumption cache.
-        let mut config = match creds.client {
+        let mut config = match self.client {
             Some(client) => {
-                builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(client)))
+                builder.with_client_cert_resolver(Arc::new(SingleCertAndKey::from(client.clone())))
             }
             None => builder.with_no_client_auth(),
         };
         config.enable_early_data = false;
-        config.alpn_protocols = vec![key.alpn.clone()];
-        let config = Arc::new(config);
-        self.configs.insert(key, config.clone());
-        Ok(config)
+        config.alpn_protocols = vec![protocol.alpn().to_vec()];
+        Ok(Arc::new(config))
     }
 }
 
-#[derive(Default)]
-pub(super) struct ClientContexts {
-    // Only standalone managers are allowed to read undeclared files. Worker
-    // startup never falls back to the filesystem on a missing declaration.
-    generation: Option<Arc<Materials>>,
-    cache: Mutex<ClientCache>,
+/// Master builds one template per effective trust policy, transport and ALPN.
+/// Target names and deadlines are attached later and never multiply templates.
+#[derive(Clone, Default)]
+pub(super) struct ClientCatalog {
+    materials: Arc<Materials>,
+    configs: HashMap<ConfigKey, Arc<rustls::ClientConfig>>,
+}
+
+impl ClientCatalog {
+    fn prepare(
+        &mut self,
+        policy: &ClientTlsPolicy,
+        protocols: &[ClientTlsProtocol],
+        sources: &mut Vec<ConfigSource>,
+    ) -> Result<(), String> {
+        for protocol in protocols {
+            ClientTlsProtocol::validate_alpn(protocol.alpn())?;
+        }
+        let materials = Arc::get_mut(&mut self.materials)
+            .ok_or("client TLS declarations must precede worker startup")?;
+        materials.prepare(policy, sources)?;
+        if protocols.is_empty() {
+            return Ok(());
+        }
+        if policy.verify && policy.ca_file.is_none() && materials.system.is_none() {
+            materials.system = Some(system_roots().map_err(|e| format!("verify: {e}"))?);
+        }
+        let credentials = materials.resolve(policy)?;
+        for protocol in protocols {
+            let key = ConfigKey {
+                trust: credentials.trust.clone(),
+                protocol: protocol.clone(),
+            };
+            if let Entry::Vacant(entry) = self.configs.entry(key) {
+                entry.insert(credentials.build(protocol)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn lookup<const QUIC: bool>(
+        &self,
+        policy: &ClientTlsPolicy,
+        name: ServerName<'static>,
+        protocol: ClientTlsProtocol,
+    ) -> Result<ClientTlsContext<QUIC>, String> {
+        let trust = self.materials.resolve(policy)?.trust;
+        let key = ConfigKey { trust, protocol };
+        let config = self.configs.get(&key).ok_or_else(|| {
+            format!(
+                "missing preconfigured client TLS context for {:?}",
+                key.protocol
+            )
+        })?;
+        Ok(ClientTlsContext {
+            config: config.clone(),
+            key: ClientTlsKey {
+                name,
+                trust: key.trust,
+            },
+        })
+    }
+}
+
+/// Runtime lookups are read-only. Standalone constructors have no registry or
+/// configuration phase and build their own catalog while assembling handlers.
+pub(super) enum ClientContexts {
+    Managed(ClientCatalog),
+    Standalone(Mutex<ClientCatalog>),
+}
+
+impl Default for ClientContexts {
+    fn default() -> Self {
+        Self::Standalone(Mutex::default())
+    }
 }
 
 impl ClientContexts {
     pub(super) fn for_registry() -> Self {
-        Self {
-            generation: Some(Arc::default()),
-            ..Self::default()
-        }
+        Self::Managed(ClientCatalog::default())
     }
 
     pub(super) fn for_worker(&self) -> Self {
-        Self {
-            generation: self.generation.clone(),
-            ..Self::default()
+        let Self::Managed(template) = self else {
+            // Standalone caches are not generation declarations. Never inherit
+            // their mutex or allow a worker to start compiling policies.
+            return Self::for_registry();
+        };
+        let mut worker = template.clone();
+        for config in worker.configs.values_mut() {
+            // As with server contexts, keep the compiled provider, verifier
+            // and identity resolver. Only the session store is worker-private.
+            Arc::make_mut(config).resumption = rustls::client::Resumption::default();
         }
+        Self::Managed(worker)
     }
 
     #[cfg(any(windows, test))]
     pub(super) fn update_digest(&self, hash: &mut Context) {
-        if let Some(materials) = &self.generation {
+        if let Self::Managed(catalog) = self {
+            let materials = &catalog.materials;
             // The configuration snapshot fixes paths. Bind their contents
             // in BTreeMap order and keep private key material out of IPC.
             hash.update(&(materials.roots.len() as u64).to_be_bytes());
@@ -441,25 +513,60 @@ impl ClientContexts {
             for id in materials.identities.values() {
                 hash.update(&id.sha256);
             }
+            if let Some(roots) = &materials.system {
+                update_system_roots_digest(hash, roots);
+            } else {
+                hash.update(&0u64.to_be_bytes());
+            }
+        }
+    }
+}
+
+// Native stores need not enumerate certificates in a consistent order. Compare
+// the effective public trust anchors, independent of ordering or duplicates.
+#[cfg(any(windows, test))]
+fn update_system_roots_digest(hash: &mut Context, roots: &rustls::RootCertStore) {
+    let anchors: std::collections::BTreeSet<_> = roots
+        .roots
+        .iter()
+        .map(|root| {
+            (
+                root.subject.as_ref(),
+                root.subject_public_key_info.as_ref(),
+                root.name_constraints.as_ref().map(|der| der.as_ref()),
+            )
+        })
+        .collect();
+    hash.update(&(anchors.len() as u64).to_be_bytes());
+    for (subject, key, constraints) in anchors {
+        for field in [Some(subject), Some(key), constraints] {
+            if let Some(bytes) = field {
+                hash.update(&(bytes.len() as u64).to_be_bytes());
+                hash.update(bytes);
+            } else {
+                hash.update(&u64::MAX.to_be_bytes());
+            }
         }
     }
 }
 
 impl TlsContextManager {
+    /// Preflight the same client templates as a registry without retaining them.
+    pub fn validate_clients(policies: Vec<ClientTlsDeclaration>) -> Result<(), String> {
+        Self::for_registry().register_clients(policies, &mut Vec::new())
+    }
+
     pub(crate) fn register_clients(
         &mut self,
         policies: Vec<ClientTlsDeclaration>,
         sources: &mut Vec<ConfigSource>,
     ) -> Result<(), String> {
-        let materials = self
-            .clients
-            .generation
-            .as_mut()
-            .and_then(Arc::get_mut)
-            .ok_or("client TLS declarations must precede worker startup")?;
+        let ClientContexts::Managed(catalog) = &mut self.clients else {
+            return Err("client TLS declarations require a registry".into());
+        };
         for declaration in policies {
-            materials
-                .prepare(&declaration.policy, sources)
+            catalog
+                .prepare(&declaration.policy, &declaration.protocols, sources)
                 .map_err(|e| format!("{}.{e}", declaration.location))?;
         }
         Ok(())
@@ -491,37 +598,21 @@ impl TlsContextManager {
         host: &str,
         alpn: &[u8],
     ) -> Result<ClientTlsContext<QUIC>, String> {
-        if !(1..=255).contains(&alpn.len()) {
-            return Err("client TLS ALPN identifier must contain 1..=255 bytes".into());
-        }
+        ClientTlsProtocol::validate_alpn(alpn)?;
         let name = policy.identity(host)?;
-        // Held only during handler construction. Per-connection handshakes
-        // receive a typed handle and use no registry or cache lock.
-        let mut cache = self
-            .clients
-            .cache
-            .lock()
-            .map_err(|_| "client TLS cache poisoned")?;
-        let credentials = match &self.clients.generation {
-            Some(materials) => materials.resolve(policy)?,
-            None => {
-                cache.standalone.prepare(policy, &mut Vec::new())?;
-                cache.standalone.resolve(policy)?
+        let protocol = if QUIC {
+            ClientTlsProtocol::Quic(alpn.to_vec())
+        } else {
+            ClientTlsProtocol::Tcp(alpn.to_vec())
+        };
+        match &self.clients {
+            ClientContexts::Managed(catalog) => catalog.lookup(policy, name, protocol),
+            ClientContexts::Standalone(catalog) => {
+                let mut catalog = catalog.lock().map_err(|_| "client TLS cache poisoned")?;
+                catalog.prepare(policy, std::slice::from_ref(&protocol), &mut Vec::new())?;
+                catalog.lookup(policy, name, protocol)
             }
-        };
-        let key = ClientTlsKey {
-            name,
-            trust: credentials.trust.clone(),
-        };
-        let config = cache.config(
-            ConfigKey {
-                trust: key.trust.clone(),
-                quic: QUIC,
-                alpn: alpn.to_vec(),
-            },
-            credentials,
-        )?;
-        Ok(ClientTlsContext { key, config })
+        }
     }
 }
 

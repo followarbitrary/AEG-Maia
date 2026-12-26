@@ -95,24 +95,123 @@ fn validates_options_without_opening_files() {
     }
 }
 
+fn catalog(manager: &TlsContextManager) -> &ClientCatalog {
+    let ClientContexts::Managed(catalog) = &manager.clients else {
+        panic!("expected a managed catalog");
+    };
+    catalog
+}
+
+fn declaration(policy: ClientTlsPolicy) -> ClientTlsDeclaration {
+    ClientTlsDeclaration {
+        location: "upstream.tls".into(),
+        policy,
+        protocols: vec![
+            ClientTlsProtocol::Tcp(b"stream".to_vec()),
+            ClientTlsProtocol::Quic(b"datagram".to_vec()),
+        ],
+    }
+}
+
 #[test]
-fn default_trust_reuses_system_roots_or_fails_closed() {
+fn default_trust_is_prepared_once_per_generation_or_fails_closed() {
     let policy = ClientTlsPolicy::default();
     policy.validate_files().unwrap();
-    let manager = TlsContextManager::default();
-    let tls = manager.client_tcp(&policy, "up.test", b"stream");
-    let mut cache = manager.clients.cache.lock().unwrap();
-    match cache.system_roots() {
-        Ok(roots) => {
-            assert!(!roots.is_empty());
-            assert!(Arc::ptr_eq(&roots, &cache.system_roots().unwrap()));
-            let key = tls.unwrap().key;
-            assert!(key.trust.verify);
-            assert!(key.trust.ca_sha256.is_none());
-        }
+    let mut manager = TlsContextManager::for_registry();
+    let mut shadowed = declaration(policy.clone());
+    shadowed.protocols.clear();
+    manager
+        .register_clients(vec![shadowed], &mut Vec::new())
+        .unwrap();
+    assert!(catalog(&manager).materials.system.is_none());
+    assert!(catalog(&manager).configs.is_empty());
+    let result = manager.register_clients(vec![declaration(policy.clone())], &mut Vec::new());
+    if let Err(error) = result {
         // Minimal images need not provide any trust anchors.
-        Err(error) => assert_eq!(tls.unwrap_err(), error),
+        assert!(error.contains("no usable system roots"), "{error}");
+        assert!(system_roots().is_err());
+        return;
     }
+    let roots = catalog(&manager).materials.system.as_ref().unwrap().clone();
+    assert!(!roots.is_empty());
+    assert_eq!(catalog(&manager).configs.len(), 2);
+    manager
+        .register_clients(vec![declaration(policy.clone())], &mut Vec::new())
+        .unwrap();
+    let worker = manager.for_worker().unwrap();
+    assert!(Arc::ptr_eq(
+        &roots,
+        catalog(&worker).materials.system.as_ref().unwrap()
+    ));
+    let key = worker
+        .client_tcp(&policy, "up.test", b"stream")
+        .unwrap()
+        .key;
+    assert!(key.trust.verify);
+    assert!(key.trust.ca_sha256.is_none());
+}
+
+#[test]
+fn master_prebuilds_one_context_per_policy_transport_and_alpn() {
+    let dir = Fixture::new();
+    let cert = rcgen::generate_simple_self_signed(vec!["up.test".into()]).unwrap();
+    let policy = dir.policy("a.pem", cert.cert.pem());
+    let mut alias = dir.policy("b.pem", cert.cert.pem());
+    alias.handshake_timeout_ms = 700;
+    alias.server_name = Some("alias.test".into());
+    let mut other = policy.clone();
+    other.verify = false;
+    let mut manager = TlsContextManager::for_registry();
+    manager
+        .register_clients(
+            vec![
+                declaration(policy.clone()),
+                declaration(alias.clone()),
+                declaration(other.clone()),
+            ],
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert!(catalog(&manager).materials.system.is_none());
+    assert_eq!(catalog(&manager).configs.len(), 4);
+    for tls in [&manager, &manager.for_worker().unwrap()] {
+        let first = tls.client_tcp(&policy, "up.test", b"stream").unwrap();
+        let second = tls.client_tcp(&alias, "up.test", b"stream").unwrap();
+        assert_ne!(first.key(), second.key());
+        assert!(Arc::ptr_eq(first.client_config(), second.client_config()));
+        assert!(tls.client_tcp(&policy, "up.test", b"other").is_err());
+        assert_eq!(catalog(tls).configs.len(), 4);
+    }
+    for invalid in [
+        ClientTlsProtocol::Tcp(vec![]),
+        ClientTlsProtocol::Quic(vec![1; 256]),
+    ] {
+        let mut bad = declaration(policy.clone());
+        bad.protocols.push(invalid);
+        assert!(bad.validate().unwrap_err().contains("ALPN"));
+    }
+}
+
+#[test]
+fn worker_snapshot_compares_the_effective_system_trust_set() {
+    let a = rcgen::generate_simple_self_signed(vec!["one.test".into()]).unwrap();
+    let b = rcgen::generate_simple_self_signed(vec!["two.test".into()]).unwrap();
+    let snapshot = |certs: &[&rcgen::Certificate]| {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert.der().clone()).unwrap();
+        }
+        let mut manager = TlsContextManager::for_registry();
+        let ClientContexts::Managed(catalog) = &mut manager.clients else {
+            unreachable!()
+        };
+        Arc::get_mut(&mut catalog.materials).unwrap().system = Some(Arc::new(roots));
+        manager.certificate_digest()
+    };
+    let expected = snapshot(&[&a.cert, &b.cert]);
+    assert_eq!(expected, snapshot(&[&b.cert, &a.cert, &b.cert]));
+    assert_ne!(expected, snapshot(&[&a.cert]));
+    assert_ne!(snapshot(&[&a.cert]), snapshot(&[&b.cert]));
 }
 
 #[test]
@@ -326,4 +425,14 @@ fn client_auth_requires_matching_keys_and_isolates_pool_identities() {
     assert!(policy.load("up.test").is_err());
     fs::write(&cert_path, cert.cert.pem()).unwrap();
     assert_ne!(authenticated.key, policy.load("up.test").unwrap().key);
+}
+
+#[test]
+fn workers_never_fall_back_to_standalone_context_creation() {
+    let worker = TlsContextManager::default().for_worker().unwrap();
+    let policy = ClientTlsPolicy {
+        verify: false,
+        ..Default::default()
+    };
+    assert!(worker.client_tcp(&policy, "up.test", b"stream").is_err());
 }

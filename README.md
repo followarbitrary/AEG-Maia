@@ -441,7 +441,7 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN `http/1.1` 和 `h2`。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN `h3`。三者共用 `[modules.http.tls]` 证书配置。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和握手细节见 [TLS 设计说明](<docs/tls.md>)。
 
-Core 统一管理[入站服务端上下文](docs/tls.md#入站上下文的生命周期)和[出站代理客户端上下文](docs/tls.md#出站-tls)。HTTP 声明证书、信任策略和协议，worker 通过 `ctx.tls` 取得句柄，每条新连接独立握手。Linux worker 继承本代已校验的显式凭据，Windows worker 按配置快照重建并核对证书和 CA 摘要。系统信任根在 worker 内按需加载。
+master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#入站上下文的生命周期)和[出站代理客户端上下文](docs/tls.md#出站-tls)。HTTP 声明证书、信任策略和协议。Linux worker 继承本代模板，Windows worker 按快照重建并核对证书和信任根摘要。worker 只在新建 TLS 连接时创建握手实例。上游 Keepalive 命中时沿用同一条 TLS 连接。
 
 核心提供有容量和 TTL 限制的 Session 缓存，HTTP 通过 `[modules.http.tls.session]` 配置，默认按 worker 和代隔离。HTTP 支持按精确 DNS 名选择 SNI 证书，未知或缺失 SNI 可分别配置 fallback 或 reject。`Request.tls` 与 `AccessLog.tls` 共享握手快照，包含 SNI、ALPN、版本、cipher 和恢复状态。
 

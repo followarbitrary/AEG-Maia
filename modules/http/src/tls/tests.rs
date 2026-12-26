@@ -75,6 +75,43 @@ fn http_registry() -> Registry {
 }
 
 #[test]
+fn worker_requires_the_declared_protocols_even_without_explicit_pem_files() {
+    let mut config = Config::default();
+    config.modules.insert(
+        "http".into(),
+        toml::from_str(r#"
+            [upstreams.group]
+            tls = {verify = true}
+            backends = [{address="https://origin.test", tls={verify=false}}]
+            [[routes]]
+            proxy_upstream = "group"
+            [[routes]]
+            path = "/inline"
+            proxy_tls = {verify=false}
+            proxy_backends = [{address="other.test:8443"}, {address="third.test:8443", tls={verify=false}}]
+        "#).unwrap(),
+    );
+    let section = config.modules.get("http");
+    let policies = HttpModule::new().client_tls_policies(section).unwrap();
+    assert_eq!(policies.len(), 4);
+    for declaration in &policies {
+        if declaration.location == "upstreams[\"group\"].tls" {
+            assert!(declaration.protocols.is_empty());
+        } else {
+            assert!(!declaration.policy.verify);
+            assert_eq!(declaration.protocols.len(), 3);
+        }
+    }
+    let http = HttpConfig::parse(section).unwrap();
+    let registry = http_registry();
+    let (_, empty) = registry.validate_with_contexts(&Config::default()).unwrap();
+    assert!(crate::router::worker_handler(&http, None, &empty.for_worker().unwrap()).is_err());
+    let (_, template) = registry.validate_with_contexts(&config).unwrap();
+    crate::router::worker_handler(&http, None, &template.for_worker().unwrap()).unwrap();
+    crate::Router::new(&http).unwrap();
+}
+
+#[test]
 fn worker_binds_named_and_inline_upstreams_from_the_prepared_credentials() {
     let ca = Fixture::new();
     let mut config = Config::default();

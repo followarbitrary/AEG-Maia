@@ -388,6 +388,7 @@ access_log_include_query = false
 #   status     = final status, 200..599 (default 200).
 #   body       = inline UTF-8 text, <=65536 bytes (default empty).
 #   websocket = true enables WebSocket echo or proxy on a GET route.
+#   compression = optional table for dynamic encoding and precompressed files.
 #   static_root = optional file root for this GET or HEAD route only.
 #   proxy_pass = host:port, http://host[:port] or https://host[:port].
 #   proxy_backends = weighted nodes for this route only.
@@ -398,7 +399,8 @@ access_log_include_query = false
 #   proxy_health = health thresholds and optional periodic GET probes.
 #   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
-#                See OPTIONAL STATIC for the lower file route field limit.
+#                Enabling compression reserves two fields and 64 more bytes,
+#                leaving up to 57 fields / 15808 bytes. File limits are below.
 # Framing/hop-by-hop headers and X-Request-Id are managed by the runtime.
 # v2 and v3 reject HTTP2-Settings and response values with leading or trailing SP/HTAB.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
@@ -422,6 +424,13 @@ method = "GET"
 status = 200
 body = "Hello from Maia HTTP!\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+# Optional on inline, proxy, file and custom routes. Omit on WebSocket routes.
+# gzip and brotli are independent, both off by default. min_length defaults to
+# 1024 bytes and applies to dynamic encoding when the response size is known.
+# Use 0 here to try the small example above with Accept-Encoding: gzip, br.
+# Keep compression off when a response mixes secrets with user-supplied text.
+# compression = { gzip = true, brotli = true, min_length = 0 }
 
 [[modules.http.routes]]
 path = "/health"
@@ -502,7 +511,8 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # GET /images/ reads public/images/index.html. HEAD sends only the headers.
 # Requires GET or HEAD, status 200 and an empty body (all defaults).
 # Successful responses allow headers to override Content-Type and
-# X-Content-Type-Options (default nosniff), plus up to 54 other headers.
+# X-Content-Type-Options (default nosniff), plus up to 54 other headers
+# or 52 when compression is enabled.
 # File routes manage Accept-Ranges, Content-Range, ETag and Last-Modified.
 # GET supports a single byte range (206 or 416). Use the saved strong ETag
 # with If-Range to resume. A mismatch restarts the download with 200.
@@ -521,6 +531,11 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # path = "/images/"
 # static_root = "public"
 # END OPTIONAL STATIC
+# Only static_root routes support precompressed (default false). Publish
+# .br and .gz files next to the original, e.g. logo.svg.br with logo.svg.
+# This option works even when dynamic encoding is off. Enable both dynamic
+# encoders as shown to compress eligible files without a matching sibling.
+# compression = { precompressed = true, gzip = true, brotli = true }
 # Optional on the GET route above, up to 256 KiB per file.
 # cache = { ttl_secs = 60, max_entries = 1024, max_bytes = 8388608, max_object_bytes = 262144 }
 

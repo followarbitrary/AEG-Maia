@@ -7,7 +7,7 @@
 | 配置任务 | 参考 |
 | --- | --- |
 | 选择传输和站点 | [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
-| 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
+| 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
 | 连接上游 | [反向代理](#反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
 | 部署与观测 | [资源限额与超时](#http-资源限额与超时) · [容量规划](#http-容量规划) · [可信代理和 NAT](#可信入口代理与共享-nat-出口) · [访问日志](#访问日志与请求-id) |
@@ -434,13 +434,13 @@ body = "matched a numeric item\n"
 - 没有匹配的路径组时返回 404。选中的组不支持请求方法时返回 405 和 `Allow`。**每次请求只使用选定的处理器**，即使它返回 404，也不会继续尝试其他路由或目录。
 - `method` 默认 GET，最多 32 个 ASCII token 字符，同组最多 32 种显式方法。HEAD 优先使用显式 HEAD 路由，否则使用 GET 处理器。HEAD 只发送响应头，使用 Content-Length 时保留表示长度。
 - 内联响应处理器按原样发送 `body` 中的 UTF-8 文本，支持 JSON 字符串和自定义 Content-Type，不插入路径、正则捕获组或变量。要从磁盘读取文件，可在路由上配置 [`static_root`](#静态文件服务)。[反向代理](#反向代理)支持单个地址、路由内的节点列表和多条路由共用的命名上游组。
-- 内联响应通过 `Arc<[u8]>` 共享正文。HEAD 只读取表示长度，GET 编码时将正文写入输出缓冲。HTTP/1 的 Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
+- 内联响应通过 `Arc<[u8]>` 共享正文。HEAD 和 GET 共用选定的表示，只有 GET 发送正文。HTTP/1 的 Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
 
 ### HTTP 资源限额与超时
 
 - **同一 master 下的所有 HTTP 监听和 worker 共用 TCP 与 QUIC 连接总数、IP 配额和缓冲预算**，包括补拉进程和正在排空的旧代。默认 `max_connections = 1024`，配置 4 个 worker 也只接纳 1024 条连接。任何 worker 都可使用空闲名额。曾按 worker 数拆分限额的部署，请按整个实例的目标配置总连接数、单 IP 限额和缓冲预算。
 - reload 可调整上述限额和 worker 数量。新 worker 按新配置检查所有代的实际占用，旧 worker 按原配置完成在途请求。下调限额本身不会强制断开在途连接。HTTP/3 的在途连接也继续计费。比如旧代还占用 80 条连接时将上限调到 64，新代要等总数降到 63 才能再接纳一条。提高 `max_connections` 或 `max_concurrent_streams` 前请核对[共享区容量](#http-容量规划)。
-- `max_header_bytes` 默认 16384，最多 64 个普通头字段。`max_body_bytes` 默认 65536，`idle_timeout_ms` 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多 59 项、15872 字节，[静态文件路由](#静态文件服务)还需给范围和校验字段留出位置。最终响应头总计最多 64 项、16 KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统按协议生成正文长度、传输编码、连接控制和请求 ID 字段，配置不得覆写帧边界或逐跳头。
+- `max_header_bytes` 默认 16384，最多 64 个普通头字段。`max_body_bytes` 默认 65536，`idle_timeout_ms` 默认 15000。单条配置路由的内联正文最多 64 KiB；自定义响应头最多 59 项、15872 字节，开启[响应压缩](#动态压缩与预压缩文件)后最多 57 项、15808 字节，[静态文件路由](#静态文件服务)还需给范围和校验字段留出位置。最终响应头总计最多 64 项、16 KiB；配置总大小仍受二进制控制快照256KiB上限约束。系统按协议生成正文长度、传输编码、连接控制和请求 ID 字段，配置不得覆写帧边界或逐跳头。
 - `max_connections_per_ip` 默认 64，设为 0 关闭默认单 IP 限制。接收连接时超出总数或直连 IP 限制，只有单独启用明文 HTTP/1 的监听才尝试一次非阻塞 503 后关闭。明文混合监听、明文 HTTP/2 和尚未完成 TLS 握手的 TCP 连接直接关闭，HTTP/3 丢弃新连接的 Initial 包。同一 master 下每秒最多写一条 HTTP 接入拒绝告警，后续拒绝计数合并到下一条告警。QUIC 按批累计本地连接上限与共享准入拒绝的尝试次数，重试会重复计数。详见[可信入口代理与共享 NAT 出口](#可信入口代理与共享-nat-出口)。
 - `max_buffer_bytes` 默认 67108864（64 MiB），限制同一 master 下所有 worker 跨轮保留的 HTTP 输入、解析和输出缓冲总容量。[HTTP/3](#启用-http3) 的 QUIC 缓冲和首条 ClientHello 也计入该预算。若旧代占用已超过新预算，新代可用额度为 0。预算不覆盖[路由响应缓存](#路由响应缓存)、内核套接字、QUIC 服务端固定收包槽、TLS 库的内部状态、日志、业务对象和单轮临时分配，进程 RSS 可能更高。
 - 当 `max_buffer_bytes / max_connections` 至少为 32 KiB 时，允许按以下规则预扣或复用额度。预扣会占用真实共享额度，用量清零或连接关闭时归还。较小预算下按实际容量记账。
@@ -601,6 +601,46 @@ head -c 2097152 /dev/zero | curl --http1.1 -H 'Expect: 100-continue' --data-bina
 curl -fsS http://localhost:8080/bytes | wc -c
 ```
 
+### 动态压缩与预压缩文件
+
+在需要压缩的路由上配置 `compression`。三个开关都默认关闭，顶层路由和站点路由使用相同写法。HTTP/1、HTTP/2 和 HTTP/3 共用[编码协商](src/compression.rs)。WebSocket 路由不接受此配置。对同时包含机密信息和用户可控文本的响应，请保持动态压缩关闭。
+
+```toml
+[[modules.http.routes]]
+path = "/api/catalog"
+proxy_pass = "127.0.0.1:9000"
+compression = { gzip = true, brotli = true, min_length = 1024 }
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/assets/"
+static_root = "public"
+compression = { precompressed = true, gzip = true, brotli = true }
+```
+
+| 路由字段 | 默认值 | 行为 |
+| --- | --- | --- |
+| `compression.gzip` | `false` | 允许动态 gzip 压缩 |
+| `compression.brotli` | `false` | 允许动态 Brotli 压缩，响应编码为 `br` |
+| `compression.min_length` | `1024` | 动态压缩的最小原文长度，单位为字节。0 允许任意非空正文。长度未知时直接流式编码 |
+| `compression.precompressed` | `false` | 仅用于 `static_root`。协商同目录的 `.br` 和 `.gz` 文件，可独立开启，不受动态压缩开关及长度门槛限制 |
+
+例如，浏览器请求 `/assets/app.js`，发送 `Accept-Encoding: br, gzip;q=0.8`。启用上面的静态路由后，Maia 先打开 `public/assets/app.js`。优先使用 `app.js.br`，若不可用且原文符合条件，则动态生成 Brotli。若无法提供 Brotli，再按同样顺序尝试 gzip。只需要预压缩文件时，写 `compression = { precompressed = true }` 即可。
+
+- **协商与缓存**　按 [Accept-Encoding 权重](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3)选择，权重相同时优先 Brotli。同一编码的显式设置优先于 `*`，`q=0` 表示禁用。省略请求头或值为空时使用原文。客户端明确拒绝原文且无法提供可接受的表示时返回 406。响应合并 `Vary: Accept-Encoding`，启用[路由缓存](#路由响应缓存)后按请求头区分各版本。
+- **预压缩文件**　原文件必须可公开读取。压缩文件须通过相同的目录和文件检查、非空且修改时间不早于原文件。按原文件名确定媒体类型，长度、强 ETag、修改时间和范围偏移均取自所选文件。服务端直接发送文件字节，不解压核对内容。请在发布时从同一版本生成并校验各文件，使用原子替换。
+- **动态压缩**　适用于文本、JSON、XML、SVG、JavaScript、WebAssembly 和 NDJSON 等类型。跳过事件流、已编码响应、范围请求、部分内容以及带 `Cache-Control: no-transform` 的请求或响应。已设置的 `Content-Encoding` 由原处理器或上游负责。动态编码将强 ETag 改为弱标签，移除原文摘要和 `Accept-Ranges`。文件的范围请求可使用协商后的预压缩文件，否则按原文件处理。
+- **正文与预算**　内联正文按需生成，每个 worker 每条路由最多共享两份压缩结果。缓冲响应使用编码后的长度。动态压缩流一次最多读取 8 KiB 原文，HTTP/1.1 用 chunked，HTTP/1.0 以关闭连接结束，HTTP/2 和 HTTP/3 使用各自的流结束标记。HEAD 不发送正文，动态流的 HEAD 省略长度。每个正在编码的流在源缓冲之外，按 gzip 384 KiB、Brotli 128 KiB 预留 `max_buffer_bytes` 额度。预压缩文件不使用编码器，仍可使用普通文件的原生发送路径。
+- **处理器**　`Router::new` 和 `Router::with_handler_factory` 为内联、代理和自定义处理器绑定动态压缩。静态文件处理器在判断条件和范围之前完成协商。直接构建非文件处理器或由阶段模块提前返回的响应不经过这层路由处理。
+
+可用以下命令检查已发布的三个版本。每次只请求一种编码，可从返回头核对 `Content-Encoding`、`Vary` 和 `ETag`。
+
+```sh
+for coding in br gzip identity; do
+  curl -fsS -D - -o /dev/null -H "Accept-Encoding: $coding" http://127.0.0.1:8080/assets/app.js
+done
+```
+
 ### 路由响应缓存
 
 在需要缓存的 `GET` 路由里加 `cache = {}` 即可使用默认值。省略 `cache` 时关闭。HTTP/1、HTTP/2 和 HTTP/3 都支持静态文件、反代、内联响应和通过 `Router::with_handler_factory` 绑定的自定义路由。直接调用 `route.build_handler()` 或替换整个路由器时不会自动添加这一层。
@@ -627,7 +667,7 @@ cache = { ttl_secs = 10 }
 | `cache.max_bytes` | 8388608 | 每条路由、每个 worker 独立的字节预算，1 到 `isize::MAX` |
 | `cache.max_object_bytes` | 65536 | 单份正文上限，1 到 16777216 字节，不能超过 `max_bytes` |
 
-- 仅存完整的无请求体 GET 的 200 响应。隐式 HEAD 可命中 GET，独立配置的 HEAD 走自己的处理器。命中响应带 `Age`，每次生成新的 `X-Request-Id`。缓存键区分明文和 TLS、Host（忽略大小写，保留端口）、当前 `Request.uri` 中的编码路径与查询串，并区分 `Accept`、`Accept-Encoding`、`Accept-Language`、`Origin`、`User-Agent` 等[受支持的请求头](src/cache.rs)。每个目标最多保留 32 种表示。未配置 `Vary` 的内置静态文件处理器对这些请求头返回相同的内容，复用同一份缓存。反代和自定义处理器保留请求头区分。
+- 仅存完整的无请求体 GET 的 200 响应。隐式 HEAD 可命中 GET，独立配置的 HEAD 走自己的处理器。命中响应带 `Age`，每次生成新的 `X-Request-Id`。缓存键区分明文和 TLS、Host（忽略大小写，保留端口）、当前 `Request.uri` 中的编码路径与查询串，并区分 `Accept`、`Accept-Encoding`、`Accept-Language`、`Origin`、`User-Agent` 等[受支持的请求头](src/cache.rs)。每个目标最多保留 32 种表示。未开启压缩且未配置 `Vary` 的内置静态文件处理器对这些请求头返回相同的内容，复用同一份缓存。反代和自定义处理器保留请求头区分。
 - 带 Cookie、授权、范围、条件、缓存指令或未识别请求头的请求直接访问原处理器，不读取或更新缓存。含 `private`、`no-store`、`no-cache`、`Set-Cookie` 等的响应不入缓存。`Vary` 只接受 `Accept`、`Accept-Encoding`、`Accept-Language`。响应的 `s-maxage`、`max-age`、`Expires` 依次优先，扣除已消耗的时间后还受本地 TTL 限制。缺少这些指令时使用配置 TTL。过期后重新取完整响应。
 - 静态文件命中时不检查磁盘。文件被替换或删除后，旧内容可能继续提供至过期。需要立即切换时推荐使用带版本的 URL。新 worker 和重载后的新一代从空缓存开始。同一路由组内，POST、PUT、DELETE 等写请求返回 2xx 或 3xx 后，会清除**当前 worker** 中该目标的各个版本。其他 worker 仍按自身 TTL 到期。
 - `max_bytes` 计入正文、键、响应头、填充容量和对索引、分配开销的保守估算。内置内联正文已由路由持有，所有协议共用该分配，每个键只追加元数据。路由预算无法精确预测进程 RSS。估算总用量时要考虑启用缓存的路由数、worker 数和重载期间的新旧进程。正文与元数据之和超出预算时仍正常返回原响应。
@@ -648,12 +688,12 @@ headers = { "Cache-Control" = "public, max-age=3600" }
 ```
 
 - 文件处理器将**完整的规范化路径**拼接到根目录下，保留匹配前缀。`GET /images/a.png?v=1` 读取 `public/images/a.png`，`GET /images/` 读取 `public/images/index.html`。即使存在 `public/a.png`，这条路由也不会处理 `/a.png`。只有匹配到文件处理器时才查找文件，找不到时直接返回 404。
-- 只允许 `GET`（默认）和 `HEAD`，`status` 必须为 200，`body` 必须为空。可省略这三个字段。文件按打开时的长度流式发送，HEAD 保留 Content-Length 并省略正文。
-- 成功响应默认按扩展名设置 `Content-Type`，未知类型使用 `application/octet-stream`，并附上 `X-Content-Type-Options: nosniff`。路由的 `headers` 可以覆盖这两项，另可配置最多 54 个响应头。`Accept-Ranges`、`Content-Range`、`ETag` 和 `Last-Modified` 由文件处理器生成，静态路由不能手动设置这四项。
+- 只允许 `GET`（默认）和 `HEAD`，`status` 必须为 200，`body` 必须为空。可省略这三个字段。原文件和预压缩文件按打开时的长度流式发送，HEAD 保留 Content-Length 并省略正文。动态压缩流的长度规则见[动态压缩与预压缩文件](#动态压缩与预压缩文件)。
+- 成功响应默认按扩展名设置 `Content-Type`，未知类型使用 `application/octet-stream`，并附上 `X-Content-Type-Options: nosniff`。路由的 `headers` 可以覆盖这两项，另可配置最多 54 个响应头，开启压缩后最多 52 个。`Accept-Ranges`、`Content-Range`、`ETag` 和 `Last-Modified` 由文件处理器生成，静态路由不能手动设置这四项。
 
 #### 断点续传与条件请求
 
-HTTP/1、HTTP/2 和 HTTP/3 的静态文件路由自动支持单段字节范围。首次下载时保存响应中的 `ETag`。例如，已保存前 1024 字节后，用下列请求继续下载，其中 `If-Range` 的值要替换为原响应的完整 ETag，保留双引号。
+HTTP/1、HTTP/2 和 HTTP/3 的静态文件路由自动支持单段字节范围。下表适用于原文件或协商选中的预压缩文件。首次下载时保存响应中的 `ETag`。例如，已保存前 1024 字节后，用下列请求继续下载，其中 `If-Range` 的值要替换为原响应的完整 ETag，保留双引号。
 
 ```http
 GET /images/a.png HTTP/1.1
@@ -680,7 +720,7 @@ If-Range: "3d665aae188f63dd0afdc91318e76172"
 
 - 文件服务支持 Unix 和 Windows。Windows 从打开的根目录句柄逐段查找，拒绝重解析点、备用数据流及短文件名别名。相对路径以启动工作目录为基准。`check` 校验配置，worker 启动时按路由打开根目录，打开失败会导致该 worker 启动失败。处理器从根目录描述符逐段打开普通文件，拒绝隐藏路径、符号链接和特殊文件，不提供目录列表。打开后检查文件描述符，硬链接计数不为 1 的文件返回 404。
 - 每个启用文件服务的 worker 都有两个文件线程，供该 worker 上的所有静态路由共享。首次读取、常规文件查找和大文件发送由文件线程负责。符合下述条件的 Linux 热小文件可由 HTTP worker 直接发送。`StaticFileHandler::respond` 对合法路径返回 `Reply::Pending`。每个 worker 最多同时保留 128 个文件任务或正在发送的文件流。另有最多 384 个请求可按到达顺序等候名额，等候时不打开文件、不分配正文，取消时移出队列或转交名额。等候沿用原响应头超时，等候队列也满时返回 503。HEAD 不读正文。
-- Linux 明文 HTTP/1 对不带范围或条件头的 GET，在本地 ext 系列、XFS、Btrfs、tmpfs 上可直接发送 1 B 至 8 KiB 的热文件。要求内核允许 `openat2(RESOLVE_CACHED)`，配置预算每连接至少 32 KiB。每个 worker 最多保留 64 条热文件提示。首次完整读取后有效期为 1 秒。提示生效满半秒后，若单次发送完整文件且记录未变化、未过期，可续期。每次请求都从根目录重新打开并校验文件身份、时间、类型和链接数。路径超过 8 段、跨挂载、文件已变化、需要响应缓存填充或查找无法立即完成时，仍交给文件线程。
+- Linux 明文 HTTP/1 对未开启压缩且不带范围或条件头的 GET，在本地 ext 系列、XFS、Btrfs、tmpfs 上可直接发送 1 B 至 8 KiB 的热文件。要求内核允许 `openat2(RESOLVE_CACHED)`，配置预算每连接至少 32 KiB。每个 worker 最多保留 64 条热文件提示。首次完整读取后有效期为 1 秒。提示生效满半秒后，若单次发送完整文件且记录未变化、未过期，可续期。每次请求都从根目录重新打开并校验文件身份、时间、类型和链接数。路径超过 8 段、跨挂载、文件已变化、需要响应缓存填充或查找无法立即完成时，仍交给文件线程。
 - 热文件响应头用 `MSG_MORE` 提示紧接着有正文，同一轮通过 `sendfile` 发送，短写按实际进度计入 32 KiB 读写预算。写阻塞等待套接字就绪。记录过期时后续发送改交文件池，内核不支持时从同一文件当前偏移分块读取。近期读过的页仍可能被回收，缺页可能暂时阻塞 worker。发布文件时应原子替换，避免原地修改。见 [bj-02 小文件 sendfile 对照](../../docs/http-static.md#http-static-bj-sendfile)和[截止积压复测](../../docs/http-static.md#http-static-bj-deadline)。
 - Linux 和 macOS 明文 HTTP/1 未走上述路径的 GET，选定正文长度为 1 B 至 1 KiB 时可在查找时读完正文。要求配置预算每连接至少 32 KiB，且连接已有 2 KiB 可复用额度或可用缓冲充足。查找任务按最多 1 KiB 正文记账。完成后 HTTP/1 接管同一块内存，与响应头一起向量写出，短写从原偏移继续。Linux 上，同一个 worker 的多个完成通知在读取前只写一次 `eventfd`。见 [bj-02 静态文件优化与 Nginx 对照](../../docs/http-static.md#http-static-bj-optimized)。
 - Linux 和 macOS 的明文 HTTP/1 对选定正文长度至少 64 KiB 且无需填充缓存的文件自动使用原生 `sendfile`。响应头发送完毕后，每次在文件线程上提交至多 256 KiB，同一连接只保留一个任务。短写按实际发送字节推进，套接字不可写时等待写就绪。文件系统不支持时，从已校验的同一文件句柄和当前偏移回退到普通块读取。遇到文件提前结束或不可恢复的读写错误时关闭连接。发布新版本请先写新文件，再原子替换路径，避免原地改写客户端仍在接收的数据。macOS 仅支持库和独立传输测试，完整多进程运行时支持 Linux 和 Windows。

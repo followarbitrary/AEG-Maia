@@ -20,6 +20,7 @@ pub enum Multiplexed {
 pub enum CacheKind {
     Ordinary,
     Static,
+    NegotiatedFile,
     Inline,
 }
 
@@ -92,7 +93,9 @@ impl RouteConfig {
             })
             .collect();
         if let Some(root) = &self.static_root {
-            let mut handler = StaticFileHandler::open(root)?.with_headers(headers);
+            let mut handler = StaticFileHandler::open(root)?
+                .with_headers(headers)
+                .with_compression(self.compression);
             if self.match_type == crate::MatchType::Exact {
                 handler = handler.with_exact_path(&self.path);
             }

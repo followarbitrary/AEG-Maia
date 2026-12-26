@@ -1,5 +1,6 @@
 //! Select the representation and byte interval before reading any file data.
 use super::{Header, HttpContext};
+use crate::compression::Coding;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,6 +9,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(super) struct FileInfo {
     pub length: u64,
     pub modified: u64,
+    // Compare siblings at filesystem precision. Last-Modified is rounded
+    // to seconds and clamped to the response date.
+    pub mtime: (i64, i64),
     pub tag: u128,
 }
 
@@ -15,7 +19,7 @@ impl FileInfo {
     // Use the same handle query as the length and link checks. Include the
     // file identity and subsecond timestamps so an atomic replacement that
     // preserves size and Last-Modified still changes the opaque validator.
-    pub(super) fn new(length: u64, seconds: i64, identity: &[u64]) -> Self {
+    pub(super) fn new(length: u64, seconds: i64, nanos: i64, identity: &[u64]) -> Self {
         let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
         hash.update(&length.to_be_bytes());
         hash.update(&seconds.to_be_bytes());
@@ -30,6 +34,7 @@ impl FileInfo {
         Self {
             length,
             modified: (seconds.max(0) as u64).min(now),
+            mtime: (seconds, nanos),
             tag,
         }
     }
@@ -50,6 +55,7 @@ impl FileInfo {
         Self::new(
             meta.len(),
             meta.mtime(),
+            meta.mtime_nsec(),
             &[
                 meta.dev(),
                 meta.ino(),
@@ -61,11 +67,33 @@ impl FileInfo {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Encoding {
+    Identity,
+    Precompressed(Coding),
+    Dynamic(Coding),
+}
+
+impl Encoding {
+    // A dynamic coding shares a weak validator with its source. Use the
+    // same opaque tag for comparisons and response fields.
+    pub(super) fn tag_buffer(self) -> String {
+        if matches!(self, Self::Dynamic(_)) {
+            let mut tag = String::with_capacity(36);
+            tag.push_str("W/");
+            tag
+        } else {
+            String::with_capacity(34)
+        }
+    }
+}
+
 pub(super) struct Selection {
     pub status: u16,
     pub bytes: Range<u64>,
     pub info: FileInfo,
     pub mime: &'static str,
+    pub encoding: Encoding,
 }
 
 impl Selection {
@@ -75,6 +103,7 @@ impl Selection {
             bytes: 0..info.length,
             info,
             mime,
+            encoding: Encoding::Identity,
         }
     }
 
@@ -156,12 +185,17 @@ impl Conditions {
         Some(values.any(|value| tag_matches(value, tag, weak)))
     }
 
-    pub fn select(&self, info: FileInfo, mime: &'static str) -> Selection {
+    pub fn has_range(&self) -> bool {
+        self.values("range").next().is_some()
+    }
+
+    pub fn select(&self, info: FileInfo, mime: &'static str, encoding: Encoding) -> Selection {
         let mut selected = Selection::full(info, mime);
+        selected.encoding = encoding;
         if self.0.is_empty() {
             return selected;
         }
-        let mut tag = String::with_capacity(34);
+        let mut tag = encoding.tag_buffer();
         info.write_tag(&mut tag);
         // RFC 9110 §13.2.2: entity tags take precedence over dates, and all
         // preconditions take precedence over If-Range and Range.
@@ -209,6 +243,11 @@ fn tag_matches(mut value: &str, tag: &str, weak: bool) -> bool {
     if value == "*" {
         return true;
     }
+    let tag = if weak {
+        tag.strip_prefix("W/").unwrap_or(tag)
+    } else {
+        tag
+    };
     let mut matched = false;
     while !value.is_empty() {
         value = value.trim_start_matches([' ', '\t', ',']);

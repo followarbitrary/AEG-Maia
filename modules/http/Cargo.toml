@@ -9,6 +9,8 @@ description = "Versioned HTTP service module for aeg-maia"
 
 [dependencies]
 aeg-maia = { path = "../..", features = ["quic-client"] }
+brotli = "8"
+flate2 = "1"
 httpdate = "1.0.3"
 memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }

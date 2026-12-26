@@ -9,11 +9,12 @@ mod windows;
 #[cfg(windows)]
 use windows::open_at;
 
-use crate::ExchangeContext;
+use crate::compression::{self, Coding, Preferences};
 use crate::types::{
     BodyMode, Exchange, ExchangePoll, Handler, Header, HttpContext, Reply, Response, StreamResponse,
 };
-use conditions::{Conditions, FileInfo, Selection};
+use crate::{CompressionConfig, ExchangeContext};
+use conditions::{Conditions, Encoding, FileInfo, Selection};
 use pool::{Pending, Pool, Slot};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -48,6 +49,7 @@ pub struct StaticFileHandler {
     #[cfg(target_os = "linux")]
     pub(crate) local_sendfile: bool,
     headers: Arc<[Header]>,
+    compression: Option<CompressionConfig>,
     exact_path: Option<Arc<str>>,
 }
 
@@ -84,14 +86,15 @@ pub(crate) fn recycle_fields(mut fields: Vec<Header>) {
 
 impl Handler for StaticFileHandler {
     fn cache_kind(&self) -> crate::handlers::CacheKind {
-        // File selection depends only on the path. Retain variant matching
-        // for routes that explicitly advertise negotiated representations.
-        if self
-            .headers
-            .iter()
-            .any(|field| field.name.eq_ignore_ascii_case("vary"))
+        // Negotiated files must participate in Accept-Encoding cache keys
+        // even on an identity response or a missing sidecar.
+        if self.compression.is_some()
+            || self
+                .headers
+                .iter()
+                .any(|field| field.name.eq_ignore_ascii_case("vary"))
         {
-            crate::handlers::CacheKind::Ordinary
+            crate::handlers::CacheKind::NegotiatedFile
         } else {
             crate::handlers::CacheKind::Static
         }
@@ -122,6 +125,10 @@ impl Handler for StaticFileHandler {
             Some(path) => {
                 let conditions = Conditions::capture(ctx);
                 Reply::Pending(Box::new(Open {
+                    preferences: self
+                        .compression
+                        .map(|_| Preferences::capture(ctx))
+                        .unwrap_or_default(),
                     condition_bytes: conditions.buffered_bytes(),
                     conditions,
                     handler,
@@ -160,6 +167,7 @@ impl StaticFileHandler {
             local_sendfile: hot::supported(&file),
             root: Arc::new(file),
             headers: Arc::default(),
+            compression: None,
             exact_path: None,
         })
     }
@@ -172,6 +180,7 @@ impl StaticFileHandler {
         Ok(Self {
             root: Arc::new(file),
             headers: Arc::default(),
+            compression: None,
             exact_path: None,
         })
     }
@@ -183,6 +192,17 @@ impl StaticFileHandler {
 
     pub(crate) fn with_headers(mut self, headers: Vec<Header>) -> Self {
         self.headers = headers.into();
+        self
+    }
+
+    pub(crate) fn with_compression(mut self, config: Option<CompressionConfig>) -> Self {
+        self.compression = config.filter(|c| {
+            c.enabled()
+                && !self
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+        });
         self
     }
 
@@ -203,7 +223,7 @@ impl StaticFileHandler {
 
     fn headers(&self, selected: &Selection) -> Vec<Header> {
         #[cfg(any(target_os = "linux", test))]
-        if self.headers.is_empty() && selected.status == 200 {
+        if self.compression.is_none() && self.headers.is_empty() && selected.status == 200 {
             let mut fields = DEFAULT_FIELDS.take();
             if let [kind, _, _, tag, modified] = fields.as_mut_slice() {
                 kind.value.push_str(selected.mime);
@@ -224,9 +244,20 @@ impl StaticFileHandler {
             });
             fields
         } else {
-            let mut fields =
-                Vec::with_capacity(self.headers.len() + 5 + usize::from(content_range.is_some()));
+            let mut fields = Vec::with_capacity(
+                self.headers.len()
+                    + 5
+                    + usize::from(content_range.is_some())
+                    + 2 * usize::from(self.compression.is_some()),
+            );
             fields.extend_from_slice(&self.headers);
+            if let Encoding::Precompressed(coding) = selected.encoding {
+                compression::strip_digests(&mut fields);
+                fields.push(Header {
+                    name: "Content-Encoding".into(),
+                    value: coding.name().into(),
+                });
+            }
             for (name, value) in [
                 ("Content-Type", selected.mime),
                 ("X-Content-Type-Options", "nosniff"),
@@ -244,7 +275,10 @@ impl StaticFileHandler {
             }
             fields
         };
-        let mut tag = String::with_capacity(34);
+        if self.compression.is_some() {
+            compression::vary(&mut headers);
+        }
+        let mut tag = selected.encoding.tag_buffer();
         let mut modified = String::with_capacity(29);
         selected.info.write_validators(&mut tag, &mut modified);
         headers.extend([
@@ -271,12 +305,12 @@ impl StaticFileHandler {
     }
 
     #[cfg(not(any(unix, windows)))]
-    fn lookup(&self, _path: &str) -> Option<Opened> {
+    fn lookup(&self, _path: &str) -> Option<Original> {
         None
     }
 
     #[cfg(any(unix, windows))]
-    fn lookup(&self, path: &str) -> Option<Opened> {
+    fn lookup(&self, path: &str) -> Option<Original> {
         let mut parts = path.strip_prefix('/')?.split('/');
         let leaf = parts.next_back()?;
         let leaf = component(if leaf.is_empty() { "index.html" } else { leaf })?;
@@ -286,18 +320,86 @@ impl StaticFileHandler {
             directory = Some(open_at(parent, &component(part)?, true)?.0);
         }
         let (file, info) = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
-        Some((file, info, content_type(&leaf)))
+        Some(Original {
+            file,
+            info,
+            mime: content_type(&leaf),
+            directory,
+            leaf,
+        })
     }
 }
 
 const BLOCK: usize = 8192;
 const LARGE_BLOCK: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
 type Opened = (File, FileInfo, &'static str);
+
+// Resolve the original first. A sibling is only eligible in the very
+// same pinned directory, with the same regular-file and link checks.
+struct Original {
+    file: File,
+    info: FileInfo,
+    mime: &'static str,
+    #[cfg(any(unix, windows))]
+    directory: Option<File>,
+    #[cfg(any(unix, windows))]
+    leaf: CString,
+}
+
+impl Original {
+    #[cfg(any(unix, windows))]
+    fn sidecar(&self, root: &File, coding: Coding) -> Option<(File, FileInfo)> {
+        let suffix = match coding {
+            Coding::Brotli => b".br",
+            Coding::Gzip => b".gz",
+        };
+        let name = CString::new([self.leaf.as_bytes(), suffix].concat()).ok()?;
+        let parent = self.directory.as_ref().unwrap_or(root);
+        let (file, info) = open_at(parent, &name, false)?;
+        (info.length > 0 && info.mtime >= self.info.mtime).then_some((file, info))
+    }
+
+    fn select(
+        self,
+        handler: &StaticFileHandler,
+        conditions: &Conditions,
+        preferences: Preferences,
+    ) -> Option<(File, Selection)> {
+        let select = |info, encoding| conditions.select(info, self.mime, encoding);
+        if let Some(config) = handler.compression {
+            for coding in preferences.codings() {
+                #[cfg(any(unix, windows))]
+                if config.precompressed && compression::may_encode(&handler.headers) {
+                    if let Some((file, info)) = self.sidecar(&handler.root, coding) {
+                        return Some((file, select(info, Encoding::Precompressed(coding))));
+                    }
+                }
+                if coding.dynamic(config)
+                    && !conditions.has_range()
+                    && compression::transformable(
+                        &handler.headers,
+                        self.mime,
+                        Some(self.info.length),
+                        config.min_length,
+                    )
+                {
+                    return Some((self.file, select(self.info, Encoding::Dynamic(coding))));
+                }
+            }
+            if !preferences.identity() {
+                return None;
+            }
+        }
+        Some((self.file, select(self.info, Encoding::Identity)))
+    }
+}
 
 // Keep room for both sets of headers within the 2 KiB static lease.
 const PREFETCH: usize = 1024;
 enum Lookup {
     Missing,
+    NotAcceptable,
     Stream(File, Selection),
     Complete(Vec<u8>, Selection),
 }
@@ -307,13 +409,16 @@ impl StaticFileHandler {
         &self,
         path: &str,
         conditions: Conditions,
+        preferences: Preferences,
         prefetch: usize,
         #[cfg(target_os = "linux")] candidate: Option<hot::Candidate>,
     ) -> Result<Lookup, u16> {
-        let Some((mut file, info, mime)) = self.lookup(path) else {
+        let Some(original) = self.lookup(path) else {
             return Ok(Lookup::Missing);
         };
-        let selected = conditions.select(info, mime);
+        let Some((mut file, selected)) = original.select(self, &conditions, preferences) else {
+            return Ok(Lookup::NotAcceptable);
+        };
         let length = selected.length();
         // Seek only on the pool. The descriptor must also be positioned for
         // fallback if a native sender is unavailable before the first send.
@@ -321,7 +426,10 @@ impl StaticFileHandler {
             file.seek(SeekFrom::Start(selected.bytes.start))
                 .map_err(|_| 500u16)?;
         }
-        if length == 0 || length > prefetch as u64 {
+        if length == 0
+            || length > prefetch as u64
+            || matches!(selected.encoding, Encoding::Dynamic(_))
+        {
             return Ok(Lookup::Stream(file, selected));
         }
         // Read the same validated descriptor before waking the worker.
@@ -409,6 +517,7 @@ struct Open {
     path: Arc<str>,
     head: bool,
     conditions: Conditions,
+    preferences: Preferences,
     condition_bytes: usize,
     waiting: Option<pool::Waiting>,
     pending: Option<Pending<Result<Lookup, u16>>>,
@@ -505,6 +614,7 @@ impl Open {
             // hot hint. condition_bytes stays charged after submission.
             (self.direct
                 && self.handler.local_sendfile
+                && self.handler.compression.is_none()
                 && !self.head
                 && self.condition_bytes == 0
                 && worker.files.prefetch)
@@ -565,11 +675,13 @@ impl Open {
             };
             self.prefetch = prefetch;
             let conditions = std::mem::take(&mut self.conditions);
+            let preferences = self.preferences;
             self.pending = Some(
                 slot.submit(waker, move || {
                     handler.open_body(
                         &path,
                         conditions,
+                        preferences,
                         prefetch,
                         #[cfg(target_os = "linux")]
                         warm,
@@ -584,6 +696,18 @@ impl Open {
         };
         self.prefetch = 0;
         let (file, selected) = match opened? {
+            Lookup::NotAcceptable => {
+                let error = compression::not_acceptable();
+                return Ok(ExchangePoll::Ready {
+                    response: StreamResponse::new(
+                        error.status,
+                        error.headers,
+                        Some(0),
+                        io::empty(),
+                    ),
+                    buffered_bytes: 0,
+                });
+            }
             Lookup::Missing => {
                 return Ok(ExchangePoll::Ready {
                     response: StreamResponse::new(404, vec![], Some(0), io::empty()),
@@ -622,12 +746,29 @@ impl Open {
         let headers = self.handler.headers(&selected);
         let length = selected.length();
         let status = selected.status;
+        let dynamic = match selected.encoding {
+            Encoding::Dynamic(coding) if matches!(status, 200 | 304) => Some(coding),
+            _ => None,
+        };
+        let ready = |mut response, mut buffered_bytes| {
+            if let Some(coding) = dynamic {
+                buffered_bytes +=
+                    compression::encode_stream(&mut response, coding, self.head, true);
+            }
+            Ok(ExchangePoll::Ready {
+                response,
+                buffered_bytes,
+            })
+        };
         if self.head || length == 0 {
-            return Ok(ExchangePoll::Ready {
-                response: StreamResponse::new(status, headers, Some(length), io::empty()),
-                buffered_bytes: 0,
-            });
+            return ready(
+                StreamResponse::new(status, headers, Some(length), io::empty()),
+                0,
+            );
         }
+        // Keep the file-pool reader under the encoder. A prefetched
+        // prefix or native transfer would bypass compression.
+        let _transfer = _transfer.filter(|_| dynamic.is_none());
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(transfer) = _transfer.filter(|_| length >= LARGE_BLOCK as u64) {
             *transfer = Some(Box::new(Transfer::new(
@@ -663,10 +804,10 @@ impl Open {
                 buffered_bytes: block_size,
             });
         }
-        Ok(ExchangePoll::Ready {
-            response: StreamResponse::new(status, headers, Some(length), reader),
-            buffered_bytes: block_size,
-        })
+        ready(
+            StreamResponse::new(status, headers, Some(length), reader),
+            block_size,
+        )
     }
 }
 
@@ -905,6 +1046,7 @@ fn content_type(name: &CStr) -> &'static str {
 
 #[cfg(all(test, any(unix, windows)))]
 pub(crate) mod tests {
+    mod compression;
     mod ranges;
 
     use super::StaticFileHandler;
@@ -965,6 +1107,16 @@ pub(crate) mod tests {
             body: vec![],
         };
         HttpContext::new(request, "static-test".into())
+    }
+
+    fn field<'a>(response: &'a StreamResponse, name: &str) -> Option<&'a str> {
+        let mut fields = response
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(name));
+        let value = fields.next()?.value.as_str();
+        assert!(fields.next().is_none(), "duplicate {name}");
+        Some(value)
     }
 
     pub(crate) struct Signal(pub(crate) mpsc::Sender<()>);
@@ -1929,9 +2081,9 @@ pub(crate) mod tests {
         let file = dir.root().join(&path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, b"long path").unwrap();
-        let (_, info, mime) = site.lookup(&format!("/{path}")).unwrap();
-        assert_eq!(info.length, 9);
-        assert_eq!(mime, "text/plain; charset=utf-8");
+        let original = site.lookup(&format!("/{path}")).unwrap();
+        assert_eq!(original.info.length, 9);
+        assert_eq!(original.mime, "text/plain; charset=utf-8");
     }
 
     #[cfg(windows)]

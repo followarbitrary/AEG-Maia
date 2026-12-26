@@ -11,16 +11,6 @@ fn with_fields(method: &str, fields: &[(&str, &str)]) -> HttpContext {
     ctx
 }
 
-fn field<'a>(response: &'a StreamResponse, name: &str) -> Option<&'a str> {
-    let mut fields = response
-        .headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case(name));
-    let value = fields.next()?.value.as_str();
-    assert!(fields.next().is_none(), "duplicate {name}");
-    Some(value)
-}
-
 #[test]
 fn single_ranges_bound_reads_and_ignore_invalid_or_multiple_ranges() {
     let dir = Fixture::new();

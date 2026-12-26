@@ -1,6 +1,7 @@
 //! Named, protocol-neutral server contexts. A declaration contains paths and
 //! policy only. A prepared context owns credentials and never opens files at accept.
 
+use super::client::ClientContexts;
 use super::{SessionPolicy, configure_sessions, load_certified_key_with, rustls};
 use crate::config::ConfigSource;
 use serde::Deserialize;
@@ -331,9 +332,17 @@ struct Contexts {
 #[derive(Default)]
 pub struct TlsContextManager {
     modules: BTreeMap<String, BTreeMap<String, Contexts>>,
+    pub(super) clients: ClientContexts,
 }
 
 impl TlsContextManager {
+    pub(crate) fn for_registry() -> Self {
+        Self {
+            clients: ClientContexts::for_registry(),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn register(
         &mut self,
         module: &str,
@@ -357,10 +366,11 @@ impl TlsContextManager {
     }
 
     /// Windows workers reopen files. Bind the public certificate contents
-    /// to the generation, independent of hash-map order and PEM formatting.
+    /// and explicit trust bundles to the generation in deterministic order.
     #[cfg(any(windows, test))]
     pub(crate) fn certificate_digest(&self) -> [u8; 32] {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        self.clients.update_digest(&mut digest);
         for (module, entries) in &self.modules {
             for (name, contexts) in entries {
                 for label in [module, name] {
@@ -389,7 +399,10 @@ impl TlsContextManager {
                 configure_sessions(Arc::make_mut(&mut quic.config), &contexts.session)?;
             }
         }
-        Ok(Self { modules })
+        Ok(Self {
+            modules,
+            clients: self.clients.for_worker(),
+        })
     }
 
     pub fn tcp(&self, module: &str, name: &str) -> Result<&TcpTlsContext, String> {

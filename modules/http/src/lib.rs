@@ -64,7 +64,7 @@ use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, WorkerContext};
-use aeg_maia::net::tls::{TcpTlsContext, TlsContextSpec};
+use aeg_maia::net::tls::{ClientTlsDeclaration, TcpTlsContext, TlsContextSpec};
 use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
 use aeg_maia::timer::TimerService;
 use aeg_maia::variables::RegistryBuilder;
@@ -325,37 +325,46 @@ fn balance_proxy_connections(config: &HttpConfig) -> bool {
         })
 }
 
-fn validate_proxy_files(
+fn declare_proxy_tls(
+    declarations: &mut Vec<ClientTlsDeclaration>,
+    prefix: &str,
     upstreams: &std::collections::BTreeMap<String, UpstreamConfig>,
     routes: &[RouteConfig],
-) -> Result<(), String> {
+) {
+    let mut declare = |location, policy: &ProxyTlsConfig| {
+        declarations.push(ClientTlsDeclaration {
+            location,
+            policy: policy.clone(),
+        });
+    };
     for (name, group) in upstreams {
-        if let Some(tls) = &group.tls {
-            tls.validate_files()
-                .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
+        if let Some(policy) = &group.tls {
+            declare(format!("{prefix}upstreams[{name:?}].tls"), policy);
         }
         for (index, node) in group.backends.iter().enumerate() {
-            if let Some(tls) = &node.tls {
-                tls.validate_files()
-                    .map_err(|e| format!("HTTP upstreams[{name:?}].backends[{index}]: {e}"))?;
+            if let Some(policy) = &node.tls {
+                declare(
+                    format!("{prefix}upstreams[{name:?}].backends[{index}].tls"),
+                    policy,
+                );
             }
         }
     }
     for (index, route) in routes.iter().enumerate() {
-        if let Some(tls) = &route.proxy_tls {
-            tls.validate_files()
-                .map_err(|e| format!("HTTP routes[{index}]: {e}"))?;
+        if let Some(policy) = &route.proxy_tls {
+            declare(format!("{prefix}routes[{index}].proxy_tls"), policy);
         }
         if let Some(nodes) = &route.proxy_backends {
             for (node, backend) in nodes.iter().enumerate() {
-                if let Some(tls) = &backend.tls {
-                    tls.validate_files()
-                        .map_err(|e| format!("HTTP routes[{index}].proxy_backends[{node}]: {e}"))?;
+                if let Some(policy) = &backend.tls {
+                    declare(
+                        format!("{prefix}routes[{index}].proxy_backends[{node}].tls"),
+                        policy,
+                    );
                 }
             }
         }
     }
-    Ok(())
 }
 
 impl Module for HttpModule {
@@ -367,6 +376,9 @@ impl Module for HttpModule {
         for spec in self.validate_and_declare_tls(config)? {
             spec.validate()?;
         }
+        for declaration in self.client_tls_policies(config)? {
+            declaration.validate()?;
+        }
         Ok(())
     }
 
@@ -376,12 +388,27 @@ impl Module for HttpModule {
     ) -> Result<Vec<TlsContextSpec>, String> {
         let config = HttpConfig::parse(config)?;
         phase::PhaseEngine::compile(&config, &self.submodules)?;
-        validate_proxy_files(&config.upstreams, &config.routes)?;
-        for (index, site) in config.sites.iter().enumerate() {
-            validate_proxy_files(&site.upstreams, &site.routes)
-                .map_err(|error| format!("HTTP sites[{index}]: {error}"))?;
-        }
         Ok(config.effective_tls()?.into_iter().collect())
+    }
+
+    fn client_tls_policies(
+        &self,
+        config: Option<&toml::Value>,
+    ) -> Result<Vec<ClientTlsDeclaration>, String> {
+        let config = HttpConfig::parse(config)?;
+        // Include unused groups and policies overridden by individual backends.
+        // Their explicit credentials must still pass check before activation.
+        let mut declarations = Vec::new();
+        declare_proxy_tls(&mut declarations, "", &config.upstreams, &config.routes);
+        for (index, site) in config.sites.iter().enumerate() {
+            declare_proxy_tls(
+                &mut declarations,
+                &format!("sites[{index}]."),
+                &site.upstreams,
+                &site.routes,
+            );
+        }
+        Ok(declarations)
     }
 
     fn register_variables(
@@ -497,7 +524,7 @@ impl Module for HttpModule {
             .as_ref()
             .map(|factory| factory(ctx, &config))
             .transpose()?;
-        let (handler, forwarded_hosts) = router::worker_handler(&config, custom)?;
+        let (handler, forwarded_hosts) = router::worker_handler(&config, custom, &ctx.tls)?;
         let mut exchanges = ExchangeContext::for_worker(
             ctx.connector.clone(),
             ctx.timers.clone(),
@@ -929,11 +956,63 @@ mod tests {
             "[[routes]]\nproxy_pass = 'https://example.test'\nproxy_tls = { ca_file = 'missing/roots.pem' }",
         )
         .unwrap();
+        assert!(
+            HttpModule::new()
+                .validate_and_declare_tls(Some(&config))
+                .is_ok()
+        );
         let error = HttpModule::new().validate(Some(&config)).unwrap_err();
         assert!(
             error.contains("routes[0]") && error.contains("proxy_tls.ca_file"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn upstream_declarations_cover_unused_and_overridden_policies_without_io() {
+        let config = toml::from_str(
+            r#"
+            [upstreams.unused]
+            tls = {ca_file = "unused.pem"}
+            backends = [{address="https://origin.test", tls={ca_file="node.pem"}}]
+            [[routes]]
+            proxy_pass = "https://origin.test"
+            proxy_tls = {ca_file="route.pem"}
+            [[sites]]
+            server_names = ["site.test"]
+            [sites.upstreams.api]
+            tls = {ca_file = "site.pem"}
+            backends = [{address="https://origin.test", tls={ca_file="site-node.pem"}}]
+            [[sites.routes]]
+            proxy_backends = [{address="https://origin.test", tls={ca_file="backend.pem"}}]
+            proxy_tls = {ca_file="site-route.pem"}
+            "#,
+        )
+        .unwrap();
+        let declarations = HttpModule::new()
+            .client_tls_policies(Some(&config))
+            .unwrap();
+        let locations: std::collections::BTreeMap<_, _> = declarations
+            .iter()
+            .map(|d| (d.policy.ca_file.as_deref().unwrap(), d.location.as_str()))
+            .collect();
+        assert_eq!(locations.len(), 7);
+        assert_eq!(locations["unused.pem"], "upstreams[\"unused\"].tls");
+        assert_eq!(
+            locations["node.pem"],
+            "upstreams[\"unused\"].backends[0].tls"
+        );
+        assert_eq!(locations["route.pem"], "routes[0].proxy_tls");
+        assert_eq!(locations["site.pem"], "sites[0].upstreams[\"api\"].tls");
+        assert_eq!(
+            locations["site-node.pem"],
+            "sites[0].upstreams[\"api\"].backends[0].tls"
+        );
+        assert_eq!(
+            locations["backend.pem"],
+            "sites[0].routes[0].proxy_backends[0].tls"
+        );
+        assert_eq!(locations["site-route.pem"], "sites[0].routes[0].proxy_tls");
     }
 
     #[test]

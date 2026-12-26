@@ -196,3 +196,155 @@ fn master_tracks_all_inbound_pem_inputs_for_pid_and_log_checks() {
     // The same certificate resolver serves both TCP and QUIC.
     assert_eq!(sources.len(), 5);
 }
+
+struct Outbound(ClientTlsPolicy);
+
+impl Module for Outbound {
+    fn name(&self) -> &str {
+        "outbound"
+    }
+
+    fn client_tls_policies(
+        &self,
+        _: Option<&toml::Value>,
+    ) -> Result<Vec<ClientTlsDeclaration>, String> {
+        let declaration = ClientTlsDeclaration {
+            location: "peers[0].tls".into(),
+            policy: self.0.clone(),
+        };
+        Ok(vec![declaration.clone(), declaration])
+    }
+}
+
+#[test]
+fn client_materials_follow_the_generation_and_sessions_follow_the_worker() {
+    let ca = Fixture::new();
+    let id = Fixture::new();
+    let policy = ClientTlsPolicy {
+        ca_file: Some(ca.profile.certificate.clone()),
+        client_cert: Some(id.profile.certificate.clone()),
+        client_key: Some(id.profile.private_key.clone()),
+        ..Default::default()
+    };
+    let mut registry = Registry::new();
+    registry
+        .register(Arc::new(Outbound(policy.clone())))
+        .unwrap();
+    let config = Config::default();
+    let mut sources = Vec::new();
+    let (_, template) = registry.prepare_contexts(&config, &mut sources).unwrap();
+    assert_eq!(sources.len(), 3, "deduplicate repeated declarations");
+    for file in [
+        &ca.profile.certificate,
+        &id.profile.certificate,
+        &id.profile.private_key,
+    ] {
+        let (_, input) = crate::config::ConfigSource::open(file.as_ref()).unwrap();
+        assert!(sources.contains(&input));
+    }
+    let server = ca.profile.load().unwrap();
+    let old = template.certificate_digest();
+    let snapshot = || {
+        registry
+            .validate_with_contexts(&config)
+            .unwrap()
+            .1
+            .certificate_digest()
+    };
+    assert_eq!(old, snapshot());
+    let other = Fixture::new();
+    std::fs::copy(&other.profile.certificate, &ca.profile.certificate).unwrap();
+    let rotated = snapshot();
+    assert_ne!(old, rotated);
+    std::fs::copy(&other.profile.certificate, &id.profile.certificate).unwrap();
+    assert!(registry.validate(&config).is_err());
+    std::fs::copy(&other.profile.private_key, &id.profile.private_key).unwrap();
+    assert_ne!(rotated, snapshot());
+    for file in [
+        &ca.profile.certificate,
+        &id.profile.certificate,
+        &id.profile.private_key,
+    ] {
+        std::fs::remove_file(file).unwrap();
+    }
+    assert!(
+        registry
+            .validate(&config)
+            .unwrap_err()
+            .contains("peers[0].tls.ca_file")
+    );
+    let worker = template.for_worker().unwrap();
+    let another = template.for_worker().unwrap();
+    let a = worker.client_tcp(&policy, "localhost", b"stream").unwrap();
+    let b = another.client_tcp(&policy, "localhost", b"stream").unwrap();
+    assert_eq!(a.key(), b.key());
+    assert!(!Arc::ptr_eq(a.client_config(), b.client_config()));
+    // Exercise actual resumption against the original server. The trust bundle
+    // and client identity have been rotated and then removed from disk.
+    use rustls::HandshakeKind::{Full, Resumed};
+    let same = worker.client_tcp(&policy, "localhost", b"stream").unwrap();
+    let different = worker.client_tcp(&policy, "localhost", b"other").unwrap();
+    for (context, expected) in [(&a, Full), (&same, Resumed), (&different, Full), (&b, Full)] {
+        session_handshake(server.clone(), context.client_config().clone(), expected);
+    }
+    let undeclared = ClientTlsPolicy {
+        ca_file: Some(other.profile.certificate.clone()),
+        ..policy
+    };
+    assert!(
+        worker
+            .client_tcp(&undeclared, "localhost", b"stream")
+            .is_err()
+    );
+}
+
+#[test]
+fn client_contexts_share_policy_but_separate_transport_alpn_and_trust() {
+    let ca = Fixture::new();
+    let copy = Fixture::new();
+    let tls = TlsContextManager::default();
+    let policy = ClientTlsPolicy {
+        ca_file: Some(ca.profile.certificate.clone()),
+        ..Default::default()
+    };
+    let a = tls.client_tcp(&policy, "one.test", b"one").unwrap();
+    std::fs::copy(&ca.profile.certificate, &copy.profile.certificate).unwrap();
+    let alias = ClientTlsPolicy {
+        handshake_timeout_ms: 42,
+        server_name: Some("two.test".into()),
+        ca_file: Some(copy.profile.certificate.clone()),
+        ..policy.clone()
+    };
+    let b = tls.client_tcp(&alias, "one.test", b"one").unwrap();
+    assert_ne!(a.key(), b.key());
+    assert!(Arc::ptr_eq(a.client_config(), b.client_config()));
+    let quic = tls.client_quic(&policy, "one.test", b"one").unwrap();
+    assert!(quic.client_config().check_quic().is_ok());
+    assert!(!Arc::ptr_eq(a.client_config(), quic.client_config()));
+    let unchecked = ClientTlsPolicy {
+        verify: false,
+        ..policy.clone()
+    };
+    let auth = ClientTlsPolicy {
+        client_cert: Some(ca.profile.certificate.clone()),
+        client_key: Some(ca.profile.private_key.clone()),
+        ..policy.clone()
+    };
+    let alt = Fixture::new();
+    let different = ClientTlsPolicy {
+        ca_file: Some(alt.profile.certificate.clone()),
+        ..policy.clone()
+    };
+    for other in [
+        tls.client_tcp(&policy, "one.test", b"two").unwrap(),
+        tls.client_tcp(&unchecked, "one.test", b"one").unwrap(),
+        tls.client_tcp(&auth, "one.test", b"one").unwrap(),
+        tls.client_tcp(&different, "one.test", b"one").unwrap(),
+    ] {
+        assert!(!Arc::ptr_eq(a.client_config(), other.client_config()));
+    }
+    for invalid in [&[][..], &[1; 256]] {
+        assert!(tls.client_tcp(&policy, "one.test", invalid).is_err());
+        assert!(tls.client_quic(&policy, "one.test", invalid).is_err());
+    }
+}

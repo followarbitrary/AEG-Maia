@@ -118,11 +118,10 @@ impl Dial {
             .upstreams
             .reserve_socket()
             .ok_or_else(|| worker.proxy_limit.reject())?;
-        let client = aeg_maia::net::quic::Client::connect_with_stream_limit(
+        let client = aeg_maia::net::quic::Client::connect_with_context(
             &worker.connector,
             endpoint,
-            tls.with_alpn(b"h3"),
-            tls.server_name.clone(),
+            &tls.http3,
             timeout,
             waker,
             worker.upstreams.stream_limit,
@@ -226,13 +225,8 @@ impl Dial {
                             return Err(504);
                         }
                         connection
-                            .start_tls_client(
-                                if h2 {
-                                    tls.with_alpn(b"h2")
-                                } else {
-                                    tls.config.clone()
-                                },
-                                tls.server_name.clone(),
+                            .start_tls_client_context(
+                                if h2 { &tls.http2 } else { &tls.http1 },
                                 timeout,
                             )
                             .map_err(gateway_error)?;

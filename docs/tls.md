@@ -15,7 +15,7 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-`Connection::start_tls_context` 与 `Connection::start_tls_client` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 或 `versions` 选择入站 ALPN。普通代理请求和主动探测在出站 TLS 中只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
+`Connection::start_tls_context` 与 `Connection::start_tls_client_context` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 或 `versions` 选择入站 ALPN。普通代理请求和主动探测在出站 TLS 中只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
 
 ## 入站上下文的生命周期
 
@@ -28,13 +28,20 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 
 ## 出站 TLS
 
+[Core 的客户端上下文](../src/net/tls/client.rs)由同一个 `TlsContextManager` 管理。可复用的 `rustls::ClientConfig` 对应 `SSL_CTX`，worker 为每条新连接创建的 TLS 握手实例对应 `SSL`。HTTP 提供上游配置、选择协议并控制连接池和超时。
+
+1. HTTP 通过 `Module::client_tls_policies` 声明路由、站点、命名组和节点上的显式策略。即使某个组未被引用，或策略被节点覆盖，Core 也会校验相应文件。每次构建管理器时，Core 按 CA 路径和客户端证书与私钥的路径组合去重。
+2. Linux master 保存解析后的 CA 和客户端身份。同代补拉的 worker 继承这份材料，无需重新打开文件。Windows worker 重新读取显式文件，核对 CA 文件和公开证书链的摘要，并检查私钥与证书是否匹配。需要系统信任根的 worker 首次绑定相应策略时才读取系统证书库。如果找不到可用的信任根，该 worker 启动失败。
+3. worker 构建代理路由时，[HTTP 适配层](../modules/http/src/reverse_proxy/tls.rs)通过 `ctx.tls.client_tcp` 和 `ctx.tls.client_quic` 取得句柄。Core 按校验开关、CA 内容、客户端证书链、传输协议和 ALPN 复用上下文。TCP 支持 TLS 1.2 和 1.3，QUIC 只启用 TLS 1.3。不同上下文、worker 和配置代各有独立的会话缓存。
+4. 目标名称和握手期限由连接使用。新建连接时直接使用已选好的句柄，无需访问文件或再次查询上下文管理器。复用已建立的连接还需满足站点、目标地址、校验名称等连接池条件。
+
 [WebSocket 反向代理](../modules/http/README.md#websocket-反向代理)按上游协议选择连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
 
 HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，每个 WebSocket 会话使用独立的扩展 CONNECT 流。复用要求[连接池分区](../modules/http/README.md#上游连接池)、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
 
 HTTP 模块启用核心的 `quic-client` 特性，出站 QUIC 由 `quinn-proto` 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 `max_concurrent_streams` 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。多个 WebSocket 会话共享同一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 `Server` 处理。
 
-`Connector` 完成 TCP 建连后已将连接注册到 reactor。[`ReverseProxyHandler`](../modules/http/src/reverse_proxy.rs) 调用 `start_tls_client` 传入 rustls 客户端配置、校验名称和握手期限，通过 `watch_io` 接收通知。`tls_ready()` 仅检查状态，等待期间返回 `Ok(false)`，校验成功返回 `Ok(true)`。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 `flush` 确认密文已发出再接收下一批正文。
+`Connector` 完成 TCP 建连后已将连接注册到 reactor。[`ReverseProxyHandler`](../modules/http/src/reverse_proxy.rs) 调用 `start_tls_client_context` 传入包含校验名称的 TCP 上下文句柄和握手期限，通过 `watch_io` 接收通知。`tls_ready()` 仅检查状态，等待期间返回 `Ok(false)`，校验成功返回 `Ok(true)`。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 `flush` 确认密文已发出再接收下一批正文。
 
 普通 HTTP/1.1 上游连接只有在请求和响应均完整结束后才可回池。[连接池](../modules/http/src/reverse_proxy/pool.rs)在入池时调用 `can_pool()`，取出时调用 `try_watch_idle()`，检查通过后才将就绪通知交给新请求。空闲 TLS 连接收到通知时，`is_reusable_tls()` 会复查 TLS 记录边界、未读数据、待写密文、关闭状态及底层套接字。连接池还校验配置的上游地址、当前 DNS 候选、证书名称、校验开关、信任根策略和客户端证书身份。配置示例见 [上游 TLS](../modules/http/README.md#上游-tls)。
 
@@ -67,7 +74,7 @@ proxy_upstream = "api"
 
 节点的 `tls = { ... }` 会**完整替换**所在组或路由的策略。仅设置节点级 `server_name` 时，其余字段会采用默认值，包括系统信任根和不发送客户端证书。若仍需私有 CA 或双向认证，请在节点上重新指定相应文件。组内禁止混用明文和 TLS 节点。
 
-[主动健康检查](../modules/http/README.md#负载均衡和健康检查)使用与业务请求相同的节点 TLS 策略。所有代的 worker 按上游组和节点协调探测，多条路由引用同一命名组时共用探测结果。连接池、TLS 连接和凭据仍留在各 worker 内。上游状态按 TLS 配置区分，文件按路径识别。在原路径替换证书后 reload，新代重新加载凭据，同时沿用原组的轮询进度和健康状态。
+[主动健康检查](../modules/http/README.md#负载均衡和健康检查)使用与业务请求相同的节点 TLS 策略。所有代的 worker 按上游组和节点协调探测，多条路由引用同一命名组时共用探测结果。各 worker 独立维护连接池和 TLS 连接。上游状态按 TLS 配置区分，文件按路径识别。在原路径替换证书后 reload，新代重新加载凭据，同时沿用原组的轮询进度和健康状态。
 
 ## TCP 入站 TLS
 
@@ -154,7 +161,7 @@ handshake_timeout_ms = 10000
 
 证书和 PID 文件的相对路径以启动工作目录为基准。HTTPS 和 HTTP-only 构建使用同一个 HTTP 模块，默认构建也支持 TLS。
 
-`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书和私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
+`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
 `[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。尚不支持入站 mTLS 或自动签证。
 
@@ -218,7 +225,7 @@ HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_vers
 
 TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。握手失败或 QUIC 协议错误直接断开时也可能没有 HTTP 记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
-证书不自动热监控。替换证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 使用新代的证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用原握手快照完成排空。Windows 同代补拉仍需读取匹配的 PEM 文件。轮换证书时建议使用版本化路径，保留旧文件直到旧代退出。
+证书不自动热监控。替换 CA、证书或私钥后请执行 `-s reload` 强制重载。[`-s reload-if-changed`](../README.md#按配置变化重载) 只比较配置输入，无法识别原路径下证书内容的变化。候选校验失败时保留旧代。成功后新 worker 使用新代的证书，旧 TCP 请求和已接纳的 QUIC 请求流继续使用原握手快照完成排空。Windows 同代补拉仍需读取匹配的 PEM 文件。轮换证书时建议使用版本化路径，保留旧文件直到旧代退出。
 
 ```sh
 ./target/assembled/http-tls/target/release/aeg-maia -s reload -p aeg-maia.pid

@@ -9,6 +9,7 @@ use super::types::{
     Authority, AuthorityRef, BodyMode, Handler, Header, HttpContext, Reply, Response, Version,
     parse_authority, parse_authority_ref,
 };
+use aeg_maia::net::tls::TlsContextManager;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
@@ -154,13 +155,15 @@ pub(crate) fn forwarded_hosts(config: &HttpConfig) -> HostIndex {
 pub(super) fn worker_handler(
     config: &HttpConfig,
     custom: Option<Arc<dyn Handler>>,
+    tls: &TlsContextManager,
 ) -> Result<(Arc<dyn Handler>, HostIndex), String> {
     if let Some(custom) = custom {
         let guarded = GuardedHandler::new(config, custom)?;
         let hosts = guarded.policy.allowed_hosts.clone();
         Ok((Arc::new(guarded), hosts))
     } else {
-        let router = Router::new(config)?;
+        let mut handlers = config.route_handlers_with_tls(tls);
+        let router = Router::with_handler_factory(config, |route| handlers.build(route))?;
         let hosts = router.policy.allowed_hosts.clone();
         Ok((Arc::new(router), hosts))
     }
@@ -1212,7 +1215,8 @@ mod tests {
         cfg.allowed_hosts
             .extend((0..64).map(|i| format!("h{i}.test")));
         for custom in [None, Some(Fallback::reply(200, None))] {
-            let (handler, forwarded) = worker_handler(&cfg, custom).unwrap();
+            let (handler, forwarded) =
+                worker_handler(&cfg, custom, &TlsContextManager::default()).unwrap();
             for host in ["h63.test", "unknown.test"] {
                 let ctx = request("GET", "/hello", Some(host));
                 assert_eq!(handler.validate_head(&ctx), Ok(()));
@@ -1220,7 +1224,7 @@ mod tests {
             }
         }
         cfg.allowed_hosts[0] = "invalid host".into();
-        assert!(worker_handler(&cfg, None).is_err());
+        assert!(worker_handler(&cfg, None, &TlsContextManager::default()).is_err());
         assert!(!forwarded_hosts(&cfg).matches(&parse_authority_ref("h63.test").unwrap()));
     }
 

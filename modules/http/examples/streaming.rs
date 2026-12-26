@@ -50,7 +50,7 @@ impl BodySink for Count {
 fn registry() -> Result<Registry, String> {
     let mut registry = Registry::new();
     registry.register(Arc::new(HttpModule::with_handler_factory(
-        |_ctx, config| {
+        |worker, config| {
             let mut config = config.clone();
             for (method, path) in [("POST", "/count"), ("GET", "/bytes")] {
                 config.routes.push(RouteConfig {
@@ -59,7 +59,7 @@ fn registry() -> Result<Registry, String> {
                     ..RouteConfig::default()
                 });
             }
-            let mut handlers = config.route_handlers();
+            let mut handlers = config.route_handlers_with_tls(&worker.tls);
             let router = Router::with_handler_factory(&config, |route| {
                 match (route.match_type, route.method.as_str(), route.path.as_str()) {
                     (MatchType::Exact, "POST", "/count") => Ok(Arc::new(CountHandler)),

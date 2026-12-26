@@ -503,7 +503,9 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
     };
     let (variables, tls) = registry.validate_with_contexts(&init.config)?;
     if tls.certificate_digest() != snapshot.tls_certificates {
-        return Err("worker TLS certificates differ from the validated generation".into());
+        return Err(
+            "worker TLS certificates or CA bundles differ from the validated generation".into(),
+        );
     }
     listeners.tls = tls;
     let (bytes, regions) = crate::shared_layout(&init.config, &registry)?;

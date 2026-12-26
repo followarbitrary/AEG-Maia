@@ -6,7 +6,8 @@
 //! then inherited by direct `fork` on Linux. On Windows the same executable
 //! builds an equivalent registry in every worker and repeats validation and
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
-//! `validate`, `validate_and_declare_tls`, `register_variables`, `validate_variables`, `listeners`,
+//! `validate`, `validate_and_declare_tls`, `client_tls_policies`,
+//! `register_variables`, `validate_variables`, `listeners`,
 //! `udp_listeners`, and `shared_regions` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
@@ -25,7 +26,7 @@
 use crate::config::Config;
 use crate::event::EventBus;
 use crate::memory::RegionSpec;
-use crate::net::tls::{TlsContextManager, TlsContextSpec};
+use crate::net::tls::{ClientTlsDeclaration, TlsContextManager, TlsContextSpec};
 use crate::net::{AcceptedConnection, ListenerBinding, ListenerSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -94,7 +95,7 @@ pub struct WorkerContext {
     pub variables: crate::variables::Registry,
     /// Core capabilities for worker-private outbound TCP and assigned UDP listeners.
     pub connector: crate::net::Connector,
-    /// Prepared inbound contexts with private session caches for this worker.
+    /// Inbound and outbound TLS contexts with worker-private session caches.
     pub tls: TlsContextManager,
     pub pool: crate::memory::BufferPool,
     /// Persistent mapping inherited by every generation of this master.
@@ -143,6 +144,16 @@ pub trait Module: Send + Sync {
         config: Option<&toml::Value>,
     ) -> Result<Vec<TlsContextSpec>, String> {
         self.validate(config)?;
+        Ok(Vec::new())
+    }
+
+    /// Declare every explicit outbound TLS policy, including unused or
+    /// overridden entries. Core preloads files without opening a platform
+    /// trust store. Resolve transport handles in `start` via `WorkerContext::tls`.
+    fn client_tls_policies(
+        &self,
+        _config: Option<&toml::Value>,
+    ) -> Result<Vec<ClientTlsDeclaration>, String> {
         Ok(Vec::new())
     }
 
@@ -318,7 +329,7 @@ impl Registry {
             .map(|(variables, _)| variables)
     }
 
-    /// Prepare the immutable variable plan and all server contexts for a
+    /// Prepare the immutable variable plan and TLS contexts for a
     /// single configuration. Nothing is installed globally or in the registry.
     pub fn validate_with_contexts(
         &self,
@@ -339,11 +350,14 @@ impl Registry {
                 return Err(format!("configuration refers to unknown module {name:?}"));
             }
         }
-        let mut tls = TlsContextManager::default();
+        let mut tls = TlsContextManager::for_registry();
         for module in &self.modules {
+            let section = config.modules.get(module.name());
             module
-                .validate_and_declare_tls(config.modules.get(module.name()))
+                .validate_and_declare_tls(section)
                 .and_then(|specs| tls.register(module.name(), specs, sources))
+                .and_then(|()| module.client_tls_policies(section))
+                .and_then(|policies| tls.register_clients(policies, sources))
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
         }
         self.listener_plan(config)?;

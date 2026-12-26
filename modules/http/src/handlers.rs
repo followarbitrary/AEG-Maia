@@ -4,6 +4,7 @@ use crate::{
     BodyMode, Handler, Header, HttpContext, Reply, Response, ReverseProxyHandler, RouteConfig,
     StaticFileHandler, StreamResponse,
 };
+use aeg_maia::net::tls::TlsContextManager;
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -71,15 +72,19 @@ impl RouteConfig {
     /// [`crate::HttpConfig::route_handlers`] with the original route reference
     /// so the handler binds the correct worker and shared state.
     pub fn build_handler(&self) -> Result<Arc<dyn Handler>, String> {
-        self.build_in_site(None)
+        self.build_in_site(None, &TlsContextManager::default())
     }
 
-    fn build_in_site(&self, site: Option<&crate::SiteConfig>) -> Result<Arc<dyn Handler>, String> {
+    fn build_in_site(
+        &self,
+        site: Option<&crate::SiteConfig>,
+        tls: &TlsContextManager,
+    ) -> Result<Arc<dyn Handler>, String> {
         if self.proxy_upstream.is_some() {
             return Err("named upstreams require HttpConfig::route_handlers().build(route)".into());
         }
         if self.proxy_pass.is_some() || self.proxy_backends.is_some() {
-            return Ok(Arc::new(ReverseProxyHandler::from_route(self, site)?));
+            return Ok(Arc::new(ReverseProxyHandler::from_route(self, site, tls)?));
         }
         if self.websocket {
             return Ok(Arc::new(crate::websocket::Echo));
@@ -109,17 +114,34 @@ impl RouteConfig {
     }
 }
 
+enum Contexts<'a> {
+    Worker(&'a TlsContextManager),
+    Standalone(Box<TlsContextManager>),
+}
+
 /// Bind configured handlers once per worker. Reuse this factory when combining
 /// custom routes with named upstreams in Router::with_handler_factory.
 pub struct RouteHandlers<'a> {
     config: &'a crate::HttpConfig,
+    tls: Contexts<'a>,
     named: std::collections::BTreeMap<String, Arc<ReverseProxyHandler>>,
 }
 
 impl crate::HttpConfig {
+    /// Standalone factory with its own client TLS contexts.
     pub fn route_handlers(&self) -> RouteHandlers<'_> {
         RouteHandlers {
             config: self,
+            tls: Contexts::Standalone(Box::default()),
+            named: Default::default(),
+        }
+    }
+
+    /// Bind proxy routes using the prepared policies from `WorkerContext::tls`.
+    pub fn route_handlers_with_tls<'a>(&'a self, tls: &'a TlsContextManager) -> RouteHandlers<'a> {
+        RouteHandlers {
+            config: self,
+            tls: Contexts::Worker(tls),
             named: Default::default(),
         }
     }
@@ -130,11 +152,15 @@ impl RouteHandlers<'_> {
     /// per-route health state are scoped to their owning site. In a config
     /// with sites, proxy routes from outside the config are ambiguous.
     pub fn build(&mut self, route: &RouteConfig) -> Result<Arc<dyn Handler>, String> {
+        let tls: &TlsContextManager = match &self.tls {
+            Contexts::Worker(contexts) => contexts,
+            Contexts::Standalone(contexts) => contexts,
+        };
         if route.proxy_upstream.is_none()
             && route.proxy_pass.is_none()
             && route.proxy_backends.is_none()
         {
-            return route.build_handler();
+            return route.build_in_site(None, tls);
         }
         let site = self.config.site_for_route(route);
         if site.is_none() && !self.config.sites.is_empty() && !route.belongs_to(&self.config.routes)
@@ -144,7 +170,7 @@ impl RouteHandlers<'_> {
             );
         }
         let Some(name) = &route.proxy_upstream else {
-            return route.build_in_site(site);
+            return route.build_in_site(site, tls);
         };
         let upstream = self
             .config
@@ -154,7 +180,7 @@ impl RouteHandlers<'_> {
             handler.clone()
         } else {
             let proxy =
-                ReverseProxyHandler::from_named(&upstream.key, upstream.group, upstream.site)
+                ReverseProxyHandler::from_named(&upstream.key, upstream.group, upstream.site, tls)
                     .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
             let handler = Arc::new(proxy);
             self.named.insert(upstream.key, handler.clone());

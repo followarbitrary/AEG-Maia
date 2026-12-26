@@ -15,7 +15,6 @@ httpdate = "1.0.3"
 memchr = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode"] }
 ring = "0.17"
-rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 

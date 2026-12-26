@@ -325,9 +325,7 @@ proxy_tls = {{ server_name = "wrong.test" }}
     assert!(runtime.master.wait().success());
 }
 
-#[test]
-fn reverse_proxy_tls_requires_and_isolates_client_identity() {
-    let mut runtime = Runtime::start();
+fn install_mutual_tls_origin(runtime: &mut Runtime) -> (Origin, Certificate) {
     let directory = &runtime.directory.0;
     let (ca, ca_key) = issue_ca(directory, "client-ca.pem");
     let key = KeyPair::generate().unwrap();
@@ -341,7 +339,7 @@ fn reverse_proxy_tls_requires_and_isolates_client_identity() {
     let origin = Origin::signed(directory, Some(&ca));
     let address = origin.listener.local_addr().unwrap();
     install_routes(
-        &mut runtime,
+        runtime,
         &format!(
             r#"
 [[modules.http.routes]]
@@ -356,7 +354,11 @@ proxy_tls = {{ ca_file = "ca.pem", server_name = "origin.test" }}
         ),
     );
 
-    let first = request(&runtime, "/authenticated");
+    (origin, client_cert)
+}
+
+fn authenticated_request(runtime: &Runtime, origin: &Origin, client_cert: &Certificate) -> Peer {
+    let first = request(runtime, "/authenticated");
     let mut pooled = origin.accept();
     origin.serve(
         &mut pooled,
@@ -369,6 +371,53 @@ proxy_tls = {{ ca_file = "ca.pem", server_name = "origin.test" }}
         *client_cert.der()
     );
     expect_status(first, 200);
+    pooled
+}
+
+#[test]
+fn same_generation_respawn_keeps_proxy_trust_and_client_identity_without_pem_files() {
+    let mut runtime = Runtime::start();
+    let (origin, client_cert) = install_mutual_tls_origin(&mut runtime);
+    drop(authenticated_request(&runtime, &origin, &client_cert));
+
+    // Remove only the upstream trust anchor and client identity. The proxy's
+    // inbound HTTPS listener and the independent mTLS origin stay available.
+    for file in ["ca.pem", "client.pem", "client-key.pem"] {
+        fs::remove_file(runtime.directory.0.join(file)).unwrap();
+    }
+    let spawned = "master: spawned generation=2 ";
+    let worker: i32 = runtime
+        .events()
+        .lines()
+        .find(|line| line.contains(spawned))
+        .and_then(|line| line.split_whitespace().find_map(|s| s.strip_prefix("pid=")))
+        .expect("proxy worker PID")
+        .parse()
+        .unwrap();
+    assert!(worker > 1 && worker != runtime.master.group);
+    // SAFETY: install_routes waited for generation 1 to exit. Target only
+    // the generation 2 worker belonging to this isolated test master.
+    unsafe {
+        assert_eq!(libc::getpgid(worker), runtime.master.group);
+        assert_eq!(libc::kill(worker, libc::SIGKILL), 0);
+    }
+    runtime.wait_log(&format!(" pid={worker} status={}|", libc::SIGKILL));
+    let events = runtime.wait_log(" incarnation=3|");
+    assert_eq!(events.matches(spawned).count(), 2, "{events}");
+    runtime.health("ok");
+
+    // A replacement cannot use the previous worker's pooled connection.
+    // Verify the original leaf on a new connection at the upstream server.
+    drop(authenticated_request(&runtime, &origin, &client_cert));
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn reverse_proxy_tls_requires_and_isolates_client_identity() {
+    let mut runtime = Runtime::start();
+    let (origin, client_cert) = install_mutual_tls_origin(&mut runtime);
+    let mut pooled = authenticated_request(&runtime, &origin, &client_cert);
 
     let anonymous = request(&runtime, "/anonymous");
     let mut rejected = origin.accept();

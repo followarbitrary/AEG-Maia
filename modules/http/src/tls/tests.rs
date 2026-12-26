@@ -75,6 +75,37 @@ fn http_registry() -> Registry {
 }
 
 #[test]
+fn worker_binds_named_and_inline_upstreams_from_the_prepared_credentials() {
+    let ca = Fixture::new();
+    let mut config = Config::default();
+    config.modules.insert(
+        "http".into(),
+        toml::Value::Table(toml::toml! {
+            [upstreams.api]
+            backends = [{address="https://localhost"}]
+            [upstreams.api.tls]
+            ca_file = (ca.tls.certificate.clone())
+            [[routes]]
+            proxy_upstream = "api"
+            [[routes]]
+            path = "/inline"
+            proxy_pass = "https://other.example"
+            [routes.proxy_tls]
+            ca_file = (ca.tls.certificate.clone())
+        }),
+    );
+    let http = HttpConfig::parse(config.modules.get("http")).unwrap();
+    let (_, template) = http_registry().validate_with_contexts(&config).unwrap();
+    crate::Router::new(&http).unwrap();
+    drop(ca);
+    let tls = template.for_worker().unwrap();
+    crate::router::worker_handler(&http, None, &tls).unwrap();
+    // Standalone graphs own independent managers and must still read their inputs.
+    assert!(crate::Router::new(&http).is_err());
+    assert!(http.routes[1].build_handler().is_err());
+}
+
+#[test]
 fn http_declares_transport_policy_without_opening_keys() {
     let http = HttpModule::new();
     assert!(http.validate_and_declare_tls(None).unwrap().is_empty());

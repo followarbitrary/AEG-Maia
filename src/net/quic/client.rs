@@ -101,6 +101,26 @@ impl Client {
         )
     }
 
+    /// Start a new handshake from a worker-local QUIC context.
+    pub fn connect_with_context(
+        connector: &Connector,
+        remote: RemoteEndpoint,
+        tls: &crate::net::tls::QuicClientTlsContext,
+        timeout: Duration,
+        waker: &Waker,
+        max_streams: usize,
+    ) -> io::Result<Self> {
+        Self::connect_with_stream_limit(
+            connector,
+            remote,
+            tls.client_config().clone(),
+            tls.server_name().clone(),
+            timeout,
+            waker,
+            max_streams,
+        )
+    }
+
     /// Start a connection with a local limit on simultaneous requests
     /// (1 through [MAX_CLIENT_BIDI_STREAMS]). Peer stream credit still
     /// applies. This limit does not restrict the lifetime request count.

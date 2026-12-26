@@ -1,10 +1,11 @@
 //! Native TLS and UDP checks against an assembled Windows master and workers.
-use super::{Runtime, address};
+use super::{Runtime, address, connect};
 use aeg_maia::net::tls::rustls;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[path = "../http_runtime/h2_client.rs"]
@@ -117,6 +118,134 @@ static_root = "public"
     assert_eq!(tls.conn.alpn_protocol(), Some(b"h2".as_slice()));
     drop(tls);
     runtime.stop();
+}
+
+fn upstream_credentials(runtime: &Runtime) -> (rustls::ServerConfig, rcgen::Certificate) {
+    use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+    use rustls::{pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier};
+
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca_key = KeyPair::generate().unwrap();
+    let ca = params.self_signed(&ca_key).unwrap();
+    let issue = |name: &str, usage| {
+        let key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![name.into()]).unwrap();
+        params.extended_key_usages.push(usage);
+        (params.signed_by(&key, &ca, &ca_key).unwrap(), key)
+    };
+    let (proxy, proxy_key) = issue("proxy.test", ExtendedKeyUsagePurpose::ClientAuth);
+    let (origin, origin_key) = issue("origin.test", ExtendedKeyUsagePurpose::ServerAuth);
+    fs::write(runtime.dir.join("ca.pem"), ca.pem()).unwrap();
+    fs::write(runtime.dir.join("client.pem"), proxy.pem()).unwrap();
+    fs::write(
+        runtime.dir.join("client-key.pem"),
+        proxy_key.serialize_pem(),
+    )
+    .unwrap();
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca.der().clone()).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = WebPkiClientVerifier::builder_with_provider(roots.into(), provider.clone())
+        .build()
+        .unwrap();
+    let mut server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![origin.der().clone()],
+            PrivatePkcs8KeyDer::from(origin_key.serialize_der()).into(),
+        )
+        .unwrap();
+    server.alpn_protocols.push(b"http/1.1".to_vec());
+    (server, proxy)
+}
+
+#[test]
+fn https_proxy_reloads_ca_and_client_identity_at_unchanged_paths() {
+    fn control(runtime: &Runtime, action: &str) {
+        let command = runtime.command().args(["-s", action]).spawn().unwrap();
+        runtime.wait_child_exit(command);
+    }
+
+    let mut runtime = Runtime::new();
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let upstream = origin.local_addr().unwrap();
+    let addr = address();
+    let config = format!(
+        r#"
+[process]
+listen = []
+workers = 1
+[modules.http]
+listen = ["{addr}"]
+[[modules.http.routes]]
+path = "/api"
+proxy_pass = "https://{upstream}"
+proxy_tls = {{ server_name = "origin.test", ca_file = "ca.pem", client_cert = "client.pem", client_key = "client-key.pem" }}
+"#
+    );
+    for generation in 1..=2 {
+        // Reissue both leaf certificates with a new local CA. Only PEM files
+        // change, so the same route and origin address must pick up the new trust.
+        let (server, proxy) = upstream_credentials(&runtime);
+        if generation == 1 {
+            runtime.start(&config);
+        } else {
+            control(&runtime, "reload");
+            runtime.wait_log("master: active generation=2");
+            runtime.wait_log("master: reaped generation=1");
+        }
+        let mut client = connect(addr);
+        client
+            .write_all(b"GET /api HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut accepted = None;
+        runtime.wait_for("HTTPS upstream connection", || match origin.accept() {
+            Ok((socket, _)) => {
+                accepted = Some(socket);
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+            Err(e) => panic!("upstream accept failed: {e}"),
+        });
+        let socket = accepted.unwrap();
+        // Winsock inherits the listener's nonblocking mode on accept.
+        socket.set_nonblocking(false).unwrap();
+        socket.set_read_timeout(Some(TIMEOUT)).unwrap();
+        socket.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let tls = rustls::ServerConnection::new(server.into()).unwrap();
+        let mut peer = BufReader::new(rustls::StreamOwned::new(tls, socket));
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            assert!(peer.read_line(&mut request).unwrap() > 0);
+            assert!(request.len() <= 16384);
+        }
+        assert!(request.starts_with("GET /api HTTP/1.1\r\n"), "{request}");
+        let tls = peer.get_mut();
+        assert_eq!(tls.conn.server_name(), Some("origin.test"));
+        assert_eq!(tls.conn.alpn_protocol(), Some(b"http/1.1".as_slice()));
+        assert_eq!(tls.conn.peer_certificates().unwrap()[0], *proxy.der());
+        write!(
+            tls,
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{generation}"
+        )
+        .unwrap();
+        tls.flush().unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert!(
+            response.ends_with(&format!("\r\n\r\n{generation}")),
+            "{response}"
+        );
+    }
+    control(&runtime, "stop");
+    runtime.wait_exit();
 }
 
 fn udp_listener() -> SocketAddr {

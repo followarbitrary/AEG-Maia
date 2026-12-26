@@ -527,7 +527,7 @@ HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3 都通过 [`HttpContext`](src/types.rs) 
 
 自行装配应用时，一个应用只注册一个名为 `http` 的实例。可用 `HttpModule::with_handler(Arc::new(MyHandler))` 将整个 HTTP 实例交给可安全跨 fork 继承的处理器。需要在 worker 创建资源时，使用 `HttpModule::with_handler_factory`。工厂在每个 worker 启动时接收 `&WorkerContext` 和 `&HttpConfig`。
 
-要替换个别路由，在模块工厂内调用一次 `config.route_handlers()`，让 `Router::with_handler_factory` 的闭包复用这个工厂。下面的注册函数让配置中的 `GET /health` 返回当前 worker 的运行秒数。其余路由交给 `handlers.build(route)`，包括引用命名上游组的路由。
+要替换个别路由，在模块工厂内调用一次 `config.route_handlers_with_tls(&ctx.tls)` 以复用本代已校验的代理凭据，让 `Router::with_handler_factory` 的闭包复用这个工厂。下面的注册函数让配置中的 `GET /health` 返回当前 worker 的运行秒数。其余路由交给 `handlers.build(route)`，包括引用命名上游组的路由。
 
 ```rust
 use aeg_maia::module::Registry;
@@ -549,8 +549,8 @@ impl Handler for Health {
 }
 
 pub fn register_http(registry: &mut Registry) -> Result<(), String> {
-    let module = HttpModule::with_handler_factory(|_ctx, config| {
-        let mut handlers = config.route_handlers();
+    let module = HttpModule::with_handler_factory(|ctx, config| {
+        let mut handlers = config.route_handlers_with_tls(&ctx.tls);
         let bind = |route: &RouteConfig| -> Result<Arc<dyn Handler>, String> {
             if route.match_type == MatchType::Exact
                 && route.path == "/health"
@@ -566,7 +566,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 }
 ```
 
-已有的 `route.build_handler()` 仍可单独构建内联响应、静态文件、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。启用站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
+独立构建时，`config.route_handlers()` 和 `Router::new` 使用各自的 Core 上下文管理器，首次绑定上游时需要能读取凭据文件。`route.build_handler()` 仍可单独构建内联响应、静态文件、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。启用站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
 
 | 业务场景 | 接口与行为 |
 | --- | --- |
@@ -892,6 +892,8 @@ proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 
 HTTP 使用[跨代共享区](../../README.md#跨代共享区)保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 [`RouteHandlers`](#自定义-handler-和流式传输) 绑定。直接在 worker 工厂中调用 `ReverseProxyHandler::from_backends(&nodes, tls, health)?` 创建的组仅在这个 worker 内共享状态。
 
 ### 上游 TLS
+
+HTTP 负责选择上游、声明配置和指定 ALPN。[Core 管理出站 TLS 上下文](../../docs/tls.md#出站-tls)，在 worker 启动时按策略复用客户端配置。新连接独立握手，已建立的连接仍按[上游连接池](#上游连接池)规则复用。主动健康检查与普通代理使用相同的 HTTP/1.1 上下文。轮换 CA 或客户端凭据后请执行 `-s reload`。
 
 普通代理配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。WebSocket 上游的 ALPN 由 `websocket_upstream_version` 决定。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
 

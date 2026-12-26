@@ -550,8 +550,13 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
-        let proxy =
-            crate::ReverseProxyHandler::from_named("api", &config.upstreams["api"], None).unwrap();
+        let proxy = crate::ReverseProxyHandler::from_named(
+            "api",
+            &config.upstreams["api"],
+            None,
+            &aeg_maia::net::tls::TlsContextManager::default(),
+        )
+        .unwrap();
         proxy.group.bind(&worker, &proxy.region.unwrap()).unwrap();
         proxy.group
     }

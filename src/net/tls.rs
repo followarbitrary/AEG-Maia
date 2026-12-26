@@ -1,6 +1,11 @@
 //! Protocol-neutral, bounded nonblocking TLS for accepted and outbound connections.
 //! No sockets, threads, or process-global crypto provider are created.
 
+mod client;
+pub use client::{
+    ClientTlsContext, ClientTlsDeclaration, ClientTlsKey, ClientTlsPolicy, QuicClientTlsContext,
+    TcpClientTlsContext,
+};
 mod context;
 pub use context::{
     QuicTlsContext, SniCertificateConfig, SniPolicy, TcpTlsContext, TlsContextManager,

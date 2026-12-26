@@ -32,6 +32,7 @@ use crate::{
     BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, Reply, Request,
     Response, StreamResponse, WebSocketUpstream,
 };
+use aeg_maia::net::tls::{ClientTlsKey, TlsContextManager};
 use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
 pub(crate) use pool::Pool;
 use pool::Socket;
@@ -57,7 +58,7 @@ struct PoolKey {
     // Explicit global groups use the worker's original, unscoped pool.
     site: Option<Arc<str>>,
     authority: String,
-    tls: Option<tls::TlsKey>,
+    tls: Option<ClientTlsKey>,
 }
 
 struct Upstream {
@@ -128,9 +129,13 @@ impl Upstream {
         weight: u16,
         max_in_flight: usize,
         site: Option<Arc<str>>,
+        contexts: &TlsContextManager,
     ) -> Result<Origin, String> {
         let authority = self.authority();
-        let tls = self.tls.map(|policy| policy.load(&self.host)).transpose()?;
+        let tls = self
+            .tls
+            .map(|policy| tls::ClientTls::prepare(contexts, &policy, &self.host))
+            .transpose()?;
         let target = match self.peer {
             Some(peer) => Target::Fixed(Arc::from([peer])),
             None => Target::Name {
@@ -142,7 +147,7 @@ impl Upstream {
             key: Arc::new(PoolKey {
                 site,
                 authority,
-                tls: tls.as_ref().map(|client| client.key.clone()),
+                tls: tls.as_ref().map(|client| client.http1.key().clone()),
             }),
             target,
             tls: tls.map(Arc::new),
@@ -162,7 +167,7 @@ struct Origin {
 }
 
 /// One worker's HTTP and WebSocket upstreams. Clones share scheduling and health.
-/// TLS roots are loaded at construction. DNS and I/O run on the worker.
+/// Construction binds Core TLS handles. DNS and I/O run on the worker.
 /// Only a restrictive worker Host policy bound by `on_worker_start` enables
 /// forwarding matching authorities in X-Forwarded-Host.
 #[derive(Debug, Clone)]
@@ -201,7 +206,9 @@ fn parse_nodes(
         policy.validate()?;
     }
     if let Some(options) = options {
-        options.validate_structure()?;
+        options
+            .validate_structure()
+            .map_err(|e| format!("proxy_tls.{e}"))?;
     }
     let mut unique = std::collections::BTreeSet::new();
     let mut secure = None;
@@ -214,7 +221,8 @@ fn parse_nodes(
             validate_proxy_limit("max_in_flight", backend.max_in_flight)?;
             let upstream = Upstream::parse(&backend.address, backend.tls.as_ref().or(options))?;
             if let Some(tls) = &upstream.tls {
-                tls.identity(&upstream.host)?;
+                tls.identity(&upstream.host)
+                    .map_err(|e| format!("proxy_tls.{e}"))?;
             }
             Ok(upstream)
         };
@@ -327,8 +335,10 @@ impl ReverseProxyHandler {
         name: &str,
         config: &crate::UpstreamConfig,
         site: Option<&crate::SiteConfig>,
+        contexts: &TlsContextManager,
     ) -> Result<Self, String> {
         let mut proxy = Self::build_in_site(
+            contexts,
             site,
             &config.backends,
             config.tls.as_ref(),
@@ -342,8 +352,10 @@ impl ReverseProxyHandler {
     pub(crate) fn from_route(
         route: &crate::RouteConfig,
         site: Option<&crate::SiteConfig>,
+        contexts: &TlsContextManager,
     ) -> Result<Self, String> {
         let mut proxy = Self::build_in_site(
+            contexts,
             site,
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
@@ -380,10 +392,18 @@ impl ReverseProxyHandler {
         health: Option<&ProxyHealthConfig>,
         max_in_flight: usize,
     ) -> Result<Self, String> {
-        Self::build_in_site(None, backends, options, health, max_in_flight)
+        Self::build_in_site(
+            &TlsContextManager::default(),
+            None,
+            backends,
+            options,
+            health,
+            max_in_flight,
+        )
     }
 
     fn build_in_site(
+        contexts: &TlsContextManager,
         site: Option<&crate::SiteConfig>,
         backends: &[ProxyBackend],
         options: Option<&ProxyTlsConfig>,
@@ -407,8 +427,13 @@ impl ReverseProxyHandler {
             .zip(backends)
             .enumerate()
             .map(|(index, (node, backend))| {
-                node.build(backend.weight, backend.max_in_flight, scope.clone())
-                    .map_err(|e| format!("proxy backend [{index}]: {e}"))
+                node.build(
+                    backend.weight,
+                    backend.max_in_flight,
+                    scope.clone(),
+                    contexts,
+                )
+                .map_err(|e| format!("proxy backend [{index}]: {e}"))
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
@@ -1665,8 +1690,13 @@ mod tests {
             aeg_maia::timer::TimerService::new(),
             &config,
         );
-        let handler =
-            ReverseProxyHandler::from_named("api", &config.upstreams["api"], None).unwrap();
+        let handler = ReverseProxyHandler::from_named(
+            "api",
+            &config.upstreams["api"],
+            None,
+            &TlsContextManager::default(),
+        )
+        .unwrap();
         let other = ReverseProxyHandler::from_authority("localhost:80").unwrap();
         handler.on_worker_start(&worker).unwrap();
         other.on_worker_start(&worker).unwrap();

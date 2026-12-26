@@ -126,7 +126,7 @@ fn tls_site_identity_is_checked_before_upload_and_for_each_request() {
         client_hello: None,
     });
     for custom in [None, Some(Fallback::reply(200, None))] {
-        let (handler, _) = worker_handler(&cfg, custom).unwrap();
+        let (handler, _) = worker_handler(&cfg, custom, &TlsContextManager::default()).unwrap();
         for version in [Version::Http11, Version::Http2, Version::Http3] {
             for (host, accepted) in [
                 ("b.test", false),

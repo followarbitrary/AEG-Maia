@@ -545,6 +545,20 @@ impl Connection {
         })
     }
 
+    /// Create a fresh client handshake from a worker-local TCP context.
+    /// The caller may shorten the timeout to the remaining connection budget.
+    pub fn start_tls_client_context(
+        &mut self,
+        context: &tls::TcpClientTlsContext,
+        timeout: std::time::Duration,
+    ) -> io::Result<()> {
+        self.start_tls_client(
+            context.client_config().clone(),
+            context.server_name().clone(),
+            timeout,
+        )
+    }
+
     /// Upgrade an outbound TCP connection before writing application data.
     /// The connector already registered the socket. Its reactor sends the
     /// ClientHello and validates the peer against the supplied name and config.

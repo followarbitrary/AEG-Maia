@@ -2,7 +2,7 @@
 
 use super::request::hop_by_hop;
 use crate::types::{is_token, valid_header_value};
-use crate::v1::parser::parse_parameters;
+use crate::v1::parser::{HeadFields, parse_parameters};
 use crate::websocket::handshake;
 use crate::{Header, Http1BodyHint, HttpContext};
 use std::io::{self, ErrorKind, Read};
@@ -19,10 +19,19 @@ const READ_BUDGET: usize = 8;
 const CHUNKS_PER_READ: usize = 64;
 
 thread_local! {
+    // The downstream HTTP/1 encoder has consumed these fields. Same strict
+    // limits as the request parser: four scrubbed slots per worker thread.
+    static SPARE_FIELDS: std::cell::Cell<Vec<Header>> =
+        const { std::cell::Cell::new(Vec::new()) };
+
     // Only the proxy's core sockets read into this buffer. The decoder
     // consumes the initialized prefix before returning to the caller.
     static UPSTREAM_READ: std::cell::RefCell<[u8; BLOCK]> =
         const { std::cell::RefCell::new([0; BLOCK]) };
+}
+
+pub(crate) fn recycle_fields(fields: Vec<Header>) {
+    SPARE_FIELDS.set(crate::v1::parser::recycled_fields(fields));
 }
 
 #[derive(Debug)]
@@ -253,6 +262,8 @@ impl Decoder {
                 if keep != 0 {
                     if matches!(phase, Phase::Size) {
                         self.wire.reserve_exact(keep.max(INITIAL_CHUNK_BUFFER));
+                    } else if matches!(phase, Phase::Fixed(len) if len == keep as u64) {
+                        self.wire = crate::wire::take(&crate::wire::PREFETCH, keep);
                     }
                     self.wire.extend_from_slice(&bytes[end..end + keep]);
                 }
@@ -502,7 +513,10 @@ impl Decoder {
     }
 
     fn release_wire(&mut self) {
-        self.wire = Vec::new();
+        let wire = std::mem::take(&mut self.wire);
+        if matches!(self.phase, Phase::Fixed(_)) {
+            crate::wire::release(&crate::wire::PREFETCH, wire);
+        }
         self.start = 0;
         #[cfg(windows)]
         if let Some(charge) = self.growth.take() {
@@ -593,22 +607,28 @@ fn scan_frame(
     head: bool,
 ) -> io::Result<Option<usize>> {
     let mut pos = *scanned;
-    while pos < bytes.len().min(limit) {
-        match bytes[pos] {
-            b'\n' => return Err(invalid()),
-            b'\r' if pos + 1 == bytes.len() => break,
-            b'\r' if bytes[pos + 1] != b'\n' => return Err(invalid()),
-            b'\r' => {
-                pos += 2;
-                if pos > limit {
-                    return Err(invalid());
-                }
-                if !head || bytes[..pos].ends_with(b"\r\n\r\n") {
-                    *scanned = 0;
-                    return Ok(Some(pos));
-                }
-            }
-            _ => pos += 1,
+    let stop = bytes.len().min(limit);
+    while pos < stop {
+        // Skip runs of ordinary field bytes in one search. A split CR must
+        // stay in the next scan, and a bare LF anywhere remains invalid.
+        let Some(offset) = memchr::memchr2(b'\r', b'\n', &bytes[pos..stop]) else {
+            pos = stop;
+            break;
+        };
+        pos += offset;
+        if bytes[pos] != b'\r' {
+            return Err(invalid());
+        }
+        if pos + 1 == stop {
+            break;
+        }
+        if bytes[pos + 1] != b'\n' {
+            return Err(invalid());
+        }
+        pos += 2;
+        if !head || bytes[..pos].ends_with(b"\r\n\r\n") {
+            *scanned = 0;
+            return Ok(Some(pos));
         }
     }
     *scanned = pos;
@@ -632,7 +652,7 @@ fn text(bytes: &[u8]) -> io::Result<&str> {
 }
 
 fn field(line: &str) -> io::Result<(&str, &str)> {
-    let colon = memchr::memchr(b':', line.as_bytes()).ok_or_else(invalid)?;
+    let colon = crate::byteclass::find(line.as_bytes(), b':').ok_or_else(invalid)?;
     let (name, value) = (&line[..colon], &line[colon + 1..]);
     if !is_token(name) || !valid_header_value(value) {
         return Err(invalid());
@@ -769,7 +789,7 @@ fn parse_head(
         return Err(invalid());
     }
     let mut has_upgrade = false;
-    let mut headers = Vec::new();
+    let mut headers = HeadFields::new(SPARE_FIELDS.take());
     let mut nominated = ConnectionOptions::default();
     let mut length = None;
     let mut chunked = false;
@@ -820,12 +840,10 @@ fn parse_head(
             cache_veto = true;
             trailer_lines.push(value);
         } else if !hop_by_hop(name) && !name.eq_ignore_ascii_case("x-request-id") {
-            headers.push(Header {
-                name: name.into(),
-                value: value.into(),
-            });
+            headers.push(name, value);
         }
     }
+    let mut headers = headers.finish();
     if (chunked && length.is_some())
         || ((status < 200 || status == 204) && (chunked || length.is_some()))
         || (status == 205 && (chunked || length.is_some_and(|n| n != 0)))
@@ -944,6 +962,107 @@ mod tests {
     use super::*;
     use crate::websocket::handshake::tests::{handshake, header};
     use std::io::{ErrorKind, Read};
+
+    #[test]
+    fn short_fixed_responses_reuse_an_exact_drained_buffer() {
+        let mut previous = None;
+        for fill in [b'x', b'y'] {
+            let mut wire = b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n".to_vec();
+            wire.extend_from_slice(&[fill; 1024]);
+            let mut decoder = Decoder::new(false);
+            decoder.read_head(&mut wire.as_slice()).unwrap().unwrap();
+            assert_eq!(decoder.buffered_bytes(), 1024);
+            if let Some(ptr) = previous {
+                assert_eq!(decoder.wire.as_ptr(), ptr);
+            }
+            let mut body = [0; 1024];
+            assert_eq!(
+                decoder.read_body(&mut io::empty(), &mut body).unwrap(),
+                1024
+            );
+            assert_eq!(body, [fill; 1024]);
+            assert!(decoder.reusable());
+            assert_eq!(decoder.buffered_bytes(), 0);
+            let spare = crate::wire::PREFETCH.take();
+            assert_eq!(spare.capacity(), 1024);
+            assert!(spare.is_empty());
+            previous = Some(spare.as_ptr());
+            crate::wire::PREFETCH.set(spare);
+        }
+    }
+
+    #[test]
+    fn frame_scanner_checks_split_crlf_before_binary_body_and_limit() {
+        for len in [0, 1, 15, 16, 31, 32, 63, 64, 127, 1024] {
+            let mut bytes = vec![b'x'; len];
+            bytes.extend_from_slice(b"\r\n\r\n\n\x00");
+            let end = len + 4;
+            for split in len..end {
+                let mut cursor = 0;
+                assert_eq!(
+                    scan_frame(&bytes[..split], &mut cursor, end, true).unwrap(),
+                    None
+                );
+                assert_eq!(
+                    scan_frame(&bytes, &mut cursor, end, true).unwrap(),
+                    Some(end)
+                );
+            }
+            assert!(scan_frame(&bytes, &mut 0, end - 1, true).is_err());
+            bytes[len + 1] = b'x';
+            assert!(scan_frame(&bytes, &mut 0, end, true).is_err());
+            bytes[len] = b'\n';
+            assert!(scan_frame(&bytes, &mut 0, end, true).is_err());
+        }
+    }
+
+    #[test]
+    fn short_proxy_fields_are_reused_without_carrying_over_old_response_data() {
+        let first = parse_head(
+            b"HTTP/1.1 200 OK\r\nX-A: old\r\nSet-Cookie: private\r\nDate: previous",
+            false,
+            None,
+        )
+        .unwrap()
+        .0
+        .headers;
+        let fields = first.as_ptr();
+        let name = first[0].name.as_ptr();
+        let value = first[0].value.as_ptr();
+        recycle_fields(first);
+        SPARE_FIELDS.with(|slot| {
+            let fields = slot.take();
+            assert!(
+                fields
+                    .iter()
+                    .all(|h| h.name.is_empty() && h.value.is_empty())
+            );
+            slot.set(fields);
+        });
+        let second = parse_head(b"HTTP/1.1 200 OK\r\nX-B: new\r\nX-Long: ok", false, None)
+            .unwrap()
+            .0
+            .headers;
+        assert_eq!(second.as_ptr(), fields);
+        assert_eq!(second[0].name.as_ptr(), name);
+        assert_eq!(second[0].value.as_ptr(), value);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].name, "X-B");
+        assert_eq!(second[0].value, "new");
+        assert_eq!(second[1].value.capacity(), 2);
+        assert_eq!(second[1].value, "ok");
+        let nested = parse_head(b"HTTP/1.1 200 OK\r\nX-C: new", false, None)
+            .unwrap()
+            .0
+            .headers;
+        assert_ne!(second.as_ptr(), nested.as_ptr());
+        recycle_fields(second);
+        let empty = parse_head(b"HTTP/1.1 204 No Content", false, None)
+            .unwrap()
+            .0
+            .headers;
+        assert_eq!(empty.capacity(), 0);
+    }
 
     #[test]
     fn borrowed_connection_tokens_keep_cross_line_filtering_and_distinct_limit() {

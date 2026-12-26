@@ -40,6 +40,7 @@ use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
 pub(crate) use pool::Pool;
 use pool::Socket;
 use response::Decoder;
+pub(crate) use response::recycle_fields;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -505,6 +506,8 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
+        let forward_trailers = prepared.accepts_trailers();
+        let poolable = !prepared.private && (!upgrade || multiplexed);
         let (upload, host_offset, opening) = if multiplexed {
             let remaining = prepared.remaining();
             let fields = prepared.fields(origin.tls.is_some(), self.forwarded_hosts.get())?;
@@ -529,19 +532,6 @@ impl ReverseProxyHandler {
                 None,
             )
         };
-        // Connection-bound authentication must not pass an identity to the
-        // next client or inherit an existing upstream authentication context.
-        let private = request.headers.iter().any(|header| {
-            header.name.eq_ignore_ascii_case("authorization")
-                && header
-                    .value
-                    .split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|scheme| {
-                        scheme.eq_ignore_ascii_case("NTLM")
-                            || scheme.eq_ignore_ascii_case("Negotiate")
-                    })
-        });
         let setup_deadline =
             now + ConnectOptions::default().timeout() + self.group.handshake_budget;
         let dial = Dial::new(
@@ -568,8 +558,8 @@ impl ReverseProxyHandler {
             upload,
             continuation: None,
             trailers: None,
-            forward_trailers: !upgrade && request::accepts_trailers(request),
-            poolable: !private && (!upgrade || multiplexed),
+            forward_trailers,
+            poolable,
         }))
     }
 }
@@ -1301,6 +1291,44 @@ mod tests {
         .unwrap()
         .unwrap()
         .request
+    }
+
+    #[test]
+    fn request_policy_distinguishes_connection_bound_auth_and_hop_te() {
+        let handler = ReverseProxyHandler::new(
+            RemoteEndpoint::new("127.0.0.1:8080".parse().unwrap()).unwrap(),
+        );
+        let mut request = test_request();
+        let relay = handler.start(&request, false).unwrap();
+        assert!(!relay.forward_trailers && relay.poolable);
+        for (name, value) in [
+            ("TE", "deflate"),
+            ("te", "gzip, TRAILERS"),
+            ("Authorization", "Bearer abc"),
+        ] {
+            request.headers.push(crate::Header {
+                name: name.into(),
+                value: value.into(),
+            });
+        }
+        let relay = handler.start(&request, false).unwrap();
+        assert!(relay.forward_trailers && relay.poolable);
+        let encoded = |relay: &Relay| String::from_utf8(relay.upload.output.clone()).unwrap();
+        assert!(!encoded(&relay).contains("TE: trailers"));
+        request.headers.push(crate::Header {
+            name: "Connection".into(),
+            value: "keep-alive, Te".into(),
+        });
+        for scheme in ["ntlm", "NEGOTIATE"] {
+            request.headers.push(crate::Header {
+                name: "authorization".into(),
+                value: format!("{scheme} key"),
+            });
+            let relay = handler.start(&request, false).unwrap();
+            assert!(relay.forward_trailers && !relay.poolable);
+            assert_eq!(encoded(&relay).matches("TE: trailers").count(), 1);
+            request.headers.pop();
+        }
     }
 
     #[test]

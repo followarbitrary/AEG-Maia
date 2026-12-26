@@ -299,7 +299,7 @@ fn a_scheduled_wake_is_not_an_upload_timeout() {
                 unreachable!()
             };
             input.wake_at = Some(turn.now);
-            assert_eq!(stream.deadline(turn.config), turn.now);
+            assert_eq!(stream.wake_before(timeout), Some(turn.now));
             assert_eq!(stream.timeout_deadline(turn.config), timeout);
             assert!(timeout > turn.now);
         },
@@ -576,6 +576,74 @@ fn buffered_upload_queues_credit_without_a_second_payload_copy() {
             }
             stream.advance(turn, &mut vec![], &mut 0, &mut Default::default());
             assert_eq!(turn.logs[0].status, 200);
+        },
+    );
+}
+
+#[test]
+fn a_drained_proxy_accepts_one_frame_directly_and_preserves_upload_backpressure() {
+    #[derive(Default)]
+    struct Upload {
+        pending: Vec<u8>,
+        blocked: bool,
+        polled: bool,
+    }
+    impl crate::Exchange for Upload {
+        fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+            assert!(self.pending.is_empty(), "multiple batches between polls");
+            self.pending.extend_from_slice(bytes);
+            Ok(())
+        }
+        fn buffered_bytes(&self) -> usize {
+            self.pending.capacity()
+        }
+        fn large_http2_uploads(&self) -> bool {
+            true
+        }
+        fn poll(&mut self, _: &ExchangeContext, _: &Waker, _: bool) -> Result<ExchangePoll, u16> {
+            assert!(
+                !self.polled || !self.pending.is_empty(),
+                "idle upload polled"
+            );
+            self.polled = true;
+            if !self.pending.is_empty() && !self.blocked {
+                self.blocked = true;
+                Ok(ExchangePoll::Wait(None))
+            } else {
+                self.pending.clear();
+                Ok(ExchangePoll::Receive)
+            }
+        }
+    }
+    with_stream(
+        &Buffered(Arc::default()),
+        false,
+        6 * CHUNK,
+        |stream, turn, conn| {
+            let input = stream.phase.input_mut().unwrap();
+            input.mode = BodyMode::Exchange(Box::new(Upload::default()));
+            input.response_charge = Some(CHUNK);
+            let poll = |stream: &mut Stream, turn: &mut Turn<'_>| {
+                stream.advance(turn, &mut vec![], &mut 0, &mut Default::default())
+            };
+            assert!(matches!(poll(stream, turn), Outcome::Pending));
+            // A response-only wake has no upload work to flush.
+            assert!(matches!(poll(stream, turn), Outcome::Pending));
+            let before = conn.buffer_limit();
+            stream.data(&[1; frame::MAX_FRAME], false, turn).unwrap();
+            let input = stream.phase.input().unwrap();
+            assert_eq!(input.data.capacity(), 0);
+            assert_eq!(input.mode.exchange_bytes(), frame::MAX_FRAME);
+            assert_eq!(before - conn.buffer_limit(), frame::MAX_FRAME);
+            assert_eq!(stream.queued(), frame::MAX_FRAME);
+            stream.data(b"tail", false, turn).unwrap();
+            assert!(matches!(poll(stream, turn), Outcome::Pending));
+            assert_eq!(stream.queued(), 4);
+            assert!(matches!(poll(stream, turn), Outcome::Progress));
+            assert_eq!(stream.queued(), 0);
+            assert!(matches!(poll(stream, turn), Outcome::Pending));
+            stream.data(&[1; frame::MAX_FRAME], false, turn).unwrap();
+            assert_eq!(stream.phase.input().unwrap().data.capacity(), 0);
         },
     );
 }

@@ -35,7 +35,11 @@ fn scrub(text: &mut String) {
 pub(super) fn recycle_head(request: &mut Request) {
     let mut uri = std::mem::take(&mut request.uri);
     scrub(&mut uri);
-    let mut headers = std::mem::take(&mut request.headers);
+    let headers = recycled_fields(std::mem::take(&mut request.headers));
+    SPARE_HEAD.set((uri, headers));
+}
+
+pub(crate) fn recycled_fields(mut headers: Vec<Header>) -> Vec<Header> {
     // Vec's first push allocates four Header slots. Never pass a larger
     // capacity to a later small request or retain a large head off-budget.
     if headers.capacity() == 4 {
@@ -46,7 +50,7 @@ pub(super) fn recycle_head(request: &mut Request) {
     } else {
         headers = Vec::new();
     }
-    SPARE_HEAD.set((uri, headers));
+    headers
 }
 
 // Unlike headers, the method is used through final response framing.
@@ -63,6 +67,40 @@ fn fill_text(mut spare: String, value: &str) -> String {
     debug_assert!(spare.is_empty());
     spare.push_str(value);
     spare
+}
+
+/// Refill only scrubbed slots of the same size. Never expose spare fields
+/// past the end of this head, even when the new head has no fields at all.
+pub(crate) struct HeadFields {
+    headers: Vec<Header>,
+    used: usize,
+}
+
+impl HeadFields {
+    pub(crate) fn new(headers: Vec<Header>) -> Self {
+        Self { headers, used: 0 }
+    }
+
+    pub(crate) fn push(&mut self, name: &str, value: &str) {
+        if let Some(field) = self.headers.get_mut(self.used) {
+            field.name = fill_text(std::mem::take(&mut field.name), name);
+            field.value = fill_text(std::mem::take(&mut field.value), value);
+        } else {
+            self.headers.push(Header {
+                name: name.to_owned(),
+                value: value.to_owned(),
+            });
+        }
+        self.used += 1;
+    }
+
+    pub(crate) fn finish(mut self) -> Vec<Header> {
+        if self.used == 0 {
+            return Vec::new();
+        }
+        self.headers.truncate(self.used);
+        self.headers
+    }
 }
 
 /// Lines from a UTF-8 head whose CRLF framing has already been validated.
@@ -675,8 +713,8 @@ fn parse_head(
     let mut lines = HeadLines(Some(text));
     let request_line = lines.next().unwrap_or_default();
     let (method, target, version) = parse_request_line(request_line)?;
-    let (uri, mut headers) = SPARE_HEAD.take();
-    let mut fields = 0;
+    let (uri, spare) = SPARE_HEAD.take();
+    let mut headers = HeadFields::new(spare);
     let mut host = false;
     let mut content_length = None;
     let mut transfer_encoding = None;
@@ -688,7 +726,7 @@ fn parse_head(
     let mut connection_close = false;
     let mut connection_keep_alive = false;
     for line in lines {
-        if fields == MAX_HEADERS {
+        if headers.used == MAX_HEADERS {
             return Err(error(431, "Too many request headers"));
         }
         if line.starts_with([' ', '\t']) {
@@ -750,22 +788,9 @@ fn parse_head(
                 connection_names.insert(token.to_ascii_lowercase());
             }
         }
-        if let Some(field) = headers.get_mut(fields) {
-            field.name = fill_text(std::mem::take(&mut field.name), name);
-            field.value = fill_text(std::mem::take(&mut field.value), value);
-        } else {
-            headers.push(Header {
-                name: name.to_owned(),
-                value: value.to_owned(),
-            });
-        }
-        fields += 1;
+        headers.push(name, value);
     }
-    if fields == 0 {
-        headers = Vec::new();
-    } else {
-        headers.truncate(fields);
-    }
+    let mut headers = headers.finish();
     if !host {
         if version == Version::Http11 {
             return Err(error(400, "Host header required"));

@@ -494,7 +494,9 @@ impl Transport {
                 break;
             }
             calls -= 1;
-            match self.input.read(socket, reads.min(CHUNK)) {
+            // Input already limits the read to its initialized storage.
+            // Once it has grown, fetch a full DATA frame in one syscall.
+            match self.input.read(socket, reads) {
                 Ok(0) => {
                     self.eof = true;
                     self.reading = None;

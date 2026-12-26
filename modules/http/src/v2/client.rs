@@ -7,7 +7,7 @@ mod session;
 mod tests;
 
 use super::frame::*;
-use super::{CHUNK, FRAME_BUDGET, Fields, IO_BUDGET, Input, hpack};
+use super::{FRAME_BUDGET, Fields, IO_BUDGET, Input, hpack};
 use crate::exchange::trailer_bytes;
 use crate::reverse_proxy::multiplexed::{
     Multiplexer, RequestFields, request_section_size, response_trailers, validate_fields,
@@ -23,6 +23,7 @@ const BLOCKED: ErrorKind = ErrorKind::WouldBlock;
 
 pub(crate) struct Client {
     connection: ConnectedConnection,
+    plain: bool,
     waker: Waker,
     input: Input,
     session: Session,
@@ -33,6 +34,7 @@ impl Client {
     pub(crate) fn new(mut connection: ConnectedConnection, waker: &Waker) -> io::Result<Self> {
         connection.watch_io(waker.clone());
         Ok(Self {
+            plain: !connection.is_tls(),
             connection,
             waker: waker.clone(),
             input: Input::default(),
@@ -113,7 +115,7 @@ impl Client {
             if !self.session.can_read() {
                 break;
             }
-            match self.input.read(&mut self.connection, budget.min(CHUNK)) {
+            match self.input.read(&mut self.connection, budget) {
                 Ok(0) => {
                     self.session.eof();
                     break;
@@ -191,8 +193,29 @@ impl Multiplexer for Client {
             return Ok(0);
         }
         let id = id as u32;
+        if let Some(kind) = self.failure {
+            return Err(kind.into());
+        }
         if !self.session.writable(id)? {
             self.pump()?;
+        } else if self.plain && self.input.is_empty() && self.session.output.is_empty() {
+            // Nothing buffered can precede this frame. TCP accepts a borrowed
+            // payload synchronously; TLS must keep the flush barrier below.
+            match self.session.write_plain(id, bytes, &mut self.connection) {
+                Ok(n) => {
+                    if !self.session.output.is_empty() {
+                        self.arm();
+                    }
+                    return Ok(n);
+                }
+                Err(error) if matches!(error.kind(), BLOCKED | ErrorKind::Interrupted) => {}
+                Err(error) => {
+                    self.failure = Some(error.kind());
+                    self.waker.wake_by_ref();
+                    self.arm();
+                    return Err(error);
+                }
+            }
         }
         let n = self.session.write(id, bytes)?;
         self.pump()?;
@@ -245,6 +268,10 @@ impl Multiplexer for Client {
 
     fn started(&self, id: u64) -> bool {
         self.session.started(id as u32)
+    }
+
+    fn trailers_possible(&self, id: u64) -> bool {
+        self.session.trailers_possible(id as u32)
     }
 
     fn has_trailers(&self, id: u64) -> bool {

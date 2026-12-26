@@ -70,10 +70,13 @@ impl ClientIo for std::net::TcpStream {}
 type Slot = LocalKey<Cell<Vec<u8>>>;
 thread_local! {
     pub(crate) static REQUEST: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    pub(crate) static PREFETCH: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     pub(crate) static RESPONSE: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
 }
 
-const MAX_SPARE: usize = 1024;
+// Leave room for the encoded head alongside a small fixed reply.
+// Each worker retains at most one empty buffer of each kind.
+const MAX_SPARE: usize = 2048;
 
 pub(crate) fn take(slot: &'static Slot, capacity: usize) -> Vec<u8> {
     // The driver charges capacity. Reusing a larger allocation would
@@ -115,4 +118,13 @@ fn reuse_clears_bytes_preserves_capacity_and_never_shares_an_active_buffer() {
     assert_eq!(take(&REQUEST, 150).capacity(), 150);
     release(&REQUEST, vec![0; MAX_SPARE + 1]);
     assert_eq!(REQUEST.take().capacity(), 0);
+}
+
+#[test]
+fn short_responses_reuse_the_wire_buffer_including_room_for_the_head() {
+    let capacity = 1024 + 200;
+    release(&RESPONSE, vec![1; capacity]);
+    assert_eq!(RESPONSE.take().capacity(), capacity);
+    release(&RESPONSE, vec![1; 8193]);
+    assert_eq!(RESPONSE.take().capacity(), 0);
 }

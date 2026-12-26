@@ -272,6 +272,15 @@ struct State {
 }
 
 impl State {
+    fn private_charge(&self) -> usize {
+        if self.account.is_some() {
+            0
+        } else {
+            self.private_limit
+                .unwrap_or_else(|| self.io.buffered_bytes())
+        }
+    }
+
     fn charge(&mut self) -> io::Result<()> {
         if let Some(account) = &self.account {
             let bytes = self.io.buffered_bytes();
@@ -564,14 +573,16 @@ impl Stream {
     }
 
     pub(super) fn buffered_bytes(&self) -> usize {
+        self.owner.lock().private_charge()
+    }
+
+    pub(super) fn response_info(&self) -> (usize, bool) {
         let state = self.owner.lock();
-        if state.account.is_some() {
-            0
-        } else {
-            state
-                .private_limit
-                .unwrap_or_else(|| state.io.buffered_bytes())
-        }
+        (state.private_charge(), state.io.trailers_possible(self.id))
+    }
+
+    pub(in crate::reverse_proxy) fn is_http2(&self) -> bool {
+        self.owner.route.version == ProxyHttpVersion::V2
     }
 
     pub(super) fn started(&self) -> bool {

@@ -816,7 +816,10 @@ fn buffered_goaway_precedes_a_queued_connect() {
     assert_eq!(client.open(request(), Waker::noop()).unwrap(), Some(3));
     let mut wire = vec![];
     goaway(&mut wire, 1, NO_ERROR);
-    client.input.read(&mut wire.as_slice(), CHUNK).unwrap();
+    client
+        .input
+        .read(&mut wire.as_slice(), crate::v2::CHUNK)
+        .unwrap();
     client.drive().unwrap();
     assert!(!client.started(3));
     assert!(client.poll_head(3, false).is_err());
@@ -1045,4 +1048,122 @@ fn queued_control_replies_pause_reads_until_a_complete_frame_drains() {
     assert!(!session.can_read());
     send_next(&mut session);
     assert!(session.can_read());
+}
+
+#[test]
+fn completed_data_can_skip_the_trailer_slot_but_open_or_trailing_responses_cannot() {
+    for trailing in [false, true] {
+        let (mut client, mut peer) = handshake(Waker::noop(), upload(), &[]);
+        let mut wire = Vec::new();
+        push(&mut wire, SETTINGS, ACK, 0, &[]);
+        push(&mut wire, HEADERS, END_HEADERS, ID, b"\x88");
+        peer.write_all(&wire).unwrap();
+        wait(|| client.poll_head(1, false));
+        assert!(client.trailers_possible(1));
+        wire.clear();
+        push(
+            &mut wire,
+            DATA,
+            if trailing { 0 } else { END_STREAM },
+            ID,
+            b"abc",
+        );
+        if trailing {
+            let block = hpack::Encoder::request(&[(b"x-final", b"ok")]);
+            push(&mut wire, HEADERS, END_HEADERS | END_STREAM, ID, &block);
+        }
+        peer.write_all(&wire).unwrap();
+        wait(|| {
+            client.drive()?;
+            Ok(client.session.get(ID)?.remote_end.then_some(()))
+        });
+        assert_eq!(client.trailers_possible(1), trailing);
+        assert_eq!(client.read(1, &mut [0; 3]).unwrap(), 3);
+        if trailing {
+            assert_eq!(client.take_trailers(1)[0].value, "ok");
+        }
+    }
+}
+
+#[test]
+fn plain_data_commits_credit_once_and_keeps_a_short_write_ahead_of_reset() {
+    let data = [0x7b; MAX_FRAME];
+    let mut expected = Vec::new();
+    push(&mut expected, DATA, 0, ID, &data);
+    for limit in [1, 8, 9, 10, MAX_FRAME + 8, MAX_FRAME + 9] {
+        let mut session = connected();
+        ready(&mut session, ID);
+        let before = session.buffered_bytes();
+        let mut sent = vec![0; limit];
+        assert_eq!(
+            session
+                .write_plain(ID, &data, &mut sent.as_mut_slice())
+                .unwrap(),
+            data.len()
+        );
+        assert_eq!(&sent, &expected[..limit]);
+        let credit = (MAX_WINDOW - INITIAL_WINDOW + MAX_FRAME as u32).to_be_bytes();
+        session
+            .frame(&frame(WINDOW_UPDATE, 0, ID, &credit))
+            .unwrap();
+        session.frame(&frame(WINDOW_UPDATE, 0, 0, &credit)).unwrap();
+        if limit == expected.len() {
+            assert!(session.output.is_empty());
+            assert!(session.writable(ID).unwrap());
+            assert_eq!(session.buffered_bytes(), before);
+        } else {
+            assert!(!session.writable(ID).unwrap());
+        }
+        session.release(ID);
+        if limit < expected.len() {
+            assert_eq!(send_next(&mut session), &expected[limit..]);
+        }
+        assert_eq!(
+            parse(&send_next(&mut session)).unwrap().unwrap().kind,
+            RST_STREAM
+        );
+        assert!(session.output.is_empty());
+        session.assert_accounted();
+    }
+}
+
+#[test]
+fn reused_connection_ends_an_empty_request_on_unsent_headers_only() {
+    let fields: RequestFields<'_> = &[
+        (b":method", b"GET"),
+        (b":scheme", b"http"),
+        (b":authority", b"origin.example"),
+        (b":path", b"/"),
+    ];
+    for sent in [0, 1, 5] {
+        let mut session = connected();
+        assert_eq!(session.open(fields, Waker::noop()).unwrap(), Some(3));
+        let original = session.output.front().unwrap().to_vec();
+        if sent != 0 {
+            session.sent(sent);
+        }
+        session.end(3);
+        session.end(3);
+        let head = send_next(&mut session);
+        if sent == 0 {
+            let frame = parse(&head).unwrap().unwrap();
+            assert_eq!(frame.flags, END_HEADERS | END_STREAM);
+            assert_eq!(frame.kind, HEADERS);
+        } else {
+            assert_eq!(head, original[sent..]);
+            let data = send_next(&mut session);
+            assert_eq!(
+                parse(&data).unwrap().unwrap(),
+                frame(DATA, END_STREAM, 3, &[])
+            );
+        }
+        while !session.output.is_empty() {
+            assert_eq!(
+                parse(&send_next(&mut session)).unwrap().unwrap().kind,
+                WINDOW_UPDATE
+            );
+        }
+        assert!(!session.get(3).unwrap().pending);
+        session.assert_accounted();
+    }
 }

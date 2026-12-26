@@ -155,6 +155,10 @@ impl Exchange for Upload {
         self.body.buffered_bytes()
     }
 
+    fn large_http2_uploads(&self) -> bool {
+        matches!(&self.destination, Destination::Multiplexed(stream) if stream.is_http2())
+    }
+
     fn uses_proxy_timeouts(&self) -> bool {
         true
     }
@@ -196,7 +200,11 @@ impl Exchange for Upload {
                 });
                 // The stream independently arms blocked reads and writes.
                 // Rearming both here could spin on backpressured response DATA.
-                (result, stream.deadline())
+                let deadline = match &result {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => stream.deadline(),
+                    _ => None,
+                };
+                (result, deadline)
             }
         };
         match result {

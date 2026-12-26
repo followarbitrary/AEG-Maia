@@ -242,6 +242,12 @@ impl Session {
         self.streams.get(&id).is_some_and(|s| s.started)
     }
 
+    pub(super) fn trailers_possible(&self, id: u32) -> bool {
+        self.streams
+            .get(&id)
+            .is_none_or(|s| !s.remote_end || s.trailers.is_some())
+    }
+
     pub(super) fn has_trailers(&self, id: u32) -> bool {
         self.streams.get(&id).is_some_and(|s| s.trailers.is_some())
     }
@@ -425,17 +431,56 @@ impl Session {
         Ok(room && !stream.pending && stream.send > 0)
     }
 
+    fn data_limit(&self, id: u32, len: usize) -> usize {
+        len.min(MAX_FRAME)
+            .min((self.send - self.reserved).min(self.streams[&id].send) as usize)
+    }
+
+    // Called only for a writable stream with no earlier output. A short
+    // write commits the whole DATA frame's flow-control cost, including
+    // when only part of its header fit. Keep its tail ahead of any reset.
+    pub(super) fn write_plain(
+        &mut self,
+        id: u32,
+        bytes: &[u8],
+        writer: &mut impl Write,
+    ) -> io::Result<usize> {
+        debug_assert!(self.output.is_empty() && !self.needs_flush());
+        let n = self.data_limit(id, bytes.len());
+        let mut header = [0; 9];
+        header[..3].copy_from_slice(&(n as u32).to_be_bytes()[1..]);
+        header[3] = DATA;
+        header[5..].copy_from_slice(&id.to_be_bytes());
+        let written =
+            writer.write_vectored(&[io::IoSlice::new(&header), io::IoSlice::new(&bytes[..n])])?;
+        if written == 0 {
+            return Err(ErrorKind::WriteZero.into());
+        }
+        let stream = self.streams.get_mut(&id).unwrap();
+        stream.write_wait = WriteWait::None;
+        if written == n + 9 {
+            self.send -= n as i64;
+            stream.send -= n as i64;
+        } else {
+            self.reserved += n as i64;
+            stream.pending = true;
+            let mut frame = Vec::with_capacity(n + 9);
+            frame.extend_from_slice(&header);
+            frame.extend_from_slice(&bytes[..n]);
+            self.output.push(id, Kind::Data(n), frame);
+            self.sent(written);
+        }
+        Ok(n)
+    }
+
     pub(super) fn write(&mut self, id: u32, bytes: &[u8]) -> io::Result<usize> {
         if !self.writable(id)? {
             self.get(id)?.write_wait = WriteWait::Data;
             self.notify_writer(id);
             return Err(BLOCKED.into());
         }
+        let n = self.data_limit(id, bytes.len());
         let stream = self.streams.get_mut(&id).unwrap();
-        let n = bytes
-            .len()
-            .min(MAX_FRAME)
-            .min((self.send - self.reserved).min(stream.send) as usize);
         stream.write_wait = WriteWait::None;
         self.reserved += n as i64;
         stream.pending = true;
@@ -475,6 +520,15 @@ impl Session {
             if stream.request.is_some() {
                 // Initial SETTINGS still pending. start() can set END_STREAM
                 // on the HEADERS instead of writing DATA before the request.
+                return;
+            }
+            // A pooled connection queues the initial HEADERS immediately.
+            // If no byte has been sent yet, end on that frame just as start()
+            // does for a fresh connection. Never rewrite a partial batch.
+            if let Some(batch) = self.output.queue.back_mut().filter(|batch| {
+                batch.id == id && batch.offset == 0 && matches!(batch.kind, Kind::Headers)
+            }) {
+                batch.bytes[4] |= END_STREAM;
                 return;
             }
             let mut frame = Vec::with_capacity(9);
@@ -892,20 +946,27 @@ impl Session {
 
     fn headers(&mut self, f: &Frame<'_>) -> io::Result<()> {
         let id = f.id;
+        let (fragment, dependent) = if f.kind == HEADERS {
+            f.fragment().map_err(|_| INVALID)?
+        } else {
+            (f.payload, false)
+        };
+        if fragment.len() > MAX_RESPONSE_HEADER_BYTES {
+            return Err(INVALID.into());
+        }
+        // A complete HEADERS block can be decoded in place. Only fragmented
+        // sections need storage across reads. frame() enforces their order.
+        let end = f.flags & END_STREAM != 0;
+        if f.kind == HEADERS && f.flags & END_HEADERS != 0 {
+            return self.decode_headers(id, fragment, dependent, end);
+        }
         let block = self.block.get_or_insert_with(|| Block {
             id,
             bytes: Vec::new(),
-            end: f.flags & END_STREAM != 0,
-            dependent: false,
+            end,
+            dependent,
             frames: 0,
         });
-        let fragment = if f.kind == HEADERS {
-            let (bytes, dependent) = f.fragment().map_err(|_| INVALID)?;
-            block.dependent = dependent;
-            bytes
-        } else {
-            f.payload
-        };
         block.frames += 1;
         if block.frames > FRAME_BUDGET
             || block.bytes.len() + fragment.len() > MAX_RESPONSE_HEADER_BYTES
@@ -917,11 +978,21 @@ impl Session {
             return Ok(());
         }
         let block = self.block.take().unwrap();
+        self.decode_headers(id, &block.bytes, block.dependent, block.end)
+    }
+
+    fn decode_headers(
+        &mut self,
+        id: u32,
+        bytes: &[u8],
+        dependent: bool,
+        end: bool,
+    ) -> io::Result<()> {
         // Decode even after a local reset, including a reset between
         // CONTINUATIONs. Every stream shares one HPACK dynamic table.
         let fields = self
             .decoder
-            .decode(&block.bytes, MAX_RESPONSE_HEADER_BYTES)
+            .decode(bytes, MAX_RESPONSE_HEADER_BYTES)
             .map_err(|_| INVALID)?;
         let Ok(stream) = self.get(id) else {
             return Ok(());
@@ -931,7 +1002,7 @@ impl Session {
             return Ok(());
         };
         let had_status = stream.status.is_some();
-        if block.dependent || stream.headers(fields, block.end).is_err() {
+        if dependent || stream.headers(fields, end).is_err() {
             self.fail(id, INVALID, Some(PROTOCOL_ERROR));
         } else {
             stream.notify_reader();

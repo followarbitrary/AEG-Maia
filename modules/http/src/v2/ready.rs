@@ -219,8 +219,7 @@ impl Streams {
             }
             slot.rate = rate;
         }
-        let deadline = slot.stream.deadline(config);
-        let wake = (deadline < timeout).then_some(deadline);
+        let wake = slot.stream.wake_before(timeout);
         if slot.wake != wake {
             if let Some(old) = slot.wake {
                 self.timers.remove(&(old, id));

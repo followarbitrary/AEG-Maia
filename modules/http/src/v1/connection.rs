@@ -1882,9 +1882,13 @@ impl State {
                     self.close_after_write,
                     Some(&ctx.request_id),
                 )?;
-                #[cfg(target_os = "linux")]
-                if self.file.as_ref().is_some_and(|file| file.small_file()) {
-                    crate::static_files::recycle_fields(response.headers);
+                if complete {
+                    crate::reverse_proxy::recycle_fields(response.headers);
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if self.file.as_ref().is_some_and(|file| file.small_file()) {
+                        crate::static_files::recycle_fields(response.headers);
+                    }
                 }
                 let mut remaining = response.length;
                 if let Some(payload) = &self.payload {

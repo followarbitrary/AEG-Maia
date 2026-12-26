@@ -389,6 +389,13 @@ pub trait Exchange: Send {
         false
     }
 
+    // After Receive, allow one full HTTP/2 DATA frame when the
+    // transport has enough buffer credit. Other sinks retain 8 KiB.
+    #[doc(hidden)]
+    fn large_http2_uploads(&self) -> bool {
+        false
+    }
+
     /// Progress once. `complete` becomes true after the last validated byte
     /// (including any trailers). An early reply normally stops the upload.
     /// A proxy can hand off its write side to continue while the reader runs.

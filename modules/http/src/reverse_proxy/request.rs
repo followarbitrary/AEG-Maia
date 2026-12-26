@@ -68,21 +68,6 @@ fn replaced(name: &str, websocket: bool) -> bool {
         .any(|field| name.eq_ignore_ascii_case(field))
 }
 
-/// Advertise only trailer support we can actually provide on the next hop.
-pub(super) fn accepts_trailers(request: &Request) -> bool {
-    request.version.is_multiplexed()
-        || (request.version == Version::Http11 && wants_trailers(request))
-}
-
-fn wants_trailers(request: &Request) -> bool {
-    request.headers.iter().any(|h| {
-        h.name.eq_ignore_ascii_case("te")
-            && h.value
-                .split(',')
-                .any(|v| v.trim_matches([' ', '\t']).eq_ignore_ascii_case("trailers"))
-    })
-}
-
 fn grpc(request: &Request) -> bool {
     request.method == "POST"
         && request
@@ -116,7 +101,8 @@ fn connection_options(
     headers: &[Header],
     omit: &mut [bool; MAX_HEADERS],
     websocket: bool,
-) -> Result<(), u16> {
+) -> Result<bool, u16> {
+    let mut te = false;
     for option in value.split(',').map(|v| v.trim_matches([' ', '\t'])) {
         if !is_token(option)
             || option.eq_ignore_ascii_case("host")
@@ -132,12 +118,13 @@ fn connection_options(
         if !websocket && option.eq_ignore_ascii_case("upgrade") {
             return Err(501);
         }
+        te |= option.eq_ignore_ascii_case("te");
         // Keep one bit of state per input header, even for long option lists.
         for (field, drop) in headers.iter().zip(omit.iter_mut()) {
             *drop |= field.name.eq_ignore_ascii_case(option);
         }
     }
-    Ok(())
+    Ok(te)
 }
 
 // Carry the exact validated length into the relay, even for a request
@@ -158,6 +145,9 @@ pub(super) struct PreparedHead<'a> {
     chunked: bool,
     streaming: bool,
     websocket: bool,
+    te_trailers: bool,
+    connection_te: bool,
+    pub(super) private: bool,
     omit: [bool; MAX_HEADERS],
 }
 
@@ -217,12 +207,15 @@ fn prepare_head(
     let mut host = None;
     let mut length = None;
     let mut chunked = false;
+    let mut te_trailers = false;
+    let mut connection_te = false;
+    let mut private = false;
     for (header, Header { name, value }) in request.headers.iter().enumerate() {
         if !is_token(name) || !valid_header_value(value) {
             return Err(400);
         }
         if name.eq_ignore_ascii_case("connection") {
-            connection_options(value, &request.headers, &mut omit, websocket)?;
+            connection_te |= connection_options(value, &request.headers, &mut omit, websocket)?;
         } else if !websocket && name.eq_ignore_ascii_case("upgrade") {
             return Err(501);
         } else if name.eq_ignore_ascii_case("host") {
@@ -247,6 +240,15 @@ fn prepare_head(
                 return Err(400);
             }
             chunked = true;
+        } else if name.eq_ignore_ascii_case("te") {
+            te_trailers |= value
+                .split(',')
+                .any(|v| v.trim_matches([' ', '\t']).eq_ignore_ascii_case("trailers"));
+        } else if name.eq_ignore_ascii_case("authorization") {
+            // Connection-bound authentication must never cross clients in the pool.
+            private |= value.split_ascii_whitespace().next().is_some_and(|scheme| {
+                scheme.eq_ignore_ascii_case("NTLM") || scheme.eq_ignore_ascii_case("Negotiate")
+            });
         }
     }
     if (request.version != Version::Http10 && host.is_none()) || (chunked && length.is_some()) {
@@ -274,11 +276,20 @@ fn prepare_head(
         chunked,
         streaming,
         websocket,
+        te_trailers,
+        connection_te,
+        private,
         omit,
     })
 }
 
 impl PreparedHead<'_> {
+    pub(super) fn accepts_trailers(&self) -> bool {
+        !self.websocket
+            && (self.request.version.is_multiplexed()
+                || (self.request.version == Version::Http11 && self.te_trailers))
+    }
+
     pub(super) fn remaining(&self) -> Option<usize> {
         (!self.chunked).then_some(self.length.unwrap_or(0))
     }
@@ -327,7 +338,7 @@ impl PreparedHead<'_> {
         }
         fields.push((b":scheme".into(), scheme.as_bytes().to_vec()));
         fields.push((b":path".into(), request.uri.as_bytes().to_vec()));
-        if !self.websocket && (wants_trailers(request) || grpc(request)) {
+        if !self.websocket && (self.te_trailers || grpc(request)) {
             fields.push((b"te".into(), b"trailers".to_vec()));
         }
         if let Some(declared) = self.declaration()? {
@@ -384,7 +395,10 @@ impl PreparedHead<'_> {
             chunked,
             streaming,
             websocket,
+            te_trailers,
+            connection_te,
             omit,
+            ..
         } = self;
         let chunked = chunked || (streaming && request.version.is_multiplexed());
         // Reserve space for generated headers, the request line and separators.
@@ -402,15 +416,7 @@ impl PreparedHead<'_> {
         if websocket {
             output.extend_from_slice(b"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
         } else {
-            if wants_trailers(request)
-                && (request.version.is_multiplexed()
-                    || request.headers.iter().any(|h| {
-                        h.name.eq_ignore_ascii_case("connection")
-                            && h.value
-                                .split(',')
-                                .any(|v| v.trim().eq_ignore_ascii_case("te"))
-                    }))
-            {
+            if te_trailers && (request.version.is_multiplexed() || connection_te) {
                 output.extend_from_slice(b"\r\nConnection: keep-alive, TE\r\nTE: trailers\r\n");
             } else {
                 output.extend_from_slice(b"\r\nConnection: keep-alive\r\n");

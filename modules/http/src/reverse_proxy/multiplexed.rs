@@ -43,6 +43,11 @@ pub(crate) trait Multiplexer: Send {
         None
     }
     fn started(&self, id: u64) -> bool;
+    // False only after a validated end without trailing HEADERS.
+    // A Content-Length alone cannot rule out an undeclared section.
+    fn trailers_possible(&self, _id: u64) -> bool {
+        true
+    }
     fn has_trailers(&self, id: u64) -> bool;
     fn take_trailers(&mut self, id: u64) -> Vec<Header>;
     // Retry after WouldBlock until the terminal section has drained.
@@ -502,7 +507,7 @@ impl Opening {
             let end_request = ctx.is_none() && self.upload_drained(relay);
             let head = io.poll_head(end_request);
             // Check commitment even on an error in this same callback.
-            if io.started() && !relay.started {
+            if !relay.started && io.started() {
                 relay.started = true;
                 self.fields = Vec::new();
                 if relay.poolable && !relay.dial.reused && head.is_ok() {
@@ -762,11 +767,87 @@ mod tests {
             panic!()
         };
         let mut upload = relay.take_upload().expect("pending request writer");
+        assert!(!upload.large_http2_uploads());
         assert_eq!(response.length, None);
         assert!(matches!(poll(&mut *upload), ExchangePoll::Wait(_)));
         credit.store(true, Ordering::Relaxed);
         assert!(matches!(poll(&mut *upload), ExchangePoll::Receive));
         assert!(finished.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn only_a_terminal_response_without_trailers_skips_the_trailer_slot() {
+        use crate::{Exchange, HttpConfig, ReverseProxyHandler};
+        use aeg_maia::{net::Connector, timer::TimerService};
+        use std::{net::TcpListener, time::Duration};
+
+        for ended in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let worker = ExchangeContext::new(
+                Connector::new(),
+                TimerService::new(),
+                &HttpConfig::default(),
+            );
+            let handler =
+                ReverseProxyHandler::from_authority(&listener.local_addr().unwrap().to_string())
+                    .unwrap()
+                    .with_http_version(ProxyHttpVersion::V2)
+                    .unwrap();
+            let mut req = super::super::tests::test_request();
+            req.version = crate::Version::Http2;
+            let mut relay = handler.start(&req, false).unwrap();
+            let poll = |relay: &mut Relay| relay.poll(&worker, Waker::noop(), true).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            poll(&mut relay);
+            let mut peer = listener.accept().unwrap().0;
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+            while !relay.started {
+                poll(&mut relay);
+                assert!(Instant::now() < deadline);
+            }
+            // :status=200, content-length=2, followed by one DATA frame.
+            peer.write_all(&[0, 0, 5, 1, 4, 0, 0, 0, 1, 0x88, 0x0f, 13, 1, b'2'])
+                .unwrap();
+            peer.write_all(&[0, 0, 2, 0, ended as u8, 0, 0, 0, 1, b'o', b'k'])
+                .unwrap();
+            if ended {
+                // Model a sibling pumping through END_STREAM before this
+                // request resumes, independent of TCP packet boundaries.
+                let stream = relay.opening.as_ref().unwrap().stream.as_ref().unwrap();
+                while stream.response_info().1 {
+                    stream.drive().unwrap();
+                    assert!(Instant::now() < deadline);
+                }
+            }
+            let mut response = loop {
+                if let ExchangePoll::Ready { response, .. } = poll(&mut relay) {
+                    break response;
+                }
+                assert!(Instant::now() < deadline);
+            };
+            let slot = relay.take_response_trailers();
+            assert_eq!(slot.is_none(), ended);
+            assert!(relay.take_upload().is_none());
+            if !ended {
+                // An undeclared section may follow even at Content-Length.
+                peer.write_all(&[0, 0, 5, 1, 5, 0, 0, 0, 1, 0, 1, b'x', 1, b'y'])
+                    .unwrap();
+            }
+            let mut bytes = Vec::new();
+            loop {
+                match response.reader.read_to_end(&mut bytes) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline)
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            assert_eq!(bytes, b"ok");
+            if let Some(slot) = slot {
+                assert_eq!(slot.take(), [header("x", "y")]);
+            }
+        }
     }
 
     #[test]

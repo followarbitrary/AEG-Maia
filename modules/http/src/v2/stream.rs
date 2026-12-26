@@ -109,8 +109,10 @@ struct Incoming {
     error: Option<u16>,
     expected: Option<usize>,
     received: usize,
-    // Already in request.body, but still holding receive-window credit.
+    // Already in the body or the exchange, still holding window credit.
     buffered_credit: usize,
+    // A drained proxy can accept one DATA frame before its next poll.
+    direct: bool,
     partial: usize,
     data: VecDeque<u8>,
     // A trailing block can arrive before queued DATA has drained.
@@ -198,6 +200,7 @@ impl Stream {
             expected,
             received: 0,
             buffered_credit: 0,
+            direct: false,
             partial: 0,
             data: VecDeque::new(),
             trailers: Vec::new(),
@@ -295,6 +298,20 @@ impl Stream {
             // so the session immediately returns credit, including padding.
             input.received = len;
             input.last_progress = turn.now;
+        } else if !bytes.is_empty() && input.direct {
+            // Hand the borrowed frame straight to the drained writer. A
+            // second frame must queue until the next Receive. Keep credit
+            // until progress runs, even when a sibling stalls the socket.
+            input.direct = false;
+            debug_assert!(input.data.is_empty());
+            let delivered = input
+                .buffer(bytes, turn.config, &mut self.lease)
+                .and_then(|()| input.charge(&mut self.lease));
+            if let Err(status) = delivered {
+                input.mode = BodyMode::Discard;
+                input.error = Some(status);
+            }
+            input.last_progress = turn.now;
         } else if !bytes.is_empty()
             && matches!(input.mode, BodyMode::Buffer)
             && !input.phase_pending()
@@ -357,12 +374,11 @@ impl Stream {
         Ok(())
     }
 
-    pub(super) fn deadline(&self, config: &HttpConfig) -> Instant {
-        let end = self.timeout_deadline(config);
+    pub(super) fn wake_before(&self, timeout: Instant) -> Option<Instant> {
         self.phase
             .input()
             .and_then(|i| i.wake_at)
-            .map_or(end, |wake| wake.min(end))
+            .filter(|&wake| wake < timeout)
     }
 
     pub(super) fn timeout_deadline(&self, config: &HttpConfig) -> Instant {
@@ -782,6 +798,13 @@ impl Incoming {
             }
         }
         if let BodyMode::Exchange(exchange) = &mut self.mode {
+            // The upload is drained. A response-only wake still checks
+            // deadlines above, but doesn't need another upstream flush.
+            if self.direct && !ended {
+                return Ok(InputStep::Pending);
+            }
+            self.direct = false;
+            self.buffered_credit = 0;
             if self.complete && !self.trailers.is_empty() {
                 exchange.trailers(std::mem::take(&mut self.trailers))?;
             }
@@ -808,6 +831,10 @@ impl Incoming {
                         self.last_progress = turn.now;
                     }
                     self.charge(lease)?;
+                    self.direct = !ended
+                        && self.response_charge.is_some()
+                        && self.data.is_empty()
+                        && matches!(&self.mode, BodyMode::Exchange(exchange) if exchange.large_http2_uploads());
                 }
                 Progress::Wait(wake) => {
                     self.charge(lease)?;

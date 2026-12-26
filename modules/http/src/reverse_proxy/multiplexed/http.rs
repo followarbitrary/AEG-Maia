@@ -137,29 +137,34 @@ impl Opening {
         } else if selected.managed() {
             relay.body_timeout = Some(Arc::default());
         }
-        let stream = Arc::new(self.stream.take().unwrap());
-        if duplex {
+        let stream = self.stream.take().unwrap();
+        let (buffered_bytes, trailers_possible) = stream.response_info();
+        let stream = if duplex {
+            let stream = Arc::new(stream);
             relay.continuation = Some(Box::new(Upload {
                 body: std::mem::take(&mut relay.upload),
                 destination: Destination::Multiplexed(stream.clone()),
             }));
-        }
-        let trailers = relay
-            .forward_trailers
+            ResponseStream::Duplex(stream)
+        } else {
+            ResponseStream::Exclusive(stream)
+        };
+        // A short response often arrives in the same read as its head.
+        // Only omit the slot when the protocol has already ruled out trailers.
+        let trailers = (relay.forward_trailers && (trailers_possible || reply.trailers.is_some()))
             .then(crate::ResponseTrailers::default);
         relay.trailers = trailers.clone();
         if let (Some(slot), Some(names)) = (&mut relay.trailers, reply.trailers) {
             slot.declare(names);
         }
         Ok(ExchangePoll::Ready {
-            buffered_bytes: stream.buffered_bytes(),
+            buffered_bytes,
             response: StreamResponse::new(
                 reply.status,
                 reply.headers,
                 length,
                 Body {
                     stream,
-                    duplex,
                     trailers,
                     remaining: reply.length,
                     last: None,
@@ -176,9 +181,26 @@ impl Opening {
     }
 }
 
+// Stream already holds a reference to its connection. Share ownership of the
+// stream itself only when the upload outlives the response head.
+enum ResponseStream {
+    Exclusive(Stream),
+    Duplex(Arc<Stream>),
+}
+
+impl std::ops::Deref for ResponseStream {
+    type Target = Stream;
+
+    fn deref(&self) -> &Stream {
+        match self {
+            Self::Exclusive(io) => io,
+            Self::Duplex(io) => io,
+        }
+    }
+}
+
 struct Body {
-    stream: Arc<Stream>,
-    duplex: bool,
+    stream: ResponseStream,
     trailers: Option<crate::ResponseTrailers>,
     remaining: Option<u64>,
     last: Option<u8>,
@@ -202,7 +224,7 @@ impl Body {
 
     fn eof(&mut self) {
         self.complete = true;
-        if self.stream.has_trailers() {
+        if (self.trailers.is_some() || self.cache_veto.is_some()) && self.stream.has_trailers() {
             if let Some(veto) = &self.cache_veto {
                 veto.store(true, Ordering::Relaxed);
             }
@@ -238,7 +260,7 @@ impl Body {
         *remaining -= n as u64;
         // A fixed-length reader gets no final EOF poll. Hold back the last
         // byte until END_STREAM/FIN confirms length and validated trailers.
-        if *remaining == 0 && !self.duplex {
+        if *remaining == 0 && matches!(self.stream, ResponseStream::Exclusive(_)) {
             if let Err(e) = self.finish() {
                 if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) {
                     self.last = Some(out[n - 1]);

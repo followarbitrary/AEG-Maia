@@ -1,4 +1,4 @@
-//! HTTP/3 framing for upstream CONNECT streams. Reuse the
+//! HTTP/3 framing for ordinary and extended CONNECT streams. Reuse the
 //! server's frame, control and QPACK parsers with the client stream roles.
 use super::*;
 use crate::reverse_proxy::multiplexed::validate_fields;
@@ -27,14 +27,14 @@ impl Control {
     }
 
     pub(in crate::v3) fn accepting(&self) -> bool {
-        self.goaway.is_none() && (!self.settings || self.connect_enabled)
+        self.goaway.is_none()
     }
 
-    pub(in crate::v3) fn ready(&self, size: u64) -> io::Result<bool> {
+    pub(in crate::v3) fn ready(&self, size: u64, extended: bool) -> io::Result<bool> {
         if !self.settings {
             return Ok(false);
         }
-        if !self.connect_enabled || size > self.max_field_section_size {
+        if (extended && !self.connect_enabled) || size > self.max_field_section_size {
             return Err(INVALID.into());
         }
         Ok(true)
@@ -43,6 +43,7 @@ impl Control {
 
 #[derive(Default)]
 pub(in crate::v3) struct Response {
+    pub(in crate::v3) extended: bool,
     frames: Frames,
     phase: Phase,
     interim: u8,
@@ -60,6 +61,13 @@ pub(in crate::v3) enum Reply {
 }
 
 impl Response {
+    pub(in crate::v3) fn new(extended: bool) -> Self {
+        Self {
+            extended,
+            ..Self::default()
+        }
+    }
+
     pub(in crate::v3) fn buffered_bytes(&self) -> usize {
         self.input.capacity() + self.frames.block.capacity()
     }
@@ -70,6 +78,18 @@ impl Response {
 
     pub(in crate::v3) fn awaiting_head(&self) -> bool {
         self.phase == Phase::Head
+    }
+
+    pub(in crate::v3) fn can_send_data(&self) -> bool {
+        if self.extended {
+            self.established()
+        } else {
+            self.awaiting_head()
+        }
+    }
+
+    pub(in crate::v3) fn has_trailers(&self) -> bool {
+        self.phase == Phase::Trailers
     }
 
     fn section(&mut self, fields: qpack::Fields) -> io::Result<Option<qpack::Fields>> {
@@ -91,11 +111,11 @@ impl Response {
                 self.interim += 1;
                 return Ok(None);
             }
-            b'2' => self.phase = Phase::WebSocket,
-            b'3'..=b'5' => self.phase = Phase::Body,
+            b'2' if self.extended => self.phase = Phase::WebSocket,
+            b'2'..=b'5' => self.phase = Phase::Body,
             _ => return Err(INVALID.into()),
         }
-        // The shared proxy handshake validates all final response fields.
+        // The proxy validates all final response fields.
         Ok(Some(fields))
     }
 

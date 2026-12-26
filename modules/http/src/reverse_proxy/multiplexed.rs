@@ -1,4 +1,5 @@
-//! Extended CONNECT over worker-local, multiplexed HTTP/2 and HTTP/3 origins.
+//! Ordinary requests and WebSocket CONNECT over worker-local HTTP/2 and HTTP/3 origins.
+mod http;
 mod shared;
 use super::{
     ExchangeContext, ExchangePoll, Peer, Permit, Relay, RelayPoll, Socket, gateway_error, request,
@@ -9,7 +10,7 @@ use crate::types::{
 };
 use crate::websocket::handshake;
 use crate::wire::ClientIo;
-use crate::{Header, HttpContext, StreamResponse, WebSocketUpstream};
+use crate::{Header, HttpContext, ProxyHttpVersion, StreamResponse};
 use shared::{Checkout, Flight, Route, Signal, Stream, Waiter};
 pub(super) use shared::{Registry, Shared};
 use std::io::{self, Read, Write};
@@ -22,13 +23,15 @@ pub(crate) type RequestFields<'a> = &'a [RequestField<'a>];
 
 /// The connection owns framing, compression state and flow control. A
 /// stream remains addressable until release, even after a terminal error,
-/// so retry policy can always check whether any CONNECT bytes were sent.
+/// so retry policy can always check whether any request bytes were sent.
 /// A drive error is connection-wide. Stream errors surface on stream I/O.
 pub(crate) trait Multiplexer: Send {
     fn open(&mut self, request: RequestFields<'_>, waker: &Waker) -> io::Result<Option<u64>>;
     fn reusable(&self) -> bool;
     fn release(&mut self, id: u64);
-    fn poll_head(&mut self, id: u64) -> io::Result<Option<Vec<Field>>>;
+    // End an ordinary request after all validated input has been queued,
+    // even if a sibling has already read the response headers.
+    fn poll_head(&mut self, id: u64, end_request: bool) -> io::Result<Option<Vec<Field>>>;
     fn read(&mut self, id: u64, buf: &mut [u8]) -> io::Result<usize>;
     fn write(&mut self, id: u64, buf: &[u8]) -> io::Result<usize>;
     fn flush(&mut self, id: u64) -> io::Result<()>;
@@ -40,6 +43,7 @@ pub(crate) trait Multiplexer: Send {
         None
     }
     fn started(&self, id: u64) -> bool;
+    fn has_trailers(&self, id: u64) -> bool;
 }
 
 /// Check interim response fields or trailers received from the origin.
@@ -69,7 +73,7 @@ pub(crate) fn validate_fields(fields: &[Field], trailers: bool) -> io::Result<()
 }
 
 pub(super) const TLS_REQUIRED: &str =
-    "WebSocket v3 requires TLS on every backend (wss://, https:// or a TLS policy with host:port)";
+    "HTTP/3 (v3) requires TLS on every backend (wss://, https:// or a TLS policy with host:port)";
 
 pub(super) enum Connection {
     Upgrade(Socket),
@@ -162,9 +166,10 @@ struct Response {
     headers: Vec<Header>,
     length: Option<u64>,
     body: Vec<u8>,
+    trailers: bool,
 }
 
-fn response(ctx: &HttpContext, fields: Vec<Field>) -> Result<Response, u16> {
+fn parse_response(ctx: Option<&HttpContext>, fields: Vec<Field>) -> Result<Response, u16> {
     let mut iter = fields.into_iter();
     let (name, status) = iter.next().ok_or(502u16)?;
     if name.as_ref() != b":status" || status.len() != 3 || !status.iter().all(u8::is_ascii_digit) {
@@ -179,6 +184,7 @@ fn response(ctx: &HttpContext, fields: Vec<Field>) -> Result<Response, u16> {
     }
     let mut headers = Vec::new();
     let mut length = None;
+    let mut trailers = false;
     let mut protocol = false;
     let mut date = false;
     let mut available = MAX_RESPONSE_HEADER_BYTES - 512;
@@ -195,19 +201,26 @@ fn response(ctx: &HttpContext, fields: Vec<Field>) -> Result<Response, u16> {
             .checked_sub(name.len() + value.len() + 4)
             .ok_or(502u16)?;
         if name == "content-length" {
-            if status < 300 || length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+            if (ctx.is_some() && status < 300)
+                || status == 204
+                || length.is_some()
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
                 return Err(502);
             }
             let n = value.parse::<u64>().map_err(|_| 502u16)?;
-            if status != 304 && n > MAX_REJECTION as u64 {
+            if (ctx.is_some() && status != 304 && n > MAX_REJECTION as u64)
+                || (status == 205 && n != 0)
+            {
                 return Err(502);
             }
             length = Some(n);
             continue;
         }
-        // Refusals can declare trailers. Their values are validated by the
+        // Ordinary replies and refusals can declare trailers, validated by the
         // transport and consumed before EOF, not added to the client head.
-        if name == "trailer" && status >= 300 {
+        if name == "trailer" && (ctx.is_none() || status >= 300) {
+            trailers = true;
             for field in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                 if !is_token(field)
                     || crate::types::forbidden_trailer(field)
@@ -226,7 +239,7 @@ fn response(ctx: &HttpContext, fields: Vec<Field>) -> Result<Response, u16> {
         if request::hop_by_hop(&name) || matches!(name.as_str(), "host" | "x-request-id") {
             continue;
         }
-        if handshake::websocket_field(&name) {
+        if let Some(ctx) = ctx.filter(|_| handshake::websocket_field(&name)) {
             if status < 300 {
                 if protocol
                     || name != "sec-websocket-protocol"
@@ -249,21 +262,23 @@ fn response(ctx: &HttpContext, fields: Vec<Field>) -> Result<Response, u16> {
         headers,
         length,
         body: Vec::new(),
+        trailers,
     })
 }
 
 pub(super) struct Opening {
-    version: WebSocketUpstream,
+    version: ProxyHttpVersion,
     fields: Vec<Field>,
     stream: Option<Stream>,
     flight: Option<Arc<Flight>>,
     waiting: Option<Waiter>,
     fresh: bool,
-    rejection: Option<Response>,
+    reply: Option<Response>,
+    pub(super) cache_veto: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Opening {
-    pub(super) fn new(version: WebSocketUpstream, fields: Vec<Field>) -> Box<Self> {
+    pub(super) fn new(version: ProxyHttpVersion, fields: Vec<Field>) -> Box<Self> {
         Box::new(Self {
             version,
             fields,
@@ -271,7 +286,8 @@ impl Opening {
             flight: None,
             waiting: None,
             fresh: false,
-            rejection: None,
+            reply: None,
+            cache_veto: None,
         })
     }
 
@@ -280,7 +296,7 @@ impl Opening {
         self.flight = None;
         self.waiting = None;
         self.fresh = false;
-        self.rejection = None;
+        self.reply = None;
     }
 
     pub(super) fn buffered_bytes(&self) -> usize {
@@ -288,7 +304,7 @@ impl Opening {
         for (name, value) in &self.fields {
             bytes += name.len() + value.capacity();
         }
-        if let Some(reply) = &self.rejection {
+        if let Some(reply) = &self.reply {
             bytes += reply.headers.capacity() * size_of::<Header>() + reply.body.capacity();
             for header in &reply.headers {
                 bytes += header.name.capacity() + header.value.capacity();
@@ -367,8 +383,8 @@ impl Opening {
         let signal = Arc::new(Signal::default());
         let notify = Waker::from(signal.clone());
         let (io, permit, endpoint): (Box<dyn Multiplexer>, Permit, _) = match self.version {
-            WebSocketUpstream::V1 => unreachable!("HTTP/1 uses Upgrade"),
-            WebSocketUpstream::V2 => {
+            ProxyHttpVersion::V1 => unreachable!("HTTP/1 uses Upgrade"),
+            ProxyHttpVersion::V2 => {
                 if relay.socket.is_none() {
                     relay.socket = dial.poll(origin, None, false, true, worker, waker)?;
                 }
@@ -389,7 +405,7 @@ impl Opening {
                     .map_err(gateway_error)?;
                 (Box::new(client), socket._descriptor, socket.endpoint)
             }
-            WebSocketUpstream::V3 => {
+            ProxyHttpVersion::V3 => {
                 let Some((connection, permit, endpoint)) = dial.quic(origin, worker, &notify)?
                 else {
                     return Ok(Some(ExchangePoll::Wait(Some(dial.wake_at))));
@@ -409,8 +425,16 @@ impl Opening {
             None => Self::request(&self.fields, &origin.key.authority)?,
         };
         self.stream = Some(
-            Stream::first(worker, route, signal, io, permit, &fields, waker)
-                .map_err(gateway_error)?,
+            Stream::first(
+                worker,
+                route,
+                signal,
+                (io, permit),
+                &fields,
+                waker,
+                relay.selected.is_none(),
+            )
+            .map_err(gateway_error)?,
         );
         Ok(None)
     }
@@ -420,7 +444,7 @@ impl Opening {
         relay: &mut Relay,
         worker: &ExchangeContext,
         waker: &Waker,
-        ctx: &HttpContext,
+        ctx: Option<&HttpContext>,
     ) -> Result<RelayPoll, u16> {
         // A sibling can flush queued HEADERS between our polls. Recheck
         // commitment before the timeout path makes any failover decision.
@@ -437,8 +461,9 @@ impl Opening {
             }
         }
         let io = self.stream.as_ref().expect("connected");
-        if self.rejection.is_none() {
-            let head = io.poll_head();
+        if self.reply.is_none() {
+            let end_request = ctx.is_none() && relay.ended && relay.output.is_empty();
+            let head = io.poll_head(end_request);
             // Check commitment even on an error in this same callback.
             if io.started() && !relay.started {
                 relay.started = true;
@@ -449,6 +474,9 @@ impl Opening {
                 self.flight = None;
             }
             let Some(fields) = head.map_err(gateway_error)? else {
+                if ctx.is_none() && relay.started && !end_request {
+                    return self.upload(relay).map(RelayPoll::Http);
+                }
                 let mut deadline = io.deadline();
                 if !relay.started {
                     let end = relay.dial.setup_deadline;
@@ -459,8 +487,8 @@ impl Opening {
             if !relay.started {
                 return Err(502);
             }
-            let reply = response(ctx, fields)?;
-            if reply.status < 300 {
+            let reply = parse_response(ctx, fields)?;
+            if ctx.is_some() && reply.status < 300 {
                 let mut selected = relay.selected.take().expect("selected WebSocket origin");
                 selected.record(true, Instant::now());
                 let peer = Box::new(Peer {
@@ -475,9 +503,12 @@ impl Opening {
                     tail: Vec::new(),
                 });
             }
-            self.rejection = Some(reply);
+            self.reply = Some(reply);
         }
-        let reply = self.rejection.as_mut().unwrap();
+        if ctx.is_none() {
+            return self.http_response(relay).map(RelayPoll::Http);
+        }
+        let reply = self.reply.as_mut().unwrap();
         io.drive().map_err(gateway_error)?;
         let mut bytes = [0; 8192];
         for _ in 0..4 {
@@ -498,7 +529,7 @@ impl Opening {
                 {
                     return Err(502);
                 }
-                let reply = self.rejection.take().unwrap();
+                let reply = self.reply.take().unwrap();
                 let length = if reply.status == 304 {
                     reply.length
                 } else {
@@ -535,18 +566,18 @@ impl Opening {
 }
 
 impl Relay {
-    pub(super) fn poll_extended(
+    pub(super) fn poll_multiplexed(
         &mut self,
         worker: &ExchangeContext,
         waker: &Waker,
-        ctx: &HttpContext,
+        ctx: Option<&HttpContext>,
     ) -> Result<RelayPoll, u16> {
-        let mut opening = self.opening.take().expect("extended CONNECT");
+        let mut opening = self.opening.take().expect("multiplexed upstream");
         let mut result = opening.poll(self, worker, waker, ctx);
         if matches!(result, Err(502 | 504))
             && !self.started
             && (self.dial.reused
-                || (opening.version == WebSocketUpstream::V3 && self.dial.has_next_address()))
+                || (opening.version == ProxyHttpVersion::V3 && self.dial.has_next_address()))
             && Instant::now() < self.dial.deadline
         {
             opening.cancel();
@@ -566,11 +597,194 @@ mod tests {
     use super::*;
     use crate::websocket::handshake::tests::{handshake, header};
 
+    fn response(ctx: &HttpContext, fields: Vec<Field>) -> Result<Response, u16> {
+        parse_response(Some(ctx), fields)
+    }
+
     fn fields(headers: &[(&str, &str)]) -> Vec<Field> {
         headers
             .iter()
             .map(|(name, value)| (name.as_bytes().to_vec().into(), value.as_bytes().to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn complete_upload_sends_end_stream_even_if_response_headers_already_arrived() {
+        use crate::{Exchange, ExchangeContext, HttpConfig, ReverseProxyHandler};
+        use aeg_maia::{net::Connector, timer::TimerService};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::{net::TcpListener, time::Duration};
+        struct Ready(AtomicBool);
+        impl std::task::Wake for Ready {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig::default(),
+        );
+        let handler =
+            ReverseProxyHandler::from_authority(&listener.local_addr().unwrap().to_string())
+                .unwrap()
+                .with_http_version(ProxyHttpVersion::V2)
+                .unwrap();
+        let mut req = super::super::tests::test_request();
+        req.method = "POST".into();
+        req.headers.push(header("Content-Length", "3"));
+        let mut relay = handler.start(&req, true).unwrap();
+        let ready = Arc::new(Ready(AtomicBool::new(false)));
+        let wake = Waker::from(ready.clone());
+        let poll = |relay: &mut Relay, complete| relay.poll(&worker, &wake, complete).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        poll(&mut relay, false);
+        let mut peer = listener.accept().unwrap().0;
+        peer.set_nodelay(true).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        while !matches!(poll(&mut relay, false), ExchangePoll::Receive) {
+            assert!(Instant::now() < deadline);
+        }
+        relay.chunk(b"abc").unwrap();
+        while !matches!(poll(&mut relay, false), ExchangePoll::Receive) {
+            assert!(Instant::now() < deadline);
+        }
+        // Read the preface, SETTINGS, ACK, HEADERS and request DATA.
+        peer.read_exact(&mut [0; 24]).unwrap();
+        let mut frame = [0; 9];
+        for kind in [4, 4, 1, 0] {
+            peer.read_exact(&mut frame).unwrap();
+            assert_eq!(frame[3], kind);
+            let size = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+            peer.read_exact(&mut vec![0; size]).unwrap();
+        }
+        // The origin sends a final status, then waits for the validated
+        // end of the request before producing the response body.
+        ready.0.store(false, Ordering::Release);
+        peer.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]).unwrap();
+        // Model a sibling pumping the connection before this request resumes.
+        let stream = relay.opening.as_ref().unwrap().stream.as_ref().unwrap();
+        while !ready.0.load(Ordering::Acquire) {
+            stream.drive().unwrap();
+            assert!(Instant::now() < deadline);
+        }
+        let mut response = loop {
+            if let ExchangePoll::Ready { response, .. } = poll(&mut relay, true) {
+                break response;
+            }
+            assert!(Instant::now() < deadline);
+        };
+        peer.read_exact(&mut frame).unwrap();
+        assert_eq!(frame, [0, 0, 0, 0, 1, 0, 0, 0, 1]);
+        peer.write_all(&[0, 0, 2, 0, 1, 0, 0, 0, 1, b'o', b'k'])
+            .unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            match response.reader.read_to_end(&mut bytes) {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(Instant::now() < deadline)
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(bytes, b"ok");
+    }
+
+    #[test]
+    fn ordinary_and_websocket_requests_choose_independent_upstream_versions() {
+        for (http, ws) in [("v1", "v2"), ("v2", "v1")] {
+            let route = toml::from_str::<crate::RouteConfig>(&format!(
+                "proxy_pass='localhost:8888'\nproxy_http_version='{http}'\n\
+                 websocket=true\nwebsocket_upstream_version='{ws}'"
+            ))
+            .unwrap();
+            let handler =
+                crate::ReverseProxyHandler::from_route(&route, None, &Default::default()).unwrap();
+            let plain = handler
+                .start(&super::super::tests::test_request(), false)
+                .unwrap();
+            assert_eq!(plain.opening.is_some(), http == "v2");
+            let tunnel = handler.prepare_relay(&handshake(), false, true).unwrap();
+            assert_eq!(tunnel.opening.is_some(), ws == "v2");
+        }
+    }
+
+    #[test]
+    fn ordinary_responses_allow_streaming_lengths_and_validate_framing() {
+        for (status, length) in [("200", "65537"), ("304", "65537"), ("205", "0")] {
+            let head = parse_response(
+                None,
+                fields(&[(":status", status), ("content-length", length)]),
+            )
+            .unwrap();
+            assert_eq!(head.length, Some(length.parse().unwrap()));
+        }
+        for (status, invalid) in [
+            ("204", ("content-length", "0")),
+            ("205", ("content-length", "1")),
+            ("200", ("transfer-encoding", "chunked")),
+            ("200", ("connection", "close")),
+            ("200", ("trailer", "content-length")),
+        ] {
+            assert!(matches!(
+                parse_response(None, fields(&[(":status", status), invalid])),
+                Err(502)
+            ));
+        }
+        let length = ("content-length", "99");
+        assert!(parse_response(None, fields(&[(":status", "200"), length, length])).is_err());
+    }
+
+    #[test]
+    fn proxy_http_version_encodes_regular_fields_and_unframed_uploads() {
+        let route = toml::from_str::<crate::RouteConfig>(
+            "proxy_pass='http://origin.test:8888'\nproxy_http_version='v2'",
+        )
+        .unwrap();
+        let handler =
+            crate::ReverseProxyHandler::from_route(&route, None, &Default::default()).unwrap();
+        let mut req = super::super::tests::test_request();
+        req.method = "POST".into();
+        req.uri = "/a%20b?q=z".into();
+        req.headers.extend([
+            header("Transfer-Encoding", "chunked"),
+            header("Connection", "X-Private"),
+            header("X-Private", "remove"),
+            header("X-Forwarded-For", "untrusted"),
+            header("X-Public", "keep"),
+        ]);
+        let mut relay = handler.start(&req, true).unwrap();
+        let opening = relay.opening.as_ref().unwrap();
+        assert_eq!(
+            opening.fields,
+            fields(&[
+                (":method", "POST"),
+                (":scheme", "http"),
+                (":path", "/a%20b?q=z"),
+                ("x-forwarded-proto", "http"),
+                ("x-public", "keep")
+            ])
+        );
+        assert_eq!(relay.remaining, None);
+        crate::Exchange::chunk(&mut *relay, b"hello").unwrap();
+        assert_eq!(&relay.output, b"hello");
+        req.headers.retain(|h| h.name != "Transfer-Encoding");
+        req.headers.push(header("Content-Length", "5"));
+        let mut relay = handler.start(&req, true).unwrap();
+        assert_eq!(relay.remaining, Some(5));
+        assert!(
+            relay
+                .opening
+                .as_ref()
+                .unwrap()
+                .fields
+                .contains(&fields(&[("content-length", "5")])[0])
+        );
+        assert_eq!(crate::Exchange::chunk(&mut *relay, b"excess"), Err(400));
     }
 
     #[test]
@@ -589,9 +803,9 @@ mod tests {
         ]);
         let request = request::prepare_extended(&ctx)
             .unwrap()
-            .extended(true, None)
+            .fields(true, None)
             .unwrap();
-        let opening = Opening::new(WebSocketUpstream::V3, request);
+        let opening = Opening::new(ProxyHttpVersion::V3, request);
         for authority in ["server.example:443", "[::1]:8443"] {
             let request = Opening::request(&opening.fields, authority).unwrap();
             assert_eq!(request[0].1.as_ptr(), authority.as_ptr());

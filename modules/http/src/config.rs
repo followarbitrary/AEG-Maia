@@ -90,7 +90,7 @@ pub struct HttpConfig {
     /// Maximum simultaneous proxy exchanges in this worker.
     pub proxy_max_in_flight: usize,
     /// Maximum idle upstream connections across all origins in one worker.
-    /// Zero closes each connection after its exchange.
+    /// Zero disables idle retention. Active HTTP/2 and HTTP/3 streams can still share a connection.
     pub proxy_pool_max_idle: usize,
     pub proxy_pool_idle_timeout_ms: u64,
     /// Wait for a complete upstream response head, then each body read.
@@ -99,7 +99,7 @@ pub struct HttpConfig {
     /// Concurrent TCP and QUIC connections across all workers of one master.
     pub max_connections: usize,
     /// Concurrent streams per HTTP/2 or HTTP/3 connection, including
-    /// WebSocket origin connections regardless of the listener protocol.
+    /// upstream connections regardless of the listener protocol.
     pub max_concurrent_streams: u32,
     /// All inbound WebSocket, HTTP/2 or HTTP/3 frames per second, per connection.
     pub max_frames_per_sec: u32,
@@ -351,15 +351,18 @@ impl CacheConfig {
     }
 }
 
-/// WebSocket handshake protocol, independent of the listener.
-/// Ordinary HTTP requests and active health checks still use HTTP/1.1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+/// Upstream HTTP protocol, independent of the listener.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub enum WebSocketUpstream {
+pub enum ProxyHttpVersion {
+    #[default]
     V1,
     V2,
     V3,
 }
+
+/// WebSocket handshake protocol, selected separately for upgraded requests.
+pub use ProxyHttpVersion as WebSocketUpstream;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -386,6 +389,8 @@ pub struct RouteConfig {
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
     /// Case-sensitive reference to a group in HttpConfig::upstreams.
     pub proxy_upstream: Option<String>,
+    /// Ordinary requests use HTTP/1.1 unless v2 or v3 is selected.
+    pub proxy_http_version: Option<ProxyHttpVersion>,
     /// Per-worker group limit for proxy_pass or proxy_backends.
     pub proxy_max_in_flight: Option<usize>,
     /// Passive health policy and optional active GET checks.
@@ -411,6 +416,7 @@ impl Default for RouteConfig {
             proxy_pass: None,
             proxy_backends: None,
             proxy_upstream: None,
+            proxy_http_version: None,
             proxy_max_in_flight: None,
             proxy_health: None,
             proxy_tls: None,
@@ -550,6 +556,34 @@ impl HttpConfig {
             group,
             site: None,
         })
+    }
+
+    // Compute one protocol for each shared health schedule. Walk routes in
+    // their own scopes so a site fallback contributes to the global group.
+    pub(crate) fn referenced_upstreams(
+        &self,
+    ) -> BTreeMap<String, (&UpstreamConfig, ProxyHttpVersion)> {
+        let mut used = BTreeMap::new();
+        let scopes = std::iter::once((None, &self.routes))
+            .chain(self.sites.iter().map(|site| (Some(site), &site.routes)));
+        for (site, routes) in scopes {
+            for route in routes {
+                let Some(name) = &route.proxy_upstream else {
+                    continue;
+                };
+                // A standalone factory can be created before validation.
+                // RouteHandlers::build reports unresolved names to its caller.
+                let Some(resolved) = self.resolve_upstream(site, name) else {
+                    continue;
+                };
+                let version = route.proxy_http_version.unwrap_or_default();
+                let (_, highest) = used
+                    .entry(resolved.key)
+                    .or_insert((resolved.group, version));
+                *highest = (*highest).max(version);
+            }
+        }
+        used
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -778,7 +812,7 @@ impl HttpConfig {
                             "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
                         )
                     })?;
-                if route.websocket_upstream_version == Some(WebSocketUpstream::V3) {
+                if route.requires_quic() {
                     crate::ReverseProxyHandler::validate_quic_group(group)
                         .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
                 }
@@ -815,6 +849,11 @@ impl HttpConfig {
 }
 
 impl RouteConfig {
+    pub(crate) fn requires_quic(&self) -> bool {
+        self.proxy_http_version == Some(ProxyHttpVersion::V3)
+            || self.websocket_upstream_version == Some(WebSocketUpstream::V3)
+    }
+
     // Structurally identical routes can belong to different sites.
     pub(crate) fn belongs_to(&self, routes: &[Self]) -> bool {
         routes.as_ptr_range().contains(&std::ptr::from_ref(self))
@@ -845,6 +884,9 @@ impl RouteConfig {
             }
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.proxy_http_version.is_some() && !inline_proxy && self.proxy_upstream.is_none() {
+            return Err("proxy_http_version requires a proxy route".into());
+        }
         if self.websocket_upstream_version.is_some()
             && (!self.websocket || (!inline_proxy && self.proxy_upstream.is_none()))
         {
@@ -1032,6 +1074,36 @@ mod tests {
             "body = 'hello'",
         ] {
             assert!(parse(&format!("{route}{option}")).is_err(), "{option}");
+        }
+    }
+
+    #[test]
+    fn proxy_http_version_validates_targets_and_resolves_site_groups() {
+        for (version, target) in [
+            ("v1", "proxy_pass='localhost:8000'"),
+            ("v2", "proxy_pass='http://localhost'"),
+            ("v2", "proxy_pass='https://localhost'"),
+            ("v3", "proxy_pass='localhost:8443'\nproxy_tls={}"),
+            ("v3", "proxy_backends=[{address='https://localhost'}]"),
+            (
+                "v3",
+                "proxy_upstream='api'\n[upstreams.api]\nbackends=[{address='https://localhost'}]",
+            ),
+        ] {
+            let cfg = parse(&format!(
+                "[[routes]]\nproxy_http_version='{version}'\n{target}"
+            ))
+            .unwrap();
+            assert!(cfg.routes[0].proxy_http_version.is_some());
+        }
+        for invalid in [
+            "[[routes]]\nproxy_http_version='v2'",
+            "[[routes]]\nproxy_http_version='v4'\nproxy_pass='https://localhost'",
+            "[[routes]]\nproxy_http_version='v3'\nproxy_pass='localhost:8000'",
+            "[[routes]]\nproxy_http_version='v3'\nproxy_backends=[{address='http://localhost'}]",
+            "[upstreams.api]\nbackends=[{address='https://localhost'}]\n[[sites]]\nserver_names=['a.test']\n[sites.upstreams.api]\nbackends=[{address='localhost:8000'}]\n[[sites.routes]]\nproxy_http_version='v3'\nproxy_upstream='api'",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
         }
     }
 

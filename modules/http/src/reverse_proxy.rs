@@ -1,5 +1,5 @@
 //! Worker-local HTTP and WebSocket forwarding. Select a configured healthy origin before
-//! checking its connection pool. Extended CONNECT streams may share an origin connection.
+//! checking its connection pool. HTTP/2 and HTTP/3 streams may share an origin connection.
 
 mod balance;
 #[cfg(test)]
@@ -30,8 +30,8 @@ pub use tls::ProxyTlsConfig;
 pub(crate) use tls::declarations as tls_declarations;
 
 use crate::{
-    BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, Reply, Request,
-    Response, StreamResponse, WebSocketUpstream,
+    BodyMode, Exchange, ExchangeContext, ExchangePoll, Handler, HttpContext, ProxyHttpVersion,
+    Reply, Request, Response, StreamResponse, WebSocketUpstream,
 };
 use aeg_maia::net::tls::{ClientTlsKey, TlsContextManager};
 use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
@@ -173,6 +173,7 @@ struct Origin {
 /// forwarding matching authorities in X-Forwarded-Host.
 #[derive(Debug, Clone)]
 pub struct ReverseProxyHandler {
+    version: ProxyHttpVersion,
     websocket: Option<WebSocketUpstream>,
     group: Arc<Group>,
     region: Option<shared::Key>,
@@ -241,6 +242,25 @@ fn parse_nodes(
 }
 
 impl ReverseProxyHandler {
+    /// Select the protocol for ordinary requests independently of WebSocket upgrades.
+    pub fn with_http_version(mut self, version: ProxyHttpVersion) -> Result<Self, String> {
+        self.validate_version(version)?;
+        self.version = version;
+        Ok(self)
+    }
+
+    pub(crate) fn with_route_versions(
+        mut self,
+        route: &crate::RouteConfig,
+    ) -> Result<Self, String> {
+        self = self.with_http_version(route.proxy_http_version.unwrap_or_default())?;
+        if route.websocket {
+            self =
+                self.with_websocket_upstream(route.websocket_upstream_version.unwrap_or_default())?;
+        }
+        Ok(self)
+    }
+
     /// Allow validated WebSocket upgrades in addition to ordinary HTTP.
     /// Each upgrade uses a fresh upstream connection, never the idle pool.
     pub fn with_websocket(mut self) -> Self {
@@ -250,13 +270,17 @@ impl ReverseProxyHandler {
 
     /// Enable WebSocket proxying with a specific upstream handshake protocol.
     pub fn with_websocket_upstream(mut self, version: WebSocketUpstream) -> Result<Self, String> {
-        if version == WebSocketUpstream::V3
-            && self.group.nodes.iter().any(|node| node.tls.is_none())
+        self.validate_version(version)?;
+        self.websocket = Some(version);
+        Ok(self)
+    }
+
+    fn validate_version(&self, version: ProxyHttpVersion) -> Result<(), String> {
+        if version == ProxyHttpVersion::V3 && self.group.nodes.iter().any(|node| node.tls.is_none())
         {
             return Err(multiplexed::TLS_REQUIRED.into());
         }
-        self.websocket = Some(version);
-        Ok(self)
+        Ok(())
     }
 
     /// Connect to a plaintext HTTP endpoint.
@@ -273,6 +297,7 @@ impl ReverseProxyHandler {
             tls: None,
         };
         Self {
+            version: ProxyHttpVersion::V1,
             websocket: None,
             region: None,
             forwarded_hosts: OnceLock::new(),
@@ -304,7 +329,7 @@ impl ReverseProxyHandler {
 
     pub(crate) fn validate_quic_group(group: &crate::UpstreamConfig) -> Result<(), String> {
         // Group validation has already ruled out mixed secure/plaintext nodes.
-        let first = group.backends.first().ok_or("empty WebSocket upstream")?;
+        let first = group.backends.first().ok_or("empty HTTP upstream")?;
         let node = Upstream::parse(&first.address, first.tls.as_ref().or(group.tls.as_ref()))?;
         if node.tls.is_none() {
             return Err(multiplexed::TLS_REQUIRED.into());
@@ -324,9 +349,7 @@ impl ReverseProxyHandler {
             route.proxy_tls.as_ref(),
             route.proxy_health.as_ref(),
         )?;
-        if route.websocket_upstream_version == Some(WebSocketUpstream::V3)
-            && nodes.iter().any(|node| node.tls.is_none())
-        {
+        if route.requires_quic() && nodes.iter().any(|node| node.tls.is_none()) {
             return Err(multiplexed::TLS_REQUIRED.into());
         }
         Ok(())
@@ -336,6 +359,7 @@ impl ReverseProxyHandler {
         name: &str,
         config: &crate::UpstreamConfig,
         site: Option<&crate::SiteConfig>,
+        group_version: ProxyHttpVersion,
         contexts: &TlsContextManager,
     ) -> Result<Self, String> {
         let mut proxy = Self::build_in_site(
@@ -346,7 +370,7 @@ impl ReverseProxyHandler {
             config.health.as_ref(),
             config.max_in_flight,
         )?;
-        proxy.region = Some(shared::named(name, config));
+        proxy.region = Some(shared::named(name, config, group_version));
         Ok(proxy)
     }
 
@@ -365,15 +389,8 @@ impl ReverseProxyHandler {
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
         )?;
-        if route.websocket {
-            proxy = proxy.with_websocket_upstream(
-                route
-                    .websocket_upstream_version
-                    .unwrap_or(WebSocketUpstream::V1),
-            )?;
-        }
         proxy.region = Some(shared::inline(route, site));
-        Ok(proxy)
+        proxy.with_route_versions(route)
     }
 
     /// Select healthy origins by smooth weighted round-robin. A per-node
@@ -438,6 +455,7 @@ impl ReverseProxyHandler {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
+            version: ProxyHttpVersion::V1,
             websocket: None,
             region: None,
             forwarded_hosts: OnceLock::new(),
@@ -457,10 +475,13 @@ impl ReverseProxyHandler {
         upgrade: bool,
     ) -> Result<Box<Relay>, u16> {
         let now = Instant::now();
-        let extended = self
-            .websocket
-            .filter(|&v| upgrade && v != WebSocketUpstream::V1);
-        let prepared = if extended.is_some() {
+        let version = if upgrade {
+            self.websocket.ok_or(501u16)?
+        } else {
+            self.version
+        };
+        let multiplexed = version != ProxyHttpVersion::V1;
+        let prepared = if upgrade && multiplexed {
             request::prepare_extended(request)?
         } else if upgrade {
             request::prepare_websocket(request)?
@@ -482,11 +503,12 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
-        let (output, remaining, host_offset, opening) = if let Some(version) = extended {
-            let fields = prepared.extended(origin.tls.is_some(), self.forwarded_hosts.get())?;
+        let (output, remaining, host_offset, opening) = if multiplexed {
+            let remaining = prepared.remaining();
+            let fields = prepared.fields(origin.tls.is_some(), self.forwarded_hosts.get())?;
             (
                 Vec::new(),
-                Some(0),
+                remaining,
                 0,
                 Some(multiplexed::Opening::new(version, fields)),
             )
@@ -534,7 +556,7 @@ impl ReverseProxyHandler {
             sent: 0,
             remaining,
             defer_end: streaming && request.version.is_multiplexed(),
-            poolable: !private && (!upgrade || extended.is_some()),
+            poolable: !private && (!upgrade || multiplexed),
             ended: false,
         }))
     }
@@ -575,7 +597,7 @@ impl Handler for ReverseProxyHandler {
                 .checks
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .register(&self.group);
+                .register(&self.group, self.version);
         }
         Ok(())
     }
@@ -698,12 +720,16 @@ fn gateway_error(error: io::Error) -> u16 {
 
 impl Exchange for Relay {
     fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
-        self.decoder.prepare_cache(veto);
+        if let Some(opening) = &mut self.opening {
+            opening.cache_veto = Some(veto);
+        } else {
+            self.decoder.prepare_cache(veto);
+        }
     }
 
     #[cfg(any(windows, target_os = "linux"))]
     fn large_http1_uploads(&self) -> bool {
-        self.origin.tls.is_none() && self.output.is_empty()
+        self.opening.is_none() && self.origin.tls.is_none() && self.output.is_empty()
     }
 
     fn uses_proxy_timeouts(&self) -> bool {
@@ -734,6 +760,8 @@ impl Exchange for Relay {
                 }
                 self.output.reserve_exact(bytes.len());
             }
+            self.output.extend_from_slice(bytes);
+        } else if self.opening.is_some() {
             self.output.extend_from_slice(bytes);
         } else {
             write!(self.output, "{:x}\r\n", bytes.len()).expect("write to Vec");
@@ -942,7 +970,8 @@ impl Relay {
             match self.remaining {
                 Some(0) => {}
                 Some(_) => return Err(400),
-                None => self.output.extend_from_slice(b"0\r\n\r\n"),
+                None if self.opening.is_none() => self.output.extend_from_slice(b"0\r\n\r\n"),
+                None => {}
             }
             self.ended = true;
         }
@@ -952,7 +981,7 @@ impl Relay {
             }
         }
         if self.opening.is_some() {
-            return self.poll_extended(worker, waker, upgrade.ok_or(500u16)?);
+            return self.poll_multiplexed(worker, waker, upgrade);
         }
         let acquiring = self.socket.is_none();
         if acquiring {
@@ -1695,6 +1724,7 @@ mod tests {
             "api",
             &config.upstreams["api"],
             None,
+            ProxyHttpVersion::V1,
             &TlsContextManager::default(),
         )
         .unwrap();

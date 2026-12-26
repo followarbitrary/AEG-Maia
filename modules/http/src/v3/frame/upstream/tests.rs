@@ -29,12 +29,15 @@ fn connect_waits_for_complete_positive_setting_and_peer_header_limit() {
     let mut control = Control::upstream();
     let mut stream = UniStream::default();
     for byte in settings(257, 0, true) {
-        assert!(!control.ready(256).unwrap());
+        assert!(!control.ready(256, true).unwrap());
+        assert!(!control.ready(256, false).unwrap());
         stream.feed(&[byte], false, &mut control).unwrap();
     }
-    assert!(control.ready(257).unwrap());
+    assert!(control.ready(257, true).unwrap());
+    assert!(control.ready(257, false).unwrap());
     assert!(control.accepting());
-    assert!(control.ready(258).is_err());
+    assert!(control.ready(258, true).is_err());
+    assert!(control.ready(258, false).is_err());
     for payload in [&[][..], &[8, 0]] {
         let mut control = Control::upstream();
         let mut input = vec![0];
@@ -42,8 +45,9 @@ fn connect_waits_for_complete_positive_setting_and_peer_header_limit() {
         UniStream::default()
             .feed(&input, false, &mut control)
             .unwrap();
-        assert!(control.ready(0).is_err());
-        assert!(!control.accepting());
+        assert!(control.ready(0, true).is_err());
+        assert!(control.ready(0, false).unwrap());
+        assert!(control.accepting());
     }
     for payload in [[8, 2].as_slice(), &[8, 1, 8, 1]] {
         let mut input = vec![0];
@@ -113,7 +117,7 @@ fn static_qpack_allows_idle_peer_streams_and_rejects_inserts() {
 
 #[test]
 fn fragmented_head_ignores_extensions_and_preserves_coalesced_data_under_backpressure() {
-    let mut response = Response::default();
+    let mut response = Response::new(true);
     let mut input = [
         status(b"103"),
         frame(0x21, b"padding"),
@@ -152,7 +156,7 @@ fn fragmented_head_ignores_extensions_and_preserves_coalesced_data_under_backpre
 #[test]
 fn refusal_body_can_have_trailers_but_no_more_data() {
     for tail in [vec![], data(b"bad"), headers(&[])] {
-        let mut response = Response::default();
+        let mut response = Response::new(true);
         let wire = [
             status(b"403"),
             data(b"no"),
@@ -201,7 +205,7 @@ fn invalid_sequences_and_oversized_heads_do_not_open_the_tunnel() {
         overlong,
     ] {
         assert_eq!(
-            receive(&mut Response::default(), &wire, false, &mut [])
+            receive(&mut Response::new(true), &wire, false, &mut [])
                 .unwrap_err()
                 .kind(),
             INVALID
@@ -212,13 +216,13 @@ fn invalid_sequences_and_oversized_heads_do_not_open_the_tunnel() {
 #[test]
 fn fin_is_invalid_on_success_head_or_mid_frame() {
     assert_eq!(
-        receive(&mut Response::default(), &status(b"200"), true, &mut [])
+        receive(&mut Response::new(true), &status(b"200"), true, &mut [])
             .unwrap_err()
             .kind(),
         ErrorKind::UnexpectedEof
     );
     for tail in [vec![0x40], vec![0], vec![0, 1], headers(&[])] {
-        let mut response = Response::default();
+        let mut response = Response::new(true);
         let wire = [status(b"200"), tail].concat();
         assert!(matches!(
             receive(&mut response, &wire, true, &mut []),

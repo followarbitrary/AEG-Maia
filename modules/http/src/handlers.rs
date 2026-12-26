@@ -124,6 +124,8 @@ enum Contexts<'a> {
 pub struct RouteHandlers<'a> {
     config: &'a crate::HttpConfig,
     tls: Contexts<'a>,
+    referenced:
+        std::collections::BTreeMap<String, (&'a crate::UpstreamConfig, crate::ProxyHttpVersion)>,
     named: std::collections::BTreeMap<String, Arc<ReverseProxyHandler>>,
 }
 
@@ -133,6 +135,7 @@ impl crate::HttpConfig {
         RouteHandlers {
             config: self,
             tls: Contexts::Standalone(Box::default()),
+            referenced: self.referenced_upstreams(),
             named: Default::default(),
         }
     }
@@ -142,6 +145,7 @@ impl crate::HttpConfig {
         RouteHandlers {
             config: self,
             tls: Contexts::Worker(tls),
+            referenced: self.referenced_upstreams(),
             named: Default::default(),
         }
     }
@@ -179,21 +183,27 @@ impl RouteHandlers<'_> {
         let handler = if let Some(handler) = self.named.get(&upstream.key) {
             handler.clone()
         } else {
-            let proxy =
-                ReverseProxyHandler::from_named(&upstream.key, upstream.group, upstream.site, tls)
-                    .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
+            let version = self.referenced.get(&upstream.key).map_or_else(
+                || route.proxy_http_version.unwrap_or_default(),
+                |&(_, version)| version,
+            );
+            let proxy = ReverseProxyHandler::from_named(
+                &upstream.key,
+                upstream.group,
+                upstream.site,
+                version,
+                tls,
+            )
+            .map_err(|e| format!("HTTP upstreams[{name:?}]: {e}"))?;
             let handler = Arc::new(proxy);
             self.named.insert(upstream.key, handler.clone());
             handler
         };
         // Opt in per route, even if an ordinary HTTP route shares the same
         // scheduling, health and concurrency state.
-        if route.websocket {
-            let version = route
-                .websocket_upstream_version
-                .unwrap_or(crate::WebSocketUpstream::V1);
+        if route.websocket || route.proxy_http_version.is_some() {
             return Ok(Arc::new(
-                handler.as_ref().clone().with_websocket_upstream(version)?,
+                handler.as_ref().clone().with_route_versions(route)?,
             ));
         }
         Ok(handler)

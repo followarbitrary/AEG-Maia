@@ -101,9 +101,11 @@ shared_bytes = 1048576
 # Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
 # one record. Reserving max_connections records leaves C - max_connections for
 # streams (8192 - 1024 = 7168 by default), including draining generations.
-# While WebSocket origins are pooled, each worker uses one such record
-# for the combined upstream buffer charge. With no spare record, new
-# WebSocket transports stay private to one session.
+# Each worker uses one such record for all HTTP/2 and HTTP/3 upstream
+# buffers. With no spare record, new transports stay private to one
+# request or session. Ordinary requests then reserve 256 KiB of headroom.
+# Active v2/v3 probes need a worker record. If all records are in use,
+# a probe skips that round without changing the node's health state.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
 # Each registered Echo instance also needs 8 bytes for counters plus lock
 # and alignment space, even when it has no listeners.
@@ -207,7 +209,7 @@ listen = ["127.0.0.1:8080"]
 # A peer can disable response indexing by advertising a table size of zero.
 
 # Concurrent request streams per v2 or v3 connection, 1..1024 (default 128).
-# Applies to incoming connections and to WebSocket upstream connections,
+# Applies to incoming and upstream connections, including WebSockets,
 # even with a v1 listener. The upstream may impose a lower limit.
 # v2 rejects excess streams or requests without a shared slot with REFUSED_STREAM.
 # max_concurrent_streams = 128
@@ -240,8 +242,9 @@ allowed_hosts = ["localhost", "127.0.0.1", "[::1]"]
 # In-flight TCP requests and accepted QUIC streams keep their original
 # settings and continue to count against the shared limits while draining.
 # max_connections accepts 1..65536 (default 1024). With listeners enabled,
-# check requires max_connections <= C for v1, or max_connections +
-# max_concurrent_streams <= C for both v2 and v3.
+# check requires max_connections <= C for v1, or max_connections + 1 <= C
+# for v1 with active v2/v3 upstream probes. With v2 or v3 listeners,
+# check requires max_connections + max_concurrent_streams <= C.
 # Mixed listeners must satisfy every enabled check. Skip these checks if listen is empty.
 max_connections = 1024
 # Each direct TCP or QUIC connection counts once regardless of multiplexing. Trusted
@@ -272,7 +275,7 @@ max_connections_per_ip = 64
 proxy_max_in_flight = 1024
 # Idle limit across all upstreams is 0..1024 (default 128). Oldest idle sockets
 # are evicted first. Use 0 to disable idle retention. Active HTTP/2 and
-# HTTP/3 WebSocket origins can still carry multiple concurrent sessions.
+# HTTP/3 origins can still carry multiple concurrent streams.
 # Check worker count and the upstream FD budget. Set 32 for the previous limit.
 proxy_pool_max_idle = 128
 # Pooled, unused upstream sockets expire after 1..86400000 ms (default 30000).
@@ -450,7 +453,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # v1 (default) uses HTTP/1.1 Upgrade. v2 uses prior knowledge or TLS with h2.
 # v3 requires a TLS origin, QUIC over UDP and ALPN h3. No automatic fallback.
 # v2 and v3 require extended CONNECT support in the upstream SETTINGS.
-# Ordinary HTTP requests and active health probes still use HTTP/1.1.
+# Set proxy_http_version separately for ordinary HTTP and active GET probes.
 # Each session holds its own proxy permits until disconnect. v1 Upgrade
 # uses a private socket. v2 and v3 share compatible connections within the
 # same worker and site, up to max_concurrent_streams or the peer's lower
@@ -550,13 +553,18 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # The worker resolves names on demand. It caches successes for 60s and failures
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
 # share a 5s deadline. Requests are never replayed after writing starts.
-# Ordinary requests use HTTP/1.1 and Connection: keep-alive. Streamed v2 and v3
+# proxy_http_version selects the ordinary upstream protocol per route.
+# v1 (default) uses HTTP/1.1 with Connection: keep-alive. Streamed v2 and v3
 # uploads keep their declared Content-Length. Maia holds the last byte (the
 # final header LF for zero length) until it validates the trailers and receives
 # END_STREAM for v2 or QUIC FIN for v3. For unknown lengths, it uses chunked
 # encoding and holds the terminating chunk until the same checks pass.
-# Only fully consumed, persistent connections for the same authority and
-# a current address are reused.
+# v2 uses cleartext prior knowledge or HTTPS with ALPN h2.
+# v3 requires TLS on every backend and uses QUIC over UDP with ALPN h3.
+# Both use DATA frames and end the upstream stream after validating the
+# inbound body and trailers. No automatic fallback or extended CONNECT needed.
+# Connections are reused only for the same protocol, authority, TLS policy
+# and a current address. Multiple requests may share a v2 or v3 connection.
 # An early final response ends the v1 connection or just the affected v2 or v3
 # stream. See proxy_response_timeout_ms above for the upstream wait limit.
 # Plain upstream sockets use one-shot readiness to avoid repeated wakes while blocked.
@@ -578,6 +586,17 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # proxy_pass = "localhost:9000"
 # END OPTIONAL PROXY
 
+# Example HTTP/2 and HTTP/3 origins. Replace the destinations before use.
+# [[modules.http.routes]]
+# path = "/h2"
+# proxy_pass = "http://127.0.0.1:9002"
+# proxy_http_version = "v2"
+#
+# [[modules.http.routes]]
+# path = "/h3"
+# proxy_pass = "https://api.example.com"
+# proxy_http_version = "v3"
+
 # Optional named group. Start two HTTP services on ports 9001 and 9002
 # with GET /health returning 2xx. Uncomment the block to proxy GET, HEAD
 # and POST under /shared/. The group owns its health and TLS policies.
@@ -585,8 +604,10 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Up to 1024 groups are allowed. Names are case-sensitive, 1..64 ASCII
 # letters, digits, dots, underscores or hyphens. Quote names containing dots.
 # All workers share weighted rotation and health state. One worker probes
-# each node per interval. Replacement workers and new generations reuse state
-# when the group name, ordered backends, weights, in-flight limits, TLS and health policies match.
+# each node per interval, using the highest proxy_http_version of the routes
+# referencing this group. Replacement workers and new generations reuse state
+# when this version, group name, ordered backends, weights, in-flight limits,
+# TLS and health policies match.
 # Allow room for both versions of a changed group while old workers drain.
 # DNS, TLS sessions and idle sockets stay local to the worker.
 # BEGIN OPTIONAL UPSTREAM

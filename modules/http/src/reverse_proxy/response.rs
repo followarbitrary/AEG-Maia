@@ -54,7 +54,7 @@ enum Phase {
 }
 
 pub(super) struct Decoder {
-    head_request: bool,
+    pub(super) head_request: bool,
     persistent: bool,
     phase: Phase,
     interim: usize,

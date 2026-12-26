@@ -15,7 +15,7 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-`Connection::start_tls_context` 与 `Connection::start_tls_client_context` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 或 `versions` 选择入站 ALPN。普通代理请求和主动探测在出站 TLS 中只提供 `http/1.1`。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
+`Connection::start_tls_context` 与 `Connection::start_tls_client_context` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 或 `versions` 选择入站 ALPN。普通代理请求和主动探测根据[上游 HTTP 版本](../modules/http/README.md#上游-http-版本)选择出站 ALPN。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
 
 ## 入站上下文的生命周期
 
@@ -35,11 +35,11 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 3. Linux worker 在 `fork` 后继承本代上下文，复用校验器和客户端证书解析器，重置私有会话缓存。同代补拉也沿用原模板，无需再次读取系统根和显式 PEM 文件。Windows worker 按与入站相同的流程从配置快照重建，在就绪前核对显式 CA、公开证书链和实际使用的系统信任锚摘要。私钥和 TLS 对象不通过 IPC 传输。
 4. worker 启动时通过 `ctx.tls.client_tcp` 和 `ctx.tls.client_quic` 取出预建句柄。缺失策略会导致绑定失败。[拨号流程](../modules/http/src/reverse_proxy/dial.rs)先尝试从连接池取出匹配的连接。命中 Keepalive 时直接复用原 TLS 实例和握手结果。只有新建连接才创建新的 TLS 实例，此时即便使用会话恢复也会执行握手。
 
-[WebSocket 反向代理](../modules/http/README.md#websocket-反向代理)按上游协议选择连接。`websocket_upstream_version` 为 `"v1"` 时沿用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
+普通代理使用 `proxy_http_version`，[WebSocket 反向代理](../modules/http/README.md#websocket-反向代理)使用 `websocket_upstream_version`。两者独立选择，默认 `"v1"` 使用 HTTP/1.1 TLS 配置。`"v2"` 的 TLS 连接只提供 `h2`，明文连接直接发送 HTTP/2 前言。`"v3"` 通过[核心 QUIC 客户端](../src/net/quic/client.rs)使用 TLS 1.3 和 `h3`，每个上游都必须启用 TLS。HTTP/2 和 HTTP/3 使用 TLS 时都会校验协商的 ALPN，失败时不降级。客户端证书、信任根、服务端名称和握手超时沿用上游的 TLS 策略。
 
-HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，每个 WebSocket 会话使用独立的扩展 CONNECT 流。复用要求[连接池分区](../modules/http/README.md#上游连接池)、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
+HTTP/1.1 Upgrade 独占连接。HTTP/2 和 HTTP/3 可在同一 worker 内复用已认证的上游连接，普通请求和 WebSocket 扩展 CONNECT 会话各用一条独立的流。复用要求[连接池分区](../modules/http/README.md#上游连接池)、协议、上游 authority、验证开关、服务端名称、信任根和客户端证书身份一致，且对端地址仍在当前 DNS 结果中。连接不会跨 worker 或 reload 代共享。带 NTLM 或 Negotiate 认证的会话单独建连。
 
-HTTP 模块启用核心的 `quic-client` 特性，出站 QUIC 由 `quinn-proto` 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 `max_concurrent_streams` 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。多个 WebSocket 会话共享同一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 `Server` 处理。
+HTTP 模块启用核心的 `quic-client` 特性，出站 QUIC 由 `quinn-proto` 处理传输状态，UDP 就绪通知沿用 worker 的连接事件循环，无需 Tokio。每条上游 QUIC 连接按 `max_concurrent_streams` 预留接收窗口，另预留 128 KiB 发送窗口和 16 KiB 握手缓冲。默认 128 条流时，三项合计约 1.36 MiB，另计数据报、流状态和应用缓冲。同一连接的多个请求和 WebSocket 会话共享一份传输预算，空闲连接仍占用预算。入站 QUIC 仍由核心的 `Server` 处理。
 
 `Connector` 完成 TCP 建连后已将连接注册到 reactor。[`ReverseProxyHandler`](../modules/http/src/reverse_proxy.rs) 调用 `start_tls_client_context` 传入包含校验名称的 TCP 上下文句柄和握手期限，通过 `watch_io` 接收通知。`tls_ready()` 仅检查状态，等待期间返回 `Ok(false)`，校验成功返回 `Ok(true)`。握手失败和超时会保留错误。代理只在 TLS 握手完成后写入 HTTP 请求，待 `flush` 确认密文已发出再接收下一批正文。
 

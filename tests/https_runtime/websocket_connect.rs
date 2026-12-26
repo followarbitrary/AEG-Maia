@@ -18,44 +18,6 @@ fn server(version: &str, routes: &str) -> Runtime {
     configured(version, routes, "")
 }
 
-fn configured(version: &str, routes: &str, settings: &str) -> Runtime {
-    let directory = TempDirectory::new();
-    certificates(&directory.0);
-    let (address, reservation): (_, std::os::fd::OwnedFd) = if version == "v3" {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        (socket.local_addr().unwrap(), socket.into())
-    } else {
-        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
-        (socket.local_addr().unwrap(), socket.into())
-    };
-    let body = if version == "v2" { "ok\n" } else { "ok" };
-    let config = configuration(&directory.0, address, body)
-        .replace("version = \"v1\"", &format!("version = \"{version}\""))
-        .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
-        .replace("[modules.http]", &format!("[modules.http]\n{settings}"))
-        + routes;
-    fs::write(directory.0.join("https.toml"), config).unwrap();
-    drop(reservation);
-    let master = ManagedChild::spawn(
-        &directory.0,
-        "master",
-        binary(),
-        &["run", "-c", "https.toml"],
-    );
-    let mut runtime = Runtime {
-        master,
-        directory,
-        address,
-    };
-    runtime.wait_log("|master: active generation=1|");
-    runtime
-}
-
-fn stop(server: &mut Runtime) {
-    server.master.signal(libc::SIGQUIT);
-    assert!(server.master.wait().success());
-}
-
 fn proxy(address: SocketAddr, ca: &Path, version: &str, paths: &[&str]) -> String {
     let mut routes = String::new();
     for path in paths {

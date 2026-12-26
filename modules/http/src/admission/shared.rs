@@ -24,10 +24,24 @@ fn stream_reserve(config: &HttpConfig) -> usize {
     // Keep the layout stable across protocol switches. Reserve room for
     // one fully multiplexed connection in addition to connection records.
     if config.supports("v2") || config.supports("v3") {
-        config.max_concurrent_streams as usize
-    } else {
-        0
+        return config.max_concurrent_streams as usize;
     }
+    // Ordinary upstreams can fall back to their downstream lease. A health
+    // probe has no such lease and needs a worker buffer record even on v1.
+    let active = |version, health: Option<&crate::ProxyHealthConfig>| {
+        version != crate::ProxyHttpVersion::V1 && health.is_some_and(|h| h.path.is_some())
+    };
+    usize::from(
+        config.all_routes().any(|route| {
+            active(
+                route.proxy_http_version.unwrap_or_default(),
+                route.proxy_health.as_ref(),
+            )
+        }) || config
+            .referenced_upstreams()
+            .values()
+            .any(|(group, version)| active(*version, group.health.as_ref())),
+    )
 }
 
 pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, String> {
@@ -718,6 +732,49 @@ mod layout_tests {
                 config.max_buffer_bytes - 40
             );
         }
+    }
+
+    #[test]
+    fn v1_needs_a_spare_record_only_for_active_multiplexed_probes() {
+        let value = toml::from_str(
+            r#"
+            listen = ["127.0.0.1:8080"]
+            [upstreams.api]
+            backends = [{address = "https://localhost"}]
+            health = {path = "/ready"}
+            [[routes]]
+            proxy_upstream = "api"
+            websocket = true
+            websocket_upstream_version = "v3"
+            [[routes]]
+            path = "/inline"
+            proxy_pass = "localhost:8081"
+            proxy_http_version = "v2"
+            proxy_health = {}
+            [[sites]]
+            server_names = ["api.test"]
+            [sites.upstreams.api]
+            backends = [{address = "https://localhost"}]
+            [[sites.routes]]
+            proxy_upstream = "api"
+            proxy_http_version = "v3"
+            "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&value)).unwrap();
+        let bytes = config.max_connections * BYTES_PER_SLOT;
+        let layout = region(&config, bytes).unwrap();
+        config.routes[1].proxy_health.as_mut().unwrap().path = Some("/ready".into());
+        assert!(region(&config, bytes).is_err());
+        assert!(region(&config, bytes + BYTES_PER_SLOT).is_ok());
+        config.routes[1].proxy_health = None;
+        assert_eq!(region(&config, bytes).unwrap(), layout);
+        // The site now falls back to the active global group.
+        config.sites[0].upstreams.clear();
+        assert!(region(&config, bytes).is_err());
+        assert!(region(&config, bytes + BYTES_PER_SLOT).is_ok());
+        config.listen.clear();
+        assert_eq!(region(&config, bytes).unwrap(), layout);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use super::{Group, Outcome, Report, State};
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use aeg_maia::module::WorkerContext;
 use pool::{BLOCK, Binding, Owner};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc, Mutex, OnceLock, Weak,
     atomic::{Ordering, fence},
@@ -25,8 +25,12 @@ fn key(description: String) -> Key {
         .expect("SHA-256 length")
 }
 
-pub(in crate::reverse_proxy) fn named(name: &str, group: &crate::UpstreamConfig) -> Key {
-    key(format!("upstream {name:?} {group:?}"))
+pub(in crate::reverse_proxy) fn named(
+    name: &str,
+    group: &crate::UpstreamConfig,
+    version: crate::ProxyHttpVersion,
+) -> Key {
+    key(format!("upstream {name:?} {group:?} {version:?}"))
 }
 
 pub(in crate::reverse_proxy) fn inline(
@@ -34,7 +38,7 @@ pub(in crate::reverse_proxy) fn inline(
     site: Option<&crate::SiteConfig>,
 ) -> Key {
     key(format!(
-        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         site.and_then(crate::SiteConfig::upstream_identity),
         route.match_type,
         route.method,
@@ -43,6 +47,7 @@ pub(in crate::reverse_proxy) fn inline(
         route.proxy_backends,
         route.proxy_tls,
         route.proxy_health,
+        route.proxy_http_version.unwrap_or_default(),
         route
             .proxy_max_in_flight
             .unwrap_or_else(crate::config::default_group_limit)
@@ -54,23 +59,15 @@ fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, usize> {
     if config.listen.is_empty() {
         return groups;
     }
-    let mut used = BTreeSet::new();
-    for route in config.all_routes() {
-        if let Some(name) = &route.proxy_upstream {
-            let crate::config::ResolvedUpstream {
-                key: name, group, ..
-            } = config
-                .resolve_upstream(config.site_for_route(route), name)
-                .expect("validated upstream");
-            if (group.backends.len() > 1 || group.health.is_some()) && !used.contains(&name) {
-                groups.insert(named(&name, group), group.backends.len());
-                used.insert(name);
-            }
-        } else {
-            let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
-            if nodes > 1 || route.proxy_health.is_some() {
-                groups.insert(inline(route, config.site_for_route(route)), nodes);
-            }
+    for (name, (group, version)) in config.referenced_upstreams() {
+        if group.backends.len() > 1 || group.health.is_some() {
+            groups.insert(named(&name, group, version), group.backends.len());
+        }
+    }
+    for route in config.all_routes().filter(|r| r.proxy_upstream.is_none()) {
+        let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
+        if nodes > 1 || route.proxy_health.is_some() {
+            groups.insert(inline(route, config.site_for_route(route)), nodes);
         }
     }
     groups
@@ -444,6 +441,83 @@ mod tests {
     }
 
     #[test]
+    fn reload_identity_tracks_the_effective_inline_http_version() {
+        use crate::ProxyHttpVersion::{V1, V2, V3};
+        let mut route = crate::RouteConfig {
+            proxy_pass: Some("https://localhost".into()),
+            proxy_health: Some(Default::default()),
+            websocket: true,
+            ..Default::default()
+        };
+        let original = inline(&route, None);
+        route.proxy_http_version = Some(V1);
+        route.websocket_upstream_version = Some(V3);
+        assert_eq!(inline(&route, None), original);
+        route.proxy_http_version = Some(V2);
+        let second = inline(&route, None);
+        assert_ne!(second, original);
+        route.proxy_http_version = Some(V3);
+        assert_ne!(inline(&route, None), second);
+    }
+
+    #[test]
+    fn reload_identity_uses_the_highest_ordinary_version_per_resolved_group() {
+        use crate::ProxyHttpVersion::{V1, V2, V3};
+        let value = toml::from_str(
+            r#"
+            listen = ["127.0.0.1:8080"]
+            [upstreams.api]
+            backends = [{address="https://localhost:8001"}]
+            health = {path="/health"}
+            [[routes]]
+            proxy_upstream = "api"
+            [[routes]]
+            path = "/second"
+            proxy_upstream = "api"
+            proxy_http_version = "v2"
+            [[sites]]
+            server_names = ["fallback.test"]
+            [[sites.routes]]
+            proxy_upstream = "api"
+            [[sites]]
+            server_names = ["override.test"]
+            [sites.upstreams.api]
+            backends = [{address="https://localhost:8001"}]
+            health = {path="/health"}
+            [[sites.routes]]
+            proxy_upstream = "api"
+            proxy_http_version = "v3"
+        "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&value)).unwrap();
+        let original = requested(&config);
+        assert_eq!(original.len(), 2);
+        config.routes[0].proxy_http_version = Some(V1);
+        config.routes.reverse();
+        config.sites.reverse();
+        assert_eq!(requested(&config), original);
+        // The fallback reference participates in the global group. A
+        // same-named local override has its own independently versioned key.
+        config.sites[1].routes[0].proxy_http_version = Some(V3);
+        let promoted = requested(&config);
+        assert_eq!(promoted.len(), 2);
+        assert_eq!(
+            promoted
+                .keys()
+                .filter(|k| original.contains_key(*k))
+                .count(),
+            1
+        );
+        config.routes[0].proxy_http_version = None;
+        assert_eq!(requested(&config), promoted);
+        config.sites[1].routes[0].proxy_http_version = Some(V2);
+        assert_eq!(requested(&config), original);
+        config.sites[0].routes[0].proxy_http_version = None;
+        assert_ne!(requested(&config), original);
+    }
+
+    #[test]
     fn pool_layout_is_fixed_and_only_referenced_managed_groups_need_blocks() {
         let value = toml::from_str(
             r#"
@@ -476,7 +550,10 @@ mod tests {
         let mut config = HttpConfig::parse(Some(&value)).unwrap();
         let groups = requested(&config);
         assert_eq!(groups.len(), 3);
-        assert_eq!(groups[&named("api", &config.upstreams["api"])], 2);
+        assert_eq!(
+            groups[&named("api", &config.upstreams["api"], crate::ProxyHttpVersion::V1)],
+            2
+        );
         assert_eq!(groups[&inline(&config.routes[3], None)], 1);
         assert_eq!(groups[&inline(&config.routes[4], None)], 2);
         // Three groups, five nodes and two workers.
@@ -500,19 +577,19 @@ mod tests {
             health: None,
             tls: None,
         };
-        let key = named("api", &group);
-        assert_ne!(named("other", &group), key);
+        let key = named("api", &group, crate::ProxyHttpVersion::V1);
+        assert_ne!(named("other", &group, crate::ProxyHttpVersion::V1), key);
         group.backends.reverse();
-        assert_ne!(named("api", &group), key);
+        assert_ne!(named("api", &group, crate::ProxyHttpVersion::V1), key);
         group.backends.reverse();
         group.backends[0].weight += 1;
-        assert_ne!(named("api", &group), key);
+        assert_ne!(named("api", &group, crate::ProxyHttpVersion::V1), key);
         group.backends[0].weight -= 1;
         group.health = Some(crate::ProxyHealthConfig::default());
-        assert_ne!(named("api", &group), key);
+        assert_ne!(named("api", &group, crate::ProxyHttpVersion::V1), key);
         group.health = None;
         group.tls = Some(crate::ProxyTlsConfig::default());
-        assert_ne!(named("api", &group), key);
+        assert_ne!(named("api", &group, crate::ProxyHttpVersion::V1), key);
     }
 
     #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
@@ -554,6 +631,7 @@ mod tests {
             "api",
             &config.upstreams["api"],
             None,
+            config.referenced_upstreams()["api"].1,
             &aeg_maia::net::tls::TlsContextManager::default(),
         )
         .unwrap();
@@ -644,6 +722,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn a_probe_finishing_after_protocol_reload_only_updates_the_old_schedule() {
+        let (memory, mut config) =
+            setup("backends = [{address='localhost:8081'}]\nhealth = {path='/ready'}");
+        let old = make_group(&memory, &config, 0);
+        let now = Instant::now();
+        let super::super::Claim::Acquired(lease) = old.claim(0, now).unwrap() else {
+            panic!("expected an initial probe");
+        };
+
+        config.routes.push(crate::RouteConfig {
+            path: "/h2".into(),
+            proxy_http_version: Some(crate::ProxyHttpVersion::V2),
+            ..config.routes[0].clone()
+        });
+        let new = make_group(&memory, &config, 1);
+        // Binding the default-version route first must still find the new
+        // region computed for the entire group.
+        let mut worker = crate::ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &config,
+        );
+        worker.shared = Some(new.shared.get().unwrap().worker.clone());
+        let mut handlers = config.route_handlers();
+        for route in &config.routes {
+            handlers
+                .build(route)
+                .unwrap()
+                .on_worker_start(&worker)
+                .unwrap();
+        }
+        old.finish_probe(0, lease, Some(false), now);
+        assert!(old.select(0, now).is_none());
+        assert!(new.select(0, now).is_some());
     }
 
     #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]

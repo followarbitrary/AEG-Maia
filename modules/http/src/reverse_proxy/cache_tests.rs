@@ -193,6 +193,88 @@ fn caches_decoded_chunks_until_a_successful_write_on_another_route() {
 }
 
 #[test]
+fn h2_proxy_cache_waits_for_end_stream_and_skips_trailers_or_bad_lengths() {
+    let mut proxy = Proxy::with_get_options("proxy_http_version = 'v2'");
+    // Exhaust spare records. The private response lease must cover DATA
+    // that arrives after the reader's single buffer charge at handoff.
+    let hint = crate::admission::Admission::new(1024 * 1024).buffer_hint();
+    let _busy: Vec<_> = std::iter::from_fn(|| hint.upstream_buffers()).collect();
+    proxy.worker.upstream_buffers = Some(hint);
+    for (body, trailers) in [
+        ("ab", false),
+        ("abcd", false),
+        ("abc", true),
+        ("abc", false),
+    ] {
+        let Reply::Pending(mut exchange) = proxy.request("GET") else {
+            panic!("incomplete or trailed response reached the cache");
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let poll = |exchange: &mut dyn crate::Exchange| {
+            assert!(Instant::now() < deadline);
+            exchange.poll(&proxy.worker, Waker::noop(), true).unwrap()
+        };
+        let mut peer = loop {
+            poll(&mut *exchange);
+            if let Ok((socket, _)) = proxy.origin.accept() {
+                break socket;
+            }
+        };
+        peer.set_nonblocking(false).unwrap();
+        peer.set_nodelay(true).unwrap();
+        peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+        while !matches!(poll(&mut *exchange), ExchangePoll::Wait(None)) {}
+        // Indexed :status 200, literal content-length 3 and age 4.
+        peer.write_all(&[
+            0, 0, 9, 1, 4, 0, 0, 0, 1, 0x88, 0x0f, 13, 1, b'3', 0x0f, 6, 1, b'4',
+        ])
+        .unwrap();
+        peer.write_all(&[0, 0, body.len() as u8, 0, 0, 0, 0, 0, 1])
+            .unwrap();
+        peer.write_all(body.as_bytes()).unwrap();
+        let mut response = loop {
+            if let ExchangePoll::Ready {
+                response,
+                buffered_bytes,
+            } = poll(&mut *exchange)
+            {
+                assert!(buffered_bytes >= 65535);
+                break response;
+            }
+        };
+        assert_eq!(response.length, Some(3));
+        let mut received = Vec::new();
+        let mut buf = [0; 3];
+        loop {
+            match response.reader.read(&mut buf) {
+                Ok(n) => {
+                    assert_ne!(n, 0);
+                    received.extend_from_slice(&buf[..n]);
+                    assert!(received.len() < 3);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if body.len() > 3 && e.kind() == io::ErrorKind::InvalidData => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        if trailers {
+            // A trailing HEADERS with a literal x: y, no prior announcement.
+            peer.write_all(&[0, 0, 5, 1, 5, 0, 0, 0, 1, 0, 1, b'x', 1, b'y'])
+                .unwrap();
+        } else {
+            peer.write_all(&[0, 0, 0, 0, 1, 0, 0, 0, 1]).unwrap();
+        }
+        let result = collect((response, received));
+        if body.len() == 3 {
+            assert_eq!(result.unwrap(), b"abc");
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    proxy.hit("GET", b"abc");
+}
+
+#[test]
 fn cancelled_and_truncated_responses_never_become_hits() {
     let proxy = Proxy::new();
     drop(proxy.forward("GET", "Content-Length: 4\r\n\r\nab"));

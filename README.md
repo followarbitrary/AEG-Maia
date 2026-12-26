@@ -668,6 +668,10 @@ cargo test --features runtime-tests --all-targets
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 
+# 可选，用独立 Go 上游和客户端验证 HTTP/2 和 HTTP/3 反代、流式上传和并发复用
+go build -C tools/http-load -mod=readonly -o ../../target/proxy-origin ../../tests/common/proxy_origin.go
+cargo test --locked --features runtime-tests --test https_runtime multiplexed_proxy -- --include-ignored --nocapture
+
 # 可选，用独立 Go 客户端和上游验证 HTTP/3 WebSocket 回显、跨版本反代、握手拒绝和双向数据
 mkdir -p target/ws-run
 go build -C tools/http-load -mod=readonly -o ../../target/ws-run/ws-connect ../../tests/common/websocket_connect.go

@@ -1,5 +1,4 @@
-//! Encode upstream HTTP/1.1 heads and WebSocket extended CONNECT fields. The caller forwards the
-//! decoded entity with explicit length or fresh chunk boundaries.
+//! Encode HTTP/1.1 heads or HTTP/2 and HTTP/3 fields after common validation.
 
 use crate::byteclass::{Class, all};
 use crate::types::{
@@ -233,21 +232,31 @@ fn prepare_head(
 }
 
 impl PreparedHead<'_> {
+    pub(super) fn remaining(&self) -> Option<usize> {
+        (!self.chunked).then_some(self.length.unwrap_or(0))
+    }
+
     /// Supply :authority when the backend is known, including on failover.
     /// Neither HTTP/1 upgrade fields nor a client challenge cross this hop.
-    pub(super) fn extended(
+    pub(super) fn fields(
         self,
         secure: bool,
         forwarded_hosts: Option<&crate::router::HostIndex>,
     ) -> Result<Vec<crate::fields::Field>, u16> {
         let request = self.request;
         let scheme = if secure { "https" } else { "http" };
-        let mut fields: Vec<crate::fields::Field> = vec![
-            (b":method".into(), b"CONNECT".to_vec()),
-            (b":protocol".into(), b"websocket".to_vec()),
-            (b":scheme".into(), scheme.as_bytes().to_vec()),
-            (b":path".into(), request.uri.as_bytes().to_vec()),
-        ];
+        let mut fields: Vec<crate::fields::Field> = Vec::with_capacity(request.headers.len() + 6);
+        if self.websocket {
+            fields.push((b":method".into(), b"CONNECT".to_vec()));
+            fields.push((b":protocol".into(), b"websocket".to_vec()));
+        } else {
+            fields.push((b":method".into(), request.method.as_bytes().to_vec()));
+        }
+        fields.push((b":scheme".into(), scheme.as_bytes().to_vec()));
+        fields.push((b":path".into(), request.uri.as_bytes().to_vec()));
+        if let Some(length) = self.length.filter(|_| !self.websocket) {
+            fields.push((b"content-length".into(), length.to_string().into_bytes()));
+        }
         if let Some(ip) = request.client_ip {
             fields.push((b"x-forwarded-for".into(), ip.to_string().into_bytes()));
         }
@@ -264,7 +273,10 @@ impl PreparedHead<'_> {
             fields.push((b"x-forwarded-host".into(), host.as_bytes().to_vec()));
         }
         for (Header { name, value }, skip) in request.headers.iter().zip(self.omit) {
-            if skip || replaced(name, true) || name.eq_ignore_ascii_case("sec-websocket-key") {
+            if skip
+                || replaced(name, self.websocket)
+                || (self.websocket && name.eq_ignore_ascii_case("sec-websocket-key"))
+            {
                 continue;
             }
             if !crate::types::valid_h2_h3_field(name, value) {
@@ -283,6 +295,7 @@ impl PreparedHead<'_> {
         authority: &str,
         forwarded_hosts: Option<&crate::router::HostIndex>,
     ) -> Result<EncodedHead, u16> {
+        let remaining = self.remaining();
         let Self {
             request,
             bytes,
@@ -341,7 +354,7 @@ impl PreparedHead<'_> {
         }
         Ok(EncodedHead {
             bytes: output,
-            remaining: (!chunked).then_some(length.unwrap_or(0)),
+            remaining,
             host_offset,
         })
     }

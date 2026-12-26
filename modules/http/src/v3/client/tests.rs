@@ -24,6 +24,75 @@ fn request() -> RequestFields<'static> {
     ]
 }
 
+fn ordinary() -> RequestFields<'static> {
+    &[
+        (b":method", b"POST"),
+        (b":scheme", b"https"),
+        (b":authority", b"example.test"),
+        (b":path", b"/api"),
+    ]
+}
+
+#[test]
+fn ordinary_stream_accepts_success_with_fin_while_connect_requires_a_tunnel() {
+    let mut control = Control::upstream();
+    for (fields, tunnel) in [(ordinary(), false), (request(), true)] {
+        let mut stream = Stream::new(fields, Waker::noop()).unwrap();
+        assert_eq!(stream.response.can_send_data(), !tunnel);
+        let head = frame::headers(&[(b":status", b"200")]);
+        let mut input = head.as_slice();
+        let result =
+            stream
+                .response
+                .receive(&mut control, |b| input.read(b), &mut [], &stream.waker);
+        if tunnel {
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        } else {
+            assert!(matches!(result, Ok(Reply::Head(_))));
+            assert!(!stream.response.established());
+            assert!(!stream.response.can_send_data());
+            assert!(matches!(
+                stream.response.receive(
+                    &mut control,
+                    |b| input.read(b),
+                    &mut [0; 1],
+                    &stream.waker
+                ),
+                Ok(Reply::Data(0))
+            ));
+            assert!(!stream.response.has_trailers());
+        }
+    }
+}
+
+#[test]
+fn ordinary_stream_consumes_interim_headers_body_and_trailers() {
+    let mut control = Control::upstream();
+    let mut stream = Stream::new(ordinary(), Waker::noop()).unwrap();
+    let wire = [
+        frame::headers(&[(b":status", b"103")]),
+        frame::headers(&[(b":status", b"201")]),
+        frame::data(b"ok"),
+        frame::headers(&[(b"x-end", b"true")]),
+    ]
+    .concat();
+    let mut input = wire.as_slice();
+    let mut read = |out: &mut [u8]| {
+        stream
+            .response
+            .receive(&mut control, |b| input.read(b), out, &stream.waker)
+    };
+    let Reply::Head(head) = read(&mut []).unwrap() else {
+        panic!()
+    };
+    assert_eq!(head[0].1, b"201");
+    let mut out = [0; 2];
+    assert!(matches!(read(&mut out), Ok(Reply::Data(2))));
+    assert_eq!(&out, b"ok");
+    assert!(matches!(read(&mut out), Ok(Reply::Data(0))));
+    assert!(stream.response.has_trailers());
+}
+
 #[test]
 fn first_request_reserves_id_zero_without_sending_before_settings() {
     use aeg_maia::net::{Connector, RemoteEndpoint, tls::rustls};
@@ -58,7 +127,7 @@ fn first_request_reserves_id_zero_without_sending_before_settings() {
         client.open(request(), &waker.clone().into()).unwrap(),
         Some(0)
     );
-    assert!(client.poll_head(0).unwrap().is_none());
+    assert!(client.poll_head(0, false).unwrap().is_none());
     assert!(!client.started(0));
     assert!(!client.first_opened);
     assert!(client.deadline().is_some());
@@ -71,11 +140,33 @@ fn first_request_reserves_id_zero_without_sending_before_settings() {
     assert_eq!(Arc::strong_count(&waker), 1);
     assert!(client.streams.is_empty());
 
+    // Upload callbacks must not bypass the handshake or send DATA before
+    // the HEADERS frame. Cancellation here preserves the first stream ID.
+    assert_eq!(client.open(ordinary(), Waker::noop()).unwrap(), Some(0));
+    assert_eq!(client.write(0, b"upload").unwrap_err().kind(), BLOCKED);
+    assert_eq!(client.shutdown(0).unwrap_err().kind(), BLOCKED);
+    assert!(!client.started(0));
+    assert_eq!(client.streams[0].output, frame::headers(ordinary()));
+    client.release(0);
+
+    // A pooled connection without extended CONNECT can still serve HTTP.
+    UniStream::default()
+        .feed_at(
+            &frame::settings(4096, 0, false),
+            false,
+            &mut client.control,
+            &LIMITS,
+            Instant::now(),
+        )
+        .unwrap();
+    client.first_opened = true;
+    assert_eq!(client.open(request(), Waker::noop()).unwrap(), None);
+    assert!(client.reusable());
+
     // On a pooled connection a known peer limit rejects only the oversize
     // request, before consuming any stream credit or entering retry policy.
-    client.first_opened = true;
     client.control.max_field_section_size = 1;
-    assert_eq!(client.open(request(), Waker::noop()).unwrap(), None);
+    assert_eq!(client.open(ordinary(), Waker::noop()).unwrap(), None);
     assert!(client.reusable());
     assert!(client.streams.is_empty());
 }
@@ -125,6 +216,7 @@ fn blocked_data_and_malformed_response_leave_sibling_sections_independent() {
         Ok(Reply::Head(_))
     ));
     let mut prefix = [0; 2];
+    assert!(first.response.can_send_data());
     assert!(matches!(
         first
             .response

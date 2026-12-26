@@ -1,5 +1,5 @@
 //! A pooled HTTP/2 origin connection. One shared reader maintains HPACK and
-//! connection credit, including while an individual tunnel is backpressured.
+//! connection credit, including while an individual stream is backpressured.
 //! The worker owns TCP/TLS readiness and the proxy owns the physical lease.
 
 mod session;
@@ -82,7 +82,7 @@ impl Client {
         while calls != 0 && budget != 0 {
             calls -= 1;
             // A buffered GOAWAY or reduced stream limit can invalidate a
-            // queued CONNECT before its first byte commits the request.
+            // queued HEADERS before its first byte commits the request.
             if !self.input.is_empty() && (self.session.can_read() || self.session.output.starting())
             {
                 if let Some(frame) = parse(&self.input).map_err(|_| INVALID)? {
@@ -154,8 +154,12 @@ impl Multiplexer for Client {
         self.arm();
     }
 
-    fn poll_head(&mut self, id: u64) -> io::Result<Option<Fields>> {
-        self.session.get(id as u32)?.read_wait = false;
+    fn poll_head(&mut self, id: u64, end_request: bool) -> io::Result<Option<Fields>> {
+        let stream = self.session.get(id as u32)?;
+        stream.read_wait = false;
+        if end_request && !stream.remote_end {
+            self.session.end(id as u32);
+        }
         self.pump()?;
         self.session.take_head(id as u32)
     }
@@ -222,10 +226,12 @@ impl Multiplexer for Client {
         let id = id as u32;
         if !self.session.get(id)?.local_end {
             self.flush(u64::from(id))?;
+            if self.session.get(id)?.early_response() {
+                return Err(BLOCKED.into());
+            }
             self.session.end(id);
         }
-        // END_STREAM belongs to this tunnel. The physical connection and
-        // any other streams must survive the WebSocket closing handshake.
+        // Only a WebSocket closing handshake waits for a peer END_STREAM.
         self.flush(u64::from(id))?;
         self.session.finish(id, std::time::Instant::now())
     }
@@ -236,5 +242,9 @@ impl Multiplexer for Client {
 
     fn started(&self, id: u64) -> bool {
         self.session.started(id as u32)
+    }
+
+    fn has_trailers(&self, id: u64) -> bool {
+        self.session.has_trailers(id as u32)
     }
 }

@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 #[path = "http_runtime/h2_client.rs"]
 mod h2_client;
+#[path = "https_runtime/multiplexed_proxy.rs"]
+mod multiplexed_proxy;
 #[path = "https_runtime/performance.rs"]
 mod performance;
 #[path = "https_runtime/sites.rs"]
@@ -445,6 +447,32 @@ impl Drop for Runtime {
     }
 }
 
+fn configured(version: &str, routes: &str, settings: &str) -> Runtime {
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    let (address, reservation): (_, std::os::fd::OwnedFd) = if version == "v3" {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        (socket.local_addr().unwrap(), socket.into())
+    } else {
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        (socket.local_addr().unwrap(), socket.into())
+    };
+    let body = if version == "v2" { "ok\n" } else { "ok" };
+    let config = configuration(&directory.0, address, body)
+        .replace("version = \"v1\"", &format!("version = \"{version}\""))
+        .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
+        .replace("[modules.http]", &format!("[modules.http]\n{settings}"))
+        + routes;
+    fs::write(directory.0.join("https.toml"), config).unwrap();
+    drop(reservation);
+    Runtime::launch(directory, address, &[])
+}
+
+fn stop(server: &mut Runtime) {
+    server.master.signal(libc::SIGQUIT);
+    assert!(server.master.wait().success());
+}
+
 fn assert_closed(stream: &mut TcpStream) {
     let mut byte = [0];
     match stream.read(&mut byte) {
@@ -555,6 +583,22 @@ fn read_head(reader: &mut impl BufRead) -> String {
         assert!(head.len() <= 16384);
     }
     head
+}
+
+// Allow the proxy to split an origin chunk at any byte boundary.
+fn read_chunks(reader: &mut impl BufRead, mut remaining: &mut [u8]) {
+    while !remaining.is_empty() {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let size = usize::from_str_radix(line.strip_suffix("\r\n").unwrap(), 16).unwrap();
+        assert!((1..=remaining.len()).contains(&size), "chunk size {size}");
+        let (chunk, rest) = remaining.split_at_mut(size);
+        reader.read_exact(chunk).unwrap();
+        let mut crlf = [0; 2];
+        reader.read_exact(&mut crlf).unwrap();
+        assert_eq!(&crlf, b"\r\n");
+        remaining = rest;
+    }
 }
 
 fn proxied_tls_pipeline(

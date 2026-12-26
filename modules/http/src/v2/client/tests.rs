@@ -31,6 +31,16 @@ fn request() -> RequestFields<'static> {
     ]
 }
 
+fn upload() -> RequestFields<'static> {
+    &[
+        (b":method", b"POST"),
+        (b":scheme", b"http"),
+        (b":authority", b"origin.example"),
+        (b":path", b"/upload"),
+        (b"content-length", b"3"),
+    ]
+}
+
 fn frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Frame<'_> {
     Frame {
         kind,
@@ -62,7 +72,7 @@ fn read_frame(peer: &mut TcpStream) -> (u8, u8, u32, Vec<u8>) {
     (header[3], header[4], number(&header[5..]), data)
 }
 
-fn loopback(waker: &Waker, read_ahead: &[u8]) -> (Client, TcpStream) {
+fn handshake(waker: &Waker, fields: RequestFields<'_>, settings: &[u8]) -> (Client, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
     let mut attempt = Connector::new()
@@ -73,8 +83,8 @@ fn loopback(waker: &Waker, read_ahead: &[u8]) -> (Client, TcpStream) {
     peer.set_nodelay(true).unwrap();
     let socket = wait(|| attempt.poll());
     let mut client = Client::new(socket, Waker::noop()).unwrap();
-    assert_eq!(client.open(request(), waker).unwrap(), Some(1));
-    assert!(client.poll_head(1).unwrap().is_none());
+    assert_eq!(client.open(fields, waker).unwrap(), Some(1));
+    assert!(client.poll_head(1, false).unwrap().is_none());
     let mut preface = [0; PREFACE.len()];
     peer.read_exact(&mut preface).unwrap();
     assert_eq!(preface, PREFACE);
@@ -82,27 +92,181 @@ fn loopback(waker: &Waker, read_ahead: &[u8]) -> (Client, TcpStream) {
     assert!(!client.started(1));
 
     let mut wire = vec![];
-    push(
-        &mut wire,
-        SETTINGS,
-        0,
-        0,
-        &[ENABLE, &[0, 4, 0, 0, 0, 0]].concat(),
-    );
+    push(&mut wire, SETTINGS, 0, 0, settings);
     peer.write_all(&wire).unwrap();
     wait(|| {
-        assert!(client.poll_head(1)?.is_none());
+        assert!(client.poll_head(1, false)?.is_none());
         Ok(client.started(1).then_some(()))
     });
     assert_eq!(read_frame(&mut peer), (SETTINGS, ACK, 0, vec![]));
     assert_eq!(read_frame(&mut peer).0, HEADERS);
-    wire.clear();
+    (client, peer)
+}
+
+fn loopback(waker: &Waker, read_ahead: &[u8]) -> (Client, TcpStream) {
+    let (mut client, mut peer) =
+        handshake(waker, request(), &[ENABLE, &[0, 4, 0, 0, 0, 0]].concat());
+    let mut wire = vec![];
     push(&mut wire, SETTINGS, ACK, 0, &[]);
     push(&mut wire, HEADERS, END_HEADERS, ID, b"\x88");
     wire.extend_from_slice(read_ahead);
     peer.write_all(&wire).unwrap();
-    assert_eq!(wait(|| client.poll_head(1))[0].1, b"200");
+    assert_eq!(wait(|| client.poll_head(1, false))[0].1, b"200");
     (client, peer)
+}
+
+#[test]
+fn ordinary_post_can_finish_before_response_without_extended_connect() {
+    let (mut client, mut peer) = handshake(Waker::noop(), upload(), &[]);
+    assert!(client.open(request(), Waker::noop()).unwrap().is_none());
+    let mut wire = vec![];
+    push(&mut wire, SETTINGS, ACK, 0, &[]);
+    push(&mut wire, HEADERS, END_HEADERS, ID, b"\x08\x03100");
+    peer.write_all(&wire).unwrap();
+    assert!(client.poll_head(1, false).unwrap().is_none());
+    assert_eq!(client.write(1, b"abc").unwrap(), 3);
+    client.shutdown(1).unwrap();
+    assert!(client.deadline().is_none());
+    assert_eq!(read_frame(&mut peer), (DATA, 0, ID, b"abc".to_vec()));
+    assert_eq!(read_frame(&mut peer), (DATA, END_STREAM, ID, vec![]));
+    wire.clear();
+    push(&mut wire, HEADERS, END_HEADERS, ID, b"\x88");
+    push(&mut wire, DATA, 0, ID, b"ok");
+    push(
+        &mut wire,
+        HEADERS,
+        END_HEADERS | END_STREAM,
+        ID,
+        b"\x00\x01x\x01y",
+    );
+    peer.write_all(&wire).unwrap();
+    assert_eq!(wait(|| client.poll_head(1, false))[0].1, b"200");
+    let mut out = [0; 2];
+    assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 2);
+    assert_eq!(&out, b"ok");
+    assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 0);
+    assert!(client.has_trailers(1));
+    client.release(1);
+    assert_eq!(client.open(upload(), Waker::noop()).unwrap(), Some(3));
+}
+
+#[test]
+fn ordinary_early_response_stops_pending_upload_and_keeps_tunnels_open() {
+    let mut session = connected();
+    ready(&mut session, ID);
+    let calls = Arc::new(Calls::default());
+    assert_eq!(
+        session.open(upload(), &calls.clone().into()).unwrap(),
+        Some(3)
+    );
+    assert!(session.take_head(3).unwrap().is_none());
+    while !session.output.is_empty() {
+        send_next(&mut session);
+    }
+    // A shared driver can send HEADERS while the upload waits for setup.
+    assert_eq!(calls.0.swap(0, Ordering::Relaxed), 1);
+    assert!(session.take_head(3).unwrap().is_none());
+    assert_eq!(session.write(3, b"a").unwrap(), 1);
+    session
+        .frame(&frame(HEADERS, END_STREAM | END_HEADERS, 3, b"\x89"))
+        .unwrap();
+    assert_eq!(calls.0.load(Ordering::Relaxed), 1);
+    assert_eq!(session.write(3, b"bc").unwrap_err().kind(), BLOCKED);
+    assert_eq!(session.take_head(3).unwrap().unwrap()[0].1, b"204");
+    assert_eq!(session.read(3, &mut [0]).unwrap(), 0);
+    session.release(3);
+    let reset = send_next(&mut session);
+    assert_eq!(
+        parse(&reset).unwrap().unwrap(),
+        frame(RST_STREAM, 0, 3, &CANCEL.to_be_bytes())
+    );
+    assert!(session.output.is_empty());
+    assert!(session.writable(ID).unwrap());
+    session.assert_accounted();
+}
+
+#[test]
+fn ordinary_upload_waiting_on_partial_headers_wakes_on_completion() {
+    let mut session = connected();
+    let calls = Arc::new(Calls::default());
+    assert_eq!(
+        session.open(upload(), &calls.clone().into()).unwrap(),
+        Some(3)
+    );
+    session.sent(1);
+    assert!(session.started(3));
+    assert_eq!(session.write(3, b"a").unwrap_err().kind(), BLOCKED);
+    send_next(&mut session);
+    assert_eq!(calls.0.load(Ordering::Relaxed), 1);
+    assert_eq!(session.write(3, b"a").unwrap(), 1);
+    session
+        .frame(&frame(HEADERS, END_HEADERS, 3, b"\x08\x03413"))
+        .unwrap();
+    session.frame(&frame(DATA, END_STREAM, 3, b"no")).unwrap();
+    session
+        .frame(&frame(RST_STREAM, 0, 3, &NO_ERROR.to_be_bytes()))
+        .unwrap();
+    // Go's HTTP/2 server can reset again for DATA crossing the first
+    // reset on the wire. The complete refusal is still authoritative.
+    session
+        .frame(&frame(RST_STREAM, 0, 3, &STREAM_CLOSED.to_be_bytes()))
+        .unwrap();
+    assert_eq!(session.take_head(3).unwrap().unwrap()[0].1, b"413");
+    assert_eq!(session.get(3).unwrap().data, b"no");
+    session.release(3);
+    while !session.output.is_empty() {
+        assert_eq!(
+            parse(&send_next(&mut session)).unwrap().unwrap().kind,
+            WINDOW_UPDATE
+        );
+    }
+    session.assert_accounted();
+}
+
+#[test]
+fn ordinary_server_reset_cancels_pending_end_only_after_complete_response() {
+    for complete in [true, false] {
+        let mut session = connected();
+        assert_eq!(session.open(upload(), Waker::noop()).unwrap(), Some(3));
+        while !session.output.is_empty() {
+            send_next(&mut session);
+        }
+        assert_eq!(session.write(3, b"abc").unwrap(), 3);
+        send_next(&mut session);
+        session.end(3);
+        session.get(3).unwrap().write_wait = WriteWait::Flush;
+        assert!(session.take_head(3).unwrap().is_none());
+        session
+            .frame(&frame(HEADERS, END_HEADERS, 3, b"\x88"))
+            .unwrap();
+        session
+            .frame(&frame(
+                DATA,
+                if complete { END_STREAM } else { 0 },
+                3,
+                b"ok",
+            ))
+            .unwrap();
+        session
+            .frame(&frame(RST_STREAM, 0, 3, &NO_ERROR.to_be_bytes()))
+            .unwrap();
+        assert!(session.output.is_empty());
+        if complete {
+            assert!(!session.get(3).unwrap().pending);
+            assert_eq!(session.take_head(3).unwrap().unwrap()[0].1, b"200");
+            assert_eq!(session.get(3).unwrap().data, b"ok");
+            assert!(!session.has_trailers(3));
+        } else {
+            assert_eq!(
+                session.take_head(3).unwrap_err().kind(),
+                ErrorKind::ConnectionReset
+            );
+        }
+        session.release(3);
+        assert!(session.output.is_empty());
+        ready(&mut session, ID);
+        session.assert_accounted();
+    }
 }
 
 #[test]
@@ -468,7 +632,7 @@ fn one_tcp_connection_carries_simultaneous_and_subsequent_tunnels() {
     let mut out = [0];
     assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 1);
     assert_eq!(&out, b"A");
-    assert_eq!(wait(|| client.poll_head(3))[0].1, b"200");
+    assert_eq!(wait(|| client.poll_head(3, false))[0].1, b"200");
     assert_eq!(client.read(3, &mut out).unwrap(), 1);
     assert_eq!(&out, b"B");
 
@@ -490,14 +654,14 @@ fn one_tcp_connection_carries_simultaneous_and_subsequent_tunnels() {
 
     // Reuse must send only a new HEADERS sequence, with a new odd id.
     assert_eq!(client.open(request(), Waker::noop()).unwrap(), Some(5));
-    assert!(client.poll_head(5).unwrap().is_none());
+    assert!(client.poll_head(5, false).unwrap().is_none());
     let (kind, _, id, _) = read_frame(&mut peer);
     assert_eq!((kind, id), (HEADERS, 5));
     wire.clear();
     push(&mut wire, HEADERS, END_HEADERS, 5, b"\x88");
     goaway(&mut wire, 5, NO_ERROR);
     peer.write_all(&wire).unwrap();
-    assert_eq!(wait(|| client.poll_head(5))[0].1, b"200");
+    assert_eq!(wait(|| client.poll_head(5, false))[0].1, b"200");
     wait(|| {
         client.drive()?;
         Ok((!client.reusable()).then_some(()))
@@ -549,7 +713,7 @@ fn buffered_goaway_precedes_a_queued_connect() {
     client.input.read(&mut wire.as_slice(), CHUNK).unwrap();
     client.drive().unwrap();
     assert!(!client.started(3));
-    assert!(client.poll_head(3).is_err());
+    assert!(client.poll_head(3, false).is_err());
     assert!(!client.reusable());
     assert_eq!(client.read(1, &mut [0]).unwrap_err().kind(), BLOCKED);
 }
@@ -722,4 +886,57 @@ fn receive_accounting_releases_large_buffers_heads_and_failed_streams() {
     session.assert_accounted();
     session.release(3);
     session.assert_accounted();
+}
+
+#[test]
+fn queued_uploads_leave_early_replies_readable_and_throttle_other_writers() {
+    let mut session = connected();
+    ready(&mut session, ID);
+    // Two streams send unknown-length uploads while a tunnel shares the socket.
+    for id in [3, 5] {
+        assert_eq!(
+            session.open(&upload()[..4], Waker::noop()).unwrap(),
+            Some(id)
+        );
+        while !session.output.is_empty() {
+            send_next(&mut session);
+        }
+    }
+    for id in [3, 5] {
+        assert_eq!(session.write(id, &[0; MAX_FRAME]).unwrap(), MAX_FRAME);
+    }
+    assert!(!session.writable(ID).unwrap());
+    assert!(session.can_read());
+    session
+        .frame(&frame(HEADERS, END_HEADERS | END_STREAM, 3, b"\x08\x03413"))
+        .unwrap();
+    assert_eq!(session.take_head(3).unwrap().unwrap()[0].1, b"413");
+    assert!(session.writable(ID).unwrap());
+    let pending = send_next(&mut session);
+    let data = parse(&pending).unwrap().unwrap();
+    assert_eq!(
+        (data.kind, data.id, data.payload.len()),
+        (DATA, 5, MAX_FRAME)
+    );
+    assert!(session.output.is_empty());
+    session.assert_accounted();
+}
+
+#[test]
+fn queued_control_replies_pause_reads_until_a_complete_frame_drains() {
+    let mut session = connected();
+    ready(&mut session, ID);
+    let ping = frame(PING, 0, 0, &[0; 8]);
+    let acks = IO_BUDGET.div_ceil(9 + ping.payload.len());
+    for _ in 1..acks {
+        session.frame(&ping).unwrap();
+    }
+    assert_eq!(session.write(ID, &[0; MAX_FRAME]).unwrap(), MAX_FRAME);
+    assert!(session.can_read());
+    session.frame(&ping).unwrap();
+    assert!(!session.can_read());
+    session.sent(1);
+    assert!(!session.can_read());
+    send_next(&mut session);
+    assert!(session.can_read());
 }

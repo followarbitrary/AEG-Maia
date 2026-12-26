@@ -1,6 +1,6 @@
 //! A worker owns one registry. Active streams and the idle queue hold
 //! strong references. The registry and the reactor never pin a descriptor.
-use super::{Field, Multiplexer, RequestFields, WebSocketUpstream};
+use super::{Field, Multiplexer, ProxyHttpVersion, RequestFields};
 use crate::admission::{BufferHint, UpstreamBuffers};
 use crate::reverse_proxy::{Permit, Pool, PoolKey};
 use aeg_maia::net::RemoteEndpoint;
@@ -26,7 +26,7 @@ struct Index {
 #[derive(Clone)]
 pub(super) struct Route {
     pub key: Arc<PoolKey>,
-    pub version: WebSocketUpstream,
+    pub version: ProxyHttpVersion,
     pub endpoint: RemoteEndpoint,
 }
 
@@ -264,10 +264,11 @@ pub(in crate::reverse_proxy) struct Shared {
 struct State {
     io: Box<dyn Multiplexer>,
     users: usize,
-    failed: bool,
+    failure: Option<io::ErrorKind>,
     published: bool,
     account: Option<Arc<UpstreamBuffers>>,
     charged: usize,
+    private_limit: Option<usize>,
 }
 
 impl State {
@@ -278,16 +279,29 @@ impl State {
                 return Err(io::ErrorKind::OutOfMemory.into());
             }
             self.charged = bytes;
+        } else if self
+            .private_limit
+            .is_some_and(|limit| self.io.buffered_bytes() > limit)
+        {
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
         Ok(())
     }
 
     fn drive(&mut self) -> io::Result<()> {
-        if self.failed {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+        if let Some(kind) = self.failure {
+            return Err(kind.into());
         }
         let result = self.io.drive().and_then(|()| self.charge());
-        self.failed = result.is_err();
+        // A driver or sibling can hit the worker budget first. Nobody
+        // sharing this transport should report that as a backend failure.
+        if let Err(error) = &result {
+            self.failure = Some(if crate::reverse_proxy::local_pressure(error) {
+                io::ErrorKind::OutOfMemory
+            } else {
+                io::ErrorKind::ConnectionAborted
+            });
+        }
         result
     }
 
@@ -352,7 +366,7 @@ impl Shared {
         let mut state = self.lock();
         // The worker limits both protocols. The peer can grant fewer
         // streams, which the transport checks again when reserving a slot.
-        if state.failed || state.users >= pool.stream_limit || !state.io.reusable() {
+        if state.failure.is_some() || state.users >= pool.stream_limit || !state.io.reusable() {
             return Ok(None);
         }
         let idle = state.users == 0;
@@ -363,7 +377,7 @@ impl Shared {
             if idle {
                 pool.take_extended(self);
                 self.listeners().driver = None;
-            } else if state.failed {
+            } else if state.failure.is_some() {
                 // GOAWAY already notified the excluded streams.
                 self.listeners().wake_all();
             }
@@ -420,22 +434,37 @@ impl Stream {
         worker: &crate::ExchangeContext,
         route: Route,
         signal: Arc<Signal>,
-        io: Box<dyn Multiplexer>,
-        permit: Permit,
+        (io, permit): (Box<dyn Multiplexer>, Permit),
         fields: RequestFields<'_>,
         waker: &Waker,
+        probe: bool,
     ) -> io::Result<Self> {
         let account = worker
             .upstream_buffers
             .as_ref()
             .and_then(|hint| worker.upstreams.extended.account(hint));
+        // Probes have no downstream lease for a private charge. Skip this
+        // round without a health verdict when all records are in use.
+        if probe && worker.upstream_buffers.is_some() && account.is_none() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        // With no spare admission record this connection stays private.
+        // Unlike tunnels, an ordinary reader reports its lease only once.
+        // Reserve room for one receive window, framing, control queues and
+        // header decompression, and enforce that ceiling throughout I/O.
+        const PRIVATE_HEADROOM: usize = 256 * 1024;
+        let private_limit = (worker.upstream_buffers.is_some()
+            && account.is_none()
+            && !fields.iter().any(|&(name, _)| name == b":protocol"))
+        .then(|| io.buffered_bytes().saturating_add(PRIVATE_HEADROOM));
         let mut state = State {
             io,
             users: 0,
-            failed: false,
+            failure: None,
             published: false,
             account,
             charged: 0,
+            private_limit,
         };
         let id = state
             .open(fields, waker)?
@@ -450,8 +479,8 @@ impl Stream {
         Ok(owner.attach(id, waker))
     }
 
-    // Publish after SETTINGS and the first CONNECT bytes. A slow application
-    // response must not hold up unrelated handshakes to the same origin.
+    // Publish after SETTINGS and the first request bytes. A slow application
+    // response must not hold up unrelated streams to the same origin.
     pub(super) fn publish(&self, worker: &crate::ExchangeContext) {
         let mut index = worker
             .upstreams
@@ -463,7 +492,7 @@ impl Stream {
         // If admission had no spare record, keep this one connection private
         // and charge it to its only downstream lease as before.
         if !index.closed
-            && !state.failed
+            && state.failure.is_none()
             && !state.published
             && state.io.reusable()
             && (state.account.is_some() || worker.upstream_buffers.is_none())
@@ -478,23 +507,28 @@ impl Stream {
         op: impl FnOnce(&mut dyn Multiplexer, u64) -> io::Result<T>,
     ) -> io::Result<T> {
         let mut state = self.owner.lock();
-        if state.failed {
-            return Err(io::ErrorKind::ConnectionAborted.into());
+        if let Some(kind) = state.failure {
+            return Err(kind.into());
         }
         let result = op(state.io.as_mut(), self.id);
         if let Err(error) = state.charge() {
-            state.failed = true;
+            state.failure = Some(error.kind());
             self.owner.listeners().wake_all();
             return Err(error);
+        }
+        // Even a read returning WouldBlock can send new flow-control credit
+        // and advance the loss timer. Body readers cannot return deadlines.
+        if let Some(at) = state.io.deadline() {
+            self.owner.listeners().arm(at);
         }
         result
     }
 
     pub(super) fn drive(&self) -> io::Result<()> {
         let mut state = self.owner.lock();
-        let failed = state.failed;
+        let failed = state.failure.is_some();
         let result = state.drive();
-        if !failed && state.failed {
+        if !failed && state.failure.is_some() {
             self.owner.listeners().wake_all();
         }
         result
@@ -504,14 +538,29 @@ impl Stream {
         self.owner.lock().io.interest(self.id, read, write);
     }
 
+    // ExchangePoll::Receive and the response reader cannot return a timer
+    // deadline. Drive QUIC loss recovery even with one backpressured user.
+    pub(super) fn maintain_quic(&self) -> Result<(), u16> {
+        if self.owner.route.version == ProxyHttpVersion::V3 {
+            let pool = self.owner.pool.upgrade().ok_or(503u16)?;
+            let mut listeners = self.owner.listeners();
+            if listeners.driver.is_none() {
+                let driver = self.owner.driver(&pool);
+                if !driver.arm(Instant::now()) {
+                    return Err(503);
+                }
+                listeners.driver = Some(driver);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let state = self.owner.lock();
-        // Move shared deadlines to the driver. When only one user remains
-        // it is explicitly woken to resume handling its own deadlines.
         state
             .io
             .deadline()
-            .filter(|&at| state.users < 2 || !self.owner.listeners().arm(at))
+            .filter(|&at| !self.owner.listeners().arm(at))
     }
 
     pub(super) fn buffered_bytes(&self) -> usize {
@@ -519,7 +568,9 @@ impl Stream {
         if state.account.is_some() {
             0
         } else {
-            state.io.buffered_bytes()
+            state
+                .private_limit
+                .unwrap_or_else(|| state.io.buffered_bytes())
         }
     }
 
@@ -527,8 +578,12 @@ impl Stream {
         self.owner.lock().io.started(self.id)
     }
 
-    pub(super) fn poll_head(&self) -> io::Result<Option<Vec<Field>>> {
-        self.with_io(|io, id| io.poll_head(id))
+    pub(super) fn has_trailers(&self) -> bool {
+        self.owner.lock().io.has_trailers(self.id)
+    }
+
+    pub(super) fn poll_head(&self, end_request: bool) -> io::Result<Option<Vec<Field>>> {
+        self.with_io(|io, id| io.poll_head(id, end_request))
     }
 
     pub(super) fn shutdown(&self) -> io::Result<()> {
@@ -555,20 +610,20 @@ impl Drop for Stream {
         {
             let mut listeners = self.owner.listeners();
             listeners.active.retain(|(id, _)| *id != self.id);
-            if state.users == 1 {
+            if state.users == 1 && self.owner.route.version != ProxyHttpVersion::V3 {
                 listeners.driver = None;
                 listeners.wake_all();
             }
         }
         state.io.release(self.id);
-        if state.failed {
+        if state.failure.is_some() {
             return;
         }
         if state.drive().is_err() {
             self.owner.listeners().wake_all();
         } else if state.users == 0 {
             self.owner.park(&mut state);
-        } else if state.users > 1 {
+        } else if state.users > 1 || self.owner.route.version == ProxyHttpVersion::V3 {
             // A reset can advance the next QUIC retransmission deadline.
             if let Some(at) = state.io.deadline() {
                 self.owner.listeners().arm(at);
@@ -590,7 +645,7 @@ mod tests {
                 authority: "example.test".into(),
                 tls: None,
             }),
-            version: WebSocketUpstream::V2,
+            version: ProxyHttpVersion::V2,
             endpoint: RemoteEndpoint::new(([127, 0, 0, 1], port).into()).unwrap(),
         }
     }
@@ -625,7 +680,7 @@ mod tests {
         }
         assert!(matches!(checkout(route(81)), Checkout::Dial(_)));
         let mut other = primary.clone();
-        other.version = WebSocketUpstream::V3;
+        other.version = ProxyHttpVersion::V3;
         assert!(matches!(checkout(other), Checkout::Dial(_)));
         let mut other = primary.clone();
         other.key = Arc::new(PoolKey {
@@ -667,7 +722,7 @@ mod tests {
 #[cfg(test)]
 mod driver_tests {
     use super::*;
-    use crate::{ExchangeContext, HttpConfig};
+    use crate::{ExchangeContext, HttpConfig, ReverseProxyHandler, admission::Admission};
     use aeg_maia::net::{ConnectOptions, ConnectRequest, Connector};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
@@ -688,6 +743,101 @@ mod driver_tests {
         let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
         peer.read_exact(&mut vec![0; len as usize]).unwrap();
         header[3]
+    }
+
+    fn open_http2(
+        worker: &ExchangeContext,
+        listener: &TcpListener,
+        probe: bool,
+    ) -> Result<Stream, u16> {
+        let handler =
+            ReverseProxyHandler::from_authority(&listener.local_addr().unwrap().to_string())
+                .unwrap()
+                .with_http_version(ProxyHttpVersion::V2)
+                .unwrap();
+        let mut relay = handler.start(&crate::reverse_proxy::tests::test_request(), false)?;
+        if probe {
+            // A health probe has no downstream selection or buffer lease.
+            relay.selected = None;
+            relay.poolable = false;
+        }
+        let mut opening = relay.opening.take().unwrap();
+        let end = Instant::now() + Duration::from_secs(3);
+        while opening
+            .connect(&mut relay, worker, Waker::noop())?
+            .is_some()
+        {
+            assert!(Instant::now() < end);
+            worker.connector.dispatch_network_events().unwrap();
+            std::thread::yield_now();
+        }
+        Ok(opening.stream.take().unwrap())
+    }
+
+    #[test]
+    fn only_downstream_requests_can_fall_back_to_a_private_charge() {
+        let mut worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig::default(),
+        );
+        let hint = Admission::new(1 << 20).buffer_hint();
+        let records: Vec<_> = std::iter::from_fn(|| hint.upstream_buffers()).collect();
+        worker.upstream_buffers = Some(hint);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ordinary = open_http2(&worker, &listener, false).unwrap();
+        assert!(ordinary.buffered_bytes() >= 256 * 1024);
+        assert!(matches!(open_http2(&worker, &listener, true), Err(503)));
+        drop(records);
+        let probe = open_http2(&worker, &listener, true).unwrap();
+        assert_eq!(probe.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_charge_failure_stays_local_for_all_siblings() {
+        for driver in [false, true] {
+            let mut worker = ExchangeContext::new(
+                Connector::new(),
+                TimerService::new(),
+                &HttpConfig::default(),
+            );
+            let hint = Admission::new(1 << 20).buffer_hint();
+            let pressure = hint.upstream_buffers().unwrap();
+            worker.upstream_buffers = Some(hint);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let first = open_http2(&worker, &listener, false).unwrap();
+            let mut peer = listener.accept().unwrap().0;
+            let end = Instant::now() + Duration::from_secs(3);
+            peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap();
+            while !first.started() {
+                assert!(first.poll_head(false).unwrap().is_none());
+                assert!(Instant::now() < end);
+            }
+            first.publish(&worker);
+            let sibling = open_http2(&worker, &listener, false).unwrap();
+            assert!(Arc::ptr_eq(&first.owner, &sibling.owner));
+            sibling.drive().unwrap();
+            let spare = worker.upstream_buffers.as_ref().unwrap().free_bytes();
+            assert!(pressure.resize(0, spare));
+            // The new response head grows the shared connection's charge.
+            peer.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]).unwrap();
+            loop {
+                let result = if driver { first.drive() } else { first.flush() };
+                if let Err(e) = result {
+                    assert_eq!(e.kind(), io::ErrorKind::OutOfMemory);
+                    break;
+                }
+                assert!(Instant::now() < end);
+            }
+            assert_eq!(
+                sibling.poll_head(false).unwrap_err().kind(),
+                io::ErrorKind::OutOfMemory
+            );
+            assert_eq!(
+                sibling.drive().unwrap_err().kind(),
+                io::ErrorKind::OutOfMemory
+            );
+        }
     }
 
     #[test]
@@ -716,27 +866,30 @@ mod driver_tests {
         };
         let signal = Arc::new(Signal::default());
         let client = crate::v2::client::Client::new(socket, &signal.clone().into()).unwrap();
-        let fields: &[(&[u8], &[u8])] =
-            &[(b":method", b"CONNECT"), (b":authority", b"example.test")];
+        let fields: &[(&[u8], &[u8])] = &[
+            (b":method", b"CONNECT"),
+            (b":protocol", b"websocket"),
+            (b":authority", b"example.test"),
+        ];
         let counters: Vec<_> = (0..128).map(|_| Arc::new(Count::default())).collect();
         let first = Stream::first(
             &worker,
             route.clone(),
             signal.clone(),
-            Box::new(client),
-            worker.upstreams.reserve_socket().unwrap(),
+            (Box::new(client), worker.upstreams.reserve_socket().unwrap()),
             fields,
             &counters[0].clone().into(),
+            false,
         )
         .unwrap();
-        assert!(first.poll_head().unwrap().is_none());
+        assert!(first.poll_head(false).unwrap().is_none());
         let mut preface = [0; 24];
         peer.read_exact(&mut preface).unwrap();
         assert_eq!(read_frame(&mut peer), 4);
         peer.write_all(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 1])
             .unwrap();
         while !first.started() {
-            assert!(first.poll_head().unwrap().is_none());
+            assert!(first.poll_head(false).unwrap().is_none());
             assert!(Instant::now() < end);
         }
         assert_eq!(read_frame(&mut peer), 4);
@@ -768,7 +921,7 @@ mod driver_tests {
         }
         peer.write_all(&heads).unwrap();
         for stream in &streams {
-            while stream.poll_head().unwrap().is_none() {
+            while stream.poll_head(false).unwrap().is_none() {
                 assert!(Instant::now() < end);
             }
             stream.interest(true, false);
@@ -801,6 +954,9 @@ mod driver_tests {
             streams[0].shutdown().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        // Operations that install a transport timer must notify the driver
+        // even if the caller cannot separately request a deadline.
+        assert_eq!(timers.len(), 1);
         assert!(streams[0].deadline().is_none());
         assert_eq!(timers.len(), 1);
         signal.wake_by_ref();

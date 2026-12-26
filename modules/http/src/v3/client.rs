@@ -1,5 +1,5 @@
-//! Outbound extended CONNECT streams on one worker-owned HTTP/3 connection.
-//! UDP readiness, control streams and timers outlive any individual tunnel.
+//! Outbound HTTP and extended CONNECT on one worker-owned HTTP/3 connection.
+//! UDP readiness, control streams and timers outlive any individual stream.
 //! Each stream owns its framing, bounded read-ahead and pending write.
 
 use super::frame::{
@@ -63,7 +63,7 @@ impl Stream {
             request_size: size as u64,
             started: false,
             output: frame::headers(fields).into(),
-            response: Response::default(),
+            response: Response::new(fields.iter().any(|(name, _)| *name == b":protocol")),
             local_end: false,
             failure: None,
         })
@@ -107,29 +107,53 @@ impl Stream {
         Ok(())
     }
 
+    // A server can stop an upload before the final response reaches us.
+    // The transport wakes the stream on STOP_SENDING and on response data.
+    // Keep polling the receive half instead of cancelling both directions.
+    fn upload_stopped(&self, connection: &quic::Client) -> bool {
+        !self.response.extended
+            && self.started
+            && (connection.stopped(self.id) || connection.peer_close_code().is_some())
+    }
+
     fn head(
         &mut self,
         connection: &mut quic::Client,
         control: &mut Control,
+        end_request: bool,
     ) -> io::Result<Vec<Field>> {
         if !self.response.awaiting_head() {
             return Err(INVALID.into());
         }
-        if !self.output.is_empty() {
+        if !self.output.is_empty() && !self.upload_stopped(connection) {
             self.started |= send(
                 &mut self.output,
                 |bytes| connection.write(self.id, bytes),
                 &self.waker,
             )?;
-            if !self.output.is_empty() {
+            // Blocked DATA must not hide an early final response. For
+            // CONNECT, only HEADERS can be pending at this point.
+            if !self.started || (self.response.extended && !self.output.is_empty()) {
                 return Err(BLOCKED.into());
             }
-            self.output = VecDeque::new();
+            if self.output.is_empty()
+                && self.output.capacity() > frame::data_size(frame::DATA_BATCH)
+            {
+                self.output = VecDeque::new();
+            }
+        }
+        if end_request && self.output.is_empty() {
+            self.finish_request(connection)?;
         }
         let Reply::Head(head) = self.receive(connection, control, &mut [])? else {
             return Err(INVALID.into());
         };
-        if !self.response.established() {
+        // Keep a complete upload's pending tail for read() to drain. An
+        // incomplete request is reset on release, never FIN mid-frame.
+        if !end_request || self.output.is_empty() {
+            self.output = VecDeque::new();
+        }
+        if self.response.extended && !self.response.established() {
             // A refusal ends the request side. STOP_SENDING need not prevent
             // us from reading its response body through FIN.
             self.finish_request(connection)?;
@@ -138,8 +162,11 @@ impl Stream {
     }
 
     fn flush(&mut self, connection: &mut quic::Client) -> io::Result<()> {
+        if !self.started || self.upload_stopped(connection) {
+            return Err(BLOCKED.into());
+        }
         if !self.output.is_empty() {
-            if !self.response.established() {
+            if !self.response.can_send_data() {
                 return Err(INVALID.into());
             }
             send(
@@ -333,7 +360,13 @@ impl Multiplexer for Client {
         }
         let mut stream = Stream::new(request, waker)?;
         if self.first_opened {
-            if stream.request_size > self.control.max_field_section_size {
+            // A peer without extended CONNECT can still serve ordinary
+            // requests. Skip it for tunnels without retiring the connection.
+            if !matches!(
+                self.control
+                    .ready(stream.request_size, stream.response.extended),
+                Ok(true)
+            ) {
                 return Ok(None);
             }
             // Pool checkout has driven pending GOAWAY and MAX_STREAMS.
@@ -369,7 +402,7 @@ impl Multiplexer for Client {
         }
     }
 
-    fn poll_head(&mut self, id: u64) -> io::Result<Option<Vec<Field>>> {
+    fn poll_head(&mut self, id: u64, end_request: bool) -> io::Result<Option<Vec<Field>>> {
         self.drive()?;
         let index = self
             .streams
@@ -379,7 +412,11 @@ impl Multiplexer for Client {
         if let Some(kind) = stream.failure {
             return Err(kind.into());
         }
-        if !self.control.ready(stream.request_size)? || !self.preface.is_empty() {
+        if !self
+            .control
+            .ready(stream.request_size, stream.response.extended)?
+            || !self.preface.is_empty()
+        {
             return Ok(None);
         }
         if !self.first_opened {
@@ -390,7 +427,9 @@ impl Multiplexer for Client {
                 Err(e) => return Err(e),
             }
         }
-        match self.stream_io(id, Stream::head) {
+        match self.stream_io(id, |stream, conn, control| {
+            stream.head(conn, control, end_request)
+        }) {
             Err(e) if e.kind() == BLOCKED => Ok(None),
             result => result.map(Some),
         }
@@ -413,6 +452,11 @@ impl Multiplexer for Client {
         self.stream_io(id, |stream, connection, _| {
             stream.flush(connection)?;
             stream.finish_request(connection)?;
+            // Ordinary requests read the response while QUIC takes care of
+            // retransmissions and ACKs. release() preserves a pending FIN.
+            if !stream.response.extended {
+                return Ok(());
+            }
             if connection.stopped(id) {
                 return Err(ErrorKind::BrokenPipe.into());
             }
@@ -451,11 +495,33 @@ impl Multiplexer for Client {
             .is_ok_and(|index| self.streams[index].started)
     }
 
+    fn has_trailers(&self, id: u64) -> bool {
+        self.streams
+            .binary_search_by_key(&id, |s| s.id)
+            .is_ok_and(|index| self.streams[index].response.has_trailers())
+    }
+
     fn read(&mut self, id: u64, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
         self.stream_io(id, |stream, connection, control| {
+            // The origin may have flushed a status before reading through
+            // FIN. Send the last queued frame as credit permits while still
+            // allowing an early response to make progress.
+            if !stream.response.extended
+                && !stream.output.is_empty()
+                && !stream.upload_stopped(connection)
+            {
+                send(
+                    &mut stream.output,
+                    |bytes| connection.write(id, bytes),
+                    &stream.waker,
+                )?;
+                if stream.output.is_empty() {
+                    stream.finish_request(connection)?;
+                }
+            }
             match stream.receive(connection, control, bytes)? {
                 Reply::Data(n) => Ok(n),
                 Reply::Head(_) => Err(INVALID.into()),
@@ -468,7 +534,7 @@ impl Multiplexer for Client {
             return Ok(0);
         }
         self.stream_io(id, |stream, connection, _| {
-            if !stream.response.established() || stream.local_end {
+            if stream.local_end || !stream.response.can_send_data() {
                 return Err(ErrorKind::BrokenPipe.into());
             }
             stream.flush(connection)?;

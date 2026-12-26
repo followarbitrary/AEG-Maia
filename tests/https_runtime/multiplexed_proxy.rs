@@ -1,0 +1,272 @@
+//! Ordinary reverse proxy streams use request DATA and END_STREAM/FIN on
+//! origins that need not advertise extended CONNECT.
+use super::*;
+
+fn target(origin: SocketAddr, directory: &Path) -> String {
+    format!(
+        "proxy_pass = 'https://{origin}'\nproxy_tls = {{ server_name = 'localhost', ca_file = {} }}",
+        quoted_path(&directory.join("cert.pem"))
+    )
+}
+
+fn routes(version: &str, destination: &str, paths: &[(&str, &str)]) -> String {
+    let mut routes = String::new();
+    for (method, path) in paths {
+        routes += &format!(
+            "\n[[modules.http.routes]]\nmethod = '{method}'\npath = '{path}'\n\
+             proxy_http_version = '{version}'\n{destination}\n"
+        );
+    }
+    routes
+}
+
+#[test]
+fn ordinary_h2_and_h3_origins_accept_requests_without_extended_connect() {
+    for (version, alpn) in [("v2", "h2"), ("v3", "h3")] {
+        let mut origin = configured(
+            version,
+            "\n[[modules.http.routes]]\npath = '/read'\nbody = 'fetched'\n\
+             [[modules.http.routes]]\nmethod = 'POST'\npath = '/write'\nbody = 'stored'\n",
+            "",
+        );
+        let routes = format!(
+            "\n[modules.http.upstreams.api]\nbackends = [{{ address = 'https://{}' }}]\n\
+             tls = {{ server_name = 'localhost', ca_file = {} }}\n\
+             health = {{ path = '/health', interval_ms = 60000 }}\n",
+            origin.address,
+            quoted_path(&origin.directory.0.join("cert.pem"))
+        ) + &routes(
+            version,
+            "proxy_upstream = 'api'",
+            &[("GET", "/read"), ("POST", "/write")],
+        );
+        let mut front = configured("v2", &routes, "");
+        origin.wait_log(&format!(
+            "|uri=/health|status=200|TLS|sni=localhost|alpn={alpn}|"
+        ));
+        let mut client = h2_client::H2Client::new(tls_client_with_alpn(&front, &[b"h2"]), true);
+        client.request(1, "GET", "localhost", "/read");
+        assert_eq!(client.body(1), b"fetched", "{version}");
+        client.request(3, "POST", "localhost", "/write");
+        client.frame(0, 0, 3, b"first");
+        client.frame(0, 1, 3, b"last");
+        assert_eq!(client.body(3), b"stored", "{version}");
+        client.request(5, "HEAD", "localhost", "/read");
+        assert!(client.body(5).is_empty(), "{version}");
+        drop(client);
+        stop(&mut front);
+        stop(&mut origin);
+        let events = origin.events();
+        let success = format!("|status=200|TLS|sni=localhost|alpn={alpn}|");
+        let peers = events
+            .lines()
+            .filter(|row| row.contains(&success) && !row.contains("|uri=/health|"))
+            .map(|row| row.split_once("|peer=").unwrap().1)
+            .collect::<Vec<_>>();
+        assert_eq!(peers.len(), 3, "{version}: {events}");
+        assert!(
+            peers.iter().all(|&peer| peer == peers[0]),
+            "{version}: {events}"
+        );
+    }
+}
+
+#[test]
+fn failed_upstream_handshake_can_switch_nodes_but_never_downgrade() {
+    let unrelated = TempDirectory::new();
+    certificates(&unrelated.0);
+    for (listener, version) in [("v1", "v2"), ("v3", "v3")] {
+        let mut origin = configured(listener, "", "");
+        let mut backup = configured(
+            version,
+            "\n[[modules.http.routes]]\nmethod = 'POST'\npath = '/store'\nbody = 'saved'\n",
+            "",
+        );
+        let ca = if listener == "v1" {
+            &origin.directory
+        } else {
+            &unrelated
+        };
+        let routes = routes(
+            version,
+            &target(origin.address, &ca.0),
+            &[("GET", "/probe")],
+        ) + &format!(
+            r#"
+[[modules.http.routes]]
+method = "POST"
+path = "/store"
+proxy_http_version = "{version}"
+proxy_backends = [
+  {{ address = "https://{}", weight = 2, tls = {{ server_name = "localhost", ca_file = {} }} }},
+  {{ address = "https://{}", weight = 1, tls = {{ server_name = "localhost", ca_file = {} }} }},
+]
+"#,
+            origin.address,
+            quoted_path(&ca.0.join("cert.pem")),
+            backup.address,
+            quoted_path(&backup.directory.0.join("cert.pem")),
+        );
+        let mut front = configured("v1", &routes, "");
+        let mut client = tls_client(&front);
+        client
+            .write_all(b"GET /probe HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        client.flush().unwrap();
+        let head = read_head(&mut BufReader::new(client));
+        assert!(head.starts_with("HTTP/1.1 502 "), "{version}: {head}");
+
+        // A handshake failure allows another node, with the same protocol.
+        let mut client = tls_client(&front);
+        client
+            .write_all(
+                b"POST /store?id=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 "), "{version}: {reply}");
+        assert!(reply.ends_with("\r\n\r\nsaved"), "{version}: {reply}");
+        stop(&mut front);
+        stop(&mut origin);
+        stop(&mut backup);
+        assert!(!origin.events().contains("|uri=/probe|"));
+        assert!(!origin.events().contains("|uri=/store"));
+        let alpn = if version == "v2" { "h2" } else { "h3" };
+        let log = backup.events();
+        assert_eq!(log.matches("|uri=/store|").count(), 1);
+        assert!(log.contains(&format!(
+            "|uri=/store|status=200|TLS|sni=localhost|alpn={alpn}|"
+        )));
+    }
+}
+
+fn helper() -> PathBuf {
+    std::env::var_os("PROXY_ORIGIN_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target/proxy-origin"))
+}
+
+fn independent_origin(directory: &Path, version: &str) -> (ManagedChild, SocketAddr) {
+    let mut origin = ManagedChild::spawn(directory, "proxy-origin", helper(), &[version]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(addr) = fs::read_to_string(directory.join("origin.addr")) {
+            return (origin, addr.parse().unwrap());
+        }
+        origin.assert_running();
+        assert!(Instant::now() < deadline, "{}", origin.logs());
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "build tests/common/proxy_origin.go with tools/http-load, or set PROXY_ORIGIN_BIN"]
+fn independent_origins_multiplex_uploads_and_can_refuse_before_eof() {
+    for version in ["v2", "v3"] {
+        let directory = TempDirectory::new();
+        certificates(&directory.0);
+        let (mut origin, address) = independent_origin(&directory.0, version);
+        let destination = if version == "v2" {
+            format!("proxy_pass = 'http://{address}'")
+        } else {
+            target(address, &directory.0)
+        };
+        let routes = routes(
+            version,
+            &destination,
+            &[("GET", "/inspect"), ("POST", "/echo"), ("POST", "/refuse")],
+        );
+        let mut front = configured("v1", &routes, "max_body_bytes = 1048576");
+
+        // Cross both initial flow-control windows, withhold the suffix to
+        // establish that upstream and downstream progress independently.
+        let body = (0..200_000).map(|n| n as u8).collect::<Vec<_>>();
+        let mut upload = tls_client(&front);
+        write!(
+            upload,
+            "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .unwrap();
+        upload.write_all(&body[..4096]).unwrap();
+        upload.flush().unwrap();
+
+        let mut sibling = tls_client(&front);
+        sibling
+            .write_all(
+                b"GET /inspect?q=a%2Bb&key=1&key=2 HTTP/1.1\r\nHost: localhost\r\n\
+                  Connection: X-Hop, close\r\nX-Hop: remove\r\nX-Public: keep\r\n\
+                  X-Forwarded-For: spoofed\r\nX-Forwarded-Proto: http\r\n\r\n",
+            )
+            .unwrap();
+        sibling.flush().unwrap();
+        let mut reply = String::new();
+        sibling.read_to_string(&mut reply).unwrap();
+        let reply = reply.to_ascii_lowercase();
+        assert!(reply.starts_with("http/1.1 200 "), "{version}: {reply}");
+        assert!(reply.contains("\r\nset-cookie: a=1\r\n"), "{reply}");
+        assert!(reply.contains("\r\nset-cookie: b=2\r\n"), "{reply}");
+        assert!(reply.ends_with("\r\n\r\nok"), "{reply}");
+
+        upload.write_all(&body[4096..]).unwrap();
+        upload.flush().unwrap();
+        let mut upload = BufReader::new(upload);
+        let head = read_head(&mut upload).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 201 "), "{version}: {head}");
+        assert!(
+            head.contains("\r\ntransfer-encoding: chunked\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("trailer:"), "{head}");
+        let mut echoed = vec![0; body.len()];
+        read_chunks(&mut upload, &mut echoed);
+        assert!(echoed == body, "{version}: corrupted upload or response");
+        let mut end = [0; 5];
+        upload.read_exact(&mut end).unwrap();
+        assert_eq!(&end, b"0\r\n\r\n");
+
+        // Decode chunk boundaries and consume a valid trailer at the front.
+        upload
+            .get_mut()
+            .write_all(
+                b"POST /echo?chunks HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
+                  2\r\nab\r\n3\r\ncde\r\n0\r\nX-Done: yes\r\n\r\n",
+            )
+            .unwrap();
+        upload.get_mut().flush().unwrap();
+        let head = read_head(&mut upload);
+        assert!(head.starts_with("HTTP/1.1 202 "), "{version}: {head}");
+        let mut chunked = [0; 5];
+        upload.read_exact(&mut chunked).unwrap();
+        assert_eq!(&chunked, b"abcde");
+
+        upload
+            .get_mut()
+            .write_all(
+                b"POST /refuse HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9999\r\n\r\nstart",
+            )
+            .unwrap();
+        upload.get_mut().flush().unwrap();
+        let head = read_head(&mut upload);
+        assert!(head.starts_with("HTTP/1.1 413 "), "{version}: {head}");
+        let mut refusal = [0; 7];
+        upload.read_exact(&mut refusal).unwrap();
+        assert_eq!(&refusal, b"refused");
+        drop(upload);
+        stop(&mut front);
+
+        // An independent HTTP/3 client uses the same proxy routes.
+        let mut front = configured("v3", &routes, "max_body_bytes = 1048576");
+        let mut client = ManagedChild::spawn(
+            &front.directory.0,
+            "h3-client",
+            helper(),
+            &["--client", &front.address.to_string()],
+        );
+        assert!(client.wait().success(), "{}", client.logs());
+        origin.assert_running();
+        stop(&mut front);
+    }
+}

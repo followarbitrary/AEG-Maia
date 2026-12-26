@@ -624,22 +624,6 @@ fn reverse_proxy_tls_streams_upload_and_chunked_reply_then_reuses_connection() {
     const BLOCK: usize = 32 * 1024;
     const BLOCKS: u8 = 33;
 
-    // Allow the proxy to split an origin chunk at any byte boundary.
-    fn read_chunks(reader: &mut impl BufRead, mut remaining: &mut [u8]) {
-        while !remaining.is_empty() {
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let size = usize::from_str_radix(line.strip_suffix("\r\n").unwrap(), 16).unwrap();
-            assert!((1..=remaining.len()).contains(&size), "chunk size {size}");
-            let (chunk, rest) = remaining.split_at_mut(size);
-            reader.read_exact(chunk).unwrap();
-            let mut crlf = [0; 2];
-            reader.read_exact(&mut crlf).unwrap();
-            assert_eq!(&crlf, b"\r\n");
-            remaining = rest;
-        }
-    }
-
     let mut runtime = Runtime::start();
     let origin = Origin::new(&mut runtime);
     let mut client = tls_client(&runtime);

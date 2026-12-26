@@ -322,9 +322,9 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
-核心的 [`aeg_maia::net::quic::Server`](../../src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](../../src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。出站 WebSocket 使用[独立的 QUIC 客户端](../../src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
+核心的 [`aeg_maia::net::quic::Server`](../../src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](../../src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。HTTP/3 上游使用[独立的 QUIC 客户端](../../src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
 
-[HTTP/3 模块](src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](src/v3/frame.rs)和 [QPACK](src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。普通代理请求使用 HTTP/1.1 访问上游。[WebSocket 反向代理](#websocket-反向代理)可独立选择上游协议。
+[HTTP/3 模块](src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](src/v3/frame.rs)和 [QPACK](src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。路由可分别指定[普通 HTTP 上游协议](#上游-http-版本)和 [WebSocket 上游协议](#websocket-反向代理)。
 
 - QPACK 支持静态表、动态表、字面量和 Huffman 解码。每条连接通过 SETTINGS 声明请求动态表容量上限 4096 字节。`[modules.http]` 下的 `http3_qpack_blocked_streams` 默认为 0，客户端只能引用已确认的动态表项。这样可避免插入指令迟迟未到时后续请求一直等待，代价是确认前可能多发送一些字面量。设为 1–16 可允许相应数量的流在原有超时内等待插入，16 为旧行为。响应压缩仍遵循客户端的设置。详见[QPACK 与连接复用复测](../../docs/http3-performance.md#http-followup)。
 - 响应动态表容量由对端 SETTINGS 决定，上限为 4096 字节，索引字段策略与 HTTP/2 相同。未收到非零容量时只使用静态表和字面量。若对端不允许阻塞，只引用已确认的表项。每条连接最多跟踪 128 个待确认的响应字段块。达到上限或内存、流控额度不足时，可回退到静态表和字面量。响应依赖的编码器指令先于响应头排队，同一轮处理请求产生的解码确认和取消指令合并发送。
@@ -471,8 +471,8 @@ body = "matched a numeric item\n"
 Core 按 HTTP 模块申报的[共享区布局](../../README.md#跨代共享区)预留准入表和上游状态池。即使最初没有 HTTP 监听，也可以在 reload 时启用。两者与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
 
 - `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表在 Linux 占 `48 + 72 × C` 字节，在 Windows 占 `56 + 72 × C` 字节（含共享 IP 哈希种子），另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
-- 启用 HTTP 监听时，`check` 要求 HTTP/1 满足 `max_connections ≤ C`，HTTP/2 和 HTTP/3 均满足 `max_connections + max_concurrent_streams ≤ C`。同时启用 HTTP/2 和 HTTP/3 时，两者共用流记录，按同一上限检查一次。无监听时仍预留共享区，跳过容量检查。
-- 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 有共享的 WebSocket 上游连接时，还会从中占用一条记录，汇总这些连接的缓冲。无可用记录时，新建的 WebSocket 上游连接由单个会话独占并计费。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。
+- 仅监听 HTTP/1 时，`check` 要求 `max_connections ≤ C`。如果启用了 HTTP/2 或 HTTP/3 上游的主动健康检查，还需要至少一条流记录，即 `max_connections + 1 ≤ C`。监听 HTTP/2 或 HTTP/3 时，要求 `max_connections + max_concurrent_streams ≤ C`。同时启用两者时共用流记录，按同一上限检查一次。无监听时仍预留共享区，跳过容量检查。
+- 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 的 HTTP/2 和 HTTP/3 上游连接合用一条流记录来统计缓冲。若无法分配这条记录，新连接由单个请求或 WebSocket 会话独占并计费。普通请求还为接收窗口、帧队列和头部解码预留 256 KiB，超出该连接预算会终止此次转发。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。
 - `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
 - reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。
 
@@ -730,7 +730,7 @@ If-Range: "3d665aae188f63dd0afdc91318e76172"
 
 ## 反向代理
 
-[缓存与上游时序](#缓存和上游请求时序) · [WebSocket](#websocket-反向代理) · [命名上游组](#命名上游组) · [健康检查](#负载均衡和健康检查) · [TLS](#上游-tls) · [转发规则](#请求与响应转发) · [超时](#上游响应超时) · [并发](#上游并发与文件描述符) · [连接池](#上游连接池)
+[上游 HTTP 版本](#上游-http-版本) · [缓存与上游时序](#缓存和上游请求时序) · [WebSocket](#websocket-反向代理) · [命名上游组](#命名上游组) · [健康检查](#负载均衡和健康检查) · [TLS](#上游-tls) · [转发规则](#请求与响应转发) · [超时](#上游响应超时) · [并发](#上游并发与文件描述符) · [连接池](#上游连接池)
 
 在 `[[modules.http.routes]]` 中选择一种代理目标。已有的单节点和内联多节点配置可继续使用。
 
@@ -760,9 +760,40 @@ proxy_pass = "localhost:9000"
 
 自定义路由工厂可用 `ReverseProxyHandler::from_authority("https://api.example.com")?` 创建处理器。需要指定证书名称或 CA 时调用 `ReverseProxyHandler::from_upstream(peer, Some(&policy))?`，其中 `policy` 为 [`ProxyTlsConfig`](src/reverse_proxy/tls.rs)。已有 `RemoteEndpoint` 时可用 `ReverseProxyHandler::new(upstream)` 创建明文 HTTP 处理器。
 
+### 上游 HTTP 版本
+
+在代理**路由**上用 `proxy_http_version` 选择上游协议，适用于 `proxy_pass`、`proxy_backends` 和 `proxy_upstream`。入站协议由监听配置决定，HTTP/1、HTTP/2 和 HTTP/3 客户端均可访问下表中的任意上游。
+
+| `proxy_http_version` | 上游协议 | 连接要求 |
+| --- | --- | --- |
+| `"v1"`（默认） | HTTP/1.1 | 明文 TCP 或 HTTPS |
+| `"v2"` | HTTP/2 | 明文直接发送 HTTP/2 前言，HTTPS 必须协商 ALPN `h2` |
+| `"v3"` | HTTP/3 | QUIC v1、UDP、TLS 1.3 和 ALPN `h3`，每个节点都要开启 TLS |
+
+例如，将 `/images/` 的 GET 和 HEAD 请求转发给本机的明文 HTTP/2 服务，将 `/api/` 的 POST 请求转发给 HTTP/3 服务。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/images/"
+proxy_pass = "http://127.0.0.1:9000"
+proxy_http_version = "v2"
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/api/"
+method = "POST"
+proxy_pass = "https://api.example.com"
+proxy_http_version = "v3"
+```
+
+明文 HTTP/2 要求上游支持直接连接（prior knowledge），不发送 HTTP/1.1 Upgrade。HTTP/3 可使用 `https://` 地址，或给带端口的地址配置 TLS。协议固定，握手或 ALPN 校验失败时不会降级。普通请求无需上游开启扩展 CONNECT。[WebSocket 握手](#websocket-反向代理)仍由 `websocket_upstream_version` 独立控制。
+
+自定义处理器可用 `ReverseProxyHandler::from_authority("https://api.example.com")?.with_http_version(ProxyHttpVersion::V3)?`。省略 `with_http_version` 时保持 HTTP/1.1。
+
 ### 缓存和上游请求时序
 
-以下是启用缓存的普通 GET 代理路由成功返回的两条路径。HTTP/2 和 HTTP/3 入站请求同样使用 HTTP/1.1 访问普通上游。[WebSocket 代理](#websocket-反向代理)有独立的上游协议选择。
+以下是启用缓存的普通 GET 代理路由成功返回的两条路径。各上游版本沿用同一套缓存策略。
 
 ```mermaid
 sequenceDiagram
@@ -776,7 +807,7 @@ sequenceDiagram
     else 未命中或绕过
         K->>P: 调用原处理器
         P->>P: 选节点并核对地址
-        P->>U: 复用或新建连接<br/>发送 HTTP/1.1 请求
+        P->>U: 复用或新建连接<br/>按路由指定的 HTTP 版本发送请求
         U-->>P: 响应头和正文
         P-->>K: 交付响应
         K-->>R: 向客户端传递数据
@@ -817,7 +848,7 @@ websocket_upstream_version = "v3"
 - 连接 HTTP/1.1 上游时，Maia 转发 HTTP/1.1 客户端的握手密钥，或为每条入站扩展 CONNECT 流生成新的密钥，并校验上游 101 和 `Sec-WebSocket-Accept`。
 - 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
 - 校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 `Sec-WebSocket-Accept`，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，`max_body_bytes` 按每条 WebSocket 消息计算。
-- 普通 HTTP 请求和主动健康检查仍使用 HTTP/1.1。只监听 HTTP/2 或 QUIC 的后端可以使用被动健康检查，无需配置主动探测路径。
+- 同一路由上的普通 HTTP 请求和主动健康检查使用 [`proxy_http_version`](#上游-http-版本)。上游只提供 HTTP/2 或 HTTP/3 时，请同时设置这两个版本字段。
 - 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配[连接池分区](#上游连接池)、协议、含端口的上游 authority、当前解析结果和 TLS 身份。同一站点内的并发握手可共用一次建连。跨站点共享上游连接需显式引用全局组。每条连接的并发会话数受 `[modules.http]` 下的 `max_concurrent_streams`（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
 - 最后一个会话结束后，可复用的上游连接与普通 HTTP/1.1 连接共用空闲池容量和过期时间。设 `proxy_pool_max_idle = 0` 可关闭空闲保留，活动连接仍能承载并发会话。HTTP/1.1 Upgrade、NTLM 和 Negotiate 认证使用专用连接。文件描述符和共享协议缓冲按物理连接计费，空闲期间继续计入预算。HTTP/3 的传输窗口预算随并发上限调整。默认 128 条流时，每条上游连接为传输窗口和握手预留约 1.36 MiB，另计流状态和实际缓冲。
 - 每个会话单独占用 worker、组和节点的在途名额，直到会话关闭。两个方向分别按帧检查并流式转发，保留客户端掩码、分片和 Ping/Pong，慢接收方只暂停本方向的读取。消息大小和帧速率限制分别作用于两端。收到 Close 后等待对端最多 5 秒。排空或超时时，在完整帧边界尝试向两端发送关闭帧。
@@ -850,7 +881,7 @@ proxy_upstream = "api"
 
 最多声明 1024 个组。组名区分大小写，限 1 到 64 个 ASCII 字母、数字、点、下划线或连字符。含点的名称要用引号，例如 `[modules.http.upstreams."api.v2"]`。`check` 检查所有组和引用，即使某个组尚未被路由使用。引用不存在的组，或在引用路由上再设置 `proxy_pass`、`proxy_backends`、`proxy_tls`、`proxy_health`，都会报错。
 
-同一组的路由共享平滑加权轮询进度、失败与恢复计数、摘除状态和探测时间。**只要组名和上游配置一致，reload 和 worker 补拉都会沿用这些状态**，单 worker 部署也一样。上游配置包括按顺序排列的后端地址和权重、组和节点在途上限、TLS 配置及健康检查策略。更改组名、节点顺序、权重或策略会使用独立状态，旧代在途请求仍按原配置处理。DNS 缓存、连接池和 TLS 连接由各 worker 独立维护。
+同一组的路由共享平滑加权轮询进度、失败与恢复计数、摘除状态和探测时间。**只要组名和上游配置一致，reload 和 worker 补拉都会沿用这些状态**，单 worker 部署也一样。上游配置包括按顺序排列的后端地址和权重、组和节点在途上限、TLS 配置、健康检查策略以及引用该组的路由所用的最高普通 HTTP 版本。更改组名、节点顺序、权重或策略会使用独立状态，旧代在途请求仍按原配置处理。DNS 缓存、连接池和 TLS 连接由各 worker 独立维护。
 
 ### 负载均衡和健康检查
 
@@ -883,19 +914,23 @@ proxy_health = { path = "/ready", interval_ms = 5000, timeout_ms = 2000, fall = 
 | `fall` | 1 | 连续失败多少次后摘除节点。主动探测和业务请求分别计数，任一达到阈值即可摘除。 |
 | `rise` | 1 | 摘除后连续成功多少次才恢复。启用主动探测时只靠探测恢复，否则使用冷却后的试探请求。 |
 
+主动探测按路由的 `proxy_http_version` 发送 GET。引用同一命名组的路由使用不同版本时，整组按其中最高的版本探测，顺序为 `v3`、`v2`、`v1`。如果不同协议的健康状态需要独立判断，请分成不同的组。
+
+HTTP/2 和 HTTP/3 主动探测没有下游请求可分摊缓冲用量，必须使用 worker 的共享缓冲记录。记录暂时耗尽时跳过本次探测，保留节点健康状态。本地缓冲预算不足也不会计为上游故障。
+
 **每组的每个节点每轮由一个 worker 发起探测。** 同组的多条路由和新旧 worker 共用探测计划。每次探测的租期为 `timeout_ms` 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。
 
 仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + proxy_response_timeout_ms + write_timeout_ms + 100` 毫秒。
 
-**故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时更新 Host，保留当前请求目标和正文。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限，客户端侧的超时仍然生效。
+**故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时更新 `Host` 或 `:authority`，保留当前请求目标和正文。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限，客户端侧的超时仍然生效。
 
 HTTP 使用[跨代共享区](../../README.md#跨代共享区)保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 [`RouteHandlers`](#自定义-handler-和流式传输) 绑定。直接在 worker 工厂中调用 `ReverseProxyHandler::from_backends(&nodes, tls, health)?` 创建的组仅在这个 worker 内共享状态。
 
 ### 上游 TLS
 
-HTTP 负责选择上游、声明 TLS 策略和指定 ALPN。master 通过 [Core 预建出站 TLS 上下文](../../docs/tls.md#出站-tls)。worker 在启动时取得上下文句柄，每条新建的 TLS 连接独立握手。[上游连接池](#上游连接池)命中时，请求直接复用原 TLS 实例和握手结果。主动健康检查与普通代理使用相同的 HTTP/1.1 上下文。轮换 CA 或客户端凭据后请执行 `-s reload`。
+HTTP 负责选择上游、声明 TLS 策略和指定 ALPN。master 通过 [Core 预建出站 TLS 上下文](../../docs/tls.md#出站-tls)。worker 在启动时取得上下文句柄，每条新建的 TLS 连接独立握手。[上游连接池](#上游连接池)命中时，请求直接复用原 TLS 实例和握手结果。主动健康检查与同版本的普通代理共用 TLS 上下文。轮换 CA 或客户端凭据后请执行 `-s reload`。
 
-普通代理配置 `proxy_pass = "https://api.example.com"` 即可使用 TLS 1.2 或 1.3，ALPN 只提供 HTTP/1.1。WebSocket 上游的 ALPN 由 `websocket_upstream_version` 决定。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
+普通代理配置 `proxy_pass = "https://api.example.com"` 即可启用 TLS。按 `proxy_http_version` 分别只提供 `http/1.1`、`h2` 或 `h3`。前两者允许 TLS 1.2 或 1.3，HTTP/3 只用 TLS 1.3。WebSocket 上游的 ALPN 由 `websocket_upstream_version` 决定。入站 HTTP 和 HTTPS 监听都可以访问 HTTPS 上游。
 
 - **默认开启校验**。`verify = true` 时验证证书链、有效期和目标名称。未指定 `ca_file` 时，Core 在配置校验阶段加载系统信任根。如果没有可用根证书，配置校验失败。普通单向 HTTPS 无需配置客户端证书和私钥。
 - **私有 CA**。仅在需要特定信任根时设置 `ca_file`，此时只信任该文件中的 CA。文件限 1 MiB，只包含一个或多个 PEM 证书和空白字符。
@@ -921,12 +956,15 @@ ca_file = "certs/origin-ca.pem"
 
 ### 请求与响应转发
 
-- 代理按规范化路径选路，转发时保留请求方法和 `Request.uri` 中的完整编码路径与查询串。没有改写时沿用原始编码，有阶段改写时使用新路径并保留查询串。访问 `http://localhost:8080/api/items?id=42` 时，上游收到 `GET /api/items?id=42 HTTP/1.1` 和 `Host: localhost:9000`。即使连接到了 `127.0.0.1`，Host 仍使用配置的上游主机名和端口。客户端的 Host 或 absolute-form 目标无法改变上游地址。
+- 代理按规范化路径选路，转发时保留请求方法和 `Request.uri` 中的完整编码路径与查询串。没有改写时沿用原始编码，有阶段改写时使用新路径并保留查询串。访问 `http://localhost:8080/api/items?id=42` 时，默认上游收到 `GET /api/items?id=42 HTTP/1.1` 和 `Host: localhost:9000`。即使连接到了 `127.0.0.1`，Host 仍使用配置的上游主机名和端口。客户端的 Host 或 absolute-form 目标无法改变上游地址。
 - Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP 和入站连接是否使用 TLS 生成 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
 - **只有显式配置不含 `"*"` 的 `allowed_hosts` 且有效 Host 匹配时，代理才生成 `X-Forwarded-Host`。** 默认配置仍允许合法 Host 访问路由，但省略该转发头。若上游使用它生成绝对链接或重定向，请配置明确的域名。白名单只写域名会接受并转发任意合法端口，需要固定端口时请写完整的 `域名:端口`。
 - 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。HTTP/1 请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。HTTP/2 请求含 `Connection` 会触发流级协议错误，HTTP/3 返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
-- 普通 HTTP 代理到上游使用 HTTP/1.1。HTTP/2 和 HTTP/3 流式上传保留已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
-- 上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O，写入受阻时暂停从另一端拉取正文。明文上游每次就绪只通知一次，重试读写后按需重新订阅，避免客户端受流控限制时反复唤醒 worker。
+- **HTTP/1.1 上游**保留 HTTP/2 和 HTTP/3 入站流式上传已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
+- **HTTP/2 和 HTTP/3 上游**使用所选节点的主机名和端口生成 `:authority`，按上游 TLS 设置生成 `:scheme`。请求体通过 DATA 帧流式转发，保留已声明的 `Content-Length`，不发送 HTTP/1 分块标记。入站正文和尾部校验完成后才发送 `END_STREAM` 或 FIN。上传受阻时仍能接收提前返回的响应。
+- **提前响应**会结束普通代理的上传阶段。若上游在请求尚未传完时发出最终响应头，代理将停止从客户端拉取正文。需要在发送响应的同时继续接收请求体的全双工应用，以及依赖尾部字段的 gRPC 服务，不适用这条转发路径。
+- HTTP/2 和 HTTP/3 的响应以 `END_STREAM` 或 FIN 结束。代理会核对声明的正文长度，定长响应的最后一个字节在流结束且尾部校验通过后才交付。HEAD、204、205、304 和显式零长度响应须等上游流结束再发出响应头。含尾部声明或实际尾部字段的响应不写入缓存。
+- HTTP/1 上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O，写入受阻时暂停从另一端拉取正文。明文上游每次就绪只通知一次，重试读写后按需重新订阅，避免客户端受流控限制时反复唤醒 worker。
 - 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](../../README.md#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
 
 ### 上游响应超时
@@ -968,7 +1006,9 @@ Unix 上可读取文件描述符软上限时，代理套接字预算为软上限
 | `proxy_pool_max_idle` | 128 | 0 到 1024 | 每个 worker 的空闲上游连接总数上限。池满时淘汰最早进入空闲状态的连接。设为 0 时不保留空闲连接。新默认值按需保留连接，较原默认值每个 worker 最多多占 96 个空闲套接字。文件描述符或上游连接紧张时可显式设为 32。 |
 | `proxy_pool_idle_timeout_ms` | 30000 | 1 到 86400000 | 上游连接的最长空闲时间，单位为毫秒。 |
 
-普通代理请求向上游发送 HTTP/1.1 和 `Connection: keep-alive`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，除本地资源不足外，代理会尝试新建连接。
+HTTP/2 和 HTTP/3 按协议分开[复用连接](src/reverse_proxy/multiplexed/shared.rs)。同一连接可以同时承载普通请求和 WebSocket 会话，每个请求单独占用一个流和一份在途名额。并发上限取 `max_concurrent_streams` 和对端流额度中较小者。额度不足或收到 GOAWAY 后可另建连接。取消一个流不会关闭其他流。最后一个流释放后，连接与 HTTP/1.1 共用空闲池容量和过期时间。即使关闭空闲保留，活动连接仍可复用。
+
+HTTP/1.1 上游请求携带 `Connection: keep-alive`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，除本地资源不足外，代理会尝试新建连接。
 
 普通 HTTP/1.1 请求每次从池中取连接时，代理最多检查 4 个匹配项，跳过已过期或失效的连接。Windows 上若未找到可复用的连接，且选中上游的在途请求数超过非零空闲池上限，代理会在新建连接前最多让出 3 轮调度，再次检查池中是否已有归还的连接。等待计入原连接期限，禁用池时直接建连。
 

@@ -1,8 +1,10 @@
 //! Worker-local HTTP health probes. The worker ticks at least every 10 ms.
 //! Only a bounded set of in-flight probes is visited on each turn.
 use super::balance::{Claim, ProbeLease, shared::Access};
+use super::multiplexed::Opening;
 use super::{Decoder, Dial, ExchangeContext, ExchangePoll, Group, Relay};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::ProxyHttpVersion;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
@@ -12,7 +14,7 @@ const MAX_ACTIVE: usize = 32;
 
 #[derive(Default)]
 pub(crate) struct Checks {
-    registered: BTreeSet<usize>,
+    registered: HashMap<usize, ProxyHttpVersion>,
     due: BTreeMap<(Instant, usize), Job>,
     active: Vec<Probe>,
 }
@@ -42,18 +44,32 @@ struct Probe {
 }
 
 impl Probe {
-    fn new(job: Job, lease: ProbeLease, now: Instant) -> Self {
+    fn new(job: Job, lease: ProbeLease, version: ProxyHttpVersion, now: Instant) -> Self {
         let origin = job.group.nodes[job.index].clone();
         let policy = &job.group.policy;
         let path = policy.path.as_deref().expect("active health policy");
         let deadline = now + Duration::from_millis(policy.timeout_ms);
         // Probe the live listener without charging request slots or reusing
         // an idle connection. Fresh sockets share the worker's FD budget.
-        let output = format!(
-            "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-            origin.key.authority
-        )
-        .into_bytes();
+        let (output, opening) = if version == ProxyHttpVersion::V1 {
+            let head = format!(
+                "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                origin.key.authority
+            );
+            (head.into_bytes(), None)
+        } else {
+            let scheme = if origin.tls.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            let fields = vec![
+                (b":method".into(), b"GET".to_vec()),
+                (b":scheme".into(), scheme.as_bytes().to_vec()),
+                (b":path".into(), path.as_bytes().to_vec()),
+            ];
+            (Vec::new(), Some(Opening::new(version, fields)))
+        };
         let relay = Relay {
             origin,
             selected: None,
@@ -65,7 +81,7 @@ impl Probe {
             setup_deadline: deadline,
             dial: Dial::new(now, deadline, 1),
             socket: None,
-            opening: None,
+            opening,
             started: false,
             decoder: Decoder::new(false),
             output,
@@ -122,12 +138,17 @@ impl Probe {
 }
 
 impl Checks {
-    pub(super) fn register(&mut self, group: &Arc<Group>) {
+    pub(super) fn register(&mut self, group: &Arc<Group>, version: ProxyHttpVersion) {
         // Handler clones share one schedule. Jobs retain the Arc for the
         // entire registration, so the address is unique until clear().
-        if !self.registered.insert(Arc::as_ptr(group) as usize) {
+        let key = Arc::as_ptr(group) as usize;
+        if let Some(current) = self.registered.get_mut(&key) {
+            // Probe the highest ordinary HTTP version used by the group,
+            // regardless of route order or WebSocket configuration.
+            *current = (*current).max(version);
             return;
         }
+        self.registered.insert(key, version);
         let now = Instant::now();
         for index in 0..group.nodes.len() {
             let id = self.active.len() + self.due.len();
@@ -163,7 +184,8 @@ impl Checks {
             budget -= 1;
             let delay = match job.group.claim(job.index, now) {
                 Ok(Claim::Acquired(lease)) => {
-                    self.active.push(Probe::new(job, lease, now));
+                    let version = self.registered[&(Arc::as_ptr(&job.group) as usize)];
+                    self.active.push(Probe::new(job, lease, version, now));
                     continue;
                 }
                 Ok(Claim::Later(delay)) => delay.min(job.group.policy.interval()),
@@ -191,6 +213,153 @@ impl ExchangeContext {
             .unwrap_or_else(|p| p.into_inner())
             .tick(self, Instant::now());
     }
+}
+
+#[test]
+fn one_schedule_per_group_uses_highest_ordinary_version_in_any_order() {
+    use super::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
+    use crate::{
+        Handler,
+        ProxyHttpVersion::{V1, V2, V3},
+    };
+    let worker = ExchangeContext::new(
+        aeg_maia::net::Connector::new(),
+        aeg_maia::timer::TimerService::new(),
+        &crate::HttpConfig::default(),
+    );
+    let handler = ReverseProxyHandler::from_backends(
+        &[
+            ProxyBackend::new("localhost:443"),
+            ProxyBackend::new("localhost:8443"),
+        ],
+        Some(&ProxyTlsConfig {
+            verify: false,
+            ..Default::default()
+        }),
+        Some(&ProxyHealthConfig {
+            path: Some("/health".into()),
+            ..Default::default()
+        }),
+    )
+    .unwrap()
+    .with_websocket_upstream(V3)
+    .unwrap();
+    for (versions, expected) in [
+        ([V1, V1, V1], V1),
+        ([V2, V1, V2], V2),
+        ([V1, V2, V3], V3),
+        ([V3, V2, V1], V3),
+    ] {
+        for version in versions {
+            handler
+                .clone()
+                .with_http_version(version)
+                .unwrap()
+                .on_worker_start(&worker)
+                .unwrap();
+        }
+        let mut checks = worker.checks.lock().unwrap();
+        assert!(checks.registered.values().copied().eq([expected]));
+        assert_eq!(checks.due.len(), handler.group.nodes.len());
+        checks.clear();
+    }
+}
+
+#[test]
+fn active_check_uses_http2_for_a_group_shared_with_http1_routes() {
+    use super::{ProxyBackend, ProxyHealthConfig, ReverseProxyHandler};
+    use crate::Handler;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let worker = ExchangeContext::new(
+        aeg_maia::net::Connector::new(),
+        aeg_maia::timer::TimerService::new(),
+        &crate::HttpConfig::default(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let handler = ReverseProxyHandler::from_backends(
+        &[ProxyBackend::new(
+            listener.local_addr().unwrap().to_string(),
+        )],
+        None,
+        Some(&ProxyHealthConfig {
+            path: Some("/ready".into()),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    for version in [
+        ProxyHttpVersion::V1,
+        ProxyHttpVersion::V2,
+        ProxyHttpVersion::V1,
+    ] {
+        handler
+            .clone()
+            .with_http_version(version)
+            .unwrap()
+            .on_worker_start(&worker)
+            .unwrap();
+    }
+    assert_eq!(worker.checks.lock().unwrap().due.len(), 1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let drive = || {
+        assert!(Instant::now() < deadline, "health check stalled");
+        worker.connector.dispatch_network_events().unwrap();
+        worker.poll_health_checks();
+        std::thread::yield_now();
+    };
+    drive();
+    listener.set_nonblocking(true).unwrap();
+    let mut peer = loop {
+        match listener.accept() {
+            Ok((peer, _)) => break peer,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => drive(),
+            Err(e) => panic!("{e}"),
+        }
+    };
+    peer.set_nonblocking(true).unwrap();
+    let mut wire = vec![];
+    peer.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).unwrap(); // SETTINGS
+    let mut offset = crate::v2::PREFACE.len();
+    'request: loop {
+        drive();
+        let mut bytes = [0; 1024];
+        match peer.read(&mut bytes) {
+            Ok(0) => panic!("probe connection closed"),
+            Ok(n) => wire.extend_from_slice(&bytes[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("{e}"),
+        }
+        assert!(wire.starts_with(crate::v2::PREFACE) || crate::v2::PREFACE.starts_with(&wire));
+        while wire.len() >= offset + 9 {
+            let frame = &wire[offset..];
+            let size = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]) as usize;
+            if frame.len() < 9 + size {
+                break;
+            }
+            if frame[3] == 1 {
+                // The complete GET can end on its initial HEADERS.
+                assert_eq!(&frame[4..9], &[5, 0, 0, 0, 1]);
+                break 'request;
+            }
+            assert_eq!(frame[3], 4);
+            offset += 9 + size;
+        }
+    }
+    // :status 200 without END_STREAM. Health uses the final headers alone.
+    peer.write_all(&[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88]).unwrap();
+    while !worker.checks.lock().unwrap().active.is_empty() {
+        drive();
+    }
+    assert!(
+        handler
+            .group
+            .try_select(0, Instant::now())
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(worker.checks.lock().unwrap().due.len(), 1);
 }
 
 #[test]
@@ -227,7 +396,7 @@ fn active_checks_ignore_local_pressure_but_count_upstream_503() {
             group: group.clone(),
             index: 0,
         };
-        let mut probe = Probe::new(job, lease, at);
+        let mut probe = Probe::new(job, lease, ProxyHttpVersion::V1, at);
         let Ready(verdict) = probe.observe(result, at) else {
             panic!("probe must have finished");
         };

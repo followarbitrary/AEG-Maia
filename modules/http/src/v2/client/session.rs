@@ -17,7 +17,8 @@ pub(super) struct Session {
     last_sent: u32,
     goaway: Option<u32>,
     eof: bool,
-    enabled: bool,
+    received_settings: bool,
+    connect_enabled: bool,
     acknowledged: bool,
     concurrent: u32,
     header_limit: usize,
@@ -39,6 +40,7 @@ pub(super) struct Stream {
     pub(super) pending: bool,
     request: Option<Vec<u8>>,
     request_size: usize,
+    extended: bool,
     started: bool,
     error: Option<ErrorKind>,
     send: i64,
@@ -48,6 +50,8 @@ pub(super) struct Stream {
     pub(super) status: Option<u16>,
     pub(super) local_end: bool,
     pub(super) remote_end: bool,
+    upload_reset: bool,
+    trailers: bool,
     closing: Option<Instant>,
     pub(super) data: VecDeque<u8>,
 }
@@ -121,10 +125,20 @@ struct Batch {
     offset: usize,
 }
 
+impl Batch {
+    fn control_bytes(&self) -> usize {
+        match self.kind {
+            Kind::Control | Kind::Grant(_) => self.bytes.capacity(),
+            Kind::Headers | Kind::Data(_) => 0,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Output {
     queue: VecDeque<Batch>,
     retained: usize,
+    control_bytes: usize,
 }
 
 impl Output {
@@ -143,13 +157,15 @@ impl Output {
     }
 
     fn push(&mut self, id: u32, kind: Kind, bytes: Vec<u8>) {
-        self.retained += bytes.capacity();
-        self.queue.push_back(Batch {
+        let batch = Batch {
             id,
             kind,
             bytes,
             offset: 0,
-        });
+        };
+        self.retained += batch.bytes.capacity();
+        self.control_bytes += batch.control_bytes();
+        self.queue.push_back(batch);
     }
 
     fn control(&mut self, kind: u8, flags: u8, id: u32, payload: &[u8]) {
@@ -165,6 +181,7 @@ impl Output {
                 return true;
             }
             self.retained -= b.bytes.capacity();
+            self.control_bytes -= b.control_bytes();
             if let Kind::Data(n) = b.kind {
                 refund += n;
             }
@@ -193,7 +210,8 @@ impl Session {
             last_sent: 0,
             goaway: None,
             eof: false,
-            enabled: false,
+            received_settings: false,
+            connect_enabled: false,
             acknowledged: false,
             concurrent: u32::MAX,
             header_limit: usize::MAX,
@@ -214,11 +232,17 @@ impl Session {
     }
 
     pub(super) fn can_read(&self) -> bool {
-        !self.eof && self.output.retained < IO_BUDGET
+        // Blocked uploads still need early responses, resets and credit.
+        // Only queued control frames should throttle the shared reader.
+        !self.eof && self.output.control_bytes < IO_BUDGET
     }
 
     pub(super) fn started(&self, id: u32) -> bool {
         self.streams.get(&id).is_some_and(|s| s.started)
+    }
+
+    pub(super) fn has_trailers(&self, id: u32) -> bool {
+        self.streams.get(&id).is_some_and(|s| s.trailers)
     }
 
     pub(super) fn get(&mut self, id: u32) -> io::Result<&mut Stream> {
@@ -234,8 +258,10 @@ impl Session {
         request: RequestFields<'_>,
         waker: &Waker,
     ) -> io::Result<Option<u32>> {
+        let extended = request.iter().any(|&(name, _)| name == b":protocol");
         if !self.reusable()
-            || (!self.enabled && !self.streams.is_empty())
+            || (!self.received_settings && !self.streams.is_empty())
+            || (self.received_settings && extended && !self.connect_enabled)
             || self.streams.len() >= self.concurrent as usize
         {
             return Ok(None);
@@ -262,6 +288,7 @@ impl Session {
                 pending: true,
                 request: Some(encoded),
                 request_size: size,
+                extended,
                 started: false,
                 error: None,
                 send: self.initial_window,
@@ -271,11 +298,13 @@ impl Session {
                 status: None,
                 local_end: false,
                 remote_end: false,
+                upload_reset: false,
+                trailers: false,
                 closing: None,
                 data: VecDeque::new(),
             },
         );
-        if self.enabled {
+        if self.received_settings {
             self.start(id);
         }
         Ok(Some(id))
@@ -290,7 +319,7 @@ impl Session {
             return;
         }
         let mut bytes = Vec::with_capacity(request.len() + 9 * request.len().div_ceil(MAX_FRAME));
-        headers(&mut bytes, id, false, &request);
+        headers(&mut bytes, id, stream.local_end, &request);
         self.output.push(id, Kind::Headers, bytes);
     }
 
@@ -322,6 +351,7 @@ impl Session {
         }
         let batch = self.output.queue.pop_front().unwrap();
         self.output.retained -= batch.bytes.capacity();
+        self.output.control_bytes -= batch.control_bytes();
         match batch.kind {
             Kind::Control => {}
             Kind::Headers => {
@@ -335,6 +365,16 @@ impl Session {
                 self.last_sent = id;
                 if let Some(stream) = self.streams.get_mut(&id) {
                     stream.pending = false;
+                    // Another stream may have driven this write. An ordinary
+                    // request must upload or half-close before a reply is due.
+                    if !stream.extended
+                        && stream.read_wait
+                        && matches!(stream.write_wait, WriteWait::None)
+                    {
+                        stream.read_wait = false;
+                        stream.waker.wake_by_ref();
+                    }
+                    self.notify_writer(id);
                 }
             }
             Kind::Data(_) => self.unflushed.push(id),
@@ -361,12 +401,22 @@ impl Session {
     }
 
     pub(super) fn writable(&mut self, id: u32) -> io::Result<bool> {
-        if self.eof {
-            return Err(ErrorKind::BrokenPipe.into());
-        }
+        let eof = self.eof;
         let room = self.send > self.reserved && self.output.retained < IO_BUDGET;
         let stream = self.get(id)?;
-        if stream.local_end || stream.status.is_none() {
+        if stream.early_response() {
+            // The reader has been woken. Let it deliver the response even
+            // when a write raced a final HEADERS followed by a clean FIN.
+            return Err(BLOCKED.into());
+        }
+        // Ordinary DATA precedes the final response. Extended CONNECT
+        // DATA belongs to the tunnel and can only follow a successful head.
+        let sending = if stream.extended {
+            stream.status.is_some_and(|status| status < 300)
+        } else {
+            stream.status.is_none()
+        };
+        if eof || stream.local_end || !sending {
             return Err(ErrorKind::BrokenPipe.into());
         }
         Ok(room && !stream.pending && stream.send > 0)
@@ -395,11 +445,16 @@ impl Session {
     pub(super) fn end(&mut self, id: u32) {
         let stream = self.streams.get_mut(&id).unwrap();
         if !stream.local_end {
+            stream.local_end = true;
+            if stream.request.is_some() {
+                // Initial SETTINGS still pending. start() can set END_STREAM
+                // on the HEADERS instead of writing DATA before the request.
+                return;
+            }
             let mut frame = Vec::with_capacity(9);
             push(&mut frame, DATA, END_STREAM, id, &[]);
             self.output.push(id, Kind::Data(0), frame);
             stream.pending = true;
-            stream.local_end = true;
         }
     }
 
@@ -408,7 +463,7 @@ impl Session {
     // without holding an upgraded downstream open for the full idle timeout.
     pub(super) fn finish(&mut self, id: u32, now: Instant) -> io::Result<()> {
         let stream = self.get(id)?;
-        if stream.remote_end || !stream.data.is_empty() {
+        if !stream.extended || stream.remote_end || !stream.data.is_empty() {
             return Ok(());
         }
         stream.read_wait = true;
@@ -525,6 +580,14 @@ impl Session {
     #[cfg(test)]
     pub(super) fn assert_accounted(&self) {
         assert_eq!(
+            self.output.control_bytes,
+            self.output
+                .queue
+                .iter()
+                .map(Batch::control_bytes)
+                .sum::<usize>()
+        );
+        assert_eq!(
             self.stream_bytes,
             self.streams
                 .values()
@@ -604,13 +667,13 @@ impl Session {
 
     fn settings(&mut self, f: &Frame<'_>) -> io::Result<()> {
         if f.flags & ACK != 0 {
-            if !self.enabled || self.acknowledged {
+            if !self.received_settings || self.acknowledged {
                 return Err(INVALID.into());
             }
             self.acknowledged = true;
             return Ok(());
         }
-        let first = !self.enabled;
+        let first = !self.received_settings;
         let limits = (self.concurrent, self.header_limit);
         let mut initial = self.initial_window;
         let mut peak = initial;
@@ -628,15 +691,16 @@ impl Session {
                 }
                 5 if !(16_384..=16_777_215).contains(&value) => return Err(INVALID.into()),
                 6 => self.header_limit = value as usize,
-                8 if value == 1 => self.enabled = true,
-                8 if self.enabled || value != 0 => return Err(INVALID.into()),
+                8 if value == 1 => self.connect_enabled = true,
+                8 if self.connect_enabled || value != 0 => return Err(INVALID.into()),
                 9 if value > 1 => return Err(INVALID.into()),
                 _ => {}
             }
         }
-        if !self.enabled {
+        if first && !self.connect_enabled && self.streams.values().any(|s| s.extended) {
             return Err(INVALID.into());
         }
+        self.received_settings = true;
         let mut restored = Vec::new();
         for (&id, stream) in self.streams.iter_mut().filter(|(_, s)| s.error.is_none()) {
             if stream.send + peak - self.initial_window > i64::from(MAX_WINDOW) {
@@ -698,7 +762,7 @@ impl Session {
         let id = f.id;
         if self.block.is_some() != (f.kind == CONTINUATION)
             || self.block.as_ref().is_some_and(|b| b.id != id)
-            || (!self.enabled && f.kind != SETTINGS)
+            || (!self.received_settings && f.kind != SETTINGS)
             || (matches!(
                 f.kind,
                 HEADERS | DATA | CONTINUATION | WINDOW_UPDATE | RST_STREAM
@@ -741,11 +805,25 @@ impl Session {
             }
             // A server may cancel an unnecessary upload with NO_ERROR
             // after sending the complete final HTTP response.
-            RST_STREAM
-                if number(f.payload) != NO_ERROR
-                    || !self.streams.get(&id).is_some_and(|s| s.remote_end) =>
-            {
-                self.fail(id, ErrorKind::ConnectionReset, None);
+            RST_STREAM => {
+                let Ok(stream) = self.get(id) else {
+                    return Ok(());
+                };
+                // After NO_ERROR closed the stream, a late request DATA
+                // can elicit STREAM_CLOSED. Preserve the completed reply.
+                if stream.upload_reset {
+                    return Ok(());
+                }
+                if number(f.payload) != NO_ERROR || !stream.remote_end {
+                    self.fail(id, ErrorKind::ConnectionReset, None);
+                } else if !stream.extended {
+                    stream.upload_reset = true;
+                    stream.local_end = true;
+                    // A cancelled END_STREAM will never reach flushed().
+                    stream.pending = false;
+                    self.cancel(id, None);
+                    self.notify_writer(id);
+                }
             }
             GOAWAY => self.goaway(f.payload)?,
             _ => {}
@@ -825,13 +903,17 @@ impl Session {
             self.fail(id, INVALID, Some(ENHANCE_YOUR_CALM));
             return Ok(());
         };
-        let had_head = stream.head.is_some();
+        let had_status = stream.status.is_some();
         if block.dependent || stream.headers(fields, block.end).is_err() {
             self.fail(id, INVALID, Some(PROTOCOL_ERROR));
         } else {
             stream.notify_reader();
-            let rejection = stream.status.is_some_and(|s| s >= 300);
-            let added = if had_head {
+            let rejection = stream.extended && stream.status.is_some_and(|s| s >= 300);
+            // Nonterminal headers can precede the last accepted upload
+            // batch. Keep it in order until the peer finishes or resets.
+            let stop_upload =
+                stream.remote_end && stream.early_response() && !stream.local_end && stream.pending;
+            let added = if had_status {
                 0
             } else {
                 stream.head.as_ref().map_or(0, fields_bytes)
@@ -844,6 +926,10 @@ impl Session {
             self.stream_bytes += added;
             if rejection {
                 self.end(id);
+            } else if stop_upload {
+                // Refund unsent DATA immediately. Keep the response half
+                // readable until END_STREAM, then release resets the upload.
+                self.cancel(id, None);
             }
         }
         Ok(())
@@ -859,6 +945,10 @@ fn fields_bytes(fields: &Fields) -> usize {
 }
 
 impl Stream {
+    pub(super) fn early_response(&self) -> bool {
+        !self.extended && self.head.is_some()
+    }
+
     fn buffered_bytes(&self) -> usize {
         self.data.capacity()
             + self.request.as_ref().map_or(0, Vec::capacity)
@@ -873,7 +963,7 @@ impl Stream {
     }
 
     fn headers(&mut self, fields: Fields, end: bool) -> io::Result<()> {
-        if self.remote_end || self.status.is_some_and(|s| s < 300) {
+        if self.remote_end || (self.extended && self.status.is_some_and(|s| s < 300)) {
             return Err(INVALID.into());
         }
         if self.status.is_some() {
@@ -881,6 +971,7 @@ impl Stream {
                 return Err(INVALID.into());
             }
             validate_fields(&fields, true)?;
+            self.trailers = true;
             self.remote_end = true;
             return Ok(());
         }
@@ -897,11 +988,11 @@ impl Stream {
                 self.informational += 1;
                 return Ok(());
             }
-            b'2' if !end => {}
+            b'2' if !self.extended || !end => {}
             b'3'..=b'5' => {}
             _ => return Err(INVALID.into()),
         }
-        // Final fields are validated by the common H2/H3 proxy handshake.
+        // Final fields are validated by the common H2/H3 proxy.
         self.status = Some(std::str::from_utf8(value).unwrap().parse().unwrap());
         self.head = Some(fields);
         self.remote_end = end;

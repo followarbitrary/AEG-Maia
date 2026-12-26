@@ -43,8 +43,8 @@ pub mod websocket;
 mod wire;
 
 pub use config::{
-    CacheConfig, CompressionConfig, HttpConfig, MatchType, RouteConfig, SiteConfig, SiteTlsConfig,
-    TrustedProxy, UpstreamConfig, WebSocketUpstream,
+    CacheConfig, CompressionConfig, HttpConfig, MatchType, ProxyHttpVersion, RouteConfig,
+    SiteConfig, SiteTlsConfig, TrustedProxy, UpstreamConfig, WebSocketUpstream,
 };
 pub use handlers::RouteHandlers;
 pub use phase::{

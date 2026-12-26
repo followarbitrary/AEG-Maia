@@ -494,11 +494,21 @@ impl RouteTable {
                 }
             };
             let handler = build(route).map_err(|error| format!("routes[{index}]: {error}"))?;
-            let handler = match caches.get(&(route.match_type, route.path.as_str())) {
-                Some(cache) if !matches!(route.method.as_str(), "HEAD" | "OPTIONS" | "TRACE") => {
-                    cache.bind(handler)
+            // Static files negotiate before evaluating preconditions. Cache
+            // encoded GET variants, but invalidate on the original write
+            // status even when negotiation later produces a 406.
+            let compress = |handler| match route.compression {
+                Some(config) if config.gzip || config.brotli => {
+                    crate::compression::bind(handler, config)
                 }
                 _ => handler,
+            };
+            let handler = match caches.get(&(route.match_type, route.path.as_str())) {
+                Some(cache) if route.method == "GET" => cache.bind(compress(handler)),
+                Some(cache) if !matches!(route.method.as_str(), "HEAD" | "OPTIONS" | "TRACE") => {
+                    compress(cache.bind(handler))
+                }
+                _ => compress(handler),
             };
             methods.insert(route.method.clone(), handler);
         }

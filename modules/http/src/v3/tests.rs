@@ -275,6 +275,15 @@ impl Channel {
 
     /// Drain the final reply, checking framing and correlation with the access log.
     fn reply(&mut self, session: &mut Session, ms: u64, status: u16) -> Vec<u8> {
+        self.reply_with_fields(session, ms, status).1
+    }
+
+    fn reply_with_fields(
+        &mut self,
+        session: &mut Session,
+        ms: u64,
+        status: u16,
+    ) -> (qpack::Fields, Vec<u8>) {
         let mut output = Vec::new();
         for _ in 0..64 {
             self.tick(session, ms).unwrap();
@@ -302,7 +311,7 @@ impl Channel {
             body.extend_from_slice(&wire[..len]);
             wire = &wire[len..];
         }
-        body
+        (fields, body)
     }
 }
 
@@ -1611,6 +1620,23 @@ mod phases;
 mod websocket;
 
 crate::parity::tests!();
+
+fn run_compression(
+    cfg: HttpConfig,
+    router: Router,
+    method: &str,
+    accept: &str,
+) -> (qpack::Fields, Vec<u8>) {
+    let mut session = Session::new(cfg, router);
+    let wire = method_head(
+        method.as_bytes(),
+        b"/",
+        &[(b"accept-encoding", accept.as_bytes())],
+    );
+    session
+        .open(&wire, true)
+        .reply_with_fields(&mut session, 0, 200)
+}
 
 fn run_parity(case: crate::parity::Case) {
     use crate::parity::{Probe, check_fields};

@@ -1489,18 +1489,23 @@ fn complete_proxy_reader_is_released_on_first_write_even_if_client_stalls() {
 
 crate::parity::tests!();
 
+fn parity_state(now: Instant, cfg: &HttpConfig) -> State {
+    let mut state = State::new(now);
+    state.exchanges = Some(Arc::new(ExchangeContext::new(
+        Connector::new(),
+        TimerService::new(),
+        cfg,
+    )));
+    state.waker = Some(Waker::noop().clone());
+    state
+}
+
 fn run_parity(case: crate::parity::Case) {
     use crate::parity::{Case, Probe};
     let probe = Probe::new(case);
     let cfg = case.config();
     let now = Instant::now();
-    let mut state = State::new(now);
-    state.exchanges = Some(Arc::new(ExchangeContext::new(
-        Connector::new(),
-        TimerService::new(),
-        &cfg,
-    )));
-    state.waker = Some(Waker::noop().clone());
+    let mut state = parity_state(now, &cfg);
     let framing = if case.has_length() {
         "Content-Length: 3\r\n"
     } else if case == Case::EmptyUpload {
@@ -1526,22 +1531,60 @@ fn run_parity(case: crate::parity::Case) {
         )
         .logs
     });
-    let wire = text(&io);
-    let (head, body) = wire.split_once("\r\n\r\n").unwrap();
-    let mut lines = head.lines();
-    let status = lines.next().unwrap().strip_prefix("HTTP/1.1 ").unwrap();
-    let mut fields = vec![(b":status".to_vec(), status.as_bytes()[..3].to_vec())];
-    for line in lines {
-        let (name, value) = line.split_once(": ").unwrap();
-        fields.push((
-            name.to_ascii_lowercase().into_bytes(),
-            value.as_bytes().to_vec(),
-        ));
-    }
+    let (fields, body) = split_response(&io.output);
     crate::parity::check_fields(&log, &fields);
     if matches!(log.status, 204 | 205) {
         assert!(body.is_empty());
     }
+}
+
+fn split_response(wire: &[u8]) -> (Vec<crate::fields::Field>, &[u8]) {
+    let end = memchr::memmem::find(wire, b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&wire[..end]).unwrap();
+    let mut lines = head.lines();
+    let status = lines.next().unwrap().strip_prefix("HTTP/1.1 ").unwrap();
+    let mut fields = vec![(b":status".into(), status.as_bytes()[..3].to_vec())];
+    for line in lines {
+        let (name, value) = line.split_once(": ").unwrap();
+        fields.push((
+            name.to_ascii_lowercase().into_bytes().into(),
+            value.as_bytes().to_vec(),
+        ));
+    }
+    (fields, &wire[end + 4..])
+}
+
+fn run_compression(
+    cfg: HttpConfig,
+    router: crate::Router,
+    method: &str,
+    accept: &str,
+) -> (Vec<crate::fields::Field>, Vec<u8>) {
+    let now = Instant::now();
+    let mut state = parity_state(now, &cfg);
+    let request =
+        format!("{method} / HTTP/1.1\r\nHost: example.test\r\nAccept-Encoding: {accept}\r\n\r\n");
+    let mut io = ScriptedIo::new(request.as_bytes());
+    for _ in 0..64 {
+        assert!(tick(&mut state, &mut io, &cfg, &router, false, now).alive);
+        if state.output.is_empty() && state.response_body.is_none() && !io.output.is_empty() {
+            break;
+        }
+    }
+    let (fields, mut wire) = split_response(&io.output);
+    if method == "HEAD" || !fields.contains(&(b"transfer-encoding".into(), b"chunked".to_vec())) {
+        return (fields, wire.to_vec());
+    }
+    assert!(!fields.iter().any(|(k, _)| k.as_ref() == b"content-length"));
+    let mut body = Vec::new();
+    while wire != b"0\r\n\r\n" {
+        let end = memchr::memmem::find(wire, b"\r\n").unwrap();
+        let n = usize::from_str_radix(std::str::from_utf8(&wire[..end]).unwrap(), 16).unwrap();
+        let (chunk, rest) = wire[end + 2..].split_at(n);
+        body.extend_from_slice(chunk);
+        wire = rest.strip_prefix(b"\r\n").unwrap();
+    }
+    (fields, body)
 }
 
 #[test]

@@ -261,10 +261,93 @@ pub(crate) fn check_fields(log: &AccessLog, fields: &[(impl AsRef<[u8]>, Vec<u8>
     }
 }
 
+pub(crate) fn decode(coding: &str, bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    match coding {
+        "gzip" => flate2::read::GzDecoder::new(bytes)
+            .read_to_end(&mut out)
+            .unwrap(),
+        "br" => brotli::Decompressor::new(bytes, 4096)
+            .read_to_end(&mut out)
+            .unwrap(),
+        _ => panic!("unexpected coding {coding}"),
+    };
+    out
+}
+
+pub(crate) fn compression(
+    run: impl Fn(HttpConfig, crate::Router, &str, &str) -> (Vec<crate::fields::Field>, Vec<u8>),
+    streamed: bool,
+) {
+    use std::io::Cursor;
+    struct Stream(Arc<[u8]>);
+    impl Handler for Stream {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            StreamResponse::new(200, vec![], None, Cursor::new(self.0.clone())).into()
+        }
+    }
+
+    let mut route: crate::RouteConfig =
+        toml::from_str("compression = { gzip = true, brotli = true, min_length = 1 }").unwrap();
+    route.body = "response across multiple reads\n".repeat(1000);
+    let cfg = HttpConfig {
+        routes: vec![route],
+        ..Default::default()
+    };
+    let original = cfg.routes[0].body.as_bytes();
+    let router = if streamed {
+        crate::Router::with_handler_factory(&cfg, |_| Ok(Arc::new(Stream(original.into()))))
+    } else {
+        crate::Router::new(&cfg)
+    }
+    .unwrap();
+    for (accept, coding) in [
+        ("gzip, br", Some("br")),
+        ("gzip, br;q=0.1", Some("gzip")),
+        ("identity", None),
+    ] {
+        let (get, body) = run(cfg.clone(), router.clone(), "GET", accept);
+        let (head, empty) = run(cfg.clone(), router.clone(), "HEAD", accept);
+        assert!(empty.is_empty());
+        for fields in [get, head] {
+            let values = |name: &[u8]| {
+                fields
+                    .iter()
+                    .filter(|(k, _)| k.as_ref() == name)
+                    .map(|(_, v)| std::str::from_utf8(v).unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(values(b":status"), ["200"]);
+            assert_eq!(values(b"content-encoding"), coding.as_slice());
+            assert_eq!(values(b"vary"), ["Accept-Encoding"]);
+            if streamed {
+                assert!(values(b"content-length").is_empty());
+            } else {
+                assert_eq!(values(b"content-length"), [body.len().to_string()]);
+            }
+        }
+        let decoded = match coding {
+            Some(coding) => decode(coding, &body),
+            None => body,
+        };
+        assert_eq!(decoded.len(), original.len());
+        assert_eq!(decoded, original);
+    }
+}
+
 macro_rules! tests {
     () => {
         mod parity {
             use $crate::parity::Case;
+            #[test]
+            fn inline_compression() {
+                $crate::parity::compression(super::run_compression, false);
+            }
+            #[test]
+            fn stream_compression() {
+                $crate::parity::compression(super::run_compression, true);
+            }
             #[test]
             fn invalid_async_header() {
                 super::run_parity(Case::InvalidAsyncHeader);

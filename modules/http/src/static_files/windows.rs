@@ -55,6 +55,7 @@ fn validate(file: &File, directory: bool) -> io::Result<FileInfo> {
     Ok(FileInfo::new(
         length,
         seconds,
+        ((modified % 10_000_000) * 100) as i64,
         &[
             u64::from(info.dwVolumeSerialNumber),
             (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),

@@ -748,6 +748,57 @@ fn full_data_frames_reuse_the_output_buffer_until_the_download_finishes() {
 
 crate::parity::tests!();
 
+fn run_compression(
+    cfg: HttpConfig,
+    router: crate::Router,
+    method: &str,
+    accept: &str,
+) -> (Fields, Vec<u8>) {
+    let mut client = Client::new();
+    client.cfg = cfg;
+    // Literal :method and accept-encoding with indexed names (2 and 16).
+    let mut block = vec![2, method.len() as u8];
+    block.extend_from_slice(method.as_bytes());
+    block.extend_from_slice(b"\x86\x84\x01\x0cexample.test\x0f\x01");
+    block.push(accept.len() as u8);
+    block.extend_from_slice(accept.as_bytes());
+    headers(&mut client.peer.input, 1, true, &block);
+    for ms in 0..64 {
+        assert!(client.tick_with(ms, &router));
+        if !client.logs.is_empty()
+            && client.session.output.is_empty()
+            && client.session.streams.is_empty()
+        {
+            break;
+        }
+    }
+    split_response(&client.peer.wire)
+}
+
+fn split_response(mut wire: &[u8]) -> (Fields, Vec<u8>) {
+    let mut fields = Vec::new();
+    let mut body = Vec::new();
+    while let Some(frame) = parse(wire).unwrap() {
+        if frame.id == 1 {
+            match frame.kind {
+                HEADERS => {
+                    fields = hpack::Decoder::default()
+                        .decode(frame.payload, 1024)
+                        .unwrap()
+                        .unwrap()
+                }
+                DATA => body.extend_from_slice(frame.payload),
+                _ => panic!("unexpected frame {frame:?}"),
+            }
+            if frame.flags & END_STREAM != 0 {
+                return (fields, body);
+            }
+        }
+        wire = &wire[9 + frame.payload.len()..];
+    }
+    panic!("response did not finish");
+}
+
 fn run_parity(case: crate::parity::Case) {
     use crate::parity::{Probe, check_fields};
     let probe = Probe::new(case);
@@ -765,17 +816,5 @@ fn run_parity(case: crate::parity::Case) {
         client.tick_with(ms, &probe);
         std::mem::take(&mut client.logs)
     });
-    let mut wire = client.peer.wire.as_slice();
-    while let Some(frame) = parse(wire).unwrap() {
-        if frame.kind == HEADERS {
-            let fields = hpack::Decoder::default()
-                .decode(frame.payload, 1024)
-                .unwrap()
-                .unwrap();
-            check_fields(&log, &fields);
-            return;
-        }
-        wire = &wire[9 + frame.payload.len()..];
-    }
-    panic!("missing response HEADERS");
+    check_fields(&log, &split_response(&client.peer.wire).0);
 }

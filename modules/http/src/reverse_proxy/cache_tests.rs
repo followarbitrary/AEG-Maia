@@ -14,10 +14,15 @@ struct Proxy {
     router: Router,
     worker: ExchangeContext,
     origin: TcpListener,
+    accept_encoding: Option<&'static str>,
 }
 
 impl Proxy {
     fn new() -> Self {
+        Self::with_get_options("")
+    }
+
+    fn with_get_options(options: &str) -> Self {
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         origin.set_nonblocking(true).unwrap();
         let config: HttpConfig = toml::from_str(&format!(
@@ -28,6 +33,7 @@ impl Proxy {
             [[routes]]
             proxy_upstream = "api"
             cache = {{ttl_secs = 60}}
+            {options}
             [[routes]]
             method = "POST"
             proxy_upstream = "api"
@@ -42,12 +48,19 @@ impl Proxy {
             router,
             worker,
             origin,
+            accept_encoding: None,
         }
     }
 
     fn request(&self, method: &str) -> Reply {
         let mut req = test_request();
         req.method = method.into();
+        if let Some(coding) = self.accept_encoding {
+            req.headers.push(crate::Header {
+                name: "Accept-Encoding".into(),
+                value: coding.into(),
+            });
+        }
         self.router
             .respond(&HttpContext::new(req, "cache-test".into()))
     }
@@ -191,4 +204,60 @@ fn cancelled_and_truncated_responses_never_become_hits() {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
     assert!(matches!(proxy.request("GET"), Reply::Pending(_)));
+}
+
+#[test]
+fn compressed_proxy_caches_only_complete_encoded_variants() {
+    let mut proxy =
+        Proxy::with_get_options("compression = { gzip = true, brotli = true, min_length = 1 }");
+    let original = "plain upstream response\n".repeat(1024);
+    let full = format!("Content-Length: {}\r\n\r\n{original}", original.len());
+    let check = |response: &StreamResponse, coding: Option<&str>| {
+        let field = |name| {
+            response
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(name))
+                .map(|h| h.value.as_str())
+        };
+        assert_eq!(field("Content-Encoding"), coding);
+        assert_eq!(field("Vary"), Some("Accept-Encoding"));
+    };
+
+    for (coding, truncated) in [
+        ("gzip", "Content-Length: 4\r\n\r\nab"),
+        ("br", "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"),
+    ] {
+        proxy.accept_encoding = Some(coding);
+        let partial = proxy.forward("GET", truncated);
+        check(&partial.0, Some(coding));
+        assert_eq!(
+            collect(partial).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    let mut variants = Vec::new();
+    for coding in [Some("gzip"), Some("br"), None] {
+        proxy.accept_encoding = coding;
+        // A previous truncated fill or another coding must not satisfy this miss.
+        let fresh = proxy.forward("GET", &full);
+        check(&fresh.0, coding);
+        let bytes = collect(fresh).unwrap();
+        if let Some(coding) = coding {
+            assert_eq!(crate::parity::decode(coding, &bytes), original.as_bytes());
+        } else {
+            assert_eq!(bytes, original.as_bytes());
+        }
+        variants.push((coding, bytes));
+    }
+    for (coding, bytes) in variants {
+        proxy.accept_encoding = coding;
+        let Reply::Stream(hit) = proxy.request("GET") else {
+            panic!("missing cached variant {coding:?}");
+        };
+        check(&hit, coding);
+        assert_eq!(hit.length, Some(bytes.len() as u64));
+        assert_eq!(collect((hit, Vec::new())).unwrap(), bytes);
+    }
 }

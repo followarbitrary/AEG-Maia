@@ -21,8 +21,20 @@ const MAX_IP_OVERRIDES: usize = 256;
 // Connection, plus the status line and terminating CRLF in the byte budget.
 const RESERVED_RESPONSE_HEADERS: usize = 5;
 const RESERVED_RESPONSE_HEADER_BYTES: usize = 512;
-const MAX_ROUTE_HEADERS: usize = MAX_HEADERS - RESERVED_RESPONSE_HEADERS;
-const MAX_ROUTE_HEADER_BYTES: usize = MAX_RESPONSE_HEADER_BYTES - RESERVED_RESPONSE_HEADER_BYTES;
+// Content-Encoding, Vary: Accept-Encoding and space to weaken an ETag.
+const COMPRESSION_HEADERS: usize = 2;
+const COMPRESSION_HEADER_BYTES: usize = 64;
+
+pub(crate) fn response_limits(compress: bool) -> (usize, usize) {
+    let enabled = usize::from(compress);
+    (
+        MAX_HEADERS - RESERVED_RESPONSE_HEADERS - enabled * COMPRESSION_HEADERS,
+        MAX_RESPONSE_HEADER_BYTES
+            - RESERVED_RESPONSE_HEADER_BYTES
+            - enabled * COMPRESSION_HEADER_BYTES,
+    )
+}
+
 // This also bounds the generated Allow field, including an implicit HEAD, to
 // fewer than 33 * (32 + 2) bytes, well below the encoder header byte budget.
 const MAX_METHODS_PER_PATH: usize = 32;
@@ -262,6 +274,37 @@ fn validate_upstream_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Content codings for a single route. Each source of encoded bytes is opt-in.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompressionConfig {
+    /// Dynamically encode eligible responses with gzip.
+    pub gzip: bool,
+    /// Dynamically encode eligible responses with Brotli.
+    pub brotli: bool,
+    /// Negotiate .br and .gz siblings of static files independently of the encoders.
+    pub precompressed: bool,
+    /// Skip dynamic compression below this many bytes when the length is known.
+    pub min_length: usize,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            gzip: false,
+            brotli: false,
+            precompressed: false,
+            min_length: 1024,
+        }
+    }
+}
+
+impl CompressionConfig {
+    pub(crate) fn enabled(self) -> bool {
+        self.gzip || self.brotli || self.precompressed
+    }
+}
+
 /// Response cache limits for one GET route in one worker.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -330,8 +373,11 @@ pub struct RouteConfig {
     /// Defaults to HTTP/1.1 Upgrade. v2 and v3 require extended CONNECT.
     pub websocket_upstream_version: Option<WebSocketUpstream>,
     /// Omit to disable caching for this route.
-    #[serde(deserialize_with = "deserialize_cache")]
+    #[serde(deserialize_with = "deserialize_table")]
     pub cache: Option<CacheConfig>,
+    /// Negotiate response codings for this route.
+    #[serde(deserialize_with = "deserialize_table")]
+    pub compression: Option<CompressionConfig>,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
     /// Proxy origin, e.g. `localhost:9000` or `https://api.example.org`.
@@ -360,6 +406,7 @@ impl Default for RouteConfig {
             websocket: false,
             websocket_upstream_version: None,
             cache: None,
+            compression: None,
             static_root: None,
             proxy_pass: None,
             proxy_backends: None,
@@ -376,7 +423,9 @@ impl Default for RouteConfig {
 
 // Serde also accepts positional struct fields. In particular, cache = []
 // would silently enable all defaults, so require an explicit TOML table.
-fn deserialize_cache<'de, D: Deserializer<'de>>(d: D) -> Result<Option<CacheConfig>, D::Error> {
+fn deserialize_table<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     toml::Table::deserialize(d)?
         .try_into()
         .map(Some)
@@ -787,6 +836,14 @@ impl RouteConfig {
             }
             cache.validate()?;
         }
+        if let Some(compression) = self.compression {
+            if self.websocket {
+                return Err("compression is incompatible with websocket routes".into());
+            }
+            if compression.precompressed && self.static_root.is_none() {
+                return Err("compression.precompressed requires static_root".into());
+            }
+        }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
         if self.websocket_upstream_version.is_some()
             && (!self.websocket || (!inline_proxy && self.proxy_upstream.is_none()))
@@ -871,9 +928,13 @@ impl RouteConfig {
                 "body must not exceed {MAX_RESPONSE_BODY_BYTES} UTF-8 bytes"
             ));
         }
-        if self.headers.len() > MAX_ROUTE_HEADERS {
+        let (max_headers, max_bytes) =
+            response_limits(self.compression.is_some_and(CompressionConfig::enabled));
+        let reserved = MAX_HEADERS - max_headers;
+        let reserved_bytes = MAX_RESPONSE_HEADER_BYTES - max_bytes;
+        if self.headers.len() > max_headers {
             return Err(format!(
-                "headers must not contain more than {MAX_ROUTE_HEADERS} entries ({RESERVED_RESPONSE_HEADERS} headers reserved for the HTTP transport)"
+                "headers must not contain more than {max_headers} entries ({reserved} headers reserved for generated fields)"
             ));
         }
         let mut header_bytes = 0usize;
@@ -920,9 +981,9 @@ impl RouteConfig {
                 .saturating_add(name.len())
                 .saturating_add(value.len())
                 .saturating_add(4);
-            if header_bytes > MAX_ROUTE_HEADER_BYTES {
+            if header_bytes > max_bytes {
                 return Err(format!(
-                    "headers must not exceed {MAX_ROUTE_HEADER_BYTES} serialized bytes ({RESERVED_RESPONSE_HEADER_BYTES} bytes reserved for the HTTP transport)"
+                    "headers must not exceed {max_bytes} serialized bytes ({reserved_bytes} bytes reserved for generated fields)"
                 ));
             }
         }
@@ -932,10 +993,10 @@ impl RouteConfig {
             let custom = names.len()
                 - usize::from(names.contains("content-type"))
                 - usize::from(names.contains("x-content-type-options"));
-            const MAX_CUSTOM: usize = MAX_ROUTE_HEADERS - 5;
-            if custom > MAX_CUSTOM {
+            let max_custom = max_headers - 5;
+            if custom > max_custom {
                 return Err(format!(
-                    "static_root permits at most {MAX_CUSTOM} headers besides Content-Type and X-Content-Type-Options"
+                    "static_root permits at most {max_custom} headers besides Content-Type and X-Content-Type-Options"
                 ));
             }
         }
@@ -946,6 +1007,9 @@ impl RouteConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAX_ROUTE_HEADER_BYTES: usize =
+        MAX_RESPONSE_HEADER_BYTES - RESERVED_RESPONSE_HEADER_BYTES;
 
     fn parse(text: &str) -> Result<HttpConfig, String> {
         HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
@@ -1331,6 +1395,106 @@ mod tests {
         }
         assert!(parse("[[routes]]\nproxy_max_in_flight = 1").is_err());
         assert!(parse("[[routes]]\nproxy_upstream='api'\nproxy_max_in_flight=1\n[upstreams.api]\nbackends=[{address='localhost:80'}]").is_err());
+    }
+
+    #[test]
+    fn compression_is_opt_in_for_regular_and_site_routes() {
+        let config = parse(
+            r#"
+            [[routes]]
+            body = "plain"
+            [[routes]]
+            path = "/defaults"
+            compression = {}
+            [[routes]]
+            path = "/api"
+            proxy_pass = "localhost:80"
+            cache = {}
+            compression = { gzip = true, brotli = true, min_length = 0 }
+            [[sites]]
+            server_names = ["site.test"]
+            [[sites.routes]]
+            [sites.routes.compression]
+            brotli = true
+            "#,
+        )
+        .unwrap();
+        assert!(config.routes[0].compression.is_none());
+        let defaults = config.routes[1].compression.unwrap();
+        assert!(!defaults.gzip && !defaults.brotli && !defaults.precompressed);
+        assert_eq!(defaults.min_length, 1024);
+        let dynamic = config.routes[2].compression.unwrap();
+        assert!(dynamic.gzip && dynamic.brotli && !dynamic.precompressed);
+        assert_eq!(dynamic.min_length, 0);
+        let site = config.sites[0].routes[0].compression.unwrap();
+        assert!(site.brotli && !site.gzip);
+    }
+
+    #[test]
+    fn compression_requires_a_table_and_compatible_route() {
+        for value in [
+            "true",
+            "[]",
+            "[true]",
+            "{ br = true }",
+            "{ gzip = 1 }",
+            "{ min_length = -1 }",
+        ] {
+            assert!(
+                parse(&format!("[[routes]]\ncompression = {value}")).is_err(),
+                "{value}"
+            );
+        }
+        for (settings, reason) in [
+            ("compression = { precompressed = true }", "static_root"),
+            (
+                "websocket = true\ncompression = { gzip = true }",
+                "websocket",
+            ),
+        ] {
+            let error = parse(&format!("[[routes]]\n{settings}")).unwrap_err();
+            assert!(
+                error.contains("compression") && error.contains(reason),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn compression_reserves_header_space_only_when_enabled() {
+        let mut route = parse("[[routes]]\ncompression = { gzip = true }")
+            .unwrap()
+            .routes
+            .remove(0);
+        route.headers = (0..57).map(|i| (format!("X-{i}"), String::new())).collect();
+        assert!(route.validate().is_ok());
+        route.headers.insert("X-More".into(), String::new());
+        assert!(route.validate().is_err());
+        route.headers = [("X".into(), "a".repeat(MAX_ROUTE_HEADER_BYTES - 64 - 5))].into();
+        assert!(route.validate().is_ok());
+        route.headers.get_mut("X").unwrap().push('a');
+        assert!(route.validate().is_err());
+        let mut disabled = parse("[[routes]]\ncompression = {}")
+            .unwrap()
+            .routes
+            .remove(0);
+        disabled.headers = route.headers;
+        assert!(disabled.validate().is_ok());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn precompressed_files_can_be_enabled_independently() {
+        let mut route = parse("[[routes]]\nstatic_root='public'\ncompression={precompressed=true}")
+            .unwrap()
+            .routes
+            .remove(0);
+        let files = route.compression.unwrap();
+        assert!(files.precompressed && !files.brotli && !files.gzip);
+        route.headers = (0..52).map(|i| (format!("X-{i}"), String::new())).collect();
+        assert!(route.validate().is_ok());
+        route.headers.insert("X-More".into(), String::new());
+        assert!(route.validate().is_err());
     }
 
     #[test]

@@ -876,15 +876,6 @@ impl RouteConfig {
                 "headers must not contain more than {MAX_ROUTE_HEADERS} entries ({RESERVED_RESPONSE_HEADERS} headers reserved for the HTTP transport)"
             ));
         }
-        if self.static_root.is_some()
-            && self.headers.len() == MAX_ROUTE_HEADERS
-            && !self
-                .headers
-                .keys()
-                .any(|name| name.eq_ignore_ascii_case("X-Content-Type-Options"))
-        {
-            return Err("static_root requires space for X-Content-Type-Options".into());
-        }
         let mut header_bytes = 0usize;
         let mut names = BTreeSet::new();
         for (name, value) in &self.headers {
@@ -892,6 +883,14 @@ impl RouteConfig {
                 return Err(format!("invalid header name {name:?}"));
             }
             let lower = name.to_ascii_lowercase();
+            if self.static_root.is_some()
+                && matches!(
+                    lower.as_str(),
+                    "accept-ranges" | "content-range" | "etag" | "last-modified"
+                )
+            {
+                return Err(format!("header {name:?} is managed by static_root"));
+            }
             if !names.insert(lower.clone()) {
                 return Err(format!("duplicate case-insensitive header name {name:?}"));
             }
@@ -924,6 +923,19 @@ impl RouteConfig {
             if header_bytes > MAX_ROUTE_HEADER_BYTES {
                 return Err(format!(
                     "headers must not exceed {MAX_ROUTE_HEADER_BYTES} serialized bytes ({RESERVED_RESPONSE_HEADER_BYTES} bytes reserved for the HTTP transport)"
+                ));
+            }
+        }
+        // Content-Type is already reserved by the transport. Each file
+        // route also needs nosniff and room for all four range/validator fields.
+        if self.static_root.is_some() {
+            let custom = names.len()
+                - usize::from(names.contains("content-type"))
+                - usize::from(names.contains("x-content-type-options"));
+            const MAX_CUSTOM: usize = MAX_ROUTE_HEADERS - 5;
+            if custom > MAX_CUSTOM {
+                return Err(format!(
+                    "static_root permits at most {MAX_CUSTOM} headers besides Content-Type and X-Content-Type-Options"
                 ));
             }
         }
@@ -1599,6 +1611,27 @@ mod tests {
 
     #[cfg(any(unix, windows))]
     #[test]
+    fn static_routes_reserve_file_validators_and_range_headers() {
+        let mut route = RouteConfig {
+            static_root: Some("public".into()),
+            ..Default::default()
+        };
+        for name in ["eTAG", "Last-Modified", "Accept-Ranges", "content-RANGE"] {
+            route.headers = [(name.into(), "custom".into())].into();
+            assert!(route.validate().is_err(), "{name}");
+            assert!(
+                RouteConfig {
+                    static_root: None,
+                    ..route.clone()
+                }
+                .validate()
+                .is_ok()
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn static_content_is_selected_per_route_and_validation_never_opens_the_root() {
         let text = "[[routes]]\nmatch_type = \"prefix\"\npath = \"/assets/\"\nstatic_root = \"missing/site\"\n";
         assert!(parse(text).is_ok());
@@ -1609,7 +1642,7 @@ mod tests {
         }
         assert!(parse(&text.replace("missing/site", "")).is_err());
         let mut route = parse(text).unwrap().routes.remove(0);
-        route.headers = (0..59).map(|i| (format!("X-{i}"), String::new())).collect();
+        route.headers = (0..55).map(|i| (format!("X-{i}"), String::new())).collect();
         assert!(route.validate().is_err());
         route.headers.remove("X-0");
         route

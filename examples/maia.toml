@@ -398,6 +398,7 @@ access_log_include_query = false
 #   proxy_health = health thresholds and optional periodic GET probes.
 #   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
+#                See OPTIONAL STATIC for the lower file route field limit.
 # Framing/hop-by-hop headers and X-Request-Id are managed by the runtime.
 # v2 and v3 reject HTTP2-Settings and response values with leading or trailing SP/HTAB.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
@@ -501,8 +502,12 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # GET /images/ reads public/images/index.html. HEAD sends only the headers.
 # Requires GET or HEAD, status 200 and an empty body (all defaults).
 # Successful responses allow headers to override Content-Type and
-# X-Content-Type-Options (default nosniff). File routes allow up to 58 custom
-# headers, or 59 if X-Content-Type-Options is included in the table.
+# X-Content-Type-Options (default nosniff), plus up to 54 other headers.
+# File routes manage Accept-Ranges, Content-Range, ETag and Last-Modified.
+# GET supports a single byte range (206 or 416). Use the saved strong ETag
+# with If-Range to resume. A mismatch restarts the download with 200.
+# GET/HEAD can return 304 for If-None-Match or If-Modified-Since.
+# Range and conditional requests bypass the response cache.
 # To cache a public GET route, add a cache table inside that route.
 # This also works with proxy and custom routes. Omit it to keep caching off.
 # cache = {} uses 60s, 1024 entries, 8 MiB per route per worker and 64 KiB per body.

@@ -1,5 +1,6 @@
 //! NT handle-relative lookup, one component per open. Concatenating a checked
 //! path and reopening it would allow an ancestor to be replaced between checks.
+use super::FileInfo;
 use std::ffi::CStr;
 use std::fs::File;
 use std::io;
@@ -30,7 +31,7 @@ use windows_sys::{
     },
 };
 
-fn validate(file: &File, directory: bool) -> io::Result<u64> {
+fn validate(file: &File, directory: bool) -> io::Result<FileInfo> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the file and writable metadata outlive these synchronous queries.
     unsafe {
@@ -41,7 +42,26 @@ fn validate(file: &File, directory: bool) -> io::Result<u64> {
             return Err(io::Error::last_os_error());
         }
     }
-    checked_length(&info, directory)
+    let length = checked_length(&info, directory)?;
+    if directory {
+        return Ok(FileInfo::default());
+    }
+    let ticks = |time: windows_sys::Win32::Foundation::FILETIME| {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    };
+    let modified = ticks(info.ftLastWriteTime);
+    // FILETIME counts 100 ns intervals since 1601-01-01 UTC.
+    let seconds = (modified / 10_000_000) as i64 - 11_644_473_600;
+    Ok(FileInfo::new(
+        length,
+        seconds,
+        &[
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            modified,
+            ticks(info.ftCreationTime),
+        ],
+    ))
 }
 
 // Use the size from the same handle query as the link and attribute checks.
@@ -114,7 +134,7 @@ fn same_name(actual: &[u16], expected: &[u16]) -> bool {
         })
 }
 
-pub(super) fn open_at(parent: &File, part: &CStr, directory: bool) -> Option<(File, u64)> {
+pub(super) fn open_at(parent: &File, part: &CStr, directory: bool) -> Option<(File, FileInfo)> {
     // The shared decoder already rejected both separators and dot prefixes.
     // In particular reject alternate streams and trailing DOS-normalized text.
     let part = part.to_str().ok()?;
@@ -177,8 +197,8 @@ pub(super) fn open_at(parent: &File, part: &CStr, directory: bool) -> Option<(Fi
     }
     // SAFETY: a successful NtCreateFile transfers sole handle ownership.
     let file = unsafe { File::from_raw_handle(handle) };
-    let length = validate(&file, directory).ok()?;
-    matches_name(&file, wide).then_some((file, length))
+    let info = validate(&file, directory).ok()?;
+    matches_name(&file, wide).then_some((file, info))
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 //! Serve files under an open directory without following links.
 
+mod conditions;
 #[cfg(target_os = "linux")]
 mod hot;
 mod pool;
@@ -12,9 +13,10 @@ use crate::ExchangeContext;
 use crate::types::{
     BodyMode, Exchange, ExchangePoll, Handler, Header, HttpContext, Reply, Response, StreamResponse,
 };
+use conditions::{Conditions, FileInfo, Selection};
 use pool::{Pending, Pool, Slot};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -33,6 +35,8 @@ use {
 };
 
 /// Stream regular files for GET and HEAD using the complete normalized path.
+/// GET supports a single byte range. Validators are derived from the pinned
+/// file's metadata, so publish updates by atomically replacing the file.
 /// A trailing slash selects index.html. No directory listings, dot-prefixed
 /// components, symlinks or multiply linked files are served. Use a dedicated
 /// public directory that untrusted users cannot modify. Lookup and reads run
@@ -47,7 +51,7 @@ pub struct StaticFileHandler {
     exact_path: Option<Arc<str>>,
 }
 
-// One spare pair per worker thread. The wire encoder has copied the fields
+// One spare set per worker thread. The wire encoder has copied the fields
 // before they return here. Never share storage with a live response.
 #[cfg(any(target_os = "linux", test))]
 thread_local! {
@@ -56,19 +60,24 @@ thread_local! {
 
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn recycle_fields(mut fields: Vec<Header>) {
-    let [kind, options] = fields.as_slice() else {
+    let [kind, options, ranges, tag, modified] = fields.as_slice() else {
         return;
     };
-    if fields.capacity() == 2
+    if fields.capacity() == 5
         && kind.name == "Content-Type"
         && options.name == "X-Content-Type-Options"
         && options.value == "nosniff"
-        && kind.value.capacity() <= 64
+        && ranges.name == "Accept-Ranges"
+        && ranges.value == "bytes"
+        && tag.name == "ETag"
+        && modified.name == "Last-Modified"
         && fields
             .iter()
-            .all(|h| h.name.capacity() == h.name.len() && h.value.capacity() == h.value.len())
+            .all(|h| h.name.capacity() <= 64 && h.value.capacity() <= 64)
     {
         fields[0].value.clear();
+        fields[3].value.clear();
+        fields[4].value.clear();
         DEFAULT_FIELDS.set(fields);
     }
 }
@@ -110,17 +119,22 @@ impl Handler for StaticFileHandler {
         }
         let mut handler = self.clone();
         match handler.take_path(ctx.path()) {
-            Some(path) => Reply::Pending(Box::new(Open {
-                handler,
-                path,
-                head: ctx.method == "HEAD",
-                waiting: None,
-                pending: None,
-                prefetch: 0,
-                credited: false,
-                #[cfg(target_os = "linux")]
-                direct: false,
-            })),
+            Some(path) => {
+                let conditions = Conditions::capture(ctx);
+                Reply::Pending(Box::new(Open {
+                    condition_bytes: conditions.buffered_bytes(),
+                    conditions,
+                    handler,
+                    path,
+                    head: ctx.method == "HEAD",
+                    waiting: None,
+                    pending: None,
+                    prefetch: 0,
+                    credited: false,
+                    #[cfg(target_os = "linux")]
+                    direct: false,
+                }))
+            }
             None => Response {
                 status: 400,
                 headers: vec![],
@@ -187,34 +201,71 @@ impl StaticFileHandler {
         })
     }
 
-    fn headers(&self, mime: &'static str) -> Vec<Header> {
+    fn headers(&self, selected: &Selection) -> Vec<Header> {
         #[cfg(any(target_os = "linux", test))]
-        if self.headers.is_empty() {
+        if self.headers.is_empty() && selected.status == 200 {
             let mut fields = DEFAULT_FIELDS.take();
-            if let Some(kind) = fields.first_mut() {
-                if kind.value.capacity() != mime.len() {
-                    kind.value = mime.to_owned();
-                } else {
-                    kind.value.push_str(mime);
-                }
+            if let [kind, _, _, tag, modified] = fields.as_mut_slice() {
+                kind.value.push_str(selected.mime);
+                selected
+                    .info
+                    .write_validators(&mut tag.value, &mut modified.value);
                 return fields;
             }
         }
-        let mut headers = Vec::with_capacity(self.headers.len() + 2);
-        headers.extend_from_slice(&self.headers);
-        for (name, value) in [
-            ("Content-Type", mime),
-            ("X-Content-Type-Options", "nosniff"),
-        ] {
-            if !headers
-                .iter()
-                .any(|header| header.name.eq_ignore_ascii_case(name))
-            {
-                headers.push(Header {
-                    name: name.into(),
-                    value: value.into(),
-                });
+        let content_range = selected.content_range();
+        let mut headers = if matches!(selected.status, 412 | 416) {
+            // Do not attach a file's encoding or cache lifetime to an
+            // empty error specific to this client's preconditions.
+            let mut fields = Vec::with_capacity(5);
+            fields.push(Header {
+                name: "Cache-Control".into(),
+                value: "no-store".into(),
+            });
+            fields
+        } else {
+            let mut fields =
+                Vec::with_capacity(self.headers.len() + 5 + usize::from(content_range.is_some()));
+            fields.extend_from_slice(&self.headers);
+            for (name, value) in [
+                ("Content-Type", selected.mime),
+                ("X-Content-Type-Options", "nosniff"),
+            ] {
+                if !self
+                    .headers
+                    .iter()
+                    .any(|h| h.name.eq_ignore_ascii_case(name))
+                {
+                    fields.push(Header {
+                        name: name.into(),
+                        value: value.into(),
+                    });
+                }
             }
+            fields
+        };
+        let mut tag = String::with_capacity(34);
+        let mut modified = String::with_capacity(29);
+        selected.info.write_validators(&mut tag, &mut modified);
+        headers.extend([
+            Header {
+                name: "Accept-Ranges".into(),
+                value: "bytes".into(),
+            },
+            Header {
+                name: "ETag".into(),
+                value: tag,
+            },
+            Header {
+                name: "Last-Modified".into(),
+                value: modified,
+            },
+        ]);
+        if let Some(value) = content_range {
+            headers.push(Header {
+                name: "Content-Range".into(),
+                value,
+            });
         }
         headers
     }
@@ -234,35 +285,44 @@ impl StaticFileHandler {
             let parent = directory.as_ref().unwrap_or(&self.root);
             directory = Some(open_at(parent, &component(part)?, true)?.0);
         }
-        let (file, length) = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
-        Some((file, length, content_type(&leaf)))
+        let (file, info) = open_at(directory.as_ref().unwrap_or(&self.root), &leaf, false)?;
+        Some((file, info, content_type(&leaf)))
     }
 }
 
 const BLOCK: usize = 8192;
 const LARGE_BLOCK: usize = 64 * 1024;
-type Opened = (File, u64, &'static str);
+type Opened = (File, FileInfo, &'static str);
 
 // Keep room for both sets of headers within the 2 KiB static lease.
 const PREFETCH: usize = 1024;
 enum Lookup {
     Missing,
-    Stream(Opened),
-    Complete(Vec<u8>, &'static str),
+    Stream(File, Selection),
+    Complete(Vec<u8>, Selection),
 }
 
 impl StaticFileHandler {
     fn open_body(
         &self,
         path: &str,
+        conditions: Conditions,
         prefetch: usize,
         #[cfg(target_os = "linux")] candidate: Option<hot::Candidate>,
     ) -> Result<Lookup, u16> {
-        let Some((mut file, length, mime)) = self.lookup(path) else {
+        let Some((mut file, info, mime)) = self.lookup(path) else {
             return Ok(Lookup::Missing);
         };
+        let selected = conditions.select(info, mime);
+        let length = selected.length();
+        // Seek only on the pool. The descriptor must also be positioned for
+        // fallback if a native sender is unavailable before the first send.
+        if length > 0 && selected.bytes.start != 0 {
+            file.seek(SeekFrom::Start(selected.bytes.start))
+                .map_err(|_| 500u16)?;
+        }
         if length == 0 || length > prefetch as u64 {
-            return Ok(Lookup::Stream((file, length, mime)));
+            return Ok(Lookup::Stream(file, selected));
         }
         // Read the same validated descriptor before waking the worker.
         // A short file fails before the response head can be committed.
@@ -272,7 +332,7 @@ impl StaticFileHandler {
         if let Some(candidate) = candidate {
             candidate.record(&file, bytes.len());
         }
-        Ok(Lookup::Complete(bytes, mime))
+        Ok(Lookup::Complete(bytes, selected))
     }
 }
 
@@ -348,6 +408,8 @@ struct Open {
     handler: StaticFileHandler,
     path: Arc<str>,
     head: bool,
+    conditions: Conditions,
+    condition_bytes: usize,
     waiting: Option<pool::Waiting>,
     pending: Option<Pending<Result<Lookup, u16>>>,
     prefetch: usize,
@@ -372,7 +434,10 @@ impl Exchange for Open {
     }
 
     fn buffered_bytes(&self) -> usize {
-        self.path.len().saturating_add(self.prefetch)
+        self.path
+            .len()
+            .saturating_add(self.prefetch)
+            .saturating_add(self.condition_bytes)
     }
 
     fn poll(
@@ -421,7 +486,7 @@ pub(crate) fn cached_transfer(
     Ok(Box::new(Transfer::new(
         slot,
         sendfile::Source::Snapshot(reader),
-        length,
+        0..length,
         waker.clone(),
     )))
 }
@@ -436,7 +501,13 @@ impl Open {
     ) -> Result<ExchangePoll, u16> {
         #[cfg(target_os = "linux")]
         let candidate = || {
-            (self.direct && self.handler.local_sendfile && !self.head && worker.files.prefetch)
+            // Only complete, unconditional reads can create or refresh a
+            // hot hint. condition_bytes stays charged after submission.
+            (self.direct
+                && self.handler.local_sendfile
+                && !self.head
+                && self.condition_bytes == 0
+                && worker.files.prefetch)
                 .then(|| {
                     hot::Candidate::new(
                         worker.files.recent.get_or_init(Arc::default),
@@ -454,9 +525,10 @@ impl Open {
             let warm = candidate();
             #[cfg(target_os = "linux")]
             if let (Some(hint), Some(out)) = (warm.as_ref(), _transfer) {
-                if let Some(((file, length, mime), observation)) =
+                if let Some(((file, info, mime), observation)) =
                     hint.lookup(&self.handler.root, &self.path)
                 {
+                    let length = info.length;
                     *out = Some(Box::new(Transfer::small(
                         slot,
                         file,
@@ -467,7 +539,7 @@ impl Open {
                     return Ok(ExchangePoll::Ready {
                         response: StreamResponse::new(
                             200,
-                            self.handler.headers(mime),
+                            self.handler.headers(&Selection::full(info, mime)),
                             Some(length),
                             io::empty(),
                         ),
@@ -492,10 +564,12 @@ impl Open {
                 0
             };
             self.prefetch = prefetch;
+            let conditions = std::mem::take(&mut self.conditions);
             self.pending = Some(
                 slot.submit(waker, move || {
                     handler.open_body(
                         &path,
+                        conditions,
                         prefetch,
                         #[cfg(target_os = "linux")]
                         warm,
@@ -509,36 +583,48 @@ impl Open {
             return Ok(ExchangePoll::Wait(None));
         };
         self.prefetch = 0;
-        let (file, length, mime) = match opened? {
+        let (file, selected) = match opened? {
             Lookup::Missing => {
                 return Ok(ExchangePoll::Ready {
                     response: StreamResponse::new(404, vec![], Some(0), io::empty()),
                     buffered_bytes: 0,
                 });
             }
-            Lookup::Stream(opened) => opened,
-            Lookup::Complete(bytes, mime) => {
-                let headers = self.handler.headers(mime);
+            Lookup::Stream(file, selected) => (file, selected),
+            Lookup::Complete(bytes, selected) => {
+                let headers = self.handler.headers(&selected);
                 let length = Some(bytes.len() as u64);
                 if let Some(body) = body {
                     // The HTTP/1 payload owns and charges this allocation and
                     // can write it alongside the head, even after short writes.
                     *body = Some(bytes);
                     return Ok(ExchangePoll::Ready {
-                        response: StreamResponse::new(200, headers, length, io::empty()),
+                        response: StreamResponse::new(
+                            selected.status,
+                            headers,
+                            length,
+                            io::empty(),
+                        ),
                         buffered_bytes: 0,
                     });
                 }
                 return Ok(ExchangePoll::Ready {
                     buffered_bytes: bytes.capacity(),
-                    response: StreamResponse::new(200, headers, length, io::Cursor::new(bytes)),
+                    response: StreamResponse::new(
+                        selected.status,
+                        headers,
+                        length,
+                        io::Cursor::new(bytes),
+                    ),
                 });
             }
         };
-        let headers = self.handler.headers(mime);
+        let headers = self.handler.headers(&selected);
+        let length = selected.length();
+        let status = selected.status;
         if self.head || length == 0 {
             return Ok(ExchangePoll::Ready {
-                response: StreamResponse::new(200, headers, Some(length), io::empty()),
+                response: StreamResponse::new(status, headers, Some(length), io::empty()),
                 buffered_bytes: 0,
             });
         }
@@ -547,13 +633,13 @@ impl Open {
             *transfer = Some(Box::new(Transfer::new(
                 slot,
                 sendfile::Source::File(file),
-                length,
+                selected.bytes,
                 waker.clone(),
             )));
             // Cache admission or an unsupported native send can turn this
             // transfer into a reader without opening the file again.
             return Ok(ExchangePoll::Ready {
-                response: StreamResponse::new(200, headers, Some(length), io::empty()),
+                response: StreamResponse::new(status, headers, Some(length), io::empty()),
                 buffered_bytes: 0,
             });
         }
@@ -573,12 +659,12 @@ impl Open {
             // Keep the normal reader for TLS and the multiplexed transports.
             *transfer = Some(Box::new(Transfer(reader)));
             return Ok(ExchangePoll::Ready {
-                response: StreamResponse::new(200, headers, Some(length), io::empty()),
+                response: StreamResponse::new(status, headers, Some(length), io::empty()),
                 buffered_bytes: block_size,
             });
         }
         Ok(ExchangePoll::Ready {
-            response: StreamResponse::new(200, headers, Some(length), reader),
+            response: StreamResponse::new(status, headers, Some(length), reader),
             buffered_bytes: block_size,
         })
     }
@@ -734,7 +820,7 @@ fn open_flags(directory_only: bool) -> libc::c_int {
 }
 
 #[cfg(unix)]
-fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File, u64)> {
+fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File, FileInfo)> {
     let flags = open_flags(directory_only);
     // SAFETY: directory is live, name is NUL-terminated, no create mode is needed.
     let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), flags) };
@@ -744,10 +830,10 @@ fn open_at(directory: &File, name: &CStr, directory_only: bool) -> Option<(File,
     // SAFETY: successful openat transfers sole ownership of a new descriptor.
     let file = unsafe { File::from_raw_fd(fd) };
     if directory_only {
-        return Some((file, 0));
+        return Some((file, FileInfo::default()));
     }
     let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1).then_some((file, meta.len()))
+    (meta.is_file() && meta.nlink() == 1).then(|| (file, FileInfo::from_meta(&meta)))
 }
 
 // The route matcher leaves spaces and non-ASCII bytes escaped. Decode them
@@ -818,7 +904,9 @@ fn content_type(name: &CStr) -> &'static str {
 }
 
 #[cfg(all(test, any(unix, windows)))]
-mod tests {
+pub(crate) mod tests {
+    mod ranges;
+
     use super::StaticFileHandler;
     use crate::types::{
         BodyMode, ExchangePoll, Handler, Header, HttpContext, Reply, Request, StreamResponse,
@@ -836,10 +924,10 @@ mod tests {
     use std::task::{Wake, Waker};
     use std::time::Duration;
 
-    struct Fixture(PathBuf);
+    pub(crate) struct Fixture(PathBuf);
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let path = std::env::temp_dir().join(format!(
                 "maia-http-static-{}-{}",
@@ -851,7 +939,7 @@ mod tests {
             Self(path)
         }
 
-        fn root(&self) -> PathBuf {
+        pub(crate) fn root(&self) -> PathBuf {
             self.0.join("public")
         }
     }
@@ -879,7 +967,7 @@ mod tests {
         HttpContext::new(request, "static-test".into())
     }
 
-    struct Signal(mpsc::Sender<()>);
+    pub(crate) struct Signal(pub(crate) mpsc::Sender<()>);
     impl Wake for Signal {
         fn wake(self: Arc<Self>) {
             let _ = self.0.send(());
@@ -1721,24 +1809,36 @@ mod tests {
     fn recycled_static_fields_are_exclusive_and_refresh_the_mime() {
         let dir = Fixture::new();
         let handler = StaticFileHandler::open(&dir.root()).unwrap();
-        let first = handler.headers("image/png");
+        let headers = |mime, tag| {
+            handler.headers(&super::Selection::full(
+                super::FileInfo {
+                    tag,
+                    modified: tag as u64,
+                    ..Default::default()
+                },
+                mime,
+            ))
+        };
+        let first = headers("image/png", 1);
         let ptr = first.as_ptr();
         let value = first[0].value.as_ptr();
         super::recycle_fields(first);
-        let reused = handler.headers("image/gif");
+        let reused = headers("image/gif", 2);
         assert_eq!(reused.as_ptr(), ptr);
         assert_eq!(reused[0].value.as_ptr(), value);
         assert_eq!(reused[0].value, "image/gif");
-        let concurrent = handler.headers("application/json");
+        assert_eq!(reused[3].value, format!("\"{:032x}\"", 2));
+        assert_eq!(reused[4].value, "Thu, 01 Jan 1970 00:00:02 GMT");
+        let concurrent = headers("application/json", 3);
         assert_ne!(concurrent.as_ptr(), ptr);
         assert_eq!(reused[0].value, "image/gif");
         super::recycle_fields(reused);
-        let mut custom = handler.headers("text/plain");
+        let mut custom = headers("text/plain", 4);
         assert_eq!(custom[0].value, "text/plain");
         custom[1].value = "custom".into();
         super::recycle_fields(custom);
         assert!(super::DEFAULT_FIELDS.take().is_empty());
-        assert_eq!(handler.headers("image/png")[1].value, "nosniff");
+        assert_eq!(headers("image/png", 1)[1].value, "nosniff");
     }
 
     #[test]
@@ -1765,7 +1865,8 @@ mod tests {
         let worker = Worker::new();
         let (response, _) = worker.serve(&handler, &request("GET", "/page.txt"));
         assert_eq!(response.status, 200);
-        assert_eq!(response.headers, headers);
+        assert!(response.headers.starts_with(&headers));
+        assert_eq!(response.headers.len(), headers.len() + 3);
         let (missing, _) = worker.serve(&handler, &request("GET", "/missing"));
         assert_eq!(missing.status, 404);
         assert!(missing.headers.is_empty());
@@ -1828,8 +1929,8 @@ mod tests {
         let file = dir.root().join(&path);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(&file, b"long path").unwrap();
-        let (_, length, mime) = site.lookup(&format!("/{path}")).unwrap();
-        assert_eq!(length, 9);
+        let (_, info, mime) = site.lookup(&format!("/{path}")).unwrap();
+        assert_eq!(info.length, 9);
         assert_eq!(mime, "text/plain; charset=utf-8");
     }
 

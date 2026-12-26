@@ -136,7 +136,8 @@ impl Candidate {
             let file = cached_open(parent.as_ref().unwrap_or(root), name, false)?;
             Some((file, content_type(name)))
         })?;
-        let id = Identity::from_meta(&file.metadata().ok()?)?;
+        let meta = file.metadata().ok()?;
+        let id = Identity::from_meta(&meta)?;
         if id != entry.id {
             return None;
         }
@@ -144,7 +145,7 @@ impl Candidate {
             at: entry.at,
             refresh: (age >= MAX_AGE / 2).then(|| Box::new((self.clone(), entry))),
         };
-        Some(((file, id.length, mime), warm))
+        Some(((file, super::FileInfo::from_meta(&meta), mime), warm))
     }
 }
 
@@ -260,8 +261,8 @@ mod tests {
         assert!(hint.lookup(&root, path).is_none());
         hint.record(&file, 3);
         if supported(&root) {
-            let ((opened, length, mime), _) = hint.lookup(&root, path).unwrap();
-            assert_eq!((length, mime), (3, "text/html; charset=utf-8"));
+            let ((opened, info, mime), _) = hint.lookup(&root, path).unwrap();
+            assert_eq!((info.length, mime), (3, "text/html; charset=utf-8"));
             assert_eq!(
                 opened.metadata().unwrap().ino(),
                 file.metadata().unwrap().ino()

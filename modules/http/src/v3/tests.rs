@@ -728,6 +728,55 @@ fn retained_body_must_leave_room_for_stream_framing_and_one_data_fragment() {
     }
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn static_range_and_not_modified_share_the_file_validator() {
+    use crate::static_files::tests::{Fixture, Signal};
+
+    let files = Fixture::new();
+    std::fs::write(files.root().join("index.html"), b"0123456789").unwrap();
+    let handler = crate::StaticFileHandler::open(&files.root()).unwrap();
+    let mut session = Session::new(HttpConfig::default(), handler);
+    let mut get = |id, extra: &[(&[u8], &[u8])]| {
+        let (tx, ready) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(Signal(tx)));
+        let mut ch = session.open_id(id, &method_head(b"GET", b"/", extra), true);
+        let mut bytes = Vec::new();
+        while !ch.tx.finish {
+            ch.poll_limited(&mut session, 0, usize::MAX, &waker)
+                .unwrap();
+            assert!(!ch.stream.reset);
+            if ch.tx.data.is_empty() && !ch.tx.finish {
+                ready.recv_timeout(Duration::from_secs(3)).unwrap();
+            }
+            bytes.extend(ch.drain());
+        }
+        bytes
+    };
+
+    let partial = get(0, &[(b"range", b"bytes=-3")]);
+    let mut wire = partial.as_slice();
+    let fields = response_fields(&mut wire);
+    assert_eq!(fields[0].1, b"206");
+    assert!(fields.contains(&(b"content-range".into(), b"bytes 7-9/10".to_vec())));
+    assert!(fields.contains(&(b"content-length".into(), b"3".to_vec())));
+    assert_eq!(wire, frame::data(b"789"));
+    let etag = fields
+        .iter()
+        .find(|(name, _)| name.as_ref() == b"etag")
+        .unwrap();
+    let modified = fields
+        .iter()
+        .find(|(name, _)| name.as_ref() == b"last-modified")
+        .unwrap();
+    let conditional = get(4, &[(b"if-modified-since", &modified.1)]);
+    let mut wire = conditional.as_slice();
+    let fields = response_fields(&mut wire);
+    assert_eq!(fields[0].1, b"304");
+    assert!(fields.contains(etag));
+    assert!(wire.is_empty(), "304 carried a DATA frame");
+}
+
 #[test]
 fn cached_get_keeps_the_body_and_uses_a_fresh_request_id() {
     let config = HttpConfig {

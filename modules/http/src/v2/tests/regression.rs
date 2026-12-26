@@ -27,6 +27,64 @@ fn delivered(mut wire: &[u8]) -> [usize; 2] {
     bytes
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn static_range_and_not_modified_finish_independent_streams() {
+    use crate::static_files::tests::{Fixture, Signal};
+
+    let files = Fixture::new();
+    std::fs::write(files.root().join("index.html"), b"0123456789").unwrap();
+    let handler = crate::StaticFileHandler::open(&files.root()).unwrap();
+    let mut client = Client::new();
+    // GET / with a literal Range. Only stream 3 has a matching precondition.
+    let mut get = b"\x82\x86\x84\x01\x01a\x00\x05range\x09bytes=2-5".to_vec();
+    headers(&mut client.peer.input, 1, true, &get);
+    get.extend_from_slice(b"\x00\x0dif-none-match\x01*");
+    headers(&mut client.peer.input, 3, true, &get);
+    let (tx, ready) = std::sync::mpsc::channel();
+    let waker = Waker::from(Arc::new(Signal(tx)));
+    loop {
+        assert!(client.tick_watched(0, &handler, &waker));
+        if client.session.streams.is_empty() {
+            break;
+        }
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    let mut decoder = hpack::Decoder::default();
+    let mut wire = client.peer.wire.as_slice();
+    let mut ended = Vec::new();
+    let mut data = Vec::new();
+    while let Some(frame) = parse(wire).unwrap() {
+        wire = &wire[9 + frame.payload.len()..];
+        match frame.kind {
+            HEADERS => {
+                let fields = decoder.decode(frame.payload, 4096).unwrap().unwrap();
+                assert!(fields.iter().any(|(name, _)| name.as_ref() == b"etag"));
+                if frame.id == 1 {
+                    assert_eq!(fields[0].1, b"206");
+                    assert!(fields.contains(&(b"content-range".into(), b"bytes 2-5/10".to_vec())));
+                    assert!(fields.contains(&(b"content-length".into(), b"4".to_vec())));
+                } else {
+                    assert_eq!(fields[0].1, b"304");
+                    assert_ne!(frame.flags & END_STREAM, 0);
+                }
+            }
+            DATA => {
+                assert_eq!(frame.id, 1);
+                data.extend_from_slice(frame.payload);
+            }
+            _ => continue,
+        }
+        if frame.flags & END_STREAM != 0 {
+            ended.push(frame.id);
+        }
+    }
+    ended.sort_unstable();
+    assert_eq!(ended, [1, 3]);
+    assert_eq!(data, b"2345");
+}
+
 #[test]
 fn small_connection_window_updates_are_shared_between_ready_downloads() {
     for portion in [4096, 8192] {

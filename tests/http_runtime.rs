@@ -1356,6 +1356,116 @@ cache = { ttl_secs = 60, max_object_bytes = 131072 }
 }
 
 #[test]
+fn static_file_ranges_resume_at_the_requested_offset_and_stop_at_the_end() {
+    let directory = TempDirectory::new("static-range");
+    let site = directory.0.join("site");
+    fs::create_dir(&site).unwrap();
+    // A non-period-aligned offset and more than one sendfile quantum.
+    let data: Vec<_> = (0..350_000).map(|i| (i % 251) as u8).collect();
+    fs::write(site.join("data.bin"), &data).unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["*"], |text| {
+        text + "\n[[modules.http.routes]]\npath = \"/data.bin\"\nstatic_root = \"site\"\n"
+    });
+    let mut client = runtime.connect();
+    client.send(concat!(
+        "GET /data.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=12345-330000\r\n\r\n",
+        "GET /data.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=350000-\r\n\r\n",
+        "GET /data.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-17\r\nConnection: close\r\n\r\n",
+    ));
+    let partial = client.response(false);
+    assert_eq!(partial.status, 206);
+    assert_eq!(partial.header("accept-ranges"), "bytes");
+    assert_eq!(partial.header("content-range"), "bytes 12345-330000/350000");
+    assert_eq!(partial.header("content-length"), "317656");
+    assert_eq!(partial.body, data[12345..=330000]);
+    let unsatisfied = client.response(false);
+    assert_eq!(unsatisfied.status, 416);
+    assert_eq!(unsatisfied.header("content-range"), "bytes */350000");
+    assert!(unsatisfied.body.is_empty());
+    let suffix = client.response(false);
+    assert_eq!(suffix.status, 206);
+    assert_eq!(suffix.header("content-range"), "bytes 349983-349999/350000");
+    assert_eq!(suffix.body, data[349983..]);
+    client.assert_closed();
+    runtime.stop();
+}
+
+#[test]
+fn static_file_validators_survive_cache_hits_and_precede_ranges() {
+    let directory = TempDirectory::new("static-validators");
+    let site = directory.0.join("site");
+    fs::create_dir(&site).unwrap();
+    fs::write(site.join("data.txt"), "0123456789").unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["*"], |text| {
+        text + r#"
+[[modules.http.routes]]
+path = "/data.txt"
+static_root = "site"
+cache = { ttl_secs = 60 }
+"#
+    });
+    let mut client = runtime.connect();
+    let mut request = |method: &str, fields: &str| {
+        client.send(&format!(
+            "{method} /data.txt HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n"
+        ));
+        client.response(method == "HEAD")
+    };
+    let full = request("GET", "");
+    assert_eq!(full.status, 200);
+    assert_eq!(full.body, b"0123456789");
+    assert_eq!(full.header("accept-ranges"), "bytes");
+    let tag = full.header("etag");
+    let modified = full.header("last-modified");
+    let hit = request("GET", "");
+    assert!(hit.headers.contains_key("age"));
+    assert_eq!(hit.header("etag"), tag);
+    assert_eq!(hit.header("last-modified"), modified);
+    let head = request("HEAD", "Range: bytes=4-\r\n");
+    assert_eq!(head.status, 200);
+    assert_eq!(head.header("content-length"), "10");
+    assert_eq!(head.header("etag"), tag);
+    assert_eq!(head.header("last-modified"), modified);
+
+    // Bypass the response cache to warm the Linux small-file fast path.
+    for _ in 0..2 {
+        let direct = request("GET", "Cache-Control: no-cache\r\n");
+        assert_eq!(direct.body, full.body);
+        assert_eq!(direct.header("etag"), tag);
+        assert_eq!(direct.header("last-modified"), modified);
+    }
+    let restart = request("GET", "Range: bytes=4-\r\nIf-Range: \"old\"\r\n");
+    assert_eq!(restart.status, 200);
+    assert!(!restart.headers.contains_key("content-range"));
+    assert_eq!(restart.body, full.body);
+    for (method, fields) in [
+        (
+            "GET",
+            format!("If-None-Match: {tag}\r\nRange: bytes=4-\r\n"),
+        ),
+        ("HEAD", format!("If-Modified-Since: {modified}\r\n")),
+    ] {
+        let unchanged = request(method, &fields);
+        assert_eq!(unchanged.status, 304);
+        assert_eq!(unchanged.header("etag"), tag);
+        assert!(!unchanged.headers.contains_key("content-range"));
+        assert!(!unchanged.headers.contains_key("transfer-encoding"));
+    }
+    let resumed = request(
+        "GET",
+        &format!(
+            "If-None-Match: \"old\"\r\nIf-Modified-Since: {modified}\r\nRange: bytes=4-\r\nIf-Range: {tag}\r\n"
+        ),
+    );
+    assert_eq!(resumed.status, 206);
+    assert_eq!(resumed.header("content-range"), "bytes 4-9/10");
+    assert_eq!(resumed.header("etag"), tag);
+    assert_eq!(resumed.body, b"456789");
+    assert_eq!(request("GET", "").body, full.body);
+    runtime.stop();
+}
+
+#[test]
 fn static_files_stream_only_from_the_selected_route_root() {
     let directory = TempDirectory::new("static-files");
     let site = directory.0.join("site");

@@ -55,20 +55,25 @@ pub struct Transfer {
     sender: Option<FileSender>,
     pending: Option<Pending<Completion>>,
     offset: u64,
-    length: u64,
+    end: u64,
     waker: Waker,
 }
 
 impl Transfer {
-    pub(super) fn new(slot: Slot, source: Source, length: u64, waker: Waker) -> Self {
+    pub(super) fn new(
+        slot: Slot,
+        source: Source,
+        bytes: std::ops::Range<u64>,
+        waker: Waker,
+    ) -> Self {
         Self {
             #[cfg(target_os = "linux")]
             warm: None,
             ready: Some((slot, source)),
             sender: None,
             pending: None,
-            offset: 0,
-            length,
+            offset: bytes.start,
+            end: bytes.end,
             waker,
         }
     }
@@ -81,7 +86,7 @@ impl Transfer {
         waker: Waker,
         warm: super::hot::Warm,
     ) -> Self {
-        let mut transfer = Self::new(slot, Source::File(file), length, waker);
+        let mut transfer = Self::new(slot, Source::File(file), 0..length, waker);
         transfer.warm = Some(warm);
         transfer
     }
@@ -120,7 +125,7 @@ impl Transfer {
         if n == 0 || n > size {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if n as u64 == self.length {
+        if n as u64 == self.end {
             // A short write or a resumed transfer cannot renew a warm hint.
             if let Some(hint) = &mut self.warm {
                 hint.complete();
@@ -131,7 +136,7 @@ impl Transfer {
     }
 
     pub(crate) fn remaining(&self) -> u64 {
-        self.length - self.offset
+        self.end - self.offset
     }
 
     /// None means the pool will wake us. WouldBlock is socket backpressure.
@@ -147,7 +152,7 @@ impl Transfer {
             self.ready = Some((slot, source));
             self.sender = Some(sender);
             let n = result?;
-            if n == 0 || n as u64 > self.length - self.offset {
+            if n == 0 || n as u64 > self.end - self.offset {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             self.offset += n as u64;
@@ -159,7 +164,7 @@ impl Transfer {
         };
         let (slot, mut source) = self.ready.take().ok_or(io::ErrorKind::BrokenPipe)?;
         let offset = self.offset;
-        let size = (self.length - offset).min(QUANTUM) as usize;
+        let size = (self.end - offset).min(QUANTUM) as usize;
         self.pending = Some(slot.submit(&self.waker, move || {
             let result = source.send(offset, size, |file, at, len| sender.send_at(file, at, len));
             (source, sender, result)
@@ -171,8 +176,7 @@ impl Transfer {
         self,
         worker: &crate::ExchangeContext,
     ) -> (Box<dyn Read + Send>, usize) {
-        debug_assert_eq!(self.offset, 0);
-        let (block_size, credit) = worker.files.read_block(self.length);
+        let (block_size, credit) = worker.files.read_block(self.remaining());
         (self.into_reader(block_size, credit), block_size)
     }
 

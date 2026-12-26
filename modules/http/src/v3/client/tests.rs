@@ -50,7 +50,8 @@ fn ordinary_stream_accepts_success_with_fin_while_connect_requires_a_tunnel() {
         } else {
             assert!(matches!(result, Ok(Reply::Head(_))));
             assert!(!stream.response.established());
-            assert!(!stream.response.can_send_data());
+            // The response head leaves the ordinary upload open.
+            assert!(stream.response.can_send_data());
             assert!(matches!(
                 stream.response.receive(
                     &mut control,
@@ -91,6 +92,18 @@ fn ordinary_stream_consumes_interim_headers_body_and_trailers() {
     assert_eq!(&out, b"ok");
     assert!(matches!(read(&mut out), Ok(Reply::Data(0))));
     assert!(stream.response.has_trailers());
+    let before = stream.buffered_bytes();
+    let trailers = stream.response.take_trailers();
+    assert_eq!(
+        trailers,
+        [crate::Header {
+            name: "x-end".into(),
+            value: "true".into()
+        }]
+    );
+    assert!(stream.response.take_trailers().is_empty());
+    assert!(stream.response.has_trailers());
+    assert!(stream.buffered_bytes() < before);
 }
 
 #[test]

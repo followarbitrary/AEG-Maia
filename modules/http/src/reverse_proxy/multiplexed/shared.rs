@@ -534,7 +534,7 @@ impl Stream {
         result
     }
 
-    pub(super) fn interest(&self, read: bool, write: bool) {
+    pub(in crate::reverse_proxy) fn interest(&self, read: bool, write: bool) {
         self.owner.lock().io.interest(self.id, read, write);
     }
 
@@ -555,7 +555,7 @@ impl Stream {
         Ok(())
     }
 
-    pub(super) fn deadline(&self) -> Option<Instant> {
+    pub(in crate::reverse_proxy) fn deadline(&self) -> Option<Instant> {
         let state = self.owner.lock();
         state
             .io
@@ -582,11 +582,28 @@ impl Stream {
         self.owner.lock().io.has_trailers(self.id)
     }
 
+    pub(super) fn take_trailers(&self) -> Vec<crate::Header> {
+        let mut state = self.owner.lock();
+        let fields = state.io.take_trailers(self.id);
+        // Taking a validated section only shrinks this connection's charge.
+        if fields.capacity() != 0 {
+            let _ = state.charge();
+        }
+        fields
+    }
+
+    pub(in crate::reverse_proxy) fn send_trailers(
+        &self,
+        fields: RequestFields<'_>,
+    ) -> io::Result<()> {
+        self.with_io(|io, id| io.send_trailers(id, fields))
+    }
+
     pub(super) fn poll_head(&self, end_request: bool) -> io::Result<Option<Vec<Field>>> {
         self.with_io(|io, id| io.poll_head(id, end_request))
     }
 
-    pub(super) fn shutdown(&self) -> io::Result<()> {
+    pub(in crate::reverse_proxy) fn shutdown(&self) -> io::Result<()> {
         self.with_io(|io, id| io.shutdown(id))
     }
 
@@ -594,11 +611,11 @@ impl Stream {
         self.with_io(|io, id| io.read(id, buf))
     }
 
-    pub(super) fn write(&self, buf: &[u8]) -> io::Result<usize> {
+    pub(in crate::reverse_proxy) fn write(&self, buf: &[u8]) -> io::Result<usize> {
         self.with_io(|io, id| io.write(id, buf))
     }
 
-    pub(super) fn flush(&self) -> io::Result<()> {
+    pub(in crate::reverse_proxy) fn flush(&self) -> io::Result<()> {
         self.with_io(|io, id| io.flush(id))
     }
 }

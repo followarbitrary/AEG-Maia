@@ -70,6 +70,7 @@ impl Handler for Compressed {
     fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
         Ok(match self.inner.begin_body(ctx)? {
             BodyMode::Exchange(source) => BodyMode::Exchange(Box::new(Pending {
+                action: Action::Pass,
                 source,
                 plan: Plan::new(ctx, self.config),
             })),
@@ -219,7 +220,7 @@ impl Plan {
         response: &mut StreamResponse,
         buffered_bytes: &mut usize,
         asynchronous: bool,
-    ) {
+    ) -> Action {
         match self.select(response.status, &mut response.headers, response.length) {
             Ok(Some(coding)) => {
                 *buffered_bytes = buffered_bytes.saturating_add(encode_stream(
@@ -228,12 +229,14 @@ impl Plan {
                     self.head,
                     asynchronous,
                 ));
+                Action::Encode
             }
-            Ok(None) => {}
+            Ok(None) => Action::Pass,
             Err(()) => {
                 let error = not_acceptable();
                 *response = StreamResponse::new(error.status, error.headers, Some(0), io::empty());
                 *buffered_bytes = 0;
+                Action::Reject
             }
         }
     }
@@ -252,7 +255,11 @@ impl Plan {
                     buffered_bytes,
                 }))
             }
-            Reply::Pending(source) => Reply::Pending(Box::new(Pending { source, plan: self })),
+            Reply::Pending(source) => Reply::Pending(Box::new(Pending {
+                source,
+                plan: self,
+                action: Action::Pass,
+            })),
         }
     }
 }
@@ -281,12 +288,40 @@ impl Exchange for Ready {
     }
 }
 
+enum Action {
+    Pass,
+    Encode,
+    Reject,
+}
+
 struct Pending {
+    action: Action,
     source: Box<dyn Exchange>,
     plan: Plan,
 }
 
 impl Exchange for Pending {
+    fn trailers(&mut self, fields: Vec<crate::Header>) -> Result<(), u16> {
+        self.source.trailers(fields)
+    }
+
+    fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+        if matches!(self.action, Action::Reject) {
+            return None;
+        }
+        self.source.take_upload()
+    }
+
+    fn take_response_trailers(&mut self) -> Option<crate::ResponseTrailers> {
+        let mut trailers = self.source.take_response_trailers()?;
+        match self.action {
+            Action::Reject => return None,
+            Action::Encode => trailers.transformed = true,
+            Action::Pass => {}
+        }
+        Some(trailers)
+    }
+
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
         self.source.chunk(bytes)
     }
@@ -330,7 +365,7 @@ impl Exchange for Pending {
             buffered_bytes,
         } = &mut poll
         {
-            self.plan.stream(response, buffered_bytes, true);
+            self.action = self.plan.stream(response, buffered_bytes, true);
         }
         Ok(poll)
     }

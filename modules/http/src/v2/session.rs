@@ -425,7 +425,7 @@ impl Session {
                 self.stream_error(id, code);
             } else {
                 self.streams.refresh(id, turn.config);
-                self.streams.schedule(id);
+                self.streams.notify(id);
             }
             return Ok(FrameStatus::Consumed);
         }
@@ -636,11 +636,14 @@ impl Session {
 
     /// Charge attempts (including Pending) to the turn budget. Senders keep
     /// their place across connection window stalls. Requeue work at the tail.
-    pub(super) fn progress(&mut self, turn: &mut Turn<'_>) -> bool {
+    pub(super) fn progress(&mut self, turn: &mut Turn<'_>) {
         let cutoff = self.streams.begin_turn(turn.now, super::STREAM_BUDGET);
         for _ in 0..super::STREAM_BUDGET {
-            let blocked = self.output.len() >= 2 * CHUNK;
-            let Some(id) = self.streams.next(turn.now, self.window, cutoff, blocked) else {
+            let blocked = self.output.len() >= super::OUTPUT_HIGH_WATER;
+            let Some(id) = self
+                .streams
+                .next(turn.now, self.window, cutoff, self.output.len())
+            else {
                 break;
             };
             // Expirations run even above the normal write high-water mark.
@@ -717,6 +720,13 @@ impl Session {
         if self.final_goaway && self.streams.is_empty() {
             self.closing = true;
         }
-        self.streams.has_work(self.window)
+    }
+
+    pub(super) fn has_work(&self) -> bool {
+        if self.output.len() >= super::OUTPUT_HIGH_WATER {
+            self.streams.has_upload_work()
+        } else {
+            self.streams.has_work(self.window)
+        }
     }
 }

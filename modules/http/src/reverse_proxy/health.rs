@@ -84,12 +84,16 @@ impl Probe {
             opening,
             started: false,
             decoder: Decoder::new(false),
-            output,
-            sent: 0,
-            remaining: Some(0),
-            defer_end: false,
+            upload: super::RequestBody {
+                output,
+                remaining: Some(0),
+                ..Default::default()
+            },
+            continuation: None,
+            trailers: None,
+            forward_trailers: false,
             poolable: false,
-            ended: false,
+
             host_offset: 0,
             head_len: 0,
         };

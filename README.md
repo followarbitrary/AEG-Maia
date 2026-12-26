@@ -455,7 +455,7 @@ master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#�
 | <a name="虚拟主机与独立站点"></a><a name="路由与运行限制"></a><a name="可信入口代理与共享-nat-出口"></a>接入 | [虚拟主机与独立站点](modules/http/README.md#虚拟主机与独立站点) · [路由与运行限制](modules/http/README.md#路由与运行限制) · [可信入口代理与共享 NAT 出口](modules/http/README.md#可信入口代理与共享-nat-出口) |
 | <a name="http-资源限额与超时"></a><a name="http2-入站速率限制"></a><a name="http3-入站速率限制"></a>容量 | [HTTP 资源限额与超时](modules/http/README.md#http-资源限额与超时) · [HTTP/2 入站速率限制](modules/http/README.md#http2-入站速率限制) · [HTTP/3 入站速率限制](modules/http/README.md#http3-入站速率限制) |
 | <a name="自定义-handler-和流式传输"></a><a name="路由响应缓存"></a><a name="静态文件服务"></a>内容 | [自定义 Handler 和流式传输](modules/http/README.md#自定义-handler-和流式传输) · [动态压缩与预压缩文件](modules/http/README.md#动态压缩与预压缩文件) · [路由响应缓存](modules/http/README.md#路由响应缓存) · [静态文件服务](modules/http/README.md#静态文件服务) |
-| <a name="反向代理"></a><a name="请求与响应转发"></a><a name="上游-tls"></a><a name="上游响应超时"></a>代理 | [反向代理](modules/http/README.md#反向代理) · [请求与响应转发](modules/http/README.md#请求与响应转发) · [上游 TLS](modules/http/README.md#上游-tls) · [上游响应超时](modules/http/README.md#上游响应超时) |
+| <a name="反向代理"></a><a name="请求与响应转发"></a><a name="上游-tls"></a><a name="上游响应超时"></a>代理 | [反向代理](modules/http/README.md#反向代理) · [全双工与 trailers](modules/http/README.md#请求与响应转发) · [gRPC](modules/http/README.md#grpc-反向代理) · [上游 TLS](modules/http/README.md#上游-tls) · [上游响应超时](modules/http/README.md#上游响应超时) |
 | <a name="命名上游组"></a><a name="负载均衡和健康检查"></a><a name="上游并发与文件描述符"></a><a name="上游连接池"></a>调度 | [命名上游组](modules/http/README.md#命名上游组) · [负载均衡和健康检查](modules/http/README.md#负载均衡和健康检查) · [上游并发与文件描述符](modules/http/README.md#上游并发与文件描述符) · [上游连接池](modules/http/README.md#上游连接池) |
 | <a name="websocket-服务端"></a><a name="websocket-反向代理"></a><a name="访问日志与请求-id"></a>会话与日志 | [WebSocket 服务端](modules/http/README.md#websocket-服务端) · [WebSocket 反向代理](modules/http/README.md#websocket-反向代理) · [访问日志与请求 ID](modules/http/README.md#访问日志与请求-id) |
 
@@ -668,7 +668,11 @@ cargo test --features runtime-tests --all-targets
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 
-# 可选，用独立 Go 上游和客户端验证 HTTP/2 和 HTTP/3 反代、流式上传和并发复用
+# 可选，当前 Python 环境需安装 grpcio，openssl req 需支持 -addext
+# 验证 gRPC 明文与双端 TLS 的四种调用模式、取消和 Trailers-Only
+python3 tests/common/grpc_proxy.py
+
+# 可选，用独立 Go 上游和客户端验证 HTTP/2 和 HTTP/3 反代、双向流、trailers 和并发复用
 go build -C tools/http-load -mod=readonly -o ../../target/proxy-origin ../../tests/common/proxy_origin.go
 cargo test --locked --features runtime-tests --test https_runtime multiplexed_proxy -- --include-ignored --nocapture
 

@@ -8,7 +8,10 @@ mod tests;
 
 use super::frame::*;
 use super::{CHUNK, FRAME_BUDGET, Fields, IO_BUDGET, Input, hpack};
-use crate::reverse_proxy::multiplexed::{Multiplexer, RequestFields, validate_fields};
+use crate::exchange::trailer_bytes;
+use crate::reverse_proxy::multiplexed::{
+    Multiplexer, RequestFields, request_section_size, response_trailers, validate_fields,
+};
 use crate::types::MAX_RESPONSE_HEADER_BYTES;
 use aeg_maia::net::ConnectedConnection;
 use session::{Session, WriteWait};
@@ -246,5 +249,17 @@ impl Multiplexer for Client {
 
     fn has_trailers(&self, id: u64) -> bool {
         self.session.has_trailers(id as u32)
+    }
+
+    fn take_trailers(&mut self, id: u64) -> Vec<crate::Header> {
+        self.session.take_trailers(id as u32)
+    }
+
+    fn send_trailers(&mut self, id: u64, fields: RequestFields<'_>) -> io::Result<()> {
+        self.flush(id)?;
+        if !self.session.get(id as u32)?.local_end {
+            self.session.send_trailers(id as u32, fields)?;
+        }
+        self.flush(id)
     }
 }

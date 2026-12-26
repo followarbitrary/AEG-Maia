@@ -38,6 +38,24 @@ enum Phase {
     WebSocket(WebSocket),
 }
 
+impl Phase {
+    fn input(&self) -> Option<&Incoming> {
+        match self {
+            Self::Request(input) => Some(input),
+            Self::Response(output) => output.upload.as_deref(),
+            Self::WebSocket(_) => None,
+        }
+    }
+
+    fn input_mut(&mut self) -> Option<&mut Incoming> {
+        match self {
+            Self::Request(input) => Some(input),
+            Self::Response(output) => output.upload.as_deref_mut(),
+            Self::WebSocket(_) => None,
+        }
+    }
+}
+
 struct WebSocket {
     socket: Box<extended::Socket>,
     data: VecDeque<u8>,
@@ -95,6 +113,10 @@ struct Incoming {
     buffered_credit: usize,
     partial: usize,
     data: VecDeque<u8>,
+    // A trailing block can arrive before queued DATA has drained.
+    trailers: Vec<crate::Header>,
+    // In duplex mode both directions retain buffers against one lease.
+    response_charge: Option<usize>,
     complete: bool,
     started: Instant,
     last_progress: Instant,
@@ -106,6 +128,8 @@ struct Incoming {
 }
 
 struct Outgoing {
+    upload: Option<Box<Incoming>>,
+    upload_runnable: bool,
     body: Body,
     remaining: Option<u64>,
     pending: Vec<u8>,
@@ -118,8 +142,26 @@ struct Outgoing {
 
 type Final = (Outbound, Source);
 
+enum InputStep {
+    Pending,
+    Progress,
+    Reply(Final),
+    Uploaded,
+}
+
 fn read_limit(remaining: Option<u64>) -> usize {
     remaining.unwrap_or(CHUNK as u64).min(CHUNK as u64) as usize
+}
+
+fn response_bytes(source: &Source, read_capacity: usize) -> usize {
+    let trailers = source
+        .trailers
+        .as_ref()
+        .map_or(0, crate::ResponseTrailers::buffered_bytes);
+    source
+        .buffered
+        .saturating_add(read_capacity)
+        .saturating_add(trailers)
 }
 
 impl Stream {
@@ -158,6 +200,8 @@ impl Stream {
             buffered_credit: 0,
             partial: 0,
             data: VecDeque::new(),
+            trailers: Vec::new(),
+            response_charge: None,
             complete: end,
             started,
             last_progress: turn.now,
@@ -197,11 +241,12 @@ impl Stream {
     }
 
     pub(super) fn queued(&self) -> usize {
-        match &self.phase {
-            Phase::Request(input) => input.data.len() + input.buffered_credit,
-            Phase::Response(_) => 0,
-            Phase::WebSocket(ws) => ws.data.len(),
+        if let Phase::WebSocket(ws) = &self.phase {
+            return ws.data.len();
         }
+        self.phase
+            .input()
+            .map_or(0, |i| i.data.len() + i.buffered_credit)
     }
 
     pub(super) fn partial_data(&mut self, bytes: usize, now: Instant) {
@@ -209,7 +254,7 @@ impl Stream {
             // DATA after END_STREAM cannot refresh a pending response.
             return;
         }
-        if let Phase::Request(input) = &mut self.phase {
+        if let Some(input) = self.phase.input_mut() {
             if bytes > input.partial {
                 input.partial = bytes;
                 if !input.phase_pending() {
@@ -227,7 +272,7 @@ impl Stream {
         if let Phase::WebSocket(ws) = &mut self.phase {
             return ws.enqueue(bytes, &mut self.lease);
         }
-        let Phase::Request(input) = &mut self.phase else {
+        let Some(input) = self.phase.input_mut() else {
             // The handler has already issued an early final response.
             return Ok(());
         };
@@ -288,7 +333,7 @@ impl Stream {
             return Err(frame::PROTOCOL_ERROR);
         }
         self.data(&[], true, turn)?;
-        if let Phase::Request(input) = &mut self.phase {
+        if let Some(input) = self.phase.input_mut() {
             if let Ok(request) = input.context.as_ref() {
                 match fields
                     .ok_or(431u16)
@@ -296,7 +341,16 @@ impl Stream {
                 {
                     Err(message::PROTOCOL_ERROR) => return Err(frame::PROTOCOL_ERROR),
                     Err(status) => input.error = Some(status),
-                    Ok(()) => {}
+                    Ok(fields)
+                        if input.phase_pending() || matches!(input.mode, BodyMode::Exchange(_)) =>
+                    {
+                        input.trailers = fields;
+                        if input.charge(&mut self.lease).is_err() {
+                            input.trailers = Vec::new();
+                            input.error = Some(503);
+                        }
+                    }
+                    Ok(_) => {}
                 }
             }
         }
@@ -305,25 +359,28 @@ impl Stream {
 
     pub(super) fn deadline(&self, config: &HttpConfig) -> Instant {
         let end = self.timeout_deadline(config);
-        match &self.phase {
-            Phase::Request(input) => input.wake_at.map_or(end, |wake| wake.min(end)),
-            Phase::Response(_) | Phase::WebSocket(_) => end,
-        }
+        self.phase
+            .input()
+            .and_then(|i| i.wake_at)
+            .map_or(end, |wake| wake.min(end))
     }
 
     pub(super) fn timeout_deadline(&self, config: &HttpConfig) -> Instant {
         match &self.phase {
             Phase::Request(input) => input.deadline(config),
-            Phase::Response(output) => output.deadline(config),
+            Phase::Response(output) => {
+                let deadline = output.deadline(config);
+                output
+                    .upload
+                    .as_ref()
+                    .map_or(deadline, |input| deadline.min(input.deadline(config)))
+            }
             Phase::WebSocket(ws) => ws.socket.deadline(config),
         }
     }
 
     pub(super) fn rate_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        match &self.phase {
-            Phase::Request(input) => input.rate_deadline(config),
-            Phase::Response(_) | Phase::WebSocket(_) => None,
-        }
+        self.phase.input().and_then(|i| i.rate_deadline(config))
     }
 
     pub(super) fn set_upload_window_blocked(
@@ -332,7 +389,7 @@ impl Stream {
         now: Instant,
         config: &HttpConfig,
     ) {
-        if let Phase::Request(input) = &mut self.phase {
+        if let Some(input) = self.phase.input_mut() {
             // Exhausting credit cannot postpone an already due deadline.
             if blocked && input.rate_deadline(config).is_some_and(|at| at <= now) {
                 return;
@@ -347,7 +404,7 @@ impl Stream {
             return ws.waiting_window;
         }
         matches!(&self.phase, Phase::Response(output)
-            if !output.source.progress.waiting()
+            if !output.upload_runnable && !output.source.progress.waiting()
                 && (output.remaining.is_some() || output.offset < output.pending.len()))
     }
 
@@ -357,16 +414,27 @@ impl Stream {
                 || (input.phase_pending() && input.is_connect()))
     }
 
-    pub(super) fn resume_websocket(&mut self) -> bool {
+    pub(super) fn upload_runnable(&self) -> bool {
+        matches!(&self.phase, Phase::Response(output) if output.upload_runnable)
+    }
+
+    pub(super) fn resume_upload(&mut self) -> bool {
         match &mut self.phase {
             Phase::WebSocket(ws) => std::mem::take(&mut ws.waiting_window),
+            Phase::Response(output) if output.upload.is_some() => {
+                output.upload_runnable = true;
+                true
+            }
             _ => false,
         }
     }
 
     pub(super) fn is_exchange(&self) -> bool {
         self.is_websocket()
-            || matches!(&self.phase, Phase::Request(input) if matches!(input.mode, BodyMode::Exchange(_)))
+            || self
+                .phase
+                .input()
+                .is_some_and(|input| matches!(input.mode, BodyMode::Exchange(_)))
     }
 
     pub(super) fn needs_waker(&self) -> bool {
@@ -432,9 +500,10 @@ impl Stream {
                 match input.progress(turn, &mut self.lease, self.ended, || {
                     frame::headers(out, self.id, false, &encoder.encode(100, &[]));
                 }) {
-                    Ok(Poll::Pending) => return Outcome::Pending,
-                    Ok(Poll::Ready(None)) => return Outcome::Progress,
-                    Ok(Poll::Ready(Some(reply))) => Ok(reply),
+                    Ok(InputStep::Pending) => return Outcome::Pending,
+                    Ok(InputStep::Progress) => return Outcome::Progress,
+                    Ok(InputStep::Reply(reply)) => Ok(reply),
+                    Ok(InputStep::Uploaded) => unreachable!("upload completed before response"),
                     Err(status) => Err(status),
                 }
             };
@@ -453,7 +522,10 @@ impl Stream {
                 && response.length.is_some_and(|n| {
                     n <= capacity.min(CHUNK) as u64 && out.len() + 9 + n as usize <= CHUNK
                 });
-            self.phase = Phase::Response(Outgoing {
+            let duplex = input.response_charge.is_some();
+            let response = Phase::Response(Outgoing {
+                upload: None,
+                upload_runnable: duplex,
                 body: response.body,
                 remaining: response.length,
                 pending: Vec::new(),
@@ -463,6 +535,15 @@ impl Stream {
                 last_progress: turn.now,
                 sent: 0,
             });
+            let request = std::mem::replace(&mut self.phase, response);
+            if duplex {
+                let (Phase::Request(input), Phase::Response(output)) = (request, &mut self.phase)
+                else {
+                    unreachable!()
+                };
+                output.upload = Some(input);
+                return Outcome::Progress;
+            }
             if !coalesce {
                 return Outcome::Progress;
             }
@@ -470,12 +551,48 @@ impl Stream {
         let Phase::Response(output) = &mut self.phase else {
             unreachable!()
         };
+        // Poll both directions once per turn. An upstream write stall must
+        // not hide a response, nor a zero response window block the upload.
+        if let Some(input) = &mut output.upload {
+            match input.progress(turn, &mut self.lease, self.ended, || unreachable!()) {
+                Ok(InputStep::Progress) => output.upload_runnable = true,
+                Ok(InputStep::Pending) => output.upload_runnable = false,
+                Ok(InputStep::Uploaded) => {
+                    self.lease.retain(input.response_charge.unwrap());
+                    output.upload = None;
+                    output.upload_runnable = false;
+                }
+                Ok(InputStep::Reply(_)) | Err(_) => return Outcome::Reset(frame::CANCEL),
+            }
+            if turn.write_blocked && output.deadline(turn.config) > turn.now {
+                // Do not grow a stalled response queue. Once the upload
+                // parks, hold this turn for the reader until writes resume.
+                return Outcome::Progress;
+            }
+        }
         let before = output.sent;
-        let result = output.advance(self.id, turn, out, capacity);
+        let result = output.advance(self.id, turn, out, capacity, encoder);
         let sent = (output.sent - before) as i64;
         self.window -= sent;
         *conn_window -= sent;
-        result
+        // A partial trailer block can outlive a stalled read. A compression
+        // reader can also finish the upstream message and publish trailers
+        // while the encoded representation still has DATA to send.
+        if matches!(result, Outcome::Pending | Outcome::Progress)
+            && output
+                .source
+                .trailers
+                .as_ref()
+                .is_some_and(|slot| slot.buffered_bytes() != 0)
+            && !output.retain_response(&mut self.lease)
+        {
+            return Outcome::Reset(frame::ENHANCE_YOUR_CALM);
+        }
+        if output.upload_runnable && matches!(result, Outcome::Pending) {
+            Outcome::Progress
+        } else {
+            result
+        }
     }
 
     pub(super) fn absolute_write_deadline(&self, turn: &Turn<'_>) -> Instant {
@@ -564,15 +681,19 @@ impl Incoming {
         Ok(())
     }
 
+    fn retained(&self, exchange_bytes: usize) -> usize {
+        crate::upload::retained_bytes(self.head_bytes, self.context.as_ref().ok(), exchange_bytes)
+            .saturating_add(self.data.capacity())
+            .saturating_add(crate::exchange::trailer_bytes(&self.trailers))
+            .saturating_add(self.response_charge.unwrap_or(0))
+            .saturating_add(self.opening.as_deref().map_or(0, Opening::buffered_bytes))
+    }
+
     fn charge(&self, lease: &mut Lease) -> Result<(), u16> {
-        let bytes = crate::upload::retained_bytes(
-            self.head_bytes,
-            self.context.as_ref().ok(),
-            self.mode.exchange_bytes(),
-        )
-        .saturating_add(self.data.capacity())
-        .saturating_add(self.opening.as_deref().map_or(0, Opening::buffered_bytes));
-        lease.retain(bytes).then_some(()).ok_or(503)
+        lease
+            .retain(self.retained(self.mode.exchange_bytes()))
+            .then_some(())
+            .ok_or(503)
     }
 
     fn deadline(&self, config: &HttpConfig) -> Instant {
@@ -603,15 +724,15 @@ impl Incoming {
         )
     }
 
-    // Ready(None) made bounded progress and needs a continuation. Pending
-    // parks on a stream, upstream, or timer notification.
+    // A completed upload returns Uploaded only after the response head has
+    // committed. Prior to that the exchange must produce a final response.
     fn progress(
         &mut self,
         turn: &Turn<'_>,
         lease: &mut Lease,
         ended: bool,
         send_continue: impl FnOnce(),
-    ) -> Result<Poll<Option<Final>>, u16> {
+    ) -> Result<InputStep, u16> {
         if let Some(status) = self.error {
             return Err(status);
         }
@@ -645,7 +766,7 @@ impl Incoming {
             self.head_bytes = ctx.head_bytes();
             self.charge(lease)?;
             match poll {
-                Poll::Pending => return Ok(Poll::Pending),
+                Poll::Pending => return Ok(InputStep::Pending),
                 Poll::Ready(result) => result?,
             }
             self.last_progress = turn.now;
@@ -654,14 +775,23 @@ impl Incoming {
             // still owns one upload, but the peer no longer needs a 100.
             self.begin_content(lease, turn)?;
             if self.opening.is_some() {
-                return Ok(Poll::Ready(None));
+                return Ok(InputStep::Progress);
             }
             if !ended && self.expects_continue() {
                 send_continue();
             }
         }
         if let BodyMode::Exchange(exchange) = &mut self.mode {
+            if self.complete && !self.trailers.is_empty() {
+                exchange.trailers(std::mem::take(&mut self.trailers))?;
+            }
             let poll = exchange.poll(turn.worker, turn.waker, self.complete)?;
+            if self.response_charge.is_some()
+                && self.complete
+                && matches!(poll, crate::ExchangePoll::Receive)
+            {
+                return Ok(InputStep::Uploaded);
+            }
             let progress = poll.advance(
                 exchange.as_mut(),
                 self.complete,
@@ -671,7 +801,7 @@ impl Incoming {
             self.update_rate_pause(turn.rate_now);
             match progress {
                 Progress::Ready(response, source) => {
-                    return Ok(Poll::Ready(Some((response.into(), source))));
+                    return Ok(InputStep::Reply((response.into(), source)));
                 }
                 Progress::Receive(paused) => {
                     if paused.is_some() {
@@ -682,11 +812,11 @@ impl Incoming {
                 Progress::Wait(wake) => {
                     self.charge(lease)?;
                     self.wake_at = wake;
-                    return Ok(Poll::Pending);
+                    return Ok(InputStep::Pending);
                 }
                 Progress::Yield => {
                     self.charge(lease)?;
-                    return Ok(Poll::Ready(None));
+                    return Ok(InputStep::Progress);
                 }
             }
         }
@@ -696,21 +826,21 @@ impl Incoming {
                 // as the streaming path, without moving the bytes again.
                 self.buffered_credit = self.buffered_credit.saturating_sub(CHUNK);
                 self.last_progress = turn.now;
-                return Ok(Poll::Ready(None));
+                return Ok(InputStep::Progress);
             }
             if !self.data.is_empty() {
                 self.consume(turn.config, lease)?;
                 self.last_progress = turn.now;
-                return Ok(Poll::Ready(None));
+                return Ok(InputStep::Progress);
             }
             if !ended {
-                return Ok(Poll::Pending);
+                return Ok(InputStep::Pending);
             }
             self.complete = true;
             self.last_progress = turn.now;
             if matches!(self.mode, BodyMode::Exchange(_)) {
                 self.retain_for_response(turn, lease)?;
-                return Ok(Poll::Ready(None));
+                return Ok(InputStep::Progress);
             }
         }
         let reply = self
@@ -722,9 +852,9 @@ impl Incoming {
             StreamReply::Pending(exchange) => {
                 self.mode = BodyMode::Exchange(exchange);
                 self.retain_for_response(turn, lease)?;
-                Ok(Poll::Ready(None))
+                Ok(InputStep::Progress)
             }
-            StreamReply::Ready(response, source) => Ok(Poll::Ready(Some((response, source)))),
+            StreamReply::Ready(response, source) => Ok(InputStep::Reply((response, source))),
         }
     }
 
@@ -799,11 +929,16 @@ impl Incoming {
             Ok(ctx) => (ctx.request_id.as_str(), ctx.method == "HEAD"),
             Err(rejected) => (rejected.id(), false),
         };
-        let result = reply.and_then(|(mut response, source)| {
+        let mut duplex = None;
+        let result = reply.and_then(|(mut response, mut source)| {
             let (headers, body) = crate::fields::response(
                 response.status,
                 std::mem::take(&mut response.headers),
                 crate::fields::ResponseMode::Http {
+                    declaration: source
+                        .trailers
+                        .as_mut()
+                        .and_then(crate::ResponseTrailers::take_declaration),
                     length: response.length,
                     head_only: head,
                 },
@@ -811,12 +946,19 @@ impl Incoming {
             )
             .map_err(|_| invalid_response(source.asynchronous))?;
             let charge = if body {
-                source.buffered.saturating_add(read_limit(response.length))
+                response_bytes(&source, read_limit(response.length))
             } else {
                 0
             };
             // Encoded fields move to the connection's wire buffer this turn.
-            if !lease.retain(charge) {
+            let upload_charge = if let Some(upload) = source.upload.take().filter(|_| body) {
+                let bytes = self.retained(upload.buffered_bytes());
+                duplex = Some((upload, charge));
+                bytes
+            } else {
+                0
+            };
+            if !lease.retain(charge.saturating_add(upload_charge)) {
                 return Err(503);
             }
             Ok((response.status, headers, body.then_some((response, source))))
@@ -827,6 +969,7 @@ impl Incoming {
                 status,
                 Vec::new(),
                 crate::fields::ResponseMode::Http {
+                    declaration: None,
                     length: Some(0),
                     head_only: false,
                 },
@@ -839,6 +982,10 @@ impl Incoming {
         frame::response_headers(out, stream_id, body.is_none(), |out| {
             encoder.encode_fields(out, status, headers.iter());
         });
+        if let Some((upload, charge)) = duplex.filter(|_| body.is_some()) {
+            self.mode = BodyMode::Exchange(upload);
+            self.response_charge = Some(charge);
+        }
         self.log(turn, lease, status);
         body
     }
@@ -847,14 +994,22 @@ impl Incoming {
         if let Err(rejected) = &mut self.context {
             rejected.finish(Some(status));
         }
-        // advance replaces or removes Incoming on this turn. If neither log
-        // can run, drop the context in place and leave rejection IDs inline.
-        if turn.config.access_log || self.context.as_ref().is_ok_and(|ctx| ctx.phases.is_some()) {
+        // Keep only the original trailer declarations for an ongoing upload.
+        if self.response_charge.is_some()
+            || turn.config.access_log
+            || self.context.as_ref().is_ok_and(|ctx| ctx.phases.is_some())
+        {
             turn.fields.record(
                 turn.logs,
                 turn.config,
                 status,
                 || {
+                    if self.response_charge.is_some() {
+                        let ctx = self.context.as_mut().expect("duplex request");
+                        let log = ctx.take_for_duplex_log();
+                        self.head_bytes = ctx.head_bytes();
+                        return Ok(log);
+                    }
                     std::mem::replace(&mut self.context, Err(RejectedHead::default()))
                         .map_err(|rejected| rejected.id().to_owned())
                 },
@@ -868,6 +1023,17 @@ impl Incoming {
 mod websocket;
 
 impl Outgoing {
+    fn retain_response(&mut self, lease: &mut Lease) -> bool {
+        let read_capacity = self.pending.capacity().max(read_limit(self.remaining));
+        let charge = response_bytes(&self.source, read_capacity);
+        if let Some(input) = &mut self.upload {
+            input.response_charge = Some(charge);
+            input.charge(lease).is_ok()
+        } else {
+            lease.retain(charge)
+        }
+    }
+
     fn deadline(&self, config: &HttpConfig) -> Instant {
         self.source
             .progress
@@ -875,7 +1041,14 @@ impl Outgoing {
             .expect("bounded HTTP/2 response timeout")
     }
 
-    fn advance(&mut self, id: u32, turn: &Turn<'_>, out: &mut Vec<u8>, capacity: usize) -> Outcome {
+    fn advance(
+        &mut self,
+        id: u32,
+        turn: &Turn<'_>,
+        out: &mut Vec<u8>,
+        capacity: usize,
+        encoder: &mut hpack::Encoder,
+    ) -> Outcome {
         if self.deadline(turn.config) <= turn.now {
             if capacity != 0
                 && !turn.write_blocked
@@ -947,7 +1120,7 @@ impl Outgoing {
                 turn.now,
             ) {
                 BodyRead::Eof => {
-                    frame::push(out, frame::DATA, frame::END_STREAM, id, &[]);
+                    Self::finish(out, id, &[], self.source.take_trailers(), encoder);
                     return Outcome::Finished;
                 }
                 BodyRead::Data(n) => {
@@ -975,13 +1148,12 @@ impl Outgoing {
         } else {
             false
         };
-        frame::push(
-            out,
-            frame::DATA,
-            u8::from(end),
-            id,
-            &self.pending[self.offset..self.offset + n],
-        );
+        let data = &self.pending[self.offset..self.offset + n];
+        if end {
+            Self::finish(out, id, data, self.source.take_trailers(), encoder);
+        } else {
+            frame::push(out, frame::DATA, 0, id, data);
+        }
         self.offset += n;
         self.sent += n as u64;
         self.last_progress = turn.now;
@@ -989,6 +1161,23 @@ impl Outgoing {
             Outcome::Finished
         } else {
             Outcome::Progress
+        }
+    }
+
+    fn finish(
+        out: &mut Vec<u8>,
+        id: u32,
+        data: &[u8],
+        trailers: Vec<crate::Header>,
+        encoder: &mut hpack::Encoder,
+    ) {
+        if trailers.is_empty() {
+            frame::push(out, frame::DATA, frame::END_STREAM, id, data);
+        } else {
+            if !data.is_empty() {
+                frame::push(out, frame::DATA, 0, id, data);
+            }
+            frame::response_headers(out, id, true, |out| encoder.encode_trailers(out, &trailers));
         }
     }
 }

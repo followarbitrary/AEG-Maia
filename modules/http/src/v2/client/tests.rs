@@ -151,6 +151,112 @@ fn ordinary_post_can_finish_before_response_without_extended_connect() {
 }
 
 #[test]
+fn ordinary_duplex_response_data_precedes_upload_end() {
+    let (mut client, mut peer) = handshake(Waker::noop(), upload(), &[]);
+    assert_eq!(client.write(1, b"a").unwrap(), 1);
+    assert_eq!(read_frame(&mut peer), (DATA, 0, ID, b"a".to_vec()));
+    let mut wire = vec![];
+    push(&mut wire, HEADERS, END_HEADERS, ID, b"\x88");
+    push(&mut wire, DATA, 0, ID, b"first");
+    peer.write_all(&wire).unwrap();
+    assert_eq!(wait(|| client.poll_head(1, false))[0].1, b"200");
+    let mut out = [0; 5];
+    assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 5);
+    assert_eq!(&out, b"first");
+    assert_eq!(wait(|| client.write(1, b"bc").map(Some)), 2);
+    assert_eq!(read_frame(&mut peer), (DATA, 0, ID, b"bc".to_vec()));
+    wait(|| client.shutdown(1).map(Some));
+    assert_eq!(read_frame(&mut peer), (DATA, END_STREAM, ID, vec![]));
+    wire.clear();
+    push(&mut wire, DATA, END_STREAM, ID, b"last");
+    peer.write_all(&wire).unwrap();
+    assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 4);
+    assert_eq!(&out[..4], b"last");
+    client.release(1);
+    client.session.assert_accounted();
+}
+
+#[test]
+fn ordinary_duplex_trailers_end_each_direction_once_without_data_credit() {
+    let (mut client, mut peer) = handshake(Waker::noop(), &upload()[..4], &[0, 4, 0, 0, 0, 1]);
+    assert_eq!(client.write(1, b"a").unwrap(), 1);
+    assert_eq!(read_frame(&mut peer), (DATA, 0, ID, b"a".to_vec()));
+    let mut wire = vec![];
+    push(&mut wire, HEADERS, END_HEADERS, ID, b"\x88");
+    peer.write_all(&wire).unwrap();
+    assert_eq!(wait(|| client.poll_head(1, false))[0].1, b"200");
+
+    let fields: RequestFields<'_> = &[(b"digest", b"a"), (b"digest", b"b")];
+    wait(|| client.send_trailers(1, fields).map(Some));
+    assert_eq!(
+        read_frame(&mut peer),
+        (
+            HEADERS,
+            END_STREAM | END_HEADERS,
+            ID,
+            hpack::Encoder::request(fields)
+        )
+    );
+    client.send_trailers(1, fields).unwrap();
+    client.shutdown(1).unwrap();
+    assert_eq!(
+        client.write(1, b"x").unwrap_err().kind(),
+        ErrorKind::BrokenPipe
+    );
+    wire.clear();
+    push(&mut wire, DATA, 0, ID, b"ok");
+    let trailers = hpack::Encoder::request(&[
+        (b"grpc-status", b"0"),
+        (b"x-id", b"a"),
+        (b"x-id", b"b"),
+        (b"x-request-id", b"bad"),
+    ]);
+    push(&mut wire, HEADERS, END_STREAM, ID, &trailers[..2]);
+    push(&mut wire, CONTINUATION, END_HEADERS, ID, &trailers[2..]);
+    push(&mut wire, RST_STREAM, 0, ID, &NO_ERROR.to_be_bytes());
+    peer.write_all(&wire).unwrap();
+    let mut out = [0; 2];
+    assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 2);
+    assert_eq!(&out, b"ok");
+    assert_eq!(wait(|| client.read(1, &mut out).map(Some)), 0);
+    client.session.assert_accounted();
+    let trailers = client.take_trailers(1);
+    client.session.assert_accounted();
+    assert_eq!(
+        trailers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect::<Vec<_>>(),
+        [("grpc-status", "0"), ("x-id", "a"), ("x-id", "b")]
+    );
+    assert!(client.take_trailers(1).is_empty());
+    assert!(client.has_trailers(1));
+    client.release(1);
+    assert_eq!(client.open(upload(), Waker::noop()).unwrap(), Some(3));
+    assert!(client.poll_head(3, false).unwrap().is_none());
+    let (kind, _, id, _) = read_frame(&mut peer);
+    assert_eq!((kind, id), (HEADERS, 3));
+}
+
+#[test]
+fn ordinary_trailers_only_survive_no_error_reset_during_upload() {
+    let (mut client, mut peer) = handshake(Waker::noop(), upload(), &[]);
+    let mut wire = vec![];
+    let fields = hpack::Encoder::request(&[(b":status", b"200"), (b"grpc-status", b"14")]);
+    push(&mut wire, HEADERS, END_HEADERS | END_STREAM, ID, &fields);
+    push(&mut wire, RST_STREAM, 0, ID, &NO_ERROR.to_be_bytes());
+    peer.write_all(&wire).unwrap();
+    let head = wait(|| client.poll_head(1, false));
+    assert_eq!(head[1].1, b"14");
+    client.drive().unwrap();
+    assert_eq!(client.write(1, b"abc").unwrap_err().kind(), BLOCKED);
+    assert_eq!(client.read(1, &mut [0]).unwrap(), 0);
+    client.release(1);
+    client.session.assert_accounted();
+    assert!(client.reusable());
+}
+
+#[test]
 fn ordinary_early_response_stops_pending_upload_and_keeps_tunnels_open() {
     let mut session = connected();
     ready(&mut session, ID);

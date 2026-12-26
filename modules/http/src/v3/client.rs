@@ -7,7 +7,7 @@ use super::frame::{
     upstream::{self, LIMITS, Reply, Response},
 };
 use crate::fields::Field;
-use crate::reverse_proxy::multiplexed::{Multiplexer, RequestFields};
+use crate::reverse_proxy::multiplexed::{Multiplexer, RequestFields, request_section_size};
 use aeg_maia::net::quic;
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -44,19 +44,14 @@ struct Stream {
     started: bool,
     output: VecDeque<u8>,
     response: Response,
+    ending: bool,
     local_end: bool,
     failure: Option<ErrorKind>,
 }
 
 impl Stream {
     fn new(fields: RequestFields<'_>, waker: &Waker) -> io::Result<Self> {
-        let size = fields
-            .iter()
-            .map(|(n, v)| 32 + n.len() + v.len())
-            .sum::<usize>();
-        if fields.is_empty() || size > 64 * 1024 {
-            return Err(INVALID.into());
-        }
+        let size = request_section_size(fields)?;
         Ok(Self {
             id: 0,
             waker: waker.clone(),
@@ -64,6 +59,7 @@ impl Stream {
             started: false,
             output: frame::headers(fields).into(),
             response: Response::new(fields.iter().any(|(name, _)| *name == b":protocol")),
+            ending: false,
             local_end: false,
             failure: None,
         })
@@ -125,6 +121,7 @@ impl Stream {
         if !self.response.awaiting_head() {
             return Err(INVALID.into());
         }
+        self.ending |= end_request;
         if !self.output.is_empty() && !self.upload_stopped(connection) {
             self.started |= send(
                 &mut self.output,
@@ -142,15 +139,15 @@ impl Stream {
                 self.output = VecDeque::new();
             }
         }
-        if end_request && self.output.is_empty() {
+        if self.ending && self.output.is_empty() {
             self.finish_request(connection)?;
         }
         let Reply::Head(head) = self.receive(connection, control, &mut [])? else {
             return Err(INVALID.into());
         };
-        // Keep a complete upload's pending tail for read() to drain. An
-        // incomplete request is reset on release, never FIN mid-frame.
-        if !end_request || self.output.is_empty() {
+        // The origin may reply in the middle of any request frame. Retain
+        // its remainder until the writer resumes or the stream is cancelled.
+        if self.output.is_empty() {
             self.output = VecDeque::new();
         }
         if self.response.extended && !self.response.established() {
@@ -501,6 +498,37 @@ impl Multiplexer for Client {
             .is_ok_and(|index| self.streams[index].response.has_trailers())
     }
 
+    fn take_trailers(&mut self, id: u64) -> Vec<crate::Header> {
+        let Ok(index) = self.streams.binary_search_by_key(&id, |s| s.id) else {
+            return Vec::new();
+        };
+        let fields = self.streams[index].response.take_trailers();
+        self.stream_bytes -= crate::exchange::trailer_bytes(&fields);
+        fields
+    }
+
+    fn send_trailers(&mut self, id: u64, fields: RequestFields<'_>) -> io::Result<()> {
+        self.drive()?;
+        self.stream_io(id, |stream, connection, control| {
+            if stream.response.extended {
+                return Err(INVALID.into());
+            }
+            if stream.local_end {
+                return Ok(());
+            }
+            if !stream.ending {
+                stream.flush(connection)?;
+                if !control.ready(request_section_size(fields)? as u64, false)? {
+                    return Err(BLOCKED.into());
+                }
+                stream.output = frame::headers(fields).into();
+                stream.ending = true;
+            }
+            stream.flush(connection)?;
+            stream.finish_request(connection)
+        })
+    }
+
     fn read(&mut self, id: u64, bytes: &mut [u8]) -> io::Result<usize> {
         if bytes.is_empty() {
             return Ok(0);
@@ -509,10 +537,7 @@ impl Multiplexer for Client {
             // The origin may have flushed a status before reading through
             // FIN. Send the last queued frame as credit permits while still
             // allowing an early response to make progress.
-            if !stream.response.extended
-                && !stream.output.is_empty()
-                && !stream.upload_stopped(connection)
-            {
+            if stream.ending && !stream.output.is_empty() && !stream.upload_stopped(connection) {
                 send(
                     &mut stream.output,
                     |bytes| connection.write(id, bytes),
@@ -534,7 +559,7 @@ impl Multiplexer for Client {
             return Ok(0);
         }
         self.stream_io(id, |stream, connection, _| {
-            if stream.local_end || !stream.response.can_send_data() {
+            if stream.ending || stream.local_end || !stream.response.can_send_data() {
                 return Err(ErrorKind::BrokenPipe.into());
             }
             stream.flush(connection)?;

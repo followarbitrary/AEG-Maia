@@ -14,6 +14,7 @@ struct Pending {
     source: Box<dyn Exchange>,
     action: Option<Action>,
     veto: Option<Arc<AtomicBool>>,
+    upload: Option<Box<dyn Exchange>>,
 }
 
 impl Action {
@@ -29,6 +30,7 @@ impl Action {
             source,
             action: Some(self),
             veto,
+            upload: None,
         })
     }
 
@@ -63,7 +65,20 @@ impl Action {
 impl Pending {
     fn observe(&mut self, mut poll: ExchangePoll, prefix: &[u8]) -> ExchangePoll {
         if let ExchangePoll::Ready { response, .. } = &mut poll {
+            self.upload = self.source.take_upload();
             if let Some(action) = self.action.take() {
+                // A successful duplex head can precede the write itself.
+                // Invalidate immediately as usual, then again when the
+                // response closes to cover concurrent GETs and pending fills.
+                if let Action::Invalidate(cache, target) = &action {
+                    if self.upload.is_some() && (200..300).contains(&response.status) {
+                        response.reader = Box::new(DuplexWrite {
+                            reader: std::mem::replace(&mut response.reader, Box::new(io::empty())),
+                            cache: cache.clone(),
+                            target: *target,
+                        });
+                    }
+                }
                 action.capture(response, prefix, self.veto.take());
             }
         }
@@ -71,7 +86,37 @@ impl Pending {
     }
 }
 
+struct DuplexWrite {
+    reader: Box<dyn Read + Send>,
+    cache: Arc<super::Cache>,
+    target: super::Target,
+}
+
+impl Read for DuplexWrite {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.reader.read(out)
+    }
+}
+
+impl Drop for DuplexWrite {
+    fn drop(&mut self) {
+        self.cache.invalidate(self.target);
+    }
+}
+
 impl Exchange for Pending {
+    fn trailers(&mut self, fields: Vec<crate::Header>) -> Result<(), u16> {
+        self.source.trailers(fields)
+    }
+
+    fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+        self.upload.take()
+    }
+
+    fn take_response_trailers(&mut self) -> Option<crate::ResponseTrailers> {
+        self.source.take_response_trailers()
+    }
+
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
         self.source.chunk(bytes)
     }

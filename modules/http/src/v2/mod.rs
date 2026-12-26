@@ -28,6 +28,9 @@ const CHUNK: usize = 8192;
 // Keep up to two full DATA frames, including their nine-byte headers,
 // while streams are active. Capacity above CHUNK is charged to the lease.
 const REUSE_LIMIT: usize = 2 * (CHUNK + 9);
+// Pause producers at the soft limit. Leave room for duplex upload
+// credit and control frames until we must also stop socket reads.
+const OUTPUT_HIGH_WATER: usize = 2 * CHUNK;
 const IO_BUDGET: usize = 32 * 1024;
 const FRAME_BUDGET: usize = 64;
 const STREAM_BUDGET: usize = 8;
@@ -213,7 +216,7 @@ impl Connection {
             .chain(
                 self.session
                     .streams
-                    .deadline(self.session.output.len() >= 2 * CHUNK),
+                    .deadline(self.session.output.len() >= IO_BUDGET),
             )
             .min()
     }
@@ -509,7 +512,9 @@ impl Transport {
                 Err(_) => return false,
             }
         }
-        let resume_streams = !session.closing && session.progress(turn);
+        if !session.closing {
+            session.progress(turn);
+        }
         if !blocked {
             session.queue_credit();
         }
@@ -522,8 +527,8 @@ impl Transport {
         // Buffered control frames still need a turn after we exhaust a read
         // budget, even when ordinary application work is backpressured.
         if !session.closing
-            && ((resume_read && session.output.len() < IO_BUDGET)
-                || (resume_streams && session.output.len() < 2 * CHUNK))
+            && session.output.len() < IO_BUDGET
+            && (resume_read || session.has_work())
         {
             turn.waker.wake_by_ref();
         }

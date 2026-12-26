@@ -30,8 +30,10 @@ pub(super) struct Head {
     pub(super) status: u16,
     pub(super) headers: Vec<Header>,
     pub(super) length: Option<u64>,
+    pub(super) declaration: String,
     // The cache sees only the forwarded fields and decoded payload.
     cache_veto: bool,
+    nominated: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +62,8 @@ pub(super) struct Decoder {
     interim: usize,
     metadata: usize,
     trailers: usize,
+    capture: Option<crate::ResponseTrailers>,
+    nominated: Vec<String>,
     wire: Vec<u8>,
     growth: Option<Arc<AtomicUsize>>,
     cache_veto: Option<Arc<AtomicBool>>,
@@ -80,12 +84,22 @@ impl Decoder {
             interim: 0,
             metadata: 0,
             trailers: 0,
+            capture: None,
+            nominated: Vec::new(),
             wire: Vec::new(),
             growth: None,
             cache_veto: None,
             start: 0,
             scanned: 0,
         }
+    }
+
+    pub(super) fn capture_trailers(&mut self) -> Option<crate::ResponseTrailers> {
+        if !matches!(self.phase, Phase::Size) {
+            return None;
+        }
+        self.capture = Some(crate::ResponseTrailers::default());
+        self.capture.clone()
     }
 
     pub(super) fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
@@ -101,8 +115,13 @@ impl Decoder {
     pub(super) fn buffered_bytes(&self) -> usize {
         match self.phase {
             Phase::Inline { .. } => INLINE,
-            _ => self.wire.capacity(),
+            _ => self.wire.capacity() + self.nominated_bytes(),
         }
+    }
+
+    fn nominated_bytes(&self) -> usize {
+        self.nominated.capacity() * size_of::<String>()
+            + self.nominated.iter().map(String::capacity).sum::<usize>()
     }
 
     #[cfg(test)]
@@ -167,7 +186,7 @@ impl Decoder {
         loop {
             let next = UPSTREAM_READ
                 .with_borrow_mut(|buf| self.next_head(input, &mut budget, buf, websocket));
-            let (head, phase, persistent) = match next {
+            let (mut head, phase, persistent) = match next {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(None),
                 result => result?,
             };
@@ -188,6 +207,7 @@ impl Decoder {
             if head.cache_veto {
                 self.veto_cache();
             }
+            self.nominated = std::mem::take(&mut head.nominated);
             self.phase = phase;
             if self.start == self.wire.len() {
                 self.release_wire();
@@ -255,15 +275,19 @@ impl Decoder {
         }
     }
 
+    pub(super) fn body_buffered(&self) -> bool {
+        match self.phase {
+            Phase::Done | Phase::Inline { .. } => true,
+            Phase::Fixed(n) => n <= (self.wire.len() - self.start) as u64,
+            _ => false,
+        }
+    }
+
     /// Only HTTP/1 can renegotiate the retained charge while reading. Preserve
     /// bytes received with the head and bound every later read by that charge.
     pub(super) fn prepare_reader(&mut self, http1: bool) -> Option<Http1BodyHint> {
-        if matches!(self.phase, Phase::Inline { .. }) {
-            return http1.then_some(Http1BodyHint::Complete);
-        }
-        if let Phase::Fixed(remaining) = self.phase {
-            let available = (self.wire.len() - self.start) as u64;
-            return (http1 && remaining <= available).then_some(Http1BodyHint::Complete);
+        if matches!(self.phase, Phase::Inline { .. } | Phase::Fixed(_)) {
+            return (http1 && self.body_buffered()).then_some(Http1BodyHint::Complete);
         }
         if !matches!(self.phase, Phase::Size) {
             return None;
@@ -276,7 +300,7 @@ impl Decoder {
             self.wire.reserve_exact(initial - self.wire.len());
         }
         if http1 && self.wire.capacity() < BLOCK {
-            self.growth = Some(Arc::new(AtomicUsize::new(self.wire.capacity())));
+            self.growth = Some(Arc::new(AtomicUsize::new(self.buffered_bytes())));
         }
         self.growth.clone().map(Http1BodyHint::Grow)
     }
@@ -440,14 +464,25 @@ impl Decoder {
                         self.phase = Phase::Done;
                         return Ok(0);
                     }
-                    let (name, _) = field(text(line)?)?;
+                    let (name, value) = field(text(line)?)?;
                     if forbidden_trailer(name) {
                         return Err(invalid());
                     }
                     let bytes = line.len() + 2;
+                    let field = (!name.eq_ignore_ascii_case("x-request-id")
+                        && !crate::types::forbidden_trailer(name))
+                    .then(|| Header {
+                        name: name.to_ascii_lowercase(),
+                        value: value.to_owned(),
+                    });
                     self.veto_cache();
                     self.trailers += 1;
                     self.charge_metadata(bytes)?;
+                    if let (Some(capture), Some(field)) = (&self.capture, field) {
+                        if !self.nominated.contains(&field.name) {
+                            capture.push(field);
+                        }
+                    }
                 }
             }
         }
@@ -519,11 +554,14 @@ impl Decoder {
         if let Some(request) = &self.growth {
             let capacity = self.wire.capacity();
             if used == capacity {
-                let granted = request.load(Ordering::Relaxed);
+                let granted = request.load(Ordering::Relaxed) - self.nominated_bytes();
                 if granted == capacity {
                     // Yield before allocating. A retry means the HTTP/1
                     // driver has reserved the new high-water mark.
-                    request.store((capacity * 2).min(BLOCK), Ordering::Relaxed);
+                    request.store(
+                        (capacity * 2).min(BLOCK) + self.nominated_bytes(),
+                        Ordering::Relaxed,
+                    );
                     return Err(ErrorKind::Interrupted.into());
                 }
                 self.wire.reserve_exact(granted - used);
@@ -600,6 +638,18 @@ fn field(line: &str) -> io::Result<(&str, &str)> {
         return Err(invalid());
     }
     Ok((name, value.trim_matches([' ', '\t'])))
+}
+
+// Only advertise validated names that can actually cross the next hop.
+// The declaration is optional and never substitutes for validating the tail.
+pub(super) fn declare(names: &mut String, name: &str) {
+    if name.eq_ignore_ascii_case("x-request-id") || crate::types::forbidden_trailer(name) {
+        return;
+    }
+    if !names.is_empty() {
+        names.push_str(", ");
+    }
+    names.push_str(name);
 }
 
 fn forbidden_trailer(name: &str) -> bool {
@@ -724,6 +774,7 @@ fn parse_head(
     let mut length = None;
     let mut chunked = false;
     let mut cache_veto = false;
+    let mut trailer_lines = Vec::new();
     for (index, line) in lines.enumerate() {
         if index >= MAX_FIELDS {
             return Err(invalid());
@@ -767,11 +818,7 @@ fn parse_head(
                 return Err(invalid());
             }
             cache_veto = true;
-            for token in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
-                if !is_token(token) || forbidden_trailer(token) {
-                    return Err(invalid());
-                }
-            }
+            trailer_lines.push(value);
         } else if !hop_by_hop(name) && !name.eq_ignore_ascii_case("x-request-id") {
             headers.push(Header {
                 name: name.into(),
@@ -830,12 +877,38 @@ fn parse_head(
     } else {
         Phase::UntilClose
     };
+    let mut declaration = String::new();
+    // Connection options can appear after the declaration.
+    let announce = chunked && !nominated.drops("trailer");
+    for name in trailer_lines
+        .iter()
+        .flat_map(|line| line.split(','))
+        .map(|s| s.trim_matches([' ', '\t']))
+    {
+        if !is_token(name) || forbidden_trailer(name) {
+            return Err(invalid());
+        }
+        if announce && !nominated.drops(name) {
+            declare(&mut declaration, name);
+        }
+    }
     Ok((
         Head {
+            declaration,
             status,
             headers,
             length,
             cache_veto: cache_veto || matches!(phase, Phase::UntilClose),
+            nominated: if chunked {
+                nominated
+                    .names
+                    .into_iter()
+                    .map(str::to_ascii_lowercase)
+                    .chain(nominated.close.then(|| "close".to_owned()))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         },
         phase,
         persistent,
@@ -1293,7 +1366,7 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_chunked_response_is_decoded_without_forwarding_trailers() {
+    fn fragmented_chunked_response_keeps_trailers_out_of_initial_headers() {
         let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nTrailer: X-Check\r\n\r\n\
                      4;key=\"x;\\\"y\"\r\nWiki\r\n5\r\npedia\r\n0;done\r\nX-Check: yes\r\n\r\n";
         for quantum in 1..=wire.len() {
@@ -1790,4 +1863,20 @@ mod tests {
             assert!(decode(wire.as_bytes(), 4096, false).is_err());
         }
     }
+}
+
+#[test]
+fn only_end_to_end_response_trailers_survive_connection_filtering() {
+    let mut input = &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: Foo\r\n\r\n0\r\nFoo: local\r\nX-Request-Id: replacement\r\nSet-Cookie: secret\r\nX-End: ok\r\n\r\n"[..];
+    let mut decoder = Decoder::new(false);
+    decoder.read_head(&mut input).unwrap().unwrap();
+    let slot = decoder.capture_trailers().unwrap();
+    assert_eq!(decoder.read_body(&mut input, &mut [0]).unwrap(), 0);
+    assert_eq!(
+        slot.take(),
+        vec![Header {
+            name: "x-end".into(),
+            value: "ok".into()
+        }]
+    );
 }

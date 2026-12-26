@@ -401,12 +401,7 @@ impl Encoder {
         status: u16,
         headers: impl Iterator<Item = (&'a str, &'a str)>,
     ) {
-        if let Some(smallest) = self.smallest.take() {
-            put_integer(out, smallest, 5, 0x20);
-            if smallest != self.table.capacity {
-                put_integer(out, self.table.capacity, 5, 0x20);
-            }
-        }
+        self.begin_block(out);
         let digits = crate::response::Decimal::new(u64::from(status));
         let status = digits.as_str();
         if let Some(i) = STATIC
@@ -420,6 +415,23 @@ impl Encoder {
         }
         for (name, value) in headers {
             self.field(out, name.as_bytes(), value.as_bytes());
+        }
+    }
+
+    pub(super) fn encode_trailers(&mut self, out: &mut Vec<u8>, trailers: &[Header]) {
+        self.begin_block(out);
+        for h in trailers {
+            self.field(out, h.name.as_bytes(), h.value.as_bytes());
+        }
+    }
+
+    // A trailer section may be the first block after a SETTINGS update.
+    fn begin_block(&mut self, out: &mut Vec<u8>) {
+        if let Some(smallest) = self.smallest.take() {
+            put_integer(out, smallest, 5, 0x20);
+            if smallest != self.table.capacity {
+                put_integer(out, self.table.capacity, 5, 0x20);
+            }
         }
     }
 

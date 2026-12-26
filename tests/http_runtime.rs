@@ -1147,6 +1147,84 @@ fn reverse_proxy_streams_both_directions_before_the_message_is_complete() {
 }
 
 #[test]
+fn reverse_proxy_http1_duplex_alternates_chunks_and_preserves_repeated_trailers() {
+    fn piece(receiver: &mut Client, expected: &[u8]) {
+        let mut body = Vec::new();
+        while body.len() < expected.len() {
+            assert_ne!(receiver.read_chunk(&mut body, expected.len()), 0);
+        }
+        assert_eq!(body, expected);
+    }
+
+    fn trailers(receiver: &mut Client, name: &str) {
+        // The ordinary response helper consumes and discards trailer lines.
+        let mut lines = String::new();
+        for _ in 0..4 {
+            assert_ne!(receiver.0.read_line(&mut lines).unwrap(), 0);
+        }
+        assert_eq!(
+            lines.to_ascii_lowercase(),
+            format!("0\r\n{name}: first\r\n{name}: second\r\n\r\n")
+        );
+    }
+
+    let (mut runtime, origin) = reverse_proxy_runtime();
+    for malformed in [false, true] {
+        let mut client = runtime.connect();
+        client.send(concat!(
+            "POST /api/chat HTTP/1.1\r\nHost: edge.test\r\nTransfer-Encoding: chunked\r\n",
+            "TE: trailers\r\nConnection: TE\r\nTrailer: X-Upload\r\n\r\n3\r\none\r\n",
+        ));
+        let mut peer = accept_upstream(&origin);
+        let mut line = String::new();
+        peer.0.read_line(&mut line).unwrap();
+        assert_eq!(line, "POST /api/chat HTTP/1.1\r\n");
+        let headers = peer.headers();
+        assert_eq!(headers["transfer-encoding"], "chunked");
+        assert_eq!(headers["te"], "trailers");
+        assert!(
+            headers["connection"]
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("te"))
+        );
+        assert!(headers["trailer"].eq_ignore_ascii_case("x-upload"));
+        assert!(!headers.contains_key("x-upload"));
+        piece(&mut peer, b"one");
+        peer.send(concat!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n",
+            "Trailer: X-Result\r\nConnection: close\r\n\r\n3\r\nack\r\n",
+        ));
+        let response = client.response(true);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("transfer-encoding"), "chunked");
+        assert!(!response.headers.contains_key("x-result"));
+        assert!(response.header("trailer").eq_ignore_ascii_case("x-result"));
+        piece(&mut client, b"ack");
+        if malformed {
+            // A committed response can only be aborted. Neither a new status
+            // nor a fabricated end-of-message may reach the other endpoint.
+            client.send("0\r\nX-Upload: first\r\nContent-Length: 0\r\n\r\n");
+            client.assert_closed();
+            peer.assert_closed();
+            continue;
+        }
+
+        // Neither endpoint sends its next fragment before receiving the
+        // other's reply. Both messages remain open through the second turn.
+        client.send("3\r\ntwo\r\n");
+        piece(&mut peer, b"two");
+        peer.send("4\r\nnext\r\n");
+        piece(&mut client, b"next");
+        client.send("0\r\nX-Upload: first\r\nX-Upload: second\r\n\r\n");
+        trailers(&mut peer, "x-upload");
+        peer.send("0\r\nX-Result: first\r\nX-Result: second\r\n\r\n");
+        trailers(&mut client, "x-result");
+        client.assert_closed();
+    }
+    runtime.stop();
+}
+
+#[test]
 fn reverse_proxy_limits_pending_heads_and_cancels_on_timeout() {
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     origin.set_nonblocking(true).unwrap();
@@ -3080,17 +3158,17 @@ fn http2_proxy_completes_fixed_uploads_only_after_valid_trailers() {
         );
         client.frame(0, 0, id, b"abc");
         let (mut peer, headers) = upstream_request(&origin, "POST /api");
-        assert_eq!(headers["content-length"], "3");
-        assert!(!headers.contains_key("transfer-encoding"));
-        let mut prefix = [0; 2];
+        assert_eq!(headers["transfer-encoding"], "chunked");
+        assert!(!headers.contains_key("content-length"));
+        let mut prefix = [0; 8];
         peer.0.read_exact(&mut prefix).unwrap();
-        assert_eq!(&prefix, b"ab");
+        assert_eq!(&prefix, b"3\r\nabc\r\n");
         match id {
             1 => {
                 client.frame(1, 5, id, b"\x00\x08x-digest\x02ok");
-                let mut last = [0];
+                let mut last = [0; b"0\r\nx-digest: ok\r\n\r\n".len()];
                 peer.0.read_exact(&mut last).unwrap();
-                assert_eq!(&last, b"c");
+                assert_eq!(&last, b"0\r\nx-digest: ok\r\n\r\n");
                 peer.send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok");
                 assert_eq!(client.body(id), b"ok");
             }

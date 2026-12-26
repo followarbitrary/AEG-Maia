@@ -156,6 +156,8 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
     with_stream(&Buffered(Arc::default()), true, CHUNK, |stream, turn, _| {
         let mut output = vec![];
         stream.phase = Phase::Response(Outgoing {
+            upload: None,
+            upload_runnable: false,
             body: Body::Reader(Box::new(Reader(false))),
             remaining: Some(CHUNK as u64),
             pending: vec![],
@@ -209,6 +211,56 @@ fn a_waiting_fixed_reader_can_disarm_after_the_window_closes() {
         ));
         assert_eq!(frame::parse(&output).unwrap().unwrap().payload, &[7; CHUNK]);
     });
+}
+
+#[test]
+fn trailers_held_past_a_read_must_fit_the_lease_even_when_data_was_sent() {
+    struct LastByte(crate::ResponseTrailers);
+    impl Read for LastByte {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.0.set(vec![crate::Header {
+                name: "x-meta".into(),
+                value: "x".repeat(CHUNK),
+            }]);
+            out[0] = 42;
+            Ok(1)
+        }
+    }
+
+    for (credit, remaining) in [(0, Some(1)), (1, None)] {
+        with_stream(&Buffered(Arc::default()), true, CHUNK, |stream, turn, _| {
+            let trailers = crate::ResponseTrailers::default();
+            let mut source = Source {
+                trailers: Some(trailers.clone()),
+                asynchronous: true,
+                ..Default::default()
+            };
+            // A fixed-length reader may lose credit before the last byte. An
+            // encoder can publish the same trailers while it still has encoded
+            // bytes to send, with EOF deferred to the next read.
+            stream.window = credit;
+            let mut window = credit;
+            source.progress.wait_for_source(turn.now);
+            stream.phase = Phase::Response(Outgoing {
+                upload: None,
+                upload_runnable: false,
+                body: Body::Reader(Box::new(LastByte(trailers))),
+                remaining,
+                pending: vec![],
+                offset: 0,
+                source,
+                started: turn.now,
+                last_progress: turn.now,
+                sent: 0,
+            });
+            let mut out = Vec::new();
+            assert!(matches!(
+                stream.advance(turn, &mut out, &mut window, &mut Default::default()),
+                Outcome::Reset(frame::ENHANCE_YOUR_CALM)
+            ));
+            assert_eq!(out.is_empty(), credit == 0);
+        });
+    }
 }
 
 #[test]

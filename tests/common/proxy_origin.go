@@ -92,6 +92,25 @@ func origin(addr string, version int) http.Handler {
 			}
 			_, err = w.Write(body)
 			check(err)
+		case "POST /duplex":
+			var first [3]byte
+			_, err := io.ReadFull(r.Body, first[:])
+			check(err)
+			if string(first[:]) != "one" {
+				log.Fatalf("unexpected first message: %q", first)
+			}
+			w.Header().Set("Trailer", "X-End")
+			_, err = io.WriteString(w, "first")
+			check(err)
+			w.(http.Flusher).Flush()
+			rest, err := io.ReadAll(r.Body)
+			check(err)
+			if string(rest) != "two" || (version == 2 && r.Trailer.Get("X-Done") != "yes") {
+				log.Fatalf("unexpected second message: %q with trailers %v", rest, r.Trailer)
+			}
+			_, err = io.WriteString(w, "second")
+			check(err)
+			w.Header().Set("X-End", "done")
 		case "POST /refuse":
 			// Return without waiting for EOF. The server can now reset the
 			// request direction while its final response is still in flight.
@@ -120,7 +139,7 @@ func exerciseHTTP3(addr string) {
 	got, err := io.ReadAll(res.Body)
 	check(err)
 	check(res.Body.Close())
-	if res.ProtoMajor != 3 || res.StatusCode != http.StatusCreated || !bytes.Equal(body, got) || len(res.Trailer) > 0 {
+	if res.ProtoMajor != 3 || res.StatusCode != http.StatusCreated || !bytes.Equal(body, got) || res.Trailer.Get("X-End") != "done" {
 		log.Fatalf("unexpected HTTP/3 echo: %s %d bytes trailers=%v", res.Status, len(got), res.Trailer)
 	}
 }

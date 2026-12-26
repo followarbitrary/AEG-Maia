@@ -744,6 +744,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
         Idle,
         Write,
         EarlyReply,
+        LateBody,
         ClientBlocked,
         TlsBlocked,
         ClientGone,
@@ -754,6 +755,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
         Stop::Idle,
         Stop::Write,
         Stop::EarlyReply,
+        Stop::LateBody,
         Stop::ClientBlocked,
         Stop::TlsBlocked,
         Stop::ClientGone,
@@ -770,7 +772,8 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
         )
         .unwrap();
         let cfg = HttpConfig {
-            idle_timeout_ms: if matches!(stop, Stop::Idle | Stop::EarlyReply) {
+            body_timeout_ms: if stop == Stop::LateBody { 10 } else { 500 },
+            idle_timeout_ms: if matches!(stop, Stop::Idle | Stop::EarlyReply | Stop::LateBody) {
                 50
             } else {
                 500
@@ -786,7 +789,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
             &cfg,
         )));
         state.waker = Some(Waker::noop().clone());
-        let mut io = if stop == Stop::EarlyReply {
+        let mut io = if matches!(stop, Stop::EarlyReply | Stop::LateBody) {
             ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\na")
         } else {
             ScriptedIo::new(&request("/"))
@@ -843,7 +846,13 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
             if stop == Stop::Drain {
                 state.drain_deadline = Some(now + Duration::from_millis(10));
             }
-            let end = state.deadline(&cfg).unwrap();
+            let mut end = state.deadline(&cfg).unwrap();
+            if stop == Stop::LateBody {
+                // A delayed timer observes both an expired client upload and
+                // a later source deadline. Only the client stalled first.
+                assert_eq!(end, now + Duration::from_millis(10));
+                end += Duration::from_millis(50);
+            }
             assert!(!tick(&mut state, &mut io, &cfg, &handler, false, end).alive);
         }
         if stop != Stop::ClientBlocked {
@@ -1209,6 +1218,7 @@ fn reader_growth_trades_sent_space_and_checks_the_shared_charge_before_retry() {
         chunked: true,
         remaining: None,
         source: Some(AsyncSource {
+            trailers: None,
             buffered_bytes: 1024,
             hint: Some(crate::Http1BodyHint::Grow(growth.clone())),
             timeout: None,
@@ -1261,6 +1271,7 @@ fn only_a_complete_short_async_body_shares_the_header_write() {
         let now = Instant::now();
         let mut state = State::new(now);
         let source = AsyncSource {
+            trailers: None,
             buffered_bytes: bytes.len(),
             timeout: None,
             hint: ready.then_some(crate::Http1BodyHint::Complete),
@@ -1290,6 +1301,7 @@ fn queue_short_proxy_response(state: &mut State, cfg: &HttpConfig) {
         parsed_get("first"),
         Ok(StreamResponse::new(200, vec![], Some(2), &b"ok"[..]).into()),
         Some(AsyncSource {
+            trailers: None,
             buffered_bytes: 2,
             timeout: None,
             hint: Some(crate::Http1BodyHint::Complete),
@@ -1391,6 +1403,7 @@ fn fixed_async_body_coalescing_respects_size_and_partial_writes() {
         let reader = Counted(io::Cursor::new(data.clone()), reads.clone());
         let response = StreamResponse::new(200, vec![], Some(len as u64), reader);
         let source = AsyncSource {
+            trailers: None,
             buffered_bytes: len,
             timeout: None,
             hint: complete.then_some(crate::Http1BodyHint::Complete),
@@ -1433,6 +1446,7 @@ fn complete_stream_replaces_spoofed_ids_and_fits_the_exact_wire_budget() {
     });
     let response = StreamResponse::new(200, fields.into(), Some(2), &b"ok"[..]);
     let source = AsyncSource {
+        trailers: None,
         buffered_bytes: 64,
         timeout: None,
         hint: Some(crate::Http1BodyHint::Complete),
@@ -1596,6 +1610,7 @@ fn complete_four_kib_body_streams_if_only_the_separate_buffers_fit() {
     let now = Instant::now();
     let mut state = State::new(now);
     let source = AsyncSource {
+        trailers: None,
         buffered_bytes: 64,
         timeout: None,
         hint: Some(crate::Http1BodyHint::Complete),
@@ -2093,4 +2108,258 @@ fn completed_unlogged_request_recycles_only_empty_exact_size_strings() {
     assert_eq!(seen[0].2, "GET");
     assert_eq!(seen[1].2, "PUT");
     assert_ne!(seen[0].3, seen[1].3);
+}
+
+#[test]
+fn proxy_duplex_streams_both_directions_and_keeps_trailers_separate() {
+    // Both directions fit a small lease when the response reserves only
+    // part of the available credit for its next output block.
+    let cfg = HttpConfig {
+        max_buffer_bytes: 4096,
+        ..Default::default()
+    };
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let proxy =
+        crate::ReverseProxyHandler::from_authority(&origin.local_addr().unwrap().to_string())
+            .unwrap();
+    let worker = Arc::new(ExchangeContext::new(
+        Connector::new(),
+        TimerService::new(),
+        &cfg,
+    ));
+    let mut state = State::new(Instant::now());
+    state.exchanges = Some(worker.clone());
+    state.waker = Some(Waker::noop().clone());
+    let mut client = ScriptedIo::new(b"POST /chat HTTP/1.1\r\nHost: chat\r\nTransfer-Encoding: chunked\r\nTrailer: Checksum\r\nTE: trailers\r\nConnection: TE\r\n\r\n1\r\na\r\n");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut logs = vec![];
+    let mut drive = |client: &mut ScriptedIo| {
+        assert!(Instant::now() < deadline, "stalled with {:?}", text(client));
+        worker.connector.dispatch_network_events().unwrap();
+        let result = tick(&mut state, client, &cfg, &proxy, false, Instant::now());
+        logs.extend(result.logs);
+        std::thread::yield_now();
+        result.alive
+    };
+    let mut peer = loop {
+        assert!(drive(&mut client));
+        if let Ok((peer, _)) = origin.accept() {
+            break peer;
+        }
+    };
+    peer.set_nonblocking(true).unwrap();
+    let mut upstream = Vec::new();
+    let mut recv = |peer: &mut TcpStream| {
+        let mut buf = [0; 1024];
+        match peer.read(&mut buf) {
+            Ok(0) => panic!("upstream closed early"),
+            Ok(n) => upstream.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => panic!("{e}"),
+        }
+        String::from_utf8_lossy(&upstream).to_ascii_lowercase()
+    };
+    while !recv(&mut peer).ends_with("\r\n\r\n1\r\na\r\n") {
+        assert!(drive(&mut client));
+    }
+    peer.write_all(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-End, Foo, X-Request-Id, Set-Cookie\r\nConnection: Foo\r\n\r\n1\r\nx\r\n",
+    )
+    .unwrap();
+    while !text(&client).ends_with("\r\n\r\n1\r\nx\r\n") {
+        assert!(drive(&mut client));
+    }
+    let head = text(&client).to_ascii_lowercase();
+    assert!(head.contains("\r\ntrailer: x-end\r\n"), "{head}");
+    // A single chunk can exceed the entire lease. The parser and writer
+    // need to share the available space for each partial delivery.
+    client.input.extend(b"4000\r\n");
+    client.input.extend(std::iter::repeat_n(b'z', 16384));
+    client.input.extend(b"\r\n");
+    while recv(&mut peer).bytes().filter(|&b| b == b'z').count() < 16384 {
+        assert!(drive(&mut client));
+    }
+    client.read_quantum = 2;
+    client.input.extend(b"1\r\nb\r\n0\r\nChecksum: 42\r\n\r\n");
+    assert!(drive(&mut client));
+    assert!(
+        client.input.is_empty(),
+        "final response headers stopped the upload"
+    );
+    while !recv(&mut peer).ends_with("1\r\nb\r\n0\r\nchecksum: 42\r\n\r\n") {
+        assert!(drive(&mut client));
+    }
+    peer.write_all(b"1\r\ny\r\n0\r\nX-End: one\r\nX-End: two\r\n\r\n")
+        .unwrap();
+    while !text(&client)
+        .to_ascii_lowercase()
+        .ends_with("1\r\ny\r\n0\r\nx-end: one\r\nx-end: two\r\n\r\n")
+    {
+        if !drive(&mut client) {
+            break;
+        }
+    }
+    assert!(
+        text(&client)
+            .to_ascii_lowercase()
+            .ends_with("1\r\ny\r\n0\r\nx-end: one\r\nx-end: two\r\n\r\n")
+    );
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].status, 200);
+}
+
+#[test]
+fn over_budget_duplex_reply_releases_upload_before_error_drains() {
+    struct App(bool);
+    impl Handler for App {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
+            Ok(BodyMode::Exchange(Box::new(Self(false))))
+        }
+    }
+    impl Exchange for App {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            Ok(())
+        }
+        fn buffered_bytes(&self) -> usize {
+            if self.0 { 4096 } else { 0 }
+        }
+        fn poll(&mut self, _: &ExchangeContext, _: &Waker, _: bool) -> Result<ExchangePoll, u16> {
+            assert!(!self.0, "cancelled writer was polled");
+            Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, vec![], None, io::empty()),
+                buffered_bytes: 0,
+            })
+        }
+        fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+            Some(Box::new(Self(true)))
+        }
+    }
+
+    let cfg = HttpConfig {
+        max_buffer_bytes: 4096,
+        ..Default::default()
+    };
+    let now = Instant::now();
+    let mut state = State::new(now);
+    state.exchanges = Some(Arc::new(ExchangeContext::new(
+        Connector::new(),
+        TimerService::new(),
+        &cfg,
+    )));
+    state.waker = Some(Waker::noop().clone());
+    let mut client = ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\na");
+    client.write_allowance = 0;
+    let result = tick(&mut state, &mut client, &cfg, &App(false), false, now);
+    assert!(result.alive);
+    assert_eq!(result.logs[0].status, 503);
+    assert!(state.parser.exchange().is_none());
+    assert!(state.retained_bytes() <= cfg.max_buffer_bytes);
+    assert!(state.body_started.is_none() && state.request_started.is_none());
+}
+
+#[test]
+fn fragmented_response_trailers_reuse_the_sent_block_within_a_tight_lease() {
+    check_response_trailer_budget(4096, 16, TrailerTiming::DuringRead);
+}
+
+#[test]
+fn empty_response_with_ready_trailers_fits_a_tight_lease() {
+    check_response_trailer_budget(4096, 16, TrailerTiming::Ready);
+}
+
+#[test]
+fn large_response_trailers_fit_without_geometric_wire_growth() {
+    check_response_trailer_budget(12000, 4700, TrailerTiming::AtEof);
+}
+
+#[test]
+fn trailers_published_with_payload_preserve_blocked_wire_bytes() {
+    check_response_trailer_budget(4096, 16, TrailerTiming::WithData);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrailerTiming {
+    Ready,
+    DuringRead,
+    WithData,
+    AtEof,
+}
+
+fn check_response_trailer_budget(limit: usize, len: usize, timing: TrailerTiming) {
+    struct Reader(Option<crate::ResponseTrailers>, usize, TrailerTiming);
+    impl Read for Reader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if let Some(slot) = self.0.take() {
+                for name in ["x-first", "x-last"] {
+                    slot.push(crate::Header {
+                        name: name.into(),
+                        value: "a".repeat(self.1),
+                    });
+                }
+                match self.2 {
+                    TrailerTiming::DuringRead => return Err(io::ErrorKind::WouldBlock.into()),
+                    TrailerTiming::WithData => {
+                        out[..2].copy_from_slice(b"ok");
+                        return Ok(2);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(0)
+        }
+    }
+
+    let now = Instant::now();
+    let cfg = HttpConfig {
+        max_buffer_bytes: limit,
+        ..Default::default()
+    };
+    let mut state = State::new(now);
+    let admission = Admission::new(limit);
+    state.lease = admission.acquire("192.0.2.1:90".parse().unwrap(), &cfg);
+    let slot = crate::ResponseTrailers::default();
+    let source = AsyncSource {
+        trailers: Some(slot.clone()),
+        buffered_bytes: 0,
+        timeout: None,
+        hint: None,
+    };
+    let mut body = Reader(Some(slot), len, timing);
+    if timing == TrailerTiming::Ready {
+        // A zero-length upstream stream may finish its trailing HEADERS
+        // before the HTTP/1 driver sees the head.
+        assert_eq!(body.read(&mut [0]).unwrap(), 0);
+    }
+    state.finish_response(
+        parsed_get("id"),
+        Ok(StreamResponse::new(200, vec![], None, body).into()),
+        Some(source),
+        &cfg,
+        &mut vec![],
+        limit,
+    );
+    let mut client = ScriptedIo::new(b"");
+    if timing == TrailerTiming::WithData {
+        // A compressed reader can publish trailers along with its last
+        // payload bytes. Block the client immediately after the head.
+        client.write_allowance = state.output.len();
+    }
+    let app = TestHandler::new();
+    assert!(tick(&mut state, &mut client, &cfg, &app, false, now).alive);
+    if matches!(timing, TrailerTiming::DuringRead | TrailerTiming::WithData) {
+        assert!(state.retained_bytes() <= limit);
+        assert!(text(&client).ends_with("\r\n\r\n"));
+        client.write_allowance = usize::MAX;
+        assert!(tick(&mut state, &mut client, &cfg, &app, false, now).alive);
+    }
+    let value = "a".repeat(len);
+    let payload = if timing == TrailerTiming::WithData {
+        "2\r\nok\r\n"
+    } else {
+        ""
+    };
+    assert!(text(&client).ends_with(&format!(
+        "\r\n\r\n{payload}0\r\nx-first: {value}\r\nx-last: {value}\r\n\r\n"
+    )));
 }

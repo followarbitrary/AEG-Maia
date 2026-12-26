@@ -8,7 +8,7 @@
 | --- | --- |
 | 选择传输和站点 | [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
 | 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
-| 连接上游 | [反向代理](#反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
+| 连接上游 | [反向代理](#反向代理) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
 | 部署与观测 | [资源限额与超时](#http-资源限额与超时) · [容量规划](#http-容量规划) · [可信代理和 NAT](#可信入口代理与共享-nat-出口) · [访问日志](#访问日志与请求-id) |
 
@@ -266,7 +266,7 @@ curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:808
 
 ### HTTP/1 传输与限制
 
-- 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；trailers 仅验证，不合并到请求 headers。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
+- 支持HTTP/1.0、HTTP/1.1、Content-Length请求体、keep-alive、TCP分片到达的请求和流水请求。HTTP/1.1 还支持唯一的 `Transfer-Encoding: chunked` 请求编码：解析十六进制 chunk 大小、合法 chunk extensions 和安全 trailers；代理单独转发通过校验的 trailers，保留重复项，不合并到请求头。chunk 大小行、extensions、trailers 等编码元数据均有界；`max_body_bytes` 限制**解码后的请求体字节数**，不能用编码元数据或超多小块绕过资源限制。
 - 拒绝重复 Host 或 Content-Length、TE 与 CL 并存、obs-fold、非法头部以及超限的头部或正文。HTTP/1.0 携带 Transfer-Encoding 返回 400，未知 Transfer-Encoding 返回 501。
 - HTTP/1.1 的 `Expect: 100-continue` 忽略大小写。请求通过帧边界、客户端限额、Host、路径和业务预检后，如果还需要读取正文，先发送一次 `100 Continue`。正文已完整到达、无正文或 HTTP/1.0 请求跳过中间响应。未知期望返回 417。中间响应不增加请求计数，不单独写访问日志，也不重置上传期限。
 - HTTP/1 请求行前允许完整 CRLF 空行，仍计入头部字节限制。HTTP(S) absolute-form 使用目标 URI 的主机和端口执行白名单检查、路由和日志记录，HTTP/1.1 仍要求一个合法的 Host 头。`Request.uri` 保留路径和查询，空路径补为 `/`。仅 `OPTIONS` 可使用 `*` 目标，内置路由器返回 204，并在方法集合不超过 8 KiB 时附上 `Allow`。
@@ -331,7 +331,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 - 要求 `:scheme` 为 `https`，`:authority` 和 `Host` 至少提供一个，同时提供时必须相同。请求头和尾部分别受 `max_header_bytes` 限制，按解压后的字段名与值加每项 32 字节计算，包含伪头。配置下限为 167 字节，默认值为 16384 字节。
 - 地址未验证的 QUIC 握手最多占用 `ceil(max_connections / 2)` 个名额。此上限跨 worker 和代共享，连接总数及直连 IP 限制仍生效。收到并验证 Handshake 包后归还握手名额，连接名额保留至关闭。握手子配额满时丢弃新连接的 Initial，客户端需稍后重试。
 - 传输空闲计时器在成功接收数据包后以及此后第一次成功发出需要确认的数据包时重置。结合对端的非零上限后，空闲期限至少为当前基础探测超时（PTO）的三倍。握手、请求、写入和排空期限分别生效。长连接在握手确认、当前密钥阶段的发送已获确认后，可在接近加密包数上限时主动换钥。
-- 支持 `100 Continue`。DATA 帧的正文分段交付，受 `max_body_bytes` 限制，有 `Content-Length` 时须与实际长度一致。尾部字段仅校验。请求超时可返回 408，响应写入超时重置该流，帧序列或 QPACK 解码错误可关闭整条连接。
+- 支持 `100 Continue`。DATA 帧的正文分段交付，受 `max_body_bytes` 限制，有 `Content-Length` 时须与实际长度一致。代理在 FIN 前校验尾部字段，完整接收后单独转发。请求超时可返回 408，响应写入超时重置该流，帧序列或 QPACK 解码错误可关闭整条连接。
 - 每条 QUIC 连接最多同时接收 `max_concurrent_streams` 条双向请求流（默认 128，取值 1 到 1024），另允许 8 条单向流。[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `H3_REQUEST_REJECTED` 拒绝新请求，其他流继续处理。`keep_alive = false` 只接纳一个请求。`keep_alive_max_requests` 默认 0，不限制每条连接的请求总数。设置正数后达到上限会发送 GOAWAY。
 - `max_connections` 和 `max_buffer_bytes` 由同一 master 下的所有 worker 和代共享。缓冲预算包含 HTTP 数据、QPACK 动态表和待确认引用、阻塞的字段块、QUIC 重组与待确认帧、握手数据和首条 ClientHello。自定义处理器返回的 `Reply::Buffered` 正文在读完或取消前按流计入预算。若正文与必要的发送缓冲合计超限，该流可返回 503。配置中的固定响应由路由共享，只计各流实际发送时持有的缓冲。超过连接数或直连 IP 限额时丢弃新连接的 Initial 包。头部和正文期限按流计算，`body_timeout_ms` 包含读头时间。最低读写速率分别按接收的正文和生成的响应正文计。
 - 接收数据、调度通知和流级期限按流唤醒，休眠的上游读取器无需随其他流一起轮询。其余可写流轮流使用连接的发送额度，单次最多排入 8 KiB 流数据。发送窗口随拥塞控制调整，同时受对端流量控制和共享缓冲预算限制。
@@ -574,7 +574,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 | 流式上传 | 在 `begin_body` 返回 `BodyMode::Stream`。每个请求独享一个 `BodySink`，通过 `chunk` 接收解码后的字节。全部正文和 trailers 验证成功后只调用一次 `finish`，由它返回最终响应。取消、超时或格式错误时直接释放 sink，持久化操作应在 `finish` 中提交。 |
 | 忽略正文 | `BodyMode::Discard` 逐段校验和计数，完成后将空正文传给 `respond`。内联响应和静态文件处理器使用此模式。无正文请求直接进入 `respond`，默认调用 `handle`。 |
 | 流式下载 | 覆盖 `respond` 或通过 `BodySink::finish` 返回 `StreamResponse::new(status, headers, length, reader).into()`。给定长度时发送 Content-Length，未知长度时 HTTP/1.1 使用 chunked，HTTP/1.0 发送完关闭连接，HTTP/2 用 `END_STREAM` 结束该流，HTTP/3 用 QUIC FIN 标记结束。HEAD 只发送头部。 |
-| 需要等待读写就绪的处理器 | 上传期间在 `begin_body` 返回 `BodyMode::Exchange`。无正文或已完成上传的请求可返回 `Reply::Pending`。worker 调用 `Exchange::poll`，根据网络事件、文件线程通知或定时器唤醒并继续处理。该方法接收 `worker: &ExchangeContext`，可通过 `worker.connector` 和 `worker.resolver` 访问共享的连接器和解析器。 |
+| 需要等待读写就绪的处理器 | 上传期间在 `begin_body` 返回 `BodyMode::Exchange`。无正文或已完成上传的请求可返回 `Reply::Pending`。在最后一段正文之后、`complete = true` 之前，处理器可通过 `Exchange::trailers` 接收已校验的尾部字段。worker 调用 `Exchange::poll`，根据网络事件、文件线程通知或定时器唤醒并继续处理。该方法接收 `worker: &ExchangeContext`，可通过 `worker.connector` 和 `worker.resolver` 访问共享的连接器和解析器。 |
 
 `max_body_bytes` 默认 65536，限制解码后的总字节数。流式上传、反向代理和丢弃模式可显式调高到 1 MiB 以上。每次读写按连接预算推进，响应端每次按需读取最多 8 KiB，发送完上一块才读取下一块。
 
@@ -629,7 +629,7 @@ compression = { precompressed = true, gzip = true, brotli = true }
 
 - **协商与缓存**　按 [Accept-Encoding 权重](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3)选择，权重相同时优先 Brotli。同一编码的显式设置优先于 `*`，`q=0` 表示禁用。省略请求头或值为空时使用原文。客户端明确拒绝原文且无法提供可接受的表示时返回 406。响应合并 `Vary: Accept-Encoding`，启用[路由缓存](#路由响应缓存)后按请求头区分各版本。
 - **预压缩文件**　原文件必须可公开读取。压缩文件须通过相同的目录和文件检查、非空且修改时间不早于原文件。按原文件名确定媒体类型，长度、强 ETag、修改时间和范围偏移均取自所选文件。服务端直接发送文件字节，不解压核对内容。请在发布时从同一版本生成并校验各文件，使用原子替换。
-- **动态压缩**　适用于文本、JSON、XML、SVG、JavaScript、WebAssembly 和 NDJSON 等类型。跳过事件流、已编码响应、范围请求、部分内容以及带 `Cache-Control: no-transform` 的请求或响应。已设置的 `Content-Encoding` 由原处理器或上游负责。动态编码将强 ETag 改为弱标签，移除原文摘要和 `Accept-Ranges`。文件的范围请求可使用协商后的预压缩文件，否则按原文件处理。
+- **动态压缩**　适用于文本、JSON、XML、SVG、JavaScript、WebAssembly 和 NDJSON 等类型。跳过事件流、gRPC、已编码响应、范围请求、部分内容以及带 `Cache-Control: no-transform` 的请求或响应。已设置的 `Content-Encoding` 由原处理器或上游负责。动态编码将强 ETag 改为弱标签，移除原文摘要和 `Accept-Ranges`。文件的范围请求可使用协商后的预压缩文件，否则按原文件处理。
 - **正文与预算**　内联正文按需生成，每个 worker 每条路由最多共享两份压缩结果。缓冲响应使用编码后的长度。动态压缩流一次最多读取 8 KiB 原文，HTTP/1.1 用 chunked，HTTP/1.0 以关闭连接结束，HTTP/2 和 HTTP/3 使用各自的流结束标记。HEAD 不发送正文，动态流的 HEAD 省略长度。每个正在编码的流在源缓冲之外，按 gzip 384 KiB、Brotli 128 KiB 预留 `max_buffer_bytes` 额度。预压缩文件不使用编码器，仍可使用普通文件的原生发送路径。
 - **处理器**　`Router::new` 和 `Router::with_handler_factory` 为内联、代理和自定义处理器绑定动态压缩。静态文件处理器在判断条件和范围之前完成协商。直接构建非文件处理器或由阶段模块提前返回的响应不经过这层路由处理。
 
@@ -669,7 +669,7 @@ cache = { ttl_secs = 10 }
 
 - 仅存完整的无请求体 GET 的 200 响应。隐式 HEAD 可命中 GET，独立配置的 HEAD 走自己的处理器。命中响应带 `Age`，每次生成新的 `X-Request-Id`。缓存键区分明文和 TLS、Host（忽略大小写，保留端口）、当前 `Request.uri` 中的编码路径与查询串，并区分 `Accept`、`Accept-Encoding`、`Accept-Language`、`Origin`、`User-Agent` 等[受支持的请求头](src/cache.rs)。每个目标最多保留 32 种表示。未开启压缩且未配置 `Vary` 的内置静态文件处理器对这些请求头返回相同的内容，复用同一份缓存。反代和自定义处理器保留请求头区分。
 - 带 Cookie、授权、范围、条件、缓存指令或未识别请求头的请求直接访问原处理器，不读取或更新缓存。含 `private`、`no-store`、`no-cache`、`Set-Cookie` 等的响应不入缓存。`Vary` 只接受 `Accept`、`Accept-Encoding`、`Accept-Language`。响应的 `s-maxage`、`max-age`、`Expires` 依次优先，扣除已消耗的时间后还受本地 TTL 限制。缺少这些指令时使用配置 TTL。过期后重新取完整响应。
-- 静态文件命中时不检查磁盘。文件被替换或删除后，旧内容可能继续提供至过期。需要立即切换时推荐使用带版本的 URL。新 worker 和重载后的新一代从空缓存开始。同一路由组内，POST、PUT、DELETE 等写请求返回 2xx 或 3xx 后，会清除**当前 worker** 中该目标的各个版本。其他 worker 仍按自身 TTL 到期。
+- 静态文件命中时不检查磁盘。文件被替换或删除后，旧内容可能继续提供至过期。需要立即切换时推荐使用带版本的 URL。新 worker 和重载后的新一代从空缓存开始。同一路由组内，POST、PUT、DELETE 等写请求返回 2xx 或 3xx 后，会清除**当前 worker** 中该目标的各个版本。如果上游在上传完成前就发出 2xx 并继续双向传输，响应结束或取消时会再次清除该目标，避免并发 GET 在写入期间把旧值重新存入缓存。其他 worker 仍按自身 TTL 到期。
 - `max_bytes` 计入正文、键、响应头、填充容量和对索引、分配开销的保守估算。内置内联正文已由路由持有，所有协议共用该分配，每个键只追加元数据。路由预算无法精确预测进程 RSS。估算总用量时要考虑启用缓存的路由数、worker 数和重载期间的新旧进程。正文与元数据之和超出预算时仍正常返回原响应。
 - 已收齐的缓冲响应可以按最近最少使用顺序替换旧条目。每次检查至多 32 个候选，无法腾出足够容量时保留原有条目。流式响应只用剩余字节暂存，已知长度先预留，未知长度按收到的数据增长。填充期间不等待其他请求，空间不足时跳过本次缓存。建议为正在传输的对象预留足够的字节预算，尤其是大文件。流式替换要等数据收齐才生效，超限、中断和截断不会挤走旧条目。被慢读者引用的条目在最后一次读取结束后才释放预算。
 - 每条有活动条目的路由至多使用一个 worker 定时器，分批回收已过期的条目和未完成的副本。写入失效立即取消对应的在途填充，原客户端继续正常收取响应。
@@ -959,13 +959,37 @@ ca_file = "certs/origin-ca.pem"
 - 代理按规范化路径选路，转发时保留请求方法和 `Request.uri` 中的完整编码路径与查询串。没有改写时沿用原始编码，有阶段改写时使用新路径并保留查询串。访问 `http://localhost:8080/api/items?id=42` 时，默认上游收到 `GET /api/items?id=42 HTTP/1.1` 和 `Host: localhost:9000`。即使连接到了 `127.0.0.1`，Host 仍使用配置的上游主机名和端口。客户端的 Host 或 absolute-form 目标无法改变上游地址。
 - Maia 在客户端一侧处理 `Expect: 100-continue`，转发前删除 `Expect`、`Forwarded`、`X-Forwarded-*`、`X-Real-IP` 和 `X-Request-Id` 等字段。根据有效客户端 IP 和入站连接是否使用 TLS 生成 `X-Forwarded-For` 和 `X-Forwarded-Proto`。
 - **只有显式配置不含 `"*"` 的 `allowed_hosts` 且有效 Host 匹配时，代理才生成 `X-Forwarded-Host`。** 默认配置仍允许合法 Host 访问路由，但省略该转发头。若上游使用它生成绝对链接或重定向，请配置明确的域名。白名单只写域名会接受并转发任意合法端口，需要固定端口时请写完整的 `域名:端口`。
-- 请求和响应都移除逐跳头和 `Connection` 指定的字段，不转发 trailers。HTTP/1 请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。HTTP/2 请求含 `Connection` 会触发流级协议错误，HTTP/3 返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
-- **HTTP/1.1 上游**保留 HTTP/2 和 HTTP/3 入站流式上传已声明的 `Content-Length`。收到流结束标记（HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN）并通过尾部校验后才转发最后一个字节。长度为 0 时，暂留的是请求头结束标记的最后一个字节。未声明长度时使用 chunked，校验通过后才发送终止块。等待期间仍可转发上游提前返回的最终响应。
-- **HTTP/2 和 HTTP/3 上游**使用所选节点的主机名和端口生成 `:authority`，按上游 TLS 设置生成 `:scheme`。请求体通过 DATA 帧流式转发，保留已声明的 `Content-Length`，不发送 HTTP/1 分块标记。入站正文和尾部校验完成后才发送 `END_STREAM` 或 FIN。上传受阻时仍能接收提前返回的响应。
-- **提前响应**会结束普通代理的上传阶段。若上游在请求尚未传完时发出最终响应头，代理将停止从客户端拉取正文。需要在发送响应的同时继续接收请求体的全双工应用，以及依赖尾部字段的 gRPC 服务，不适用这条转发路径。
-- HTTP/2 和 HTTP/3 的响应以 `END_STREAM` 或 FIN 结束。代理会核对声明的正文长度，定长响应的最后一个字节在流结束且尾部校验通过后才交付。HEAD、204、205、304 和显式零长度响应须等上游流结束再发出响应头。含尾部声明或实际尾部字段的响应不写入缓存。
-- HTTP/1 上游响应可使用 Content-Length、chunked 或关闭连接标记正文结束。代理逐段解码并按客户端协议重新编码。两端都使用非阻塞 I/O，写入受阻时暂停从另一端拉取正文。明文上游每次就绪只通知一次，重试读写后按需重新订阅，避免客户端受流控限制时反复唤醒 worker。
+- 请求和响应都移除逐跳头和 `Connection` 指定的字段。HTTP/1 请求的 `Connection` 指定 Host、Content-Length 或 Transfer-Encoding 时返回 400。HTTP/2 请求含 `Connection` 会触发流级协议错误，HTTP/3 返回 400。端到端头保留重复项，例如多条 `Set-Cookie`。响应的 `X-Request-Id` 由 Maia 生成。
+- **全双工流式传输**　上游在上传期间发回可携带正文的 2xx 响应头后，客户端可以一边读响应，一边继续发送请求体。两个方向独立推进，各自受流控、缓冲和超时限制。上游提前拒绝请求或响应已结束时，代理停止剩余上传。HTTP/1 在请求未收完就开始响应时，将在响应后关闭客户端连接，避免把剩余数据解释成下一条请求。HTTP/2 和 HTTP/3 只结束相关流。
+- **请求 trailers**　尾部字段在正文结束时单独校验和转发，保留同名字段的顺序。请求头中有 `Trailer` 声明时，只接受声明内的字段。禁止通过 trailers 改写消息边界、路由或认证信息。代理会按上游协议重建可转发的声明。
+- **HTTP/1.1 上游**　HTTP/1 的定长请求仍按 `Content-Length` 转发。分块请求和来自 HTTP/2、HTTP/3 的流式上传使用 chunked。即使入站流声明了长度，代理也会逐段核对字节数，并在收到流结束标记且校验成功后才发送终止块和 trailers。这样也能传送未预先声明的尾部字段。
+- **HTTP/2 和 HTTP/3 上游**　用所选节点的主机名和端口生成 `:authority`，按上游 TLS 设置生成 `:scheme`。通过 DATA 流式转发正文并保留声明的长度。有尾部字段时，在最后一段 DATA 之后发送 HEADERS，再用 HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN 结束请求。
+- **响应 trailers**　HTTP/2 和 HTTP/3 客户端从末尾的 HEADERS 接收尾部字段。HTTP/1.1 客户端须用 [`TE: trailers`](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.4) 表示支持，并发送 `Connection: TE`。代理将可转发的字段写入 chunked 终止块之后，无需启用 `chunked_response`。HTTP/1.0 不接收 trailers。代理核对上游声明的正文长度。响应头预算允许且未改变内容编码时，代理会保留上游 `Trailer` 声明中可转发的字段名，实际值只在尾部发送。声明或实际携带 trailers 的响应不写入缓存。
+- 已发送最终响应头后，若正文长度不符、尾部校验失败或传输超时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置对应流，避免发送第二个状态码。
 - 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](../../README.md#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
+
+### gRPC 反向代理
+
+原生 [gRPC over HTTP/2](https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md) 使用普通 POST 代理路由。将入站和上游都设为 HTTP/2，即可转发一元调用、客户端流、服务端流和双向流。下面的明文配置将 `/maia.test.Echo/Chat` 等方法转发给本机 50051 端口的服务。
+
+```toml
+[modules.http]
+version = "v2"
+listen = ["127.0.0.1:8080"]
+max_body_bytes = 4194304
+
+[[modules.http.routes]]
+method = "POST"
+match_type = "prefix"
+path = "/maia.test.Echo/"
+proxy_pass = "http://127.0.0.1:50051"
+proxy_http_version = "v2"
+```
+
+- 将路径替换为实际的 `/包名.服务名/`。明文使用 h2c 直接连接。启用入站 TLS 时配置 `[modules.http.tls]`，加密上游使用 `https://` 和[上游 TLS](#上游-tls) 设置，双方各自通过 ALPN 协商 `h2`。
+- Maia 为上游生成 `te: trailers`，透传 gRPC 消息、`grpc-timeout`、消息压缩设置和二进制元数据。上游的 `grpc-status`、`grpc-message` 和其他尾部字段随流结束交付。仅含最终头部的 Trailers-Only 响应也可转发。代理自身的连接和超时错误仍按 HTTP 状态或流重置处理。
+- `max_body_bytes` 限制**整条 RPC 的请求体**，包括消息帧头，默认 64 KiB。示例提高到 4 MiB。长连接还需按最长通话时间和消息间隔配置 `body_timeout_ms`、`write_timeout_ms` 和 [`proxy_response_timeout_ms`](#上游响应超时)。代理不解析 Protobuf 消息，也不做 gRPC-Web 转码。
+- Linux 上可用 [grpcio 互操作测试](../../tests/common/grpc_proxy.py) 验证明文和双端 TLS，运行方式见[验证](../../README.md#验证)。
 
 ### 上游响应超时
 
@@ -1008,7 +1032,7 @@ Unix 上可读取文件描述符软上限时，代理套接字预算为软上限
 
 HTTP/2 和 HTTP/3 按协议分开[复用连接](src/reverse_proxy/multiplexed/shared.rs)。同一连接可以同时承载普通请求和 WebSocket 会话，每个请求单独占用一个流和一份在途名额。并发上限取 `max_concurrent_streams` 和对端流额度中较小者。额度不足或收到 GOAWAY 后可另建连接。取消一个流不会关闭其他流。最后一个流释放后，连接与 HTTP/1.1 共用空闲池容量和过期时间。即使关闭空闲保留，活动连接仍可复用。
 
-HTTP/1.1 上游请求携带 `Connection: keep-alive`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，除本地资源不足外，代理会尝试新建连接。
+普通 HTTP/1.1 上游请求携带 `Connection: keep-alive`。协商响应 trailers 时改用 `Connection: keep-alive, TE` 和 `TE: trailers`。仅在请求已完整发送、响应已完整读完且允许持久连接时才回收连接。检测到 FIN、额外数据、提前响应、HTTP/1.0、`Connection: close` 或依靠关闭连接确定正文结束时，连接不再复用。TLS 连接存在未发送的密文、未读的明文、不完整的记录或 `close_notify` 时也会被淘汰。收到完整的 TLS 1.3 会话票据后可继续复用。取出空闲连接后若首次写入失败且尚未写入任何请求字节，除本地资源不足外，代理会尝试新建连接。
 
 普通 HTTP/1.1 请求每次从池中取连接时，代理最多检查 4 个匹配项，跳过已过期或失效的连接。Windows 上若未找到可复用的连接，且选中上游的在途请求数超过非零空闲池上限，代理会在新建连接前最多让出 3 轮调度，再次检查池中是否已有归还的连接。等待计入原连接期限，禁用池时直接建连。
 

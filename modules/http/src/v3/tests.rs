@@ -709,6 +709,7 @@ fn retained_body_must_leave_room_for_stream_framing_and_one_data_fragment() {
         200,
         vec![],
         crate::fields::ResponseMode::Http {
+            declaration: None,
             length: Some(4096),
             head_only: false,
         },
@@ -1616,6 +1617,7 @@ fn minimum_header_size_must_accommodate_a_basic_https_request() {
 }
 
 mod compression;
+mod duplex;
 mod phases;
 mod websocket;
 

@@ -1,7 +1,7 @@
 //! HTTP/3 framing for ordinary and extended CONNECT streams. Reuse the
 //! server's frame, control and QPACK parsers with the client stream roles.
 use super::*;
-use crate::reverse_proxy::multiplexed::validate_fields;
+use crate::reverse_proxy::multiplexed::{response_trailers, validate_fields};
 use crate::types::MAX_RESPONSE_HEADER_BYTES;
 use std::io::{self, ErrorKind};
 use std::sync::LazyLock;
@@ -47,6 +47,7 @@ pub(in crate::v3) struct Response {
     frames: Frames,
     phase: Phase,
     interim: u8,
+    trailers: Vec<crate::Header>,
     // Retain at most one read past HEADERS or the caller's DATA allowance.
     input: Vec<u8>,
     offset: usize,
@@ -69,7 +70,9 @@ impl Response {
     }
 
     pub(in crate::v3) fn buffered_bytes(&self) -> usize {
-        self.input.capacity() + self.frames.block.capacity()
+        self.input.capacity()
+            + self.frames.block.capacity()
+            + crate::exchange::trailer_bytes(&self.trailers)
     }
 
     pub(in crate::v3) fn established(&self) -> bool {
@@ -81,11 +84,11 @@ impl Response {
     }
 
     pub(in crate::v3) fn can_send_data(&self) -> bool {
-        if self.extended {
-            self.established()
-        } else {
-            self.awaiting_head()
-        }
+        !self.extended || self.established()
+    }
+
+    pub(in crate::v3) fn take_trailers(&mut self) -> Vec<crate::Header> {
+        std::mem::take(&mut self.trailers)
     }
 
     pub(in crate::v3) fn has_trailers(&self) -> bool {
@@ -94,7 +97,7 @@ impl Response {
 
     fn section(&mut self, fields: qpack::Fields) -> io::Result<Option<qpack::Fields>> {
         if self.phase == Phase::Body {
-            validate_fields(&fields, true)?;
+            self.trailers = response_trailers(fields)?;
             self.phase = Phase::Trailers;
             return Ok(None);
         }

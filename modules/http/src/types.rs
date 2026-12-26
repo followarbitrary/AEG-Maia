@@ -55,6 +55,21 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+pub(crate) fn trailer_bytes(fields: &Vec<Header>) -> usize {
+    fields.capacity() * size_of::<Header>()
+        + fields
+            .iter()
+            .map(|h| h.name.capacity() + h.value.capacity())
+            .sum::<usize>()
+}
+
+pub(crate) fn grpc_type(value: &str) -> bool {
+    value
+        .split(['+', ';'])
+        .next()
+        .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/grpc"))
+}
+
 impl Request {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -121,6 +136,27 @@ impl HttpContext {
             phases: None,
             pending_tls: None,
         }
+    }
+
+    /// Commit phases and logging once at the response head. A concurrent
+    /// upload still needs its original Trailer declarations for validation.
+    pub(crate) fn take_for_duplex_log(&mut self) -> Self {
+        let remaining = Request {
+            version: self.version,
+            headers: self
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case("trailer"))
+                .cloned()
+                .collect(),
+            peer_addr: None,
+            client_ip: None,
+            tls: None,
+            method: String::new(),
+            uri: String::new(),
+            body: Vec::new(),
+        };
+        std::mem::replace(self, Self::new(remaining, String::new()))
     }
 
     pub(crate) fn routing_sni(&self) -> Option<&str> {
@@ -325,6 +361,26 @@ pub trait Exchange: Send {
     /// Receive a nonempty, decoded upload fragment.
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16>;
 
+    /// Validated trailing fields, separate from the original head. Called
+    /// after the last chunk and before polling with complete = true.
+    fn trailers(&mut self, _fields: Vec<Header>) -> Result<(), u16> {
+        Ok(())
+    }
+
+    /// After Ready, transfer the remaining upload to the transport. Its
+    /// final Receive acknowledges a drained, complete upload. It must never
+    /// return a second response. Dropping either side cancels pending I/O.
+    #[doc(hidden)]
+    fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+        None
+    }
+
+    /// Forward this together with the response reader through wrappers.
+    #[doc(hidden)]
+    fn take_response_trailers(&mut self) -> Option<crate::ResponseTrailers> {
+        None
+    }
+
     // Only opt in when a drained exchange can consume larger decoded
     // batches. Existing handlers retain the normal 8 KiB receive limit.
     #[cfg(any(windows, target_os = "linux"))]
@@ -334,8 +390,8 @@ pub trait Exchange: Send {
     }
 
     /// Progress once. `complete` becomes true after the last validated byte
-    /// (including any trailers). After an early reply HTTP/1 closes the
-    /// connection. HTTP/2 and HTTP/3 cancel the remaining upload on this stream.
+    /// (including any trailers). An early reply normally stops the upload.
+    /// A proxy can hand off its write side to continue while the reader runs.
     fn poll(
         &mut self,
         worker: &crate::ExchangeContext,

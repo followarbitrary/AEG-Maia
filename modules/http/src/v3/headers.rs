@@ -15,7 +15,7 @@ pub(super) fn request(fields: Fields, config: &HttpConfig) -> Result<(Request, O
     Ok((request, len.map(|v| v as u64)))
 }
 
-pub(super) fn trailers(fields: Fields, request: &Request) -> Result<(), u16> {
+pub(super) fn trailers(fields: Fields, request: &Request) -> Result<Vec<Header>, u16> {
     // QPACK already enforces the decompressed limit for this section.
     fields::trailers(fields, request, usize::MAX).map_err(failure)
 }
@@ -33,6 +33,13 @@ impl ResponseError {
             Self::PeerLimit => 500,
         }
     }
+}
+
+pub(super) fn section_size(fields: &[(&[u8], &[u8])]) -> u64 {
+    fields
+        .iter()
+        .map(|(k, v)| (32 + k.len() + v.len()) as u64)
+        .sum()
 }
 
 /// Return a HEADERS frame and whether DATA should follow. QUIC FIN delimits
@@ -63,10 +70,22 @@ pub(super) fn response<T>(
     for (slot, (name, value)) in fields[1..].iter_mut().zip(headers.iter()) {
         *slot = (name.as_bytes(), value.as_bytes());
     }
-    let size: usize = fields.iter().map(|(k, v)| 32 + k.len() + v.len()).sum();
-    if size as u64 > max_field_section_size {
-        return Err(ResponseError::PeerLimit);
-    }
+    let size = section_size(fields);
+    let fields = if size > max_field_section_size {
+        // Only the transport can generate Trailer. Omit this advisory
+        // declaration before rejecting a response at the peer's limit.
+        let index = fields
+            .iter()
+            .position(|(k, _)| *k == b"trailer")
+            .ok_or(ResponseError::PeerLimit)?;
+        if size - section_size(&fields[index..=index]) > max_field_section_size {
+            return Err(ResponseError::PeerLimit);
+        }
+        fields.copy_within(index + 1.., index);
+        &fields[..count - 1]
+    } else {
+        &fields[..]
+    };
     Ok((encode(fields), send_body))
 }
 
@@ -125,7 +144,7 @@ mod tests {
             .step_by(4)
             .map(|n| (n.as_bytes().to_vec().into(), vec![]))
             .collect();
-        assert_eq!(trailers(actual.clone(), &request), Ok(()));
+        assert_eq!(trailers(actual.clone(), &request).unwrap().len(), 64);
         actual[62].0 = b"x-missing".into();
         assert_eq!(trailers(actual, &request), Err(400));
     }
@@ -243,9 +262,15 @@ mod tests {
         input.extend(fields(&[("trailer", "Other, Digest")]));
         let (declared, _) = parse(input).unwrap();
         let (plain, _) = parse(head()).unwrap();
-        assert_eq!(trailers(fields(&[("digest", "ok")]), &declared), Ok(()));
+        assert_eq!(
+            trailers(fields(&[("digest", "ok")]), &declared).unwrap()[0].value,
+            "ok"
+        );
         assert_eq!(trailers(fields(&[("extra", "ok")]), &declared), Err(400));
-        assert_eq!(trailers(fields(&[("extra", "ok")]), &plain), Ok(()));
+        assert_eq!(
+            trailers(fields(&[("extra", "ok")]), &plain).unwrap()[0].name,
+            "extra"
+        );
         for name in [
             ":method",
             "x-forwarded-for",
@@ -273,7 +298,11 @@ mod tests {
         super::response(
             status,
             headers,
-            fields::ResponseMode::Http { length, head_only },
+            fields::ResponseMode::Http {
+                length,
+                head_only,
+                declaration: None,
+            },
             request_id,
             max_field_section_size,
             super::super::frame::headers,
@@ -310,6 +339,7 @@ mod tests {
                 200,
                 headers,
                 fields::ResponseMode::Http {
+                    declaration: None,
                     length: Some(u64::MAX),
                     head_only: false,
                 },
@@ -427,5 +457,36 @@ mod tests {
         // to this HTTP/3 connection and must not be blamed on the upstream.
         let limit = response(200, vec![], None, false, "id", 41).unwrap_err();
         assert_eq!(limit.status(true), 500);
+    }
+
+    #[test]
+    fn peer_limit_can_omit_an_optional_trailer_announcement() {
+        let encode = |limit| {
+            super::response(
+                200,
+                vec![],
+                fields::ResponseMode::Http {
+                    length: None,
+                    head_only: false,
+                    declaration: Some("x-result".into()),
+                },
+                "request",
+                limit,
+                |fields| {
+                    (
+                        section_size(fields),
+                        fields.iter().any(|(k, _)| *k == b"trailer"),
+                    )
+                },
+            )
+        };
+        let ((size, declared), body) = encode(u64::MAX).unwrap();
+        assert!(declared && body);
+        let mandatory = size - (32 + "trailer".len() + "x-result".len()) as u64;
+        assert_eq!(encode(mandatory).unwrap(), ((mandatory, false), true));
+        assert!(matches!(
+            encode(mandatory - 1),
+            Err(ResponseError::PeerLimit)
+        ));
     }
 }

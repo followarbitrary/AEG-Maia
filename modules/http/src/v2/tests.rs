@@ -564,6 +564,7 @@ fn idle_connections_fit_the_default_connection_limit_without_reserving_unreceive
 #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
 mod admission;
 mod compression;
+mod duplex;
 mod phases;
 mod receive;
 mod regression;

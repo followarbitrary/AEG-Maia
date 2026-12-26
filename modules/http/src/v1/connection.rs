@@ -4,6 +4,7 @@
 
 use crate::websocket::tunnel;
 use crate::wire::ClientIo;
+mod duplex;
 mod upgrade;
 
 use super::parser::{ParseError, ParseLimits, RequestParser, max_request_bytes};
@@ -219,8 +220,15 @@ impl Connection {
                 // but cannot rearm or consume input while still waiting.
                 self.stream.set_interest_once(true, false);
             } else {
-                self.stream
-                    .set_interest(!write && !self.state.waiting, write && !self.state.waiting);
+                let receiving = self
+                    .state
+                    .duplex
+                    .as_ref()
+                    .is_some_and(|upload| upload.receiving);
+                self.stream.set_interest(
+                    receiving || (!write && !self.state.waiting),
+                    write && !self.state.waiting,
+                );
             }
         }
         if self.state.tls.is_some() && !result.alive && self.state.output.is_empty() {
@@ -327,6 +335,7 @@ struct State {
     exchanges: Option<Arc<ExchangeContext>>,
     waker: Option<Waker>,
     pending: Option<Pending>,
+    duplex: Option<duplex::Upload>,
     websocket: Option<Box<upgrade::Socket>>,
     tunnel: Option<Box<tunnel::Tunnel>>,
     // Waiting pauses downstream I/O until the exchange can make progress.
@@ -371,6 +380,7 @@ impl State {
             exchanges: None,
             waker: None,
             pending: None,
+            duplex: None,
             websocket: None,
             tunnel: None,
             waiting: false,
@@ -486,18 +496,24 @@ impl State {
         self.last_activity.checked_add(idle)
     }
 
+    fn active_read_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        if !self.closed
+            && (self.output.is_empty()
+                || self.interim
+                || self.duplex.as_ref().is_some_and(|u| u.complete.is_none()))
+        {
+            self.read_deadline(config)
+        } else {
+            None
+        }
+    }
+
     fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
         self.io_deadline(config)
             .into_iter()
             .chain(self.drain_deadline)
             .chain(self.wake_at)
-            .chain(
-                if !self.closed && (self.output.is_empty() || self.interim) {
-                    self.read_deadline(config)
-                } else {
-                    None
-                },
-            )
+            .chain(self.active_read_deadline(config))
             .min()
     }
 
@@ -505,6 +521,12 @@ impl State {
         self.parser
             .retained_bytes()
             .saturating_add(self.pending.as_ref().map_or(0, Pending::retained_bytes))
+            .saturating_add(
+                self.duplex
+                    .as_ref()
+                    .and_then(|u| u.complete.as_ref())
+                    .map_or(0, |u| u.buffered_bytes()),
+            )
             .saturating_add(
                 self.tunnel
                     .as_deref()
@@ -526,7 +548,7 @@ impl State {
                 self.response_body
                     .as_ref()
                     .and_then(|body| body.source.as_ref())
-                    .map_or(0, |source| source.buffered_bytes),
+                    .map_or(0, AsyncSource::retained_bytes),
             )
     }
 
@@ -558,6 +580,7 @@ impl State {
     }
 
     fn drop_body(&mut self) {
+        self.cancel_upload();
         self.response_body = None;
         self.payload = None;
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -623,6 +646,7 @@ impl State {
             if let Some(end) = self.deadline(config).filter(|end| now >= *end) {
                 if was_waiting
                     && self.drain_deadline != Some(end)
+                    && self.active_read_deadline(config) != Some(end)
                     && self.write_started.is_some_and(|start| {
                         self.write_progress.source_timed_out(config, start, now)
                     })
@@ -679,7 +703,23 @@ impl State {
         let mut attempts_left = IO_ATTEMPT_BUDGET - usize::from(prefetched != 0);
         let mut handled = 0;
         let mut complete_reply = false;
+        // A blocked response write must not stop an independent upload.
+        // Reserve at least half this turn for response progress.
+        let mut polled_upload = false;
         loop {
+            if !polled_upload && self.duplex.is_some() {
+                polled_upload = true;
+                if !self.drive_upload(
+                    stream,
+                    limits,
+                    buffer_limit,
+                    now,
+                    &mut io_left,
+                    &mut attempts_left,
+                ) {
+                    return false;
+                }
+            }
             if !self.output.is_empty() {
                 self.write_started.get_or_insert(now);
                 // Headers already in flight cannot be rewritten, but the socket
@@ -794,6 +834,16 @@ impl State {
                                 }
                                 if !matches!(block, Block::More) {
                                     self.response_body = None;
+                                    self.cancel_upload();
+                                    if self.retained_bytes() > buffer_limit {
+                                        return false;
+                                    }
+                                } else if body.source.as_ref().is_some_and(|s| s.trailers.is_some())
+                                    && !self.reserve_reader_growth(buffer_limit)
+                                {
+                                    // A transforming reader can publish the
+                                    // trailers before its last output drains.
+                                    return false;
                                 }
                             }
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -805,6 +855,11 @@ impl State {
                                 if body.source.is_some()
                                     && e.kind() == io::ErrorKind::WouldBlock =>
                             {
+                                // A partial trailer section may have grown
+                                // while waiting for the next origin read.
+                                if !self.reserve_reader_growth(buffer_limit) {
+                                    return false;
+                                }
                                 // Only attribute a timeout to the source after
                                 // all queued client ciphertext has drained.
                                 if self.tls.is_some() {
@@ -1213,6 +1268,7 @@ impl State {
                             Step::Wait => return true,
                             Step::Close => return false,
                             Step::Replied => {
+                                polled_upload = false;
                                 handled += 1;
                                 continue;
                             }
@@ -1350,24 +1406,32 @@ impl State {
         let Some(source) = self.response_body.as_mut().and_then(|b| b.source.as_mut()) else {
             return true;
         };
-        let Some(crate::Http1BodyHint::Grow(request)) = &source.hint else {
-            return true;
+        let requested = match &source.hint {
+            Some(crate::Http1BodyHint::Grow(request)) => request.load(Ordering::Relaxed),
+            _ => 0,
         };
-        let requested = request.load(Ordering::Relaxed);
-        if requested <= source.buffered_bytes {
+        if requested <= source.buffered_bytes
+            && source
+                .trailers
+                .as_ref()
+                .is_none_or(|slot| slot.buffered_bytes() == 0)
+        {
             return true;
         }
-        source.buffered_bytes = requested;
-        // The previous output is fully written. Trade its unused capacity
-        // for metadata space, keeping a nonempty sent block for the driver.
+        source.buffered_bytes = source.buffered_bytes.max(requested);
+        // Trade spare wire capacity for metadata. A pending read keeps a
+        // nonempty sent block as a marker. A successful read must retain
+        // the full block until the client accepts it.
         let excess = self.retained_bytes().saturating_sub(buffer_limit);
         if excess > 0 {
             let target = self.output.capacity().saturating_sub(excess);
             if target <= CHUNK_OVERHEAD {
                 return false;
             }
-            self.output.truncate(1);
-            self.written = self.output.len();
+            if self.written == self.output.len() {
+                self.output.truncate(1);
+                self.written = self.output.len();
+            }
             self.output.shrink_to(target);
         }
         let retained = self.retained_bytes();
@@ -1535,6 +1599,7 @@ impl State {
             };
             poll.advance(exchange, complete, &mut self.paused, now)
         });
+        let mut upload = None;
         let (reply, source) = match progress {
             Ok(Progress::Wait(at)) => {
                 self.wake_at = at;
@@ -1555,20 +1620,29 @@ impl State {
                 }
                 return Step::Receive;
             }
-            Ok(Progress::Ready(response, source)) => {
+            Ok(Progress::Ready(mut response, source)) => {
+                upload = source.upload;
+                if source.trailers.is_some() && response.length != Some(0) {
+                    // H2/H3 origins can send trailers even after a declared length.
+                    // Their reader enforces that length before yielding EOF.
+                    response.length = None;
+                }
                 self.write_progress = source.progress;
                 (
                     Ok(Reply::Stream(response)),
                     Some(AsyncSource {
                         buffered_bytes: source.buffered,
                         timeout: source.timeout,
+                        trailers: source.trailers,
                         hint,
                     }),
                 )
             }
             Err(status) => (Err(status), None),
         };
-        self.paused = None;
+        if upload.is_none() || self.pending.is_some() {
+            self.paused = None;
+        }
         let ctx = if let Some(pending) = self.pending.take() {
             if matches!(pending.exchange, Work::WebSocket(_)) {
                 // Rejected upgrade. Any client read-ahead is frame data, never
@@ -1577,7 +1651,25 @@ impl State {
                 self.input_start = 0;
             }
             self.request_started = (!self.input.is_empty()).then_some(self.last_read);
+            if let Some(writer) = upload {
+                self.duplex = Some(duplex::Upload {
+                    complete: Some(writer),
+                    receiving: false,
+                });
+            }
             pending.ctx
+        } else if let Some(writer) = upload {
+            // A response can finish before the client completes its request.
+            // Never reinterpret that suffix as a fresh HTTP/1 request.
+            self.close_after_write = true;
+            self.duplex = Some(duplex::Upload {
+                complete: None,
+                receiving: false,
+            });
+            let Some(ctx) = self.parser.continue_upload(writer) else {
+                return Step::Close;
+            };
+            ctx
         } else {
             // An early final reply must never leave unconsumed upload bytes
             // eligible for pipeline parsing.
@@ -1601,7 +1693,7 @@ impl State {
         &mut self,
         mut ctx: HttpContext,
         reply: Result<Reply, u16>,
-        source: Option<AsyncSource>,
+        mut source: Option<AsyncSource>,
         config: &HttpConfig,
         logs: &mut Vec<AccessLog>,
         buffer_limit: usize,
@@ -1616,13 +1708,19 @@ impl State {
                 source.as_ref().and_then(|s| s.hint.as_ref()),
                 Some(crate::Http1BodyHint::Complete)
             );
+            let declaration = source
+                .as_mut()
+                .and_then(|s| s.trailers.as_mut())
+                .and_then(crate::ResponseTrailers::take_declaration);
             let status = self
                 .queue_reply(
                     reply,
                     &ctx,
                     config.chunked_response,
+                    declaration.as_deref(),
                     complete,
-                    buffer_limit.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
+                    buffer_limit
+                        .saturating_sub(source.as_ref().map_or(0, AsyncSource::retained_bytes)),
                 )
                 .map_err(|_| crate::response::invalid_response(source.is_some()))?;
             if complete {
@@ -1631,7 +1729,7 @@ impl State {
                     // Leave room for a smaller streamed block when the complete
                     // wire image cannot fit alongside a pipelined request.
                     self.output.shrink_to(
-                        room.saturating_sub(source.as_ref().map_or(0, |s| s.buffered_bytes)),
+                        room.saturating_sub(source.as_ref().map_or(0, AsyncSource::retained_bytes)),
                     );
                 } else {
                     self.append_complete_body()?;
@@ -1643,6 +1741,8 @@ impl State {
             Ok(status) => {
                 if let Some(body) = &mut self.response_body {
                     body.source = source;
+                } else {
+                    self.cancel_upload();
                 }
                 status
             }
@@ -1720,6 +1820,7 @@ impl State {
         mut reply: Reply,
         ctx: &HttpContext,
         chunked: bool,
+        declaration: Option<&str>,
         complete: bool,
         buffer_limit: usize,
     ) -> Result<u16, String> {
@@ -1772,6 +1873,7 @@ impl State {
                     response.status,
                     &response.headers,
                     Body::Stream {
+                        declaration,
                         length: response.length,
                         complete,
                     },
@@ -1801,7 +1903,15 @@ impl State {
                 if send_body {
                     // Reuse the charged head buffer for each subsequent block.
                     // Even a tight budget can stream with smaller reads.
-                    let available = buffer_limit.saturating_sub(self.input.capacity());
+                    let mut available = buffer_limit.saturating_sub(self.input.capacity());
+                    if let Some(upload) = &self.duplex {
+                        // The parser and writer still share this lease. Leave
+                        // room for another upload batch while receiving.
+                        available = available.saturating_sub(self.request_storage());
+                        if upload.complete.is_none() {
+                            available /= 2;
+                        }
+                    }
                     let chunked = response.length.is_none() && version == Version::Http11;
                     let bytes = response.length.unwrap_or(u64::MAX).min(READ_CHUNK as u64) as usize;
                     let reserve = available.min(bytes + if chunked { CHUNK_OVERHEAD } else { 0 });
@@ -1879,9 +1989,20 @@ impl State {
 const CHUNK_OVERHEAD: usize = 8;
 
 struct AsyncSource {
+    trailers: Option<crate::ResponseTrailers>,
     buffered_bytes: usize,
     hint: Option<crate::Http1BodyHint>,
     timeout: Option<Arc<AtomicBool>>,
+}
+
+impl AsyncSource {
+    fn retained_bytes(&self) -> usize {
+        self.buffered_bytes.saturating_add(
+            self.trailers
+                .as_ref()
+                .map_or(0, crate::ResponseTrailers::buffered_bytes),
+        )
+    }
 }
 
 struct OutgoingBody {
@@ -1942,6 +2063,21 @@ impl OutgoingBody {
             };
             *written = start - digits - 2;
             write!(&mut output[*written..start], "{count:x}\r\n")?;
+            if count == 0 {
+                if let Some(slot) = self.source.as_mut().and_then(|s| s.trailers.take()) {
+                    let fields = slot.take();
+                    // Include the final CRLF so the last write cannot double
+                    // the wire allocation beyond a tight connection lease.
+                    let wire_bytes: usize = fields
+                        .iter()
+                        .map(|h| h.name.len() + h.value.len() + 4)
+                        .sum();
+                    output.reserve_exact(wire_bytes + 2);
+                    for field in fields {
+                        write!(output, "{}: {}\r\n", field.name, field.value)?;
+                    }
+                }
+            }
             output.extend_from_slice(b"\r\n");
         }
         if let Some(remaining) = &mut self.remaining {

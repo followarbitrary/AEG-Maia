@@ -230,6 +230,17 @@ impl RequestParser {
         }
     }
 
+    pub(super) fn continue_upload(
+        &mut self,
+        upload: Box<dyn crate::types::Exchange>,
+    ) -> Option<HttpContext> {
+        let head = self.head.as_mut()?;
+        let ctx = head.parsed.ctx.take_for_duplex_log();
+        // Keep the existing charge for declaration and connection name storage.
+        self.receiver.mode = BodyMode::Exchange(upload);
+        Some(ctx)
+    }
+
     pub(super) fn take_incomplete_request(&mut self) -> Option<HttpContext> {
         self.head.take().map(|head| head.parsed.ctx)
     }
@@ -282,7 +293,12 @@ impl RequestParser {
                 .and_then(|h| h.header_capacity)
                 .unwrap_or(0),
             self.head.as_ref().map(|h| &h.parsed.ctx),
-            self.receiver.mode.exchange_bytes(),
+            self.receiver.mode.exchange_bytes().saturating_add(
+                self.head
+                    .as_ref()
+                    .and_then(|h| h.chunks.as_ref())
+                    .map_or(0, |c| crate::types::trailer_bytes(&c.trailers)),
+            ),
         )
     }
 
@@ -824,6 +840,7 @@ fn parse_head(
             phase: ChunkPhase::Size,
             metadata: 0,
             trailer_count: 0,
+            trailers: Vec::new(),
             size_value: 0,
             size_digits: 0,
             size_done: false,
@@ -849,6 +866,7 @@ struct ChunkDecoder {
     phase: ChunkPhase,
     metadata: usize,
     trailer_count: usize,
+    trailers: Vec<Header>,
     size_value: usize,
     size_digits: usize,
     size_done: bool,
@@ -990,6 +1008,13 @@ impl ChunkDecoder {
                         return Ok(false);
                     };
                     if range.is_empty() {
+                        if let BodyMode::Exchange(exchange) = &mut receiver.mode {
+                            if !self.trailers.is_empty() {
+                                exchange
+                                    .trailers(std::mem::take(&mut self.trailers))
+                                    .map_err(|status| error(status, "Trailers rejected"))?;
+                            }
+                        }
                         self.phase = ChunkPhase::Complete;
                         continue;
                     }
@@ -1012,7 +1037,12 @@ impl ChunkDecoder {
                     {
                         return Err(error(400, "Forbidden or invalid trailer"));
                     }
-                    // Validated trailers deliberately never enter application headers.
+                    if matches!(receiver.mode, BodyMode::Exchange(_)) {
+                        self.trailers.push(Header {
+                            name: name_lower,
+                            value: value.trim_matches([' ', '\t']).to_owned(),
+                        });
+                    }
                 }
                 ChunkPhase::Complete => return Ok(true),
             }

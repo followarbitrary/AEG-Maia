@@ -49,12 +49,19 @@ impl Wake for Signal {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Queue {
+    Ready,
+    Sender,
+    Upload,
+}
+
 struct Slot {
     stream: Stream,
     timeout: Instant,
     rate: Option<Instant>,
     wake: Option<Instant>,
-    ticket: Option<(u64, bool)>,
+    ticket: Option<(u64, Queue)>,
     waker: Option<Waker>,
 }
 
@@ -65,6 +72,9 @@ pub(super) struct Streams {
     ready: BTreeSet<Ticket>,
     // Same ticket order as ready, but requires connection-level credit.
     senders: BTreeSet<Ticket>,
+    // Run only these tickets when the response queue reaches its high-water
+    // mark. Keep FIFO order across all three queues when the socket drains.
+    uploads: BTreeSet<Ticket>,
     timeouts: BTreeSet<(Instant, u32)>,
     // Rate deadlines use time with positive connection receive credit.
     // Shift this clock once per stall instead of walking all active streams.
@@ -149,14 +159,18 @@ impl Streams {
         self.schedule(id);
     }
 
+    fn queue(&mut self, kind: Queue) -> &mut BTreeSet<Ticket> {
+        match kind {
+            Queue::Ready => &mut self.ready,
+            Queue::Sender => &mut self.senders,
+            Queue::Upload => &mut self.uploads,
+        }
+    }
+
     pub(super) fn remove(&mut self, id: u32) -> Option<Stream> {
         let slot = self.entries.remove(&id)?;
-        if let Some((ticket, send)) = slot.ticket {
-            if send {
-                self.senders.remove(&(ticket, id));
-            } else {
-                self.ready.remove(&(ticket, id));
-            }
+        if let Some((ticket, kind)) = slot.ticket {
+            self.queue(kind).remove(&(ticket, id));
         }
         self.timeouts.remove(&(slot.timeout, id));
         if let Some(at) = slot.rate {
@@ -245,7 +259,7 @@ impl Streams {
         }
     }
 
-    /// A tunnel waiting for send credit can still consume incoming DATA,
+    /// A duplex stream waiting for send credit can still consume incoming DATA,
     /// flush its upstream socket or process a worker shutdown notification.
     pub(super) fn notify(&mut self, id: u32) {
         self.enqueue(id, true);
@@ -259,29 +273,34 @@ impl Streams {
         let Some(slot) = self.entries.get_mut(&id) else {
             return;
         };
-        if notified && slot.stream.resume_websocket() {
-            if let Some((ticket, true)) = slot.ticket {
-                self.senders.remove(&(ticket, id));
-                self.ready.insert((ticket, id));
-                slot.ticket = Some((ticket, false));
+        let resumed = notified && slot.stream.resume_upload();
+        if slot.ticket.is_some() && !resumed {
+            return;
+        }
+        let kind = if slot.stream.upload_runnable() {
+            Queue::Upload
+        } else if slot.stream.wants_window() {
+            if slot.stream.window <= 0 {
                 return;
             }
-        }
-        if slot.ticket.is_some() {
-            return;
-        }
-        let send = slot.stream.wants_window();
-        if send && slot.stream.window <= 0 {
-            return;
-        }
-        let ticket = self.next_ticket;
-        self.next_ticket += 1;
-        slot.ticket = Some((ticket, send));
-        if send {
-            self.senders.insert((ticket, id));
+            Queue::Sender
         } else {
-            self.ready.insert((ticket, id));
-        }
+            Queue::Ready
+        };
+        let ticket = if let Some((ticket, previous)) = slot.ticket {
+            if previous == kind {
+                return;
+            }
+            slot.ticket = Some((ticket, kind));
+            self.queue(previous).remove(&(ticket, id));
+            ticket
+        } else {
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            slot.ticket = Some((ticket, kind));
+            ticket
+        };
+        self.queue(kind).insert((ticket, id));
     }
 
     pub(super) fn update_windows(&mut self, delta: i64, peak: i64) -> Result<(), u32> {
@@ -331,7 +350,13 @@ impl Streams {
     }
 
     fn first(&self, window: i64) -> Option<Ticket> {
-        let mut first = self.ready.first().copied();
+        let mut first = self
+            .ready
+            .first()
+            .into_iter()
+            .chain(self.uploads.first())
+            .copied()
+            .min();
         if window > 0 {
             if let Some(&sender) = self.senders.first() {
                 first = Some(first.map_or(sender, |other| other.min(sender)));
@@ -341,13 +366,20 @@ impl Streams {
     }
 
     pub(super) fn has_work(&self, window: i64) -> bool {
-        self.first(window).is_some()
-            || self.inbox.as_ref().is_some_and(|q| {
-                !q.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .notified
-                    .is_empty()
-            })
+        self.first(window).is_some() || self.notified()
+    }
+
+    pub(super) fn has_upload_work(&self) -> bool {
+        !self.uploads.is_empty() || self.notified()
+    }
+
+    fn notified(&self) -> bool {
+        self.inbox.as_ref().is_some_and(|q| {
+            !q.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .notified
+                .is_empty()
+        })
     }
 
     /// Hard deadlines remain active under backpressure. Select at most
@@ -357,27 +389,26 @@ impl Streams {
         now: Instant,
         window: i64,
         cutoff: u64,
-        blocked: bool,
+        queued: usize,
     ) -> Option<u32> {
         let id = if let Some((_, id)) = self.first_timeout().filter(|x| x.0 <= now) {
             id
         } else {
-            if blocked {
+            let (ticket, id) = if queued >= super::IO_BUDGET {
                 return None;
-            }
-            let (ticket, id) = self.first(window)?;
+            } else if queued >= super::OUTPUT_HIGH_WATER {
+                *self.uploads.first()?
+            } else {
+                self.first(window)?
+            };
             if ticket >= cutoff {
                 return None;
             }
             id
         };
         let slot = self.entries.get_mut(&id).unwrap();
-        if let Some((ticket, send)) = slot.ticket.take() {
-            if send {
-                self.senders.remove(&(ticket, id));
-            } else {
-                self.ready.remove(&(ticket, id));
-            }
+        if let Some((ticket, kind)) = slot.ticket.take() {
+            self.queue(kind).remove(&(ticket, id));
         }
         Some(id)
     }

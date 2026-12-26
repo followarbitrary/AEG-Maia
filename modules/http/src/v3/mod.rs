@@ -87,6 +87,12 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
+    fn control_growth(&self) -> usize {
+        self.control
+            .queued_bytes()
+            .saturating_sub(self.initial_control_bytes)
+    }
+
     fn wake_at(&mut self, at: Instant) {
         self.next = Some(self.next.map_or(at, |next| next.min(at)));
     }
@@ -286,7 +292,7 @@ impl quic::Application for Http3 {
         }
         Ok(if stream.reset {
             quic::Action::Reset
-        } else if output.finish || stream.sending() {
+        } else if output.finish || (stream.sending() && !stream.duplex()) {
             quic::Action::StopReceiving
         } else {
             quic::Action::Continue

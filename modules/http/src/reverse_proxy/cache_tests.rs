@@ -343,3 +343,70 @@ fn compressed_proxy_caches_only_complete_encoded_variants() {
         assert_eq!(collect((hit, Vec::new())).unwrap(), bytes);
     }
 }
+
+#[test]
+fn a_get_during_a_duplex_write_cannot_repopulate_the_cache_after_commit() {
+    let proxy = Proxy::new();
+    let wire = "Content-Length: 3\r\n\r\nold";
+    assert_eq!(collect(proxy.forward("GET", wire)).unwrap(), b"old");
+    let mut request = test_request();
+    request.method = "POST".into();
+    request.headers.push(crate::Header {
+        name: "Content-Length".into(),
+        value: "2".into(),
+    });
+    let ctx = HttpContext::new(request, "duplex-write".into());
+    let crate::BodyMode::Exchange(mut exchange) = proxy.router.begin_body(&ctx).unwrap() else {
+        panic!("expected streaming proxy");
+    };
+    exchange.chunk(b"a").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let poll = |exchange: &mut dyn crate::Exchange, complete| {
+        assert!(Instant::now() < deadline);
+        proxy.worker.connector.dispatch_network_events().unwrap();
+        exchange
+            .poll(&proxy.worker, Waker::noop(), complete)
+            .unwrap()
+    };
+    while !matches!(poll(&mut *exchange, false), ExchangePoll::Receive) {
+        std::thread::yield_now();
+    }
+    let mut peer = loop {
+        if let Ok((socket, _)) = proxy.origin.accept() {
+            break socket;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    };
+    peer.set_nonblocking(false).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\no")
+        .unwrap();
+    let response = loop {
+        if let ExchangePoll::Ready { response, .. } = poll(&mut *exchange, false) {
+            break response;
+        }
+    };
+    let mut upload = exchange.take_upload().unwrap();
+    drop(exchange);
+    // The write has not reached the origin in full. A concurrent GET can
+    // still observe the previous value even after the first invalidation.
+    assert_eq!(collect(proxy.forward("GET", wire)).unwrap(), b"old");
+    upload.chunk(b"b").unwrap();
+    while !matches!(poll(&mut *upload, true), ExchangePoll::Receive) {}
+    drop(upload);
+    let mut input = BufReader::new(&peer);
+    let mut line = String::new();
+    while !line.ends_with("\r\n\r\n") {
+        assert_ne!(input.read_line(&mut line).unwrap(), 0);
+    }
+    let mut body = [0; 2];
+    input.read_exact(&mut body).unwrap();
+    assert_eq!(&body, b"ab");
+    peer.write_all(b"k").unwrap();
+    assert_eq!(collect((response, vec![])).unwrap(), b"ok");
+    assert!(
+        matches!(proxy.request("GET"), Reply::Pending(_)),
+        "stale GET survived the completed write"
+    );
+}

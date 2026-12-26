@@ -161,6 +161,49 @@ fn independent_origin(directory: &Path, version: &str) -> (ManagedChild, SocketA
     }
 }
 
+// Withhold the second request chunk until the first response chunk arrives.
+// The pinned quic-go server cannot expose request trailers. Use a Maia H3
+// hop to an independent H2 origin to exercise both trailer directions on H3.
+fn duplex(front: &Runtime, request_trailers: bool) {
+    let mut peer = BufReader::new(tls_client(front));
+    let declaration = if request_trailers {
+        "Trailer: X-Done\r\n"
+    } else {
+        ""
+    };
+    write!(
+        peer.get_mut(),
+        "POST /duplex HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\
+         TE: trailers\r\nConnection: TE\r\n{declaration}\r\n3\r\none\r\n"
+    )
+    .unwrap();
+    peer.get_mut().flush().unwrap();
+    let head = read_head(&mut peer).to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert!(
+        head.contains("\r\ntransfer-encoding: chunked\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("\r\ntrailer: x-end\r\n"), "{head}");
+    let mut first = [0; 5];
+    read_chunks(&mut peer, &mut first);
+    assert_eq!(&first, b"first");
+    let trailers = if request_trailers {
+        "X-Done: yes\r\n"
+    } else {
+        ""
+    };
+    write!(peer.get_mut(), "3\r\ntwo\r\n0\r\n{trailers}\r\n").unwrap();
+    peer.get_mut().flush().unwrap();
+    let mut second = [0; 6];
+    read_chunks(&mut peer, &mut second);
+    assert_eq!(&second, b"second");
+    assert_eq!(
+        read_head(&mut peer).to_ascii_lowercase(),
+        "0\r\nx-end: done\r\n\r\n"
+    );
+}
+
 #[test]
 #[ignore = "build tests/common/proxy_origin.go with tools/http-load, or set PROXY_ORIGIN_BIN"]
 fn independent_origins_multiplex_uploads_and_can_refuse_before_eof() {
@@ -173,12 +216,17 @@ fn independent_origins_multiplex_uploads_and_can_refuse_before_eof() {
         } else {
             target(address, &directory.0)
         };
-        let routes = routes(
+        let origin_routes = routes(
             version,
             &destination,
-            &[("GET", "/inspect"), ("POST", "/echo"), ("POST", "/refuse")],
+            &[
+                ("GET", "/inspect"),
+                ("POST", "/echo"),
+                ("POST", "/refuse"),
+                ("POST", "/duplex"),
+            ],
         );
-        let mut front = configured("v1", &routes, "max_body_bytes = 1048576");
+        let mut front = configured("v1", &origin_routes, "max_body_bytes = 1048576");
 
         // Cross both initial flow-control windows, withhold the suffix to
         // establish that upstream and downstream progress independently.
@@ -227,12 +275,12 @@ fn independent_origins_multiplex_uploads_and_can_refuse_before_eof() {
         upload.read_exact(&mut end).unwrap();
         assert_eq!(&end, b"0\r\n\r\n");
 
-        // Decode chunk boundaries and consume a valid trailer at the front.
+        // Decode chunk boundaries and finish the request after the last DATA.
         upload
             .get_mut()
             .write_all(
                 b"POST /echo?chunks HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n\
-                  2\r\nab\r\n3\r\ncde\r\n0\r\nX-Done: yes\r\n\r\n",
+                  2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n",
             )
             .unwrap();
         upload.get_mut().flush().unwrap();
@@ -255,10 +303,21 @@ fn independent_origins_multiplex_uploads_and_can_refuse_before_eof() {
         upload.read_exact(&mut refusal).unwrap();
         assert_eq!(&refusal, b"refused");
         drop(upload);
+        duplex(&front, version == "v2");
         stop(&mut front);
 
         // An independent HTTP/3 client uses the same proxy routes.
-        let mut front = configured("v3", &routes, "max_body_bytes = 1048576");
+        let mut front = configured("v3", &origin_routes, "max_body_bytes = 1048576");
+        if version == "v2" {
+            let bridge = routes(
+                "v3",
+                &target(front.address, &front.directory.0),
+                &[("POST", "/duplex")],
+            );
+            let mut entry = configured("v1", &bridge, "");
+            duplex(&entry, true);
+            stop(&mut entry);
+        }
         let mut client = ManagedChild::spawn(
             &front.directory.0,
             "h3-client",

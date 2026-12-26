@@ -68,6 +68,49 @@ fn replaced(name: &str, websocket: bool) -> bool {
         .any(|field| name.eq_ignore_ascii_case(field))
 }
 
+/// Advertise only trailer support we can actually provide on the next hop.
+pub(super) fn accepts_trailers(request: &Request) -> bool {
+    request.version.is_multiplexed()
+        || (request.version == Version::Http11 && wants_trailers(request))
+}
+
+fn wants_trailers(request: &Request) -> bool {
+    request.headers.iter().any(|h| {
+        h.name.eq_ignore_ascii_case("te")
+            && h.value
+                .split(',')
+                .any(|v| v.trim_matches([' ', '\t']).eq_ignore_ascii_case("trailers"))
+    })
+}
+
+fn grpc(request: &Request) -> bool {
+    request.method == "POST"
+        && request
+            .header("content-type")
+            .is_some_and(crate::types::grpc_type)
+}
+
+pub(super) fn filter_trailers(fields: &mut Vec<Header>) -> Result<(), u16> {
+    if fields.len() > MAX_HEADERS {
+        return Err(431);
+    }
+    let mut remaining = MAX_HEAD_BYTES;
+    for Header { name, value } in &mut *fields {
+        remaining = remaining
+            .checked_sub(32 + name.len() + value.len())
+            .ok_or(431u16)?;
+        if !is_token(name)
+            || crate::types::forbidden_trailer(name)
+            || !crate::types::valid_h2_h3_field(name, value)
+        {
+            return Err(400);
+        }
+        name.make_ascii_lowercase();
+    }
+    fields.retain(|h| !replaced(&h.name, false));
+    Ok(())
+}
+
 fn connection_options(
     value: &str,
     headers: &[Header],
@@ -98,10 +141,12 @@ fn connection_options(
 }
 
 // Carry the exact validated length into the relay, even for a request
-// supplied by a custom handler. None denotes chunked transfer coding.
+// supplied by a custom handler. The input length and
+// the upstream transfer coding are independent when bridging H2/H3.
 pub(super) struct EncodedHead {
     pub(super) bytes: Vec<u8>,
     pub(super) remaining: Option<usize>,
+    pub(super) chunked: bool,
     pub(super) host_offset: usize,
 }
 
@@ -111,6 +156,7 @@ pub(super) struct PreparedHead<'a> {
     host: Option<(&'a str, AuthorityRef<'a>)>,
     length: Option<usize>,
     chunked: bool,
+    streaming: bool,
     websocket: bool,
     omit: [bool; MAX_HEADERS],
 }
@@ -226,6 +272,7 @@ fn prepare_head(
         host,
         length,
         chunked,
+        streaming,
         websocket,
         omit,
     })
@@ -234,6 +281,32 @@ fn prepare_head(
 impl PreparedHead<'_> {
     pub(super) fn remaining(&self) -> Option<usize> {
         (!self.chunked).then_some(self.length.unwrap_or(0))
+    }
+
+    // Regenerate declarations after applying the same policy as actual
+    // trailing fields. Some origin APIs expose only predeclared names.
+    fn declaration(&self) -> Result<Option<String>, u16> {
+        if !self.streaming || self.websocket {
+            return Ok(None);
+        }
+        let mut names = String::new();
+        for (h, skip) in self.request.headers.iter().zip(self.omit) {
+            if skip || !h.name.eq_ignore_ascii_case("trailer") {
+                continue;
+            }
+            for name in h.value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
+                if !is_token(name) || crate::types::forbidden_trailer(name) {
+                    return Err(400);
+                }
+                if !replaced(name, false) {
+                    if !names.is_empty() {
+                        names.push_str(", ");
+                    }
+                    names.push_str(name);
+                }
+            }
+        }
+        Ok((!names.is_empty()).then_some(names))
     }
 
     /// Supply :authority when the backend is known, including on failover.
@@ -254,6 +327,12 @@ impl PreparedHead<'_> {
         }
         fields.push((b":scheme".into(), scheme.as_bytes().to_vec()));
         fields.push((b":path".into(), request.uri.as_bytes().to_vec()));
+        if !self.websocket && (wants_trailers(request) || grpc(request)) {
+            fields.push((b"te".into(), b"trailers".to_vec()));
+        }
+        if let Some(declared) = self.declaration()? {
+            fields.push((b"trailer".into(), declared.into_bytes()));
+        }
         if let Some(length) = self.length.filter(|_| !self.websocket) {
             fields.push((b"content-length".into(), length.to_string().into_bytes()));
         }
@@ -296,15 +375,18 @@ impl PreparedHead<'_> {
         forwarded_hosts: Option<&crate::router::HostIndex>,
     ) -> Result<EncodedHead, u16> {
         let remaining = self.remaining();
+        let declaration = self.declaration()?;
         let Self {
             request,
             bytes,
             host,
             length,
             chunked,
+            streaming,
             websocket,
             omit,
         } = self;
+        let chunked = chunked || (streaming && request.version.is_multiplexed());
         // Reserve space for generated headers, the request line and separators.
         // Only normalized origin-form (or OPTIONS *) goes on the upstream wire.
         let mut output = crate::wire::take(
@@ -320,11 +402,28 @@ impl PreparedHead<'_> {
         if websocket {
             output.extend_from_slice(b"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n");
         } else {
-            output.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
-            if let Some(length) = length {
-                write!(output, "Content-Length: {length}\r\n").expect("write to Vec");
-            } else if chunked {
+            if wants_trailers(request)
+                && (request.version.is_multiplexed()
+                    || request.headers.iter().any(|h| {
+                        h.name.eq_ignore_ascii_case("connection")
+                            && h.value
+                                .split(',')
+                                .any(|v| v.trim().eq_ignore_ascii_case("te"))
+                    }))
+            {
+                output.extend_from_slice(b"\r\nConnection: keep-alive, TE\r\nTE: trailers\r\n");
+            } else {
+                output.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
+            }
+            // Even a length-delimited H2/H3 upload can end in an
+            // undeclared field section. Preserve its length check locally.
+            if chunked {
                 output.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+                if let Some(names) = declaration {
+                    write!(output, "Trailer: {names}\r\n").expect("write to Vec");
+                }
+            } else if let Some(length) = length {
+                write!(output, "Content-Length: {length}\r\n").expect("write to Vec");
             }
         }
         if let Some(ip) = request.client_ip {
@@ -355,6 +454,7 @@ impl PreparedHead<'_> {
         Ok(EncodedHead {
             bytes: output,
             remaining,
+            chunked,
             host_offset,
         })
     }
@@ -508,7 +608,7 @@ mod tests {
     }
 
     #[test]
-    fn chunked_is_reframed_once_and_no_trailers_are_advertised() {
+    fn buffered_chunked_body_does_not_advertise_discarded_trailers() {
         let request = parsed(concat!(
             "PUT /upload HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: CHUNKED\r\n",
             "Trailer: Checksum\r\n\r\n1\r\na\r\n0\r\nChecksum: 1\r\n\r\n",
@@ -523,7 +623,7 @@ mod tests {
     }
 
     #[test]
-    fn http2_and_http3_only_chunk_streaming_uploads_of_unknown_length() {
+    fn http2_and_http3_streams_use_chunked_for_possible_trailers() {
         let encode = |request: &Request, streaming| {
             prepare(request, streaming)
                 .unwrap()
@@ -562,8 +662,8 @@ mod tests {
             let known = encode(&request, true);
             assert_eq!(known.remaining, Some(42));
             let known = String::from_utf8(known.bytes).unwrap();
-            assert!(known.contains("Content-Length: 42\r\n"));
-            assert!(!known.contains("Transfer-Encoding:"));
+            assert!(!known.contains("Content-Length:"));
+            assert!(known.contains("Transfer-Encoding: chunked\r\n"));
 
             request.headers.pop();
             request.headers.push(Header {
@@ -656,4 +756,52 @@ mod tests {
             assert!(!hop_by_hop(name), "{name}");
         }
     }
+}
+
+#[test]
+fn grpc_proxy_regenerates_te_without_forwarding_other_transfer_codings() {
+    let mut request = Request {
+        method: "POST".into(),
+        uri: "/test.Chat/Talk".into(),
+        version: Version::Http2,
+        peer_addr: None,
+        client_ip: None,
+        tls: None,
+        body: Vec::new(),
+        headers: [
+            ("host", "downstream"),
+            ("content-type", "application/grpc+proto"),
+            ("grpc-timeout", "123m"),
+            ("te", "Trailers"),
+            ("te", "trailers"),
+        ]
+        .into_iter()
+        .map(|(name, value)| Header {
+            name: name.into(),
+            value: value.into(),
+        })
+        .collect(),
+    };
+    let fields = prepare(&request, true)
+        .unwrap()
+        .fields(false, None)
+        .unwrap();
+    let values = |name: &[u8]| {
+        fields
+            .iter()
+            .filter(|(key, _)| key.as_ref() == name)
+            .map(|(_, value)| value.as_slice())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(values(b"te"), [b"trailers"]);
+    assert_eq!(values(b"grpc-timeout"), [b"123m"]);
+    assert_eq!(values(b":path"), [b"/test.Chat/Talk"]);
+    assert!(values(b"connection").is_empty());
+
+    request.headers.retain(|h| h.name != "te");
+    let fields = prepare(&request, true)
+        .unwrap()
+        .fields(false, None)
+        .unwrap();
+    assert!(fields.contains(&(b"te".into(), b"trailers".to_vec())));
 }

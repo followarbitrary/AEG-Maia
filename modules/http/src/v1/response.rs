@@ -54,6 +54,7 @@ pub(super) enum Body<'a> {
         length: usize,
     },
     Stream {
+        declaration: Option<&'a str>,
         length: Option<u64>,
         complete: bool,
     },
@@ -68,12 +69,18 @@ pub(super) fn encode(
     close: bool,
     request_id: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    let mut declaration = None;
     let (length, chunked, buffered, reserve) = match body {
         Body::Buffered { bytes, chunked } => {
             (Some(buffered_length(bytes.len())?), chunked, Some(bytes), 0)
         }
         Body::Shared { length } => (Some(buffered_length(length)?), false, None, 0),
-        Body::Stream { length, complete } => {
+        Body::Stream {
+            length,
+            complete,
+            declaration: names,
+        } => {
+            declaration = names;
             // Leave room for a single read into the end of the wire buffer.
             let reserve = match length {
                 Some(n @ 1..=MAX_COALESCED_BODY) if complete => n as usize,
@@ -124,6 +131,16 @@ pub(super) fn encode(
         header_bytes = add_header_size(header_bytes, name, value)?;
     }
 
+    // Add the optional declaration only after required fields fit.
+    let declaration = declaration
+        .filter(|_| {
+            chunked && !head && headers.len() + generated.iter().flatten().count() < MAX_HEADERS
+        })
+        .and_then(|names| {
+            header_bytes = add_header_size(header_bytes, "Trailer", names).ok()?;
+            Some(("Trailer", names))
+        });
+
     // Retained capacity is charged to the worker. Size the wire buffer before
     // writing so the last CRLF or terminal chunk cannot double the allocation.
     let buffered = buffered.filter(|_| !head && !no_body);
@@ -151,7 +168,7 @@ pub(super) fn encode(
     for Header { name, value } in headers {
         append_header(&mut output, name, value);
     }
-    for (name, value) in generated.into_iter().flatten() {
+    for (name, value) in generated.into_iter().flatten().chain(declaration) {
         append_header(&mut output, name, value);
     }
     output.extend_from_slice(b"\r\n");
@@ -285,6 +302,7 @@ mod tests {
             status,
             headers,
             Body::Stream {
+                declaration: None,
                 length,
                 complete: false,
             },
@@ -316,7 +334,11 @@ mod tests {
             let wire = encode(
                 status,
                 &[],
-                Body::Stream { length, complete },
+                Body::Stream {
+                    length,
+                    complete,
+                    declaration: None,
+                },
                 Version::Http11,
                 head,
                 false,
@@ -359,6 +381,7 @@ mod tests {
                 200,
                 headers,
                 Body::Stream {
+                    declaration: None,
                     length: Some(2),
                     complete: true,
                 },

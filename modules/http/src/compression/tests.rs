@@ -285,3 +285,83 @@ fn compression_follows_the_actual_handler_on_customized_file_routes() {
     assert_eq!(header(&r.headers, "Content-Encoding"), Some("gzip"));
     assert_eq!(decode("gzip", &r.body), vec![b'a'; 1024]);
 }
+
+#[test]
+fn grpc_message_coding_is_independent_of_http_content_coding() {
+    let router = route(r#"Content-Type = "application/grpc+json""#);
+    let r = get(&router, "Accept-Encoding: gzip\r\n");
+    assert!(header(&r.headers, "content-encoding").is_none());
+    assert_eq!(r.body.len(), 1024);
+}
+
+#[test]
+fn compressed_proxy_trailers_follow_the_selected_representation() {
+    use crate::{Exchange, ExchangeContext, ExchangePoll, ResponseTrailers, StreamResponse};
+    use std::task::Waker;
+    struct Upstream;
+    impl Handler for Upstream {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            Reply::Pending(Box::new(Upstream))
+        }
+    }
+    impl Exchange for Upstream {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            Ok(())
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+            Some(Box::new(Upstream))
+        }
+        fn take_response_trailers(&mut self) -> Option<ResponseTrailers> {
+            let slot = ResponseTrailers::default();
+            slot.set(
+                ["digest", "x-final"]
+                    .into_iter()
+                    .map(|name| Header {
+                        name: name.into(),
+                        value: "ok".into(),
+                    })
+                    .collect(),
+            );
+            Some(slot)
+        }
+        fn poll(&mut self, _: &ExchangeContext, _: &Waker, _: bool) -> Result<ExchangePoll, u16> {
+            Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, vec![], None, std::io::Cursor::new(b"body")),
+                buffered_bytes: 4,
+            })
+        }
+    }
+    let config: HttpConfig = toml::from_str("[[routes]]\ncompression = {gzip=true}").unwrap();
+    let router =
+        Router::with_handler_factory(&config, |_| Ok(std::sync::Arc::new(Upstream))).unwrap();
+    let worker = ExchangeContext::new(
+        aeg_maia::net::Connector::new(),
+        aeg_maia::timer::TimerService::new(),
+        &config,
+    );
+    for coding in ["identity", "gzip", "*;q=0"] {
+        let Reply::Pending(mut pending) =
+            router.respond(&request(&format!("Accept-Encoding: {coding}\r\n")))
+        else {
+            panic!()
+        };
+        let ExchangePoll::Ready { response, .. } =
+            pending.poll(&worker, Waker::noop(), false).unwrap()
+        else {
+            panic!()
+        };
+        let trailers = pending.take_response_trailers();
+        if coding == "*;q=0" {
+            assert_eq!(response.status, 406);
+            assert!(trailers.is_none() && pending.take_upload().is_none());
+        } else {
+            assert!(pending.take_upload().is_some());
+            let trailers = trailers.unwrap().take();
+            assert_eq!(header(&trailers, "x-final"), Some("ok"));
+            assert_eq!(header(&trailers, "digest").is_some(), coding == "identity");
+        }
+    }
+}

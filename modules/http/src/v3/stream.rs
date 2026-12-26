@@ -9,7 +9,7 @@ use crate::exchange::{Pause, Progress, Source};
 use crate::response::{Body, Outbound, StreamReply, error_status};
 use crate::scheduler::BodyRead;
 use crate::websocket::extended::{self, Opened, Opening, Socket};
-use crate::{BodyMode, Header, HttpContext, StreamResponse, request_id};
+use crate::{BodyMode, ExchangePoll, Header, HttpContext, StreamResponse, request_id};
 use aeg_maia::net::quic::{Input, Output};
 use std::io;
 use std::sync::atomic::Ordering;
@@ -69,8 +69,17 @@ impl Stream {
         }
     }
 
-    fn charge(&mut self) -> Result<(), u16> {
-        let bytes = crate::upload::retained_bytes(
+    fn source_bytes(&self) -> usize {
+        self.info.buffered.saturating_add(
+            self.info
+                .trailers
+                .as_ref()
+                .map_or(0, crate::ResponseTrailers::buffered_bytes),
+        )
+    }
+
+    fn retained_bytes(&self) -> usize {
+        crate::upload::retained_bytes(
             self.head_bytes,
             self.context.as_ref(),
             self.mode.exchange_bytes(),
@@ -81,8 +90,14 @@ impl Stream {
                 .as_ref()
                 .map_or(0, |opening| opening.buffered_bytes()),
         )
-        .saturating_add(self.info.buffered);
-        self.lease.retain(bytes).then_some(()).ok_or(503)
+        .saturating_add(self.source_bytes())
+    }
+
+    fn charge(&mut self) -> Result<(), u16> {
+        self.lease
+            .retain(self.retained_bytes())
+            .then_some(())
+            .ok_or(503)
     }
 
     pub(super) fn blocked(&self) -> bool {
@@ -97,6 +112,10 @@ impl Stream {
 
     pub(super) fn sending(&self) -> bool {
         self.source.is_some()
+    }
+
+    pub(super) fn duplex(&self) -> bool {
+        self.writing.is_some() && matches!(self.mode, BodyMode::Exchange(_))
     }
 
     pub(super) fn wants_write(&self) -> bool {
@@ -147,10 +166,19 @@ impl Stream {
         if self.socket.is_some() {
             return self.poll_socket(rx, tx, ctx, max_body_read);
         }
-        if self.writing.is_none() {
+        if self.duplex() {
+            // A full send window or an undrained HEADERS frame must not
+            // suspend the receive direction. Once the status is committed,
+            // upload errors abort the stream instead of sending another head.
+            match self.receive(rx, tx, ctx) {
+                Ok(None) => {}
+                Err(Error::Connection(code)) => return Err(code),
+                Err(Error::Http(_)) | Ok(Some(_)) => self.reset = true,
+            }
+        } else if self.writing.is_none() {
             let result = self.receive(rx, tx, ctx);
             let status = match result {
-                Ok(Some(reply)) => self.respond(reply, tx, ctx).err(),
+                Ok(Some(reply)) => self.respond(reply, tx, ctx, rx.available().len()).err(),
                 Ok(None) => {
                     // Schedule the phase we parked in. A single turn can
                     // consume HEADERS, the entire body, and start a response.
@@ -167,7 +195,10 @@ impl Stream {
                 self.info = Source::default();
                 let status = error_status(status);
                 let response = StreamResponse::new(status, Vec::new(), Some(0), io::empty());
-                if self.respond(Reply::Http(response.into()), tx, ctx).is_err() {
+                if self
+                    .respond(Reply::Http(response.into()), tx, ctx, 0)
+                    .is_err()
+                {
                     self.reset = true;
                 }
             }
@@ -181,7 +212,10 @@ impl Stream {
             return Ok(());
         }
         if let Some(start) = self.writing {
-            if ctx.now >= self.write_deadline(start, tx, ctx.config) {
+            if self.duplex() {
+                ctx.wake_at(self.request_deadline(ctx.config));
+            }
+            if !self.reset && ctx.now >= self.write_deadline(start, tx, ctx.config) {
                 if max_body_read != 0
                     && self
                         .info
@@ -193,18 +227,84 @@ impl Stream {
                     }
                 }
                 self.reset = true;
-            } else {
+            } else if !self.reset {
                 if tx.data.is_empty() && !tx.finish {
                     self.produce(tx, ctx, max_body_read);
+                    if tx.finish {
+                        self.finish_response(tx, ctx);
+                    }
                 }
                 ctx.wake_at(self.write_deadline(start, tx, ctx.config));
             }
+            // A partial chunked trailer block and the final byte of a
+            // fixed response can both wait across turns with fields held.
+            if !tx.finish && !self.reset {
+                if self.duplex() {
+                    self.reset = !Self::retain_duplex(
+                        self.retained_bytes(),
+                        &mut self.lease,
+                        rx,
+                        tx,
+                        ctx.control_growth(),
+                    );
+                } else if self.info.trailers.is_some() {
+                    self.reset = !self.lease.retain(self.source_bytes());
+                }
+            }
             if tx.finish || self.reset {
                 self.source = None;
+                if self.duplex() {
+                    self.release_upload();
+                }
                 self.lease.retain(0);
             }
         }
         Ok(())
+    }
+
+    fn release_upload(&mut self) {
+        self.mode = BodyMode::default();
+        self.context = None;
+        self.head_bytes = 0;
+        self.decoder = Default::default();
+    }
+
+    fn finish_response(&mut self, tx: &mut Output, ctx: &mut Turn<'_>) {
+        if !self.duplex() && self.info.trailers.is_none() {
+            return;
+        }
+        let trailers = self.info.take_trailers();
+        let bytes = if trailers.is_empty() {
+            Vec::new()
+        } else {
+            let fields: Vec<_> = trailers
+                .iter()
+                .map(|h| (h.name.as_bytes(), h.value.as_bytes()))
+                .collect();
+            if headers::section_size(&fields) > ctx.control.max_field_section_size {
+                self.reset = true;
+                return;
+            }
+            // A static QPACK section has no dependency on the encoder
+            // stream, even if the final DATA consumed all send credit.
+            frame::headers(&fields)
+        };
+        // Sending the last response bytes may also cancel an open upload.
+        // Both reliable streams must fit the same grant, including any
+        // feedback produced while decoding request trailers this turn.
+        let feedback = ctx.control.feedback.len();
+        if self.duplex() && !self.complete {
+            ctx.control.cancel(self.decoder.id);
+        }
+        let needed = Output::queued_capacity(tx.data.len() + bytes.len()).max(tx.data.capacity());
+        if needed.saturating_add(ctx.control_growth()) > self.lease.buffer_limit() {
+            // The transport emits the cancellation when it handles Reset.
+            ctx.control.feedback.truncate(feedback);
+            self.reset = true;
+            return;
+        }
+        tx.data.reserve_exact(bytes.len());
+        tx.data.extend(bytes);
     }
 
     fn write_deadline(&self, start: Instant, tx: &Output, config: &crate::HttpConfig) -> Instant {
@@ -409,18 +509,7 @@ impl Stream {
         } else {
             socket.buffered_bytes()
         };
-        // QUIC lends the current receive and transmit buffers during poll.
-        // Leave space for the unread tail and the reliable STREAM envelope.
-        let queued = tx
-            .data
-            .capacity()
-            .max(Output::queued_capacity(tx.data.len()));
-        if held
-            .saturating_add(queued)
-            .saturating_add(rx.available().len())
-            > self.lease.buffer_limit()
-            || !self.lease.retain(held)
-        {
+        if !Self::retain_duplex(held, &mut self.lease, rx, tx, 0) {
             self.reset = true;
             return Ok(());
         }
@@ -444,6 +533,26 @@ impl Stream {
             ctx.wake_at(self.write_deadline(start, tx, ctx.config));
         }
         Ok(())
+    }
+
+    fn retain_duplex(
+        held: usize,
+        lease: &mut Lease,
+        rx: &Input<'_>,
+        tx: &Output,
+        control_growth: usize,
+    ) -> bool {
+        // QUIC lends the current receive and transmit buffers during poll.
+        // Leave space for the unread tail and the reliable STREAM envelope.
+        let queued = tx
+            .data
+            .capacity()
+            .max(Output::queued_capacity(tx.data.len()));
+        held.saturating_add(queued)
+            .saturating_add(control_growth)
+            .saturating_add(rx.available().len())
+            <= lease.buffer_limit()
+            && lease.retain(held)
     }
 
     fn receive(
@@ -488,11 +597,17 @@ impl Stream {
             // readable and can wake us with a final response before that
             // fragment arrives. A poll with no new input must be bounded.
             if let BodyMode::Exchange(exchange) = &mut self.mode {
-                let progress = exchange
+                let poll = exchange
                     .poll(ctx.exchanges, ctx.waker, self.complete)
-                    .and_then(|poll| {
-                        poll.advance(exchange.as_mut(), self.complete, &mut self.paused, ctx.now)
-                    })
+                    .map_err(Error::Http)?;
+                if self.writing.is_some() && self.complete && matches!(poll, ExchangePoll::Receive)
+                {
+                    self.release_upload();
+                    self.charge().map_err(Error::Http)?;
+                    return Ok(None);
+                }
+                let progress = poll
+                    .advance(exchange.as_mut(), self.complete, &mut self.paused, ctx.now)
                     .map_err(Error::Http)?;
                 match progress {
                     Progress::Wait(when) => {
@@ -512,6 +627,9 @@ impl Stream {
                         }
                     }
                     Progress::Ready(response, info) => {
+                        if self.writing.is_some() {
+                            return Err(Error::Http(500));
+                        }
                         self.info = info;
                         return Ok(Some(Reply::Http(response.into())));
                     }
@@ -530,6 +648,11 @@ impl Stream {
                 let http = self.context.as_mut().ok_or(Error::Http(400))?;
                 self.complete = true;
                 self.last_progress = ctx.now;
+                if self.writing.is_some() {
+                    // Poll the upload half with complete=true until it
+                    // flushes its final bytes, trailers and END_STREAM.
+                    continue;
+                }
                 let reply = http.finish_multiplexed(ctx.handler, std::mem::take(&mut self.mode));
                 match StreamReply::try_from(reply).map_err(Error::Http)? {
                     StreamReply::Ready(response, source) => {
@@ -632,7 +755,14 @@ impl Stream {
                     ctx.waker.wake_by_ref();
                     return Ok(None);
                 }
-                Some(Event::Trailers) | None => rx.consume(consumed),
+                Some(Event::Trailers(fields)) => {
+                    if let BodyMode::Exchange(exchange) = &mut self.mode {
+                        exchange.trailers(fields).map_err(Error::Http)?;
+                        self.charge().map_err(Error::Http)?;
+                    }
+                    rx.consume(consumed);
+                }
+                None => rx.consume(consumed),
             }
         }
         ctx.waker.wake_by_ref();
@@ -644,6 +774,7 @@ impl Stream {
         mut reply: Reply,
         tx: &mut Output,
         ctx: &mut Turn<'_>,
+        unread: usize,
     ) -> Result<(), u16> {
         // Keep the context until the response is committed. An encoding or
         // capacity failure must reuse the same ID for the fallback response.
@@ -660,6 +791,11 @@ impl Stream {
                 res.status,
                 std::mem::take(&mut res.headers),
                 crate::fields::ResponseMode::Http {
+                    declaration: self
+                        .info
+                        .trailers
+                        .as_mut()
+                        .and_then(crate::ResponseTrailers::take_declaration),
                     length: res.length,
                     head_only: head,
                 },
@@ -673,8 +809,15 @@ impl Stream {
                 )
             }
         };
-        let limit = self.lease.buffer_limit();
-        let available = limit.saturating_sub(self.info.buffered);
+        let limit = self
+            .lease
+            .buffer_limit()
+            .saturating_sub(if self.info.upload.is_some() {
+                unread
+            } else {
+                0
+            });
+        let available = limit.saturating_sub(self.source_bytes());
         let (bytes, body) = headers::response(
             status,
             fields,
@@ -687,11 +830,21 @@ impl Stream {
             },
         )
         .map_err(|error| error.status(self.info.asynchronous))?;
-        self.mode = BodyMode::default();
+        self.mode = match self.info.upload.take() {
+            Some(upload) if body => BodyMode::Exchange(upload),
+            _ => BodyMode::default(),
+        };
+        let duplex = matches!(self.mode, BodyMode::Exchange(_));
         // The flow hands its receive/send reservation to this tick. The new
         // source and HEADERS (possibly following 100 Continue) must both fit
         // before committing a status, a log or another large allocation.
-        let source_bytes = if body { self.info.buffered } else { 0 };
+        let source_bytes = if duplex {
+            self.retained_bytes()
+        } else if body {
+            self.source_bytes()
+        } else {
+            0
+        };
         let head = Output::queued_capacity(tx.data.len() + bytes.len());
         let first_data = if source_bytes > 0 {
             Output::queued_capacity(DATA_PREFIX + 1)
@@ -702,16 +855,12 @@ impl Stream {
         // An early final response also queues a decoder-stream cancellation.
         // Measure the real allocation and the envelope alongside HEADERS.
         let feedback = ctx.control.feedback.len();
-        if !self.complete && matches!(reply, Reply::Http(_)) {
+        if !self.complete && !duplex && matches!(reply, Reply::Http(_)) {
             ctx.control.cancel(self.decoder.id);
         }
         // The transport's existing reservation already includes session state
         // from before poll. Account for any growth and reliable frame overhead.
-        let growth = ctx
-            .control
-            .queued_bytes()
-            .saturating_sub(ctx.initial_control_bytes);
-        let limit = limit.saturating_sub(growth);
+        let limit = limit.saturating_sub(ctx.control_growth());
         if source_bytes.saturating_add(needed) > limit || !self.lease.retain(source_bytes) {
             // The fallback response or the transport reset will cancel once.
             ctx.control.feedback.truncate(feedback);
@@ -752,30 +901,34 @@ impl Stream {
             tx.data.reserve_exact(bytes.len() + extra);
             tx.data.extend(bytes);
         }
-        self.head_bytes = 0;
-        // The request must be released before waiting for response credit.
-        // Drop it in place when neither access logging nor Phase Log needs it.
-        if ctx.config.access_log
-            || self
-                .context
-                .as_ref()
-                .is_some_and(|http| http.phases.is_some())
-        {
+        // Log at head commitment in either mode. The upload half keeps
+        // only trailer declarations until it validates the final section.
+        let log = if duplex {
+            self.context.as_mut().map(HttpContext::take_for_duplex_log)
+        } else {
+            self.context.take()
+        };
+        self.head_bytes = self.context.as_ref().map_or(0, HttpContext::head_bytes);
+        if ctx.config.access_log || log.as_ref().is_some_and(|http| http.phases.is_some()) {
             ctx.fields.record(
                 ctx.logs,
                 ctx.config,
                 status,
-                || self.context.take().ok_or(rejection_id),
+                || log.ok_or(rejection_id),
                 Some(&self.lease),
                 Some(ctx.tls),
             );
-        } else {
-            self.context = None;
         }
         self.writing = Some(ctx.now);
         match reply {
             Reply::Http(res) => {
-                self.decoder = Default::default();
+                if duplex {
+                    // A coalesced request suffix or an already pending
+                    // write can progress even without a new QUIC event.
+                    ctx.waker.wake_by_ref();
+                } else {
+                    self.decoder = Default::default();
+                }
                 tx.finish = !body;
                 self.source = body.then_some(res);
             }

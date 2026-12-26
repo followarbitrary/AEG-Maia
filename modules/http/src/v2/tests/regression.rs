@@ -14,7 +14,7 @@ impl Handler for Download {
     }
 }
 
-fn delivered(mut wire: &[u8]) -> [usize; 2] {
+pub(super) fn delivered(mut wire: &[u8]) -> [usize; 2] {
     let mut bytes = [0, 0];
     while !wire.is_empty() {
         let frame = parse(wire).unwrap().unwrap();

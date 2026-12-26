@@ -12,6 +12,8 @@ mod pool;
 mod request;
 mod response;
 mod tls;
+mod upload;
+use upload::{Destination, RequestBody, Upload};
 
 use crate::config::{default_group_limit, validate_proxy_limit};
 pub(crate) use balance::shared::{SharedWorker, regions};
@@ -503,18 +505,29 @@ impl ReverseProxyHandler {
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
         let origin = self.group.nodes[index].clone();
-        let (output, remaining, host_offset, opening) = if multiplexed {
+        let (upload, host_offset, opening) = if multiplexed {
             let remaining = prepared.remaining();
             let fields = prepared.fields(origin.tls.is_some(), self.forwarded_hosts.get())?;
             (
-                Vec::new(),
-                remaining,
+                RequestBody {
+                    remaining,
+                    ..Default::default()
+                },
                 0,
                 Some(multiplexed::Opening::new(version, fields)),
             )
         } else {
             let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
-            (head.bytes, head.remaining, head.host_offset, None)
+            (
+                RequestBody {
+                    output: head.bytes,
+                    remaining: head.remaining,
+                    chunked: head.chunked,
+                    ..Default::default()
+                },
+                head.host_offset,
+                None,
+            )
         };
         // Connection-bound authentication must not pass an identity to the
         // next client or inherit an existing upstream authentication context.
@@ -551,13 +564,12 @@ impl ReverseProxyHandler {
             decoder: Decoder::new(request.method == "HEAD"),
             opening,
             host_offset,
-            head_len: output.len(),
-            output,
-            sent: 0,
-            remaining,
-            defer_end: streaming && request.version.is_multiplexed(),
+            head_len: upload.output.len(),
+            upload,
+            continuation: None,
+            trailers: None,
+            forward_trailers: !upgrade && request::accepts_trailers(request),
             poolable: !private && (!upgrade || multiplexed),
-            ended: false,
         }))
     }
 }
@@ -610,7 +622,11 @@ impl Handler for ReverseProxyHandler {
         // Usually bodyless. A wrapping handler may also delegate here after
         // buffering a complete body. Never emit framing for bytes we lack.
         let pending = self.start(ctx, false).and_then(|mut exchange| {
-            if exchange.remaining.is_some_and(|n| n != ctx.body.len()) {
+            if exchange
+                .upload
+                .remaining
+                .is_some_and(|n| n != ctx.body.len())
+            {
                 return Err(400);
             }
             if !ctx.body.is_empty() {
@@ -670,13 +686,11 @@ pub(crate) struct Relay {
     opening: Option<Box<multiplexed::Opening>>,
     started: bool,
     decoder: Decoder,
-    // Only one receive batch is accepted before the next attempted flush.
-    output: Vec<u8>,
-    sent: usize,
-    remaining: Option<usize>,
-    defer_end: bool,
+    upload: RequestBody,
+    continuation: Option<Box<dyn Exchange>>,
+    trailers: Option<crate::ResponseTrailers>,
+    forward_trailers: bool,
     poolable: bool,
-    ended: bool,
 }
 
 struct Http1Output<'a> {
@@ -729,7 +743,7 @@ impl Exchange for Relay {
 
     #[cfg(any(windows, target_os = "linux"))]
     fn large_http1_uploads(&self) -> bool {
-        self.opening.is_none() && self.origin.tls.is_none() && self.output.is_empty()
+        self.opening.is_none() && self.origin.tls.is_none() && self.upload.output.is_empty()
     }
 
     fn uses_proxy_timeouts(&self) -> bool {
@@ -737,38 +751,27 @@ impl Exchange for Relay {
     }
 
     fn buffered_bytes(&self) -> usize {
-        (self.output.capacity() + self.decoder.buffered_bytes())
+        (self.upload.buffered_bytes() + self.decoder.buffered_bytes())
             .saturating_add(self.opening.as_ref().map_or(0, |o| o.buffered_bytes()))
     }
 
     fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
-        if bytes.is_empty() || self.ended {
+        self.upload.chunk(bytes)
+    }
+
+    fn trailers(&mut self, fields: Vec<crate::Header>) -> Result<(), u16> {
+        if !self.upload.chunked && self.opening.is_none() {
             return Err(400);
         }
-        if let Some(n) = &mut self.remaining {
-            *n = n.checked_sub(bytes.len()).ok_or(400u16)?;
-            // A short first read must not cause a later, larger batch to
-            // double the retained capacity beyond the admitted fragment.
-            #[cfg(any(windows, target_os = "linux"))]
-            if !self.defer_end && bytes.len() > 8192 && self.output.is_empty() {
-                #[cfg(windows)]
-                if bytes.len() == crate::v1::SOCKET_CHUNK && self.output.capacity() < bytes.len() {
-                    let batch = UPLOAD_BATCH.take();
-                    if batch.capacity() != 0 {
-                        self.output = batch;
-                    }
-                }
-                self.output.reserve_exact(bytes.len());
-            }
-            self.output.extend_from_slice(bytes);
-        } else if self.opening.is_some() {
-            self.output.extend_from_slice(bytes);
-        } else {
-            write!(self.output, "{:x}\r\n", bytes.len()).expect("write to Vec");
-            self.output.extend_from_slice(bytes);
-            self.output.extend_from_slice(b"\r\n");
-        }
-        Ok(())
+        self.upload.trailers(fields)
+    }
+
+    fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+        self.continuation.take()
+    }
+
+    fn take_response_trailers(&mut self) -> Option<crate::ResponseTrailers> {
+        self.trailers.take()
     }
 
     fn poll(
@@ -915,7 +918,7 @@ impl Relay {
             if self.head_len > request::MAX_HEAD_BYTES {
                 return Err(431);
             }
-            self.output.splice(
+            self.upload.output.splice(
                 self.host_offset..self.host_offset + old_len,
                 origin.key.authority.bytes(),
             );
@@ -966,14 +969,8 @@ impl Relay {
         http1: Option<Http1Output<'_>>,
         upgrade: Option<&HttpContext>,
     ) -> Result<RelayPoll, u16> {
-        if complete && !self.ended {
-            match self.remaining {
-                Some(0) => {}
-                Some(_) => return Err(400),
-                None if self.opening.is_none() => self.output.extend_from_slice(b"0\r\n\r\n"),
-                None => {}
-            }
-            self.ended = true;
+        if complete {
+            self.upload.finish()?;
         }
         if let Some((group, status)) = self.pending.take() {
             if let Some(wait) = self.select_pending(worker, group, status)? {
@@ -1013,7 +1010,7 @@ impl Relay {
             return Ok(RelayPoll::Http(ExchangePoll::Wait(None)));
         }
         let sent_all = complete
-            && self.output.is_empty()
+            && self.upload.output.is_empty()
             && (self.origin.tls.is_none() || !socket.wants_write());
         // Read early rejections even when the upload is blocked, but never
         // accept a response before sending any part of the current request.
@@ -1094,7 +1091,20 @@ impl Relay {
                 && selected.as_ref().is_some_and(Selection::managed)
                 && !self.decoder.complete())
             .then(Arc::default);
+            let duplex = !sent_all
+                && head.status < 300
+                && upgrade.is_none()
+                && !self.decoder.body_buffered()
+                && crate::response::send_body(head.status, head.length, self.decoder.head_request);
+            if self.forward_trailers && head.length.is_none() {
+                self.trailers = self.decoder.capture_trailers();
+                if let Some(slot) = &mut self.trailers {
+                    slot.declare(head.declaration);
+                }
+            }
             let body = UpstreamBody {
+                read_blocked: false,
+                write_blocked: false,
                 keep_watch,
                 selected,
                 _worker_slot: self.worker_slot.take(),
@@ -1105,22 +1115,33 @@ impl Relay {
                     .then(|| (worker.upstreams.clone(), self.origin.key.clone())),
                 decoder: std::mem::replace(&mut self.decoder, Decoder::new(false)),
             };
+            let buffered_bytes = body.decoder.buffered_bytes();
+            let response = if duplex {
+                let shared = Arc::new(std::sync::Mutex::new(body));
+                self.continuation = Some(Box::new(Upload {
+                    body: std::mem::take(&mut self.upload),
+                    destination: Destination::Http1(shared.clone()),
+                }));
+                StreamResponse::new(
+                    head.status,
+                    head.headers,
+                    head.length,
+                    upload::Reader(shared),
+                )
+            } else {
+                StreamResponse::new(head.status, head.headers, head.length, body)
+            };
             return Ok(RelayPoll::Http(ExchangePoll::Ready {
-                buffered_bytes: body.decoder.buffered_bytes(),
-                response: StreamResponse::new(head.status, head.headers, head.length, body),
+                buffered_bytes,
+                response,
             }));
         }
-        // HTTP/2 and HTTP/3 can deliver trailers after the declared length.
-        // Until the stream ends and they validate, withhold the byte that
-        // completes the HTTP/1 request (the final header LF for an empty body).
-        // Chunked requests already defer the terminating chunk until complete.
-        let hold = self.defer_end && !self.ended && self.remaining == Some(0);
-        let end = self.output.len() - usize::from(hold);
-        if self.sent < end {
-            match socket.write(&self.output[self.sent..end]) {
+        let end = self.upload.output.len();
+        if self.upload.sent < end {
+            match socket.write(&self.upload.output[self.upload.sent..end]) {
                 Ok(n) if n > 0 => {
                     self.started = true;
-                    self.sent += n;
+                    self.upload.sent += n;
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                     return Ok(RelayPoll::Http(ExchangePoll::Yield));
@@ -1140,7 +1161,7 @@ impl Relay {
                 Ok(_) => return Err(502),
                 Err(e) => return Err(gateway_error(e)),
             }
-            if self.sent < end {
+            if self.upload.sent < end {
                 // A successful short write is progress, not EAGAIN. A
                 // continuously writable edge-triggered socket need not
                 // signal again. Retry on a bounded continuation first.
@@ -1151,18 +1172,16 @@ impl Relay {
                 socket.set_interest_once(true, true);
                 return Ok(RelayPoll::Http(ExchangePoll::Wait(None)));
             }
-            if !hold {
-                self.output.clear();
-                self.sent = 0;
-                #[cfg(windows)]
-                if end == crate::v1::SOCKET_CHUNK
-                    && self.output.capacity() == end
-                    && !self.defer_end
-                    && self.remaining.is_some()
-                    && self.origin.tls.is_none()
-                {
-                    UPLOAD_BATCH.set(std::mem::take(&mut self.output));
-                }
+            self.upload.output.clear();
+            self.upload.sent = 0;
+            #[cfg(windows)]
+            if end == crate::v1::SOCKET_CHUNK
+                && self.upload.output.capacity() == end
+                && !self.upload.chunked
+                && self.upload.remaining.is_some()
+                && self.origin.tls.is_none()
+            {
+                UPLOAD_BATCH.set(std::mem::take(&mut self.upload.output));
             }
         }
         // A successful TLS write only queues plaintext. Drain ciphertext
@@ -1193,7 +1212,10 @@ impl Relay {
             socket.set_interest_once(true, false);
         }
         if complete {
-            crate::wire::release(&crate::wire::REQUEST, std::mem::take(&mut self.output));
+            crate::wire::release(
+                &crate::wire::REQUEST,
+                std::mem::take(&mut self.upload.output),
+            );
             Ok(RelayPoll::Http(ExchangePoll::Wait(None)))
         } else {
             Ok(RelayPoll::Http(ExchangePoll::Receive))
@@ -1202,6 +1224,8 @@ impl Relay {
 }
 
 struct UpstreamBody {
+    read_blocked: bool,
+    write_blocked: bool,
     keep_watch: bool,
     selected: Option<Selection>,
     _worker_slot: Option<Permit>,
@@ -1229,10 +1253,8 @@ impl Read for UpstreamBody {
         }
         // One wake suffices even if client flow control delays the next read.
         if !self.keep_watch {
-            socket.set_interest_once(
-                matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock),
-                false,
-            );
+            self.read_blocked = matches!(&result, Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+            socket.set_interest_once(self.read_blocked, self.write_blocked);
         }
         result
     }
@@ -1463,7 +1485,7 @@ mod tests {
             value: bytes.to_string(),
         });
         let mut relay = handler.start(&request, true).unwrap();
-        relay.output.reserve_exact(bytes);
+        relay.upload.output.reserve_exact(bytes);
         let chunk = [b'x'; 8192];
         for _ in 0..bytes / chunk.len() {
             relay.chunk(&chunk).unwrap();
@@ -1485,11 +1507,13 @@ mod tests {
             match poll(&mut relay) {
                 ExchangePoll::Wait(Some(_)) => ready(),
                 ExchangePoll::Yield => {
-                    assert!(relay.sent > sent && relay.sent < relay.output.len());
-                    sent = relay.sent;
+                    assert!(
+                        relay.upload.sent > sent && relay.upload.sent < relay.upload.output.len()
+                    );
+                    sent = relay.upload.sent;
                 }
                 ExchangePoll::Wait(None) => {
-                    assert!(sent > 0 && sent == relay.sent);
+                    assert!(sent > 0 && sent == relay.upload.sent);
                     break;
                 }
                 _ => panic!("expected a partial upload"),
@@ -2004,7 +2028,7 @@ mod tests {
             }
             for streaming in [false, true] {
                 let relay = handler.start(&request, streaming).unwrap();
-                let wire = std::str::from_utf8(&relay.output).unwrap();
+                let wire = std::str::from_utf8(&relay.upload.output).unwrap();
                 assert!(wire.contains("\r\nHost: origin.test:80\r\n"));
                 assert!(!wire.contains("forged"));
                 assert_eq!(wire.contains("Public.test:8080"), expected, "{wire}");
@@ -2074,7 +2098,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_length_http2_and_http3_relays_defer_only_the_last_byte_until_validation() {
+    fn fixed_length_http2_and_http3_relays_defer_the_terminator_until_validation() {
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         origin.set_nonblocking(true).unwrap();
         let handler =
@@ -2131,8 +2155,12 @@ mod tests {
             assert!(full.ends_with(&format!("\r\n\r\n{body}")));
             for version in [Version::Http2, Version::Http3] {
                 ctx.request.version = version;
-                assert_eq!(send(&ctx, false), &full[..full.len() - 1]);
-                assert_eq!(send(&ctx, true), full);
+                let partial = send(&ctx, false);
+                assert!(partial.contains("Transfer-Encoding: chunked\r\n"));
+                assert!(!partial.contains("Content-Length:"));
+                let chunks: String = body.chars().map(|b| format!("1\r\n{b}\r\n")).collect();
+                assert!(partial.ends_with(&format!("\r\n\r\n{chunks}")));
+                assert_eq!(send(&ctx, true), format!("{partial}0\r\n\r\n"));
             }
         }
     }
@@ -2156,13 +2184,13 @@ mod tests {
             value: (2 * SOCKET_CHUNK).to_string(),
         });
         let mut relay = handler.start(&request, true).unwrap();
-        let head = relay.output.clone();
+        let head = relay.upload.output.clone();
         let deadline = Instant::now() + Duration::from_secs(5);
         let flush = |relay: &mut Relay, complete| loop {
             assert!(Instant::now() < deadline);
             match relay.poll(&worker, Waker::noop(), complete).unwrap() {
                 ExchangePoll::Receive if !complete => break,
-                ExchangePoll::Wait(None) if complete && relay.output.is_empty() => break,
+                ExchangePoll::Wait(None) if complete && relay.upload.output.is_empty() => break,
                 ExchangePoll::Wait(_) | ExchangePoll::Yield => std::thread::yield_now(),
                 _ => panic!("unexpected relay state"),
             }
@@ -2178,7 +2206,7 @@ mod tests {
             let batch = vec![byte; SOCKET_CHUNK];
             relay.chunk(&batch).unwrap();
             assert_eq!(relay.buffered_bytes(), SOCKET_CHUNK);
-            let ptr = relay.output.as_ptr();
+            let ptr = relay.upload.output.as_ptr();
             assert_eq!(*allocation.get_or_insert(ptr), ptr);
             flush(&mut relay, byte == b'b');
             assert_eq!(relay.buffered_bytes(), 0);
@@ -2201,12 +2229,12 @@ mod tests {
         let mut relay = plain.start(&request, true).unwrap();
         assert!(!relay.large_http1_uploads()); // The request head is still queued.
         for size in [12 * 1024, 16 * 1024] {
-            relay.output.clear();
-            relay.sent = 0;
+            relay.upload.output.clear();
+            relay.upload.sent = 0;
             assert!(relay.large_http1_uploads());
             relay.chunk(&vec![b'x'; size]).unwrap();
             assert_eq!(relay.buffered_bytes(), size);
-            relay.sent = size - 1;
+            relay.upload.sent = size - 1;
             assert!(!relay.large_http1_uploads());
         }
 
@@ -2216,7 +2244,7 @@ mod tests {
         };
         let tls = ReverseProxyHandler::from_upstream("https://origin.test", Some(&policy)).unwrap();
         let mut relay = tls.start(&request, true).unwrap();
-        relay.output.clear();
+        relay.upload.output.clear();
         assert!(!relay.large_http1_uploads());
     }
 

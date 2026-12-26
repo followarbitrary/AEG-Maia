@@ -46,6 +46,8 @@ pub use config::{
     CacheConfig, CompressionConfig, HttpConfig, MatchType, ProxyHttpVersion, RouteConfig,
     SiteConfig, SiteTlsConfig, TrustedProxy, UpstreamConfig, WebSocketUpstream,
 };
+#[doc(hidden)]
+pub use exchange::ResponseTrailers;
 pub use handlers::RouteHandlers;
 pub use phase::{
     Continuation, HttpSubmodule, Phase, PhaseAction, PhaseConfig, PhaseHandler, PhaseLog,

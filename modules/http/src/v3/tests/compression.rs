@@ -223,6 +223,7 @@ fn early_error_reserves_cancellation_before_committing_headers() {
         400,
         vec![],
         crate::fields::ResponseMode::Http {
+            declaration: None,
             length: Some(0),
             head_only: false,
         },

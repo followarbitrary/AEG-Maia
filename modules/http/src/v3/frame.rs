@@ -199,7 +199,7 @@ pub(super) enum Error {
 pub(super) enum Event<'a> {
     Head(Request, Option<u64>),
     Data(&'a [u8]),
-    Trailers,
+    Trailers(Vec<crate::Header>),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -410,9 +410,9 @@ impl RequestStream {
             self.length = length;
             Ok(Event::Head(head, length))
         } else {
-            headers::trailers(fields, request.ok_or(Http(400))?).map_err(Http)?;
+            let trailers = headers::trailers(fields, request.ok_or(Http(400))?).map_err(Http)?;
             self.phase = Phase::Trailers;
-            Ok(Event::Trailers)
+            Ok(Event::Trailers(trailers))
         }
     }
 
@@ -797,7 +797,7 @@ mod tests {
                         assert!((1..=DATA_BATCH).contains(&data.len()));
                         body.extend_from_slice(data);
                     }
-                    Event::Trailers => trailers = true,
+                    Event::Trailers(_) => trailers = true,
                 }
             }
             assert!(input.is_empty());

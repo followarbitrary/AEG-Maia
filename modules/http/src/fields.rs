@@ -316,7 +316,7 @@ pub(crate) fn trailers(
     fields: Vec<Field>,
     request: &Request,
     max_bytes: usize,
-) -> Result<(), Error> {
+) -> Result<Vec<Header>, Error> {
     if fields.len() > MAX_HEADERS {
         return Err(Error::Status(431));
     }
@@ -330,25 +330,24 @@ pub(crate) fn trailers(
             .filter(|h| h.name == "trailer")
             .flat_map(|h| trailer_names(&h.value))
     };
-    // Discard values immediately and avoid a second allocation entirely
-    // for short or undeclared lists.
-    let mut actual = Vec::with_capacity(if declared && !small { fields.len() } else { 0 });
+    let mut headers = Vec::with_capacity(fields.len());
     for field in fields {
-        let (name, _) = decode_field(field, &mut remaining, true)?;
-        if forbidden_trailer(&name) {
+        let (name, value) = decode_field(field, &mut remaining, true)?;
+        if forbidden_trailer(&name)
+            || (declared && small && !declarations().any(|n| name.eq_ignore_ascii_case(n)))
+        {
             return Err(Error::Status(400));
         }
-        if declared {
-            if !small {
-                actual.push(name);
-            } else if !declarations().any(|n| name.eq_ignore_ascii_case(n)) {
-                return Err(Error::Status(400));
-            }
-        }
+        headers.push(Header {
+            name: name.into_owned(),
+            value,
+        });
     }
-    if actual.is_empty() {
-        return Ok(());
+    if !declared || small {
+        return Ok(headers);
     }
+    // Sort references only. Repeated values must keep their wire order.
+    let mut actual: Vec<_> = headers.iter().map(|h| h.name.as_str()).collect();
     // Only actual fields are bounded by MAX_HEADERS. Scan the potentially
     // much longer list of declarations once, without allocating per token.
     actual.sort_unstable();
@@ -365,7 +364,7 @@ pub(crate) fn trailers(
             matched[index] = true;
             remaining -= 1;
             if remaining == 0 {
-                return Ok(());
+                return Ok(headers);
             }
         }
     }
@@ -414,6 +413,7 @@ pub(crate) enum ResponseMode {
     Http {
         length: Option<u64>,
         head_only: bool,
+        declaration: Option<Box<str>>,
     },
     WebSocket,
 }
@@ -424,9 +424,14 @@ pub(crate) fn response(
     mode: ResponseMode,
     request_id: &str,
 ) -> Result<(ResponseFields<'_>, bool), u16> {
-    let (length, head_only) = match mode {
-        ResponseMode::Http { length, head_only } => (length, head_only),
-        ResponseMode::WebSocket => (None, false),
+    let websocket = matches!(mode, ResponseMode::WebSocket);
+    let (length, head_only, declaration) = match mode {
+        ResponseMode::Http {
+            length,
+            head_only,
+            declaration,
+        } => (length, head_only, declaration),
+        ResponseMode::WebSocket => (None, false, None),
     };
     strip_request_ids(&mut headers).map_err(|_| 500u16)?;
     let fields = Head::new(
@@ -441,14 +446,10 @@ pub(crate) fn response(
     for h in &mut headers {
         h.name.make_ascii_lowercase();
     }
-    let output = ResponseFields {
+    let mut output = ResponseFields {
         application: headers,
         date: fields.date,
-        content_type: if matches!(mode, ResponseMode::WebSocket) {
-            None
-        } else {
-            fields.content_type
-        },
+        content_type: if websocket { None } else { fields.content_type },
         length: fields.length.map(crate::response::Decimal::new),
         id: request_id,
     };
@@ -459,7 +460,18 @@ pub(crate) fn response(
         }
         bytes = add_header_size(bytes, name, value).map_err(|_| 500u16)?;
     }
-    Ok((output, send_body(status, length, head_only)))
+    let body = send_body(status, length, head_only);
+    // A sanitized proxy declaration is optional. Do not reject an otherwise
+    // valid message when the generated fields exhaust the head budget.
+    if let Some(names) = declaration.filter(|names| {
+        body && output.len() < MAX_HEADERS && add_header_size(bytes, "trailer", names).is_ok()
+    }) {
+        output.application.push(Header {
+            name: "trailer".into(),
+            value: names.into_string(),
+        });
+    }
+    Ok((output, body))
 }
 
 // Both encoders see lower-case response fields. Avoid retaining credentials,

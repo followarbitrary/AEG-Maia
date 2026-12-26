@@ -24,7 +24,7 @@ pub(super) fn trailers(
     fields: Vec<Field>,
     request: &Request,
     config: &HttpConfig,
-) -> Result<(), u16> {
+) -> Result<Vec<crate::Header>, u16> {
     fields::trailers(fields, request, config.max_header_bytes).map_err(failure)
 }
 
@@ -43,6 +43,7 @@ mod tests {
             status,
             headers.to_vec(),
             fields::ResponseMode::Http {
+                declaration: None,
                 length,
                 head_only: false,
             },
@@ -257,7 +258,10 @@ mod tests {
             ("X-Digest", Err(PROTOCOL_ERROR)),
             ("connection", Err(PROTOCOL_ERROR)),
         ] {
-            assert_eq!(trailers(raw(&[(field, "1")]), &req, &config), expected);
+            assert_eq!(
+                trailers(raw(&[(field, "1")]), &req, &config).map(|_| ()),
+                expected
+            );
         }
         let (req, _) = decode(&[]).unwrap();
         assert_eq!(
@@ -283,12 +287,18 @@ mod tests {
             .rev()
             .map(|name| (name.to_ascii_lowercase().into_bytes().into(), vec![b'1']))
             .collect::<Vec<_>>();
-        assert_eq!(trailers(all.clone(), &request, &config), Ok(()));
+        assert_eq!(
+            trailers(all.clone(), &request, &config).unwrap().len(),
+            MAX_HEADERS
+        );
         all[0].0 = b"x-0".into();
-        assert_eq!(trailers(all.clone(), &request, &config), Ok(()));
+        assert_eq!(
+            trailers(all.clone(), &request, &config).unwrap().len(),
+            MAX_HEADERS
+        );
         all[0].0 = b"x-missing".into();
         assert_eq!(trailers(all, &request, &config), Err(400));
-        assert_eq!(trailers(vec![], &request, &config), Ok(()));
+        assert_eq!(trailers(vec![], &request, &config), Ok(vec![]));
     }
 
     fn field(name: &str, value: &str) -> Header {

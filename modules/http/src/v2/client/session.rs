@@ -51,7 +51,7 @@ pub(super) struct Stream {
     pub(super) local_end: bool,
     pub(super) remote_end: bool,
     upload_reset: bool,
-    trailers: bool,
+    trailers: Option<Vec<crate::Header>>,
     closing: Option<Instant>,
     pub(super) data: VecDeque<u8>,
 }
@@ -115,6 +115,7 @@ enum Kind {
     Control,
     Headers,
     Data(usize),
+    Trailers,
     Grant(usize),
 }
 
@@ -129,7 +130,7 @@ impl Batch {
     fn control_bytes(&self) -> usize {
         match self.kind {
             Kind::Control | Kind::Grant(_) => self.bytes.capacity(),
-            Kind::Headers | Kind::Data(_) => 0,
+            Kind::Headers | Kind::Data(_) | Kind::Trailers => 0,
         }
     }
 }
@@ -242,7 +243,15 @@ impl Session {
     }
 
     pub(super) fn has_trailers(&self, id: u32) -> bool {
-        self.streams.get(&id).is_some_and(|s| s.trailers)
+        self.streams.get(&id).is_some_and(|s| s.trailers.is_some())
+    }
+
+    pub(super) fn take_trailers(&mut self, id: u32) -> Vec<crate::Header> {
+        let Some(fields) = self.streams.get_mut(&id).and_then(|s| s.trailers.as_mut()) else {
+            return Vec::new();
+        };
+        self.stream_bytes -= trailer_bytes(fields);
+        std::mem::take(fields)
     }
 
     pub(super) fn get(&mut self, id: u32) -> io::Result<&mut Stream> {
@@ -266,13 +275,8 @@ impl Session {
         {
             return Ok(None);
         }
-        let size = request.iter().try_fold(0usize, |total, (name, value)| {
-            total
-                .checked_add(32 + name.len() + value.len())
-                .filter(|n| *n <= 64 * 1024)
-                .ok_or(INVALID)
-        })?;
-        if request.is_empty() || size > self.header_limit {
+        let size = request_section_size(request)?;
+        if size > self.header_limit {
             return Err(INVALID.into());
         }
         let id = self.next;
@@ -299,7 +303,7 @@ impl Session {
                 local_end: false,
                 remote_end: false,
                 upload_reset: false,
-                trailers: false,
+                trailers: None,
                 closing: None,
                 data: VecDeque::new(),
             },
@@ -377,7 +381,7 @@ impl Session {
                     self.notify_writer(id);
                 }
             }
-            Kind::Data(_) => self.unflushed.push(id),
+            Kind::Data(_) | Kind::Trailers => self.unflushed.push(id),
             Kind::Grant(n) if id == 0 => self.receive.granted(0, n, &mut self.output),
             Kind::Grant(n) => {
                 if let Some(stream) = self.streams.get_mut(&id) {
@@ -404,18 +408,17 @@ impl Session {
         let eof = self.eof;
         let room = self.send > self.reserved && self.output.retained < IO_BUDGET;
         let stream = self.get(id)?;
-        if stream.early_response() {
+        if stream.early_response()
+            || stream.upload_reset
+            || (!stream.extended && stream.remote_end && !stream.local_end)
+        {
             // The reader has been woken. Let it deliver the response even
             // when a write raced a final HEADERS followed by a clean FIN.
             return Err(BLOCKED.into());
         }
-        // Ordinary DATA precedes the final response. Extended CONNECT
+        // A response head does not end an ordinary upload. Extended CONNECT
         // DATA belongs to the tunnel and can only follow a successful head.
-        let sending = if stream.extended {
-            stream.status.is_some_and(|status| status < 300)
-        } else {
-            stream.status.is_none()
-        };
+        let sending = !stream.extended || stream.status.is_some_and(|status| status < 300);
         if eof || stream.local_end || !sending {
             return Err(ErrorKind::BrokenPipe.into());
         }
@@ -440,6 +443,29 @@ impl Session {
         push(&mut frame, DATA, 0, id, &bytes[..n]);
         self.output.push(id, Kind::Data(n), frame);
         Ok(n)
+    }
+
+    pub(super) fn send_trailers(&mut self, id: u32, fields: RequestFields<'_>) -> io::Result<()> {
+        if request_section_size(fields)? > self.header_limit {
+            return Err(INVALID.into());
+        }
+        let stream = self.get(id)?;
+        if stream.extended || stream.local_end {
+            return Err(INVALID.into());
+        }
+        if !stream.started || stream.pending {
+            stream.write_wait = WriteWait::Flush;
+            return Err(BLOCKED.into());
+        }
+        // This is a single cancellable HEADERS/CONTINUATION batch. Unlike
+        // the initial HEADERS it cannot advance the highest opened stream ID.
+        let block = hpack::Encoder::request(fields);
+        let mut bytes = Vec::with_capacity(block.len() + 9 * block.len().div_ceil(MAX_FRAME));
+        headers(&mut bytes, id, true, &block);
+        stream.local_end = true;
+        stream.pending = true;
+        self.output.push(id, Kind::Trailers, bytes);
+        Ok(())
     }
 
     pub(super) fn end(&mut self, id: u32) {
@@ -619,6 +645,7 @@ impl Session {
             self.deadlines.remove(&(at, id));
         }
         stream.head = None;
+        stream.trailers = None;
         stream.request = None;
         let unread = std::mem::take(&mut stream.data).len();
         stream.waker.wake_by_ref();
@@ -914,7 +941,7 @@ impl Session {
             let stop_upload =
                 stream.remote_end && stream.early_response() && !stream.local_end && stream.pending;
             let added = if had_status {
-                0
+                stream.trailers.as_ref().map_or(0, trailer_bytes)
             } else {
                 stream.head.as_ref().map_or(0, fields_bytes)
             };
@@ -953,6 +980,7 @@ impl Stream {
         self.data.capacity()
             + self.request.as_ref().map_or(0, Vec::capacity)
             + self.head.as_ref().map_or(0, fields_bytes)
+            + self.trailers.as_ref().map_or(0, trailer_bytes)
     }
 
     fn notify_reader(&mut self) {
@@ -970,8 +998,7 @@ impl Stream {
             if !end {
                 return Err(INVALID.into());
             }
-            validate_fields(&fields, true)?;
-            self.trailers = true;
+            self.trailers = Some(response_trailers(fields)?);
             self.remote_end = true;
             return Ok(());
         }

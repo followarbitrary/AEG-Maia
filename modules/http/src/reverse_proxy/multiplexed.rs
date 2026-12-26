@@ -11,8 +11,8 @@ use crate::types::{
 use crate::websocket::handshake;
 use crate::wire::ClientIo;
 use crate::{Header, HttpContext, ProxyHttpVersion, StreamResponse};
-use shared::{Checkout, Flight, Route, Signal, Stream, Waiter};
-pub(super) use shared::{Registry, Shared};
+use shared::{Checkout, Flight, Route, Signal, Waiter};
+pub(super) use shared::{Registry, Shared, Stream};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 use std::task::Waker;
@@ -44,6 +44,37 @@ pub(crate) trait Multiplexer: Send {
     }
     fn started(&self, id: u64) -> bool;
     fn has_trailers(&self, id: u64) -> bool;
+    fn take_trailers(&mut self, id: u64) -> Vec<Header>;
+    // Retry after WouldBlock until the terminal section has drained.
+    fn send_trailers(&mut self, id: u64, fields: RequestFields<'_>) -> io::Result<()>;
+}
+
+pub(crate) fn request_section_size(fields: RequestFields<'_>) -> io::Result<usize> {
+    if fields.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    fields.iter().try_fold(0usize, |total, (name, value)| {
+        total
+            .checked_add(32 + name.len() + value.len())
+            .filter(|n| *n <= request::MAX_HEAD_BYTES)
+            .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    })
+}
+
+pub(crate) fn response_trailers(fields: Vec<Field>) -> io::Result<Vec<Header>> {
+    if fields.len() > MAX_HEADERS {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    validate_fields(&fields, true)?;
+    let mut trailers = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        let name = String::from_utf8(name.into_owned()).map_err(|_| io::ErrorKind::InvalidData)?;
+        if !request::hop_by_hop(&name) && name != "x-request-id" {
+            let value = String::from_utf8(value).map_err(|_| io::ErrorKind::InvalidData)?;
+            trailers.push(Header { name, value });
+        }
+    }
+    Ok(trailers)
 }
 
 /// Check interim response fields or trailers received from the origin.
@@ -166,7 +197,7 @@ struct Response {
     headers: Vec<Header>,
     length: Option<u64>,
     body: Vec<u8>,
-    trailers: bool,
+    trailers: Option<String>,
 }
 
 fn parse_response(ctx: Option<&HttpContext>, fields: Vec<Field>) -> Result<Response, u16> {
@@ -184,7 +215,7 @@ fn parse_response(ctx: Option<&HttpContext>, fields: Vec<Field>) -> Result<Respo
     }
     let mut headers = Vec::new();
     let mut length = None;
-    let mut trailers = false;
+    let mut trailers = None;
     let mut protocol = false;
     let mut date = false;
     let mut available = MAX_RESPONSE_HEADER_BYTES - 512;
@@ -217,10 +248,10 @@ fn parse_response(ctx: Option<&HttpContext>, fields: Vec<Field>) -> Result<Respo
             length = Some(n);
             continue;
         }
-        // Ordinary replies and refusals can declare trailers, validated by the
-        // transport and consumed before EOF, not added to the client head.
+        // Preserve an empty declaration for the cache veto even if every
+        // name is filtered from the downstream announcement.
         if name == "trailer" && (ctx.is_none() || status >= 300) {
-            trailers = true;
+            let names = trailers.get_or_insert_with(String::new);
             for field in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                 if !is_token(field)
                     || crate::types::forbidden_trailer(field)
@@ -228,6 +259,7 @@ fn parse_response(ctx: Option<&HttpContext>, fields: Vec<Field>) -> Result<Respo
                 {
                     return Err(502);
                 }
+                super::response::declare(names, field);
             }
             continue;
         }
@@ -273,6 +305,7 @@ pub(super) struct Opening {
     flight: Option<Arc<Flight>>,
     waiting: Option<Waiter>,
     fresh: bool,
+    flushing: bool,
     reply: Option<Response>,
     pub(super) cache_veto: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -286,6 +319,7 @@ impl Opening {
             flight: None,
             waiting: None,
             fresh: false,
+            flushing: false,
             reply: None,
             cache_veto: None,
         })
@@ -296,6 +330,7 @@ impl Opening {
         self.flight = None;
         self.waiting = None;
         self.fresh = false;
+        self.flushing = false;
         self.reply = None;
     }
 
@@ -305,7 +340,9 @@ impl Opening {
             bytes += name.len() + value.capacity();
         }
         if let Some(reply) = &self.reply {
-            bytes += reply.headers.capacity() * size_of::<Header>() + reply.body.capacity();
+            bytes += reply.headers.capacity() * size_of::<Header>()
+                + reply.body.capacity()
+                + reply.trailers.as_ref().map_or(0, String::capacity);
             for header in &reply.headers {
                 bytes += header.name.capacity() + header.value.capacity();
             }
@@ -462,7 +499,7 @@ impl Opening {
         }
         let io = self.stream.as_ref().expect("connected");
         if self.reply.is_none() {
-            let end_request = ctx.is_none() && relay.ended && relay.output.is_empty();
+            let end_request = ctx.is_none() && self.upload_drained(relay);
             let head = io.poll_head(end_request);
             // Check commitment even on an error in this same callback.
             if io.started() && !relay.started {
@@ -606,6 +643,130 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.as_bytes().to_vec().into(), value.as_bytes().to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn blocked_final_data_keeps_a_writer_after_early_response() {
+        use crate::{Exchange, HttpConfig, ReverseProxyHandler};
+        use aeg_maia::{
+            net::{Connector, RemoteEndpoint},
+            timer::TimerService,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // QUIC accepted the entire batch into its DATA frame, but peer
+        // stream credit ran out before the last bytes reached the transport.
+        struct Blocked {
+            queued: bool,
+            credit: Arc<AtomicBool>,
+            finished: Arc<AtomicBool>,
+        }
+        impl Multiplexer for Blocked {
+            fn open(&mut self, _: RequestFields<'_>, _: &Waker) -> io::Result<Option<u64>> {
+                Ok(Some(0))
+            }
+            fn reusable(&self) -> bool {
+                false
+            }
+            fn release(&mut self, _: u64) {}
+            fn started(&self, _: u64) -> bool {
+                true
+            }
+            fn buffered_bytes(&self) -> usize {
+                0
+            }
+            fn drive(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn interest(&mut self, _: u64, _: bool, _: bool) {}
+            fn has_trailers(&self, _: u64) -> bool {
+                false
+            }
+            fn take_trailers(&mut self, _: u64) -> Vec<Header> {
+                unreachable!()
+            }
+            fn send_trailers(&mut self, _: u64, _: RequestFields<'_>) -> io::Result<()> {
+                unreachable!()
+            }
+            fn read(&mut self, _: u64, _: &mut [u8]) -> io::Result<usize> {
+                panic!("no downstream response credit")
+            }
+            fn poll_head(&mut self, _: u64, _: bool) -> io::Result<Option<Vec<Field>>> {
+                Ok(self
+                    .queued
+                    .then(|| fields(&[(":status", "200"), ("content-length", "1")])))
+            }
+            fn write(&mut self, _: u64, bytes: &[u8]) -> io::Result<usize> {
+                assert!(!self.queued, "final batch was duplicated");
+                assert_eq!(bytes, b"abc");
+                self.queued = true;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self, _: u64) -> io::Result<()> {
+                if self.credit.load(Ordering::Relaxed) {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+            fn shutdown(&mut self, id: u64) -> io::Result<()> {
+                self.flush(id)?;
+                assert!(!self.finished.swap(true, Ordering::Relaxed));
+                Ok(())
+            }
+        }
+        let worker = ExchangeContext::new(
+            Connector::new(),
+            TimerService::new(),
+            &HttpConfig::default(),
+        );
+        let endpoint = RemoteEndpoint::new(([127, 0, 0, 1], 443).into()).unwrap();
+        let handler = ReverseProxyHandler::new(endpoint)
+            .with_http_version(ProxyHttpVersion::V2)
+            .unwrap();
+        let mut req = super::super::tests::test_request();
+        req.method = "POST".into();
+        req.headers.push(header("Content-Length", "3"));
+        let mut relay = handler.start(&req, true).unwrap();
+        let credit = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
+        let io = Blocked {
+            queued: false,
+            credit: credit.clone(),
+            finished: finished.clone(),
+        };
+        let route = Route {
+            key: relay.origin.key.clone(),
+            version: ProxyHttpVersion::V3,
+            endpoint,
+        };
+        let permit = worker.proxy_limit.acquire().unwrap();
+        let opening = relay.opening.as_mut().unwrap();
+        opening.version = ProxyHttpVersion::V3;
+        opening.stream = Some(
+            Stream::first(
+                &worker,
+                route,
+                Arc::default(),
+                (Box::new(io), permit),
+                &[],
+                Waker::noop(),
+                false,
+            )
+            .unwrap(),
+        );
+        relay.chunk(b"abc").unwrap();
+        let poll = |e: &mut dyn Exchange| e.poll(&worker, Waker::noop(), true).unwrap();
+        let _ = poll(&mut *relay);
+        let ExchangePoll::Ready { response, .. } = poll(&mut *relay) else {
+            panic!()
+        };
+        let mut upload = relay.take_upload().expect("pending request writer");
+        assert_eq!(response.length, None);
+        assert!(matches!(poll(&mut *upload), ExchangePoll::Wait(_)));
+        credit.store(true, Ordering::Relaxed);
+        assert!(matches!(poll(&mut *upload), ExchangePoll::Receive));
+        assert!(finished.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -769,13 +930,13 @@ mod tests {
                 ("x-public", "keep")
             ])
         );
-        assert_eq!(relay.remaining, None);
+        assert_eq!(relay.upload.remaining, None);
         crate::Exchange::chunk(&mut *relay, b"hello").unwrap();
-        assert_eq!(&relay.output, b"hello");
+        assert_eq!(&relay.upload.output, b"hello");
         req.headers.retain(|h| h.name != "Transfer-Encoding");
         req.headers.push(header("Content-Length", "5"));
         let mut relay = handler.start(&req, true).unwrap();
-        assert_eq!(relay.remaining, Some(5));
+        assert_eq!(relay.upload.remaining, Some(5));
         assert!(
             relay
                 .opening

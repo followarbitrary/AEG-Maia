@@ -155,6 +155,10 @@ pub(crate) fn transformable(
     let Some((kind, subtype)) = mime.split_once('/') else {
         return false;
     };
+    // gRPC negotiates compression per message, including the +json subtype.
+    if crate::types::grpc_type(mime) {
+        return false;
+    }
     if kind.eq_ignore_ascii_case("text") {
         return !subtype.eq_ignore_ascii_case("event-stream");
     }
@@ -213,7 +217,7 @@ pub(crate) fn strip_digests(headers: &mut Vec<Header>) {
     });
 }
 
-fn weaken(headers: &mut Vec<Header>) {
+pub(crate) fn weaken(headers: &mut Vec<Header>) {
     strip_digests(headers);
     headers.retain_mut(|h| {
         if h.name.eq_ignore_ascii_case("etag") && h.value.starts_with('"') {

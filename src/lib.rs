@@ -43,7 +43,7 @@ fn check_with_sources(
 ) -> Result<(Config, variables::Registry, Vec<ConfigSource>), String> {
     let mut sources = Vec::new();
     let loaded = Config::load_with_sources(path, &mut sources)?;
-    let (config, variables) = validate_loaded(loaded, registry, &mut sources)?;
+    let (config, variables, _) = validate_loaded(loaded, registry, &mut sources)?;
     Ok((config, variables, sources))
 }
 
@@ -51,7 +51,7 @@ fn validate_loaded(
     loaded: LoadedConfig,
     registry: &Registry,
     sources: &mut Vec<ConfigSource>,
-) -> Result<(Config, variables::Registry), String> {
+) -> Result<(Config, variables::Registry, net::tls::TlsContextManager), String> {
     let LoadedConfig {
         mut config,
         directory,
@@ -76,10 +76,10 @@ fn validate_loaded(
         },
     )
     .map_err(|e| format!("configuration snapshot: {e}"))?;
-    let variables = registry.validate_with_variables(&config)?;
+    let (variables, tls) = registry.prepare_contexts(&config, sources)?;
     #[cfg(any(target_os = "linux", windows))]
     shared_layout(&config, registry)?;
-    Ok((config, variables))
+    Ok((config, variables, tls))
 }
 
 /// Preflight and allocation must use exactly the same native layout and limit.

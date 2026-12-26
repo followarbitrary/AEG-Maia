@@ -75,6 +75,44 @@ fn http_registry() -> Registry {
 }
 
 #[test]
+fn http_declares_transport_policy_without_opening_keys() {
+    let http = HttpModule::new();
+    assert!(http.validate_and_declare_tls(None).unwrap().is_empty());
+    let config = toml::Value::Table(toml::toml! {
+        versions = ["v1", "v3", "v2"]
+        [tls]
+        certificate = "missing.crt"
+        private_key = "missing.key"
+        handshake_timeout_ms = 1234
+        missing_sni = "reject"
+        [tls.session]
+        enabled = false
+        [[sites]]
+        server_names = ["site.example"]
+        [sites.tls]
+        certificate = "site.crt"
+        private_key = "site.key"
+    });
+    let contexts = http.validate_and_declare_tls(Some(&config)).unwrap();
+    assert_eq!(contexts.len(), 1);
+    let spec = &contexts[0];
+    assert_eq!(spec.name, "default");
+    assert_eq!(spec.certificate, "missing.crt");
+    assert_eq!(spec.private_key, "missing.key");
+    assert_eq!(spec.handshake_timeout_ms, 1234);
+    assert_eq!(spec.missing_sni, SniPolicy::Reject);
+    assert!(!spec.session.enabled);
+    assert_eq!(spec.sni[0].server_names, ["site.example"]);
+    assert_eq!(spec.sni[0].certificate, "site.crt");
+    assert_eq!(spec.sni[0].private_key, "site.key");
+    assert_eq!(
+        spec.tcp_alpn,
+        Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+    );
+    assert_eq!(spec.quic_alpn, Some(vec![b"h3".to_vec()]));
+}
+
+#[test]
 fn inline_tls_parse_is_pure_and_defaults_only_the_timeout() {
     let directory =
         std::env::temp_dir().join(format!("maia-http-tls-absent-{}", std::process::id()));
@@ -291,6 +329,9 @@ fn v3_uses_only_udp_and_requires_valid_tls_at_check() {
         .insert("version".into(), "v3".into());
     registry.validate(&config).unwrap();
     assert!(registry.listener_plan(&config).unwrap().is_empty());
+    let (_, contexts) = registry.validate_with_contexts(&config).unwrap();
+    assert!(contexts.tcp("http", "default").is_err());
+    assert!(contexts.quic("http", "default").is_ok());
     let udp = registry.udp_listener_plan(&config).unwrap();
     assert_eq!(udp.len(), 1);
     assert_eq!(udp[0].address, "127.0.0.1:443".parse().unwrap());

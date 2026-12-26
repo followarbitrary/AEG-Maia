@@ -9,7 +9,7 @@ use crate::{
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
     module::{PeerInfo, Registry},
-    net::ListenerBinding,
+    net::{ListenerBinding, tls::TlsContextManager},
     timer::{DispatchBudget, TimerId, TimerService},
 };
 use std::{
@@ -187,11 +187,30 @@ fn cancel_timer(timers: &TimerService, timer: &mut Option<TimerId>) {
     }
 }
 
+// Keep TLS bound to the same generation as the listener assignments, even
+// while deferred or awaiting a same-slot restart. No key material goes over IPC.
+#[cfg(target_os = "linux")]
+type GenerationTls = TlsContextManager;
+#[cfg(windows)]
+type GenerationTls = [u8; 32];
+
+fn generation_tls(contexts: TlsContextManager) -> GenerationTls {
+    #[cfg(target_os = "linux")]
+    {
+        contexts
+    }
+    #[cfg(windows)]
+    {
+        contexts.certificate_digest()
+    }
+}
+
 /// Freeze UDP assignments alongside listener declarations. Supervisor slots
 /// span generations, so even the first worker may be far from slot zero.
 /// A replacement for the same slot always inherits the same assignments.
 #[derive(Default)]
 struct Bindings {
+    tls: GenerationTls,
     tcp: Vec<ListenerBinding>,
     udp: BTreeMap<usize, Vec<ListenerBinding>>,
     // Stable across same-generation respawn. The public routing label is
@@ -210,6 +229,7 @@ impl Bindings {
             udp.entry(*slot).or_default().push(binding);
         }
         Ok(Self {
+            tls: Default::default(),
             tcp: registry.listener_plan(config)?,
             udp,
             udp_labels: Default::default(),
@@ -386,6 +406,7 @@ enum ReloadMode {
 // Keep these together even if the generation is deferred. The files may
 // have changed again by the time its workers are started or activated.
 struct Candidate {
+    tls: GenerationTls,
     config: Arc<Config>,
     fingerprint: ConfigFingerprint,
     logger: Logger,
@@ -456,7 +477,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let mut sources = Vec::new();
     let loaded = Config::load_with_sources(&path, &mut sources)?;
     let fingerprint = loaded.fingerprint;
-    let (config, variables) = crate::validate_loaded(loaded, &registry, &mut sources)?;
+    let (config, variables, tls) = crate::validate_loaded(loaded, &registry, &mut sources)?;
     let config = Arc::new(config);
     // Block control signals before the PID/lock becomes externally visible,
     // including slow log preparation. Restore the caller's mask only after the
@@ -526,6 +547,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         pid_file,
     };
     master.begin_generation(Candidate {
+        tls: generation_tls(tls),
         config,
         fingerprint,
         logger,
@@ -548,14 +570,17 @@ impl Master {
         Ok(())
     }
 
-    fn begin_generation(&mut self, candidate: Candidate) -> Result<()> {
+    fn begin_generation(&mut self, mut candidate: Candidate) -> Result<()> {
         let config = candidate.config.clone();
         self.check_shared_layout(&config)?;
         let slots: Vec<_> = (0..)
             .filter(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
             .take(config.process.workers)
             .collect();
-        let bindings = Arc::new(Bindings::plan(&self.registry, &config, &slots)?);
+        let bindings = Arc::new(Bindings {
+            tls: std::mem::take(&mut candidate.tls),
+            ..Bindings::plan(&self.registry, &config, &slots)?
+        });
         // validate_loaded already encoded this immutable worker snapshot
         // before any preparation or deferral of the generation.
         // Bind new listener addresses transactionally. Existing descriptors remain open.
@@ -757,6 +782,7 @@ impl Master {
         // The parent closes its copy immediately after fork; payloads bypass master.
         let peer_inbox = self.peer_namespace.bind(slot, incarnation)?;
         let mut inherited_listeners = worker::Listeners {
+            tls: Default::default(),
             tcp: Vec::with_capacity(bindings.tcp.len()),
             udp: Vec::new(),
             handoff: self.udp_handoff(slot, generation, bindings),
@@ -817,6 +843,7 @@ impl Master {
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let peers = self.take_worker_peers();
                 run_worker(&child, worker_logger, |logger| {
+                    inherited_listeners.tls = bindings.tls.for_worker()?;
                     worker::run(
                         &child,
                         peers,
@@ -872,6 +899,7 @@ impl Master {
                 &self.job,
                 &self.peer_namespace,
                 incarnation,
+                bindings.tls,
                 tcp,
                 udp,
                 self.udp_handoff(slot, generation, &bindings),
@@ -1160,7 +1188,8 @@ impl Master {
                 );
                 return Ok(());
             }
-            let (config, variables) = crate::validate_loaded(loaded, &self.registry, &mut sources)?;
+            let (config, variables, tls) =
+                crate::validate_loaded(loaded, &self.registry, &mut sources)?;
             if config.timer.backend != self.config.timer.backend {
                 return Err("timer.backend is immutable until master restart".into());
             }
@@ -1174,6 +1203,7 @@ impl Master {
                 .with_context("master", None, None);
             validate_logs(&logger, &self.pid_file, &sources)?;
             let candidate = Candidate {
+                tls: generation_tls(tls),
                 config: Arc::new(config),
                 fingerprint,
                 logger,
@@ -2118,6 +2148,7 @@ mod tests {
 
     fn test_candidate(master: &Master) -> Candidate {
         Candidate {
+            tls: Default::default(),
             config: master.config.clone(),
             logger: master.logger.clone(),
             fingerprint: [2; 32],

@@ -354,6 +354,7 @@ impl Poller {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    tls_certificates: [u8; 32],
     namespace: String,
     tcp: Vec<ListenerBinding>,
     udp: Vec<ListenerBinding>,
@@ -373,6 +374,7 @@ fn spawn_worker<'a>(
     job: &Job,
     namespace: &Namespace,
     incarnation: u64,
+    tls_certificates: [u8; 32],
     tcp: impl Iterator<Item = (&'a ListenerBinding, &'a TcpListener)>,
     udp: impl Iterator<Item = (&'a ListenerBinding, &'a UdpSocket)>,
     handoff: Vec<crate::net::quic::Handoff>,
@@ -383,6 +385,7 @@ fn spawn_worker<'a>(
     let (tcp, tcp_sockets): (Vec<_>, Vec<_>) = tcp.map(|(b, s)| (b.clone(), s)).unzip();
     let (udp, udp_sockets): (Vec<_>, Vec<_>) = udp.map(|(b, s)| (b.clone(), s)).unzip();
     let snapshot = serde_json::to_vec(&Snapshot {
+        tls_certificates,
         namespace: namespace.0.clone(),
         tcp,
         udp,
@@ -498,7 +501,11 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
     let protocol::Wire::Init(init) = protocol::Wire::decode(&channel.initial(deadline)?)? else {
         return Err("expected initial binary configuration snapshot".into());
     };
-    let variables = registry.validate_with_variables(&init.config)?;
+    let (variables, tls) = registry.validate_with_contexts(&init.config)?;
+    if tls.certificate_digest() != snapshot.tls_certificates {
+        return Err("worker TLS certificates differ from the validated generation".into());
+    }
+    listeners.tls = tls;
     let (bytes, regions) = crate::shared_layout(&init.config, &registry)?;
     let memory = SharedMemory::open_named(&snapshot.namespace, bytes, &regions)?;
     let logger = worker_logger(pid, &init, variables, snapshot.logs)?;

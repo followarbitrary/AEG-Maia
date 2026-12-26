@@ -116,6 +116,7 @@ fn listener_routes_release_accept_lock_and_ignore_stale_events_after_quit() {
         incarnation: 1,
         config: Arc::new(config),
         variables: logger.variables().clone(),
+        tls: Default::default(),
         logger,
         events: Arc::new(EventBus::new()),
         timers: crate::timer::TimerService::new(),

@@ -1,6 +1,11 @@
 //! Protocol-neutral, bounded nonblocking TLS for accepted and outbound connections.
 //! No sockets, threads, or process-global crypto provider are created.
 
+mod context;
+pub use context::{
+    QuicTlsContext, SniCertificateConfig, SniPolicy, TcpTlsContext, TlsContextManager,
+    TlsContextSpec, normalize_server_name,
+};
 pub use rustls;
 pub mod hello;
 pub mod session;
@@ -25,26 +30,40 @@ pub fn load_server_config(
     cert_path: &str,
     key_path: &str,
 ) -> Result<Arc<rustls::ServerConfig>, String> {
-    let certified_key = load_certified_key(cert_path, key_path)?;
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS versions: {e}"))?
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(
-            certified_key,
-        )));
-    configure_sessions(&mut config, &SessionPolicy::default())?;
-    Ok(Arc::new(config))
+    TlsContextSpec {
+        certificate: cert_path.into(),
+        private_key: key_path.into(),
+        tcp_alpn: Some(Vec::new()),
+        ..Default::default()
+    }
+    .load_tcp()
 }
 
-/// Load bounded PEM material for a protocol-owned certificate resolver.
+/// Load bounded PEM material for a certificate resolver.
 /// Uses the explicit ring provider and verifies certificate/key consistency.
 pub fn load_certified_key(
     cert_path: &str,
     key_path: &str,
 ) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    load_certified_key_with(cert_path, key_path, |path| File::open(path))
+}
+
+fn load_certified_key_with(
+    cert_path: &str,
+    key_path: &str,
+    mut open: impl FnMut(&str) -> io::Result<File>,
+) -> Result<Arc<rustls::sign::CertifiedKey>, String> {
+    let mut read_pem = |path: &str| {
+        let file = open(path).map_err(|e| format!("TLS file {path:?}: {e}"))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_PEM_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("TLS file {path:?}: {e}"))?;
+        if bytes.len() as u64 > MAX_PEM_BYTES {
+            return Err(format!("TLS file {path:?} exceeds 1 MiB"));
+        }
+        Ok(bytes)
+    };
     let cert_bytes = read_pem(cert_path)?;
     let key_bytes = read_pem(key_path)?;
     let certificates = parse_certificates(&cert_bytes).map_err(|e| match e {
@@ -107,18 +126,6 @@ fn parse_pem<T: PemObject>(mut bytes: &[u8]) -> Result<Vec<T>, pem::Error> {
         bytes = bytes[len..].trim_ascii_start();
     }
     Ok(items)
-}
-
-fn read_pem(path: &str) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| format!("TLS file {path:?}: {e}"))?;
-    let mut bytes = Vec::new();
-    file.take(MAX_PEM_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("TLS file {path:?}: {e}"))?;
-    if bytes.len() as u64 > MAX_PEM_BYTES {
-        return Err(format!("TLS file {path:?} exceeds 1 MiB"));
-    }
-    Ok(bytes)
 }
 
 /// TLS over a caller-supplied **nonblocking** transport.

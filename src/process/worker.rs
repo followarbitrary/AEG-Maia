@@ -199,6 +199,7 @@ pub(super) enum Exit {
 
 #[derive(Default)]
 pub(super) struct Listeners {
+    pub(super) tls: crate::net::tls::TlsContextManager,
     pub(super) tcp: Vec<(ListenerBinding, TcpListener)>,
     pub(super) udp: Vec<(ListenerBinding, UdpSocket)>,
     pub(super) handoff: Vec<crate::net::quic::Handoff>,
@@ -274,6 +275,7 @@ pub(super) fn run(
         config: Arc::from(config),
         // Reuse the master-prepared snapshot; never register getters again after fork.
         variables: logger.variables().clone(),
+        tls: listeners.tls,
         logger,
         events: Arc::new(EventBus::new()),
         // Construct a fresh queue after fork; no master timer state is inherited.

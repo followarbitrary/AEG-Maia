@@ -12,7 +12,7 @@ use crate::admission::{Lease, StreamAdmission};
 use crate::types::AccessFields;
 use crate::{AccessLog, ExchangeContext, Handler, HttpConfig, WorkerState};
 use aeg_maia::module::WorkerContext;
-use aeg_maia::net::{TlsHandshakeInfo, quic, tls::rustls};
+use aeg_maia::net::{TlsHandshakeInfo, quic, tls::QuicTlsContext};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::Instant;
@@ -26,19 +26,11 @@ pub(super) struct Http3 {
     fields: AccessFields,
 }
 
-pub(super) fn start(
-    ctx: &WorkerContext,
-    state: &WorkerState,
-    tls: Arc<rustls::ServerConfig>,
-) -> Server {
+pub(super) fn start(ctx: &WorkerContext, state: &WorkerState, tls: &QuicTlsContext) -> Server {
     let c = &state.config;
     let limits = quic::Config {
         max_connections: c.max_connections,
-        handshake_timeout_ms: c
-            .tls
-            .as_ref()
-            .expect("validated HTTP/3 TLS")
-            .handshake_timeout_ms,
+        handshake_timeout_ms: tls.handshake_timeout_ms(),
         idle_timeout_ms: c.idle_timeout_ms,
         keep_alive_timeout_ms: c.effective_keep_alive_timeout_ms(),
         // A stream admitted before GOAWAY may still need to finish its upload,
@@ -62,7 +54,7 @@ pub(super) fn start(
         fields: state.access_fields,
     };
     ctx.connector
-        .quic_server("http", limits, tls, app, ctx.timers.clone())
+        .quic_server_with_context("http", limits, tls, app, ctx.timers.clone())
 }
 
 impl quic::Budget for Lease {

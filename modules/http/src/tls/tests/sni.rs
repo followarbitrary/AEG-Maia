@@ -1,4 +1,5 @@
 use super::*;
+use aeg_maia::net::tls::{TlsContextManager, load_certified_key};
 
 mod replay;
 
@@ -254,22 +255,15 @@ fn sni_parse_and_dns_validation_are_strict() {
     tls.validate_structure().unwrap();
 }
 
-#[test]
-fn validation_checks_every_sni_certificate_and_key_before_startup() {
-    let default = Fixture::new();
-    let other = Fixture::new();
-    let mismatched = Fixture::new();
+fn sni_config(default: &Fixture, other: &Fixture) -> Config {
     let mut config = default.config();
-    let tls = config
-        .modules
-        .get_mut("http")
-        .unwrap()
-        .as_table_mut()
-        .unwrap()
-        .get_mut("tls")
-        .unwrap()
+    let tls = config.modules.get_mut("http").unwrap()["tls"]
         .as_table_mut()
         .unwrap();
+    tls.insert(
+        "server_names".into(),
+        toml::Value::Array(vec!["default.example".into()]),
+    );
     tls.insert(
         "sni".into(),
         toml::Value::Array(vec![toml::Value::Table(toml::toml! {
@@ -278,6 +272,23 @@ fn validation_checks_every_sni_certificate_and_key_before_startup() {
             private_key = (other.tls.private_key.clone())
         })]),
     );
+    config
+}
+
+fn tcp_server(contexts: &TlsContextManager) -> Arc<rustls::ServerConfig> {
+    contexts
+        .tcp("http", "default")
+        .unwrap()
+        .server_config()
+        .clone()
+}
+
+#[test]
+fn validation_checks_every_sni_certificate_and_key_before_startup() {
+    let default = Fixture::new();
+    let other = Fixture::new();
+    let mismatched = Fixture::new();
+    let config = sni_config(&default, &other);
     http_registry().validate(&config).unwrap();
     let cert = std::fs::read(&other.tls.certificate).unwrap();
     let key = std::fs::read(&other.tls.private_key).unwrap();
@@ -356,11 +367,13 @@ fn session_configuration_defaults_bounds_and_core_effects() {
 
 #[test]
 fn sessions_resume_only_for_same_sni_and_same_worker_configuration() {
-    let mut default = Fixture::new();
+    let default = Fixture::new();
     let other = Fixture::new();
-    default.tls.server_names = vec!["default.example".into()];
-    default.tls.sni = vec![entry(&other, &["other.example"])];
-    let server = default.tls.load().unwrap();
+    let mut config = sni_config(&default, &other);
+    let registry = http_registry();
+    let (_, template) = registry.validate_with_contexts(&config).unwrap();
+    let worker = template.for_worker().unwrap();
+    let server = tcp_server(&worker);
     let client = client_config(&[&default, &other], true);
     let (_, first) = handshake(server.clone(), client.clone(), "default.example").unwrap();
     assert_eq!(first.handshake_kind(), Some(rustls::HandshakeKind::Full));
@@ -375,16 +388,19 @@ fn sessions_resume_only_for_same_sni_and_same_worker_configuration() {
         Some(rustls::HandshakeKind::Full)
     );
     assert_certificate(&peer, &other);
-    // Loading configuration for another worker creates a fresh core cache.
-    let (_, fresh) = handshake(
-        default.tls.load().unwrap(),
-        client.clone(),
-        "default.example",
-    )
-    .unwrap();
+    // A second worker inherits the same credentials with a fresh session cache.
+    let second = template.for_worker().unwrap();
+    let (_, fresh) = handshake(tcp_server(&second), client, "default.example").unwrap();
     assert_eq!(fresh.handshake_kind(), Some(rustls::HandshakeKind::Full));
-    default.tls.session.enabled = false;
-    let server = default.tls.load().unwrap();
+    config.modules.get_mut("http").unwrap()["tls"]
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "session".into(),
+            toml::Value::Table(toml::toml! { enabled = false }),
+        );
+    let (_, disabled) = registry.validate_with_contexts(&config).unwrap();
+    let server = tcp_server(&disabled);
     let client = client_config(&[&default, &other], true);
     for _ in 0..2 {
         let (_, disabled) = handshake(server.clone(), client.clone(), "default.example").unwrap();
@@ -430,13 +446,12 @@ fn mixed_protocols_keep_alpn_and_sessions_separate_and_share_the_sni_resolver() 
         let udp = registry.udp_listener_plan(&config).unwrap();
         assert_eq!(tcp.len(), 1);
         assert_eq!(udp.len(), usize::from(versions.contains(&"v3")));
-        let servers = HttpConfig::parse(config.modules.get("http"))
-            .unwrap()
-            .load_tls()
-            .unwrap();
-        let (server, _) = servers.tcp.unwrap();
-        assert_eq!(servers.quic.is_some(), !udp.is_empty());
-        if let Some(quic) = servers.quic {
+        let (_, contexts) = registry.validate_with_contexts(&config).unwrap();
+        let server = tcp_server(&contexts);
+        let quic = contexts.quic("http", "default");
+        assert_eq!(quic.is_ok(), !udp.is_empty());
+        if let Ok(quic) = quic {
+            let quic = quic.server_config();
             assert_eq!(udp[0].address, tcp[0].address);
             assert_eq!(quic.alpn_protocols, [b"h3".to_vec()]);
             assert!(Arc::ptr_eq(&quic.cert_resolver, &server.cert_resolver));

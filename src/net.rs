@@ -525,6 +525,15 @@ impl Connection {
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
             .set_nodelay(enabled)
     }
+    /// Create the per-connection TLS engine after admission using the
+    /// worker's prepared server policy. No file access or registry lookup.
+    pub fn start_tls_context(&mut self, context: &tls::TcpTlsContext) -> io::Result<()> {
+        self.start_tls_server(
+            context.server_config().clone(),
+            std::time::Duration::from_millis(context.handshake_timeout_ms()),
+        )
+    }
+
     /// Upgrade in place before any application I/O; register with the worker connector.
     pub fn start_tls_server(
         &mut self,

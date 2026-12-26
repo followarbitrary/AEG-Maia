@@ -319,6 +319,9 @@ impl Runtime {
         }
     }
     fn health(&mut self, expected: &str) {
+        self.health_with_ca(expected, "cert.pem");
+    }
+    fn health_with_ca(&mut self, expected: &str, ca: &str) {
         self.master.assert_running();
         // One fresh curl connection. Exclude concurrent probes of other sites
         // and protocols as well as records from earlier requests.
@@ -351,7 +354,7 @@ impl Runtime {
                 "--max-time",
                 "2",
                 "--cacert",
-                "cert.pem",
+                ca,
                 "--resolve",
                 &resolve,
                 "--include",
@@ -708,9 +711,40 @@ fn established_tls_incomplete_request_times_out_and_logs_the_transport_peer() {
 }
 
 #[test]
+fn same_generation_respawn_uses_the_original_tls_context_without_pem_files() {
+    let mut runtime = Runtime::start();
+    runtime.health("initial\n");
+    let dir = &runtime.directory.0;
+    fs::rename(dir.join("cert.pem"), dir.join("client-ca.pem")).unwrap();
+    fs::rename(dir.join("key.pem"), dir.join("key.offline")).unwrap();
+
+    let worker: i32 = runtime
+        .events()
+        .lines()
+        .find(|line| line.contains("master: spawned generation=1 slot=0 "))
+        .and_then(|line| line.split_whitespace().find_map(|s| s.strip_prefix("pid=")))
+        .expect("initial worker PID")
+        .parse()
+        .unwrap();
+    assert!(worker > 1 && worker != runtime.master.group);
+    // SAFETY: target only the one child of our isolated test master.
+    unsafe {
+        assert_eq!(libc::getpgid(worker), runtime.master.group);
+        assert_eq!(libc::kill(worker, libc::SIGKILL), 0);
+    }
+    runtime.wait_log(&format!(" pid={worker} status={}|", libc::SIGKILL));
+    let events = runtime.wait_log(" incarnation=2|");
+    assert_eq!(events.matches("master: spawned generation=1 ").count(), 2);
+    // A fresh client must verify the original certificate after replacement.
+    runtime.health_with_ca("initial\n", "client-ca.pem");
+    runtime.master.signal(libc::SIGQUIT);
+    assert!(runtime.master.wait().success());
+}
+
+#[test]
 fn reload_if_changed_leaves_external_tls_files_to_forced_reload() {
     let mut runtime = Runtime::start();
-    // A missing key would fail module validation. The live worker still has
+    // A missing key would fail TLS preflight. The live worker still has
     // its original credentials and unchanged TOML must skip that validation.
     fs::remove_file(runtime.directory.0.join("key.pem")).unwrap();
     runtime.master.signal(libc::SIGUSR1);

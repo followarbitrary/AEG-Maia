@@ -64,7 +64,7 @@ use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, WorkerContext};
-use aeg_maia::net::tls::rustls;
+use aeg_maia::net::tls::{TcpTlsContext, TlsContextSpec};
 use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
 use aeg_maia::timer::TimerService;
 use aeg_maia::variables::RegistryBuilder;
@@ -74,7 +74,9 @@ use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+use std::time::Duration;
+use std::time::Instant;
 
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
@@ -192,7 +194,7 @@ struct WorkerState {
     exchanges: Arc<ExchangeContext>,
     admission: Admission,
     draining: bool,
-    tls: Option<(Arc<rustls::ServerConfig>, Duration)>,
+    tls: Option<TcpTlsContext>,
 }
 
 #[cfg(windows)]
@@ -362,15 +364,24 @@ impl Module for HttpModule {
     }
 
     fn validate(&self, config: Option<&toml::Value>) -> Result<(), String> {
+        for spec in self.validate_and_declare_tls(config)? {
+            spec.validate()?;
+        }
+        Ok(())
+    }
+
+    fn validate_and_declare_tls(
+        &self,
+        config: Option<&toml::Value>,
+    ) -> Result<Vec<TlsContextSpec>, String> {
         let config = HttpConfig::parse(config)?;
         phase::PhaseEngine::compile(&config, &self.submodules)?;
-        config.load_tls()?;
         validate_proxy_files(&config.upstreams, &config.routes)?;
         for (index, site) in config.sites.iter().enumerate() {
             validate_proxy_files(&site.upstreams, &site.routes)
                 .map_err(|error| format!("HTTP sites[{index}]: {error}"))?;
         }
-        Ok(())
+        Ok(config.effective_tls()?.into_iter().collect())
     }
 
     fn register_variables(
@@ -468,14 +479,25 @@ impl Module for HttpModule {
         let phases = phase::PhaseEngine::compile(&config, &self.submodules)?;
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = !config.listen.is_empty();
+        // Resolve every required handle up front. A missing context must fail
+        // startup before the worker can accept connections or run HTTP hooks.
+        let tcp = config.tcp_mode();
+        let tls = if tcp.is_some() && config.tls.is_some() {
+            Some(ctx.tls.tcp(self.name(), tls::DEFAULT_CONTEXT)?.clone())
+        } else {
+            None
+        };
+        let quic = if config.supports("v3") {
+            Some(ctx.tls.quic(self.name(), tls::DEFAULT_CONTEXT)?)
+        } else {
+            None
+        };
         let custom = self
             .handler_factory
             .as_ref()
             .map(|factory| factory(ctx, &config))
             .transpose()?;
         let (handler, forwarded_hosts) = router::worker_handler(&config, custom)?;
-        // Certificate/key I/O and rustls state are worker-private, loaded once.
-        let tls::Servers { tcp: tls, quic } = config.load_tls()?;
         let mut exchanges = ExchangeContext::for_worker(
             ctx.connector.clone(),
             ctx.timers.clone(),
@@ -518,7 +540,7 @@ impl Module for HttpModule {
         };
         let mut state = WorkerState {
             _phase_modules: phase_modules,
-            tcp: config.tcp_mode(),
+            tcp,
             #[cfg(target_os = "linux")]
             balance_proxy_connections,
             quic: None,
@@ -624,11 +646,8 @@ impl Module for HttpModule {
         connection
             .set_tcp_nodelay(state.config.tcp_nodelay)
             .map_err(|error| format!("set TCP_NODELAY: {error}"))?;
-        if let Some((server, timeout)) = &state.tls {
-            if connection
-                .start_tls_server(server.clone(), *timeout)
-                .is_err()
-            {
+        if let Some(tls) = &state.tls {
+            if connection.start_tls_context(tls).is_err() {
                 // TLS setup failure affects only this connection.
                 return Ok(());
             }

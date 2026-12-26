@@ -6,7 +6,7 @@
 //! then inherited by direct `fork` on Linux. On Windows the same executable
 //! builds an equivalent registry in every worker and repeats validation and
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
-//! `validate`, `register_variables`, `validate_variables`, `listeners`,
+//! `validate`, `validate_and_declare_tls`, `register_variables`, `validate_variables`, `listeners`,
 //! `udp_listeners`, and `shared_regions` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
@@ -25,6 +25,7 @@
 use crate::config::Config;
 use crate::event::EventBus;
 use crate::memory::RegionSpec;
+use crate::net::tls::{TlsContextManager, TlsContextSpec};
 use crate::net::{AcceptedConnection, ListenerBinding, ListenerSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -93,6 +94,8 @@ pub struct WorkerContext {
     pub variables: crate::variables::Registry,
     /// Core capabilities for worker-private outbound TCP and assigned UDP listeners.
     pub connector: crate::net::Connector,
+    /// Prepared inbound contexts with private session caches for this worker.
+    pub tls: TlsContextManager,
     pub pool: crate::memory::BufferPool,
     /// Persistent mapping inherited by every generation of this master.
     pub shared: Arc<crate::memory::SharedMemory>,
@@ -129,6 +132,18 @@ pub trait Module: Send + Sync {
     /// Called during configuration validation. Do not start threads or acquire resources.
     fn validate(&self, _config: Option<&toml::Value>) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Validate the module and declare inbound TLS policy in one pass. The
+    /// registry calls this instead of `validate` so core can prepare every
+    /// identity once, before the generation is started. Return only policy
+    /// and paths. Existing modules without TLS retain their validation hook.
+    fn validate_and_declare_tls(
+        &self,
+        config: Option<&toml::Value>,
+    ) -> Result<Vec<TlsContextSpec>, String> {
+        self.validate(config)?;
+        Ok(Vec::new())
     }
 
     /// Declare variable names and inert dynamic resolvers during configuration.
@@ -299,6 +314,24 @@ impl Registry {
         &self,
         config: &Config,
     ) -> Result<crate::variables::Registry, String> {
+        self.validate_with_contexts(config)
+            .map(|(variables, _)| variables)
+    }
+
+    /// Prepare the immutable variable plan and all server contexts for a
+    /// single configuration. Nothing is installed globally or in the registry.
+    pub fn validate_with_contexts(
+        &self,
+        config: &Config,
+    ) -> Result<(crate::variables::Registry, TlsContextManager), String> {
+        self.prepare_contexts(config, &mut Vec::new())
+    }
+
+    pub(crate) fn prepare_contexts(
+        &self,
+        config: &Config,
+        sources: &mut Vec<crate::config::ConfigSource>,
+    ) -> Result<(crate::variables::Registry, TlsContextManager), String> {
         crate::logging::LoggingModule::validate(config.modules.get("logging"))?;
         let names: BTreeSet<&str> = self.modules.iter().map(|module| module.name()).collect();
         for name in config.modules.keys() {
@@ -306,15 +339,17 @@ impl Registry {
                 return Err(format!("configuration refers to unknown module {name:?}"));
             }
         }
+        let mut tls = TlsContextManager::default();
         for module in &self.modules {
             module
-                .validate(config.modules.get(module.name()))
+                .validate_and_declare_tls(config.modules.get(module.name()))
+                .and_then(|specs| tls.register(module.name(), specs, sources))
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
         }
         self.listener_plan(config)?;
         self.udp_listener_plan(config)?;
         self.shared_plan(config)?;
-        self.variable_plan(config)
+        Ok((self.variable_plan(config)?, tls))
     }
 
     /// Two-phase variable planning: core logging metadata is registered first, then

@@ -1,0 +1,410 @@
+//! Named, protocol-neutral server contexts. A declaration contains paths and
+//! policy only. A prepared context owns credentials and never opens files at accept.
+
+use super::{SessionPolicy, configure_sessions, load_certified_key_with, rustls};
+use crate::config::ConfigSource;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+/// Policy for an SNI value not associated with a certificate, or absent SNI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SniPolicy {
+    #[default]
+    Fallback,
+    Reject,
+}
+
+/// A certificate selected only by explicit, exact DNS names.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SniCertificateConfig {
+    pub server_names: Vec<String>,
+    pub certificate: String,
+    pub private_key: String,
+}
+
+/// One module-local identity, optionally usable by both TCP and QUIC.
+/// TCP and QUIC share a certificate resolver but own distinct session stores.
+/// `None` disables the transport. TCP may omit ALPN with `Some(vec![])`.
+#[derive(Clone, Debug)]
+pub struct TlsContextSpec {
+    pub name: String,
+    pub certificate: String,
+    pub private_key: String,
+    pub handshake_timeout_ms: u64,
+    pub server_names: Vec<String>,
+    pub unknown_sni: SniPolicy,
+    pub missing_sni: SniPolicy,
+    pub sni: Vec<SniCertificateConfig>,
+    pub session: SessionPolicy,
+    pub tcp_alpn: Option<Vec<Vec<u8>>>,
+    pub quic_alpn: Option<Vec<Vec<u8>>>,
+}
+
+impl Default for TlsContextSpec {
+    fn default() -> Self {
+        Self {
+            name: "default".into(),
+            certificate: String::new(),
+            private_key: String::new(),
+            handshake_timeout_ms: 10_000,
+            server_names: vec![],
+            unknown_sni: SniPolicy::default(),
+            missing_sni: SniPolicy::default(),
+            sni: vec![],
+            session: SessionPolicy::default(),
+            tcp_alpn: None,
+            quic_alpn: None,
+        }
+    }
+}
+
+fn validate_paths(certificate: &str, private_key: &str) -> Result<(), String> {
+    for (name, path) in [("certificate", certificate), ("private_key", private_key)] {
+        if path.trim().is_empty() || path.len() > 4096 || path.contains('\0') {
+            return Err(format!(
+                "tls.{name} must be a nonempty path of at most 4096 bytes without NUL"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// No wildcard, IP literal, port, trailing dot, Unicode/IDNA or implicit suffix
+/// matching: every configured name unambiguously identifies one DNS hostname.
+pub fn normalize_server_name(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || name.len() > 253
+        || !name.is_ascii()
+        || name.parse::<std::net::IpAddr>().is_ok()
+        || rustls::pki_types::DnsName::try_from(name).is_err()
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || !label.as_bytes()[0].is_ascii_alphanumeric()
+                || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(format!("tls invalid exact DNS server name {name:?}"));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+
+impl TlsContextSpec {
+    /// Check policy and naming without reading any files.
+    pub fn validate_structure(&self) -> Result<(), String> {
+        if self.name.is_empty() || self.name.contains("::") {
+            return Err("tls context name must be nonempty and must not contain ::".into());
+        }
+        if self.tcp_alpn.is_none() && self.quic_alpn.is_none() {
+            return Err("tls context requires TCP or QUIC".into());
+        }
+        if self.quic_alpn.as_ref().is_some_and(Vec::is_empty) {
+            return Err("QUIC requires at least one ALPN identifier".into());
+        }
+        for protocols in self.tcp_alpn.iter().chain(&self.quic_alpn) {
+            let mut encoded = 0;
+            for protocol in protocols {
+                if !(1..=255).contains(&protocol.len()) {
+                    return Err("tls ALPN identifier must contain 1..=255 bytes".into());
+                }
+                encoded += 1 + protocol.len();
+                if encoded > u16::MAX as usize {
+                    return Err("tls ALPN list exceeds 65535 bytes".into());
+                }
+            }
+        }
+        validate_paths(&self.certificate, &self.private_key)?;
+        if !(1..=300_000).contains(&self.handshake_timeout_ms) {
+            return Err("tls.handshake_timeout_ms must be between 1 and 300000".into());
+        }
+        if self.sni.len() > 128 {
+            return Err("tls.sni must contain at most 128 certificates".into());
+        }
+        let mut names = HashSet::new();
+        let mut check_name = |name: &str| {
+            if !names.insert(normalize_server_name(name)?) {
+                return Err(format!("tls duplicate/conflicting server name {name:?}"));
+            }
+            Ok(())
+        };
+        for name in &self.server_names {
+            check_name(name)?;
+        }
+        for (index, entry) in self.sni.iter().enumerate() {
+            validate_paths(&entry.certificate, &entry.private_key)
+                .map_err(|e| format!("tls.sni[{index}]: {e}"))?;
+            if entry.server_names.is_empty() {
+                return Err(format!("tls.sni[{index}].server_names must not be empty"));
+            }
+            for name in &entry.server_names {
+                check_name(name)?;
+            }
+        }
+        self.session
+            .validate()
+            .map_err(|e| format!("tls.session: {e}"))?;
+        Ok(())
+    }
+
+    /// Preflight every configured identity without retaining a context.
+    pub fn validate(&self) -> Result<(), String> {
+        self.prepare(&mut Vec::new()).map(drop)
+    }
+
+    /// Build a standalone TCP configuration outside a runtime registry.
+    pub fn load_tcp(&self) -> Result<Arc<rustls::ServerConfig>, String> {
+        self.prepare(&mut Vec::new())?
+            .tcp
+            .map(|tcp| tcp.config)
+            .ok_or_else(|| "tls context does not enable TCP".into())
+    }
+
+    fn prepare(&self, sources: &mut Vec<ConfigSource>) -> Result<Contexts, String> {
+        let resolver = self.resolver(sources)?;
+        #[cfg(any(windows, test))]
+        let certificates = resolver.certificate_digest();
+        let tcp = self
+            .tcp_alpn
+            .as_ref()
+            .map(|alpn| self.server::<false>(resolver.clone(), alpn))
+            .transpose()?;
+        let quic = self
+            .quic_alpn
+            .as_ref()
+            .map(|alpn| self.server::<true>(resolver, alpn))
+            .transpose()?;
+        Ok(Contexts {
+            tcp,
+            quic,
+            session: self.session.clone(),
+            #[cfg(any(windows, test))]
+            certificates,
+        })
+    }
+
+    fn resolver(&self, sources: &mut Vec<ConfigSource>) -> Result<Arc<CertResolver>, String> {
+        self.validate_structure()?;
+        // Use the identity of the opened file for PID/log conflict checks,
+        // including aliases. Never reopen a path just to identify it.
+        let mut open = |path: &str| {
+            let (file, source) = ConfigSource::open(path.as_ref())?;
+            sources.push(source);
+            Ok(file)
+        };
+        let default = load_certified_key_with(&self.certificate, &self.private_key, &mut open)
+            .map_err(|e| format!("tls: {e}"))?;
+        let mut identities = vec![default];
+        let mut names = HashMap::new();
+        for name in &self.server_names {
+            names.insert(name.to_ascii_lowercase(), 0);
+        }
+        for (index, entry) in self.sni.iter().enumerate() {
+            let key = load_certified_key_with(&entry.certificate, &entry.private_key, &mut open)
+                .map_err(|e| format!("tls.sni[{index}]: {e}"))?;
+            identities.push(key);
+            for name in &entry.server_names {
+                names.insert(name.to_ascii_lowercase(), index + 1);
+            }
+        }
+        Ok(Arc::new(CertResolver {
+            identities,
+            names,
+            unknown: self.unknown_sni,
+            missing: self.missing_sni,
+        }))
+    }
+
+    fn server<const QUIC: bool>(
+        &self,
+        resolver: Arc<CertResolver>,
+        protocols: &[Vec<u8>],
+    ) -> Result<ServerContext<QUIC>, String> {
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let quic_versions = [&rustls::version::TLS13];
+        let mut server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(if QUIC {
+                &quic_versions
+            } else {
+                rustls::DEFAULT_VERSIONS
+            })
+            .map_err(|e| format!("TLS versions: {e}"))?
+            .with_no_client_auth()
+            .with_cert_resolver(resolver);
+        server.alpn_protocols = protocols.to_vec();
+        configure_sessions(&mut server, &self.session).map_err(|e| format!("tls.session: {e}"))?;
+        Ok(ServerContext {
+            config: Arc::new(server),
+            handshake_timeout_ms: self.handshake_timeout_ms,
+        })
+    }
+}
+
+#[derive(Debug)]
+struct CertResolver {
+    // Index zero is the default. Additional identities follow declaration order.
+    identities: Vec<Arc<rustls::sign::CertifiedKey>>,
+    names: HashMap<String, usize>,
+    unknown: SniPolicy,
+    missing: SniPolicy,
+}
+
+#[cfg(any(windows, test))]
+impl CertResolver {
+    // Hash only the public chains in declaration order, including unused SNI
+    // identities. The loader already checked each private key against its leaf.
+    fn certificate_digest(&self) -> [u8; 32] {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        for identity in &self.identities {
+            digest.update(&(identity.cert.len() as u64).to_be_bytes());
+            for cert in &identity.cert {
+                digest.update(&(cert.len() as u64).to_be_bytes());
+                digest.update(cert.as_ref());
+            }
+        }
+        digest.finish().as_ref().try_into().unwrap()
+    }
+}
+
+impl rustls::server::ResolvesServerCert for CertResolver {
+    fn resolve(
+        &self,
+        hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        let policy = match hello.server_name() {
+            Some(name) => {
+                if let Some(&index) = self.names.get(&name.to_ascii_lowercase()) {
+                    return Some(self.identities[index].clone());
+                }
+                self.unknown
+            }
+            None => self.missing,
+        };
+        match policy {
+            SniPolicy::Fallback => Some(self.identities[0].clone()),
+            SniPolicy::Reject => None,
+        }
+    }
+}
+
+/// Cheap worker-local handle. The transport is part of the type to prevent
+/// using a TCP policy for a QUIC handshake or vice versa.
+#[derive(Clone)]
+pub struct ServerContext<const QUIC: bool> {
+    config: Arc<rustls::ServerConfig>,
+    handshake_timeout_ms: u64,
+}
+
+/// A typed handle to a TCP server configuration.
+pub type TcpTlsContext = ServerContext<false>;
+/// A typed handle to a TLS 1.3 QUIC server configuration.
+pub type QuicTlsContext = ServerContext<true>;
+
+impl<const QUIC: bool> ServerContext<QUIC> {
+    pub fn handshake_timeout_ms(&self) -> u64 {
+        self.handshake_timeout_ms
+    }
+
+    /// Access the underlying immutable configuration for standalone transports.
+    pub fn server_config(&self) -> &Arc<rustls::ServerConfig> {
+        &self.config
+    }
+}
+
+#[derive(Clone)]
+struct Contexts {
+    tcp: Option<TcpTlsContext>,
+    quic: Option<QuicTlsContext>,
+    session: SessionPolicy,
+    #[cfg(any(windows, test))]
+    certificates: [u8; 32],
+}
+
+/// Contexts are scoped to one configuration generation. There is no global
+/// lookup or shared memory. Modules resolve typed handles once at startup.
+#[derive(Default)]
+pub struct TlsContextManager {
+    modules: BTreeMap<String, BTreeMap<String, Contexts>>,
+}
+
+impl TlsContextManager {
+    pub(crate) fn register(
+        &mut self,
+        module: &str,
+        specs: Vec<TlsContextSpec>,
+        sources: &mut Vec<ConfigSource>,
+    ) -> Result<(), String> {
+        if specs.is_empty() {
+            return Ok(());
+        }
+        let contexts = self.modules.entry(module.to_owned()).or_default();
+        for spec in specs {
+            if contexts.contains_key(&spec.name) {
+                return Err(format!("duplicate tls context {:?}", spec.name));
+            }
+            let prepared = spec
+                .prepare(sources)
+                .map_err(|e| format!("tls context {:?}: {e}", spec.name))?;
+            contexts.insert(spec.name, prepared);
+        }
+        Ok(())
+    }
+
+    /// Windows workers reopen files. Bind the public certificate contents
+    /// to the generation, independent of hash-map order and PEM formatting.
+    #[cfg(any(windows, test))]
+    pub(crate) fn certificate_digest(&self) -> [u8; 32] {
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        for (module, entries) in &self.modules {
+            for (name, contexts) in entries {
+                for label in [module, name] {
+                    digest.update(&(label.len() as u64).to_be_bytes());
+                    digest.update(label.as_bytes());
+                }
+                digest.update(&contexts.certificates);
+            }
+        }
+        digest.finish().as_ref().try_into().unwrap()
+    }
+
+    /// Instantiate a worker from a prepared template. Linux calls this after
+    /// fork. Reuse the immutable resolver and give each transport a new cache.
+    /// Windows creates the manager directly from the validated worker snapshot.
+    pub fn for_worker(&self) -> Result<Self, String> {
+        let mut modules = self.modules.clone();
+        for contexts in modules
+            .values_mut()
+            .flat_map(|entries| entries.values_mut())
+        {
+            if let Some(tcp) = &mut contexts.tcp {
+                configure_sessions(Arc::make_mut(&mut tcp.config), &contexts.session)?;
+            }
+            if let Some(quic) = &mut contexts.quic {
+                configure_sessions(Arc::make_mut(&mut quic.config), &contexts.session)?;
+            }
+        }
+        Ok(Self { modules })
+    }
+
+    pub fn tcp(&self, module: &str, name: &str) -> Result<&TcpTlsContext, String> {
+        self.modules
+            .get(module)
+            .and_then(|m| m.get(name))
+            .and_then(|c| c.tcp.as_ref())
+            .ok_or_else(|| format!("missing TCP tls context {module}::{name}"))
+    }
+
+    pub fn quic(&self, module: &str, name: &str) -> Result<&QuicTlsContext, String> {
+        self.modules
+            .get(module)
+            .and_then(|m| m.get(name))
+            .and_then(|c| c.quic.as_ref())
+            .ok_or_else(|| format!("missing QUIC tls context {module}::{name}"))
+    }
+}

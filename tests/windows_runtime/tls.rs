@@ -69,7 +69,7 @@ fn https_reloads_to_http2_with_alpn_and_streamed_static_file() {
     let addr = address();
     runtime.start(&config(addr, "v1", "first"));
     {
-        let mut tls = client(addr, roots.clone());
+        let mut tls = client(addr, roots);
         tls.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .unwrap();
         tls.flush().unwrap();
@@ -92,6 +92,9 @@ fn https_reloads_to_http2_with_alpn_and_streamed_static_file() {
     let bytes: Vec<_> = (0..131_091).map(|i| (i % 251) as u8).collect();
     fs::create_dir(runtime.dir.join("public")).unwrap();
     fs::write(runtime.dir.join("public/file"), &bytes).unwrap();
+    // The replacement workers must match the new generation's certificate
+    // snapshot, even when the PEM paths remain unchanged.
+    let roots = certificates(&runtime);
     runtime.reload(
         &(config(addr, "v2", "second")
             + r#"

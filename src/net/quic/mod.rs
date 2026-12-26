@@ -155,6 +155,19 @@ pub struct Server<A: Application> {
 }
 
 impl Connector {
+    /// Use the prepared QUIC identity and handshake deadline for this worker.
+    pub fn quic_server_with_context<A: Application>(
+        &self,
+        module: &str,
+        mut config: Config,
+        tls: &super::tls::QuicTlsContext,
+        app: A,
+        timers: TimerService,
+    ) -> Server<A> {
+        config.handshake_timeout_ms = tls.handshake_timeout_ms();
+        self.quic_server(module, config, tls.server_config().clone(), app, timers)
+    }
+
     /// Drive all UDP listeners assigned to this module and worker as one
     /// QUIC endpoint. Modules with mixed UDP protocols can instead select
     /// individual sockets with [Connector::udp_listener] and use [Server::new].

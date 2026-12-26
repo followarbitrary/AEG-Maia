@@ -161,7 +161,7 @@ Linux master 从单线程直接 `fork` 进入 worker Rust 逻辑，不执行 `ex
 
 | 时机 | Core 与模块的约定 |
 | --- | --- |
-| 读取配置 | [Core](src/config.rs) 递归展开 [`include`](#用-include-拆分配置)，[加载入口](src/lib.rs)再对已有模块配置节调用 `expand_config`。[Registry](src/module.rs) 校验模块、TCP 和 UDP 监听以及共享区声明，注册内置和业务变量，冻结后再检查日志和模块对变量的引用。 |
+| 读取配置 | [Core](src/config.rs) 递归展开 [`include`](#用-include-拆分配置)，[加载入口](src/lib.rs)再对已有模块配置节调用 `expand_config`。[Registry](src/module.rs) 校验模块、入站 TLS 上下文、TCP 和 UDP 监听以及共享区声明，注册内置和业务变量，冻结后再检查日志和模块对变量的引用。 |
 | 启动 worker | `start` 按注册顺序执行，在这里创建业务状态、订阅和必要线程。若某模块启动失败，先对它调用 `stop`，再逆序停止已启动的模块。 |
 | 接收业务 | `Activate` 启用 TCP 接收。UDP 接收权由 master 单独授予。业务代码通过 `WorkerContext` 使用网络、定时器和共享区。 |
 | 优雅退出 | `Quit` 撤下 TCP 监听，按注册逆序调用 `quiesce`。模块保留在途请求所需资源，排空后由 Core 逆序调用 `stop`。模块应在返回前回收自己的线程。 |
@@ -440,6 +440,8 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 ## 核心 TLS 与 HTTP 内部 HTTPS 适配
 
 TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN `http/1.1` 和 `h2`。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN `h3`。三者共用 `[modules.http.tls]` 证书配置。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和握手细节见 [TLS 设计说明](<docs/tls.md>)。
+
+[Core 统一创建和管理入站 TLS 上下文](docs/tls.md#入站上下文的生命周期)。HTTP 声明证书和协议策略，worker 通过 `ctx.tls` 取得上下文句柄，每条连接独立握手。Linux worker 继承本代证书模板，Windows worker 按配置快照重建并核对证书摘要。
 
 核心提供有容量和 TTL 限制的 Session 缓存，HTTP 通过 `[modules.http.tls.session]` 配置，默认按 worker 和代隔离。HTTP 支持按精确 DNS 名选择 SNI 证书，未知或缺失 SNI 可分别配置 fallback 或 reject。`Request.tls` 与 `AccessLog.tls` 共享握手快照，包含 SNI、ALPN、版本、cipher 和恢复状态。
 

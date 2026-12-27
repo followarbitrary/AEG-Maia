@@ -4,6 +4,7 @@ use crate::types::{
     BodyMode, Header, HttpContext, MAX_BUFFERED_BODY_BYTES, MAX_HEADERS, Request, Version,
     forbidden_trailer, is_token, parse_authority_ref, valid_header_value,
 };
+use crate::wire::SpareStrings;
 use memchr::{memchr2_iter, memmem};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -12,7 +13,7 @@ use std::task::Poll;
 // One short URI and one initial header allocation per thread. The parser
 // takes ownership before doing any work, including invoking user callbacks.
 thread_local! {
-    static SPARE_METHOD: Cell<String> = const { Cell::new(String::new()) };
+    static SPARE_METHOD: SpareStrings = const { SpareStrings::new() };
     static SPARE_HEAD: Cell<(String, Vec<Header>)> = const { Cell::new((String::new(), Vec::new())) };
 }
 
@@ -56,7 +57,27 @@ pub(crate) fn recycled_fields(mut headers: Vec<Header>) -> Vec<Header> {
 // Unlike headers, the method is used through final response framing.
 pub(super) fn recycle_method(mut method: String) {
     scrub(&mut method);
-    SPARE_METHOD.set(method);
+    SPARE_METHOD.with(|spares| spares.put(method));
+}
+
+#[test]
+fn recycled_methods_across_a_batch_keep_exact_charges() {
+    let take = || SPARE_METHOD.with(SpareStrings::take);
+    while take().capacity() != 0 {}
+    recycle_method("DELETE".to_owned());
+    recycle_method("GET".to_owned());
+    let slot = take();
+    assert!(slot.is_empty());
+    let ptr = slot.as_ptr();
+    let method = fill_text(slot, "PUT");
+    assert_eq!(method.as_ptr(), ptr);
+    assert_eq!(method, "PUT");
+    let longer = take();
+    assert!(longer.is_empty());
+    assert_eq!(longer.capacity(), 6);
+    let shorter = fill_text(longer, "GET");
+    assert_eq!(shorter.capacity(), 3);
+    assert_eq!(shorter, "GET");
 }
 
 fn fill_text(mut spare: String, value: &str) -> String {
@@ -846,7 +867,7 @@ fn parse_head(
                     peer_addr: None,
                     client_ip: None,
                     tls: None,
-                    method: fill_text(SPARE_METHOD.take(), method),
+                    method: fill_text(SPARE_METHOD.with(SpareStrings::take), method),
                     uri: target.into_uri(uri),
                     version,
                     headers,

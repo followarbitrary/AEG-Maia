@@ -1,4 +1,5 @@
 //! Per-request IDs from bounded HTTP header samples, time and fresh OS randomness.
+use crate::wire::SpareStrings;
 use ring::digest::{self, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,13 +9,13 @@ pub(crate) const ID_BYTES: usize = 32;
 // Only the empty hex output buffer is reusable. Random material and the
 // digest are generated independently for every request.
 thread_local! {
-    static SPARE: std::cell::Cell<String> = const { std::cell::Cell::new(String::new()) };
+    static SPARE: SpareStrings = const { SpareStrings::new() };
 }
 
 pub(crate) fn recycle(mut id: String) {
     if id.capacity() == ID_BYTES {
         id.clear();
-        SPARE.set(id);
+        SPARE.with(|spares| spares.put(id));
     }
 }
 
@@ -112,26 +113,32 @@ fn generate_with(
         Ok(duration) => (0, duration),
         Err(error) => (1, error.duration()),
     };
-    let mut hash = digest::Context::new(&SHA256);
-    hash.update(b"maia-http-request-id-v2");
-    hash.update(&[before_epoch]);
-    hash.update(&timestamp.as_nanos().to_be_bytes());
-    hash.update(&random);
     let headers = &request_data[..request_data.len().min(HEADER_SCAN_LIMIT)];
     let sample_len = headers.len().min(HEADER_SAMPLE_BYTES);
     let selector = u32::from_be_bytes([random[0], random[1], random[2], random[3]]);
     let start = selector as usize % (headers.len() - sample_len + 1);
     let sample = &headers[start..start + sample_len];
-    hash.update(&(sample.len() as u64).to_be_bytes());
+    // Feed the fixed-width v2 prefix in one update. Preserve each byte,
+    // including the timestamp sign and the big-endian sample length.
+    let mut prefix = [0u8; 80];
+    prefix[..23].copy_from_slice(b"maia-http-request-id-v2");
+    prefix[23] = before_epoch;
+    prefix[24..40].copy_from_slice(&timestamp.as_nanos().to_be_bytes());
+    prefix[40..72].copy_from_slice(&random);
+    prefix[72..].copy_from_slice(&(sample.len() as u64).to_be_bytes());
+    let mut hash = digest::Context::new(&SHA256);
+    hash.update(&prefix);
     hash.update(sample);
     let hash = hash.finish();
-    let mut id = SPARE.take();
+    let mut id = SPARE.with(SpareStrings::take);
     id.reserve_exact(ID_BYTES);
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    for &byte in &hash.as_ref()[..ID_BYTES / 2] {
-        id.push(HEX[(byte >> 4) as usize] as char);
-        id.push(HEX[(byte & 0x0f) as usize] as char);
+    let mut encoded = [0u8; ID_BYTES];
+    for (pair, &byte) in encoded.chunks_exact_mut(2).zip(hash.as_ref()) {
+        pair[0] = HEX[(byte >> 4) as usize];
+        pair[1] = HEX[(byte & 0x0f) as usize];
     }
+    id.push_str(std::str::from_utf8(&encoded).expect("ASCII hex digits"));
     Some(id)
 }
 
@@ -150,6 +157,25 @@ mod tests {
             true
         })
         .unwrap()
+    }
+
+    #[test]
+    fn burst_of_completions_keeps_only_empty_id_buffers() {
+        let take = || SPARE.with(SpareStrings::take);
+        while take().capacity() != 0 {}
+        let ids: Vec<_> = (0..3).map(|_| "f".repeat(ID_BYTES)).collect();
+        let addresses: Vec<_> = ids.iter().map(|id| id.as_ptr()).collect();
+        for id in ids {
+            recycle(id);
+        }
+        recycle(String::with_capacity(ID_BYTES + 1));
+        let spares = [take(), take(), take()];
+        for (id, &address) in spares.iter().zip(addresses.iter().rev()) {
+            assert!(id.is_empty());
+            assert_eq!(id.capacity(), ID_BYTES);
+            assert_eq!(id.as_ptr(), address);
+        }
+        assert_eq!(take().capacity(), 0);
     }
 
     #[test]
@@ -248,6 +274,36 @@ mod tests {
             fixed_id(REQUEST, UNIX_EPOCH + Duration::from_micros(1), 0xab),
             expected
         );
+    }
+
+    #[test]
+    fn compact_encoding_matches_incremental_v2_for_all_sample_lengths_and_clock_signs() {
+        let data = [b'x'; HEADER_SAMPLE_BYTES];
+        for size in 0..=data.len() {
+            let sample = &data[..size];
+            let random = [size as u8; 32];
+            let delta = Duration::new(17, 456_700);
+            for (sign, now) in [(0, UNIX_EPOCH + delta), (1, UNIX_EPOCH - delta)] {
+                let mut hash = digest::Context::new(&SHA256);
+                hash.update(b"maia-http-request-id-v2");
+                hash.update(&[sign]);
+                hash.update(&delta.as_nanos().to_be_bytes());
+                hash.update(&random);
+                hash.update(&(size as u64).to_be_bytes());
+                hash.update(sample);
+                let expected: String = hash.finish().as_ref()[..16]
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect();
+                let id = generate_with(sample, now, |bytes| {
+                    *bytes = random;
+                    true
+                })
+                .unwrap();
+                assert_eq!(id, expected);
+                recycle(id);
+            }
+        }
     }
 
     #[test]

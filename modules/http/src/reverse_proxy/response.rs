@@ -660,6 +660,17 @@ fn field(line: &str) -> io::Result<(&str, &str)> {
     Ok((name, value.trim_matches([' ', '\t'])))
 }
 
+// The exact name and colon establish a valid token. Decimal parsing also
+// validates the field value, with only HTTP optional whitespace at the edges.
+fn content_length(value: &str) -> io::Result<u64> {
+    let digits = value.trim_matches([' ', '\t']);
+    // Unsigned integer parsing accepts a leading '+' but HTTP does not.
+    if digits.starts_with('+') {
+        return Err(invalid());
+    }
+    digits.parse().map_err(|_| invalid())
+}
+
 // Only advertise validated names that can actually cross the next hop.
 // The declaration is optional and never substitutes for validating the tail.
 pub(super) fn declare(names: &mut String, name: &str) {
@@ -799,13 +810,19 @@ fn parse_head(
         if index >= MAX_FIELDS {
             return Err(invalid());
         }
-        let (name, value) = field(line)?;
-        if name.eq_ignore_ascii_case("content-length") {
-            if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        const LENGTH: &str = "content-length:";
+        if let Some((_, value)) = line
+            .split_at_checked(LENGTH.len())
+            .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(LENGTH))
+        {
+            if length.is_some() {
                 return Err(invalid());
             }
-            length = Some(value.parse::<u64>().map_err(|_| invalid())?);
-        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            length = Some(content_length(value)?);
+            continue;
+        }
+        let (name, value) = field(line)?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
             if version != "HTTP/1.1" || chunked || !value.eq_ignore_ascii_case("chunked") {
                 return Err(invalid());
             }
@@ -983,11 +1000,11 @@ mod tests {
             assert_eq!(body, [fill; 1024]);
             assert!(decoder.reusable());
             assert_eq!(decoder.buffered_bytes(), 0);
-            let spare = crate::wire::PREFETCH.take();
+            let spare = crate::wire::PREFETCH.with(|slots| slots[0].take());
             assert_eq!(spare.capacity(), 1024);
             assert!(spare.is_empty());
             previous = Some(spare.as_ptr());
-            crate::wire::PREFETCH.set(spare);
+            crate::wire::PREFETCH.with(|slots| slots[0].set(spare));
         }
     }
 
@@ -1908,6 +1925,57 @@ mod tests {
     }
 
     #[test]
+    fn content_length_matches_generic_field_and_unsigned_decimal_checks() {
+        let check = |value: &str| {
+            let line = format!("cOnTeNt-LeNgTh:{value}");
+            let expected = field(&line)
+                .ok()
+                .map(|(_, value)| value)
+                .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or(ErrorKind::InvalidData);
+            let wire = format!("HTTP/1.1 200 OK\r\n{line}\r\n\r\n");
+            let actual = Decoder::new(false)
+                .read_head(&mut wire.as_bytes())
+                .map(|head| head.unwrap().length.unwrap())
+                .map_err(|error| error.kind());
+            assert_eq!(actual, expected, "{value:?}");
+        };
+        for value in [
+            "",
+            " \t ",
+            "0",
+            " \t0002\t ",
+            "18446744073709551615",
+            "18446744073709551616",
+            " \t+1",
+            " 1, 1",
+            " ２",
+            "1\u{a0}",
+        ] {
+            check(value);
+        }
+        check(&format!("{}{}", "0".repeat(1000), u64::MAX));
+        for byte in 0..=127u8 {
+            let ch = char::from(byte);
+            check(&format!("{ch}1"));
+            check(&format!("1{ch}2"));
+            check(&format!("1{ch}"));
+        }
+    }
+
+    #[test]
+    fn content_length_requires_the_exact_name_and_colon_across_fragments() {
+        let wire = b"HTTP/1.1 200 OK\r\nContent-Length-X: a\r\nCONTENT-LENGTH:\t02 \r\n\r\nok";
+        for quantum in [1, wire.len()] {
+            let (head, body) = decode(wire, quantum, false).unwrap();
+            assert_eq!(head.headers, [header("Content-Length-X", "a")]);
+            assert_eq!(head.length, Some(2));
+            assert_eq!(body, b"ok");
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_or_unsupported_heads_and_truncated_messages() {
         for wire in [
             "HTTP/1.1 100 Continue\r\n\r\n",
@@ -1927,6 +1995,9 @@ mod tests {
             "HTTP/1.1 200 OK\r\nConnection: Content-Length\r\nContent-Length: 1\r\n\r\nx",
             "HTTP/1.1 200 OK\r\nConnection: transfer-encoding\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length : 1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nCONTENT-LENGTH:\t1\r\n\r\nx",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\ncontent-length:0\r\n\r\n0\r\n\r\n",
             "HTTP/1.1 200 OK\r\nContent-Length: +1\r\n\r\nx",
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
             "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",

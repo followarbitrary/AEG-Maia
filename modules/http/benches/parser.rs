@@ -54,6 +54,11 @@ mod upload;
 #[allow(dead_code)]
 mod byteclass;
 
+// Use the same bounded method buffer pool as the HTTP/1 driver.
+#[path = "../src/wire.rs"]
+#[allow(dead_code)]
+mod wire;
+
 #[path = "../src/v1/parser.rs"]
 #[allow(dead_code)]
 mod parser;

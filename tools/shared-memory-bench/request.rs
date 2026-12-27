@@ -11,6 +11,7 @@ fn proxy_request_head_benchmark() {
     for (case, extra) in [
         ("hot", "X-Forwarded-For: 192.0.2.1\r\n"),
         ("uniform", "X-Forwarded-For: 192.0.2.1\r\n"),
+        ("interleaved", "X-Forwarded-For: 192.0.2.1\r\n"),
         ("direct", ""),
         (
             "mixed",
@@ -31,10 +32,14 @@ fn proxy_request_head_benchmark() {
         let mut requests = Vec::new();
         for i in 0..=255 {
             let mut r = template.clone();
-            let last = if case == "uniform" { i } else { 1 };
+            let last = if matches!(case, "uniform" | "interleaved") {
+                i
+            } else {
+                1
+            };
             let ip = std::net::IpAddr::from([192, 0, 2, last]);
             r.client_ip = Some(ip);
-            if case == "uniform" {
+            if matches!(case, "uniform" | "interleaved") {
                 r.headers[1].value = ip.to_string();
             }
             let head = prepare(&r, false)
@@ -47,6 +52,13 @@ fn proxy_request_head_benchmark() {
             requests.push(r);
         }
         let encode = |i: usize| {
+            // Sixteen keep-alive connections. Visit each once per round,
+            // using the same per-connection address offsets as bench.rs.
+            let i = if case == "interleaved" {
+                i / 16 + ((i * 7) % 16) * 3
+            } else {
+                i
+            };
             let request = black_box(&requests[i % requests.len()]);
             let head = prepare(request, false)
                 .unwrap()

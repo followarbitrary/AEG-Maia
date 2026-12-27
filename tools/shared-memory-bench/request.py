@@ -21,7 +21,7 @@ with args.output.open("x") as output:
             result = subprocess.check_output(
                 [binary.resolve(), "--ignored", "proxy_request_head_benchmark", "--nocapture"],
                 timeout=60, text=True)
-            remaining = {"hot", "uniform", "direct", "mixed"}
+            remaining = {"hot", "uniform", "direct", "mixed", "interleaved"}
             for line in result.splitlines():
                 if line.startswith("head,"):
                     _, case, count, elapsed = line.split(",")

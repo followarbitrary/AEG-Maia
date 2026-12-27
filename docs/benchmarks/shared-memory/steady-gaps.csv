@@ -1,0 +1,17 @@
+round,version,case,workers,keys,common_ns,gaps_over_1ms,max_gap_ns,pending_at_max_gap
+1,before,proxy,4,uniform,4168112026,0,107209,64
+1,after,proxy,4,uniform,4084609707,1,1877716,64
+1,before,proxy,4,hot,3714268211,0,69875,64
+1,after,proxy,4,hot,3713549583,0,67792,64
+2,after,proxy,4,uniform,4177935813,0,86376,64
+2,before,proxy,4,uniform,3868331632,0,34625,64
+2,after,proxy,4,hot,3653940147,0,49750,64
+2,before,proxy,4,hot,4211501941,1,1145462,64
+3,before,proxy,4,uniform,4159894411,0,55333,64
+3,after,proxy,4,uniform,3628182799,1,1316922,64
+3,before,proxy,4,hot,3766814703,0,66084,64
+3,after,proxy,4,hot,4236140744,0,125876,64
+4,after,proxy,4,uniform,4181333618,0,86833,64
+4,before,proxy,4,uniform,3436178191,0,44750,64
+4,after,proxy,4,hot,5144636709,42,15713602,64
+4,before,proxy,4,hot,3979726640,0,71584,64

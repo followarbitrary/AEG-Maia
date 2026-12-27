@@ -345,7 +345,6 @@ pub(super) fn run(
         let mut ready_tokens = vec![CONTROL_TOKEN, NETWORK_TOKEN];
         #[cfg(windows)]
         let mut peer_poll = PeerPoll::default();
-        #[cfg(windows)]
         let mut receive_peer = peer_socket.receiver();
         // The loop owns its callback buffers. Recursive connector calls
         // during delivery still get independent notification storage.
@@ -453,11 +452,7 @@ pub(super) fn run(
             );
             if poll_peers {
                 for _attempt in 0..16 {
-                    #[cfg(target_os = "linux")]
-                    let received = peer_socket.recv();
-                    #[cfg(windows)]
-                    let received = receive_peer();
-                    let (target, message) = match received {
+                    let (target, message) = match receive_peer() {
                         Ok(Some(message)) => message,
                         Ok(None) => {
                             #[cfg(windows)]

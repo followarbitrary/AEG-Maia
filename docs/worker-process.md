@@ -30,7 +30,7 @@ Linux 中由前台 Master 保留启动身份。以具备相应权限的账号启
 2. 清空附加组，设置实际、有效、保存的 [GID 和 UID](https://man7.org/linux/man-pages/man2/setresuid.2.html)，清空[有效、许可和可继承能力](https://man7.org/linux/man-pages/man2/capset.2.html)，启用 [no_new_privs](https://man7.org/linux/man-pages/man2/PR_SET_NO_NEW_PRIVS.2const.html)。
 3. 身份切换会清除[父进程死亡信号](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html)，因此随后重新设置 SIGKILL 并复查父 PID。Master 异常退出时 Worker 不会遗留监听。
 
-只有配置身份时才执行第 2 步。操作权限不足或任一设置失败时，Worker 退出，候选代回滚。首次启动失败时没有旧代可以接管。`check` 不切换身份或实际设置资源限额。
+只有配置身份时才执行第 2 步。若目标 UID 与 Master 的实际、有效 UID 均不同，Master 必须保留有效的 `CAP_KILL`，以便在启动回滚和强制停机时终止已降权的子进程。Master 在每次 fork 前检查这一条件，权限不足时不创建该子进程。操作权限不足或任一设置失败时，Worker 退出，候选代回滚。首次启动失败时没有旧代可以接管。`check` 不切换身份或实际设置资源限额。
 
 部署时让服务账号只能读取必要的静态目录、解析器配置和业务文件。配置、证书、日志目录和可执行文件的写权限应保留给管理账号。降权不会隔离同一地址空间中的可信模块，Worker 仍持有 TLS 私钥对应的签名能力。模块注册、配置校验等 Master 回调同样需要受信任。Windows 会拒绝 Linux 的身份及限额配置。
 

@@ -195,3 +195,51 @@ fn quic_mtls_requires_a_trusted_client_certificate() {
         }
     }
 }
+
+#[test]
+fn concurrent_mtls_resumptions_keep_their_identity_and_release_worker_state() {
+    let f = Fixture::new();
+    let ca = Ca::new();
+    let ca_path = f.directory.join("ca.pem");
+    std::fs::write(&ca_path, ca.issuer.pem()).unwrap();
+    let mut spec = spec(&f);
+    spec.client_auth = ClientAuth::Required;
+    spec.client_ca_file = Some(ca_path.to_str().unwrap().into());
+    let mut template = TlsContextManager::default();
+    template.register("one", vec![spec], &mut vec![]).unwrap();
+    let worker = template.for_worker().unwrap();
+    drop(template);
+    let config = worker.tcp("one", "edge").unwrap().server_config();
+    let sessions = Arc::downgrade(&config.session_storage);
+    let resolver = Arc::downgrade(&config.cert_resolver);
+    let server = Arc::downgrade(config);
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|threads| {
+        for _ in 0..4 {
+            let cert = ca.issue(ExtendedKeyUsagePurpose::ClientAuth);
+            let expected = ring::digest::digest(&ring::digest::SHA256, cert.cert[0].as_ref());
+            let client_config = client(&f, &rustls::version::TLS13, Some(&cert));
+            let barrier = &barrier;
+            threads.spawn(move || {
+                barrier.wait();
+                for attempt in 0..8 {
+                    let (io, mut peer) = pair(256);
+                    let mut stream =
+                        TlsStream::new(io, config.clone(), Duration::from_secs(5)).unwrap();
+                    let mut client = rustls::ClientConnection::new(
+                        client_config.clone(),
+                        "localhost".try_into().unwrap(),
+                    )
+                    .unwrap();
+                    handshake(&mut stream, &mut client, &mut peer);
+                    assert_eq!(stream.resumed(), attempt > 0);
+                    assert_eq!(stream.client_cert_sha256().unwrap(), expected.as_ref());
+                }
+            });
+        }
+    });
+    drop(worker);
+    assert!(sessions.upgrade().is_none());
+    assert!(resolver.upgrade().is_none());
+    assert!(server.upgrade().is_none());
+}

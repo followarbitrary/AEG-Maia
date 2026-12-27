@@ -20,7 +20,7 @@ use std::time::Instant;
 pub(super) type Server = quic::Server<Http3>;
 
 pub(super) struct Http3 {
-    config: HttpConfig,
+    config: Arc<HttpConfig>,
     handler: Arc<dyn Handler>,
     exchanges: Arc<ExchangeContext>,
     fields: AccessFields,
@@ -48,7 +48,7 @@ pub(super) fn start(ctx: &WorkerContext, state: &WorkerState, tls: &QuicTlsConte
         },
     };
     let app = Http3 {
-        config: c.clone(),
+        config: Arc::clone(c),
         handler: state.handler.clone(),
         exchanges: state.exchanges.clone(),
         fields: state.access_fields,

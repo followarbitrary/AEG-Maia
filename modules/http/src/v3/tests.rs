@@ -67,7 +67,7 @@ impl Session {
                     &config,
                 )),
                 fields: AccessFields::ALL,
-                config,
+                config: Arc::new(config),
             },
             tls: Arc::new(TlsHandshakeInfo {
                 client_cert_sha256: None,
@@ -80,6 +80,10 @@ impl Session {
             }),
             logs: Vec::new(),
         }
+    }
+
+    fn config_mut(&mut self) -> &mut HttpConfig {
+        Arc::get_mut(&mut self.app.config).unwrap()
     }
 
     fn open(&self, bytes: &[u8], fin: bool) -> Channel {
@@ -1208,7 +1212,7 @@ fn small_synchronous_body_shares_the_headers_turn_only_when_it_fits() {
     assert_eq!(standard.drain(), frame::data(b"ok"));
     drop(standard);
 
-    session.app.config.http3_coalesce_small_responses = true;
+    session.config_mut().http3_coalesce_small_responses = true;
     let mut fast = session.open(&request, true);
     fast.tick(&mut session, 0).unwrap();
     assert!(fast.tx.finish && !fast.stream.sending());
@@ -1407,7 +1411,7 @@ fn declared_and_incremental_body_limits_apply_before_committing_the_upload() {
         ],
     );
     session.open(&oversized, false).reply(&mut session, 0, 413);
-    session.app.config.max_body_bytes = 3;
+    session.config_mut().max_body_bytes = 3;
     let mut streaming = session.open(&head(b"/sink", &[]), false);
     streaming.append(&frame::data(b"ab"), false);
     streaming.tick(&mut session, 0).unwrap();

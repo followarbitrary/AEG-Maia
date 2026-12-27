@@ -1165,3 +1165,14 @@ fn idle_ticks_reclaim_drained_connection_tables_after_a_grace_period() {
     assert_eq!(server.initial.capacity(), 0);
     assert_eq!(server.ready.lock().unwrap().capacity(), 0);
 }
+
+pub(super) fn relay_server(connector: &Connector) -> Server<impl Application> {
+    let (tls, _) = endpoints(ALPN, PARAMS);
+    connector.quic_server(
+        "quic",
+        test_config(),
+        tls,
+        Echo::default(),
+        TimerService::new(),
+    )
+}

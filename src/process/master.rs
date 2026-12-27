@@ -210,6 +210,7 @@ type UdpGroups = BTreeMap<SocketAddr, Vec<UdpSocket>>;
 struct UdpAssignment {
     binding: ListenerBinding,
     queue: usize,
+    quic: bool,
 }
 
 impl UdpAssignment {
@@ -274,7 +275,11 @@ impl Bindings {
                 }
                 udp.entry(slots[index % slots.len()])
                     .or_default()
-                    .push(UdpAssignment { binding, queue: 0 });
+                    .push(UdpAssignment {
+                        binding,
+                        queue: 0,
+                        quic,
+                    });
                 continue;
             }
             // Shrink: a worker can drive multiple queues. Growth beyond the
@@ -286,6 +291,7 @@ impl Bindings {
                     .push(UdpAssignment {
                         binding: binding.clone(),
                         queue: i % queues,
+                        quic,
                     });
             }
         }
@@ -892,6 +898,9 @@ impl Master {
         logger: Logger,
     ) -> Result<(i32, Channel)> {
         require_single_thread()?;
+        if let Some(identity) = process.worker_identity {
+            super::policy::check_supervision(identity.uid)?;
+        }
         let (parent, child) = Channel::pair()?;
         // A distinct mailbox, not a duplicate of any supervisor control endpoint.
         // The parent closes its copy immediately after fork; payloads bypass master.
@@ -1397,6 +1406,57 @@ impl Master {
         }
     }
 
+    /// A second reload can remove an address while the previous handoff is
+    /// still waiting for revocation. In that case the active generation must
+    /// obtain its read grants before retiring. It will be the last relay for
+    /// the older generation's ACKs. A successor keeping the address can take
+    /// the queues directly and does not have to wait.
+    fn awaiting_removed_relay(&self, next: &Bindings) -> bool {
+        if self.draining.is_empty() {
+            return false;
+        }
+        let mut missing = BTreeSet::new();
+        for (slot, assigned) in &self.bindings.udp {
+            let active = self
+                .children
+                .get(slot)
+                .filter(|c| Some(c.info.generation) == self.active);
+            if active.is_some_and(|c| c.udp_granted.len() == assigned.len())
+                || (active.is_none() && !self.restarts.contains_key(slot))
+            {
+                continue;
+            }
+            for (index, queue) in assigned.iter().enumerate() {
+                if queue.quic
+                    && !next.udp_queues.contains_key(&queue.binding.address)
+                    && !active.is_some_and(|c| c.udp_granted.contains(&index))
+                {
+                    missing.insert(queue.key());
+                }
+            }
+        }
+        if missing.is_empty() {
+            return false;
+        }
+        // One surviving reader of a shared queue suffices even if another
+        // reader is still restarting. Only wait for actual older receivers.
+        for c in self
+            .children
+            .values()
+            .filter(|c| Some(c.info.generation) == self.active)
+        {
+            for &i in &c.udp_granted {
+                missing.remove(&c.bindings.udp[&c.info.slot][i].key());
+            }
+        }
+        self.children.values().any(|c| {
+            c.retiring.is_some()
+                && c.udp_granted
+                    .iter()
+                    .any(|&i| missing.contains(&c.bindings.udp[&c.info.slot][i].key()))
+        })
+    }
+
     fn progress_pending(&mut self) {
         let Some(pending) = &self.pending else {
             return;
@@ -1416,6 +1476,12 @@ impl Master {
         // reports process exit. Never retire the healthy generation in that gap.
         if members.iter().any(|s| !self.children[s].accepts_control()) {
             self.abort_pending("worker lost control channel during startup");
+            return;
+        }
+        // Hold off Activate as well as promotion. In the meantime the usual
+        // supervisor loop continues granting queues and enforcing the startup
+        // deadline. A grant precedes any subsequent Quit on the same channel.
+        if self.awaiting_removed_relay(&pending.bindings) {
             return;
         }
         if !pending.activating && members.iter().all(|s| self.children[s].ready) {
@@ -3175,6 +3241,86 @@ mod tests {
     }
 
     #[test]
+    fn removing_quic_during_handoff_preserves_the_last_relay() {
+        if isolated_test("removing_quic_during_handoff_preserves_the_last_relay") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+            master
+                .registry
+                .register(Arc::new(TestQuic(vec![address])))
+                .unwrap();
+            let bindings = |slot| {
+                Arc::new(
+                    Bindings::plan(&master.registry, &master.config, &[slot], |_| Some(1)).unwrap(),
+                )
+            };
+            let first = bindings(0);
+            let second = bindings(1);
+            let old = insert_test_child(master, 0);
+            let relay = insert_test_child(master, 1);
+            let next = insert_test_child(master, 2);
+            let retiring = master.children.get_mut(&0).unwrap();
+            retiring.bindings = first;
+            retiring.udp_granted.insert(0);
+            let active = master.children.get_mut(&1).unwrap();
+            active.info.generation = 2;
+            active.bindings = second.clone();
+            master.active = Some(2);
+            master.bindings = second;
+            master.draining.insert(1, Instant::now());
+            master.retire(0, Instant::now());
+
+            let candidate = master.children.get_mut(&2).unwrap();
+            candidate.info.generation = 3;
+            candidate.activated = false;
+            master.pending = Some(Pending {
+                generation: 3,
+                candidate: test_candidate(master),
+                startup_timer: future_event(master, SupervisorAction::PendingStartup(3)),
+                startup_deadline: Instant::now() + Duration::from_secs(60),
+                bindings: Arc::default(),
+                activating: false,
+            });
+            // G1 has not acknowledged revocation yet. G3 removes the
+            // listener, so G2 needs its grant before G3 can take over.
+            assert!(!master.awaiting_removed_relay(&master.bindings));
+            master.progress_pending();
+            master.flush();
+            assert!(next.recv::<Wire>().unwrap().is_none());
+            assert!(relay.recv::<Wire>().unwrap().is_none());
+
+            old.send(&Wire::Quiesced, None).unwrap();
+            master.receive(0);
+            master.grant_udp();
+            master.progress_pending();
+            master.flush();
+            assert!(matches!(
+                next.recv::<Wire>().unwrap().unwrap().message,
+                Wire::Activate
+            ));
+            next.send(&Wire::Activated, None).unwrap();
+            master.receive(2);
+            master.progress_pending();
+            master.flush();
+            assert_eq!(master.active, Some(3));
+            assert_eq!(master.children[&1].udp_retained, BTreeSet::from([0]));
+            assert!(matches!(
+                relay.recv::<Wire>().unwrap().unwrap().message,
+                Wire::UdpOwnership(true)
+            ));
+            assert!(
+                matches!(relay.recv::<Wire>().unwrap().unwrap().message, Wire::UdpRelease(v) if v.is_empty())
+            );
+            assert!(matches!(
+                relay.recv::<Wire>().unwrap().unwrap().message,
+                Wire::Quit
+            ));
+        });
+    }
+
+    #[test]
     fn udp_listener_assignments_use_generation_local_worker_order() {
         let mut registry = Registry::new();
         let addresses = (8100..8105)
@@ -3429,6 +3575,7 @@ mod tests {
                     vec![UdpAssignment {
                         binding: binding(udp_addr),
                         queue: 0,
+                        quic: false,
                     }],
                 )]),
                 ..Bindings::default()

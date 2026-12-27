@@ -50,7 +50,13 @@ const BATCH: usize = 64;
 // Give a lone busy connection an ACK and a chance to consume input
 // before a full receive batch. Shared listeners still amortize dispatch.
 const FEEDBACK_BATCH: usize = 8;
-type Datagram = Received<1473>;
+// Keep shared kernel intake in step with the worker's per-turn peer limit.
+const SHARED_BATCH: usize = 16;
+// Peer messages can each contain a batch. Bound the per-queue inbox and
+// service it in one turn while leaving half the normal budget for UDP.
+const SHARED_INBOX: usize = BATCH / 2;
+const MAX_PAYLOAD: usize = 1472;
+type Datagram = Received<{ MAX_PAYLOAD + 1 }>;
 // Leave space for upload bursts while driving application work between
 // receive batches. The kernel applies its own per-socket cap.
 const RECEIVE_BUFFER: usize = 2 << 20;
@@ -141,6 +147,7 @@ pub struct Server<A: Application> {
     datagrams: Vec<Datagram>,
     pending_queues: Vec<usize>,
     forward_datagrams: bool,
+    attached_relays: Vec<usize>,
     cursor: usize,
     timers: TimerService,
     ready: Ready,
@@ -207,9 +214,13 @@ impl<A: Application> Server<A> {
         // for dedicated queues in the initial generation. Attach every listener
         // so that a later generation can return traffic to this worker.
         let mut forward_datagrams = false;
-        for relay in sockets.iter().filter_map(DatagramSocket::relay) {
-            relay.attach();
-            forward_datagrams |= relay.has_routes();
+        let mut attached_relays = Vec::new();
+        for (index, socket) in sockets.iter().enumerate() {
+            if let Some(relay) = socket.relay() {
+                relay.attach();
+                attached_relays.push(index);
+                forward_datagrams |= relay.has_routes();
+            }
         }
         Self {
             service: Service { config, tls, app },
@@ -217,6 +228,7 @@ impl<A: Application> Server<A> {
             pending_queues: (0..sockets.len()).collect(),
             sockets,
             forward_datagrams,
+            attached_relays,
             cursor: 0,
             timers,
             ready: Ready::default(),
@@ -358,36 +370,73 @@ impl<A: Application> Server<A> {
     ) -> io::Result<()> {
         let mut budget = FEEDBACK_BATCH;
         let mut first = true;
+        let mut shared_budget = SHARED_BATCH;
+        let mut batch = relay::Batch::default();
         let start = self.cursor;
         for offset in 0..self.sockets.len() {
             let index = (start + offset) % self.sockets.len();
-            self.cursor = (index + 1) % self.sockets.len();
+            // Keep visiting later inboxes when shared input is exhausted,
+            // but resume kernel reads at the next queue on the next tick.
+            if shared_budget != 0 {
+                self.cursor = (index + 1) % self.sockets.len();
+            }
             // An idle listener, or a short batch, often has no next packet.
             // Probe it without preparing an array of recvmmsg descriptors.
             let mut burst = self.more && self.sockets.len() == 1;
+            let socket = &self.sockets[index];
+            let revoked = self.draining && !socket.is_receiving();
+            let relay = (revoked || self.forward_datagrams)
+                .then(|| socket.relay())
+                .flatten();
+            let shared = !revoked && relay.is_some_and(Relay::shared);
+            let forward = !revoked && relay.is_some_and(Relay::has_routes);
+            let mut inbox = if shared {
+                SHARED_INBOX
+            } else if revoked {
+                SHARED_BATCH
+            } else {
+                0
+            };
             while budget != 0 {
-                let limit = if burst { slots.len().min(budget) } else { 1 };
-                let socket = &self.sockets[index];
-                let revoked = self.draining && !socket.is_receiving();
-                // A revoked socket serves only relayed old connections. Shared
-                // readers can also receive packets from a same-generation peer.
-                // Consume the bounded inbox before another kernel batch.
-                let from_inbox = (revoked || self.forward_datagrams)
-                    && socket.relay().is_some_and(|relay| {
-                        (revoked || relay.shared()) && relay.receive(&mut slots[0])
-                    });
+                // Drain the bounded peer inbox before reading more shared UDP.
+                // Dedicated queues and released generations keep the full budget.
+                let mut limit = slots.len().min(budget);
+                let forwarded = if inbox != 0 {
+                    limit = limit.min(inbox);
+                    self.sockets[index]
+                        .relay()
+                        .map_or(0, |r| r.receive(&mut slots[..limit]))
+                } else {
+                    0
+                };
+                let from_inbox = forwarded != 0;
                 let received = if from_inbox {
-                    Ok(1)
-                } else if revoked {
+                    inbox = if forwarded < limit {
+                        0
+                    } else {
+                        inbox - forwarded
+                    };
+                    Ok(forwarded)
+                } else if revoked || (shared && shared_budget == 0) {
                     break;
                 } else {
-                    socket.recv_batch(&mut slots[..limit])
+                    inbox = 0;
+                    if !burst {
+                        limit = 1;
+                    }
+                    if shared {
+                        limit = limit.min(shared_budget);
+                    }
+                    self.sockets[index].recv_batch(&mut slots[..limit])
                 };
                 match received {
                     Ok(count) => {
                         // The ownership lock is released before invoking any
                         // application code. Oversized datagrams still cost a slot.
                         budget -= count;
+                        if shared && !from_inbox {
+                            shared_budget -= count;
+                        }
                         burst = count == limit;
                         for slot in &mut slots[..count] {
                             if slot.len >= slot.bytes.len() {
@@ -395,9 +444,11 @@ impl<A: Application> Server<A> {
                             }
                             // Use the source of this batch even if ownership changed
                             // after recv_batch. Never route an inbox packet twice.
-                            if self.forward_datagrams
+                            if forward
                                 && !from_inbox
-                                && self.sockets[index].relay().is_some_and(|r| r.forward(slot))
+                                && self.sockets[index]
+                                    .relay()
+                                    .is_some_and(|r| r.forward(slot, &mut batch))
                             {
                                 continue;
                             }
@@ -438,21 +489,27 @@ impl<A: Application> Server<A> {
                             == Some(windows_sys::Win32::Networking::WinSock::WSAEMSGSIZE) =>
                     {
                         budget -= 1;
+                        if shared {
+                            shared_budget -= 1;
+                        }
                     }
                     Err(e) => return Err(e),
                 }
                 if first && budget == 0 {
                     first = false;
-                    if self.ready.lock().unwrap().len() != 1 {
+                    if shared || self.ready.lock().unwrap().len() != 1 {
                         budget = BATCH - FEEDBACK_BATCH;
                     }
                 }
+            }
+            if shared {
+                batch.flush(self.sockets[index].relay().unwrap());
             }
             if budget == 0 {
                 break;
             }
         }
-        self.more = budget == 0;
+        self.more = budget == 0 || shared_budget == 0;
         Ok(())
     }
 
@@ -571,6 +628,12 @@ impl<A: Application> Server<A> {
 
 impl<A: Application> Drop for Server<A> {
     fn drop(&mut self) {
+        for &index in &self.attached_relays {
+            self.sockets[index]
+                .relay()
+                .expect("installed relay")
+                .detach();
+        }
         for entry in self.connections.values() {
             if let Some(timer) = entry.timer {
                 self.timers.cancel(timer);

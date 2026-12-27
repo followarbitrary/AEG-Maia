@@ -4,6 +4,48 @@ use super::Result;
 use crate::config::{ProcessConfig, WorkerCredentials, WorkerLimits};
 use std::io;
 
+// Linux capget/capset v3, pid = 0 selects the calling thread. Each data
+// record has effective, permitted and inheritable masks for 32 capability bits.
+const SELF_V3: [u32; 2] = [0x2008_0522, 0];
+const CAP_KILL: u32 = 1 << 5;
+
+/// Check in the supervisor before every fork. Dropping to a different UID
+/// without permission to signal it would make rollback and forced stop hang.
+pub(super) fn check_supervision(worker_uid: u32) -> Result<()> {
+    // SAFETY: both calls return the calling process's credentials.
+    let (real, effective) = unsafe { (libc::getuid(), libc::geteuid()) };
+    require_signal_access(real, effective, worker_uid, || {
+        let mut header = SELF_V3;
+        let mut data = [[0_u32; 3]; 2];
+        // SAFETY: the header and output records match the capability ABI above.
+        check(
+            unsafe {
+                libc::syscall(libc::SYS_capget, header.as_mut_ptr(), data.as_mut_ptr())
+                    as libc::c_int
+            },
+            "capget",
+        )?;
+        Ok(data[0][0])
+    })
+}
+
+fn require_signal_access(
+    real: u32,
+    effective: u32,
+    target: u32,
+    effective_caps: impl FnOnce() -> Result<u32>,
+) -> Result<()> {
+    // setresuid sets both worker real and saved IDs to the target. Linux
+    // accepts either of the sender's real/effective IDs for that comparison.
+    if target != real && target != effective && effective_caps()? & CAP_KILL == 0 {
+        return Err(format!(
+            "process.worker_identity: master requires CAP_KILL to signal workers with uid {target}"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(super) fn apply(process: &ProcessConfig, cpu: Option<usize>, master_pid: i32) -> Result<()> {
     if let Some(cpu) = cpu {
         crate::affinity::apply(cpu)?;
@@ -83,9 +125,7 @@ fn drop_credentials(WorkerCredentials { uid, gid }: WorkerCredentials) -> Result
 
     // Do not depend on the launcher's securebits/keepcaps settings. Clear
     // effective, permitted and inheritable sets, including the upper 32 bits.
-    // Linux capset v3 UAPI: header { u32 version, i32 pid (0 = self) },
-    // followed by two { u32 effective, permitted, inheritable } records.
-    let mut header = [0x2008_0522_u32, 0];
+    let mut header = SELF_V3;
     let data = [[0_u32; 3]; 2];
     // SAFETY: both buffers have the exact UAPI layout and live for this call.
     unsafe {
@@ -105,4 +145,21 @@ fn drop_credentials(WorkerCredentials { uid, gid }: WorkerCredentials) -> Result
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_cross_uid_supervision_requires_effective_kill_capability() {
+        for target in [1000, 2000] {
+            require_signal_access(1000, 2000, target, || panic!("same UID needs no capget"))
+                .unwrap();
+        }
+        let error = require_signal_access(0, 0, 1000, || Ok(!CAP_KILL)).unwrap_err();
+        assert!(error.to_string().contains("CAP_KILL"));
+        require_signal_access(0, 0, 1000, || Ok(CAP_KILL)).unwrap();
+        assert!(require_signal_access(0, 0, 1000, || Err("capget denied".into())).is_err());
+    }
 }

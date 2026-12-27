@@ -114,7 +114,7 @@ func exchange(ctx context.Context, c *http3.ClientConn, flow int, want, upload [
 }
 
 func TestH3Reload(t *testing.T) {
-	for _, name := range []string{"same_address_and_graceful_stop", "stop_during_handoff", "switch_to_tcp", "remove_and_restore_one_listener", "phase_rewrite_delay", "post_body_and_fin", "parallel_uploads"} {
+	for _, name := range []string{"same_address_and_graceful_stop", "stop_during_handoff", "remove_during_handoff", "switch_to_tcp", "remove_and_restore_one_listener", "phase_rewrite_delay", "post_body_and_fin", "parallel_uploads"} {
 		t.Run(name, func(t *testing.T) { runReload(t, name) })
 	}
 }
@@ -147,6 +147,7 @@ func reserveListener(t *testing.T, switchTCP bool) (net.PacketConn, net.Listener
 func runReload(t *testing.T, mode string) {
 	switchTCP := mode == "switch_to_tcp"
 	stopDuringHandoff := mode == "stop_during_handoff"
+	removeDuringHandoff := mode == "remove_during_handoff"
 	mixed := mode == "remove_and_restore_one_listener"
 	phases := mode == "phase_rewrite_delay"
 	parallel := mode == "parallel_uploads"
@@ -159,7 +160,7 @@ func runReload(t *testing.T, mode string) {
 	cfg := certificate(t, dir)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	reserve, tcp := reserveListener(t, switchTCP)
+	reserve, tcp := reserveListener(t, switchTCP || removeDuringHandoff)
 	address := reserve.LocalAddr().String()
 	var other string
 	if mixed {
@@ -283,7 +284,7 @@ path = %q
 	// Hold requests across successive generations. Bodies exceed the initial
 	// congestion window, so ACKs must reach the original connection owners.
 	generations := 2
-	if switchTCP || stopDuringHandoff {
+	if switchTCP || stopDuringHandoff || removeDuringHandoff {
 		generations = 1
 	}
 	for gen := 0; gen < generations; gen++ {
@@ -393,9 +394,9 @@ path = %q
 		must(t, tcp.Close())
 	}
 	// Pause the original worker before the ownership revocation. This forces
-	// SIGQUIT to run between commit and the new worker's first receive grant.
+	// a stop or a second reload between commit and the next receive grant.
 	var paused *os.Process
-	if stopDuringHandoff {
+	if stopDuringHandoff || removeDuringHandoff {
 		wait("master: spawned generation=1 slot=0 pid=")
 		_, line, _ := strings.Cut(logs(), "master: spawned generation=1 slot=0 pid=")
 		var pid int
@@ -416,20 +417,34 @@ path = %q
 	write(generations+1, 1, `body = "new-generation"`, listeners...)
 	must(t, master.Process.Signal(syscall.SIGHUP))
 	wait(fmt.Sprintf("master: active generation=%d", generations+1))
-	if stopDuringHandoff {
-		must(t, quit())
-		wait("worker: draining generation=2 ")
+	if stopDuringHandoff || removeDuringHandoff {
+		if removeDuringHandoff {
+			// G1 still owns the UDP queue. G2 needs its grant to relay
+			// G1's ACKs once G3 serves only TCP. Releasing G1 must allow
+			// G3 to commit without waiting for G1's pending responses.
+			must(t, tcp.Close())
+			write(3, 1, `body = "new-generation"`)
+			must(t, master.Process.Signal(syscall.SIGHUP))
+			wait("master: starting generation=3 ")
+		} else {
+			must(t, quit())
+			wait("worker: draining generation=2 ")
+		}
 		must(t, paused.Signal(syscall.SIGCONT))
 		_ = paused.Release()
 		paused = nil
 		wait("worker: draining generation=1 ")
-		listeners = nil // no new admission after graceful stop
+		listeners = nil
+		if removeDuringHandoff {
+			wait("master: active generation=3")
+			wait("worker: draining generation=2 ")
+		}
 	}
 	for _, a := range listeners {
 		must(t, exchange(ctx, dial(a), -1, []byte("new-generation"), nil, nil))
 		t.Logf("fresh connection at %s answered before releasing the origins", a)
 	}
-	if switchTCP {
+	if switchTCP || removeDuringHandoff {
 		client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: time.Second * 3}
 		res, err := client.Get("http://" + address + "/slow")
 		must(t, err)

@@ -61,12 +61,12 @@ impl DatagramSocket {
         self.0.relay.get()
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(super) fn install_relay(&self, relay: super::quic::Relay) {
         self.0.relay.set(relay).expect("single worker bootstrap");
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     fn set_receiving(
         &self,
         enabled: bool,
@@ -237,7 +237,7 @@ impl Connector {
             .map(|(_, socket)| socket.clone())
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn with_udp_listeners(
         mut self,
         sockets: Vec<(super::ListenerBinding, UdpSocket)>,
@@ -295,7 +295,7 @@ impl Connector {
 
     // Grants are additive. During a graceful stop racing with reload,
     // only restart reads needed for forwarding to older QUIC connections.
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn grant_udp(
         &self,
         indices: Option<&[usize]>,

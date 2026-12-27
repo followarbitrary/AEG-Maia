@@ -181,7 +181,7 @@ impl ExchangeContext {
 
 struct WorkerState {
     tcp: Option<TcpMode>,
-    config: HttpConfig,
+    config: Arc<HttpConfig>,
     #[cfg(target_os = "linux")]
     balance_proxy_connections: bool,
     access_fields: types::AccessFields,
@@ -318,6 +318,34 @@ fn balance_proxy_connections(config: &HttpConfig) -> bool {
         })
 }
 
+// Admission has recorded whether HTTP/1 can serve static files. TCP and
+// HTTP/3 share one immutable worker policy after route compilation.
+fn worker_config(mut config: HttpConfig) -> Arc<HttpConfig> {
+    config.routes = Vec::new();
+    config.phase_modules = Vec::new();
+    config.sites = Vec::new();
+    config.upstreams.clear();
+    // The core resolver owns the normalized SNI index and certified keys.
+    // Keep the TLS marker used by TCP negotiation, but release the source
+    // lists and their backing allocations before retaining the worker policy.
+    if let Some(tls) = &mut config.tls {
+        tls.server_names = Vec::new();
+        tls.sni = Vec::new();
+    }
+    Arc::new(config)
+}
+
+fn tls_log_hex(prefix: &str, bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(prefix.len() + bytes.len() * 2);
+    hex.push_str(prefix);
+    for &byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 15) as usize] as char);
+    }
+    hex
+}
+
 impl Module for HttpModule {
     fn name(&self) -> &str {
         "http"
@@ -384,12 +412,7 @@ impl Module for HttpModule {
                             Ok(value) if !value.chars().any(char::is_control) => {
                                 Cow::Borrowed(value)
                             }
-                            _ => Cow::Owned(format!(
-                                "0x{}",
-                                alpn.iter()
-                                    .map(|byte| format!("{byte:02x}"))
-                                    .collect::<String>()
-                            )),
+                            _ => Cow::Owned(tls_log_hex("0x", alpn)),
                         }),
                     "tls_version" => access
                         .tls
@@ -409,14 +432,7 @@ impl Module for HttpModule {
                         .tls
                         .as_ref()
                         .and_then(|tls| tls.client_cert_sha256.as_ref())
-                        .map(|fingerprint| {
-                            use std::fmt::Write as _;
-                            let mut hex = String::with_capacity(64);
-                            for byte in fingerprint {
-                                write!(hex, "{byte:02x}").expect("write to String");
-                            }
-                            Cow::Owned(hex)
-                        }),
+                        .map(|fingerprint| Cow::Owned(tls_log_hex("", fingerprint))),
                     "tls_resumed" => access
                         .tls
                         .as_ref()
@@ -518,12 +534,7 @@ impl Module for HttpModule {
             ctx.slot,
             ctx.incarnation,
         )?;
-        // Admission has recorded whether HTTP/1 can serve static files.
-        // The handler and phase engine now own the compiled configuration.
-        config.routes = Vec::new();
-        config.phase_modules = Vec::new();
-        config.sites = Vec::new();
-        config.upstreams.clear();
+        let config = worker_config(config);
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
@@ -827,6 +838,42 @@ mod tests {
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
+
+    #[test]
+    fn worker_config_releases_compiled_sni_entries_before_sharing_with_http3() {
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            tls: Some(HttpTlsConfig {
+                client_auth: tls::ClientAuth::Required,
+                client_ca_file: Some("ca.pem".into()),
+                certificate: "cert.pem".into(),
+                private_key: "key.pem".into(),
+                server_names: vec!["*.edge.test".into()],
+                sni: vec![tls::SniCertificateConfig {
+                    server_names: vec!["api.edge.test".into()],
+                    certificate: "api-cert.pem".into(),
+                    private_key: "api-key.pem".into(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = worker_config(config);
+        assert!(config.supports("v3"));
+        assert!(matches!(config.tcp_mode(), Some(TcpMode::Negotiate)));
+        let tls = config.tls.as_ref().unwrap();
+        assert_eq!(tls.sni.capacity(), 0);
+        assert_eq!(tls.server_names.capacity(), 0);
+        assert_eq!(tls.client_auth, tls::ClientAuth::Required);
+    }
+
+    #[test]
+    fn tls_log_hex_preserves_every_octet_and_prefix() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(tls_log_hex("", &bytes), expected);
+        assert_eq!(tls_log_hex("0x", &bytes), format!("0x{expected}"));
+    }
 
     #[test]
     fn mixed_accept_bursts_share_tcp_independently_of_udp_address_count() {

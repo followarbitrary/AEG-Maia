@@ -1,0 +1,402 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 680" role="img" aria-labelledby="title desc">
+  <title id="title">四 Worker 双后端代理长窗口，三版逐轮分布</title>
+  <desc id="desc">同一主机，每组十二轮。左侧为吞吐，右侧为 P99。每个点代表一轮，竖线和数字标记中位数。详细数据见相邻表格。</desc>
+  <style>text{font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}</style>
+  <rect width="100%" height="100%" fill="#fff" />
+  <text x="20" y="34" font-size="22" fill="#152b40" font-weight="650" text-anchor="start">双后端代理   /   64 条长连接，4 个 Worker</text>
+  <text x="1077" y="33" font-size="15" fill="#485e70" font-weight="400" text-anchor="end">圆点为每轮测量值，竖线与右列为中位数</text>
+  <rect x="20" y="54" width="11" height="11" fill="#5a6e87" rx="2" />
+  <text x="38" y="65" font-size="15" fill="#5a6e87" font-weight="550" text-anchor="start">A   重构前</text>
+  <rect x="189" y="54" width="11" height="11" fill="#b75810" rx="2" />
+  <text x="207" y="65" font-size="15" fill="#b75810" font-weight="550" text-anchor="start">B   上次提交</text>
+  <rect x="358" y="54" width="11" height="11" fill="#006e63" rx="2" />
+  <text x="376" y="65" font-size="15" fill="#006e63" font-weight="550" text-anchor="start">C   本次优化</text>
+  <text x="1077" y="65" font-size="14" fill="#485e70" font-weight="400" text-anchor="end">每版 12 轮，每轮 524,288 次请求</text>
+  <path d="M20 85 L1080 85" stroke="#d6e0e9" stroke-width="1" />
+  <rect x="16" y="145" width="1068" height="121" rx="7" fill="#f4f7fa" />
+  <text x="31" y="195" font-size="16" fill="#152b40" font-weight="600" text-anchor="start">插桩</text>
+  <text x="31" y="221" font-size="15" fill="#495d72" font-weight="400" text-anchor="start">热点键</text>
+  <text x="134" y="176" font-size="15" fill="#5a6e87" font-weight="700" text-anchor="end">A</text>
+  <text x="134" y="211" font-size="15" fill="#b75810" font-weight="700" text-anchor="end">B</text>
+  <text x="134" y="246" font-size="15" fill="#006e63" font-weight="700" text-anchor="end">C</text>
+  <rect x="16" y="275" width="1068" height="121" rx="7" fill="#f4f7fa" />
+  <text x="31" y="325" font-size="16" fill="#152b40" font-weight="600" text-anchor="start">插桩</text>
+  <text x="31" y="351" font-size="15" fill="#495d72" font-weight="400" text-anchor="start">均匀键</text>
+  <text x="134" y="306" font-size="15" fill="#5a6e87" font-weight="700" text-anchor="end">A</text>
+  <text x="134" y="341" font-size="15" fill="#b75810" font-weight="700" text-anchor="end">B</text>
+  <text x="134" y="376" font-size="15" fill="#006e63" font-weight="700" text-anchor="end">C</text>
+  <rect x="16" y="405" width="1068" height="121" rx="7" fill="#f0f8f6" />
+  <text x="31" y="455" font-size="16" fill="#152b40" font-weight="600" text-anchor="start">无插桩</text>
+  <text x="31" y="481" font-size="15" fill="#495d72" font-weight="400" text-anchor="start">热点键</text>
+  <text x="134" y="436" font-size="15" fill="#5a6e87" font-weight="700" text-anchor="end">A</text>
+  <text x="134" y="471" font-size="15" fill="#b75810" font-weight="700" text-anchor="end">B</text>
+  <text x="134" y="506" font-size="15" fill="#006e63" font-weight="700" text-anchor="end">C</text>
+  <rect x="16" y="535" width="1068" height="121" rx="7" fill="#f0f8f6" />
+  <text x="31" y="585" font-size="16" fill="#152b40" font-weight="600" text-anchor="start">无插桩</text>
+  <text x="31" y="611" font-size="15" fill="#495d72" font-weight="400" text-anchor="start">均匀键</text>
+  <text x="134" y="566" font-size="15" fill="#5a6e87" font-weight="700" text-anchor="end">A</text>
+  <text x="134" y="601" font-size="15" fill="#b75810" font-weight="700" text-anchor="end">B</text>
+  <text x="134" y="636" font-size="15" fill="#006e63" font-weight="700" text-anchor="end">C</text>
+  <text x="168" y="111" font-size="16" fill="#152b40" font-weight="600" text-anchor="start">每秒千次请求   →   越高越好</text>
+  <path d="M168.0 149 L168.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="168.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">140</text>
+  <path d="M237.0 149 L237.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="237.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">160</text>
+  <path d="M306.0 149 L306.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="306.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">180</text>
+  <path d="M375.0 149 L375.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="375.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">200</text>
+  <path d="M444.0 149 L444.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="444.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">220</text>
+  <path d="M513.0 149 L513.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="513.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">240</text>
+  <circle cx="415.0" cy="165.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="423.2" cy="169.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="200.1" cy="173.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="381.0" cy="177.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="424.8" cy="165.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="365.1" cy="169.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="409.2" cy="173.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="427.4" cy="177.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="411.7" cy="165.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="406.8" cy="169.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="425.6" cy="173.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="414.0" cy="177.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M412.9 160 L412.9 182" stroke="#5a6e87" stroke-width="3" />
+  <text x="596" y="176" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">211.0</text>
+  <circle cx="405.2" cy="200.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="360.2" cy="204.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="255.6" cy="208.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="398.5" cy="212.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="377.7" cy="200.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="456.3" cy="204.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="372.5" cy="208.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="427.8" cy="212.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="322.0" cy="200.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="433.8" cy="204.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="434.3" cy="208.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="403.2" cy="212.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M400.9 195 L400.9 217" stroke="#b75810" stroke-width="3" />
+  <text x="596" y="211" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">207.5</text>
+  <circle cx="364.5" cy="235.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="449.4" cy="239.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="404.9" cy="243.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="468.6" cy="247.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="472.6" cy="235.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="427.0" cy="239.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="393.5" cy="243.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="457.1" cy="247.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="459.4" cy="235.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="431.8" cy="239.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="419.8" cy="243.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="434.8" cy="247.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M433.3 230 L433.3 252" stroke="#006e63" stroke-width="3" />
+  <text x="596" y="246" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">216.9</text>
+  <circle cx="462.0" cy="295.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="404.3" cy="299.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="299.1" cy="303.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="333.0" cy="307.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="214.4" cy="295.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="383.5" cy="299.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="398.7" cy="303.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="408.7" cy="307.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="301.3" cy="295.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="420.9" cy="299.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="381.6" cy="303.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="419.4" cy="307.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M391.1 290 L391.1 312" stroke="#5a6e87" stroke-width="3" />
+  <text x="596" y="306" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">204.7</text>
+  <circle cx="455.2" cy="330.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="393.7" cy="334.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="359.6" cy="338.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="443.2" cy="342.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="400.3" cy="330.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="436.7" cy="334.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="438.4" cy="338.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="444.8" cy="342.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="440.0" cy="330.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="445.5" cy="334.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="407.1" cy="338.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="364.6" cy="342.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M437.6 325 L437.6 347" stroke="#b75810" stroke-width="3" />
+  <text x="596" y="341" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">218.1</text>
+  <circle cx="409.4" cy="365.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="431.7" cy="369.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="419.6" cy="373.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="376.7" cy="377.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="372.5" cy="365.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="386.5" cy="369.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="437.3" cy="373.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="403.6" cy="377.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="310.6" cy="365.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="375.7" cy="369.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="412.6" cy="373.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="420.7" cy="377.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M406.5 360 L406.5 382" stroke="#006e63" stroke-width="3" />
+  <text x="596" y="376" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">209.1</text>
+  <circle cx="379.0" cy="425.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="445.1" cy="429.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="449.0" cy="433.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="436.0" cy="437.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="418.5" cy="425.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="420.9" cy="429.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="423.6" cy="433.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="430.6" cy="437.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="390.7" cy="425.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="370.8" cy="429.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="396.4" cy="433.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="414.0" cy="437.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M419.7 420 L419.7 442" stroke="#5a6e87" stroke-width="3" />
+  <text x="596" y="436" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">212.9</text>
+  <circle cx="440.0" cy="460.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="439.4" cy="464.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="424.4" cy="468.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="453.9" cy="472.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="444.3" cy="460.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="440.8" cy="464.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="449.8" cy="468.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="392.5" cy="472.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="429.5" cy="460.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="367.6" cy="464.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="390.8" cy="468.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="372.9" cy="472.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M434.4 455 L434.4 477" stroke="#b75810" stroke-width="3" />
+  <text x="596" y="471" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">217.2</text>
+  <circle cx="437.9" cy="495.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="394.1" cy="499.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="413.4" cy="503.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="388.8" cy="507.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="457.2" cy="495.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="455.9" cy="499.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="471.3" cy="503.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="451.2" cy="507.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="402.8" cy="495.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="414.8" cy="499.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="412.5" cy="503.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="365.0" cy="507.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M414.1 490 L414.1 512" stroke="#006e63" stroke-width="3" />
+  <text x="596" y="506" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">211.3</text>
+  <circle cx="403.8" cy="555.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="441.8" cy="559.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="356.7" cy="563.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="397.2" cy="567.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="441.4" cy="555.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="435.0" cy="559.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="444.2" cy="563.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="460.6" cy="567.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="364.6" cy="555.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="433.7" cy="559.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="414.0" cy="563.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="406.0" cy="567.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M423.8 550 L423.8 572" stroke="#5a6e87" stroke-width="3" />
+  <text x="596" y="566" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">214.2</text>
+  <circle cx="385.2" cy="590.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="381.7" cy="594.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="433.6" cy="598.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="406.5" cy="602.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="458.2" cy="590.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="416.6" cy="594.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="427.6" cy="598.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="422.7" cy="602.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="383.7" cy="590.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="431.9" cy="594.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="416.3" cy="598.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="409.2" cy="602.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M416.4 585 L416.4 607" stroke="#b75810" stroke-width="3" />
+  <text x="596" y="601" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">212.0</text>
+  <circle cx="443.2" cy="625.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="403.5" cy="629.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="474.9" cy="633.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="401.2" cy="637.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="385.7" cy="625.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="398.1" cy="629.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="455.2" cy="633.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="413.3" cy="637.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="323.7" cy="625.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="337.8" cy="629.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="372.2" cy="633.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="406.1" cy="637.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M402.3 620 L402.3 642" stroke="#006e63" stroke-width="3" />
+  <text x="596" y="636" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">207.9</text>
+  <text x="638" y="111" font-size="16" fill="#152b40" font-weight="600" text-anchor="start">P99 毫秒   ←   越低越好</text>
+  <path d="M638.0 149 L638.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="638.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">0.5</text>
+  <path d="M707.0 149 L707.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="707.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">1.0</text>
+  <path d="M776.0 149 L776.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="776.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">1.5</text>
+  <path d="M845.0 149 L845.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="845.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">2.0</text>
+  <path d="M914.0 149 L914.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="914.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">2.5</text>
+  <path d="M983.0 149 L983.0 653" stroke="#d6e0e9" stroke-width="1" />
+  <text x="983.0" y="136" font-size="13" fill="#455a71" font-weight="400" text-anchor="middle">3.0</text>
+  <circle cx="676.5" cy="165.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="688.0" cy="169.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="913.2" cy="173.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="723.9" cy="177.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="688.3" cy="165.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="684.2" cy="169.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="696.3" cy="173.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="699.1" cy="177.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="663.3" cy="165.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="711.2" cy="169.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="694.1" cy="173.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="844.9" cy="177.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M695.2 160 L695.2 182" stroke="#5a6e87" stroke-width="3" />
+  <text x="1066" y="176" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">0.914</text>
+  <circle cx="693.2" cy="200.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="706.6" cy="204.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="848.2" cy="208.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="751.1" cy="212.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="746.2" cy="200.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="668.8" cy="204.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="755.1" cy="208.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="691.6" cy="212.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="753.0" cy="200.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="723.8" cy="204.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="707.4" cy="208.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="712.2" cy="212.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M718.0 195 L718.0 217" stroke="#b75810" stroke-width="3" />
+  <text x="1066" y="211" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">1.080</text>
+  <circle cx="680.8" cy="235.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="685.7" cy="239.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="727.8" cy="243.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="693.9" cy="247.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="684.4" cy="235.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="864.4" cy="239.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="726.2" cy="243.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="687.4" cy="247.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="956.6" cy="235.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="691.6" cy="239.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="696.2" cy="243.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="720.0" cy="247.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M695.1 230 L695.1 252" stroke="#006e63" stroke-width="3" />
+  <text x="1066" y="246" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">0.913</text>
+  <circle cx="683.7" cy="295.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="688.0" cy="299.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="875.2" cy="303.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="713.9" cy="307.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="879.0" cy="295.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="712.7" cy="299.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="720.0" cy="303.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="683.1" cy="307.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="764.5" cy="295.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="682.9" cy="299.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="703.1" cy="303.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="678.4" cy="307.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M707.9 290 L707.9 312" stroke="#5a6e87" stroke-width="3" />
+  <text x="1066" y="306" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">1.007</text>
+  <circle cx="682.0" cy="330.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="745.9" cy="334.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="709.8" cy="338.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="683.2" cy="342.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="736.5" cy="330.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="684.9" cy="334.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="696.3" cy="338.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="684.2" cy="342.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="711.5" cy="330.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="767.4" cy="334.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="707.3" cy="338.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="687.8" cy="342.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M701.8 325 L701.8 347" stroke="#b75810" stroke-width="3" />
+  <text x="1066" y="341" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">0.962</text>
+  <circle cx="691.5" cy="365.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="719.9" cy="369.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="679.4" cy="373.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="752.3" cy="377.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="763.7" cy="365.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="684.6" cy="369.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="695.6" cy="373.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="696.5" cy="377.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="756.6" cy="365.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="680.6" cy="369.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="774.8" cy="373.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="699.1" cy="377.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M697.8 360 L697.8 382" stroke="#006e63" stroke-width="3" />
+  <text x="1066" y="376" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">0.933</text>
+  <circle cx="682.8" cy="425.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="688.8" cy="429.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="701.9" cy="433.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="692.0" cy="437.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="696.6" cy="425.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="713.7" cy="429.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="707.7" cy="433.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="691.9" cy="437.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="693.1" cy="425.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="682.9" cy="429.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="694.8" cy="433.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="696.0" cy="437.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M693.9 420 L693.9 442" stroke="#5a6e87" stroke-width="3" />
+  <text x="1066" y="436" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">0.905</text>
+  <circle cx="680.0" cy="460.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="692.2" cy="464.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="684.5" cy="468.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="672.9" cy="472.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="693.5" cy="460.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="688.1" cy="464.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="689.0" cy="468.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="695.9" cy="472.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="703.6" cy="460.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="699.6" cy="464.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="682.6" cy="468.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="731.5" cy="472.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M690.6 455 L690.6 477" stroke="#b75810" stroke-width="3" />
+  <text x="1066" y="471" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">0.881</text>
+  <circle cx="689.4" cy="495.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="960.2" cy="499.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="683.0" cy="503.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="682.9" cy="507.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="698.9" cy="495.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="684.2" cy="499.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="682.5" cy="503.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="699.8" cy="507.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="707.9" cy="495.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="690.6" cy="499.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="709.0" cy="503.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="698.5" cy="507.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M694.5 490 L694.5 512" stroke="#006e63" stroke-width="3" />
+  <text x="1066" y="506" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">0.910</text>
+  <circle cx="718.5" cy="555.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="706.6" cy="559.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="695.6" cy="563.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="707.9" cy="567.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="690.9" cy="555.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="703.3" cy="559.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="692.4" cy="563.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="689.4" cy="567.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="694.3" cy="555.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="693.5" cy="559.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="713.9" cy="563.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <circle cx="688.9" cy="567.0" r="3.8" fill="#5a6e87" fill-opacity="0.6" />
+  <path d="M695.0 550 L695.0 572" stroke="#5a6e87" stroke-width="3" />
+  <text x="1066" y="566" font-size="15" fill="#5a6e87" font-weight="650" text-anchor="end">0.913</text>
+  <circle cx="705.6" cy="590.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="676.5" cy="594.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="686.3" cy="598.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="690.2" cy="602.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="678.4" cy="590.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="779.0" cy="594.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="679.2" cy="598.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="694.2" cy="602.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="727.8" cy="590.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="709.1" cy="594.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="685.5" cy="598.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <circle cx="694.1" cy="602.0" r="3.8" fill="#b75810" fill-opacity="0.6" />
+  <path d="M692.2 585 L692.2 607" stroke="#b75810" stroke-width="3" />
+  <text x="1066" y="601" font-size="15" fill="#b75810" font-weight="650" text-anchor="end">0.893</text>
+  <circle cx="676.4" cy="625.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="699.1" cy="629.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="677.5" cy="633.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="666.4" cy="637.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="692.3" cy="625.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="707.2" cy="629.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="862.3" cy="633.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="711.3" cy="637.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="771.9" cy="625.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="687.3" cy="629.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="715.6" cy="633.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <circle cx="700.1" cy="637.0" r="3.8" fill="#006e63" fill-opacity="0.6" />
+  <path d="M699.6 620 L699.6 642" stroke="#006e63" stroke-width="3" />
+  <text x="1066" y="636" font-size="15" fill="#006e63" font-weight="650" text-anchor="end">0.946</text>
+</svg>

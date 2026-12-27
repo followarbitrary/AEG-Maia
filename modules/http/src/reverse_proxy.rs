@@ -1093,9 +1093,8 @@ impl Relay {
             // A fully buffered HTTP/1 body needs no more socket reads.
             // Preserve the existing watch for the idle pool, but allow at
             // most one wake if the peer sends data or FIN before handoff.
-            let keep_watch = self.poolable
-                && sent_all
-                && matches!(body_hint, Some(crate::Http1BodyHint::Complete));
+            let buffered_http1 = matches!(body_hint, Some(crate::Http1BodyHint::Complete));
+            let keep_watch = self.poolable && sent_all && buffered_http1;
             socket.set_interest_once(keep_watch, false);
             if let Some(out) = http1 {
                 *out.hint = body_hint;
@@ -1112,7 +1111,10 @@ impl Relay {
                     *out.hint = self.decoder.track_prefix();
                 }
             }
-            self.body_timeout = (head.status < 500
+            // A complete HTTP/1 prefix needs no more upstream reads, even
+            // though completion and socket reuse still require consumption.
+            self.body_timeout = (!buffered_http1
+                && head.status < 500
                 && selected.as_ref().is_some_and(Selection::managed)
                 && !self.decoder.complete())
             .then(Arc::default);
@@ -1367,6 +1369,85 @@ mod tests {
     }
 
     #[test]
+    fn buffered_http1_skips_timeout_only_for_a_complete_managed_body() {
+        for (http1, prefix, cancel) in [
+            (true, "ok", false),
+            (true, "ok", true),
+            (true, "o", false),
+            (false, "ok", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let other = TcpListener::bind("127.0.0.1:0").unwrap();
+            let backends = [&listener, &other]
+                .map(|socket| ProxyBackend::new(socket.local_addr().unwrap().to_string()));
+            let handler = ReverseProxyHandler::from_backends(&backends, None, None).unwrap();
+            let worker = ExchangeContext::new(
+                aeg_maia::net::Connector::new(),
+                aeg_maia::timer::TimerService::new(),
+                &crate::HttpConfig::default(),
+            );
+            let mut relay = handler.start(&test_request(), false).unwrap();
+            let poll = |relay: &mut Relay| {
+                if http1 {
+                    relay.poll_http1(&worker, Waker::noop(), true, &mut None)
+                } else {
+                    relay.poll(&worker, Waker::noop(), true)
+                }
+                .unwrap()
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !matches!(poll(&mut relay), ExchangePoll::Wait(None)) {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let _peer = loop {
+                match listener.accept() {
+                    Ok((peer, _)) => break peer,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("accept: {e}"),
+                }
+            };
+            // Control exactly how many bytes arrived with the head.
+            let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{prefix}");
+            relay.decoder.buffer_for_test(wire.as_bytes());
+            let ExchangePoll::Ready { mut response, .. } = poll(&mut relay) else {
+                panic!("expected response head");
+            };
+            let missing = prefix.len() < 2;
+            let timeout = relay.take_body_timeout();
+            assert_eq!(timeout.is_some(), !http1 || missing);
+            if !cancel {
+                let mut bytes = [0; 2];
+                response
+                    .reader
+                    .read_exact(&mut bytes[..prefix.len()])
+                    .unwrap();
+                assert_eq!(&bytes[..prefix.len()], prefix.as_bytes());
+                if missing {
+                    let error = response.reader.read(&mut bytes).unwrap_err();
+                    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                    timeout.unwrap().store(true, Ordering::Release);
+                }
+            }
+            drop(response);
+            // Only a timeout counts against health. Cancellation with a
+            // complete prefix must still discard the unread socket.
+            let next = handler.start(&test_request(), false).unwrap();
+            assert_eq!(next.selected.unwrap().eligible, if missing { 1 } else { 2 });
+            if !missing {
+                let mut again = handler.start(&test_request(), false).unwrap();
+                assert_eq!(again.selected.as_ref().unwrap().index, 0);
+                poll(&mut again);
+                assert_eq!(again.dial.reused, !cancel);
+            }
+        }
+    }
+
+    #[test]
     fn buffered_http1_body_keeps_one_read_wake_until_pool_handoff() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let handler =
@@ -1425,17 +1506,21 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[test]
     fn large_prefetch_handoff_and_legacy_reader_both_return_clean_sockets() {
-        for (plain, excess, tail, cancel) in [
-            (false, "", "", false),
-            (true, "", "", false),
-            (true, "extra", "", false),
-            (true, "", "xy", false),
-            (true, "", "xy", true),
+        for (plain, excess, tail, cancel, managed) in [
+            (false, "", "", false, false),
+            (true, "", "", false, false),
+            (true, "extra", "", false, false),
+            (true, "", "xy", false, false),
+            (true, "", "xy", true, false),
+            (true, "", "", false, true),
+            (true, "", "xy", false, true),
+            (true, "", "xy", true, true),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let handler = ReverseProxyHandler::new(
-                RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap(),
-            );
+            let backend = ProxyBackend::new(listener.local_addr().unwrap().to_string());
+            let health = managed.then(ProxyHealthConfig::default);
+            let handler =
+                ReverseProxyHandler::from_backends(&[backend], None, health.as_ref()).unwrap();
             let worker = ExchangeContext::new(
                 aeg_maia::net::Connector::new(),
                 aeg_maia::timer::TimerService::new(),
@@ -1477,9 +1562,11 @@ mod tests {
                 assert!(body.as_deref() == Some(payload.as_bytes()));
                 assert!(hint.is_none());
                 assert_eq!(buffered_bytes, 0);
-                if tail.is_empty() {
-                    assert!(relay.take_body_timeout().is_none());
-                } else if !cancel {
+                assert_eq!(
+                    relay.take_body_timeout().is_some(),
+                    managed && !tail.is_empty()
+                );
+                if !tail.is_empty() && !cancel {
                     let mut bytes = [0; 2];
                     let error = response.reader.read(&mut bytes).unwrap_err();
                     assert_eq!(error.kind(), io::ErrorKind::WouldBlock);

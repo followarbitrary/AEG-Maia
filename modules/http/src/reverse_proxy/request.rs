@@ -6,6 +6,7 @@ use crate::types::{
     valid_header_value,
 };
 use std::io::Write;
+use std::net::IpAddr;
 
 pub(super) const MAX_HEAD_BYTES: usize = 64 * 1024;
 
@@ -211,14 +212,9 @@ fn prepare_head(
     let mut connection_te = false;
     let mut private = false;
     for (header, Header { name, value }) in request.headers.iter().enumerate() {
-        if !is_token(name) || !valid_header_value(value) {
-            return Err(400);
-        }
-        if name.eq_ignore_ascii_case("connection") {
-            connection_te |= connection_options(value, &request.headers, &mut omit, websocket)?;
-        } else if !websocket && name.eq_ignore_ascii_case("upgrade") {
-            return Err(501);
-        } else if name.eq_ignore_ascii_case("host") {
+        // Exact matches are already valid field names. Validate values even
+        // for custom requests and omit both fields from every wire encoder.
+        if name.eq_ignore_ascii_case("host") {
             if host.is_some() {
                 return Err(400);
             }
@@ -227,6 +223,22 @@ fn prepare_head(
                 value.as_str(),
                 parse_authority_ref(value).map_err(|_| 400u16)?,
             ));
+            continue;
+        }
+        if !valid_header_value(value) {
+            return Err(400);
+        }
+        if name.eq_ignore_ascii_case("x-forwarded-for") {
+            omit[header] = true;
+            continue;
+        }
+        if !is_token(name) {
+            return Err(400);
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            connection_te |= connection_options(value, &request.headers, &mut omit, websocket)?;
+        } else if !websocket && name.eq_ignore_ascii_case("upgrade") {
+            return Err(501);
         } else if name.eq_ignore_ascii_case("content-length") {
             if length.is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(400);
@@ -281,6 +293,30 @@ fn prepare_head(
         private,
         omit,
     })
+}
+
+// Append a canonical address to the already reserved HTTP/1 wire buffer.
+// Never copy a client-supplied spelling or retain it for a later request.
+fn append_forwarded_for(output: &mut Vec<u8>, ip: IpAddr) {
+    output.extend_from_slice(b"X-Forwarded-For: ");
+    match ip {
+        IpAddr::V4(ip) => {
+            for (i, n) in ip.octets().into_iter().enumerate() {
+                if i != 0 {
+                    output.push(b'.');
+                }
+                if n >= 100 {
+                    output.push(b'0' + n / 100);
+                }
+                if n >= 10 {
+                    output.push(b'0' + n / 10 % 10);
+                }
+                output.push(b'0' + n % 10);
+            }
+        }
+        IpAddr::V6(ip) => write!(output, "{ip}").expect("write to Vec"),
+    }
+    output.extend_from_slice(b"\r\n");
 }
 
 impl PreparedHead<'_> {
@@ -433,7 +469,7 @@ impl PreparedHead<'_> {
             }
         }
         if let Some(ip) = request.client_ip {
-            write!(output, "X-Forwarded-For: {ip}\r\n").expect("write to Vec");
+            append_forwarded_for(&mut output, ip);
         }
         output.extend_from_slice(if request.tls.is_some() {
             b"X-Forwarded-Proto: https\r\n"
@@ -497,6 +533,56 @@ mod tests {
         prepare(request, false)?
             .encode(address, Some(&hosts))
             .map(|head| String::from_utf8(head.bytes).unwrap())
+    }
+
+    #[test]
+    fn forwarded_for_uses_only_the_current_effective_ip() {
+        let mut request = parsed(concat!(
+            "GET / HTTP/1.1\r\nhOsT: a\r\nX-fOrWaRdEd-FoR: forged\r\n",
+            "X-Forwarded-For: second\r\nX_Forwarded_For: alias\r\n\r\n"
+        ));
+        for ip in (0..=255u8)
+            .map(|n| std::net::IpAddr::from([n, 255 - n, n, 255 - n]))
+            .chain(["::1", "::ffff:192.0.2.1"].map(|s| s.parse().unwrap()))
+        {
+            request.client_ip = Some(ip);
+            let wire = head(&request).unwrap();
+            assert!(wire.contains(&format!("\r\nX-Forwarded-For: {ip}\r\n")));
+            assert_eq!(
+                wire.to_ascii_lowercase()
+                    .matches("x-forwarded-for:")
+                    .count(),
+                1
+            );
+            assert!(!wire.contains("alias"));
+        }
+        // The same prepared head can target an HTTP/2 or HTTP/3 origin.
+        request.client_ip = Some("192.0.2.8".parse().unwrap());
+        let fields = prepare(&request, false)
+            .unwrap()
+            .fields(false, None)
+            .unwrap();
+        let forwarded: Vec<_> = fields
+            .iter()
+            .filter(|(name, _)| name.as_ref() == b"x-forwarded-for")
+            .map(|(_, value)| value.as_slice())
+            .collect();
+        assert_eq!(forwarded, [b"192.0.2.8"]);
+        assert!(!fields.iter().any(|(_, value)| value == b"alias"));
+        request.client_ip = None;
+        assert!(
+            !head(&request)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("forwarded-for")
+        );
+        request.headers[1].value = "bad\r\nfield: injected".into();
+        assert_eq!(head(&request), Err(400));
+        request.headers[1].value = "a".repeat(super::MAX_HEAD_BYTES);
+        assert_eq!(head(&request), Err(431));
+        let mut invalid_host = parsed("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+        invalid_host.headers[0].value = "a\r\nfield: injected".into();
+        assert_eq!(head(&invalid_host), Err(400));
     }
 
     #[test]

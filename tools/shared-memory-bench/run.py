@@ -163,15 +163,21 @@ access_log = false
         if server.poll() is None:
             os.killpg(server.pid, signal.SIGKILL)
             server.wait()
-    stats = [[pid, *(work / f"stats-{pid}").read_text().split()] for pid in pids]
-    wait, busy, calls = (sum(int(row[i]) for row in stats) for i in range(1, 4))
+    stats = []
+    wait = busy = calls = ""
+    if args.plain:
+        if any(work.glob("stats-*")):
+            raise RuntimeError("--plain requires a server built without benchmark counters")
+    else:
+        stats = [[pid, *(work / f"stats-{pid}").read_text().split()] for pid in pids]
+        wait, busy, calls = (sum(int(row[i]) for row in stats) for i in range(1, 4))
     values = list(map(int, result.split()))
     if len(values) != (6 if args.tails else 3):
         raise RuntimeError(f"unexpected HTTP client output {result!r}, rebuild --client")
     tail = []
     if args.tails:
         # Leave unavailable counters blank for servers using older instrumentation.
-        optional = [sum(int(row[i]) for row in stats) if all(len(row) > i for row in stats)
+        optional = [sum(int(row[i]) for row in stats) if stats and all(len(row) > i for row in stats)
                     else "" for i in range(4, 7)]
         tail = [*values[3:], delay, slices, *optional]
     return [*values[:3], used, wait, busy, memory, calls,
@@ -211,15 +217,19 @@ arg.add_argument("--pin-workers", action="store_true",
 arg.add_argument("--only", choices=["micro", "slab", "http"])
 arg.add_argument("--workers", type=int, choices=[1, 4])
 arg.add_argument("--proxy-origin", type=Path,
-                 help="run only four-worker proxy cases, using two local tools/http-load origins")
+                 help="use two local tools/http-load origins (default: four workers)")
+arg.add_argument("--plain", action="store_true",
+                 help="use uninstrumented HTTP servers, leaving server counters blank")
 arg.add_argument("--rounds", type=int, default=3)
 args = arg.parse_args()
 if args.rounds < 1 or (args.reference and not args.after):
     arg.error("positive rounds and an after build for --reference are required")
 if args.only == "slab" and not args.after:
     arg.error("--only slab requires an after build with Slab support")
-if args.proxy_origin and (args.only not in (None, "http") or not args.client or args.workers == 1):
-    arg.error("--proxy-origin requires a common --client, four workers and HTTP cases")
+if args.proxy_origin and (args.only not in (None, "http") or not args.client):
+    arg.error("--proxy-origin requires a common --client and HTTP cases")
+if args.plain and (not args.client or not (args.only == "http" or args.proxy_origin)):
+    arg.error("--plain requires a common --client and --only http or --proxy-origin")
 binaries = [("before", args.before.resolve())]
 if args.reference:
     binaries.append(("reference", args.reference.resolve()))
@@ -230,7 +240,7 @@ cases = [("micro", 1), ("micro", 16), ("http", 1), ("slab", 1), ("slab", 16)]
 counts = (args.workers,) if args.workers else (1, 4)
 if args.proxy_origin:
     cases = [("proxy", 1)]
-    counts = (4,)
+    counts = (args.workers or 4,)
 with args.output.open("x") as f, origins(args.proxy_origin) as servers:
     rows = csv.writer(f, lineterminator="\n")
     header = ("round version case workers locks keys operations elapsed_ns p99_ns cpu_ns wait_ns "
@@ -252,7 +262,8 @@ with args.output.open("x") as f, origins(args.proxy_origin) as servers:
                         stats, tail = run(folder, case, workers, locks, keys, client, servers)
                         n, t, _, cpu_ns, wait_ns, *_ = stats
                         row = [iteration, version, case, workers, locks, keys, *stats,
-                               round(n * 1e9 / t), round(cpu_ns * 100 / t, 2), round(wait_ns / n, 2),
+                               round(n * 1e9 / t), round(cpu_ns * 100 / t, 2),
+                               round(wait_ns / n, 2) if wait_ns != "" else "",
                                *tail]
                         rows.writerow(row)
                         f.flush()

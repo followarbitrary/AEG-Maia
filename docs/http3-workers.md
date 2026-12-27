@@ -2,6 +2,8 @@
 
 [分流和部署](quic-workers.md) · [逐轮数据](benchmarks/http3/http3-workers.csv) · [进程采样](benchmarks/http3/http3-workers-memory.csv)
 
+本文记录的是首次绑定按 worker 数建队列的历史版本。当前 Linux 的自动预留策略和 1 → 4、2 → 4 热扩容对照见[多核收包复测](http3-scale.md)。
+
 ## 直接启动 1、2、4 个 Worker
 
 测试程序基于 `555f507`，发压端使用 8 个 vCPU。每轮预热 1 秒，计时 5 秒。每轮新建 Master，按目标 Worker 数绑定独立的 Linux UDP 接收队列。下表各列分别取三次测量的中位数，括号内为三轮吞吐量的最小值和最大值。并发 128 使用 128 条连接，每条同时发一个请求。并发 512 使用 64 条连接，每条同时发八个请求。两种负载分别比较 Worker 数量。

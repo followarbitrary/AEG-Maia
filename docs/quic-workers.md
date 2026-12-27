@@ -24,7 +24,7 @@ http3_receive_queues = 4
 启动时这个 worker 读取全部四个队列。将 `workers` 改成 2 后重载，每个 worker 读取两个队列。改成 4 后再次重载，每个 worker 直接读一个队列。整个过程保留相同的 socket 组和路径映射。旧连接排空时仍可能有跨代转交。
 
 - 省略 `http3_receive_queues` 时，如果全局只有一个 QUIC 监听地址，Linux 会根据 master 的可用 CPU 数自动预留，以可用 CPU 数和 4 的较小值为上限，选择不超过上限的最大 worker 数整数倍，且队列数至少等于 worker 数。例如 4 核、2 个 worker 预留到 4 个队列，4 核、3 个 worker 只建 3 个。配置了 worker 的 `nofile` 或 `address_space_bytes`、继承了有限的地址空间、文件描述符余量不足或无法确认余量时，按当前 worker 数分配。
-- 显式值是每个地址的队列数下限，范围为 1–256。首次绑定分配 `max(workers, http3_receive_queues)` 个队列。设为 1 可以关闭自动预留，适合无需热扩容或文件描述符紧张的部署。队列数越多，初次运行和缩容时每个 worker 可能持有的文件描述符越多。Windows 不支持显式设置。
+- 显式值是每个地址的队列数下限，范围为 1–256。首次绑定分配 `max(workers, http3_receive_queues)` 个队列。设为 1 可以关闭自动预留，适合无需热扩容或文件描述符紧张的部署。队列数越多，初次运行和缩容时每个 worker 可能持有的文件描述符越多。需要多个队列时，Linux 必须允许使用 `SO_REUSEPORT`。Windows 不支持显式设置。
 - 保持原地址重载时，增减 worker 或降低下限都不会调整已绑定的组。若新下限超过当前组的队列数，master 拒绝重载，原配置继续运行。要为已有监听补建队列，需要完整重启 master。升级前从单队列启动的进程也需要这样处理。
 
 ## 接收队列与换代
@@ -54,7 +54,7 @@ Linux 为各个队列分别登记水平触发的可读事件。未能在本轮�
 
 ## 验证
 
-[Linux ARM64 分流压测](http3-workers.md)对比了直接启动 1、2、4 个 worker 和从一个队列热扩容的表现。[独立客户端换代测试](../tools/http-load/reload/h3_linux_test.go)覆盖了交接过程中删去 UDP 监听且旧流仍需接收 ACK 的场景。
+[Linux ARM64 分流复测](http3-scale.md)对比了直接启动 1、2、4 个 worker 和预留队列后热扩容的表现。[早期基线](http3-workers.md)记录了共用一个内核队列的情况。[独立客户端换代测试](../tools/http-load/reload/h3_linux_test.go)覆盖了交接过程中删去 UDP 监听且旧流仍需接收 ACK 的场景。
 
 按[构建与验证说明](module-assembly.md#验证与交付)准备 Linux HTTPS 装配和 `AEG_MAIA_TLS_TEST_BIN`，再运行以下回归。客户端直接使用 Rust 的 QUIC 实现，无需系统 curl 支持 HTTP/3。
 

@@ -603,6 +603,104 @@ fn generations_reload_respawn_shared_memory_and_graceful_stop() {
 }
 
 #[test]
+fn shared_counters_survive_continuous_io_rollback_and_repeated_reload() {
+    use std::sync::mpsc::{TrySendError, sync_channel};
+
+    // Compare the actual writable shared VMAs (including address and inode).
+    // Counting all mappings would also measure the process-private allocator.
+    fn mappings(pid: i32) -> Vec<String> {
+        fs::read_to_string(format!("/proc/{pid}/maps"))
+            .unwrap()
+            .lines()
+            .filter(|line| line.split_whitespace().nth(1) == Some("rw-s"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    let mut runtime = Runtime::start("shared-reload", 1);
+    let (mut old, first) = runtime.wait_client_generation(1);
+    let master = runtime.master.id();
+    let original = mappings(master);
+    assert!(!original.is_empty());
+    assert_eq!(mappings(first.pid), original);
+    let fd_count = open_fd_paths(master).len();
+
+    let last = thread::scope(|scope| {
+        // The first connection keeps its worker draining across all promotions.
+        // Never wait on test code in the writer. Dropping the receiver also
+        // terminates the writer during unwinding.
+        let (tx, rx) = sync_channel(1);
+        let writer = scope.spawn(move || {
+            let mut previous = (0, 0);
+            loop {
+                old.0.get_mut().write_all(b"tick\n").unwrap();
+                let reply = old.reply("tick").unwrap();
+                assert_eq!(reply.generation, 1);
+                assert!(reply.shared > previous.0 && reply.module_shared > previous.1);
+                previous = (reply.shared, reply.module_shared);
+                if let Err(TrySendError::Disconnected(last)) = tx.try_send(reply) {
+                    return last;
+                }
+            }
+        });
+        let checkpoint = |after: &Reply| {
+            poll("old generation sees both counter updates", || {
+                let reply = rx
+                    .recv_timeout(WAIT)
+                    .expect("old generation stopped writing");
+                (reply.shared > after.shared && reply.module_shared > after.module_shared)
+                    .then_some(reply)
+            })
+        };
+        let before = checkpoint(&first);
+
+        let config = config(runtime.address, 1);
+        runtime.write_text(config.replace("shared_bytes = 4096", "shared_bytes = 8192"));
+        runtime.signal("reload");
+        runtime.wait_log("reload rejected: shared_bytes is immutable");
+        let active = runtime.wait_generation(1);
+        assert_eq!(active.pid, first.pid);
+        assert!(active.shared > before.shared && active.module_shared > before.module_shared);
+
+        let slow = config.replace("startup_timeout_ms = 3000", "startup_timeout_ms = 250");
+        runtime.write_text(slow + "startup_delay_ms = 2000\n");
+        runtime.signal("reload");
+        let failed = runtime.wait_spawned(2);
+        runtime.wait_log("master: rollback generation=2: startup timeout");
+        runtime.wait_reaped(failed);
+        runtime.wait_children(vec![first.pid]);
+        let retained = runtime.wait_generation(1);
+        assert_eq!(retained.pid, first.pid);
+        assert!(retained.shared > active.shared && retained.module_shared > active.module_shared);
+        let mut previous = checkpoint(&retained);
+
+        runtime.write_text(config);
+        for generation in 3..=10 {
+            runtime.signal("reload");
+            let next = runtime.wait_generation(generation);
+            assert!(next.shared > previous.shared && next.module_shared > previous.module_shared);
+            previous = checkpoint(&next);
+            runtime.wait_children(vec![first.pid, next.pid]);
+            // Exactly one additional control socket for the draining worker.
+            poll("steady-state master descriptor count", || {
+                (open_fd_paths(master).len() == fd_count + 1).then_some(())
+            });
+            assert_eq!(mappings(master), original);
+            assert_eq!(mappings(next.pid), original);
+        }
+        drop(rx);
+        writer.join().unwrap()
+    });
+    runtime.wait_reaped(first.pid);
+    let current = runtime.wait_generation(10);
+    runtime.wait_children(vec![current.pid]);
+    assert!(current.shared > last.shared && current.module_shared > last.module_shared);
+    assert_eq!(mappings(master), original);
+    assert_eq!(open_fd_paths(master).len(), fd_count);
+    runtime.stop();
+}
+
+#[test]
 fn reload_if_changed_compares_entry_bytes_and_preserves_forced_reload() {
     let mut runtime = Runtime::start("conditional-reload", 1);
     let first = runtime.wait_generation(1);

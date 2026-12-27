@@ -201,7 +201,7 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 
 - Core 在解析运行配置时递归展开 [`include`](../README.md#用-include-拆分配置)。任何模块都可以直接拆分 TOML，无需实现额外回调。模块不能将 `include` 用作业务字段。
 - 如需处理模块特有的外部文件，可实现 `Module::expand_config`。回调收到已经合并的模块配置和**入口文件**所在目录。`reload-if-changed` 发现配置输入未变时会跳过此回调。用 `config::ConfigSource::open` 打开普通文件，从返回的句柄读取内容，在回调结束前释放句柄。将所有额外输入的 `ConfigSource` 返回给核心。核心按实际读取的文件身份检查 PID 和日志冲突。展开完成后再进行控制帧预检和模块校验，worker 直接接收展开后的快照。
-- 构造器、`name`、注册函数、`validate`、`validate_and_declare_tls`、`client_tls_policies`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
+- 构造器、`name`、注册函数、`validate`、`validate_and_declare_tls`、`client_tls_policies`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions`、`shared_zones` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
 - `start` 在 worker 内初始化私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 启动后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
 - 入站 TLS 模块实现 `Module::validate_and_declare_tls`，在同一次回调中完成模块校验并返回 [`TlsContextSpec`](../src/net/tls/context.rs) 列表。默认实现调用原有的 `validate` 并返回空列表。覆盖此回调后，Registry 不会再次调用 `validate`。上下文名称在模块内唯一，禁用某种传输时将对应的 ALPN 设置为 `None`。在 `start` 中通过 `ctx.tls.tcp(self.name(), name)` 或 `ctx.tls.quic(self.name(), name)` 取得句柄。详见[入站上下文的生命周期](tls.md#入站上下文的生命周期)。外部测试若手动构造 `WorkerContext`，可以用 `tls: Default::default()` 初始化空管理器。
@@ -215,7 +215,7 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 - 如果 `tick` 用完预算后还有可立即执行的工作，模块的 `has_pending_work()` 应返回 `true`，让 worker 在下一轮零等待检查控制和网络事件。等待套接字或定时器时返回 `false`，避免忙等。默认实现返回 `false`。HTTP 的[调度器](<../modules/http/src/scheduler.rs>)演示了就绪去重、定时器清理和排空唤醒。
 - 变量次序固定为：core 内置只读变量 → 全部业务 provider → freeze → Logging 和全部业务 consumer 校验。变量 getter 只在运行期求值，不能捕获活动请求或在注册阶段做 I/O。
 - 使用 `ctx.logger` 在锁外记录日志。变量在调用线程求值，worker 的日志线程批量写入已渲染的记录。队列满时丢弃新记录并返回 `WouldBlock`，可通过 `dropped_records()` 和 `failed_batches()` 查看累计丢弃条数及写入失败批次。配置仍为顶层 `[logging]`。只编入 Echo 不会获得 HTTP 变量，core-only 也不会自动伪造业务变量。
-- Rust 容器、上下文、连接、线程和普通锁均为进程私有；共享区只放模块明确设计的 bytes / 原子 / 进程共享同步对象，不是跨进程堆。
+- Rust 容器、上下文、连接、线程和普通锁均为进程私有；共享区可使用[可重定位的容器与 Slab](shared-memory.md)或模块定义的字节布局，仅存放定长数据、偏移、原子及进程共享同步对象。
 
 ## 5. 运行配置与 reload
 
@@ -235,7 +235,7 @@ HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参�
 
 UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回冲突地址和普通 UDP 的旧代接收权。旧 QUIC 地址无人接手时，原 worker 继续接收在途数据，直至排空或新一代重新启用该地址。新 worker 在其所有冲突地址的旧接收方确认释放或退出后开始接收。相同地址和模块的旧连接数据报经核心保留的 `core::quic` peer 目标直接交回所属 worker。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
 
-模块通过 `Module::shared_regions` 声明[跨代共享区](<../README.md#跨代共享区>)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、锁和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、`memory.shared_bytes` 或 `memory.region_bytes` 均需完整重启 master。
+模块通过 `Module::shared_zones` 或兼容的 `Module::shared_regions` 声明[跨代共享区](shared-memory.md#模块接入)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、区域头、分片锁、状态和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、布局、业务键语义、分片数、`memory.shared_bytes` 或 `memory.region_bytes` 均需完整重启 master。
 
 `timer.backend` 在运行时选择。更换后端需要完整重启 master，现有定时器队列不会迁移。控制协议 v5 的配置快照包含 `process.network_event_batch`、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。peer 业务数据协议保持不变。
 

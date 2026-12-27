@@ -2,6 +2,7 @@
 //! Windows starts the same executable with a private worker bootstrap channel.
 pub mod cli;
 pub mod config;
+pub mod containers;
 pub mod event;
 pub mod ipc;
 pub mod logging;
@@ -87,14 +88,14 @@ fn validate_loaded(
 fn shared_layout(
     config: &Config,
     registry: &Registry,
-) -> Result<(usize, Vec<memory::RegionSpec>), String> {
+) -> Result<(usize, Vec<memory::ZoneSpec>), String> {
     use memory::SharedMemory;
-    let plan = registry.shared_plan(config)?;
+    let plan = registry.zone_plan(config)?;
     let layout_error = |error| format!("shared memory layout: {error}");
     // Keep the full base counter capacity, charging only additional locks,
     // padding and payloads against the named-region budget.
-    let extra = SharedMemory::minimum_bytes(&plan).map_err(layout_error)?
-        - SharedMemory::minimum_bytes(&[]).map_err(layout_error)?;
+    let extra = SharedMemory::minimum_zone_bytes(&plan).map_err(layout_error)?
+        - SharedMemory::minimum_zone_bytes(&[]).map_err(layout_error)?;
     let limit = config.memory.region_bytes;
     if extra > limit {
         return Err(format!(
@@ -106,7 +107,7 @@ fn shared_layout(
         .shared_bytes
         .checked_add(extra)
         .ok_or("shared memory layout: size overflow")?;
-    SharedMemory::validate_layout(bytes, &plan).map_err(layout_error)?;
+    SharedMemory::validate_zones(bytes, &plan).map_err(layout_error)?;
     Ok((bytes, plan))
 }
 
@@ -161,7 +162,7 @@ mod tests {
         assert!((4096 + 19..8192).contains(&bytes));
         assert_eq!(plan[0].name, "test::state");
         assert_eq!(
-            memory::SharedMemory::create_with_regions(bytes, &plan)
+            memory::SharedMemory::create_with_zones(bytes, &plan)
                 .unwrap()
                 .len(),
             memory::SharedMemory::create(4096).unwrap().len()

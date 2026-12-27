@@ -611,7 +611,7 @@ BufferPool 在 worker 启动后创建，不在 master 建带锁缓存。2次幂�
 
 Linux master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。Windows master 创建命名文件映射，worker 启动时通过名称打开。**所有 worker 使用同一块映射**，包括只有一个 worker 的部署、补拉进程、reload 创建的新代和正在排空的旧代。完整重启 master 会重建映射并清空数据。
 
-模块通过 `Module::shared_regions` 声明 `RegionSpec { name, bytes }`，Registry 为名称添加 `module::` 前缀。worker 通过 `ctx.shared` 访问这些区域。名称、大小和顺序在 master 生命周期内固定，各代可按相同偏移读写数据。
+模块通过 `Module::shared_zones` 声明 `ZoneSpec`，Registry 为名称添加 `module::` 前缀。原 `Module::shared_regions` 和 `RegionSpec { name, bytes }` 仍可声明单分片原始区。Worker 通过 `ctx.shared.region("module::name")` 挂接。名称、顺序、容量、版本、分片参数和键语义在 Master 生命周期内固定。详见[布局、恢复、模块示例与迁移说明](docs/shared-memory.md)。
 
 ```toml
 [memory]
@@ -622,7 +622,7 @@ region_bytes = 1048576
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
 | `shared_bytes` | 1 MiB | 映射的基础空间，至少 4096 字节，包括 Accept Mutex 和原子计数槽。 |
-| `region_bytes` | 1 MiB | 所有模块的具名区域共用的额外预算，包括区域锁及对齐开销。只在没有具名区域时才可设为 0。 |
+| `region_bytes` | 1 MiB | 所有模块的具名区域共用的额外预算，包括区域头、分片锁、状态和对齐开销。只在没有具名区域时才可设为 0。 |
 
 映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 和 Windows 的 `check`、启动和 reload 都会检查布局。任一参数变更都需完整重启 master。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
 
@@ -632,15 +632,11 @@ HTTP 在首次启动时预留 `http::admission` 和 `http::upstream_pool`。即�
 
 ### 共享区访问与恢复
 
-共享区只存同步原语、原子和模块定义的业务字节。原子槽支持顺序一致的 `load`、`store` 和 `fetch_add`，至少保留计数槽 0。worker 上下文、连接、Rust 容器、指针、普通 Rust Mutex 和名称偏移元数据保留在各进程内。
+[Core](src/memory.rs) 支持原始字节、固定原子区和按分片分配的 [Slab](src/memory/slab.rs)。[可选容器](src/containers.rs) 包括 Counter、Bitmap、Dict、Queue、RingBuffer 和 RBTree。Core 不决定过期、淘汰或覆盖策略。原子槽仍支持顺序一致的 `load`、`store` 和 `fetch_add`。Echo 使用原子计数器，HTTP 准入表和上游池保留自定义布局。
 
-Windows 的 `RegionGuard::set_hint` 可在锁内发布一个非零 `u32` 提示值，写入 0 或再次调用 `with_bytes` 会清除它。`SharedMemory::region_hint` 无需申请内核互斥量即可尝试读取，结果可能已经过期。该值放在原有锁的填充空间，不占用应用原子槽。HTTP 用它估算缓冲余量，按每一代的预算分别计算。提示不可用、用量无法编码或本 worker 有待归还的额度时回到锁内查询。实际增额始终在锁内重新核算。
+Linux 使用进程共享 robust mutex，Windows 使用内核互斥量。获取锁不会阻塞等待，原始守卫只通过有界复制或 `with_bytes` 闭包提供字节访问。自定义布局在持有者死亡后须验证或修复，再调用 `make_consistent`。未恢复就释放会永久隔离对应分片。Master 不根据退出通知、PID 或超时强制清锁。业务可用 `begin_update` 和 `commit_update` 标记中断写入。提示值 `region_hint` 只供估算，增额必须在锁内复核。持有守卫的进程不得 fork，其他进程持锁不妨碍 Master 创建新代。
 
-Linux 上每个业务区独立采用 PTHREAD_PROCESS_SHARED + PTHREAD_MUTEX_ROBUST：try_region在竞争时返回None；guard仅通过HRTB闭包with_bytes访问业务字节，借用不能逃逸闭包（不提供Deref或切片getter），避免robust持有线程死亡与泄漏guard组合产生安全Rust别名。业务schema/版本/编码由模块实现。持有者死亡后新guard的owner_died=true，模块修复或清零后必须make_consistent；不修复就释放会使该区域ENOTRECOVERABLE，核心不会擅自修复业务数据。每锁额外的共享原子终态标记保证poison后稳定报错，也规避部分glibc在重复trylock时返回Busy的缺陷。guard绑定获取线程，不能Send/Sync。pthread ownerdeath只覆盖未解锁的持锁线程实际死亡；Rust panic若先展开并正常解锁，不自动报告EOWNERDEAD，也不回滚半写数据。模块需自行用版本/提交标志保证业务一致性，锁不是事务。Accept Mutex不保护业务数据，因此owner死亡时core可直接恢复其一致性。
-
-master 自己不获取这些锁。持有 guard 的进程不得 fork，也不能把 master 中的锁或 guard 带进子进程。**其他 worker 持锁时 master 照常可以 fork**，新 worker 继承其他 worker 正在使用的同一块映射。
-
-**当前不是通用消息队列或跨进程堆。** 多槽消息布局、通知、容量/满队列策略和崩溃一致性需要你按业务确定，模块可在这层基础上扩展。原子槽安全不代表多字段更新是事务；进程可能在两次 store 间崩溃。共享区要求 Linux 或 Windows 目标支持 64 位原子操作。完整重启master会重建共享区，不持久化数据。
+**首次升级需完整重启并重新检查容量。** 每个 Zone 需要额外的 96 字节头和每片 8 字节状态，另计锁和填充。保留旧程序和配置供回滚。详见[升级步骤](docs/shared-memory.md#迁移与回滚)和[Linux 分片微基准与 HTTP 对照](docs/benchmarks/shared-memory/README.md)。
 
 ## 验证
 

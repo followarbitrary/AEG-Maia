@@ -15,12 +15,14 @@
 | [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
 | [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [SNI](tls.md#http-sni-证书选择) · [HTTP/3 入站](tls.md#http3-入站-tls) |
 | [WebSocket 服务端](../modules/http/README.md#websocket-服务端) | [反向代理与连接复用](../modules/http/README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../modules/http/README.md#http-容量规划) |
+| [跨代共享内存](shared-memory.md) | [布局和分配](shared-memory.md#布局与偏移) · [恢复](shared-memory.md#锁顺序与恢复) · [模块示例](shared-memory.md#模块接入) · [迁移与回滚](shared-memory.md#迁移与回滚) |
 | [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |
 
 ## 按问题查性能报告
 
 | 想查什么 | 报告与定位 | 数据 |
 |---|---|---|
+| 共享内存、分片和 HTTP 锁等待 | [Linux ARM64 微基准和真实请求](benchmarks/shared-memory/README.md) | [六轮进程对照](benchmarks/shared-memory/runs.csv) · [十二轮上游调度](benchmarks/shared-memory/upstream.csv) |
 | bj-02 上的小文件、503 和截止波动 | [静态文件](http-static.md) · [选择速率](http-static.md#http-static-bj-parameters) · [准入与 EOF](http-static.md#http-static-bj-optimized) · [sendfile](http-static.md#http-static-bj-sendfile) | [静态文件各批次](benchmarks/static/) |
 | 20 万 RPS 持续 15 秒时请求在哪里等待 | [Linux 分机反代](http-proxy-linux.md) · [逐请求链路](http-proxy-linux.md#http-proxy-chain-linux) · [worker 限批](http-proxy-linux.md#http-proxy-recovery-linux) · [Nginx](http-proxy-linux.md#http-proxy-nginx-linux) | [分段记录](benchmarks/proxy/chain/) · [配对复测](benchmarks/proxy/recovery/) |
 | 低并发长尾、连接复用与容量边界 | [反代基线](http-proxy-baselines.md) · [4 vCPU](http-proxy-baselines.md#http-proxy-four-cpu) · [连接池](http-proxy-baselines.md#http-proxy-clock-sched-linux) · [分机容量](http-proxy-baselines.md#http-proxy-capacity-linux) | [回环与分机实验](benchmarks/proxy/) |

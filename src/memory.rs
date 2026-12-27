@@ -6,11 +6,49 @@
 //!
 //! Create [`SharedMemory`] in the master before spawning workers. On Linux they
 //! inherit the mapping through fork. Windows workers open the same page-file
-//! mapping and kernel mutexes by name. All Rust metadata (including region names
-//! and offsets) remains process-private.
+//! mapping and kernel mutexes by name. Native zone headers and relative offsets
+//! are shared. Rust ownership and the authoritative plan stay process-private.
 //! Never fork a process while it or its other threads hold a guard. Locks held
 //! in other worker processes do not prevent master-side fork. Modules must
-//! repair owner-dead business state explicitly; this is not a reliable queue.
+//! validate or repair their own state. See [crate::containers] for typed layouts.
+
+pub(crate) mod slab;
+pub use slab::{Handle, Slab};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Busy,
+    Full,
+    Stale,
+    Corrupt,
+    Quarantined,
+}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "shared memory: {self:?}")
+    }
+}
+impl std::error::Error for Error {}
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+#[cfg(all(feature = "runtime-tests", target_os = "linux"))]
+thread_local! {
+    #[doc(hidden)]
+    pub static FAULT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+#[cfg(all(feature = "runtime-tests", target_os = "linux"))]
+pub(crate) fn fault(point: &str) {
+    if FAULT.get() == point {
+        // SAFETY: test child stops itself at a deterministic instruction.
+        unsafe {
+            libc::raise(libc::SIGSTOP);
+        }
+    }
+}
+
+mod zone;
+pub use zone::{LayoutKind, Region, RegionHeader, ZoneSpec};
 
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -213,7 +251,7 @@ impl Drop for PooledBuffer {
 }
 
 /// A named, independently locked byte region in a shared mapping.
-/// Names and layout metadata stay process-private in each process.
+/// Legacy single-shard declaration. Use [ZoneSpec] for typed data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RegionSpec {
     pub name: String,
@@ -222,7 +260,8 @@ pub struct RegionSpec {
 
 #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
 mod shared {
-    use super::RegionSpec;
+    mod zone;
+    use super::{LayoutKind, RegionSpec, ZoneSpec};
     use std::io;
     use std::marker::PhantomData;
     #[cfg(target_os = "linux")]
@@ -232,13 +271,14 @@ mod shared {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use zone::{Header, Status};
 
     #[cfg(windows)]
     mod windows;
     #[cfg(windows)]
     use windows::MutexGuard;
 
-    // Only the synchronization state is mapped.
+    // Only native synchronization fields live in the lock record.
     // No Rust owner, Arc counter, name, pointer or business schema lives here.
     // Keep the accept lock's tail padding in the base budget. A short Windows
     // region must never fit into that padding without paying region_bytes.
@@ -257,7 +297,7 @@ mod shared {
         hint: std::sync::atomic::AtomicU32,
     }
 
-    // Keep the original pthread mutex + poison byte layout and region offsets.
+    // Preserve the accept lock footprint and base atomic capacity.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     const _: () = {
         let alignment = align_of::<libc::pthread_mutex_t>();
@@ -268,6 +308,9 @@ mod shared {
 
     #[derive(Debug)]
     struct RegionLayout {
+        header: usize,
+        stride: usize,
+        shards: usize,
         mutex: usize,
         data: usize,
         bytes: usize,
@@ -303,8 +346,15 @@ mod shared {
         Ok(start)
     }
 
+    fn legacy(regions: &[RegionSpec]) -> Vec<ZoneSpec> {
+        regions.iter().cloned().map(Into::into).collect()
+    }
+
     impl Layout {
         fn new(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
+            Self::zones(bytes, &legacy(regions))
+        }
+        fn zones(bytes: usize, regions: &[ZoneSpec]) -> io::Result<Self> {
             if bytes == 0 || bytes > isize::MAX as usize {
                 return Err(invalid("shared memory capacity must be 1..=isize::MAX"));
             }
@@ -336,16 +386,35 @@ mod shared {
                         "shared regions require a nonempty name and positive bytes",
                     ));
                 }
-                let mutex = reserve(
-                    &mut cursor,
-                    size_of::<SharedMutex>(),
-                    align_of::<SharedMutex>(),
-                )?;
-                let data = reserve(&mut cursor, region.bytes, 1)?;
+                if region.shards == 0
+                    || region.version == 0
+                    || (region.kind == LayoutKind::Atomic && region.bytes % 8 != 0)
+                {
+                    return Err(invalid("invalid shard count, version or atomic size"));
+                }
+                if let LayoutKind::Slab { root_bytes } = region.kind {
+                    super::slab::validate_size(region.bytes, root_bytes)
+                        .map_err(|_| invalid("invalid shared slab geometry"))?;
+                }
+                let header = reserve(&mut cursor, size_of::<Header>(), align_of::<Header>())?;
+                let alignment = align_of::<SharedMutex>().max(8);
+                let mutex = reserve(&mut cursor, size_of::<SharedMutex>(), alignment)?;
+                reserve(&mut cursor, size_of::<Status>(), 8)?;
+                let data = reserve(&mut cursor, region.bytes, 8)?;
+                let stride = align_up(cursor - mutex, alignment)?;
+                let span = stride
+                    .checked_mul(region.shards)
+                    .ok_or_else(|| invalid("shard span overflow"))?;
+                cursor = mutex
+                    .checked_add(span)
+                    .ok_or_else(|| invalid("shard layout overflow"))?;
                 if cursor > bytes {
                     return Err(invalid("shared region plan exceeds total capacity"));
                 }
                 layouts.push(RegionLayout {
+                    header,
+                    stride,
+                    shards: region.shards,
                     mutex,
                     data,
                     bytes: region.bytes,
@@ -372,13 +441,13 @@ mod shared {
 
     /// A fixed-capacity mapping shared by workers of one master.
     ///
-    /// The mapping budget covers lock state, region bytes, padding, then the
+    /// The mapping budget covers headers, lock state, payloads, padding, then the
     /// remaining atomic slots. Windows keeps the mutex handles outside the
-    /// mapping. At least slot zero (counter) must fit. Regions start zero-filled
-    /// and len() counts only application AtomicU64 slots.
+    /// mapping. At least slot zero (counter) must fit. Payloads start zeroed
+    /// except for allocator metadata. len() counts only base AtomicU64 slots.
     ///
     /// Only byte storage, native atomics and synchronization state
-    /// inhabit the mapping. Names, Vecs, offsets and owner pointers live in this
+    /// inhabit the mapping. Names, Vecs, layout plans and owner pointers live in this
     /// process-private struct. Never put contexts, process tables, Arcs, application
     /// pointers, ordinary Rust Mutexes, or other Rust-owned values in region bytes.
     ///
@@ -411,6 +480,7 @@ mod shared {
         native: windows::Handles,
         layout: Layout,
         region_specs: Vec<RegionSpec>,
+        zones: Vec<ZoneSpec>,
     }
 
     // SAFETY: Layout checks all additions, alignment and bounds before mapping.
@@ -496,10 +566,14 @@ mod shared {
 
         #[cfg(target_os = "linux")]
         pub fn create_with_regions(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
-            let layout = Layout::new(bytes, regions)?;
+            Self::create_with_zones(bytes, &legacy(regions))
+        }
+        #[cfg(target_os = "linux")]
+        pub fn create_with_zones(bytes: usize, zones: &[ZoneSpec]) -> io::Result<Self> {
+            let layout = Layout::zones(bytes, zones)?;
             let attributes = MutexAttributes::new()?;
             // Clone metadata before publishing/forking; none of it is mapped.
-            let region_specs = regions.to_vec();
+            let region_specs = zones.iter().map(ZoneSpec::legacy).collect();
             // SAFETY: layout validated the nonzero representable total length.
             let address = unsafe {
                 libc::mmap(
@@ -525,6 +599,7 @@ mod shared {
                     mapped_bytes: bytes,
                     layout,
                     region_specs,
+                    zones: zones.to_vec(),
                 }),
             };
             if address as usize % align_of::<AtomicU64>() != 0
@@ -540,7 +615,7 @@ mod shared {
                     .layout
                     .regions
                     .iter()
-                    .map(|region| region.mutex),
+                    .flat_map(RegionLayout::offsets),
             ) {
                 // SAFETY: repr(C) lock storage is aligned/disjoint and private
                 // during construction; initialize only the atomic fields here.
@@ -565,6 +640,7 @@ mod shared {
                 // SAFETY: complete initialized slots fit the checked interval.
                 unsafe { shared.atomics().add(index).write(AtomicU64::new(0)) };
             }
+            shared.publish()?;
             Ok(shared)
         }
 
@@ -644,6 +720,9 @@ mod shared {
         }
 
         #[cfg(target_os = "linux")]
+        // Keep the busy path in the caller. Returning successive nested
+        // Result<Option<Guard>> values otherwise spills the guard at each layer.
+        #[inline(always)]
         fn try_mutex(&self, offset: usize) -> io::Result<Option<MutexGuard<'_>>> {
             let poisoned = self.poisoned(offset);
             if poisoned.load(Ordering::Acquire) {
@@ -699,31 +778,71 @@ mod shared {
                 return Ok(None);
             };
             lock.make_consistent()?;
-            Ok(Some(AcceptGuard { _lock: lock }))
+            Ok(Some(AcceptGuard {
+                #[cfg(any(windows, target_pointer_width = "64"))]
+                pid: {
+                    let pid = self.hint(self.inner.layout.accept);
+                    pid.store(zone::diagnostic_pid(), Ordering::Release);
+                    pid
+                },
+                _lock: lock,
+            }))
         }
 
-        fn region_layout(&self, name: &str) -> io::Result<&RegionLayout> {
+        /// Advisory PID in the accept lock's otherwise unused hint word.
+        #[cfg(any(windows, target_pointer_width = "64"))]
+        pub fn accept_owner_pid(&self) -> Option<u32> {
+            let pid = self.hint(self.inner.layout.accept).load(Ordering::Acquire);
+            (pid != 0).then_some(pid)
+        }
+
+        fn region_index(&self, name: &str) -> io::Result<usize> {
             let layout = &self.inner.layout;
             let index = layout
                 .by_name
                 .binary_search_by(|&i| self.inner.region_specs[i].name.as_str().cmp(name))
                 .map_err(|_| invalid("unknown shared region name"))?;
-            Ok(&layout.regions[layout.by_name[index]])
+            Ok(layout.by_name[index])
         }
 
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         fn hint(&self, offset: usize) -> &std::sync::atomic::AtomicU32 {
             // SAFETY: only borrow the initialized atomic field. The adjacent
             // native mutex may be modified by pthread at any time.
             unsafe { &*std::ptr::addr_of!((*self.mutex_storage(offset)).hint) }
         }
 
-        /// A nonzero advisory value from the last completed region update.
+        /// A nonzero advisory value from the last completed single-shard update.
+        /// For sharded zones use Region::shard_hint with the specific shard.
         /// May be stale immediately. Never use a hint to authorize a reservation
         /// or access the protected bytes without acquiring the region.
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         pub fn region_hint(&self, name: &str) -> Option<u32> {
-            let offset = self.region_layout(name).ok()?.mutex;
+            let index = self.region_index(name).ok()?;
+            self.shard_hint(index, None)
+        }
+
+        #[cfg(any(windows, target_pointer_width = "64"))]
+        pub(in crate::memory) fn shard_hint(
+            &self,
+            index: usize,
+            shard: Option<usize>,
+        ) -> Option<u32> {
+            let layout = &self.inner.layout.regions[index];
+            let i = match shard {
+                None if layout.shards == 1 => 0,
+                Some(i) if i < layout.shards => i,
+                _ => return None,
+            };
+            let offset = layout.mutex + i * layout.stride;
+            #[cfg(windows)]
+            {
+                // SAFETY: checked shard, initialized atomic in the lock prefix.
+                let lock = unsafe { &*self.mutex_storage(offset) };
+                if lock.held.load(Ordering::Acquire) {
+                    return None;
+                }
+            }
             let hint = self.hint(offset).load(Ordering::Acquire);
             (hint != 0 && !self.poisoned(offset).load(Ordering::Acquire)).then_some(hint)
         }
@@ -731,32 +850,14 @@ mod shared {
         /// Borrow named bytes exclusively without blocking a worker.
         /// Busy (including recursion) returns None; an unknown name is InvalidInput.
         /// Owner death grants ownership without repairing bytes. Inspect
-        /// owner_died(), repair/clear bytes, then call make_consistent(). Dropping
+        /// owner_died(), validate or repair bytes, then call make_consistent(). Dropping
         /// without repair permanently poisons this region.
         pub fn try_region(&self, name: &str) -> io::Result<Option<RegionGuard<'_>>> {
-            let region = self.region_layout(name)?;
-            let Some(lock) = self.try_mutex(region.mutex)? else {
-                return Ok(None);
-            };
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            let hint = self.hint(region.mutex);
-            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-            let pending_hint = {
-                // Hide the hint for the entire guard lifetime, including when
-                // a dead owner leaked a guard. Accept locks skip this path.
-                let old = hint.swap(0, Ordering::AcqRel);
-                if lock.owner_died { 0 } else { old }
-            };
-            Ok(Some(RegionGuard {
-                lock,
-                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-                hint,
-                #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-                pending_hint,
-                // SAFETY: validated interval disjoint from locks/atomics/others.
-                data: unsafe { self.inner.mapping.as_ptr().add(region.data) },
-                bytes: region.bytes,
-            }))
+            let index = self.region_index(name)?;
+            if self.zones()[index].shards != 1 || self.zones()[index].kind != LayoutKind::Raw {
+                return Err(invalid("try_region requires one raw shard"));
+            }
+            self.lock_shard::<true>(index, 0)
         }
     }
 
@@ -791,6 +892,7 @@ mod shared {
 
     #[cfg(target_os = "linux")]
     impl Drop for MutexGuard<'_> {
+        #[inline]
         fn drop(&mut self) {
             // SAFETY: !Send/!Sync keeps unlock on the owning thread; _mapping
             // keeps the mutex mapped until AFTER unlock removes its robust-list
@@ -812,12 +914,20 @@ mod shared {
     /// Never fork while holding this guard. Neither Send nor Sync.
     #[derive(Debug)]
     pub struct AcceptGuard<'a> {
+        #[cfg(any(windows, target_pointer_width = "64"))]
+        pid: &'a std::sync::atomic::AtomicU32,
         _lock: MutexGuard<'a>,
+    }
+    #[cfg(any(windows, target_pointer_width = "64"))]
+    impl Drop for AcceptGuard<'_> {
+        fn drop(&mut self) {
+            self.pid.store(0, Ordering::Release);
+        }
     }
 
     /// Exclusive bytes protected by one process-shared robust mutex.
     /// Never fork while holding this guard. Neither Send nor Sync.
-    /// After owner death, repair/clear business data then call make_consistent().
+    /// After owner death, validate or repair data then call make_consistent().
     /// Dropping without doing so makes future acquisitions fail permanently.
     ///
     /// Owner death means the owning thread died WITHOUT unlocking. Ordinary Rust
@@ -827,10 +937,12 @@ mod shared {
     /// panic handling.
     #[derive(Debug)]
     pub struct RegionGuard<'a> {
+        _status: zone::Owner<'a>,
+        terminal: &'a AtomicBool,
         lock: MutexGuard<'a>,
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         hint: &'a std::sync::atomic::AtomicU32,
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         pending_hint: u32,
         data: *mut u8,
         bytes: usize,
@@ -850,7 +962,7 @@ mod shared {
 
         /// Publish a hint on normal release. Zero or another call to
         /// `with_bytes` invalidates it before publication.
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         pub fn set_hint(&mut self, value: u32) {
             self.pending_hint = value;
         }
@@ -886,8 +998,9 @@ mod shared {
         }
     }
 
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(any(windows, target_pointer_width = "64"))]
     impl Drop for RegionGuard<'_> {
+        #[inline]
         fn drop(&mut self) {
             // The native lock is still held. Never publish an uncommitted
             // value on unwind or on an unrepaired owner-death path.
@@ -907,6 +1020,8 @@ mod shared {
             unsafe { libc::munmap(self.mapping.as_ptr().cast(), self.mapped_bytes) };
         }
     }
+    #[cfg(test)]
+    mod zones_test;
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -1319,7 +1434,7 @@ mod shared {
             assert!(mapping.upgrade().is_none());
         }
 
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         #[test]
         fn region_hint_is_private_while_locked_and_invalidated_before_mutation() {
             let shared = SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap();
@@ -1348,7 +1463,7 @@ mod shared {
             assert_eq!(shared.region_hint("state"), None);
         }
 
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(any(windows, target_pointer_width = "64"))]
         #[test]
         fn abandoned_region_cannot_publish_an_unrepaired_hint() {
             let shared = SharedMemory::create_with_regions(512, &[spec("state", 1)]).unwrap();
@@ -1536,10 +1651,11 @@ mod shared {
 
 #[cfg(not(all(any(target_os = "linux", windows), target_has_atomic = "64")))]
 mod shared {
-    use super::RegionSpec;
+    use super::{Region, RegionHeader, RegionSpec, ZoneSpec};
     use std::io;
     use std::marker::PhantomData;
     use std::rc::Rc;
+    use std::sync::{Arc, atomic::AtomicU64};
 
     /// All fallible APIs return Unsupported here.
     #[derive(Debug)]
@@ -1562,6 +1678,56 @@ mod shared {
             io::ErrorKind::Unsupported,
             "shared memory requires Linux or Windows and native 64-bit atomics",
         )
+    }
+    impl Region {
+        pub fn try_lock_immediate(&self, _shard: usize) -> io::Result<Option<RegionGuard<'_>>> {
+            Err(unsupported())
+        }
+        pub fn try_lock(&self, _shard: usize) -> io::Result<Option<RegionGuard<'_>>> {
+            Err(unsupported())
+        }
+        pub fn owner_pid(&self, _shard: usize) -> io::Result<Option<u32>> {
+            Err(unsupported())
+        }
+        pub fn header(&self) -> io::Result<RegionHeader> {
+            Err(unsupported())
+        }
+        pub fn atomic(&self, _shard: usize, _offset: usize) -> io::Result<&AtomicU64> {
+            Err(unsupported())
+        }
+    }
+    impl SharedMemory {
+        pub fn accept_owner_pid(&self) -> Option<u32> {
+            None
+        }
+        pub fn quarantined(&self) -> Vec<(&str, usize)> {
+            vec![]
+        }
+        pub(super) fn lock_shard<const PACE: bool>(
+            &self,
+            _index: usize,
+            _shard: usize,
+        ) -> io::Result<Option<RegionGuard<'_>>> {
+            Err(unsupported())
+        }
+        pub fn region(self: &Arc<Self>, _name: &str) -> io::Result<Region> {
+            Err(unsupported())
+        }
+        pub fn zones(&self) -> &[ZoneSpec] {
+            &[]
+        }
+        pub fn check_zones(&self, _zones: &[ZoneSpec]) -> io::Result<()> {
+            Err(unsupported())
+        }
+        pub fn create_with_zones(_bytes: usize, _zones: &[ZoneSpec]) -> io::Result<Self> {
+            Err(unsupported())
+        }
+        pub fn validate_zones(_bytes: usize, _zones: &[ZoneSpec]) -> io::Result<()> {
+            Err(unsupported())
+        }
+        pub fn minimum_zone_bytes(_zones: &[ZoneSpec]) -> io::Result<usize> {
+            Err(unsupported())
+        }
     }
     impl SharedMemory {
         pub fn create(_bytes: usize) -> io::Result<Self> {
@@ -1608,6 +1774,14 @@ mod shared {
         }
     }
     impl RegionGuard<'_> {
+        pub fn begin_update(&mut self) -> bool {
+            false
+        }
+        pub fn commit_update(&mut self) {}
+        pub fn quarantine(&mut self) {}
+        pub(crate) fn dirty(&self) -> bool {
+            false
+        }
         pub fn owner_died(&self) -> bool {
             false
         }

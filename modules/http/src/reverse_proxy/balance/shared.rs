@@ -2,7 +2,7 @@
 //! Only fixed-width records go in the mapping. All Rust objects stay private.
 mod pool;
 use super::{LocalState, Outcome, ProxyHealthConfig, Report, State};
-use aeg_maia::memory::{RegionSpec, SharedMemory};
+use aeg_maia::memory::{LayoutKind, Region as PoolRegion, RegionGuard, RegionSpec, SharedMemory};
 use aeg_maia::module::WorkerContext;
 use pool::{BLOCK, Binding, Layout, Owner};
 use std::collections::{BTreeMap, VecDeque};
@@ -152,7 +152,7 @@ pub(crate) fn regions(
 
 #[derive(Debug)]
 pub(crate) struct SharedWorker {
-    memory: Arc<SharedMemory>,
+    pool: PoolRegion,
     bindings: BTreeMap<Key, Binding>,
     pub(super) trial_timeout_ms: u64,
     // Completion and cancellation can run in Drop, so enqueue when another
@@ -189,6 +189,12 @@ impl SharedWorker {
         reaped: &BTreeMap<usize, u64>,
         timeout: Duration,
     ) -> Result<Arc<Self>, String> {
+        let pool = memory
+            .region(POOL)
+            .map_err(|e| format!("HTTP upstream pool: {e}"))?;
+        if pool.spec().kind != LayoutKind::Raw || pool.spec().shards != 1 {
+            return Err("invalid HTTP upstream pool layout".into());
+        }
         let groups = requested(config);
         let bindings = if groups.is_empty() {
             BTreeMap::new()
@@ -197,8 +203,8 @@ impl SharedWorker {
             // Runtime acquisition uses a bounded number of nonblocking attempts.
             let deadline = Instant::now() + timeout;
             let mut guard = loop {
-                match memory
-                    .try_region(POOL)
+                match pool
+                    .try_lock(0)
                     .map_err(|e| format!("HTTP upstream pool: {e}"))?
                 {
                     Some(guard) => break guard,
@@ -206,13 +212,10 @@ impl SharedWorker {
                     None => return Err("HTTP upstream pool busy during startup".into()),
                 }
             };
-            if guard.owner_died() {
-                guard.with_bytes(pool::repair);
-                guard
-                    .make_consistent()
-                    .map_err(|e| format!("HTTP upstream pool: {e}"))?;
-            }
-            guard.with_bytes(|bytes| pool::bind(bytes, &groups, owner, reaped))?
+            begin_pool_update(&mut guard).map_err(|_| "HTTP upstream pool inconsistent")?;
+            let result = guard.with_bytes(|bytes| pool::bind(bytes, &groups, owner, reaped));
+            guard.commit_update();
+            result?
         };
         // A passive trial may still be uploading, waiting for the response
         // head or streaming the body. Only reclaim an abandoned attempt after
@@ -222,7 +225,7 @@ impl SharedWorker {
             + config.write_timeout_ms
             + 100;
         Ok(Arc::new(Self {
-            memory,
+            pool,
             bindings,
             trial_timeout_ms,
             deferred: Mutex::default(),
@@ -232,12 +235,11 @@ impl SharedWorker {
     }
 
     fn with_pool<R>(&self, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, Access> {
-        let mut guard = try_pool_lock(|| self.memory.try_region(POOL))?;
-        if guard.owner_died() {
-            guard.with_bytes(pool::repair);
-            guard.make_consistent().map_err(|_| Access::Failed)?;
-        }
-        Ok(guard.with_bytes(op))
+        let mut guard = try_pool_lock(|| self.pool.try_lock_immediate(0))?;
+        begin_pool_update(&mut guard)?;
+        let result = guard.with_bytes(op);
+        guard.commit_update();
+        Ok(result)
     }
 
     // A survivor must also refund a dead worker when respawn is disabled.
@@ -341,16 +343,37 @@ pub(in crate::reverse_proxy) enum Access {
     Full,
 }
 
+// Interrupted registration, recovery and scheduling use the same publication
+// protocol. A panic can leave a dirty update even without native owner death.
+fn begin_pool_update(guard: &mut RegionGuard<'_>) -> Result<(), Access> {
+    if guard.begin_update() || guard.owner_died() {
+        if !guard.with_bytes(pool::recover) {
+            guard.quarantine();
+            return Err(Access::Failed);
+        }
+        guard.make_consistent().map_err(|_| Access::Failed)?;
+    }
+    Ok(())
+}
+
 // Retry only before acquiring the lock. Never replay an update or a repair.
 fn try_pool_lock<T>(mut acquire: impl FnMut() -> std::io::Result<Option<T>>) -> Result<T, Access> {
     for attempt in 0..8 {
-        // If a worker sharing this CPU was preempted while holding the
-        // pool lock, more spinning cannot release it. Yield once on Linux
-        // after four misses, still within the original eight probes.
+        // Give a short critical section time to finish without repeatedly
+        // probing the same cache line. Bound Linux backoff to 2, 4, 8 hints,
+        // one yield for a preempted owner, then 8 hints per remaining retry.
+        // No delay on the first probe. Never wait while holding the pool lock.
         if cfg!(target_os = "linux") && attempt == 4 {
             std::thread::yield_now();
         } else if attempt != 0 {
-            std::hint::spin_loop();
+            let spins = if cfg!(target_os = "linux") {
+                1 << attempt.min(3)
+            } else {
+                1
+            };
+            for _ in 0..spins {
+                std::hint::spin_loop();
+            }
         }
         if let Some(guard) = acquire().map_err(|_| Access::Failed)? {
             return Ok(guard);
@@ -1379,6 +1402,29 @@ mod tests {
         assert!(a.select(0, later).is_none());
         replacement.report(true, later);
         assert!(a.select(0, later).is_some());
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn invalid_upstream_selector_after_owner_death_is_quarantined() {
+        let (memory, config) =
+            setup("backends = [{address='localhost:8081'}, {address='localhost:8082'}]");
+        let group = make_group(&memory, &config, 0);
+        let region = group.shared.get().unwrap();
+        let selector = region.binding.selector;
+        let interrupted = memory.clone();
+        std::thread::spawn(move || {
+            let mut guard = interrupted.try_region(POOL).unwrap().unwrap();
+            guard.with_bytes(|bytes| bytes[selector] = 2);
+            std::mem::forget(guard);
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(
+            region.worker.with_pool(|_| ()),
+            Err(Access::Failed)
+        ));
+        assert!(memory.try_region(POOL).is_err());
     }
 
     #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]

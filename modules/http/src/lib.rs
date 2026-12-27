@@ -445,6 +445,23 @@ impl Module for HttpModule {
         Ok(regions)
     }
 
+    fn shared_zones(&self, config: &Config) -> Result<Vec<aeg_maia::memory::ZoneSpec>, String> {
+        // These tags identify key semantics, not a particular generation.
+        // Groups with different effective configurations already get distinct
+        // keys within one pool. Live quota changes keep all committed leases.
+        self.shared_regions(config)?
+            .into_iter()
+            .map(|spec| {
+                let keys = match spec.name.as_str() {
+                    "admission" => *b"LEASEIP1",
+                    "upstream_pool" => *b"UPGROUP1",
+                    _ => return Err(format!("unknown HTTP shared region {:?}", spec.name)),
+                };
+                Ok(aeg_maia::memory::ZoneSpec::from(spec).schema(1, u64::from_le_bytes(keys)))
+            })
+            .collect()
+    }
+
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
         let mut config = HttpConfig::parse(ctx.config.modules.get(self.name()))?;
         let phases = phase::PhaseEngine::compile(&config, &self.submodules)?;
@@ -860,6 +877,37 @@ mod tests {
         config.versions = None;
         config.sites.clear();
         assert!(!balance_proxy_connections(&config));
+    }
+
+    #[test]
+    fn http_zone_identities_cover_the_schema_and_allow_new_groups() {
+        let mut registry = Registry::new();
+        register(&mut registry).unwrap();
+        let mut config = Config::default();
+        let zones = registry.zone_plan(&config).unwrap();
+        assert_eq!(zones.len(), 2);
+        assert_ne!(zones[0].compatibility, zones[1].compatibility);
+        assert!(
+            zones
+                .iter()
+                .all(|zone| zone.shards == 1 && zone.version == 1 && zone.compatibility != 0)
+        );
+        config.process.workers = 3;
+        config.modules.insert(
+            "http".into(),
+            toml::from_str(
+                r#"
+            listen = ["127.0.0.1:8080"]
+            max_connections = 456
+            [upstreams.api]
+            backends = [{address='localhost:8081'}, {address='localhost:8082'}]
+            [[routes]]
+            proxy_upstream = "api"
+        "#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(registry.zone_plan(&config).unwrap(), zones);
     }
 
     #[test]

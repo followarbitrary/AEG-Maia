@@ -66,6 +66,36 @@ pub(super) fn size(capacity: usize) -> usize {
     HEADER + capacity * (CONNECTION + ADDRESS + BUCKET + WORKER)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct IpLookup {
+    key: [u8; 16],
+    bucket: usize,
+}
+
+fn ip_key(ip: IpAddr) -> [u8; 16] {
+    match ip {
+        IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
+        IpAddr::V6(ip) => ip.octets(),
+    }
+}
+
+// Forked workers retain the same immutable hash state and physical capacity,
+// including during index recovery. Windows reads the salt under the lock.
+#[cfg(any(target_os = "linux", all(test, not(windows))))]
+pub(super) fn prepare_ip(ip: IpAddr, hash: &RandomState, capacity: usize) -> IpLookup {
+    let key = ip_key(ip);
+    let bucket = bucket_offset(capacity, hash.hash_one(key.as_slice()));
+    IpLookup { key, bucket }
+}
+
+fn bucket_start(capacity: usize) -> usize {
+    HEADER + capacity * (CONNECTION + ADDRESS)
+}
+
+fn bucket_offset(capacity: usize, hash: u64) -> usize {
+    bucket_start(capacity) + (hash as usize % capacity) * BUCKET
+}
+
 pub(super) struct Table<'a> {
     bytes: &'a mut [u8],
     capacity: usize,
@@ -73,21 +103,96 @@ pub(super) struct Table<'a> {
 }
 
 impl<'a> Table<'a> {
+    #[cfg(test)]
     pub(super) fn open(
         bytes: &'a mut [u8],
         capacity: usize,
         hash: &'a RandomState,
         owner_died: bool,
     ) -> Self {
+        Self::try_open(bytes, capacity, hash, owner_died).expect("valid admission table")
+    }
+
+    #[inline]
+    pub(super) fn try_open(
+        bytes: &'a mut [u8],
+        capacity: usize,
+        hash: &'a RandomState,
+        recover: bool,
+    ) -> Option<Self> {
         let mut table = Self {
             bytes,
             capacity,
             hash,
         };
-        if owner_died || table.bytes[0] == 0 {
-            table.rebuild();
+        if recover || table.bytes[0] != 1 {
+            table.recover()?;
         }
-        table
+        Some(table)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn recover(&mut self) -> Option<()> {
+        self.validate_records()?;
+        self.rebuild();
+        Some(())
+    }
+
+    // Only committed leases, their owner identities and IP keys survive
+    // reconstruction. Do not follow a suspect link or touch any shared field
+    // until every committed record can safely participate in the rebuild.
+    fn validate_records(&self) -> Option<()> {
+        if self.bytes[0] > 1 {
+            return None;
+        }
+        let workers = self.workers();
+        let mut used = 0usize;
+        let mut handshakes = 0u16;
+        let mut addresses = std::collections::BTreeMap::new();
+        let mut owners = std::collections::BTreeMap::new();
+        for id in 1..=self.capacity {
+            let entry = self.connection(id);
+            if self.bytes[entry] == 0 {
+                continue;
+            }
+            let owner = self.index(entry + OWNER);
+            let ip = self.index(entry + IP);
+            let kind = self.bytes[entry + IS_STREAM];
+            let handshake = self.bytes[entry + HANDSHAKE];
+            if self.bytes[entry] != 1
+                || !workers.contains(&owner)
+                || (owner - workers.start) % WORKER != 0
+                || ip > self.capacity
+                || !matches!((kind, handshake), (0, 0 | 1) | (1, 0))
+            {
+                return None;
+            }
+            // Master incarnations start at one. An aligned offset can still
+            // point at an unused list, or split a live owner's registrations
+            // across two lists. Neither is safe to hand to reap().
+            let identity = (self.index(owner + SLOT), self.read(owner + INCARNATION));
+            if identity.1 == 0
+                || owners
+                    .insert(identity, owner)
+                    .is_some_and(|other| other != owner)
+            {
+                return None;
+            }
+            if ip != 0 {
+                // A key split across two records could bypass the per-IP cap.
+                let at = self.address(ip);
+                if addresses
+                    .insert(&self.bytes[at..at + 16], ip)
+                    .is_some_and(|other| other != ip)
+                {
+                    return None;
+                }
+            }
+            handshakes = handshakes.checked_add(handshake as u16)?;
+            used = used.checked_add(usize::try_from(self.read(entry + CHARGE)).ok()?)?;
+        }
+        Some(())
     }
 
     fn handshakes(&self) -> usize {
@@ -133,8 +238,7 @@ impl<'a> Table<'a> {
             hash.write(key);
             hash.finish()
         };
-        let bucket = hash as usize % self.capacity;
-        self.bucket_start() + bucket * BUCKET
+        bucket_offset(self.capacity, hash)
     }
 
     // A writer may only edit its own lease or one confirmed dead by waitpid.
@@ -159,7 +263,7 @@ impl<'a> Table<'a> {
         self.write(HASH_SEED, self.hash.hash_one(()));
         self.set_index(FREE, 0);
         self.set_index(FREE_IP, 0);
-        let buckets = self.bucket_start();
+        let buckets = bucket_start(self.capacity);
         let workers = self.workers();
         self.set_index(OWNER_END, workers.start);
         self.bytes[buckets..workers.start].fill(0);
@@ -212,12 +316,8 @@ impl<'a> Table<'a> {
         self.bytes[0] = 1;
     }
 
-    fn bucket_start(&self) -> usize {
-        HEADER + self.capacity * (CONNECTION + ADDRESS)
-    }
-
     fn workers(&self) -> std::ops::Range<usize> {
-        self.bucket_start() + self.capacity * BUCKET..self.bytes.len()
+        bucket_start(self.capacity) + self.capacity * BUCKET..self.bytes.len()
     }
 
     fn owner(&mut self, worker: &mut Owner) -> Option<usize> {
@@ -266,16 +366,19 @@ impl<'a> Table<'a> {
         }
     }
 
+    fn lookup_ip(&self, ip: IpAddr) -> IpLookup {
+        let key = ip_key(ip);
+        let bucket = self.bucket(&key);
+        IpLookup { key, bucket }
+    }
+
     // At most one IP per lease. A new distinct IP always fits when an
     // unassigned lease is admitted, even at full capacity.
-    fn reserve_ip(&mut self, ip: IpAddr, limit: usize) -> Option<usize> {
+    fn reserve_ip(&mut self, ip: IpLookup, limit: usize) -> Option<usize> {
         // Record even unlimited clients: the next reload can tighten their limit
         // while these connections or proxy requests are still in flight.
-        let key = match ip {
-            IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
-            IpAddr::V6(ip) => ip.octets(),
-        };
-        let bucket = self.bucket(&key);
+        let IpLookup { key, bucket } = ip;
+        debug_assert_eq!(bucket, self.bucket(&key));
         let mut id = self.index(bucket);
         while id != 0 {
             let node = self.address(id);
@@ -332,7 +435,7 @@ impl<'a> Table<'a> {
         }
         let owner = self.owner(worker)?;
         let ip = match ip {
-            Some(ip) => self.reserve_ip(ip, limit)?,
+            Some(ip) => self.reserve_ip(self.lookup_ip(ip), limit)?,
             None => 0, // Trusted proxy: the client is identified at request head.
         };
         self.allocate(id, owner, ip, false);
@@ -411,7 +514,12 @@ impl<'a> Table<'a> {
         self.publish(entry);
     }
 
+    #[cfg(any(test, not(target_os = "linux")))]
     pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
+        self.admit_prepared(id, self.lookup_ip(ip), limit)
+    }
+
+    pub(super) fn admit_prepared(&mut self, id: usize, ip: IpLookup, limit: usize) -> bool {
         let entry = self.connection(id);
         debug_assert_eq!(self.index(entry + IP), 0);
         let Some(ip) = self.reserve_ip(ip, limit) else {
@@ -527,6 +635,45 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn prepared_ip_matches_locked_lookup_across_recovery() {
+        for capacity in [3, 17, 256] {
+            let hash = RandomState::new();
+            let mut original = vec![0; size(capacity)];
+            let mut owner = Owner {
+                slot: 1,
+                incarnation: 2,
+                offset: 0,
+            };
+            let mut table = Table::open(&mut original, capacity, &hash, false);
+            let first = table.acquire(&mut owner, None, 0, capacity).unwrap();
+            let second = table.acquire(&mut owner, None, 0, capacity).unwrap();
+            let mut prepared = original.clone();
+            for text in ["192.0.2.7", "::ffff:192.0.2.7", "2001:db8::17", "::1"] {
+                let ip = text.parse().unwrap();
+                let lookup = prepare_ip(ip, &hash, capacity);
+                let mut a = Table::open(&mut original, capacity, &hash, false);
+                assert_eq!(lookup.bucket, a.bucket(&lookup.key));
+                assert!(a.admit_head(first, ip, 1));
+                let mut b = Table::open(&mut prepared, capacity, &hash, false);
+                assert!(b.admit_prepared(first, lookup, 1));
+                assert_eq!(original, prepared);
+                let mut a = Table::open(&mut original, capacity, &hash, true);
+                let mut b = Table::open(&mut prepared, capacity, &hash, true);
+                assert!(!a.admit_head(second, ip, 1));
+                assert!(!b.admit_prepared(second, lookup, 1));
+                assert!(a.admit_head(second, ip, 0));
+                assert!(b.admit_prepared(second, lookup, 0));
+                for id in [first, second] {
+                    a.release(id, false);
+                    b.release(id, false);
+                }
+                assert_eq!(original, prepared);
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn independently_started_workers_share_ip_buckets_even_after_recovery() {
@@ -555,6 +702,52 @@ mod tests {
             }
             let extra = table.acquire(&mut other, Some(ip(33)), 1, 128).unwrap();
             table.release(extra, true);
+        }
+    }
+
+    #[test]
+    fn recovery_refuses_unprovable_leases_before_rewriting_indices() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(4)];
+        let mut owner = Owner {
+            slot: 1,
+            incarnation: 3,
+            offset: 0,
+        };
+        let mut table = Table::open(&mut storage, 4, &hash, false);
+        let a = table
+            .acquire(&mut owner, Some("192.0.2.1".parse().unwrap()), 1, 4)
+            .unwrap();
+        let b = table
+            .acquire(&mut owner, Some("192.0.2.2".parse().unwrap()), 1, 4)
+            .unwrap();
+        assert!(table.retain(a, 1024, 1));
+        let at = table.connection(b);
+        let addr = table.address(table.index(at + IP));
+        let other = table.address(table.index(table.connection(a) + IP));
+        let duplicate = owner.offset + 2 * WORKER;
+        table.set_index(duplicate + SLOT, owner.slot);
+        table.write(duplicate + INCARNATION, owner.incarnation);
+        for (offset, value) in [
+            (at + IP, u32::MAX.to_ne_bytes().to_vec()),
+            (at + OWNER, (owner.offset as u32 + 1).to_ne_bytes().to_vec()),
+            // Aligned but unused owner lists have no valid incarnation.
+            (
+                at + OWNER,
+                ((owner.offset + WORKER) as u32).to_ne_bytes().to_vec(),
+            ),
+            (at + OWNER, (duplicate as u32).to_ne_bytes().to_vec()),
+            (at + CHARGE, u64::MAX.to_ne_bytes().to_vec()),
+            (addr, storage[other..other + 16].to_vec()),
+        ] {
+            let mut bad = storage.clone();
+            bad[offset..offset + value.len()].copy_from_slice(&value);
+            let before = bad.clone();
+            assert!(
+                Table::try_open(&mut bad, 4, &hash, true).is_none(),
+                "offset {offset}"
+            );
+            assert_eq!(bad, before);
         }
     }
 

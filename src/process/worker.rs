@@ -743,6 +743,38 @@ mod tests {
     }
 
     #[test]
+    fn delayed_exit_never_unlocks_a_replacement_shard() {
+        let peers = PeerTable::new([peer(2, 1, 10)], BTreeMap::new());
+        let current = peer(2, 2, 11);
+        peers.add(0, current.clone());
+        let memory = Arc::new(
+            SharedMemory::create_with_zones(
+                4096,
+                &[crate::memory::ZoneSpec::raw("probe::state", 8).sharded(2)],
+            )
+            .unwrap(),
+        );
+        let zone = memory.region("probe::state").unwrap();
+        let mut held = zone.try_lock(1).unwrap().unwrap();
+        held.write(0, &11u64.to_le_bytes(), 8).unwrap();
+        for old in [10, 10, 9] {
+            peers.remove(PeerKey {
+                slot: 2,
+                incarnation: old,
+            });
+            assert!(zone.try_lock(1).unwrap().is_none());
+            assert_eq!(zone.owner_pid(1).unwrap(), Some(std::process::id()));
+        }
+        assert_eq!(peers.peers(), vec![current]);
+        assert_eq!(peers.reaped().get(&2), Some(&10));
+        drop(held);
+        assert_eq!(
+            zone.try_lock(1).unwrap().unwrap().read(0, 8, 8).unwrap(),
+            11u64.to_le_bytes()
+        );
+    }
+
+    #[test]
     fn peer_updates_ignore_self_duplicates_and_stale_incarnations() {
         let original = peer(2, 1, 10);
         let peers = PeerTable::new([original.clone()], BTreeMap::new());

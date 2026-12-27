@@ -5,7 +5,7 @@ use super::{
     Deferred, Refusals, SMALL_HTTP1_CHARGE, STATIC_HTTP1_CHARGE, StreamAdmission, can_reuse_http1,
 };
 use crate::HttpConfig;
-use aeg_maia::memory::{RegionSpec, SharedMemory};
+use aeg_maia::memory::{LayoutKind, Region, RegionSpec, SharedMemory};
 use std::collections::BTreeMap;
 use std::hash::RandomState;
 use std::net::IpAddr;
@@ -74,7 +74,7 @@ enum AccessError {
 }
 
 enum Storage {
-    Mapping(Arc<SharedMemory>),
+    Mapping(Region),
     // Test the same accounting without requiring a Linux process backend.
     #[cfg(test)]
     Fixture(Vec<u8>),
@@ -122,15 +122,15 @@ impl Shared {
         slot: usize,
         incarnation: u64,
     ) -> Result<Self, String> {
-        if !memory
-            .region_specs()
-            .iter()
-            .any(|spec| spec.name == NAME && spec.bytes == table::size(capacity))
-        {
+        let region = memory
+            .region(NAME)
+            .map_err(|e| format!("HTTP admission: {e}"))?;
+        let spec = region.spec();
+        if spec.kind != LayoutKind::Raw || spec.shards != 1 || spec.bytes != table::size(capacity) {
             return Err("missing or invalid HTTP admission region".into());
         }
         let mut shared = Self::open(
-            Storage::Mapping(memory),
+            Storage::Mapping(region),
             capacity,
             config,
             hash,
@@ -374,10 +374,10 @@ impl Shared {
             self.refunds.is_empty().then(|| update(table))
         };
         #[cfg(not(test))]
-        let Storage::Mapping(memory) = &self.storage;
+        let Storage::Mapping(region) = &self.storage;
         #[cfg(test)]
-        let memory = match &mut self.storage {
-            Storage::Mapping(memory) => memory,
+        let region = match &mut self.storage {
+            Storage::Mapping(region) => region,
             Storage::Fixture(_) if self.fixture_busy => return Err(AccessError::Busy),
             Storage::Fixture(bytes) => {
                 return apply(&mut Table::open(bytes, self.capacity, &self.hash, false))
@@ -389,14 +389,27 @@ impl Shared {
             {
                 self.probes += 1;
             }
-            let mut guard = match memory.try_region(NAME) {
+            let mut guard = match region.try_lock_immediate(0) {
                 Ok(Some(guard)) => guard,
                 Ok(None) => {
+                    // No delay after the last miss, including one-shot refunds.
+                    // Space Linux probes without stacking the Region's pauses
+                    // on top of this bounded retry policy.
+                    if cfg!(target_os = "linux") && attempt == attempts {
+                        continue;
+                    }
                     if attempt % 16 == 0 {
                         // Give a preempted holder a chance on busy hosts.
                         std::thread::yield_now();
                     } else {
-                        std::hint::spin_loop();
+                        let spins = if cfg!(target_os = "linux") {
+                            1 << attempt.min(3)
+                        } else {
+                            1
+                        };
+                        for _ in 0..spins {
+                            std::hint::spin_loop();
+                        }
                     }
                     continue;
                 }
@@ -405,24 +418,30 @@ impl Shared {
                     return Err(AccessError::Failed);
                 }
             };
-            let died = guard.owner_died();
+            let recover = guard.begin_update() || guard.owner_died();
             #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
             let mut hint = 0;
             let result = guard.with_bytes(|bytes| {
-                let mut table = Table::open(bytes, self.capacity, &self.hash, died);
+                let mut table = Table::try_open(bytes, self.capacity, &self.hash, recover)?;
                 let result = apply(&mut table);
                 #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
                 {
                     hint = table.usage_hint();
                 }
-                result
+                Some(result)
             });
-            if died && guard.make_consistent().is_err() {
+            let Some(result) = result else {
+                guard.quarantine();
+                self.failed = true;
+                return Err(AccessError::Failed);
+            };
+            if guard.owner_died() && guard.make_consistent().is_err() {
                 self.failed = true;
                 return Err(AccessError::Failed);
             }
             #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
             guard.set_hint(hint);
+            guard.commit_update();
             return result.ok_or(AccessError::Busy);
         }
         Err(AccessError::Busy)
@@ -435,6 +454,12 @@ impl Shared {
         limit: usize,
         can_defer: bool,
     ) -> Result<bool, Deferred> {
+        #[cfg(target_os = "linux")]
+        let update = {
+            let ip = table::prepare_ip(ip, &self.hash, self.capacity);
+            move |table: &mut Table<'_>| table.admit_prepared(id, ip, limit)
+        };
+        #[cfg(not(target_os = "linux"))]
         let update = |table: &mut Table<'_>| table.admit_head(id, ip, limit);
         if !can_defer {
             return Ok(self.reserve(update).unwrap_or(false));
@@ -462,13 +487,13 @@ impl Shared {
             return None;
         }
         #[cfg(not(test))]
-        let Storage::Mapping(memory) = &self.storage;
+        let Storage::Mapping(region) = &self.storage;
         #[cfg(test)]
-        let memory = match &self.storage {
-            Storage::Mapping(memory) => memory,
+        let region = match &self.storage {
+            Storage::Mapping(region) => region,
             Storage::Fixture(_) => return None,
         };
-        let used = memory.region_hint(NAME)? - 1;
+        let used = region.hint()? - 1;
         Some(self.budget.saturating_sub(used as usize))
     }
 
@@ -867,6 +892,28 @@ mod tests {
 
     fn workers(version: &str) -> (Arc<SharedMemory>, HttpConfig, Admission, Admission) {
         workers_with_limits(version, 1024, 4)
+    }
+
+    #[test]
+    fn corrupt_admission_after_owner_death_is_quarantined() {
+        let (memory, config, first, second) = workers("v1");
+        let addr = "192.0.2.1:1".parse().unwrap();
+        let _live = first.acquire(addr, &config).unwrap();
+        let interrupted = memory.clone();
+        std::thread::spawn(move || {
+            let mut guard = interrupted.try_region(NAME).unwrap().unwrap();
+            guard.with_bytes(|bytes| bytes[0] = 2);
+            std::mem::forget(guard);
+        })
+        .join()
+        .unwrap();
+        assert!(
+            second
+                .acquire("192.0.2.2:1".parse().unwrap(), &config)
+                .is_none()
+        );
+        assert!(second.flush(Arc::default()).is_err());
+        assert!(memory.try_region(NAME).is_err());
     }
 
     fn workers_with_limits(

@@ -1,0 +1,191 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 305" width="1140" height="305" role="img" aria-labelledby="title desc">
+<title id="title">三版逐轮 P99 分布</title>
+<desc id="desc">每点代表一轮，竖线为中位数。三个面板的横轴均为微秒，范围不同，越靠左越快。</desc>
+<rect width="1140" height="305" rx="10" fill="#f7f9fc"/>
+<g font-family="system-ui, sans-serif" font-size="14" fill="#13253a">
+<text x="22" y="43" font-size="17" font-weight="650">固定表 · 单锁均匀键</text>
+<text x="22" y="65" fill="#4b5e74">6 轮   ·   P99 (µs)</text>
+<path d="M49.0 83.0L49.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="49.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">1.5</text>
+<path d="M110.2 83.0L110.2 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="110.2" y="249" text-anchor="middle" font-size="12" fill="#55667b">2</text>
+<path d="M171.5 83.0L171.5 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="171.5" y="249" text-anchor="middle" font-size="12" fill="#55667b">2.5</text>
+<path d="M232.8 83.0L232.8 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="232.8" y="249" text-anchor="middle" font-size="12" fill="#55667b">3</text>
+<path d="M294.0 83.0L294.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="294.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">3.5</text>
+<text x="22" y="110" fill="#52667f" font-weight="700">A</text>
+<path d="M212.4 105.0L227.7 105.0" fill="none" stroke="#52667f" stroke-width="1"/>
+<circle cx="212.4" cy="97.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 1 · 2.834 µs</title></circle>
+<circle cx="217.4" cy="100.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 2 · 2.875 µs</title></circle>
+<circle cx="222.6" cy="103.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 3 · 2.917 µs</title></circle>
+<circle cx="217.4" cy="106.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 4 · 2.875 µs</title></circle>
+<circle cx="227.7" cy="109.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 5 · 2.959 µs</title></circle>
+<circle cx="217.4" cy="112.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 6 · 2.875 µs</title></circle>
+<path d="M217.4 88.0L217.4 122.0" fill="none" stroke="#52667f" stroke-width="3"/>
+<text x="367" y="110" text-anchor="end" fill="#52667f" font-weight="650">2.875</text>
+<text x="22" y="161" fill="#bb5b10" font-weight="700">C</text>
+<path d="M232.8 156.0L283.7 156.0" fill="none" stroke="#bb5b10" stroke-width="1"/>
+<circle cx="248.1" cy="148.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 1 · 3.125 µs</title></circle>
+<circle cx="232.8" cy="151.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 2 · 3.000 µs</title></circle>
+<circle cx="253.2" cy="154.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 3 · 3.167 µs</title></circle>
+<circle cx="248.1" cy="157.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 4 · 3.125 µs</title></circle>
+<circle cx="283.7" cy="160.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 5 · 3.416 µs</title></circle>
+<circle cx="232.8" cy="163.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 6 · 3.000 µs</title></circle>
+<path d="M248.1 139.0L248.1 173.0" fill="none" stroke="#bb5b10" stroke-width="3"/>
+<text x="367" y="161" text-anchor="end" fill="#bb5b10" font-weight="650">3.125</text>
+<text x="22" y="212" fill="#007b70" font-weight="700">D</text>
+<path d="M94.9 207.0L105.2 207.0" fill="none" stroke="#007b70" stroke-width="1"/>
+<circle cx="100.0" cy="199.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 1 · 1.916 µs</title></circle>
+<circle cx="100.1" cy="202.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 2 · 1.917 µs</title></circle>
+<circle cx="100.1" cy="205.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 3 · 1.917 µs</title></circle>
+<circle cx="94.9" cy="208.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 4 · 1.875 µs</title></circle>
+<circle cx="105.2" cy="211.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 5 · 1.959 µs</title></circle>
+<circle cx="100.1" cy="214.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 6 · 1.917 µs</title></circle>
+<path d="M100.1 190.0L100.1 224.0" fill="none" stroke="#007b70" stroke-width="3"/>
+<text x="367" y="212" text-anchor="end" fill="#007b70" font-weight="650">1.917</text>
+<text x="398" y="43" font-size="17" font-weight="650">静态请求 · 热点短窗口复测</text>
+<text x="398" y="65" fill="#4b5e74">24 轮   ·   P99 (µs)</text>
+<path d="M425.0 83.0L425.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="425.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">100</text>
+<path d="M486.2 83.0L486.2 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="486.2" y="249" text-anchor="middle" font-size="12" fill="#55667b">200</text>
+<path d="M547.5 83.0L547.5 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="547.5" y="249" text-anchor="middle" font-size="12" fill="#55667b">300</text>
+<path d="M608.8 83.0L608.8 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="608.8" y="249" text-anchor="middle" font-size="12" fill="#55667b">400</text>
+<path d="M670.0 83.0L670.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="670.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">500</text>
+<text x="398" y="110" fill="#52667f" font-weight="700">A</text>
+<path d="M453.0 105.0L664.1 105.0" fill="none" stroke="#52667f" stroke-width="1"/>
+<circle cx="650.2" cy="91.6" r="3.3" fill="#52667f" opacity=".65"><title>A · 1 · 467.625 µs</title></circle>
+<circle cx="464.9" cy="99.8" r="3.3" fill="#52667f" opacity=".65"><title>A · 2 · 165.208 µs</title></circle>
+<circle cx="482.1" cy="107.9" r="3.3" fill="#52667f" opacity=".65"><title>A · 3 · 193.167 µs</title></circle>
+<circle cx="521.2" cy="116.1" r="3.3" fill="#52667f" opacity=".65"><title>A · 4 · 257.000 µs</title></circle>
+<circle cx="518.4" cy="96.2" r="3.3" fill="#52667f" opacity=".65"><title>A · 5 · 252.541 µs</title></circle>
+<circle cx="476.9" cy="104.4" r="3.3" fill="#52667f" opacity=".65"><title>A · 6 · 184.791 µs</title></circle>
+<circle cx="487.9" cy="112.6" r="3.3" fill="#52667f" opacity=".65"><title>A · 7 · 202.708 µs</title></circle>
+<circle cx="563.9" cy="92.8" r="3.3" fill="#52667f" opacity=".65"><title>A · 8 · 326.708 µs</title></circle>
+<circle cx="482.4" cy="100.9" r="3.3" fill="#52667f" opacity=".65"><title>A · 9 · 193.666 µs</title></circle>
+<circle cx="469.8" cy="109.1" r="3.3" fill="#52667f" opacity=".65"><title>A · 10 · 173.167 µs</title></circle>
+<circle cx="664.1" cy="117.2" r="3.3" fill="#52667f" opacity=".65"><title>A · 11 · 490.417 µs</title></circle>
+<circle cx="455.3" cy="97.4" r="3.3" fill="#52667f" opacity=".65"><title>A · 12 · 149.500 µs</title></circle>
+<circle cx="488.2" cy="105.6" r="3.3" fill="#52667f" opacity=".65"><title>A · 13 · 203.250 µs</title></circle>
+<circle cx="453.4" cy="113.8" r="3.3" fill="#52667f" opacity=".65"><title>A · 14 · 146.292 µs</title></circle>
+<circle cx="507.9" cy="93.9" r="3.3" fill="#52667f" opacity=".65"><title>A · 15 · 235.292 µs</title></circle>
+<circle cx="453.0" cy="102.1" r="3.3" fill="#52667f" opacity=".65"><title>A · 16 · 145.667 µs</title></circle>
+<circle cx="453.8" cy="110.2" r="3.3" fill="#52667f" opacity=".65"><title>A · 17 · 147.041 µs</title></circle>
+<circle cx="453.3" cy="118.4" r="3.3" fill="#52667f" opacity=".65"><title>A · 18 · 146.209 µs</title></circle>
+<circle cx="462.8" cy="98.6" r="3.3" fill="#52667f" opacity=".65"><title>A · 19 · 161.667 µs</title></circle>
+<circle cx="453.5" cy="106.8" r="3.3" fill="#52667f" opacity=".65"><title>A · 20 · 146.584 µs</title></circle>
+<circle cx="453.4" cy="114.9" r="3.3" fill="#52667f" opacity=".65"><title>A · 21 · 146.291 µs</title></circle>
+<circle cx="512.6" cy="95.1" r="3.3" fill="#52667f" opacity=".65"><title>A · 22 · 243.000 µs</title></circle>
+<circle cx="453.7" cy="103.2" r="3.3" fill="#52667f" opacity=".65"><title>A · 23 · 146.875 µs</title></circle>
+<circle cx="454.1" cy="111.4" r="3.3" fill="#52667f" opacity=".65"><title>A · 24 · 147.583 µs</title></circle>
+<path d="M473.4 88.0L473.4 122.0" fill="none" stroke="#52667f" stroke-width="3"/>
+<text x="743" y="110" text-anchor="end" fill="#52667f" font-weight="650">179.0</text>
+<text x="398" y="161" fill="#bb5b10" font-weight="700">C</text>
+<path d="M452.1 156.0L615.6 156.0" fill="none" stroke="#bb5b10" stroke-width="1"/>
+<circle cx="481.7" cy="142.6" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 1 · 192.624 µs</title></circle>
+<circle cx="520.3" cy="150.8" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 2 · 255.583 µs</title></circle>
+<circle cx="452.7" cy="158.9" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 3 · 145.292 µs</title></circle>
+<circle cx="501.8" cy="167.1" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 4 · 225.375 µs</title></circle>
+<circle cx="615.6" cy="147.2" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 5 · 411.250 µs</title></circle>
+<circle cx="453.6" cy="155.4" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 6 · 146.709 µs</title></circle>
+<circle cx="452.4" cy="163.6" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 7 · 144.750 µs</title></circle>
+<circle cx="481.4" cy="143.8" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 8 · 192.042 µs</title></circle>
+<circle cx="535.1" cy="151.9" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 9 · 279.792 µs</title></circle>
+<circle cx="485.6" cy="160.1" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 10 · 198.917 µs</title></circle>
+<circle cx="497.7" cy="168.2" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 11 · 218.667 µs</title></circle>
+<circle cx="452.1" cy="148.4" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 12 · 144.250 µs</title></circle>
+<circle cx="453.4" cy="156.6" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 13 · 146.375 µs</title></circle>
+<circle cx="464.4" cy="164.8" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 14 · 164.333 µs</title></circle>
+<circle cx="452.8" cy="144.9" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 15 · 145.375 µs</title></circle>
+<circle cx="463.2" cy="153.1" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 16 · 162.333 µs</title></circle>
+<circle cx="452.8" cy="161.2" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 17 · 145.416 µs</title></circle>
+<circle cx="509.0" cy="169.4" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 18 · 237.083 µs</title></circle>
+<circle cx="452.9" cy="149.6" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 19 · 145.500 µs</title></circle>
+<circle cx="452.5" cy="157.8" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 20 · 144.916 µs</title></circle>
+<circle cx="457.6" cy="165.9" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 21 · 153.291 µs</title></circle>
+<circle cx="481.4" cy="146.1" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 22 · 192.000 µs</title></circle>
+<circle cx="481.7" cy="154.2" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 23 · 192.583 µs</title></circle>
+<circle cx="495.8" cy="162.4" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 24 · 215.541 µs</title></circle>
+<path d="M472.9 139.0L472.9 173.0" fill="none" stroke="#bb5b10" stroke-width="3"/>
+<text x="743" y="161" text-anchor="end" fill="#bb5b10" font-weight="650">178.2</text>
+<text x="398" y="212" fill="#007b70" font-weight="700">D</text>
+<path d="M452.7 207.0L522.9 207.0" fill="none" stroke="#007b70" stroke-width="1"/>
+<circle cx="478.7" cy="193.6" r="3.3" fill="#007b70" opacity=".65"><title>D · 1 · 187.667 µs</title></circle>
+<circle cx="479.5" cy="201.8" r="3.3" fill="#007b70" opacity=".65"><title>D · 2 · 189.000 µs</title></circle>
+<circle cx="485.4" cy="209.9" r="3.3" fill="#007b70" opacity=".65"><title>D · 3 · 198.541 µs</title></circle>
+<circle cx="454.1" cy="218.1" r="3.3" fill="#007b70" opacity=".65"><title>D · 4 · 147.542 µs</title></circle>
+<circle cx="454.7" cy="198.2" r="3.3" fill="#007b70" opacity=".65"><title>D · 5 · 148.500 µs</title></circle>
+<circle cx="466.5" cy="206.4" r="3.3" fill="#007b70" opacity=".65"><title>D · 6 · 167.749 µs</title></circle>
+<circle cx="454.1" cy="214.6" r="3.3" fill="#007b70" opacity=".65"><title>D · 7 · 147.500 µs</title></circle>
+<circle cx="453.1" cy="194.8" r="3.3" fill="#007b70" opacity=".65"><title>D · 8 · 145.916 µs</title></circle>
+<circle cx="497.8" cy="202.9" r="3.3" fill="#007b70" opacity=".65"><title>D · 9 · 218.833 µs</title></circle>
+<circle cx="475.0" cy="211.1" r="3.3" fill="#007b70" opacity=".65"><title>D · 10 · 181.667 µs</title></circle>
+<circle cx="522.9" cy="219.2" r="3.3" fill="#007b70" opacity=".65"><title>D · 11 · 259.916 µs</title></circle>
+<circle cx="472.9" cy="199.4" r="3.3" fill="#007b70" opacity=".65"><title>D · 12 · 178.250 µs</title></circle>
+<circle cx="474.5" cy="207.6" r="3.3" fill="#007b70" opacity=".65"><title>D · 13 · 180.750 µs</title></circle>
+<circle cx="522.8" cy="215.8" r="3.3" fill="#007b70" opacity=".65"><title>D · 14 · 259.625 µs</title></circle>
+<circle cx="454.4" cy="195.9" r="3.3" fill="#007b70" opacity=".65"><title>D · 15 · 147.958 µs</title></circle>
+<circle cx="480.6" cy="204.1" r="3.3" fill="#007b70" opacity=".65"><title>D · 16 · 190.833 µs</title></circle>
+<circle cx="474.2" cy="212.2" r="3.3" fill="#007b70" opacity=".65"><title>D · 17 · 180.333 µs</title></circle>
+<circle cx="477.0" cy="220.4" r="3.3" fill="#007b70" opacity=".65"><title>D · 18 · 184.875 µs</title></circle>
+<circle cx="454.7" cy="200.6" r="3.3" fill="#007b70" opacity=".65"><title>D · 19 · 148.459 µs</title></circle>
+<circle cx="495.4" cy="208.8" r="3.3" fill="#007b70" opacity=".65"><title>D · 20 · 214.999 µs</title></circle>
+<circle cx="453.2" cy="216.9" r="3.3" fill="#007b70" opacity=".65"><title>D · 21 · 146.000 µs</title></circle>
+<circle cx="452.7" cy="197.1" r="3.3" fill="#007b70" opacity=".65"><title>D · 22 · 145.250 µs</title></circle>
+<circle cx="468.7" cy="205.2" r="3.3" fill="#007b70" opacity=".65"><title>D · 23 · 171.291 µs</title></circle>
+<circle cx="473.4" cy="213.4" r="3.3" fill="#007b70" opacity=".65"><title>D · 24 · 179.000 µs</title></circle>
+<path d="M473.8 190.0L473.8 224.0" fill="none" stroke="#007b70" stroke-width="3"/>
+<text x="743" y="212" text-anchor="end" fill="#007b70" font-weight="650">179.7</text>
+<text x="773" y="43" font-size="17" font-weight="650">双后端代理 · 均匀键长窗口</text>
+<text x="773" y="65" fill="#4b5e74">6 轮   ·   P99 (µs)</text>
+<path d="M800.0 83.0L800.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="800.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">600</text>
+<path d="M849.0 83.0L849.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="849.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">900</text>
+<path d="M898.0 83.0L898.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="898.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">1200</text>
+<path d="M947.0 83.0L947.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="947.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">1500</text>
+<path d="M996.0 83.0L996.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="996.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">1800</text>
+<path d="M1045.0 83.0L1045.0 229.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="1045.0" y="249" text-anchor="middle" font-size="12" fill="#55667b">2100</text>
+<text x="773" y="110" fill="#52667f" font-weight="700">A</text>
+<path d="M830.3 105.0L923.8 105.0" fill="none" stroke="#52667f" stroke-width="1"/>
+<circle cx="830.3" cy="97.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 1 · 785.304 µs</title></circle>
+<circle cx="845.7" cy="100.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 2 · 879.880 µs</title></circle>
+<circle cx="832.2" cy="103.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 3 · 797.254 µs</title></circle>
+<circle cx="892.7" cy="106.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 4 · 1167.798 µs</title></circle>
+<circle cx="923.8" cy="109.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 5 · 1358.174 µs</title></circle>
+<circle cx="859.1" cy="112.5" r="3.3" fill="#52667f" opacity=".65"><title>A · 6 · 961.881 µs</title></circle>
+<path d="M852.4 88.0L852.4 122.0" fill="none" stroke="#52667f" stroke-width="3"/>
+<text x="1118" y="110" text-anchor="end" fill="#52667f" font-weight="650">920.9</text>
+<text x="773" y="161" fill="#bb5b10" font-weight="700">C</text>
+<path d="M837.7 156.0L912.7 156.0" fill="none" stroke="#bb5b10" stroke-width="1"/>
+<circle cx="862.4" cy="148.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 1 · 982.057 µs</title></circle>
+<circle cx="841.7" cy="151.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 2 · 855.544 µs</title></circle>
+<circle cx="876.1" cy="154.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 3 · 1065.797 µs</title></circle>
+<circle cx="912.7" cy="157.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 4 · 1290.091 µs</title></circle>
+<circle cx="837.7" cy="160.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 5 · 831.088 µs</title></circle>
+<circle cx="838.1" cy="163.5" r="3.3" fill="#bb5b10" opacity=".65"><title>C · 6 · 833.213 µs</title></circle>
+<path d="M852.1 139.0L852.1 173.0" fill="none" stroke="#bb5b10" stroke-width="3"/>
+<text x="1118" y="161" text-anchor="end" fill="#bb5b10" font-weight="650">918.8</text>
+<text x="773" y="212" fill="#007b70" font-weight="700">D</text>
+<path d="M833.3 207.0L1030.0 207.0" fill="none" stroke="#007b70" stroke-width="1"/>
+<circle cx="845.3" cy="199.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 1 · 877.222 µs</title></circle>
+<circle cx="1030.0" cy="202.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 2 · 2008.255 µs</title></circle>
+<circle cx="858.1" cy="205.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 3 · 955.505 µs</title></circle>
+<circle cx="833.3" cy="208.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 4 · 804.171 µs</title></circle>
+<circle cx="835.0" cy="211.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 5 · 814.463 µs</title></circle>
+<circle cx="838.2" cy="214.5" r="3.3" fill="#007b70" opacity=".65"><title>D · 6 · 833.629 µs</title></circle>
+<path d="M841.7 190.0L841.7 224.0" fill="none" stroke="#007b70" stroke-width="3"/>
+<text x="1118" y="212" text-anchor="end" fill="#007b70" font-weight="650">855.4</text>
+<path d="M382.0 25.0L382.0 253.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<path d="M757.0 25.0L757.0 253.0" fill="none" stroke="#dce4ee" stroke-width="1"/>
+<text x="25" y="286" fill="#344960" font-size="14">每个点代表一轮，竖线与右侧数字为中位数。横轴范围各异，越靠左延迟越低。</text>
+</g></svg>

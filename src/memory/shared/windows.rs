@@ -48,28 +48,43 @@ fn object(create: bool, acquire: impl FnOnce() -> HANDLE) -> io::Result<OwnedHan
 impl SharedMemory {
     /// Create a standalone, unnamed mapping for use in this process.
     pub fn create_with_regions(bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
-        Self::map(None, bytes, regions, true)
+        Self::create_with_zones(bytes, &legacy(regions))
+    }
+    pub fn create_with_zones(bytes: usize, zones: &[ZoneSpec]) -> io::Result<Self> {
+        Self::map(None, bytes, zones, true)
     }
 
-    pub(crate) fn create_named(
+    #[cfg(test)]
+    fn create_named(name: &str, bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
+        Self::map(Some(name), bytes, &legacy(regions), true)
+    }
+
+    #[cfg(test)]
+    fn open_named(name: &str, bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
+        Self::map(Some(name), bytes, &legacy(regions), false)
+    }
+
+    pub(crate) fn create_named_zones(
         name: &str,
         bytes: usize,
-        regions: &[RegionSpec],
+        zones: &[ZoneSpec],
     ) -> io::Result<Self> {
-        Self::map(Some(name), bytes, regions, true)
+        Self::map(Some(name), bytes, zones, true)
     }
-
-    pub(crate) fn open_named(name: &str, bytes: usize, regions: &[RegionSpec]) -> io::Result<Self> {
-        Self::map(Some(name), bytes, regions, false)
+    pub(crate) fn open_named_zones(
+        name: &str,
+        bytes: usize,
+        zones: &[ZoneSpec],
+    ) -> io::Result<Self> {
+        Self::map(Some(name), bytes, zones, false)
     }
-
     fn map(
         name: Option<&str>,
         bytes: usize,
-        regions: &[RegionSpec],
+        regions: &[ZoneSpec],
         create: bool,
     ) -> io::Result<Self> {
-        let layout = Layout::new(bytes, regions)?;
+        let layout = Layout::zones(bytes, regions)?;
         if name.is_some_and(|n| {
             n.is_empty() || n.len() > 120 || !n.bytes().all(|b| b.is_ascii_alphanumeric())
         }) {
@@ -101,13 +116,16 @@ impl SharedMemory {
         // A worker with a different plan cannot open a mismatched set of locks
         // or interpret another region's bytes as atomic slots. The name digest
         // additionally detects accidental renames, independent of this check.
+        let mut plan = DefaultHasher::new();
+        regions.hash(&mut plan);
+        let plan = plan.finish();
         let mut locks = std::collections::BTreeMap::new();
         let mut add = |offset: usize, length: usize, label: &str| -> io::Result<()> {
             let name = prefix.as_ref().map(|prefix| {
                 let mut hash = DefaultHasher::new();
                 label.hash(&mut hash);
                 wide(&format!(
-                    "{prefix}-{:x}-{offset:x}-{length:x}-{:x}",
+                    "{prefix}-{plan:x}-{:x}-{offset:x}-{length:x}-{:x}",
                     regions.len(),
                     hash.finish()
                 ))
@@ -127,16 +145,18 @@ impl SharedMemory {
         };
         add(layout.accept, bytes, "")?;
         for (region, spec) in layout.regions.iter().zip(regions) {
-            add(region.mutex, region.bytes, &spec.name)?;
+            for offset in region.offsets() {
+                add(offset, region.bytes, &spec.name)?;
+            }
         }
-        let region_specs = regions.to_vec();
+        let region_specs = regions.iter().map(ZoneSpec::legacy).collect();
         // SAFETY: the active section grants shared read/write access to this
         // exact extent. The base is aligned to Windows allocation granularity.
         let view = unsafe { MapViewOfFile(section.as_raw_handle(), FILE_MAP_WRITE, 0, 0, bytes) };
         let mapping = NonNull::new(view.Value.cast()).ok_or_else(io::Error::last_os_error)?;
         // Zero bytes are valid initial AtomicBool(false) and AtomicU32/U64(0)
         // representations. Never initialize again when attaching new workers.
-        Ok(Self {
+        let shared = Self {
             inner: Arc::new(Mapping {
                 mapping,
                 native: Handles {
@@ -145,24 +165,15 @@ impl SharedMemory {
                 },
                 layout,
                 region_specs,
+                zones: regions.to_vec(),
             }),
-        })
-    }
-
-    /// Read a best-effort numeric hint without acquiring the kernel mutex.
-    /// Unknown, busy, poisoned and unpublished regions may return None. The
-    /// value can be stale immediately, so always reserve under the region lock.
-    /// This never grants access to the region's protected bytes.
-    pub fn region_hint(&self, name: &str) -> Option<u32> {
-        let region = self.region_layout(name).ok()?;
-        // SAFETY: the checked lock interval contains only initialized atomics,
-        // disjoint from the byte slice that a live RegionGuard can borrow.
-        let lock = unsafe { &*self.mutex_storage(region.mutex) };
-        if lock.held.load(Ordering::Acquire) || lock.poisoned.load(Ordering::Acquire) {
-            return None;
+        };
+        if create {
+            shared.publish()?;
+        } else {
+            shared.check_zones(regions)?;
         }
-        let hint = lock.hint.load(Ordering::Acquire);
-        (hint != 0).then_some(hint)
+        Ok(shared)
     }
 
     pub(super) fn try_mutex(&self, offset: usize) -> io::Result<Option<MutexGuard<'_>>> {
@@ -191,7 +202,6 @@ impl SharedMemory {
         let guard = MutexGuard {
             mutex,
             held: &lock.held,
-            hint: &lock.hint,
             poisoned,
             owner_died,
             needs_consistent: owner_died,
@@ -206,22 +216,13 @@ impl SharedMemory {
     }
 }
 
-impl RegionGuard<'_> {
-    /// Publish an advisory value for SharedMemory::region_hint. Zero clears
-    /// it. Every subsequent with_bytes call invalidates the previous value.
-    pub fn set_hint(&mut self, value: u32) {
-        self.lock.hint.store(value, Ordering::Release);
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct MutexGuard<'a> {
     mutex: HANDLE,
     held: &'a AtomicBool,
-    hint: &'a std::sync::atomic::AtomicU32,
     poisoned: &'a AtomicBool,
     pub(super) owner_died: bool,
-    needs_consistent: bool,
+    pub(super) needs_consistent: bool,
     _mapping: Arc<Mapping>,
     _not_send_sync: PhantomData<Rc<()>>,
 }

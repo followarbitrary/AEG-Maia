@@ -442,6 +442,8 @@ struct Master {
     poller: Poller,
     // Every generation and replacement worker uses this same mapping.
     shared: Arc<SharedMemory>,
+    next_health: Instant,
+    reported_zones: std::collections::BTreeSet<(String, usize)>,
     listeners: BTreeMap<SocketAddr, TcpListener>,
     udp_listeners: BTreeMap<SocketAddr, UdpSocket>,
     // Only transitions that remove a plan or release an owner need a sweep.
@@ -502,9 +504,9 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let peer_namespace = PeerNamespace::new()?;
     #[cfg(target_os = "linux")]
-    let shared = Arc::new(SharedMemory::create_with_regions(bytes, &regions)?);
+    let shared = Arc::new(SharedMemory::create_with_zones(bytes, &regions)?);
     #[cfg(windows)]
-    let shared = Arc::new(SharedMemory::create_named(
+    let shared = Arc::new(SharedMemory::create_named_zones(
         &peer_namespace.0,
         bytes,
         &regions,
@@ -522,6 +524,8 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         job: Job::new()?,
         poller,
         shared,
+        next_health: Instant::now(),
+        reported_zones: Default::default(),
         listeners: BTreeMap::new(),
         udp_listeners: BTreeMap::new(),
         listeners_dirty: false,
@@ -564,9 +568,7 @@ impl Master {
             return Err("region_bytes is immutable until master restart".into());
         }
         let (_, regions) = crate::shared_layout(candidate, &self.registry)?;
-        if regions != self.shared.region_specs() {
-            return Err("shared region layout is immutable until master restart".into());
-        }
+        self.shared.check_zones(&regions)?;
         Ok(())
     }
 
@@ -1843,6 +1845,18 @@ impl Master {
                 }
             }
             self.reap();
+            if Instant::now() >= self.next_health {
+                self.next_health = Instant::now() + Duration::from_secs(1);
+                for (name, shard) in self.shared.quarantined() {
+                    if self.reported_zones.insert((name.to_owned(), shard)) {
+                        self.logger.report(
+                            Level::Error,
+                            "master",
+                            format_args!("master: shared zone {name} shard={shard} quarantined"),
+                        );
+                    }
+                }
+            }
             // Do not commit a pending generation while budgeted due work can
             // still contain its hard startup timeout. Drain the backlog with
             // zero-wait turns, keeping control I/O and reaping ahead of timers.
@@ -2115,6 +2129,8 @@ mod tests {
             signals,
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
+            next_health: Instant::now(),
+            reported_zones: Default::default(),
             listeners: BTreeMap::new(),
             udp_listeners: BTreeMap::new(),
             listeners_dirty: false,
@@ -2794,7 +2810,7 @@ mod tests {
         with_test_master(crate::timer::TimerBackend::Wheel, |master| {
             master.registry.register(Arc::new(Probe)).unwrap();
             let (bytes, plan) = crate::shared_layout(&master.config, &master.registry).unwrap();
-            master.shared = Arc::new(SharedMemory::create_with_regions(bytes, &plan).unwrap());
+            master.shared = Arc::new(SharedMemory::create_with_zones(bytes, &plan).unwrap());
             master.check_shared_layout(&master.config).unwrap();
             let mut incompatible = (*master.config).clone();
             incompatible.process.workers += 1;

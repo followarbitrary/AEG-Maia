@@ -1,8 +1,9 @@
 //! Bounded, nonblocking Echo demo module with primary and secondary instances.
 
 use aeg_maia::config::Config;
+use aeg_maia::containers::Counter;
 use aeg_maia::logging::Level;
-use aeg_maia::memory::RegionSpec;
+use aeg_maia::memory::{RegionSpec, ZoneSpec};
 use aeg_maia::module::{Module, WorkerContext};
 use aeg_maia::net::{AcceptedConnection, ListenerSpec};
 use aeg_maia::variables::{self, Scope};
@@ -123,6 +124,7 @@ impl Wake for Signal {
 }
 
 struct EchoState {
+    stats: Counter,
     settings: EchoSettings,
     connections: HashMap<u64, Connection>,
     next_id: u64,
@@ -198,13 +200,22 @@ impl Module for Echo {
             bytes: 8,
         }])
     }
+    fn shared_zones(&self, _config: &Config) -> Result<Vec<ZoneSpec>, String> {
+        Ok(vec![Counter::zone("stats")])
+    }
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
         let settings = EchoSettings::parse(ctx.config.modules.get(self.name))?;
         // Optional demo startup work; never delay master-side configuration validation.
         if settings.startup_delay_ms != 0 {
             std::thread::sleep(std::time::Duration::from_millis(settings.startup_delay_ms));
         }
+        let region = ctx
+            .shared
+            .region(&format!("{}::stats", self.name))
+            .map_err(|e| e.to_string())?;
+        let stats = Counter::attach(region).map_err(|e| e.to_string())?;
         *self.state.lock().map_err(|_| "echo state poisoned")? = Some(EchoState {
+            stats,
             settings,
             connections: HashMap::new(),
             next_id: 0,
@@ -297,7 +308,13 @@ impl Module for Echo {
                 continue;
             };
             connection.signal.queued.store(false, Ordering::Release);
-            if !connection.tick(ctx, self.name, &mut scratch, state.settings.max_line_bytes) {
+            if !connection.tick(
+                ctx,
+                self.name,
+                &state.stats,
+                &mut scratch,
+                state.settings.max_line_bytes,
+            ) {
                 state.connections.remove(id);
             }
         }
@@ -339,30 +356,6 @@ impl Module for Echo {
     }
 }
 
-// Count demo responses in business bytes, independent of the legacy shared=
-// atomic. Busy locks skip this optional statistic rather than blocking a worker.
-fn increment_business_stat(ctx: &WorkerContext, module: &str) -> Option<u64> {
-    let mut stats = ctx.shared.try_region(&format!("{module}::stats")).ok()??;
-    let owner_died = stats.owner_died();
-    let value = stats.with_bytes(|data| {
-        if owner_died {
-            // A dead writer may have torn these bytes. Reset this disposable
-            // business statistic before accumulating another response.
-            data[..8].fill(0);
-        }
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&data[..8]);
-        let value = u64::from_le_bytes(bytes).wrapping_add(1);
-        data[..8].copy_from_slice(&value.to_le_bytes());
-        value
-    });
-    if owner_died {
-        // The closure has finished repairing the bytes; no borrowed view escapes.
-        stats.make_consistent().ok()?;
-    }
-    Some(value)
-}
-
 fn feed_lines(
     pending: &mut Vec<u8>,
     bytes: &[u8],
@@ -398,6 +391,7 @@ impl Connection {
         &mut self,
         ctx: &WorkerContext,
         module: &str,
+        stats: &Counter,
         scratch: &mut [u8],
         max_line_bytes: usize,
     ) -> bool {
@@ -415,8 +409,7 @@ impl Connection {
                     received += count;
                     if !feed_lines(&mut self.input, &scratch[..count], max_line_bytes, |line| {
                         let shared = ctx.shared.increment_counter();
-                        // Zero denotes a skipped (contended/unavailable) optional statistic.
-                        let module_shared = increment_business_stat(ctx, module).unwrap_or(0);
+                        let module_shared = stats.add(1).wrapping_add(1);
                         let prefix = format!(
                             "generation={} slot={} pid={} shared={} peers={} module={} listener={} module_shared={} request=",
                             ctx.generation,
@@ -595,6 +588,10 @@ mod tests {
             assert_eq!(regions.len(), 1);
             assert_eq!(regions[0].name, "stats");
             assert_eq!(regions[0].bytes, 8);
+            assert_eq!(
+                module.shared_zones(&config).unwrap(),
+                [aeg_maia::containers::Counter::zone("stats")]
+            );
             // Pure metadata never starts a worker or initializes private state.
             assert!(module.state.lock().unwrap().is_none());
         }

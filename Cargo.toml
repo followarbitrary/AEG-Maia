@@ -21,6 +21,12 @@ path = "tests/timer_runtime.rs"
 harness = false
 
 [[test]]
+name = "shared_memory"
+path = "tests/shared_memory.rs"
+harness = false
+required-features = ["runtime-tests"]
+
+[[test]]
 name = "runtime"
 path = "tests/runtime.rs"
 required-features = ["runtime-tests"]

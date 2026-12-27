@@ -509,7 +509,7 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
     }
     listeners.tls = tls;
     let (bytes, regions) = crate::shared_layout(&init.config, &registry)?;
-    let memory = SharedMemory::open_named(&snapshot.namespace, bytes, &regions)?;
+    let memory = SharedMemory::open_named_zones(&snapshot.namespace, bytes, &regions)?;
     let logger = worker_logger(pid, &init, variables, snapshot.logs)?;
     let peers = worker::PeerTable::new(snapshot.peers, snapshot.reaped);
     Ok(master::run_worker(channel, logger, |logger| {

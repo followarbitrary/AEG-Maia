@@ -471,6 +471,10 @@ body = "matched a numeric item\n"
 
 Core 按 HTTP 模块申报的[共享区布局](../../README.md#跨代共享区)预留准入表和上游状态池。即使最初没有 HTTP 监听，也可以在 reload 时启用。两者与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
 
+两个 Zone 的布局版本均为 1。准入表用 `LEASEIP1` 标识租约和 IP 键的解释规则，上游池用 `UPGROUP1` 标识有效组配置的键规则。Worker 在启动时挂接各自的 Region。准入表和上游池各用一把独立锁，前者需要同时扣减全局总量和 IP 配额，后者需要原子维护组目录、节点快照及负载计数。两把锁不嵌套。调低限额或增删后端沿用现有映射。变更键规则需更新兼容标识并完整重启。Zone 头、锁、状态和对齐空间也计入预算，升级时请先用新程序执行 `check`。
+
+持锁者死亡或更新中断后，准入表先核对已提交租约的类型、归属、IP 引用和计费总量，上游池先核对目录、节点链、快照选择和负载行。校验通过后各自重建派生索引或计数。校验失败会隔离对应的 Zone，后续操作返回错误。上游池为候选代登记组之前先检查可用块数，空间不足时保留旧组快照供原代补拉使用。
+
 - `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表在 Linux 占 `48 + 72 × C` 字节，在 Windows 占 `56 + 72 × C` 字节（含共享 IP 哈希种子），另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
 - 仅监听 HTTP/1 时，`check` 要求 `max_connections ≤ C`。如果启用了 HTTP/2 或 HTTP/3 上游的主动健康检查，还需要至少一条流记录，即 `max_connections + 1 ≤ C`。监听 HTTP/2 或 HTTP/3 时，要求 `max_connections + max_concurrent_streams ≤ C`。同时启用两者时共用流记录，按同一上限检查一次。无监听时仍预留共享区，跳过容量检查。
 - 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 的 HTTP/2 和 HTTP/3 上游连接合用一条流记录来统计缓冲。若无法分配这条记录，新连接由单个请求或 WebSocket 会话独占并计费。普通请求还为接收窗口、帧队列和头部解码预留 256 KiB，超出该连接预算会终止此次转发。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。

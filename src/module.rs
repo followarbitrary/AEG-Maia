@@ -8,7 +8,7 @@
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
 //! `validate`, `validate_and_declare_tls`, `client_tls_policies`,
 //! `register_variables`, `validate_variables`, `listeners`,
-//! `udp_listeners`, and `shared_regions` are pure declaration
+//! `udp_listeners`, `shared_regions` and `shared_zones` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
@@ -25,7 +25,7 @@
 
 use crate::config::Config;
 use crate::event::EventBus;
-use crate::memory::RegionSpec;
+use crate::memory::{RegionSpec, ZoneSpec};
 use crate::net::tls::{ClientTlsDeclaration, TlsContextManager, TlsContextSpec};
 use crate::net::{AcceptedConnection, ListenerBinding, ListenerSpec};
 use serde::{Deserialize, Serialize};
@@ -197,6 +197,16 @@ pub trait Module: Send + Sync {
         Ok(vec![])
     }
 
+    /// Complete zone plan, including key semantics, synchronization and capacity.
+    /// Legacy declarations get a single raw shard. Override this for typed zones.
+    fn shared_zones(&self, config: &Config) -> Result<Vec<ZoneSpec>, String> {
+        Ok(self
+            .shared_regions(config)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
     /// Create private business state in the worker; active TCP uses `ctx.connector`.
     /// Do not bind global listeners or issue raw socket/connect/accept syscalls.
     fn start(&self, _ctx: &WorkerContext) -> Result<(), String> {
@@ -362,7 +372,7 @@ impl Registry {
         }
         self.listener_plan(config)?;
         self.udp_listener_plan(config)?;
-        self.shared_plan(config)?;
+        self.zone_plan(config)?;
         Ok((self.variable_plan(config)?, tls))
     }
 
@@ -462,15 +472,25 @@ impl Registry {
         Ok(plan)
     }
 
-    /// Validate shared region declarations and qualify each local name as `module::name`.
-    /// This is pure planning: allocation and capacity validation belong to SharedMemory.
+    /// Legacy projection with only qualified name and per-shard byte count.
+    /// Use [Self::zone_plan] to create or verify a typed or sharded mapping.
     pub fn shared_plan(&self, config: &Config) -> Result<Vec<RegionSpec>, String> {
+        Ok(self
+            .zone_plan(config)?
+            .iter()
+            .map(ZoneSpec::legacy)
+            .collect())
+    }
+
+    /// Qualify each module-local name. Allocation and native capacity checks
+    /// belong to SharedMemory. This callback only builds a private plan.
+    pub fn zone_plan(&self, config: &Config) -> Result<Vec<ZoneSpec>, String> {
         let mut plan = Vec::new();
         let mut global_names = BTreeSet::new();
         for module in &self.modules {
             let mut names = BTreeSet::new();
             let specs = module
-                .shared_regions(config)
+                .shared_zones(config)
                 .map_err(|error| format!("module {:?} shared regions: {error}", module.name()))?;
             for spec in specs {
                 if spec.name.is_empty() || spec.name.contains("::") {
@@ -498,9 +518,13 @@ impl Registry {
                 if !global_names.insert(name.clone()) {
                     return Err(format!("duplicate shared region name {name:?}"));
                 }
-                plan.push(RegionSpec {
+                if spec.shards == 0 || spec.version == 0 {
+                    return Err(format!("invalid shared zone {name:?}"));
+                }
+                plan.push(ZoneSpec {
                     name,
-                    bytes: spec.bytes,
+                    owner_len: module.name().len(),
+                    ..spec
                 });
             }
         }
@@ -1156,6 +1180,33 @@ mod tests {
             ]
         );
         registry.validate(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn zone_reload_distinguishes_owners_with_identical_qualified_names() {
+        let plan = |owner, local| {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(Requirements {
+                    name: owner,
+                    listeners: vec![],
+                    regions: vec![region(local, 8)],
+                }))
+                .unwrap();
+            registry.zone_plan(&Config::default()).unwrap()
+        };
+        let current = plan("a", ":state");
+        let candidate = plan("a:", "state");
+        assert_eq!(current[0].name, candidate[0].name);
+        assert_eq!(current[0].owner(), Some("a"));
+        assert_eq!(candidate[0].owner(), Some("a:"));
+        assert_ne!(current, candidate);
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let memory = crate::memory::SharedMemory::create_with_zones(4096, &current).unwrap();
+            assert!(memory.check_zones(&candidate).is_err());
+            memory.check_zones(&current).unwrap();
+        }
     }
 
     #[test]

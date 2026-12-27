@@ -1,5 +1,7 @@
 //! Thin modular runtime. Linux uses a single-threaded master and direct fork.
 //! Windows starts the same executable with a private worker bootstrap channel.
+#[path = "process/affinity.rs"]
+mod affinity;
 pub mod cli;
 pub mod config;
 pub mod containers;
@@ -58,6 +60,13 @@ fn validate_loaded(
         directory,
         ..
     } = loaded;
+    // Only the supervisor has the original CPU mask. Never resolve it
+    // again from a worker already pinned to one CPU.
+    #[cfg(any(target_os = "linux", windows))]
+    config
+        .process
+        .worker_cpu_affinity
+        .resolve(config.process.workers)?;
     for module in registry.modules() {
         if let Some(value) = config.modules.get_mut(module.name()) {
             let inputs = module

@@ -1,11 +1,10 @@
-//! A listener always has one kernel reader. During a generation overlap its
-//! new owner forwards 1-RTT datagrams for older connections to their original
-//! worker. Only that worker has the connection, keys and stream state.
+//! Dedicated queues go straight to the local QUIC server. Readers sharing a
+//! queue agree on one owner for each fixed network path. Across generations,
+//! the new readers relay 1-RTT datagrams back to the original connection.
 use super::{Cid, Datagram};
 use crate::{module::PeerDirectory, peer::PeerTransport};
 use std::{
     collections::VecDeque,
-    io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
 };
@@ -25,6 +24,9 @@ pub(crate) struct Target {
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
     pub label: u64,
+    /// Empty for a dedicated queue. Otherwise the same ordered list,
+    /// including self, is installed in each reader of this queue.
+    pub shared: Vec<Target>,
     pub previous: Vec<Target>,
 }
 
@@ -86,23 +88,42 @@ impl Relay {
     }
 
     pub(super) fn has_routes(&self) -> bool {
-        !self.plan.previous.is_empty()
+        self.shared() || !self.plan.previous.is_empty()
+    }
+
+    pub(super) fn shared(&self) -> bool {
+        !self.plan.shared.is_empty()
+    }
+
+    // The path is fixed for the lifetime of a Maia QUIC connection. This
+    // covers the first Initial, retransmits, coalesced long headers and all
+    // later packets even as the DCID changes during the handshake.
+    fn owner(&self, peer: SocketAddr, local: Option<IpAddr>) -> Option<&Target> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let salt = self.plan.shared.first()?.label;
+        let mut hash = DefaultHasher::new();
+        (salt, peer, local).hash(&mut hash);
+        Some(&self.plan.shared[hash.finish() as usize % self.plan.shared.len()])
     }
 
     pub(super) fn forward(&self, datagram: &Datagram) -> bool {
-        if !self.has_routes() {
-            return false;
-        }
         let data = &datagram.bytes[..datagram.len];
-        let Some(route) = label(data) else {
-            return false;
+        // Established connections in a draining worker take precedence.
+        // Never trust a packet-supplied slot or listener index.
+        let previous = if self.plan.previous.is_empty() {
+            None
+        } else if let Some(route) = label(data) {
+            if route == self.plan.label {
+                return false;
+            }
+            self.plan.previous.iter().find(|p| p.label == route)
+        } else {
+            None
         };
-        if route == self.plan.label {
-            return false;
-        }
-        // The public CID is only a hint. All destinations and listener indices
-        // come from the master. The peer transport rechecks the full identity.
-        if let Some(target) = self.plan.previous.iter().find(|p| p.label == route) {
+        if let Some(target) = previous.or_else(|| self.owner(datagram.peer, datagram.local)) {
+            if target.label == self.plan.label {
+                return false;
+            }
             if let Some(peer) = self
                 .peers
                 .peer(target.slot)
@@ -120,23 +141,21 @@ impl Relay {
                     let _ = self.transport.try_send(&peer, RELAY_MODULE, &bytes);
                 }
             }
+            return true;
         }
-        true
+        false
     }
 
-    pub(super) fn receive(&self, slot: &mut Datagram) -> io::Result<usize> {
-        let forwarded = self
-            .inbox
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or(io::ErrorKind::WouldBlock)?;
+    pub(super) fn receive(&self, slot: &mut Datagram) -> bool {
+        let Some(forwarded) = self.inbox.lock().unwrap().pop_front() else {
+            return false;
+        };
         let data = &forwarded.payload[forwarded.offset..];
         slot.bytes[..data.len()].copy_from_slice(data);
         slot.len = data.len();
         slot.peer = forwarded.peer;
         slot.local = forwarded.local;
-        Ok(1)
+        true
     }
 }
 
@@ -159,7 +178,7 @@ impl super::Connector {
         }
     }
 
-    pub(crate) fn deliver_quic(&self, payload: Vec<u8>) {
+    pub(crate) fn deliver_quic(&self, payload: Vec<u8>, same_generation: bool) {
         let Some(split) = payload.iter().take(160).position(|&v| v == b'\n') else {
             return;
         };
@@ -174,7 +193,18 @@ impl super::Connector {
         let Some(relay) = socket.relay() else { return };
         let offset = split + 1;
         let data = &payload[offset..];
-        if socket.is_receiving() || data.len() > 1472 || label(data) != Some(relay.plan.label) {
+        if data.len() > 1472 || !relay.in_use() {
+            return;
+        }
+        if same_generation {
+            if !socket.is_receiving()
+                || relay
+                    .owner(peer, local)
+                    .is_none_or(|owner| owner.label != relay.plan.label)
+            {
+                return;
+            }
+        } else if socket.is_receiving() || label(data) != Some(relay.plan.label) {
             return;
         }
         // The worker drains at most 16 peer messages each turn. Preserve one

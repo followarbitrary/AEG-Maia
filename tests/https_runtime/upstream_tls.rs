@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 type Peer = BufReader<StreamOwned<ServerConnection, TcpStream>>;
 
-fn issue_ca(directory: &Path, file: &str) -> (Certificate, KeyPair) {
+pub(super) fn issue_ca(directory: &Path, file: &str) -> (Certificate, KeyPair) {
     let mut params = CertificateParams::default();
     params.distinguished_name.push(DnType::CommonName, file);
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);

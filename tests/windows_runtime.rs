@@ -164,6 +164,45 @@ fn fetch(addr: SocketAddr, path: &str) -> String {
 }
 
 #[test]
+fn windows_pins_workers_across_reload_without_changing_master_affinity() {
+    fn affinity(pid: u32) -> usize {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{GetProcessAffinityMask, OpenProcess, PROCESS_QUERY_INFORMATION},
+        };
+        let (mut process, mut system) = (0, 0);
+        // SAFETY: query our running child, with live outputs for both masks.
+        // Close the process handle even if the query fails.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_INFORMATION, 0, pid);
+            assert!(!handle.is_null());
+            let result = GetProcessAffinityMask(handle, &mut process, &mut system);
+            CloseHandle(handle);
+            assert_ne!(result, 0);
+        }
+        assert_ne!(process & system, 0);
+        process & system
+    }
+
+    let mut rt = Runtime::new();
+    let addr = address();
+    let config = format!("[process]\nworkers=1\nlisten=['{addr}']\nworker_cpu_affinity='auto'\n");
+    rt.start(&config);
+    let master = rt.child.as_ref().unwrap().id();
+    let mask = affinity(master);
+    let worker_mask = || affinity(echo_pid(&echo(&mut connect(addr))) as u32);
+    assert_eq!(worker_mask(), 1usize << mask.trailing_zeros());
+
+    let last = usize::BITS - 1 - mask.leading_zeros();
+    rt.reload(&config.replace("'auto'", &format!("[{last}]")));
+    rt.wait_log("master: active generation=2");
+    rt.wait_log("master: reaped generation=1");
+    assert_eq!(worker_mask(), 1usize << last);
+    assert_eq!(affinity(master), mask);
+    rt.stop();
+}
+
+#[test]
 fn windows_reload_if_changed_tracks_nested_inputs_and_preserves_forced_reload() {
     let mut rt = Runtime::new();
     let addr = address();

@@ -506,6 +506,7 @@ impl Session {
             allowance: 0,
             reply_credit: 0,
             tls: &Arc::new(TlsHandshakeInfo {
+                client_cert_sha256: None,
                 server_name: None,
                 negotiated_alpn: Some(ALPN.to_vec()),
                 client_hello: None,

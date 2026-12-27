@@ -2,8 +2,9 @@
 //! policy only. A prepared context owns credentials and never opens files at accept.
 
 use super::client::ClientContexts;
-use super::{SessionPolicy, configure_sessions, load_certified_key_with, rustls};
+use super::{SessionPolicy, configure_sessions, load_certified_key_with, load_roots, rustls};
 use crate::config::ConfigSource;
+use rustls::server::{WebPkiClientVerifier, danger::ClientCertVerifier};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -17,7 +18,20 @@ pub enum SniPolicy {
     Reject,
 }
 
-/// A certificate selected only by explicit, exact DNS names.
+/// Inbound TLS client authentication for all names in one context.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientAuth {
+    /// Do not request a certificate.
+    #[default]
+    Off,
+    /// Accept an absent certificate. Verify any certificate that is presented.
+    Optional,
+    /// Reject a handshake without a trusted client certificate.
+    Required,
+}
+
+/// A certificate selected by exact DNS names or single-label wildcards.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SniCertificateConfig {
@@ -35,6 +49,9 @@ pub struct TlsContextSpec {
     pub certificate: String,
     pub private_key: String,
     pub handshake_timeout_ms: u64,
+    pub client_auth: ClientAuth,
+    /// PEM trust bundle required whenever client authentication is enabled.
+    pub client_ca_file: Option<String>,
     pub server_names: Vec<String>,
     pub unknown_sni: SniPolicy,
     pub missing_sni: SniPolicy,
@@ -51,6 +68,8 @@ impl Default for TlsContextSpec {
             certificate: String::new(),
             private_key: String::new(),
             handshake_timeout_ms: 10_000,
+            client_auth: ClientAuth::Off,
+            client_ca_file: None,
             server_names: vec![],
             unknown_sni: SniPolicy::default(),
             missing_sni: SniPolicy::default(),
@@ -62,15 +81,28 @@ impl Default for TlsContextSpec {
     }
 }
 
-fn validate_paths(certificate: &str, private_key: &str) -> Result<(), String> {
-    for (name, path) in [("certificate", certificate), ("private_key", private_key)] {
-        if path.trim().is_empty() || path.len() > 4096 || path.contains('\0') {
-            return Err(format!(
-                "tls.{name} must be a nonempty path of at most 4096 bytes without NUL"
-            ));
-        }
+fn validate_path(name: &str, path: &str) -> Result<(), String> {
+    if path.trim().is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(format!(
+            "tls.{name} must be a nonempty path of at most 4096 bytes without NUL"
+        ));
     }
     Ok(())
+}
+
+fn validate_paths(certificate: &str, private_key: &str) -> Result<(), String> {
+    validate_path("certificate", certificate)?;
+    validate_path("private_key", private_key)
+}
+
+fn dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label.as_bytes()[0].is_ascii_alphanumeric()
+        && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// No wildcard, IP literal, port, trailing dot, Unicode/IDNA or implicit suffix
@@ -81,19 +113,23 @@ pub fn normalize_server_name(name: &str) -> Result<String, String> {
         || !name.is_ascii()
         || name.parse::<std::net::IpAddr>().is_ok()
         || rustls::pki_types::DnsName::try_from(name).is_err()
-        || name.split('.').any(|label| {
-            label.is_empty()
-                || label.len() > 63
-                || !label.as_bytes()[0].is_ascii_alphanumeric()
-                || !label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
+        || !name.split('.').all(dns_label)
     {
         return Err(format!("tls invalid exact DNS server name {name:?}"));
     }
     Ok(name.to_ascii_lowercase())
+}
+
+// Wildcards apply only to server certificate selection. Outbound identities
+// and HTTP site names still use normalize_server_name directly.
+fn normalize_sni_pattern(name: &str) -> Result<String, String> {
+    let Some(suffix) = name.strip_prefix("*.") else {
+        return normalize_server_name(name);
+    };
+    if name.len() > 253 || !suffix.contains('.') {
+        return Err(format!("tls invalid wildcard DNS name {name:?}"));
+    }
+    Ok(format!("*.{}", normalize_server_name(suffix)?))
 }
 
 impl TlsContextSpec {
@@ -121,6 +157,16 @@ impl TlsContextSpec {
             }
         }
         validate_paths(&self.certificate, &self.private_key)?;
+        match (self.client_auth, self.client_ca_file.as_deref()) {
+            (ClientAuth::Off, None) => {}
+            (ClientAuth::Off, Some(_)) => {
+                return Err(
+                    "tls.client_ca_file requires client_auth = optional or required".into(),
+                );
+            }
+            (_, None) => return Err("tls.client_auth requires client_ca_file".into()),
+            (_, Some(path)) => validate_path("client_ca_file", path)?,
+        }
         if !(1..=300_000).contains(&self.handshake_timeout_ms) {
             return Err("tls.handshake_timeout_ms must be between 1 and 300000".into());
         }
@@ -129,7 +175,7 @@ impl TlsContextSpec {
         }
         let mut names = HashSet::new();
         let mut check_name = |name: &str| {
-            if !names.insert(normalize_server_name(name)?) {
+            if !names.insert(normalize_sni_pattern(name)?) {
                 return Err(format!("tls duplicate/conflicting server name {name:?}"));
             }
             Ok(())
@@ -168,17 +214,54 @@ impl TlsContextSpec {
 
     fn prepare(&self, sources: &mut Vec<ConfigSource>) -> Result<Contexts, String> {
         let resolver = self.resolver(sources)?;
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let ca = self
+            .client_ca_file
+            .as_deref()
+            .map(|path| {
+                let (file, source) = ConfigSource::open(path.as_ref())
+                    .map_err(|e| format!("tls.client_ca_file {path:?}: {e}"))?;
+                sources.push(source);
+                load_roots(file).map_err(|e| format!("tls.client_ca_file {path:?}: {e}"))
+            })
+            .transpose()?;
         #[cfg(any(windows, test))]
-        let certificates = resolver.certificate_digest();
+        let certificates = resolver.certificate_digest(ca.as_ref().map(|roots| &roots.sha256));
+        let verifier = if let Some(roots) = ca {
+            // Keep CertificateRequest's optional CA hints within the 16-bit
+            // extension block even for oversized bundles. The trust set stays intact.
+            let hint_bytes: usize = roots
+                .value
+                .roots
+                .iter()
+                .map(|root| root.subject.as_ref().len() + 8)
+                .sum();
+            let mut builder =
+                WebPkiClientVerifier::builder_with_provider(roots.value, provider.clone());
+            if hint_bytes > 60 * 1024 {
+                builder = builder.clear_root_hint_subjects();
+            }
+            if self.client_auth == ClientAuth::Optional {
+                builder = builder.allow_unauthenticated();
+            }
+            builder
+                .build()
+                .map_err(|e| format!("tls.client_auth: {e}"))?
+        } else {
+            WebPkiClientVerifier::no_client_auth()
+        };
         let tcp = self
             .tcp_alpn
             .as_ref()
-            .map(|alpn| self.server::<false>(resolver.clone(), alpn))
+            .map(|alpn| {
+                self.server::<false>(resolver.clone(), verifier.clone(), provider.clone(), alpn)
+            })
             .transpose()?;
         let quic = self
             .quic_alpn
             .as_ref()
-            .map(|alpn| self.server::<true>(resolver, alpn))
+            .map(|alpn| self.server::<true>(resolver, verifier, provider, alpn))
             .transpose()?;
         Ok(Contexts {
             tcp,
@@ -202,20 +285,29 @@ impl TlsContextSpec {
             .map_err(|e| format!("tls: {e}"))?;
         let mut identities = vec![default];
         let mut names = HashMap::new();
+        let mut wildcards = HashMap::new();
+        let mut insert = |name: &str, index| {
+            if let Some(suffix) = name.strip_prefix("*.") {
+                wildcards.insert(suffix.to_ascii_lowercase(), index);
+            } else {
+                names.insert(name.to_ascii_lowercase(), index);
+            }
+        };
         for name in &self.server_names {
-            names.insert(name.to_ascii_lowercase(), 0);
+            insert(name, 0);
         }
         for (index, entry) in self.sni.iter().enumerate() {
             let key = load_certified_key_with(&entry.certificate, &entry.private_key, &mut open)
                 .map_err(|e| format!("tls.sni[{index}]: {e}"))?;
             identities.push(key);
             for name in &entry.server_names {
-                names.insert(name.to_ascii_lowercase(), index + 1);
+                insert(name, index + 1);
             }
         }
         Ok(Arc::new(CertResolver {
             identities,
             names,
+            wildcards,
             unknown: self.unknown_sni,
             missing: self.missing_sni,
         }))
@@ -224,10 +316,10 @@ impl TlsContextSpec {
     fn server<const QUIC: bool>(
         &self,
         resolver: Arc<CertResolver>,
+        verifier: Arc<dyn ClientCertVerifier>,
+        provider: Arc<rustls::crypto::CryptoProvider>,
         protocols: &[Vec<u8>],
     ) -> Result<ServerContext<QUIC>, String> {
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let quic_versions = [&rustls::version::TLS13];
         let mut server = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(if QUIC {
@@ -236,7 +328,7 @@ impl TlsContextSpec {
                 rustls::DEFAULT_VERSIONS
             })
             .map_err(|e| format!("TLS versions: {e}"))?
-            .with_no_client_auth()
+            .with_client_cert_verifier(verifier)
             .with_cert_resolver(resolver);
         server.alpn_protocols = protocols.to_vec();
         configure_sessions(&mut server, &self.session).map_err(|e| format!("tls.session: {e}"))?;
@@ -252,16 +344,20 @@ struct CertResolver {
     // Index zero is the default. Additional identities follow declaration order.
     identities: Vec<Arc<rustls::sign::CertifiedKey>>,
     names: HashMap<String, usize>,
+    wildcards: HashMap<String, usize>,
     unknown: SniPolicy,
     missing: SniPolicy,
 }
 
 #[cfg(any(windows, test))]
 impl CertResolver {
-    // Hash only the public chains in declaration order, including unused SNI
+    // Hash the public CA bundle and chains in declaration order, including unused SNI
     // identities. The loader already checked each private key against its leaf.
-    fn certificate_digest(&self) -> [u8; 32] {
+    fn certificate_digest(&self, ca: Option<&[u8; 32]>) -> [u8; 32] {
         let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        if let Some(sha256) = ca {
+            digest.update(sha256);
+        }
         for identity in &self.identities {
             digest.update(&(identity.cert.len() as u64).to_be_bytes());
             for cert in &identity.cert {
@@ -280,7 +376,24 @@ impl rustls::server::ResolvesServerCert for CertResolver {
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let policy = match hello.server_name() {
             Some(name) => {
-                if let Some(&index) = self.names.get(&name.to_ascii_lowercase()) {
+                let lowercase;
+                let name = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+                    lowercase = name.to_ascii_lowercase();
+                    lowercase.as_str()
+                } else {
+                    name
+                };
+                let index = self.names.get(name).or_else(|| {
+                    if self.wildcards.is_empty() {
+                        return None;
+                    }
+                    let (label, suffix) = name.split_once('.')?;
+                    if name.len() > 253 || !dns_label(label) {
+                        return None;
+                    }
+                    self.wildcards.get(suffix)
+                });
+                if let Some(&index) = index {
                     return Some(self.identities[index].clone());
                 }
                 self.unknown

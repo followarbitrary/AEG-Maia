@@ -450,6 +450,7 @@ mod tests {
         assert_eq!(reloaded.prepare(&request, false).pick(3), Some(1));
         let custom = Affinity::new(ProxyBalance::Sticky, None, Some("route"), &nodes);
         request.tls = Some(Arc::new(aeg_maia::net::TlsHandshakeInfo {
+            client_cert_sha256: None,
             server_name: None,
             negotiated_alpn: None,
             protocol_version: Some(0x0304),

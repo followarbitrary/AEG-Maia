@@ -139,8 +139,8 @@ pub struct Server<A: Application> {
     service: Service<A>,
     sockets: Vec<DatagramSocket>,
     datagrams: Vec<Datagram>,
-    queues_prepared: bool,
-    forward_previous: bool,
+    pending_queues: Vec<usize>,
+    forward_datagrams: bool,
     cursor: usize,
     timers: TimerService,
     ready: Ready,
@@ -170,7 +170,8 @@ impl Connector {
 
     /// Drive all UDP listeners assigned to this module and worker as one
     /// QUIC endpoint. Modules with mixed UDP protocols can instead select
-    /// individual sockets with [Connector::udp_listener] and use [Server::new].
+    /// all queues of each QUIC listener with [Connector::udp_listeners] and
+    /// use [Server::new].
     pub fn quic_server<A: Application>(
         &self,
         module: &str,
@@ -203,19 +204,19 @@ impl<A: Application> Server<A> {
         timers: TimerService,
     ) -> Self {
         // Handoff plans are fixed before module startup. Avoid a relay lookup
-        // per packet in the initial generation. Still attach every listener
+        // for dedicated queues in the initial generation. Attach every listener
         // so that a later generation can return traffic to this worker.
-        let mut forward_previous = false;
+        let mut forward_datagrams = false;
         for relay in sockets.iter().filter_map(DatagramSocket::relay) {
             relay.attach();
-            forward_previous |= relay.has_routes();
+            forward_datagrams |= relay.has_routes();
         }
         Self {
             service: Service { config, tls, app },
             datagrams: Vec::new(),
+            pending_queues: (0..sockets.len()).collect(),
             sockets,
-            queues_prepared: false,
-            forward_previous,
+            forward_datagrams,
             cursor: 0,
             timers,
             ready: Ready::default(),
@@ -367,13 +368,18 @@ impl<A: Application> Server<A> {
             while budget != 0 {
                 let limit = if burst { slots.len().min(budget) } else { 1 };
                 let socket = &self.sockets[index];
-                let from_inbox = self.draining && !socket.is_receiving();
+                let revoked = self.draining && !socket.is_receiving();
+                // A revoked socket serves only relayed old connections. Shared
+                // readers can also receive packets from a same-generation peer.
+                // Consume the bounded inbox before another kernel batch.
+                let from_inbox = (revoked || self.forward_datagrams)
+                    && socket.relay().is_some_and(|relay| {
+                        (revoked || relay.shared()) && relay.receive(&mut slots[0])
+                    });
                 let received = if from_inbox {
-                    if let Some(relay) = socket.relay() {
-                        relay.receive(&mut slots[0])
-                    } else {
-                        break;
-                    }
+                    Ok(1)
+                } else if revoked {
+                    break;
                 } else {
                     socket.recv_batch(&mut slots[..limit])
                 };
@@ -389,7 +395,7 @@ impl<A: Application> Server<A> {
                             }
                             // Use the source of this batch even if ownership changed
                             // after recv_batch. Never route an inbox packet twice.
-                            if self.forward_previous
+                            if self.forward_datagrams
                                 && !from_inbox
                                 && self.sockets[index].relay().is_some_and(|r| r.forward(slot))
                             {
@@ -456,13 +462,17 @@ impl<A: Application> Server<A> {
         &mut self,
         mut admit: impl FnMut(SocketAddr) -> Option<A::Budget>,
     ) -> Result<Vec<A::Event>, String> {
-        // The core grants the worker's listeners together. Delay tuning
-        // until handoff, and keep serving if the OS denies the request.
-        if !self.queues_prepared && self.sockets.iter().all(DatagramSocket::is_receiving) {
-            for socket in &self.sockets {
+        // Tune each newly granted queue once. A stalled handoff on another
+        // queue must not delay this one or change the active generation's socket.
+        if !self.pending_queues.is_empty() {
+            self.pending_queues.retain(|&index| {
+                let socket = &self.sockets[index];
+                if !socket.is_receiving() {
+                    return true;
+                }
                 let _ = socket.grow_receive_buffer(RECEIVE_BUFFER);
-            }
-            self.queues_prepared = true;
+                false
+            });
         }
         // Borrow the same payload allocation for every listener and turn.
         let mut slots = std::mem::take(&mut self.datagrams);

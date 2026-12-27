@@ -363,7 +363,9 @@ pub(super) fn run(
                         outgoing.push_back(Wire::Activated);
                     }
                     Wire::UdpOwnership(true) if awaiting_udp => {
-                        ctx.connector.grant_final_quic(
+                        ctx.connector.grant_udp(
+                            None,
+                            true,
                             #[cfg(target_os = "linux")]
                             &poller,
                             #[cfg(target_os = "linux")]
@@ -379,6 +381,18 @@ pub(super) fn run(
                         #[cfg(target_os = "linux")]
                         ctx.connector
                             .set_udp_ownership(enabled, &poller, UDP_TOKEN)?;
+                    }
+                    Wire::UdpGrant(indices)
+                        if awaiting_udp || (!draining && ctx.accepting.load(Ordering::Acquire)) =>
+                    {
+                        ctx.connector.grant_udp(
+                            Some(&indices),
+                            awaiting_udp,
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                            #[cfg(target_os = "linux")]
+                            UDP_TOKEN,
+                        )?;
                     }
                     Wire::UdpRelease(indices) => {
                         ctx.connector.release_udp(
@@ -455,8 +469,9 @@ pub(super) fn run(
                         Err(error) => return Err(error.into()),
                     };
                     if target == crate::net::quic::RELAY_MODULE {
-                        if draining && message.sender.generation > generation {
-                            ctx.connector.deliver_quic(message.payload);
+                        let same = message.sender.generation == generation;
+                        if same || (draining && message.sender.generation > generation) {
+                            ctx.connector.deliver_quic(message.payload, same);
                         }
                         continue;
                     }

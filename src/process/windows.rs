@@ -354,6 +354,7 @@ impl Poller {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    cpu: Option<usize>,
     tls_certificates: [u8; 32],
     namespace: String,
     tcp: Vec<ListenerBinding>,
@@ -375,6 +376,7 @@ fn spawn_worker<'a>(
     namespace: &Namespace,
     incarnation: u64,
     tls_certificates: [u8; 32],
+    cpu: Option<usize>,
     tcp: impl Iterator<Item = (&'a ListenerBinding, &'a TcpListener)>,
     udp: impl Iterator<Item = (&'a ListenerBinding, &'a UdpSocket)>,
     handoff: Vec<crate::net::quic::Handoff>,
@@ -385,6 +387,7 @@ fn spawn_worker<'a>(
     let (tcp, tcp_sockets): (Vec<_>, Vec<_>) = tcp.map(|(b, s)| (b.clone(), s)).unzip();
     let (udp, udp_sockets): (Vec<_>, Vec<_>) = udp.map(|(b, s)| (b.clone(), s)).unzip();
     let snapshot = serde_json::to_vec(&Snapshot {
+        cpu,
         tls_certificates,
         namespace: namespace.0.clone(),
         tcp,
@@ -476,6 +479,9 @@ fn run_child(bootstrap: &str, registry: Registry) -> Result<()> {
 fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i32> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let snapshot: Snapshot = serde_json::from_slice(&channel.initial(deadline)?)?;
+    if let Some(cpu) = snapshot.cpu {
+        crate::affinity::apply(cpu)?;
+    }
     if snapshot.tcp.len() + snapshot.udp.len() > 4096 {
         return Err("invalid worker listener count".into());
     }

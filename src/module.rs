@@ -8,7 +8,7 @@
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
 //! `validate`, `validate_and_declare_tls`, `client_tls_policies`,
 //! `register_variables`, `validate_variables`, `listeners`,
-//! `udp_listeners`, `shared_regions` and `shared_zones` are pure declaration
+//! `udp_listeners`, `is_quic_listener`, `shared_regions` and `shared_zones` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
@@ -182,12 +182,20 @@ pub trait Module: Send + Sync {
         Ok(vec![])
     }
 
-    /// Declare UDP listeners without creating sockets. Each address has a single
-    /// receiving worker. During start, obtain this worker's assigned listeners
+    /// Declare UDP listeners without creating sockets. By default each address
+    /// has one receiving worker. During start, obtain the assigned listeners
     /// through [`crate::net::Connector::udp_listener`] or attach them to
     /// [`crate::net::Connector::quic_server`]. Poll in bounded worker ticks.
     fn udp_listeners(&self, _config: &Config) -> Result<Vec<ListenerSpec>, String> {
         Ok(vec![])
+    }
+
+    /// Opt this UDP listener into multi-worker QUIC dispatch. Only declare
+    /// sockets driven through the core QUIC server. It attaches every assigned
+    /// receive queue, preserves flow affinity and relays across generations.
+    /// Plain datagram protocols keep one reader per address by default.
+    fn is_quic_listener(&self, _name: &str) -> bool {
+        false
     }
 
     /// Declare shared data regions in the master without acquiring resources.

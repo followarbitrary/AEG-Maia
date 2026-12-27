@@ -61,9 +61,9 @@ jobs:
           $suffix = if ($IsWindows) { ".exe" } else { "" }
           $env:AEG_MAIA_TEST_BIN = Join-Path $PWD "target/assembled/default/target/debug/aeg-maia$suffix"
           $env:AEG_MAIA_TLS_TEST_BIN = Join-Path $PWD "target/assembled/http-tls/target/debug/aeg-maia$suffix"
-          cargo test --locked --features runtime-tests --all-targets
+          cargo test --locked --all-features --all-targets
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy --locked --features runtime-tests --all-targets -- -D warnings
+          cargo clippy --locked --all-features --all-targets -- -D warnings
           exit $LASTEXITCODE
       - name: Verify native Windows HTTP/3 with MsQuic
         if: runner.os == 'Windows'
@@ -92,3 +92,10 @@ jobs:
           cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls
           export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/debug/aeg-maia"
           cargo test --locked --features runtime-tests --test https_runtime -- --ignored --exact http3_verified_reload_and_udp_only_listener
+      - name: Verify privilege drop and root-only TLS inputs in the Linux container
+        run: |
+          cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default
+          export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/debug/aeg-maia"
+          export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/debug/aeg-maia"
+          cargo test --locked --features runtime-tests --test runtime -- --ignored --exact worker_policy::privileged_master_keeps_control_after_credential_drop_and_worker_restart
+          cargo test --locked --features runtime-tests --test https_runtime -- --ignored --exact inbound_tls::unprivileged_worker_uses_root_only_mtls_files_and_logs

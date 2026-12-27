@@ -26,6 +26,9 @@ impl Fixture {
             "default.example".into(),
             "other.example".into(),
             "unknown.example".into(),
+            "*.example.test".into(),
+            "example.test".into(),
+            "deep.sub.example.test".into(),
         ])
         .unwrap();
         let cert = directory.join("server.pem");
@@ -153,6 +156,8 @@ fn http_declares_transport_policy_without_opening_keys() {
         private_key = "missing.key"
         handshake_timeout_ms = 1234
         missing_sni = "reject"
+        client_auth = "required"
+        client_ca_file = "missing-ca.crt"
         [tls.session]
         enabled = false
         [[sites]]
@@ -169,6 +174,8 @@ fn http_declares_transport_policy_without_opening_keys() {
     assert_eq!(spec.private_key, "missing.key");
     assert_eq!(spec.handshake_timeout_ms, 1234);
     assert_eq!(spec.missing_sni, SniPolicy::Reject);
+    assert_eq!(spec.client_auth, ClientAuth::Required);
+    assert_eq!(spec.client_ca_file.as_deref(), Some("missing-ca.crt"));
     assert!(!spec.session.enabled);
     assert_eq!(spec.sni[0].server_names, ["site.example"]);
     assert_eq!(spec.sni[0].certificate, "site.crt");
@@ -208,6 +215,35 @@ fn inline_tls_parse_is_pure_and_defaults_only_the_timeout() {
             .unwrap()
             .handshake_timeout_ms,
             timeout
+        );
+    }
+}
+
+#[test]
+fn client_auth_requires_explicit_mode_and_ca_bundle_together() {
+    let base = "[tls]\ncertificate='x'\nprivate_key='y'\n";
+    let tls = parse(base).unwrap().tls.unwrap();
+    assert_eq!(tls.client_auth, ClientAuth::Off);
+    assert_eq!(tls.client_ca_file, None);
+    for valid in [
+        "client_auth='off'",
+        "client_auth='optional'\nclient_ca_file='ca.pem'",
+        "client_auth='required'\nclient_ca_file='ca.pem'",
+    ] {
+        parse(&format!("{base}{valid}")).unwrap();
+    }
+    for invalid in [
+        "client_auth=true",
+        "client_auth='verify'",
+        "client_auth='required'",
+        "client_auth='optional'",
+        "client_ca_file='ca.pem'",
+        "client_auth='off'\nclient_ca_file='ca.pem'",
+        "client_auth='optional'\nclient_ca_file=' '",
+    ] {
+        assert!(
+            parse(&format!("{base}{invalid}")).is_err(),
+            "accepted {invalid:?}"
         );
     }
 }

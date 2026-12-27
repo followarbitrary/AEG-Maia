@@ -9,13 +9,53 @@ use std::os::fd::AsRawFd;
 use std::ptr;
 
 pub(crate) fn bind_udp_listener(address: SocketAddr) -> io::Result<UdpSocket> {
-    // No SO_REUSEPORT or SO_REUSEADDR: an independent socket could silently
-    // intercept traffic for an existing stateful UDP flow.
+    bind_socket(address, false)
+}
+
+/// Bind the first member exclusively. A second Maia master must not
+/// accidentally join an existing group, even when it has the same UID.
+/// A listener's group is never resized while any generation holds it.
+pub(crate) fn bind_quic_group(address: SocketAddr, queues: usize) -> io::Result<Vec<UdpSocket>> {
+    let first = bind_udp_listener(address)?;
+    if queues == 1 {
+        return Ok(vec![first]);
+    }
+    reuse_port(first.as_raw_fd())?;
+    let address = first.local_addr()?;
+    let mut group = vec![first];
+    for _ in 1..queues {
+        group.push(bind_socket(address, true)?);
+    }
+    Ok(group)
+}
+
+fn reuse_port(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let on: libc::c_int = 1;
+    // SAFETY: the caller holds this socket and 'on' lives through setsockopt.
+    if unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEPORT,
+            ptr::from_ref(&on).cast(),
+            size_of_val(&on) as _,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn bind_socket(address: SocketAddr, join: bool) -> io::Result<UdpSocket> {
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
+    if join {
+        reuse_port(socket.as_raw_fd())?;
+    }
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
     }
@@ -250,4 +290,61 @@ pub(super) fn send(
         return Err(io::Error::last_os_error());
     }
     Ok(sent as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quic_group_spreads_paths_and_rejects_a_second_master() {
+        let group = bind_quic_group("0.0.0.0:0".parse().unwrap(), 2).unwrap();
+        let address = group[0].local_addr().unwrap();
+        assert_eq!(group[1].local_addr().unwrap(), address);
+        assert_eq!(
+            bind_quic_group(address, 2).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert_eq!(
+            bind_udp_listener(address).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        let local = IpAddr::from([127, 0, 0, 2]);
+        let destination = SocketAddr::new(local, address.port());
+        let mut seen = [false; 2];
+        for _ in 0..64 {
+            let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+            client.send_to(b"one", destination).unwrap();
+            client.send_to(b"two", destination).unwrap();
+            let mut buffer = [0; 8];
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut owner = None;
+            for payload in [b"one", b"two"] {
+                let (index, (n, peer, ip)) = loop {
+                    let packet =
+                        group.iter().enumerate().find_map(|(index, socket)| {
+                            match receive(socket, &mut buffer) {
+                                Ok(packet) => Some((index, packet)),
+                                Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
+                                Err(e) => panic!("receive: {e}"),
+                            }
+                        });
+                    if let Some(packet) = packet {
+                        break packet;
+                    }
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                };
+                assert_eq!(&buffer[..n], payload);
+                assert_eq!(peer, client.local_addr().unwrap());
+                assert_eq!(ip, Some(local));
+                assert_eq!(*owner.get_or_insert(index), index);
+                seen[index] = true;
+            }
+            if seen == [true; 2] {
+                return;
+            }
+        }
+        panic!("only one reuseport member saw traffic");
+    }
 }

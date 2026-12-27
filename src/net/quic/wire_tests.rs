@@ -492,7 +492,7 @@ fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
     use std::net::UdpSocket;
 
     let mut handles = Vec::new();
-    let listeners = ["quic", "other"]
+    let listeners = ["quic", "other", "quic"]
         .into_iter()
         .map(|module| {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -526,10 +526,24 @@ fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
     );
     server.tick(|_| None).unwrap();
     assert_eq!(size(0), initial, "not yet the receiving generation");
+    assert_eq!(connector.udp_listeners("quic", "udp").count(), 2);
+    assert!(
+        connector
+            .grant_udp(Some(&[0, 3]), false, &poller, 11)
+            .is_err()
+    );
+    assert!(!server.sockets[0].is_receiving());
+    connector.grant_udp(Some(&[0]), false, &poller, 11).unwrap();
+    server.tick(|_| None).unwrap();
+    assert_eq!(size(0), expected);
+    assert_eq!(size(2), initial);
+    assert_eq!(server.pending_queues, [1]);
     connector.set_udp_ownership(true, &poller, 11).unwrap();
     server.tick(|_| None).unwrap();
     assert_eq!(size(0), expected);
     assert_eq!(size(1), initial);
+    assert_eq!(size(2), expected);
+    assert!(server.pending_queues.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -1094,6 +1108,7 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
             (0..2)
                 .map(|i| Handoff {
                     label: 10 + i,
+                    shared: vec![],
                     previous: if previous && i == 0 {
                         vec![Target {
                             label: 1,
@@ -1117,7 +1132,7 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
             Echo::default(),
             TimerService::new(),
         );
-        assert_eq!(server.forward_previous, previous);
+        assert_eq!(server.forward_datagrams, previous);
         assert!(server.sockets.iter().all(|s| s.relay().unwrap().in_use()));
     }
 }

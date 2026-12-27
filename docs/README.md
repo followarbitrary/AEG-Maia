@@ -13,7 +13,8 @@
 | [HTTP 模块](../modules/http/README.md) | [协议入口](../modules/http/README.md#模块架构) · [请求流程](../modules/http/README.md#请求处理流程) · [换代与排空](../modules/http/README.md#换代与排空) · [缓存和上游](../modules/http/README.md#缓存和上游请求时序) |
 | [HTTP 配置](../modules/http/README.md#最小配置) | [多协议共存与 ALPN](../modules/http/README.md#多协议共存与-alpn) · [虚拟主机与独立站点](../modules/http/README.md#虚拟主机与独立站点) · [双站点示例](../examples/http-sites.toml) · [配置与换代](../README.md#配置与换代) |
 | [HTTP 九阶段执行引擎](http-phase-engine.md) | [启用和换代](http-phase-engine.md#启用和换代) · [模块初始化](http-phase-engine.md#初始化和资源所有权) · [阶段与结果](http-phase-engine.md#阶段与结果) · [HTTP/3 原流排空](http-phase-engine.md#http3-旧流如何完成) |
-| [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [SNI](tls.md#http-sni-证书选择) · [HTTP/3 入站](tls.md#http3-入站-tls) |
+| [Worker 进程配置](worker-process.md) | CPU 亲和性、Linux 降权和资源硬限制 · [HTTP/3 多 Worker 分流](quic-workers.md) |
+| [TLS 与协议适配](tls.md) | [生成测试证书](tls.md#装配与运行) · [出站 TLS](tls.md#出站-tls) · [入站 mTLS 与 SNI](inbound-tls.md) · [HTTP/3 入站](tls.md#http3-入站-tls) |
 | [WebSocket 服务端](../modules/http/README.md#websocket-服务端) | [反向代理与连接复用](../modules/http/README.md#websocket-反向代理) · [出站 TLS](tls.md#出站-tls) · [并发流与容量](../modules/http/README.md#http-容量规划) |
 | [跨代共享内存](shared-memory.md) | [布局和分配](shared-memory.md#布局与偏移) · [恢复](shared-memory.md#锁顺序与恢复) · [模块示例](shared-memory.md#模块接入) · [迁移与回滚](shared-memory.md#迁移与回滚) |
 | [定时器运行时与性能](timer-runtime.md) | [公共接口](timer-runtime.md#1-配置与公共接口) · [换代约束](timer-runtime.md#6-reload-与控制协议) · [队列维护](timer-runtime.md#timer-queues) · [热点续期](timer-runtime.md#timer-hot-reset) |

@@ -1,5 +1,5 @@
-//! Datagram capabilities. The master binds each address once. Only its
-//! assigned worker receives a clone, including on same-generation respawn.
+//! Datagram capabilities. The master retains each address's UDP queues.
+//! Workers receive only the queues assigned to their generation and slot.
 
 use super::Connector;
 use std::io;
@@ -221,13 +221,19 @@ impl DatagramSocket {
 }
 
 impl Connector {
-    /// Look up a UDP listener by module and local name. Returns None for
-    /// listeners assigned to another worker. Retain the handle and poll reads
-    /// from bounded module ticks; the core watches readiness during ownership.
+    /// Look up a plain UDP listener by module and local name. Returns None
+    /// for listeners assigned to another worker. For multi-worker QUIC, use
+    /// [Self::udp_listeners] to include every receive queue.
     pub fn udp_listener(&self, module: &str, name: &str) -> Option<DatagramSocket> {
+        self.udp_listeners(module, name).next()
+    }
+
+    /// All receive queues assigned to this worker for one declared UDP
+    /// listener. A shrink can place several QUIC queues on the same worker.
+    pub fn udp_listeners(&self, module: &str, name: &str) -> impl Iterator<Item = DatagramSocket> {
         self.udp
             .iter()
-            .find(|(binding, _)| binding.module == module && binding.name == name)
+            .filter(move |(binding, _)| binding.module == module && binding.name == name)
             .map(|(_, socket)| socket.clone())
     }
 
@@ -287,18 +293,30 @@ impl Connector {
         Ok(())
     }
 
-    // A graceful stop racing with reload still needs one reader for the
-    // previous QUIC owners. Other modules must never restart after quiesce.
+    // Grants are additive. During a graceful stop racing with reload,
+    // only restart reads needed for forwarding to older QUIC connections.
     #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn grant_final_quic(
+    pub(crate) fn grant_udp(
         &self,
+        indices: Option<&[usize]>,
+        relay_only: bool,
         #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
         #[cfg(target_os = "linux")] token: u64,
     ) -> io::Result<()> {
-        for (_, socket) in self.udp.iter() {
-            if socket
-                .relay()
-                .is_some_and(|relay| relay.in_use() && relay.serves_previous())
+        if indices
+            .and_then(|set| set.last())
+            .is_some_and(|i| *i >= self.udp.len())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for (index, (_, socket)) in self.udp.iter().enumerate() {
+            if indices.is_some_and(|set| set.binary_search(&index).is_err()) {
+                continue;
+            }
+            if !relay_only
+                || socket
+                    .relay()
+                    .is_some_and(|relay| relay.in_use() && relay.serves_previous())
             {
                 socket.set_receiving(
                     true,

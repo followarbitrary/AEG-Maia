@@ -88,6 +88,7 @@ fn tls_proxy_prefetch_keeps_the_same_budget_and_resumes_short_writes() {
 
 fn test_tls() -> Arc<TlsHandshakeInfo> {
     Arc::new(TlsHandshakeInfo {
+        client_cert_sha256: None,
         server_name: None,
         negotiated_alpn: None,
         protocol_version: None,

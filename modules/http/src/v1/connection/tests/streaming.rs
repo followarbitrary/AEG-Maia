@@ -800,6 +800,7 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
         if stop == Stop::TlsBlocked {
             io.block_flush = true;
             state.tls = Some(Arc::new(TlsHandshakeInfo {
+                client_cert_sha256: None,
                 server_name: None,
                 negotiated_alpn: None,
                 protocol_version: None,

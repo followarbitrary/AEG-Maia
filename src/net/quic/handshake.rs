@@ -49,6 +49,7 @@ pub(super) struct Handshake {
     input: [Recv; 3],
     sent: [u64; 3],
     client_cid: Vec<u8>,
+    client_chain_bytes: usize,
     hello: Option<Arc<ClientHello>>,
     #[cfg(not(windows))]
     hello_bytes: usize,
@@ -76,6 +77,7 @@ impl Handshake {
             input: Default::default(),
             sent: [0; 3],
             client_cid: client_cid.to_vec(),
+            client_chain_bytes: 0,
             hello: None,
             #[cfg(not(windows))]
             hello_bytes: 0,
@@ -100,6 +102,7 @@ impl Handshake {
         let hello_bytes = self.hello_bytes;
         self.client_cid.capacity()
             + hello_bytes
+            + self.client_chain_bytes
             + self.tls.quic_transport_parameters().map_or(0, <[u8]>::len)
             + self.input.iter().map(Recv::buffered_bytes).sum::<usize>()
     }
@@ -150,6 +153,14 @@ impl Handshake {
             self.tls
                 .read_hs_in_space(message, space(current))
                 .map_err(|_| self.tls.alert().map_or(INTERNAL_ERROR, alert))?;
+            // Rustls retains the verified peer chain after consuming CRYPTO
+            // input. Charge it once, including chains restored on resumption.
+            if self.client_chain_bytes == 0 {
+                if let Some(chain) = self.tls.peer_certificates() {
+                    self.client_chain_bytes = std::mem::size_of_val(chain)
+                        + chain.iter().map(|cert| cert.len()).sum::<usize>();
+                }
+            }
             input.consume(len);
             self.write_flight(&mut output)?;
             if self.info.is_none() && !self.tls.is_handshaking() {
@@ -214,6 +225,7 @@ impl Handshake {
             negotiated_alpn: self.tls.alpn_protocol().map(<[u8]>::to_vec),
             server_name: self.tls.server_name().map(str::to_owned),
             client_hello: self.hello.take(),
+            client_cert_sha256: crate::net::tls::leaf_sha256(self.tls.peer_certificates()),
             protocol_version: self.tls.protocol_version().map(u16::from),
             cipher_suite: self
                 .tls

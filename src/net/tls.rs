@@ -8,7 +8,7 @@ pub use client::{
 };
 mod context;
 pub use context::{
-    QuicTlsContext, SniCertificateConfig, SniPolicy, TcpTlsContext, TlsContextManager,
+    ClientAuth, QuicTlsContext, SniCertificateConfig, SniPolicy, TcpTlsContext, TlsContextManager,
     TlsContextSpec, normalize_server_name,
 };
 pub use rustls;
@@ -94,6 +94,47 @@ fn load_certified_key_with(
     Ok(Arc::new(certified_key))
 }
 
+struct Material<T> {
+    sha256: [u8; 32],
+    value: Arc<T>,
+}
+
+// Use the same bounded, strict CA loader for both sides of a TLS connection.
+fn load_roots(file: File) -> Result<Material<rustls::RootCertStore>, String> {
+    use ring::digest::{SHA256, digest};
+    let mut roots = rustls::RootCertStore::empty();
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_file() || metadata.len() > MAX_PEM_BYTES {
+        return Err("expected a regular PEM file of at most 1 MiB".into());
+    }
+    let mut pem = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PEM_BYTES + 1)
+        .read_to_end(&mut pem)
+        .map_err(|e| e.to_string())?;
+    if pem.len() as u64 > MAX_PEM_BYTES {
+        return Err("PEM file exceeds 1 MiB".into());
+    }
+    let certificates = parse_certificates(&pem).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => "expected only PEM certificates",
+        _ => "invalid certificate PEM",
+    })?;
+    if certificates.is_empty() {
+        return Err("PEM file contains no certificates".into());
+    }
+    for cert in certificates {
+        roots
+            .add(cert)
+            .map_err(|e| format!("invalid trust anchor: {e}"))?;
+    }
+    Ok(Material {
+        sha256: digest(&SHA256, &pem)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 length"),
+        value: Arc::new(roots),
+    })
+}
+
 /// Parse every X.509 section, rejecting unrelated material. Whitespace alone
 /// yields an empty chain, which callers must reject when certificates are required.
 pub fn parse_certificates(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>, pem::Error> {
@@ -131,6 +172,17 @@ fn parse_pem<T: PemObject>(mut bytes: &[u8]) -> Result<Vec<T>, pem::Error> {
         bytes = bytes[len..].trim_ascii_start();
     }
     Ok(items)
+}
+
+// Called for inbound connections only, after successful authentication.
+pub(super) fn leaf_sha256(chain: Option<&[CertificateDer<'_>]>) -> Option<[u8; 32]> {
+    let leaf = chain?.first()?;
+    Some(
+        ring::digest::digest(&ring::digest::SHA256, leaf.as_ref())
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 length"),
+    )
 }
 
 /// TLS over a caller-supplied **nonblocking** transport.
@@ -302,6 +354,18 @@ impl<S: Read + Write> TlsStream<S> {
                     ..
                 },
             ) => Some(name.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// DER leaf fingerprint after a successful inbound mTLS handshake.
+    pub fn client_cert_sha256(&self) -> Option<[u8; 32]> {
+        match &self.connection {
+            rustls::Connection::Server(server)
+                if self.failure.is_none() && !server.is_handshaking() =>
+            {
+                leaf_sha256(server.peer_certificates())
+            }
             _ => None,
         }
     }

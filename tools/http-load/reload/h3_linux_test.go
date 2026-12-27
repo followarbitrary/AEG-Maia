@@ -194,7 +194,7 @@ write_timeout_ms = 300`, path(generation))
 		for _, a := range addresses {
 			listeners = append(listeners, fmt.Sprintf("%q", a))
 		}
-		// Exercise the v5 worker snapshot and the shared epoll loop. The new
+		// Exercise the v6 worker snapshot and the shared epoll loop. The new
 		// UDP owner must still forward old streams with just one event per wait.
 		batch := ""
 		if parallel {

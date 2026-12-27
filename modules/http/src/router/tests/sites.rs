@@ -118,6 +118,7 @@ fn tls_site_identity_is_checked_before_upload_and_for_each_request() {
     );
     worker.phases = crate::phase::PhaseEngine::compile(&phased, &[]).unwrap();
     let tls = Arc::new(aeg_maia::net::TlsHandshakeInfo {
+        client_cert_sha256: None,
         server_name: Some("A.test".into()),
         negotiated_alpn: None,
         protocol_version: None,

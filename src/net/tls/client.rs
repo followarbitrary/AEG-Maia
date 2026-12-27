@@ -1,18 +1,15 @@
 //! Reusable client policies and per-generation trust material. No transport
 //! or application protocol owns a platform trust store or reads PEM files.
 
-use super::{
-    MAX_PEM_BYTES, TlsContextManager, load_certified_key_with, parse_certificates, rustls,
-};
+use super::{Material, TlsContextManager, load_certified_key_with, load_roots, rustls};
 use crate::config::ConfigSource;
-use ring::digest::{Context, SHA256, digest};
+use ring::digest::{Context, SHA256};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::fs::File;
-use std::io::Read;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
@@ -148,40 +145,6 @@ fn dns_name(name: &str) -> Result<ServerName<'static>, String> {
         .map_err(|_| "server_name requires an exact ASCII DNS name".into())
 }
 
-fn load_roots(file: File) -> Result<Material<rustls::RootCertStore>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let metadata = file.metadata().map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_PEM_BYTES {
-        return Err("expected a regular PEM file of at most 1 MiB".into());
-    }
-    let mut pem = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_PEM_BYTES + 1)
-        .read_to_end(&mut pem)
-        .map_err(|e| e.to_string())?;
-    if pem.len() as u64 > MAX_PEM_BYTES {
-        return Err("PEM file exceeds 1 MiB".into());
-    }
-    let certificates = parse_certificates(&pem).map_err(|e| match e {
-        rustls::pki_types::pem::Error::NoItemsFound => "expected only PEM certificates",
-        _ => "invalid certificate PEM",
-    })?;
-    if certificates.is_empty() {
-        return Err("PEM file contains no certificates".into());
-    }
-    for cert in certificates {
-        roots
-            .add(cert)
-            .map_err(|e| format!("invalid trust anchor: {e}"))?;
-    }
-    Ok(Material {
-        sha256: digest(&SHA256, &pem)
-            .as_ref()
-            .try_into()
-            .expect("SHA-256 length"),
-        value: Arc::new(roots),
-    })
-}
-
 fn system_roots() -> Result<Arc<rustls::RootCertStore>, String> {
     let native = rustls_native_certs::load_native_certs();
     let mut roots = rustls::RootCertStore::empty();
@@ -231,11 +194,6 @@ impl ClientTlsDeclaration {
     pub fn validate(&self) -> Result<(), String> {
         TlsContextManager::validate_clients(vec![self.clone()])
     }
-}
-
-struct Material<T> {
-    sha256: [u8; 32],
-    value: Arc<T>,
 }
 
 /// The paths index this generation's files. Context sharing and pool keys

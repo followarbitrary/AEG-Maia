@@ -15,10 +15,15 @@ use std::time::{Duration, Instant};
 
 #[path = "http_runtime/h2_client.rs"]
 mod h2_client;
+#[path = "https_runtime/inbound_tls.rs"]
+mod inbound_tls;
 #[path = "https_runtime/multiplexed_proxy.rs"]
 mod multiplexed_proxy;
 #[path = "https_runtime/performance.rs"]
 mod performance;
+#[cfg(feature = "quic-client")]
+#[path = "https_runtime/quic_workers.rs"]
+mod quic_workers;
 #[path = "https_runtime/sites.rs"]
 mod sites;
 #[path = "https_runtime/upstream_tls.rs"]

@@ -70,6 +70,7 @@ impl Session {
                 config,
             },
             tls: Arc::new(TlsHandshakeInfo {
+                client_cert_sha256: None,
                 server_name: Some("example.test".into()),
                 negotiated_alpn: Some(b"h3".to_vec()),
                 client_hello: None,

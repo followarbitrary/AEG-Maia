@@ -29,6 +29,8 @@ const IO_BUDGET: usize = 32 * 1024;
 const REQUEST_BUDGET: usize = 4;
 const IO_ATTEMPT_BUDGET: usize = 64;
 const READ_CHUNK: usize = 8192;
+const MAX_ADMISSION_DEFERRALS: u8 = 4;
+const ADMISSION_DELAY: Duration = Duration::from_millis(1);
 
 #[cfg(not(any(windows, target_os = "linux")))]
 thread_local! {
@@ -341,6 +343,7 @@ struct State {
     // Waiting pauses downstream I/O until the exchange can make progress.
     waiting: bool,
     wake_at: Option<Instant>,
+    admission_deferrals: u8,
     paused: Option<Pause>,
     interim: bool,
     response_body: Option<OutgoingBody>,
@@ -385,6 +388,7 @@ impl State {
             tunnel: None,
             waiting: false,
             wake_at: None,
+            admission_deferrals: 0,
             paused: None,
             interim: false,
             response_body: None,
@@ -639,6 +643,11 @@ impl State {
         now: Instant,
         logs: &mut Vec<AccessLog>,
     ) -> bool {
+        // A second readiness notification must not spend the next retry
+        // in the same turn. An earlier upload, idle or drain timeout wins.
+        if self.admission_deferrals != 0 && self.deadline(config).is_some_and(|at| now < at) {
+            return true;
+        }
         let was_waiting = std::mem::take(&mut self.waiting);
         self.wake_at = None;
         // Never queue a second response on a timed-out or partially sent one.
@@ -1042,15 +1051,30 @@ impl State {
                                 });
                             };
                             ctx.request_id = id;
-                            ctx.admit(
-                                config,
-                                self.lease.as_mut(),
+                        }
+                        if raw.is_some() || self.admission_deferrals != 0 {
+                            let can_defer = self.admission_deferrals < MAX_ADMISSION_DEFERRALS;
+                            let admission =
+                                self.lease.as_mut().map_or(Poll::Ready(Ok(())), |lease| {
+                                    lease.poll_admit_head(config, &ctx.headers, can_defer)
+                                });
+                            let Poll::Ready(result) = admission else {
+                                self.admission_deferrals += 1;
+                                return Ok(Poll::Pending);
+                            };
+                            self.admission_deferrals = 0;
+                            ctx.finish_admission(
+                                result,
+                                self.lease.as_ref(),
                                 self.tls.clone(),
                                 handler,
                                 has_body,
                                 self.exchanges.as_deref(),
                             )
                             .map_err(rejected)?;
+                            if raw.is_none() {
+                                self.body_started = has_body.then_some(now);
+                            }
                         }
                         // The deadline applies even if the final header fragment
                         // contains the entire body.
@@ -1236,6 +1260,25 @@ impl State {
                         continue;
                     }
                     if self.parser.head_pending() {
+                        if self.admission_deferrals != 0 {
+                            // The parser still owns the decoded head, wire bytes
+                            // and any pipeline. Never park them without credit.
+                            let lease = self.lease.as_mut().expect("deferred IP reservation");
+                            if !lease.covers(retained) {
+                                retained -= self.input.capacity();
+                                self.input.shrink_to_fit();
+                                retained += self.input.capacity();
+                                if !lease.retain(retained) {
+                                    if !self.queue_error(503, config, next_id, logs) {
+                                        return false;
+                                    }
+                                    continue;
+                                }
+                            }
+                            // The bounded reservation can itself take longer
+                            // than the delay. Start it when we actually park.
+                            self.wake_at = Some(Instant::now().max(now) + ADMISSION_DELAY);
+                        }
                         self.waiting = true;
                         return true;
                     }
@@ -1953,7 +1996,19 @@ impl State {
             .take_incomplete_request()
             .or_else(|| self.pending.take().map(|pending| pending.ctx))
         {
-            Some(ctx) => Ok(ctx),
+            Some(mut ctx) => {
+                // Timeout or buffer refusal before finish_admission ran.
+                if self.admission_deferrals != 0 {
+                    self.admission_deferrals = 0;
+                    ctx.request.peer_addr = self.lease.as_ref().map(|lease| lease.peer_addr);
+                    ctx.request.client_ip = self.lease.as_ref().map(Lease::client_ip);
+                    ctx.request.tls = self.tls.clone();
+                    if let Some(worker) = &self.exchanges {
+                        worker.phases.observe(&mut ctx);
+                    }
+                }
+                Ok(ctx)
+            }
             None => {
                 let Some(id) = next_id(crate::request_id::header_data(
                     &self.input[self.input_start..],

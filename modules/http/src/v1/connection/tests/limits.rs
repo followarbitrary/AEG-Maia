@@ -327,6 +327,135 @@ fn fixed_body_growth_stops_at_content_length_and_releases_oversized_buffers() {
 }
 
 #[test]
+fn busy_proxy_admission_has_bounded_timer_retries_even_on_spurious_wakes() {
+    // The worker can have spent time processing earlier events in the batch.
+    let now = Instant::now() - ms(10);
+    let cfg = HttpConfig {
+        max_connections_per_ip: 0,
+        trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+        ..HttpConfig::default()
+    };
+    let admission = Admission::new(cfg.max_buffer_bytes);
+    let mut state = State::new(now);
+    state.lease = admission.acquire("127.0.0.1:80".parse().unwrap(), &cfg);
+    let app = TestHandler::new();
+    let input = b"GET /bench HTTP/1.1\r\nHost: edge.test\r\nX-Key: k0001\r\nX-Forwarded-For: 10.0.1.1\r\nCookie: MAIA_ROUTE=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\r\n\r\n";
+    let mut io = ScriptedIo::new(input);
+    let drive = |state: &mut State, io: &mut ScriptedIo, at| {
+        state.tick(
+            io,
+            &cfg,
+            &app,
+            false,
+            &mut |_| Some("a".repeat(crate::request_id::ID_BYTES)),
+            at,
+        )
+    };
+    assert!(drive(&mut state, &mut io, now).alive);
+    assert_eq!(app.count(), 1);
+    io.output.clear();
+    io.input.extend(input);
+    admission.set_fixture_busy(true);
+    let mut at = now;
+    for _ in 0..4 {
+        let earliest = at.max(Instant::now()) + ms(1);
+        let pending = drive(&mut state, &mut io, at);
+        assert!(pending.alive && pending.logs.is_empty() && io.output.is_empty());
+        let retry = state.deadline(&cfg).unwrap();
+        assert!(retry >= earliest, "retry timer already expired on return");
+        for early in [at, retry - Duration::from_nanos(1)] {
+            let pending = drive(&mut state, &mut io, early);
+            assert!(pending.alive && pending.logs.is_empty() && io.output.is_empty());
+            assert_eq!(state.deadline(&cfg), Some(retry));
+        }
+        at = retry;
+    }
+    let failed = drive(&mut state, &mut io, at);
+    assert!(!failed.alive);
+    assert_eq!(app.count(), 1);
+    assert_eq!(failed.logs[0].status, 503);
+    assert_eq!(failed.logs[0].client_ip, Some("10.0.1.1".parse().unwrap()));
+    assert!(text(&io).starts_with("HTTP/1.1 503 "));
+    admission.set_fixture_busy(false);
+    let counts = admission.flush(Arc::default()).unwrap().unwrap();
+    assert_eq!((counts.h1_deferred, counts.busy, counts.buffer), (4, 1, 0));
+}
+
+#[test]
+fn busy_proxy_admission_refuses_a_head_exceeding_prepaid_credit() {
+    let now = Instant::now();
+    let cfg = HttpConfig {
+        max_connections: 4,
+        max_buffer_bytes: 4 * 32 * 1024,
+        trusted_proxies: vec!["127.0.0.1".parse().unwrap()],
+        ..HttpConfig::default()
+    };
+    let admission = Admission::new(cfg.max_buffer_bytes);
+    let mut state = State::new(now);
+    state.lease = admission.acquire("127.0.0.1:80".parse().unwrap(), &cfg);
+    assert!(state.lease.as_ref().unwrap().covers(512));
+    let app = TestHandler::new();
+    let input = format!(
+        "GET / HTTP/1.1\r\nHost: edge.test\r\nX-Forwarded-For: 2001:db8::1\r\nX-Data: {}\r\n\r\n",
+        "x".repeat(512)
+    );
+    let mut io = ScriptedIo::new(input.as_bytes());
+    admission.set_fixture_busy(true);
+    let failed = state.tick(
+        &mut io,
+        &cfg,
+        &app,
+        false,
+        &mut |_| Some("a".repeat(crate::request_id::ID_BYTES)),
+        now,
+    );
+    assert!(!failed.alive && !state.waiting && state.input.is_empty());
+    assert_eq!(failed.logs[0].status, 503);
+    assert_eq!(
+        failed.logs[0].client_ip,
+        Some("2001:db8::1".parse().unwrap())
+    );
+    assert_eq!(app.count(), 0);
+}
+
+#[test]
+fn busy_proxy_admission_never_parks_uncharged_input_or_extends_upload_deadlines() {
+    let now = Instant::now();
+    for budget in [4096, 128 * 1024] {
+        let cfg = HttpConfig {
+            max_connections: 4,
+            max_buffer_bytes: budget,
+            trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+            body_timeout_ms: 1,
+            ..HttpConfig::default()
+        };
+        let admission = Admission::new(budget);
+        let mut state = State::new(now);
+        state.lease = admission.acquire("10.0.0.1:80".parse().unwrap(), &cfg);
+        let app = TestHandler::new();
+        let mut io = ScriptedIo::new(
+            b"POST / HTTP/1.1\r\nHost: test\r\nX-Forwarded-For: 192.0.2.1\r\nContent-Length: 1\r\n\r\na",
+        );
+        admission.set_fixture_busy(true);
+        let first = tick(&mut state, &mut io, &cfg, &app, false, now);
+        admission.set_fixture_busy(false);
+        let (done, status) = if budget == 4096 {
+            (first, 503)
+        } else {
+            assert!(first.alive && first.logs.is_empty());
+            (
+                tick(&mut state, &mut io, &cfg, &app, false, now + ms(1)),
+                408,
+            )
+        };
+        assert!(!done.alive && state.input.is_empty());
+        assert_eq!(done.logs[0].status, status);
+        assert_eq!(done.logs[0].client_ip, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(app.count(), 0);
+    }
+}
+
+#[test]
 fn proxy_quota_is_held_until_flush_and_reusable_across_pooled_connections() {
     let now = Instant::now();
     let config = HttpConfig {

@@ -1,7 +1,9 @@
 //! Worker-private access to the master's admission table. No locks are
 //! held across callbacks, I/O, or a return to the event loop.
 use super::table::{self, Owner, Table};
-use super::{Deferred, Refusals, STATIC_HTTP1_CHARGE, StreamAdmission, can_reuse_http1};
+use super::{
+    Deferred, Refusals, SMALL_HTTP1_CHARGE, STATIC_HTTP1_CHARGE, StreamAdmission, can_reuse_http1,
+};
 use crate::HttpConfig;
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use std::collections::BTreeMap;
@@ -107,6 +109,8 @@ pub(super) struct Shared {
     last_deferral: Option<Instant>,
     #[cfg(test)]
     probes: usize,
+    #[cfg(test)]
+    pub(super) fixture_busy: bool,
 }
 
 impl Shared {
@@ -177,6 +181,8 @@ impl Shared {
             last_deferral: None,
             #[cfg(test)]
             probes: 0,
+            #[cfg(test)]
+            fixture_busy: false,
         }
     }
 
@@ -203,9 +209,17 @@ impl Shared {
         limit: usize,
         max_connections: usize,
         unverified: bool,
+        proxy_http1: bool,
     ) -> Option<(usize, usize)> {
         let mut owner = self.owner;
-        let (budget, static_http1) = (self.budget, self.static_http1);
+        let budget = self.budget;
+        let reserve = if !unverified && self.static_http1 {
+            STATIC_HTTP1_CHARGE
+        } else if proxy_http1 {
+            SMALL_HTTP1_CHARGE
+        } else {
+            0
+        };
         let result = self
             .reserve(|table| {
                 let id = if unverified {
@@ -216,12 +230,11 @@ impl Shared {
                 // Use the same region lock as the connection reservation.
                 // Leave at least half the budget for demand-driven growth,
                 // including other workers and overlapping generations.
-                let charged = if !unverified
-                    && static_http1
-                    && table.free_bytes(budget) >= budget / 2 + STATIC_HTTP1_CHARGE
-                    && table.retain(id, budget, STATIC_HTTP1_CHARGE)
+                let charged = if reserve != 0
+                    && table.free_bytes(budget) >= budget / 2 + reserve
+                    && table.retain(id, budget, reserve)
                 {
-                    STATIC_HTTP1_CHARGE
+                    reserve
                 } else {
                     0
                 };
@@ -339,18 +352,36 @@ impl Shared {
         if self.failed {
             return Err(AccessError::Failed);
         }
+        // An earlier request on this lease may still hold an IP slot.
+        // Always settle queued refunds before reusing any record.
+        let apply = |table: &mut Table<'_>| {
+            for _ in 0..128 {
+                let Some((id, refund)) = self.refunds.pop_first() else {
+                    break;
+                };
+                if refund.close || refund.finish {
+                    table.release(id, refund.close);
+                }
+                if !refund.close {
+                    if refund.validated {
+                        table.validated(id);
+                    }
+                    if let Some(bytes) = refund.shrink {
+                        table.retain(id, self.budget, bytes);
+                    }
+                }
+            }
+            self.refunds.is_empty().then(|| update(table))
+        };
         #[cfg(not(test))]
         let Storage::Mapping(memory) = &self.storage;
         #[cfg(test)]
         let memory = match &mut self.storage {
             Storage::Mapping(memory) => memory,
+            Storage::Fixture(_) if self.fixture_busy => return Err(AccessError::Busy),
             Storage::Fixture(bytes) => {
-                return Ok(update(&mut Table::open(
-                    bytes,
-                    self.capacity,
-                    &self.hash,
-                    false,
-                )));
+                return apply(&mut Table::open(bytes, self.capacity, &self.hash, false))
+                    .ok_or(AccessError::Busy);
             }
         };
         for attempt in 1..=attempts {
@@ -379,23 +410,7 @@ impl Shared {
             let mut hint = 0;
             let result = guard.with_bytes(|bytes| {
                 let mut table = Table::open(bytes, self.capacity, &self.hash, died);
-                for _ in 0..128 {
-                    let Some((id, refund)) = self.refunds.pop_first() else {
-                        break;
-                    };
-                    if refund.close || refund.finish {
-                        table.release(id, refund.close);
-                    }
-                    if !refund.close {
-                        if refund.validated {
-                            table.validated(id);
-                        }
-                        if let Some(bytes) = refund.shrink {
-                            table.retain(id, self.budget, bytes);
-                        }
-                    }
-                }
-                let result = self.refunds.is_empty().then(|| update(&mut table));
+                let result = apply(&mut table);
                 #[cfg(any(windows, all(target_os = "linux", target_pointer_width = "64")))]
                 {
                     hint = table.usage_hint();
@@ -413,9 +428,30 @@ impl Shared {
         Err(AccessError::Busy)
     }
 
-    pub(super) fn admit_head(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
-        self.reserve(|table| table.admit_head(id, ip, limit))
-            .unwrap_or(false)
+    pub(super) fn admit_head(
+        &mut self,
+        id: usize,
+        ip: IpAddr,
+        limit: usize,
+        can_defer: bool,
+    ) -> Result<bool, Deferred> {
+        let update = |table: &mut Table<'_>| table.admit_head(id, ip, limit);
+        if !can_defer {
+            return Ok(self.reserve(update).unwrap_or(false));
+        }
+        let result = if self.retry_left.is_zero() {
+            self.access_bounded(1, update)
+        } else {
+            self.try_reserve(update)
+        };
+        match result {
+            Ok(admitted) => Ok(admitted),
+            Err(AccessError::Failed) => Ok(false),
+            Err(AccessError::Busy) => {
+                self.refusals.h1_deferred = self.refusals.h1_deferred.saturating_add(1);
+                Err(Deferred)
+            }
+        }
     }
 
     // A pending refund can leave a lease's local charge below its shared
@@ -547,7 +583,7 @@ impl Shared {
         }
         // Report per worker without needing the very lock that was busy.
         let refused = self.refusals.busy != 0 || self.refusals.buffer != 0;
-        let deferred = self.refusals.h2_deferred != 0 || self.refusals.h3_deferred != 0;
+        let deferred = self.refusals.deferred();
         if !refused && !deferred {
             return Ok(None);
         }
@@ -565,14 +601,11 @@ impl Shared {
         }
         if deferred && due(self.last_deferral) {
             self.last_deferral = Some(now);
+            report.h1_deferred = std::mem::take(&mut self.refusals.h1_deferred);
             report.h2_deferred = std::mem::take(&mut self.refusals.h2_deferred);
             report.h3_deferred = std::mem::take(&mut self.refusals.h3_deferred);
         }
-        Ok((report.busy != 0
-            || report.buffer != 0
-            || report.h2_deferred != 0
-            || report.h3_deferred != 0)
-            .then_some(report))
+        Ok((report.busy != 0 || report.buffer != 0 || report.deferred()).then_some(report))
     }
 }
 
@@ -1355,6 +1388,42 @@ mod tests {
         assert_eq!(b.buffer_limit(), 1024);
         assert!(second.acquire(peer, &config).is_none());
         assert!(tcp_b.for_stream().is_some());
+    }
+
+    #[test]
+    fn busy_proxy_admission_preserves_charges_across_workers_and_limit_changes() {
+        let budget = 4 * 32 * 1024;
+        let (memory, config, first, second) = workers_with_limits("v1", budget, 4);
+        let mut old = config.clone();
+        old.max_connections_per_ip = 0;
+        let peer = "10.0.0.1:8080".parse().unwrap();
+        let client = "192.0.2.1:1234".parse().unwrap();
+        let headers = [crate::Header {
+            name: "X-Forwarded-For".into(),
+            value: "192.0.2.1".into(),
+        }];
+        let mut proxy = first.acquire(peer, &old).unwrap();
+        let hint = second.buffer_hint();
+        assert_eq!(hint.free_bytes(), budget - SMALL_HTTP1_CHARGE);
+        assert!(proxy.retain(4096));
+        assert!(proxy.retain(48));
+        assert_eq!(hint.free_bytes(), budget - SMALL_HTTP1_CHARGE);
+        let guard = memory.try_region(NAME).unwrap().unwrap();
+        assert!(proxy.poll_admit_head(&old, &headers, true).is_pending());
+        drop(guard);
+        let counts = first.flush(Arc::default()).unwrap().unwrap();
+        assert_eq!((counts.h1_deferred, counts.busy), (1, 0));
+        proxy.admit_head(&old, &headers).unwrap();
+        assert!(second.acquire(client, &config).is_none());
+        proxy.finish_request();
+        assert!(proxy.retain(0));
+        assert_eq!(hint.free_bytes(), budget);
+        let _direct = second.acquire(client, &config).unwrap();
+        assert_eq!(
+            proxy.poll_admit_head(&config, &headers, true),
+            std::task::Poll::Ready(Err(503))
+        );
+        assert!(first.flush(Arc::default()).unwrap().is_none());
     }
 
     #[test]

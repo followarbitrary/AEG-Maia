@@ -66,6 +66,74 @@ const EXPECT: &[u8] =
     b"POST /wait HTTP/1.1\r\nHost: example.test\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n";
 
 #[test]
+fn busy_proxy_admission_preserves_the_body_pipeline_and_single_access_callback() {
+    let now = Instant::now();
+    let cfg = HttpConfig {
+        trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+        max_connections_per_ip: 0,
+        ..HttpConfig::default()
+    };
+    let app = TestHandler::new();
+    let (mut state, gate) = gated(now, &cfg);
+    let admission = Admission::new(cfg.max_buffer_bytes);
+    state.lease = admission.acquire("10.0.0.1:90".parse().unwrap(), &cfg);
+    let mut input = EXPECT[..EXPECT.len() - 2].to_vec();
+    input.extend(b"X-Forwarded-For: 192.0.2.1\r\n\r\nabc");
+    input.extend(request("/next"));
+    let mut io = ScriptedIo::new(&input);
+    let mut ids = ["first", "second"].into_iter();
+    let mut drive = |s: &mut State, io: &mut ScriptedIo, t| {
+        s.tick(
+            io,
+            &cfg,
+            &app,
+            false,
+            &mut |_| ids.next().map(String::from),
+            t,
+        )
+    };
+    admission.set_fixture_busy(true);
+    let pending = drive(&mut state, &mut io, now);
+    assert!(pending.alive && pending.logs.is_empty() && state.waiting);
+    let retry = state.wake_at.unwrap();
+    assert_eq!(state.deadline(&cfg), Some(retry));
+    assert_eq!(state.input, input);
+    assert!(state.lease.as_ref().unwrap().covers(state.retained_bytes()));
+    assert_eq!(gate.starts.load(Ordering::Relaxed), 0);
+    assert_eq!(app.count(), 0);
+    assert!(io.output.is_empty());
+    admission.set_fixture_busy(false);
+    let pending = drive(&mut state, &mut io, retry);
+    assert!(pending.alive && pending.logs.is_empty() && state.waiting);
+    assert!(io.output.is_empty());
+    assert_eq!(io.read_calls, 1);
+    let client = "192.0.2.1:88".parse().unwrap();
+    let mut stricter = cfg.clone();
+    stricter.max_connections_per_ip = 1;
+    assert!(admission.acquire(client, &stricter).is_none());
+    gate.complete(Ok(()));
+    // Closing the first IP reservation and opening the next one both
+    // encounter a busy table. The refund must precede the next admission.
+    admission.set_fixture_busy(true);
+    let flushed = drive(&mut state, &mut io, retry);
+    assert!(flushed.alive && state.waiting);
+    assert_eq!(flushed.logs.len(), 1);
+    assert_eq!(flushed.logs[0].request_id, "first");
+    assert_eq!(flushed.logs[0].client_ip, Some(client.ip()));
+    admission.set_fixture_busy(false);
+    let retry = state.wake_at.unwrap();
+    let done = drive(&mut state, &mut io, retry);
+    assert!(done.alive && !state.waiting);
+    assert_eq!(gate.starts.load(Ordering::Relaxed), 1);
+    assert_eq!(app.count(), 2);
+    assert_eq!(done.logs.len(), 1);
+    assert_eq!(done.logs[0].request_id, "second");
+    assert!(text(&io).contains("\r\n\r\nabcHTTP/1.1 200 "));
+    assert!(text(&io).ends_with("/next"));
+    assert!(admission.acquire(client, &stricter).is_some());
+}
+
+#[test]
 fn phase_log_sees_final_status_before_request_id_reuse_without_access_logging() {
     #[derive(Clone, Default)]
     struct Observer(Arc<Mutex<Vec<Option<u16>>>>);
@@ -111,6 +179,42 @@ fn phase_log_sees_final_status_before_request_id_reuse_without_access_logging() 
         assert!(result.logs.is_empty());
     }
     assert_eq!(*observer.0.lock().unwrap(), [Some(200), Some(500)]);
+
+    // A parsed head may time out or exceed the buffer budget while
+    // waiting for IP admission, before the access phase can start.
+    for budget in [4096, 128 * 1024] {
+        let cfg = HttpConfig {
+            max_connections: 4,
+            max_buffer_bytes: budget,
+            trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+            body_timeout_ms: 1,
+            ..cfg.clone()
+        };
+        let admission = Admission::new(budget);
+        let mut pending = State::new(now);
+        pending.exchanges = state.exchanges.clone();
+        pending.lease = admission.acquire("10.0.0.1:90".parse().unwrap(), &cfg);
+        admission.set_fixture_busy(true);
+        let mut io =
+            ScriptedIo::new(b"POST /log HTTP/1.1\r\nHost: test\r\nContent-Length: 1\r\n\r\na");
+        let first = tick(&mut pending, &mut io, &cfg, &app, false, now);
+        assert!(first.logs.is_empty());
+        if first.alive {
+            let timeout = tick(
+                &mut pending,
+                &mut io,
+                &cfg,
+                &app,
+                false,
+                now + Duration::from_millis(1),
+            );
+            assert!(!timeout.alive && timeout.logs.is_empty());
+        }
+    }
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [Some(200), Some(500), Some(503), Some(408)]
+    );
 }
 
 #[test]

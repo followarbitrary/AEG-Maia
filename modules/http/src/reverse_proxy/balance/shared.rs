@@ -314,18 +314,23 @@ impl Deferred {
             binding: self.binding.clone(),
         };
         let mut local = self.states.lock().unwrap_or_else(|p| p.into_inner());
-        let LocalState { nodes, pending } = &mut *local;
-        if pending.len() == 1 {
-            region.report(&self.policy, nodes, pending[0])?;
-            pending.pop_front();
-            return Ok(true);
-        }
-        region.transact(nodes, |states| {
-            for report in pending.drain(..pending.len().min(16)) {
-                self.policy.apply(states, report);
+        let LocalState {
+            nodes,
+            pending,
+            queued,
+        } = &mut *local;
+        match pending.len() {
+            0 => {} // A selection or a probe already drained the queue.
+            1 => {
+                region.report(&self.policy, nodes, pending[0])?;
+                pending.pop_front();
             }
-            pending.is_empty()
-        })
+            _ => region.transact(nodes, |states, publish| {
+                *publish = self.policy.apply_batch(states, pending);
+            })?,
+        }
+        *queued = !pending.is_empty();
+        Ok(!*queued)
     }
 }
 
@@ -339,7 +344,12 @@ pub(in crate::reverse_proxy) enum Access {
 // Retry only before acquiring the lock. Never replay an update or a repair.
 fn try_pool_lock<T>(mut acquire: impl FnMut() -> std::io::Result<Option<T>>) -> Result<T, Access> {
     for attempt in 0..8 {
-        if attempt != 0 {
+        // If a worker sharing this CPU was preempted while holding the
+        // pool lock, more spinning cannot release it. Yield once on Linux
+        // after four misses, still within the original eight probes.
+        if cfg!(target_os = "linux") && attempt == 4 {
+            std::thread::yield_now();
+        } else if attempt != 0 {
             std::hint::spin_loop();
         }
         if let Some(guard) = acquire().map_err(|_| Access::Failed)? {
@@ -377,7 +387,7 @@ impl Region {
     pub(super) fn transact<R>(
         &self,
         states: &mut [State],
-        update: impl FnOnce(&mut [State]) -> R,
+        update: impl FnOnce(&mut [State], &mut bool) -> R,
     ) -> Result<R, Access> {
         self.with_region(|bytes, published| self.commit(bytes, published, states, update))
     }
@@ -392,21 +402,10 @@ impl Region {
             // A success on an already healthy node usually changes nothing.
             // Read the published state under the same lock as a full update:
             // a failure recorded by another worker must still be cleared.
-            if let Outcome::Request {
-                generation,
-                ok,
-                release,
-            } = report.outcome
-            {
+            if let Outcome::Request { release, .. } = report.outcome {
                 let offset = self.binding.nodes[report.index] + published;
                 let node = decode(&bytes[offset..][..NODE_BYTES]);
-                // A stale verdict or ordinary cancellation also changes
-                // only the load. A cancelled trial must clear its lease.
-                if generation != node.generation
-                    || (node.trial_until == 0
-                        && (ok.is_none()
-                            || (ok == Some(true) && node.down_since == 0 && node.failures == 0)))
-                {
+                if report.load_only(&node) {
                     if release {
                         let load = &self.binding.loads[report.index];
                         load.set(bytes, load.active(bytes) - 1);
@@ -414,8 +413,9 @@ impl Region {
                     return;
                 }
             }
-            self.commit(bytes, published, states, |nodes| {
-                policy.apply(nodes, report)
+            self.commit(bytes, published, states, |nodes, publish| {
+                *publish = true;
+                policy.apply(nodes, report);
             });
         })
     }
@@ -434,7 +434,7 @@ impl Region {
         bytes: &mut [u8],
         published: usize,
         states: &mut [State],
-        update: impl FnOnce(&mut [State]) -> R,
+        update: impl FnOnce(&mut [State], &mut bool) -> R,
     ) -> R {
         let next = NODE_BYTES - published;
         for (node, &offset) in states.iter_mut().zip(&self.binding.nodes) {
@@ -443,9 +443,15 @@ impl Region {
         for (node, load) in states.iter_mut().zip(&self.binding.loads) {
             node.active = load.active(bytes);
         }
-        let result = update(states);
+        let mut publish = false;
+        let result = update(states, &mut publish);
         for (node, load) in states.iter().zip(&self.binding.loads) {
             load.set(bytes, node.active);
+        }
+        // Active counts live in the charge rows, independently of the
+        // health and scheduling snapshot. Never publish a partial copy.
+        if !publish {
+            return result;
         }
         for (node, &offset) in states.iter().zip(&self.binding.nodes) {
             encode(node, &mut bytes[offset + next..][..NODE_BYTES]);
@@ -849,6 +855,185 @@ mod tests {
 
     #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
+    fn selection_commits_deferred_results_in_order_without_duplicate_queue_entries() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]\nhealth={fall=2}",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let worker = &a.shared.get().unwrap().worker;
+        let now = Instant::now();
+        for _ in 0..5 {
+            let first = a.select(2, now).unwrap();
+            let last = a.select(2, now).unwrap();
+            let lock = memory.try_region(POOL).unwrap().unwrap();
+            first.report(false, now);
+            last.report(true, now);
+            assert!(matches!(a.try_select(0, now), Err(Access::Busy)));
+            drop(lock);
+            // Both charges are visible until a acquires the shared lock.
+            assert_eq!(b.with_states(|s| s[0].active).unwrap(), 2);
+            let pick = a.select(2, now).unwrap();
+            assert_eq!(
+                b.with_states(|s| (s[0].active, s[0].failures)).unwrap(),
+                (1, 0)
+            );
+            drop(pick);
+            assert_eq!(worker.deferred.lock().unwrap().len(), 1);
+        }
+        // A stale notification is consumed even if the pool is now busy.
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        worker.flush().unwrap();
+        assert!(worker.is_drained(now));
+        drop(lock);
+        assert_eq!(b.with_states(|s| s[0].active).unwrap(), 0);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn bounded_inline_refunds_do_not_allow_selection_to_pass_a_queued_failure() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let now = Instant::now();
+        let picks: Vec<_> = (0..16).map(|_| a.select(2, now).unwrap()).collect();
+        let failed = a.select(2, now).unwrap();
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        drop(picks);
+        failed.report(false, now);
+        drop(lock);
+        assert!(matches!(a.try_select(0, now), Err(Access::Busy)));
+        assert_eq!(b.with_states(|s| s[0].active).unwrap(), 1);
+        assert!(a.select(2, now).is_none());
+        assert!(b.select(2, now).is_none());
+        assert_eq!(b.with_states(|s| s[0].active).unwrap(), 0);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn healthy_affinity_read_and_success_do_not_republish_or_queue() {
+        use super::super::Preference;
+        let (memory, config) = setup(
+            "balance='ip_hash'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let region = a.shared.get().unwrap();
+        let published = || {
+            memory
+                .try_region(POOL)
+                .unwrap()
+                .unwrap()
+                .with_bytes(|bytes| bytes[region.binding.selector])
+        };
+        let pref = Preference::Ranked(Box::new([0, 1]));
+        let now = Instant::now();
+        let before = published();
+        let pick = a.select_for(0, now, &pref).unwrap().unwrap();
+        assert_eq!(published(), before);
+        b.select(2, now).unwrap().report(false, now);
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        pick.report(true, now);
+        assert!(region.worker.is_drained(now));
+        drop(lock);
+        assert_eq!(a.select_for(0, now, &pref).unwrap().unwrap().index, 1);
+        // Check the exact millisecond boundary on the clock that marked
+        // the failure. Other workers can round a tick differently.
+        let due = now + b.policy.interval();
+        b.select(2, due).unwrap().report(true, due);
+        assert!(a.select(2, due).is_some());
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn deferred_load_only_batches_leave_health_snapshot_in_place() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let region = a.shared.get().unwrap();
+        let published = || {
+            memory
+                .try_region(POOL)
+                .unwrap()
+                .unwrap()
+                .with_bytes(|bytes| bytes[region.binding.selector])
+        };
+        let now = Instant::now();
+        let before = published();
+        let first = a.select(2, now).unwrap();
+        let second = a.select(2, now).unwrap();
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        first.report(true, now);
+        drop(lock);
+        let third = a.select(2, now).unwrap();
+        assert_eq!(b.with_states(|s| s[0].active).unwrap(), 2);
+        assert_eq!(published(), before, "inline refund");
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        drop(second);
+        third.report(true, now);
+        drop(lock);
+        region.worker.flush().unwrap();
+        assert_eq!(b.with_states(|s| s[0].active).unwrap(), 0);
+        assert_eq!(published(), before, "worker flush");
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn successful_upgrade_holds_global_load_until_deferred_drop_is_committed() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let now = Instant::now();
+        let mut session = a.select(2, now).unwrap();
+        let active = || b.with_states(|s| s[0].active).unwrap();
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        session.record(true, now);
+        assert!(a.shared.get().unwrap().worker.is_drained(now));
+        drop(lock);
+        assert_eq!(active(), 1);
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        drop(session);
+        drop(lock);
+        assert_eq!(active(), 1);
+        let other = a.select(1, now).unwrap();
+        assert_eq!(active(), 0);
+        a.shared.get().unwrap().worker.flush().unwrap();
+        assert_eq!(active(), 0);
+        drop(other);
+        assert_eq!(b.with_states(|s| s[1].active).unwrap(), 0);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn a_deferred_probe_is_published_even_when_the_next_claim_waits() {
+        use super::super::Claim;
+        let (memory, config) =
+            setup("backends = [{address='localhost:8081'}]\nhealth = {path='/ready'}");
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let now = Instant::now();
+        let Claim::Acquired(probe) = a.claim(0, now).unwrap() else {
+            panic!("initial probe unavailable");
+        };
+        let lock = memory.try_region(POOL).unwrap().unwrap();
+        a.finish_probe(0, probe, Some(false), now);
+        drop(lock);
+        assert!(matches!(a.claim(0, now), Ok(Claim::Later(_))));
+        assert!(b.select(0, now).is_none());
+        assert_eq!(
+            b.with_states(|s| s[0].probe_at).unwrap(),
+            a.ticks(now) + a.policy.interval_ms
+        );
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
     fn least_conn_deferred_release_survives_the_last_handler() {
         let (memory, config) = setup(
             "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
@@ -1130,8 +1315,9 @@ mod tests {
         let old = current();
         first.report(true, now);
         assert_eq!(current(), old, "a healthy success needs no new snapshot");
-        group.select(0, now).unwrap().report(false, now);
         let next = group.select(0, now).unwrap();
+        let peer = make_group(&memory, &config, 1);
+        peer.select(0, now).unwrap().report(false, now);
         let old = current();
         next.report(true, now);
         assert_ne!(current(), old, "an earlier failure must be cleared");

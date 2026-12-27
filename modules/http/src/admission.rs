@@ -11,11 +11,13 @@ use std::collections::BTreeMap;
 use std::hash::RandomState;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::Instant;
 
 // A pending HTTP/1 proxy exchange typically retains a few hundred bytes.
-// Reuse only an existing charge. A static file needs room for a 1 KiB read
-// alongside the request and reply headers. Even at max_connections, slack
+// A trusted peer can also park a small head while awaiting IP admission.
+// A static file needs room for a 1 KiB read alongside the request and reply
+// headers. Even at max_connections, slack
 // is bounded to 1/64 of the budget for proxies and 1/16 for static sites.
 const SMALL_HTTP1_CHARGE: usize = 512;
 pub(crate) const STATIC_HTTP1_CHARGE: usize = 2048;
@@ -37,8 +39,15 @@ const MIN_SPARE_BUFFER: usize = aeg_maia::net::quic::WRITE_QUANTUM;
 pub(crate) struct Refusals {
     pub(crate) busy: u64,
     pub(crate) buffer: u64,
+    pub(crate) h1_deferred: u64,
     pub(crate) h2_deferred: u64,
     pub(crate) h3_deferred: u64,
+}
+
+impl Refusals {
+    pub(crate) fn deferred(&self) -> bool {
+        self.h1_deferred != 0 || self.h2_deferred != 0 || self.h3_deferred != 0
+    }
 }
 
 pub(crate) enum StreamAdmission {
@@ -149,18 +158,31 @@ impl HttpContext {
         upload: bool,
         worker: Option<&crate::ExchangeContext>,
     ) -> Result<(), u16> {
-        let phases = worker.map(|w| &w.phases).filter(|p| p.extended());
-        self.pending_tls = tls;
         let result = lease
             .as_deref_mut()
-            .map_or(Ok(()), |lease| lease.admit_head(config, &self.headers))
-            .and_then(|()| {
-                if upload && phases.is_none() {
-                    self.prepare_upload(handler)
-                } else {
-                    Ok(())
-                }
-            });
+            .map_or(Ok(()), |lease| lease.admit_head(config, &self.headers));
+        self.finish_admission(result, lease.as_deref(), tls, handler, upload, worker)
+    }
+
+    // HTTP/1 can postpone the IP reservation, never a callback below it.
+    pub(crate) fn finish_admission(
+        &mut self,
+        result: Result<(), u16>,
+        lease: Option<&Lease>,
+        tls: Option<Arc<TlsHandshakeInfo>>,
+        handler: &dyn Handler,
+        upload: bool,
+        worker: Option<&crate::ExchangeContext>,
+    ) -> Result<(), u16> {
+        let phases = worker.map(|w| &w.phases).filter(|p| p.extended());
+        self.pending_tls = tls;
+        let result = result.and_then(|()| {
+            if upload && phases.is_none() {
+                self.prepare_upload(handler)
+            } else {
+                Ok(())
+            }
+        });
         if let Some(lease) = lease {
             self.request.peer_addr = Some(lease.peer_addr);
             self.request.client_ip = Some(lease.client_ip());
@@ -206,6 +228,11 @@ impl Admission {
     #[cfg(test)]
     pub(crate) fn new(buffer_bytes: usize) -> Self {
         Self::with_usage(Shared::fixture(buffer_bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fixture_busy(&self, busy: bool) {
+        self.usage.lock().unwrap().fixture_busy = busy;
     }
 
     pub(crate) fn shared(
@@ -254,6 +281,7 @@ impl Admission {
         let ip = peer_addr.ip().to_canonical();
         // Pooled proxies reserve TCP capacity here and IP capacity at each head.
         let trusted_proxy = config.is_trusted_proxy(ip);
+        let http1 = !quic && config.tcp_mode() == Some(crate::TcpMode::Http1);
         let (id, charged) = self
             .usage
             .lock()
@@ -263,6 +291,7 @@ impl Admission {
                 config.connection_limit_for(ip),
                 config.max_connections,
                 quic,
+                http1 && trusted_proxy && can_reuse_http1(config),
             )?;
         let mut lease = Lease {
             usage: self.usage.clone(),
@@ -277,7 +306,7 @@ impl Admission {
             quic_headroom: quic
                 && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET,
         };
-        if !quic && config.tcp_mode() == Some(crate::TcpMode::Http1) {
+        if http1 {
             lease.selected_http1(config);
         }
         Some(lease)
@@ -354,8 +383,20 @@ impl Lease {
         config: &HttpConfig,
         headers: &[Header],
     ) -> Result<(), u16> {
+        match self.poll_admit_head(config, headers, false) {
+            Poll::Ready(result) => result,
+            Poll::Pending => unreachable!("immediate head admission"),
+        }
+    }
+
+    pub(crate) fn poll_admit_head(
+        &mut self,
+        config: &HttpConfig,
+        headers: &[Header],
+        can_defer: bool,
+    ) -> Poll<Result<(), u16>> {
         if !self.trusted_proxy {
-            return Ok(());
+            return Poll::Ready(Ok(()));
         }
         let ip = config
             .forwarded_client_ip(headers)
@@ -363,15 +404,16 @@ impl Lease {
             .unwrap_or_else(|| self.peer_addr.ip().to_canonical());
         self.request_ip = Some(ip);
         debug_assert!(!self.admitted_head);
-        self.admitted_head = self
+        let Ok(admitted) = self
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .admit_head(self.id, ip, config.connection_limit_for(ip));
-        if !self.admitted_head {
-            return Err(503);
-        }
-        Ok(())
+            .admit_head(self.id, ip, config.connection_limit_for(ip), can_defer)
+        else {
+            return Poll::Pending;
+        };
+        self.admitted_head = admitted;
+        Poll::Ready(if admitted { Ok(()) } else { Err(503) })
     }
 
     /// A pooled proxy may reuse this connection for any client. Keep the TCP
@@ -455,6 +497,13 @@ impl Lease {
         {
             return true;
         }
+        // An oversized exchange may have outgrown the original prepayment.
+        // Keep only paid credit for the next head, never on full release.
+        let bytes = if self.trusted_proxy && self.reuse_limit != 0 && bytes != 0 {
+            bytes.max(self.charged.min(SMALL_HTTP1_CHARGE))
+        } else {
+            bytes
+        };
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
         // A short HTTP/2 exchange often shrinks twice (decoded head, then
         // response) before releasing its buffers in the very same turn.

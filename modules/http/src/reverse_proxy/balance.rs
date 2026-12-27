@@ -123,6 +123,9 @@ struct LocalState {
     // Scratch space when attached to shared memory, authoritative otherwise.
     nodes: Vec<State>,
     pending: VecDeque<Report>,
+    // An inline drain may empty pending before the worker sees its entry.
+    // Only the worker that consumes the queue entry clears this flag.
+    queued: bool,
 }
 
 #[derive(Debug)]
@@ -172,6 +175,20 @@ struct Report {
     outcome: Outcome,
 }
 
+impl Report {
+    // A stale verdict still refunds its own load. A cancelled trial, or
+    // a success after another worker's failure, must update health too.
+    fn load_only(self, node: &State) -> bool {
+        let Outcome::Request { generation, ok, .. } = self.outcome else {
+            return false;
+        };
+        generation != node.generation
+            || (node.trial_until == 0
+                && (ok.is_none()
+                    || (ok == Some(true) && node.down_since == 0 && node.failures == 0)))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ProbeLease {
     until: u64,
@@ -195,6 +212,7 @@ impl Group {
             Arc::new(Mutex::new(LocalState {
                 nodes: nodes.iter().map(|_| State::default()).collect(),
                 pending: VecDeque::new(),
+                queued: false,
             }))
         });
         let handshake_budget = nodes
@@ -262,21 +280,38 @@ impl Group {
         self.clock.1 + now.saturating_duration_since(self.clock.0).as_millis() as u64
     }
 
-    fn with_states<R>(&self, update: impl FnOnce(&mut [State]) -> R) -> Result<R, Access> {
+    #[cfg(all(test, any(target_os = "linux", windows), target_has_atomic = "64"))]
+    fn with_states<R>(&self, read: impl FnOnce(&[State]) -> R) -> Result<R, Access> {
+        self.update_states(|states, _| read(states))
+    }
+
+    fn update_states<R>(
+        &self,
+        update: impl FnOnce(&mut [State], &mut bool) -> R,
+    ) -> Result<R, Access> {
         let mut states = self
             .states
             .as_ref()
             .expect("managed group")
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        // Do not admit more attempts ahead of an earlier deferred result.
-        // This also bounds the queue by already outstanding requests/probes.
-        if !states.pending.is_empty() {
-            return Err(Access::Busy);
-        }
         match self.shared.get() {
-            Some(region) => region.transact(&mut states.nodes, update),
-            None => Ok(update(&mut states.nodes)),
+            Some(region) => {
+                let LocalState { nodes, pending, .. } = &mut *states;
+                region.transact(nodes, |states, publish| {
+                    // Resolve older verdicts before observing health or load.
+                    // A partial batch is committed, but cannot admit a request.
+                    if !pending.is_empty() {
+                        *publish = self.policy.apply_batch(states, pending);
+                        if !pending.is_empty() {
+                            return Err(Access::Busy);
+                        }
+                    }
+                    Ok(update(states, publish))
+                })?
+            }
+            None if !states.pending.is_empty() => Err(Access::Busy),
+            None => Ok(update(&mut states.nodes, &mut false)),
         }
     }
 
@@ -321,7 +356,7 @@ impl Group {
             }));
         }
         let now = self.ticks(now);
-        self.with_states(|states| {
+        self.update_states(|states, publish| {
             let mut eligible = 0u64;
             let mut full = false;
             for (index, state) in states.iter().enumerate() {
@@ -349,6 +384,8 @@ impl Group {
                 } else {
                     eligible
                 };
+                // A sole candidate consumes no round-robin credit.
+                *publish |= !candidates.is_power_of_two();
                 self.round_robin(states, candidates)
             });
             // All selections for a managed group pass through this local
@@ -361,6 +398,7 @@ impl Group {
             }
             let trial = state.down_since != 0;
             if trial {
+                *publish = true;
                 // A killed worker must not own the only half-open attempt forever.
                 // Reject a late completion after another worker takes over.
                 state.generation = state.generation.wrapping_add(1);
@@ -426,11 +464,12 @@ impl Group {
     /// A missed deadline (including a worker exit) automatically allows takeover.
     pub(super) fn claim(&self, index: usize, now: Instant) -> Result<Claim, Access> {
         let now = self.ticks(now);
-        self.with_states(|states| {
+        self.update_states(|states, publish| {
             let node = &mut states[index];
             if now < node.probe_at {
                 return Claim::Later(Duration::from_millis(node.probe_at - now));
             }
+            *publish = true;
             node.probe_at = now + self.policy.timeout_ms + 100;
             Claim::Acquired(ProbeLease {
                 until: node.probe_at,
@@ -470,13 +509,26 @@ impl Group {
             {
                 return;
             }
-            region.defer(states, &self.policy);
+            if !local.queued {
+                local.queued = true;
+                region.defer(states, &self.policy);
+            }
         }
         local.pending.push_back(report);
     }
 }
 
 impl ProxyHealthConfig {
+    fn apply_batch(&self, states: &mut [State], pending: &mut VecDeque<Report>) -> bool {
+        let mut publish = false;
+        for report in pending.drain(..pending.len().min(16)) {
+            // Earlier reports in this batch may have changed the generation.
+            publish |= !report.load_only(&states[report.index]);
+            self.apply(states, report);
+        }
+        publish
+    }
+
     fn apply(&self, states: &mut [State], report: Report) {
         let now = report.at;
         let state = &mut states[report.index];
@@ -580,6 +632,12 @@ impl Selection {
 
     fn finish(&mut self, ok: Option<bool>, now: Instant, release: bool) {
         self.reported = true;
+        // With fall=1 there is never a partial passive failure to reset.
+        // A newer failure or trial changes the generation and would ignore
+        // this success. Trials and load refunds always need the shared state.
+        if ok == Some(true) && !self.trial && !release && self.group.policy.fall == 1 {
+            return;
+        }
         self.trial = false;
         if release {
             self.charged = false;

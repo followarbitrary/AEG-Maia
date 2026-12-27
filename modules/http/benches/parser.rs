@@ -41,6 +41,10 @@ mod static_files {
     pub enum Transfer {}
 }
 
+#[path = "../src/clock.rs"]
+#[allow(dead_code)]
+mod clock;
+
 // Compile the same private authority checks used by the request parser.
 #[path = "../src/types.rs"]
 #[allow(dead_code)]

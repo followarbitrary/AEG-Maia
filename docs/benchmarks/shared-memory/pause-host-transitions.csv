@@ -1,0 +1,6 @@
+kind,count,first_ms,last_ms,lead_to_first_gap_ms
+display_on,1,12839.443,12839.443,2307.343
+power_target_unrestricted,1,12994.423,12994.423,2152.363
+display_ramp_start,1,13116.325,13116.325,2030.461
+display_ramp_end,1,15115.821,15115.821,30.965
+policy_state,7,15143.203,15244.729,3.583

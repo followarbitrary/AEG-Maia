@@ -1,0 +1,815 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1180" height="842" viewBox="0 0 1180 842" role="img" aria-labelledby="title desc">
+<title id="title">四 Worker 双后端代理的逐轮 P99.9 与吞吐量</title>
+<desc id="desc">长窗口热点键对照 84dc6e2，加长窗口均匀键对照 f15046e。每组同时展示前版 50e340c 与本次结果，每个点代表一版的一轮实测值。</desc>
+<style>text{font-family:system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect width="1180" height="842" fill="white"/>
+<text x="28" y="41" fill="#122C43" font-size="26" font-weight="700" text-anchor="start">双后端代理的尾延迟与吞吐量</text>
+<text x="1150" y="39" fill="#495F73" font-size="17" font-weight="450" text-anchor="end">HTTP/1.1   ·   4 个 Worker   ·   64 条长连接   ·   每组 12 轮</text>
+<rect x="22" y="65" width="1136" height="50" rx="5" fill="#EDF3F7"/>
+<text x="39" y="97" fill="#122C43" font-size="20" font-weight="690" text-anchor="start">长窗口 · 热点键</text>
+<text x="243" y="96" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">每连接 8,192 次，每轮 524,288 次</text>
+<g class="key" transform="translate(675.00 90.00)" fill="#AF510B">
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<text x="688" y="96" fill="#AF510B" font-size="16" font-weight="600" text-anchor="start">对照  84dc6e2</text>
+<g class="key" transform="translate(856.00 90.00)" fill="#526784">
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<text x="869" y="96" fill="#526784" font-size="16" font-weight="600" text-anchor="start">前版  50e340c</text>
+<g class="key" transform="translate(1040.00 90.00)" fill="#00786C">
+<circle r="4.6"/>
+</g>
+<text x="1053" y="96" fill="#00786C" font-size="16" font-weight="600" text-anchor="start">本次优化</text>
+<path d="M590,135 L590,409" stroke="#D7E1E8"/>
+<text x="38" y="147" fill="#122C43" font-size="20" font-weight="650" text-anchor="start">P99.9</text>
+<text x="113" y="146" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">毫秒 · 对数轴</text>
+<text x="568" y="147" fill="#122C43" font-size="17" font-weight="600" text-anchor="end">本次较对照  -6.0%</text>
+<text x="38" y="179" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">中位数</text>
+<g class="key" transform="translate(148.00 173.00)" fill="#AF510B">
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<text x="161" y="179" fill="#AF510B" font-size="18" font-weight="650" text-anchor="start">2.588</text>
+<g class="key" transform="translate(299.00 173.00)" fill="#526784">
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<text x="312" y="179" fill="#526784" font-size="18" font-weight="650" text-anchor="start">3.128</text>
+<g class="key" transform="translate(450.00 173.00)" fill="#00786C">
+<circle r="4.6"/>
+</g>
+<text x="463" y="179" fill="#00786C" font-size="18" font-weight="650" text-anchor="start">2.434</text>
+<rect x="128" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="208" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="288" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="368" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="448" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="528" y="207" width="40" height="175" fill="#F4F7FA"/>
+<path d="M88,382 L568,382" stroke="#D7E1E8"/>
+<text x="78" y="387" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">1.5</text>
+<path d="M88,362.564 L568,362.564" stroke="#D7E1E8"/>
+<text x="78" y="367.564" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">2</text>
+<path d="M88,335.171 L568,335.171" stroke="#D7E1E8"/>
+<text x="78" y="340.171" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">3</text>
+<path d="M88,300.659 L568,300.659" stroke="#D7E1E8"/>
+<text x="78" y="305.659" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">5</text>
+<path d="M88,268.905 L568,268.905" stroke="#D7E1E8"/>
+<text x="78" y="273.905" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">8</text>
+<path d="M88,253.829 L568,253.829" stroke="#D7E1E8"/>
+<text x="78" y="258.829" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">10</text>
+<path d="M88,226.436 L568,226.436" stroke="#D7E1E8"/>
+<text x="78" y="231.436" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">15</text>
+<path d="M88,207 L568,207" stroke="#D7E1E8"/>
+<text x="78" y="212" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">20</text>
+<text x="78" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">轮次</text>
+<text x="108" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">1</text>
+<g class="sample" transform="translate(96.50 350.42)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 1 轮 · 对照  84dc6e2 · P99.9 2.39395 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(108.00 329.98)" fill="#526784">
+<title>长窗口 · 热点键 · 第 1 轮 · 前版  50e340c · P99.9 3.2394 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(119.50 356.90)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 1 轮 · 本次优化 · P99.9 2.17482 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="148" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">2</text>
+<g class="sample" transform="translate(136.50 339.98)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 2 轮 · 对照  84dc6e2 · P99.9 2.79394 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(148.00 357.59)" fill="#526784">
+<title>长窗口 · 热点键 · 第 2 轮 · 前版  50e340c · P99.9 2.15278 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(159.50 329.59)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 2 轮 · 本次优化 · P99.9 3.25832 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="188" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">3</text>
+<g class="sample" transform="translate(176.50 322.05)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 3 轮 · 对照  84dc6e2 · P99.9 3.64298 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(188.00 333.78)" fill="#526784">
+<title>长窗口 · 热点键 · 第 3 轮 · 前版  50e340c · P99.9 3.06223 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(199.50 318.21)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 3 轮 · 本次优化 · P99.9 3.85619 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="228" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">4</text>
+<g class="sample" transform="translate(216.50 331.11)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 4 轮 · 对照  84dc6e2 · P99.9 3.18572 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(228.00 323.97)" fill="#526784">
+<title>长窗口 · 热点键 · 第 4 轮 · 前版  50e340c · P99.9 3.54093 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(239.50 376.25)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 4 轮 · 本次优化 · P99.9 1.6333 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="268" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">5</text>
+<g class="sample" transform="translate(256.50 361.71)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 5 轮 · 对照  84dc6e2 · P99.9 2.02542 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(268.00 361.48)" fill="#526784">
+<title>长窗口 · 热点键 · 第 5 轮 · 前版  50e340c · P99.9 2.03238 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(279.50 360.61)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 5 轮 · 本次优化 · P99.9 2.05876 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="308" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">6</text>
+<g class="sample" transform="translate(296.50 359.36)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 6 轮 · 对照  84dc6e2 · P99.9 2.09713 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(308.00 332.05)" fill="#526784">
+<title>长窗口 · 热点键 · 第 6 轮 · 前版  50e340c · P99.9 3.1418 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(319.50 358.69)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 6 轮 · 本次优化 · P99.9 2.11813 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="348" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">7</text>
+<g class="sample" transform="translate(336.50 340.28)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 7 轮 · 对照  84dc6e2 · P99.9 2.78143 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(348.00 332.66)" fill="#526784">
+<title>长窗口 · 热点键 · 第 7 轮 · 前版  50e340c · P99.9 3.11368 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(359.50 351.42)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 7 轮 · 本次优化 · P99.9 2.35851 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="388" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">8</text>
+<g class="sample" transform="translate(376.50 360.88)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 8 轮 · 对照  84dc6e2 · P99.9 2.05042 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(388.00 337.40)" fill="#526784">
+<title>长窗口 · 热点键 · 第 8 轮 · 前版  50e340c · P99.9 2.90276 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(399.50 337.85)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 8 轮 · 本次优化 · P99.9 2.88342 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="428" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">9</text>
+<g class="sample" transform="translate(416.50 324.83)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 9 轮 · 对照  84dc6e2 · P99.9 3.49642 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(428.00 325.98)" fill="#526784">
+<title>长窗口 · 热点键 · 第 9 轮 · 前版  50e340c · P99.9 3.43705 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(439.50 331.43)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 9 轮 · 本次优化 · P99.9 3.17092 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="468" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">10</text>
+<g class="sample" transform="translate(456.50 358.65)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 10 轮 · 对照  84dc6e2 · P99.9 2.11917 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(468.00 311.55)" fill="#526784">
+<title>长窗口 · 热点键 · 第 10 轮 · 前版  50e340c · P99.9 4.25555 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(479.50 350.09)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 10 轮 · 本次优化 · P99.9 2.40567 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="508" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">11</text>
+<g class="sample" transform="translate(496.50 365.59)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 11 轮 · 对照  84dc6e2 · P99.9 1.9125 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(508.00 349.15)" fill="#526784">
+<title>长窗口 · 热点键 · 第 11 轮 · 前版  50e340c · P99.9 2.4393 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(519.50 335.15)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 11 轮 · 本次优化 · P99.9 3.00105 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="548" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">12</text>
+<g class="sample" transform="translate(536.50 333.25)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 12 轮 · 对照  84dc6e2 · P99.9 3.08656 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(548.00 331.69)" fill="#526784">
+<title>长窗口 · 热点键 · 第 12 轮 · 前版  50e340c · P99.9 3.1584 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(559.50 348.54)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 12 轮 · 本次优化 · P99.9 2.46153 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="608" y="147" fill="#122C43" font-size="20" font-weight="650" text-anchor="start">吞吐量</text>
+<text x="683" y="146" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">千请求/秒</text>
+<text x="1138" y="147" fill="#122C43" font-size="17" font-weight="600" text-anchor="end">本次较对照  +4.9%</text>
+<text x="608" y="179" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">中位数</text>
+<g class="key" transform="translate(718.00 173.00)" fill="#AF510B">
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<text x="731" y="179" fill="#AF510B" font-size="18" font-weight="650" text-anchor="start">214.9</text>
+<g class="key" transform="translate(869.00 173.00)" fill="#526784">
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<text x="882" y="179" fill="#526784" font-size="18" font-weight="650" text-anchor="start">212.5</text>
+<g class="key" transform="translate(1020.00 173.00)" fill="#00786C">
+<circle r="4.6"/>
+</g>
+<text x="1033" y="179" fill="#00786C" font-size="18" font-weight="650" text-anchor="start">225.6</text>
+<rect x="698" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="778" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="858" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="938" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="1018" y="207" width="40" height="175" fill="#F4F7FA"/>
+<rect x="1098" y="207" width="40" height="175" fill="#F4F7FA"/>
+<path d="M658,382 L1138,382" stroke="#D7E1E8"/>
+<text x="648" y="387" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">50</text>
+<path d="M658,347 L1138,347" stroke="#D7E1E8"/>
+<text x="648" y="352" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">100</text>
+<path d="M658,312 L1138,312" stroke="#D7E1E8"/>
+<text x="648" y="317" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">150</text>
+<path d="M658,277 L1138,277" stroke="#D7E1E8"/>
+<text x="648" y="282" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">200</text>
+<path d="M658,242 L1138,242" stroke="#D7E1E8"/>
+<text x="648" y="247" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">250</text>
+<path d="M658,207 L1138,207" stroke="#D7E1E8"/>
+<text x="648" y="212" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">300</text>
+<text x="648" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">轮次</text>
+<text x="678" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">1</text>
+<g class="sample" transform="translate(666.50 265.50)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 1 轮 · 对照  84dc6e2 · 吞吐量 216.425 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(678.00 264.79)" fill="#526784">
+<title>长窗口 · 热点键 · 第 1 轮 · 前版  50e340c · 吞吐量 217.436 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(689.50 252.08)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 1 轮 · 本次优化 · 吞吐量 235.595 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="718" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">2</text>
+<g class="sample" transform="translate(706.50 259.11)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 2 轮 · 对照  84dc6e2 · 吞吐量 225.561 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(718.00 264.40)" fill="#526784">
+<title>长窗口 · 热点键 · 第 2 轮 · 前版  50e340c · 吞吐量 218.001 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(729.50 254.47)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 2 轮 · 本次优化 · 吞吐量 232.182 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="758" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">3</text>
+<g class="sample" transform="translate(746.50 269.16)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 3 轮 · 对照  84dc6e2 · 吞吐量 211.195 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(758.00 275.16)" fill="#526784">
+<title>长窗口 · 热点键 · 第 3 轮 · 前版  50e340c · 吞吐量 202.631 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(769.50 275.55)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 3 轮 · 本次优化 · 吞吐量 202.077 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="798" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">4</text>
+<g class="sample" transform="translate(786.50 268.09)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 4 轮 · 对照  84dc6e2 · 吞吐量 212.733 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(798.00 273.60)" fill="#526784">
+<title>长窗口 · 热点键 · 第 4 轮 · 前版  50e340c · 吞吐量 204.859 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(809.50 262.64)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 4 轮 · 本次优化 · 吞吐量 220.512 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="838" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">5</text>
+<g class="sample" transform="translate(826.50 270.29)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 5 轮 · 对照  84dc6e2 · 吞吐量 209.586 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(838.00 262.88)" fill="#526784">
+<title>长窗口 · 热点键 · 第 5 轮 · 前版  50e340c · 吞吐量 220.171 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(849.50 253.45)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 5 轮 · 本次优化 · 吞吐量 233.649 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="878" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">6</text>
+<g class="sample" transform="translate(866.50 257.69)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 6 轮 · 对照  84dc6e2 · 吞吐量 227.59 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(878.00 268.62)" fill="#526784">
+<title>长窗口 · 热点键 · 第 6 轮 · 前版  50e340c · 吞吐量 211.969 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(889.50 245.43)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 6 轮 · 本次优化 · 吞吐量 245.097 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="918" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">7</text>
+<g class="sample" transform="translate(906.50 267.57)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 7 轮 · 对照  84dc6e2 · 吞吐量 213.473 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(918.00 267.90)" fill="#526784">
+<title>长窗口 · 热点键 · 第 7 轮 · 前版  50e340c · 吞吐量 212.999 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(929.50 258.86)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 7 轮 · 本次优化 · 吞吐量 225.913 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="958" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">8</text>
+<g class="sample" transform="translate(946.50 277.91)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 8 轮 · 对照  84dc6e2 · 吞吐量 198.697 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(958.00 287.88)" fill="#526784">
+<title>长窗口 · 热点键 · 第 8 轮 · 前版  50e340c · 吞吐量 184.456 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(969.50 266.89)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 8 轮 · 本次优化 · 吞吐量 214.443 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="998" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">9</text>
+<g class="sample" transform="translate(986.50 270.07)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 9 轮 · 对照  84dc6e2 · 吞吐量 209.899 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(998.00 293.12)" fill="#526784">
+<title>长窗口 · 热点键 · 第 9 轮 · 前版  50e340c · 吞吐量 176.975 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1009.50 278.24)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 9 轮 · 本次优化 · 吞吐量 198.223 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="1038" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">10</text>
+<g class="sample" transform="translate(1026.50 259.35)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 10 轮 · 对照  84dc6e2 · 吞吐量 225.209 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(1038.00 286.96)" fill="#526784">
+<title>长窗口 · 热点键 · 第 10 轮 · 前版  50e340c · 吞吐量 185.775 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1049.50 263.40)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 10 轮 · 本次优化 · 吞吐量 219.425 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="1078" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">11</text>
+<g class="sample" transform="translate(1066.50 256.14)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 11 轮 · 对照  84dc6e2 · 吞吐量 229.798 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(1078.00 261.49)" fill="#526784">
+<title>长窗口 · 热点键 · 第 11 轮 · 前版  50e340c · 吞吐量 222.157 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1089.50 259.32)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 11 轮 · 本次优化 · 吞吐量 225.25 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="1118" y="407" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">12</text>
+<g class="sample" transform="translate(1106.50 260.76)" fill="#AF510B">
+<title>长窗口 · 热点键 · 第 12 轮 · 对照  84dc6e2 · 吞吐量 223.201 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(1118.00 262.63)" fill="#526784">
+<title>长窗口 · 热点键 · 第 12 轮 · 前版  50e340c · 吞吐量 220.533 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1129.50 255.58)" fill="#00786C">
+<title>长窗口 · 热点键 · 第 12 轮 · 本次优化 · 吞吐量 230.596 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<rect x="22" y="432" width="1136" height="50" rx="5" fill="#EDF3F7"/>
+<text x="39" y="464" fill="#122C43" font-size="20" font-weight="690" text-anchor="start">加长窗口 · 均匀键</text>
+<text x="243" y="463" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">每连接 16,384 次，每轮 1,048,576 次</text>
+<g class="key" transform="translate(675.00 457.00)" fill="#AF510B">
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<text x="688" y="463" fill="#AF510B" font-size="16" font-weight="600" text-anchor="start">对照  f15046e</text>
+<g class="key" transform="translate(856.00 457.00)" fill="#526784">
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<text x="869" y="463" fill="#526784" font-size="16" font-weight="600" text-anchor="start">前版  50e340c</text>
+<g class="key" transform="translate(1040.00 457.00)" fill="#00786C">
+<circle r="4.6"/>
+</g>
+<text x="1053" y="463" fill="#00786C" font-size="16" font-weight="600" text-anchor="start">本次优化</text>
+<path d="M590,502 L590,776" stroke="#D7E1E8"/>
+<text x="38" y="514" fill="#122C43" font-size="20" font-weight="650" text-anchor="start">P99.9</text>
+<text x="113" y="513" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">毫秒 · 对数轴</text>
+<text x="568" y="514" fill="#122C43" font-size="17" font-weight="600" text-anchor="end">本次较对照  -11.0%</text>
+<text x="38" y="546" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">中位数</text>
+<g class="key" transform="translate(148.00 540.00)" fill="#AF510B">
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<text x="161" y="546" fill="#AF510B" font-size="18" font-weight="650" text-anchor="start">3.200</text>
+<g class="key" transform="translate(299.00 540.00)" fill="#526784">
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<text x="312" y="546" fill="#526784" font-size="18" font-weight="650" text-anchor="start">3.442</text>
+<g class="key" transform="translate(450.00 540.00)" fill="#00786C">
+<circle r="4.6"/>
+</g>
+<text x="463" y="546" fill="#00786C" font-size="18" font-weight="650" text-anchor="start">2.849</text>
+<rect x="128" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="208" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="288" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="368" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="448" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="528" y="574" width="40" height="175" fill="#F4F7FA"/>
+<path d="M88,749 L568,749" stroke="#D7E1E8"/>
+<text x="78" y="754" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">1.5</text>
+<path d="M88,729.564 L568,729.564" stroke="#D7E1E8"/>
+<text x="78" y="734.564" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">2</text>
+<path d="M88,702.171 L568,702.171" stroke="#D7E1E8"/>
+<text x="78" y="707.171" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">3</text>
+<path d="M88,667.659 L568,667.659" stroke="#D7E1E8"/>
+<text x="78" y="672.659" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">5</text>
+<path d="M88,635.905 L568,635.905" stroke="#D7E1E8"/>
+<text x="78" y="640.905" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">8</text>
+<path d="M88,620.829 L568,620.829" stroke="#D7E1E8"/>
+<text x="78" y="625.829" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">10</text>
+<path d="M88,593.436 L568,593.436" stroke="#D7E1E8"/>
+<text x="78" y="598.436" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">15</text>
+<path d="M88,574 L568,574" stroke="#D7E1E8"/>
+<text x="78" y="579" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">20</text>
+<text x="78" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">轮次</text>
+<text x="108" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">1</text>
+<g class="sample" transform="translate(96.50 733.03)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 1 轮 · 对照  f15046e · P99.9 1.89985 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(108.00 622.55)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 1 轮 · 前版  50e340c · P99.9 9.74881 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(119.50 720.23)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 1 轮 · 本次优化 · P99.9 2.29639 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="148" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">2</text>
+<g class="sample" transform="translate(136.50 698.34)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 2 轮 · 对照  f15046e · P99.9 3.17485 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(148.00 723.10)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 2 轮 · 前版  50e340c · P99.9 2.20076 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(159.50 726.28)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 2 轮 · 本次优化 · P99.9 2.09968 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="188" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">3</text>
+<g class="sample" transform="translate(176.50 607.53)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 3 轮 · 对照  f15046e · P99.9 12.1753 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(188.00 693.58)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 3 轮 · 前版  50e340c · P99.9 3.40701 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(199.50 638.92)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 3 轮 · 本次优化 · P99.9 7.65124 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="228" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">4</text>
+<g class="sample" transform="translate(216.50 704.21)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 4 轮 · 对照  f15046e · P99.9 2.91101 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(228.00 719.28)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 4 轮 · 前版  50e340c · P99.9 2.32892 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(239.50 735.26)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 4 轮 · 本次优化 · P99.9 1.8383 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="268" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">5</text>
+<g class="sample" transform="translate(256.50 641.09)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 5 轮 · 对照  f15046e · P99.9 7.40948 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(268.00 611.21)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 5 轮 · 前版  50e340c · P99.9 11.5297 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(279.50 588.43)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 5 轮 · 本次优化 · P99.9 16.1545 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="308" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">6</text>
+<g class="sample" transform="translate(296.50 630.56)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 6 轮 · 对照  f15046e · P99.9 8.65919 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(308.00 617.87)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 6 轮 · 前版  50e340c · P99.9 10.4484 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(319.50 641.52)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 6 轮 · 本次优化 · P99.9 7.36247 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="348" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">7</text>
+<g class="sample" transform="translate(336.50 603.72)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 7 轮 · 对照  f15046e · P99.9 12.8821 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(348.00 596.09)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 7 轮 · 前版  50e340c · P99.9 14.4217 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(359.50 605.64)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 7 轮 · 本次优化 · P99.9 12.5218 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="388" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">8</text>
+<g class="sample" transform="translate(376.50 695.74)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 8 轮 · 对照  f15046e · P99.9 3.29942 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(388.00 692.21)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 8 轮 · 前版  50e340c · P99.9 3.47674 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(399.50 698.95)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 8 轮 · 本次优化 · P99.9 3.1464 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="428" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">9</text>
+<g class="sample" transform="translate(416.50 698.95)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 9 轮 · 对照  f15046e · P99.9 3.14643 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(428.00 688.20)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 9 轮 · 前版  50e340c · P99.9 3.68926 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(439.50 710.49)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 9 轮 · 本次优化 · P99.9 2.65245 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="468" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">10</text>
+<g class="sample" transform="translate(456.50 698.54)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 10 轮 · 对照  f15046e · P99.9 3.16543 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(468.00 737.12)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 10 轮 · 前版  50e340c · P99.9 1.78834 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(479.50 701.16)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 10 轮 · 本次优化 · P99.9 3.04531 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="508" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">11</text>
+<g class="sample" transform="translate(496.50 725.14)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 11 轮 · 对照  f15046e · P99.9 2.13534 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(508.00 724.31)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 11 轮 · 前版  50e340c · P99.9 2.16176 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(519.50 730.13)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 11 轮 · 本次优化 · P99.9 1.98339 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="548" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">12</text>
+<g class="sample" transform="translate(536.50 697.30)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 12 轮 · 对照  f15046e · P99.9 3.22445 毫秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(548.00 698.27)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 12 轮 · 前版  50e340c · P99.9 3.17833 毫秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(559.50 730.23)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 12 轮 · 本次优化 · P99.9 1.98035 毫秒</title>
+<circle r="4.6"/>
+</g>
+<text x="608" y="514" fill="#122C43" font-size="20" font-weight="650" text-anchor="start">吞吐量</text>
+<text x="683" y="513" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">千请求/秒</text>
+<text x="1138" y="514" fill="#122C43" font-size="17" font-weight="600" text-anchor="end">本次较对照  +13.5%</text>
+<text x="608" y="546" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">中位数</text>
+<g class="key" transform="translate(718.00 540.00)" fill="#AF510B">
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<text x="731" y="546" fill="#AF510B" font-size="18" font-weight="650" text-anchor="start">180.3</text>
+<g class="key" transform="translate(869.00 540.00)" fill="#526784">
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<text x="882" y="546" fill="#526784" font-size="18" font-weight="650" text-anchor="start">177.8</text>
+<g class="key" transform="translate(1020.00 540.00)" fill="#00786C">
+<circle r="4.6"/>
+</g>
+<text x="1033" y="546" fill="#00786C" font-size="18" font-weight="650" text-anchor="start">204.7</text>
+<rect x="698" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="778" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="858" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="938" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="1018" y="574" width="40" height="175" fill="#F4F7FA"/>
+<rect x="1098" y="574" width="40" height="175" fill="#F4F7FA"/>
+<path d="M658,749 L1138,749" stroke="#D7E1E8"/>
+<text x="648" y="754" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">50</text>
+<path d="M658,714 L1138,714" stroke="#D7E1E8"/>
+<text x="648" y="719" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">100</text>
+<path d="M658,679 L1138,679" stroke="#D7E1E8"/>
+<text x="648" y="684" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">150</text>
+<path d="M658,644 L1138,644" stroke="#D7E1E8"/>
+<text x="648" y="649" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">200</text>
+<path d="M658,609 L1138,609" stroke="#D7E1E8"/>
+<text x="648" y="614" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">250</text>
+<path d="M658,574 L1138,574" stroke="#D7E1E8"/>
+<text x="648" y="579" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">300</text>
+<text x="648" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="end">轮次</text>
+<text x="678" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">1</text>
+<g class="sample" transform="translate(666.50 630.96)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 1 轮 · 对照  f15046e · 吞吐量 218.634 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(678.00 686.15)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 1 轮 · 前版  50e340c · 吞吐量 139.79 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(689.50 626.38)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 1 轮 · 本次优化 · 吞吐量 225.177 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="718" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">2</text>
+<g class="sample" transform="translate(706.50 628.55)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 2 轮 · 对照  f15046e · 吞吐量 222.073 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(718.00 624.78)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 2 轮 · 前版  50e340c · 吞吐量 227.457 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(729.50 622.97)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 2 轮 · 本次优化 · 吞吐量 230.044 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="758" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">3</text>
+<g class="sample" transform="translate(746.50 719.55)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 3 轮 · 对照  f15046e · 吞吐量 92.07 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(758.00 630.41)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 3 轮 · 前版  50e340c · 吞吐量 219.409 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(769.50 684.74)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 3 轮 · 本次优化 · 吞吐量 141.804 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="798" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">4</text>
+<g class="sample" transform="translate(786.50 620.80)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 4 轮 · 对照  f15046e · 吞吐量 233.145 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(798.00 633.43)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 4 轮 · 前版  50e340c · 吞吐量 215.106 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(809.50 619.68)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 4 轮 · 本次优化 · 吞吐量 234.743 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="838" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">5</text>
+<g class="sample" transform="translate(826.50 706.72)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 5 轮 · 对照  f15046e · 吞吐量 110.399 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(838.00 711.87)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 5 轮 · 前版  50e340c · 吞吐量 103.05 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(849.50 735.82)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 5 轮 · 本次优化 · 吞吐量 68.829 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="878" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">6</text>
+<g class="sample" transform="translate(866.50 710.30)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 6 轮 · 对照  f15046e · 吞吐量 105.289 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(878.00 704.04)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 6 轮 · 前版  50e340c · 吞吐量 114.222 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(889.50 698.97)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 6 轮 · 本次优化 · 吞吐量 121.472 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="918" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">7</text>
+<g class="sample" transform="translate(906.50 709.27)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 7 轮 · 对照  f15046e · 吞吐量 106.76 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(918.00 720.78)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 7 轮 · 前版  50e340c · 吞吐量 90.318 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(929.50 699.46)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 7 轮 · 本次优化 · 吞吐量 120.778 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="958" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">8</text>
+<g class="sample" transform="translate(946.50 672.99)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 8 轮 · 对照  f15046e · 吞吐量 158.588 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(958.00 679.82)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 8 轮 · 前版  50e340c · 吞吐量 148.834 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(969.50 656.76)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 8 轮 · 本次优化 · 吞吐量 181.776 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="998" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">9</text>
+<g class="sample" transform="translate(986.50 677.34)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 9 轮 · 对照  f15046e · 吞吐量 152.371 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(998.00 672.20)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 9 轮 · 前版  50e340c · 吞吐量 159.711 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1009.50 655.11)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 9 轮 · 本次优化 · 吞吐量 184.128 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="1038" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">10</text>
+<g class="sample" transform="translate(1026.50 628.68)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 10 轮 · 对照  f15046e · 吞吐量 221.882 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(1038.00 621.18)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 10 轮 · 前版  50e340c · 吞吐量 232.607 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1049.50 619.71)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 10 轮 · 本次优化 · 吞吐量 234.705 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="1078" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">11</text>
+<g class="sample" transform="translate(1066.50 637.94)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 11 轮 · 对照  f15046e · 吞吐量 208.655 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(1078.00 622.04)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 11 轮 · 前版  50e340c · 吞吐量 231.375 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1089.50 621.97)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 11 轮 · 本次优化 · 吞吐量 231.473 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<text x="1118" y="774" fill="#495F73" font-size="14" font-weight="450" text-anchor="middle">12</text>
+<g class="sample" transform="translate(1106.50 642.61)" fill="#AF510B">
+<title>加长窗口 · 均匀键 · 第 12 轮 · 对照  f15046e · 吞吐量 201.992 千请求/秒</title>
+<path d="M0,-5.3 L5.3,0 0,5.3 -5.3,0Z"/>
+</g>
+<g class="sample" transform="translate(1118.00 646.88)" fill="#526784">
+<title>加长窗口 · 均匀键 · 第 12 轮 · 前版  50e340c · 吞吐量 195.882 千请求/秒</title>
+<rect x="-4" y="-4" width="8" height="8" rx="0.8"/>
+</g>
+<g class="sample" transform="translate(1129.50 616.77)" fill="#00786C">
+<title>加长窗口 · 均匀键 · 第 12 轮 · 本次优化 · 吞吐量 238.901 千请求/秒</title>
+<circle r="4.6"/>
+</g>
+<path d="M25,795 L1155,795" stroke="#D7E1E8"/>
+<text x="28" y="824" fill="#495F73" font-size="15" font-weight="450" text-anchor="start">各轮的三个点从左到右分别表示对照、前版和本次。排除与编译重叠的轮次，保留其余全部测量值。</text>
+<text x="1150" y="824" fill="#495F73" font-size="15" font-weight="450" text-anchor="end">变化按未舍入的中位数计算。</text>
+</svg>

@@ -619,18 +619,19 @@ impl Selection {
     }
 
     pub(super) fn report(mut self, ok: bool, now: Instant) {
-        self.complete(ok, now);
+        self.complete(ok, || now);
     }
 
     // Terminal body callbacks can publish the verdict and return the load
     // under one shared lock even when the reader only has &mut self.
-    pub(super) fn complete(&mut self, ok: bool, now: Instant) {
+    // Defer the clock read until we know a timestamp will be published.
+    pub(super) fn complete(&mut self, ok: bool, now: impl FnOnce() -> Instant) {
         if !self.reported {
             self.finish(Some(ok), now, self.charged);
         }
     }
 
-    fn finish(&mut self, ok: Option<bool>, now: Instant, release: bool) {
+    fn finish(&mut self, ok: Option<bool>, now: impl FnOnce() -> Instant, release: bool) {
         self.reported = true;
         // With fall=1 there is never a partial passive failure to reset.
         // A newer failure or trial changes the generation and would ignore
@@ -638,6 +639,7 @@ impl Selection {
         if ok == Some(true) && !self.trial && !release && self.group.policy.fall == 1 {
             return;
         }
+        let now = now();
         self.trial = false;
         if release {
             self.charged = false;
@@ -659,7 +661,7 @@ impl Selection {
         if self.reported {
             return;
         }
-        self.finish(Some(ok), now, false);
+        self.finish(Some(ok), || now, false);
     }
 }
 
@@ -668,7 +670,7 @@ impl Drop for Selection {
         // Client cancellation must neither penalize the origin nor permanently
         // reserve the sole recovery attempt.
         if self.trial || self.charged {
-            self.finish(None, Instant::now(), self.charged);
+            self.finish(None, Instant::now, self.charged);
         }
     }
 }
@@ -692,6 +694,56 @@ mod tests {
         ReverseProxyHandler::from_backends(&nodes, None, Some(health))
             .unwrap()
             .group
+    }
+
+    #[test]
+    fn successful_completion_reads_time_only_for_a_health_or_load_update() {
+        let now = Instant::now();
+        let baseline = group(&[1, 1], &ProxyHealthConfig::default());
+        let mut pick = baseline.select(0, now).unwrap();
+        pick.complete(true, || panic!("no state change on ordinary success"));
+        assert!(pick.reported);
+        pick.complete(false, || panic!("already reported"));
+
+        let health = ProxyHealthConfig {
+            fall: 2,
+            ..Default::default()
+        };
+        let tracked = group(&[1], &health);
+        tracked.select(0, now).unwrap().report(false, now);
+        let mut reads = 0;
+        tracked.select(0, now).unwrap().complete(true, || {
+            reads += 1;
+            now
+        });
+        assert_eq!(reads, 1);
+        tracked.select(0, now).unwrap().report(false, now);
+        assert!(tracked.select(0, now).is_some());
+
+        let trial = group(&[1], &ProxyHealthConfig::default());
+        let now = Instant::now();
+        trial.select(0, now).unwrap().report(false, now);
+        let due = now + trial.policy.interval();
+        let mut recovery = trial.select(0, due).unwrap();
+        assert!(recovery.trial);
+        recovery.complete(true, || {
+            reads += 1;
+            due
+        });
+        assert_eq!(reads, 2);
+        assert!(!trial.select(0, due).unwrap().trial);
+
+        let charged = configured("least_conn").group;
+        let mut pick = charged.select(0, now).unwrap();
+        assert!(pick.charged);
+        pick.complete(true, || {
+            reads += 1;
+            now
+        });
+        assert_eq!(reads, 3);
+        assert!(!pick.charged);
+        let states = charged.states.as_ref().unwrap().lock().unwrap();
+        assert_eq!(states.nodes[pick.index].active, 0);
     }
 
     #[test]

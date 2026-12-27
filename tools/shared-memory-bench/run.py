@@ -209,6 +209,7 @@ arg.add_argument("output", type=Path)
 arg.add_argument("before", type=Path)
 arg.add_argument("after", type=Path, nargs="?")
 arg.add_argument("--reference", type=Path, help="additional pre-optimization build with Slab")
+arg.add_argument("--variant", type=Path, help="another build or launch configuration to compare")
 arg.add_argument("--client", type=Path, help="use the same HTTP load binary for all builds")
 arg.add_argument("--tails", action="store_true",
                  help="append HTTP latency, Worker scheduling and optional server counters")
@@ -222,8 +223,8 @@ arg.add_argument("--plain", action="store_true",
                  help="use uninstrumented HTTP servers, leaving server counters blank")
 arg.add_argument("--rounds", type=int, default=3)
 args = arg.parse_args()
-if args.rounds < 1 or (args.reference and not args.after):
-    arg.error("positive rounds and an after build for --reference are required")
+if args.rounds < 1 or ((args.reference or args.variant) and not args.after):
+    arg.error("positive rounds and an after build for --reference or --variant are required")
 if args.only == "slab" and not args.after:
     arg.error("--only slab requires an after build with Slab support")
 if args.proxy_origin and (args.only not in (None, "http") or not args.client):
@@ -235,6 +236,8 @@ if args.reference:
     binaries.append(("reference", args.reference.resolve()))
 if args.after:
     binaries.append(("after", args.after.resolve()))
+if args.variant:
+    binaries.append(("variant", args.variant.resolve()))
 client = args.client.resolve() if args.client else None
 cases = [("micro", 1), ("micro", 16), ("http", 1), ("slab", 1), ("slab", 16)]
 counts = (args.workers,) if args.workers else (1, 4)
@@ -252,13 +255,18 @@ with args.output.open("x") as f, origins(args.proxy_origin) as servers:
                 if args.only and args.only != case and case != "proxy":
                     continue
                 available = [b for b in binaries if case != "slab" or b[0] != "before"]
-                # For three builds, rotate the middle build as well as
-                # reversing the order. Six rounds cover all permutations.
-                if len(available) == 3:
+                if len(available) == 4:
+                    # A four-round Williams design balances each position
+                    # and each ordered pair of immediately adjacent builds.
+                    available = [available[(iteration - 1 + i) % 4] for i in (0, 1, 3, 2)]
+                elif len(available) == 3:
+                    # Rotate the middle build too. Six rounds cover all permutations.
                     first = (iteration - 1) // 2 % 3
                     available = available[first:] + available[:first]
+                if len(available) < 4 and iteration % 2 == 0:
+                    available.reverse()
                 for keys in ("uniform", "hot"):
-                    for version, folder in available[::1 if iteration % 2 else -1]:
+                    for version, folder in available:
                         stats, tail = run(folder, case, workers, locks, keys, client, servers)
                         n, t, _, cpu_ns, wait_ns, *_ = stats
                         row = [iteration, version, case, workers, locks, keys, *stats,

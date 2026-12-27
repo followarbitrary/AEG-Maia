@@ -5,11 +5,20 @@ only once. Use the resulting binaries with the normal run.py --plain --tails
 --client runner and MAIA_TIMING_DIR set to a fresh absolute directory.
 The report joins each client's monotonic completion order to the serial runner CSV.
 Use spares instead of instrument to count capacity misses only.
+
+With --gap-details, marks_since_previous counts marks from the end of
+the preceding gap through the start of this one, inclusive. Tail requests
+meet or exceed the run's P99.9. Coverage counts each (port, sequence)
+once per run, while tail_gap_ns sums each disjoint gap for every tail
+request spanning it. Missing milestones alone do not prove CPU inactivity.
 """
 import argparse
+from bisect import bisect_right
+from contextlib import ExitStack
 import csv
 from pathlib import Path
 import shutil
+from statistics import median
 import struct
 import sys
 
@@ -245,34 +254,89 @@ def summarize(writer, client, row):
         writer.writerow([row[k] for k in ("round", "version", "case", "workers", "keys")]
                         + [key, n, *means, sums[8], round(sums[9] / n, 1) if n else "",
                            ":".join(map(str, counts[key]))])
+    return totals["at_or_above_p999"][:2]
 
 
-def progress_gaps(client):
+def progress_gaps(client, details=None):
     """Gaps across both endpoints while every connection is still in the run."""
-    streams = [list(records) for _, _, records in read_streams(client, 2)]
-    start = max(stream[0][0] for stream in streams)
-    end = min(stream[-1][1] for stream in streams)
+    streams = {port: list(records) for port, _, records in read_streams(client, 2)}
+    start = max(stream[0][0] for stream in streams.values())
+    end = min(stream[-1][1] for stream in streams.values())
     if start >= end:
         raise ValueError("no common measurement interval")
     marks = [start, end]
     for worker in client.parent.glob("worker-*"):
         for _, _, records in read_streams(worker, 4):
+            next(records)  # A warm-up flush can follow the first client start.
             marks.extend(t for stamps in records for t in stamps if start < t < end)
-    marks.extend(t for stream in streams for pair in stream for t in pair if start < t < end)
+    marks.extend(t for stream in streams.values() for pair in stream for t in pair if start < t < end)
     marks.sort()
     previous = first = last = start
-    over = 0
-    for stamp in marks:
+    events = []
+    last_index = None
+    for index, stamp in enumerate(marks):
         if stamp - previous > 1_000_000:
-            over += 1
+            events.append((previous, stamp, index - last_index if last_index is not None else ""))
+            last_index = index
         if stamp - previous > last - first:
             first, last = previous, stamp
         previous = stamp
-    pending = sum(any(a <= first and b >= last for a, b in stream) for stream in streams)
-    return end - start, over, last - first, pending
+    pending = sum(any(a <= first and b >= last for a, b in stream) for stream in streams.values())
+    if details:
+        row, tail, event_writer, run_writer = details
+        event_rows, run = gap_details(client, row, tail, start, end, events, streams)
+        event_writer.writerows(event_rows)
+        run_writer.writerow(run)
+    return end - start, len(events), last - first, pending
 
 
-def report(root, manifest, gaps=None):
+def gap_details(client, row, tail, start, end, events, streams):
+    """Classify whole gaps only. A client can finish before its Worker flush mark."""
+    columns = "round version case workers keys".split()
+    labels = [row[k] for k in columns]
+    stages = [[0] * 7 for _ in events]
+    durations = [[] for _ in events]
+    tail_in_gap = [0] * len(events)
+    covered, covered_tail = set(), set()
+    tail_gap_ns = 0
+    if events:
+        for worker in client.parent.glob("worker-*"):
+            for port, _, records in read_streams(worker, 4):
+                samples = streams[port]
+                next(records)  # warm-up
+                stamps = list(records)
+                for i, (left, right, _) in enumerate(events):
+                    # Pick the latest request started by the left boundary.
+                    seq = bisect_right(samples, left, key=lambda pair: pair[0]) - 1
+                    begin, finish = samples[seq]
+                    if finish < right:
+                        stages[i][-1] += 1  # between requests
+                        continue
+                    admit, write, head, flush = stamps[seq]
+                    if row["case"] == "proxy":
+                        stage = bisect_right((admit, write, head, flush), left)
+                    else:
+                        stage = (0, 5, 4)[bisect_right((admit, flush), left)]
+                    stages[i][stage] += 1
+                    elapsed = finish - begin
+                    durations[i].append(elapsed)
+                    covered.add((port, seq))
+                    if elapsed >= int(row["p999_ns"]):
+                        covered_tail.add((port, seq))
+                        tail_in_gap[i] += 1
+                        tail_gap_ns += right - left
+    event_rows = []
+    for i, (left, right, between) in enumerate(events):
+        times = durations[i]
+        event_rows.append(labels + [i + 1, left, right, right - left, between, len(times),
+                                    *stages[i], tail_in_gap[i],
+                                    median(times) if times else "", max(times, default="")])
+    run = labels + [start, end, len(events), sum(b - a for a, b, _ in events),
+                    len(covered), *tail, len(covered_tail), tail_gap_ns]
+    return event_rows, run
+
+
+def report(root, manifest, gaps=None, details=None):
     # Client and worker span a single system monotonic clock. The client can
     # finish before the server returns from write/flush, so keep signed times.
     with manifest.open() as f:
@@ -287,13 +351,29 @@ def report(root, manifest, gaps=None):
     if gaps:
         gaps.writerow("round version case workers keys common_ns gaps_over_1ms max_gap_ns "
                       "pending_at_max_gap".split())
-    for row, client in zip(rows, clients):
-        if client.name.split("-")[2:] != [row[k] for k in ("workers", "keys", "case")]:
-            raise ValueError(f"run order differs from manifest for {client}")
-        summarize(writer, client, row)
-        if gaps:
-            gaps.writerow([row[k] for k in ("round", "version", "case", "workers", "keys")]
-                          + list(progress_gaps(client)))
+    with ExitStack() as stack:
+        if details:
+            details.mkdir(parents=True, exist_ok=True)
+            events, runs = [csv.writer(stack.enter_context((details / name).open("x")),
+                                       lineterminator="\n")
+                            for name in ("gap-events.csv", "gap-runs.csv")]
+            events.writerow("round version case workers keys event start_ns end_ns gap_ns "
+                            "marks_since_previous pending to_admit admit_to_write "
+                            "write_to_head head_to_flush flush_to_end static_admit_to_flush "
+                            "between_requests tail_pending median_elapsed_ns max_elapsed_ns".split())
+            runs.writerow("round version case workers keys common_start_ns common_end_ns "
+                          "gaps_over_1ms sum_gap_ns covered_requests tail_requests tail_total_ns "
+                          "covered_tail tail_gap_ns".split())
+        for row, client in zip(rows, clients):
+            if client.name.split("-")[2:] != [row[k] for k in ("workers", "keys", "case")]:
+                raise ValueError(f"run order differs from manifest for {client}")
+            tail = summarize(writer, client, row)
+
+            if gaps or details:
+                values = progress_gaps(client, (row, tail, events, runs) if details else None)
+                if gaps:
+                    gaps.writerow([row[k] for k in ("round", "version", "case", "workers", "keys")]
+                                  + list(values))
 
 
 def main():
@@ -308,6 +388,8 @@ def main():
     analyzer.add_argument("manifest", type=Path)
     analyzer.add_argument("--gaps", type=Path,
                           help="write progress gaps to a new CSV (sorts one run in memory)")
+    analyzer.add_argument("--gap-details", type=Path, metavar="DIR",
+                          help="write gap-events.csv and gap-runs.csv for gaps over 1 ms")
     args = parser.parse_args()
     if args.cmd == "spares":
         spares(args.source)
@@ -315,9 +397,10 @@ def main():
         instrument(args.source, args.client)
     elif args.gaps:
         with args.gaps.open("x") as output:
-            report(args.root, args.manifest, csv.writer(output, lineterminator="\n"))
+            report(args.root, args.manifest, csv.writer(output, lineterminator="\n"),
+                   args.gap_details)
     else:
-        report(args.root, args.manifest)
+        report(args.root, args.manifest, details=args.gap_details)
 
 
 if __name__ == "__main__":

@@ -1291,9 +1291,9 @@ impl Drop for UpstreamBody {
     fn drop(&mut self) {
         // The transport may drop without a final read for HEAD, zero length
         // and the last fixed-length block. Cancellation never implies EOF.
-        if let Some(attempt) = self.selected.take().filter(Selection::managed) {
+        if let Some(mut attempt) = self.selected.take().filter(Selection::managed) {
             if self.decoder.complete() {
-                attempt.report(true, Instant::now());
+                attempt.complete(true, Instant::now);
             } else if self
                 .timeout
                 .as_ref()

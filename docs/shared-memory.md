@@ -1,6 +1,6 @@
 # 跨代共享内存
 
-[模块接入](#模块接入) · [迁移与回滚](#迁移与回滚) · [改动清单与验收记录](benchmarks/shared-memory/validation.md) · [性能实测和复测脚本](benchmarks/shared-memory/README.md) · [尾延迟专项](benchmarks/shared-memory/tail.md)
+[模块接入](#模块接入) · [迁移与回滚](#迁移与回滚) · [改动清单与验收记录](benchmarks/shared-memory/validation.md) · [性能实测和复测脚本](benchmarks/shared-memory/README.md) · [尾延迟专项](benchmarks/shared-memory/tail.md) · [跨连接停顿与尾延迟](benchmarks/shared-memory/pause.md)
 
 ## 生命周期
 

@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 566" width="1120" height="566" role="img" aria-labelledby="title desc">
+<title id="title">50e340c 热点键第 4 轮的 42 段共同空档</title>
+<desc id="desc">历史插桩数据。第 18 至 20 段集中在 39.459 毫秒内，最末一段 15.714 毫秒。空档中有 19 条请求尚未到准入标记，40 条尚未读到上游响应头，3 条未完成下行 flush，2 条尚未收齐。</desc>
+<style>text {font-family:system-ui,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect x="0.00" y="0.00" width="1120.00" height="566.00" fill="#FAFCFD"></rect>
+<text x="30.00" y="37" text-anchor="start" fill="#183346" font-size="24" font-weight="680">42 段共同空档集中在约 1.78 秒内</text>
+<text x="1086.00" y="36" text-anchor="end" fill="#496579" font-size="16" font-weight="500">50e340c   /   插桩版   /   第 4 轮热点键</text>
+<text x="30.00" y="68" text-anchor="start" fill="#496579" font-size="16" font-weight="400">每条竖线代表一段超过 1 ms 的空档，高度为持续时间。横轴从首段开始，未展示其余测量时间。</text>
+<path d="M76.00 212 L1062.00 212" fill="none" stroke="#D7E4E9" />
+<text x="66.00" y="217" text-anchor="end" fill="#496579" font-size="14" font-weight="400">0</text>
+<path d="M76.00 184 L1062.00 184" fill="none" stroke="#D7E4E9" />
+<text x="66.00" y="189" text-anchor="end" fill="#496579" font-size="14" font-weight="400">4</text>
+<path d="M76.00 156 L1062.00 156" fill="none" stroke="#D7E4E9" />
+<text x="66.00" y="161" text-anchor="end" fill="#496579" font-size="14" font-weight="400">8</text>
+<path d="M76.00 128 L1062.00 128" fill="none" stroke="#D7E4E9" />
+<text x="66.00" y="133" text-anchor="end" fill="#496579" font-size="14" font-weight="400">12</text>
+<path d="M76.00 100 L1062.00 100" fill="none" stroke="#D7E4E9" />
+<text x="66.00" y="105" text-anchor="end" fill="#496579" font-size="14" font-weight="400">16 ms</text>
+<path d="M76.00 212 L76.00 218" fill="none" stroke="#496579" />
+<text x="76.00" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">0</text>
+<path d="M240.33 212 L240.33 218" fill="none" stroke="#496579" />
+<text x="240.33" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">300</text>
+<path d="M404.67 212 L404.67 218" fill="none" stroke="#496579" />
+<text x="404.67" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">600</text>
+<path d="M569.00 212 L569.00 218" fill="none" stroke="#496579" />
+<text x="569.00" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">900</text>
+<path d="M733.33 212 L733.33 218" fill="none" stroke="#496579" />
+<text x="733.33" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">1200</text>
+<path d="M897.67 212 L897.67 218" fill="none" stroke="#496579" />
+<text x="897.67" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">1500</text>
+<path d="M1062.00 212 L1062.00 218" fill="none" stroke="#496579" />
+<text x="1062.00" y="237" text-anchor="middle" fill="#496579" font-size="14" font-weight="400">1800 ms</text>
+<rect x="74.70" y="199.58" width="2.60" height="12.42" fill="#047568"><title>第 1 段  1.774131 ms</title></rect>
+<rect x="75.67" y="136.66" width="2.60" height="75.34" fill="#047568"><title>第 2 段  10.763042 ms</title></rect>
+<rect x="83.79" y="110.69" width="2.60" height="101.31" fill="#047568"><title>第 3 段  14.473306 ms</title></rect>
+<rect x="134.52" y="196.60" width="2.60" height="15.40" fill="#047568"><title>第 4 段  2.200175 ms</title></rect>
+<rect x="136.24" y="203.08" width="2.60" height="8.92" fill="#047568"><title>第 5 段  1.274797 ms</title></rect>
+<rect x="212.73" y="201.52" width="2.60" height="10.48" fill="#047568"><title>第 6 段  1.497006 ms</title></rect>
+<rect x="220.63" y="198.63" width="2.60" height="13.37" fill="#047568"><title>第 7 段  1.910382 ms</title></rect>
+<rect x="230.52" y="203.35" width="2.60" height="8.65" fill="#047568"><title>第 8 段  1.235713 ms</title></rect>
+<rect x="245.83" y="204.37" width="2.60" height="7.63" fill="#047568"><title>第 9 段  1.089838 ms</title></rect>
+<rect x="246.90" y="197.06" width="2.60" height="14.94" fill="#047568"><title>第 10 段  2.134842 ms</title></rect>
+<rect x="248.10" y="200.61" width="2.60" height="11.39" fill="#047568"><title>第 11 段  1.627798 ms</title></rect>
+<rect x="250.51" y="196.93" width="2.60" height="15.07" fill="#047568"><title>第 12 段  2.152216 ms</title></rect>
+<rect x="288.59" y="201.50" width="2.60" height="10.50" fill="#047568"><title>第 13 段  1.500672 ms</title></rect>
+<rect x="320.89" y="199.80" width="2.60" height="12.20" fill="#047568"><title>第 14 段  1.743548 ms</title></rect>
+<rect x="328.39" y="197.05" width="2.60" height="14.95" fill="#047568"><title>第 15 段  2.135175 ms</title></rect>
+<rect x="369.18" y="203.09" width="2.60" height="8.91" fill="#047568"><title>第 16 段  1.272755 ms</title></rect>
+<rect x="395.90" y="203.63" width="2.60" height="8.37" fill="#047568"><title>第 17 段  1.195296 ms</title></rect>
+<rect x="437.76" y="116.99" width="2.60" height="95.01" fill="#C3531D"><title>第 18 段  13.572843 ms</title></rect>
+<rect x="445.24" y="141.92" width="2.60" height="70.08" fill="#C3531D"><title>第 19 段  10.010996 ms</title></rect>
+<rect x="450.77" y="102.00" width="2.60" height="110.00" fill="#C3531D"><title>第 20 段  15.713602 ms</title></rect>
+<rect x="459.57" y="203.70" width="2.60" height="8.30" fill="#047568"><title>第 21 段  1.185754 ms</title></rect>
+<rect x="460.80" y="201.65" width="2.60" height="10.35" fill="#047568"><title>第 22 段  1.478880 ms</title></rect>
+<rect x="462.55" y="187.69" width="2.60" height="24.31" fill="#047568"><title>第 23 段  3.472972 ms</title></rect>
+<rect x="465.09" y="201.21" width="2.60" height="10.79" fill="#047568"><title>第 24 段  1.541881 ms</title></rect>
+<rect x="473.48" y="180.47" width="2.60" height="31.53" fill="#047568"><title>第 25 段  4.504558 ms</title></rect>
+<rect x="475.96" y="198.78" width="2.60" height="13.22" fill="#047568"><title>第 26 段  1.888466 ms</title></rect>
+<rect x="506.62" y="196.38" width="2.60" height="15.62" fill="#047568"><title>第 27 段  2.230842 ms</title></rect>
+<rect x="999.40" y="172.32" width="2.60" height="39.68" fill="#047568"><title>第 28 段  5.668647 ms</title></rect>
+<rect x="1003.23" y="166.64" width="2.60" height="45.36" fill="#047568"><title>第 29 段  6.480483 ms</title></rect>
+<rect x="1006.97" y="182.33" width="2.60" height="29.67" fill="#047568"><title>第 30 段  4.238891 ms</title></rect>
+<rect x="1009.90" y="200.96" width="2.60" height="11.04" fill="#047568"><title>第 31 段  1.577464 ms</title></rect>
+<rect x="1012.37" y="199.53" width="2.60" height="12.47" fill="#047568"><title>第 32 段  1.781090 ms</title></rect>
+<rect x="1013.50" y="196.30" width="2.60" height="15.70" fill="#047568"><title>第 33 段  2.243259 ms</title></rect>
+<rect x="1015.92" y="191.77" width="2.60" height="20.23" fill="#047568"><title>第 34 段  2.890595 ms</title></rect>
+<rect x="1017.70" y="204.51" width="2.60" height="7.49" fill="#047568"><title>第 35 段  1.070462 ms</title></rect>
+<rect x="1018.71" y="185.48" width="2.60" height="26.52" fill="#047568"><title>第 36 段  3.788931 ms</title></rect>
+<rect x="1026.11" y="194.40" width="2.60" height="17.60" fill="#047568"><title>第 37 段  2.514093 ms</title></rect>
+<rect x="1031.18" y="181.60" width="2.60" height="30.40" fill="#047568"><title>第 38 段  4.342933 ms</title></rect>
+<rect x="1034.84" y="200.59" width="2.60" height="11.41" fill="#047568"><title>第 39 段  1.629381 ms</title></rect>
+<rect x="1038.95" y="158.89" width="2.60" height="53.11" fill="#047568"><title>第 40 段  7.586654 ms</title></rect>
+<rect x="1045.09" y="204.75" width="2.60" height="7.25" fill="#047568"><title>第 41 段  1.036129 ms</title></rect>
+<rect x="1045.80" y="191.87" width="2.60" height="20.13" fill="#047568"><title>第 42 段  2.876011 ms</title></rect>
+<text x="467.07" y="112" text-anchor="start" fill="#C3531D" font-size="16" font-weight="660">第 18–20 段</text>
+<path d="M30.00 255 L1090.00 255" fill="none" stroke="#D7E4E9" />
+<text x="30.00" y="285" text-anchor="start" fill="#183346" font-size="20" font-weight="650">三段跨度 39.459 ms</text>
+<text x="1086.00" y="285" text-anchor="end" fill="#496579" font-size="16" font-weight="400">段与段之间仅有 5 个和 3 个进度标记</text>
+<rect x="32.00" y="305.00" width="363.24" height="50.00" fill="#975334"></rect>
+<text x="213.62" y="336" text-anchor="middle" fill="#FFFFFF" font-size="17" font-weight="600">第 18 段    13.573 ms</text>
+<rect x="397.40" y="305.00" width="267.92" height="50.00" fill="#AB5127"></rect>
+<text x="531.35" y="336" text-anchor="middle" fill="#FFFFFF" font-size="17" font-weight="600">第 19 段    10.011 ms</text>
+<rect x="667.47" y="305.00" width="420.53" height="50.00" fill="#B74510"></rect>
+<text x="877.74" y="336" text-anchor="middle" fill="#FFFFFF" font-size="17" font-weight="600">第 20 段    15.714 ms</text>
+<text x="30.00" y="397" text-anchor="start" fill="#183346" font-size="20" font-weight="650">最长空档发生时，64 个未决请求分处 4 个阶段</text>
+<rect x="32.00" y="417.00" width="13.00" height="13.00" fill="#345773"></rect>
+<text x="53.00" y="430" text-anchor="start" fill="#183346" font-size="16" font-weight="520">准入标记前   19</text>
+<rect x="32.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="48.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="65.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="81.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="98.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="114.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="131.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="147.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="164.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="180.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="197.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="213.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="230.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="246.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="263.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="279.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="296.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="312.50" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="329.00" y="449.00" width="14.50" height="30.00" fill="#345773"></rect>
+<rect x="299.00" y="417.00" width="13.00" height="13.00" fill="#047568"></rect>
+<text x="320.00" y="430" text-anchor="start" fill="#183346" font-size="16" font-weight="520">已写上游，未读到响应头   40</text>
+<rect x="345.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="362.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="378.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="395.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="411.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="428.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="444.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="461.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="477.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="494.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="510.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="527.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="543.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="560.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="576.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="593.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="609.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="626.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="642.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="659.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="675.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="692.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="708.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="725.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="741.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="758.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="774.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="791.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="807.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="824.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="840.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="857.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="873.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="890.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="906.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="923.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="939.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="956.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="972.50" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="989.00" y="449.00" width="14.50" height="30.00" fill="#047568"></rect>
+<rect x="663.00" y="417.00" width="13.00" height="13.00" fill="#99532F"></rect>
+<text x="684.00" y="430" text-anchor="start" fill="#183346" font-size="16" font-weight="520">等下行 flush   3</text>
+<rect x="1005.50" y="449.00" width="14.50" height="30.00" fill="#99532F"></rect>
+<rect x="1022.00" y="449.00" width="14.50" height="30.00" fill="#99532F"></rect>
+<rect x="1038.50" y="449.00" width="14.50" height="30.00" fill="#99532F"></rect>
+<rect x="891.00" y="417.00" width="13.00" height="13.00" fill="#714F86"></rect>
+<text x="912.00" y="430" text-anchor="start" fill="#183346" font-size="16" font-weight="520">等客户端收齐   2</text>
+<rect x="1055.00" y="449.00" width="14.50" height="30.00" fill="#714F86"></rect>
+<rect x="1071.50" y="449.00" width="14.50" height="30.00" fill="#714F86"></rect>
+<path d="M30.00 507 L1090.00 507" fill="none" stroke="#D7E4E9" />
+<text x="30.00" y="539" text-anchor="start" fill="#496579" font-size="16" font-weight="400">每格代表一个请求。空档表示客户端和 Worker 没有产生新标记，期间上游是否推进需要独立观测。</text>
+</svg>

@@ -1,10 +1,13 @@
-//! One smooth weighted round-robin schedule per upstream group.
+//! Health, capacity and backend selection for one upstream group.
 //! The lock protects only counters. DNS, TLS and network I/O run outside it.
 use super::capacity::{Limit, Permit};
 use super::{Origin, ProxyTlsConfig};
+use crate::ProxyBalance;
+use affinity::{Affinity, Preference};
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
+pub(super) mod affinity;
 pub(super) mod shared;
 use shared::{Access, Region, SharedWorker};
 use std::time::{Duration, Instant};
@@ -95,9 +98,17 @@ impl ProxyHealthConfig {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Policy<'a> {
+    pub(super) balance: ProxyBalance,
+    pub(super) hash_key: Option<&'a str>,
+    pub(super) sticky_cookie: Option<&'a str>,
+}
+
 #[derive(Debug, Default)]
 struct State {
     credit: i64,
+    active: u32,
     failures: u16,
     missed_probes: u16,
     successes: u16,
@@ -119,8 +130,10 @@ pub(super) struct Group {
     pub(super) nodes: Vec<Arc<Origin>>,
     pub(super) backend_limits: Vec<Arc<Limit>>,
     pub(super) handshake_budget: Duration,
-    pub(super) policy: ProxyHealthConfig,
-    states: Option<Mutex<LocalState>>,
+    pub(super) policy: Arc<ProxyHealthConfig>,
+    pub(super) affinity: Affinity,
+    least_conn: bool,
+    states: Option<Arc<Mutex<LocalState>>>,
     shared: OnceLock<Region>,
     clock: (Instant, u64),
     limit: Arc<Limit>,
@@ -135,13 +148,21 @@ pub(super) struct Selection {
     generation: u64,
     trial: bool,
     reported: bool,
+    charged: bool,
     _backend_slot: Option<Permit>,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Outcome {
-    Request { generation: u64, ok: Option<bool> },
-    Probe { lease: ProbeLease, ok: Option<bool> },
+    Request {
+        generation: u64,
+        ok: Option<bool>,
+        release: bool,
+    },
+    Probe {
+        lease: ProbeLease,
+        ok: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -167,13 +188,14 @@ impl Group {
         nodes: Vec<Origin>,
         health: Option<&ProxyHealthConfig>,
         max_in_flight: usize,
+        policy: Policy<'_>,
     ) -> Arc<Self> {
         // Preserve the single proxy_pass behaviour unless health was requested.
         let states = (nodes.len() > 1 || health.is_some()).then(|| {
-            Mutex::new(LocalState {
+            Arc::new(Mutex::new(LocalState {
                 nodes: nodes.iter().map(|_| State::default()).collect(),
                 pending: VecDeque::new(),
-            })
+            }))
         });
         let handshake_budget = nodes
             .iter()
@@ -194,11 +216,19 @@ impl Group {
                     .collect(),
             )
         };
+        let nodes: Vec<_> = nodes.into_iter().map(Arc::new).collect();
         Arc::new(Self {
-            nodes: nodes.into_iter().map(Arc::new).collect(),
+            affinity: Affinity::new(
+                policy.balance,
+                policy.hash_key,
+                policy.sticky_cookie,
+                &nodes,
+            ),
+            least_conn: policy.balance == ProxyBalance::LeastConn && nodes.len() > 1,
+            nodes,
             backend_limits,
             handshake_budget,
-            policy: health.cloned().unwrap_or_default(),
+            policy: Arc::new(health.cloned().unwrap_or_default()),
             states,
             shared: OnceLock::new(),
             clock: crate::clock::origin(),
@@ -207,12 +237,25 @@ impl Group {
     }
 
     pub(super) fn bind(&self, worker: &Arc<SharedWorker>, key: &shared::Key) -> Result<(), String> {
-        if self.states.is_some() && self.shared.get().is_none() {
-            self.shared
-                .set(Region::new(worker, key, self.nodes.len())?)
-                .map_err(|_| "upstream already registered".to_string())?;
+        let Some(states) = &self.states else {
+            return Ok(());
+        };
+        // Serialize registration with selection. A local attempt must never
+        // refund a shared reservation or finish another worker's trial.
+        let _local = states.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(region) = self.shared.get() {
+            return if Arc::ptr_eq(&region.worker, worker) {
+                Ok(())
+            } else {
+                Err("upstream already registered with another worker".into())
+            };
         }
-        Ok(())
+        if self.backend_limits.iter().any(|limit| limit.used() != 0) {
+            return Err("cannot register upstream with active local reservations".into());
+        }
+        self.shared
+            .set(Region::new(worker, key, self.nodes.len())?)
+            .map_err(|_| "upstream already registered".to_string())
     }
 
     fn ticks(&self, now: Instant) -> u64 {
@@ -246,11 +289,21 @@ impl Group {
         self.limit.acquire()
     }
 
-    /// Select a backend for an already admitted request.
+    #[cfg(test)]
     pub(super) fn try_select(
         self: &Arc<Self>,
         tried: u64,
         now: Instant,
+    ) -> Result<Option<Selection>, Access> {
+        self.select_for(tried, now, &Preference::None)
+    }
+
+    /// Select and reserve together, so the next worker sees the new load.
+    pub(super) fn select_for(
+        self: &Arc<Self>,
+        tried: u64,
+        now: Instant,
+        preference: &Preference,
     ) -> Result<Option<Selection>, Access> {
         if self.states.is_none() && tried != 0 {
             return Ok(None);
@@ -263,17 +316,15 @@ impl Group {
                 generation: 0,
                 trial: false,
                 reported: false,
+                charged: false,
                 _backend_slot: None,
             }));
         }
         let now = self.ticks(now);
         self.with_states(|states| {
-            let mut best = None;
-            let mut highest = i64::MIN;
-            let mut total = 0;
-            let mut eligible = 0;
+            let mut eligible = 0u64;
             let mut full = false;
-            for (index, state) in states.iter_mut().enumerate() {
+            for (index, state) in states.iter().enumerate() {
                 if tried & (1u64 << index) != 0 || now < state.trial_until {
                     continue;
                 }
@@ -287,24 +338,27 @@ impl Group {
                     full = true;
                     continue;
                 }
-                let weight = i64::from(self.nodes[index].weight);
-                state.credit += weight;
-                total += weight;
-                eligible += 1;
-                if state.credit > highest {
-                    highest = state.credit;
-                    best = Some(index);
-                }
+                eligible |= 1u64 << index;
             }
-            let Some(index) = best else {
+            if eligible == 0 {
                 return if full { Err(Access::Full) } else { Ok(None) };
-            };
+            }
+            let index = preference.pick(eligible).unwrap_or_else(|| {
+                let candidates = if self.least_conn {
+                    self.least_loaded(states, eligible)
+                } else {
+                    eligible
+                };
+                self.round_robin(states, candidates)
+            });
             // All selections for a managed group pass through this local
             // lock. Between checking the limit and acquiring a slot only
             // releases can change the count.
             let backend_slot = self.backend_limits[index].acquire().ok_or(Access::Full)?;
             let state = &mut states[index];
-            state.credit -= total;
+            if self.least_conn {
+                state.active += 1;
+            }
             let trial = state.down_since != 0;
             if trial {
                 // A killed worker must not own the only half-open attempt forever.
@@ -318,13 +372,54 @@ impl Group {
             Ok(Some(Selection {
                 group: self.clone(),
                 index,
-                eligible,
+                eligible: eligible.count_ones(),
+                charged: self.least_conn,
                 generation: state.generation,
                 trial,
                 reported: false,
                 _backend_slot: Some(backend_slot),
             }))
         })?
+    }
+
+    fn least_loaded(&self, states: &[State], mut eligible: u64) -> u64 {
+        let mut best = eligible.trailing_zeros() as usize;
+        let mut tied = 1 << best;
+        eligible &= eligible - 1;
+        while eligible != 0 {
+            let i = eligible.trailing_zeros() as usize;
+            eligible &= eligible - 1;
+            // Compare active/weight exactly, including when both nodes are idle.
+            let a = u64::from(states[i].active) * u64::from(self.nodes[best].weight);
+            let b = u64::from(states[best].active) * u64::from(self.nodes[i].weight);
+            if a < b {
+                tied = 1 << i;
+                best = i;
+            } else if a == b {
+                tied |= 1 << i;
+            }
+        }
+        tied
+    }
+
+    fn round_robin(&self, states: &mut [State], mut candidates: u64) -> usize {
+        let mut best = candidates.trailing_zeros() as usize;
+        if candidates.is_power_of_two() {
+            return best;
+        }
+        let mut total = 0;
+        while candidates != 0 {
+            let i = candidates.trailing_zeros() as usize;
+            candidates &= candidates - 1;
+            let weight = i64::from(self.nodes[i].weight);
+            states[i].credit += weight;
+            total += weight;
+            if states[i].credit > states[best].credit {
+                best = i;
+            }
+        }
+        states[best].credit -= total;
+        best
     }
 
     /// Only the worker that atomically advances probe_at may open a socket.
@@ -365,47 +460,36 @@ impl Group {
         };
         let mut local = states.lock().unwrap_or_else(|p| p.into_inner());
         let Some(region) = self.shared.get() else {
-            self.apply(&mut local.nodes, report);
+            self.policy.apply(&mut local.nodes, report);
             return;
         };
         if local.pending.is_empty() {
-            if region.report(self, &mut local.nodes, report).is_ok() {
+            if region
+                .report(&self.policy, &mut local.nodes, report)
+                .is_ok()
+            {
                 return;
             }
-            region.worker.defer(self);
+            region.defer(states, &self.policy);
         }
         local.pending.push_back(report);
     }
+}
 
-    // A short batch per region preserves completion order without monopolizing
-    // the interprocess mutex. The worker retries any remainder on its next tick.
-    fn flush(&self) -> Result<bool, Access> {
-        let region = self.shared.get().expect("deferred shared group");
-        let mut local = self
-            .states
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let LocalState { nodes, pending } = &mut *local;
-        if pending.len() == 1 {
-            region.report(self, nodes, pending[0])?;
-            pending.pop_front();
-            return Ok(true);
-        }
-        region.transact(nodes, |states| {
-            for report in pending.drain(..pending.len().min(16)) {
-                self.apply(states, report);
-            }
-            pending.is_empty()
-        })
-    }
-
+impl ProxyHealthConfig {
     fn apply(&self, states: &mut [State], report: Report) {
         let now = report.at;
         let state = &mut states[report.index];
         let (passive, ok) = match report.outcome {
-            Outcome::Request { generation, ok } => {
+            Outcome::Request {
+                generation,
+                ok,
+                release,
+            } => {
+                // Health generations invalidate verdicts, never reservations.
+                if release {
+                    state.active -= 1;
+                }
                 if state.generation != generation {
                     return;
                 }
@@ -416,7 +500,7 @@ impl Group {
                 if state.probe_at != lease.until || now >= lease.until {
                     return;
                 }
-                state.probe_at = now + self.policy.interval_ms;
+                state.probe_at = now + self.interval_ms;
                 if state.generation != lease.generation {
                     return;
                 }
@@ -429,7 +513,7 @@ impl Group {
         if state.down_since != 0 {
             state.down_since = now;
             state.successes = if ok { state.successes + 1 } else { 0 };
-            if state.successes < self.policy.rise {
+            if state.successes < self.rise {
                 return;
             }
             state.down_since = 0;
@@ -442,7 +526,7 @@ impl Group {
                 &mut state.missed_probes
             };
             *count = if ok { 0 } else { *count + 1 };
-            if *count < self.policy.fall {
+            if *count < self.fall {
                 return;
             }
             state.down_since = now;
@@ -471,8 +555,44 @@ impl Selection {
         self.group.states.is_some()
     }
 
+    pub(super) fn apply_cookie(
+        &self,
+        preference: &Preference,
+        status: u16,
+        headers: &mut Vec<crate::Header>,
+    ) {
+        self.group
+            .affinity
+            .apply_cookie(preference, self.index, status, headers);
+    }
+
     pub(super) fn report(mut self, ok: bool, now: Instant) {
-        self.record(ok, now);
+        self.complete(ok, now);
+    }
+
+    // Terminal body callbacks can publish the verdict and return the load
+    // under one shared lock even when the reader only has &mut self.
+    pub(super) fn complete(&mut self, ok: bool, now: Instant) {
+        if !self.reported {
+            self.finish(Some(ok), now, self.charged);
+        }
+    }
+
+    fn finish(&mut self, ok: Option<bool>, now: Instant, release: bool) {
+        self.reported = true;
+        self.trial = false;
+        if release {
+            self.charged = false;
+        }
+        self.group.report(
+            self.index,
+            Outcome::Request {
+                generation: self.generation,
+                ok,
+                release,
+            },
+            now,
+        );
     }
 
     /// A 5xx head is a definitive verdict, but the body still owns a socket
@@ -481,16 +601,7 @@ impl Selection {
         if self.reported {
             return;
         }
-        self.reported = true;
-        self.group.report(
-            self.index,
-            Outcome::Request {
-                generation: self.generation,
-                ok: Some(ok),
-            },
-            now,
-        );
-        self.trial = false;
+        self.finish(Some(ok), now, false);
     }
 }
 
@@ -498,15 +609,8 @@ impl Drop for Selection {
     fn drop(&mut self) {
         // Client cancellation must neither penalize the origin nor permanently
         // reserve the sole recovery attempt.
-        if self.trial {
-            self.group.report(
-                self.index,
-                Outcome::Request {
-                    generation: self.generation,
-                    ok: None,
-                },
-                Instant::now(),
-            );
+        if self.trial || self.charged {
+            self.finish(None, Instant::now(), self.charged);
         }
     }
 }
@@ -562,6 +666,7 @@ mod tests {
             index: 0,
             at: busy.group.ticks(Instant::now()),
             outcome: Outcome::Request {
+                release: false,
                 generation: 0,
                 ok: Some(true),
             },
@@ -585,6 +690,99 @@ mod tests {
         );
         assert!(retry.selected.is_some());
         drop(active);
+    }
+
+    fn configured(policy: &str) -> ReverseProxyHandler {
+        let route: crate::RouteConfig = toml::from_str(&format!(
+            r#"
+            proxy_balance = "{policy}"
+            proxy_backends = [
+                {{address="localhost:8080", weight=2}},
+                {{address="localhost:8081"}},
+            ]
+            "#
+        ))
+        .unwrap();
+        ReverseProxyHandler::from_route(&route, None, &Default::default()).unwrap()
+    }
+
+    #[test]
+    fn least_conn_minimizes_normalized_load_and_releases_on_drop() {
+        let group = configured("least_conn").group;
+        let now = Instant::now();
+        let first = group.select(0, now).unwrap();
+        assert_eq!(first.index, 0);
+        let second = group.select(0, now).unwrap();
+        assert_eq!(second.index, 1);
+        for _ in 0..4 {
+            // Equal absolute counts, but node 0 has twice the weight.
+            assert_eq!(group.select(0, now).unwrap().index, 0);
+        }
+        drop(second);
+        for _ in 0..4 {
+            assert_eq!(group.select(0, now).unwrap().index, 1);
+        }
+        drop(first);
+        let mut counts = [0; 2];
+        for _ in 0..30 {
+            counts[group.select(0, now).unwrap().index] += 1;
+        }
+        assert_eq!(counts, [20, 10]);
+    }
+
+    #[test]
+    fn sticky_vetoes_cache_fills_and_hash_rankings_charge_the_buffer_budget() {
+        use crate::Exchange;
+        use crate::reverse_proxy::tests::test_request;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let request = test_request();
+        let mut sticky = configured("sticky").start(&request, false).unwrap();
+        let veto = Arc::new(AtomicBool::new(false));
+        sticky.prepare_cache(veto.clone());
+        assert!(veto.load(Ordering::Relaxed));
+        let hashed = configured("consistent_hash")
+            .start(&request, false)
+            .unwrap();
+        assert_eq!(hashed.buffered_bytes(), sticky.buffered_bytes() + 2);
+    }
+
+    #[test]
+    fn inline_hash_choice_survives_pending_and_retries_exclude_tried_nodes() {
+        use crate::reverse_proxy::tests::test_request;
+        let handler = configured("consistent_hash");
+        let request = test_request();
+        let expected = handler
+            .start(&request, false)
+            .unwrap()
+            .selected
+            .as_ref()
+            .unwrap()
+            .index;
+        let worker = crate::ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let states = handler.group.states.as_ref().unwrap();
+        states.lock().unwrap().pending.push_back(Report {
+            index: 0,
+            at: 1,
+            outcome: Outcome::Request {
+                release: false,
+                generation: 0,
+                ok: Some(true),
+            },
+        });
+        let mut relay = handler.start(&request, false).unwrap();
+        states.lock().unwrap().pending.clear();
+        let (group, status) = relay.pending.take().unwrap();
+        relay
+            .select_pending(&worker, group.clone(), status)
+            .unwrap();
+        assert_eq!(relay.selected.take().unwrap().index, expected);
+        relay.select_pending(&worker, group, status).unwrap();
+        assert_ne!(relay.selected.unwrap().index, expected);
     }
 
     #[test]

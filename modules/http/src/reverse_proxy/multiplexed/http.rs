@@ -303,13 +303,13 @@ impl Read for Body {
 impl Drop for Body {
     fn drop(&mut self) {
         if self.complete {
-            self.selected.record(true, Instant::now());
+            self.selected.complete(true, Instant::now());
         } else if self
             .timeout
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Acquire))
         {
-            self.selected.record(false, Instant::now());
+            self.selected.complete(false, Instant::now());
         }
     }
 }

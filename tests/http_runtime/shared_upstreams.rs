@@ -9,6 +9,10 @@ struct Origins {
 
 impl Origins {
     fn start(health: Option<[u16; 2]>) -> (Runtime, Self) {
+        Self::configured(health, "")
+    }
+
+    fn configured(health: Option<[u16; 2]>, policy: &str) -> (Runtime, Self) {
         let listeners = std::array::from_fn(|_| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -26,12 +30,14 @@ impl Origins {
                 r#"{text}
 [modules.http.upstreams.api]
 backends = [{{address='{first}', weight=2}}, {{address='{second}'}}]
+{policy}
 {checks}
 [[modules.http.routes]]
 path = '/a'
 proxy_upstream = 'api'
 [[modules.http.routes]]
 path = '/b'
+websocket = true
 proxy_upstream = 'api'
 "#
             )
@@ -92,24 +98,192 @@ proxy_upstream = 'api'
     }
 
     fn route(&mut self, client: &mut Client, path: &str, status: u16) -> usize {
-        client.send(&format!("GET {path} HTTP/1.1\r\nHost: edge.test\r\n\r\n"));
-        let index = poll("request at shared backend", || {
-            let (index, line, mut peer) = self.accept()?;
+        self.exchange(client, path, "", status).0
+    }
+
+    fn begin(&mut self, client: &mut Client, path: &str, headers: &str) -> (usize, Client) {
+        client.send(&format!(
+            "GET {path} HTTP/1.1\r\nHost: edge.test\r\n{headers}\r\n"
+        ));
+        poll("request at shared backend", || {
+            let (index, line, peer) = self.accept()?;
             if line == "GET /health HTTP/1.1\r\n" {
                 self.reply_probe(index, peer);
                 return None;
             }
             assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
-            peer.send(&format!(
-                "HTTP/1.1 {status} Result\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{index}"
-            ));
-            Some(index)
-        });
+            Some((index, peer))
+        })
+    }
+
+    fn exchange(
+        &mut self,
+        client: &mut Client,
+        path: &str,
+        headers: &str,
+        status: u16,
+    ) -> (usize, Response) {
+        let (index, mut peer) = self.begin(client, path, headers);
+        peer.send(&format!(
+            "HTTP/1.1 {status} Result\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{index}"
+        ));
         let response = client.response(false);
         assert_eq!(response.status, status);
         assert_eq!(response.body, index.to_string().as_bytes());
-        index
+        (index, response)
     }
+}
+
+#[test]
+fn least_conn_counts_streaming_bodies_across_workers_and_reload_until_completion() {
+    let (mut runtime, mut origins) = Origins::configured(None, "balance = 'least_conn'");
+    let [mut first, mut second] = worker_clients(&mut runtime);
+    let (busy, mut peer) = origins.begin(&mut first, "/a", "");
+    peer.send("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n");
+    // Read the head only. The upstream body reader now owns the reservation.
+    let head = first.response(true);
+    assert_eq!(head.status, 200);
+    for _ in 0..3 {
+        assert_ne!(origins.route(&mut second, "/b", 200), busy);
+    }
+    drop(second);
+
+    runtime.master.signal(libc::SIGHUP);
+    runtime.wait_generation(2);
+    poll("old listeners to quiesce", || {
+        (runtime
+            .logs()
+            .matches("worker: draining generation=1 ")
+            .count()
+            == 2)
+            .then_some(())
+    });
+    let mut new = runtime.connect();
+    for _ in 0..3 {
+        assert_ne!(origins.route(&mut new, "/a", 200), busy);
+    }
+    peer.send("x");
+    let mut byte = [0];
+    first.0.read_exact(&mut byte).unwrap();
+    assert_eq!(&byte, b"x");
+    runtime.wait_log(head.header("x-request-id"));
+    // Once both nodes are idle, ties follow the original 2:1 weights.
+    let mut counts = [0; 2];
+    for _ in 0..3 {
+        counts[origins.route(&mut new, "/b", 200)] += 1;
+    }
+    assert_eq!(counts, [2, 1]);
+    runtime.stop();
+}
+
+#[test]
+fn least_conn_counts_an_upgraded_websocket_until_disconnect() {
+    let (mut runtime, mut origins) = Origins::configured(None, "balance = 'least_conn'");
+    let [mut first, mut second] = worker_clients(&mut runtime);
+    first.send(
+        &websocket::UPGRADE
+            .replace("localhost", "edge.test")
+            .replace("/ws", "/b"),
+    );
+    let (busy, line, mut peer) = poll("upstream WebSocket handshake", || origins.accept());
+    assert_eq!(line, "GET /b HTTP/1.1\r\n");
+    peer.send(websocket::SWITCHING);
+    assert_eq!(first.response(false).status, 101);
+    for _ in 0..3 {
+        assert_ne!(origins.route(&mut second, "/a", 200), busy);
+    }
+    drop(first);
+    peer.assert_closed();
+    poll("return WebSocket load to the other worker", || {
+        (origins.route(&mut second, "/a", 200) == busy).then_some(())
+    });
+    runtime.stop();
+}
+
+#[test]
+fn least_conn_reclaims_abandoned_attempts_after_worker_replacement() {
+    let (mut runtime, mut origins) = Origins::configured(None, "balance = 'least_conn'");
+    let (mut doomed, id) = local_request(&runtime);
+    let (slot, pid) = worker_id(&mut runtime, &id);
+    let (busy, mut peer) = origins.begin(&mut doomed, "/a", "");
+    replace_worker(&mut runtime, slot, pid);
+    peer.assert_closed();
+    let mut clients = worker_clients(&mut runtime);
+    // Even one leaked charge would permanently rule out this node whenever
+    // the other is idle. Exercise both the survivor and the replacement.
+    for client in &mut clients {
+        assert!((0..3).any(|_| origins.route(client, "/b", 200) == busy));
+    }
+    runtime.stop();
+}
+
+#[test]
+fn least_conn_survivor_returns_dead_worker_load_without_respawn() {
+    let (mut runtime, mut origins) = Origins::configured(
+        None,
+        "balance = 'least_conn'\n[process.restart]\nmax_retries = 0",
+    );
+    let [mut doomed, mut survivor] = worker_clients(&mut runtime);
+    doomed.send("GET /health HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    let response = doomed.response(false);
+    let (slot, pid) = worker_id(&mut runtime, response.header("x-request-id"));
+    let (busy, mut peer) = origins.begin(&mut doomed, "/a", "");
+    for _ in 0..3 {
+        assert_ne!(origins.route(&mut survivor, "/b", 200), busy);
+    }
+    signal_worker(&runtime, pid, libc::SIGKILL);
+    runtime.wait_log(&format!(
+        "master: restart limit exhausted slot={slot} generation=1"
+    ));
+    peer.assert_closed();
+    // The peer notification can arrive after the master's log entry.
+    poll(
+        "survivor to release the dead worker's backend charge",
+        || (origins.route(&mut survivor, "/b", 200) == busy).then_some(()),
+    );
+    runtime.stop();
+}
+
+#[test]
+fn consistent_and_ip_hash_keep_affinity_across_workers_and_routes() {
+    for (policy, headers) in [
+        (
+            "balance = 'consistent_hash'\nhash_key = 'header:X-Key'",
+            "X-Key: order-12\r\n",
+        ),
+        ("balance = 'ip_hash'", ""),
+    ] {
+        let (mut runtime, mut origins) = Origins::configured(None, policy);
+        let [mut first, mut second] = worker_clients(&mut runtime);
+        let target = origins.exchange(&mut first, "/a", headers, 200).0;
+        for _ in 0..3 {
+            assert_eq!(origins.exchange(&mut second, "/b", headers, 200).0, target);
+        }
+        assert_eq!(origins.exchange(&mut first, "/a", headers, 503).0, target);
+        assert_ne!(origins.exchange(&mut second, "/b", headers, 200).0, target);
+        runtime.stop();
+    }
+}
+
+#[test]
+fn sticky_cookie_crosses_workers_and_is_replaced_on_failover() {
+    let (mut runtime, mut origins) =
+        Origins::configured(None, "balance = 'sticky'\nsticky_cookie = 'ROUTE'");
+    let [mut first, mut second] = worker_clients(&mut runtime);
+    let (target, response) = origins.exchange(&mut first, "/a", "", 200);
+    let cookie = response.header("set-cookie").split(';').next().unwrap();
+    assert!(cookie.starts_with("ROUTE="));
+    let headers = format!("Cookie: unrelated=1; {cookie}\r\n");
+    let (same, response) = origins.exchange(&mut second, "/b", &headers, 200);
+    assert_eq!(same, target);
+    assert!(!response.headers.contains_key("set-cookie"));
+    assert_eq!(origins.exchange(&mut first, "/a", &headers, 503).0, target);
+    let (other, response) = origins.exchange(&mut second, "/b", &headers, 200);
+    assert_ne!(other, target);
+    let replacement = response.header("set-cookie").split(';').next().unwrap();
+    assert!(replacement.starts_with("ROUTE="));
+    assert_ne!(replacement, cookie);
+    runtime.stop();
 }
 
 #[test]

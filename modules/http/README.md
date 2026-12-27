@@ -475,6 +475,7 @@ Core 按 HTTP 模块申报的[共享区布局](../../README.md#跨代共享区)�
 - 仅监听 HTTP/1 时，`check` 要求 `max_connections ≤ C`。如果启用了 HTTP/2 或 HTTP/3 上游的主动健康检查，还需要至少一条流记录，即 `max_connections + 1 ≤ C`。监听 HTTP/2 或 HTTP/3 时，要求 `max_connections + max_concurrent_streams ≤ C`。同时启用两者时共用流记录，按同一上限检查一次。无监听时仍预留共享区，跳过容量检查。
 - 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 的 HTTP/2 和 HTTP/3 上游连接合用一条流记录来统计缓冲。若无法分配这条记录，新连接由单个请求或 WebSocket 会话独占并计费。普通请求还为接收窗口、帧队列和头部解码预留 256 KiB，超出该连接预算会终止此次转发。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。
 - `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
+- 对使用 `least_conn` 的多节点组，设节点数为 N，绑定该组的各代存活 worker 共 W 个。该组还需 `(W + 1) × ceil(N / 23)` 个块，分别存放节点总计数和各 worker 的占用。两个节点、四个 worker 的单组部署总计 `4 + 1 + 2 + 5 = 12` 块，即 1248 字节。其他策略不需要这些额外块。
 - reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。
 
 准入表记录连接和流的归属、IP 计数、保留的缓冲容量和拒绝告警计数。持锁进程异常退出后，其他 worker 从完整记录重建索引。master 确认退出后，存活或补拉的 worker 按槽位和启动序号分批归还配额，禁用自动补拉时也能回收。只有申请新额度时遇到锁竞争或尚有待归还的额度，才在快速尝试后继续让出 CPU 并重试。同一 worker 相邻两次刷新之间共用 2 ms 的额外重试软预算。查询可用缓冲、缩减占用、释放连接或流槽时，单次操作最多探测一次共享锁。未能立即完成的退款在本地排队，共享表仍保留原有扣款。真实超限直接拒绝，共享区故障交给 worker 错误处理。重试耗尽仍拒绝新增占用。重试只涉及准入表，不会重发上游请求。
@@ -731,15 +732,15 @@ If-Range: "3d665aae188f63dd0afdc91318e76172"
 
 ## 反向代理
 
-[上游 HTTP 版本](#上游-http-版本) · [缓存与上游时序](#缓存和上游请求时序) · [WebSocket](#websocket-反向代理) · [命名上游组](#命名上游组) · [健康检查](#负载均衡和健康检查) · [TLS](#上游-tls) · [转发规则](#请求与响应转发) · [超时](#上游响应超时) · [并发](#上游并发与文件描述符) · [连接池](#上游连接池)
+[上游 HTTP 版本](#上游-http-版本) · [缓存与上游时序](#缓存和上游请求时序) · [WebSocket](#websocket-反向代理) · [命名上游组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [TLS](#上游-tls) · [转发规则](#请求与响应转发) · [超时](#上游响应超时) · [并发](#上游并发与文件描述符) · [连接池](#上游连接池)
 
 在 `[[modules.http.routes]]` 中选择一种代理目标。已有的单节点和内联多节点配置可继续使用。
 
-| 路由字段 | 适用场景 | TLS 与健康策略 |
+| 路由字段 | 适用场景 | 策略配置 |
 | --- | --- | --- |
 | `proxy_pass` | 一个 HTTP 或 HTTPS 地址 | 路由的 `proxy_tls`、`proxy_health` |
-| `proxy_backends` | 一条路由独享一组节点 | 路由的 `proxy_tls`、`proxy_health` |
-| `proxy_upstream` | 多条路径或方法共用一个[命名上游组](#命名上游组) | 组的 `tls`、`health` |
+| `proxy_backends` | 一条路由独享一组节点 | 路由的 `proxy_balance`、`proxy_tls`、`proxy_health` |
+| `proxy_upstream` | 多条路径或方法共用一个[命名上游组](#命名上游组) | 组的 `balance`、`tls`、`health` |
 
 下面两条路由把 `/api/` 下的 GET、HEAD 和 POST 请求发往本机 9000 端口。仅配置 GET 时，HEAD 会复用该处理器，POST 则返回 405。
 
@@ -857,10 +858,11 @@ websocket_upstream_version = "v3"
 
 ### 命名上游组
 
-在 `[modules.http.upstreams.api]` 定义一次后端列表，再用 `proxy_upstream = "api"` 引用。下例让 GET、HEAD 和 POST 共用轮询进度与健康状态。两个后端都需提供 `GET /health`，正常时返回 2xx。
+在 `[modules.http.upstreams.api]` 定义一次后端列表，再用 `proxy_upstream = "api"` 引用。下例让 GET、HEAD 和 POST 按最少连接策略共用节点在途计数与健康状态。两个后端都需提供 `GET /health`，正常时返回 2xx。
 
 ```toml
 [modules.http.upstreams.api]
+balance = "least_conn"
 max_in_flight = 512
 backends = [
     { address = "127.0.0.1:9001", weight = 2, max_in_flight = 256 },
@@ -882,11 +884,27 @@ proxy_upstream = "api"
 
 最多声明 1024 个组。组名区分大小写，限 1 到 64 个 ASCII 字母、数字、点、下划线或连字符。含点的名称要用引号，例如 `[modules.http.upstreams."api.v2"]`。`check` 检查所有组和引用，即使某个组尚未被路由使用。引用不存在的组，或在引用路由上再设置 `proxy_pass`、`proxy_backends`、`proxy_tls`、`proxy_health`，都会报错。
 
-同一组的路由共享平滑加权轮询进度、失败与恢复计数、摘除状态和探测时间。**只要组名和上游配置一致，reload 和 worker 补拉都会沿用这些状态**，单 worker 部署也一样。上游配置包括按顺序排列的后端地址和权重、组和节点在途上限、TLS 配置、健康检查策略以及引用该组的路由所用的最高普通 HTTP 版本。更改组名、节点顺序、权重或策略会使用独立状态，旧代在途请求仍按原配置处理。DNS 缓存、连接池和 TLS 连接由各 worker 独立维护。
+同一组的路由共享调度进度、最少连接策略的在途计数、失败与恢复计数、摘除状态和探测时间。**只要组名和上游配置一致，reload 和 worker 补拉都会沿用这些状态**，单 worker 部署也一样。上游配置包括按顺序排列的后端地址和权重、组和节点在途上限、负载均衡算法及其参数、TLS 配置、健康检查策略以及引用该组的路由所用的最高普通 HTTP 版本。更改组名、节点顺序、权重或策略会使用独立状态，旧代在途请求仍按原配置处理。DNS 缓存、连接池和 TLS 连接由各 worker 独立维护。
 
 ### 负载均衡和健康检查
 
-多后端组和开启健康检查的组通过共享区同步选路状态。运行时只有在锁忙时才会短暂重试，每次操作最多尝试获取锁 8 次。仍忙时延后处理，不重复执行已取得锁的更新。同一 worker 按顺序上报该组的结果。
+命名组和站点内的命名组使用 `balance`、`hash_key`、`sticky_cookie`。使用 `proxy_backends` 的内联路由对应使用 `proxy_balance`、`proxy_hash_key`、`proxy_sticky_cookie`。引用 `proxy_upstream` 的路由直接沿用组的策略。单地址 `proxy_pass` 不接受这些选项。
+
+| `balance` 或 `proxy_balance` | 如何选择节点 |
+| --- | --- |
+| `round_robin`（默认） | 平滑加权轮询。 |
+| `least_conn` | 比较各节点的全局在途请求数除以权重，选择比值最小的节点。并列时只在并列节点间平滑加权轮询。 |
+| `consistent_hash` | 加权 Rendezvous 一致性哈希。用 `hash_key` 指定 `uri`（默认，含查询串）、`path`（不含查询串）、`header:X-Tenant` 或 `cookie:session`。读取首个匹配值，缺失或为空时回退到加权轮询。 |
+| `ip_hash` | 按[可信入口代理](#可信入口代理与共享-nat-出口)规则解析出的客户端 IP 做加权一致性哈希。忽略端口，将 IPv4 映射地址归一为 IPv4。共享 NAT 出口的客户端可能集中在同一节点。 |
+| `sticky` | 优先选择路由 Cookie 指定的节点。缺失、未知或目标不可用时按权重轮询，选定新节点后通过 `Set-Cookie` 建立或更新绑定。 |
+
+每种策略都跳过已摘除、正被其他请求试探、在当前 worker 已满或本次请求已尝试过的节点。哈希策略按请求键与节点规范化地址计算稳定顺序，有节点不可用时顺延。其他节点权重不变时，增加节点只会迁移由新节点接管的键，删除节点只会重新分配原来命中它的键。哈希排序在共享锁外完成，等待共享锁和重试时沿用同一请求键。
+
+`least_conn` 在同一把进程间锁内选址并登记占用。等待建连、上传、读取响应正文和 WebSocket 会话都计入负载，HTTP/2 和 HTTP/3 每个在途流分别计数，空闲连接与健康探测不计。请求完成、取消或换节点时归还。共享区同时保存各 worker 的占用，master 确认进程退出后按槽位和启动序号回收，避免误清同槽新进程。原有[并发上限](#上游并发与文件描述符)仍按 worker 执行。共享范围为同一 master 下配置相同的组。
+
+多后端组和开启健康检查的组通过共享区同步选路状态。每次操作最多尝试获取锁 8 次。仍忙时延后处理，同一 worker 按顺序提交结果。归还操作排队期间，所有 worker 都按尚未释放的计数选址，提交后生效。
+
+`sticky_cookie` 仅用于 `sticky`，默认名为 `MAIA_ROUTE`。同一主机上的不同组请使用不同名称，并避开应用自己的 Cookie。名称须为不超过 128 字节的 HTTP token，不能以 `__Host-` 或 `__Secure-` 开头。代理保留该名称，过滤上游写入的同名 Cookie，保留其他 Cookie。路由 Cookie 使用 `Path=/`、`HttpOnly`、`SameSite=Lax`，入站 TLS 时还带 `Secure`。签发或更新绑定时会追加 `Cache-Control: private, no-store`，防止下游共享缓存向其他客户端重放路由 Cookie。已命中绑定、上游返回 5xx 或预留压缩头后无法同时容纳这两个字段时不签发。该策略不填充 Maia 的响应缓存。Cookie 只作为选路提示，不能用作身份凭据。已有业务会话 Cookie 时，也可用 `balance = "consistent_hash"` 和 `hash_key = "cookie:session"` 按其值分配请求。
 
 单条路由可以直接使用 `proxy_backends`。下面的路由将 GET 和 HEAD 请求按 2∶1 分配给两个 HTTPS 后端。两个节点都使用系统信任根，无需配置证书文件。
 

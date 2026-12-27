@@ -238,11 +238,73 @@ pub struct SiteTlsConfig {
     pub private_key: String,
 }
 
-/// A weighted set of origins with common TLS defaults and health policy.
+/// Backend selection for a named or inline upstream group.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyBalance {
+    /// Smooth weighted round robin.
+    #[default]
+    RoundRobin,
+    /// Lowest number of active exchanges relative to weight.
+    LeastConn,
+    /// Stable assignment by URI, path, request header or cookie.
+    ConsistentHash,
+    /// Stable assignment by the effective client IP address.
+    IpHash,
+    /// Issue a routing cookie and prefer the indicated backend.
+    Sticky,
+}
+
+impl ProxyBalance {
+    pub(crate) const DEFAULT_HASH_KEY: &'static str = "uri";
+    pub(crate) const DEFAULT_STICKY_COOKIE: &'static str = "MAIA_ROUTE";
+
+    pub(crate) fn validate(
+        self,
+        hash_key: Option<&str>,
+        sticky_cookie: Option<&str>,
+    ) -> Result<(), String> {
+        let valid_name = |name: &str| name.len() <= 128 && is_token(name);
+        if let Some(key) = hash_key {
+            if self != Self::ConsistentHash {
+                return Err("hash_key requires consistent_hash".into());
+            }
+            if !matches!(key, "uri" | "path")
+                && !key.strip_prefix("header:").is_some_and(valid_name)
+                && !key.strip_prefix("cookie:").is_some_and(valid_name)
+            {
+                return Err(
+                    "hash_key requires uri, path, header:NAME or cookie:NAME with an HTTP token of at most 128 bytes".into(),
+                );
+            }
+        }
+        if let Some(name) = sticky_cookie {
+            if self != Self::Sticky {
+                return Err("sticky_cookie requires sticky".into());
+            }
+            if !valid_name(name) {
+                return Err("sticky_cookie requires an HTTP token of at most 128 bytes".into());
+            }
+            let lower = name.to_ascii_lowercase();
+            if lower.starts_with("__host-") || lower.starts_with("__secure-") {
+                return Err("sticky_cookie cannot use a __Host- or __Secure- prefix".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A weighted set of origins with common scheduling, TLS and health policies.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub backends: Vec<crate::ProxyBackend>,
+    #[serde(default)]
+    pub balance: ProxyBalance,
+    /// For consistent_hash, one of uri (default), path, header:NAME or cookie:NAME.
+    pub hash_key: Option<String>,
+    /// Name of the routing cookie for sticky, default MAIA_ROUTE.
+    pub sticky_cookie: Option<String>,
     /// Shared by every route referencing this group within the worker.
     #[serde(default = "default_group_limit")]
     pub max_in_flight: usize,
@@ -387,6 +449,10 @@ pub struct RouteConfig {
     pub proxy_pass: Option<String>,
     /// A weighted group of origins instead of a single proxy_pass.
     pub proxy_backends: Option<Vec<crate::ProxyBackend>>,
+    /// Inline group policy. Named groups provide their own policy.
+    pub proxy_balance: Option<ProxyBalance>,
+    pub proxy_hash_key: Option<String>,
+    pub proxy_sticky_cookie: Option<String>,
     /// Case-sensitive reference to a group in HttpConfig::upstreams.
     pub proxy_upstream: Option<String>,
     /// Ordinary requests use HTTP/1.1 unless v2 or v3 is selected.
@@ -415,6 +481,9 @@ impl Default for RouteConfig {
             static_root: None,
             proxy_pass: None,
             proxy_backends: None,
+            proxy_balance: None,
+            proxy_hash_key: None,
+            proxy_sticky_cookie: None,
             proxy_upstream: None,
             proxy_http_version: None,
             proxy_max_in_flight: None,
@@ -784,6 +853,11 @@ impl HttpConfig {
     ) -> Result<(), String> {
         for (name, group) in upstreams {
             validate_upstream_name(name)
+                .and_then(|()| {
+                    group
+                        .balance
+                        .validate(group.hash_key.as_deref(), group.sticky_cookie.as_deref())
+                })
                 .and_then(|()| crate::ReverseProxyHandler::validate_group(group))
                 .map_err(|error| format!("HTTP upstreams[{name:?}]: {error}"))?;
         }
@@ -918,6 +992,23 @@ impl RouteConfig {
         if self.proxy_max_in_flight.is_some() && !inline_proxy {
             return Err("proxy_max_in_flight requires proxy_pass or proxy_backends".into());
         }
+        if self.proxy_backends.is_none()
+            && (self.proxy_balance.is_some()
+                || self.proxy_hash_key.is_some()
+                || self.proxy_sticky_cookie.is_some())
+        {
+            return Err(
+                "proxy_balance, proxy_hash_key and proxy_sticky_cookie require proxy_backends"
+                    .into(),
+            );
+        }
+        self.proxy_balance
+            .unwrap_or_default()
+            .validate(
+                self.proxy_hash_key.as_deref(),
+                self.proxy_sticky_cookie.as_deref(),
+            )
+            .map_err(|error| format!("proxy_{error}"))?;
         if inline_proxy || self.proxy_upstream.is_some() {
             if let Some(name) = &self.proxy_upstream {
                 validate_upstream_name(name).map_err(|error| format!("proxy_upstream: {error}"))?;
@@ -1734,6 +1825,72 @@ mod tests {
             let route: RouteConfig =
                 toml::from_str(&format!("proxy_upstream = 'api'\n{extra}")).unwrap();
             assert!(route.validate().is_err(), "{extra}");
+        }
+    }
+
+    fn balance_configs(options: &str) -> [String; 3] {
+        let backends = "backends=[{address='localhost:8001'}, {address='localhost:8002'}]";
+        let inline = options
+            .lines()
+            .map(|line| format!("proxy_{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        [
+            format!("[upstreams.api]\n{backends}\n{options}"),
+            format!(
+                "[[sites]]\nserver_names=['a.test']\n[sites.upstreams.api]\n{backends}\n{options}"
+            ),
+            format!("[[routes]]\nproxy_{backends}\n{inline}"),
+        ]
+    }
+
+    #[test]
+    fn proxy_balance_accepts_named_site_and_inline_policies() {
+        for options in [
+            "balance='round_robin'",
+            "balance='least_conn'",
+            "balance='ip_hash'",
+            "balance='consistent_hash'",
+            "balance='consistent_hash'\nhash_key='uri'",
+            "balance='consistent_hash'\nhash_key='path'",
+            "balance='consistent_hash'\nhash_key='header:X-Tenant'",
+            "balance='consistent_hash'\nhash_key='cookie:__Host-session'",
+            "balance='sticky'",
+            "balance='sticky'\nsticky_cookie='api_route'",
+        ] {
+            for config in balance_configs(options) {
+                parse(&config).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_balance_rejects_misplaced_or_invalid_keys_and_cookies() {
+        for options in [
+            "balance='bogus'",
+            "hash_key='path'",
+            "sticky_cookie='route'",
+            "balance='ip_hash'\nhash_key='uri'",
+            "balance='sticky'\nhash_key='cookie:session'",
+            "balance='consistent_hash'\nsticky_cookie='route'",
+            "balance='consistent_hash'\nhash_key='query'",
+            "balance='consistent_hash'\nhash_key='header:'",
+            "balance='consistent_hash'\nhash_key='header:bad name'",
+            "balance='consistent_hash'\nhash_key='cookie:a=b'",
+            "balance='sticky'\nsticky_cookie=''",
+            "balance='sticky'\nsticky_cookie='name; Path=/'",
+            "balance='sticky'\nsticky_cookie='__Host-route'",
+            "balance='sticky'\nsticky_cookie='__secure-route'",
+            &format!("balance='sticky'\nsticky_cookie='{}'", "x".repeat(129)),
+        ] {
+            for config in balance_configs(options) {
+                assert!(parse(&config).is_err(), "{config}");
+            }
+        }
+        for target in ["", "proxy_pass='localhost:8001'", "proxy_upstream='api'"] {
+            let group = "[upstreams.api]\nbackends=[{address='localhost:8001'}]";
+            let config = format!("{group}\n[[routes]]\n{target}\nproxy_balance='least_conn'");
+            assert!(parse(&config).is_err(), "{config}");
         }
     }
 

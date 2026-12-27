@@ -18,7 +18,8 @@ use upload::{Destination, RequestBody, Upload};
 use crate::config::{default_group_limit, validate_proxy_limit};
 pub(crate) use balance::shared::{SharedWorker, regions};
 use balance::{
-    Group, Selection,
+    Group, Policy, Selection,
+    affinity::Preference,
     shared::{self, Access},
 };
 pub use balance::{ProxyBackend, ProxyHealthConfig};
@@ -178,6 +179,7 @@ struct Origin {
 pub struct ReverseProxyHandler {
     version: ProxyHttpVersion,
     websocket: Option<WebSocketUpstream>,
+    reserve_compression: bool,
     group: Arc<Group>,
     region: Option<shared::Key>,
     forwarded_hosts: OnceLock<crate::router::HostIndex>,
@@ -252,11 +254,11 @@ impl ReverseProxyHandler {
         Ok(self)
     }
 
-    pub(crate) fn with_route_versions(
-        mut self,
-        route: &crate::RouteConfig,
-    ) -> Result<Self, String> {
+    pub(crate) fn with_route_options(mut self, route: &crate::RouteConfig) -> Result<Self, String> {
         self = self.with_http_version(route.proxy_http_version.unwrap_or_default())?;
+        self.reserve_compression = route
+            .compression
+            .is_some_and(crate::CompressionConfig::enabled);
         if route.websocket {
             self =
                 self.with_websocket_upstream(route.websocket_upstream_version.unwrap_or_default())?;
@@ -302,10 +304,11 @@ impl ReverseProxyHandler {
         Self {
             version: ProxyHttpVersion::V1,
             websocket: None,
+            reserve_compression: false,
             region: None,
             forwarded_hosts: OnceLock::new(),
             worker_limit: OnceLock::new(),
-            group: Group::new(vec![origin], None, default_group_limit()),
+            group: Group::new(vec![origin], None, default_group_limit(), Policy::default()),
         }
     }
 
@@ -372,6 +375,11 @@ impl ReverseProxyHandler {
             config.tls.as_ref(),
             config.health.as_ref(),
             config.max_in_flight,
+            Policy {
+                balance: config.balance,
+                hash_key: config.hash_key.as_deref(),
+                sticky_cookie: config.sticky_cookie.as_deref(),
+            },
         )?;
         proxy.region = Some(shared::named(name, config, group_version));
         Ok(proxy)
@@ -391,9 +399,14 @@ impl ReverseProxyHandler {
             route
                 .proxy_max_in_flight
                 .unwrap_or_else(default_group_limit),
+            Policy {
+                balance: route.proxy_balance.unwrap_or_default(),
+                hash_key: route.proxy_hash_key.as_deref(),
+                sticky_cookie: route.proxy_sticky_cookie.as_deref(),
+            },
         )?;
         proxy.region = Some(shared::inline(route, site));
-        proxy.with_route_versions(route)
+        proxy.with_route_options(route)
     }
 
     /// Select healthy origins by smooth weighted round-robin. A per-node
@@ -420,6 +433,7 @@ impl ReverseProxyHandler {
             options,
             health,
             max_in_flight,
+            Policy::default(),
         )
     }
 
@@ -430,7 +444,11 @@ impl ReverseProxyHandler {
         options: Option<&ProxyTlsConfig>,
         health: Option<&ProxyHealthConfig>,
         max_in_flight: usize,
+        policy: Policy<'_>,
     ) -> Result<Self, String> {
+        policy
+            .balance
+            .validate(policy.hash_key, policy.sticky_cookie)?;
         validate_proxy_limit("max_in_flight", max_in_flight)?;
         // The pool never crosses a worker generation. A validated primary
         // name is unique within this config and shared by all aliases.
@@ -460,10 +478,11 @@ impl ReverseProxyHandler {
         Ok(Self {
             version: ProxyHttpVersion::V1,
             websocket: None,
+            reserve_compression: false,
             region: None,
             forwarded_hosts: OnceLock::new(),
             worker_limit: OnceLock::new(),
-            group: Group::new(nodes, health, max_in_flight),
+            group: Group::new(nodes, health, max_in_flight, policy),
         })
     }
 
@@ -497,7 +516,11 @@ impl ReverseProxyHandler {
         // and between attempts. Only the backend slot changes on failover.
         let reject = || bound.map_or(503, |limit| limit.reject());
         let group_slot = self.group.acquire().ok_or_else(reject)?;
-        let (selected, pending) = match self.group.try_select(0, now) {
+        let preference = self
+            .group
+            .affinity
+            .prepare(request, self.reserve_compression);
+        let (selected, pending) = match self.group.select_for(0, now, &preference) {
             Ok(Some(selected)) => (Some(selected), None),
             Ok(None) | Err(Access::Failed) => return Err(503),
             Err(Access::Full) => return Err(reject()),
@@ -542,6 +565,7 @@ impl ReverseProxyHandler {
         Ok(Box::new(Relay {
             origin,
             dial,
+            preference,
             tried: if selected.is_some() { 1u64 << index } else { 0 },
             selected,
             worker_slot,
@@ -667,6 +691,7 @@ pub(crate) struct Relay {
     group_slot: Option<Permit>,
     body_timeout: Option<Arc<AtomicBool>>,
     pending: Option<(Arc<Group>, u16)>,
+    preference: Preference,
     tried: u64,
     setup_deadline: Instant,
     host_offset: usize,
@@ -724,6 +749,12 @@ fn gateway_error(error: io::Error) -> u16 {
 
 impl Exchange for Relay {
     fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
+        // A cache hit would bypass affinity, including when a full response
+        // head prevents us from issuing the first routing cookie.
+        if matches!(self.preference, Preference::Sticky { .. }) {
+            veto.store(true, Ordering::Relaxed);
+            return;
+        }
         if let Some(opening) = &mut self.opening {
             opening.cache_veto = Some(veto);
         } else {
@@ -742,6 +773,7 @@ impl Exchange for Relay {
 
     fn buffered_bytes(&self) -> usize {
         (self.upload.buffered_bytes() + self.decoder.buffered_bytes())
+            .saturating_add(self.preference.buffered_bytes())
             .saturating_add(self.opening.as_ref().map_or(0, |o| o.buffered_bytes()))
     }
 
@@ -887,7 +919,7 @@ impl Relay {
         if now >= self.setup_deadline {
             return Err(504);
         }
-        let next = match group.try_select(self.tried, now) {
+        let next = match group.select_for(self.tried, now, &self.preference) {
             Ok(Some(selected)) => selected,
             Ok(None) => return Err(status),
             Err(Access::Failed) => return Err(503),
@@ -1024,7 +1056,10 @@ impl Relay {
         } else {
             None
         };
-        if let Some(head) = head {
+        if let Some(mut head) = head {
+            if let Some(selected) = &self.selected {
+                selected.apply_cookie(&self.preference, head.status, &mut head.headers);
+            }
             if head.status == 101 {
                 if upgrade.is_none() || !sent_all {
                     return Err(502);

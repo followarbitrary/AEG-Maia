@@ -201,9 +201,15 @@ impl RouteHandlers<'_> {
         };
         // Opt in per route, even if an ordinary HTTP route shares the same
         // scheduling, health and concurrency state.
-        if route.websocket || route.proxy_http_version.is_some() {
+        if route.websocket
+            || route.proxy_http_version.is_some()
+            || (upstream.group.balance == crate::ProxyBalance::Sticky
+                && route
+                    .compression
+                    .is_some_and(crate::CompressionConfig::enabled))
+        {
             return Ok(Arc::new(
-                handler.as_ref().clone().with_route_versions(route)?,
+                handler.as_ref().clone().with_route_options(route)?,
             ));
         }
         Ok(handler)

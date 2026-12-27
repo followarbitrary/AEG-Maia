@@ -529,7 +529,10 @@ impl Opening {
             if !relay.started {
                 return Err(502);
             }
-            let reply = parse_response(ctx, fields)?;
+            let mut reply = parse_response(ctx, fields)?;
+            if let Some(selected) = &relay.selected {
+                selected.apply_cookie(&relay.preference, reply.status, &mut reply.headers);
+            }
             if ctx.is_some() && reply.status < 300 {
                 let mut selected = relay.selected.take().expect("selected WebSocket origin");
                 selected.record(true, Instant::now());

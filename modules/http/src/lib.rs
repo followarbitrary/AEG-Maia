@@ -43,8 +43,8 @@ pub mod websocket;
 mod wire;
 
 pub use config::{
-    CacheConfig, CompressionConfig, HttpConfig, MatchType, ProxyHttpVersion, RouteConfig,
-    SiteConfig, SiteTlsConfig, TrustedProxy, UpstreamConfig, WebSocketUpstream,
+    CacheConfig, CompressionConfig, HttpConfig, MatchType, ProxyBalance, ProxyHttpVersion,
+    RouteConfig, SiteConfig, SiteTlsConfig, TrustedProxy, UpstreamConfig, WebSocketUpstream,
 };
 #[doc(hidden)]
 pub use exchange::ResponseTrailers;
@@ -673,10 +673,12 @@ impl Module for HttpModule {
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
             #[cfg(windows)]
             state.flush_rejections();
-            refusals = state.admission.flush(ctx.peers.reaped())?;
+            let reaped = ctx.peers.reaped();
             if let Some(shared) = &state.exchanges.shared {
+                shared.reap(&reaped)?;
                 shared.flush()?;
             }
+            refusals = state.admission.flush(reaped)?;
             if !state.draining && ctx.accepting.load(Ordering::Acquire) {
                 state.exchanges.poll_health_checks();
             }

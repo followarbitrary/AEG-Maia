@@ -23,6 +23,10 @@ impl Proxy {
     }
 
     fn with_get_options(options: &str) -> Self {
+        Self::configured("", options)
+    }
+
+    fn configured(upstream: &str, options: &str) -> Self {
         let origin = TcpListener::bind("127.0.0.1:0").unwrap();
         origin.set_nonblocking(true).unwrap();
         let config: HttpConfig = toml::from_str(&format!(
@@ -30,6 +34,7 @@ impl Proxy {
             proxy_pool_max_idle = 0
             [upstreams.api]
             backends = [{{address = "{}"}}]
+            {upstream}
             [[routes]]
             proxy_upstream = "api"
             cache = {{ttl_secs = 60}}
@@ -286,6 +291,64 @@ fn cancelled_and_truncated_responses_never_become_hits() {
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
     assert!(matches!(proxy.request("GET"), Reply::Pending(_)));
+}
+
+#[test]
+fn sticky_blocks_shared_replay_of_a_public_response_without_losing_origin_fields() {
+    let proxy = Proxy::configured("balance = 'sticky'", "");
+    let wire = "Cache-Control: no-transform\r\nSet-Cookie: app=1\r\nContent-Length: 4\r\n\r\ndata";
+    let fresh = proxy.forward("GET", wire);
+    let controls: Vec<_> = fresh
+        .0
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("cache-control"))
+        .flat_map(|h| h.value.split(',').map(str::trim))
+        .collect();
+    assert!(controls.contains(&"no-store"));
+    assert!(controls.contains(&"no-transform"));
+    let cookies: Vec<_> = fresh
+        .0
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+        .map(|h| h.value.as_str())
+        .collect();
+    assert_eq!(cookies.len(), 2);
+    assert_eq!(cookies[0], "app=1");
+    assert!(cookies[1].starts_with("MAIA_ROUTE="));
+    assert_eq!(collect(fresh).unwrap(), b"data");
+}
+
+#[test]
+fn sticky_reserves_compression_headers_per_route_and_skips_cache_fills() {
+    let mut proxy = Proxy::configured(
+        "balance = 'sticky'",
+        "compression = { gzip = true, min_length = 1 }",
+    );
+    // The fixture supplies Date, Cache-Control and Age. Leave just enough
+    // room for compression on GET and use the same upstream for plain POST.
+    let (fields, _) = crate::config::response_limits(true);
+    let extra = "X-Field: v\r\n".repeat(fields - 3);
+    let wire = format!("{extra}Content-Length: 4\r\n\r\ndata");
+    let has_cookie = |r: &StreamResponse| {
+        r.headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case("set-cookie"))
+    };
+    proxy.accept_encoding = Some("gzip, identity;q=0");
+    let compressed = proxy.forward("GET", &wire);
+    assert!(!has_cookie(&compressed.0));
+    assert_eq!(
+        crate::parity::decode("gzip", &collect(compressed).unwrap()),
+        b"data"
+    );
+    assert!(matches!(proxy.request("GET"), Reply::Pending(_)));
+
+    proxy.accept_encoding = None;
+    let plain = proxy.forward("POST", &wire);
+    assert!(has_cookie(&plain.0));
+    assert_eq!(collect(plain).unwrap(), b"data");
 }
 
 #[test]

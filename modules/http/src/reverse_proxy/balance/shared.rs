@@ -1,13 +1,13 @@
 //! Persistent upstream state shared by active, starting and draining workers.
 //! Only fixed-width records go in the mapping. All Rust objects stay private.
 mod pool;
-use super::{Group, Outcome, Report, State};
+use super::{LocalState, Outcome, ProxyHealthConfig, Report, State};
 use aeg_maia::memory::{RegionSpec, SharedMemory};
 use aeg_maia::module::WorkerContext;
-use pool::{BLOCK, Binding, Owner};
+use pool::{BLOCK, Binding, Layout, Owner};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
-    Arc, Mutex, OnceLock, Weak,
+    Arc, Mutex, OnceLock,
     atomic::{Ordering, fence},
 };
 use std::time::{Duration, Instant};
@@ -25,12 +25,51 @@ fn key(description: String) -> Key {
         .expect("SHA-256 length")
 }
 
+// Match the effective lookup rules: header names ignore ASCII case, while
+// cookie names are case sensitive for both hashing and sticky routing.
+fn policy_identity(
+    balance: crate::ProxyBalance,
+    hash_key: Option<&str>,
+    sticky_cookie: Option<&str>,
+) -> (crate::ProxyBalance, Option<String>) {
+    use crate::ProxyBalance;
+    let parameter = match balance {
+        ProxyBalance::ConsistentHash => {
+            let key = hash_key.unwrap_or(ProxyBalance::DEFAULT_HASH_KEY);
+            Some(if key.starts_with("header:") {
+                key.to_ascii_lowercase()
+            } else {
+                key.to_owned()
+            })
+        }
+        ProxyBalance::Sticky => Some(
+            sticky_cookie
+                .unwrap_or(ProxyBalance::DEFAULT_STICKY_COOKIE)
+                .to_owned(),
+        ),
+        ProxyBalance::RoundRobin | ProxyBalance::LeastConn | ProxyBalance::IpHash => None,
+    };
+    (balance, parameter)
+}
+
 pub(in crate::reverse_proxy) fn named(
     name: &str,
     group: &crate::UpstreamConfig,
     version: crate::ProxyHttpVersion,
 ) -> Key {
-    key(format!("upstream {name:?} {group:?} {version:?}"))
+    let crate::UpstreamConfig {
+        backends,
+        balance,
+        hash_key,
+        sticky_cookie,
+        max_in_flight,
+        tls,
+        health,
+    } = group;
+    let policy = policy_identity(*balance, hash_key.as_deref(), sticky_cookie.as_deref());
+    key(format!(
+        "upstream {name:?} {backends:?} {policy:?} {max_in_flight} {tls:?} {health:?} {version:?}"
+    ))
 }
 
 pub(in crate::reverse_proxy) fn inline(
@@ -38,13 +77,18 @@ pub(in crate::reverse_proxy) fn inline(
     site: Option<&crate::SiteConfig>,
 ) -> Key {
     key(format!(
-        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+        "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
         site.and_then(crate::SiteConfig::upstream_identity),
         route.match_type,
         route.method,
         route.path,
         route.proxy_pass,
         route.proxy_backends,
+        policy_identity(
+            route.proxy_balance.unwrap_or_default(),
+            route.proxy_hash_key.as_deref(),
+            route.proxy_sticky_cookie.as_deref(),
+        ),
         route.proxy_tls,
         route.proxy_health,
         route.proxy_http_version.unwrap_or_default(),
@@ -54,20 +98,26 @@ pub(in crate::reverse_proxy) fn inline(
     ))
 }
 
-fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, usize> {
+fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, Layout> {
     let mut groups = BTreeMap::new();
     if config.listen.is_empty() {
         return groups;
     }
     for (name, (group, version)) in config.referenced_upstreams() {
         if group.backends.len() > 1 || group.health.is_some() {
-            groups.insert(named(&name, group, version), group.backends.len());
+            groups.insert(
+                named(&name, group, version),
+                Layout::new(group.backends.len(), group.balance),
+            );
         }
     }
     for route in config.all_routes().filter(|r| r.proxy_upstream.is_none()) {
         let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
         if nodes > 1 || route.proxy_health.is_some() {
-            groups.insert(inline(route, config.site_for_route(route)), nodes);
+            groups.insert(
+                inline(route, config.site_for_route(route)),
+                Layout::new(nodes, route.proxy_balance.unwrap_or_default()),
+            );
         }
     }
     groups
@@ -82,7 +132,11 @@ pub(crate) fn regions(
     let blocks = if groups.is_empty() {
         0
     } else {
-        workers + groups.len() + groups.values().sum::<usize>()
+        workers
+            + groups
+                .values()
+                .map(|g| 1 + g.nodes + (workers + 1) * g.rows)
+                .sum::<usize>()
     };
     if blocks > bytes / BLOCK || bytes / BLOCK > u32::MAX as usize {
         return Err(format!(
@@ -102,9 +156,11 @@ pub(crate) struct SharedWorker {
     bindings: BTreeMap<Key, Binding>,
     pub(super) trial_timeout_ms: u64,
     // Completion and cancellation can run in Drop, so enqueue when another
-    // worker holds the region. Weak groups prevent a reference cycle.
-    deferred: Mutex<VecDeque<Weak<Group>>>,
+    // worker holds the region. Keep pending refunds alive independently
+    // of the last handler, without retaining the worker through its group.
+    deferred: Mutex<VecDeque<Deferred>>,
     final_flush: OnceLock<Instant>,
+    reaped: Option<Mutex<Arc<BTreeMap<usize, u64>>>>,
 }
 
 impl SharedWorker {
@@ -150,13 +206,13 @@ impl SharedWorker {
                     None => return Err("HTTP upstream pool busy during startup".into()),
                 }
             };
-            let bindings = guard.with_bytes(|bytes| pool::bind(bytes, &groups, owner, reaped));
             if guard.owner_died() {
+                guard.with_bytes(pool::repair);
                 guard
                     .make_consistent()
                     .map_err(|e| format!("HTTP upstream pool: {e}"))?;
             }
-            bindings?
+            guard.with_bytes(|bytes| pool::bind(bytes, &groups, owner, reaped))?
         };
         // A passive trial may still be uploading, waiting for the response
         // head or streaming the body. Only reclaim an abandoned attempt after
@@ -171,14 +227,37 @@ impl SharedWorker {
             trial_timeout_ms,
             deferred: Mutex::default(),
             final_flush: OnceLock::new(),
+            reaped: groups.values().any(|g| g.rows != 0).then(Mutex::default),
         }))
     }
 
-    pub(super) fn defer(&self, group: &Arc<Group>) {
-        self.deferred
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push_back(Arc::downgrade(group));
+    fn with_pool<R>(&self, op: impl FnOnce(&mut [u8]) -> R) -> Result<R, Access> {
+        let mut guard = try_pool_lock(|| self.memory.try_region(POOL))?;
+        if guard.owner_died() {
+            guard.with_bytes(pool::repair);
+            guard.make_consistent().map_err(|_| Access::Failed)?;
+        }
+        Ok(guard.with_bytes(op))
+    }
+
+    // A survivor must also refund a dead worker when respawn is disabled.
+    // The master publishes a fresh snapshot only on a confirmed exit.
+    pub(crate) fn reap(&self, reaped: &Arc<BTreeMap<usize, u64>>) -> Result<(), String> {
+        let Some(last) = &self.reaped else {
+            return Ok(());
+        };
+        let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+        if !Arc::ptr_eq(&last, reaped) {
+            if !reaped.is_empty() {
+                match self.with_pool(|bytes| pool::reap(bytes, reaped)) {
+                    Ok(()) => {}
+                    Err(Access::Busy) => return Ok(()),
+                    Err(_) => return Err("HTTP upstream shared region unavailable".into()),
+                }
+            }
+            *last = reaped.clone();
+        }
+        Ok(())
     }
 
     /// Called only after the last connection has drained. A final request
@@ -193,21 +272,19 @@ impl SharedWorker {
                 >= Duration::from_millis(100)
     }
 
-    pub(crate) fn flush(&self) -> Result<(), String> {
+    pub(crate) fn flush(self: &Arc<Self>) -> Result<(), String> {
         // Never hold the queue mutex while acquiring a group's local lock.
         let queue = || self.deferred.lock().unwrap_or_else(|p| p.into_inner());
         let budget = queue().len().min(128);
         for _ in 0..budget {
-            let Some(weak) = queue().pop_front() else {
+            let Some(entry) = queue().pop_front() else {
                 break;
             };
-            if let Some(group) = weak.upgrade() {
-                match group.flush() {
-                    Ok(true) => {}
-                    Ok(false) | Err(Access::Busy) => queue().push_back(weak),
-                    Err(Access::Failed | Access::Full) => {
-                        return Err("HTTP upstream shared region unavailable".into());
-                    }
+            match entry.flush(self) {
+                Ok(true) => {}
+                Ok(false) | Err(Access::Busy) => queue().push_back(entry),
+                Err(Access::Failed | Access::Full) => {
+                    return Err("HTTP upstream shared region unavailable".into());
                 }
             }
         }
@@ -218,7 +295,38 @@ impl SharedWorker {
 #[derive(Debug)]
 pub(super) struct Region {
     pub(super) worker: Arc<SharedWorker>,
-    binding: Binding,
+    binding: Arc<Binding>,
+}
+
+#[derive(Debug)]
+struct Deferred {
+    binding: Arc<Binding>,
+    states: Arc<Mutex<LocalState>>,
+    policy: Arc<ProxyHealthConfig>,
+}
+
+impl Deferred {
+    // A short batch preserves completion order without monopolizing the
+    // interprocess lock. Retry any remainder on the next worker tick.
+    fn flush(&self, worker: &Arc<SharedWorker>) -> Result<bool, Access> {
+        let region = Region {
+            worker: worker.clone(),
+            binding: self.binding.clone(),
+        };
+        let mut local = self.states.lock().unwrap_or_else(|p| p.into_inner());
+        let LocalState { nodes, pending } = &mut *local;
+        if pending.len() == 1 {
+            region.report(&self.policy, nodes, pending[0])?;
+            pending.pop_front();
+            return Ok(true);
+        }
+        region.transact(nodes, |states| {
+            for report in pending.drain(..pending.len().min(16)) {
+                self.policy.apply(states, report);
+            }
+            pending.is_empty()
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -250,8 +358,20 @@ impl Region {
             .ok_or("missing or invalid HTTP upstream binding")?;
         Ok(Self {
             worker: worker.clone(),
-            binding: binding.clone(),
+            binding: Arc::new(binding.clone()),
         })
+    }
+
+    pub(super) fn defer(&self, states: &Arc<Mutex<LocalState>>, policy: &Arc<ProxyHealthConfig>) {
+        self.worker
+            .deferred
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push_back(Deferred {
+                binding: self.binding.clone(),
+                states: states.clone(),
+                policy: policy.clone(),
+            });
     }
 
     pub(super) fn transact<R>(
@@ -264,7 +384,7 @@ impl Region {
 
     pub(super) fn report(
         &self,
-        group: &Group,
+        policy: &ProxyHealthConfig,
         states: &mut [State],
         report: Report,
     ) -> Result<(), Access> {
@@ -272,27 +392,39 @@ impl Region {
             // A success on an already healthy node usually changes nothing.
             // Read the published state under the same lock as a full update:
             // a failure recorded by another worker must still be cleared.
-            if let Outcome::Request { ok: Some(true), .. } = report.outcome {
+            if let Outcome::Request {
+                generation,
+                ok,
+                release,
+            } = report.outcome
+            {
                 let offset = self.binding.nodes[report.index] + published;
                 let node = decode(&bytes[offset..][..NODE_BYTES]);
-                if node.down_since == 0 && node.trial_until == 0 && node.failures == 0 {
+                // A stale verdict or ordinary cancellation also changes
+                // only the load. A cancelled trial must clear its lease.
+                if generation != node.generation
+                    || (node.trial_until == 0
+                        && (ok.is_none()
+                            || (ok == Some(true) && node.down_since == 0 && node.failures == 0)))
+                {
+                    if release {
+                        let load = &self.binding.loads[report.index];
+                        load.set(bytes, load.active(bytes) - 1);
+                    }
                     return;
                 }
             }
-            self.commit(bytes, published, states, |nodes| group.apply(nodes, report));
+            self.commit(bytes, published, states, |nodes| {
+                policy.apply(nodes, report)
+            });
         })
     }
 
     fn with_region<R>(&self, op: impl FnOnce(&mut [u8], usize) -> R) -> Result<R, Access> {
-        let mut guard = try_pool_lock(|| self.worker.memory.try_region(POOL))?;
-        let result = guard.with_bytes(|bytes| {
+        self.worker.with_pool(|bytes| {
             let published = bytes[self.binding.selector] as usize * NODE_BYTES;
             op(bytes, published)
-        });
-        if guard.owner_died() {
-            guard.make_consistent().map_err(|_| Access::Failed)?;
-        }
-        Ok(result)
+        })
     }
 
     // Never overwrite the published copy. If a worker dies halfway through
@@ -308,7 +440,13 @@ impl Region {
         for (node, &offset) in states.iter_mut().zip(&self.binding.nodes) {
             *node = decode(&bytes[offset + published..][..NODE_BYTES]);
         }
+        for (node, load) in states.iter_mut().zip(&self.binding.loads) {
+            node.active = load.active(bytes);
+        }
         let result = update(states);
+        for (node, load) in states.iter().zip(&self.binding.loads) {
+            load.set(bytes, node.active);
+        }
         for (node, &offset) in states.iter().zip(&self.binding.nodes) {
             encode(node, &mut bytes[offset + next..][..NODE_BYTES]);
         }
@@ -331,6 +469,7 @@ fn encode(state: &State, dst: &mut [u8]) {
 
 fn decode(src: &[u8]) -> State {
     State {
+        active: 0,
         credit: i64::from_le_bytes(src[..8].try_into().unwrap()),
         failures: u16::from_le_bytes(src[8..10].try_into().unwrap()),
         missed_probes: u16::from_le_bytes(src[10..12].try_into().unwrap()),
@@ -344,6 +483,8 @@ fn decode(src: &[u8]) -> State {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    use super::super::Group;
     use super::*;
     use crate::HttpConfig;
 
@@ -397,7 +538,7 @@ mod tests {
         let mut config = HttpConfig::parse(Some(&text.parse().unwrap())).unwrap();
         let groups = requested(&config);
         assert_eq!(groups.len(), 4);
-        assert_eq!(groups.values().sum::<usize>(), 6);
+        assert_eq!(groups.values().map(|g| g.nodes).sum::<usize>(), 6);
         config.sites.reverse();
         assert_eq!(requested(&config), groups);
     }
@@ -438,6 +579,43 @@ mod tests {
         assert_ne!(groups("api.test"), groups("api.test:443"));
         assert_ne!(groups("[::1]:80"), groups("[::1:80]"));
         assert_ne!(groups("*"), groups("api.test"));
+    }
+
+    #[test]
+    fn reload_identity_tracks_effective_balance_for_named_and_inline_groups() {
+        let keys = |policy: &str| {
+            let group: crate::UpstreamConfig = toml::from_str(&format!(
+                "backends=[{{address='localhost:8001'}},{{address='localhost:8002'}}]\n{policy}"
+            ))
+            .unwrap();
+            let route = crate::RouteConfig {
+                proxy_balance: Some(group.balance),
+                proxy_hash_key: group.hash_key.clone(),
+                proxy_sticky_cookie: group.sticky_cookie.clone(),
+                proxy_backends: Some(group.backends.clone()),
+                ..Default::default()
+            };
+            [
+                named("api", &group, crate::ProxyHttpVersion::V1),
+                inline(&route, None),
+            ]
+        };
+        let hash = |key: &str| keys(&format!("balance='consistent_hash'\nhash_key='{key}'"));
+        let sticky = |name: &str| keys(&format!("balance='sticky'\nsticky_cookie='{name}'"));
+        assert_eq!(keys("balance='consistent_hash'"), hash("uri"));
+        assert_eq!(keys("balance='sticky'"), sticky("MAIA_ROUTE"));
+        assert_eq!(hash("header:X-Tenant"), hash("header:x-tenant"));
+        for (before, after) in [
+            (keys(""), keys("balance='least_conn'")),
+            (keys("balance='ip_hash'"), hash("uri")),
+            (hash("uri"), hash("path")),
+            (hash("header:x"), hash("header:y")),
+            (hash("cookie:Session"), hash("cookie:session")),
+            (sticky("ROUTE"), sticky("route")),
+        ] {
+            assert_ne!(before[0], after[0], "named group");
+            assert_ne!(before[1], after[1], "inline group");
+        }
     }
 
     #[test]
@@ -518,6 +696,33 @@ mod tests {
     }
 
     #[test]
+    fn least_conn_capacity_includes_totals_and_worker_charges_only_for_multi_node_groups() {
+        for (nodes, rows) in [(1, 0), (2, 1), (23, 1), (24, 2), (64, 3)] {
+            let backends = (0..nodes)
+                .map(|i| format!("{{address='localhost:{}'}}", 8000 + i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let value = toml::from_str(&format!(
+                r#"
+                listen = ["127.0.0.1:8080"]
+                [[routes]]
+                proxy_balance = "least_conn"
+                proxy_backends = [{backends}]
+                proxy_health = {{fall=2}}
+            "#
+            ))
+            .unwrap();
+            let mut config = HttpConfig::parse(Some(&value)).unwrap();
+            let bytes = (2 + 1 + nodes + 3 * rows) * BLOCK;
+            assert!(regions(&config, bytes, 2).is_ok());
+            assert!(regions(&config, bytes - 1, 2).is_err(), "{nodes} nodes");
+            let key = inline(&config.routes[0], None);
+            config.routes[0].proxy_balance = None;
+            assert_ne!(inline(&config.routes[0], None), key);
+        }
+    }
+
+    #[test]
     fn pool_layout_is_fixed_and_only_referenced_managed_groups_need_blocks() {
         let value = toml::from_str(
             r#"
@@ -551,11 +756,11 @@ mod tests {
         let groups = requested(&config);
         assert_eq!(groups.len(), 3);
         assert_eq!(
-            groups[&named("api", &config.upstreams["api"], crate::ProxyHttpVersion::V1)],
+            groups[&named("api", &config.upstreams["api"], crate::ProxyHttpVersion::V1)].nodes,
             2
         );
-        assert_eq!(groups[&inline(&config.routes[3], None)], 1);
-        assert_eq!(groups[&inline(&config.routes[4], None)], 2);
+        assert_eq!(groups[&inline(&config.routes[3], None)].nodes, 1);
+        assert_eq!(groups[&inline(&config.routes[4], None)].nodes, 2);
         // Three groups, five nodes and two workers.
         let bytes = BLOCK * 10;
         let plan = regions(&config, bytes, 2).unwrap();
@@ -569,6 +774,9 @@ mod tests {
     #[test]
     fn identity_includes_backend_order_and_health_and_tls_configuration() {
         let mut group = crate::UpstreamConfig {
+            balance: Default::default(),
+            hash_key: None,
+            sticky_cookie: None,
             max_in_flight: crate::config::default_group_limit(),
             backends: vec![
                 crate::ProxyBackend::new("localhost:8081"),
@@ -637,6 +845,148 @@ mod tests {
         .unwrap();
         proxy.group.bind(&worker, &proxy.region.unwrap()).unwrap();
         proxy.group
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn least_conn_deferred_release_survives_the_last_handler() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let worker = a.shared.get().unwrap().worker.clone();
+        let pick = a.select(0, Instant::now()).unwrap();
+        let index = pick.index;
+        let guard = memory.try_region(POOL).unwrap().unwrap();
+        drop(pick);
+        drop(a);
+        drop(guard);
+        worker.flush().unwrap();
+        assert_eq!(b.with_states(|s| s[index].active).unwrap(), 0);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn cannot_transfer_live_local_reservations_to_shared_memory() {
+        for balance in ["least_conn", "round_robin"] {
+            let (memory, config) = setup(&format!(
+                "balance='{balance}'\nbackends=[{{address='localhost:8081'}}, {{address='localhost:8082'}}]",
+            ));
+            let bound = make_group(&memory, &config, 0);
+            let worker = &bound.shared.get().unwrap().worker;
+            let proxy = crate::ReverseProxyHandler::from_named(
+                "api",
+                &config.upstreams["api"],
+                None,
+                config.referenced_upstreams()["api"].1,
+                &aeg_maia::net::tls::TlsContextManager::default(),
+            )
+            .unwrap();
+            let key = proxy.region.unwrap();
+            let pick = proxy.group.select(0, Instant::now()).unwrap();
+            let result = proxy.group.bind(worker, &key);
+            drop(pick);
+            assert!(result.is_err(), "{balance}");
+            proxy.group.bind(worker, &key).unwrap();
+            assert_eq!(bound.with_states(|s| s[0].active).unwrap(), 0);
+        }
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn least_conn_cancellation_on_healthy_node_needs_no_health_snapshot() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]",
+        );
+        let group = make_group(&memory, &config, 0);
+        let selector = group.shared.get().unwrap().binding.selector;
+        let current = || {
+            memory
+                .try_region(POOL)
+                .unwrap()
+                .unwrap()
+                .with_bytes(|b| b[selector])
+        };
+        let pick = group.select(0, Instant::now()).unwrap();
+        let old = current();
+        drop(pick);
+        assert_eq!(current(), old);
+        assert_eq!(group.with_states(|s| s[0].active).unwrap(), 0);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn least_conn_concurrent_reservations_are_globally_weighted() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081',weight=2}, {address='localhost:8082'}]",
+        );
+        let groups: Vec<_> = (0..4)
+            .map(|slot| make_group(&memory, &config, slot))
+            .collect();
+        let start = std::sync::Barrier::new(groups.len());
+        let picks = std::thread::scope(|scope| {
+            let handles: Vec<_> = groups
+                .iter()
+                .map(|group| {
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        let mut held = Vec::new();
+                        while held.len() < 50 {
+                            match group.try_select(0, Instant::now()) {
+                                Ok(Some(pick)) => held.push(pick),
+                                Err(Access::Busy) => std::thread::yield_now(),
+                                _ => panic!("healthy node unavailable"),
+                            }
+                        }
+                        held
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        // With isolated 2:1 schedulers every worker would pick 33 + 17.
+        let count = picks.iter().filter(|pick| pick.index == 0).count();
+        assert_eq!(count, 133);
+        let active = || {
+            groups[0]
+                .with_states(|states| [states[0].active, states[1].active])
+                .unwrap()
+        };
+        assert_eq!(active(), [133, 67]);
+        drop(picks);
+        assert_eq!(active(), [0, 0]);
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
+    fn least_conn_retains_failed_bodies_and_refunds_deferred_stale_completions() {
+        let (memory, config) = setup(
+            "balance='least_conn'\nbackends=[{address='localhost:8081'}, {address='localhost:8082'}]\nhealth={fall=2}",
+        );
+        let a = make_group(&memory, &config, 0);
+        let b = make_group(&memory, &config, 1);
+        let now = Instant::now();
+        let mut first = a.select(0, now).unwrap();
+        first.record(false, now);
+        for _ in 0..3 {
+            assert_eq!(b.select(0, now).unwrap().index, 1);
+        }
+        let next = a.select(1 << 1, now).unwrap();
+        next.report(false, now);
+        let guard = memory.try_region(POOL).unwrap().unwrap();
+        drop(first);
+        assert!(matches!(a.try_select(0, now), Err(Access::Busy)));
+        drop(guard);
+        a.shared.get().unwrap().worker.flush().unwrap();
+        let due = now + a.policy.interval();
+        b.select(1 << 1, due).unwrap().report(true, due);
+        let picks = std::array::from_fn::<_, 4, _>(|_| b.select(0, due).unwrap().index);
+        assert_eq!(picks, [0, 1, 0, 1]);
     }
 
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]

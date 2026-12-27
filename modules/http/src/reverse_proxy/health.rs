@@ -77,6 +77,7 @@ impl Probe {
             group_slot: None,
             body_timeout: None,
             pending: None,
+            preference: Default::default(),
             tried: 0,
             setup_deadline: deadline,
             dial: Dial::new(now, deadline, 1),

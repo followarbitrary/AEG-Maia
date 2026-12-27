@@ -328,7 +328,7 @@ impl Pool {
                 let mut guard = self.idle.lock().unwrap_or_else(|p| p.into_inner());
                 guard.as_mut()?.entries.take_http(key, peers)?
             };
-            if Instant::now() >= entry.expires {
+            if crate::clock::deadline_reached(entry.expires) {
                 continue;
             }
             // EOF or unsolicited bytes might already be queued before the worker

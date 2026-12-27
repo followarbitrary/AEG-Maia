@@ -60,7 +60,7 @@ impl Dial {
         worker: &ExchangeContext,
         waker: &Waker,
     ) -> Result<bool, u16> {
-        if Instant::now() >= self.deadline {
+        if crate::clock::deadline_reached(self.deadline) {
             return Err(504);
         }
         if self.peers.is_none() {

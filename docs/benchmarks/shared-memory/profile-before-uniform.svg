@@ -1,0 +1,616 @@
+<?xml version="1.0" standalone="no"?>
+<svg version="1.1" width="1600" height="326" viewBox="0 0 1600 326" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<!-- Flame graph stack visualization. See https://github.com/brendangregg/FlameGraph for latest version, and http://www.brendangregg.com/flamegraphs.html for examples. -->
+<!-- NOTES:  -->
+<defs>
+	<linearGradient id="background" y1="0" y2="1" x1="0" x2="0" >
+		<stop stop-color="#eeeeee" offset="5%" />
+		<stop stop-color="#eeeeb0" offset="95%" />
+	</linearGradient>
+</defs>
+<style type="text/css">
+	text { font-family:Verdana; font-size:12px; fill:rgb(0,0,0); }
+	#title { text-anchor:middle; font-size:17px}
+	#frames > *:hover { stroke:black; stroke-width:0.5;  }
+</style>
+<rect x="0.0" y="0" width="1600.0" height="326.0" fill="url(#background)"  />
+<text id="title" x="800.00" y="24" >HTTP/1.1 proxy   |   176df06   |   uniform   |   3838 samples</text>
+<g id="frames">
+<g >
+<title>&lt;net::Connection as std::io::Write&gt;::write (75 samples, 1.95%)</title><rect x="845.3" y="117" width="30.9" height="15.0" fill="rgb(240,213,38)" rx="2" ry="2" />
+<text  x="848.28" y="127.5" >&lt;n..</text>
+</g>
+<g >
+<title>&lt;std::os::unix::net::datagram::UnixDatagram&gt;::peek (60 samples, 1.56%)</title><rect x="969.2" y="53" width="24.7" height="15.0" fill="rgb(237,179,35)" rx="2" ry="2" />
+<text  x="972.20" y="63.5" >&lt;..</text>
+</g>
+<g >
+<title>&lt;reverse_proxy::ReverseProxyHandler as types::Handler&gt;::respond (418 samples, 10.89%)</title><rect x="574.0" y="133" width="172.1" height="15.0" fill="rgb(252,193,52)" rx="2" ry="2" />
+<text  x="576.99" y="143.5" >&lt;reverse_proxy::Revers..</text>
+</g>
+<g >
+<title>&lt;HttpModule as module::Module&gt;::on_network_ready (3,546 samples, 92.39%)</title><rect x="96.9" y="229" width="1459.8" height="15.0" fill="rgb(251,174,51)" rx="2" ry="2" />
+<text  x="99.86" y="239.5" >&lt;HttpModule as module::Module&gt;::on_network_ready</text>
+</g>
+<g >
+<title>response::Head::new (52 samples, 1.35%)</title><rect x="1197.7" y="117" width="21.4" height="15.0" fill="rgb(235,165,33)" rx="2" ry="2" />
+<text  x="1200.68" y="127.5" >r..</text>
+</g>
+<g >
+<title>admission::Lease::poll_admit_head (125 samples, 3.26%)</title><rect x="1279.6" y="149" width="51.5" height="15.0" fill="rgb(241,165,40)" rx="2" ry="2" />
+<text  x="1282.60" y="159.5" >admis..</text>
+</g>
+<g >
+<title>core::ptr::drop_in_place&lt;reverse_proxy::Relay&gt; (18 samples, 0.47%)</title><rect x="802.1" y="133" width="7.4" height="15.0" fill="rgb(250,133,50)" rx="2" ry="2" />
+<text  x="805.06" y="143.5" ></text>
+</g>
+<g >
+<title>types::StreamResponse::new (31 samples, 0.81%)</title><rect x="1110.0" y="117" width="12.8" height="15.0" fill="rgb(235,169,33)" rx="2" ry="2" />
+<text  x="1112.99" y="127.5" ></text>
+</g>
+<g >
+<title>v1::parser::RequestParser::decode_head (239 samples, 6.23%)</title><rect x="1419.2" y="149" width="98.3" height="15.0" fill="rgb(241,108,40)" rx="2" ry="2" />
+<text  x="1422.16" y="159.5" >v1::parser:..</text>
+</g>
+<g >
+<title>sccp (37 samples, 0.96%)</title><rect x="857.2" y="85" width="15.3" height="15.0" fill="rgb(249,180,48)" rx="2" ry="2" />
+<text  x="860.22" y="95.5" ></text>
+</g>
+<g >
+<title>net::Notifications::deliver_ready (20 samples, 0.52%)</title><rect x="43.8" y="197" width="8.2" height="15.0" fill="rgb(251,194,51)" rx="2" ry="2" />
+<text  x="46.76" y="207.5" ></text>
+</g>
+<g >
+<title>v1::connection::State::io_deadline (14 samples, 0.36%)</title><rect x="1229.4" y="165" width="5.7" height="15.0" fill="rgb(246,108,46)" rx="2" ry="2" />
+<text  x="1232.37" y="175.5" ></text>
+</g>
+<g >
+<title>core::ptr::drop_in_place&lt;reverse_proxy::balance::Selection&gt; (20 samples, 0.52%)</title><rect x="465.3" y="117" width="8.2" height="15.0" fill="rgb(249,133,48)" rx="2" ry="2" />
+<text  x="468.31" y="127.5" ></text>
+</g>
+<g >
+<title>std::thread::local::LocalKey&lt;T&gt;::with (90 samples, 2.34%)</title><rect x="532.8" y="165" width="37.1" height="15.0" fill="rgb(235,146,33)" rx="2" ry="2" />
+<text  x="535.82" y="175.5" >std..</text>
+</g>
+<g >
+<title>&lt;core::hash::sip::Hasher&lt;S&gt; as core::hash::Hasher&gt;::write (17 samples, 0.44%)</title><rect x="425.0" y="101" width="7.0" height="15.0" fill="rgb(240,220,38)" rx="2" ry="2" />
+<text  x="427.97" y="111.5" ></text>
+</g>
+<g >
+<title>sccp (51 samples, 1.33%)</title><rect x="1033.4" y="37" width="21.0" height="15.0" fill="rgb(249,180,48)" rx="2" ry="2" />
+<text  x="1036.42" y="47.5" ></text>
+</g>
+<g >
+<title>ring::digest::Context::finish (34 samples, 0.89%)</title><rect x="1378.0" y="117" width="14.0" height="15.0" fill="rgb(236,161,34)" rx="2" ry="2" />
+<text  x="1380.99" y="127.5" ></text>
+</g>
+<g >
+<title>net::direct::dispatch_ready (15 samples, 0.39%)</title><rect x="45.8" y="165" width="6.2" height="15.0" fill="rgb(251,194,51)" rx="2" ry="2" />
+<text  x="48.82" y="175.5" ></text>
+</g>
+<g >
+<title>__kernel_clock_gettime (25 samples, 0.65%)</title><rect x="1340.9" y="133" width="10.3" height="15.0" fill="rgb(236,119,34)" rx="2" ry="2" />
+<text  x="1343.94" y="143.5" ></text>
+</g>
+<g >
+<title>core::ptr::drop_in_place&lt;reverse_proxy::UpstreamBody&gt; (132 samples, 3.44%)</title><rect x="457.5" y="149" width="54.3" height="15.0" fill="rgb(248,133,48)" rx="2" ry="2" />
+<text  x="460.49" y="159.5" >core:..</text>
+</g>
+<g >
+<title>net::direct::Batch::capture (22 samples, 0.57%)</title><rect x="43.3" y="213" width="9.1" height="15.0" fill="rgb(242,194,41)" rx="2" ry="2" />
+<text  x="46.35" y="223.5" ></text>
+</g>
+<g >
+<title>&lt;net::Connection as std::io::Read&gt;::read (68 samples, 1.77%)</title><rect x="541.1" y="149" width="28.0" height="15.0" fill="rgb(241,213,40)" rx="2" ry="2" />
+<text  x="544.06" y="159.5" >&lt;..</text>
+</g>
+<g >
+<title>scheduler::Entry::drive (3,420 samples, 89.11%)</title><rect x="145.9" y="197" width="1407.9" height="15.0" fill="rgb(238,164,36)" rx="2" ry="2" />
+<text  x="148.85" y="207.5" >scheduler::Entry::drive</text>
+</g>
+<g >
+<title>alloc_slot (16 samples, 0.42%)</title><rect x="643.6" y="85" width="6.6" height="15.0" fill="rgb(243,128,42)" rx="2" ry="2" />
+<text  x="646.56" y="95.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::dial::Dial::resolve (47 samples, 1.22%)</title><rect x="902.5" y="101" width="19.4" height="15.0" fill="rgb(244,155,43)" rx="2" ry="2" />
+<text  x="905.51" y="111.5" ></text>
+</g>
+<g >
+<title>memchr::memmem::searcher::searcher_kind_neon (14 samples, 0.36%)</title><rect x="1479.3" y="117" width="5.7" height="15.0" fill="rgb(250,144,49)" rx="2" ry="2" />
+<text  x="1482.26" y="127.5" ></text>
+</g>
+<g >
+<title>memcpy (28 samples, 0.73%)</title><rect x="519.7" y="165" width="11.5" height="15.0" fill="rgb(248,144,48)" rx="2" ry="2" />
+<text  x="522.65" y="175.5" ></text>
+</g>
+<g >
+<title>net::connector::Connector::service_into (21 samples, 0.55%)</title><rect x="86.2" y="245" width="8.6" height="15.0" fill="rgb(245,194,44)" rx="2" ry="2" />
+<text  x="89.16" y="255.5" ></text>
+</g>
+<g >
+<title>&lt;reverse_proxy::UpstreamBody as core::ops::drop::Drop&gt;::drop (122 samples, 3.18%)</title><rect x="460.0" y="133" width="50.2" height="15.0" fill="rgb(246,193,45)" rx="2" ry="2" />
+<text  x="462.96" y="143.5" >&lt;reve..</text>
+</g>
+<g >
+<title>exchange::&lt;impl types::ExchangePoll&gt;::advance (16 samples, 0.42%)</title><rect x="809.5" y="149" width="6.6" height="15.0" fill="rgb(251,161,51)" rx="2" ry="2" />
+<text  x="812.47" y="159.5" ></text>
+</g>
+<g >
+<title>admission::Lease::buffer_limit (16 samples, 0.42%)</title><rect x="339.7" y="165" width="6.6" height="15.0" fill="rgb(237,165,35)" rx="2" ry="2" />
+<text  x="342.75" y="175.5" ></text>
+</g>
+<g >
+<title>ring::digest::dynstate::sha256_block_data_order (29 samples, 0.76%)</title><rect x="1380.0" y="85" width="12.0" height="15.0" fill="rgb(243,161,41)" rx="2" ry="2" />
+<text  x="1383.05" y="95.5" ></text>
+</g>
+<g >
+<title>&lt;reverse_proxy::Relay as types::Exchange&gt;::buffered_bytes (16 samples, 0.42%)</title><rect x="1244.2" y="149" width="6.6" height="15.0" fill="rgb(238,193,36)" rx="2" ry="2" />
+<text  x="1247.19" y="159.5" ></text>
+</g>
+<g >
+<title>&lt;net::Connection as std::io::Write&gt;::write (80 samples, 2.08%)</title><rect x="289.1" y="165" width="32.9" height="15.0" fill="rgb(240,213,38)" rx="2" ry="2" />
+<text  x="292.11" y="175.5" >&lt;n..</text>
+</g>
+<g >
+<title>ring::digest::BlockContext::try_finish (33 samples, 0.86%)</title><rect x="1378.4" y="101" width="13.6" height="15.0" fill="rgb(236,161,34)" rx="2" ry="2" />
+<text  x="1381.40" y="111.5" ></text>
+</g>
+<g >
+<title>__clock_gettime (16 samples, 0.42%)</title><rect x="30.6" y="213" width="6.6" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="33.58" y="223.5" ></text>
+</g>
+<g >
+<title>&lt;core::iter::adapters::chain::Chain&lt;A,B&gt; as core::iter::traits::iterator::Iterator&gt;::fold (21 samples, 0.55%)</title><rect x="202.3" y="149" width="8.6" height="15.0" fill="rgb(243,220,41)" rx="2" ry="2" />
+<text  x="205.25" y="159.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::response::prefetched_head (73 samples, 1.90%)</title><rect x="1058.1" y="69" width="30.1" height="15.0" fill="rgb(241,155,40)" rx="2" ry="2" />
+<text  x="1061.12" y="79.5" >re..</text>
+</g>
+<g >
+<title>sccp (56 samples, 1.46%)</title><rect x="545.6" y="117" width="23.0" height="15.0" fill="rgb(249,180,48)" rx="2" ry="2" />
+<text  x="548.59" y="127.5" >s..</text>
+</g>
+<g >
+<title>all (3,838 samples, 100%)</title><rect x="10.0" y="277" width="1580.0" height="15.0" fill="rgb(255,230,55)" rx="2" ry="2" />
+<text  x="13.00" y="287.5" ></text>
+</g>
+<g >
+<title>net::Connection::try_watch_idle (101 samples, 2.63%)</title><rect x="955.6" y="85" width="41.6" height="15.0" fill="rgb(240,194,39)" rx="2" ry="2" />
+<text  x="958.61" y="95.5" >net..</text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (44 samples, 1.15%)</title><rect x="903.7" y="85" width="18.2" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="906.74" y="95.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::balance::shared::SharedWorker::with_pool (106 samples, 2.76%)</title><rect x="660.9" y="85" width="43.6" height="15.0" fill="rgb(237,155,36)" rx="2" ry="2" />
+<text  x="663.85" y="95.5" >reve..</text>
+</g>
+<g >
+<title>__libc_malloc_impl (22 samples, 0.57%)</title><rect x="1112.5" y="101" width="9.0" height="15.0" fill="rgb(238,154,36)" rx="2" ry="2" />
+<text  x="1115.46" y="111.5" ></text>
+</g>
+<g >
+<title>core::ptr::drop_in_place&lt;v1::parser::parse_head::{{closure}}&gt; (16 samples, 0.42%)</title><rect x="1461.1" y="133" width="6.6" height="15.0" fill="rgb(243,133,42)" rx="2" ry="2" />
+<text  x="1464.15" y="143.5" ></text>
+</g>
+<g >
+<title>core::ptr::drop_in_place&lt;v1::connection::Work&gt; (19 samples, 0.50%)</title><rect x="801.6" y="149" width="7.9" height="15.0" fill="rgb(238,133,36)" rx="2" ry="2" />
+<text  x="804.65" y="159.5" ></text>
+</g>
+<g >
+<title>[unknown] (25 samples, 0.65%)</title><rect x="1340.9" y="117" width="10.3" height="15.0" fill="rgb(242,180,40)" rx="2" ry="2" />
+<text  x="1343.94" y="127.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::request::prepare_head (49 samples, 1.28%)</title><rect x="713.5" y="101" width="20.2" height="15.0" fill="rgb(241,155,40)" rx="2" ry="2" />
+<text  x="716.55" y="111.5" ></text>
+</g>
+<g >
+<title>types::current_http_date (40 samples, 1.04%)</title><rect x="1202.6" y="101" width="16.5" height="15.0" fill="rgb(245,169,45)" rx="2" ry="2" />
+<text  x="1205.62" y="111.5" ></text>
+</g>
+<g >
+<title>platform::linux::Poller::wait_worker (23 samples, 0.60%)</title><rect x="1557.1" y="245" width="9.4" height="15.0" fill="rgb(238,165,36)" rx="2" ry="2" />
+<text  x="1560.07" y="255.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::response::Decoder::next_head (211 samples, 5.50%)</title><rect x="1010.4" y="85" width="86.8" height="15.0" fill="rgb(241,155,40)" rx="2" ry="2" />
+<text  x="1013.36" y="95.5" >reverse_pr..</text>
+</g>
+<g >
+<title>alloc::task::raw_waker::wake_by_ref (17 samples, 0.44%)</title><rect x="45.0" y="181" width="7.0" height="15.0" fill="rgb(245,128,44)" rx="2" ry="2" />
+<text  x="47.99" y="191.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::pool::Pool::put (88 samples, 2.29%)</title><rect x="473.5" y="117" width="36.3" height="15.0" fill="rgb(234,155,31)" rx="2" ry="2" />
+<text  x="476.54" y="127.5" >rev..</text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (39 samples, 1.02%)</title><rect x="486.3" y="85" width="16.1" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="489.31" y="95.5" ></text>
+</g>
+<g >
+<title>admission::shared::Shared::try_reserve (54 samples, 1.41%)</title><rect x="1285.0" y="117" width="22.2" height="15.0" fill="rgb(240,165,38)" rx="2" ry="2" />
+<text  x="1287.95" y="127.5" >a..</text>
+</g>
+<g >
+<title>v1::connection::State::drive (3,201 samples, 83.40%)</title><rect x="224.1" y="181" width="1317.7" height="15.0" fill="rgb(238,108,36)" rx="2" ry="2" />
+<text  x="227.07" y="191.5" >v1::connection::State::drive</text>
+</g>
+<g >
+<title>reverse_proxy::response::Decoder::read_head (235 samples, 6.12%)</title><rect x="1005.0" y="117" width="96.8" height="15.0" fill="rgb(241,155,40)" rx="2" ry="2" />
+<text  x="1008.01" y="127.5" >reverse_pro..</text>
+</g>
+<g >
+<title>__pthread_mutex_trylock_owner (18 samples, 0.47%)</title><rect x="370.2" y="133" width="7.4" height="15.0" fill="rgb(244,141,43)" rx="2" ry="2" />
+<text  x="373.21" y="143.5" ></text>
+</g>
+<g >
+<title>router::RequestPolicy::checked_target (35 samples, 0.91%)</title><rect x="750.6" y="117" width="14.4" height="15.0" fill="rgb(237,164,35)" rx="2" ry="2" />
+<text  x="753.60" y="127.5" ></text>
+</g>
+<g >
+<title>sccp (45 samples, 1.17%)</title><rect x="975.4" y="37" width="18.5" height="15.0" fill="rgb(249,180,48)" rx="2" ry="2" />
+<text  x="978.37" y="47.5" ></text>
+</g>
+<g >
+<title>v1::parser::parse_request_line (17 samples, 0.44%)</title><rect x="1510.5" y="133" width="7.0" height="15.0" fill="rgb(246,108,46)" rx="2" ry="2" />
+<text  x="1513.55" y="143.5" ></text>
+</g>
+<g >
+<title>admission::Lease::finish_request (247 samples, 6.44%)</title><rect x="346.3" y="165" width="101.7" height="15.0" fill="rgb(235,165,33)" rx="2" ry="2" />
+<text  x="349.34" y="175.5" >admission::L..</text>
+</g>
+<g >
+<title>__clock_gettime (17 samples, 0.44%)</title><rect x="1572.7" y="213" width="7.0" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="1575.71" y="223.5" ></text>
+</g>
+<g >
+<title>v1::connection::State::request_storage (18 samples, 0.47%)</title><rect x="1543.1" y="181" width="7.4" height="15.0" fill="rgb(248,108,47)" rx="2" ry="2" />
+<text  x="1546.07" y="191.5" ></text>
+</g>
+<g >
+<title>&lt;router::Router as types::Handler&gt;::respond_http1 (473 samples, 12.32%)</title><rect x="572.8" y="149" width="194.7" height="15.0" fill="rgb(231,200,29)" rx="2" ry="2" />
+<text  x="575.76" y="159.5" >&lt;router::Router as types:..</text>
+</g>
+<g >
+<title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Read&gt;::read (60 samples, 1.56%)</title><rect x="543.9" y="133" width="24.7" height="15.0" fill="rgb(241,182,40)" rx="2" ry="2" />
+<text  x="546.94" y="143.5" >&lt;..</text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (35 samples, 0.91%)</title><rect x="933.8" y="85" width="14.4" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="936.79" y="95.5" ></text>
+</g>
+<g >
+<title>&lt;core::hash::sip::Hasher&lt;S&gt; as core::hash::Hasher&gt;::write (18 samples, 0.47%)</title><rect x="1307.6" y="101" width="7.4" height="15.0" fill="rgb(240,220,38)" rx="2" ry="2" />
+<text  x="1310.59" y="111.5" ></text>
+</g>
+<g >
+<title>admission::shared::Shared::release (234 samples, 6.10%)</title><rect x="348.4" y="149" width="96.3" height="15.0" fill="rgb(247,165,46)" rx="2" ry="2" />
+<text  x="351.39" y="159.5" >admission::..</text>
+</g>
+<g >
+<title>[unknown] (30 samples, 0.78%)</title><rect x="1205.9" y="69" width="12.4" height="15.0" fill="rgb(242,180,40)" rx="2" ry="2" />
+<text  x="1208.91" y="79.5" ></text>
+</g>
+<g >
+<title>__clock_gettime (35 samples, 0.91%)</title><rect x="933.8" y="69" width="14.4" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="936.79" y="79.5" ></text>
+</g>
+<g >
+<title>net::ConnectionState::idle_transport (78 samples, 2.03%)</title><rect x="965.1" y="69" width="32.1" height="15.0" fill="rgb(238,194,36)" rx="2" ry="2" />
+<text  x="968.08" y="79.5" >ne..</text>
+</g>
+<g >
+<title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Write&gt;::write (57 samples, 1.49%)</title><rect x="851.5" y="101" width="23.4" height="15.0" fill="rgb(240,182,38)" rx="2" ry="2" />
+<text  x="854.46" y="111.5" >&lt;..</text>
+</g>
+<g >
+<title>std::thread::local::LocalKey&lt;T&gt;::with (16 samples, 0.42%)</title><rect x="734.1" y="101" width="6.6" height="15.0" fill="rgb(235,146,33)" rx="2" ry="2" />
+<text  x="737.13" y="111.5" ></text>
+</g>
+<g >
+<title>__libc_malloc_impl (42 samples, 1.09%)</title><rect x="632.9" y="101" width="17.3" height="15.0" fill="rgb(238,154,36)" rx="2" ry="2" />
+<text  x="635.86" y="111.5" ></text>
+</g>
+<g >
+<title>alloc::collections::btree::map::IntoIter&lt;K,V,A&gt;::dying_next (15 samples, 0.39%)</title><rect x="1461.6" y="117" width="6.1" height="15.0" fill="rgb(230,128,27)" rx="2" ry="2" />
+<text  x="1464.56" y="127.5" ></text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (17 samples, 0.44%)</title><rect x="1572.7" y="229" width="7.0" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="1575.71" y="239.5" ></text>
+</g>
+<g >
+<title>net::reactor::ConnectionReactor::service (18 samples, 0.47%)</title><rect x="87.4" y="229" width="7.4" height="15.0" fill="rgb(246,194,46)" rx="2" ry="2" />
+<text  x="90.39" y="239.5" ></text>
+</g>
+<g >
+<title>net::Notifications::deliver_network (25 samples, 0.65%)</title><rect x="42.1" y="229" width="10.3" height="15.0" fill="rgb(236,194,34)" rx="2" ry="2" />
+<text  x="45.11" y="239.5" ></text>
+</g>
+<g >
+<title>memchr::memmem::FinderBuilder::build_forward_with_ranker (14 samples, 0.36%)</title><rect x="1473.5" y="117" width="5.8" height="15.0" fill="rgb(238,144,36)" rx="2" ry="2" />
+<text  x="1476.50" y="127.5" ></text>
+</g>
+<g >
+<title>v1::connection::State::finish_response (211 samples, 5.50%)</title><rect x="1133.0" y="149" width="86.9" height="15.0" fill="rgb(246,108,45)" rx="2" ry="2" />
+<text  x="1136.04" y="159.5" >v1::connec..</text>
+</g>
+<g >
+<title>&lt;core::iter::adapters::enumerate::Enumerate&lt;I&gt; as core::iter::traits::iterator::Iterator&gt;::next (17 samples, 0.44%)</title><rect x="1067.6" y="53" width="7.0" height="15.0" fill="rgb(230,220,27)" rx="2" ry="2" />
+<text  x="1070.59" y="63.5" ></text>
+</g>
+<g >
+<title>core::hash::BuildHasher::hash_one (19 samples, 0.50%)</title><rect x="1307.2" y="117" width="7.8" height="15.0" fill="rgb(251,133,50)" rx="2" ry="2" />
+<text  x="1310.18" y="127.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::dial::Dial::poll (288 samples, 7.50%)</title><rect x="885.6" y="117" width="118.6" height="15.0" fill="rgb(229,155,26)" rx="2" ry="2" />
+<text  x="888.63" y="127.5" >reverse_proxy:..</text>
+</g>
+<g >
+<title>v1::parser::RequestParser::parse_at (648 samples, 16.88%)</title><rect x="1251.6" y="165" width="266.8" height="15.0" fill="rgb(226,108,24)" rx="2" ry="2" />
+<text  x="1254.61" y="175.5" >v1::parser::RequestParser::parse_at</text>
+</g>
+<g >
+<title>ring_core_0_17_14__sha256_block_data_order_hw (48 samples, 1.25%)</title><rect x="1397.3" y="85" width="19.8" height="15.0" fill="rgb(226,161,23)" rx="2" ry="2" />
+<text  x="1400.34" y="95.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::pool::Pool::checkout (199 samples, 5.18%)</title><rect x="922.3" y="101" width="81.9" height="15.0" fill="rgb(234,155,32)" rx="2" ry="2" />
+<text  x="925.27" y="111.5" >reverse_p..</text>
+</g>
+<g >
+<title>ring::digest::Context::update (57 samples, 1.49%)</title><rect x="1393.6" y="117" width="23.5" height="15.0" fill="rgb(245,161,45)" rx="2" ry="2" />
+<text  x="1396.63" y="127.5" >r..</text>
+</g>
+<g >
+<title>v1::parser::recycle_head (44 samples, 1.15%)</title><rect x="1520.4" y="165" width="18.1" height="15.0" fill="rgb(241,108,40)" rx="2" ry="2" />
+<text  x="1523.43" y="175.5" ></text>
+</g>
+<g >
+<title>memchr::memmem::find (29 samples, 0.76%)</title><rect x="1473.1" y="133" width="11.9" height="15.0" fill="rgb(248,144,48)" rx="2" ry="2" />
+<text  x="1476.08" y="143.5" ></text>
+</g>
+<g >
+<title>request_id::for_turn::{{closure}} (191 samples, 4.98%)</title><rect x="1339.3" y="149" width="78.6" height="15.0" fill="rgb(238,171,36)" rx="2" ry="2" />
+<text  x="1342.29" y="159.5" >request_i..</text>
+</g>
+<g >
+<title>proxy::&lt;impl config::HttpConfig&gt;::forwarded_client_ip (36 samples, 0.94%)</title><rect x="1316.2" y="133" width="14.9" height="15.0" fill="rgb(237,184,35)" rx="2" ry="2" />
+<text  x="1319.24" y="143.5" ></text>
+</g>
+<g >
+<title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Write&gt;::write (56 samples, 1.46%)</title><rect x="298.2" y="149" width="23.0" height="15.0" fill="rgb(240,182,38)" rx="2" ry="2" />
+<text  x="301.17" y="159.5" >&lt;..</text>
+</g>
+<g >
+<title>timer::TimerService::dispatch_with_budget (43 samples, 1.12%)</title><rect x="1570.2" y="245" width="17.7" height="15.0" fill="rgb(237,148,35)" rx="2" ry="2" />
+<text  x="1573.24" y="255.5" ></text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (74 samples, 1.93%)</title><rect x="114.2" y="197" width="30.4" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="117.15" y="207.5" >&lt;s..</text>
+</g>
+<g >
+<title>reverse_proxy::Relay::poll_request (766 samples, 19.96%)</title><rect x="817.3" y="149" width="315.3" height="15.0" fill="rgb(235,155,33)" rx="2" ry="2" />
+<text  x="820.29" y="159.5" >reverse_proxy::Relay::poll_request</text>
+</g>
+<g >
+<title>v1::connection::State::request_storage (20 samples, 0.52%)</title><rect x="1219.9" y="149" width="8.2" height="15.0" fill="rgb(248,108,47)" rx="2" ry="2" />
+<text  x="1222.91" y="159.5" ></text>
+</g>
+<g >
+<title>request_id::generate_with (149 samples, 3.88%)</title><rect x="1356.2" y="133" width="61.3" height="15.0" fill="rgb(235,171,33)" rx="2" ry="2" />
+<text  x="1359.17" y="143.5" >reques..</text>
+</g>
+<g >
+<title>&lt;&amp;std::os::unix::net::stream::UnixStream as std::io::Read&gt;::read (55 samples, 1.43%)</title><rect x="1031.8" y="53" width="22.6" height="15.0" fill="rgb(241,182,40)" rx="2" ry="2" />
+<text  x="1034.77" y="63.5" >&lt;..</text>
+</g>
+<g >
+<title>ring::digest::dynstate::sha256_block_data_order (52 samples, 1.35%)</title><rect x="1395.7" y="101" width="21.4" height="15.0" fill="rgb(243,161,41)" rx="2" ry="2" />
+<text  x="1398.69" y="111.5" >r..</text>
+</g>
+<g >
+<title>ring_core_0_17_14__sha256_block_data_order_hw (28 samples, 0.73%)</title><rect x="1380.5" y="69" width="11.5" height="15.0" fill="rgb(226,161,23)" rx="2" ry="2" />
+<text  x="1383.46" y="79.5" ></text>
+</g>
+<g >
+<title>&lt;std::time::Instant&gt;::elapsed (17 samples, 0.44%)</title><rect x="30.2" y="245" width="7.0" height="15.0" fill="rgb(247,179,47)" rx="2" ry="2" />
+<text  x="33.17" y="255.5" ></text>
+</g>
+<g >
+<title>types::HttpContext::finish_http1 (481 samples, 12.53%)</title><rect x="570.7" y="165" width="198.0" height="15.0" fill="rgb(231,169,29)" rx="2" ry="2" />
+<text  x="573.70" y="175.5" >types::HttpContext::finis..</text>
+</g>
+<g >
+<title>process::worker::run::{{closure}} (3,828 samples, 99.74%)</title><rect x="14.1" y="261" width="1575.9" height="15.0" fill="rgb(238,184,36)" rx="2" ry="2" />
+<text  x="17.12" y="271.5" >process::worker::run::{{closure}}</text>
+</g>
+<g >
+<title>admission::shared::Shared::access_bounded (47 samples, 1.22%)</title><rect x="1285.0" y="101" width="19.3" height="15.0" fill="rgb(250,165,49)" rx="2" ry="2" />
+<text  x="1287.95" y="111.5" ></text>
+</g>
+<g >
+<title>core::ptr::drop_in_place&lt;core::option::Option&lt;v1::connection::OutgoingBody&gt;&gt; (156 samples, 4.06%)</title><rect x="451.3" y="165" width="64.2" height="15.0" fill="rgb(243,133,41)" rx="2" ry="2" />
+<text  x="454.31" y="175.5" >core::p..</text>
+</g>
+<g >
+<title>v1::connection::State::advance_exchange (1,116 samples, 29.08%)</title><rect x="769.1" y="165" width="459.5" height="15.0" fill="rgb(247,108,46)" rx="2" ry="2" />
+<text  x="772.12" y="175.5" >v1::connection::State::advance_exchange</text>
+</g>
+<g >
+<title>sccp (16 samples, 0.42%)</title><rect x="1559.9" y="229" width="6.6" height="15.0" fill="rgb(249,180,48)" rx="2" ry="2" />
+<text  x="1562.95" y="239.5" ></text>
+</g>
+<g >
+<title>&lt;HttpModule as module::Module&gt;::tick (22 samples, 0.57%)</title><rect x="20.3" y="245" width="9.0" height="15.0" fill="rgb(236,174,34)" rx="2" ry="2" />
+<text  x="23.29" y="255.5" ></text>
+</g>
+<g >
+<title>&lt;net::Connection as std::io::Read&gt;::read (64 samples, 1.67%)</title><rect x="1029.3" y="69" width="26.3" height="15.0" fill="rgb(241,213,40)" rx="2" ry="2" />
+<text  x="1032.30" y="79.5" >&lt;..</text>
+</g>
+<g >
+<title>admission::shared::Shared::admit_head (76 samples, 1.98%)</title><rect x="1283.7" y="133" width="31.3" height="15.0" fill="rgb(241,165,40)" rx="2" ry="2" />
+<text  x="1286.72" y="143.5" >ad..</text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (17 samples, 0.44%)</title><rect x="30.2" y="229" width="7.0" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="33.17" y="239.5" ></text>
+</g>
+<g >
+<title>net::direct::Batch::visit (3,552 samples, 92.55%)</title><rect x="94.8" y="245" width="1462.3" height="15.0" fill="rgb(233,194,30)" rx="2" ry="2" />
+<text  x="97.80" y="255.5" >net::direct::Batch::visit</text>
+</g>
+<g >
+<title>v1::connection::State::io_deadline (14 samples, 0.36%)</title><rect x="210.9" y="149" width="5.8" height="15.0" fill="rgb(246,108,46)" rx="2" ry="2" />
+<text  x="213.90" y="159.5" ></text>
+</g>
+<g >
+<title>v1::parser::scrub (19 samples, 0.50%)</title><rect x="1526.6" y="133" width="7.8" height="15.0" fill="rgb(229,108,26)" rx="2" ry="2" />
+<text  x="1529.60" y="143.5" ></text>
+</g>
+<g >
+<title>__clock_gettime (37 samples, 0.96%)</title><rect x="486.7" y="69" width="15.2" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="489.72" y="79.5" ></text>
+</g>
+<g >
+<title>__libc_free (28 samples, 0.73%)</title><rect x="787.2" y="149" width="11.6" height="15.0" fill="rgb(246,154,46)" rx="2" ry="2" />
+<text  x="790.24" y="159.5" ></text>
+</g>
+<g >
+<title>router::Router::lookup (50 samples, 1.30%)</title><rect x="746.9" y="133" width="20.6" height="15.0" fill="rgb(236,164,34)" rx="2" ry="2" />
+<text  x="749.89" y="143.5" ></text>
+</g>
+<g >
+<title>__clock_gettime (38 samples, 0.99%)</title><rect x="614.7" y="85" width="15.7" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="617.75" y="95.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::Relay::poll_relay (739 samples, 19.25%)</title><rect x="826.3" y="133" width="304.3" height="15.0" fill="rgb(243,155,42)" rx="2" ry="2" />
+<text  x="829.35" y="143.5" >reverse_proxy::Relay::poll_relay</text>
+</g>
+<g >
+<title>__clock_gettime (43 samples, 1.12%)</title><rect x="904.2" y="69" width="17.7" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="907.15" y="79.5" ></text>
+</g>
+<g >
+<title>v1::parser::recycled_fields (31 samples, 0.81%)</title><rect x="1521.7" y="149" width="12.7" height="15.0" fill="rgb(245,108,44)" rx="2" ry="2" />
+<text  x="1524.66" y="159.5" ></text>
+</g>
+<g >
+<title>v1::connection::State::request_storage (33 samples, 0.86%)</title><rect x="1237.2" y="165" width="13.6" height="15.0" fill="rgb(248,108,47)" rx="2" ry="2" />
+<text  x="1240.20" y="175.5" ></text>
+</g>
+<g >
+<title>admission::&lt;impl types::HttpContext&gt;::finish_admission (23 samples, 0.60%)</title><rect x="1270.1" y="149" width="9.5" height="15.0" fill="rgb(247,165,46)" rx="2" ry="2" />
+<text  x="1273.13" y="159.5" ></text>
+</g>
+<g >
+<title>core::hash::BuildHasher::hash_one (101 samples, 2.63%)</title><rect x="390.4" y="117" width="41.6" height="15.0" fill="rgb(251,133,50)" rx="2" ry="2" />
+<text  x="393.39" y="127.5" >cor..</text>
+</g>
+<g >
+<title>net::reactor::ConnectionReactor::dispatch_ready (82 samples, 2.14%)</title><rect x="52.4" y="229" width="33.8" height="15.0" fill="rgb(251,194,51)" rx="2" ry="2" />
+<text  x="55.40" y="239.5" >ne..</text>
+</g>
+<g >
+<title>core::str::iter::SplitInternal&lt;P&gt;::next_back (15 samples, 0.39%)</title><rect x="1324.9" y="117" width="6.2" height="15.0" fill="rgb(242,133,40)" rx="2" ry="2" />
+<text  x="1327.88" y="127.5" ></text>
+</g>
+<g >
+<title>__clock_gettime (72 samples, 1.88%)</title><rect x="115.0" y="181" width="29.6" height="15.0" fill="rgb(236,144,34)" rx="2" ry="2" />
+<text  x="117.98" y="191.5" >__..</text>
+</g>
+<g >
+<title>scheduler::Entry::arm (64 samples, 1.67%)</title><rect x="193.6" y="181" width="26.4" height="15.0" fill="rgb(234,164,32)" rx="2" ry="2" />
+<text  x="196.61" y="191.5" >s..</text>
+</g>
+<g >
+<title>v1::connection::State::deadline (46 samples, 1.20%)</title><rect x="200.6" y="165" width="18.9" height="15.0" fill="rgb(246,108,46)" rx="2" ry="2" />
+<text  x="203.60" y="175.5" ></text>
+</g>
+<g >
+<title>wire::release (19 samples, 0.50%)</title><rect x="1122.8" y="117" width="7.8" height="15.0" fill="rgb(247,108,46)" rx="2" ry="2" />
+<text  x="1125.75" y="127.5" ></text>
+</g>
+<g >
+<title>memcpy (31 samples, 0.81%)</title><rect x="581.0" y="117" width="12.8" height="15.0" fill="rgb(248,144,48)" rx="2" ry="2" />
+<text  x="583.99" y="127.5" ></text>
+</g>
+<g >
+<title>scheduler::Scheduler::network_ready (3,530 samples, 91.97%)</title><rect x="103.4" y="213" width="1453.3" height="15.0" fill="rgb(251,164,51)" rx="2" ry="2" />
+<text  x="106.45" y="223.5" >scheduler::Scheduler::network_ready</text>
+</g>
+<g >
+<title>admission::table::Table::release (131 samples, 3.41%)</title><rect x="378.0" y="133" width="54.0" height="15.0" fill="rgb(247,165,46)" rx="2" ry="2" />
+<text  x="381.04" y="143.5" >admis..</text>
+</g>
+<g >
+<title>&lt;std::sys::pal::unix::time::Timespec&gt;::now (40 samples, 1.04%)</title><rect x="614.3" y="101" width="16.5" height="15.0" fill="rgb(236,179,35)" rx="2" ry="2" />
+<text  x="617.34" y="111.5" ></text>
+</g>
+<g >
+<title>net::reactor::ConnectionReactor::update (72 samples, 1.88%)</title><rect x="56.5" y="213" width="29.7" height="15.0" fill="rgb(245,194,45)" rx="2" ry="2" />
+<text  x="59.52" y="223.5" >ne..</text>
+</g>
+<g >
+<title>reverse_proxy::upload::RequestBody::finish (19 samples, 0.50%)</title><rect x="1102.2" y="117" width="7.8" height="15.0" fill="rgb(236,155,34)" rx="2" ry="2" />
+<text  x="1105.17" y="127.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::pool::Pool::retain (73 samples, 1.90%)</title><rect x="479.7" y="101" width="30.1" height="15.0" fill="rgb(247,155,46)" rx="2" ry="2" />
+<text  x="482.72" y="111.5" >re..</text>
+</g>
+<g >
+<title>__libc_free (27 samples, 0.70%)</title><rect x="328.2" y="165" width="11.1" height="15.0" fill="rgb(246,154,46)" rx="2" ry="2" />
+<text  x="331.22" y="175.5" ></text>
+</g>
+<g >
+<title>v1::parser::fill_text (21 samples, 0.55%)</title><rect x="1499.0" y="117" width="8.7" height="15.0" fill="rgb(230,108,27)" rx="2" ry="2" />
+<text  x="1502.02" y="127.5" ></text>
+</g>
+<g >
+<title>v1::parser::HeadFields::push (37 samples, 0.96%)</title><rect x="1492.4" y="133" width="15.3" height="15.0" fill="rgb(236,108,34)" rx="2" ry="2" />
+<text  x="1495.43" y="143.5" ></text>
+</g>
+<g >
+<title>v1::response::encode (103 samples, 2.68%)</title><rect x="1177.1" y="133" width="42.4" height="15.0" fill="rgb(250,108,49)" rx="2" ry="2" />
+<text  x="1180.09" y="143.5" >v1:..</text>
+</g>
+<g >
+<title>reverse_proxy::response::Decoder::poll_head (233 samples, 6.07%)</title><rect x="1005.8" y="101" width="96.0" height="15.0" fill="rgb(241,155,40)" rx="2" ry="2" />
+<text  x="1008.84" y="111.5" >reverse_pro..</text>
+</g>
+<g >
+<title>net::connector::Connector::dispatch_ready_into (108 samples, 2.81%)</title><rect x="41.7" y="245" width="44.5" height="15.0" fill="rgb(245,194,44)" rx="2" ry="2" />
+<text  x="44.70" y="255.5" >net:..</text>
+</g>
+<g >
+<title>__kernel_clock_gettime (30 samples, 0.78%)</title><rect x="1205.9" y="85" width="12.4" height="15.0" fill="rgb(236,119,34)" rx="2" ry="2" />
+<text  x="1208.91" y="95.5" ></text>
+</g>
+<g >
+<title>sccp (37 samples, 0.96%)</title><rect x="302.7" y="133" width="15.2" height="15.0" fill="rgb(249,180,48)" rx="2" ry="2" />
+<text  x="305.70" y="143.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::response::scan_frame (19 samples, 0.50%)</title><rect x="1088.2" y="69" width="7.8" height="15.0" fill="rgb(241,155,40)" rx="2" ry="2" />
+<text  x="1091.17" y="79.5" ></text>
+</g>
+<g >
+<title>reverse_proxy::balance::Group::select_for (118 samples, 3.07%)</title><rect x="655.9" y="101" width="48.6" height="15.0" fill="rgb(242,155,41)" rx="2" ry="2" />
+<text  x="658.91" y="111.5" >reve..</text>
+</g>
+<g >
+<title>reverse_proxy::ReverseProxyHandler::prepare_relay (360 samples, 9.38%)</title><rect x="593.8" y="117" width="148.2" height="15.0" fill="rgb(243,155,42)" rx="2" ry="2" />
+<text  x="596.75" y="127.5" >reverse_proxy::Rev..</text>
+</g>
+</g>
+</svg>

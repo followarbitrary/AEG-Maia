@@ -80,6 +80,26 @@ fn recycled_methods_across_a_batch_keep_exact_charges() {
     assert_eq!(shorter, "GET");
 }
 
+// When a short value changes length, keep its already scrubbed buffer for
+// the next matching length. Take first so even colliding lengths can alternate.
+// The common equal-length path never touches the four extra slots (128 B total).
+fn fill_value(mut spare: String, value: &str) -> String {
+    let old = spare.capacity();
+    let len = value.len();
+    if old != len && (1..=32).contains(&old) && (1..=32).contains(&len) {
+        debug_assert!(spare.is_empty());
+        thread_local! {
+            static VALUES: [Cell<String>; 4] = const { [const { Cell::new(String::new()) }; 4] };
+        }
+        spare = VALUES.with(|slots| {
+            let candidate = slots[len % slots.len()].take();
+            slots[old % slots.len()].set(spare);
+            candidate
+        });
+    }
+    fill_text(spare, value)
+}
+
 fn fill_text(mut spare: String, value: &str) -> String {
     // Use exactly the capacity this request would have been charged.
     if spare.capacity() != value.len() {
@@ -105,7 +125,7 @@ impl HeadFields {
     pub(crate) fn push(&mut self, name: &str, value: &str) {
         if let Some(field) = self.headers.get_mut(self.used) {
             field.name = fill_text(std::mem::take(&mut field.name), name);
-            field.value = fill_text(std::mem::take(&mut field.value), value);
+            field.value = fill_value(std::mem::take(&mut field.value), value);
         } else {
             self.headers.push(Header {
                 name: name.to_owned(),
@@ -684,7 +704,17 @@ impl RequestParser {
         {
             self.head_scan_bytes += prefix.len() - start;
         }
-        let head_end = memmem::find(&prefix[start..], b"\r\n\r\n").map(|offset| start + offset + 4);
+        // Amortize the searcher's SIMD setup across complete request heads.
+        // Tiny reads keep memmem's short-haystack path.
+        static END: std::sync::LazyLock<memmem::Finder<'static>> =
+            std::sync::LazyLock::new(|| memmem::Finder::new(b"\r\n\r\n"));
+        let rest = &prefix[start..];
+        let head_end = if rest.len() < 64 {
+            memmem::find(rest, b"\r\n\r\n")
+        } else {
+            END.find(rest)
+        }
+        .map(|offset| start + offset + 4);
         // Preserve 431 precedence when a complete delimiter crosses the limit.
         if head_end.is_some_and(|end| end > limits.max_header_bytes) {
             return Err(error(431, "Request headers too large"));
@@ -1348,6 +1378,49 @@ mod tests {
         let concurrent = parsed(wire).request;
         assert_ne!(next.headers.as_ptr(), concurrent.headers.as_ptr());
         assert_ne!(next.uri.as_ptr(), concurrent.uri.as_ptr());
+    }
+
+    #[test]
+    fn short_field_values_reuse_their_exact_capacity_across_length_changes() {
+        let mut head = parsed(&request_with("Cookie: abcdefghi\r\n")).request;
+        let old = head.headers[1].value.as_ptr();
+        recycle_head(&mut head);
+        let mut second = parsed(&request_with("X: 1234567890\r\n")).request;
+        let ten = second.headers[1].value.as_ptr();
+        let mut third = parsed(&request_with("X: 12345678901\r\n")).request;
+        recycle_head(&mut third);
+        let current = parsed(&request_with("X: 123456789\r\n")).request;
+        assert_eq!(current.headers[1].value.as_ptr(), old);
+        assert_eq!(current.headers[1].value, "123456789");
+        assert_eq!(current.headers[1].value.capacity(), 9);
+        assert_eq!(second.headers[1].value, "1234567890");
+        recycle_head(&mut second);
+        let mut long = parsed(&request_with("X: 12345678901234\r\n")).request;
+        assert_eq!(long.headers[1].value.capacity(), 14);
+        recycle_head(&mut long);
+        let other = parsed(&request_with("X: 0987654321\r\n")).request;
+        assert_eq!(other.headers[1].value.as_ptr(), ten);
+        assert_eq!(other.headers[1].value, "0987654321");
+        assert_eq!(current.headers[1].value, "123456789");
+    }
+
+    #[test]
+    fn field_value_slot_collisions_never_change_buffer_charges() {
+        // Several of these lengths share a slot. Cover empty, boundary,
+        // oversized and multi-byte inputs on both sides of the exchange.
+        for from in [0, 1, 5, 9, 28, 32, 33, 128, 129] {
+            for to in [0, 1, 5, 9, 28, 32, 33, 128, 129] {
+                let mut spare = "a".repeat(from);
+                scrub(&mut spare);
+                let mut value = "é".repeat(to / 2);
+                if to % 2 != 0 {
+                    value.push('x');
+                }
+                let field = fill_value(spare, &value);
+                assert_eq!(field, value);
+                assert_eq!(field.capacity(), to);
+            }
+        }
     }
 
     #[test]

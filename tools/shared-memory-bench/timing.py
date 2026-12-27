@@ -4,13 +4,16 @@ Instrument each server copy before assembly. Supply the client main.rs copy
 only once. Use the resulting binaries with the normal run.py --plain --tails
 --client runner and MAIA_TIMING_DIR set to a fresh absolute directory.
 The report joins each client's monotonic completion order to the serial runner CSV.
-Use spares instead of instrument to count capacity misses only.
+Use spares to count capacity misses or heap to count allocator calls by
+requested size. The latter requires run.py --heap-dir on the diagnostic run.
 
 With --gap-details, marks_since_previous counts marks from the end of
 the preceding gap through the start of this one, inclusive. Tail requests
 meet or exceed the run's P99.9. Coverage counts each (port, sequence)
 once per run, while tail_gap_ns sums each disjoint gap for every tail
-request spanning it. Missing milestones alone do not prove CPU inactivity.
+request spanning it. gap-workers.csv pairs the nearest server marks per
+Worker. Offsets are relative to the gap start, including negative values.
+Missing milestones alone do not prove CPU inactivity.
 """
 import argparse
 from bisect import bisect_right
@@ -22,6 +25,8 @@ from statistics import median
 import struct
 import sys
 
+RUN_FIELDS = ("round", "version", "case", "workers", "keys")
+
 
 def patch(text, old, new):
     if text.count(old) != 1:
@@ -32,6 +37,19 @@ def patch(text, old, new):
 def check_copies(files, originals):
     if any(path.samefile(orig) for path, orig in zip(files, originals, strict=True)):
         raise ValueError("pass independent source copies, never the original files or hardlinks")
+
+
+def heap(source):
+    """Install a counting System allocator in a disposable HTTP server copy."""
+    lib = source / "modules/http/src/lib.rs"
+    check_copies([lib], [Path(__file__).resolve().parents[2] / "modules/http/src/lib.rs"])
+    start = 'let _ = ctx.logger.info(self.name(), "HTTP module started");'
+    stop = 'fn stop(&self, ctx: &WorkerContext) {'
+    text = patch(lib.read_text(), start, start + "\n            bench_heap::start();")
+    text = patch(text, stop, stop + "\n        bench_heap::stop();")
+    with lib.with_name("bench_heap.rs").open("x") as helper:
+        helper.write(Path(__file__).with_name("heap.rs").read_text())
+    lib.write_text(text + "\nmod bench_heap;\n")
 
 
 def spares(source):
@@ -251,7 +269,7 @@ def summarize(writer, client, row):
         means = [round(x / n, 1) if n else "" for x in sums[1:8]]
         if not proxy:
             means[3:6] = [""] * 3
-        writer.writerow([row[k] for k in ("round", "version", "case", "workers", "keys")]
+        writer.writerow([row[k] for k in RUN_FIELDS]
                         + [key, n, *means, sums[8], round(sums[9] / n, 1) if n else "",
                            ":".join(map(str, counts[key]))])
     return totals["at_or_above_p999"][:2]
@@ -283,17 +301,54 @@ def progress_gaps(client, details=None):
         previous = stamp
     pending = sum(any(a <= first and b >= last for a, b in stream) for stream in streams.values())
     if details:
-        row, tail, event_writer, run_writer = details
+        row, tail, event_writer, run_writer, worker_writer = details
         event_rows, run = gap_details(client, row, tail, start, end, events, streams)
         event_writer.writerows(event_rows)
         run_writer.writerow(run)
+        if events:
+            worker_neighbors(client, run[:5], events, streams, worker_writer)
     return end - start, len(events), last - first, pending
+
+
+def worker_neighbors(client, labels, events, streams, writer):
+    """Join server neighbors even when the client already started its next request."""
+    def nearest(candidates, choose):
+        if not candidates:
+            return "", "", None
+        stamp = choose(t for t, _, _ in candidates)
+        tied = [(name, req) for t, name, req in candidates if t == stamp]
+        return (stamp, *tied[0]) if len(tied) == 1 else (stamp, "tie", None)
+
+    stages = ("admit", "write", "head", "flush")
+    for wid, worker in enumerate(sorted(client.parent.glob("worker-*")), 1):
+        sides = [([], []) for _ in events]
+        for port, _, records in read_streams(worker, 4):
+            next(records)  # discard warm-up, as in progress_gaps
+            marks = [(t, name, (port, seq)) for seq, record in enumerate(records)
+                     for name, t in zip(stages, record) if t]
+            # summarize() already verified ordering. Keep two per side to detect ties.
+            for (left, _, _), (before, after) in zip(events, sides):
+                i = bisect_right(marks, left, key=lambda m: m[0])
+                before.extend(marks[max(0, i - 2):i])
+                after.extend(marks[i:i + 2])
+        for index, ((left, right, _), (before, after)) in enumerate(zip(events, sides), 1):
+            a, u, x = nearest(before, max)
+            b, v, y = nearest(after, min)
+            same = int(x == y) if x is not None and y is not None else ""
+            finish = following = ""
+            if same:
+                port, seq = x
+                samples = streams[port]
+                finish = samples[seq][1] - left
+                if seq + 1 < len(samples):
+                    following = samples[seq + 1][0] - left
+            writer.writerow([*labels, index, right - left, wid, u, a - left if u else "",
+                             v, b - left if v else "", same, finish, following])
 
 
 def gap_details(client, row, tail, start, end, events, streams):
     """Classify whole gaps only. A client can finish before its Worker flush mark."""
-    columns = "round version case workers keys".split()
-    labels = [row[k] for k in columns]
+    labels = [row[k] for k in RUN_FIELDS]
     stages = [[0] * 7 for _ in events]
     durations = [[] for _ in events]
     tail_in_gap = [0] * len(events)
@@ -353,10 +408,12 @@ def report(root, manifest, gaps=None, details=None):
                       "pending_at_max_gap".split())
     with ExitStack() as stack:
         if details:
+            if len({tuple(row[k] for k in RUN_FIELDS) for row in rows}) != len(rows):
+                raise ValueError("duplicate run labels in gap details")
             details.mkdir(parents=True, exist_ok=True)
-            events, runs = [csv.writer(stack.enter_context((details / name).open("x")),
-                                       lineterminator="\n")
-                            for name in ("gap-events.csv", "gap-runs.csv")]
+            events, runs, workers = [
+                csv.writer(stack.enter_context((details / name).open("x")), lineterminator="\n")
+                for name in ("gap-events.csv", "gap-runs.csv", "gap-workers.csv")]
             events.writerow("round version case workers keys event start_ns end_ns gap_ns "
                             "marks_since_previous pending to_admit admit_to_write "
                             "write_to_head head_to_flush flush_to_end static_admit_to_flush "
@@ -364,21 +421,24 @@ def report(root, manifest, gaps=None, details=None):
             runs.writerow("round version case workers keys common_start_ns common_end_ns "
                           "gaps_over_1ms sum_gap_ns covered_requests tail_requests tail_total_ns "
                           "covered_tail tail_gap_ns".split())
+            workers.writerow("round version case workers keys event gap_ns worker before before_ns "
+                             "after after_ns same_request client_end_ns next_start_ns".split())
         for row, client in zip(rows, clients):
             if client.name.split("-")[2:] != [row[k] for k in ("workers", "keys", "case")]:
                 raise ValueError(f"run order differs from manifest for {client}")
             tail = summarize(writer, client, row)
 
             if gaps or details:
-                values = progress_gaps(client, (row, tail, events, runs) if details else None)
+                values = progress_gaps(client, (row, tail, events, runs, workers) if details else None)
                 if gaps:
-                    gaps.writerow([row[k] for k in ("round", "version", "case", "workers", "keys")]
+                    gaps.writerow([row[k] for k in RUN_FIELDS]
                                   + list(values))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_subparsers(dest="cmd", required=True)
+    command.add_parser("heap").add_argument("source", type=Path)
     command.add_parser("spares").add_argument("source", type=Path)
     patcher = command.add_parser("instrument")
     patcher.add_argument("source", type=Path)
@@ -389,9 +449,11 @@ def main():
     analyzer.add_argument("--gaps", type=Path,
                           help="write progress gaps to a new CSV (sorts one run in memory)")
     analyzer.add_argument("--gap-details", type=Path, metavar="DIR",
-                          help="write gap-events.csv and gap-runs.csv for gaps over 1 ms")
+                          help="write gap-events.csv, gap-runs.csv and gap-workers.csv for gaps over 1 ms")
     args = parser.parse_args()
-    if args.cmd == "spares":
+    if args.cmd == "heap":
+        heap(args.source)
+    elif args.cmd == "spares":
         spares(args.source)
     elif args.cmd == "instrument":
         instrument(args.source, args.client)

@@ -1,0 +1,5 @@
+version,keys,samples,clock_leaf,clock_resolve,clock_checkout,clock_network_ready,clock_prepare_relay,clock_pool_retain,clock_reactor_service,malloc_leaf,finder_builder_stack,sccp_leaf,vdso_clock_stack,unknown_after_vdso
+before,uniform,3838,284,43,33,70,38,36,10,48,18,242,55,55
+before,hot,4794,324,36,43,90,40,43,11,45,25,289,64,64
+after,uniform,3986,186,0,0,85,27,32,0,43,0,249,128,127
+after,hot,4545,257,0,0,119,52,41,0,39,0,273,124,120

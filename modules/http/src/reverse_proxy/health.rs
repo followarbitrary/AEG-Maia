@@ -213,10 +213,10 @@ impl Checks {
 
 impl ExchangeContext {
     pub(crate) fn poll_health_checks(&self) {
-        self.checks
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .tick(self, Instant::now());
+        let mut checks = self.checks.lock().unwrap_or_else(|p| p.into_inner());
+        if !checks.due.is_empty() || !checks.active.is_empty() {
+            checks.tick(self, Instant::now());
+        }
     }
 }
 

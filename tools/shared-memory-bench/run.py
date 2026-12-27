@@ -1,6 +1,6 @@
 """Run Linux microbenchmarks and real TCP requests in balanced order."""
 import argparse
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 import csv
 import os
 from pathlib import Path
@@ -11,6 +11,8 @@ import socket
 import subprocess as sp
 import tempfile
 import time
+
+import sampling
 
 
 TAIL_COLUMNS = "p999_ns over_1ms over_2ms runqueue_ns timeslices h1_deferred upstream_wait batch_exhausted".split()
@@ -96,7 +98,7 @@ def origins(binary):
             server.wait()
 
 
-def http(folder, work, workers, keys, client_bin, servers):
+def http(folder, work, workers, keys, client_bin, servers, label):
     addr = loopback()
     route = 'path = "/health"\nbody = "ok"'
     if servers:
@@ -140,18 +142,20 @@ access_log = false
                       env=env, stdin=sp.PIPE, stdout=sp.PIPE) as client:
             try:
                 warmup(client, pids, log)
-                before = schedstat(pids)
-                client.stdin.write(b"G")
-                client.stdin.flush()
-                time.sleep(.10)
-                memory = pss(pids)
-                result, _ = client.communicate(timeout=25)
+                profiler = sampling.perf(args.perf_dir / label, pids) if args.perf_dir else nullcontext()
+                with profiler:
+                    before = schedstat(pids)
+                    client.stdin.write(b"G")
+                    client.stdin.flush()
+                    time.sleep(.10)
+                    memory = pss(pids)
+                    result, _ = client.communicate(timeout=25)
+                    used, delay, slices = (a - b for a, b in zip(schedstat(pids), before))
             except BaseException:
                 # Popen.__exit__ waits for the client. It can still be waiting
                 # for a worker stopped by an interrupted warmup.
                 client.kill()
                 raise
-            used, delay, slices = (a - b for a, b in zip(schedstat(pids), before))
             if client.returncode:
                 raise RuntimeError(log.read_text())
             if min(used, delay, slices) < 0:
@@ -163,6 +167,7 @@ access_log = false
         if server.poll() is None:
             os.killpg(server.pid, signal.SIGKILL)
             server.wait()
+    sampling.collect(work, pids, args.heap_dir / label if args.heap_dir else None)
     stats = []
     wait = busy = calls = ""
     if args.plain:
@@ -184,10 +189,10 @@ access_log = false
             ":".join(row[3] for row in stats)], tail
 
 
-def run(folder, case, workers, locks, keys, client_bin, servers):
+def run(folder, case, workers, locks, keys, client_bin, servers, label):
     with tempfile.TemporaryDirectory() as work:
         if case in ("http", "proxy"):
-            return http(folder, Path(work), workers, keys, client_bin or folder / "bench", servers)
+            return http(folder, Path(work), workers, keys, client_bin or folder / "bench", servers, label)
         with sp.Popen([folder / "bench", case, str(workers), str(locks), keys],
                       cwd=work, start_new_session=True, stdout=sp.PIPE) as process:
             try:
@@ -220,9 +225,14 @@ arg.add_argument("--workers", type=int, choices=[1, 4])
 arg.add_argument("--proxy-origin", type=Path,
                  help="use two local tools/http-load origins (default: four workers)")
 arg.add_argument("--plain", action="store_true",
-                 help="use uninstrumented HTTP servers, leaving server counters blank")
+                 help="use HTTP servers without admission probes, leaving those counters blank")
+profiles = arg.add_mutually_exclusive_group()
+profiles.add_argument("--perf-dir", type=Path, help="record Linux Worker user stacks per run")
+profiles.add_argument("--heap-dir", type=Path, help="collect timing.py heap counters per run")
 arg.add_argument("--rounds", type=int, default=3)
 args = arg.parse_args()
+if (args.perf_dir or args.heap_dir) and not (args.only == "http" and args.plain):
+    arg.error("profiling requires --only http --plain")
 if args.rounds < 1 or ((args.reference or args.variant) and not args.after):
     arg.error("positive rounds and an after build for --reference or --variant are required")
 if args.only == "slab" and not args.after:
@@ -267,7 +277,8 @@ with args.output.open("x") as f, origins(args.proxy_origin) as servers:
                     available.reverse()
                 for keys in ("uniform", "hot"):
                     for version, folder in available:
-                        stats, tail = run(folder, case, workers, locks, keys, client, servers)
+                        label = f"{iteration:03}-{version}-{case}-{workers}-{keys}"
+                        stats, tail = run(folder, case, workers, locks, keys, client, servers, label)
                         n, t, _, cpu_ns, wait_ns, *_ = stats
                         row = [iteration, version, case, workers, locks, keys, *stats,
                                round(n * 1e9 / t), round(cpu_ns * 100 / t, 2),

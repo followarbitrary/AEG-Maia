@@ -196,13 +196,15 @@ impl ConnectionReactor {
     pub(super) fn service(&mut self, notifications: &mut Notifications) -> io::Result<()> {
         let mut changes =
             std::mem::take(&mut *self.changes.lock().unwrap_or_else(|p| p.into_inner()));
-        let now = Instant::now();
-        while let Some(&(deadline, token)) = self.handshakes.first() {
-            if deadline > now {
-                break;
+        if !self.handshakes.is_empty() {
+            let now = Instant::now();
+            while let Some(&(deadline, token)) = self.handshakes.first() {
+                if deadline > now {
+                    break;
+                }
+                self.handshakes.pop_first();
+                changes.insert(token);
             }
-            self.handshakes.pop_first();
-            changes.insert(token);
         }
         for token in changes {
             self.update(token, false, notifications)?;

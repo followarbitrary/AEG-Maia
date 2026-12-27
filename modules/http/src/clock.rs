@@ -28,6 +28,30 @@ fn from_realtime(seconds: i64, nanos: u32) -> Option<SystemTime> {
     }
 }
 
+// Linux Instant and rustix both read CLOCK_MONOTONIC. Read the raw clock
+// first so the Instant anchor plus elapsed raw time is an upper bound.
+// Preemption between the two only adds slack. Never use this estimate for
+// scheduling, shared state or declaring expiry.
+#[inline]
+pub(super) fn deadline_reached(deadline: Instant) -> bool {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        use rustix::time::{ClockId, Timespec, clock_gettime};
+        use std::sync::OnceLock;
+        static BASE: OnceLock<(Timespec, Instant)> = OnceLock::new();
+        let &(raw, anchor) =
+            BASE.get_or_init(|| (clock_gettime(ClockId::Monotonic), Instant::now()));
+        let delta = clock_gettime(ClockId::Monotonic)
+            .checked_sub(raw)
+            .and_then(|ts| ts.try_into().ok());
+        reached_since(deadline, anchor, delta, Instant::now)
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "musl")))]
+    {
+        Instant::now() >= deadline
+    }
+}
+
 // Clock values written to the mapping must have the same origin across fork
 // and worker replacement. Never store a Rust Instant or use wall clock time.
 #[cfg(target_os = "linux")]
@@ -130,4 +154,34 @@ fn wall_time_preserves_nanoseconds_on_either_side_of_epoch() {
     ] {
         assert_eq!(from_realtime(seconds, nanos), Some(expected));
     }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_env = "musl")))]
+fn reached_since(
+    deadline: Instant,
+    anchor: Instant,
+    delta: Option<std::time::Duration>,
+    now: impl FnOnce() -> Instant,
+) -> bool {
+    if delta.is_some_and(|d| d < deadline.saturating_duration_since(anchor)) {
+        return false;
+    }
+    now() >= deadline
+}
+
+#[test]
+fn deadline_fast_path_never_decides_expiry_from_an_upper_bound() {
+    use std::time::Duration;
+    let start = Instant::now();
+    let due = start + Duration::from_secs(1);
+    let one = Duration::from_secs(1);
+    let early = one - Duration::from_nanos(1);
+    for estimate in [None, Some(one), Some(one + one)] {
+        assert!(!reached_since(due, start, estimate, || start + early));
+        assert!(reached_since(due, start, estimate, || due));
+    }
+    assert!(reached_since(start, start, Some(Duration::ZERO), || start));
+    assert!(!reached_since(due, start, Some(early), || panic!(
+        "redundant clock read"
+    )));
 }

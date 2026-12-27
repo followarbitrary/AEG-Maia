@@ -8,7 +8,7 @@ use crate::{
     ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
-    module::{PeerInfo, Registry},
+    module::{PeerInfo, QuicReceiveQueues, Registry},
     net::{ListenerBinding, tls::TlsContextManager},
     timer::{DispatchBudget, TimerId, TimerService},
 };
@@ -239,6 +239,91 @@ struct Bindings {
     udp_labels: std::hash::RandomState,
 }
 
+#[cfg(target_os = "linux")]
+fn descriptor_usage() -> std::io::Result<(usize, libc::rlim_t)> {
+    // SAFETY: both fields are integers. getrlimit writes to a live rlimit.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((std::fs::read_dir("/proc/self/fd")?.count(), limit.rlim_cur))
+}
+
+/// Reserve only for a single QUIC address. Each extra socket costs both
+/// descriptors and per-reader buffers, even before a later scale-out.
+#[cfg(target_os = "linux")]
+fn automatic_quic_queues(config: &Config, workers: usize, tcp: usize, plain_udp: usize) -> usize {
+    let limits = config.process.worker_limits;
+    if workers >= 4 || limits.nofile.is_some() || limits.address_space_bytes.is_some() {
+        return workers;
+    }
+    // SAFETY: both fields are integers. getrlimit writes to a live rlimit.
+    let mut memory: libc::rlimit = unsafe { std::mem::zeroed() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut memory) } != 0
+        || memory.rlim_cur != libc::RLIM_INFINITY
+    {
+        return workers;
+    }
+    let Ok((open, soft)) = descriptor_usage() else {
+        return workers;
+    };
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    budget_quic_queues(
+        config,
+        workers,
+        tcp,
+        plain_udp,
+        cpus,
+        soft.saturating_sub(open as u64),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn budget_quic_queues(
+    config: &Config,
+    workers: usize,
+    tcp: usize,
+    plain_udp: usize,
+    cpus: usize,
+    available_fds: u64,
+) -> usize {
+    // Keep the current generation balanced. A spare queue on only one
+    // worker would give it twice as many flows as its peers.
+    let queues = cpus.min(4) / workers * workers;
+    if queues <= workers
+        || queues / workers + (plain_udp + 1).div_ceil(workers) > crate::ipc::MAX_COLLECTION_ITEMS
+    {
+        return workers;
+    }
+    // Reserve enough for a forced reload with the same configuration.
+    // Current log files are already open. Each distinct path is reopened
+    // once by the candidate, even when several levels share it.
+    let outputs = &config.logging.outputs;
+    let log_fds = [
+        &outputs.trace,
+        &outputs.debug,
+        &outputs.info,
+        &outputs.warn,
+        &outputs.error,
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|sink| sink.strip_prefix("file:"))
+    .map(|path| config.logging.resolve_file_path(path))
+    .collect::<BTreeSet<_>>()
+    .len();
+    // Count all binds as new, pre-fork listener duplicates, the control
+    // channel budget of both generations and begin_generation's headroom.
+    let needed = 2 * (tcp + plain_udp) + queues + queues / workers + 4 * workers + log_fds + 8;
+    if needed as u64 > available_fds {
+        workers
+    } else {
+        queues
+    }
+}
+
 impl Bindings {
     fn label(&self, slot: usize, assigned: &UdpAssignment) -> u64 {
         use std::hash::BuildHasher;
@@ -253,18 +338,37 @@ impl Bindings {
     ) -> Result<Self> {
         let mut udp = BTreeMap::<usize, Vec<UdpAssignment>>::new();
         let mut udp_queues = BTreeMap::new();
-        for (index, binding) in registry.udp_listener_plan(config)?.into_iter().enumerate() {
-            let quic = registry.modules().iter().any(|module| {
-                module.name() == binding.module && module.is_quic_listener(&binding.name)
-            });
+        let tcp = registry.listener_plan(config)?;
+        let listeners = registry.udp_receive_plan(config)?;
+        #[cfg(target_os = "linux")]
+        let single_quic = listeners
+            .iter()
+            .filter(|(_, policy)| policy.is_some())
+            .count()
+            == 1;
+        #[cfg(target_os = "linux")]
+        let other_listeners = listeners.len().saturating_sub(1);
+        for (index, (binding, policy)) in listeners.into_iter().enumerate() {
+            let quic = policy.is_some();
             // Never add or remove a group member on reload. Even an uncommitted
             // candidate would immediately divert packets from the active readers.
-            let queues =
-                existing(binding.address).unwrap_or(if quic && cfg!(target_os = "linux") {
-                    slots.len()
-                } else {
-                    1
-                });
+            let queues = match (existing(binding.address), policy) {
+                (Some(bound), Some(QuicReceiveQueues::AtLeast(minimum))) if minimum > bound => {
+                    return Err(format!(
+                        "UDP {} has {bound} QUIC receive queues; increasing to {minimum} requires a master restart",
+                        binding.address,
+                    ).into());
+                }
+                (Some(bound), _) => bound,
+                #[cfg(target_os = "linux")]
+                (None, Some(QuicReceiveQueues::AtLeast(minimum))) => slots.len().max(minimum),
+                #[cfg(target_os = "linux")]
+                (None, Some(QuicReceiveQueues::Auto)) if single_quic => {
+                    automatic_quic_queues(config, slots.len(), tcp.len(), other_listeners)
+                }
+                (None, Some(_)) if cfg!(target_os = "linux") => slots.len(),
+                _ => 1,
+            };
             udp_queues.insert(binding.address, queues);
             if !quic {
                 if queues > 1 {
@@ -305,6 +409,17 @@ impl Bindings {
                 )
                 .into());
             }
+            // Offline validation only knows the requested minimum. A live
+            // group can be wider, especially after shrinking the worker set.
+            // Reject this before TerminateOldest can disturb any generation.
+            if let Some(limit) = config.process.worker_limits.nofile {
+                let needed = tcp.len() + assigned.len() + 4;
+                if limit < needed as u64 {
+                    return Err(format!(
+                        "worker slot {slot}: process.worker_limits.nofile needs at least {needed} for assigned listeners, got {limit}"
+                    ).into());
+                }
+            }
         }
         Ok(Self {
             tls: Default::default(),
@@ -318,7 +433,7 @@ impl Bindings {
                         .resolve(config.process.workers)?,
                 )
                 .collect(),
-            tcp: registry.listener_plan(config)?,
+            tcp,
             udp,
             udp_queues,
             udp_labels: Default::default(),
@@ -663,19 +778,23 @@ impl Master {
         Ok(())
     }
 
-    fn begin_generation(&mut self, mut candidate: Candidate) -> Result<()> {
-        let config = candidate.config.clone();
-        self.check_shared_layout(&config)?;
+    fn plan_generation(&self, config: &Config) -> Result<(Vec<usize>, Bindings)> {
         let slots: Vec<_> = (0..)
             .filter(|s| !self.children.contains_key(s) && !self.restarts.contains_key(s))
             .take(config.process.workers)
             .collect();
-        let bindings = Arc::new(Bindings {
-            tls: std::mem::take(&mut candidate.tls),
-            ..Bindings::plan(&self.registry, &config, &slots, |addr| {
-                self.udp_listeners.get(&addr).map(Vec::len)
-            })?
-        });
+        let bindings = Bindings::plan(&self.registry, config, &slots, |addr| {
+            self.udp_listeners.get(&addr).map(Vec::len)
+        })?;
+        Ok((slots, bindings))
+    }
+
+    fn begin_generation(&mut self, mut candidate: Candidate) -> Result<()> {
+        let config = candidate.config.clone();
+        self.check_shared_layout(&config)?;
+        let (slots, mut bindings) = self.plan_generation(&config)?;
+        bindings.tls = std::mem::take(&mut candidate.tls);
+        let bindings = Arc::new(bindings);
         // validate_loaded already encoded this immutable worker snapshot
         // before any preparation or deferral of the generation.
         // Bind new listener addresses transactionally. Existing descriptors remain open.
@@ -727,11 +846,7 @@ impl Master {
         // Fail before creating a partial generation under low nofile.
         #[cfg(target_os = "linux")]
         {
-            let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let open = std::fs::read_dir("/proc/self/fd")?.count();
+            let (open, soft) = descriptor_usage()?;
             let needed = open
                 .saturating_add(config.process.workers.saturating_mul(2))
                 .saturating_add(bindings.tcp.len())
@@ -744,10 +859,9 @@ impl Master {
                         .unwrap_or_default(),
                 )
                 .saturating_add(8);
-            if needed as u64 > limit.rlim_cur {
+            if needed as u64 > soft {
                 return Err(format!(
-                    "RLIMIT_NOFILE too low: need approximately {needed}, soft limit {}",
-                    limit.rlim_cur
+                    "RLIMIT_NOFILE too low: need approximately {needed}, soft limit {soft}"
                 )
                 .into());
             }
@@ -1371,6 +1485,9 @@ impl Master {
                         return Err("draining generation limit reached".into());
                     }
                     DrainingOverflow::TerminateOldest => {
+                        // Reject incompatible queue reservations before killing
+                        // a draining worker. Slots can change during reap.
+                        self.plan_generation(&candidate.config)?;
                         // Kill first, but keep tracking until waitpid confirms exit. Do not
                         // exceed the bound just because SIGKILL has been sent.
                         let count = self.draining.len() - process.max_draining_generations + 1;
@@ -3088,7 +3205,7 @@ mod tests {
         }
     }
 
-    struct TestQuic(Vec<SocketAddr>);
+    struct TestQuic(Vec<SocketAddr>, QuicReceiveQueues);
 
     impl crate::module::Module for TestQuic {
         fn name(&self) -> &str {
@@ -3105,6 +3222,109 @@ mod tests {
         fn is_quic_listener(&self, _: &str) -> bool {
             true
         }
+
+        fn quic_receive_queues(
+            &self,
+            _: &Config,
+        ) -> std::result::Result<QuicReceiveQueues, String> {
+            Ok(self.1)
+        }
+    }
+
+    #[test]
+    fn quic_auto_balances_queues_and_reserves_reload_descriptors() {
+        let mut config = Config::default();
+        config.logging.outputs.info = vec!["file:access.log".into()];
+        config.logging.outputs.warn = vec!["file:access.log".into(), "file:errors.log".into()];
+        let queues = |workers, cpus, fds| budget_quic_queues(&config, workers, 1, 0, cpus, fds);
+        assert_eq!(queues(1, 12, 100), 4);
+        assert_eq!(queues(2, 3, 100), 2);
+        assert_eq!(queues(3, 4, 100), 3);
+        assert_eq!(queues(3, 1, 100), 3);
+        // 2 TCP + 4 UDP + 2 UDP duplicates + 8 control + 2 logs + 8 spare.
+        assert_eq!(queues(2, 4, 20), 2);
+        assert_eq!(queues(2, 4, 25), 2);
+        assert_eq!(queues(2, 4, 26), 4);
+    }
+
+    #[test]
+    fn quic_shrink_checks_actual_queue_width_before_terminating_oldest() {
+        let mut registry = Registry::new();
+        let address = SocketAddr::from(([127, 0, 0, 1], 8080));
+        registry
+            .register(Arc::new(TestQuic(
+                vec![address],
+                QuicReceiveQueues::AtLeast(1),
+            )))
+            .unwrap();
+        let mut config = Config::default();
+        config.process.workers = 1;
+        config.process.draining_overflow = DrainingOverflow::TerminateOldest;
+        config.process.worker_limits.nofile = Some(16);
+        registry.validate(&config).unwrap();
+        assert!(
+            Bindings::plan(&registry, &config, &[7], |_| Some(32)).is_err_and(|e| e
+                .to_string()
+                .contains("worker slot 7: process.worker_limits.nofile needs at least 36"))
+        );
+        config.process.worker_limits.nofile = Some(36);
+        assert_eq!(
+            Bindings::plan(&registry, &config, &[7], |_| Some(32))
+                .unwrap()
+                .udp[&7]
+                .len(),
+            32
+        );
+    }
+
+    #[test]
+    fn quic_receive_queues_respect_resources_and_existing_groups() {
+        use QuicReceiveQueues::{AtLeast, Auto, PerWorker};
+        let addr = SocketAddr::from(([127, 0, 0, 1], 8080));
+        let other = SocketAddr::from(([127, 0, 0, 1], 8081));
+        let plan = |config: &Config, addresses, policy, slots: &[usize], bound| {
+            let mut registry = Registry::new();
+            registry
+                .register(Arc::new(TestQuic(addresses, policy)))
+                .unwrap();
+            Bindings::plan(&registry, config, slots, |_| bound)
+        };
+        let mut config = Config::default();
+        config.process.workers = 1;
+        let single = |cfg: &Config, policy| {
+            plan(cfg, vec![addr], policy, &[5], None)
+                .unwrap()
+                .udp_queues[&addr]
+        };
+        assert_eq!(single(&config, PerWorker), 1);
+        assert_eq!(single(&config, AtLeast(4)), 4);
+        let cap = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(4);
+        assert!((1..=cap).contains(&single(&config, Auto)));
+        let multi = plan(&config, vec![addr, other], Auto, &[5], None).unwrap();
+        assert_eq!(multi.udp_queues, BTreeMap::from([(addr, 1), (other, 1)]));
+        config.process.worker_limits.nofile = Some(64);
+        assert_eq!(single(&config, Auto), 1);
+        assert_eq!(single(&config, AtLeast(4)), 4);
+        config.process.worker_limits.nofile = None;
+        config.process.worker_limits.address_space_bytes = Some(1 << 30);
+        assert_eq!(single(&config, Auto), 1);
+
+        config.process.workers = 4;
+        let slots = [4, 6, 7, 9];
+        let start = plan(&config, vec![addr], AtLeast(1), &slots, None).unwrap();
+        assert_eq!(start.udp_queues[&addr], 4);
+        let reload = |policy| plan(&config, vec![addr], policy, &slots, Some(2));
+        for policy in [Auto, PerWorker, AtLeast(1), AtLeast(2)] {
+            let bindings = reload(policy).unwrap();
+            assert_eq!(bindings.udp_queues[&addr], 2);
+            assert_eq!(slots.map(|slot| bindings.udp[&slot][0].queue), [0, 1, 0, 1]);
+        }
+        assert!(
+            reload(AtLeast(3)).is_err_and(|error| error.to_string().contains("master restart"))
+        );
     }
 
     #[test]
@@ -3115,7 +3335,9 @@ mod tests {
         let addresses: Vec<_> = (8100..8117)
             .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
             .collect();
-        registry.register(Arc::new(TestQuic(addresses))).unwrap();
+        registry
+            .register(Arc::new(TestQuic(addresses, QuicReceiveQueues::PerWorker)))
+            .unwrap();
         assert!(
             Bindings::plan(&registry, &Config::default(), &[1], |_| Some(256))
                 .is_err_and(|e| e.to_string().contains("too many UDP queues"))
@@ -3135,7 +3357,10 @@ mod tests {
                 let extra = SocketAddr::from(([127, 0, 0, 2], address.port()));
                 master
                     .registry
-                    .register(Arc::new(TestQuic(vec![address])))
+                    .register(Arc::new(TestQuic(
+                        vec![address],
+                        QuicReceiveQueues::PerWorker,
+                    )))
                     .unwrap();
                 master.bindings = Arc::new(
                     Bindings::plan(&master.registry, &master.config, &[0, 1], |_| None).unwrap(),
@@ -3154,7 +3379,10 @@ mod tests {
                 // one newly declared address. No grants before commit.
                 let mut registry = Registry::new();
                 registry
-                    .register(Arc::new(TestQuic(vec![address, extra])))
+                    .register(Arc::new(TestQuic(
+                        vec![address, extra],
+                        QuicReceiveQueues::PerWorker,
+                    )))
                     .unwrap();
                 let new = Arc::new(
                     Bindings::plan(&registry, &master.config, &[2], |addr| {
@@ -3249,7 +3477,10 @@ mod tests {
             let address = SocketAddr::from(([127, 0, 0, 1], 8443));
             master
                 .registry
-                .register(Arc::new(TestQuic(vec![address])))
+                .register(Arc::new(TestQuic(
+                    vec![address],
+                    QuicReceiveQueues::PerWorker,
+                )))
                 .unwrap();
             let bindings = |slot| {
                 Arc::new(

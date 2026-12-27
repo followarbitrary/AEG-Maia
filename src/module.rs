@@ -8,7 +8,8 @@
 //! shared layout planning from the master's snapshot. Constructors, `name`, registration,
 //! `validate`, `validate_and_declare_tls`, `client_tls_policies`,
 //! `register_variables`, `validate_variables`, `listeners`,
-//! `udp_listeners`, `is_quic_listener`, `shared_regions` and `shared_zones` are pure declaration
+//! `udp_listeners`, `is_quic_listener`, `quic_receive_queues`, `shared_regions`
+//! and `shared_zones` are pure declaration
 //! operations: they MUST NOT create threads or sockets, initialize threaded
 //! runtimes, or leave any lock held across fork. Validation and requirement
 //! planning must not acquire runtime resources or mutate live worker state.
@@ -110,6 +111,34 @@ pub struct WorkerContext {
     pub peer_transport: Arc<dyn crate::peer::PeerTransport>,
 }
 
+/// Initial Linux SO_REUSEPORT group size for a module's QUIC listeners.
+/// Each group keeps its original size until the address is released.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QuicReceiveQueues {
+    /// Start with one receive queue per worker.
+    PerWorker,
+    /// Allow the supervisor to reserve spare queues for later growth.
+    Auto,
+    /// At least this many queues per address, including on reload.
+    AtLeast(usize),
+}
+
+impl QuicReceiveQueues {
+    /// Largest useful reservation, matching the process worker ceiling.
+    pub const MAX: usize = 256;
+
+    pub fn validate(self) -> Result<(), String> {
+        if let Self::AtLeast(count) = self {
+            if !(1..=Self::MAX).contains(&count) {
+                return Err(format!("must be between 1 and {}", Self::MAX));
+            }
+            #[cfg(windows)]
+            return Err("requires Linux".into());
+        }
+        Ok(())
+    }
+}
+
 /// A module has pure master-side validation and a worker-side lifecycle.
 /// See the module-level direct-fork safety contract before implementing this trait.
 pub trait Module: Send + Sync {
@@ -196,6 +225,12 @@ pub trait Module: Send + Sync {
     /// Plain datagram protocols keep one reader per address by default.
     fn is_quic_listener(&self, _name: &str) -> bool {
         false
+    }
+
+    /// Choose the initial group size for QUIC addresses on Linux. The
+    /// supervisor assigns every queue to a live reader, including spares.
+    fn quic_receive_queues(&self, _config: &Config) -> Result<QuicReceiveQueues, String> {
+        Ok(QuicReceiveQueues::PerWorker)
     }
 
     /// Declare shared data regions in the master without acquiring resources.
@@ -378,8 +413,7 @@ impl Registry {
                 .and_then(|policies| tls.register_clients(policies, sources))
                 .map_err(|error| format!("module {:?}: {error}", module.name()))?;
         }
-        self.listener_plan(config)?;
-        self.udp_listener_plan(config)?;
+        self.validate_listener_plan(config)?;
         self.zone_plan(config)?;
         Ok((self.variable_plan(config)?, tls))
     }
@@ -409,6 +443,43 @@ impl Registry {
         Ok(variables)
     }
 
+    fn validate_listener_plan(&self, config: &Config) -> Result<(), String> {
+        let tcp = self.listener_plan(config)?.len();
+        let udp = self.udp_receive_plan(config)?;
+        // Every explicit group assigns its remainder starting at the first
+        // worker. Reject impossible requests even during an offline check.
+        // Existing groups can be wider, so runtime checks are still needed.
+        let reserved: usize = udp
+            .iter()
+            .filter_map(|(_, policy)| match policy {
+                Some(QuicReceiveQueues::AtLeast(count)) => {
+                    Some(count.div_ceil(config.process.workers.max(1)))
+                }
+                _ => None,
+            })
+            .sum();
+        if reserved > crate::ipc::MAX_COLLECTION_ITEMS {
+            return Err(format!(
+                "too many UDP queues for handoff ({reserved} reserved per worker)"
+            ));
+        }
+        // Include the worker control channel, direct mailbox, poller and
+        // one accepted connection. Actual log and inherited FDs vary.
+        let needed = (tcp + reserved + 4) as u64;
+        if reserved != 0
+            && config
+                .process
+                .worker_limits
+                .nofile
+                .is_some_and(|limit| limit < needed)
+        {
+            return Err(format!(
+                "process.worker_limits.nofile needs at least {needed} for the requested QUIC receive queues"
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate declarative TCP listener ownership without creating any sockets.
     /// Bindings preserve module registration order and per-module declaration order.
     pub fn listener_plan(&self, config: &Config) -> Result<Vec<ListenerBinding>, String> {
@@ -422,9 +493,40 @@ impl Registry {
             .map_err(|error| format!("UDP {error}"))
     }
 
+    /// A missing policy denotes a plain datagram listener. Ask each QUIC
+    /// module once, even when it declares many addresses.
+    pub(crate) fn udp_receive_plan(
+        &self,
+        config: &Config,
+    ) -> Result<Vec<(ListenerBinding, Option<QuicReceiveQueues>)>, String> {
+        let mut policies = Vec::new();
+        let bindings = self
+            .plan_listeners(|module| {
+                let specs = module.udp_listeners(config)?;
+                let mut policy = None;
+                for spec in &specs {
+                    if !module.is_quic_listener(&spec.name) {
+                        policies.push(None);
+                        continue;
+                    }
+                    if policy.is_none() {
+                        let queues = module.quic_receive_queues(config)?;
+                        queues
+                            .validate()
+                            .map_err(|e| format!("QUIC receive queue count {e}"))?;
+                        policy = Some(queues);
+                    }
+                    policies.push(policy);
+                }
+                Ok(specs)
+            })
+            .map_err(|error| format!("UDP {error}"))?;
+        Ok(bindings.into_iter().zip(policies).collect())
+    }
+
     fn plan_listeners(
         &self,
-        declare: impl Fn(&dyn Module) -> Result<Vec<ListenerSpec>, String>,
+        mut declare: impl FnMut(&dyn Module) -> Result<Vec<ListenerSpec>, String>,
     ) -> Result<Vec<ListenerBinding>, String> {
         let mut plan = Vec::new();
         let mut addresses: Vec<std::net::SocketAddr> = Vec::new();
@@ -960,6 +1062,10 @@ mod tests {
         let config = Config::default();
         let module = Named("background");
         assert!(module.listeners(&config).unwrap().is_empty());
+        assert_eq!(
+            module.quic_receive_queues(&config).unwrap(),
+            QuicReceiveQueues::PerWorker
+        );
         assert!(module.shared_regions(&config).unwrap().is_empty());
         let mut registry = Registry::new();
         registry.register(Arc::new(module)).unwrap();
@@ -1146,6 +1252,48 @@ mod tests {
                 .unwrap();
             assert!(registry.validate(&config).unwrap_err().contains("UDP"));
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn quic_queue_preflight_counts_each_address_against_worker_limits() {
+        struct Reserved(usize);
+        impl Module for Reserved {
+            fn name(&self) -> &str {
+                "reserved"
+            }
+            fn udp_listeners(&self, _: &Config) -> Result<Vec<ListenerSpec>, String> {
+                Ok((0..self.0)
+                    .map(|i| listener(&i.to_string(), &format!("127.0.0.1:{}", 8000 + i)))
+                    .collect())
+            }
+            fn is_quic_listener(&self, _: &str) -> bool {
+                true
+            }
+            fn quic_receive_queues(&self, _: &Config) -> Result<QuicReceiveQueues, String> {
+                Ok(QuicReceiveQueues::AtLeast(256))
+            }
+        }
+        let check = |addresses, workers, nofile| {
+            let mut registry = Registry::new();
+            registry.register(Arc::new(Reserved(addresses))).unwrap();
+            let mut config = Config::default();
+            config.process.workers = workers;
+            config.process.worker_limits.nofile = nofile;
+            registry.validate(&config)
+        };
+        assert!(
+            check(17, 1, None)
+                .unwrap_err()
+                .contains("too many UDP queues")
+        );
+        check(17, 2, None).unwrap();
+        assert!(
+            check(2, 2, Some(200))
+                .unwrap_err()
+                .contains("worker_limits.nofile")
+        );
+        check(2, 4, Some(200)).unwrap();
     }
 
     #[test]

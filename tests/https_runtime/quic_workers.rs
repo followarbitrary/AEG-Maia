@@ -75,6 +75,32 @@ pub(super) fn response(client: &mut Client, id: u64) -> Vec<u8> {
 
 #[test]
 fn http3_same_address_shares_workers() {
+    // Explicitly opt out of automatic reservation. Four workers will
+    // share the two original queues, even on hosts with many CPUs.
+    exercise_resize(2, 1);
+}
+
+#[test]
+fn http3_same_address_reserves_queues_for_worker_growth() {
+    // Exercise the 1 -> 4 handoff even when CI has a one-CPU quota.
+    exercise_resize(1, 4);
+}
+
+fn bound_queues(address: SocketAddr) -> BTreeSet<u64> {
+    let ip = u32::from_ne_bytes([127, 0, 0, 1]);
+    let local = format!("{ip:08X}:{:04X}", address.port());
+    fs::read_to_string("/proc/net/udp")
+        .unwrap()
+        .lines()
+        .skip(1)
+        .filter_map(|row| {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            (fields[1] == local).then(|| fields[9].parse().unwrap())
+        })
+        .collect()
+}
+
+fn exercise_resize(initial: usize, minimum: usize) {
     let directory = TempDirectory::new();
     certificates(&directory.0);
     let mut roots = rustls::RootCertStore::empty();
@@ -100,9 +126,12 @@ fn http3_same_address_shares_workers() {
     origin.set_nonblocking(true).unwrap();
     let (_tcp, udp) = reserve_tcp_udp();
     let address = udp.local_addr().unwrap();
-    let config = |dir: &Path, workers: usize| {
+    let config = |dir: &Path, workers: usize, queues: usize| {
         configuration(dir, address, &format!("workers={workers}"))
-            .replace("version = \"v1\"", "version = \"v3\"")
+            .replace(
+                "version = \"v1\"",
+                &format!("version = \"v3\"\nhttp3_receive_queues = {queues}"),
+            )
             .replace("workers = 1", &format!("workers = {workers}"))
             .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
             .replace("drain_timeout_ms = 2000", "drain_timeout_ms = 10000")
@@ -112,10 +141,16 @@ fn http3_same_address_shares_workers() {
                 origin.local_addr().unwrap()
             )
     };
-    fs::write(directory.0.join("https.toml"), config(&directory.0, 2)).unwrap();
+    fs::write(
+        directory.0.join("https.toml"),
+        config(&directory.0, initial, minimum),
+    )
+    .unwrap();
     drop(udp);
     let mut runtime = Runtime::launch(directory, address, &[]);
-    for (generation, workers) in [(1, 2), (2, 4), (3, 1)] {
+    let queues = bound_queues(address);
+    assert_eq!(queues.len(), initial.max(minimum));
+    for (generation, workers) in [(1, initial), (2, 4), (3, 1)] {
         if generation > 1 {
             // Keep a request in the old generation. Its response needs
             // several rounds of ACK and flow-control traffic via the relay.
@@ -138,7 +173,20 @@ fn http3_same_address_shares_workers() {
             upstream.set_read_timeout(Some(WAIT)).unwrap();
             upstream.set_write_timeout(Some(WAIT)).unwrap();
             assert!(read_head(&mut BufReader::new(&upstream)).starts_with("GET /held "));
-            runtime.reload(&config(&runtime.directory.0, workers));
+            if generation == 2 {
+                // Changing a live reuseport group would immediately steal
+                // packets. Reject it before disturbing even the held stream.
+                runtime.reload(&config(&runtime.directory.0, workers, queues.len() + 1));
+                runtime.wait_log("requires a master restart");
+                assert_eq!(bound_queues(address), queues);
+                let mut probe = connect(address, tls.clone());
+                let request = get(&mut probe, b"/health");
+                assert_eq!(
+                    response(&mut probe, request),
+                    format!("workers={initial}").as_bytes()
+                );
+            }
+            runtime.reload(&config(&runtime.directory.0, workers, minimum));
             runtime.wait_log(&format!("|master: active generation={generation}|"));
             let body = vec![42; 131_073];
             write!(
@@ -151,6 +199,8 @@ fn http3_same_address_shares_workers() {
             assert!(response(&mut held, id) == body);
         }
 
+        // The same socket inodes must survive every resize.
+        assert_eq!(bound_queues(address), queues);
         // Observe actual successful HTTP/3 requests on all worker PIDs.
         // Fresh sockets vary the source port. Also reuse each connection.
         let prefix = format!("LOG|{generation}|worker|");

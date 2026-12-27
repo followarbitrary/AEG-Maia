@@ -649,14 +649,97 @@ fn receive_yields_early_only_for_one_ready_connection() {
         for _ in 0..=FEEDBACK_BATCH {
             client.send_to(&[0], address).unwrap();
         }
+        connector.udp_readiness(11, &[11]);
         server.tick(|_| panic!("unexpected admission")).unwrap();
         assert_eq!(server.has_pending_work(), queued == 1);
         if queued == 1 {
             assert_eq!(server.cursor, 1);
         }
+        connector.udp_readiness(11, &[11]);
         server.tick(|_| panic!("unexpected admission")).unwrap();
         assert!(!server.has_pending_work());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readable_queues_share_the_turn_and_keep_level_triggered_backlog() {
+    use std::net::UdpSocket;
+    let (connector, mut poller, mut server) = linux_receivers();
+    connector
+        .grant_udp(Some(&[0, 1]), false, &poller, 11)
+        .unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let first = server.sockets[0].local_addr().unwrap();
+    let second = SocketAddr::from((
+        [127, 0, 0, 2],
+        server.sockets[1].local_addr().unwrap().port(),
+    ));
+    for _ in 0..BATCH / 2 {
+        client.send_to(&[0], first).unwrap();
+    }
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(1200, 0);
+    client.send_to(&probe, first).unwrap();
+    client.send_to(&probe, second).unwrap();
+
+    // Simulate a timer-only turn before epoll publishes the UDP events.
+    connector.udp_readiness(11, &[0, 10, u64::MAX]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!server.has_pending_work());
+    let mut tokens = poller.wait(1000).unwrap();
+    tokens.sort_unstable();
+    assert_eq!(tokens, [11, 12]);
+    connector.udp_readiness(11, &tokens);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(server.has_pending_work());
+    let mut buf = [0; 128];
+    client.set_nonblocking(true).unwrap();
+    assert_eq!(client.recv_from(&mut buf).unwrap().1, second);
+    assert_eq!(
+        client.recv_from(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    let tokens = poller.wait(1000).unwrap();
+    assert_eq!(tokens, [11]);
+    connector.udp_readiness(11, &tokens);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(client.recv_from(&mut buf).unwrap().1, first);
+    assert!(!server.has_pending_work());
+    assert!(poller.wait(0).unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_epoll_batch_does_not_forget_a_queue_after_early_feedback() {
+    use std::net::UdpSocket;
+    let (connector, poller, mut server) = linux_receivers();
+    connector.set_udp_ownership(true, &poller, 11).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_nonblocking(true).unwrap();
+    let first = server.sockets[0].local_addr().unwrap();
+    let second = SocketAddr::from((
+        [127, 0, 0, 2],
+        server.sockets[1].local_addr().unwrap().port(),
+    ));
+    for _ in 0..=FEEDBACK_BATCH {
+        client.send_to(&[0], first).unwrap();
+    }
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(1200, 0);
+    client.send_to(&probe, second).unwrap();
+
+    server.ready.lock().unwrap().push_back(Cid::default());
+    connector.udp_readiness(11, &[11, 12]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(server.cursor, 1);
+    assert!(server.has_pending_work());
+    // A partial epoll result omits queue 1, which has yet to be serviced.
+    connector.udp_readiness(11, &[11]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(client.recv_from(&mut [0; 128]).unwrap().1, second);
+    assert!(!server.has_pending_work());
 }
 
 #[cfg(target_os = "linux")]
@@ -683,6 +766,8 @@ fn batched_quic_limits_floods_and_rotates_before_reading_more() {
     probe.truncate(1200);
     client.send_to(&probe, first).unwrap();
     client.send_to(&probe, second).unwrap();
+    // Only one queue was reported before this turn.
+    connector.udp_readiness(11, &[11]);
     let storage = server.datagrams.as_ptr();
     server.tick(|_| panic!("unexpected admission")).unwrap();
     assert!(server.has_pending_work());
@@ -692,6 +777,7 @@ fn batched_quic_limits_floods_and_rotates_before_reading_more() {
         client.recv_from(&mut buf).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+    connector.udp_readiness(11, &[11, 12]);
     server.tick(|_| panic!("unexpected admission")).unwrap();
     assert!(!server.has_pending_work());
     assert_eq!(storage, server.datagrams.as_ptr());

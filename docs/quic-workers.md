@@ -9,16 +9,36 @@ workers = 4
 
 **分配单位为固定网络路径。** 客户端使用不同源端口新建连接时，同一服务地址的流量可以分散到多个 worker。同一条连接内的所有流由一个 worker 处理。多条连接共用相同的源地址、源端口、目的地址和目的端口时也可能集中到同一进程。分布取决于流量，单连接吞吐不会因增加 worker 自动提高。当前 QUIC 服务端不支持连接迁移或 NAT 端口变化。
 
+## 预留热扩容队列
+
+Linux 首次绑定时，每个 HTTP/3 地址至少创建与当前 worker 数相同的队列。准备从 1 个 worker 热扩到 4 个时，可在现有配置对应的表中设置以下两项。
+
+```toml
+[process]
+workers = 1
+
+[modules.http]
+http3_receive_queues = 4
+```
+
+启动时这个 worker 读取全部四个队列。将 `workers` 改成 2 后重载，每个 worker 读取两个队列。改成 4 后再次重载，每个 worker 直接读一个队列。整个过程保留相同的 socket 组和路径映射。旧连接排空时仍可能有跨代转交。
+
+- 省略 `http3_receive_queues` 时，如果全局只有一个 QUIC 监听地址，Linux 会根据 master 的可用 CPU 数自动预留，以可用 CPU 数和 4 的较小值为上限，选择不超过上限的最大 worker 数整数倍，且队列数至少等于 worker 数。例如 4 核、2 个 worker 预留到 4 个队列，4 核、3 个 worker 只建 3 个。配置了 worker 的 `nofile` 或 `address_space_bytes`、继承了有限的地址空间、文件描述符余量不足或无法确认余量时，按当前 worker 数分配。
+- 显式值是每个地址的队列数下限，范围为 1–256。首次绑定分配 `max(workers, http3_receive_queues)` 个队列。设为 1 可以关闭自动预留，适合无需热扩容或文件描述符紧张的部署。队列数越多，初次运行和缩容时每个 worker 可能持有的文件描述符越多。Windows 不支持显式设置。
+- 保持原地址重载时，增减 worker 或降低下限都不会调整已绑定的组。若新下限超过当前组的队列数，master 拒绝重载，原配置继续运行。要为已有监听补建队列，需要完整重启 master。升级前从单队列启动的进程也需要这样处理。
+
 ## 接收队列与换代
 
 | 场景 | 接收和连接归属 |
 | --- | --- |
-| Linux 首次绑定 | master 为每个地址创建与本代 worker 数相同的 UDP 队列。首个 socket 独占绑定，随后用 `SO_REUSEPORT` 组成监听组。内核按网络路径分流，通常每个 worker 直接读取自己的队列。 |
+| Linux 首次绑定 | master 根据初始 worker 数和预留策略创建 UDP 队列。首个 socket 独占绑定，随后用 `SO_REUSEPORT` 组成监听组。内核按网络路径分流，通常每个 worker 直接读取自己的队列。 |
 | Linux 缩容 | 一个 worker 可接收多个原有队列。内核组保持不变，现有连接仍走原有队列。 |
 | Linux 扩容超过原队列数 | 同一队列可以分配给多个 worker。若希望每个 worker 重新独占队列，按目标 worker 数完整重启 master。 |
 | Windows | master 独占绑定一个 socket，向各 worker 复制句柄。多个 worker 共享该接收队列。 |
 
 同一队列的多个接收方使用相同的路径哈希和 worker 顺序，握手及后续报文都会送到一致的进程。收到其他 worker 的数据报时，接收方通过有界、非阻塞的直接 peer 通道转交一次。接收方仍需验证 QUIC 数据包。peer 邮箱拥塞或进程已退出时可丢包，由 QUIC 的丢包恢复机制处理。共享队列会引入进程间通信开销。
+
+Linux 为各个队列分别登记水平触发的可读事件。未能在本轮读取的就绪队列会保留标记直到下次访问。一个 worker 持有多个队列时，可以跳过空闲的独立队列，多个繁忙队列轮转分享收包预算。来自其他 worker 的报文有独立收件箱。
 
 同代共享队列每轮最多读取 16 个新数据报，按目标 worker 合并转交，单条 peer 消息最多 16 KiB。接收方为每个共享队列最多暂存 32 个转交数据报，轮转处理多个繁忙地址。跨代报文仍单独转交。最后一个 QUIC 端点释放时清空对应收件箱。
 
@@ -39,7 +59,7 @@ workers = 4
 按[构建与验证说明](module-assembly.md#验证与交付)准备 Linux HTTPS 装配和 `AEG_MAIA_TLS_TEST_BIN`，再运行以下回归。客户端直接使用 Rust 的 QUIC 实现，无需系统 curl 支持 HTTP/3。
 
 ```sh
-cargo test --locked --features runtime-tests,quic-client --test https_runtime http3_same_address_shares_workers
+cargo test --locked --features runtime-tests,quic-client --test https_runtime http3_same_address_
 ```
 
-[回归测试](../tests/https_runtime/quic_workers.rs)在同一 UDP 地址依次使用 2、4、1 个 worker，根据成功 HTTP/3 访问日志核对各个 PID，复用同一连接发送多个请求，并验证 worker 故障补拉及跨代在途响应。若要核对实际部署，可在访问日志中记录 `{generation}`、`{pid}`、`{peer_addr}` 和 `{tls_alpn}`，使用多个独立客户端连接请求同一地址，按代统计 `h3` 请求的处理进程。
+[回归测试](../tests/https_runtime/quic_workers.rs)覆盖了预留四个队列的 1 → 4 → 1 和只建两个队列的 2 → 4 → 1，核对 socket inode 保持不变以及新下限超过已有队列数时的重载回滚，根据成功 HTTP/3 访问日志核对各个 PID，复用同一连接发送多个请求，并验证 worker 故障补拉及跨代在途响应。若要核对实际部署，可在访问日志中记录 `{generation}`、`{pid}`、`{peer_addr}` 和 `{tls_alpn}`，使用多个独立客户端连接请求同一地址，按代统计 `h3` 请求的处理进程。

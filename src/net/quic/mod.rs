@@ -146,12 +146,15 @@ pub struct Server<A: Application> {
     sockets: Vec<DatagramSocket>,
     datagrams: Vec<Datagram>,
     pending_queues: Vec<usize>,
+    #[cfg(target_os = "linux")]
+    batched: Vec<bool>,
     forward_datagrams: bool,
     attached_relays: Vec<usize>,
     cursor: usize,
     timers: TimerService,
     ready: Ready,
     ready_ids: Vec<Cid>,
+    send_scratch: connection::SendScratch,
     connections: HashMap<Cid, Entry<A>>,
     reclaim: ConnectionTableReclaim,
     // Client-chosen Initial CIDs are meaningful only on their original path.
@@ -226,6 +229,8 @@ impl<A: Application> Server<A> {
             service: Service { config, tls, app },
             datagrams: Vec::new(),
             pending_queues: (0..sockets.len()).collect(),
+            #[cfg(target_os = "linux")]
+            batched: vec![false; sockets.len()],
             sockets,
             forward_datagrams,
             attached_relays,
@@ -233,6 +238,7 @@ impl<A: Application> Server<A> {
             timers,
             ready: Ready::default(),
             ready_ids: Vec::new(),
+            send_scratch: connection::SendScratch::default(),
             connections: HashMap::new(),
             reclaim: ConnectionTableReclaim::default(),
             initial: HashMap::new(),
@@ -371,7 +377,17 @@ impl<A: Application> Server<A> {
         let mut budget = FEEDBACK_BATCH;
         let mut first = true;
         let mut shared_budget = SHARED_BATCH;
+        let mut saturated = false;
         let mut batch = relay::Batch::default();
+        // Count only our own queues, including those that didn't fit in
+        // the previous receive turn. Leave the single-socket fast path alone.
+        #[cfg(target_os = "linux")]
+        let per_queue = if self.sockets.len() > 1 {
+            let ready = self.sockets.iter().filter(|s| s.readable()).count();
+            BATCH.div_ceil(ready.max(1)).max(FEEDBACK_BATCH)
+        } else {
+            BATCH
+        };
         let start = self.cursor;
         for offset in 0..self.sockets.len() {
             let index = (start + offset) % self.sockets.len();
@@ -380,9 +396,12 @@ impl<A: Application> Server<A> {
             if shared_budget != 0 {
                 self.cursor = (index + 1) % self.sockets.len();
             }
-            // An idle listener, or a short batch, often has no next packet.
-            // Probe it without preparing an array of recvmmsg descriptors.
-            let mut burst = self.more && self.sockets.len() == 1;
+            // A worker can own several queues. Only prepare recvmmsg
+            // descriptors up front for a queue that was busy last turn.
+            #[cfg(target_os = "linux")]
+            let mut burst = std::mem::take(&mut self.batched[index]);
+            #[cfg(not(target_os = "linux"))]
+            let mut burst = false;
             let socket = &self.sockets[index];
             let revoked = self.draining && !socket.is_receiving();
             let relay = (revoked || self.forward_datagrams)
@@ -390,6 +409,20 @@ impl<A: Application> Server<A> {
                 .flatten();
             let shared = !revoked && relay.is_some_and(Relay::shared);
             let forward = !revoked && relay.is_some_and(Relay::has_routes);
+            // A reserved group can put several hot queues on one worker.
+            // Share a turn between them, but keep the full budget for a
+            // lone reader. Peer inboxes are independent of UDP readiness.
+            #[cfg(target_os = "linux")]
+            let mut slice = if !shared && !revoked && self.sockets.len() > 1 {
+                if !socket.take_readable() {
+                    continue;
+                }
+                per_queue
+            } else {
+                BATCH
+            };
+            #[cfg(not(target_os = "linux"))]
+            let mut slice = BATCH;
             let mut inbox = if shared {
                 SHARED_INBOX
             } else if revoked {
@@ -397,10 +430,10 @@ impl<A: Application> Server<A> {
             } else {
                 0
             };
-            while budget != 0 {
+            while budget != 0 && slice != 0 {
                 // Drain the bounded peer inbox before reading more shared UDP.
-                // Dedicated queues and released generations keep the full budget.
-                let mut limit = slots.len().min(budget);
+                // Released generations keep their independent inbox budget.
+                let mut limit = slots.len().min(budget).min(slice);
                 let forwarded = if inbox != 0 {
                     limit = limit.min(inbox);
                     self.sockets[index]
@@ -434,10 +467,16 @@ impl<A: Application> Server<A> {
                         // The ownership lock is released before invoking any
                         // application code. Oversized datagrams still cost a slot.
                         budget -= count;
+                        slice -= count;
+                        saturated |= slice == 0;
                         if shared && !from_inbox {
                             shared_budget -= count;
                         }
                         burst = count == limit;
+                        #[cfg(target_os = "linux")]
+                        if !from_inbox && count > 1 {
+                            self.batched[index] = true;
+                        }
                         for slot in &mut slots[..count] {
                             if slot.len >= slot.bytes.len() {
                                 continue;
@@ -470,6 +509,13 @@ impl<A: Application> Server<A> {
                                 data,
                                 Instant::now(),
                             );
+                        }
+                        // A short nonblocking recvmmsg already probed for
+                        // another packet. Level-triggered epoll covers new
+                        // arrivals. A one-packet fallback proves nothing.
+                        #[cfg(target_os = "linux")]
+                        if !from_inbox && count < limit && self.sockets[index].can_batch() {
+                            break;
                         }
                     }
                     Err(e)
@@ -509,7 +555,7 @@ impl<A: Application> Server<A> {
                 break;
             }
         }
-        self.more = budget == 0 || shared_budget == 0;
+        self.more = saturated || budget == 0 || shared_budget == 0;
         Ok(())
     }
 
@@ -565,12 +611,13 @@ impl<A: Application> Server<A> {
             let route = entry.conn.route;
             let socket = &self.sockets[route.socket];
             let now = Instant::now();
-            let next = entry.conn.drive(
+            let next = entry.conn.drive_with_scratch(
                 &self.service,
                 |packet| socket.send_from_to(packet, route.local, route.peer),
                 now,
                 &waker,
                 &mut events,
+                &mut self.send_scratch,
             );
             if let Some(at) = next.filter(|at| *at > now) {
                 entry

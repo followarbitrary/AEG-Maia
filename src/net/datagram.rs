@@ -47,6 +47,9 @@ struct Datagram {
     socket: UdpSocket,
     #[cfg(target_os = "linux")]
     single_receive: AtomicBool,
+    // A scheduling hint only. Ownership is always checked under receiving.
+    #[cfg(target_os = "linux")]
+    readable: AtomicBool,
     #[cfg(windows)]
     packet_reader: super::packet_info::PacketReader,
     local_ip: IpAddr,
@@ -157,6 +160,16 @@ impl DatagramSocket {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn readable(&self) -> bool {
+        self.0.readable.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_readable(&self) -> bool {
+        self.0.readable.swap(false, Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn can_batch(&self) -> bool {
         !self.0.single_receive.load(Ordering::Relaxed)
     }
@@ -252,6 +265,8 @@ impl Connector {
                         socket,
                         #[cfg(target_os = "linux")]
                         single_receive: AtomicBool::new(false),
+                        #[cfg(target_os = "linux")]
+                        readable: AtomicBool::new(false),
                         #[cfg(windows)]
                         packet_reader: Default::default(),
                         local_ip,
@@ -287,7 +302,9 @@ impl Connector {
                 #[cfg(target_os = "linux")]
                 poller,
                 #[cfg(target_os = "linux")]
-                token,
+                {
+                    token + index as u64
+                },
             )?;
         }
         Ok(())
@@ -323,7 +340,9 @@ impl Connector {
                     #[cfg(target_os = "linux")]
                     poller,
                     #[cfg(target_os = "linux")]
-                    token,
+                    {
+                        token + index as u64
+                    },
                 )?;
             }
         }
@@ -353,10 +372,29 @@ impl Connector {
         token: u64,
     ) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        for (_, handle) in self.udp.iter() {
-            poller.add_inactive(handle.0.socket.as_raw_fd(), token)?;
+        for (index, (_, handle)) in self.udp.iter().enumerate() {
+            poller.add_inactive(handle.0.socket.as_raw_fd(), token + index as u64)?;
         }
         Ok(())
+    }
+
+    // Epoll and QUIC can each stop at a different batch boundary. Preserve
+    // events for queues we haven't visited yet, even across partial waits.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn udp_readiness(&self, base: u64, tokens: &[u64]) {
+        if self.udp.len() < 2 {
+            return;
+        }
+        for &token in tokens {
+            if let Some(index) = token
+                .checked_sub(base)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                if let Some((_, socket)) = self.udp.get(index) {
+                    socket.0.readable.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -366,8 +404,8 @@ impl Connector {
         poller: &crate::platform::Poller,
         token: u64,
     ) -> io::Result<()> {
-        for (_, handle) in self.udp.iter() {
-            handle.set_receiving(enabled, poller, token)?;
+        for (index, (_, handle)) in self.udp.iter().enumerate() {
+            handle.set_receiving(enabled, poller, token + index as u64)?;
         }
         Ok(())
     }

@@ -299,10 +299,10 @@ pub(super) fn run(
     let _timers = TimerShutdown(&ctx.timers);
     #[cfg(windows)]
     const NETWORK_TOKEN: u64 = u64::MAX - 1;
-    // Datagram readiness only needs to wake this loop; modules poll the
-    // assigned sockets during tick. Never route these events to the acceptor.
+    // Reserve a token per assigned UDP queue above the low TCP listener
+    // indices and immediately below the tagged connection reactor range.
     #[cfg(target_os = "linux")]
-    const UDP_TOKEN: u64 = crate::platform::NETWORK_LIMIT;
+    const UDP_TOKEN: u64 = crate::platform::NETWORK_TAG - crate::ipc::MAX_COLLECTION_ITEMS as u64;
     #[cfg(windows)]
     const UDP_TOKEN: u64 = u64::MAX - 2;
     #[cfg(target_os = "linux")]
@@ -493,6 +493,8 @@ pub(super) fn run(
             if ready_tokens.contains(&NETWORK_TOKEN) {
                 ctx.connector.dispatch_into(&mut notifications)?;
             }
+            #[cfg(target_os = "linux")]
+            ctx.connector.udp_readiness(UDP_TOKEN, &ready_tokens);
             ready_tokens.retain(|token| *token < UDP_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
                 acceptor.dispatch(

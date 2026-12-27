@@ -71,6 +71,9 @@ pub struct HttpConfig {
     /// while a MAX_STREAMS update is pending. Credit batching is independent.
     /// Opt in after measuring the target client's tail latency.
     pub http3_coalesce_small_responses: bool,
+    /// Minimum Linux receive queues per HTTP/3 address. One disables
+    /// automatic reservation. Existing groups never resize in place.
+    pub http3_receive_queues: Option<usize>,
     /// Request streams allowed to wait for QPACK inserts (0..=16).
     /// Zero permits dynamic references only after the decoder confirms them.
     pub http3_qpack_blocked_streams: u8,
@@ -154,6 +157,7 @@ impl Default for HttpConfig {
             listen: Vec::new(),
             tcp_nodelay: true,
             http3_coalesce_small_responses: false,
+            http3_receive_queues: None,
             http3_qpack_blocked_streams: 0,
             tls: None,
             allowed_hosts: vec!["*".into()],
@@ -685,6 +689,11 @@ impl HttpConfig {
             return Err(format!(
                 "HTTP max_concurrent_streams must be between 1 and {MAX_CONCURRENT_BIDI_STREAMS}"
             ));
+        }
+        if let Some(count) = self.http3_receive_queues {
+            aeg_maia::module::QuicReceiveQueues::AtLeast(count)
+                .validate()
+                .map_err(|e| format!("HTTP http3_receive_queues {e}"))?;
         }
         if self.http3_qpack_blocked_streams > 16 {
             return Err("HTTP http3_qpack_blocked_streams must not exceed 16".into());

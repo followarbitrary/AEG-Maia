@@ -322,7 +322,9 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
-同一 HTTP/3 监听地址可由多个 worker 同时接收。配置 `process.workers` 后自动启用。流量按网络路径分配，一条 QUIC 连接内的各个请求流由同一 worker 处理。Linux 首次绑定时按 worker 数建立独立 UDP 接收队列。热扩容和 Windows 的共享接收方式见[HTTP/3 多 worker 分流](../../docs/quic-workers.md)。
+同一 HTTP/3 监听地址可由多个 worker 同时接收。配置 `process.workers` 后自动启用。流量按网络路径分配，一条 QUIC 连接内的各个请求流由同一 worker 处理。Linux 首次绑定时至少为每个 worker 建立一个独立 UDP 接收队列。只有一个 QUIC 地址且资源允许时，默认按可用 CPU 数预留至多 4 个队列。
+
+预计从 1 热扩到 4 个 worker 时，可在首次启动前于 `[modules.http]` 设置 `http3_receive_queues = 4`，确保每个地址至少有 4 个队列。Linux 支持 1–256，设为 1 可关闭自动预留。重载时不改变现有队列数。新下限超过已绑定数量时重载失败，需要完整重启 master。Windows 请省略此项。资源边界和共享接收方式见[HTTP/3 多 worker 分流](../../docs/quic-workers.md)。
 
 核心的 [`aeg_maia::net::quic::Server`](../../src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](../../src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。HTTP/3 上游使用[独立的 QUIC 客户端](../../src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
 

@@ -200,7 +200,7 @@ Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每�
 
 模块通过 Maia 接口使用 socket。这个约束由模块开发者遵守，Core 不提供 OS 级的插件隔离。所有注册模块默认参与生命周期，分别决定自己的业务是否已排空。
 
-普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。相同网络路径的请求由固定 worker 处理，单个 QUIC 连接的流保留在该进程内。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
+普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列，单地址且资源允许时会为热扩容预留队列。可用 `modules.http.http3_receive_queues` 指定初始队列数下限。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。相同网络路径的请求由固定 worker 处理，单个 QUIC 连接的流保留在该进程内。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
 
 `process.listen` 只为主 Echo 实例提供缺省监听地址。省略时默认为 `["127.0.0.1:8080"]`，所以[默认装配的示例](examples/maia.toml)显式设置 `process.listen = []`，让 HTTP 单独占用 8080。各模块通过自己的 `modules.<name>.listen` 申报监听。
 

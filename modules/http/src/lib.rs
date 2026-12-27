@@ -65,7 +65,7 @@ pub use types::{
 use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
-use aeg_maia::module::{Module, WorkerContext};
+use aeg_maia::module::{Module, QuicReceiveQueues, WorkerContext};
 use aeg_maia::net::tls::{ClientTlsDeclaration, TcpTlsContext, TlsContextManager, TlsContextSpec};
 use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
 use aeg_maia::timer::TimerService;
@@ -457,6 +457,13 @@ impl Module for HttpModule {
         true
     }
 
+    fn quic_receive_queues(&self, config: &Config) -> Result<QuicReceiveQueues, String> {
+        let http = HttpConfig::parse(config.modules.get(self.name()))?;
+        Ok(http
+            .http3_receive_queues
+            .map_or(QuicReceiveQueues::Auto, QuicReceiveQueues::AtLeast))
+    }
+
     fn shared_regions(&self, config: &Config) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
         let http = HttpConfig::parse(config.modules.get(self.name()))?;
         // Keep one immutable layout across changes to listeners, routing,
@@ -838,6 +845,31 @@ mod tests {
     use super::*;
     use aeg_maia::module::Registry;
     use aeg_maia::variables::Scope;
+
+    #[test]
+    fn http3_receive_queues_defaults_to_auto_and_bounds_explicit_reservations() {
+        let module = HttpModule::new();
+        let v3 = "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}";
+        let policy = |option: &str| {
+            let mut config = Config::default();
+            config
+                .modules
+                .insert("http".into(), format!("{v3}\n{option}").parse().unwrap());
+            module.quic_receive_queues(&config)
+        };
+        assert_eq!(policy("").unwrap(), QuicReceiveQueues::Auto);
+        for value in ["-1", "0", "257", "true", "'4'"] {
+            let error = policy(&format!("http3_receive_queues = {value}")).unwrap_err();
+            assert!(error.contains("http3_receive_queues"), "{error}");
+        }
+        for count in [1, 4, 256] {
+            let result = policy(&format!("http3_receive_queues = {count}"));
+            #[cfg(not(windows))]
+            assert_eq!(result.unwrap(), QuicReceiveQueues::AtLeast(count));
+            #[cfg(windows)]
+            assert!(result.unwrap_err().contains("requires Linux"));
+        }
+    }
 
     #[test]
     fn worker_config_releases_compiled_sni_entries_before_sharing_with_http3() {

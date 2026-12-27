@@ -90,7 +90,74 @@ struct Refund {
     shrink: Option<usize>,
 }
 
+// Direct QUIC streams have no per-stream IP. A never-charged child
+// record belongs only to the worker incarnation, even across connections.
+// Keep the actual record linked and counted until reused or refunded.
+#[derive(Default)]
+struct H3Slots {
+    slots: Vec<usize>,
+    capacity: usize,
+    idle: u8,
+    unchecked: u8,
+    remaining: usize,
+}
+
+impl H3Slots {
+    // At most one receive batch per worker and 1/16 of the generation's
+    // stream allowance in aggregate. Stop caching near either the local
+    // stream ceiling or the physical ceiling shared by all generations.
+    const MAX: usize = 64;
+    const SPARE: usize = 1024;
+    const HITS: usize = 128;
+    // Allow intervening ACK-only turns between receive bursts.
+    const IDLE_TURNS: u8 = 4;
+    // A single trickle of traffic must not pin a previous burst's slots
+    // for hundreds of turns while a peer is short on capacity.
+    const CHECK_TURNS: u8 = 8;
+
+    fn expired(&self) -> bool {
+        self.capacity == 0 || self.slots.len() > self.capacity || self.idle > Self::IDLE_TURNS
+    }
+
+    fn begin_turn(&mut self, workers: usize, limit: usize) -> bool {
+        self.capacity = if cfg!(all(target_os = "linux", target_pointer_width = "64"))
+            && workers > 1
+            && limit > Self::SPARE
+        {
+            (limit / 16 / workers).min(Self::MAX)
+        } else {
+            0
+        };
+        self.idle = self.idle.saturating_add(1);
+        self.unchecked = self.unchecked.saturating_add(1);
+        if self.expired() || self.unchecked >= Self::CHECK_TURNS {
+            // A failed flush must leave the slots charged but ineligible.
+            self.remaining = 0;
+            return !self.slots.is_empty();
+        }
+        false
+    }
+
+    // Run under the region lock, before any update that might need a slot.
+    // No single operation allocates more than one record. A hit spends no
+    // new capacity. Periodically force a fresh check even under steady load.
+    fn settle(&mut self, table: &mut Table<'_>, limit: usize) -> usize {
+        self.unchecked = 0;
+        let spare = self.capacity != 0 && table.spare_streams(limit) > Self::SPARE;
+        self.remaining = if spare { Self::HITS } else { 0 };
+        if self.slots.is_empty() || (spare && !self.expired()) {
+            return 0;
+        }
+        let count = self.slots.len();
+        for id in self.slots.drain(..) {
+            table.release(id, true);
+        }
+        count
+    }
+}
+
 pub(super) struct Shared {
+    h3: H3Slots,
     storage: Storage,
     hash: RandomState,
     owner: Owner,
@@ -155,6 +222,7 @@ impl Shared {
         incarnation: u64,
     ) -> Self {
         Self {
+            h3: H3Slots::default(),
             storage,
             hash,
             owner: Owner {
@@ -255,11 +323,35 @@ impl Shared {
         result
     }
 
+    pub(super) fn recycle_h3(&mut self, id: usize) -> bool {
+        if self.h3.remaining == 0
+            || self.h3.slots.len() >= self.h3.capacity
+            || self.failed
+            || !self.refunds.is_empty()
+        {
+            return false;
+        }
+        self.h3.idle = 0;
+        self.h3.slots.push(id);
+        true
+    }
+
     pub(super) fn stream(
         &mut self,
         parent: usize,
         policy: StreamAdmission,
+        _clean_h3: bool,
     ) -> Result<Option<(usize, usize)>, Deferred> {
+        // A hint can disqualify a paid slot but can never grant a new one.
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if _clean_h3
+            && self.h3.remaining != 0
+            && !self.h3.slots.is_empty()
+            && self.free_hint().is_some()
+        {
+            self.h3.remaining -= 1;
+            return Ok(Some((self.h3.slots.pop().unwrap(), 0)));
+        }
         let limit = self.stream_limit;
         let budget = self.budget;
         let precharge = self.precharge_h2 && matches!(policy, StreamAdmission::Http2 { .. });
@@ -355,7 +447,8 @@ impl Shared {
         // An earlier request on this lease may still hold an IP slot.
         // Always settle queued refunds before reusing any record.
         let apply = |table: &mut Table<'_>| {
-            for _ in 0..128 {
+            let work = 128 - self.h3.settle(table, self.stream_limit);
+            for _ in 0..work {
                 let Some((id, refund)) = self.refunds.pop_first() else {
                     break;
                 };
@@ -593,14 +686,16 @@ impl Shared {
     pub(super) fn flush(
         &mut self,
         reaped: Arc<BTreeMap<usize, u64>>,
+        h3_workers: usize,
     ) -> Result<Option<Refusals>, String> {
         self.retry_left = RETRY_BUDGET;
+        let check_slots = self.h3.begin_turn(h3_workers, self.stream_limit);
         if !Arc::ptr_eq(&self.reaped, &reaped)
             && (reaped.is_empty() || self.access(|table| table.reap(&reaped)) == Ok(true))
         {
             self.reaped = reaped;
         }
-        if !self.refunds.is_empty() {
+        if (check_slots && self.h3.unchecked != 0) || !self.refunds.is_empty() {
             let _ = self.access(|_| ());
         }
         if self.failed {
@@ -883,6 +978,9 @@ mod layout_tests {
         assert_eq!(capacity(usize::MAX), 131072);
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod h3_slot_tests;
 
 #[cfg(all(test, any(target_os = "linux", windows), target_has_atomic = "64"))]
 mod tests {

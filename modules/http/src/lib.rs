@@ -714,8 +714,14 @@ impl Module for HttpModule {
                 shared.reap(&reaped)?;
                 shared.flush()?;
             }
-            refusals = state.admission.flush(reaped)?;
-            if !state.draining && ctx.accepting.load(Ordering::Acquire) {
+            let accepting = !state.draining && ctx.accepting.load(Ordering::Acquire);
+            let h3_workers = if accepting && state.quic.is_some() {
+                ctx.config.process.workers
+            } else {
+                0
+            };
+            refusals = state.admission.begin_turn(reaped, h3_workers)?;
+            if accepting {
                 state.exchanges.poll_health_checks();
             }
             // Both transports get their own bounded turn on mixed listeners.

@@ -1,6 +1,6 @@
 # HTTP/3 多核收包与热扩容复测
 
-[部署与预留队列](quic-workers.md) · [逐轮数据](benchmarks/http3/http3-scale.csv) · [前一轮测试](http3-workers.md)
+[后续共享准入与 512 并发复测](http3-admission.md) · [部署与预留队列](quic-workers.md) · [逐轮数据](benchmarks/http3/http3-scale.csv) · [前一轮测试](http3-workers.md)
 
 **预留队列改善了热扩容后的尾延迟。** 8 vCPU 主测试中，1 → 4 和 2 → 4 的 P99.9 分别下降 83.1% 和 81.6%，吞吐与直接启动 4 个 worker 相差不到 2%。直接启动时，4 个 worker 未达到线性扩展。8 vCPU 的两档吞吐都在 2 个 worker 达到最高，512 并发下 4 个 worker 还出现了尾延迟回退。发压端可使用 8 个 vCPU 时，4 个 worker 吞吐最高，512 并发达到 35.13 万请求/秒。
 

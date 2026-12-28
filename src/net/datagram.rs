@@ -43,7 +43,17 @@ impl<const N: usize> Default for Received<N> {
 }
 
 #[derive(Debug)]
+struct Receiver {
+    enabled: bool,
+    // Linux can retire the worker's descriptor after a binary handoff,
+    // even when unrelated TCP connections outlive the QUIC endpoint.
+    #[cfg(target_os = "linux")]
+    socket: Option<UdpSocket>,
+}
+
+#[derive(Debug)]
 struct Datagram {
+    #[cfg(not(target_os = "linux"))]
     socket: UdpSocket,
     #[cfg(target_os = "linux")]
     single_receive: AtomicBool,
@@ -52,7 +62,7 @@ struct Datagram {
     local_ip: IpAddr,
     // Serialize revocation with recv_from, even on module-created threads.
     // The old worker acknowledges handoff only after the final receive returns.
-    receiving: Mutex<bool>,
+    receiver: Mutex<Receiver>,
     relay: std::sync::OnceLock<super::quic::Relay>,
 }
 
@@ -73,37 +83,79 @@ impl DatagramSocket {
         #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
         #[cfg(target_os = "linux")] token: u64,
     ) -> io::Result<()> {
-        let mut receiving = self
+        let mut receiver = self
             .0
-            .receiving
+            .receiver
             .lock()
             .map_err(|_| io::Error::other("UDP receiver poisoned"))?;
-        if *receiving != enabled {
+        if receiver.enabled != enabled {
             #[cfg(target_os = "linux")]
             {
                 use std::os::fd::AsRawFd;
-                poller.set_readable(self.0.socket.as_raw_fd(), token, enabled)?;
+                poller.set_readable(self.socket(&receiver)?.as_raw_fd(), token, enabled)?;
             }
-            *receiving = enabled;
+            receiver.enabled = enabled;
         }
         Ok(())
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.socket.local_addr()
+        self.with_socket(UdpSocket::local_addr)
     }
 
-    /// False before the generation owns its listeners and on reload handoff.
+    fn socket<'a>(&'a self, _receiver: &'a Receiver) -> io::Result<&'a UdpSocket> {
+        #[cfg(target_os = "linux")]
+        return _receiver
+            .socket
+            .as_ref()
+            .ok_or(io::ErrorKind::NotConnected.into());
+        #[cfg(not(target_os = "linux"))]
+        Ok(&self.0.socket)
+    }
+
+    // Writes do not require read ownership, including during drain. On
+    // Linux serialize them with closing the last worker-local descriptor.
+    fn with_socket<T>(&self, f: impl FnOnce(&UdpSocket) -> io::Result<T>) -> io::Result<T> {
+        #[cfg(target_os = "linux")]
+        {
+            let receiver = self.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
+            f(self.socket(&receiver)?)
+        }
+        #[cfg(not(target_os = "linux"))]
+        f(&self.0.socket)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn close_drained_quic(&self, poller: &crate::platform::Poller) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let mut receiver = self.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(socket) = &receiver.socket {
+            // A removed address may still have EPOLLIN enabled. Closing a
+            // duplicate alone leaves the watch alive while the master owns
+            // the same open file description.
+            poller.delete(socket.as_raw_fd())?;
+            receiver.enabled = false;
+            receiver.socket.take();
+        }
+        Ok(())
+    }
+
+    /// False before the generation owns its listeners and during handoff.
     /// A normal graceful shutdown retains ownership to drain existing flows.
     pub fn is_receiving(&self) -> bool {
-        *self.0.receiving.lock().unwrap_or_else(|p| p.into_inner())
+        self.0
+            .receiver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .enabled
     }
 
     /// Called once by the owning QUIC endpoint. A reload can share this
     /// socket with the preceding generation until the receive handoff.
     pub(super) fn grow_receive_buffer(&self, requested: usize) -> io::Result<()> {
-        let _receiving = self.require_ownership()?;
-        let socket = socket2::SockRef::from(&self.0.socket);
+        let receiver = self.require_ownership()?;
+        let udp = self.socket(&receiver)?;
+        let socket = socket2::SockRef::from(udp);
         let current = socket.recv_buffer_size()?;
         if current >= requested {
             return Ok(());
@@ -115,7 +167,7 @@ impl DatagramSocket {
             // cap, so check the effective size on an unbound socket first.
             use socket2::{Domain, Protocol, Socket, Type};
             let probe = Socket::new(
-                Domain::for_address(self.local_addr()?),
+                Domain::for_address(udp.local_addr()?),
                 Type::DGRAM,
                 Some(Protocol::UDP),
             )?;
@@ -129,8 +181,8 @@ impl DatagramSocket {
 
     /// Returns WouldBlock when idle or not the current receiving generation.
     pub fn recv_from(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let _receiving = self.require_ownership()?;
-        self.0.socket.recv_from(buffer)
+        let receiver = self.require_ownership()?;
+        self.socket(&receiver)?.recv_from(buffer)
     }
 
     /// Include the local destination address for replies on wildcard listeners.
@@ -139,16 +191,17 @@ impl DatagramSocket {
         &self,
         buffer: &mut [u8],
     ) -> io::Result<(usize, SocketAddr, Option<IpAddr>)> {
-        let _receiving = self.require_ownership()?;
+        let receiver = self.require_ownership()?;
+        let socket = self.socket(&receiver)?;
         #[cfg(windows)]
         if self.0.local_ip.is_unspecified() {
-            return self.0.packet_reader.receive(&self.0.socket, buffer);
+            return self.0.packet_reader.receive(socket, buffer);
         }
         #[cfg(target_os = "linux")]
         if self.0.local_ip.is_unspecified() {
-            return super::packet_info::receive(&self.0.socket, buffer);
+            return super::packet_info::receive(socket, buffer);
         }
-        let (len, peer) = self.0.socket.recv_from(buffer)?;
+        let (len, peer) = socket.recv_from(buffer)?;
         Ok((
             len,
             peer,
@@ -167,8 +220,9 @@ impl DatagramSocket {
     ) -> io::Result<usize> {
         #[cfg(target_os = "linux")]
         if slots.len() > 1 && self.can_batch() {
-            let _receiving = self.require_ownership()?;
-            match super::packet_info::receive_many(&self.0.socket, self.0.local_ip, slots) {
+            let receiver = self.require_ownership()?;
+            match super::packet_info::receive_many(self.socket(&receiver)?, self.0.local_ip, slots)
+            {
                 // Some kernels or syscall filters only allow ordinary reads.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
                     self.0.single_receive.store(true, Ordering::Relaxed);
@@ -181,17 +235,17 @@ impl DatagramSocket {
         Ok(1)
     }
 
-    fn require_ownership(&self) -> io::Result<std::sync::MutexGuard<'_, bool>> {
-        let receiving = self.0.receiving.lock().unwrap_or_else(|p| p.into_inner());
-        if !*receiving {
+    fn require_ownership(&self) -> io::Result<std::sync::MutexGuard<'_, Receiver>> {
+        let receiver = self.0.receiver.lock().unwrap_or_else(|p| p.into_inner());
+        if !receiver.enabled {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        Ok(receiving)
+        Ok(receiver)
     }
 
     /// Replies, including final shutdown packets, can be sent after handoff.
     pub fn send_to(&self, buffer: &[u8], address: SocketAddr) -> io::Result<usize> {
-        self.0.socket.send_to(buffer, address)
+        self.with_socket(|socket| socket.send_to(buffer, address))
     }
 
     /// On a wildcard listener, reply from the destination IP returned by
@@ -214,7 +268,7 @@ impl DatagramSocket {
         #[cfg(windows)]
         return self.0.packet_reader.send(&self.0.socket, buffer, ip, peer);
         #[cfg(target_os = "linux")]
-        return super::packet_info::send(&self.0.socket, buffer, ip, peer);
+        return self.with_socket(|socket| super::packet_info::send(socket, buffer, ip, peer));
         #[cfg(not(any(target_os = "linux", windows)))]
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -243,13 +297,18 @@ impl Connector {
                 (
                     binding,
                     DatagramSocket(Arc::new(Datagram {
+                        #[cfg(not(target_os = "linux"))]
                         socket,
                         #[cfg(target_os = "linux")]
                         single_receive: AtomicBool::new(false),
                         #[cfg(windows)]
                         packet_reader: Default::default(),
                         local_ip,
-                        receiving: Mutex::new(false),
+                        receiver: Mutex::new(Receiver {
+                            enabled: false,
+                            #[cfg(target_os = "linux")]
+                            socket: Some(socket),
+                        }),
                         relay: Default::default(),
                     })),
                 )
@@ -336,7 +395,7 @@ impl Connector {
     ) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         for (_, handle) in self.udp.iter() {
-            poller.add_inactive(handle.0.socket.as_raw_fd(), token)?;
+            handle.with_socket(|socket| poller.add_inactive(socket.as_raw_fd(), token))?;
         }
         Ok(())
     }

@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 //! Real TLS + HTTP assembled application; requires openssl, curl, and
 //! AEG_MAIA_TLS_TEST_BIN pointing to the binary built from builds/https.toml.
+//! Upgrade tests also use AEG_MAIA_TEST_BIN from builds/default.toml.
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -21,6 +22,8 @@ mod multiplexed_proxy;
 mod performance;
 #[path = "https_runtime/sites.rs"]
 mod sites;
+#[path = "https_runtime/upgrade.rs"]
+mod upgrade;
 #[path = "https_runtime/upstream_tls.rs"]
 mod upstream_tls;
 #[path = "common/websocket.rs"]
@@ -814,6 +817,44 @@ fn reload_if_changed_leaves_external_tls_files_to_forced_reload() {
     runtime.health("initial\n");
     runtime.master.signal(libc::SIGQUIT);
     assert!(runtime.master.wait().success());
+}
+
+#[test]
+fn binary_upgrade_finishes_an_inflight_https_request_on_the_original_binary() {
+    let mut runtime = Runtime::start();
+    let mut old = tls_client(&runtime);
+    old.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n")
+        .unwrap();
+    old.flush().unwrap();
+
+    // Only the default binary has the Echo module in its registry.
+    let config = configuration(&runtime.directory.0, runtime.address, "upgraded\n")
+        + "\n[modules.echo]\nlisten = []\n";
+    let next = upgrade_https(&runtime, &config);
+    let mut previous = std::mem::replace(&mut runtime.master, next);
+    runtime.wait_log("master: quiesced generation=1 slot=0");
+    runtime.health("upgraded\n");
+
+    old.write_all(b"\r\n").unwrap();
+    old.flush().unwrap();
+    let mut response = String::new();
+    old.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.ends_with("\r\n\r\ninitial\n"), "{response}");
+    assert!(previous.wait().success(), "{}", previous.logs());
+    stop(&mut runtime);
+}
+
+fn upgrade_https(runtime: &Runtime, config: &str) -> ManagedChild {
+    let default = std::env::var_os("AEG_MAIA_TEST_BIN")
+        .expect("set AEG_MAIA_TEST_BIN to the absolute builds/default.toml assembled binary");
+    fs::write(runtime.directory.0.join("next.toml"), config).unwrap();
+    ManagedChild::spawn(
+        &runtime.directory.0,
+        "upgrade",
+        default,
+        &["-s", "upgrade", "-p", "https.pid", "-c", "next.toml"],
+    )
 }
 
 #[test]

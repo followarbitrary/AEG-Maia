@@ -18,6 +18,8 @@ mod reassembly;
 mod recovery;
 mod relay;
 pub(super) use relay::Relay;
+#[cfg(target_os = "linux")]
+pub(crate) use relay::UpgradeTarget;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) use relay::{Handoff, RELAY_MODULE, Target};
 #[cfg(test)]
@@ -520,6 +522,12 @@ impl<A: Application> Server<A> {
                 let entry = self.connections.remove(&id).unwrap();
                 self.initial
                     .remove(&(entry.conn.route, entry.conn.original));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if self.draining && self.connections.is_empty() {
+            for relay in self.sockets.iter().filter_map(DatagramSocket::relay) {
+                relay.finish_drain();
             }
         }
         Ok(events)

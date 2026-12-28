@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 //! Real foreground masters, isolated files and process groups; no fork from the test harness.
+#[path = "runtime/upgrade.rs"]
+mod upgrade;
+
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -982,6 +985,254 @@ fn restart_waits_for_old_master_then_runs_a_new_foreground_master() {
 }
 
 #[test]
+fn binary_upgrade_preserves_listener_and_connections_across_two_handoffs() {
+    let mut runtime = Runtime::start("upgrade", 1);
+    let local = format!(
+        "{:08X}:{:04X}",
+        u32::from_ne_bytes([127, 0, 0, 1]),
+        runtime.address.port()
+    );
+    let listener = fs::read_to_string("/proc/net/tcp")
+        .unwrap()
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .find(|fields| fields[1] == local && fields[3] == "0A")
+        .map(|fields| PathBuf::from(format!("socket:[{}]", fields[9])))
+        .expect("listening TCP socket inode");
+    assert!(open_fd_paths(runtime.master.id()).contains(&listener));
+
+    let mut draining = Vec::new();
+    for (name, args) in [
+        (
+            "second",
+            &["-s", "upgrade", "-p", "aeg-maia.pid", "-c", "maia.toml"][..],
+        ),
+        ("third", &["-s", "upgrade"][..]),
+    ] {
+        let (held, original) = runtime.wait_client_generation(1);
+        // Give the test time to probe the old master while its successor starts.
+        runtime.write_text(config(runtime.address, 1) + "startup_delay_ms = 150\n");
+        let next = ManagedChild::spawn(&runtime.directory.0, name, args);
+        let mut previous = std::mem::replace(&mut runtime.master, next);
+        let active = poll("foreground upgrade and continued TCP service", || {
+            previous.assert_running();
+            runtime.master.assert_running();
+            assert!(aeg_maia::process::is_master_running(&runtime.pidfile()));
+            let pid: i32 = fs::read_to_string(runtime.pidfile())
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert!(pid == previous.id() || pid == runtime.master.id());
+            // Do not retry failed connections or requests during the transition.
+            let reply = runtime.connect().request("during upgrade").unwrap();
+            assert_eq!(reply.generation, 1);
+            (pid == runtime.master.id()
+                && runtime
+                    .master
+                    .logs()
+                    .contains("master: active generation=1")
+                && runtime.children().contains(&reply.pid))
+            .then_some(reply)
+        });
+        assert_ne!(active.pid, original.pid);
+        assert_eq!(
+            fs::read_to_string(runtime.pidfile()).unwrap(),
+            format!("{}\n", runtime.master.id())
+        );
+        assert!(open_fd_paths(runtime.master.id()).contains(&listener));
+        assert_private_worker_control_sockets(&runtime, &[active.pid]);
+        poll("previous master released its listener", || {
+            (!open_fd_paths(previous.id()).contains(&listener)).then_some(())
+        });
+        draining.push((previous, held, original.pid));
+    }
+
+    runtime.write_config(1);
+    runtime.signal("reload");
+    runtime.wait_generation(2);
+    // An unlimited old drain must not prolong the PID lock of a stopped successor.
+    runtime.stop();
+    for (mut previous, mut held, pid) in draining {
+        previous.assert_running();
+        assert_eq!(held.request("still draining").unwrap().pid, pid);
+        drop(held);
+        assert!(previous.wait().success(), "{}", previous.logs());
+    }
+}
+
+#[test]
+fn binary_upgrade_keeps_serving_on_the_old_workers_until_commit() {
+    let mut runtime = Runtime::start("upgrade-pause", 1);
+    let original = runtime.wait_generation(1);
+    runtime.write_text(config(runtime.address, 1) + "startup_delay_ms = 350\n");
+    let mut next = ManagedChild::spawn(&runtime.directory.0, "next", &["-s", "upgrade"]);
+    let worker = poll("successor worker", || {
+        next.assert_running();
+        next.logs()
+            .lines()
+            .find(|l| l.contains("master: spawned "))?
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix("pid="))?
+            .parse::<i32>()
+            .ok()
+    });
+    // Pause only the old master. Its worker must keep accepting during the
+    // handoff, even after the candidate has registered the same listener.
+    send_signal(runtime.master.id(), libc::SIGSTOP);
+    wait_stopped(runtime.master.id());
+    poll("worker initialization", || {
+        next.logs().contains("module started").then_some(())
+    });
+    thread::sleep(Duration::from_millis(80));
+    for _ in 0..48 {
+        assert_eq!(
+            runtime.connect().request("before commit").unwrap().pid,
+            original.pid
+        );
+    }
+    // The candidate must keep supervising its children while waiting for
+    // the lock. Losing a worker here must cancel the handoff.
+    send_signal(worker, libc::SIGKILL);
+    poll("candidate reaped failed worker", || {
+        next.logs()
+            .contains("master: reaped generation=1")
+            .then_some(())
+    });
+    assert!(!next.wait().success(), "{}", next.logs());
+    assert!(!next.logs().contains("startup timeout"), "{}", next.logs());
+    send_signal(runtime.master.id(), libc::SIGCONT);
+    assert_eq!(runtime.wait_generation(1).pid, original.pid);
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_can_be_cancelled_while_waiting_for_an_unresponsive_master() {
+    let mut runtime = Runtime::start("upgrade-cancel", 1);
+    let original = runtime.wait_generation(1);
+    runtime.write_text(
+        config(runtime.address, 1)
+            .replace("startup_timeout_ms = 3000", "startup_timeout_ms = 60000"),
+    );
+    send_signal(runtime.master.id(), libc::SIGSTOP);
+    wait_stopped(runtime.master.id());
+    let mut next = ManagedChild::spawn(&runtime.directory.0, "next", &["-s", "upgrade"]);
+    poll("new master waiting for listener transfer", || {
+        next.assert_running();
+        (unix_socket_inodes(next.id(), "0005").len() == 2).then_some(())
+    });
+    send_signal(next.id(), libc::SIGTERM);
+    assert!(!next.wait().success());
+    send_signal(runtime.master.id(), libc::SIGCONT);
+    assert_eq!(runtime.wait_generation(1).pid, original.pid);
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_cancelled_during_worker_start_reports_failure() {
+    let mut runtime = Runtime::start("upgrade-cancel-start", 1);
+    let original = runtime.wait_generation(1);
+    runtime.write_text(config(runtime.address, 1) + "startup_delay_ms = 2000\n");
+    let mut next = ManagedChild::spawn(&runtime.directory.0, "next", &["-s", "upgrade"]);
+    poll("candidate worker startup", || {
+        next.assert_running();
+        next.logs()
+            .contains("master: starting generation=1")
+            .then_some(())
+    });
+    send_signal(next.id(), libc::SIGTERM);
+    assert!(!next.wait().success(), "{}", next.logs());
+    assert_eq!(runtime.wait_generation(1).pid, original.pid);
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_matches_kernel_ipv6_address_without_rebinding() {
+    let directory = TempDirectory::new("upgrade-ipv6");
+    let socket = TcpListener::bind("[::1]:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    // Linux strips a redundant scope ID from loopback in getsockname.
+    let scoped = format!("[::1%1]:{}", address.port()).parse().unwrap();
+    fs::write(directory.0.join("maia.toml"), config(scoped, 1)).unwrap();
+    drop(socket);
+    let mut runtime = Runtime {
+        master: ManagedChild::spawn(&directory.0, "master", &["run"]),
+        directory,
+        address,
+    };
+    runtime.wait_generation(1);
+    let next = ManagedChild::spawn(&runtime.directory.0, "next", &["-s", "upgrade"]);
+    let mut previous = std::mem::replace(&mut runtime.master, next);
+    runtime.wait_generation(1);
+    assert!(previous.wait().success());
+    runtime.stop();
+}
+
+#[test]
+fn binary_upgrade_excludes_other_upgrades_and_reload_but_allows_stop() {
+    let mut runtime = Runtime::start("upgrade-exclusive", 1);
+    let original = runtime.wait_generation(1);
+    runtime.write_text(config(runtime.address, 2) + "startup_delay_ms = 2000\n");
+    let mut next = ManagedChild::spawn(&runtime.directory.0, "next", &["-s", "upgrade"]);
+    poll("successor starting", || {
+        next.assert_running();
+        next.logs()
+            .contains("master: starting generation=1")
+            .then_some(())
+    });
+    let (status, logs) = runtime.command(&["-s", "upgrade"]);
+    assert!(!status.success() && logs.contains("busy"), "{logs}");
+    runtime.signal("reload");
+    runtime.wait_log("reload rejected: binary upgrade in progress");
+    assert_eq!(runtime.wait_generation(1).pid, original.pid);
+    runtime.stop();
+    assert!(!next.wait().success(), "{}", next.logs());
+    assert!(!next.logs().contains("active generation="));
+}
+
+#[test]
+fn failed_binary_upgrades_keep_the_old_pid_lock_worker_and_service() {
+    let mut runtime = Runtime::start("upgrade-rejected", 1);
+    let (mut held, original) = runtime.wait_client_generation(1);
+    let other = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let valid = config(runtime.address, 1);
+    let slow = valid.replace("startup_timeout_ms = 3000", "startup_timeout_ms = 100")
+        + "startup_delay_ms = 500\n";
+    for (name, candidate) in [
+        ("invalid", "[invalid".to_owned()),
+        ("listener", config(other, 1)),
+        ("pid", valid.replace("aeg-maia.pid", "different.pid")),
+        ("timeout", slow),
+    ] {
+        runtime.write_text(candidate);
+        let mut next = ManagedChild::spawn(&runtime.directory.0, name, &["-s", "upgrade"]);
+        assert!(!next.wait().success(), "{}", next.logs());
+        if name == "timeout" {
+            assert!(
+                next.logs().contains("master: spawned generation=1"),
+                "{}",
+                next.logs()
+            );
+        }
+        assert!(aeg_maia::process::is_master_running(&runtime.pidfile()));
+        assert_eq!(
+            fs::read_to_string(runtime.pidfile()).unwrap().trim(),
+            runtime.master.id().to_string()
+        );
+        assert_eq!(held.request("old connection").unwrap().pid, original.pid);
+        assert_eq!(runtime.wait_generation(1).pid, original.pid);
+    }
+    runtime.write_text(valid);
+    runtime.signal("reload");
+    runtime.wait_generation(2);
+    drop(held);
+    runtime.stop();
+}
+
+#[test]
 fn cli_check_and_nonblocking_echo_framing_limits() {
     let mut runtime = Runtime::start("io", 1);
     let (status, output) = runtime.command(&["check"]);
@@ -1128,8 +1379,8 @@ fn assert_private_worker_control_sockets(runtime: &Runtime, workers: &[i32]) {
     let master_sockets = unix_socket_inodes(runtime.master.id(), "0005");
     assert_eq!(
         master_sockets.len(),
-        workers.len(),
-        "master must own exactly one control endpoint per live worker: {master_sockets:?}"
+        workers.len() + 1,
+        "master must own the upgrade listener and one control endpoint per live worker: {master_sockets:?}"
     );
     let master_sockets: BTreeSet<_> = master_sockets.into_iter().collect();
     let master_data = unix_socket_inodes(runtime.master.id(), "0002");

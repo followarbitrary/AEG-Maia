@@ -15,6 +15,7 @@ use std::{
     path::Path,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const MAX_PID_BYTES: u64 = 32;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Control {
@@ -26,24 +27,7 @@ pub enum Control {
 /// Sends a signal only. A successful reload command does not imply config acceptance.
 pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String> {
     (|| -> Result<i32> {
-        let mut file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)?;
-        // A stale/unlocked pid file must never be used to signal an unrelated PID.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
-            return Err("pid file is not locked by a running master".into());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(error.into());
-        }
-        let mut text = String::new();
-        file.read_to_string(&mut text)?;
-        let pid: i32 = text.trim().parse()?;
-        if pid <= 1 {
-            return Err("invalid master pid".into());
-        }
+        let (_file, pid) = running_master(path)?;
         crate::platform::send_signal(
             pid,
             match command {
@@ -57,6 +41,28 @@ pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String
     .map_err(|e| e.to_string())
 }
 
+fn running_master(path: &Path) -> Result<(File, i32)> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    // A stale/unlocked PID file must never select an unrelated process.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Err("pid file is not locked by a running master".into());
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() != std::io::ErrorKind::WouldBlock {
+        return Err(error.into());
+    }
+    let mut text = String::new();
+    (&file).take(MAX_PID_BYTES + 1).read_to_string(&mut text)?;
+    let pid: i32 = text.trim().parse()?;
+    if pid <= 1 || text.len() as u64 > MAX_PID_BYTES || !file.metadata()?.is_file() {
+        return Err("invalid master pid".into());
+    }
+    Ok((file, pid))
+}
+
 pub fn is_alive(pid: i32) -> bool {
     pid > 1
         && (unsafe { libc::kill(pid, 0) } == 0
@@ -64,7 +70,17 @@ pub fn is_alive(pid: i32) -> bool {
 }
 
 pub fn run(path: &Path, registry: Registry) -> std::result::Result<(), String> {
-    master::run(path, registry).map_err(|e| e.to_string())
+    master::run(path, registry, None).map_err(|e| e.to_string())
+}
+
+/// Take over a running Linux master's TCP and UDP listeners in this foreground process.
+/// The caller must meet the same single-threaded requirements as [run].
+pub fn upgrade(
+    path: &Path,
+    pid_file: &Path,
+    registry: Registry,
+) -> std::result::Result<(), String> {
+    master::run(path, registry, Some(pid_file)).map_err(|e| format!("upgrade: {e}"))
 }
 
 fn require_single_thread() -> Result<()> {
@@ -101,10 +117,14 @@ struct PidFile {
 }
 impl PidFile {
     fn prepare(path: &Path, configs: &[ConfigSource]) -> Result<Self> {
+        Self::open(path, configs, true)
+    }
+
+    fn open(path: &Path, configs: &[ConfigSource], create: bool) -> Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
+            .create(create)
             .truncate(false)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
@@ -235,6 +255,11 @@ mod tests {
             );
             assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
             assert_eq!(fs::read(&config).unwrap(), original);
+            // A bounded read must never turn the numeric prefix of a
+            // corrupted file into a valid control or upgrade target.
+            fs::write(&pid_path, format!("{contents:32}invalid")).unwrap();
+            assert!(running_master(&pid_path).is_err());
+            fs::write(&pid_path, &contents).unwrap();
             drop(pid_file);
             assert!(pid_path.exists());
             assert!(!is_master_running(&pid_path));

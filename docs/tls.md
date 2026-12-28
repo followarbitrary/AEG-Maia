@@ -232,10 +232,12 @@ TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会�
 ./target/assembled/http-tls/target/release/aeg-maia -s stop -p aeg-maia.pid
 cargo test --locked --lib net::
 cargo test --locked --manifest-path modules/http/Cargo.toml
-# Linux，另需 openssl / curl
+# Linux，另需 openssl / curl。热升级测试从上文的 HTTPS 装配切换到默认装配。
+cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
+export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
 cargo test --locked --features runtime-tests --test https_runtime
-# 另行验证 HTTP/3，curl -V 须包含 HTTP3
+# 单独运行 HTTP/3 的 curl 互操作测试，curl -V 须包含 HTTP3
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```
 

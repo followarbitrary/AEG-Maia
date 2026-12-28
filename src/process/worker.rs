@@ -203,6 +203,8 @@ pub(super) struct Listeners {
     pub(super) tcp: Vec<(ListenerBinding, TcpListener)>,
     pub(super) udp: Vec<(ListenerBinding, UdpSocket)>,
     pub(super) handoff: Vec<crate::net::quic::Handoff>,
+    #[cfg(target_os = "linux")]
+    pub(super) upgrade_inbox: Option<Channel>,
 }
 
 pub(super) fn run(
@@ -260,6 +262,16 @@ pub(super) fn run(
     const PEER_TOKEN: u64 = u64::MAX;
     #[cfg(target_os = "linux")]
     poller.add(peer_socket.as_raw_fd(), PEER_TOKEN)?;
+    #[cfg(target_os = "linux")]
+    const UPGRADE_TOKEN: u64 = u64::MAX - 1;
+    #[cfg(target_os = "linux")]
+    let mut upgrade_inbox = listeners.upgrade_inbox;
+    #[cfg(target_os = "linux")]
+    if let Some(inbox) = &upgrade_inbox {
+        // A successor can forward before Quit reaches this worker. Keep
+        // those packets queued in the kernel until modules start draining.
+        poller.add_inactive(inbox.as_raw_fd(), UPGRADE_TOKEN)?;
+    }
     let mut acceptor = Acceptor::new(listeners.tcp, registry)?;
     let pool = BufferPool::new(
         config.memory.pool_max_cached_bytes,
@@ -351,6 +363,10 @@ pub(super) fn run(
         // during delivery still get independent notification storage.
         let mut notifications = crate::net::Notifications::default();
         let mut last_reclaim = Instant::now();
+        #[cfg(target_os = "linux")]
+        let mut quic_cleanup = upgrade_inbox.is_some();
+        #[cfg(target_os = "linux")]
+        let mut last_route_prune = quic_cleanup.then_some(last_reclaim);
         loop {
             drain_control(channel, &ready_tokens, |message| {
                 match message {
@@ -393,6 +409,10 @@ pub(super) fn run(
                     Wire::Quit | Wire::QuitAwaitUdp if !draining => {
                         awaiting_udp = matches!(message, Wire::QuitAwaitUdp);
                         draining = true;
+                        #[cfg(target_os = "linux")]
+                        if let Some(inbox) = &upgrade_inbox {
+                            poller.set_readable(inbox.as_raw_fd(), UPGRADE_TOKEN, true)?;
+                        }
                         ctx.accepting.store(false, Ordering::Release);
                         acceptor.quiesce(
                             #[cfg(target_os = "linux")]
@@ -430,6 +450,14 @@ pub(super) fn run(
             }
             // Control is processed first. Bound direct-message work so a busy
             // mailbox cannot starve lifecycle handling, accepts or module ticks.
+            #[cfg(target_os = "linux")]
+            if ready_tokens.contains(&UPGRADE_TOKEN)
+                && upgrade_inbox
+                    .as_ref()
+                    .is_some_and(|inbox| !ctx.connector.drain_upgrade_inbox(inbox))
+            {
+                upgrade_inbox = None;
+            }
             #[cfg(target_os = "linux")]
             let poll_peers = ready_tokens.contains(&PEER_TOKEN);
             #[cfg(windows)]
@@ -503,6 +531,12 @@ pub(super) fn run(
             for module in registry.modules() {
                 module.tick(&ctx)?;
             }
+            #[cfg(target_os = "linux")]
+            if draining && !awaiting_udp && quic_cleanup {
+                quic_cleanup = !ctx
+                    .connector
+                    .finish_quic_handoff(&poller, &mut upgrade_inbox)?;
+            }
             // No socket I/O: notice new registrations, writes and handshake timeouts.
             ctx.connector.service_into(&mut notifications)?;
             if draining && !awaiting_udp && registry.modules().iter().all(|m| m.is_drained()) {
@@ -511,6 +545,12 @@ pub(super) fn run(
             if last_reclaim.elapsed() >= Duration::from_millis(100) {
                 ctx.pool.reclaim_idle();
                 last_reclaim = Instant::now();
+                #[cfg(target_os = "linux")]
+                if last_route_prune
+                    .is_some_and(|at| last_reclaim.duration_since(at) >= Duration::from_secs(1))
+                {
+                    last_route_prune = ctx.connector.prune_upgrade_routes().then_some(last_reclaim);
+                }
             }
             // epoll uses whole milliseconds. Round up, retaining the existing 10ms
             // module-tick cap; due maintenance/callback backlog must not sleep at all.

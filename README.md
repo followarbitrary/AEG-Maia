@@ -9,6 +9,7 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 | 想做什么 | 从这里开始 |
 | --- | --- |
 | 跑通第一个请求 | [默认构建计划](builds/default.toml) 和 [带注释的运行配置](examples/maia.toml) |
+| 在线更换程序 | [Linux 二进制热升级](#linux-二进制热升级) · [配置重载](#重载时序) |
 | 看懂一个请求经过哪些组件 | [Core 事件循环](#worker-事件循环) → [HTTP 协议入口](modules/http/README.md#模块架构) → [请求处理流程](modules/http/README.md#请求处理流程) |
 | 编写模块 | [装配工具](tools/maia-build/) · [模块契约](src/module.rs) · [新建模块示例](docs/module-assembly.md#4-新建业务模块) |
 | 配置运行时 | [用 include 拆分配置](#用-include-拆分配置) · [监听](#监听资源归属) · [TLS](docs/tls.md) · [定时器](docs/timer-runtime.md) · [日志](#日志系统) · [IPC 与内存](#ipc-与内存) |
@@ -82,12 +83,40 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 | `check -c PATH` / `run -c PATH` | 读取指定配置。`run` 使用其中的 `process.pid_file`。 |
 | `-s reload-if-changed` | [按配置变化重载](#按配置变化重载)。配置文件和通配符匹配列表均未变化时，保留当前 worker。 |
 | `-s reload` | 强制重载。即使配置未变，也会尝试换代。适用于在原路径替换 TLS 证书等情况。 |
-| `-s stop` | 请求所有代优雅退出。 |
+| `-s stop` | 请求目标 master 及其管理的所有代优雅退出。 |
 | `-s restart` | `-p` 指向旧 master，`-c` 指定新服务的配置。若旧进程已经退出，使用 `run`。 |
+| `-s upgrade` | 在 Linux 上用新二进制执行。新 master 接管 TCP、UDP/QUIC 监听和 PID 文件，旧进程排空已接纳的请求。 |
 
 两种重载和 `stop` 都通过 `-p PIDFILE` 选择目标。控制端不读取 `-c` 指定的配置。重载时，master 异步读取启动时的配置路径。
 
 Linux 用 `flock` 独占 PID 文件，子进程关闭继承的锁 fd。Windows 用 `LockFileEx` 锁住 PID 正文外的一个字节，worker 不继承锁。持锁期间控制端可以读取 PID。**请保留 PID 文件**，控制端通过锁判断 master 是否仍在运行，避免向陈旧 PID 发送信号。Linux master 在发布 PID 前已接管控制信号。查看[重载日志](#重载时序)确认 worker 已就绪。
+
+### Linux 二进制热升级
+
+**使用新程序执行升级命令，保持它在前台运行。** 新旧版本都需要支持 [Maia 升级协议](src/process/upgrade.rs) v1。UDP 服务要求两端都支持 UDP 描述符和 QUIC 路由交接。从缺少相应能力的旧版本迁移时，先完整重启一次。下面假设已将新程序放在 `./aeg-maia.next`，旧服务正使用示例配置。
+
+```sh
+./aeg-maia.next check -c examples/maia.toml
+./aeg-maia.next -s upgrade -p aeg-maia.pid -c examples/maia.toml
+```
+
+`check` 校验新配置，实际监听和 PID 文件的兼容性由 `-s upgrade` 核对。启动前无需给旧 master 发信号。请让进程管理器同时保留两个前台进程，避免旧进程退出后被自动拉起或连带终止新进程。
+
+新旧 master 须使用同一有效 UID，并处于相同的 PID 命名空间和网络命名空间。两者的 PID 都须大于 1，在容器中可由 init 进程启动服务。请使用独立的可信服务账号。相对路径按各自启动目录解析。`-p` 默认指向 `aeg-maia.pid`，它和新配置的 `process.pid_file` 必须指向同一个已加锁文件。
+
+1. 新 master 校验配置、日志和 TLS，在 Linux 抽象 Unix 套接字上核对旧 master 身份。双方通过 `SCM_RIGHTS` 传递原监听，无需重新绑定端口。**TCP、UDP 地址集合须分别相同，每个 UDP 地址所属的模块名也须相同**。可以调整声明顺序、worker 数量、定时器后端和内存布局。只开 UDP 或同端口同时开 TCP 和 UDP 均可。若要增删监听，可在升级前或完成后单独执行 `-s reload`。
+2. 新 worker 完成初始化、注册监听并全部确认激活。旧 master 等待原 UDP 接收方确认停读，再把同一份 `flock` 交给新 master。确认后更新 PID，新 worker 开始接收。以旧日志的 `binary upgrade committed`、新日志的 `active generation=1` 和 PID 变化确认成功，再检查业务健康。后续控制命令和再次升级指向新 master。
+3. 旧 worker 执行各模块的 `quiesce`，继续处理在途请求。TCP 交接瞬间两边可能短暂同时 accept。旧配置的 `drain_timeout_ms` 和 `kill_timeout_ms` 仍生效，排空期限为 0 时旧进程可能长期存在。各 master 单独计算排空代数。
+
+**UDP 与 HTTP/3**　每个地址始终最多只有一个 worker 读套接字。交接间隙由原套接字的内核队列暂存数据报，提交前失败会恢复旧接收方。普通 UDP 后续数据报交给新 worker，模块私有会话状态不会迁移。自定义模块仍可用旧句柄发送最后的响应，完整重启前需等待持有该端口的旧 worker 退出。
+
+QUIC 新连接由新 worker 接纳。已接纳的 HTTP/3 流保留在旧 worker，新 worker 根据服务端连接 ID 将旧连接的 1-RTT 数据和 ACK 经专用 Unix 套接字直接转给原 worker，密钥和连接状态留在原进程。连续升级和重载也只转交一次，无需 eBPF 或额外守护进程。每个地址最多接收 256 条旧路由，超过上限时拒绝升级。请为套接字和转发通道预留文件描述符。队列满时仍可能丢包，QUIC 按协议恢复。尚未完成的握手可能需要重试，收到 GOAWAY 后请用新连接发起请求。详见[HTTP/3 旧流如何完成](docs/http-phase-engine.md#http3-旧流如何完成)。
+
+**超时与回滚**　旧 master 从接受升级连接起按自己的 `startup_timeout_ms` 限制整个交接，有 UDP 时从请求停读到提交另设 1 秒上限。新 master 用新配置的 `startup_timeout_ms` 分别限制监听接收和 worker 启动，最后的提交确认最多等待 1 秒，且不超过启动期限。升级期间拒绝并发升级和重载。配置不兼容、启动失败或提交前超时，原服务继续运行。若候选进程被外部暂停，需恢复或终止它才能释放其持有的监听副本。提交后如需回退，用支持同一协议的旧二进制及其匹配配置再次执行 `-s upgrade`。
+
+**取消与停服**　`-s stop` 按 PID 文件选择要停止的 master。交接前执行会停止原服务，交接后执行会停止新服务。若只想取消升级，请在候选进程等待监听或启动 worker 时直接向候选 master 发送 `SIGTERM`。提交前成功取消时，候选进程以非零状态退出，原服务继续运行。若交接已成功，该信号会停止新服务。
+
+**状态和平台边界**　新 master 建立独立的共享内存和 peer 目录。计数、HTTP 限流、上游健康与负载状态从头开始，重叠期两个 master 的限额分别计算。需要延续共享状态时优先用配置重载。Windows 暂不支持该命令。
 
 ### 用 Echo 观察换代
 
@@ -335,8 +364,8 @@ sequenceDiagram
 ### 重载限制与退出策略
 
 - 标准 Unix 信号和 Windows 自动重置事件都可能合并重复请求。多个控制请求同时待处理时，停止优先于重载，强制重载优先于按需重载。Linux 对同一批信号只执行优先级最高的操作。正在启动或已有延迟重载时，master 拒绝后续重载请求并记日志。
-- reload 只更换运行配置，不能通过 TOML 增删编译进应用的业务模块；未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并完整重启 master，不是热插件加载。
-- `timer.backend` 只能在完整启动时选择；同值可正常 reload，不同值明确拒绝，需完整重启 master，不对 Master 或任何 Worker 迁移 live timers。
+- reload 只更换运行配置，未注册的 `[modules.<name>]` 会被拒绝。更换业务模块组合需重新装配、构建并启动新 master，可在满足条件时用 [Linux 二进制热升级](#linux-二进制热升级)。
+- `timer.backend` 在 master 启动时选择。同值可正常 reload，切换后端需要新 master，已有定时器留在原进程中。
 - `process.network_event_batch` 指定 Linux worker 每次 epoll 等待最多返回的事件总数，取值 1 到 65536，默认 512。控制和网络事件共用上限。已有事件就立即返回，无需等满批次。上一轮耗时不改变下一次等待的上限，未返回的就绪事件留在内核，已取出的事件全部分发。调大此值会增加每个 worker 的事件缓冲区占用，reload 后由新一代 worker 使用新值。详见 [Linux worker 限批与截止积压复测](docs/http-proxy-linux.md#http-proxy-recovery-linux)。
 - startup_timeout_ms 限制模块启动及 Ready/Activated 握手。即使 drain_timeout_ms 为 0，退役时仍在启动的补拉进程也受原启动期限约束，直到确认激活或停止接收。
 - QUIT 入发送队列时标记主动退役，之后不补拉，即使发送或排空中异常退出。
@@ -344,7 +373,7 @@ sequenceDiagram
 - Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。退役 worker 关闭控制通道时，若仍有未读的成员变更通知，master 可能先遇到连接重置或写入失败。master 会读取已排队的确认消息，只有收到 `Quiesced` 后才等待 waitpid 的退出状态，并保留 `kill_timeout_ms` 兜底。活跃 worker 或未确认退役的 worker 异常断开仍按故障处理。
 - 需要换代且达到排空代数上限时，`reject` 拒绝重载。`terminate_oldest` 从最老的排空代开始强制终止，**确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以继续发送数据报，未交接的 QUIC 地址还可接收在途请求数据和 ACK。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
-- 更改 `pid_file`、`memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需完整重启 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
+- 更改 `pid_file` 需完整重启。更改 `memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需要新 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
 - Linux 上 Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux 使用 PDEATHSIG，Windows 使用 Job Object 清理 master 异常退出时遗留的 worker。
 
@@ -381,7 +410,7 @@ core 公开 `aeg_maia::timer::{TimerBackend, TimerService, TimerId, TimerError, 
 backend = "wheel" # 默认；改为 "rbtree" 选择生产红黑树
 ```
 
-该顶层配置对应 `Config.timer.backend`，不是 `[modules.timer]`；只接受小写 `wheel` / `rbtree`。Master 创建私有服务，仅监督 Pending 代 startup、活跃代补生 worker startup、非零 drain 超时、终止后的强制退出超时及 restart backoff。每个 Worker 在启动后按配置快照创建全新服务，仅处理本进程业务定时器；新旧代、不同 worker 与 Master 互不驱动对方队列。**TimerId、节点、回调与 action inbox 不通过 IPC 或共享内存传递**；配置快照只传后端选择，进程管理仍用既有控制 IPC / 信号。切换后端必须完整重启 Master；不同 backend 的 reload 明确拒绝且保留活跃代，不迁移 live timers。同 backend 正常 reload。完整职责与测试方法见[定时器运行时设计](<docs/timer-runtime.md>)。
+该顶层配置对应 `Config.timer.backend`，只接受小写 `wheel` / `rbtree`。Master 创建私有服务，仅监督 Pending 代 startup、活跃代补生 worker startup、非零 drain 超时、终止后的强制退出超时及 restart backoff。每个 Worker 在启动后按配置快照创建全新服务，仅处理本进程业务定时器。新旧代、不同 worker 与 Master 互不驱动对方队列。**TimerId、节点、回调与 action inbox 不通过 IPC 或共享内存传递**。配置快照只传后端选择，进程管理仍用既有控制 IPC / 信号。切换后端需要新 Master，可通过完整重启或 [Linux 二进制热升级](#linux-二进制热升级) 完成。不同 backend 的 reload 会被拒绝，原活跃代和定时器继续运行。同 backend 正常 reload。完整职责与测试方法见[定时器运行时设计](<docs/timer-runtime.md>)。
 
 ```rust
 use aeg_maia::module::WorkerContext;
@@ -611,7 +640,7 @@ BufferPool 在 worker 启动后创建，不在 master 建带锁缓存。2次幂�
 
 ### 跨代共享区
 
-Linux master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。Windows master 创建命名文件映射，worker 启动时通过名称打开。**所有 worker 使用同一块映射**，包括只有一个 worker 的部署、补拉进程、reload 创建的新代和正在排空的旧代。完整重启 master 会重建映射并清空数据。
+Linux master 在首次 fork 前创建一块 `MAP_SHARED | MAP_ANONYMOUS` 映射。Windows master 创建命名文件映射，worker 启动时通过名称打开。**同一 master 下的所有 worker 使用同一块映射**，包括补拉进程、reload 创建的新代和正在排空的旧代。完整重启和 Linux 二进制热升级都会创建新映射。热升级期间，排空中的旧 worker 继续使用原映射。
 
 模块通过 `Module::shared_zones` 声明 `ZoneSpec`，Registry 为名称添加 `module::` 前缀。原 `Module::shared_regions` 和 `RegionSpec { name, bytes }` 仍可声明单分片原始区。Worker 通过 `ctx.shared.region("module::name")` 挂接。名称、顺序、容量、版本、分片参数和键语义在 Master 生命周期内固定。详见[布局、恢复、模块示例与迁移说明](docs/shared-memory.md)。
 
@@ -626,7 +655,7 @@ region_bytes = 1048576
 | `shared_bytes` | 1 MiB | 映射的基础空间，至少 4096 字节，包括 Accept Mutex 和原子计数槽。 |
 | `region_bytes` | 1 MiB | 所有模块的具名区域共用的额外预算，包括区域头、分片锁、状态和对齐开销。只在没有具名区域时才可设为 0。 |
 
-映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 和 Windows 的 `check`、启动和 reload 都会检查布局。任一参数变更都需完整重启 master。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
+映射大小为 `shared_bytes` 加上具名区域实际所需的额外空间。Linux 和 Windows 的 `check`、启动和 reload 都会检查布局。任一参数变更都需要新 master 和新映射。旧配置中的 `generation_shared_bytes` 仍可作为 `region_bytes` 的别名，两者请只写一个。升级时请按下述容量要求核对旧值。
 
 #### HTTP 容量规划
 
@@ -638,11 +667,11 @@ HTTP 在首次启动时预留 `http::admission` 和 `http::upstream_pool`。即�
 
 Linux 使用进程共享 robust mutex，Windows 使用内核互斥量。获取锁不会阻塞等待，原始守卫只通过有界复制或 `with_bytes` 闭包提供字节访问。自定义布局在持有者死亡后须验证或修复，再调用 `make_consistent`。未恢复就释放会永久隔离对应分片。Master 不根据退出通知、PID 或超时强制清锁。业务可用 `begin_update` 和 `commit_update` 标记中断写入。提示值 `region_hint` 只供估算，增额必须在锁内复核。持有守卫的进程不得 fork，其他进程持锁不妨碍 Master 创建新代。
 
-**首次升级需完整重启并重新检查容量。** 每个 Zone 需要额外的 96 字节头和每片 8 字节状态，另计锁和填充。保留旧程序和配置供回滚。详见[升级步骤](docs/shared-memory.md#迁移与回滚)和[Linux 分片微基准与 HTTP 对照](docs/benchmarks/shared-memory/README.md)。
+**从不支持热升级的版本迁移时，需完整重启并重新检查容量。** 每个 Zone 需要额外的 96 字节头和每片 8 字节状态，另计锁和填充。保留旧程序和配置供回滚。详见[升级步骤](docs/shared-memory.md#迁移与回滚)和[Linux 分片微基准与 HTTP 对照](docs/benchmarks/shared-memory/README.md)。
 
 ## 验证
 
-根 Cargo 清单只面向 core；`cargo test` 不会自动测试独立业务 crate 或构建应用。默认还包含自带 Probe 的独立 `peer_runtime` 和 `timer_runtime`（Linux 和 Windows 均运行真实进程）；需要装配产物的回归受 `runtime-tests` 测试 feature 控制，此 feature 不是业务模块选择开关。
+根 Cargo 清单只面向 core。`cargo test` 不会自动测试独立业务 crate 或构建应用。默认目标包括 Linux 和 Windows 的 `peer_runtime`、`timer_runtime`，以及 Linux 的 [`udp_upgrade`](tests/udp_upgrade.rs)。这些测试自带 Probe，在真实进程中运行。需要装配产物的回归由 `runtime-tests` 测试 feature 启用。
 
 ```sh
 # core 单元/文档与默认测试目标
@@ -654,14 +683,18 @@ cargo test --manifest-path modules/echo/Cargo.toml
 cargo test --manifest-path tools/maia-build/Cargo.toml
 ```
 
-Linux 上的完整运行期测试需要默认装配、HTTPS 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN 和代理回归。HTTP/3 互操作测试在 CI 的独立 Linux 任务中运行。本地需要支持 HTTP/3 的 curl，按下方命令单独执行。
+Linux 上的完整运行期测试需要默认装配、HTTPS 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。[HTTP/3 热升级测试](tests/https_runtime/upgrade.rs) 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。
 
 ```sh
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
-cargo test --features runtime-tests --all-targets
+cargo test --locked --features runtime-tests --all-targets
+
+# 只复测 Linux 热升级时，可用以下两条命令代替上面的全量测试
+cargo test --locked --test udp_upgrade
+cargo test --locked --features runtime-tests --test runtime --test https_runtime binary_upgrade
 
 # curl --version 显示 HTTP3 时，单独运行 HTTP/3 证书验证、重载、大文件下载和上游提前响应测试
 cargo test --features runtime-tests --test https_runtime http3_verified_reload -- --ignored

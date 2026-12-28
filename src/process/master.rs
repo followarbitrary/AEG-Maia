@@ -3,6 +3,9 @@ use super::{
     protocol::{FailureFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
     worker,
 };
+#[cfg(target_os = "linux")]
+#[path = "upgrade.rs"]
+mod upgrade;
 use crate::{
     config::{Config, ConfigFingerprint, DrainingOverflow},
     ipc::EncodedControl,
@@ -252,6 +255,9 @@ struct Child {
     ready: bool,
     activated: bool,
     quiesced: bool,
+    // Private sender for a successor's QUIC relay, never a worker control channel.
+    #[cfg(target_os = "linux")]
+    upgrade_tx: Option<Arc<Channel>>,
     udp_granted: bool,
     // Indices retained only while draining a removed QUIC address. A later
     // generation may claim the address again before this worker is reaped.
@@ -434,9 +440,10 @@ struct Master {
     config: Arc<Config>,
     fingerprint: ConfigFingerprint,
     logger: Logger,
-    // PidFile is explicitly last: no new master until all workers are reaped.
     #[cfg(target_os = "linux")]
     signals: Signals,
+    #[cfg(target_os = "linux")]
+    upgrade: upgrade::Endpoint,
     #[cfg(windows)]
     job: Job,
     poller: Poller,
@@ -466,10 +473,15 @@ struct Master {
     deferred_reload: Option<Candidate>,
     timers: TimerService,
     supervisor_inbox: SupervisorInbox,
-    pid_file: PidFile,
+    // Drop last unless ownership has passed to an activated successor.
+    pid_file: Option<PidFile>,
 }
 
-pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
+pub(super) fn run(
+    path: &Path,
+    registry: Registry,
+    #[cfg(target_os = "linux")] upgrade_from: Option<&Path>,
+) -> Result<()> {
     #[cfg(target_os = "linux")]
     require_single_thread()?;
     crate::config::input_file_name(path, "configuration")?;
@@ -488,6 +500,13 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
     let _signal_mask = super::SignalMask::save()?;
     #[cfg(target_os = "linux")]
     let signals = Signals::new()?;
+    #[cfg(target_os = "linux")]
+    let pid_file = if upgrade_from.is_some() {
+        PidFile::open(&config.process.pid_file, &sources, false)?
+    } else {
+        PidFile::prepare(&config.process.pid_file, &sources)?
+    };
+    #[cfg(windows)]
     let pid_file = PidFile::prepare(&config.process.pid_file, &sources)?;
     #[cfg(windows)]
     let poller = Poller::new(&pid_file)?;
@@ -496,11 +515,14 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
     validate_logs(&logger, &pid_file, &sources)?;
     // Do not overwrite an existing log that aliases the PID path.
+    #[cfg(windows)]
     pid_file.publish()?;
     #[cfg(target_os = "linux")]
     let poller = Poller::new()?;
     #[cfg(target_os = "linux")]
     poller.add(signals.as_raw_fd(), 0)?;
+    #[cfg(target_os = "linux")]
+    let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, upgrade_from)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let peer_namespace = PeerNamespace::new()?;
     #[cfg(target_os = "linux")]
@@ -520,6 +542,8 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         logger: logger.clone(),
         #[cfg(target_os = "linux")]
         signals,
+        #[cfg(target_os = "linux")]
+        upgrade,
         #[cfg(windows)]
         job: Job::new()?,
         poller,
@@ -548,7 +572,7 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         // worker::run creates its own independent business timer service.
         timers: TimerService::with_backend(config.timer.backend),
         supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
-        pid_file,
+        pid_file: Some(pid_file),
     };
     master.begin_generation(Candidate {
         tls: generation_tls(tls),
@@ -556,10 +580,19 @@ pub(super) fn run(path: &Path, registry: Registry) -> Result<()> {
         fingerprint,
         logger,
     })?;
-    master.event_loop()
+    master.event_loop()?;
+    #[cfg(target_os = "linux")]
+    if upgrade_from.is_some() && !master.ever_active {
+        return Err("binary upgrade cancelled before commit".into());
+    }
+    Ok(())
 }
 
 impl Master {
+    fn pid_file(&self) -> &PidFile {
+        self.pid_file.as_ref().expect("master still owns PID file")
+    }
+
     fn check_shared_layout(&self, candidate: &Config) -> Result<()> {
         if candidate.memory.shared_bytes != self.config.memory.shared_bytes {
             return Err("shared_bytes is immutable until master restart".into());
@@ -583,6 +616,17 @@ impl Master {
             tls: std::mem::take(&mut candidate.tls),
             ..Bindings::plan(&self.registry, &config, &slots)?
         });
+        #[cfg(target_os = "linux")]
+        if let Some(source) = &self.upgrade.source {
+            let inherited = source.receive_listeners(
+                &bindings,
+                config.process.startup_timeout_ms,
+                &self.signals,
+            )?;
+            self.listeners = inherited.tcp;
+            self.udp_listeners = inherited.udp;
+            self.upgrade.routes = inherited.routes;
+        }
         // validate_loaded already encoded this immutable worker snapshot
         // before any preparation or deferral of the generation.
         // Bind new listener addresses transactionally. Existing descriptors remain open.
@@ -737,6 +781,8 @@ impl Master {
             .map(|b| Handoff {
                 label: bindings.udp_labels.hash_one(b.address),
                 previous: vec![],
+                #[cfg(target_os = "linux")]
+                external: self.upgrade.routes.for_binding(b),
             })
             .collect();
         let mut include = |owner: usize, old_generation: u64, old: &Bindings| {
@@ -777,13 +823,20 @@ impl Master {
         incarnation: u64,
         bindings: &Bindings,
         logger: Logger,
-    ) -> Result<(i32, Channel)> {
+    ) -> Result<(i32, Channel, Option<Arc<Channel>>)> {
         require_single_thread()?;
         let (parent, child) = Channel::pair()?;
         // A distinct mailbox, not a duplicate of any supervisor control endpoint.
         // The parent closes its copy immediately after fork; payloads bypass master.
         let peer_inbox = self.peer_namespace.bind(slot, incarnation)?;
+        let (upgrade_tx, upgrade_inbox) = if bindings.udp.contains_key(&slot) {
+            let (tx, rx) = Channel::pair()?;
+            (Some(Arc::new(tx)), Some(rx))
+        } else {
+            (None, None)
+        };
         let mut inherited_listeners = worker::Listeners {
+            upgrade_inbox,
             tls: Default::default(),
             tcp: Vec::with_capacity(bindings.tcp.len()),
             udp: Vec::new(),
@@ -806,8 +859,15 @@ impl Master {
             parent.as_raw_fd(),
             self.signals.as_raw_fd(),
             self.poller.as_raw_fd(),
-            self.pid_file.file.as_raw_fd(),
+            self.pid_file().file.as_raw_fd(),
+            self.upgrade.listener.as_raw_fd(),
         ];
+        close_fds.extend(
+            upgrade_tx
+                .iter()
+                .chain(self.children.values().filter_map(|c| c.upgrade_tx.as_ref()))
+                .map(|tx| tx.as_raw_fd()),
+        );
         close_fds.extend(self.children.values().map(|c| c.channel.as_raw_fd()));
         close_fds.extend(self.listeners.values().map(AsRawFd::as_raw_fd));
         close_fds.extend(self.udp_listeners.values().map(AsRawFd::as_raw_fd));
@@ -843,6 +903,7 @@ impl Master {
             }
             // Also contain unwinding during writer initialization or cleanup.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.upgrade.discard_in_worker();
                 let peers = self.take_worker_peers();
                 run_worker(&child, worker_logger, |logger| {
                     inherited_listeners.tls = bindings.tls.for_worker()?;
@@ -865,7 +926,7 @@ impl Master {
         drop(child);
         drop(peer_inbox);
         drop(inherited_listeners);
-        Ok((pid, parent))
+        Ok((pid, parent, upgrade_tx))
     }
 
     fn spawn(
@@ -879,7 +940,8 @@ impl Master {
         let incarnation = self.next_incarnation;
         self.next_incarnation += 1;
         #[cfg(target_os = "linux")]
-        let (pid, parent) = self.fork_worker(slot, generation, incarnation, &bindings, logger)?;
+        let (pid, parent, upgrade_tx) =
+            self.fork_worker(slot, generation, incarnation, &bindings, logger)?;
         #[cfg(windows)]
         let (pid, parent) = {
             let tcp = bindings
@@ -938,6 +1000,8 @@ impl Master {
                 ready: false,
                 activated: false,
                 quiesced: false,
+                #[cfg(target_os = "linux")]
+                upgrade_tx,
                 udp_granted: false,
                 udp_retained: BTreeSet::new(),
                 udp_release: None,
@@ -1145,6 +1209,15 @@ impl Master {
     }
 
     fn reload(&mut self, mode: ReloadMode) {
+        #[cfg(target_os = "linux")]
+        if self.upgrade.busy() {
+            self.logger.report(
+                Level::Warn,
+                "master",
+                "master: reload rejected: binary upgrade in progress",
+            );
+            return;
+        }
         if self.stopping || self.pending.is_some() || self.deferred_reload.is_some() {
             self.logger.report(
                 Level::Warn,
@@ -1169,7 +1242,7 @@ impl Master {
         // A file may have been relinked to an active log since activation,
         // even with identical bytes. Neither the skip nor a parse failure
         // may append a diagnostic to that input. Use the console only.
-        if let Err(error) = validate_logs(&self.logger, &self.pid_file, &sources) {
+        if let Err(error) = validate_logs(&self.logger, self.pid_file(), &sources) {
             Logger::default().report(
                 Level::Warn,
                 "master",
@@ -1203,7 +1276,7 @@ impl Master {
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&config.logging, variables)?
                 .with_context("master", None, None);
-            validate_logs(&logger, &self.pid_file, &sources)?;
+            validate_logs(&logger, self.pid_file(), &sources)?;
             let candidate = Candidate {
                 tls: generation_tls(tls),
                 config: Arc::new(config),
@@ -1252,7 +1325,7 @@ impl Master {
         }
     }
 
-    fn progress_pending(&mut self) {
+    fn progress_pending(&mut self, accept_gate: &mut Option<crate::memory::AcceptGuard<'_>>) {
         let Some(pending) = &self.pending else {
             return;
         };
@@ -1288,6 +1361,21 @@ impl Master {
             self.abort_pending("startup timeout");
             return;
         }
+        #[cfg(target_os = "linux")]
+        if let Some(mut source) = self.upgrade.source.take() {
+            let deadline = self.pending.as_ref().unwrap().startup_deadline;
+            match source.commit(self, deadline) {
+                Ok(None) => {
+                    self.upgrade.source = Some(source);
+                    return;
+                }
+                Ok(Some(locked)) => self.pid_file = Some(locked),
+                Err(error) => {
+                    self.abort_pending(&format!("binary upgrade failed: {error}"));
+                    return;
+                }
+            }
+        }
         let pending = self.pending.take().unwrap();
         self.timers.cancel(pending.startup_timer);
         let previous = self.active.replace(generation);
@@ -1298,6 +1386,7 @@ impl Master {
         self.listeners_dirty = true;
         self.udp_changed = !self.bindings.udp.is_empty();
         self.ever_active = true;
+        drop(accept_gate.take());
         if let Some(old) = previous {
             let now = Instant::now();
             let slots: Vec<_> = self
@@ -1463,6 +1552,8 @@ impl Master {
     }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
+            #[cfg(target_os = "linux")]
+            self.upgrade.source.take();
             self.listeners_dirty = true;
             self.timers.cancel(pending.startup_timer);
             self.logger.report(
@@ -1780,6 +1871,8 @@ impl Master {
             .retain(|address, _| udp.contains(address));
     }
     fn stop(&mut self, fast: bool) {
+        #[cfg(target_os = "linux")]
+        self.cancel_upgrade();
         self.stopping = true;
         self.listeners_dirty = true;
         self.deferred_reload = None;
@@ -1797,6 +1890,24 @@ impl Master {
         }
     }
     fn event_loop(&mut self) -> Result<()> {
+        // The upgrade generation can fully register its listeners and report
+        // Activated, but must not take connections that rollback would sever.
+        // Hold only the new mapping's mutex, after all initial forks and until
+        // commit. The serving master and its workers use a separate mapping.
+        #[cfg(target_os = "linux")]
+        let shared = self.shared.clone();
+        #[cfg(target_os = "linux")]
+        let mut accept_gate = if self.upgrade.source.is_some() {
+            Some(
+                shared
+                    .try_accept_lock()?
+                    .ok_or("upgrade accept mutex busy")?,
+            )
+        } else {
+            None
+        };
+        #[cfg(windows)]
+        let mut accept_gate = None;
         loop {
             self.flush();
             // next_timeout returns zero for due/unfinished timer work, including
@@ -1825,7 +1936,9 @@ impl Master {
                         } else if signals.contains(&libc::SIGUSR1) {
                             self.reload(ReloadMode::IfChanged);
                         }
-                    } else {
+                    } else if token == upgrade::LISTEN {
+                        self.accept_upgrade();
+                    } else if token != upgrade::SESSION {
                         self.receive((token - 1) as usize);
                     }
                 }
@@ -1845,8 +1958,12 @@ impl Master {
                 }
             }
             self.reap();
+            #[cfg(target_os = "linux")]
+            self.progress_upgrade();
             if Instant::now() >= self.next_health {
                 self.next_health = Instant::now() + Duration::from_secs(1);
+                #[cfg(target_os = "linux")]
+                self.upgrade.routes.prune();
                 for (name, shard) in self.shared.quarantined() {
                     if self.reported_zones.insert((name.to_owned(), shard)) {
                         self.logger.report(
@@ -1861,7 +1978,7 @@ impl Master {
             // still contain its hard startup timeout. Drain the backlog with
             // zero-wait turns, keeping control I/O and reaping ahead of timers.
             if !self.dispatch_supervisor() {
-                self.progress_pending();
+                self.progress_pending(&mut accept_gate);
             }
             self.grant_udp();
             self.progress_deferred_reload();
@@ -1898,6 +2015,17 @@ impl Drop for Master {
                     break;
                 }
             }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.pid_file.as_ref().filter(|_| self.ever_active) {
+            // A timed-out successor may still have a duplicate flock FD
+            // queued in its socket. Only the last committed master releases
+            // the lock, after reaping workers and closing its listeners.
+            // A master that handed off successfully has no pid_file here.
+            self.listeners.clear();
+            self.udp_listeners.clear();
+            // SAFETY: the PID file remains open for the entire call.
+            unsafe { libc::flock(pid.file.as_raw_fd(), libc::LOCK_UN) };
         }
     }
 }
@@ -2054,6 +2182,7 @@ mod tests {
             ready: true,
             activated: true,
             quiesced: false,
+            upgrade_tx: None,
             udp_granted: false,
             udp_retained: BTreeSet::new(),
             udp_release: None,
@@ -2119,6 +2248,12 @@ mod tests {
         let signals = Signals::new().unwrap();
         let poller = Poller::new().unwrap();
         poller.add(signals.as_raw_fd(), 0).unwrap();
+        let pid_file = PidFile::prepare(
+            &dir.0.join("master.pid"),
+            &[ConfigSource::open(&path).unwrap().1],
+        )
+        .unwrap();
+        let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, None).unwrap();
         let mut master = Master {
             peer_namespace: PeerNamespace::new().unwrap(),
             path: path.clone(),
@@ -2127,6 +2262,7 @@ mod tests {
             fingerprint: [1; 32],
             logger,
             signals,
+            upgrade,
             poller,
             shared: Arc::new(SharedMemory::create(4096).unwrap()),
             next_health: Instant::now(),
@@ -2150,13 +2286,8 @@ mod tests {
             deferred_reload: None,
             timers: TimerService::with_backend(backend),
             supervisor_inbox: Arc::new(Mutex::new(VecDeque::new())),
-            pid_file: PidFile::prepare(
-                &dir.0.join("master.pid"),
-                &[ConfigSource::open(&path).unwrap().1],
-            )
-            .unwrap(),
+            pid_file: Some(pid_file),
         };
-        master.pid_file.publish().unwrap();
         test(&mut master)
         // Master drops first, shutting down timers and reaping every owned PID,
         // even on assertion failure; only then is this thread's mask restored.
@@ -2951,7 +3082,7 @@ mod tests {
                 bindings: master.children[&1].bindings.clone(),
                 activating: true,
             });
-            master.progress_pending();
+            master.progress_pending(&mut None);
             master.grant_udp();
             master.flush();
             assert!(matches!(
@@ -3207,7 +3338,7 @@ mod tests {
                     bindings: master.bindings.clone(),
                     activating: true,
                 });
-                master.progress_pending();
+                master.progress_pending(&mut None);
                 assert_eq!(master.active, Some(2));
                 assert_eq!(master.fingerprint, [2; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));
@@ -3241,7 +3372,7 @@ mod tests {
                 bindings: master.bindings.clone(),
                 activating: true,
             });
-            master.progress_pending();
+            master.progress_pending(&mut None);
             assert_eq!(master.active, Some(1));
             assert!(master.pending.is_none());
             wait_child_exit(master, 0);
@@ -3275,7 +3406,7 @@ mod tests {
                     activating: true,
                 });
                 assert!(!master.dispatch_supervisor());
-                master.progress_pending();
+                master.progress_pending(&mut None);
                 assert_eq!(master.active, Some(1));
                 assert_eq!(master.fingerprint, [1; 32]);
                 assert!(Arc::ptr_eq(&master.shared, &original));

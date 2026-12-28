@@ -1094,6 +1094,8 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
             (0..2)
                 .map(|i| Handoff {
                     label: 10 + i,
+                    #[cfg(target_os = "linux")]
+                    external: vec![],
                     previous: if previous && i == 0 {
                         vec![Target {
                             label: 1,

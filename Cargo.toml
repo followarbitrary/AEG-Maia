@@ -17,6 +17,11 @@ path = "tests/peer_runtime.rs"
 harness = false
 
 [[test]]
+name = "udp_upgrade"
+path = "tests/udp_upgrade.rs"
+harness = false
+
+[[test]]
 name = "timer_runtime"
 path = "tests/timer_runtime.rs"
 harness = false
@@ -66,7 +71,7 @@ serde_json = "1"
 toml = "0.8"
 # Use the same parser as toml, retaining source positions for ordered includes.
 toml_edit = { version = "0.22", features = ["serde"] }
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = "0.8"
 

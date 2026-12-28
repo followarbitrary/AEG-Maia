@@ -1,5 +1,5 @@
 //! Reusable command-line frontend for applications supplying business modules.
-//! The factory runs only for check, run, or the new master in restart.
+//! The factory runs for check, run, or the new master in restart or upgrade.
 //! Help, both reload commands, and stop never construct a registry or validate configuration.
 use crate::module::Registry;
 use std::env;
@@ -12,6 +12,7 @@ USAGE:
   aeg-maia run [-c PATH]
   aeg-maia check [-c PATH]
   aeg-maia -s reload|reload-if-changed|stop|restart [-c PATH] [-p PIDFILE]
+  aeg-maia -s upgrade [-c PATH] [-p PIDFILE]  (Linux, TCP and UDP/QUIC)
   aeg-maia --help
 
 OPTIONS:
@@ -26,10 +27,14 @@ CONTROL (Linux and Windows):
   stop               Gracefully drain every generation
   restart            Stop, wait for exit, then run in this foreground process.
                      -p selects the old master.
+  upgrade            Run this binary as the new foreground master on Linux.
+                     Keep the PID file, TCP/UDP addresses and UDP module names.
+                     Old workers drain accepted connections and QUIC streams.
+                     Shared memory starts fresh.
 
 Both reload commands are asynchronous. The master reads its own configuration.
-Only run, check, and restart use -c. Run and restart use process.pid_file from
-that configuration for the new master. Relative PID paths use the current
+Run, check, restart and upgrade use -c. For upgrade, -p must point to the
+configured process.pid_file. Relative PID paths use the current
 directory. Run and control require Linux or Windows.
 ";
 
@@ -42,6 +47,7 @@ enum Action {
     ReloadIfChanged,
     Stop,
     Restart,
+    Upgrade,
 }
 
 #[derive(Debug)]
@@ -74,9 +80,11 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
                     Some("reload-if-changed") => Action::ReloadIfChanged,
                     Some("stop") => Action::Stop,
                     Some("restart") => Action::Restart,
+                    Some("upgrade") => Action::Upgrade,
                     _ => {
                         return Err(
-                            "-s requires reload, reload-if-changed, stop, or restart".into()
+                            "-s requires reload, reload-if-changed, stop, restart, or upgrade"
+                                .into(),
                         );
                     }
                 };
@@ -98,7 +106,7 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
         }
     }
     let action =
-        action.ok_or("expected run, check, or -s reload|reload-if-changed|stop|restart")?;
+        action.ok_or("expected run, check, or -s reload|reload-if-changed|stop|restart|upgrade")?;
     if pid_file.is_some() && matches!(action, Action::Run | Action::Check) {
         return Err(
             "-p is only supported for control commands; set process.pid_file for run".into(),
@@ -140,6 +148,16 @@ fn execute(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
                 Err("Unsupported: run requires Linux or Windows".into())
             }
         }
+        Action::Upgrade => {
+            #[cfg(target_os = "linux")]
+            {
+                crate::process::upgrade(&args.config, &args.pid_file, make_registry()?)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("Unsupported: binary upgrade requires Linux".into())
+            }
+        }
         Action::Reload | Action::ReloadIfChanged | Action::Stop | Action::Restart => {
             control(args, make_registry)
         }
@@ -153,7 +171,7 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
         Action::Reload => Control::Reload,
         Action::ReloadIfChanged => Control::ReloadIfChanged,
         Action::Stop | Action::Restart => Control::Stop,
-        Action::Help | Action::Run | Action::Check => unreachable!("expected a control command"),
+        _ => unreachable!("expected a control command"),
     };
     // A restart launches a foreground master. Its workers re-enter the
     // same command line and must never send Stop to that new master.
@@ -225,6 +243,21 @@ mod tests {
             assert!(parse(args).is_err(), "{args:?}");
         }
         assert_eq!(parse(&["--help"]).unwrap().action, Action::Help);
+    }
+
+    #[test]
+    fn upgrade_runs_the_new_binary_with_both_paths() {
+        let args = parse(&["-s", "upgrade", "-c", "new.toml", "-p", "old.pid"]).unwrap();
+        assert_eq!(args.config, PathBuf::from("new.toml"));
+        assert_eq!(args.pid_file, PathBuf::from("old.pid"));
+        assert!(HELP.contains("-s upgrade"));
+        assert!(parse(&["-s", "upgrade", "-s", "stop"]).is_err());
+        let result = execute(args, || Err("new binary modules".to_string())).unwrap_err();
+        if cfg!(target_os = "linux") {
+            assert_eq!(result, "new binary modules");
+        } else {
+            assert!(result.contains("Unsupported"), "{result}");
+        }
     }
 
     #[test]

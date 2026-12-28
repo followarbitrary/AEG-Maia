@@ -1683,6 +1683,7 @@ fn separate_data_fin_requires_a_complete_synchronous_body_and_exact_credit() {
         session.app.config.max_buffer_bytes - 2
     );
     let data = Http3::take_buffered_fin(&mut ch.stream, 4).unwrap();
+    assert_eq!(data.capacity(), Output::queued_capacity(data.len()));
     assert_eq!(Vec::from(data), frame::data(b"ok"));
     assert!(!ch.stream.sending());
     assert!(Http3::take_buffered_fin(&mut ch.stream, 4).is_none());

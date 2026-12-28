@@ -27,9 +27,9 @@ const BATCH: usize = 8;
 pub const WRITE_QUANTUM: usize = FRAME_BYTES * BATCH;
 const MAX_PENDING: usize = 128;
 const BUFFER_RETRY: Duration = Duration::from_millis(10);
-// Batch cumulative MAX_STREAMS updates for at most one timer tick while
-// the peer has ample credit. This deadline is independent of peer ACKs.
+// Both deadlines are relative to the first earned MAX_STREAMS credit.
 const STREAM_CREDIT_DELAY: Duration = Duration::from_millis(1);
+const BUSY_CREDIT_DELAY: Duration = Duration::from_millis(4);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlPhase {
@@ -207,18 +207,30 @@ impl SendBuffer {
                 queued.waiting_for_memory = true;
                 break;
             }
-            let mut data = Vec::with_capacity(n + FRAME_OVERHEAD);
+            // A complete write may already own the exact allocation billed
+            // for the reliable frame. Never retain excess application capacity.
+            let reuse = n == len && self.output.data.capacity() == n + FRAME_OVERHEAD;
+            let mut data = if reuse {
+                Vec::from(std::mem::take(&mut self.output.data))
+            } else {
+                Vec::with_capacity(n + FRAME_OVERHEAD)
+            };
             data.push(if fin { 0x0f } else { 0x0e });
             put(id, &mut data);
             put(self.offset, &mut data);
             put(n as u64, &mut data);
-            // Retain the frame through ACK/retransmission. Copy each side
-            // of the ring in bulk without rotating the still-queued tail.
-            let (front, back) = self.output.data.as_slices();
-            let first = n.min(front.len());
-            data.extend_from_slice(&front[..first]);
-            data.extend_from_slice(&back[..n - first]);
-            self.output.data.drain(..n);
+            if reuse {
+                let header = data.len() - n;
+                data.rotate_right(header);
+            } else {
+                // Retain the frame through ACK/retransmission. Copy each side
+                // of the ring in bulk without rotating the still-queued tail.
+                let (front, back) = self.output.data.as_slices();
+                let first = n.min(front.len());
+                data.extend_from_slice(&front[..first]);
+                data.extend_from_slice(&back[..n - first]);
+                self.output.data.drain(..n);
+            }
             *sent += n as u64;
             self.offset += n as u64;
             self.fin_queued |= fin;
@@ -653,13 +665,25 @@ impl<A: Application> Flows<A> {
         space.queue.push_back(frame.into());
     }
 
-    fn publish_credit(&mut self, space: &mut Space, ctx: &mut Context<'_, A>) {
+    fn publish_credit(&mut self, space: &mut Space, ctx: &mut Context<'_, A>, initial_write: bool) {
         let Some(credit) = &self.pending_bidi else {
             return;
         };
         let remaining = self.max_bidi - self.opened[0].next;
-        if remaining > self.bidi_window / 2 && ctx.now < credit.deadline {
-            ctx.wake_at(credit.deadline);
+        // Frequent standalone credit packets compete with replies. Batch a
+        // burst only on large, lightly used windows. Initial writes rely on
+        // the original timer to follow a lone STREAM+FIN with another packet.
+        let deadline = if !initial_write
+            && self.bidi_window >= 64
+            && remaining > self.bidi_window * 3 / 4
+            && credit.limit - self.max_bidi >= 4
+        {
+            credit.deadline + (BUSY_CREDIT_DELAY - STREAM_CREDIT_DELAY)
+        } else {
+            credit.deadline
+        };
+        if remaining > self.bidi_window / 2 && ctx.now < deadline {
+            ctx.wake_at(deadline);
         } else {
             self.send_credit(space, 0);
         }
@@ -940,7 +964,7 @@ impl<A: Application> Flows<A> {
         for id in admitting {
             self.retry_open(id, space, ctx, lease);
         }
-        self.publish_credit(space, ctx);
+        self.publish_credit(space, ctx, initial_write);
         self.controls(space, peer, ctx, lease, base, ControlPhase::Start)?;
 
         // Round-robin starts *after the last stream actually served*. A turn

@@ -633,6 +633,71 @@ fn earned_stream_credit_batches_without_granting_an_early_write() {
 }
 
 #[test]
+fn busy_stream_credit_has_a_fixed_deadline_and_yields_to_pressure() {
+    let busy = |limit, initial_write| {
+        let mut s = Session::with_stream_limit(1 << 20, limit);
+        s.service.app.initial_write = initial_write;
+        for id in [0, 4, 8, 12] {
+            let offset = s.begin(id, UPLOAD);
+            s.flows.receive(id, offset, &[], true).unwrap();
+            s.tick(0);
+            s.delivered();
+        }
+        s.tick(0);
+        s
+    };
+    let mut s = busy(128, false);
+    let deadline = s.start + Duration::from_millis(4);
+    s.tick(1);
+    assert_eq!(s.next_wake, Some(deadline));
+    let offset = s.begin(16, UPLOAD);
+    s.flows.receive(16, offset, &[], true).unwrap();
+    s.tick(2);
+    s.delivered();
+    s.tick(3);
+    assert_eq!(s.next_wake, Some(deadline));
+    assert_eq!(s.flows.max_bidi, 128);
+    s.tick(4);
+    assert_eq!(s.flows.max_bidi, 133);
+    assert_eq!(s.space.queue.len(), 1);
+    s.delivered();
+    s.tick(5);
+    assert!(s.space.queue.is_empty());
+
+    // Exactly three quarters left restores the original deadline. Its
+    // expiry is measured from the first grant, not from this new stream.
+    let mut s = busy(64, false);
+    s.tick(1);
+    assert_eq!(s.flows.max_bidi, 64);
+    s.begin(4 * 15, UPLOAD);
+    s.tick(2);
+    assert_eq!(s.flows.max_bidi, 68);
+    s.delivered();
+    s.tick(4);
+    assert!(s.space.queue.iter().all(|f| f.data[0] != 0x12));
+
+    let mut s = busy(64, false);
+    s.tick(1);
+    assert!(s.flows.pending_bidi.is_some());
+    s.flows.drain();
+    assert!(s.flows.pending_bidi.is_none());
+    s.check_budget();
+    s.tick(4);
+    assert_eq!(s.flows.max_bidi, 64);
+    assert!(s.space.queue.iter().all(|f| f.data[0] != 0x12));
+
+    let mut s = busy(128, false);
+    s.begin(4 * 63, UPLOAD);
+    s.tick(0);
+    assert_eq!(s.flows.max_bidi, 132);
+    for (limit, initial_write) in [(128, true), (32, false)] {
+        let mut s = busy(limit, initial_write);
+        s.tick(1);
+        assert_eq!(s.flows.max_bidi, limit as u64 + 4);
+    }
+}
+
+#[test]
 fn pending_stream_credit_fits_even_when_another_download_fills_the_budget() {
     let mut s = Session::new(512);
     let offset = s.begin(0, UPLOAD);
@@ -991,6 +1056,50 @@ fn wrapped_output_keeps_byte_order_offsets_and_fin_across_a_credit_stall() {
         offset = end;
     }
     assert!(s.space.queue.is_empty());
+}
+
+#[test]
+fn whole_stream_frame_reuses_the_reserved_envelope() {
+    let s = Session::new(1 << 20);
+    for (n, wrapped, finish) in [(4, false, true), (64, true, true), (1024, true, false)] {
+        let budget = Output::queued_capacity(n);
+        let mut data = VecDeque::with_capacity(budget);
+        if wrapped {
+            data.resize(budget - 1, 0);
+            data.drain(..budget - 2);
+        }
+        let body: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+        data.extend(body.iter().skip(data.len()));
+        let (front, back) = data.as_slices();
+        assert_eq!(!back.is_empty(), wrapped);
+        let base = if wrapped { back } else { front }.as_ptr();
+        let stream = (1 << 62) - 4;
+        let offset = 1 << 31;
+        let mut tx = SendBuffer {
+            output: Output { data, finish },
+            offset,
+            limit: offset + n as u64,
+            ..Default::default()
+        };
+        let mut sent = 0;
+        let mut space = Space::default();
+        assert!(
+            tx.queue(stream, &mut space, &mut sent, &s.peer, 1, budget)
+                .progress
+        );
+        let frame = space.queue.pop_front().unwrap();
+        assert_eq!(frame.data.as_ptr(), base);
+        assert_eq!(frame.data.capacity(), budget);
+        assert_eq!(frame.data[0], if finish { 0x0f } else { 0x0e });
+        let mut bytes = &frame.data[1..];
+        assert_eq!(varint(&mut bytes), Some(stream));
+        assert_eq!(varint(&mut bytes), Some(offset));
+        assert_eq!(varint(&mut bytes), Some(n as u64));
+        assert_eq!(bytes, body);
+        assert_eq!(sent, n as u64);
+        assert_eq!(tx.outstanding, frame.data.len());
+        assert_eq!(tx.output.data.capacity(), 0);
+    }
 }
 
 #[test]

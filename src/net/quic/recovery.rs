@@ -302,7 +302,7 @@ impl Space {
         self.queue.bytes + self.sent_bytes
     }
 
-    /// Return stream ID and encoded STREAM frame length once per delivery.
+    /// Report stream ID and encoded STREAM frame length once per delivery.
     /// Packet sizes determine congestion credit, capacities determine memory.
     pub(super) fn on_ack(
         &mut self,
@@ -311,7 +311,8 @@ impl Space {
         path: &mut Path,
         now: Instant,
         level: Level,
-    ) -> Option<Vec<(u64, usize)>> {
+        mut complete: impl FnMut(u64, usize),
+    ) -> Option<()> {
         let largest = varint(input)?;
         if largest >= self.next {
             return None;
@@ -322,15 +323,27 @@ impl Space {
             return None;
         }
         let mut high = largest;
+        let mut prefix = false;
         let mut ids = Vec::new();
         for i in 0..=count {
             if i > 0 {
                 high = high.checked_sub(varint(input)? + 2)?;
             }
             let low = high.checked_sub(varint(input)?)?;
-            // Keep only tracked packet IDs. Neither the length of a range
-            // nor the number of empty ranges should drive allocation.
-            ids.extend(self.sent.range(low..=high).map(|(&n, _)| n));
+            // A cumulative ACK can drain the front of the map directly.
+            // Defer all removals and deliveries until the entire ACK,
+            // including any ECN counts, has been validated.
+            if count == 0
+                && self
+                    .sent
+                    .first_key_value()
+                    .is_some_and(|(&n, _)| (low..=high).contains(&n))
+            {
+                prefix = true;
+            } else {
+                // Only tracked packets may drive allocation, not range lengths.
+                ids.extend(self.sent.range(low..=high).map(|(&n, _)| n));
+            }
             high = low;
         }
         if ecn {
@@ -338,13 +351,21 @@ impl Space {
                 varint(input)?;
             }
         }
-        let mut complete = Vec::new();
-        if !ids.is_empty() {
+        if prefix || !ids.is_empty() {
             self.cancel_probe();
             self.probes = 0;
         }
-        for n in ids {
-            let sent = self.sent.remove(&n)?;
+        let mut ids = ids.into_iter();
+        loop {
+            let (n, sent) = if prefix {
+                let Some(first) = self.sent.first_entry().filter(|e| *e.key() <= largest) else {
+                    break;
+                };
+                first.remove_entry()
+            } else {
+                let Some(n) = ids.next() else { break };
+                (n, self.sent.remove(&n)?)
+            };
             self.acknowledged = Some(self.acknowledged.unwrap_or(0).max(n));
             if n == largest {
                 let delay = if level == Level::Application {
@@ -355,13 +376,16 @@ impl Space {
                 path.sample(now.saturating_duration_since(sent.at), delay);
             }
             path.ack(&sent);
-            if let Some(delivery) = self.delivered(sent.payload) {
-                complete.push(delivery);
+            if let Some((id, bytes)) = self.delivered(sent.payload) {
+                complete(id, bytes);
+            }
+            if prefix && n == largest {
+                break;
             }
         }
         self.largest_ack = Some(self.largest_ack.unwrap_or(0).max(largest));
         self.recover(path, now);
-        Some(complete)
+        Some(())
     }
 
     fn delivered(&mut self, mut payload: Payload) -> Option<(u64, usize)> {
@@ -754,13 +778,28 @@ mod tests {
         (space, path)
     }
 
+    fn ack_frame(
+        space: &mut Space,
+        path: &mut Path,
+        now: Instant,
+        input: &mut &[u8],
+        ecn: bool,
+    ) -> Option<Vec<(u64, usize)>> {
+        let mut streams = Vec::new();
+        let result = space.on_ack(input, ecn, path, now, Level::Application, |id, bytes| {
+            streams.push((id, bytes));
+        });
+        assert_accounting(space);
+        if result.is_none() {
+            assert!(streams.is_empty(), "invalid ACK delivered a stream");
+        }
+        result.map(|()| streams)
+    }
+
     fn ack(space: &mut Space, path: &mut Path, now: Instant, body: &[u8]) -> Vec<(u64, usize)> {
         let mut input = body;
-        let streams = space
-            .on_ack(&mut input, false, path, now, Level::Application)
-            .unwrap();
+        let streams = ack_frame(space, path, now, &mut input, false).unwrap();
         assert!(input.is_empty());
-        assert_accounting(space);
         streams
     }
 
@@ -958,15 +997,95 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_ack_ecn_skips_holes_and_preserves_the_unacknowledged_tail() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        space.next += 1; // A blocked UDP send skipped packet 2.
+        for id in [12, 16, 20] {
+            space.queue.push_back(frame(id));
+            send(&mut space, &mut path, now);
+        }
+        space.cancel(12);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(5), &[0, 0, 0, 0]),
+            [(0, 4)]
+        );
+
+        // Packets 0..=4 include a duplicate, a gap and a cancelled frame.
+        // A PING follows the last ECN counter.
+        let mut input = &[4, 0, 0, 4, 0, 0, 0x40, 64, 1][..];
+        let ids = ack_frame(&mut space, &mut path, now + ms(10), &mut input, true).unwrap();
+        assert_eq!(ids, [(4, 4), (16, 4)]);
+        assert_eq!(input, [1]);
+        assert_eq!(space.acknowledged, Some(4));
+        assert_eq!(path.latest, ms(10));
+        assert_eq!(path.window, 14 * MSS);
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(space.buffered(), 4);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(11), &[5, 0, 0, 5]),
+            [(20, 4)]
+        );
+        assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn cumulative_ack_ending_in_a_gap_does_not_sample_rtt_or_consume_the_next_packet() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        let latest = path.latest;
+        space.next += 1;
+        space.queue.push_back(frame(12));
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(10), &[2, 0, 0, 2]),
+            [(0, 4), (4, 4)]
+        );
+        assert_eq!(space.acknowledged, Some(1));
+        assert_eq!(space.largest_ack, Some(2));
+        assert_eq!(path.latest, latest);
+        assert_eq!(path.in_flight, MSS);
+        assert!(space.sent.contains_key(&3));
+    }
+
+    #[test]
+    fn only_a_valid_new_prefix_ack_can_cancel_a_blocked_probe() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(10), &[0, 0, 0, 0]),
+            [(0, 4)]
+        );
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        assert!(space.probe_pending);
+        let allocation = space.queue[0].data.as_ptr();
+
+        let mut input = &[1, 0, 0, 1, 0, 0, 0x40][..]; // truncated CE
+        assert_eq!(
+            ack_frame(&mut space, &mut path, due, &mut input, true),
+            None
+        );
+        assert!(ack(&mut space, &mut path, due, &[0, 0, 0, 0]).is_empty());
+        assert!(space.probe_pending);
+        assert_eq!(space.queue[0].data.as_ptr(), allocation);
+        assert_eq!(space.acknowledged, Some(0));
+        assert_eq!(space.largest_ack, Some(0));
+        assert_eq!(path.latest, ms(10));
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(ack(&mut space, &mut path, due, &[1, 0, 0, 1]), [(4, 4)]);
+        assert!(!space.probe_pending);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
     fn ack_ecn_ranges_are_idempotent_and_stop_at_the_next_frame() {
         let now = Instant::now();
         let (mut space, mut path) = flight(4, now);
         // ACK packet 3 and packets 0..=1, then three ECN counts and PING.
         let mut input = &[3, 0, 1, 0, 0, 1, 2, 3, 0, 1][..];
         let at = now + ms(80);
-        let ids = space
-            .on_ack(&mut input, true, &mut path, at, Level::Application)
-            .unwrap();
+        let ids = ack_frame(&mut space, &mut path, at, &mut input, true).unwrap();
         assert_eq!(ids, [(12, 4), (0, 4), (4, 4)]);
         assert_eq!(input, [1]);
         assert_eq!(path.in_flight, MSS);
@@ -994,10 +1113,7 @@ mod tests {
             (&[3, 0, 1, 0, 0, 0x40], false), // truncated range
             (&[3, 0, 0, 0, 0, 0], true),     // missing CE count
         ] {
-            assert_eq!(
-                space.on_ack(&mut input, ecn, &mut path, now, Level::Application),
-                None
-            );
+            assert_eq!(ack_frame(&mut space, &mut path, now, &mut input, ecn), None);
             assert_eq!(space.largest_ack, None);
             assert_eq!(space.sent.len(), 4);
             assert_eq!(path.in_flight, 4 * MSS);

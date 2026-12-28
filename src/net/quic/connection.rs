@@ -247,10 +247,7 @@ impl<A: Application> Connection<A> {
             match kind {
                 0 | 1 => {} // PADDING, PING
                 2 | 3 => {
-                    for (id, bytes) in space
-                        .on_ack(&mut input, kind == 3, &mut self.path, now, level)
-                        .ok_or(ENCODING)?
-                    {
+                    let complete = |id, bytes| {
                         self.flows.acknowledge(id, bytes);
                         // Recovery reports a delivery once, even across PTO
                         // copies. Only response progress can renew an active
@@ -263,7 +260,10 @@ impl<A: Application> Connection<A> {
                             self.drain_end =
                                 Some(now + Duration::from_millis(service.config.drain_timeout_ms));
                         }
-                    }
+                    };
+                    space
+                        .on_ack(&mut input, kind == 3, &mut self.path, now, level, complete)
+                        .ok_or(ENCODING)?;
                 }
                 4 | 5 => {
                     let id = number(&mut input)?;

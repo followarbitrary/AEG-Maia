@@ -135,6 +135,7 @@ fn pending_tls_flush_gets_no_rate_credit_for_plaintext_queued() {
     handler.body_size = Some(8192);
     let mut state = State::new(now);
     state.tls = Some(Arc::new(TlsHandshakeInfo {
+        client_cert_sha256: None,
         server_name: None,
         negotiated_alpn: None,
         protocol_version: None,

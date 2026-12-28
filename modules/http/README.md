@@ -70,7 +70,7 @@ headers = { "Content-Type" = "application/json" }
 flowchart TB
     subgraph Core["Core · worker 网络层"]
         TCP["TCP Connection<br/>明文或 TLS"]
-        UDP["UDP 单地址单接收方<br/>QUIC v1 · TLS 1.3"]
+        UDP["UDP 多 worker 分流<br/>QUIC v1 · TLS 1.3"]
     end
     TCP --> Select["on_connection<br/>Scheduler · 协议选择"]
     UDP --> Quic["tick<br/>驱动 QUIC 服务端"]
@@ -262,7 +262,7 @@ curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:808
 
 - 主文件中可写 `[[modules.http.sites.routes]]`、`[modules.http.sites.upstreams.api]` 和可选的 `[modules.http.sites.tls]`。若在某个站点内导入子文件，子文件中直接写 `[[routes]]`、`[upstreams.api]` 和 `[tls]`。若只拆出一条路由，在该路由的 `[[routes]]` 下写 `include`，子文件直接写 `path`、`body` 等字段。
 - 各站点分别编译路由、方法表和缓存。同名上游优先使用站点内的定义，未定义时可以引用全局组。站点内的独立上游按 `server_names` 中的首个名称区分跨代状态。仅更改域名大小写、尾点、等价的 IPv6 写法或端口前导零时，保留原有的健康状态和调度进度。更换首个名称或增删显式端口会切换到另一组状态。监听、协议、连接额度、缓冲预算、超时和日志策略全局共享。
-- 站点证书用 `certificate` 和 `private_key` 配置，需要全局 TLS 默认证书。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能重复声明在全局 TLS 的 `server_names` 或 `sni` 中。省略站点证书时沿用全局 SNI 规则，使用 `unknown_sni = "reject"` 时须将共用默认证书的域名列入全局 TLS 的 `server_names`。
+- 站点证书用 `certificate` 和 `private_key` 配置，需要全局 TLS 默认证书。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能重复声明在全局 TLS 的 `server_names` 或 `sni` 中。省略站点证书时沿用全局 SNI 规则。使用 `unknown_sni = "reject"` 时，全局 TLS 的 `server_names` 或 `sni` 须能匹配这些域名。全局 SNI 支持单标签通配符，精确名称优先。所有站点共用[入站 mTLS 策略](../../docs/inbound-tls.md)。
 - 每层 `include` 路径相对当前引用文件所在目录解析，证书、静态目录等资源路径仍相对启动工作目录。修改站点配置后检查入口文件，再执行 [`-s reload-if-changed`](../../README.md#按配置变化重载)。文件缺失或校验失败时原配置继续生效。若只替换了证书或私钥，请用 `-s reload` 强制重载。
 - 最多 256 个站点，每站最多 256 个名称。站点独立证书和全局 `tls.sni` 合计最多 128 项，另有一份默认证书。全局和各站点合计最多 1024 条路由、1024 个上游组。整套配置还受 [Core 的文件与快照限制](../../README.md#用-include-拆分配置)。
 
@@ -324,6 +324,10 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
+同一 HTTP/3 监听地址可由多个 worker 同时接收。配置 `process.workers` 后自动启用。流量按网络路径分配，一条 QUIC 连接内的各个请求流由同一 worker 处理。Linux 首次绑定时至少为每个 worker 建立一个独立 UDP 接收队列。只有一个 QUIC 地址且资源允许时，默认按可用 CPU 数预留至多 4 个队列。
+
+预计从 1 热扩到 4 个 worker 时，可在首次启动前于 `[modules.http]` 设置 `http3_receive_queues = 4`，确保每个地址至少有 4 个队列。Linux 支持 1–256，设为 1 可关闭自动预留。重载时不改变现有队列数。新下限超过已绑定数量时重载失败，需要完整重启 master。Windows 请省略此项。资源边界和共享接收方式见[HTTP/3 多 worker 分流](../../docs/quic-workers.md)。
+
 核心的 [`aeg_maia::net::quic::Server`](../../src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](../../src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。HTTP/3 上游使用[独立的 QUIC 客户端](../../src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
 
 [HTTP/3 模块](src/v3/mod.rs) 调用 `Server` 并实现 `Application` 接口，负责 ALPN `h3` 配置、请求配额、路由、[HTTP/3 帧与控制流](src/v3/frame.rs)和 [QPACK](src/v3/qpack.rs)。每个请求独占一条双向流，`Request.version` 为 `Version::Http3`。HTTP/3 沿用现有路由、静态文件、流式处理器、反向代理、请求 ID 和访问日志。路由可分别指定[普通 HTTP 上游协议](#上游-http-版本)和 [WebSocket 上游协议](#websocket-反向代理)。
@@ -348,7 +352,11 @@ QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请 2 M
 
 QUIC 请求流的接收窗口从 64 KiB 起步，连接从 512 KiB 起步。接收方持续快速消费、测到往返时延且有足够共享预算时，窗口可逐步增至单流 1 MiB、连接 2 MiB。控制流保持原窗口。额度按需发放，不预分配这些字节。已公布的额度无法收回，预算骤减时仍可能因实际缓存超限而关闭连接。发送端仅在链路繁忙、有 RTT 样本时提高原 256 KiB 的拥塞窗口上限，最高 2 MiB，丢包仍触发退避。每个包号空间有 4096 个已跟踪的在途包时暂停普通数据发送，超时探测可以临时超过此门限。详见[文件传输与窗口复测](../../docs/http3-performance.md#h3-window)。
 
-`[modules.http]` 下的 `http3_coalesce_small_responses` 默认 `false`。开启后，若有待发送的双向流额度更新，且流控、发送与内存额度允许，同步响应的头部、定长正文及分帧开销合计不超过 1 KiB 时可在同一轮入队。这类小响应在没有待发额度时仍分轮发送，不等待定时器。无论开关是否启用，正常完成的双向流都会合并发送 `MAX_STREAMS`。从第一条流释放额度起，目标间隔为 1 ms，剩余额度降至一半或更低时立即入队。详见[短响应回环复测](../../docs/http3-performance.md#h3-small)和[高并发、RTT 与丢包测试](../../docs/http3-performance.md#http-concurrency)。建议用目标客户端测量尾延迟后再开启。大文件窗口调整独立生效。
+`[modules.http]` 下的 `http3_coalesce_small_responses` 默认 `false`。开启后，若有待发送的双向流额度更新，且流控、发送与内存额度允许，同步响应的头部、定长正文及分帧开销合计不超过 1 KiB 时可在同一轮入队。这类小响应在没有待发额度时仍分轮发送，不等待定时器。无论开关是否启用，正常完成的双向流都会合并发送 `MAX_STREAMS`。从第一条流释放额度起，入队目标通常为 1 ms。关闭小响应合并、双向流窗口至少 64、剩余额度大于 3/4 且累计回收至少 4 条流时，入队目标放宽至 4 ms。剩余额度降至一半或更低时立即入队。实际发送仍受拥塞和 UDP 可写性限制。参见[固定源端口复测与 CPU 分解](../../docs/http3-fixed-rate.md)。详见[短响应回环复测](../../docs/http3-performance.md#h3-small)和[高并发、RTT 与丢包测试](../../docs/http3-performance.md#http-concurrency)。建议用目标客户端测量尾延迟后再开启。大文件窗口调整独立生效。
+
+QUIC 发送队列不会为了合包等待后续响应或重排流。它可以用已有缓冲区的剩余容量，把一条双向流的 FIN 帧与下一条流的非 FIN 帧装入同一个包。当已验证路径上连续排着至少三条完整的双帧短响应，且拥塞窗口、在途上限和本轮预算都允许再发两个包时，前两条响应在扣除 ACK 后能装进一个包就一起发送。这时首帧缓冲区可能扩容。两条流共享包的确认与丢包事件，取消一条仍保留另一条的数据。参见[512 并发与固定源端口复测](../../docs/http3-tail.md)。
+
+同样的路径和发送额度下，如果队列恰有两条这样的短响应，第一条可以把自己的两帧装入一包。只剩一条时，若包号最大的在途记录仍携带其他请求流的数据，也可以合并这条响应的两帧。没有其他响应可搭配时保留原有分包行为。合包不改变读取正文的时机，不等待更多数据，也不合并优先重传队列或超时探测。详见[小核数尾延迟与跨核收包空档](../../docs/http3-steady.md)。
 
 #### HTTP/3 入站速率限制
 
@@ -425,7 +433,7 @@ body = "matched a numeric item\n"
 ```
 
 - `listen` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1 和 HTTP/2，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
-- Linux 多 worker 同时启用 HTTP/2 和 HTTP/3 时，单个 worker 每轮对每个监听地址最多接收 2 条新 TCP 连接，减少一批长连接集中在同一个 worker 的机会。若 HTTP 监听地址数少于 worker 数，已有 QUIC 连接的 worker 每轮最多接收 1 条。启用 HTTP/1 反代接入均衡的实例沿用原有策略。接入时尚未协商 ALPN，因此混合监听上的 HTTP/1.1 新连接也受影响。已建立的连接仍沿用原来的每轮处理预算。
+- Linux 多 worker 同时启用 HTTP/2 和 HTTP/3 时，单个 worker 每轮对每个监听地址最多接收 2 条新 TCP 连接，减少一批长连接集中在同一个 worker 的机会。该上限与 HTTP/3 监听地址数量无关。启用 HTTP/1 反代接入均衡的实例沿用原有策略。接入时尚未协商 ALPN，因此混合监听上的 HTTP/1.1 新连接也受影响。已建立的连接仍沿用原来的每轮处理预算。
 - `[modules.http]` 下的 `tcp_nodelay` 默认 `true`，只对 HTTP/1 和 HTTP/2 有效。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
 - `allowed_hosts` 默认 `["*"]`。域名大小写不敏感，支持 IPv4、括号 IPv6 及可选端口。未配置端口时允许请求使用任意端口，配置端口后要求精确匹配。不做 DNS、IDNA 或子域通配。生产部署应显式限制域名。
 - 三个版本允许的请求方法最长为 32 字节，超长方法返回 501。完成请求头解析和客户端限额检查后，HTTP 在读取后续正文或解码 chunk 前检查 Host 白名单和路径。Host 不在白名单时返回 403，已通过协议解析的请求若 Host 或路径非法则返回 400。HTTP/1 请求声明了非零 `Content-Length` 或使用 chunked 时，提前拒绝的响应携带 `Connection: close`，并丢弃剩余输入。HTTP/1 的无正文请求仍遵循 keep-alive 配置。HTTP/2 和 HTTP/3 只结束被拒绝的流。
@@ -481,6 +489,7 @@ Core 按 HTTP 模块申报的[共享区布局](../../README.md#跨代共享区)�
 - `http::admission` 的容量为 `C = min(floor(region_bytes / 128), 131072)` 条记录。表在 Linux 占 `48 + 72 × C` 字节，在 Windows 占 `56 + 72 × C` 字节（含共享 IP 哈希种子），另计锁和对齐开销。每条 TCP 或 QUIC 连接占一条记录，每个 HTTP/2 或 HTTP/3 在途请求流再占一条。所有代共用这张表，reload 后旧代的连接和流仍占用记录。
 - 仅监听 HTTP/1 时，`check` 要求 `max_connections ≤ C`。如果启用了 HTTP/2 或 HTTP/3 上游的主动健康检查，还需要至少一条流记录，即 `max_connections + 1 ≤ C`。监听 HTTP/2 或 HTTP/3 时，要求 `max_connections + max_concurrent_streams ≤ C`。同时启用两者时共用流记录，按同一上限检查一次。无监听时仍预留共享区，跳过容量检查。
 - 准入表为连接预留 `max_connections` 条记录，HTTP/2 和 HTTP/3 在途请求流合计最多使用 `C - max_connections` 条。默认 `C = 8192`，预留 1024 条连接记录后，可用流记录为 7168 条。每个 worker 的 HTTP/2 和 HTTP/3 上游连接合用一条流记录来统计缓冲。若无法分配这条记录，新连接由单个请求或 WebSocket 会话独占并计费。普通请求还为接收窗口、帧队列和头部解码预留 256 KiB，超出该连接预算会终止此次转发。流记录耗尽时，HTTP/2 用 `REFUSED_STREAM`、HTTP/3 用 `H3_REQUEST_REJECTED` 拒绝新流。提高 `max_concurrent_streams` 不会增加共享区的流记录总数。
+- 64 位 Linux 的多 worker HTTP/3 服务可以暂存直连请求用过的流记录。仅复用由同一 worker 持有且从未收取流级 IP 或缓冲费用的记录。每个 worker 最多暂存 64 条，同代合计最多为流额度的 1/16，仍计入共享上限。空闲或排空时归还，检测到物理余量或流额度余量不超过 1024 条时也会归还。突发流量和换代期间，其他 worker 可能暂时无法使用这些记录。详见[复用条件和压力测试](../../docs/http3-admission.md)。
 - `http::upstream_pool` 使用 `region_bytes` 的 3/8，默认 384 KiB。被路由引用的多节点组和显式开启健康检查的单节点组使用该池。每个使用该池的 worker、每个不同的组和组内每个节点各占一个 104 字节的块。多条路由引用同一[命名组](#命名上游组)只计一组，内联代理按路由分别计算。
 - 对使用 `least_conn` 的多节点组，设节点数为 N，绑定该组的各代存活 worker 共 W 个。该组还需 `(W + 1) × ceil(N / 23)` 个块，分别存放节点总计数和各 worker 的占用。两个节点、四个 worker 的单组部署总计 `4 + 1 + 2 + 5 = 12` 块，即 1248 字节。其他策略不需要这些额外块。
 - reload 时请为并存的 worker 和不同版本的上游配置留足空间。新旧代优先复用相同的组。仍由存活进程使用的组会保留，旧进程退出后才可回收其独占的空间。若候选代没有足够空间启动，master 保留原活跃代。

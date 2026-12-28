@@ -10,6 +10,11 @@ const ORIGINAL: &[u8] = b"original";
 const PARAMS: &[u8] = b"\x0f\x06client\x09\x01\x03\x04\x02\x60\x00\x05\x02\x60\x00\x07\x02\x60\x00";
 
 const MESSAGE: &[u8] = b"\x00\xffping";
+// One fixture exercises the HTTP/3 two-write pattern over the echo transport.
+// Static QPACK HEADERS for GET https://localhost/ and :status 200, then DATA.
+const SHORT_GET: &[u8] = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
+const SHORT_HEADERS: &[u8] = b"\x01\x03\x00\x00\xd9";
+const SHORT_DATA: &[u8] = b"\x00\x02ok";
 
 use std::sync::atomic::AtomicUsize;
 
@@ -46,7 +51,7 @@ impl Application for Echo {
     type Event = u64;
     type Session = bool;
     type Uni = ();
-    type Bidi = u64;
+    type Bidi = (u64, bool); // stream ID and pending short DATA
 
     fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
@@ -81,17 +86,25 @@ impl Application for Echo {
         Ok(())
     }
 
-    fn open(&self, _: &TestBudget, id: u64, _: Instant) -> Option<u64> {
-        Some(id)
+    fn open(&self, _: &TestBudget, id: u64, _: Instant) -> Option<Self::Bidi> {
+        Some((id, false))
     }
 
-    fn wants_write(_: &u64) -> bool {
-        false
+    fn wants_write((_, pending): &Self::Bidi) -> bool {
+        *pending
+    }
+
+    fn take_buffered_fin((_, pending): &mut Self::Bidi, limit: usize) -> Option<VecDeque<u8>> {
+        if !*pending || limit < SHORT_DATA.len() {
+            return None;
+        }
+        *pending = false;
+        Some(SHORT_DATA.to_vec().into())
     }
 
     fn poll(
         ready: &mut bool,
-        id: &mut u64,
+        (id, pending): &mut Self::Bidi,
         input: &mut Input<'_>,
         output: &mut Output,
         ctx: &mut Context<'_, Self>,
@@ -101,11 +114,20 @@ impl Application for Echo {
             assert_eq!(ctx.tls.server_name.as_deref(), Some("localhost"));
             assert_eq!(ctx.tls.negotiated_alpn.as_deref(), Some(ALPN));
             assert_eq!(ctx.tls.protocol_version, Some(0x0304));
-            output.data.extend(input.available());
+            if input.available() == SHORT_GET {
+                output.data.extend(SHORT_HEADERS);
+                *pending = true;
+            } else {
+                output.data.extend(input.available());
+                output.finish = true;
+            }
             input.consume(input.available().len());
             assert!(input.finished());
-            output.finish = true;
             ctx.events.push(*id);
+        } else if *pending && ctx.allowance >= SHORT_DATA.len() {
+            output.data.extend(SHORT_DATA);
+            output.finish = true;
+            *pending = false;
         }
         Ok(Action::Continue)
     }
@@ -492,7 +514,7 @@ fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
     use std::net::UdpSocket;
 
     let mut handles = Vec::new();
-    let listeners = ["quic", "other"]
+    let listeners = ["quic", "other", "quic"]
         .into_iter()
         .map(|module| {
             let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -526,10 +548,24 @@ fn only_owned_quic_listeners_grow_their_receive_queue_within_kernel_limits() {
     );
     server.tick(|_| None).unwrap();
     assert_eq!(size(0), initial, "not yet the receiving generation");
+    assert_eq!(connector.udp_listeners("quic", "udp").count(), 2);
+    assert!(
+        connector
+            .grant_udp(Some(&[0, 3]), false, &poller, 11)
+            .is_err()
+    );
+    assert!(!server.sockets[0].is_receiving());
+    connector.grant_udp(Some(&[0]), false, &poller, 11).unwrap();
+    server.tick(|_| None).unwrap();
+    assert_eq!(size(0), expected);
+    assert_eq!(size(2), initial);
+    assert_eq!(server.pending_queues, [1]);
     connector.set_udp_ownership(true, &poller, 11).unwrap();
     server.tick(|_| None).unwrap();
     assert_eq!(size(0), expected);
     assert_eq!(size(1), initial);
+    assert_eq!(size(2), expected);
+    assert!(server.pending_queues.is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -635,14 +671,158 @@ fn receive_yields_early_only_for_one_ready_connection() {
         for _ in 0..=FEEDBACK_BATCH {
             client.send_to(&[0], address).unwrap();
         }
+        connector.udp_readiness(11, &[11]);
         server.tick(|_| panic!("unexpected admission")).unwrap();
         assert_eq!(server.has_pending_work(), queued == 1);
         if queued == 1 {
             assert_eq!(server.cursor, 1);
         }
+        connector.udp_readiness(11, &[11]);
         server.tick(|_| panic!("unexpected admission")).unwrap();
         assert!(!server.has_pending_work());
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn readable_queues_share_the_turn_and_keep_level_triggered_backlog() {
+    use std::net::UdpSocket;
+    let (connector, mut poller, mut server) = linux_receivers();
+    connector
+        .grant_udp(Some(&[0, 1]), false, &poller, 11)
+        .unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let first = server.sockets[0].local_addr().unwrap();
+    let second = SocketAddr::from((
+        [127, 0, 0, 2],
+        server.sockets[1].local_addr().unwrap().port(),
+    ));
+    for _ in 0..BATCH / 2 {
+        client.send_to(&[0], first).unwrap();
+    }
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(1200, 0);
+    client.send_to(&probe, first).unwrap();
+    client.send_to(&probe, second).unwrap();
+
+    // Simulate a timer-only turn before epoll publishes the UDP events.
+    connector.udp_readiness(11, &[0, 10, u64::MAX]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!server.has_pending_work());
+    let mut tokens = poller.wait(1000).unwrap();
+    tokens.sort_unstable();
+    assert_eq!(tokens, [11, 12]);
+    connector.udp_readiness(11, &tokens);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(server.has_pending_work());
+    let mut buf = [0; 128];
+    client.set_nonblocking(true).unwrap();
+    assert_eq!(client.recv_from(&mut buf).unwrap().1, second);
+    assert_eq!(
+        client.recv_from(&mut buf).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    let tokens = poller.wait(1000).unwrap();
+    assert_eq!(tokens, [11]);
+    connector.udp_readiness(11, &tokens);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(client.recv_from(&mut buf).unwrap().1, first);
+    assert!(!server.has_pending_work());
+    assert!(poller.wait(0).unwrap().is_empty());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn busy_private_queues_expand_only_after_saturation_with_spare_drive_capacity() {
+    use std::net::UdpSocket;
+    let normal = BATCH / 2;
+    // One saturated slice suffices, even if the other queue was almost idle.
+    // A single ready connection takes the early feedback path instead.
+    for (previous, first_slice, forwarding, draining, expected) in [
+        (0, normal, false, false, normal),
+        (1, FEEDBACK_BATCH, false, false, normal),
+        (2, normal - 1, false, false, normal),
+        (2, normal, false, false, BATCH),
+        (BATCH, normal, false, false, normal),
+        (2, normal, true, false, normal),
+        (2, normal, false, true, normal),
+    ] {
+        let (connector, poller, mut server) = linux_receivers();
+        connector.set_udp_ownership(true, &poller, 11).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let first = server.sockets[0].local_addr().unwrap();
+        let second = SocketAddr::from((
+            [127, 0, 0, 2],
+            server.sockets[1].local_addr().unwrap().port(),
+        ));
+        for _ in 0..first_slice {
+            client.send_to(&[0], first).unwrap();
+        }
+        if previous != 1 {
+            client.send_to(&[0], second).unwrap();
+        }
+        for id in 0..previous {
+            server
+                .ready
+                .lock()
+                .unwrap()
+                .push_back([id as u8; size_of::<Cid>()]);
+        }
+        connector.udp_readiness(11, &[11, 12]);
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+
+        server.forward_datagrams = forwarding;
+        server.draining = draining;
+        for address in [first, second] {
+            for seq in 0..=BATCH {
+                client.send_to(&[0, seq as u8], address).unwrap();
+            }
+        }
+        connector.udp_readiness(11, &[11, 12]);
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+        assert!(server.has_pending_work());
+        for socket in &server.sockets {
+            let mut packet = [0; 2];
+            assert_eq!(socket.recv_from(&mut packet).unwrap().0, packet.len());
+            assert_eq!(
+                packet[1] as usize, expected,
+                "previous={previous}, first_slice={first_slice}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn partial_epoll_batch_does_not_forget_a_queue_after_early_feedback() {
+    use std::net::UdpSocket;
+    let (connector, poller, mut server) = linux_receivers();
+    connector.set_udp_ownership(true, &poller, 11).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.set_nonblocking(true).unwrap();
+    let first = server.sockets[0].local_addr().unwrap();
+    let second = SocketAddr::from((
+        [127, 0, 0, 2],
+        server.sockets[1].local_addr().unwrap().port(),
+    ));
+    for _ in 0..=FEEDBACK_BATCH {
+        client.send_to(&[0], first).unwrap();
+    }
+    let mut probe = b"\xd0\x6b\x33\x43\xcf\x08original\x06client".to_vec();
+    probe.resize(1200, 0);
+    client.send_to(&probe, second).unwrap();
+
+    server.ready.lock().unwrap().push_back(Cid::default());
+    connector.udp_readiness(11, &[11, 12]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(server.cursor, 1);
+    assert!(server.has_pending_work());
+    // A partial epoll result omits queue 1, which has yet to be serviced.
+    connector.udp_readiness(11, &[11]);
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(client.recv_from(&mut [0; 128]).unwrap().1, second);
+    assert!(!server.has_pending_work());
 }
 
 #[cfg(target_os = "linux")]
@@ -669,6 +849,8 @@ fn batched_quic_limits_floods_and_rotates_before_reading_more() {
     probe.truncate(1200);
     client.send_to(&probe, first).unwrap();
     client.send_to(&probe, second).unwrap();
+    // Only one queue was reported before this turn.
+    connector.udp_readiness(11, &[11]);
     let storage = server.datagrams.as_ptr();
     server.tick(|_| panic!("unexpected admission")).unwrap();
     assert!(server.has_pending_work());
@@ -678,6 +860,7 @@ fn batched_quic_limits_floods_and_rotates_before_reading_more() {
         client.recv_from(&mut buf).unwrap_err().kind(),
         io::ErrorKind::WouldBlock
     );
+    connector.udp_readiness(11, &[11, 12]);
     server.tick(|_| panic!("unexpected admission")).unwrap();
     assert!(!server.has_pending_work());
     assert_eq!(storage, server.datagrams.as_ptr());
@@ -851,6 +1034,148 @@ fn rearming_reuses_pending_timer_and_replaces_expired_registration() {
     entry.arm(timers, now + Duration::from_secs(6)).unwrap();
     assert_ne!(entry.timer, Some(first));
     assert_eq!(timers.len(), 1);
+}
+
+#[test]
+fn encrypted_short_replies_finish_in_two_packets() {
+    short_reply_flight(&[4, 8, 12], None);
+}
+
+#[test]
+fn two_short_replies_keep_independent_packet_numbers() {
+    short_reply_flight(&[4, 8], None);
+    short_reply_flight(&[4, 8], Some(1));
+}
+
+#[test]
+fn four_short_replies_finish_in_two_packets_even_across_a_blocked_send() {
+    for blocked in [None, Some(0), Some(1)] {
+        short_reply_flight(&[4, 8, 12, 16], blocked);
+    }
+}
+
+#[test]
+fn busy_short_reply_runs_finish_in_two_packets_even_across_a_blocked_send() {
+    for n in 5..=8 {
+        for blocked in [None, Some(0), Some(1)] {
+            short_reply_flight(&[4, 8, 12, 16, 20, 24, 28, 32][..n], blocked);
+        }
+    }
+}
+
+#[test]
+fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
+    short_reply_flight(&[4, 8, 12], Some(0)); // Both complete replies and the ACK.
+    short_reply_flight(&[4, 8, 12], Some(1)); // The entire final reply.
+}
+
+fn short_reply_flight(streams: &[u64], block: Option<usize>) {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        app,
+    } = flight();
+    server.receive(&mut |_| None, route, &datagram, now);
+    let mut events = Vec::new();
+    drive(&mut server, &mut events, now);
+    assert_eq!(events, [0]);
+    events.clear();
+
+    // All requests arrive in one client packet after the handshake flight.
+    let id = *server.connections.keys().next().unwrap();
+    let mut payload = Vec::new();
+    for &stream in streams {
+        payload.push(0x0b); // STREAM with length and FIN
+        put(stream, &mut payload);
+        put(SHORT_GET.len() as u64, &mut payload);
+        payload.extend_from_slice(SHORT_GET);
+    }
+    let request = packet::seal(Level::Application, &id, CLIENT, 1, &payload, &app.local).unwrap();
+    server.receive(&mut |_| None, route, &request, now);
+    let open = |packet: &[u8]| {
+        let header = packet::parse(packet, CLIENT.len()).unwrap();
+        assert_eq!(header.level, Level::Application);
+        packet::open(&header, &app.remote, 0).unwrap()
+    };
+    let mut failed = None;
+    let packets = if let Some(index) = block {
+        let mut sent = Vec::new();
+        let conn = &mut server.connections.get_mut(&id).unwrap().conn;
+        let retry = conn.drive(
+            &server.service,
+            |data| {
+                if sent.len() == index {
+                    failed = Some(open(data));
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                sent.push(data.to_vec());
+                Ok(data.len())
+            },
+            now,
+            Waker::noop(),
+            &mut events,
+        );
+        assert_eq!(sent.len(), index);
+        assert_eq!(retry, Some(now + Duration::from_millis(1)));
+        sent.extend(drive(&mut server, &mut events, retry.unwrap()));
+        sent
+    } else {
+        drive(&mut server, &mut events, now)
+    };
+    assert_eq!(events, streams);
+    assert_eq!(packets.len(), 2);
+
+    let head = |id| (0x0e, id, 0, SHORT_HEADERS);
+    let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
+    let expected = match streams {
+        [4, 8] => [vec![head(4), fin(4)], vec![head(8), fin(8)]],
+        [4, 8, 12, 16] => [
+            vec![head(4), fin(4), head(8), fin(8)],
+            vec![head(12), fin(12), head(16), fin(16)],
+        ],
+        [4, 8, 12] => [
+            vec![head(4), fin(4), head(8), fin(8)],
+            vec![head(12), fin(12)],
+        ],
+        ids if (5..=8).contains(&ids.len()) => {
+            let split = (ids.len() - 2).min(4);
+            [&ids[..split], &ids[split..]]
+                .map(|ids| ids.iter().flat_map(|&id| [head(id), fin(id)]).collect())
+        }
+        _ => unreachable!(),
+    };
+    let mut previous = None;
+    for (i, (packet, frames)) in packets.iter().zip(expected).enumerate() {
+        let (pn, bytes) = open(packet);
+        if block == Some(i) {
+            let (skipped, original) = failed.take().expect("blocked packet");
+            assert_eq!(pn, skipped + 1);
+            assert_eq!(
+                bytes, original,
+                "retry must preserve ACK and all STREAM frames"
+            );
+        }
+        let mut input = if let Some(last) = previous.replace(pn) {
+            // A blocked send consumes its own packet number.
+            assert_eq!(pn, last + 1 + u64::from(block == Some(i)));
+            bytes.as_slice()
+        } else {
+            // The first reply acknowledges client application packets 0 and 1.
+            bytes
+                .strip_prefix(&[2, 1, 0, 0, 1])
+                .expect("piggybacked ACK")
+        };
+        for (kind, stream, offset, data) in frames {
+            assert_eq!(varint(&mut input), Some(kind));
+            assert_eq!(varint(&mut input), Some(stream));
+            assert_eq!(varint(&mut input), Some(offset));
+            assert_eq!(varint(&mut input), Some(data.len() as u64));
+            input = input.strip_prefix(data).expect("complete HTTP/3 frame");
+        }
+        assert!(input.is_empty());
+    }
 }
 
 #[test]
@@ -1094,8 +1419,8 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
             (0..2)
                 .map(|i| Handoff {
                     label: 10 + i,
-                    #[cfg(target_os = "linux")]
                     external: vec![],
+                    shared: vec![],
                     previous: if previous && i == 0 {
                         vec![Target {
                             label: 1,
@@ -1120,7 +1445,7 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
             Echo::default(),
             TimerService::new(),
         );
-        assert_eq!(server.forward_previous, previous);
+        assert_eq!(server.forward_datagrams, previous);
         assert!(server.sockets.iter().all(|s| s.relay().unwrap().in_use()));
     }
 }
@@ -1152,4 +1477,15 @@ fn idle_ticks_reclaim_drained_connection_tables_after_a_grace_period() {
     assert_eq!(server.connections.capacity(), 0);
     assert_eq!(server.initial.capacity(), 0);
     assert_eq!(server.ready.lock().unwrap().capacity(), 0);
+}
+
+pub(super) fn relay_server(connector: &Connector) -> Server<impl Application> {
+    let (tls, _) = endpoints(ALPN, PARAMS);
+    connector.quic_server(
+        "quic",
+        test_config(),
+        tls,
+        Echo::default(),
+        TimerService::new(),
+    )
 }

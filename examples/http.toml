@@ -11,6 +11,9 @@ allowed_hosts = ["localhost", "api.example.test"]
 # server_names = ["localhost"]
 # unknown_sni = "reject"
 # missing_sni = "reject"
+# To require client certificates, enable both options below.
+# client_auth = "required"
+# client_ca_file = "certs/client-ca.pem"
 
 [[sites]]
 server_names = ["localhost"]

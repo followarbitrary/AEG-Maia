@@ -184,7 +184,7 @@ fn blocked_trailers_resume_without_double_charging_or_redelivering_data() {
     let head = head(b"/", &[]);
     let trailer = [1, 3, 2, 0, 0x80];
     let insert = b"\x02\x3f\x61\x46digest\x02ok";
-    s.app.config.max_qpack_bytes_per_sec = (head.len() - 2 + 3 + insert.len() - 1) as u32;
+    s.config_mut().max_qpack_bytes_per_sec = (head.len() - 2 + 3 + insert.len() - 1) as u32;
     let mut ch = s.open(&head, false);
     ch.append(&frame::data(b"hello"), false);
     ch.append(&trailer, true);

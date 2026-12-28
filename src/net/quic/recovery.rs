@@ -80,15 +80,120 @@ impl History {
     }
 }
 
+// A protected packet can contain frames from several distinct streams.
+// Keep their encoded lengths separate for stream credit and cancellation.
+#[derive(Clone, Copy)]
+enum Delivery {
+    Control,
+    One(u64),
+    // Consecutive client bidirectional stream IDs are four apart. Empty
+    // entries represent an unused slot or a stream cancelled after packing.
+    Run { first: u64, lengths: [u16; 4] },
+    Pair { first: u64, second: u64, split: u16 },
+}
+
 pub(super) struct Frame {
     pub(super) data: Vec<u8>,
-    // Keeps a stream alive until all of its sent frames are acknowledged.
-    pub(super) stream: Option<u64>,
+    delivery: Delivery,
 }
 
 impl From<Vec<u8>> for Frame {
     fn from(data: Vec<u8>) -> Self {
-        Self { data, stream: None }
+        Self {
+            data,
+            delivery: Delivery::Control,
+        }
+    }
+}
+
+impl Frame {
+    pub(super) fn stream(id: u64, data: Vec<u8>) -> Self {
+        Self {
+            data,
+            delivery: Delivery::One(id),
+        }
+    }
+
+    pub(super) fn single(&self) -> Option<u64> {
+        match self.delivery {
+            Delivery::One(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn carries(&self, id: u64) -> bool {
+        match self.delivery {
+            Delivery::Control => false,
+            Delivery::Run { first, lengths } => lengths
+                .iter()
+                .enumerate()
+                .any(|(i, &n)| n != 0 && first + 4 * i as u64 == id),
+            Delivery::One(stream) => id == stream,
+            Delivery::Pair { first, second, .. } => first == id || second == id,
+        }
+    }
+
+    // Remove just the cancelled stream. Keep a surviving frame eligible
+    // for ACK, loss and PTO under the original packet number.
+    fn cancel(&mut self, id: u64, bytes: &mut usize) -> bool {
+        if !self.carries(id) {
+            return false;
+        }
+        *bytes -= self.data.capacity();
+        self.delivery = match self.delivery {
+            Delivery::Run { first, mut lengths } => {
+                let index = ((id - first) / 4) as usize;
+                let start = usize::from(lengths[..index].iter().sum::<u16>());
+                self.data.drain(start..start + usize::from(lengths[index]));
+                lengths[index] = 0;
+                // Holes preserve the original stream IDs. A lone survivor
+                // no longer qualifies as a multi-stream companion packet.
+                let mut live = lengths.iter().enumerate().filter(|&(_, &n)| n != 0);
+                match (live.next(), live.next()) {
+                    (Some((i, _)), None) => Delivery::One(first + 4 * i as u64),
+                    _ => Delivery::Run { first, lengths },
+                }
+            }
+            Delivery::Pair {
+                first,
+                second,
+                split,
+            } => {
+                if first == id {
+                    self.data.drain(..usize::from(split));
+                    Delivery::One(second)
+                } else {
+                    self.data.truncate(usize::from(split));
+                    Delivery::One(first)
+                }
+            }
+            Delivery::One(_) | Delivery::Control => return true,
+        };
+        self.data.shrink_to_fit();
+        *bytes += self.data.capacity();
+        false
+    }
+
+    fn complete(self, report: &mut impl FnMut(u64, usize)) {
+        match self.delivery {
+            Delivery::Control => {}
+            Delivery::Run { first, lengths } => {
+                for (i, n) in lengths.into_iter().enumerate() {
+                    if n != 0 {
+                        report(first + 4 * i as u64, usize::from(n));
+                    }
+                }
+            }
+            Delivery::One(id) => report(id, self.data.len()),
+            Delivery::Pair {
+                first,
+                second,
+                split,
+            } => {
+                report(first, usize::from(split));
+                report(second, self.data.len() - usize::from(split));
+            }
+        }
     }
 }
 
@@ -134,13 +239,39 @@ impl Queue {
         Some(frame)
     }
 
+    // Only match the two length-delimited STREAM frames emitted by
+    // SendBuffer for a complete reply, never the suffix of a bulk transfer.
+    fn reply_at(&self, index: usize) -> Option<u64> {
+        let (head, fin) = (self.frames.get(index)?, self.frames.get(index + 1)?);
+        let id = head.single()?;
+        if id % 4 != 0
+            || fin.single() != Some(id)
+            || head.data.first() != Some(&0x0e)
+            || fin.data.first() != Some(&0x0f)
+        {
+            return None;
+        }
+        let mut fields = &head.data[1..];
+        (varint(&mut fields)? == id && varint(&mut fields)? == 0).then_some(id)
+    }
+
+    // Both frames belong to one stream. Keep one ACK and one
+    // retransmission record for their combined encoded length.
+    fn finish_reply(&mut self) {
+        let fin = self.frames.remove(1).unwrap();
+        let head = &mut self.frames[0].data;
+        self.bytes -= fin.data.capacity() + head.capacity();
+        head.reserve_exact(fin.data.len());
+        head.extend_from_slice(&fin.data);
+        self.bytes += head.capacity();
+    }
+
     fn cancel(&mut self, id: u64) {
         let mut remaining = self.recovered;
-        self.frames.retain(|f| {
+        self.frames.retain_mut(|f| {
             let recovered = remaining != 0;
             remaining = remaining.saturating_sub(1);
-            if f.stream == Some(id) {
-                self.bytes -= f.data.capacity();
+            if f.cancel(id, &mut self.bytes) {
                 self.recovered -= usize::from(recovered);
                 return false;
             }
@@ -200,6 +331,142 @@ pub(super) struct Space {
 }
 
 impl Space {
+    // A lone response packet can delay ACK feedback. Keep two packets
+    // for an isolated reply. With other replies queued or in flight,
+    // finish the head of the queue without waiting or reordering.
+    pub(super) fn pack_replies(&mut self, limit: usize, path: &Path) {
+        let q = &mut self.queue;
+        if q.len() < 2
+            || q.recovered != 0
+            || self.probe_pending
+            || self.sent.len() + 2 > MAX_IN_FLIGHT_PACKETS
+            || path.in_flight + 2 * MSS > path.window()
+        {
+            return;
+        }
+        let Some(first) = q.reply_at(0) else {
+            return;
+        };
+        let split = q[0].data.len() + q[1].data.len();
+        if split > limit {
+            return;
+        }
+        if q.len() == 2 {
+            if self.sent.last_key_value().is_some_and(|(_, packet)| {
+                matches!(&packet.payload, Payload::Frame(frame)
+                    if matches!(frame.delivery, Delivery::Pair { .. } | Delivery::Run { .. })
+                    || frame.single().is_some_and(|id| id != first && id % 4 == 0))
+            }) {
+                q.finish_reply();
+            }
+            return;
+        }
+        let Some(second) = q.reply_at(2).filter(|&id| id != first) else {
+            return;
+        };
+        let mut size = split + q[2].data.len() + q[3].data.len();
+        if q.len() == 4 {
+            // The last two replies can share a packet when the immediately
+            // preceding packet still carries at least two other streams. An
+            // ACK-only or blocked send leaves a gap in the tracked numbers.
+            let companion = self.sent.last_key_value().is_some_and(|(&pn, packet)| {
+                pn + 1 == self.next
+                    && matches!(&packet.payload, Payload::Frame(frame)
+                        if matches!(frame.delivery, Delivery::Pair { .. } | Delivery::Run { .. })
+                            && !frame.carries(first) && !frame.carries(second))
+            });
+            if size > limit || !companion {
+                q.finish_reply();
+                return;
+            }
+        } else if size > limit || !q.reply_at(4).is_some_and(|id| id != first && id != second) {
+            return;
+        }
+
+        // A busy flight can carry up to four adjacent replies per packet.
+        // Reserve four trailing frames for feedback unless the preceding
+        // packet is itself an unacknowledged run. Never wait to fill a packet.
+        let mut count = 2;
+        let mut lengths = [split as u16, (size - split) as u16, 0, 0];
+        if q.len() >= 6 && second == first + 4 {
+            let tail = q.len() <= 8
+                && self.sent.last_key_value().is_some_and(|(&pn, packet)| {
+                    pn + 1 == self.next
+                        && matches!(&packet.payload, Payload::Frame(frame)
+                        if matches!(frame.delivery, Delivery::Run { .. }))
+                });
+            let available = if tail { q.len() } else { q.len() - 4 };
+            while count < lengths.len() && 2 * count + 2 <= available {
+                let index = 2 * count;
+                if q.reply_at(index) != Some(first + 4 * count as u64) {
+                    break;
+                }
+                let extra = q[index].data.len() + q[index + 1].data.len();
+                if size + extra > limit {
+                    break;
+                }
+                size += extra;
+                lengths[count] = extra as u16;
+                count += 1;
+            }
+        }
+        // A blocked send leaves the combined frame at the front of the queue.
+        let mut packet = q.pop_front().unwrap();
+        packet.data.reserve_exact(size - packet.data.len());
+        for _ in 1..2 * count {
+            packet.data.extend_from_slice(&q.pop_front().unwrap().data);
+        }
+        packet.delivery = if count > 2 {
+            Delivery::Run { first, lengths }
+        } else {
+            Delivery::Pair {
+                first,
+                second,
+                split: split as u16,
+            }
+        };
+        q.bytes += packet.data.capacity();
+        q.frames.push_front(packet);
+    }
+
+    // A FIN followed directly by another stream's first write can also
+    // share a packet without changing the order or growing its buffer.
+    pub(super) fn pack_streams(&mut self, limit: usize) {
+        let queue = &mut self.queue;
+        if queue.len() < 2 || queue.recovered != 0 || self.probe_pending {
+            return;
+        }
+        let (head, next) = (&queue[0], &queue[1]);
+        // These are the length-delimited STREAM types emitted by SendBuffer.
+        if head.data.first() != Some(&0x0f)
+            || next.data.first() != Some(&0x0e)
+            || head.data.len() + next.data.len() > limit
+            || head.data.len() > next.data.capacity() - next.data.len()
+        {
+            return;
+        }
+        let (Some(first), Some(second)) = (head.single(), next.single()) else {
+            return;
+        };
+        if first == second || first % 4 != 0 || second % 4 != 0 {
+            return;
+        }
+        // Reuse the second allocation. The first one can be released now
+        // even if the socket would block and the packet needs another turn.
+        let Ok(split) = u16::try_from(head.data.len()) else {
+            return;
+        };
+        let fin = queue.pop_front().unwrap();
+        let front = &mut queue.frames[0];
+        front.data.extend_from_slice(&fin.data);
+        front.data.rotate_right(fin.data.len());
+        front.delivery = Delivery::Pair {
+            first,
+            second,
+            split,
+        };
+    }
+
     pub(super) fn writable(&self, path: &Path) -> bool {
         self.sent.len() < MAX_IN_FLIGHT_PACKETS && path.writable()
     }
@@ -279,14 +546,15 @@ impl Space {
     }
 
     pub(super) fn cancel(&mut self, id: u64) {
-        if self.probe_pending && self.queue.front().is_some_and(|f| f.stream == Some(id)) {
+        if self.probe_pending && self.queue.front().is_some_and(|f| f.carries(id)) {
             self.cancel_probe();
         }
         self.queue.cancel(id);
         for sent in self.sent.values_mut() {
-            if matches!(&sent.payload, Payload::Frame(f) if f.stream == Some(id)) {
-                self.sent_bytes -= sent.payload.bytes();
-                sent.payload = Payload::Empty;
+            if let Payload::Frame(frame) = &mut sent.payload {
+                if frame.cancel(id, &mut self.sent_bytes) {
+                    sent.payload = Payload::Empty;
+                }
             }
         }
     }
@@ -302,7 +570,7 @@ impl Space {
         self.queue.bytes + self.sent_bytes
     }
 
-    /// Return stream ID and encoded STREAM frame length once per delivery.
+    /// Report stream ID and encoded STREAM frame length once per delivery.
     /// Packet sizes determine congestion credit, capacities determine memory.
     pub(super) fn on_ack(
         &mut self,
@@ -311,7 +579,8 @@ impl Space {
         path: &mut Path,
         now: Instant,
         level: Level,
-    ) -> Option<Vec<(u64, usize)>> {
+        mut complete: impl FnMut(u64, usize),
+    ) -> Option<()> {
         let largest = varint(input)?;
         if largest >= self.next {
             return None;
@@ -322,15 +591,27 @@ impl Space {
             return None;
         }
         let mut high = largest;
+        let mut prefix = false;
         let mut ids = Vec::new();
         for i in 0..=count {
             if i > 0 {
                 high = high.checked_sub(varint(input)? + 2)?;
             }
             let low = high.checked_sub(varint(input)?)?;
-            // Keep only tracked packet IDs. Neither the length of a range
-            // nor the number of empty ranges should drive allocation.
-            ids.extend(self.sent.range(low..=high).map(|(&n, _)| n));
+            // A cumulative ACK can drain the front of the map directly.
+            // Defer all removals and deliveries until the entire ACK,
+            // including any ECN counts, has been validated.
+            if count == 0
+                && self
+                    .sent
+                    .first_key_value()
+                    .is_some_and(|(&n, _)| (low..=high).contains(&n))
+            {
+                prefix = true;
+            } else {
+                // Only tracked packets may drive allocation, not range lengths.
+                ids.extend(self.sent.range(low..=high).map(|(&n, _)| n));
+            }
             high = low;
         }
         if ecn {
@@ -338,13 +619,21 @@ impl Space {
                 varint(input)?;
             }
         }
-        let mut complete = Vec::new();
-        if !ids.is_empty() {
+        if prefix || !ids.is_empty() {
             self.cancel_probe();
             self.probes = 0;
         }
-        for n in ids {
-            let sent = self.sent.remove(&n)?;
+        let mut ids = ids.into_iter();
+        loop {
+            let (n, sent) = if prefix {
+                let Some(first) = self.sent.first_entry().filter(|e| *e.key() <= largest) else {
+                    break;
+                };
+                first.remove_entry()
+            } else {
+                let Some(n) = ids.next() else { break };
+                (n, self.sent.remove(&n)?)
+            };
             self.acknowledged = Some(self.acknowledged.unwrap_or(0).max(n));
             if n == largest {
                 let delay = if level == Level::Application {
@@ -355,21 +644,24 @@ impl Space {
                 path.sample(now.saturating_duration_since(sent.at), delay);
             }
             path.ack(&sent);
-            if let Some(delivery) = self.delivered(sent.payload) {
-                complete.push(delivery);
+            if let Some(frame) = self.delivered(sent.payload) {
+                frame.complete(&mut complete);
+            }
+            if prefix && n == largest {
+                break;
             }
         }
         self.largest_ack = Some(self.largest_ack.unwrap_or(0).max(largest));
         self.recover(path, now);
-        Some(complete)
+        Some(())
     }
 
-    fn delivered(&mut self, mut payload: Payload) -> Option<(u64, usize)> {
+    fn delivered(&mut self, mut payload: Payload) -> Option<Frame> {
         loop {
             match payload {
                 Payload::Frame(frame) => {
                     self.sent_bytes -= frame.data.capacity();
-                    return frame.stream.map(|id| (id, frame.data.len()));
+                    return Some(frame);
                 }
                 Payload::Empty => return None,
                 Payload::CopiedTo(n) => {
@@ -714,10 +1006,671 @@ mod tests {
     }
 
     fn frame(id: u64) -> Frame {
-        Frame {
-            data: vec![0x0f, id as u8, 0, 0],
-            stream: Some(id),
+        Frame::stream(id, vec![0x0f, id as u8, 0, 0])
+    }
+
+    fn two_replies() -> (Space, Path) {
+        let mut space = Space::default();
+        for id in [0, 4] {
+            let mut head = frame(id);
+            head.data = Vec::with_capacity(25);
+            head.data.extend_from_slice(&[0x0e, id as u8, 0, 1, 42]);
+            space.queue.push_back(head);
+            let mut tail = frame(id);
+            tail.data[2] = 1;
+            space.queue.push_back(tail);
         }
+        (space, Path::default())
+    }
+
+    #[test]
+    fn pack_streams_shares_a_packet_across_replies_but_not_within_a_reply() {
+        let now = Instant::now();
+        let (mut space, mut path) = two_replies();
+        space.pack_streams(64);
+        assert_eq!(space.queue.len(), 4);
+        send(&mut space, &mut path, now);
+        space.pack_streams(8);
+        assert_eq!(space.queue.len(), 3);
+        let reserved = space.buffered();
+        space.pack_streams(9);
+        assert_eq!(space.queue.len(), 2);
+        assert_eq!(space.queue[0].data, [15, 0, 1, 0, 14, 4, 0, 1, 42]);
+        assert!(space.buffered() <= reserved);
+        send(&mut space, &mut path, now);
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[1, 0, 0, 0]),
+            [(0, 4), (4, 5)]
+        );
+        assert_eq!(path.in_flight, 2 * MSS);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[2, 0, 0, 2]),
+            [(0, 5), (4, 4)]
+        );
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
+    fn two_waiting_replies_can_finish_in_separate_packets() {
+        let (mut space, mut path) = two_replies();
+        let now = Instant::now();
+        let before = space.buffered();
+        space.pack_replies(8, &path);
+        assert_eq!(space.queue.len(), 4);
+        space.pack_replies(9, &path);
+        assert_eq!(space.queue.pending_len(), 3);
+        assert_eq!(space.queue[0].data, [14, 0, 0, 1, 42, 15, 0, 1, 0]);
+        assert!(space.buffered() <= before);
+        send(&mut space, &mut path, now);
+        space.pack_replies(9, &path);
+        assert_eq!(space.queue.pending_len(), 1);
+        assert_eq!(space.queue[0].data, [14, 4, 0, 1, 42, 15, 4, 1, 0]);
+        send(&mut space, &mut path, now);
+        assert_eq!(ack(&mut space, &mut path, now, &[1, 0, 0, 0]), [(4, 9)]);
+        assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 9)]);
+        assert_eq!(space.buffered(), 0);
+        assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn last_two_replies_only_share_a_packet_after_an_independent_pair() {
+        let now = Instant::now();
+        for case in 0..9 {
+            let (mut space, mut path) = two_replies();
+            let previous = match case {
+                0 => vec![1].into(),
+                1 => frame(3),
+                2 => frame(8),
+                _ => {
+                    let first = if case == 3 { 4 } else { 8 };
+                    Frame {
+                        data: vec![15, first, 0, 0, 15, 12, 0, 0],
+                        delivery: Delivery::Pair {
+                            first: first.into(),
+                            second: 12,
+                            split: 4,
+                        },
+                    }
+                }
+            };
+            space.track(0, previous, MSS, now, &mut path);
+            space.next = 1;
+            let mut limit = 18;
+            match case {
+                4 => space.next += 1, // A skipped or ACK-only packet.
+                5 => {
+                    ack(&mut space, &mut path, now, &[0, 0, 0, 0]);
+                }
+                6 => limit -= 1,       // The ACK leaves room for just one response.
+                7 => space.cancel(12), // Only one stream remains in the previous packet.
+                _ => {}
+            }
+            let before = space.buffered();
+            space.pack_replies(limit, &path);
+            assert!(space.buffered() <= before);
+            assert_accounting(&space);
+            if case != 8 {
+                assert_eq!(space.queue.len(), 3, "case {case}");
+                continue;
+            }
+            assert_eq!(space.queue.len(), 1);
+            send(&mut space, &mut path, now);
+            space.cancel(0);
+            assert_accounting(&space);
+            assert_eq!(
+                ack(&mut space, &mut path, now, &[1, 0, 0, 1]),
+                [(8, 4), (12, 4), (4, 9)]
+            );
+            assert_eq!(space.buffered(), 0);
+            assert_eq!(path.in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn isolated_reply_keeps_two_packets_without_other_response_in_flight() {
+        let now = Instant::now();
+        for case in 0..8 {
+            let (mut space, mut path) = two_replies();
+            space.cancel(0);
+            match case {
+                0 => {}
+                1 => space.track(0, vec![1].into(), MSS, now, &mut path),
+                2 => space.track(0, frame(3), MSS, now, &mut path),
+                3 => {
+                    space.track(0, frame(0), MSS, now, &mut path);
+                    space.next = 1;
+                    assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 4)]);
+                }
+                4..=6 => {
+                    space.track(0, frame(0), MSS, now, &mut path);
+                    match case {
+                        4 => space.probe_pending = true,
+                        5 => space.queue.frames[0].data[2] = 1,
+                        _ => space.queue.frames[1].delivery = Delivery::Control,
+                    }
+                }
+                7 => space.track(0, frame(4), MSS, now, &mut path),
+                _ => unreachable!(),
+            }
+            space.pack_replies(64, &path);
+            assert_eq!(space.queue.len(), 2, "case {case}");
+            assert_accounting(&space);
+        }
+    }
+
+    #[test]
+    fn short_reply_in_one_packet_retransmits_or_cancels_as_a_unit() {
+        let now = Instant::now();
+        for cancel in [false, true] {
+            let (mut space, mut path) = two_replies();
+            space.pack_replies(64, &path);
+            send(&mut space, &mut path, now);
+            space.pack_replies(64, &path);
+            send(&mut space, &mut path, now);
+            assert!(space.queue.is_empty());
+            for id in [8, 12] {
+                space.queue.push_back(frame(id));
+                send(&mut space, &mut path, now);
+            }
+            assert_eq!(ack(&mut space, &mut path, now, &[3, 0, 0, 0]), [(12, 4)]);
+            assert_eq!(space.queue[0].data, [14, 0, 0, 1, 42, 15, 0, 1, 0]);
+            assert_eq!(space.queue.pending_len(), 0);
+            if cancel {
+                space.cancel(0);
+                assert!(space.queue.is_empty());
+                assert_eq!(
+                    ack(&mut space, &mut path, now, &[3, 0, 0, 3]),
+                    [(4, 9), (8, 4)]
+                );
+            } else {
+                send(&mut space, &mut path, now);
+                assert_eq!(
+                    ack(&mut space, &mut path, now, &[4, 0, 0, 4]),
+                    [(4, 9), (8, 4), (0, 9)]
+                );
+            }
+            assert_eq!(space.buffered(), 0);
+            assert_eq!(path.in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn final_reply_can_grow_its_head_after_a_two_stream_packet() {
+        let (mut space, mut path) = two_replies();
+        let now = Instant::now();
+        let id = 16_384;
+        for (kind, offset) in [(14, 0), (15, 1)] {
+            let mut data = vec![kind];
+            put(id, &mut data);
+            data.extend_from_slice(&[offset, 1, 42]);
+            data.shrink_to_fit();
+            space.queue.push_back(Frame::stream(id, data));
+        }
+        space.pack_replies(18, &path);
+        send(&mut space, &mut path, now);
+        let before = space.buffered();
+        space.pack_replies(15, &path);
+        assert_eq!(space.queue.pending_len(), 2);
+        space.pack_replies(16, &path);
+        assert_eq!(space.queue.pending_len(), 1);
+        assert!(space.buffered() <= before);
+        assert_accounting(&space);
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[1, 0, 0, 1]),
+            [(0, 9), (4, 9), (id, 16)]
+        );
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    fn three_replies() -> (Space, Path) {
+        let (mut space, path) = two_replies();
+        space
+            .queue
+            .push_back(Frame::stream(8, vec![14, 8, 0, 1, 42]));
+        space.queue.push_back(Frame::stream(8, vec![15, 8, 1, 0]));
+        (space, path)
+    }
+
+    fn busy_replies() -> (Space, Path) {
+        let (mut space, path) = three_replies();
+        for id in [12u8, 16, 20, 24, 28] {
+            space
+                .queue
+                .push_back(Frame::stream(id.into(), vec![14, id, 0, 1, id]));
+            space
+                .queue
+                .push_back(Frame::stream(id.into(), vec![15, id, 1, 0]));
+        }
+        (space, path)
+    }
+
+    #[test]
+    fn busy_short_reply_runs_respect_packet_space_and_stream_order() {
+        for (limit, streams) in [(17, 0), (18, 2), (26, 2), (27, 3), (35, 3), (36, 4)] {
+            let (mut space, path) = busy_replies();
+            let reserved = space.buffered();
+            space.pack_replies(limit, &path);
+            assert_eq!(
+                space.queue.len(),
+                if streams == 0 { 16 } else { 17 - 2 * streams }
+            );
+            assert!(space.buffered() <= reserved);
+            assert_accounting(&space);
+        }
+        let (mut space, path) = busy_replies();
+        space.queue.frames.swap(4, 6);
+        space.queue.frames.swap(5, 7);
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue[0].data.len(), 18);
+        assert_eq!(space.queue[1].single(), Some(12));
+        assert_accounting(&space);
+    }
+
+    #[test]
+    fn busy_short_reply_runs_need_an_adjacent_live_run_to_pack_the_tail() {
+        let now = Instant::now();
+        for case in 0..5 {
+            let (mut space, mut path) = busy_replies();
+            space.pack_replies(36, &path);
+            send(&mut space, &mut path, now);
+            match case {
+                0 => space.next += 1,
+                1 => {
+                    assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]).len(), 4);
+                }
+                2 => {
+                    for id in [0, 4, 12] {
+                        space.cancel(id);
+                    }
+                }
+                3 => space.probe_pending = true,
+                _ => {}
+            }
+            space.pack_replies(36, &path);
+            let expected = match case {
+                3 => 5, // A probe must leave the original frames alone.
+                4 => 36,
+                _ => 18,
+            };
+            assert_eq!(space.queue[0].data.len(), expected, "case {case}");
+            assert_accounting(&space);
+        }
+    }
+
+    #[test]
+    fn busy_short_reply_runs_keep_offsets_across_multiple_cancellations() {
+        let mut space = Space::default();
+        let mut path = Path::default();
+        let mut original = Vec::new();
+        for id in [60, 64, 68, 72, 76, 80] {
+            let mut head = vec![14];
+            put(id, &mut head);
+            head.extend_from_slice(&[0, 1, id as u8]);
+            let mut fin = vec![15];
+            put(id, &mut fin);
+            fin.extend_from_slice(&[1, 0]);
+            original.push([head.as_slice(), fin.as_slice()].concat());
+            space.queue.push_back(Frame::stream(id, head));
+            space.queue.push_back(Frame::stream(id, fin));
+        }
+        space.pack_replies(64, &path);
+        space.cancel(64);
+        assert_eq!(
+            space.queue[0].data,
+            [original[0].as_slice(), &original[2], &original[3]].concat()
+        );
+        space.cancel(60);
+        space.cancel(72);
+        assert_accounting(&space);
+        assert_eq!(space.queue[0].single(), Some(68));
+        assert_eq!(space.queue[0].data, original[2]);
+        let now = Instant::now();
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[0, 0, 0, 0]),
+            [(68, original[2].len())]
+        );
+        space.cancel(76);
+        space.cancel(80);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
+    fn busy_short_reply_runs_report_each_stream_once_across_probe_copies() {
+        let now = Instant::now();
+        for original in [false, true] {
+            let (mut space, mut path) = busy_replies();
+            space.pack_replies(36, &path);
+            for other in [16, 20, 24, 28] {
+                space.cancel(other);
+            }
+            send(&mut space, &mut path, now);
+            let due = space.deadline(&path).unwrap();
+            space.recover(&mut path, due);
+            assert!(space.probe_pending);
+            send(&mut space, &mut path, due);
+            space.cancel(4);
+            let first = u8::from(!original);
+            assert_eq!(
+                ack(&mut space, &mut path, due, &[first, 0, 0, 0]),
+                [(0, 9), (8, 9), (12, 9)]
+            );
+            assert!(ack(&mut space, &mut path, due, &[1 - first, 0, 0, 0]).is_empty());
+            assert_eq!(space.buffered(), 0);
+            assert_eq!(path.in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn busy_short_reply_runs_cancel_independently_before_send_after_loss_and_at_pto() {
+        let now = Instant::now();
+        for phase in 0..3 {
+            for id in [0, 4, 8, 12] {
+                let (mut space, mut path) = busy_replies();
+                space.pack_replies(36, &path);
+                assert_eq!(space.queue[0].data.len(), 36);
+                for tail in [16, 20, 24, 28] {
+                    space.cancel(tail);
+                }
+                if phase != 0 {
+                    send(&mut space, &mut path, now);
+                    if phase == 1 {
+                        for other in [32, 36, 40] {
+                            space.queue.push_back(frame(other));
+                            send(&mut space, &mut path, now);
+                        }
+                        assert_eq!(ack(&mut space, &mut path, now, &[3, 0, 0, 0]), [(40, 4)]);
+                        assert_eq!(space.queue.pending_len(), 0);
+                    } else {
+                        let due = space.deadline(&path).unwrap();
+                        space.recover(&mut path, due);
+                        assert!(space.probe_pending);
+                    }
+                }
+                space.cancel(id);
+                space.cancel(id);
+                assert_accounting(&space);
+                if phase != 2 {
+                    assert_eq!(space.queue[0].data.len(), 27);
+                    assert!(!space.queue[0].carries(id));
+                    send(&mut space, &mut path, now);
+                }
+                let last = if phase == 1 { 4 } else { 0 };
+                let mut done = ack(&mut space, &mut path, now, &[last, 0, 0, last]);
+                done.sort_unstable();
+                let mut expected: Vec<_> = [0, 4, 8, 12]
+                    .into_iter()
+                    .filter(|&stream| stream != id)
+                    .map(|stream| (stream, 9))
+                    .collect();
+                if phase == 1 {
+                    expected.extend([(32, 4), (36, 4)]);
+                }
+                assert_eq!(done, expected);
+                assert_eq!(space.buffered(), 0);
+                assert_eq!(path.in_flight, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn queued_replies_require_a_following_reply_and_room_for_the_ack() {
+        let (mut space, mut path) = three_replies();
+        let before = space.buffered();
+        space.pack_replies(17, &path);
+        assert_eq!(space.queue.len(), 6);
+        space.pack_replies(18, &path);
+        assert_eq!(space.queue.pending_len(), 3);
+        assert_eq!(
+            space.queue[0].data,
+            [14, 0, 0, 1, 42, 15, 0, 1, 0, 14, 4, 0, 1, 42, 15, 4, 1, 0]
+        );
+        assert!(space.buffered() <= before);
+        assert_accounting(&space);
+        let now = Instant::now();
+        for _ in 0..3 {
+            send(&mut space, &mut path, now);
+        }
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[2, 0, 0, 1]),
+            [(8, 5), (8, 4)]
+        );
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[2, 0, 0, 2]),
+            [(0, 9), (4, 9)]
+        );
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
+    fn queued_replies_cancel_either_stream_before_send_or_after_loss() {
+        let now = Instant::now();
+        for cancel in [0, 4] {
+            for lost in [false, true] {
+                let (mut space, mut path) = three_replies();
+                space.pack_replies(64, &path);
+                assert_eq!(space.queue.len(), 3);
+                if lost {
+                    space.queue.push_back(frame(12));
+                    for _ in 0..4 {
+                        send(&mut space, &mut path, now);
+                    }
+                    assert_eq!(ack(&mut space, &mut path, now, &[3, 0, 0, 0]), [(12, 4)]);
+                    assert_eq!(space.queue.pending_len(), 0);
+                }
+                space.cancel(cancel);
+                space.cancel(cancel);
+                assert_accounting(&space);
+                let live = 4 - cancel;
+                assert_eq!(
+                    space.queue[0].data,
+                    [14, live as u8, 0, 1, 42, 15, live as u8, 1, 0]
+                );
+                while !space.queue.is_empty() {
+                    send(&mut space, &mut path, now);
+                }
+                let largest = if lost { 4 } else { 2 };
+                let mut done = ack(&mut space, &mut path, now, &[largest, 0, 0, largest]);
+                done.sort_unstable();
+                assert_eq!(done, [(live, 9), (8, 4), (8, 5)]);
+                assert_eq!(space.buffered(), 0);
+                assert_eq!(path.in_flight, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn queued_replies_cancel_either_stream_during_a_probe() {
+        let now = Instant::now();
+        for cancel in [0, 4] {
+            let (mut space, mut path) = three_replies();
+            space.pack_replies(64, &path);
+            space.cancel(8);
+            assert_eq!(space.queue.len(), 1);
+            send(&mut space, &mut path, now);
+            let due = space.deadline(&path).unwrap();
+            space.recover(&mut path, due);
+            assert!(space.probe_pending);
+            space.cancel(cancel);
+            assert!(!space.probe_pending);
+            assert_accounting(&space);
+            assert_eq!(
+                ack(&mut space, &mut path, due, &[0, 0, 0, 0]),
+                [(4 - cancel, 9)]
+            );
+            assert_eq!(path.in_flight, 0);
+            assert_eq!(space.buffered(), 0);
+        }
+    }
+
+    #[test]
+    fn queued_replies_skip_controls_recovery_duplicates_and_non_initial_offsets() {
+        for case in 0..9 {
+            let (mut space, _) = three_replies();
+            match case {
+                0 => space.probe_pending = true,
+                1 => {
+                    let head = space.queue.pop_front().unwrap();
+                    space.queue.push_front(head);
+                }
+                2 => space.queue.frames[2].delivery = Delivery::Control,
+                3 => space.queue.frames[3].delivery = Delivery::One(8),
+                4 => space.queue.frames[2].data[2] = 1,
+                5 | 6 => {
+                    let other = if case == 5 { 0 } else { 3 };
+                    for i in [2, 3] {
+                        space.queue.frames[i].data[1] = other;
+                        space.queue.frames[i].delivery = Delivery::One(other as u64);
+                    }
+                }
+                7 => space.queue.frames[4].delivery = Delivery::Control,
+                8 => space.queue.frames[5].data[0] = 14,
+                _ => unreachable!(),
+            }
+            let before = space.buffered();
+            space.pack_replies(64, &Path::default());
+            assert_eq!(space.queue.len(), 6, "case {case}");
+            assert_eq!(space.buffered(), before);
+            assert_accounting(&space);
+        }
+    }
+
+    #[test]
+    fn queued_replies_require_two_in_flight_slots_and_congestion_credit() {
+        let (mut space, mut path) = three_replies();
+        path.in_flight = path.window() - 2 * MSS + 1;
+        assert!(space.writable(&path));
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.len(), 6);
+        path.in_flight -= 1;
+        let now = Instant::now();
+        for n in 0..MAX_IN_FLIGHT_PACKETS - 1 {
+            space.sent.insert(
+                n as u64,
+                Sent {
+                    at: now,
+                    size: 0,
+                    payload: Payload::Empty,
+                },
+            );
+        }
+        assert!(space.writable(&path));
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.len(), 6);
+        space.sent.pop_first();
+        space.pack_replies(64, &path);
+        assert_eq!(space.queue.pending_len(), 3);
+        assert_accounting(&space);
+    }
+
+    fn adjacent_streams() -> (Space, Path) {
+        let (mut space, path) = two_replies();
+        space.queue.pop_front().unwrap();
+        (space, path)
+    }
+
+    #[test]
+    fn pack_streams_requires_existing_space_and_distinct_fresh_bidi_streams() {
+        let (mut space, _) = adjacent_streams();
+        let mut tight = space.queue.frames[1].data.clone();
+        tight.shrink_to_fit();
+        space.queue.bytes -= space.queue[1].data.capacity() - tight.capacity();
+        space.queue.frames[1].data = tight;
+        space.pack_streams(64);
+        assert_eq!(space.queue.len(), 3);
+        assert_accounting(&space);
+
+        let (mut space, _) = adjacent_streams();
+        space.probe_pending = true;
+        space.pack_streams(64);
+        assert_eq!(space.queue.len(), 3);
+        space.probe_pending = false;
+        let first = space.queue.pop_front().unwrap();
+        space.queue.push_front(first);
+        space.pack_streams(64);
+        assert_eq!(space.queue.len(), 3);
+        assert_eq!(space.queue.pending_len(), 2);
+        for id in [0, 3] {
+            let (mut space, _) = adjacent_streams();
+            space.queue.frames[1].delivery = Delivery::One(id);
+            space.pack_streams(64);
+            assert_eq!(space.queue.len(), 3);
+        }
+    }
+
+    #[test]
+    fn pack_streams_cancel_before_send_in_flight_or_during_probe() {
+        let now = Instant::now();
+        for stage in 0..4 {
+            for (id, live, wire) in [(0, 4, &[14, 4, 0, 1, 42][..]), (4, 0, &[15, 0, 1, 0][..])] {
+                let (mut space, mut path) = adjacent_streams();
+                let addr = space.queue[1].data.as_ptr();
+                space.pack_streams(9);
+                assert_eq!(space.queue[0].data.as_ptr(), addr);
+                let packet = space.queue.pop_front().unwrap();
+                space.queue.pop_front().unwrap();
+                space.queue.push_back(packet);
+                if stage == 0 {
+                    // UDP would block before the first transmission.
+                    space.cancel(id);
+                    assert_eq!(space.queue[0].data, wire);
+                }
+                send(&mut space, &mut path, now);
+                let due = space.deadline(&path).unwrap();
+                if stage >= 2 {
+                    space.recover(&mut path, due);
+                    assert!(space.probe_pending);
+                    if stage == 3 {
+                        send(&mut space, &mut path, due);
+                    }
+                }
+                let flight = path.in_flight;
+                space.cancel(id);
+                space.cancel(id);
+                assert_eq!(path.in_flight, flight);
+                assert!(space.queue.is_empty());
+                assert!(!space.probe_pending);
+                assert_accounting(&space);
+                assert_eq!(
+                    ack(&mut space, &mut path, due, &[0, 0, 0, 0]),
+                    [(live, wire.len())]
+                );
+                if stage == 3 {
+                    assert!(ack(&mut space, &mut path, due, &[1, 0, 0, 1]).is_empty());
+                }
+                assert_eq!(path.in_flight, 0);
+                assert_eq!(space.buffered(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pack_streams_loss_requeues_both_and_can_still_cancel_one() {
+        let now = Instant::now();
+        let (mut space, mut path) = adjacent_streams();
+        space.pack_streams(9);
+        send(&mut space, &mut path, now);
+        send(&mut space, &mut path, now);
+        for id in [8, 12] {
+            space.queue.push_back(frame(id));
+            send(&mut space, &mut path, now);
+        }
+        assert_eq!(ack(&mut space, &mut path, now, &[3, 0, 0, 0]), [(12, 4)]);
+        assert_eq!(space.queue[0].data, [15, 0, 1, 0, 14, 4, 0, 1, 42]);
+        space.cancel(0);
+        assert_eq!(space.queue.pending_len(), 0);
+        assert_eq!(space.queue[0].data, [14, 4, 0, 1, 42]);
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[4, 0, 0, 4]),
+            [(4, 4), (8, 4), (4, 5)]
+        );
+        assert_eq!(space.buffered(), 0);
     }
 
     fn assert_accounting(space: &Space) {
@@ -754,13 +1707,28 @@ mod tests {
         (space, path)
     }
 
+    fn ack_frame(
+        space: &mut Space,
+        path: &mut Path,
+        now: Instant,
+        input: &mut &[u8],
+        ecn: bool,
+    ) -> Option<Vec<(u64, usize)>> {
+        let mut streams = Vec::new();
+        let result = space.on_ack(input, ecn, path, now, Level::Application, |id, bytes| {
+            streams.push((id, bytes));
+        });
+        assert_accounting(space);
+        if result.is_none() {
+            assert!(streams.is_empty(), "invalid ACK delivered a stream");
+        }
+        result.map(|()| streams)
+    }
+
     fn ack(space: &mut Space, path: &mut Path, now: Instant, body: &[u8]) -> Vec<(u64, usize)> {
         let mut input = body;
-        let streams = space
-            .on_ack(&mut input, false, path, now, Level::Application)
-            .unwrap();
+        let streams = ack_frame(space, path, now, &mut input, false).unwrap();
         assert!(input.is_empty());
-        assert_accounting(space);
         streams
     }
 
@@ -922,7 +1890,7 @@ mod tests {
         space.cancel(0);
         assert_accounting(&space);
         assert_eq!(space.queue.len(), 1);
-        assert_eq!(space.queue[0].stream, Some(4));
+        assert_eq!(space.queue[0].single(), Some(4));
         assert_eq!(path.in_flight, 3 * MSS);
         space.discard(&mut path);
         assert_eq!(space.buffered(), 0);
@@ -958,15 +1926,95 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_ack_ecn_skips_holes_and_preserves_the_unacknowledged_tail() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        space.next += 1; // A blocked UDP send skipped packet 2.
+        for id in [12, 16, 20] {
+            space.queue.push_back(frame(id));
+            send(&mut space, &mut path, now);
+        }
+        space.cancel(12);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(5), &[0, 0, 0, 0]),
+            [(0, 4)]
+        );
+
+        // Packets 0..=4 include a duplicate, a gap and a cancelled frame.
+        // A PING follows the last ECN counter.
+        let mut input = &[4, 0, 0, 4, 0, 0, 0x40, 64, 1][..];
+        let ids = ack_frame(&mut space, &mut path, now + ms(10), &mut input, true).unwrap();
+        assert_eq!(ids, [(4, 4), (16, 4)]);
+        assert_eq!(input, [1]);
+        assert_eq!(space.acknowledged, Some(4));
+        assert_eq!(path.latest, ms(10));
+        assert_eq!(path.window, 14 * MSS);
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(space.buffered(), 4);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(11), &[5, 0, 0, 5]),
+            [(20, 4)]
+        );
+        assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn cumulative_ack_ending_in_a_gap_does_not_sample_rtt_or_consume_the_next_packet() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        let latest = path.latest;
+        space.next += 1;
+        space.queue.push_back(frame(12));
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(10), &[2, 0, 0, 2]),
+            [(0, 4), (4, 4)]
+        );
+        assert_eq!(space.acknowledged, Some(1));
+        assert_eq!(space.largest_ack, Some(2));
+        assert_eq!(path.latest, latest);
+        assert_eq!(path.in_flight, MSS);
+        assert!(space.sent.contains_key(&3));
+    }
+
+    #[test]
+    fn only_a_valid_new_prefix_ack_can_cancel_a_blocked_probe() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(2, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(10), &[0, 0, 0, 0]),
+            [(0, 4)]
+        );
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        assert!(space.probe_pending);
+        let allocation = space.queue[0].data.as_ptr();
+
+        let mut input = &[1, 0, 0, 1, 0, 0, 0x40][..]; // truncated CE
+        assert_eq!(
+            ack_frame(&mut space, &mut path, due, &mut input, true),
+            None
+        );
+        assert!(ack(&mut space, &mut path, due, &[0, 0, 0, 0]).is_empty());
+        assert!(space.probe_pending);
+        assert_eq!(space.queue[0].data.as_ptr(), allocation);
+        assert_eq!(space.acknowledged, Some(0));
+        assert_eq!(space.largest_ack, Some(0));
+        assert_eq!(path.latest, ms(10));
+        assert_eq!(path.in_flight, MSS);
+        assert_eq!(ack(&mut space, &mut path, due, &[1, 0, 0, 1]), [(4, 4)]);
+        assert!(!space.probe_pending);
+        assert_eq!(space.buffered(), 0);
+    }
+
+    #[test]
     fn ack_ecn_ranges_are_idempotent_and_stop_at_the_next_frame() {
         let now = Instant::now();
         let (mut space, mut path) = flight(4, now);
         // ACK packet 3 and packets 0..=1, then three ECN counts and PING.
         let mut input = &[3, 0, 1, 0, 0, 1, 2, 3, 0, 1][..];
         let at = now + ms(80);
-        let ids = space
-            .on_ack(&mut input, true, &mut path, at, Level::Application)
-            .unwrap();
+        let ids = ack_frame(&mut space, &mut path, at, &mut input, true).unwrap();
         assert_eq!(ids, [(12, 4), (0, 4), (4, 4)]);
         assert_eq!(input, [1]);
         assert_eq!(path.in_flight, MSS);
@@ -994,10 +2042,7 @@ mod tests {
             (&[3, 0, 1, 0, 0, 0x40], false), // truncated range
             (&[3, 0, 0, 0, 0, 0], true),     // missing CE count
         ] {
-            assert_eq!(
-                space.on_ack(&mut input, ecn, &mut path, now, Level::Application),
-                None
-            );
+            assert_eq!(ack_frame(&mut space, &mut path, now, &mut input, ecn), None);
             assert_eq!(space.largest_ack, None);
             assert_eq!(space.sent.len(), 4);
             assert_eq!(path.in_flight, 4 * MSS);
@@ -1051,7 +2096,7 @@ mod tests {
             [(16, 4)]
         );
         assert_eq!(
-            space.queue.iter().map(|f| f.stream).collect::<Vec<_>>(),
+            space.queue.iter().map(|f| f.single()).collect::<Vec<_>>(),
             [Some(0), Some(4)]
         );
         assert_eq!(path.in_flight, 2 * MSS);
@@ -1082,7 +2127,7 @@ mod tests {
         space.recover(&mut path, now + ms(90));
         space.recover(&mut path, now + ms(91));
         assert_eq!(space.queue.len(), 1);
-        assert_eq!(space.queue[0].stream, Some(0));
+        assert_eq!(space.queue[0].single(), Some(0));
         assert!(!space.probe_pending);
         assert_eq!(path.in_flight, 0);
         send(&mut space, &mut path, now + ms(92));
@@ -1110,7 +2155,7 @@ mod tests {
         assert!(space.probe_pending);
         assert_eq!(space.deadline(&path), None);
         assert_eq!(space.queue.len(), 1);
-        assert_eq!(space.queue[0].stream, Some(0));
+        assert_eq!(space.queue[0].single(), Some(0));
         assert_eq!(path.in_flight, 10 * MSS);
         let sent = due + ms(2);
         send(&mut space, &mut path, sent);
@@ -1164,7 +2209,7 @@ mod tests {
             space.recover(&mut path, due);
             assert!(space.probe_pending);
             assert_eq!(space.queue.len(), 1);
-            assert_eq!(space.queue[0].stream, Some(if has_data { 4 } else { 0 }));
+            assert_eq!(space.queue[0].single(), Some(if has_data { 4 } else { 0 }));
             assert_eq!(ack(&mut space, &mut path, due, &[0, 0, 0, 0]), [(0, 4)]);
             assert!(!space.probe_pending);
             assert_eq!(space.queue.len(), usize::from(has_data));
@@ -1181,7 +2226,7 @@ mod tests {
         space.cancel(0);
         assert!(!space.probe_pending);
         assert_eq!(space.queue.len(), 1);
-        assert_eq!(space.queue[0].stream, Some(4));
+        assert_eq!(space.queue[0].single(), Some(4));
         space.cancel(4);
         assert_eq!(space.buffered(), 0);
         assert_eq!(path.in_flight, MSS);

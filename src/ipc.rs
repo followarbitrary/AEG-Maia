@@ -1,14 +1,15 @@
-//! Portable, bounded version-5 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-6 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 5 adds network_event_batch (u64) after
-//! workers in Init's configuration snapshot. It retains the v4 region_bytes
+//! flags:u16, reserved:u32. Version 6 adds affinity, credentials and
+//! limits after network_event_batch in Init and UdpGrant (13) for partial
+//! receive grants. It retains the v4 region_bytes
 //! field after shared_bytes and the v3 timer backend byte before modules.
 //! All messages require zero fd_count/flags/reserved, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
-//! Message kinds 1..=12 follow `ControlMessage`
+//! Message kinds 1..=13 follow `ControlMessage`
 //! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
@@ -16,6 +17,7 @@
 
 use crate::config::{
     Config, DrainingOverflow, MemoryConfig, ProcessConfig, RestartConfig, TimerConfig,
+    WorkerCpuAffinity, WorkerCredentials, WorkerLimits,
 };
 use crate::logging::{LogConfig, LogOutputs};
 use crate::module::PeerInfo;
@@ -28,12 +30,12 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 5;
+pub const FRAME_VERSION: u16 = 6;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
 const MAX_STRING_BYTES: usize = MAX_FRAME_SIZE - HEADER_SIZE - 4;
-const MAX_COLLECTION_ITEMS: usize = 4096;
+pub(crate) const MAX_COLLECTION_ITEMS: usize = 4096;
 const MAX_VALUE_NODES: usize = 8192;
 const MAX_VALUE_DEPTH: usize = 32;
 
@@ -91,6 +93,9 @@ pub enum ControlMessage {
     UdpRelease(Vec<usize>),
     /// Stop admissions now but finish the committed UDP handoff before exit.
     QuitAwaitUdp,
+    /// Enable a subset of this worker's queues while old readers of other
+    /// queues are still quiescing. UdpOwnership(true) completes the grant.
+    UdpGrant(Vec<usize>),
 }
 
 /// Parsed wire header, not a native-memory or ABI representation.
@@ -111,7 +116,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        1..=12 => Ok(0),
+        1..=13 => Ok(0),
         _ => Err(invalid("unknown control message kind")),
     }
 }
@@ -250,7 +255,7 @@ impl Packet for ControlMessage {
                 w.u8(u8::from(*enabled))?;
                 10
             }
-            Self::UdpRelease(indices) => {
+            Self::UdpRelease(indices) | Self::UdpGrant(indices) => {
                 if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
                     return Err(invalid("unordered UDP listener indices"));
                 }
@@ -258,7 +263,11 @@ impl Packet for ControlMessage {
                 for &index in indices {
                     w.usize(index)?;
                 }
-                11
+                if matches!(self, Self::UdpGrant(_)) {
+                    13
+                } else {
+                    11
+                }
             }
             Self::QuitAwaitUdp => 12,
         };
@@ -313,7 +322,7 @@ impl Packet for ControlMessage {
                 1 => true,
                 _ => return Err(invalid("invalid UDP ownership flag")),
             }),
-            11 => {
+            11 | 13 => {
                 let count = r.count(8)?;
                 let mut indices = Vec::with_capacity(count);
                 for _ in 0..count {
@@ -323,7 +332,11 @@ impl Packet for ControlMessage {
                     }
                     indices.push(i);
                 }
-                Self::UdpRelease(indices)
+                if header.kind == 13 {
+                    Self::UdpGrant(indices)
+                } else {
+                    Self::UdpRelease(indices)
+                }
             }
             12 => Self::QuitAwaitUdp,
             _ => return Err(invalid("unknown control message kind")),
@@ -450,6 +463,35 @@ impl Encoder {
         let p = &config.process;
         self.usize(p.workers)?;
         self.usize(p.network_event_batch)?;
+        match &p.worker_cpu_affinity {
+            WorkerCpuAffinity::Explicit(cpus) => {
+                self.u8(0)?;
+                self.count(cpus.len())?;
+                for cpu in cpus {
+                    self.usize(*cpu)?;
+                }
+            }
+            WorkerCpuAffinity::Auto => self.u8(1)?,
+        }
+        self.u8(u8::from(p.worker_identity.is_some()))?;
+        if let Some(identity) = p.worker_identity {
+            self.u32(identity.uid)?;
+            self.u32(identity.gid)?;
+        }
+        let limits = p.worker_limits;
+        for limit in [
+            limits.nofile,
+            limits.address_space_bytes,
+            limits.cpu_seconds,
+            limits.file_size_bytes,
+            limits.core_bytes,
+            limits.nproc,
+        ] {
+            self.u8(u8::from(limit.is_some()))?;
+            if let Some(value) = limit {
+                self.u64(value)?;
+            }
+        }
         self.strings(&p.listen)?;
         self.path(&p.pid_file)?;
         self.u64(p.startup_timeout_ms)?;
@@ -690,9 +732,49 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    fn present(&mut self) -> io::Result<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid("unknown optional field tag")),
+        }
+    }
+
+    fn limit(&mut self) -> io::Result<Option<u64>> {
+        self.present()?.then(|| self.u64()).transpose()
+    }
+
     fn config(&mut self) -> io::Result<Config> {
         let workers = self.usize()?;
         let network_event_batch = self.usize()?;
+        let worker_cpu_affinity = match self.u8()? {
+            0 => {
+                let count = self.count(8)?;
+                WorkerCpuAffinity::Explicit(
+                    (0..count)
+                        .map(|_| self.usize())
+                        .collect::<io::Result<_>>()?,
+                )
+            }
+            1 => WorkerCpuAffinity::Auto,
+            _ => return Err(invalid("unknown worker CPU affinity tag")),
+        };
+        let worker_identity = if self.present()? {
+            Some(WorkerCredentials {
+                uid: self.u32()?,
+                gid: self.u32()?,
+            })
+        } else {
+            None
+        };
+        let worker_limits = WorkerLimits {
+            nofile: self.limit()?,
+            address_space_bytes: self.limit()?,
+            cpu_seconds: self.limit()?,
+            file_size_bytes: self.limit()?,
+            core_bytes: self.limit()?,
+            nproc: self.limit()?,
+        };
         let listen = self.strings()?;
         let pid_file = self.path()?;
         let startup_timeout_ms = self.u64()?;
@@ -713,6 +795,9 @@ impl<'a> Decoder<'a> {
         let process = ProcessConfig {
             workers,
             network_event_batch,
+            worker_cpu_affinity,
+            worker_identity,
+            worker_limits,
             listen,
             pid_file,
             startup_timeout_ms,
@@ -946,6 +1031,7 @@ mod tests {
             ControlMessage::UdpOwnership(true),
             ControlMessage::UdpRelease(vec![0, 2, 9]),
             ControlMessage::QuitAwaitUdp,
+            ControlMessage::UdpGrant(vec![0, 2, 9]),
         ];
         for (index, message) in messages.iter().enumerate() {
             roundtrip(message);
@@ -990,7 +1076,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 5, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 6, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -1004,7 +1090,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 5, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 6, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1021,6 +1107,38 @@ mod tests {
             let mut invalid = bytes.clone();
             invalid[offset..offset + 8].copy_from_slice(&size.to_le_bytes());
             invalid_frame(&invalid);
+        }
+    }
+
+    #[test]
+    fn worker_policy_round_trips_and_rejects_unknown_tags() {
+        let mut config = custom_config();
+        config.process.worker_cpu_affinity = WorkerCpuAffinity::Explicit(vec![7, 3, 7]);
+        roundtrip(&init(config.clone()));
+        config.process.worker_cpu_affinity = WorkerCpuAffinity::Auto;
+        let bytes = roundtrip(&init(config.clone())).encode().unwrap();
+        // Five u64s precede the auto tag, then the identity and six limit tags.
+        let start = HEADER_SIZE + 5 * 8;
+        for position in start..start + 8 {
+            let mut malformed = bytes.clone();
+            malformed[position] = 2;
+            invalid_frame(&malformed);
+        }
+        #[cfg(not(windows))]
+        {
+            config.process.worker_identity = Some(WorkerCredentials {
+                uid: 42,
+                gid: 65534,
+            });
+            config.process.worker_limits = WorkerLimits {
+                nofile: Some(512),
+                address_space_bytes: Some(1 << 33),
+                cpu_seconds: Some(9),
+                file_size_bytes: Some(1234),
+                core_bytes: Some(0),
+                nproc: Some(64),
+            };
+            roundtrip(&init(config));
         }
     }
 
@@ -1071,14 +1189,16 @@ mod tests {
     }
 
     #[test]
-    fn udp_release_requires_bounded_sorted_unique_indices() {
-        for indices in [vec![3, 1], vec![3, 3], (0..=MAX_COLLECTION_ITEMS).collect()] {
-            assert!(ControlMessage::UdpRelease(indices).encode().is_err());
+    fn udp_release_and_grant_require_bounded_sorted_unique_indices() {
+        for message in [ControlMessage::UdpRelease, ControlMessage::UdpGrant] {
+            for indices in [vec![3, 1], vec![3, 3], (0..=MAX_COLLECTION_ITEMS).collect()] {
+                assert!(message(indices).encode().is_err());
+            }
+            roundtrip(&message(vec![]));
+            let mut duplicate = message(vec![2, 3]).encode().unwrap();
+            duplicate[HEADER_SIZE + 12] = 2;
+            invalid_frame(&duplicate);
         }
-        roundtrip(&ControlMessage::UdpRelease(vec![]));
-        let mut duplicate = ControlMessage::UdpRelease(vec![2, 3]).encode().unwrap();
-        duplicate[HEADER_SIZE + 12] = 2;
-        invalid_frame(&duplicate);
     }
 
     #[test]
@@ -1173,7 +1293,7 @@ mod tests {
                 incarnation: 1,
             }),
         ] {
-            for version in [0, 1, 2, 3, 4, FRAME_VERSION + 1, u16::MAX] {
+            for version in [0, 1, 2, 3, 4, 5, FRAME_VERSION + 1, u16::MAX] {
                 let mut bytes = message.encode().unwrap();
                 bytes[4..6].copy_from_slice(&version.to_le_bytes());
                 assert_eq!(

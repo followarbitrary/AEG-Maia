@@ -621,6 +621,7 @@ mod tests {
         ));
         request.client_ip = Some("2001:db8::1".parse().unwrap());
         request.tls = Some(Arc::new(TlsHandshakeInfo {
+            client_cert_sha256: None,
             server_name: None,
             negotiated_alpn: None,
             protocol_version: Some(0x0304),

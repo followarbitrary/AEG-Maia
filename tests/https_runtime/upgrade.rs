@@ -134,7 +134,16 @@ fn handoff(mixed: bool) {
     };
     let config = |dir: &Path, revision: &str| {
         let mut base = configuration(dir, address, revision);
-        if !mixed {
+        if mixed {
+            // The first master owns two queues. The second must share them
+            // between three workers and export both to the third (one worker).
+            // Keep the same group even when the successor didn't reserve it.
+            if revision == "old" {
+                base = base.replace("[modules.http]", "[modules.http]\nhttp3_receive_queues = 2");
+            } else if revision == "new" {
+                base = base.replace("workers = 1", "workers = 3");
+            }
+        } else {
             // The old connection lives on listener index 1. A new worker
             // receiving it at index 0 must still use the original index.
             let next = revision == "new";
@@ -182,6 +191,18 @@ proxy_pass = '{upstream}'
 
     // Failed startup must not revoke the current worker's receive ownership.
     let candidate = config(&server.directory.0, "new");
+    if mixed {
+        let too_wide =
+            candidate.replace("[modules.http]", "[modules.http]\nhttp3_receive_queues = 3");
+        let mut failed = upgrade_https(&server, &too_wide);
+        assert!(!failed.wait().success(), "{}", failed.logs());
+        assert!(
+            failed.logs().contains("requires a master restart"),
+            "{}",
+            failed.logs()
+        );
+        revision(&bridge, "old");
+    }
     let timeout = candidate.replace("startup_timeout_ms = 3000", "startup_timeout_ms = 150")
         + "\n[modules.echo]\nlisten = []\nstartup_delay_ms = 1000\n";
     let mut failed = upgrade_https(&server, &timeout);

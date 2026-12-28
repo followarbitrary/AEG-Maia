@@ -309,8 +309,8 @@ fn collect_descriptors(header: &libc::msghdr) -> io::Result<Vec<OwnedFd>> {
 }
 
 // A worker shares one epoll instance with its connection reactor. Control
-// and listeners occupy the low range. The top three values remain reserved
-// for worker lifecycle sources, including datagram and peer notifications.
+// and TCP listeners occupy the low range, with UDP queues just below
+// NETWORK_TAG. The top three values remain reserved for lifecycle events.
 pub(crate) const NETWORK_TAG: u64 = 1 << 63;
 pub(crate) const NETWORK_LIMIT: u64 = u64::MAX - 2;
 

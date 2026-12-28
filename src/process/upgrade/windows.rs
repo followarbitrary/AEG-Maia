@@ -201,7 +201,7 @@ impl Packet for Transfer {
         };
         let message = Frame::decode(frame)?;
         let expected = match message {
-            Frame::Listener | Frame::Datagram(_) => Some(size_of::<WSAPROTOCOL_INFOW>()),
+            Frame::Listener | Frame::Datagram { .. } => Some(size_of::<WSAPROTOCOL_INFOW>()),
             Frame::Route { .. } => Some(WORD),
             Frame::Lock => Some(WORD + 4 + TOKEN_BYTES),
             _ => None,
@@ -632,7 +632,11 @@ mod tests {
     #[test]
     fn transfer_rejects_missing_extra_and_truncated_records() {
         let record = Transfer {
-            message: Frame::Datagram("probe".into()),
+            message: Frame::Datagram {
+                module: "probe".into(),
+                queue: 0,
+                queues: 1,
+            },
             fd: Some(vec![7; size_of::<WSAPROTOCOL_INFOW>()]),
         };
         let bytes = record.encode().unwrap();

@@ -67,7 +67,7 @@ pub use types::{
 use admission::Admission;
 use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
-use aeg_maia::module::{Module, WorkerContext};
+use aeg_maia::module::{Module, QuicReceiveQueues, WorkerContext};
 use aeg_maia::net::tls::{ClientTlsDeclaration, TcpTlsContext, TlsContextManager, TlsContextSpec};
 use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
 use aeg_maia::timer::TimerService;
@@ -85,7 +85,7 @@ use std::time::Instant;
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-pub const VARIABLES: [&str; 16] = [
+pub const VARIABLES: [&str; 17] = [
     "remote_addr",
     "client_ip",
     "remote_port",
@@ -102,6 +102,7 @@ pub const VARIABLES: [&str; 16] = [
     "tls_version",
     "tls_cipher_suite",
     "tls_resumed",
+    "tls_client_cert_sha256",
 ];
 
 /// Register the HTTP instance without creating worker resources.
@@ -182,7 +183,7 @@ impl ExchangeContext {
 
 struct WorkerState {
     tcp: Option<TcpMode>,
-    config: HttpConfig,
+    config: Arc<HttpConfig>,
     #[cfg(target_os = "linux")]
     balance_proxy_connections: bool,
     access_fields: types::AccessFields,
@@ -297,26 +298,16 @@ fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, Strin
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn multiplexed_accept_budget(
-    config: &HttpConfig,
-    workers: usize,
-    active_quic: bool,
-    budget: usize,
-) -> usize {
+fn multiplexed_accept_budget(config: &HttpConfig, workers: usize, budget: usize) -> usize {
     // ALPN is still unknown at accept time. A TLS burst can grow the core
     // batch enough to place a whole group of persistent H2 sockets on one
     // worker. Limit that burst without reducing service for existing peers.
     if budget <= 1 || workers <= 1 || !config.supports("v2") || !config.supports("v3") {
         return budget;
     }
-    // Each UDP address belongs to one worker. Only favour another worker
-    // when there is one without an HTTP UDP listener. Never defer a ready
-    // accept just because QUIC has a live (possibly idle) connection.
-    if active_quic && config.listen.len() < workers {
-        1
-    } else {
-        budget.min(2)
-    }
+    // Every worker now handles QUIC, even for one UDP address. Listener
+    // count no longer tells us whether another worker is less busy.
+    budget.min(2)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -328,6 +319,34 @@ fn balance_proxy_connections(config: &HttpConfig) -> bool {
                 || route.proxy_backends.is_some()
                 || route.proxy_upstream.is_some()
         })
+}
+
+// Admission has recorded whether HTTP/1 can serve static files. TCP and
+// HTTP/3 share one immutable worker policy after route compilation.
+fn worker_config(mut config: HttpConfig) -> Arc<HttpConfig> {
+    config.routes = Vec::new();
+    config.phase_modules = Vec::new();
+    config.sites = Vec::new();
+    config.upstreams.clear();
+    // The core resolver owns the normalized SNI index and certified keys.
+    // Keep the TLS marker used by TCP negotiation, but release the source
+    // lists and their backing allocations before retaining the worker policy.
+    if let Some(tls) = &mut config.tls {
+        tls.server_names = Vec::new();
+        tls.sni = Vec::new();
+    }
+    Arc::new(config)
+}
+
+fn tls_log_hex(prefix: &str, bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = String::with_capacity(prefix.len() + bytes.len() * 2);
+    hex.push_str(prefix);
+    for &byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 15) as usize] as char);
+    }
+    hex
 }
 
 impl Module for HttpModule {
@@ -396,12 +415,7 @@ impl Module for HttpModule {
                             Ok(value) if !value.chars().any(char::is_control) => {
                                 Cow::Borrowed(value)
                             }
-                            _ => Cow::Owned(format!(
-                                "0x{}",
-                                alpn.iter()
-                                    .map(|byte| format!("{byte:02x}"))
-                                    .collect::<String>()
-                            )),
+                            _ => Cow::Owned(tls_log_hex("0x", alpn)),
                         }),
                     "tls_version" => access
                         .tls
@@ -417,6 +431,11 @@ impl Module for HttpModule {
                         .as_ref()
                         .and_then(|tls| tls.cipher_suite)
                         .map(|cipher| Cow::Owned(format!("0x{cipher:04x}"))),
+                    "tls_client_cert_sha256" => access
+                        .tls
+                        .as_ref()
+                        .and_then(|tls| tls.client_cert_sha256.as_ref())
+                        .map(|fingerprint| Cow::Owned(tls_log_hex("", fingerprint))),
                     "tls_resumed" => access
                         .tls
                         .as_ref()
@@ -435,6 +454,17 @@ impl Module for HttpModule {
 
     fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
         listener_specs(config, true)
+    }
+
+    fn is_quic_listener(&self, _name: &str) -> bool {
+        true
+    }
+
+    fn quic_receive_queues(&self, config: &Config) -> Result<QuicReceiveQueues, String> {
+        let http = HttpConfig::parse(config.modules.get(self.name()))?;
+        Ok(http
+            .http3_receive_queues
+            .map_or(QuicReceiveQueues::Auto, QuicReceiveQueues::AtLeast))
     }
 
     fn shared_regions(&self, config: &Config) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
@@ -514,12 +544,7 @@ impl Module for HttpModule {
             ctx.slot,
             ctx.incarnation,
         )?;
-        // Admission has recorded whether HTTP/1 can serve static files.
-        // The handler and phase engine now own the compiled configuration.
-        config.routes = Vec::new();
-        config.phase_modules = Vec::new();
-        config.sites = Vec::new();
-        config.upstreams.clear();
+        let config = worker_config(config);
         // A replacement may be the first survivor to see a confirmed exit.
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
@@ -573,21 +598,15 @@ impl Module for HttpModule {
             Some(state) if state.balance_proxy_connections => state.admission.accept_budget(
                 // The shared admission count includes QUIC connections.
                 // Count both locally, including pending handshakes, so the
-                // worker assigned the UDP address gets a fair TCP budget.
+                // worker's TCP budget reflects its actual combined load.
                 state.connections.len()
                     + state.quic.as_ref().map_or(0, v3::Server::connection_count),
                 ctx.config.process.workers,
                 budget,
             ),
-            Some(state) => multiplexed_accept_budget(
-                &state.config,
-                ctx.config.process.workers,
-                state
-                    .quic
-                    .as_ref()
-                    .is_some_and(|s| s.connection_count() != 0),
-                budget,
-            ),
+            Some(state) => {
+                multiplexed_accept_budget(&state.config, ctx.config.process.workers, budget)
+            }
             _ => budget,
         }
     }
@@ -698,8 +717,14 @@ impl Module for HttpModule {
                 shared.reap(&reaped)?;
                 shared.flush()?;
             }
-            refusals = state.admission.flush(reaped)?;
-            if !state.draining && ctx.accepting.load(Ordering::Acquire) {
+            let accepting = !state.draining && ctx.accepting.load(Ordering::Acquire);
+            let h3_workers = if accepting && state.quic.is_some() {
+                ctx.config.process.workers
+            } else {
+                0
+            };
+            refusals = state.admission.begin_turn(reaped, h3_workers)?;
+            if accepting {
                 state.exchanges.poll_health_checks();
             }
             // Both transports get their own bounded turn on mixed listeners.
@@ -831,30 +856,84 @@ mod tests {
     use aeg_maia::variables::Scope;
 
     #[test]
-    fn mixed_accept_bursts_share_tcp_without_stalling_an_active_quic_worker() {
+    fn http3_receive_queues_defaults_to_auto_and_bounds_explicit_reservations() {
+        let module = HttpModule::new();
+        let v3 = "version = 'v3'\ntls = {certificate='cert.pem', private_key='key.pem'}";
+        let policy = |option: &str| {
+            let mut config = Config::default();
+            config
+                .modules
+                .insert("http".into(), format!("{v3}\n{option}").parse().unwrap());
+            module.quic_receive_queues(&config)
+        };
+        assert_eq!(policy("").unwrap(), QuicReceiveQueues::Auto);
+        for value in ["-1", "0", "257", "true", "'4'"] {
+            let error = policy(&format!("http3_receive_queues = {value}")).unwrap_err();
+            assert!(error.contains("http3_receive_queues"), "{error}");
+        }
+        for count in [1, 4, 256] {
+            let result = policy(&format!("http3_receive_queues = {count}"));
+            #[cfg(not(windows))]
+            assert_eq!(result.unwrap(), QuicReceiveQueues::AtLeast(count));
+            #[cfg(windows)]
+            assert!(result.unwrap_err().contains("requires Linux"));
+        }
+    }
+
+    #[test]
+    fn worker_config_releases_compiled_sni_entries_before_sharing_with_http3() {
+        let config = HttpConfig {
+            versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
+            tls: Some(HttpTlsConfig {
+                client_auth: tls::ClientAuth::Required,
+                client_ca_file: Some("ca.pem".into()),
+                certificate: "cert.pem".into(),
+                private_key: "key.pem".into(),
+                server_names: vec!["*.edge.test".into()],
+                sni: vec![tls::SniCertificateConfig {
+                    server_names: vec!["api.edge.test".into()],
+                    certificate: "api-cert.pem".into(),
+                    private_key: "api-key.pem".into(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let config = worker_config(config);
+        assert!(config.supports("v3"));
+        assert!(matches!(config.tcp_mode(), Some(TcpMode::Negotiate)));
+        let tls = config.tls.as_ref().unwrap();
+        assert_eq!(tls.sni.capacity(), 0);
+        assert_eq!(tls.server_names.capacity(), 0);
+        assert_eq!(tls.client_auth, tls::ClientAuth::Required);
+    }
+
+    #[test]
+    fn tls_log_hex_preserves_every_octet_and_prefix() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let expected: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(tls_log_hex("", &bytes), expected);
+        assert_eq!(tls_log_hex("0x", &bytes), format!("0x{expected}"));
+    }
+
+    #[test]
+    fn mixed_accept_bursts_share_tcp_independently_of_udp_address_count() {
         let mut config = HttpConfig {
             listen: vec!["127.0.0.1:8443".into()],
             versions: Some(vec!["v1".into(), "v2".into(), "v3".into()]),
             ..Default::default()
         };
         for budget in [0, 1, 2, 4, 8, 16] {
-            assert_eq!(multiplexed_accept_budget(&config, 1, true, budget), budget);
-            assert_eq!(
-                multiplexed_accept_budget(&config, 4, false, budget),
-                budget.min(2)
-            );
-            assert_eq!(
-                multiplexed_accept_budget(&config, 4, true, budget),
-                budget.min(1)
-            );
+            assert_eq!(multiplexed_accept_budget(&config, 1, budget), budget);
+            assert_eq!(multiplexed_accept_budget(&config, 4, budget), budget.min(2));
         }
         config.versions = Some(vec!["v2".into(), "v3".into()]);
-        assert_eq!(multiplexed_accept_budget(&config, 2, true, 8), 1);
+        assert_eq!(multiplexed_accept_budget(&config, 2, 8), 2);
         config.listen.push("127.0.0.1:9443".into());
-        assert_eq!(multiplexed_accept_budget(&config, 2, true, 8), 2);
+        assert_eq!(multiplexed_accept_budget(&config, 2, 8), 2);
         for versions in [vec!["v1", "v2"], vec!["v1", "v3"], vec!["v2"], vec!["v3"]] {
             config.versions = Some(versions.into_iter().map(str::to_owned).collect());
-            assert_eq!(multiplexed_accept_budget(&config, 4, true, 16), 16);
+            assert_eq!(multiplexed_accept_budget(&config, 4, 16), 16);
         }
     }
 
@@ -1191,6 +1270,7 @@ mod tests {
             peer_addr: None,
             client_ip: None,
             tls: Some(Arc::new(TlsHandshakeInfo {
+                client_cert_sha256: Some([0x0a; 32]),
                 server_name: Some("example.test".into()),
                 negotiated_alpn: Some(b"http/1.1".to_vec()),
                 protocol_version: Some(0x0304),
@@ -1211,6 +1291,10 @@ mod tests {
             ("tls_version", "TLSv1.3"),
             ("tls_cipher_suite", "0x1301"),
             ("tls_resumed", "false"),
+            (
+                "tls_client_cert_sha256",
+                "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+            ),
         ] {
             assert_eq!(
                 variables
@@ -1245,12 +1329,14 @@ mod tests {
         tls.negotiated_alpn = None;
         tls.protocol_version = None;
         tls.cipher_suite = None;
+        tls.client_cert_sha256 = None;
         tls.resumed = true;
         for name in [
             "tls_server_name",
             "tls_alpn",
             "tls_version",
             "tls_cipher_suite",
+            "tls_client_cert_sha256",
         ] {
             assert!(
                 variables
@@ -1272,6 +1358,7 @@ mod tests {
             "tls_alpn",
             "tls_version",
             "tls_cipher_suite",
+            "tls_client_cert_sha256",
             "tls_resumed",
         ] {
             assert!(
@@ -1288,7 +1375,7 @@ mod tests {
         let mut modules = Registry::new();
         modules.register(Arc::new(HttpModule::new())).unwrap();
         let mut config = Config::default();
-        config.logging.format = "{http_host} {request_id} {uri} {request_url} {http_status} {tls_server_name} {tls_alpn} {tls_version} {tls_cipher_suite} {tls_resumed}".into();
+        config.logging.format = "{http_host} {request_id} {uri} {request_url} {http_status} {tls_server_name} {tls_alpn} {tls_version} {tls_cipher_suite} {tls_resumed} {tls_client_cert_sha256}".into();
         modules.validate(&config).unwrap();
         config.logging.format = "{http_typo}".into();
         assert!(modules.validate(&config).unwrap_err().contains("http_typo"));

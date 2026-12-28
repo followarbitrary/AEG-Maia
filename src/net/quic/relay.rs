@@ -1,20 +1,26 @@
-//! A listener always has one kernel reader. During a generation overlap its
-//! new owner forwards 1-RTT datagrams for older connections to their original
-//! worker. Only that worker has the connection, keys and stream state.
-use super::{Cid, Datagram};
+//! Dedicated queues go straight to the local QUIC server. Readers sharing a
+//! queue agree on one owner for each fixed network path. Across generations,
+//! the new readers relay 1-RTT datagrams back to the original connection.
+#[cfg(any(test, target_os = "linux", windows))]
+use super::SHARED_BATCH;
+use super::{Cid, Datagram, MAX_PAYLOAD};
 #[cfg(windows)]
 use crate::platform::windows::{Channel, relay::Sender};
 #[cfg(target_os = "linux")]
 use crate::platform::{Channel, Channel as Sender, Poller};
-use crate::{module::PeerDirectory, peer::PeerTransport};
+use crate::{
+    module::{PeerDirectory, PeerInfo},
+    peer::{MAX_PEER_PAYLOAD, PeerTransport},
+};
 use std::{
     collections::VecDeque,
-    io,
     net::{IpAddr, SocketAddr},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
+};
+#[cfg(any(target_os = "linux", windows))]
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 /// Business module names cannot contain "::". This stays on the direct
@@ -34,12 +40,16 @@ pub(crate) struct Target {
     pub inbox: Option<Arc<LocalInbox>>,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(test, target_os = "linux", windows))]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Handoff {
     pub label: u64,
+    /// Empty for a dedicated queue. Otherwise the same ordered list,
+    /// including self, is installed in each reader of this queue.
+    pub shared: Vec<Target>,
     pub previous: Vec<Target>,
     // Inherited by fork, or imported separately from the Windows snapshot.
+    #[cfg(any(target_os = "linux", windows))]
     #[serde(skip)]
     pub external: Vec<UpgradeTarget>,
 }
@@ -116,8 +126,9 @@ impl LocalInbox {
     }
 }
 
-// One dedicated message carries exactly the same address header
-// and original datagram as a local RELAY_MODULE payload, without peer IDs.
+// A previous executable may still be draining. Its dedicated inbox uses a
+// JSON address header and a newline followed by a single raw datagram.
+// Only peers of the same master may share the binary batch format below.
 #[cfg(any(target_os = "linux", windows))]
 struct UpgradeDatagram(Vec<u8>);
 
@@ -128,7 +139,7 @@ impl crate::ipc::Packet for UpgradeDatagram {
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
-        if bytes.len() > 160 + 1472 {
+        if bytes.len() > 160 + MAX_PAYLOAD {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(Self(bytes.to_vec()))
@@ -139,6 +150,76 @@ impl crate::ipc::Packet for UpgradeDatagram {
     }
 }
 
+// Private payload of the authenticated peer message. All readers belong to
+// the same master and executable. Avoid formatting/parsing socket addresses,
+// and preserve IPv6 flowinfo and scope ID through the handoff. Big endian:
+// index:u16, two family tags, port:u16, flowinfo:u32, scope:u32, two IPs.
+const HEADER: usize = 14 + 16 + 16;
+type Frame = [u8; HEADER + MAX_PAYLOAD];
+
+fn write_ip(dst: &mut [u8], ip: IpAddr) -> u8 {
+    match ip {
+        IpAddr::V4(ip) => {
+            dst[..4].copy_from_slice(&ip.octets());
+            4
+        }
+        IpAddr::V6(ip) => {
+            dst.copy_from_slice(&ip.octets());
+            6
+        }
+    }
+}
+
+fn encode<'a>(index: usize, datagram: &Datagram, out: &'a mut Frame) -> Option<&'a [u8]> {
+    if !(1..=MAX_PAYLOAD).contains(&datagram.len) {
+        return None;
+    }
+    let index = u16::try_from(index).ok()?;
+    let out = out.get_mut(..HEADER + datagram.len)?;
+    out[..2].copy_from_slice(&index.to_be_bytes());
+    out[2] = write_ip(&mut out[14..30], datagram.peer.ip());
+    out[3] = datagram
+        .local
+        .map_or(0, |ip| write_ip(&mut out[30..HEADER], ip));
+    out[4..6].copy_from_slice(&datagram.peer.port().to_be_bytes());
+    if let SocketAddr::V6(addr) = datagram.peer {
+        out[6..10].copy_from_slice(&addr.flowinfo().to_be_bytes());
+        out[10..14].copy_from_slice(&addr.scope_id().to_be_bytes());
+    }
+    out[HEADER..].copy_from_slice(&datagram.bytes[..datagram.len]);
+    Some(out)
+}
+
+// Only readers of the same shared queue batch their messages. Collect at
+// most SHARED_BATCH packets during one turn and send before leaving that
+// socket. Never retain traffic between ticks or across a receiver change.
+#[derive(Default)]
+pub(super) struct Batch(Vec<(PeerInfo, Vec<u8>)>);
+
+impl Batch {
+    fn push(&mut self, peer: PeerInfo, packet: &[u8], transport: &dyn PeerTransport) {
+        let size = packet.len() + 2;
+        let buf = if let Some((_, buf)) = self.0.iter_mut().find(|(p, _)| *p == peer) {
+            if buf.len() + size > MAX_PEER_PAYLOAD {
+                let _ = transport.try_send(&peer, RELAY_MODULE, buf);
+                buf.clear();
+            }
+            buf
+        } else {
+            self.0.push((peer, Vec::with_capacity(size.max(512))));
+            &mut self.0.last_mut().unwrap().1
+        };
+        buf.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        buf.extend_from_slice(packet);
+    }
+
+    pub(super) fn flush(&mut self, relay: &Relay) {
+        for (peer, buf) in self.0.drain(..) {
+            let _ = relay.transport.try_send(&peer, RELAY_MODULE, &buf);
+        }
+    }
+}
+
 struct Forwarded {
     peer: SocketAddr,
     local: Option<IpAddr>,
@@ -146,8 +227,77 @@ struct Forwarded {
     offset: usize,
 }
 
+#[cfg(any(test, target_os = "linux", windows))]
+impl Forwarded {
+    #[cfg(any(target_os = "linux", windows))]
+    fn upgrade(payload: Vec<u8>) -> Option<(usize, Self)> {
+        let split = payload.iter().take(160).position(|&v| v == b'\n')?;
+        let offset = split + 1;
+        if !(1..=MAX_PAYLOAD).contains(&(payload.len() - offset)) {
+            return None;
+        }
+        let (index, peer, local) = serde_json::from_slice(&payload[..split]).ok()?;
+        Some((
+            index,
+            Self {
+                peer,
+                local,
+                payload,
+                offset,
+            },
+        ))
+    }
+
+    fn decode(payload: Vec<u8>) -> Option<(usize, Self)> {
+        if !(HEADER + 1..=HEADER + MAX_PAYLOAD).contains(&payload.len()) {
+            return None;
+        }
+        let ip = |family, offset: usize| match family {
+            4 => Some(IpAddr::from(
+                <[u8; 4]>::try_from(&payload[offset..offset + 4]).ok()?,
+            )),
+            6 => Some(IpAddr::from(
+                <[u8; 16]>::try_from(&payload[offset..offset + 16]).ok()?,
+            )),
+            _ => None,
+        };
+        let index = usize::from(u16::from_be_bytes(payload[..2].try_into().ok()?));
+        let port = u16::from_be_bytes(payload[4..6].try_into().ok()?);
+        let peer = match ip(payload[2], 14)? {
+            IpAddr::V4(addr) => SocketAddr::new(IpAddr::V4(addr), port),
+            IpAddr::V6(addr) => SocketAddr::V6(std::net::SocketAddrV6::new(
+                addr,
+                port,
+                u32::from_be_bytes(payload[6..10].try_into().ok()?),
+                u32::from_be_bytes(payload[10..14].try_into().ok()?),
+            )),
+        };
+        let local = match payload[3] {
+            0 => None,
+            family => Some(ip(family, 30)?),
+        };
+        Some((
+            index,
+            Self {
+                peer,
+                local,
+                payload,
+                offset: HEADER,
+            },
+        ))
+    }
+}
+
+#[derive(Default)]
+struct Inbox {
+    users: usize,
+    drained: usize,
+    packets: VecDeque<Forwarded>,
+}
+
 pub(in crate::net) struct Relay {
     label: u64,
+    shared: Vec<Target>,
     previous: Vec<Target>,
     #[cfg(any(target_os = "linux", windows))]
     external: Mutex<Vec<UpgradeTarget>>,
@@ -155,16 +305,14 @@ pub(in crate::net) struct Relay {
     has_external: AtomicBool,
     peers: Arc<dyn PeerDirectory>,
     transport: Arc<dyn PeerTransport>,
-    inbox: Mutex<VecDeque<Forwarded>>,
-    attached: AtomicBool,
-    #[cfg(any(target_os = "linux", windows))]
-    drained: AtomicBool,
+    inbox: Mutex<Inbox>,
 }
 
 impl std::fmt::Debug for Relay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Relay")
             .field("label", &self.label)
+            .field("shared", &self.shared)
             .field("previous", &self.previous)
             .finish_non_exhaustive()
     }
@@ -180,18 +328,55 @@ fn label(packet: &[u8]) -> Option<u64> {
 }
 
 impl Relay {
+    #[cfg(any(test, target_os = "linux", windows))]
+    fn new(
+        mut plan: Handoff,
+        peers: Arc<dyn PeerDirectory>,
+        transport: Arc<dyn PeerTransport>,
+    ) -> Self {
+        // Never reorder shared: every reader hashes into that exact order.
+        plan.previous.sort_unstable_by_key(|target| target.label);
+        plan.previous.shrink_to_fit();
+        plan.shared.shrink_to_fit();
+        Self {
+            label: plan.label,
+            shared: plan.shared,
+            previous: plan.previous,
+            #[cfg(any(target_os = "linux", windows))]
+            has_external: AtomicBool::new(!plan.external.is_empty()),
+            #[cfg(any(target_os = "linux", windows))]
+            external: Mutex::new(plan.external),
+            peers,
+            transport,
+            inbox: Mutex::default(),
+        }
+    }
+
     pub(super) fn attach(&self) {
-        self.attached.store(true, Ordering::Relaxed)
+        self.inbox.lock().unwrap().users += 1;
     }
 
-    #[cfg(any(target_os = "linux", windows))]
-    pub(in crate::net) fn in_use(&self) -> bool {
-        self.attached.load(Ordering::Relaxed)
-    }
-
-    #[cfg(any(target_os = "linux", windows))]
+    // Each server reports its own drain once. Do not close a shared handle
+    // while a second server still uses it, or count a dropped server twice.
     pub(super) fn finish_drain(&self) {
-        self.drained.store(true, Ordering::Relaxed);
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.drained += 1;
+        debug_assert!(inbox.drained <= inbox.users);
+    }
+
+    pub(super) fn detach(&self, drained: bool) {
+        let mut inbox = self.inbox.lock().unwrap();
+        inbox.drained -= usize::from(drained);
+        inbox.users -= 1;
+        if inbox.users == 0 {
+            // The connector can outlive the server or attach a replacement.
+            inbox.packets = VecDeque::new();
+        }
+    }
+
+    #[cfg(any(test, target_os = "linux", windows))]
+    pub(in crate::net) fn in_use(&self) -> bool {
+        self.inbox.lock().unwrap().users != 0
     }
 
     pub(super) fn label(&self) -> [u8; 8] {
@@ -234,69 +419,131 @@ impl Relay {
         if self.has_external.load(Ordering::Relaxed) {
             return true;
         }
-        !self.previous.is_empty()
+        self.shared() || !self.previous.is_empty()
     }
 
-    pub(super) fn forward(&self, datagram: &Datagram) -> bool {
-        if !self.has_routes() {
-            return false;
-        }
+    pub(super) fn shared(&self) -> bool {
+        !self.shared.is_empty()
+    }
+
+    // The path is fixed for the lifetime of a Maia QUIC connection. This
+    // covers the first Initial, retransmits, coalesced long headers and all
+    // later packets even as the DCID changes during the handshake.
+    fn owner(&self, peer: SocketAddr, local: Option<IpAddr>) -> Option<&Target> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let salt = self.shared.first()?.label;
+        let mut hash = DefaultHasher::new();
+        (salt, peer, local).hash(&mut hash);
+        Some(&self.shared[hash.finish() as usize % self.shared.len()])
+    }
+
+    pub(super) fn forward(&self, datagram: &Datagram, batch: &mut Batch) -> bool {
         let data = &datagram.bytes[..datagram.len];
-        let Some(route) = label(data) else {
-            return false;
-        };
-        if route == self.label {
-            return false;
-        }
-        // The public CID is only a hint. All destinations and listener indices
-        // come from the master. A full or stale inbox is ordinary datagram loss.
-        let payload = |index: usize| {
-            let mut bytes = serde_json::to_vec(&(index, datagram.peer, datagram.local)).ok()?;
-            bytes.push(b'\n');
-            bytes.extend_from_slice(data);
-            Some(bytes)
-        };
-        #[cfg(any(target_os = "linux", windows))]
-        if self.has_external.load(Ordering::Relaxed) {
-            let targets = self.external.lock().unwrap();
-            if let Some(target) = targets.iter().find(|p| p.label == route) {
-                if let Some(bytes) = payload(target.index) {
-                    let _ = target.tx.send(&UpgradeDatagram(bytes), None);
+        // Established connections in a draining worker take precedence.
+        // Never trust a packet-supplied slot or listener index.
+        let (target, batchable) = if let Some(route) = label(data) {
+            if route == self.label {
+                return false;
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            if self.has_external.load(Ordering::Relaxed) {
+                let targets = self.external.lock().unwrap();
+                if let Some(target) = targets.iter().find(|p| p.label == route) {
+                    if let Ok(mut bytes) =
+                        serde_json::to_vec(&(target.index, datagram.peer, datagram.local))
+                    {
+                        bytes.push(b'\n');
+                        bytes.extend_from_slice(data);
+                        let _ = target.tx.send(&UpgradeDatagram(bytes), None);
+                    }
+                    return true;
                 }
+            }
+            if let Ok(index) = self.previous.binary_search_by_key(&route, |t| t.label) {
+                (&self.previous[index], false)
+            } else if let Some(owner) = self
+                .owner(datagram.peer, datagram.local)
+                .filter(|t| t.label == route)
+            {
+                (owner, true)
+            } else {
+                // No live connection can carry an unassigned listener label.
                 return true;
             }
-        }
-        if let Some(target) = self.previous.iter().find(|p| p.label == route) {
-            if let Some(peer) = self
-                .peers
-                .peer(target.slot)
-                .filter(|p| p.generation == target.generation)
-            {
-                if let Some(bytes) = payload(target.index) {
-                    let _ = self.transport.try_send(&peer, RELAY_MODULE, &bytes);
+        } else {
+            // Stateless version negotiation stays local. Neither malformed
+            // short packets nor non-v1 long packets consume a peer inbox slot.
+            if data.len() < 5 || data[0] & 0xc0 != 0xc0 || data[1..5] != 1u32.to_be_bytes() {
+                return false;
+            }
+            let Some(owner) = self.owner(datagram.peer, datagram.local) else {
+                return false;
+            };
+            if owner.label == self.label {
+                return false;
+            }
+            (owner, true)
+        };
+        if let Some(peer) = self
+            .peers
+            .peer(target.slot)
+            .filter(|p| p.generation == target.generation)
+        {
+            let mut frame = [0; HEADER + MAX_PAYLOAD];
+            if let Some(bytes) = encode(target.index, datagram, &mut frame) {
+                // A full or stale inbox is ordinary datagram loss. Never
+                // stall the current generation or retry in a busy loop.
+                if batchable {
+                    batch.push(peer, bytes, self.transport.as_ref());
+                } else {
+                    let _ = self.transport.try_send(&peer, RELAY_MODULE, bytes);
                 }
             }
         }
         true
     }
 
-    pub(super) fn receive(&self, slot: &mut Datagram) -> io::Result<usize> {
-        let forwarded = self
-            .inbox
-            .lock()
-            .unwrap()
-            .pop_front()
-            .ok_or(io::ErrorKind::WouldBlock)?;
-        let data = &forwarded.payload[forwarded.offset..];
-        slot.bytes[..data.len()].copy_from_slice(data);
-        slot.len = data.len();
-        slot.peer = forwarded.peer;
-        slot.local = forwarded.local;
-        Ok(1)
+    #[cfg(any(test, target_os = "linux", windows))]
+    fn deliver(&self, packet: Forwarded, same_generation: bool, receiving: bool) {
+        if same_generation {
+            if !receiving
+                || self
+                    .owner(packet.peer, packet.local)
+                    .is_none_or(|owner| owner.label != self.label)
+            {
+                return;
+            }
+        } else if receiving || label(&packet.payload[packet.offset..]) != Some(self.label) {
+            return;
+        }
+        // The worker drains at most 16 peer messages each turn. Synchronize
+        // the attachment check with detach so a dropped server holds no data.
+        let mut inbox = self.inbox.lock().unwrap();
+        let capacity = if same_generation {
+            super::SHARED_INBOX
+        } else {
+            SHARED_BATCH
+        };
+        if inbox.users != 0 && inbox.packets.len() < capacity {
+            inbox.packets.push_back(packet);
+        }
+    }
+
+    pub(super) fn receive(&self, slots: &mut [Datagram]) -> usize {
+        let mut inbox = self.inbox.lock().unwrap();
+        let count = slots.len().min(inbox.packets.len());
+        for (slot, forwarded) in slots.iter_mut().zip(inbox.packets.drain(..count)) {
+            let data = &forwarded.payload[forwarded.offset..];
+            slot.bytes[..data.len()].copy_from_slice(data);
+            slot.len = data.len();
+            slot.peer = forwarded.peer;
+            slot.local = forwarded.local;
+        }
+        count
     }
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(test, target_os = "linux", windows))]
 impl super::Connector {
     pub(crate) fn install_quic_handoff(
         &self,
@@ -305,20 +552,49 @@ impl super::Connector {
         transport: Arc<dyn PeerTransport>,
     ) {
         for ((_, socket), plan) in self.udp.iter().zip(plans) {
-            socket.install_relay(Relay {
-                label: plan.label,
-                previous: plan.previous,
-                has_external: AtomicBool::new(!plan.external.is_empty()),
-                external: Mutex::new(plan.external),
-                peers: peers.clone(),
-                transport: transport.clone(),
-                inbox: Mutex::default(),
-                attached: Default::default(),
-                drained: Default::default(),
-            });
+            socket.install_relay(Relay::new(plan, peers.clone(), transport.clone()));
         }
     }
 
+    pub(crate) fn deliver_quic(&self, payload: Vec<u8>, same_generation: bool) {
+        if !same_generation {
+            return self.route_quic(payload, false);
+        }
+        // The outer peer transport verifies sender, destination and size.
+        // The count bound also limits the work for malformed length fields.
+        let mut bytes = payload.as_slice();
+        for _ in 0..SHARED_BATCH {
+            let Some((length, rest)) = bytes.split_first_chunk::<2>() else {
+                return;
+            };
+            let len = usize::from(u16::from_be_bytes(*length));
+            if !(HEADER + 1..=HEADER + MAX_PAYLOAD).contains(&len) || len > rest.len() {
+                return;
+            }
+            self.route_quic(rest[..len].to_vec(), true);
+            bytes = &rest[len..];
+        }
+    }
+
+    fn route_quic(&self, payload: Vec<u8>, same_generation: bool) {
+        let Some((index, packet)) = Forwarded::decode(payload) else {
+            return;
+        };
+        self.deliver_packet(index, packet, same_generation);
+    }
+
+    fn deliver_packet(&self, index: usize, packet: Forwarded, same_generation: bool) {
+        let Some((_, socket)) = self.udp.get(index) else {
+            return;
+        };
+        if let Some(relay) = socket.relay() {
+            relay.deliver(packet, same_generation, socket.is_receiving());
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl super::Connector {
     // The master's copy cannot release this worker's references. The set
     // of inherited inboxes can only shrink, even across later upgrades.
     pub(crate) fn prune_upgrade_routes(&self) -> bool {
@@ -355,17 +631,26 @@ impl super::Connector {
         let mut local = false;
         let mut forwarding = false;
         for (_, socket) in self.udp.iter() {
-            if let Some(relay) = socket.relay().filter(|r| r.in_use()) {
-                if !relay.drained.load(Ordering::Relaxed) {
-                    local = true;
-                } else if socket.is_receiving() && relay.serves_previous() {
-                    forwarding = true;
-                } else {
-                    socket.close_drained_quic(
-                        #[cfg(target_os = "linux")]
-                        poller,
-                    )?;
+            let Some(relay) = socket.relay() else {
+                continue;
+            };
+            {
+                let attached = relay.inbox.lock().unwrap();
+                if attached.users == 0 {
+                    continue;
                 }
+                if attached.drained < attached.users {
+                    local = true;
+                    continue;
+                }
+            }
+            if socket.is_receiving() && relay.serves_previous() {
+                forwarding = true;
+            } else {
+                socket.close_drained_quic(
+                    #[cfg(target_os = "linux")]
+                    poller,
+                )?;
             }
         }
         if !local {
@@ -377,9 +662,13 @@ impl super::Connector {
     // Return false on EOF or a broken channel so the worker drops its inbox.
     // Never let forwarded packets starve the worker's other work.
     pub(crate) fn drain_upgrade_inbox(&self, inbox: &Channel) -> bool {
-        for _ in 0..16 {
+        for _ in 0..SHARED_BATCH {
             match inbox.recv::<UpgradeDatagram>() {
-                Ok(Some(packet)) => self.deliver_quic(packet.message.0),
+                Ok(Some(packet)) => {
+                    if let Some((index, datagram)) = Forwarded::upgrade(packet.message.0) {
+                        self.deliver_packet(index, datagram, false);
+                    }
+                }
                 Ok(None) => break,
                 Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
                 Err(_) => return false,
@@ -387,52 +676,24 @@ impl super::Connector {
         }
         true
     }
-
-    pub(crate) fn deliver_quic(&self, payload: Vec<u8>) {
-        let Some(split) = payload.iter().take(160).position(|&v| v == b'\n') else {
-            return;
-        };
-        let Ok((index, peer, local)) =
-            serde_json::from_slice::<(usize, SocketAddr, Option<IpAddr>)>(&payload[..split])
-        else {
-            return;
-        };
-        let Some((_, socket)) = self.udp.get(index) else {
-            return;
-        };
-        let Some(relay) = socket.relay() else { return };
-        let offset = split + 1;
-        let data = &payload[offset..];
-        if socket.is_receiving() || data.len() > 1472 || label(data) != Some(relay.label) {
-            return;
-        }
-        // Preserve one bounded batch per socket until QUIC can authenticate
-        // and process it in tick. Both relay paths share this limit.
-        let mut inbox = relay.inbox.lock().unwrap();
-        if inbox.len() < 16 {
-            inbox.push_back(Forwarded {
-                peer,
-                local,
-                payload,
-                offset,
-            });
-        }
-    }
 }
 
+#[cfg(test)]
+mod tests;
+
 #[cfg(all(test, any(target_os = "linux", windows)))]
-mod tests {
+mod upgrade_tests {
     use super::*;
     use crate::{module::PeerInfo, net::ListenerBinding};
     use std::net::UdpSocket;
 
     #[cfg(target_os = "linux")]
-    fn pair() -> (Sender, Channel) {
+    pub(super) fn pair() -> (Sender, Channel) {
         Channel::pair().unwrap()
     }
 
     #[cfg(windows)]
-    fn pair() -> (Sender, Channel) {
+    pub(super) fn pair() -> (Sender, Channel) {
         let pid = std::process::id();
         let (token, pipe) = Sender::listen().unwrap();
         let rx = Channel::connect(&token, pid).unwrap();
@@ -461,6 +722,7 @@ mod tests {
         planned_connector(
             Handoff {
                 label,
+                shared: vec![],
                 previous: vec![],
                 external,
             },
@@ -500,6 +762,7 @@ mod tests {
         let worker = planned_connector(
             Handoff {
                 label: 8,
+                shared: vec![],
                 previous: vec![Target {
                     label: 7,
                     generation: 1,
@@ -537,6 +800,7 @@ mod tests {
         );
         let sender = next.udp[0].1.relay().unwrap();
         let receiver = old.udp[0].1.relay().unwrap();
+        receiver.attach();
         assert!(sender.has_routes() && sender.serves_previous());
         let mut packet = Datagram {
             len: 48,
@@ -546,22 +810,28 @@ mod tests {
         };
         packet.bytes[9..17].copy_from_slice(&7_u64.to_be_bytes());
         packet.bytes[0] = 0xe0;
-        assert!(!sender.forward(&packet));
+        assert!(!sender.forward(&packet, &mut Batch::default()));
         packet.bytes[0] = 0x40;
-        assert!(sender.forward(&packet));
+        assert!(sender.forward(&packet, &mut Batch::default()));
+        // The old master's inbox reads the original textual header. Keep
+        // it independent of the private binary format used between peers.
+        let legacy = rx.recv::<UpgradeDatagram>().unwrap().unwrap().message.0;
+        let header = b"[0,\"127.0.0.2:49999\",\"127.0.0.1\"]\n";
+        assert_eq!(
+            legacy,
+            [header.as_slice(), &packet.bytes[..packet.len]].concat()
+        );
+        assert!(sender.forward(&packet, &mut Batch::default()));
         assert!(old.drain_upgrade_inbox(&rx));
         let mut delivered = Datagram::default();
-        assert_eq!(receiver.receive(&mut delivered).unwrap(), 1);
+        assert_eq!(receiver.receive(std::slice::from_mut(&mut delivered)), 1);
         assert_eq!(delivered.local, packet.local);
         assert_eq!(delivered.peer, packet.peer);
         assert_eq!(
             &delivered.bytes[..delivered.len],
             &packet.bytes[..packet.len]
         );
-        assert_eq!(
-            receiver.receive(&mut delivered).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
+        assert_eq!(receiver.receive(std::slice::from_mut(&mut delivered)), 0);
         drop(rx);
         assert!(!sender.serves_previous());
     }
@@ -589,6 +859,7 @@ mod tests {
         let socket = &worker.udp[0].1;
         let relay = socket.relay().unwrap();
         relay.attach();
+        relay.attach();
         relay.finish_drain();
         let (_sender, receiver) = pair();
         let mut inbox = Some(receiver);
@@ -602,6 +873,12 @@ mod tests {
                 .unwrap()
         };
         assert!(!finish(&mut inbox));
+        assert!(inbox.is_some());
+        relay.detach(true);
+        assert!(!finish(&mut inbox));
+        assert!(inbox.is_some());
+        relay.finish_drain();
+        assert!(!finish(&mut inbox));
         assert!(inbox.is_none());
         assert!(socket.is_receiving());
         let mut packet = Datagram {
@@ -610,7 +887,7 @@ mod tests {
         };
         packet.bytes[0] = 0x40;
         packet.bytes[9..17].copy_from_slice(&7_u64.to_be_bytes());
-        assert!(relay.forward(&packet));
+        assert!(relay.forward(&packet, &mut Batch::default()));
         assert!(rx.recv::<UpgradeDatagram>().unwrap().is_some());
 
         drop(rx);

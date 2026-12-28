@@ -43,6 +43,14 @@ impl From<u64> for Close {
     }
 }
 
+// Only one send is in progress per server. The synchronous UDP callback
+// borrows the protected packet, while recovery retains its own frames.
+#[derive(Default)]
+pub(super) struct SendScratch {
+    prefix: Vec<u8>,
+    datagram: Vec<u8>,
+}
+
 pub(super) struct Connection<A: Application> {
     pub route: Route,
     pub original: Vec<u8>,
@@ -239,10 +247,7 @@ impl<A: Application> Connection<A> {
             match kind {
                 0 | 1 => {} // PADDING, PING
                 2 | 3 => {
-                    for (id, bytes) in space
-                        .on_ack(&mut input, kind == 3, &mut self.path, now, level)
-                        .ok_or(ENCODING)?
-                    {
+                    let complete = |id, bytes| {
                         self.flows.acknowledge(id, bytes);
                         // Recovery reports a delivery once, even across PTO
                         // copies. Only response progress can renew an active
@@ -255,7 +260,10 @@ impl<A: Application> Connection<A> {
                             self.drain_end =
                                 Some(now + Duration::from_millis(service.config.drain_timeout_ms));
                         }
-                    }
+                    };
+                    space
+                        .on_ack(&mut input, kind == 3, &mut self.path, now, level, complete)
+                        .ok_or(ENCODING)?;
                 }
                 4 | 5 => {
                     let id = number(&mut input)?;
@@ -392,13 +400,33 @@ impl<A: Application> Connection<A> {
         }
     }
 
+    #[cfg(test)]
     pub fn drive(
+        &mut self,
+        service: &Service<A>,
+        send: impl FnMut(&[u8]) -> io::Result<usize>,
+        now: Instant,
+        waker: &Waker,
+        events: &mut Vec<A::Event>,
+    ) -> Option<Instant> {
+        self.drive_with_scratch(
+            service,
+            send,
+            now,
+            waker,
+            events,
+            &mut SendScratch::default(),
+        )
+    }
+
+    pub(super) fn drive_with_scratch(
         &mut self,
         service: &Service<A>,
         mut send: impl FnMut(&[u8]) -> io::Result<usize>,
         now: Instant,
         waker: &Waker,
         events: &mut Vec<A::Event>,
+        scratch: &mut SendScratch,
     ) -> Option<Instant> {
         if self.gone {
             return None;
@@ -461,7 +489,7 @@ impl<A: Application> Connection<A> {
             self.check_budget();
         }
         if let Some(reason) = self.closing.take() {
-            self.close(send, reason);
+            self.close(send, reason, scratch);
             return None;
         }
         // Interleave busy connections without waiting for more input.
@@ -471,7 +499,10 @@ impl<A: Application> Connection<A> {
         // Check the head of the queue once per burst. Keep the packet
         // budget for bulk transfers, including their last few frames.
         let mut burst = super::flows::WRITE_QUANTUM;
-        let mut ack = Vec::new();
+        let SendScratch {
+            prefix: ack,
+            datagram,
+        } = scratch;
         for level in LEVELS {
             let i = level as usize;
             if self.handshake.keys[i].is_none() || (i == 2 && self.handshake.info.is_none()) {
@@ -479,7 +510,7 @@ impl<A: Application> Connection<A> {
             }
             self.spaces[i].recover(&mut self.path, now);
             while budget > 0 {
-                let space = &self.spaces[i];
+                let space = &mut self.spaces[i];
                 let with_frame =
                     !space.queue.is_empty() && (space.probe_pending || space.writable(&self.path));
                 if !space.ack && !with_frame {
@@ -487,15 +518,23 @@ impl<A: Application> Connection<A> {
                 }
                 ack.clear();
                 if space.ack {
-                    space.write_ack(&mut ack);
+                    space.write_ack(ack);
                 }
                 let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= FRAME_LIMIT;
+                if with_frame && level == Level::Application {
+                    let limit = FRAME_LIMIT - ack.len();
+                    if budget >= 2 && self.validated && space.queue[0].data.first() == Some(&0x0e) {
+                        space.pack_replies(limit, &self.path);
+                    } else {
+                        space.pack_streams(limit);
+                    }
+                }
                 let pn = space.next;
-                let datagram = self.protect(level, &mut ack, with_frame)?;
+                self.protect(level, ack, with_frame, datagram)?;
                 if !self.validated && self.sent + datagram.len() > self.received.saturating_mul(3) {
                     break;
                 }
-                if let Err(e) = send(&datagram) {
+                if let Err(e) = send(datagram) {
                     if super::retry_datagram(&e) {
                         next = next.min(now + Duration::from_millis(1));
                         break;
@@ -531,7 +570,13 @@ impl<A: Application> Connection<A> {
         Some(next.min(self.deadline(config)))
     }
 
-    fn protect(&mut self, level: Level, prefix: &mut Vec<u8>, with_frame: bool) -> Option<Vec<u8>> {
+    fn protect(
+        &mut self,
+        level: Level,
+        prefix: &mut Vec<u8>,
+        with_frame: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
         let space = &mut self.spaces[level as usize];
         let number = space.next;
         // Never reuse an AEAD nonce, including after a failed UDP send.
@@ -548,16 +593,33 @@ impl<A: Application> Connection<A> {
         };
         let keys = self.handshake.keys[level as usize].as_mut()?;
         if level == Level::Application {
-            self.handshake
-                .phase
-                .as_mut()?
-                .seal(&self.peer, number, data, keys, space.acknowledged)
+            self.handshake.phase.as_mut()?.seal_into(
+                &self.peer,
+                number,
+                data,
+                keys,
+                space.acknowledged,
+                out,
+            )
         } else {
-            packet::seal(level, &self.peer, &self.local, number, data, &keys.local)
+            packet::seal_into(
+                level,
+                &self.peer,
+                &self.local,
+                number,
+                data,
+                &keys.local,
+                out,
+            )
         }
     }
 
-    fn close(&mut self, mut send: impl FnMut(&[u8]) -> io::Result<usize>, reason: Close) {
+    fn close(
+        &mut self,
+        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+        reason: Close,
+        scratch: &mut SendScratch,
+    ) {
         let level = if self.handshake.info.is_some() {
             Level::Application
         } else if self.handshake.keys[1].is_some() {
@@ -565,11 +627,15 @@ impl<A: Application> Connection<A> {
         } else {
             Level::Initial
         };
-        let mut frame = Vec::new();
+        let SendScratch {
+            prefix: frame,
+            datagram: packet,
+        } = scratch;
+        frame.clear();
         match reason {
             Close::Application(code) if level == Level::Application => {
                 frame.push(0x1d);
-                put(code, &mut frame);
+                put(code, frame);
             }
             reason => {
                 frame.push(0x1c);
@@ -578,16 +644,16 @@ impl<A: Application> Connection<A> {
                         Close::Transport(code) => code,
                         Close::Application(_) => 12,
                     },
-                    &mut frame,
+                    frame,
                 );
                 frame.push(0);
             }
         }
         frame.push(0);
-        if let Some(packet) = self.protect(level, &mut frame, false) {
-            if self.validated || self.sent + packet.len() <= self.received.saturating_mul(3) {
-                let _ = send(&packet);
-            }
+        if self.protect(level, frame, false, packet).is_some()
+            && (self.validated || self.sent + packet.len() <= self.received.saturating_mul(3))
+        {
+            let _ = send(packet);
         }
     }
 }

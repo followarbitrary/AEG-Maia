@@ -1,6 +1,6 @@
 # 核心 SSL/TLS 与业务协议适配
 
-[返回文档目录](README.md) · [入站上下文](#入站上下文的生命周期) · [出站 TLS](#出站-tls) · [入站 TLS](#tcp-入站-tls) · [证书与启动](#装配与运行) · [Session](#session-策略) · [SNI](#http-sni-证书选择)
+[返回文档目录](README.md) · [入站上下文](#入站上下文的生命周期) · [出站 TLS](#出站-tls) · [入站 TLS](#tcp-入站-tls) · [证书与启动](#装配与运行) · [Session](#session-策略) · [SNI](#http-sni-证书选择) · [入站 mTLS](inbound-tls.md)
 
 ## 分层设计
 
@@ -21,9 +21,9 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 
 [核心 TLS 管理器](../src/net/tls/context.rs)按模块名和本地名称管理入站上下文。可复用的 `rustls::ServerConfig` 对应 OpenSSL 的 `SSL_CTX`。每条 TCP 或 QUIC 连接在 worker 内创建独立的 `ServerConnection`，对应 `SSL`。同一连接上的 HTTP 请求或多路复用流沿用该连接的握手结果。
 
-1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。HTTP 启用入站 TLS 时声明 `http::default`，指定 TCP 和 QUIC 各自的 ALPN。核心校验证书、私钥和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
-2. [Linux master](../src/process/master.rs) 将模板与本代监听分配一起保存。worker 在 `fork` 后调用 `for_worker()`，复用已加载的证书解析器，给每个传输创建私有 Session 缓存。同代补拉沿用该代模板，不重新打开入站 PEM 文件。
-3. [Windows worker](../src/process/windows.rs) 从 `Init` 配置快照重建上下文，复用这次校验的结果。master 在启动消息中附上公开证书链的摘要。文件缺失、密钥不匹配或证书摘要不同都会阻止 worker 就绪。私钥内容和 TLS 对象不写入 IPC 或共享内存。
+1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。HTTP 启用入站 TLS 时声明 `http::default`，指定 TCP 和 QUIC 各自的 ALPN。核心校验证书、私钥、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
+2. [Linux master](../src/process/master.rs) 将模板与本代监听分配一起保存。worker 在 `fork` 后调用 `for_worker()`，复用已加载的证书解析器和客户端证书校验器，给每个传输创建私有 Session 缓存。同代补拉沿用该代模板，不重新打开入站 PEM 文件。
+3. [Windows worker](../src/process/windows.rs) 从 `Init` 配置快照重建上下文，复用这次校验的结果。master 在启动消息中附上公开证书链和客户端 CA 的摘要。文件缺失、密钥不匹配或证书摘要不同都会阻止 worker 就绪。私钥内容和 TLS 对象不写入 IPC 或共享内存。
 4. [HTTP 启动](../modules/http/src/lib.rs)时通过 `ctx.tls.tcp("http", "default")` 和 `ctx.tls.quic("http", "default")` 取得所需的类型化句柄。缺少必需的上下文会使启动失败。连接路径无需解析配置、查找上下文或读取证书文件。
 
 ## 出站 TLS
@@ -103,7 +103,7 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)声明 ALPN `h3`，核心为 QUIC 构建仅支持 TLS 1.3 的上下文。worker 通过 `ctx.connector.quic_server_with_context` 将句柄交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束，禁用 0-RTT。
 
-证书、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载时已接纳的请求仍由原 QUIC 连接处理，详见 [HTTP/3 运行限制](../modules/http/README.md#启用-http3)。
+证书、客户端认证、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载或[二进制热升级](quic-workers.md#二进制热升级)时，已接纳的请求仍由原 QUIC 连接处理。新接收方转交数据报，原 worker 继续使用原来的密钥和客户端认证结果。详见 [HTTP/3 运行限制](../modules/http/README.md#启用-http3)。
 
 ## rustls 与 OpenSSL 的选择
 
@@ -161,9 +161,9 @@ handshake_timeout_ms = 10000
 
 证书和 PID 文件的相对路径以启动工作目录为基准。HTTPS 和 HTTP-only 构建使用同一个 HTTP 模块，默认构建也支持 TLS。
 
-`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
+`check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、客户端 CA、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
-`[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。尚不支持入站 mTLS 或自动签证。
+`[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。可通过 `client_auth` 与 `client_ca_file` 启用[入站 mTLS](inbound-tls.md)，默认关闭。暂不支持自动签证。
 
 - `version = "v1"` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
 - `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../modules/http/README.md#启用-http2>)，不支持 HTTP/1.1 升级。
@@ -207,13 +207,13 @@ certificate = "certs/api.pem"
 private_key = "certs/api-key.pem"
 ```
 
-目前只支持精确 ASCII DNS 名匹配，大小写不敏感；不支持通配符、尾随点、IP、端口或隐式后缀匹配。需要国际化域名时显式提供合法 ASCII A-label，不做自动 IDNA 转换。规范化后重复或冲突名称、缺少名称的 SNI 项会被拒绝；check 会加载验证所有证书/私钥，不只校验默认证书。实际部署仍须确保证书 SAN 覆盖配置名称，客户端执行证书验证。
+顶层 `server_names` 和 `tls.sni` 支持精确 ASCII DNS 名和[单标签通配符](inbound-tls.md#sni-选择次序)，忽略大小写。精确名称优先。通配符 `*.example.test` 只匹配一层子域名。名称不能含尾随点、IP 或端口。需要国际化域名时显式提供合法 ASCII A-label，不做自动 IDNA 转换。规范化后重复或冲突名称、缺少名称的 SNI 项会被拒绝；check 会加载验证所有证书/私钥，不只校验默认证书。实际部署仍须确保证书 SAN 覆盖配置名称，客户端执行证书验证。
 
-`unknown_sni = reject` 只接受显式名称映射；空 `server_names` 不代表接受任意名称。`missing_sni` 独立决定无 SNI 客户端能否使用默认证书。未配置新选项时均为 fallback，兼容旧单证书行为。握手阶段先用 SNI 选择证书，收到请求后再检查 Host 允许列表。配置虚拟主机时还会检查 SNI 和 Host 是否属于同一站点，跨站请求返回 421。严格拒绝无 SNI 后，直接访问 IP 的客户端通常会失败，应使用域名或 curl `--resolve`。
+`unknown_sni = "reject"` 要求 SNI 命中已配置的精确名称或通配符。空 `server_names` 不代表接受任意名称。`missing_sni` 独立决定无 SNI 客户端能否使用默认证书。未配置新选项时均为 fallback，兼容旧单证书行为。握手阶段先用 SNI 选择证书，收到请求后再检查 Host 允许列表。配置虚拟主机时还会检查 SNI 和 Host 是否属于同一站点，跨站请求返回 421。严格拒绝无 SNI 后，直接访问 IP 的客户端通常会失败，应使用域名或 curl `--resolve`。
 
 ## TLS 与业务上下文
 
-核心 `TlsHandshakeInfo` 包含验证后的 SNI、协商 ALPN、TLS 版本、cipher suite、是否恢复，以及原始 ClientHello。`TlsHandshakeInfo.client_hello` 和 `Connection::client_hello()` 的类型为 `Option<Arc<ClientHello>>`。采集器、握手结果、回调和 HTTP 快照共享同一份原始字节和扩展。可以用 `.as_deref()` 借用解析结果，握手失败后仍可读取已经完整采集的首条 ClientHello。TCP 采集内存独立于 HTTP 的 `max_buffer_bytes`。QUIC 重组的握手数据和保留的首条 ClientHello 计入该预算。
+核心 `TlsHandshakeInfo` 包含客户端证书指纹 `client_cert_sha256`、验证后的 SNI、协商 ALPN、TLS 版本、cipher suite、是否恢复，以及原始 ClientHello。`TlsHandshakeInfo.client_hello` 和 `Connection::client_hello()` 的类型为 `Option<Arc<ClientHello>>`。采集器、握手结果、回调和 HTTP 快照共享同一份原始字节和扩展。可以用 `.as_deref()` 借用解析结果，握手失败后仍可读取已经完整采集的首条 ClientHello。TCP 采集内存独立于 HTTP 的 `max_buffer_bytes`。QUIC 重组的握手数据、保留的首条 ClientHello 和已认证客户端证书链计入该预算。
 
 所有平台都可通过 `hello.iter_extensions()` 按原始顺序遍历 `(u16, &[u8])`，包括重复项和未知项。`hello.extension(id)` 直接借用指定扩展的首个值。Windows 上这两种查询默认从原始握手报文借用扩展数据。直接访问 `hello.extensions` 时会首次生成并缓存兼容的 `Vec<Extension>`，后续查询可见该列表的内容，QUIC 会把这部分容量计入该连接的预算。
 
@@ -221,7 +221,7 @@ private_key = "certs/api-key.pem"
 
 HTTP 在握手完成后保存 `Arc<TlsHandshakeInfo>`。处理器在请求头校验完成后通过 `HttpContext` 的 `ctx.request.tls` 或 `ctx.tls` 读取握手信息，访问日志通过 `AccessLog.tls` 携带同一份信息。同一连接的握手快照由所有 HTTP/1 请求或 HTTP/2、HTTP/3 并发流共享，明文请求为 `None`。
 
-HTTP 注册以下统一日志变量：`tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`。无 TLS/业务上下文时显示 `-`；TLS 版本显示如 `TLSv1.3`，cipher 显示 `0x1301`，恢复状态显示 `true` / `false`。HTTP URL scheme 在构造访问上下文时即使用 HTTPS，不仅在最终日志字符串上替换。
+HTTP 注册 `tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed` 和 `tls_client_cert_sha256` 日志变量。无 TLS/业务上下文时显示 `-`；TLS 版本显示如 `TLSv1.3`，cipher 显示 `0x1301`，恢复状态显示 `true` / `false`。HTTP URL scheme 在构造访问上下文时即使用 HTTPS，不仅在最终日志字符串上替换。
 
 TLS 已完成且 HTTP 解析失败时，产生最终错误响应的请求也会记录，缺少的 host、URI、method 保持空缺。未协商出要求的 `h2` 或 HTTP/2 流在响应前被重置时，不产生访问记录。握手失败或 QUIC 协议错误直接断开时也可能没有 HTTP 记录。日志不输出私钥、Session 内容、证书或原始 ClientHello；业务如要使用指纹字段，应显式消费快照，遵守隐私和日志限长策略。
 
@@ -236,7 +236,8 @@ cargo test --locked --manifest-path modules/http/Cargo.toml
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
-cargo test --locked --features runtime-tests --test https_runtime
+# 同时验证 HTTP/3 入站 mTLS、同址多 worker 换代与热升级
+cargo test --locked --features runtime-tests,quic-client --test https_runtime
 # 单独运行 HTTP/3 的 curl 互操作测试，curl -V 须包含 HTTP3
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```

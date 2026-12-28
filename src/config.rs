@@ -1,6 +1,9 @@
 //! Strict TOML configuration and validation, performed before workers are started.
 
 mod include;
+mod worker;
+pub use crate::affinity::WorkerCpuAffinity;
+pub use worker::{WorkerCredentials, WorkerLimits};
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -47,6 +50,12 @@ impl Default for TimerConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ProcessConfig {
     pub workers: usize,
+    /// Per-generation CPU assignment, empty by default.
+    pub worker_cpu_affinity: WorkerCpuAffinity,
+    /// Explicit non-root Linux worker credentials. The master keeps its identity.
+    pub worker_identity: Option<WorkerCredentials>,
+    /// Linux worker soft and hard limits. Omitted resources are inherited.
+    pub worker_limits: WorkerLimits,
     /// Upper bound on ready events per worker network poll.
     pub network_event_batch: usize,
     /// Compatibility defaults consumed by the demo module when declaring listeners.
@@ -66,6 +75,9 @@ impl Default for ProcessConfig {
     fn default() -> Self {
         Self {
             workers: 2,
+            worker_cpu_affinity: WorkerCpuAffinity::default(),
+            worker_identity: None,
+            worker_limits: WorkerLimits::default(),
             network_event_batch: DEFAULT_NETWORK_EVENT_BATCH,
             listen: vec!["127.0.0.1:8080".into()],
             pid_file: PathBuf::from("aeg-maia.pid"),
@@ -283,6 +295,8 @@ impl Config {
         if !(1..=256).contains(&process.workers) {
             return Err("process.workers must be between 1 and 256".into());
         }
+        process.worker_cpu_affinity.validate(process.workers)?;
+        process.validate_worker_policy()?;
         if !(1..=MAX_NETWORK_EVENT_BATCH).contains(&process.network_event_batch) {
             return Err(format!(
                 "process.network_event_batch must be between 1 and {MAX_NETWORK_EVENT_BATCH}"

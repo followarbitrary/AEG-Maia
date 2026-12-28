@@ -36,6 +36,13 @@
 [process]
 # Worker process count: 1..256; default 2.
 workers = 2
+# Linux/Windows: [] inherits the CPU mask. "auto" cycles through allowed CPUs.
+# A nonempty list specifies one CPU per worker in generation-local order.
+# worker_cpu_affinity = "auto"
+# worker_cpu_affinity = [0, 1]
+# Linux only. Supply a dedicated non-root UID and GID together. The privileged
+# master retains its identity. Adding, changing or removing this needs a new master.
+# worker_identity = { uid = 1001, gid = 1001 }
 # Maximum ready events per Linux worker epoll wait, from 1 to 65536 (default 512).
 # The worker returns as soon as events are ready. Larger batches use more memory.
 # Control and network events share this limit on every wait, including after a slow batch.
@@ -62,6 +69,16 @@ max_draining_generations = 2
 # and reaps as many of the oldest draining generations as needed to make room.
 draining_overflow = "reject"
 
+# Linux only. Each configured value sets BOTH soft and hard limits on workers.
+# Omitted resources inherit the master's limits. Size these for your workload.
+# [process.worker_limits]
+# nofile = 65536
+# address_space_bytes = 4294967296
+# core_bytes = 0
+# nproc = 4096                 # threads across the real UID
+# file_size_bytes = 1073741824 # includes worker log writes
+# cpu_seconds = 86400          # total CPU seconds over the worker lifetime
+
 [process.restart]
 # Per-slot automatic crash retries: 0..4294967295; default 5; 0 disables retries.
 # Exhausting the rolling window's retry budget disables the slot until reload.
@@ -79,11 +96,13 @@ max_backoff_ms = 5000
 # On Windows each command signals a named event. Check master logs for the result.
 # stop requests a graceful drain. restart waits for stop, then starts a NEW foreground master.
 # Neither reload command nor stop reads -c. Use -p for a custom PID file.
-# Binary upgrade keeps the PID file, TCP/UDP addresses and UDP module names.
+# Binary upgrade keeps the PID file, TCP/UDP addresses, UDP module names,
+# protocol roles and receive queues. Both versions must support the queue layout.
+# Check worker_identity and upstream Unix socket permissions before upgrading.
 # New QUIC connections use the new binary. Accepted HTTP/3 streams drain in the old one.
 # Shared memory starts fresh. Plain UDP modules own their session state.
-# Changing pid_file requires a full restart. Changing timer.backend, memory.shared_bytes,
-# memory.region_bytes or the shared region layout requires a new master.
+# Changing pid_file requires a full restart. Changes to worker_identity, timer.backend,
+# memory.shared_bytes, memory.region_bytes or the shared region layout need a new master.
 
 # ============================================================================
 # 2. Worker-private memory pool and one shared mapping
@@ -137,7 +156,7 @@ directory = "logs/maia"
 # HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
 # client_ip / remote_addr (effective client IP), remote_port (TCP or QUIC peer port),
 # peer_addr (original TCP or QUIC peer IP and port, even behind a proxy),
-# tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed.
+# tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed, tls_client_cert_sha256.
 # Echo registers listener only when its registration group is compiled in.
 # Registered variables with no current context render '-'; unknown names are errors.
 # Alignment: {level:<5}, {pid:>8}, {role:^8}; literal braces: {{ and }}.
@@ -194,6 +213,11 @@ listen = ["127.0.0.1:8080"]
 # enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
 # version = "v3"
 # listen = ["127.0.0.1:8443"]
+# Linux only. Reserve at least this many UDP queues per address at first
+# bind for later growth. Omit for automatic reservation or set 1 to opt out.
+# Reload and binary upgrade keep the original group, even when workers change.
+# A minimum above the current queue count requires a full restart.
+# http3_receive_queues = 4
 # Optional for multiplexed, small synchronous responses. Default is false.
 # Compare tail latency and stream creation per connection before rollout.
 # Leave max_streams_per_sec in force even when coalescing is enabled.
@@ -203,7 +227,7 @@ listen = ["127.0.0.1:8080"]
 # http3_qpack_blocked_streams = 0
 #
 # All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
-# on the chosen port for remote clients. Each address has one receiving worker.
+# on the chosen port for remote clients. Each address distributes new flows across workers.
 # After GOAWAY, use a new connection for new requests. Accepted streams
 # drain on their original connection. Clients cannot migrate to a new
 # address or port. The largest accepted UDP payload is 1472 bytes.
@@ -762,15 +786,19 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
 # v1 and v2 support TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.
 # v3 requires TLS 1.3 and ALPN h3 over UDP. Check that curl -V includes HTTP3.
-# Inbound mTLS is unsupported.
+# Inbound client_auth defaults to "off". For mTLS, insert both options under
+# [modules.http.tls], before its session table (see docs/inbound-tls.md):
+# client_auth = "required"       # "optional" also accepts anonymous clients
+# client_ca_file = "certs/client-ca.pem"
 # Configure outbound TLS and optional client authentication per proxy route above.
 # certificate/private_key: required nonempty paths, <=4096 bytes, no NUL.
 # Each PEM file is limited to 1 MiB; only X509 certificates or one supported key per file.
 # Supply PEM leaf-first certificate chain and matching UNENCRYPTED PEM private key.
 # Protect private-key permissions; never commit production keys. check loads every pair.
 # handshake_timeout_ms: 1..300000, default 10000.
-# server_names: exact case-insensitive ASCII DNS names mapped to the default certificate;
-# default []. No wildcards, IPs, ports, trailing dots or implicit suffix/IDNA conversion.
+# server_names: case-insensitive ASCII DNS names, default []. An exact name
+# wins over a single-label wildcard like *.example.test. No IPs, ports,
+# trailing dots or implicit suffix/IDNA conversion.
 # unknown_sni / missing_sni: fallback (CODE DEFAULT) or reject, independent policies.
 # This example chooses reject, so use localhost/SNI rather than connecting directly by IP.
 # SNI selection is separate from HTTP allowed_hosts; configure both deliberately.

@@ -1,17 +1,17 @@
-//! A UDP socket has one reader even across masters. A Route carries only the
+//! Each UDP queue has a single receiving generation even across masters. A Route carries only the
 //! right to deliver QUIC datagrams to an older worker, never its control pipe.
-use super::{Frame, Master, Resource, Result};
+use super::{Frame, Master, Resource, Result, UdpAssignment};
 #[cfg(target_os = "linux")]
 use crate::platform::Channel;
 #[cfg(windows)]
 use crate::platform::windows::relay::Sender;
 use crate::{
     ipc::{ControlMessage as Wire, EncodedControl},
-    net::{ListenerBinding, quic::UpgradeTarget},
+    net::quic::UpgradeTarget,
 };
 #[cfg(target_os = "linux")]
 use socket2::{Domain, Socket, Type};
-use std::{collections::BTreeMap, hash::BuildHasher, net::SocketAddr, sync::Arc};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 #[cfg(target_os = "linux")]
 use std::{
     fs::File,
@@ -23,16 +23,16 @@ use std::{
 const MAX_ROUTES: usize = 256;
 
 #[derive(Default)]
-pub struct Routes(BTreeMap<SocketAddr, (String, Vec<UpgradeTarget>)>);
+pub struct Routes(BTreeMap<(SocketAddr, usize), (String, Vec<UpgradeTarget>)>);
 
 impl Routes {
-    pub(super) fn start(&mut self, addr: SocketAddr, module: String) {
-        self.0.insert(addr, (module, vec![]));
+    pub(super) fn start(&mut self, socket: (SocketAddr, usize), module: String) {
+        self.0.insert(socket, (module, vec![]));
     }
 
     pub(super) fn add(
         &mut self,
-        addr: SocketAddr,
+        socket: (SocketAddr, usize),
         label: u64,
         index: u32,
         #[cfg(target_os = "linux")] tx: Socket,
@@ -40,7 +40,7 @@ impl Routes {
         #[cfg(windows)] tx: (u32, Vec<u8>),
         #[cfg(windows)] senders: &mut BTreeMap<usize, Arc<Sender>>,
     ) -> Result<()> {
-        let (_, targets) = self.0.get_mut(&addr).ok_or("missing UDP listener")?;
+        let (_, targets) = self.0.get_mut(&socket).ok_or("missing UDP listener")?;
         if targets.len() >= MAX_ROUTES || targets.iter().any(|t| t.label == label) {
             return Err("invalid or duplicate QUIC upgrade route".into());
         }
@@ -87,17 +87,17 @@ impl Routes {
         });
     }
 
-    pub fn for_binding(&self, binding: &ListenerBinding) -> Vec<UpgradeTarget> {
+    pub fn for_binding(&self, binding: &UdpAssignment) -> Vec<UpgradeTarget> {
         self.0
-            .get(&binding.address)
-            .filter(|(module, _)| module == &binding.module)
+            .get(&binding.socket())
+            .filter(|(module, _)| module == &binding.binding.module)
             .map(|(_, targets)| targets.iter().filter(|t| t.is_alive()).cloned().collect())
             .unwrap_or_default()
     }
 }
 
 enum Descriptor {
-    Listener(SocketAddr, String),
+    Listener(SocketAddr, usize, String),
     Relay(UpgradeTarget),
 }
 
@@ -116,7 +116,7 @@ impl Snapshot {
             let child = master.children.get(&slot).ok_or("missing UDP owner")?;
             if Some(child.info.generation) != master.active
                 || !child.activated
-                || !child.udp_granted
+                || child.udp_granted.len() != sockets.len()
                 || child.udp_release.is_some()
                 || child.retiring.is_some()
                 || !child.accepts_control()
@@ -127,7 +127,11 @@ impl Snapshot {
             EncodedControl::message(&Wire::UdpRelease((0..sockets.len()).collect()))?;
             owners.push((slot, child.info.incarnation));
             for b in sockets {
-                routes.insert(b.address, (&b.module, master.upgrade.routes.for_binding(b)));
+                // Multiple readers of one socket inherit a single descriptor
+                // and the complete set of routes for that queue.
+                routes
+                    .entry(b.socket())
+                    .or_insert_with(|| (&b.binding.module, master.upgrade.routes.for_binding(b)));
             }
         }
 
@@ -136,18 +140,19 @@ impl Snapshot {
         for c in master
             .children
             .values()
-            .filter(|c| c.udp_granted && c.accepts_control())
+            .filter(|c| !c.udp_granted.is_empty() && c.accepts_control())
         {
             let tx = c.upgrade_tx.as_ref().ok_or("missing UDP relay")?;
-            for (index, b) in c.bindings.udp[&c.info.slot].iter().enumerate() {
-                let Some((module, targets)) = routes.get_mut(&b.address) else {
+            for &index in &c.udp_granted {
+                let b = &c.bindings.udp[&c.info.slot][index];
+                let Some((module, targets)) = routes.get_mut(&b.socket()) else {
                     continue;
                 };
-                if *module != &b.module {
+                if *module != &b.binding.module {
                     continue;
                 }
                 let target = UpgradeTarget {
-                    label: c.bindings.udp_labels.hash_one(b.address),
+                    label: c.bindings.label(c.info.slot, b),
                     index,
                     tx: tx.clone(),
                 };
@@ -157,11 +162,11 @@ impl Snapshot {
             }
         }
         let mut descriptors = vec![];
-        for (addr, (module, targets)) in routes {
+        for ((addr, queue), (module, targets)) in routes {
             if targets.len() > MAX_ROUTES {
                 return Err("too many draining QUIC routes for binary upgrade".into());
             }
-            descriptors.push(Descriptor::Listener(addr, module.clone()));
+            descriptors.push(Descriptor::Listener(addr, queue, module.clone()));
             descriptors.extend(targets.into_iter().map(Descriptor::Relay));
         }
         Ok(Self {
@@ -176,10 +181,17 @@ impl Snapshot {
         index: usize,
     ) -> Option<(Frame, Resource<'a>)> {
         Some(match self.descriptors.get(index)? {
-            Descriptor::Listener(addr, module) => (
-                Frame::Datagram(module.clone()),
-                Resource::Udp(&master.udp_listeners[addr]),
-            ),
+            Descriptor::Listener(addr, queue, module) => {
+                let group = &master.udp_listeners[addr];
+                (
+                    Frame::Datagram {
+                        module: module.clone(),
+                        queue: *queue,
+                        queues: group.len(),
+                    },
+                    Resource::Udp(&group[*queue]),
+                )
+            }
             Descriptor::Relay(t) => (
                 Frame::Route {
                     label: t.label,

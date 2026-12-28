@@ -426,6 +426,7 @@ type RelaySender = crate::platform::windows::relay::Sender;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
+    cpu: Option<usize>,
     tls_certificates: [u8; 32],
     namespace: String,
     tcp: Vec<ListenerBinding>,
@@ -451,6 +452,7 @@ fn spawn_worker<'a>(
     namespace: &Namespace,
     incarnation: u64,
     tls_certificates: [u8; 32],
+    cpu: Option<usize>,
     tcp: impl Iterator<Item = (&'a ListenerBinding, &'a TcpListener)>,
     udp: impl Iterator<Item = (&'a ListenerBinding, &'a UdpSocket)>,
     handoff: Vec<crate::net::quic::Handoff>,
@@ -492,6 +494,7 @@ fn spawn_worker<'a>(
         (Some(token), Some(relay))
     };
     let snapshot = serde_json::to_vec(&Snapshot {
+        cpu,
         tls_certificates,
         namespace: namespace.0.clone(),
         tcp,
@@ -594,6 +597,9 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
         || snapshot.udp.is_empty() != snapshot.relay_token.is_none()
     {
         return Err("invalid worker listener count".into());
+    }
+    if let Some(cpu) = snapshot.cpu {
+        crate::affinity::apply(cpu)?;
     }
     let _winsock = Winsock::start()?;
     let mut listeners = worker::Listeners {

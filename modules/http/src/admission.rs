@@ -143,6 +143,8 @@ pub(crate) struct Lease {
     reuse_limit: usize,
     prepaid_head: bool,
     quic_headroom: bool,
+    // Only direct H3 children that never needed a buffer reservation.
+    clean_h3: bool,
 }
 
 impl HttpContext {
@@ -258,10 +260,18 @@ impl Admission {
         &self,
         reaped: Arc<BTreeMap<usize, u64>>,
     ) -> Result<Option<Refusals>, String> {
+        self.begin_turn(reaped, 0)
+    }
+
+    pub(crate) fn begin_turn(
+        &self,
+        reaped: Arc<BTreeMap<usize, u64>>,
+        h3_workers: usize,
+    ) -> Result<Option<Refusals>, String> {
         self.usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .flush(reaped)
+            .flush(reaped, h3_workers)
     }
 
     pub(crate) fn acquire(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
@@ -303,6 +313,7 @@ impl Admission {
             charged,
             reuse_limit: 0,
             prepaid_head: false,
+            clean_h3: false,
             quic_headroom: quic
                 && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET,
         };
@@ -358,11 +369,13 @@ impl Lease {
     }
 
     pub(crate) fn try_for_stream(&self, policy: StreamAdmission) -> Result<Option<Self>, Deferred> {
+        let clean_h3 =
+            self.quic_headroom && !self.trusted_proxy && matches!(policy, StreamAdmission::Http3);
         let id = self
             .usage
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .stream(self.id, policy)?;
+            .stream(self.id, policy, clean_h3)?;
         Ok(id.map(|(id, charged)| Self {
             usage: self.usage.clone(),
             peer_addr: self.peer_addr,
@@ -374,6 +387,7 @@ impl Lease {
             reuse_limit: 0,
             prepaid_head: charged != 0,
             quic_headroom: false,
+            clean_h3,
         }))
     }
 
@@ -518,6 +532,7 @@ impl Lease {
         if !usage.retain(self.id, self.charged, bytes) {
             return false;
         }
+        self.clean_h3 = false;
         self.prepaid_head = false;
         self.charged = bytes;
         true
@@ -526,10 +541,10 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.usage
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .release(self.id, true);
+        let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.clean_h3 || !usage.recycle_h3(self.id) {
+            usage.release(self.id, true);
+        }
     }
 }
 

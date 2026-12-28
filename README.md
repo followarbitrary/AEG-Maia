@@ -120,13 +120,15 @@ Linux 上的对应命令如下。
 - [Windows](src/process/upgrade/windows.rs) 要求两端有相同的登录标识和 Windows 会话，能查询对端进程并复制句柄。请使用相同位数的程序。双方通过本机命名管道核对进程身份，使用 [`WSADuplicateSocketW`](https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsaduplicatesocketw) 传递监听。新旧 master 各自管理独立的 Job Object。
 - Linux 要求相同的有效 UID、PID 命名空间和网络命名空间。两端 PID 都须大于 1，在容器中可由 init 进程启动服务。双方通过抽象 Unix 套接字核对身份，并使用 `SCM_RIGHTS` 传递监听和同一份 `flock`。
 
-1. 新 master 校验配置、日志和 TLS，核对原监听，无需重新绑定端口。**TCP、UDP 地址集合须分别相同，每个 UDP 地址所属的模块名也须相同**。可以调整声明顺序、worker 数量、定时器后端和内存布局。只开 UDP 或同端口同时开 TCP 和 UDP 均可。若要增删监听，可在升级前或完成后单独执行 `-s reload`。
+1. 新 master 校验配置、日志和 TLS，核对原监听，无需重新绑定端口。**TCP、UDP 地址集合须分别相同，每个 UDP 地址的模块名和协议用途（普通 UDP 或 QUIC）也须保持一致**。可以调整声明顺序、worker 数量、定时器后端和内存布局。只开 UDP 或同端口同时开 TCP 和 UDP 均可。若要增删监听，可在升级前或完成后单独执行 `-s reload`。
 2. 新 worker 完成初始化、注册监听并全部确认激活。旧 master 等待原 UDP 接收方确认停读，双方确认 PID 锁交接后更新 PID，新 worker 开始接收。以旧日志的 `binary upgrade committed`、新日志的 `active generation=1` 和 PID 变化确认成功，再检查业务健康。后续控制命令和再次升级指向新 master。
 3. 旧 worker 执行各模块的 `quiesce`，继续处理在途请求。TCP 交接瞬间两边可能短暂同时 accept。旧配置的 `drain_timeout_ms` 和 `kill_timeout_ms` 仍生效，排空期限为 0 时旧进程可能长期存在。各 master 单独计算排空代数。
 
-**UDP 与 HTTP/3**　每个地址始终最多只有一个 worker 读套接字。交接间隙由原套接字的内核队列暂存数据报，提交前失败会恢复旧接收方。普通 UDP 后续数据报交给新 worker，模块私有会话状态不会迁移。自定义模块仍可用旧句柄发送最后的响应，完整重启前需等待持有该端口的旧 worker 退出。
+**UDP 与 HTTP/3**　交接间隙由原套接字的内核队列暂存数据报，提交前失败会恢复旧接收方。普通 UDP 每个地址只有一个接收方，后续数据报交给新 worker，模块私有会话状态不会迁移。自定义模块仍可用旧句柄发送最后的响应，完整重启前需等待持有该端口的旧 worker 退出。
 
-QUIC 新连接由新 worker 接纳。已接纳的 HTTP/3 流保留在旧 worker，新 worker 根据服务端连接 ID 将旧连接的 1-RTT 数据和 ACK 直接转给原 worker，密钥和连接状态留在原进程。Linux 使用专用 Unix 套接字，Windows 使用[独立的本机消息管道](src/platform/windows/relay.rs)。连续升级和重载也只转交一次，无需 eBPF 或额外守护进程。每个地址最多接收 256 条旧路由，超过上限时拒绝升级。请为套接字和转发通道预留足够的句柄或文件描述符。队列满时仍可能丢包，QUIC 按协议恢复。尚未完成的握手可能需要重试，收到 GOAWAY 后请用新连接发起请求。详见[HTTP/3 旧流如何完成](docs/http-phase-engine.md#http3-旧流如何完成)。
+HTTP/3 可由[多个 worker 同址接收](docs/quic-workers.md#二进制热升级)。Linux 按地址和队列编号接管整组 UDP 套接字。单队列沿用原升级帧，多队列要求接管程序支持扩展帧，旧程序会拒绝接管。Windows 沿用一个共享队列。升级时可调整 worker 数量，多个 worker 可以共享同一队列。升级和配置重载都不改变已绑定的队列数。如果 `http3_receive_queues` 高于已有队列数，需完整重启。
+
+QUIC 新连接由新 worker 接纳。已接纳的 HTTP/3 流保留在旧 worker，新 worker 根据服务端连接 ID 将旧连接的 1-RTT 数据和 ACK 直接转给原 worker，密钥和连接状态留在原进程。Linux 使用专用 Unix 套接字，Windows 使用[独立的本机消息管道](src/platform/windows/relay.rs)。连续升级和重载也只转交一次，无需 eBPF 或额外守护进程。每个 UDP 接收队列最多交接 256 条旧路由，超过上限时拒绝升级。请为套接字和转发通道预留足够的句柄或文件描述符。队列满时仍可能丢包，QUIC 按协议恢复。尚未完成的握手可能需要重试，收到 GOAWAY 后请用新连接发起请求。详见[HTTP/3 旧流如何完成](docs/http-phase-engine.md#http3-旧流如何完成)。
 
 **超时与回滚**　旧 master 从接受升级连接起按自己的 `startup_timeout_ms` 限制整个交接，有 UDP 时从请求停读到提交另设 1 秒上限。新 master 用新配置的 `startup_timeout_ms` 分别限制监听接收和 worker 启动，最后的提交确认最多等待 1 秒，且不超过启动期限。升级期间拒绝并发升级和重载。配置不兼容、启动失败或提交前超时，原服务继续运行。若候选进程被外部暂停，需恢复或终止它才能释放其持有的监听副本。提交后如需回退，用支持同一协议的旧二进制及其匹配配置再次执行 `-s upgrade`。
 
@@ -247,7 +249,7 @@ Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每�
 
 模块通过 Maia 接口使用 socket。这个约束由模块开发者遵守，Core 不提供 OS 级的插件隔离。所有注册模块默认参与生命周期，分别决定自己的业务是否已排空。
 
-master 绑定 UDP 监听地址并按本代 worker 顺序轮流分配，换代时协调接收权交接。每个地址同时只由一个 worker 接收数据报，单地址不会随 worker 数量增加而分流。同代补拉沿用原分配。worker 内的核心网络层管理 `DatagramSocket`。普通 UDP 模块通过 `ctx.connector.udp_listener` 获取已分配的非阻塞句柄，HTTP/3 通过 `ctx.connector.quic_server` 启动核心 QUIC 服务端，详见[模块生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
+普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列，单地址且资源允许时会为热扩容预留队列。可用 `modules.http.http3_receive_queues` 指定初始队列数下限。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。相同网络路径的请求由固定 worker 处理，单个 QUIC 连接的流保留在该进程内。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
 
 `process.listen` 只为主 Echo 实例提供缺省监听地址。省略时默认为 `["127.0.0.1:8080"]`，所以[默认装配的示例](examples/maia.toml)显式设置 `process.listen = []`，让 HTTP 单独占用 8080。各模块通过自己的 `modules.<name>.listen` 申报监听。
 
@@ -287,12 +289,17 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 | 参数 | 默认值 | 控制范围 |
 | --- | ---: | --- |
 | `workers` | 2 | 每代 worker 数 |
+| `worker_cpu_affinity` | `[]` | 继承 CPU 掩码，可设为 `"auto"` 或按本代顺序指定 CPU 列表 |
+| `worker_identity` | 继承 | Linux 子进程的非 root UID 和 GID，变更需要新 master |
+| `worker_limits` | 继承 | Linux 子进程的软硬限额，重载时应用到新代 |
 | `network_event_batch` | 512 | Linux 每轮 epoll 返回的事件上限 |
 | `startup_timeout_ms` | 5000 | 模块启动及激活握手 |
 | `drain_timeout_ms` | 0 | 旧 worker 优雅排空期限，0 表示不限时 |
 | `kill_timeout_ms` | 5000 | 强制退出的兜底等待时间 |
 | `max_draining_generations` | 2 | 同时排空的代数上限 |
 | `draining_overflow` | `reject` | 达到上限时拒绝重载 |
+
+[Worker 进程配置与验证](docs/worker-process.md)给出绑核、降权和资源上限的配置示例。Linux 的特权进程由 master 担任，负责绑定监听、加载 TLS 材料、打开日志、换代和补拉。worker 在创建线程和进入模块 `start` 前应用进程配置。配置未启用时沿用原有行为。二进制热升级前应核对新配置中的 `worker_identity`，确保降权后的 worker 仍有权读取静态文件和连接 FastCGI 等上游的 Unix 套接字。
 
 ### 用 include 拆分配置
 
@@ -365,7 +372,7 @@ sequenceDiagram
         Note over M: 全员按时激活，提交新代
         M->>Old: 收回 UDP 接收权，发送 Quit
         Old-->>M: 停止接收新连接，报告 Quiesced
-        M->>New: 确认无冲突后授予 UdpOwnership
+        M->>New: 可用 UdpGrant 先授予已交接队列，全部就绪后授予 UdpOwnership
         Note over Old: 排空请求，停止模块
         Note over Old,M: master 确认旧进程退出后回收资源
     else 提交前启动失败或超时
@@ -376,7 +383,7 @@ sequenceDiagram
 
 **如何确认换代结果**　控制命令成功只表示已发送请求。检查 master 配置的日志输出，`active generation=N` 表示新代已提交，`reload rejected` 表示拒绝重载，`rollback generation=N` 表示候选代回滚。`Quiesced` 只确认旧 worker 已停止接收新连接，进程可能仍在排空。
 
-同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按 worker 交接接收权。同一 worker 分到的地址一起等待所有冲突地址释放，其他 worker 可独立接收。QUIC 连接和密钥留在旧进程，已交接地址上的旧流通过 worker 间的直接通道接收数据报。
+同一协议的不变地址复用监听 socket。TCP 允许两代短暂同时 accept，旧代收到 QUIT 前仍可能接到少量连接。启动、就绪或激活失败时清理新代并保留旧代，无法撤销新代已处理的请求。UDP 按接收队列交接，同一队列的所有原接收方确认撤权或退出后，新代才能读取该队列。QUIC 连接和密钥留在旧进程，已交接地址上的旧流通过 worker 间的直接通道接收数据报。
 
 ### 重载限制与退出策略
 
@@ -390,7 +397,7 @@ sequenceDiagram
 - Linux 排空超时后发送 SIGTERM，等待 `kill_timeout_ms` 后仍未退出再发送 SIGKILL。退役 worker 关闭控制通道时，若仍有未读的成员变更通知，master 可能先遇到连接重置或写入失败。master 会读取已排队的确认消息，只有收到 `Quiesced` 后才等待 waitpid 的退出状态，并保留 `kill_timeout_ms` 兜底。活跃 worker 或未确认退役的 worker 异常断开仍按故障处理。
 - 需要换代且达到排空代数上限时，`reject` 拒绝重载。`terminate_oldest` 从最老的排空代开始强制终止，**确认退出后**才继续建立新代。强制策略可能丢连接。
 - 监听地址可增删。旧 worker 在 QUIT 时移除 TCP 监听，master 收到 Quiesced 确认后可释放不再使用的 TCP 监听。旧 worker 保留 UDP 句柄以继续发送数据报，未交接的 QUIC 地址还可接收在途请求数据和 ACK。每代保留独立的监听归属计划，路由变更不改变旧连接所属模块。
-- 更改 `pid_file` 需完整重启。更改 `memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序，需要新 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
+- 更改 `pid_file` 需完整重启。新增、更改或删除 `worker_identity` 需要新 master。更改 `memory.shared_bytes`、`memory.region_bytes` 或[跨代共享区](#跨代共享区)的名称、大小、顺序也需要新 master。HTTP 在预留容量内增删监听、调整限额或更换上游配置可直接 reload。
 - Linux 上 Stop 发送 SIGQUIT，所有代优雅排空；SIGTERM/SIGINT 对 master 表示快速停止，按 kill_timeout_ms 兜底。停止阶段不 reload、不补拉。
 - master 正常结束回收所有直属 worker；Linux 使用 PDEATHSIG，Windows 使用 Job Object 清理 master 异常退出时遗留的 worker。
 
@@ -411,8 +418,8 @@ sequenceDiagram
 
 - [TCP 接收](src/process/acceptor.rs)使用 Winsock 的 `SOMAXCONN_HINT(4096)` 请求监听队列容量，提供程序不支持时回退到原来的 1024 参数。实际队列容量由系统决定。
 - [Windows 进程入口](src/process/windows.rs)为每次启动创建独立的本机消息管道，双方检查内核报告的对端 PID。master 把 worker 加入带 `KILL_ON_JOB_CLOSE` 的 Job Object 后才发送启动数据，master 异常退出时由系统清理已加入的进程。宿主需要允许创建子进程并加入该作业。
-- Windows worker 以相同参数重新进入程序，按传入的 v5 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。即使日志被改名，补拉进程仍写入本代原文件，成功 reload 后才切换到新路径。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
-- [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，UDP 每个地址只有一个接收方。
+- Windows worker 以相同参数重新进入程序，按传入的 v6 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。即使日志被改名，补拉进程仍写入本代原文件，成功 reload 后才切换到新路径。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
+- [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，普通 UDP 每个地址只有一个接收方，HTTP/3 支持同地址多 worker。
 - [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。每轮最多派发 64 条连接。全量轮询发现至少 128 条连接就绪时，最多保留后续 3 个完整批次的连接编号。随后每轮按当前订阅的读写事件复查一批，超时设为 0，同时检查监听、UDP 和后台唤醒。网络等待上限为 10 ms。
 - [worker](src/process/worker.rs) 每轮优先处理控制管道。正常接收业务时，若首次检查 [peer 邮箱](src/peer/windows.rs)未读到消息，100 微秒内可跳过重复检查，该轮网络等待上限降到 1 ms。一次用完 16 次接收机会时，下一轮零等待。启动和排空期间每轮均检查邮箱。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。这些是等待参数，实际响应时间还受系统调度和回调影响。
 - [共享区](src/memory/shared/windows.rs)由分页文件支持，master 在换代期间保留映射与互斥量。Windows 用 `WAIT_ABANDONED` 识别持锁线程异常终止，业务区仍需修复后调用 `make_consistent`。每个 worker 的直连邮箱有 8 个本机管道实例，忙时发送方收到 `WouldBlock`。
@@ -491,7 +498,7 @@ TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收�
 
 master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#入站上下文的生命周期)和[出站代理客户端上下文](docs/tls.md#出站-tls)。HTTP 声明证书、信任策略和协议。Linux worker 继承本代模板，Windows worker 按快照重建并核对证书和信任根摘要。worker 只在新建 TLS 连接时创建握手实例。上游 Keepalive 命中时沿用同一条 TLS 连接。
 
-核心提供有容量和 TTL 限制的 Session 缓存，HTTP 通过 `[modules.http.tls.session]` 配置，默认按 worker 和代隔离。HTTP 支持按精确 DNS 名选择 SNI 证书，未知或缺失 SNI 可分别配置 fallback 或 reject。`Request.tls` 与 `AccessLog.tls` 共享握手快照，包含 SNI、ALPN、版本、cipher 和恢复状态。
+核心提供有容量和 TTL 限制的 Session 缓存，HTTP 通过 `[modules.http.tls.session]` 配置，默认按 worker 和代隔离。HTTP 支持[入站 mTLS 和 SNI 通配符](docs/inbound-tls.md)。`client_auth` 支持 `off`、`optional` 和 `required`，启用时需指定 `client_ca_file`。证书选择优先精确名称，其次匹配单层 `*.example.com`。未知或缺失 SNI 可分别配置 fallback 或 reject。`Request.tls` 与 `AccessLog.tls` 共享握手快照，包含 SNI、ALPN、版本、cipher、恢复状态和已验证客户端的证书指纹。
 
 ## HTTP 模块
 
@@ -599,7 +606,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} id={request_id} host={ht
 | --- | --- |
 | HTTP 请求 | `http_method`、`http_host`、`http_status`、`request_id`、`path`、`uri`、`request_url` |
 | 客户端和直连对端 | `client_ip`、`remote_addr`、`peer_addr`、`remote_port` |
-| HTTP 的 TLS 握手 | `tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed` |
+| HTTP 的 TLS 握手 | `tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`、`tls_client_cert_sha256` |
 | Echo 监听 | `listener` |
 
 例如，`{client_ip}` 是本次请求用于限额的 IP，`{peer_addr}` 保留直接对端的地址和端口。代理转发头的生效条件、路径改写和查询串策略见 [HTTP 访问日志](modules/http/README.md#访问日志与请求-id)。
@@ -626,11 +633,11 @@ Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用�
 
 ### 通信 fd
 
-本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端使用相同的 v5 控制帧和 peer 数据格式。
+本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端都使用 v6 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的[二进制热升级协议](#二进制热升级)，各自与本代 worker 通信。直接用 Rust 结构体字面量构造 `ProcessConfig`、`TlsContextSpec`、`HttpTlsConfig` 或 `TlsHandshakeInfo` 的调用方需补齐新增字段或沿用默认值。
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v5](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 完成按地址释放后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。这些消息均不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v6](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
@@ -638,7 +645,7 @@ InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeade
 
 worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。`WorkerContext::incarnation` 标识本次启动，`PeerDirectory::reaped()` 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v5，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
+PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v6，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
@@ -700,14 +707,14 @@ cargo test --manifest-path modules/echo/Cargo.toml
 cargo test --manifest-path tools/maia-build/Cargo.toml
 ```
 
-Linux 上的完整运行期测试需要默认装配、HTTPS 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。[HTTP/3 热升级测试](tests/https_runtime/upgrade.rs) 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。
+Linux 上的完整运行期测试需要默认装配、HTTPS 装配、`openssl` 和 `curl`。常规测试包含 HTTP/2 明文、ALPN、代理和二进制热升级回归。启用 `quic-client` 后还覆盖 [HTTP/3 多 worker 分流与换代](tests/https_runtime/quic_workers.rs)和[HTTP/3 入站 mTLS](tests/https_runtime/inbound_tls.rs)。[HTTP/3 热升级测试](tests/https_runtime/upgrade.rs) 使用 Maia 的 HTTP/3 上游客户端验证在途上传和下载。另有独立的 curl 互操作测试，需要 curl 支持 HTTP/3。
 
 ```sh
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
-cargo test --locked --features runtime-tests --all-targets
+cargo test --locked --all-features --all-targets
 
 # 只复测 Linux 热升级时，可用以下两条命令代替上面的全量测试
 cargo test --locked --test udp_upgrade
@@ -758,4 +765,4 @@ cargo test --locked --features runtime-tests --test windows_runtime -- --ignored
 
 ## 尚未扩展
 
-当前未提供动态库模块、通用可靠共享内存消息队列、模块依赖排序、进程 CPU 亲和性设置、降权、资源硬限制、监控导出和日志轮转。
+当前未提供动态库模块、通用可靠共享内存消息队列、模块依赖排序、监控导出和日志轮转。

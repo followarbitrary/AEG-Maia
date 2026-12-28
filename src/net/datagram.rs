@@ -1,5 +1,5 @@
-//! Datagram capabilities. The master binds each address once. Only its
-//! assigned worker receives a clone, including on same-generation respawn.
+//! Datagram capabilities. The master retains each address's UDP queues.
+//! Workers receive only the queues assigned to their generation and slot.
 
 use super::Connector;
 use std::io;
@@ -57,6 +57,9 @@ struct Receiver {
 struct Datagram {
     #[cfg(target_os = "linux")]
     single_receive: AtomicBool,
+    // A scheduling hint only. Ownership is always checked under the receiver lock.
+    #[cfg(target_os = "linux")]
+    readable: AtomicBool,
     #[cfg(windows)]
     packet_reader: super::packet_info::PacketReader,
     local_ip: IpAddr,
@@ -71,12 +74,12 @@ impl DatagramSocket {
         self.0.relay.get()
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(super) fn install_relay(&self, relay: super::quic::Relay) {
         self.0.relay.set(relay).expect("single worker bootstrap");
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     fn set_receiving(
         &self,
         enabled: bool,
@@ -206,6 +209,16 @@ impl DatagramSocket {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn readable(&self) -> bool {
+        self.0.readable.load(Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn take_readable(&self) -> bool {
+        self.0.readable.swap(false, Ordering::Relaxed)
+    }
+
+    #[cfg(target_os = "linux")]
     pub(super) fn can_batch(&self) -> bool {
         !self.0.single_receive.load(Ordering::Relaxed)
     }
@@ -271,17 +284,23 @@ impl DatagramSocket {
 }
 
 impl Connector {
-    /// Look up a UDP listener by module and local name. Returns None for
-    /// listeners assigned to another worker. Retain the handle and poll reads
-    /// from bounded module ticks; the core watches readiness during ownership.
+    /// Look up a plain UDP listener by module and local name. Returns None
+    /// for listeners assigned to another worker. For multi-worker QUIC, use
+    /// [Self::udp_listeners] to include every receive queue.
     pub fn udp_listener(&self, module: &str, name: &str) -> Option<DatagramSocket> {
+        self.udp_listeners(module, name).next()
+    }
+
+    /// All receive queues assigned to this worker for one declared UDP
+    /// listener. A shrink can place several QUIC queues on the same worker.
+    pub fn udp_listeners(&self, module: &str, name: &str) -> impl Iterator<Item = DatagramSocket> {
         self.udp
             .iter()
-            .find(|(binding, _)| binding.module == module && binding.name == name)
+            .filter(move |(binding, _)| binding.module == module && binding.name == name)
             .map(|(_, socket)| socket.clone())
     }
 
-    #[cfg(any(target_os = "linux", windows))]
+    #[cfg(any(test, target_os = "linux", windows))]
     pub(crate) fn with_udp_listeners(
         mut self,
         sockets: Vec<(super::ListenerBinding, UdpSocket)>,
@@ -295,12 +314,14 @@ impl Connector {
                     DatagramSocket(Arc::new(Datagram {
                         #[cfg(target_os = "linux")]
                         single_receive: AtomicBool::new(false),
+                        #[cfg(target_os = "linux")]
+                        readable: AtomicBool::new(false),
                         #[cfg(windows)]
                         packet_reader: Default::default(),
                         local_ip,
                         receiver: Mutex::new(Receiver {
                             enabled: false,
-                            #[cfg(target_os = "linux")]
+                            #[cfg(not(windows))]
                             socket: Some(socket),
                             #[cfg(windows)]
                             socket: Some(Arc::new(socket)),
@@ -336,31 +357,47 @@ impl Connector {
                 #[cfg(target_os = "linux")]
                 poller,
                 #[cfg(target_os = "linux")]
-                token,
+                {
+                    token + index as u64
+                },
             )?;
         }
         Ok(())
     }
 
-    // A graceful stop racing with reload still needs one reader for the
-    // previous QUIC owners. Other modules must never restart after quiesce.
-    #[cfg(any(target_os = "linux", windows))]
-    pub(crate) fn grant_final_quic(
+    // Grants are additive. During a graceful stop racing with reload,
+    // only restart reads needed for forwarding to older QUIC connections.
+    #[cfg(any(test, target_os = "linux", windows))]
+    pub(crate) fn grant_udp(
         &self,
+        indices: Option<&[usize]>,
+        relay_only: bool,
         #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
         #[cfg(target_os = "linux")] token: u64,
     ) -> io::Result<()> {
-        for (_, socket) in self.udp.iter() {
-            if socket
-                .relay()
-                .is_some_and(|relay| relay.in_use() && relay.serves_previous())
+        if indices
+            .and_then(|set| set.last())
+            .is_some_and(|i| *i >= self.udp.len())
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for (index, (_, socket)) in self.udp.iter().enumerate() {
+            if indices.is_some_and(|set| set.binary_search(&index).is_err()) {
+                continue;
+            }
+            if !relay_only
+                || socket
+                    .relay()
+                    .is_some_and(|relay| relay.in_use() && relay.serves_previous())
             {
                 socket.set_receiving(
                     true,
                     #[cfg(target_os = "linux")]
                     poller,
                     #[cfg(target_os = "linux")]
-                    token,
+                    {
+                        token + index as u64
+                    },
                 )?;
             }
         }
@@ -394,10 +431,31 @@ impl Connector {
         token: u64,
     ) -> io::Result<()> {
         use std::os::fd::AsRawFd;
-        for (_, handle) in self.udp.iter() {
-            handle.with_socket(|socket| poller.add_inactive(socket.as_raw_fd(), token))?;
+        for (index, (_, handle)) in self.udp.iter().enumerate() {
+            handle.with_socket(|socket| {
+                poller.add_inactive(socket.as_raw_fd(), token + index as u64)
+            })?;
         }
         Ok(())
+    }
+
+    // Epoll and QUIC can each stop at a different batch boundary. Preserve
+    // events for queues we haven't visited yet, even across partial waits.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn udp_readiness(&self, base: u64, tokens: &[u64]) {
+        if self.udp.len() < 2 {
+            return;
+        }
+        for &token in tokens {
+            if let Some(index) = token
+                .checked_sub(base)
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                if let Some((_, socket)) = self.udp.get(index) {
+                    socket.0.readable.store(true, Ordering::Relaxed);
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -407,8 +465,8 @@ impl Connector {
         poller: &crate::platform::Poller,
         token: u64,
     ) -> io::Result<()> {
-        for (_, handle) in self.udp.iter() {
-            handle.set_receiving(enabled, poller, token)?;
+        for (index, (_, handle)) in self.udp.iter().enumerate() {
+            handle.set_receiving(enabled, poller, token + index as u64)?;
         }
         Ok(())
     }

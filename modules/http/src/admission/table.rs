@@ -484,6 +484,17 @@ impl<'a> Table<'a> {
         Some(id)
     }
 
+    pub(super) fn spare_streams(&self, limit: usize) -> usize {
+        // Cached streams require a published, representable usage hint.
+        // Do not withhold slots if that hint would always be unavailable.
+        if self.read(USED) >= u64::from(u32::MAX) {
+            return 0;
+        }
+        limit
+            .min(self.capacity.saturating_sub(self.index(ACTIVE)))
+            .saturating_sub(self.index(STREAMS))
+    }
+
     pub(super) fn stream(&mut self, parent: usize, limit: usize) -> Option<usize> {
         let id = self.index(FREE);
         if id == 0 || self.index(STREAMS) >= limit || !(1..=self.capacity).contains(&parent) {

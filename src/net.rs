@@ -17,7 +17,9 @@ mod packet_info;
 #[cfg(windows)]
 #[path = "net/packet_info_windows.rs"]
 mod packet_info;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(target_os = "linux")]
+pub(crate) use packet_info::bind_quic_group;
+#[cfg(any(all(test, target_os = "linux"), windows))]
 pub(crate) use packet_info::bind_udp_listener;
 pub mod quic;
 mod reactor;
@@ -77,6 +79,9 @@ pub enum ConnectionOrigin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsHandshakeInfo {
     pub negotiated_alpn: Option<Vec<u8>>,
+    /// SHA-256 of the authenticated inbound client's DER leaf certificate.
+    /// Absent for anonymous clients and for outbound connections.
+    pub client_cert_sha256: Option<[u8; 32]>,
     /// The immutable first incoming ClientHello, absent on outbound TLS.
     pub client_hello: Option<Arc<tls::hello::ClientHello>>,
     /// Incoming SNI or the outbound DNS name used for certificate verification.
@@ -333,9 +338,15 @@ impl ConnectionState {
     fn info(&self) -> Option<TlsHandshakeInfo> {
         match self.transport.as_ref()? {
             Transport::Tls(s) if !s.is_handshaking() && self.failure.is_none() => {
+                // The immutable handshake snapshot already includes the client
+                // fingerprint. Reuse it for callbacks and protocol consumers.
+                if let Some(Ok(info)) = &self.outcome {
+                    return Some(info.clone());
+                }
                 Some(TlsHandshakeInfo {
                     negotiated_alpn: s.negotiated_alpn().map(|a| a.to_vec()),
                     client_hello: s.shared_client_hello(),
+                    client_cert_sha256: s.client_cert_sha256(),
                     server_name: s.server_name().map(str::to_owned),
                     protocol_version: s.protocol_version(),
                     cipher_suite: s.cipher_suite(),

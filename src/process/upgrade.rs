@@ -21,7 +21,7 @@ mod windows;
 use super::Poller as Signals;
 #[cfg(target_os = "linux")]
 use super::Signals;
-use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result};
+use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result, UdpAssignment, UdpGroups};
 #[cfg(target_os = "linux")]
 use crate::platform::Received;
 use crate::{
@@ -87,8 +87,15 @@ enum Frame {
     UdpUnsupported,
     // Each nonblocking UDP socket is followed by its private relay rights.
     // The address comes from getsockname, never from the sender's payload.
-    Datagram(String),
-    Route { label: u64, index: u32 },
+    Datagram {
+        module: String,
+        queue: usize,
+        queues: usize,
+    },
+    Route {
+        label: u64,
+        index: u32,
+    },
 }
 
 impl Packet for Frame {
@@ -104,12 +111,27 @@ impl Packet for Frame {
             Self::Committed => 7,
             Self::Busy => 8,
             Self::UdpUnsupported => 9,
-            Self::Datagram(_) => 10,
+            // Preserve the original single-socket wire format. An older
+            // successor must reject a multi-queue group before activation.
+            Self::Datagram { queues: 1, .. } => 10,
+            Self::Datagram { .. } => 12,
             Self::Route { .. } => 11,
         };
         let mut bytes = vec![b'M', b'U', 1, kind];
         match self {
-            Self::Datagram(module) => bytes.extend_from_slice(module.as_bytes()),
+            Self::Datagram {
+                module,
+                queue,
+                queues,
+            } => {
+                if *queue >= *queues || *queues > crate::module::QuicReceiveQueues::MAX {
+                    return Err(io::ErrorKind::InvalidInput.into());
+                }
+                if *queues > 1 {
+                    bytes.extend_from_slice(&[*queue as u8, (*queues - 1) as u8]);
+                }
+                bytes.extend_from_slice(module.as_bytes());
+            }
             Self::Route { label, index } => {
                 bytes.extend_from_slice(&label.to_be_bytes());
                 bytes.extend_from_slice(&index.to_be_bytes());
@@ -134,11 +156,23 @@ impl Packet for Frame {
             (7, []) => Self::Committed,
             (8, []) => Self::Busy,
             (9, []) => Self::UdpUnsupported,
-            (10, bytes) if !bytes.is_empty() => Self::Datagram(
-                std::str::from_utf8(bytes)
+            (10, bytes) if !bytes.is_empty() => Self::Datagram {
+                module: std::str::from_utf8(bytes)
                     .map_err(|_| io::ErrorKind::InvalidData)?
                     .to_owned(),
-            ),
+                queue: 0,
+                queues: 1,
+            },
+            #[cfg(target_os = "linux")]
+            (12, [queue, last, bytes @ ..]) if *last != 0 && queue <= last && !bytes.is_empty() => {
+                Self::Datagram {
+                    module: std::str::from_utf8(bytes)
+                        .map_err(|_| io::ErrorKind::InvalidData)?
+                        .to_owned(),
+                    queue: usize::from(*queue),
+                    queues: usize::from(*last) + 1,
+                }
+            }
             (11, bytes) if bytes.len() == 12 => Self::Route {
                 label: u64::from_be_bytes(bytes[..8].try_into().unwrap()),
                 index: u32::from_be_bytes(bytes[8..].try_into().unwrap()),
@@ -150,7 +184,7 @@ impl Packet for Frame {
     fn descriptor_count(&self) -> usize {
         usize::from(matches!(
             self,
-            Self::Listener | Self::Lock | Self::Datagram(_) | Self::Route { .. }
+            Self::Listener | Self::Lock | Self::Datagram { .. } | Self::Route { .. }
         ))
     }
 }
@@ -274,7 +308,7 @@ impl Endpoint {
 #[derive(Default)]
 pub(super) struct Inherited {
     pub(super) tcp: BTreeMap<SocketAddr, TcpListener>,
-    pub(super) udp: BTreeMap<SocketAddr, UdpSocket>,
+    pub(super) udp: UdpGroups,
     pub(super) routes: udp::Routes,
 }
 
@@ -412,10 +446,12 @@ impl Source {
             .udp
             .values()
             .flatten()
-            .map(|b| (listener_key(b.address), b))
+            .map(|b| (listener_key(b.binding.address), (b, None)))
             .collect();
         let mut listeners = Inherited::default();
         let mut current_udp = None;
+        #[cfg(target_os = "linux")]
+        let mut udp_sockets = std::collections::BTreeSet::new();
         let mut senders = BTreeMap::new();
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         match self.receive(deadline, signals)?.message {
@@ -456,7 +492,11 @@ impl Source {
                     })?;
                     listeners.tcp.insert(requested, listener);
                 }
-                Frame::Datagram(module) => {
+                Frame::Datagram {
+                    module,
+                    queue,
+                    queues,
+                } => {
                     #[cfg(target_os = "linux")]
                     let socket = Socket::from(packet.fd.unwrap());
                     #[cfg(windows)]
@@ -473,18 +513,36 @@ impl Source {
                     }
                     let listener = UdpSocket::from(socket);
                     let addr = listener.local_addr()?;
-                    let binding = expected_udp.remove(&listener_key(addr))
-                        .filter(|b| b.module == module)
+                    let key = listener_key(addr);
+                    let (binding, width) = expected_udp.get_mut(&key)
+                        .filter(|(b, _)| b.binding.module == module && (queues == 1 || b.quic))
                         .ok_or_else(|| format!("unexpected UDP listener {addr} for module {module} during binary upgrade"))?;
-                    let addr = binding.address;
-                    listeners.udp.insert(addr, listener);
-                    listeners.routes.start(addr, module);
-                    current_udp = Some(addr);
+                    let addr = binding.binding.address;
+                    let group = listeners.udp.entry(addr).or_default();
+                    if group.len() != queue || *width.get_or_insert(queues) != queues {
+                        return Err("inconsistent UDP queue group during binary upgrade".into());
+                    }
+                    #[cfg(target_os = "linux")]
+                    let listener = {
+                        use std::os::fd::OwnedFd;
+                        let file = File::from(OwnedFd::from(listener));
+                        let meta = file.metadata()?;
+                        if !udp_sockets.insert((meta.dev(), meta.ino())) {
+                            return Err("duplicate UDP socket during binary upgrade".into());
+                        }
+                        UdpSocket::from(OwnedFd::from(file))
+                    };
+                    group.push(listener);
+                    if group.len() == queues {
+                        expected_udp.remove(&key);
+                    }
+                    listeners.routes.start((addr, queue), module);
+                    current_udp = Some((addr, queue));
                 }
                 Frame::Route { label, index } => {
-                    let addr = current_udp.ok_or("QUIC route without UDP listener")?;
+                    let socket = current_udp.ok_or("QUIC route without UDP listener")?;
                     listeners.routes.add(
-                        addr,
+                        socket,
                         label,
                         index,
                         #[cfg(target_os = "linux")]
@@ -841,13 +899,24 @@ mod tests {
             };
             addr.set_scope_id(1);
             let module = "probe".to_string();
-            assigned.push(ListenerBinding {
-                module: module.clone(),
-                name: index.to_string(),
-                address: SocketAddr::V6(addr),
+            assigned.push(UdpAssignment {
+                binding: ListenerBinding {
+                    module: module.clone(),
+                    name: index.to_string(),
+                    address: SocketAddr::V6(addr),
+                },
+                queue: 0,
+                quic: true,
             });
-            old.send(&Frame::Datagram(module), Some(listener.as_raw_fd()))
-                .unwrap();
+            old.send(
+                &Frame::Datagram {
+                    module,
+                    queue: 0,
+                    queues: 1,
+                },
+                Some(listener.as_raw_fd()),
+            )
+            .unwrap();
             old.send(
                 &Frame::Route {
                     label: 10 + u64::from(index),
@@ -873,5 +942,91 @@ mod tests {
             listener_key("[fe80::1%1]:443".parse().unwrap()),
             listener_key("[fe80::1%2]:443".parse().unwrap()),
         );
+    }
+
+    #[test]
+    fn binary_upgrade_keeps_single_udp_wire_format_and_bounds_group_width() {
+        let frame = |queue, queues| Frame::Datagram {
+            module: "http".into(),
+            queue,
+            queues,
+        };
+        let old = b"MU\x01\x0ahttp";
+        assert_eq!(frame(0, 1).encode().unwrap(), old);
+        assert_eq!(Frame::decode(old).unwrap(), frame(0, 1));
+        for queue in [0, 1, 255] {
+            let message = frame(queue, 256);
+            let bytes = message.encode().unwrap();
+            assert_eq!(bytes[3], 12);
+            assert_eq!(Frame::decode(&bytes).unwrap(), message);
+            assert_eq!(message.descriptor_count(), 1);
+        }
+        assert!(frame(0, 257).encode().is_err());
+        assert!(frame(2, 2).encode().is_err());
+        assert!(Frame::decode(b"MU\x01\x0c\x02\x01http").is_err());
+        assert!(Frame::decode(b"MU\x01\x0c\x00\x00http").is_err());
+    }
+
+    #[test]
+    fn binary_upgrade_requires_complete_ordered_distinct_udp_queues() {
+        let _mask = crate::process::SignalMask::save().unwrap();
+        let signals = Signals::new().unwrap();
+        let sockets = crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+        let address = sockets[0].local_addr().unwrap();
+        let assignment = |queue| UdpAssignment {
+            binding: ListenerBinding {
+                module: "http".into(),
+                name: "test".into(),
+                address,
+            },
+            queue,
+            quic: true,
+        };
+        // The successor initially plans just one queue per address.
+        let mut plan = Bindings::default();
+        plan.udp.insert(0, vec![assignment(0)]);
+        let (tx, _rx) = Channel::pair().unwrap();
+        let receive = |items: &[(usize, usize, usize)]| {
+            let (old, new) = Channel::pair().unwrap();
+            old.send(&Frame::Welcome, None).unwrap();
+            for &(queue, queues, socket) in items {
+                old.send(
+                    &Frame::Datagram {
+                        module: "http".into(),
+                        queue,
+                        queues,
+                    },
+                    Some(sockets[socket].as_raw_fd()),
+                )
+                .unwrap();
+                old.send(
+                    &Frame::Route {
+                        label: 40 + queue as u64,
+                        index: queue as u32,
+                    },
+                    Some(tx.as_raw_fd()),
+                )
+                .unwrap();
+            }
+            old.send(&Frame::End, None).unwrap();
+            Source {
+                channel: new,
+                old_pid: 2,
+                requested_lock: false,
+            }
+            .receive_listeners(&plan, 1000, &signals)
+        };
+        assert!(receive(&[(0, 2, 0)]).is_err());
+        assert!(receive(&[(1, 2, 1), (0, 2, 0)]).is_err());
+        assert!(receive(&[(0, 3, 0), (1, 2, 1)]).is_err());
+        assert!(receive(&[(0, 2, 0), (1, 2, 0)]).is_err());
+        let inherited = receive(&[(0, 2, 0), (1, 2, 1)]).unwrap();
+        assert_eq!(inherited.udp[&address].len(), 2);
+        for queue in 0..2 {
+            let targets = inherited.routes.for_binding(&assignment(queue));
+            assert_eq!(targets.len(), 1);
+            assert_eq!(targets[0].label, 40 + queue as u64);
+            assert_eq!(targets[0].index, queue);
+        }
     }
 }

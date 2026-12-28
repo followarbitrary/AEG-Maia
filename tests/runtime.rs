@@ -15,6 +15,11 @@ use std::sync::{Arc, Barrier, Once};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "runtime/affinity.rs"]
+mod affinity;
+#[path = "runtime/worker_policy.rs"]
+mod worker_policy;
+
 const WAIT: Duration = Duration::from_secs(10);
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 static SUBREAPER: Once = Once::new();

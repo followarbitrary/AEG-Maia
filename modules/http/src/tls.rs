@@ -2,7 +2,7 @@
 
 use crate::{HttpConfig, config::TcpMode};
 pub use aeg_maia::net::tls::{
-    SessionPolicy as HttpTlsSessionConfig, SniCertificateConfig, SniPolicy,
+    ClientAuth, SessionPolicy as HttpTlsSessionConfig, SniCertificateConfig, SniPolicy,
 };
 use aeg_maia::net::tls::{TlsContextSpec, normalize_server_name, rustls};
 use serde::Deserialize;
@@ -19,6 +19,9 @@ pub struct HttpTlsConfig {
     pub private_key: String,
     #[serde(default = "default_handshake_timeout_ms")]
     pub handshake_timeout_ms: u64,
+    #[serde(default)]
+    pub client_auth: ClientAuth,
+    pub client_ca_file: Option<String>,
     #[serde(default)]
     pub server_names: Vec<String>,
     #[serde(default)]
@@ -41,6 +44,8 @@ impl Default for HttpTlsConfig {
             certificate: String::new(),
             private_key: String::new(),
             handshake_timeout_ms: default_handshake_timeout_ms(),
+            client_auth: ClientAuth::Off,
+            client_ca_file: None,
             server_names: Vec::new(),
             unknown_sni: SniPolicy::default(),
             missing_sni: SniPolicy::default(),
@@ -57,6 +62,8 @@ impl HttpTlsConfig {
             certificate: self.certificate,
             private_key: self.private_key,
             handshake_timeout_ms: self.handshake_timeout_ms,
+            client_auth: self.client_auth,
+            client_ca_file: self.client_ca_file,
             server_names: self.server_names,
             unknown_sni: self.unknown_sni,
             missing_sni: self.missing_sni,
@@ -94,7 +101,7 @@ impl HttpTlsConfig {
 }
 
 impl HttpConfig {
-    /// Site certificates participate in the same exact SNI index and
+    /// Site certificates participate in the same SNI index and
     /// duplicate checks as the legacy tls.sni entries.
     pub(super) fn effective_tls(&self) -> Result<Option<TlsContextSpec>, String> {
         let mut tls = self

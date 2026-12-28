@@ -418,22 +418,34 @@ pub(crate) mod linux {
     }
 
     impl PeerSocket {
-        /// Receive one datagram. A malformed packet is consumed and rejected, not fatal.
-        /// The runtime must bound how many packets it drains in one iteration.
-        pub(crate) fn recv(&self) -> io::Result<Option<(String, PeerMessage)>> {
-            // At least 2048 bytes even on 32-bit Linux: enough for SCM_MAX_FD
-            // (253 descriptors), credentials, and their alignment/header overhead.
-            let mut control = [0usize; 512];
-            self.recv_with_control(&mut control)
+        // Only the worker loop reads this socket. Reuse the frame and
+        // aligned ancillary storage, lazily so dedicated QUIC queues and
+        // workers with no peer traffic never allocate either buffer.
+        pub(crate) fn receiver(
+            &self,
+        ) -> impl FnMut() -> io::Result<Option<(String, PeerMessage)>> + '_ {
+            let mut buffers = None;
+            move || {
+                // At least 2048 control bytes on 32-bit Linux, enough for
+                // SCM_MAX_FD rights, credentials and alignment overhead.
+                let (bytes, control) =
+                    buffers.get_or_insert_with(|| (vec![0; MAX_FRAME_BYTES], vec![0; 512]));
+                self.recv_into(bytes, control)
+            }
+        }
+
+        #[cfg(test)]
+        fn recv(&self) -> io::Result<Option<(String, PeerMessage)>> {
+            self.receiver()()
         }
 
         // msghdr length fields are usize on glibc but u32 on musl.
         #[allow(clippy::unnecessary_cast)]
-        fn recv_with_control(
+        fn recv_into(
             &self,
+            bytes: &mut [u8],
             control: &mut [usize],
         ) -> io::Result<Option<(String, PeerMessage)>> {
-            let mut bytes = [0u8; MAX_FRAME_BYTES];
             let mut vector = libc::iovec {
                 iov_base: bytes.as_mut_ptr().cast(),
                 iov_len: bytes.len(),
@@ -674,6 +686,23 @@ pub(crate) mod linux {
         }
 
         #[test]
+        fn linux_receiver_only_reads_current_frame_and_control_lengths() {
+            let (first, second, _, _) = pair();
+            let mut recv = second.receiver();
+            let large = vec![0x55; MAX_PEER_PAYLOAD];
+            first.try_send(&second.own, "echo", &large).unwrap();
+            assert_eq!(recv().unwrap().unwrap().1.payload, large);
+            // A truncated header must not pick up the preceding payload.
+            inject(&first, &second.own, MAGIC, &[]);
+            assert_invalid(recv());
+            for payload in [&b"short"[..], &[]] {
+                first.try_send(&second.own, "echo", payload).unwrap();
+                assert_eq!(recv().unwrap().unwrap().1.payload, payload);
+                assert!(recv().unwrap().is_none());
+            }
+        }
+
+        #[test]
         fn linux_namespaces_isolate_masters_and_addresses_use_incarnations() {
             let one = PeerNamespace::new().unwrap();
             let two = PeerNamespace::new().unwrap();
@@ -878,7 +907,7 @@ pub(crate) mod linux {
                     // Too small for all rights: delivered FDs must be closed by
                     // our parser, and truncated FDs must be closed by the kernel.
                     let mut tiny_control = [0usize; 16];
-                    assert_invalid(second.recv_with_control(&mut tiny_control));
+                    assert_invalid(second.recv_into(&mut [0; MAX_FRAME_BYTES], &mut tiny_control));
                 } else {
                     assert_invalid(second.recv());
                 }

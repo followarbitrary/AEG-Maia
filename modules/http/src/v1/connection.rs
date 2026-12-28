@@ -2813,6 +2813,7 @@ mod tests {
         let config = HttpConfig::default();
         let handler = TestHandler::new();
         let tls = Arc::new(TlsHandshakeInfo {
+            client_cert_sha256: None,
             server_name: Some("example.test".into()),
             negotiated_alpn: Some(b"http/1.1".to_vec()),
             protocol_version: Some(0x0304),

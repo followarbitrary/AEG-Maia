@@ -147,7 +147,11 @@ impl Stream {
         {
             return None;
         }
-        let mut data = std::collections::VecDeque::new();
+        // The transport has granted both the complete DATA and its STREAM
+        // envelope. Give it one allocation to keep through retransmission.
+        let mut data = std::collections::VecDeque::with_capacity(Output::queued_capacity(
+            frame::data_size(bytes.len()),
+        ));
         frame::append_data(&mut data, bytes);
         self.sent = bytes.len() as u64;
         self.source = None;

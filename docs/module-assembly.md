@@ -201,14 +201,16 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 
 - Core 在解析运行配置时递归展开 [`include`](../README.md#用-include-拆分配置)。任何模块都可以直接拆分 TOML，无需实现额外回调。模块不能将 `include` 用作业务字段。
 - 如需处理模块特有的外部文件，可实现 `Module::expand_config`。回调收到已经合并的模块配置和**入口文件**所在目录。`reload-if-changed` 发现配置输入未变时会跳过此回调。用 `config::ConfigSource::open` 打开普通文件，从返回的句柄读取内容，在回调结束前释放句柄。将所有额外输入的 `ConfigSource` 返回给核心。核心按实际读取的文件身份检查 PID 和日志冲突。展开完成后再进行控制帧预检和模块校验，worker 直接接收展开后的快照。
-- 构造器、`name`、注册函数、`validate`、`validate_and_declare_tls`、`client_tls_policies`、变量声明/校验、`listeners`、`udp_listeners`、`shared_regions`、`shared_zones` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
+- 构造器、`name`、注册函数、`validate`、`validate_and_declare_tls`、`client_tls_policies`、变量声明/校验、`listeners`、`udp_listeners`、`is_quic_listener`、`quic_receive_queues`、`shared_regions`、`shared_zones` 都在单线程 master 执行，必须纯声明、无活动资源、无后台线程，不把已持锁状态跨 fork 继承。`Send + Sync` 不等于 fork-safe。
 - `start` 在 worker 内初始化私有状态；`tick`、连接和 peer 回调有界、非阻塞。`quiesce` 停止新工作，`is_drained` 统计在途任务，`stop` 释放资源并 join 自己创建的线程。
 - 使用 `ctx.timers` 的统一接口注册单次/周期业务任务，保存 `TimerId` 供取消/重置与生命周期管理；core 按顶层 `[timer] backend = "wheel"`（默认）或 `"rbtree"` 选择 intrusive 时间轮 / 真实红黑树。Master 私有服务只做进程生命周期监督；每个 Worker 启动后建立独立业务服务，不继承驱动 Master 队列，不通过 IPC / 共享内存传 timer ID、节点或回调。业务不修改内部链接，不自行 `dispatch`，不启动额外定时线程。Worker 每轮最多 256 个维护单位、64 次回调、1ms 软耗时；Wheel 每次降层 / 入 READY 计 1，RB 每个 due 节点摘树入 READY 计 1，未完成工作跨轮续跑，让业务 tick 获得执行机会，但不能抢占慢回调。两种后端均按 1ms 向上量化、不提前触发、锁外回调；QUIT 期间仍派发，模块应在 quiesce / stop 取消不再需要的任务，定时器本身不阻止排空退出。公共 API 见[定时器说明](<../README.md#定时器进程私有双后端与公共接口>)，职责与验证方式见[运行时设计](<timer-runtime.md>)。
 - 入站 TLS 模块实现 `Module::validate_and_declare_tls`，在同一次回调中完成模块校验并返回 [`TlsContextSpec`](../src/net/tls/context.rs) 列表。默认实现调用原有的 `validate` 并返回空列表。覆盖此回调后，Registry 不会再次调用 `validate`。上下文名称在模块内唯一，禁用某种传输时将对应的 ALPN 设置为 `None`。在 `start` 中通过 `ctx.tls.tcp(self.name(), name)` 或 `ctx.tls.quic(self.name(), name)` 取得句柄。详见[入站上下文的生命周期](tls.md#入站上下文的生命周期)。外部测试若手动构造 `WorkerContext`，可以用 `tls: Default::default()` 初始化空管理器。
 - 出站 TLS 模块通过 `Module::client_tls_policies` 返回 [`ClientTlsDeclaration`](../src/net/tls/client.rs) 列表，包含配置位置、有效策略和 `protocols`。即使省略证书配置，使用系统信任根的默认策略也要声明。`protocols` 的每个 `ClientTlsProtocol::Tcp(alpn)` 或 `Quic(alpn)` 对应一个单 ALPN 上下文，空列表只校验显式文件。master 通过 Core 在配置阶段按策略去重并创建模板。在 `start` 中调用 `ctx.tls.client_tcp(&policy, host, alpn)` 或 `ctx.tls.client_quic(&policy, host, alpn)` 取得句柄。在每次新建连接时将句柄交给 `Connection::start_tls_client_context` 或 `quic::Client::connect_with_context`。详见[出站 TLS](tls.md#出站-tls)。
 - TCP 通过 `listeners` 申报 `ListenerSpec`，core 负责监听和 accept，并将连接交给 `on_connection`。worker 主动外连用 `ctx.connector`。模块不自行 bind、connect 或 accept。
-- UDP 通过 `fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String>` 申报。core 单独校验 UDP 名称和地址，master 绑定后按本代 worker 顺序轮流分配，每个地址仅有一个接收方。
+- UDP 通过 `fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String>` 申报。core 单独校验 UDP 名称和地址。普通 UDP 监听由 master 绑定后按本代 worker 顺序轮流分配，每个地址只有一个接收方。
 - 在 `start` 中调用 `ctx.connector.udp_listener(self.name(), name)` 获取 [`DatagramSocket`](../src/net/datagram.rs)。未分配给本 worker 的监听返回 `None`。在 `tick` 中有界调用 `recv_from`、`send_to`。通配地址监听可用 `recv_from_local` 取得目的 IP，再用 `send_from_to` 从该 IP 回复。
+- 对需要[多 worker 分流](quic-workers.md)的 QUIC 监听，覆盖 `Module::is_quic_listener(&self, name: &str) -> bool`，按监听名返回 `true`。同一个模块同时使用其他 UDP 协议时，按名称调用 `ctx.connector.udp_listeners(self.name(), name)`，将返回的所有 QUIC 接收队列交给 `Server::new`。
+- 自定义 QUIC 模块默认使用 `QuicReceiveQueues::PerWorker`。如需为 Linux 热扩容预留队列，可实现纯声明方法 `Module::quic_receive_queues`，返回 `Auto` 或 `AtLeast(n)`。策略对本模块的所有 QUIC 地址生效，普通 UDP 地址不受影响。
 - 使用受管 TLS 上下文的 QUIC 模块在 `start` 中调用 `ctx.connector.quic_server_with_context`，由核心将本 worker 分配给该模块的 UDP 监听交给 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)，在 `tick` 中驱动服务端。核心负责数据报收发、握手、连接和流调度。模块实现 `Application` 接口，定义自己的协议和配额策略。可参考 [HTTP/3 实现](../modules/http/src/v3/mod.rs)。
 - 使用 TCP 的事件驱动模块用 `ctx.connector.register_connection(&connection)` 注册连接，通过 `connection.watch_io(waker)` 接收就绪通知。明文默认订阅读，写操作遇到 `WouldBlock` 时用 `connection.set_interest(false, true)` 订阅可写，输出排空后恢复读兴趣。TLS 由核心根据握手和密文队列设置兴趣。唤醒会在核心释放锁后执行，回调应尽快返回。
 - Linux 上，模块可在同步网络唤醒时调用 [`aeg_maia::net::dispatch_ready(name, id)`](../src/net/direct.rs)。返回 `true` 时，核心按就绪顺序将连接 ID 交给对应模块的 `Module::on_network_ready`，模块须校验槽位代数。返回 `false` 时，模块须自行将任务排入工作队列。Linux 已连接 TCP 使用边沿触发，读写尚未到达 `WouldBlock` 就用完预算时，也须主动安排续跑。
@@ -233,13 +235,13 @@ pid_file = "aeg-maia-core.pid"
 
 HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参数和调整执行顺序。每个 worker 按本代配置生成只读的[阶段执行表](http-phase-engine.md#初始化和资源所有权)，旧请求在原表上恢复。
 
-UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回冲突地址和普通 UDP 的旧代接收权。旧 QUIC 地址无人接手时，原 worker 继续接收在途数据，直至排空或新一代重新启用该地址。新 worker 在其所有冲突地址的旧接收方确认释放或退出后开始接收。相同地址和模块的旧连接数据报经核心保留的 `core::quic` peer 目标直接交回所属 worker。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
+UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回冲突地址和普通 UDP 的旧代接收权。旧 QUIC 地址无人接手时，原 worker 继续接收在途数据，直至排空或新一代重新启用该地址。同一队列的所有旧接收方确认释放或退出后，新 worker 即可接收该队列，无需等其他队列交接。相同地址和模块的旧连接数据报经核心保留的 `core::quic` peer 目标直接交回所属 worker。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
 
-二进制热升级会在提交前暂停 UDP 读取，回滚时恢复。模块应将 `WouldBlock` 视为暂时无数据，只有 `quiesce` 才表示进入排空。两端须保持每个 UDP 地址的模块名及协议用途一致。使用 Core QUIC 的模块通过专用通道接收原连接的数据报。普通 UDP 模块需自行处理跨进程的会话连续性。
+二进制热升级会在提交前暂停 UDP 读取，回滚时恢复。模块应将 `WouldBlock` 视为暂时无数据，只有 `quiesce` 才表示进入排空。两端须保持每个 UDP 地址的模块名、协议用途和接收队列数一致。单队列升级帧只携带模块名，模块开发者须保证同一地址的协议用途不变。Linux 按地址和队列编号交接原有套接字。[多个 worker 共享接收队列](quic-workers.md#二进制热升级)时，仍按原连接的服务端 CID 选择转交目标。使用 Core QUIC 的模块通过专用通道接收原连接的数据报。普通 UDP 模块需自行处理跨进程的会话连续性。
 
 模块通过 `Module::shared_zones` 或兼容的 `Module::shared_regions` 声明[跨代共享区](shared-memory.md#模块接入)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、区域头、分片锁、状态和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、布局、业务键语义、分片数、`memory.shared_bytes` 或 `memory.region_bytes` 均需启动新 master，热升级会新建独立映射。
 
-`timer.backend` 在运行时选择。更换后端需要新 master，现有定时器队列不会迁移。控制协议 v5 的配置快照包含 `process.network_event_batch`、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。peer 业务数据协议保持不变。
+`timer.backend` 在运行时选择。更换后端需要新 master，现有定时器队列不会迁移。控制协议 v6 的配置快照包含 `process.network_event_batch`、worker 绑核策略、可选身份和资源限额、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。类型 13 的 `UdpGrant(indices)` 依次启用已完成交接的接收队列，使用与类型 11 相同的严格递增索引编码。该 worker 的全部接收队列都就绪时发送 `UdpOwnership(true)`。peer 业务数据协议保持不变。
 
 ## 验证与交付
 
@@ -262,6 +264,8 @@ cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan b
 export AEG_MAIA_TEST_BIN="$PWD/target/assembled/default/target/release/aeg-maia"
 export AEG_MAIA_TLS_TEST_BIN="$PWD/target/assembled/http-tls/target/release/aeg-maia"
 cargo test --locked --features runtime-tests --all-targets
+# 用内置 QUIC 客户端验证同址多 worker 分流、补拉与换代
+cargo test --locked --features runtime-tests,quic-client --test https_runtime http3_same_address_
 # 另行验证 HTTP/3，curl -V 须包含 HTTP3
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```

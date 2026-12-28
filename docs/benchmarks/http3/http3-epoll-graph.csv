@@ -1,0 +1,6 @@
+case,spins,switches,epoll,ep_switches,worker_rx,worker_triple
+g8,551,0,364,0,119,117
+g9,953,0,707,0,246,245
+g10,155,0,94,0,32,30
+g11,187,0,115,0,41,38
+g12,83,0,80,0,26,26

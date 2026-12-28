@@ -109,6 +109,43 @@ fn real_sni_selects_exact_normalized_names_and_default_certificate() {
 }
 
 #[test]
+fn wildcard_matches_one_label_and_exact_names_win_in_both_directions() {
+    let mut default = Fixture::new();
+    let other = Fixture::new();
+    default.tls.unknown_sni = SniPolicy::Reject;
+    for wildcard_is_default in [false, true] {
+        let mut names = ["*.ExAmPlE.test", "api.example.test"];
+        if !wildcard_is_default {
+            names.reverse();
+        }
+        default.tls.server_names = vec![names[0].into()];
+        default.tls.sni = vec![entry(&other, &names[1..])];
+        let server = default.tls.load().unwrap();
+        let connect = |name| {
+            handshake(
+                server.clone(),
+                client_config(&[&default, &other], true),
+                name,
+            )
+        };
+        for (name, wildcard) in [("Api.Example.Test", false), ("www.example.test", true)] {
+            let (client, _) = connect(name).unwrap();
+            assert_certificate(
+                &client,
+                if wildcard == wildcard_is_default {
+                    &default
+                } else {
+                    &other
+                },
+            );
+        }
+        for name in ["example.test", "deep.sub.example.test", "unknown.example"] {
+            assert!(connect(name).is_err(), "accepted {name}");
+        }
+    }
+}
+
+#[test]
 fn unknown_and_missing_sni_rejection_are_independent() {
     let mut default = Fixture::new();
     let other = Fixture::new();
@@ -199,6 +236,13 @@ fn sni_parse_and_dns_validation_are_strict() {
         "[::1]",
         "host:443",
         "*.example",
+        "a*.example.test",
+        "*.*.example.test",
+        "www.*.example.test",
+        "*.example.test.",
+        "*.example..test",
+        "*.127.0.0.1",
+        "*",
         "-a.example",
         "a-.example",
         "a..example",
@@ -228,6 +272,7 @@ fn sni_parse_and_dns_validation_are_strict() {
     assert!(parse(&format!("{base}server_names=['{max}']")).is_ok());
     for suffix in [
         "unknown_sni='deny'",
+        "server_names=['*.Example.Test']\n[[tls.sni]]\nserver_names=['*.example.test']\ncertificate='c'\nprivate_key='k'",
         "missing_sni=true",
         "server_names=['A.example','a.example']",
         "[[tls.sni]]\nserver_names=[]\ncertificate='c'\nprivate_key='k'",

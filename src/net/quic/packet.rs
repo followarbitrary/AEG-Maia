@@ -298,6 +298,7 @@ fn decrypt<'a>(
     Some((number, body, changed))
 }
 
+#[cfg(test)]
 pub(super) fn seal(
     level: Level,
     dcid: &[u8],
@@ -306,21 +307,35 @@ pub(super) fn seal(
     frames: &[u8],
     keys: &DirectionalKeys,
 ) -> Option<Vec<u8>> {
-    if number >= keys.packet.confidentiality_limit() {
-        return None;
-    }
-    encrypt(level, dcid, scid, number, frames, keys, false)
+    let mut out = Vec::new();
+    seal_into(level, dcid, scid, number, frames, keys, &mut out)?;
+    Some(out)
 }
 
-fn encrypt(
+pub(super) fn seal_into(
     level: Level,
     dcid: &[u8],
     scid: &[u8],
     number: u64,
     frames: &[u8],
     keys: &DirectionalKeys,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if number >= keys.packet.confidentiality_limit() {
+        return None;
+    }
+    encrypt(level, (dcid, scid), number, frames, keys, false, out)
+}
+
+fn encrypt(
+    level: Level,
+    (dcid, scid): (&[u8], &[u8]),
+    number: u64,
+    frames: &[u8],
+    keys: &DirectionalKeys,
     phase: bool,
-) -> Option<Vec<u8>> {
+    out: &mut Vec<u8>,
+) -> Option<()> {
     if number >= LIMIT
         || dcid.len() > MAX_CID
         || scid.len() > MAX_CID
@@ -333,7 +348,8 @@ fn encrypt(
     // guarantee a full protection sample even for a single-byte PING.
     let tag_len = keys.packet.tag_len();
     let mut size = 4 + frames.len() + tag_len;
-    let mut out = Vec::with_capacity((size + 52).max(if level == Level::Initial {
+    out.clear();
+    out.reserve((size + 52).max(if level == Level::Initial {
         MIN_INITIAL
     } else {
         0
@@ -354,7 +370,7 @@ fn encrypt(
             // PADDING is authenticated and covered by that field.
             size = size.max(MIN_INITIAL - out.len() - 2);
         }
-        put(size as u64, &mut out);
+        put(size as u64, out);
     }
     let offset = out.len();
     if offset + size > MAX_PACKET {
@@ -375,7 +391,7 @@ fn encrypt(
             pn,
         )
         .ok()?;
-    Some(out)
+    Some(())
 }
 
 /// 1-RTT key updates. Keep the next keys ready so unauthenticated
@@ -475,6 +491,7 @@ impl KeyPhase {
         std::mem::replace(&mut keys.remote.packet, update.remote)
     }
 
+    #[cfg(test)]
     pub(super) fn seal(
         &mut self,
         dcid: &[u8],
@@ -483,6 +500,20 @@ impl KeyPhase {
         keys: &mut Keys,
         acknowledged: Option<u64>,
     ) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.seal_into(dcid, number, frames, keys, acknowledged, &mut out)?;
+        Some(out)
+    }
+
+    pub(super) fn seal_into(
+        &mut self,
+        dcid: &[u8],
+        number: u64,
+        frames: &[u8],
+        keys: &mut Keys,
+        acknowledged: Option<u64>,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
         if self.failed >= keys.local.packet.integrity_limit() {
             return None;
         }
@@ -502,24 +533,58 @@ impl KeyPhase {
         if self.sent >= limit {
             return None;
         }
-        let packet = encrypt(
+        encrypt(
             Level::Application,
-            dcid,
-            &[],
+            (dcid, &[]),
             number,
             frames,
             &keys.local,
             self.phase,
+            out,
         )?;
         self.first_sent.get_or_insert(number);
         self.sent += 1;
-        Some(packet)
+        Some(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_buffer_reuses_initial_storage_across_keys_and_shorter_packets() {
+        let mut out = Vec::new();
+        let keys = initial(b"original");
+        seal_into(
+            Level::Initial,
+            b"client",
+            b"server",
+            0,
+            &[1],
+            &keys.local,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out.len(), MIN_INITIAL);
+        let storage = (out.as_ptr(), out.capacity());
+        for id in [b"first".as_slice(), b"second".as_slice()] {
+            let (mut server, mut keys, mut client, mut peer) =
+                super::super::handshake::tests::confirmed_pair();
+            for (number, frames) in [(0, [0x55; 1024].as_slice()), (1, &[1][..])] {
+                server
+                    .seal_into(id, number, frames, &mut keys, None, &mut out)
+                    .unwrap();
+                assert_eq!((out.as_ptr(), out.capacity()), storage);
+                let header = parse(&out, id.len()).unwrap();
+                assert_eq!(header.dcid, id);
+                assert_eq!(
+                    client.open(&header, &mut peer, number),
+                    Some((number, frames.to_vec()))
+                );
+            }
+        }
+    }
 
     #[test]
     fn local_update_needs_a_current_phase_ack_and_preserves_in_flight_packets() {

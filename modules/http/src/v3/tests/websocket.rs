@@ -273,7 +273,7 @@ fn zero_credit_defers_only_this_stream_and_preserves_coalesced_payloads() {
 
     // Both messages share a DATA frame larger than the per-message limit.
     // The HTTP/3 frame budget was already charged on its first fragment.
-    s.app.config.max_frames_per_sec = 3;
+    s.config_mut().max_frames_per_sec = 3;
     assert_eq!(pump(&mut stream, &mut s, 3, 1), b"\x81\x03abc\x82\x03def");
     assert_eq!(s.logs.len(), 2);
     assert_ne!(s.logs[0].request_id, s.logs[1].request_id);

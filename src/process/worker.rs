@@ -309,10 +309,10 @@ pub(super) fn run(
     let _timers = TimerShutdown(&ctx.timers);
     #[cfg(windows)]
     const NETWORK_TOKEN: u64 = u64::MAX - 1;
-    // Datagram readiness only needs to wake this loop; modules poll the
-    // assigned sockets during tick. Never route these events to the acceptor.
+    // Reserve a token per assigned UDP queue above the low TCP listener
+    // indices and immediately below the tagged connection reactor range.
     #[cfg(target_os = "linux")]
-    const UDP_TOKEN: u64 = crate::platform::NETWORK_LIMIT;
+    const UDP_TOKEN: u64 = crate::platform::NETWORK_TAG - crate::ipc::MAX_COLLECTION_ITEMS as u64;
     #[cfg(windows)]
     const UDP_TOKEN: u64 = u64::MAX - 2;
     #[cfg(target_os = "linux")]
@@ -355,7 +355,6 @@ pub(super) fn run(
         let mut ready_tokens = vec![CONTROL_TOKEN, NETWORK_TOKEN];
         #[cfg(windows)]
         let mut peer_poll = PeerPoll::default();
-        #[cfg(windows)]
         let mut receive_peer = peer_socket.receiver();
         // The loop owns its callback buffers. Recursive connector calls
         // during delivery still get independent notification storage.
@@ -375,7 +374,9 @@ pub(super) fn run(
                         outgoing.push_back(Wire::Activated);
                     }
                     Wire::UdpOwnership(true) if awaiting_udp => {
-                        ctx.connector.grant_final_quic(
+                        ctx.connector.grant_udp(
+                            None,
+                            true,
                             #[cfg(target_os = "linux")]
                             &poller,
                             #[cfg(target_os = "linux")]
@@ -391,6 +392,18 @@ pub(super) fn run(
                         #[cfg(target_os = "linux")]
                         ctx.connector
                             .set_udp_ownership(enabled, &poller, UDP_TOKEN)?;
+                    }
+                    Wire::UdpGrant(indices)
+                        if awaiting_udp || (!draining && ctx.accepting.load(Ordering::Acquire)) =>
+                    {
+                        ctx.connector.grant_udp(
+                            Some(&indices),
+                            awaiting_udp,
+                            #[cfg(target_os = "linux")]
+                            &poller,
+                            #[cfg(target_os = "linux")]
+                            UDP_TOKEN,
+                        )?;
                     }
                     Wire::UdpRelease(indices) => {
                         ctx.connector.release_udp(
@@ -466,11 +479,7 @@ pub(super) fn run(
             );
             if poll_peers {
                 for _attempt in 0..16 {
-                    #[cfg(target_os = "linux")]
-                    let received = peer_socket.recv();
-                    #[cfg(windows)]
-                    let received = receive_peer();
-                    let (target, message) = match received {
+                    let (target, message) = match receive_peer() {
                         Ok(Some(message)) => message,
                         Ok(None) => {
                             #[cfg(windows)]
@@ -482,8 +491,9 @@ pub(super) fn run(
                         Err(error) => return Err(error.into()),
                     };
                     if target == crate::net::quic::RELAY_MODULE {
-                        if draining && message.sender.generation > generation {
-                            ctx.connector.deliver_quic(message.payload);
+                        let same = message.sender.generation == generation;
+                        if same || (draining && message.sender.generation > generation) {
+                            ctx.connector.deliver_quic(message.payload, same);
                         }
                         continue;
                     }
@@ -510,6 +520,8 @@ pub(super) fn run(
             if ready_tokens.contains(&NETWORK_TOKEN) {
                 ctx.connector.dispatch_into(&mut notifications)?;
             }
+            #[cfg(target_os = "linux")]
+            ctx.connector.udp_readiness(UDP_TOKEN, &ready_tokens);
             ready_tokens.retain(|token| *token < UDP_TOKEN);
             if !draining && ctx.accepting.load(Ordering::Acquire) {
                 acceptor.dispatch(

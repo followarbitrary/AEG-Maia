@@ -314,9 +314,8 @@ fn last_detach_releases_queued_packets_and_blocks_delayed_deliveries() {
     relay.detach(false);
 }
 
-#[test]
-fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
-    let sockets = (0..2)
+fn shared_connector(queues: u64, mailbox: Arc<Mailbox>) -> Connector {
+    let sockets = (0..queues)
         .map(|i| {
             let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
             udp.set_nonblocking(true).unwrap();
@@ -331,9 +330,8 @@ fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
         })
         .collect();
     let connector = Connector::new().with_udp_listeners(sockets);
-    let mailbox = Arc::new(Mailbox::default());
     connector.install_quic_handoff(
-        (0..2)
+        (0..queues)
             .map(|i| Handoff {
                 #[cfg(any(target_os = "linux", windows))]
                 external: vec![],
@@ -347,6 +345,56 @@ fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
         #[cfg(windows)]
         &Arc::default(),
     );
+    connector
+}
+
+#[cfg(windows)]
+#[test]
+fn busy_shared_reader_sends_two_separately_decodable_batches() {
+    let mailbox = Arc::new(Mailbox::default());
+    let connector = shared_connector(1, mailbox.clone());
+    connector.set_windows_udp_ownership(true).unwrap();
+    let mut server = relay_server(&connector);
+    let socket = &connector.udp[0].1;
+    let addr = socket.local_addr().unwrap();
+    let relay = socket.relay().unwrap();
+    let client = (0..64)
+        .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+        .find(|s| {
+            relay
+                .owner(s.local_addr().unwrap(), Some(addr.ip()))
+                .unwrap()
+                .slot
+                == 2
+        })
+        .unwrap();
+    let data = [0xc0, 0, 0, 0, 1];
+    for i in 1..=5 * SHARED_BATCH {
+        if i == 4 * SHARED_BATCH {
+            // A discarded last packet still ends the first batch.
+            client.send_to(&[0; MAX_PAYLOAD + 2], addr).unwrap();
+        } else {
+            client.send_to(&data, addr).unwrap();
+        }
+    }
+    for expected in [1, 3, 5] {
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+        assert!(server.has_pending_work());
+        let sent = mailbox.0.lock().unwrap();
+        assert_eq!(sent.len(), expected);
+        for (i, (slot, frame)) in sent.iter().enumerate() {
+            assert_eq!(*slot, 2);
+            let count = SHARED_BATCH - usize::from(i == 3);
+            assert_eq!(frame.len(), (2 + HEADER + data.len()) * count);
+        }
+    }
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!server.has_pending_work());
+}
+
+#[test]
+fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
+    let connector = shared_connector(2, Arc::default());
     #[cfg(target_os = "linux")]
     let poller = crate::platform::Poller::new().unwrap();
     #[cfg(target_os = "linux")]

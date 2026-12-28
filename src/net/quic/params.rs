@@ -1,4 +1,5 @@
 //! QUIC v1 transport parameters exchanged in TLS extension 0x39 (RFC 9000 §18).
+use super::flows::{CONNECTION_WINDOW, WINDOW};
 use super::packet::{put, varint};
 use std::collections::BTreeSet;
 
@@ -18,14 +19,20 @@ fn integer(out: &mut Vec<u8>, id: u64, value: u64) {
     out[index] = (out.len() - index - 1) as u8;
 }
 
-pub(super) fn server(odcid: &[u8], scid: &[u8], idle_ms: u64, bidi_streams: usize) -> Vec<u8> {
+pub(super) fn server(
+    odcid: &[u8],
+    scid: &[u8],
+    idle_ms: u64,
+    bidi_streams: usize,
+    bidi_window: u64,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(96);
     bytes(&mut out, 0, odcid);
     integer(&mut out, 1, idle_ms);
     integer(&mut out, 3, 1472); // max_udp_payload_size
-    integer(&mut out, 4, 524_288); // initial_max_data
-    integer(&mut out, 6, 65_536); // initial_max_stream_data_bidi_remote
-    integer(&mut out, 7, 65_536); // initial_max_stream_data_uni
+    integer(&mut out, 4, CONNECTION_WINDOW); // initial_max_data
+    integer(&mut out, 6, bidi_window); // initial_max_stream_data_bidi_remote
+    integer(&mut out, 7, WINDOW); // initial_max_stream_data_uni
     integer(&mut out, 8, bidi_streams as u64); // initial_max_streams_bidi
     integer(&mut out, 9, 8); // initial_max_streams_uni
     integer(&mut out, 11, 25); // max_ack_delay in milliseconds
@@ -125,11 +132,17 @@ mod tests {
 
     #[test]
     fn server_advertises_the_receive_limits_and_both_connection_ids() {
+        check_server_parameters(65_536);
+        check_server_parameters(super::super::flows::SHARED_WINDOW);
+    }
+
+    fn check_server_parameters(bidi_window: u64) {
         let encoded = server(
             b"original",
             b"server",
             10_000,
             DEFAULT_CONCURRENT_BIDI_STREAMS,
+            bidi_window,
         );
         let mut remaining = encoded.as_slice();
         let mut values = BTreeMap::new();
@@ -144,7 +157,7 @@ mod tests {
             (1, 10_000),
             (3, 1472),
             (4, 524_288),
-            (6, 65_536),
+            (6, bidi_window),
             (7, 65_536),
             (8, 128),
             (9, 8),

@@ -151,8 +151,9 @@ const MAX_PENDING: usize = 16384;
 const PACKET_BYTES: usize = 160 + 1472;
 const STALL: Duration = Duration::from_millis(100);
 // Older binaries can read only 16 messages per coarse Winsock timeout.
-// Give an actively progressing upgrade reader time to finish its FIFO.
-const MAX_AGE: Duration = Duration::from_secs(10);
+// Budget one 16 ms turn per batch for a full FIFO, but only while the
+// reader continues making progress. A stalled reader still gets 100 ms.
+const MAX_AGE: Duration = Duration::from_millis(MAX_PENDING.div_ceil(16) as u64 * 16);
 
 enum Route {
     Upgrade(Arc<Sender>),
@@ -351,7 +352,8 @@ mod tests {
         {
             let mut queues = pending.queues.lock().unwrap();
             let dest = &mut queues.blocked[0];
-            dest.packets[0].0 -= STALL * 2;
+            // A full backlog can take longer than ten seconds to drain.
+            dest.packets[0].0 -= Duration::from_secs(12);
         }
         while rx.read(|_| Ok(())).unwrap().is_some() {}
         assert!(!pending.flush());

@@ -241,6 +241,7 @@ impl Handshake {
 #[cfg(test)]
 pub(super) mod tests {
     use super::super::DEFAULT_CONCURRENT_BIDI_STREAMS;
+    use super::super::flows::WINDOW;
     use super::super::packet::{self, varint};
     use super::*;
     use rustls::pki_types::PrivatePkcs8KeyDer;
@@ -300,7 +301,13 @@ pub(super) mod tests {
         Handshake::new(
             config,
             CLIENT,
-            params::server(ORIGINAL, SERVER, 5000, DEFAULT_CONCURRENT_BIDI_STREAMS),
+            params::server(
+                ORIGINAL,
+                SERVER,
+                5000,
+                DEFAULT_CONCURRENT_BIDI_STREAMS,
+                WINDOW,
+            ),
             packet::initial(ORIGINAL),
         )
         .unwrap()
@@ -364,7 +371,13 @@ pub(super) mod tests {
         assert!(!client.is_handshaking());
         assert_eq!(
             client.quic_transport_parameters().unwrap(),
-            params::server(ORIGINAL, SERVER, 5000, DEFAULT_CONCURRENT_BIDI_STREAMS)
+            params::server(
+                ORIGINAL,
+                SERVER,
+                5000,
+                DEFAULT_CONCURRENT_BIDI_STREAMS,
+                WINDOW
+            )
         );
         let info = server.info.as_ref().unwrap();
         assert_eq!(info.server_name.as_deref(), Some("localhost"));

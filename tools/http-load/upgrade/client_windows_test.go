@@ -21,17 +21,89 @@ func TestRequestByteRepeatsSpanPhasesAndExcludeControlStreams(t *testing.T) {
 	end.record(&before, []logging.Frame{
 		&logging.StreamFrame{StreamID: 0, Length: 40},
 		&logging.StreamFrame{StreamID: 4, Length: 80},
-	})
+	}, nil, 0)
 	end.record(&finish, []logging.Frame{
 		&logging.StreamFrame{StreamID: 0, Offset: 40, Length: 5},
 		&logging.StreamFrame{StreamID: 4, Offset: 60, Length: 50},
 		&logging.StreamFrame{StreamID: 4, Offset: 30, Length: 10},
 		&logging.StreamFrame{StreamID: 2, Length: 100},
 		&logging.PingFrame{},
-	})
+	}, nil, 0)
 	got := finish.counts()
 	if got["request_bytes"] != 65 || got["repeated_request_bytes"] != 30 || before.repeatedBytes.Load() != 0 {
 		t.Fatalf("request accounting: %v", got)
+	}
+}
+
+func TestH3TraceKeepsFirstFinishRepeatAndFollowsOriginalAck(t *testing.T) {
+	var end h3Offsets
+	var startup, finish h3Packets
+	var sample h3Repeat
+	trace := h3Trace{sample: &sample, finish: &finish}
+	var tracer logging.ConnectionTracer
+	trace.watch(&tracer)
+	send := func(p *h3Packets, pn logging.PacketNumber, id logging.StreamID, offset, length logging.ByteCount) {
+		end.record(p, []logging.Frame{&logging.StreamFrame{StreamID: id, Offset: offset, Length: length}}, &trace, pn)
+	}
+	ack := func(pn logging.PacketNumber) {
+		tracer.ReceivedShortHeaderPacket(nil, 0, 0, []logging.Frame{
+			&logging.AckFrame{AckRanges: []logging.AckRange{{Smallest: pn, Largest: pn}}},
+		})
+	}
+	send(&startup, 1, 0, 0, 100)
+	send(&startup, 2, 4, 0, 10)
+	send(&startup, 3, 4, 5, 10)
+	ack(2)
+	if sample.Repeated != 0 || startup.repeatedBytes.Load() != 5 {
+		t.Fatal("startup repeat leaked into the finish sample")
+	}
+	var rtt logging.RTTStats
+	rtt.UpdateRTT(4*time.Millisecond, 0, time.Now())
+	rtt.SetMaxAckDelay(5 * time.Millisecond)
+	tracer.UpdatedMetrics(&rtt, 100, 80, 2)
+	trace.ptoCount = 1
+	send(&finish, 4, 4, 15, 5)
+	send(&finish, 5, 4, 12, 10)
+	send(&finish, 6, 4, 16, 4)
+	ack(4)
+	tracer.UpdatedMetrics(&rtt, 120, 0, 0)
+	if sample.Original != 3 || sample.Packet != 5 || sample.Repeated != 8 || sample.Stream != 4 ||
+		sample.Offset != 12 || sample.LargestAck != 2 || sample.OriginalAckAfter != -1 ||
+		sample.PTOCount != 1 || sample.InFlight != 80 || sample.BasePTO != rtt.PTO(true).Microseconds() ||
+		sample.LastAck < 0 || sample.LastReceived < 0 || sample.Elapsed < 0 || sample.GoElapsed < 0 {
+		t.Fatalf("wrong first repeat sample: %+v", sample)
+	}
+	ack(3)
+	if sample.OriginalAckAfter < 0 || finish.repeatedBytes.Load() != 12 || finish.requestBytes.Load() != 19 {
+		t.Fatalf("missing late ACK or incorrect totals: %+v %v", sample, finish.counts())
+	}
+}
+
+func TestH3TraceBoundsPreserveTotals(t *testing.T) {
+	var end h3Offsets
+	var finish h3Packets
+	var sample h3Repeat
+	trace := h3Trace{sample: &sample, finish: &finish}
+	send := func(i int) {
+		end.record(&finish, []logging.Frame{&logging.StreamFrame{
+			StreamID: 0, Offset: logging.ByteCount(i), Length: 1,
+		}}, &trace, logging.PacketNumber(i))
+	}
+	for i := range len(trace.first) + 1 {
+		send(i)
+	}
+	send(len(trace.first))
+	if sample.Original != -1 || sample.Elapsed != -1 || finish.repeatedBytes.Load() != 1 {
+		t.Fatalf("untracked range: %+v", sample)
+	}
+	var samples [42]h3Repeat
+	for i := 1; i < len(samples); i++ {
+		samples[i] = sample
+	}
+	report := h3RepeatReport(samples[:])
+	got := report["samples"].([]h3Repeat)
+	if report["clients"] != 41 || len(got) != 32 || got[0].Client != 1 || got[31].Client != 32 {
+		t.Fatalf("incorrect sample limit or client count: %v", report)
 	}
 }
 
@@ -42,6 +114,18 @@ func TestInitialH3MigrationOptions(t *testing.T) {
 	}{
 		{options{Mode: "h3", Baseline: true}, true},
 		{options{Mode: "h3", H3ProbeSockets: 64}, true},
+		{options{Mode: "h3", H3TraceRepeats: true}, true},
+		{options{Mode: "h3", H3FinishWait: time.Minute}, true},
+		{options{Mode: "h3", H3FinishWait: -1}, false},
+		{options{Mode: "udp", H3FinishWait: time.Minute}, false},
+		{options{Mode: "h3", InitialBinary: "old", H3Ingress: "proxy"}, true},
+		{options{Mode: "h3", InitialBinary: "old", H3Ingress: "proxy", H3KeepPrimary: true}, true},
+		{options{Mode: "h3", InitialBinary: "old", H3Ingress: "proxy", QuiesceInitialH3: true}, false},
+		{options{Mode: "h3", InitialBinary: "old", H3Ingress: "proxy", Baseline: true}, false},
+		{options{Mode: "h3", H3Ingress: "proxy"}, false},
+		{options{Mode: "h3", H3KeepPrimary: true}, false},
+		{options{Mode: "udp", InitialBinary: "old", H3Ingress: "proxy"}, false},
+		{options{Mode: "udp", H3TraceRepeats: true}, false},
 		{options{Mode: "h3", H3ProbeSockets: -1}, false},
 		{options{Mode: "h3", H3ProbeSockets: 2049}, false},
 		{options{Mode: "tcp", H3ProbeSockets: 64}, false},
@@ -59,6 +143,22 @@ func TestInitialH3MigrationOptions(t *testing.T) {
 	}
 }
 
+func TestProbeProgressRequiresNewWorkOnEveryLane(t *testing.T) {
+	var p probeProgress
+	p[0].Store(90)
+	p[1].Store(3)
+	done := p.nextRound(2)
+	p[0].Add(100)
+	p[1].Add(1)
+	if done() {
+		t.Fatal("an old in-flight completion counted as a new probe")
+	}
+	p[1].Add(1)
+	if !done() {
+		t.Fatal("inactive lanes must not delay handoff")
+	}
+}
+
 func TestH3ProbeSocketsBindAtStartAndCloseOnFailure(t *testing.T) {
 	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -67,7 +167,7 @@ func TestH3ProbeSocketsBindAtStartAndCloseOnFailure(t *testing.T) {
 	defer server.Close()
 	var m metrics
 	m.rotate()
-	w, _, err := newH3(t.TempDir(), server.LocalAddr().String(), 1, &m, nil, 2)
+	w, _, err := newH3(t.TempDir(), server.LocalAddr().String(), 1, &m, nil, 2, false)
 	if err != nil {
 		t.Fatal(err)
 	}

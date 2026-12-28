@@ -177,12 +177,14 @@ fn drained_quic(remove_udp: bool) {
     let roots = certificates(&server);
     let (tcp, udp) = reserve();
     let addr = udp.local_addr().unwrap();
+    // The test deliberately stalls an incomplete HTTPS header. On busy hosts
+    // the upgrade can exceed the default two-second minimum read rate grace.
     let mut config = config(addr, "v1", "old")
         .replace("workers = 2", "workers = 1")
         .replace("drain_timeout_ms = 3000", "drain_timeout_ms = 0")
         .replace(
             "version = \"v1\"",
-            "versions = ['v1','v3']\nheader_timeout_ms = 30000",
+            "versions = ['v1','v3']\nheader_timeout_ms = 30000\nmin_read_bytes_per_sec = 0",
         );
     drop((tcp, udp));
     server.start(&config);

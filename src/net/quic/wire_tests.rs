@@ -55,6 +55,8 @@ impl Application for Echo {
     type Uni = ();
     type Bidi = (u64, bool); // stream ID and pending short DATA
 
+    const INCREMENTAL_BIDI_INPUT: bool = true;
+
     fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
     }
@@ -201,13 +203,22 @@ fn test_config() -> Config {
 
 // Prepare a valid coalesced Finished and 1-RTT stream data at a known time.
 fn flight() -> Flight {
+    flight_on(Vec::new(), flows::WINDOW)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn assert_listener_window(socket: DatagramSocket, expected: u64) {
+    flight_on(vec![socket], expected);
+}
+
+fn flight_on(sockets: Vec<DatagramSocket>, expected_bidi_window: u64) -> Flight {
     let now = Instant::now();
     let (tls, mut client) = endpoints(ALPN, PARAMS);
     let mut server = Server::new(
         test_config(),
         tls,
         Echo::default(),
-        Vec::new(),
+        sockets,
         TimerService::new(),
     );
     let route = Route {
@@ -279,7 +290,13 @@ fn flight() -> Flight {
     };
     assert_eq!(
         client.quic_transport_parameters().unwrap(),
-        params::server(ORIGINAL, id, test_config().idle_timeout_ms, 128)
+        params::server(
+            ORIGINAL,
+            id,
+            test_config().idle_timeout_ms,
+            128,
+            expected_bidi_window
+        )
     );
     let mut datagram = packet::seal(
         Level::Handshake,

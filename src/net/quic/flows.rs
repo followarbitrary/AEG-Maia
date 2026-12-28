@@ -11,8 +11,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-const WINDOW: u64 = 65536;
-const CONNECTION_WINDOW: u64 = 524288;
+pub(super) const WINDOW: u64 = 65536;
+pub(super) const CONNECTION_WINDOW: u64 = 524288;
+// One Winsock reader must process the combined initial credit of every
+// uploader. Start with a smaller burst, then grow on sustained consumption.
+pub(super) const SHARED_WINDOW: u64 = 8 << 10;
 const MAX_STREAMS: u64 = 1 << 60;
 const FRAME_BYTES: usize = 1024;
 // Type, stream ID, offset and length, including the largest supported varints.
@@ -45,27 +48,26 @@ pub(super) struct PathLimits {
 
 // Advertised offsets never decrease. Only bytes actually consumed by the
 // application qualify for growth, excluding gaps, resets and discarded data.
-struct ReceiveWindow<const INITIAL: u64, const MAX: u64> {
+struct ReceiveWindow<const MAX: u64> {
     size: u64,
     delivered: u64,
     previous: Option<Instant>,
 }
 
-impl<const INITIAL: u64, const MAX: u64> Default for ReceiveWindow<INITIAL, MAX> {
-    fn default() -> Self {
+impl<const MAX: u64> ReceiveWindow<MAX> {
+    fn new(size: u64) -> Self {
         Self {
-            size: INITIAL,
+            size,
             delivered: 0,
             previous: None,
         }
     }
-}
 
-impl<const INITIAL: u64, const MAX: u64> ReceiveWindow<INITIAL, MAX> {
     fn advance(
         &mut self,
         limit: &mut u64,
         consumed: u64,
+        initial: u64,
         now: Instant,
         rtt: Duration,
         free: impl FnOnce() -> usize,
@@ -81,12 +83,12 @@ impl<const INITIAL: u64, const MAX: u64> ReceiveWindow<INITIAL, MAX> {
                 .is_some_and(|then| now.saturating_duration_since(then) <= rtt.saturating_mul(2));
         self.previous = active.then_some(now);
         self.delivered = 0;
-        if rapid || self.size > INITIAL {
+        if rapid || self.size > initial {
             // Leave room for reassembly growth and other streams. This is
             // only a hint; actual storage must still pass Budget::retain.
             let available = free() as u64 / 2;
             if available < self.size {
-                self.size = INITIAL.max(self.size / 2);
+                self.size = initial.max(self.size / 2);
             } else if rapid && self.size < MAX && available >= 2 * self.size {
                 self.size *= 2;
             }
@@ -275,7 +277,7 @@ enum Role<A: Application> {
 struct Flow<A: Application> {
     rx: Recv,
     limit: u64,
-    window: ReceiveWindow<WINDOW, { 1 << 20 }>,
+    window: ReceiveWindow<{ 1 << 20 }>,
     tx: SendBuffer,
     role: Role<A>,
     stopped: bool,
@@ -284,17 +286,17 @@ struct Flow<A: Application> {
 }
 
 impl<A: Application> Flow<A> {
-    fn new(role: Role<A>, limit: u64) -> Self {
+    fn new(role: Role<A>, send_limit: u64, receive_limit: u64) -> Self {
         Self {
             rx: Recv::default(),
-            limit: WINDOW,
-            window: Default::default(),
+            limit: receive_limit,
+            window: ReceiveWindow::new(receive_limit),
             role,
             stopped: false,
             waker: None,
             deadline: None,
             tx: SendBuffer {
-                limit,
+                limit: send_limit,
                 ..Default::default()
             },
         }
@@ -387,7 +389,8 @@ pub(super) struct Flows<A: Application> {
     pub(super) session: A::Session,
     rx_total: u64,
     rx_limit: u64,
-    rx_window: ReceiveWindow<CONNECTION_WINDOW, { 2 << 20 }>,
+    rx_window: ReceiveWindow<{ 2 << 20 }>,
+    small_bidi_window: bool,
     consumed: u64,
     tx_total: u64,
     // The initial window stays fixed while MAX_STREAMS grows cumulatively.
@@ -408,7 +411,7 @@ pub(super) struct Flows<A: Application> {
 }
 
 impl<A: Application> Flows<A> {
-    pub(super) fn new(bidi_streams: usize) -> Self {
+    pub(super) fn new(bidi_streams: usize, small_bidi_window: bool) -> Self {
         Self {
             open: BTreeMap::new(),
             ready: Ready::default(),
@@ -416,7 +419,8 @@ impl<A: Application> Flows<A> {
             session: Default::default(),
             rx_total: 0,
             rx_limit: CONNECTION_WINDOW,
-            rx_window: Default::default(),
+            rx_window: ReceiveWindow::new(CONNECTION_WINDOW),
+            small_bidi_window,
             consumed: 0,
             tx_total: 0,
             bidi_window: bidi_streams as u64,
@@ -430,6 +434,14 @@ impl<A: Application> Flows<A> {
             buffered: 0,
             draining: false,
             first_request_until: None,
+        }
+    }
+
+    pub(super) fn initial_bidi_window(&self) -> u64 {
+        if self.small_bidi_window {
+            SHARED_WINDOW
+        } else {
+            WINDOW
         }
     }
 }
@@ -459,7 +471,7 @@ impl<A: Application> Flows<A> {
     }
 
     fn add_control(&mut self, id: u64, limit: u64, initial: Vec<u8>) {
-        let mut control = Flow::new(Role::Control, limit);
+        let mut control = Flow::new(Role::Control, limit, WINDOW);
         control.tx.output.data = initial.into();
         self.buffered += control.buffered();
         self.open.insert(id, control);
@@ -731,8 +743,9 @@ impl<A: Application> Flows<A> {
         self.ready.pending.insert(id);
         if uni {
             self.open
-                .insert(id, Flow::new(Role::Uni(Default::default()), 0));
+                .insert(id, Flow::new(Role::Uni(Default::default()), 0, WINDOW));
         } else {
+            let initial = self.initial_bidi_window();
             // The timer may run after a receive batch. Never let a late
             // stream or an out-of-order higher ID consume the grace.
             let result = if self.draining
@@ -747,14 +760,16 @@ impl<A: Application> Flows<A> {
             let limit = service.config.max_bidi_total;
             match result {
                 Poll::Ready(Some(stream)) => {
-                    self.open
-                        .insert(id, Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data));
+                    self.open.insert(
+                        id,
+                        Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data, initial),
+                    );
                     self.accepted(id, limit);
                 }
                 Poll::Ready(None) => {
                     self.reject(space, id);
                     // Still track offsets until FIN or RESET_STREAM.
-                    let mut flow = Flow::new(Role::Discard, 0);
+                    let mut flow = Flow::new(Role::Discard, 0, initial);
                     flow.stopped = true;
                     self.open.insert(id, flow);
                 }
@@ -766,7 +781,7 @@ impl<A: Application> Flows<A> {
                     };
                     self.open.insert(
                         id,
-                        Flow::new(Role::Admitting(Box::new(opening)), peer.bidi_data),
+                        Flow::new(Role::Admitting(Box::new(opening)), peer.bidi_data, initial),
                     );
                 }
             }
@@ -1012,6 +1027,7 @@ impl<A: Application> Flows<A> {
         let start = candidates.partition_point(|id| *id < self.next_send);
         let transport_base = base;
         let defer_uploads = self.upload_pacing.on_turn(ctx.now);
+        let initial = self.initial_bidi_window();
         for &id in candidates[start..].iter().chain(&candidates[..start]) {
             let base = transport_base + A::session_buffered(&self.session);
             for sid in Self::extra_ids().filter(|&sid| !A::batch_uni(sid)) {
@@ -1151,6 +1167,7 @@ impl<A: Application> Flows<A> {
                     && flow.window.advance(
                         &mut flow.limit,
                         flow.rx.consumed(),
+                        initial,
                         ctx.now,
                         path.rtt,
                         || {
@@ -1278,14 +1295,18 @@ impl<A: Application> Flows<A> {
             ctx.wake_at(at);
         }
         let base = transport_base + A::session_buffered(&self.session);
-        if self
-            .rx_window
-            .advance(&mut self.rx_limit, self.consumed, ctx.now, path.rtt, || {
+        if self.rx_window.advance(
+            &mut self.rx_limit,
+            self.consumed,
+            CONNECTION_WINDOW,
+            ctx.now,
+            path.rtt,
+            || {
                 lease
                     .buffer_limit()
                     .saturating_sub(base + space.buffered() + self.buffered)
-            })
-        {
+            },
+        ) {
             command(space, &[0x10, self.rx_limit]);
         }
         Ok(())

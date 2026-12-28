@@ -303,7 +303,7 @@ fn service() -> Service<TestApp> {
 }
 
 fn request() -> (Flows<TestApp>, Space) {
-    let mut flows = Flows::new(100);
+    let mut flows = Flows::new(100, false);
     let mut space = Space::default();
     flows
         .open(
@@ -432,6 +432,10 @@ impl Session {
     }
 
     fn with_stream_limit(budget: usize, streams: usize) -> Self {
+        Self::with_windows(budget, streams, false)
+    }
+
+    fn with_windows(budget: usize, streams: usize, small_bidi_window: bool) -> Self {
         let service = service();
         let peer = Peer {
             max_data: 1 << 24,
@@ -440,7 +444,7 @@ impl Session {
             uni_streams: 3,
             ..Default::default()
         };
-        let mut flows = Flows::new(streams);
+        let mut flows = Flows::new(streams, small_bidi_window);
         flows.start(&peer, &service.app);
         Self {
             flows,
@@ -903,6 +907,73 @@ fn buffered_reply_credit_requires_fin_and_an_empty_queue_on_that_stream() {
     s.tick(1);
     assert_eq!(s.transfer(0).first_reply_credit, 0);
     assert_eq!(s.transfer(4).first_reply_credit, 0);
+}
+
+#[test]
+fn shared_request_credit_also_limits_deferred_and_rejected_final_sizes() {
+    let mut s = Session::with_windows(1 << 20, 100, true);
+    s.open(0).unwrap();
+    s.lease.busy.set(true);
+    s.open(4).unwrap();
+    s.flows.drain();
+    s.open(8).unwrap();
+    s.open(2).unwrap();
+    assert!(matches!(s.flows.open[&0].role, Role::Bidi(_)));
+    assert!(matches!(s.flows.open[&4].role, Role::Admitting(_)));
+    assert!(matches!(s.flows.open[&8].role, Role::Discard));
+    assert_eq!(s.flows.rx_limit, CONNECTION_WINDOW);
+    for (id, limit) in [
+        (0, SHARED_WINDOW),
+        (4, SHARED_WINDOW),
+        (8, SHARED_WINDOW),
+        (2, WINDOW),
+    ] {
+        s.flows.receive(id, limit - 1, b"x", false).unwrap();
+        assert_eq!(s.flows.receive(id, limit, b"x", false), Err(3));
+        assert_eq!(
+            s.flows.cancel(&mut s.space, id, Some(limit + 1)),
+            Err(Close::Transport(3))
+        );
+        s.flows.cancel(&mut s.space, id, Some(limit)).unwrap();
+    }
+}
+
+#[test]
+fn shared_upload_credit_grows_then_returns_to_its_own_floor() {
+    let mut s = Session::with_windows(1 << 20, 100, true);
+    let mut offset = s.begin(0, SINK);
+    let mut other = s.lease.child();
+    for turn in 1..=5 {
+        if turn == 3 {
+            // Enough to hold one real batch, without spare capacity for
+            // another increase or a return to the dedicated queue default.
+            assert!(other.retain(other.buffer_limit() - (SHARED_WINDOW * 3 / 2) as usize));
+        }
+        let len = if turn < 3 {
+            SHARED_WINDOW / 2
+        } else {
+            SHARED_WINDOW
+        };
+        let old_limit = s.flows.open[&0].limit;
+        s.flows
+            .receive(0, offset, &vec![0; len as usize], false)
+            .unwrap();
+        offset += len;
+        s.check_budget();
+        s.tick(turn);
+        s.delivered();
+        let flow = &s.flows.open[&0];
+        assert!(flow.limit >= old_limit);
+        assert_eq!(
+            flow.limit - offset,
+            if turn == 2 {
+                2 * SHARED_WINDOW
+            } else {
+                SHARED_WINDOW
+            }
+        );
+        assert_eq!(flow.rx.consumed(), offset);
+    }
 }
 
 #[test]

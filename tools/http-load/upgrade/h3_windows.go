@@ -75,10 +75,13 @@ type h3Run struct {
 	probes       []*quic.Transport
 	remote       *net.UDPAddr
 	nextProbe    atomic.Uint64
+	progress     *probeProgress
+	finishWait   time.Duration
 
-	phase atomic.Uint32
-	old   [3]h3Packets
-	fresh h3Packets
+	phase   atomic.Uint32
+	old     [3]h3Packets
+	fresh   h3Packets
+	repeats []h3Repeat
 
 	mu      sync.Mutex
 	ok      map[string]int
@@ -86,7 +89,7 @@ type h3Run struct {
 	samples map[string]string
 }
 
-func newH3(dir, addr string, clients int, m *metrics, gate *h3ProbeGate, probeSockets int) (workload, string, error) {
+func newH3(dir, addr string, clients int, m *metrics, gate *h3ProbeGate, probeSockets int, traceRepeats bool) (workload, string, error) {
 	if clients < 1 || clients > 2048-4 {
 		return nil, "", fmt.Errorf("HTTP/3 requires 1 to 2044 established clients, leaving room for 4 fresh probes")
 	}
@@ -100,6 +103,9 @@ func newH3(dir, addr string, clients int, m *metrics, gate *h3ProbeGate, probeSo
 		ctx: ctx, cancel: cancel, release: make(chan struct{}),
 		ready: make(chan struct{}, 2*clients), failed: make(chan error, 1),
 		ok: make(map[string]int), errors: make(map[string]int), samples: make(map[string]string),
+	}
+	if traceRepeats {
+		h.repeats = make([]h3Repeat, clients)
 	}
 	if probeSockets > 0 {
 		h.remote, err = net.ResolveUDPAddr("udp4", addr)
@@ -194,7 +200,7 @@ func (p *h3Packets) counts() map[string]uint64 {
 // retransmits a different frame size or crosses a measurement boundary.
 type h3Offsets [2]logging.ByteCount
 
-func (end *h3Offsets) record(p *h3Packets, frames []logging.Frame) {
+func (end *h3Offsets) record(p *h3Packets, frames []logging.Frame, trace *h3Trace, pn logging.PacketNumber) {
 	for _, frame := range frames {
 		f, ok := frame.(*logging.StreamFrame)
 		if !ok || (f.StreamID != 0 && f.StreamID != 4) || f.Length == 0 {
@@ -202,14 +208,19 @@ func (end *h3Offsets) record(p *h3Packets, frames []logging.Frame) {
 		}
 		i := f.StreamID / 4
 		p.requestBytes.Add(uint64(f.Length))
-		if f.Offset < end[i] {
-			p.repeatedBytes.Add(uint64(min(f.Length, end[i]-f.Offset)))
+		repeated := min(f.Length, max(0, end[i]-f.Offset))
+		if repeated > 0 {
+			p.repeatedBytes.Add(uint64(repeated))
+		}
+		if trace != nil {
+			trace.sent(p, pn, f, repeated)
 		}
 		end[i] = max(end[i], f.Offset+f.Length)
 	}
 }
 
-func (h *h3Run) dial(ctx context.Context, fresh bool) (quic.Connection, error) {
+func (h *h3Run) dial(ctx context.Context, client int) (quic.Connection, error) {
+	fresh := client < 0
 	packets := func() *h3Packets {
 		if fresh {
 			return &h.fresh
@@ -220,24 +231,35 @@ func (h *h3Run) dial(ctx context.Context, fresh bool) (quic.Connection, error) {
 		DisablePathMTUDiscovery: true, Versions: []quic.Version{quic.Version1},
 		Tracer: func(context.Context, logging.Perspective, quic.ConnectionID) *logging.ConnectionTracer {
 			var offsets h3Offsets
-			return &logging.ConnectionTracer{
+			var trace *h3Trace
+			if !fresh && h.repeats != nil {
+				trace = &h3Trace{sample: &h.repeats[client], finish: &h.old[2]}
+			}
+			tracer := &logging.ConnectionTracer{
 				SentLongHeaderPacket: func(*logging.ExtendedHeader, logging.ByteCount, logging.ECN, *logging.AckFrame, []logging.Frame) {
 					packets().sent.Add(1)
 				},
-				SentShortHeaderPacket: func(_ *logging.ShortHeader, _ logging.ByteCount, _ logging.ECN, _ *logging.AckFrame, frames []logging.Frame) {
+				SentShortHeaderPacket: func(hdr *logging.ShortHeader, _ logging.ByteCount, _ logging.ECN, _ *logging.AckFrame, frames []logging.Frame) {
 					p := packets()
 					p.sent.Add(1)
-					offsets.record(p, frames)
+					offsets.record(p, frames, trace, hdr.PacketNumber)
 				},
 				LostPacket: func(logging.EncryptionLevel, logging.PacketNumber, logging.PacketLossReason) {
 					packets().lost.Add(1)
 				},
 				UpdatedPTOCount: func(n uint32) {
+					if trace != nil {
+						trace.ptoCount = n
+					}
 					if n != 0 {
 						packets().pto.Add(1)
 					}
 				},
 			}
+			if trace != nil {
+				trace.watch(tracer)
+			}
+			return tracer
 		},
 	}
 	if fresh && len(h.probes) > 0 {
@@ -421,7 +443,7 @@ func (h *h3Run) established(id int, dialing chan struct{}) {
 		return
 	}
 	start := preciseNow()
-	q, err := h.dial(h.ctx, false)
+	q, err := h.dial(h.ctx, id)
 	<-dialing
 	h.result("h3_dial", start, err)
 	if err != nil {
@@ -438,7 +460,7 @@ func (h *h3Run) established(id int, dialing chan struct{}) {
 	<-done
 }
 
-func (h *h3Run) health() {
+func (h *h3Run) health(lane int) {
 	defer h.wg.Done()
 	for {
 		select {
@@ -447,13 +469,16 @@ func (h *h3Run) health() {
 		default:
 		}
 		h.gate.run(h.healthProbe)
+		if h.progress != nil {
+			h.progress[lane].Add(1)
+		}
 	}
 }
 
 func (h *h3Run) healthProbe() {
 	start := preciseNow()
 	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Second)
-	q, err := h.dial(ctx, true)
+	q, err := h.dial(ctx, -1)
 	if err != nil {
 		h.result("h3_health_dial_error", start, err)
 	} else {
@@ -500,9 +525,9 @@ func (h *h3Run) start() error {
 		}
 	}
 	h.phase.Store(1)
-	for range min(4, h.clients) {
+	for lane := range min(4, h.clients) {
 		h.wg.Add(1)
-		go h.health()
+		go h.health(lane)
 	}
 	return nil
 }
@@ -510,18 +535,26 @@ func (h *h3Run) start() error {
 func (h *h3Run) stop() map[string]any {
 	h.phase.Store(2)
 	close(h.release)
-	timer := time.AfterFunc(20*time.Second, h.cancel)
+	wait := h.finishWait
+	if wait == 0 {
+		wait = 20 * time.Second
+	}
+	timer := time.AfterFunc(wait, h.cancel)
 	h.wg.Wait()
 	h.closeProbes()
 	timer.Stop()
 	h.cancel()
 	h.origin.CloseClientConnections()
 	h.origin.Close()
-	return map[string]any{
+	result := map[string]any{
 		"ok": h.ok, "errors": h.errors, "samples": h.samples,
 		"client_packets": map[string]any{
 			"startup": h.old[0].counts(), "measured": h.old[1].counts(),
 			"finish": h.old[2].counts(), "fresh": h.fresh.counts(),
 		},
 	}
+	if h.repeats != nil {
+		result["finish_repeats"] = h3RepeatReport(h.repeats)
+	}
+	return result
 }

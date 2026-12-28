@@ -200,7 +200,7 @@ fn encode<'a>(index: usize, datagram: &Datagram, out: &'a mut Frame) -> Option<&
 }
 
 // Only readers of the same shared queue batch their messages. Collect at
-// most SHARED_BATCH packets during one turn and send before leaving that
+// most SHARED_BATCH packets at a time and send before leaving that
 // socket. On Windows only the bounded outbox can retain blocked batches.
 #[derive(Default)]
 pub(super) struct Batch(Vec<(PeerInfo, Vec<u8>)>);
@@ -852,6 +852,40 @@ mod upgrade_tests {
     impl PeerDirectory for Directory {
         fn peers(&self) -> Vec<PeerInfo> {
             vec![self.0.lock().unwrap().clone()]
+        }
+    }
+
+    #[test]
+    fn only_a_shared_windows_listener_advertises_reduced_request_credit() {
+        use super::super::{flows, wire_tests};
+        for shared in [false, true] {
+            let worker = planned_connector(
+                Handoff {
+                    label: 7,
+                    shared: if shared {
+                        (0..2)
+                            .map(|slot| Target {
+                                label: 7 + slot as u64,
+                                generation: 1,
+                                slot,
+                                index: 0,
+                                inbox: None,
+                            })
+                            .collect()
+                    } else {
+                        vec![]
+                    },
+                    previous: vec![],
+                    external: vec![],
+                },
+                Arc::new(LocalPeers),
+            );
+            let expected = if cfg!(windows) && shared {
+                flows::SHARED_WINDOW
+            } else {
+                flows::WINDOW
+            };
+            wire_tests::assert_listener_window(worker.udp[0].1.clone(), expected);
         }
     }
 

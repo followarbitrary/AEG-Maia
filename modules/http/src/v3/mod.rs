@@ -128,6 +128,7 @@ impl quic::Application for Http3 {
     const REJECTED: u64 = 0x10b;
     const OVERLOADED: u64 = 0x107;
     const MIN_WRITE: usize = DATA_PREFIX + 1;
+    const INCREMENTAL_BIDI_INPUT: bool = true;
 
     const EXTRA_UNI_STREAMS: u64 = 2;
 

@@ -78,7 +78,7 @@ pub(super) struct Connection<A: Application> {
 
 impl<A: Application> Connection<A> {
     pub fn new(
-        service: &Service<A>,
+        server: &super::Server<A>,
         route: Route,
         local: Cid,
         header: &Header<'_>,
@@ -86,6 +86,7 @@ impl<A: Application> Connection<A> {
         lease: A::Budget,
         now: Instant,
     ) -> Result<Self, u64> {
+        let service = &server.service;
         let config = &service.config;
         let idle = config.idle_timeout_ms.max(config.keep_alive_timeout_ms);
         // Advertise and enforce the same window for the connection's lifetime.
@@ -93,10 +94,24 @@ impl<A: Application> Connection<A> {
         if !(1..=super::MAX_CONCURRENT_BIDI_STREAMS).contains(&bidi_streams) {
             return Err(1); // INTERNAL_ERROR
         }
+        let use_small_window = cfg!(windows)
+            && A::INCREMENTAL_BIDI_INPUT
+            && server
+                .sockets
+                .get(route.socket)
+                .and_then(super::DatagramSocket::relay)
+                .is_some_and(super::Relay::shared);
+        let flows = Flows::new(bidi_streams, use_small_window);
         let handshake = Handshake::new(
             service.tls.clone(),
             header.scid,
-            params::server(header.dcid, &local, idle, bidi_streams),
+            params::server(
+                header.dcid,
+                &local,
+                idle,
+                bidi_streams,
+                flows.initial_bidi_window(),
+            ),
             keys,
         )?;
         Ok(Self {
@@ -109,7 +124,7 @@ impl<A: Application> Connection<A> {
             handshake,
             spaces: Default::default(),
             path: Default::default(),
-            flows: Flows::new(bidi_streams),
+            flows,
             started: now,
             activity: now,
             sent_since_receive: false,

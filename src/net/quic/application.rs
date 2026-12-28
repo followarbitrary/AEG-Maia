@@ -134,6 +134,10 @@ pub trait Application: Sized {
     const OVERLOADED: u64 = 0;
     /// Minimum space needed to construct one application fragment.
     const MIN_WRITE: usize = 1;
+    /// Allow the server to start peer bidirectional streams with a small
+    /// receive window on a shared Winsock queue. Opt in only if the protocol
+    /// consumes partial input without waiting for a complete message.
+    const INCREMENTAL_BIDI_INPUT: bool = false;
 
     /// Maximum simultaneous peer-initiated bidirectional streams, 1..=1024.
     /// Read once per connection, independently of the lifetime request limit.

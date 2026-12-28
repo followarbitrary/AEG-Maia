@@ -25,9 +25,13 @@ type workload interface {
 
 type options struct {
 	Mode                               string
-	InitialBinary                      string `json:",omitempty"`
-	QuiesceInitialH3                   bool   `json:",omitempty"`
-	H3ProbeSockets                     int    `json:",omitempty"`
+	InitialBinary                      string        `json:",omitempty"`
+	QuiesceInitialH3                   bool          `json:",omitempty"`
+	H3ProbeSockets                     int           `json:",omitempty"`
+	H3TraceRepeats                     bool          `json:",omitempty"`
+	H3Ingress                          string        `json:",omitempty"`
+	H3KeepPrimary                      bool          `json:",omitempty"`
+	H3FinishWait                       time.Duration `json:",omitempty"`
 	Clients, Steps, Workers, PPS, Size int
 	Baseline                           bool
 	Interval, Edge, DrainWait          time.Duration
@@ -35,7 +39,16 @@ type options struct {
 }
 
 func (o options) validLoad() bool {
-	if o.H3ProbeSockets < 0 || o.H3ProbeSockets > 2048 || (o.H3ProbeSockets != 0 && o.Mode != "h3") {
+	if o.H3FinishWait < 0 || (o.H3FinishWait != 0 && o.Mode != "h3") {
+		return false
+	}
+	if o.H3KeepPrimary && o.H3Ingress == "" {
+		return false
+	}
+	if o.H3Ingress != "" && (o.Mode != "h3" || o.InitialBinary == "" || o.QuiesceInitialH3) {
+		return false
+	}
+	if o.H3ProbeSockets < 0 || o.H3ProbeSockets > 2048 || ((o.H3ProbeSockets != 0 || o.H3TraceRepeats) && o.Mode != "h3") {
 		return false
 	}
 	if o.InitialBinary == "" {
@@ -180,6 +193,27 @@ func (r *run) stop() error {
 	return nil
 }
 
+func (r *run) checkStopped(result map[string]any, key string) error {
+	end, err := r.processes.sample()
+	if err != nil {
+		return err
+	}
+	result[key] = end
+	if end.Processes != 0 {
+		return fmt.Errorf("after stop: %+v", end)
+	}
+	for i, handle := range r.processes {
+		var code uint32
+		if err := syscall.GetExitCodeProcess(handle, &code); err != nil {
+			return err
+		}
+		if code != 0 {
+			return fmt.Errorf("generation %d process %d exited with code %d", i/(r.Workers+1), i%(r.Workers+1), code)
+		}
+	}
+	return nil
+}
+
 func endpoint(tcp bool) (string, error) {
 	if tcp {
 		l, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -244,7 +278,7 @@ func (r *run) measure(binary string, result map[string]any) error {
 		if r.QuiesceInitialH3 {
 			gate = new(h3ProbeGate)
 		}
-		w, extra, err = newH3(dir, r.addr, r.Clients, &m, gate, r.H3ProbeSockets)
+		w, extra, err = newH3(dir, r.addr, r.Clients, &m, gate, r.H3ProbeSockets, r.H3TraceRepeats)
 		config += "\n" + extra
 	default:
 		return errors.New("expected -mode tcp, udp or h3")
@@ -252,8 +286,16 @@ func (r *run) measure(binary string, result map[string]any) error {
 	if err != nil {
 		return err
 	}
+	if r.H3FinishWait != 0 {
+		w.(*h3Run).finishWait = r.H3FinishWait
+	}
 	m.rotate()
 	stopped := false
+	var ingress *h3Ingress
+	if r.H3Ingress != "" {
+		ingress = &h3Ingress{}
+		defer ingress.cleanup()
+	}
 	defer func() {
 		if !stopped {
 			result["traffic"] = w.stop()
@@ -267,6 +309,11 @@ func (r *run) measure(binary string, result map[string]any) error {
 		return err
 	}
 	result["initial_pids"] = ids
+	if ingress != nil {
+		if err = ingress.start(r, w.(*h3Run), config, result); err != nil {
+			return fmt.Errorf("start ingress: %w", err)
+		}
+	}
 	if result["idle"], err = r.processes.sample(); err != nil {
 		return err
 	}
@@ -285,6 +332,11 @@ func (r *run) measure(binary string, result map[string]any) error {
 	for i := 0; i < r.Steps; i++ {
 		step := map[string]any{}
 		if !r.Baseline {
+			if i == 0 && ingress != nil {
+				if err = ingress.before(step); err != nil {
+					return err
+				}
+			}
 			// Include the wait in the observation window but keep timing
 			// activation from launch. Unblock probes even on a failed launch.
 			var resume func() time.Duration
@@ -299,6 +351,11 @@ func (r *run) measure(binary string, result map[string]any) error {
 			}
 			if err != nil {
 				return fmt.Errorf("step %d: %w", i+1, err)
+			}
+			if i == 0 && ingress != nil {
+				if err = ingress.after(step); err != nil {
+					return err
+				}
 			}
 			step["activation_ms"] = activation.Milliseconds()
 			step["pids"] = ids
@@ -332,6 +389,11 @@ func (r *run) measure(binary string, result map[string]any) error {
 		}
 	}
 	result["drain_ms"] = time.Since(released).Milliseconds()
+	if ingress != nil {
+		if err = ingress.stop(result); err != nil {
+			return err
+		}
+	}
 	// Allow the normal idle reclamation tick to run on the final generation.
 	time.Sleep(1500 * time.Millisecond)
 	drained, err := r.processes.sample()
@@ -348,25 +410,17 @@ func (r *run) measure(binary string, result map[string]any) error {
 	if err != nil {
 		return err
 	}
-	end, err := r.processes.sample()
-	if err != nil {
+	if err = r.checkStopped(result, "stopped"); err != nil {
 		return err
-	}
-	result["stopped"] = end
-	if end.Processes != 0 {
-		return fmt.Errorf("after stop: %+v", end)
-	}
-	for i, handle := range r.processes {
-		var code uint32
-		if err := syscall.GetExitCodeProcess(handle, &code); err != nil {
-			return err
-		}
-		if code != 0 {
-			return fmt.Errorf("generation %d process %d exited with code %d", i/(r.Workers+1), i%(r.Workers+1), code)
-		}
 	}
 	if m.failures > 0 {
 		return fmt.Errorf("%d failed workload operations", m.failures)
+	}
+	if ingress != nil {
+		stats := result["ingress"].(ingressStats)
+		if stats.Drops != 0 || stats.PrimaryInitials <= ingress.restored {
+			return fmt.Errorf("ingress reported drops or no new connections after switching back: %+v", stats)
+		}
 	}
 	if r.Mode == "udp" && (traffic["lost"] != int64(0) || traffic["duplicate"] != int64(0)) {
 		return fmt.Errorf("lost %v, duplicate %v UDP replies", traffic["lost"], traffic["duplicate"])
@@ -379,7 +433,11 @@ func main() {
 	binary := flag.String("bin", "", "assembled server or UDP probe")
 	flag.StringVar(&r.InitialBinary, "initial-bin", "", "optional previous build for generation zero only")
 	flag.BoolVar(&r.QuiesceInitialH3, "quiesce-initial-h3", false, "simulate an ingress holding fresh HTTP/3 connections during the first upgrade (requires -initial-bin and -mode h3)")
-	flag.IntVar(&r.H3ProbeSockets, "h3-probe-sockets", 0, "rotate fresh HTTP/3 handshakes over this many UDP sockets (0 opens one per handshake)")
+	flag.IntVar(&r.H3ProbeSockets, "h3-probe-sockets", 0, "rotate fresh HTTP/3 handshakes over this many UDP sockets (0 opens one per handshake, or uses 64 with -h3-ingress)")
+	flag.BoolVar(&r.H3TraceRepeats, "h3-trace-repeats", false, "trace the first repeated request frame during HTTP/3 upload completion for up to 32 clients")
+	flag.StringVar(&r.H3Ingress, "h3-ingress", "", "path to quic-ingress for continuous HTTP/3 probes across the first upgrade from -initial-bin")
+	flag.BoolVar(&r.H3KeepPrimary, "h3-keep-primary", false, "control for -h3-ingress: keep new connections on the old backend during the first upgrade")
+	flag.DurationVar(&r.H3FinishWait, "h3-finish-wait", 0, "time to allow outstanding HTTP/3 requests after releasing uploads (0 uses 20s)")
 	flag.StringVar(&r.Mode, "mode", "tcp", "tcp / udp / h3")
 	flag.IntVar(&r.Clients, "clients", 128, "concurrent clients")
 	flag.IntVar(&r.Workers, "workers", 2, "workers per master")
@@ -392,6 +450,11 @@ func main() {
 	flag.IntVar(&r.PPS, "pps", 25000, "aggregate UDP datagrams per second")
 	flag.IntVar(&r.Size, "size", 512, "UDP datagram size in bytes")
 	flag.Parse()
+	if r.H3Ingress != "" && r.H3ProbeSockets == 0 {
+		// The ingress retains a path per source port and backend. Keep
+		// the source set bounded while opening a new QUIC session each time.
+		r.H3ProbeSockets = 64
+	}
 	if *binary == "" || !r.validLoad() || r.Clients < 1 || r.Steps < 1 || r.Workers < 1 ||
 		r.Interval <= 0 || r.Edge <= 0 || r.DrainWait <= 0 || r.StopWait <= 0 {
 		flag.Usage()

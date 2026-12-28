@@ -348,8 +348,7 @@ impl<A: Application> Server<A> {
                 if self.connections.contains_key(&id) {
                     return;
                 }
-                let Ok(conn) = Connection::new(&self.service, route, id, &header, keys, lease, now)
-                else {
+                let Ok(conn) = Connection::new(self, route, id, &header, keys, lease, now) else {
                     return;
                 };
                 let signal = Arc::new(Signal {
@@ -387,6 +386,13 @@ impl<A: Application> Server<A> {
         let mut budget = FEEDBACK_BATCH;
         let mut first = true;
         let mut shared_budget = SHARED_BATCH;
+        // A busy Winsock reader can feed a second batch without another
+        // worker poll. Stay within one follower's inbox, preserve rotation
+        // for multiple listeners and leave time for local connection work.
+        #[cfg(windows)]
+        if self.more && self.sockets.len() == 1 && !self.draining && self.ready_ids.len() < BATCH {
+            shared_budget = SHARED_INBOX;
+        }
         let mut saturated = false;
         let mut batch = relay::Batch::default();
         // Count only our own queues, including those that didn't fit in
@@ -566,6 +572,12 @@ impl<A: Application> Server<A> {
                         }
                     }
                     Err(e) => return Err(e),
+                }
+                // An oversized packet also consumes a slot. End the first
+                // batch even when its last read returned WSAEMSGSIZE.
+                #[cfg(windows)]
+                if shared && !from_inbox && shared_budget == SHARED_BATCH {
+                    batch.flush(self.sockets[index].relay().unwrap());
                 }
                 if first && budget == 0 {
                     first = false;

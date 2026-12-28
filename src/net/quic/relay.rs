@@ -201,17 +201,16 @@ fn encode<'a>(index: usize, datagram: &Datagram, out: &'a mut Frame) -> Option<&
 
 // Only readers of the same shared queue batch their messages. Collect at
 // most SHARED_BATCH packets during one turn and send before leaving that
-// socket. Never retain traffic between ticks or across a receiver change.
+// socket. On Windows only the bounded outbox can retain blocked batches.
 #[derive(Default)]
 pub(super) struct Batch(Vec<(PeerInfo, Vec<u8>)>);
 
 impl Batch {
-    fn push(&mut self, peer: PeerInfo, packet: &[u8], transport: &dyn PeerTransport) {
+    fn push(&mut self, peer: PeerInfo, packet: &[u8], relay: &Relay) {
         let size = packet.len() + 2;
         let buf = if let Some((_, buf)) = self.0.iter_mut().find(|(p, _)| *p == peer) {
             if buf.len() + size > MAX_PEER_PAYLOAD {
-                let _ = transport.try_send(&peer, RELAY_MODULE, buf);
-                buf.clear();
+                relay.send_batch(&peer, buf);
             }
             buf
         } else {
@@ -223,8 +222,8 @@ impl Batch {
     }
 
     pub(super) fn flush(&mut self, relay: &Relay) {
-        for (peer, buf) in self.0.drain(..) {
-            let _ = relay.transport.try_send(&peer, RELAY_MODULE, &buf);
+        for (peer, mut buf) in self.0.drain(..) {
+            relay.send_batch(&peer, &mut buf);
         }
     }
 }
@@ -356,6 +355,17 @@ fn label(packet: &[u8]) -> Option<u64> {
 }
 
 impl Relay {
+    fn send_batch(&self, peer: &PeerInfo, buf: &mut Vec<u8>) {
+        #[cfg(windows)]
+        self.outbox
+            .shared(&self.transport, peer, std::mem::take(buf));
+        #[cfg(not(windows))]
+        {
+            let _ = self.transport.try_send(peer, RELAY_MODULE, buf);
+            buf.clear();
+        }
+    }
+
     #[cfg(any(test, target_os = "linux", windows))]
     fn new(
         mut plan: Handoff,
@@ -457,6 +467,22 @@ impl Relay {
         !self.shared.is_empty()
     }
 
+    // Winsock gives all readers the same queue. Keep a single ordered
+    // ingress path to each owner, including the pipes to older binaries.
+    // The first surviving slot reads while the others service their inbox.
+    #[cfg(windows)]
+    pub(in crate::net) fn reads_shared_queue(&self) -> bool {
+        !self
+            .shared
+            .iter()
+            .take_while(|target| target.label != self.label)
+            .any(|target| {
+                self.peers
+                    .peer(target.slot)
+                    .is_some_and(|peer| peer.generation == target.generation)
+            })
+    }
+
     // The path is fixed for the lifetime of a Maia QUIC connection. This
     // covers the first Initial, retransmits, coalesced long headers and all
     // later packets even as the DCID changes during the handshake.
@@ -536,7 +562,7 @@ impl Relay {
                 // A full or stale inbox is ordinary datagram loss. Never
                 // stall the current generation or retry in a busy loop.
                 if batchable {
-                    batch.push(peer, bytes, self.transport.as_ref());
+                    batch.push(peer, bytes, self);
                 } else {
                     let _ = self.transport.try_send(&peer, RELAY_MODULE, bytes);
                 }
@@ -822,14 +848,61 @@ mod upgrade_tests {
         connector
     }
 
+    struct Directory(Mutex<PeerInfo>);
+    impl PeerDirectory for Directory {
+        fn peers(&self) -> Vec<PeerInfo> {
+            vec![self.0.lock().unwrap().clone()]
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unread_udp_wakes_the_follower_until_it_takes_over() {
+        let peers = Arc::new(Directory(Mutex::new(PeerInfo {
+            slot: 0,
+            pid: 123,
+            generation: 1,
+            incarnation: 1,
+        })));
+        let worker = planned_connector(
+            Handoff {
+                label: 8,
+                shared: (0..2)
+                    .map(|slot| Target {
+                        label: 7 + slot as u64,
+                        generation: 1,
+                        slot,
+                        index: 0,
+                        inbox: None,
+                    })
+                    .collect(),
+                previous: vec![],
+                external: vec![],
+            },
+            peers.clone(),
+        );
+        worker.set_windows_udp_ownership(true).unwrap();
+        let socket = &worker.udp[0].1;
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let wait = |timeout| {
+            worker
+                .wait_windows_into([(9, &listener)].into_iter(), timeout, &mut Vec::new())
+                .unwrap()
+        };
+        assert!(!wait(0));
+        client.send_to(b"x", socket.local_addr().unwrap()).unwrap();
+        assert!(wait(1000));
+        // A stalled reader leaves the same packet continuously readable.
+        assert!(wait(0));
+        // A reused slot from another generation no longer reads for us.
+        peers.0.lock().unwrap().generation = 2;
+        assert!(!wait(0));
+        assert_eq!(socket.recv_from(&mut [0]).unwrap().0, 1);
+    }
+
     #[test]
     fn closed_local_inbox_releases_its_sender_without_masking_a_replacement() {
-        struct Directory(Mutex<PeerInfo>);
-        impl PeerDirectory for Directory {
-            fn peers(&self) -> Vec<PeerInfo> {
-                vec![self.0.lock().unwrap().clone()]
-            }
-        }
         let peers = Arc::new(Directory(Mutex::new(PeerInfo {
             slot: 0,
             pid: 123,

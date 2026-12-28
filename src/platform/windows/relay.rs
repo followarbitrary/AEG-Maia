@@ -4,6 +4,7 @@
 use super::{Channel, Namespace, duplicate_handle, owned};
 #[cfg(test)]
 use crate::ipc::Packet;
+use crate::{module::PeerInfo, net::quic::RELAY_MODULE, peer::PeerTransport};
 use std::{
     collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
@@ -143,16 +144,44 @@ impl Sender {
     }
 }
 
-// Charge bursts to the forwarding worker, not to every listening pipe.
-// FIFO per reader, with independent progress if an ancestor stalls.
-// At most 12.75 MiB of encoded datagram bytes, allocated on demand across
-// all routes in this worker. Release a destination's storage on empty.
-const MAX_PENDING: usize = 8192;
-const MAX_AGE: Duration = Duration::from_millis(100);
+// Same-generation batches and individual upgrade datagrams share at most
+// 25.5 MiB of payload per worker. Round each entry up to a full datagram.
+// A single reader now forwards the burst previously split between readers.
+const MAX_PENDING: usize = 16384;
+const PACKET_BYTES: usize = 160 + 1472;
+const STALL: Duration = Duration::from_millis(100);
+// Older binaries can read only 16 messages per coarse Winsock timeout.
+// Give an actively progressing upgrade reader time to finish its FIFO.
+const MAX_AGE: Duration = Duration::from_secs(10);
+
+enum Route {
+    Upgrade(Arc<Sender>),
+    Shared(Arc<dyn PeerTransport>, PeerInfo),
+}
+
+impl Route {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Upgrade(a), Self::Upgrade(b)) => Arc::ptr_eq(a, b),
+            (Self::Shared(_, a), Self::Shared(_, b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn blocked(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Upgrade(tx) => tx.blocked(bytes),
+            Self::Shared(tx, peer) => tx
+                .try_send(peer, RELAY_MODULE, bytes)
+                .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock),
+        }
+    }
+}
 
 struct Destination {
-    tx: Arc<Sender>,
-    packets: VecDeque<(Instant, Vec<u8>)>,
+    tx: Route,
+    progress: Instant,
+    packets: VecDeque<(Instant, Box<[u8]>)>,
 }
 
 #[derive(Default)]
@@ -169,23 +198,34 @@ pub(crate) struct Outbox {
 
 impl Outbox {
     pub fn forward(&self, tx: &Arc<Sender>, bytes: Vec<u8>) {
+        self.enqueue(Route::Upgrade(tx.clone()), bytes);
+    }
+
+    pub fn shared(&self, tx: &Arc<dyn PeerTransport>, peer: &PeerInfo, bytes: Vec<u8>) {
+        self.enqueue(Route::Shared(tx.clone(), peer.clone()), bytes);
+    }
+
+    fn enqueue(&self, tx: Route, bytes: Vec<u8>) {
+        let cost = bytes.len().div_ceil(PACKET_BYTES).max(1);
         let mut queues = self.queues.lock().unwrap();
         let Backlog { blocked, count } = &mut *queues;
-        let dest = if let Some(dest) = blocked.iter_mut().find(|d| Arc::ptr_eq(&d.tx, tx)) {
+        let dest = if let Some(dest) = blocked.iter_mut().find(|d| d.tx.matches(&tx)) {
             dest
         } else {
-            if !tx.blocked(&bytes) || *count >= MAX_PENDING {
+            if !tx.blocked(&bytes) || *count + cost > MAX_PENDING {
                 return;
             }
             blocked.push_back(Destination {
-                tx: tx.clone(),
+                tx,
+                progress: Instant::now(),
                 packets: VecDeque::new(),
             });
             blocked.back_mut().unwrap()
         };
-        if *count < MAX_PENDING {
-            dest.packets.push_back((Instant::now(), bytes));
-            *count += 1;
+        if *count + cost <= MAX_PENDING {
+            dest.packets
+                .push_back((Instant::now(), bytes.into_boxed_slice()));
+            *count += cost;
             self.pending.store(true, Ordering::Release);
         }
     }
@@ -204,11 +244,17 @@ impl Outbox {
             let mut dest = blocked.pop_front().unwrap();
             while let Some((at, bytes)) = dest.packets.front() {
                 budget -= 1;
-                if now.duration_since(*at) < MAX_AGE && dest.tx.blocked(bytes) {
-                    break;
+                let age = now.duration_since(*at);
+                let progressing = matches!(dest.tx, Route::Upgrade(_))
+                    && now.duration_since(dest.progress) < STALL;
+                if age < STALL || (progressing && age < MAX_AGE) {
+                    if dest.tx.blocked(bytes) {
+                        break;
+                    }
+                    dest.progress = now;
                 }
+                *count -= bytes.len().div_ceil(PACKET_BYTES).max(1);
                 dest.packets.pop_front();
-                *count -= 1;
                 if budget == 0 {
                     break;
                 }
@@ -295,6 +341,73 @@ mod tests {
         }
         assert!(!pending.flush());
         assert!(pending.queues.lock().unwrap().blocked.is_empty());
+    }
+
+    #[test]
+    fn slow_upgrade_reader_keeps_its_fifo_only_while_making_progress() {
+        let pending = Outbox::default();
+        let (tx, rx) = full_pipe();
+        pending.forward(&tx, vec![1; 1472]);
+        {
+            let mut queues = pending.queues.lock().unwrap();
+            let dest = &mut queues.blocked[0];
+            dest.packets[0].0 -= STALL * 2;
+        }
+        while rx.read(|_| Ok(())).unwrap().is_some() {}
+        assert!(!pending.flush());
+        assert_eq!(
+            rx.read(|bytes| Ok(bytes.to_vec())).unwrap().unwrap(),
+            vec![1; 1472]
+        );
+
+        let (blocked, _reader) = full_pipe();
+        pending.forward(&blocked, vec![2; 1472]);
+        {
+            let mut queues = pending.queues.lock().unwrap();
+            let dest = &mut queues.blocked[0];
+            dest.packets[0].0 -= STALL;
+            dest.progress -= STALL;
+        }
+        assert!(!pending.flush());
+    }
+
+    #[test]
+    fn shared_batches_charge_for_size_and_retry_in_order_per_incarnation() {
+        #[derive(Default)]
+        struct Peer {
+            blocked: AtomicBool,
+            sent: Mutex<Vec<(u64, u8)>>,
+        }
+        impl PeerTransport for Peer {
+            fn try_send(&self, peer: &PeerInfo, module: &str, bytes: &[u8]) -> io::Result<()> {
+                assert_eq!(module, RELAY_MODULE);
+                if peer.incarnation == 1 && self.blocked.load(Ordering::Relaxed) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.sent.lock().unwrap().push((peer.incarnation, bytes[0]));
+                Ok(())
+            }
+        }
+        let pending = Outbox::default();
+        let peer = Arc::new(Peer::default());
+        let transport: Arc<dyn PeerTransport> = peer.clone();
+        let mut to = PeerInfo {
+            slot: 1,
+            generation: 2,
+            pid: 3,
+            incarnation: 1,
+        };
+        peer.blocked.store(true, Ordering::Relaxed);
+        pending.shared(&transport, &to, vec![1; PACKET_BYTES + 1]);
+        assert!(pending.flush());
+        peer.blocked.store(false, Ordering::Relaxed);
+        pending.shared(&transport, &to, vec![2]);
+        assert_eq!(pending.queues.lock().unwrap().count, 3);
+        to.incarnation += 1;
+        pending.shared(&transport, &to, vec![3]);
+        assert!(!pending.flush());
+        assert_eq!(pending.queues.lock().unwrap().count, 0);
+        assert_eq!(*peer.sent.lock().unwrap(), [(2, 3), (1, 1), (1, 2)]);
     }
 
     #[test]

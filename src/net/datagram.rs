@@ -451,14 +451,16 @@ impl Connector {
     }
 
     #[cfg(windows)]
-    pub(super) fn windows_udp_receivers(&self) -> impl Iterator<Item = Arc<UdpSocket>> {
+    pub(super) fn windows_udp_receivers(&self) -> impl Iterator<Item = (Arc<UdpSocket>, bool)> {
         self.udp.iter().filter_map(|(_, handle)| {
             let receiver = handle.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
-            if receiver.enabled {
-                receiver.socket.clone()
-            } else {
-                None
+            if !receiver.enabled {
+                return None;
             }
+            let socket = receiver.socket.clone()?;
+            drop(receiver);
+            let follower = handle.relay().is_some_and(|r| !r.reads_shared_queue());
+            Some((socket, follower))
         })
     }
 

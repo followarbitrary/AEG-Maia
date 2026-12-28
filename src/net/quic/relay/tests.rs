@@ -244,10 +244,10 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
     let peer = mailbox.peers()[0].clone();
     let large = [0x42; HEADER + MAX_PAYLOAD];
     for _ in 0..SHARED_BATCH {
-        batch.push(peer.clone(), &large, mailbox.as_ref());
+        batch.push(peer.clone(), &large, &relay);
     }
     let other = mailbox.peers()[1].clone();
-    batch.push(other, &[7; HEADER + 1], mailbox.as_ref());
+    batch.push(other, &[7; HEADER + 1], &relay);
     batch.flush(&relay);
     let sent = mailbox.0.lock().unwrap();
     assert_eq!(sent.len(), 3);

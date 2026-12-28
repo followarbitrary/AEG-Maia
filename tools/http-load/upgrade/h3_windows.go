@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,18 +34,47 @@ const (
 	h3Pace   = 20 * time.Millisecond
 )
 
+// Simulate an external ingress withholding new connections. This cannot
+// change the running old binary. Existing GET/POST streams never use the gate.
+type h3ProbeGate struct {
+	mu sync.RWMutex
+}
+
+func (g *h3ProbeGate) run(probe func()) {
+	if g != nil {
+		g.mu.RLock()
+		defer g.mu.RUnlock()
+	}
+	probe()
+}
+
+func (g *h3ProbeGate) pause() func() time.Duration {
+	start := preciseNow()
+	// A waiting writer blocks new probes while active requests finish.
+	g.mu.Lock()
+	return func() time.Duration {
+		g.mu.Unlock()
+		return preciseNow() - start
+	}
+}
+
 type h3Run struct {
-	addr    string
-	clients int
-	tls     *tls.Config
-	m       *metrics
-	origin  *httptest.Server
-	ctx     context.Context
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	ready   chan struct{}
-	failed  chan error
-	release chan struct{}
+	addr         string
+	clients      int
+	tls          *tls.Config
+	m            *metrics
+	origin       *httptest.Server
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	ready        chan struct{}
+	failed       chan error
+	release      chan struct{}
+	gate         *h3ProbeGate
+	probeSockets int
+	probes       []*quic.Transport
+	remote       *net.UDPAddr
+	nextProbe    atomic.Uint64
 
 	phase atomic.Uint32
 	old   [3]h3Packets
@@ -56,7 +86,7 @@ type h3Run struct {
 	samples map[string]string
 }
 
-func newH3(dir, addr string, clients int, m *metrics) (workload, string, error) {
+func newH3(dir, addr string, clients int, m *metrics, gate *h3ProbeGate, probeSockets int) (workload, string, error) {
 	if clients < 1 || clients > 2048-4 {
 		return nil, "", fmt.Errorf("HTTP/3 requires 1 to 2044 established clients, leaving room for 4 fresh probes")
 	}
@@ -66,10 +96,17 @@ func newH3(dir, addr string, clients int, m *metrics) (workload, string, error) 
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	h := &h3Run{
-		addr: addr, clients: clients, m: m, tls: cfg,
+		addr: addr, clients: clients, m: m, tls: cfg, gate: gate, probeSockets: probeSockets,
 		ctx: ctx, cancel: cancel, release: make(chan struct{}),
 		ready: make(chan struct{}, 2*clients), failed: make(chan error, 1),
 		ok: make(map[string]int), errors: make(map[string]int), samples: make(map[string]string),
+	}
+	if probeSockets > 0 {
+		h.remote, err = net.ResolveUDPAddr("udp4", addr)
+		if err != nil {
+			cancel()
+			return nil, "", err
+		}
 	}
 	h.origin = httptest.NewServer(http.HandlerFunc(h.serve))
 	conf := fmt.Sprintf(`
@@ -141,11 +178,35 @@ func h3Certificate(dir string) (*tls.Config, error) {
 // QUIC loss declarations and probe timeouts are transport observations at the
 // client. They don't measure UDP drops directly or include server-side loss.
 type h3Packets struct {
-	sent, lost, pto atomic.Uint64
+	sent, lost, pto             atomic.Uint64
+	requestBytes, repeatedBytes atomic.Uint64
 }
 
 func (p *h3Packets) counts() map[string]uint64 {
-	return map[string]uint64{"sent": p.sent.Load(), "declared_lost": p.lost.Load(), "pto": p.pto.Load()}
+	return map[string]uint64{
+		"sent": p.sent.Load(), "declared_lost": p.lost.Load(), "pto": p.pto.Load(),
+		"request_bytes": p.requestBytes.Load(), "repeated_request_bytes": p.repeatedBytes.Load(),
+	}
+}
+
+// Each connection opens at most two request streams (0 and 4). quic-go
+// emits new bytes in order per stream. Count repeated offsets even if a PTO
+// retransmits a different frame size or crosses a measurement boundary.
+type h3Offsets [2]logging.ByteCount
+
+func (end *h3Offsets) record(p *h3Packets, frames []logging.Frame) {
+	for _, frame := range frames {
+		f, ok := frame.(*logging.StreamFrame)
+		if !ok || (f.StreamID != 0 && f.StreamID != 4) || f.Length == 0 {
+			continue
+		}
+		i := f.StreamID / 4
+		p.requestBytes.Add(uint64(f.Length))
+		if f.Offset < end[i] {
+			p.repeatedBytes.Add(uint64(min(f.Length, end[i]-f.Offset)))
+		}
+		end[i] = max(end[i], f.Offset+f.Length)
+	}
 }
 
 func (h *h3Run) dial(ctx context.Context, fresh bool) (quic.Connection, error) {
@@ -155,15 +216,18 @@ func (h *h3Run) dial(ctx context.Context, fresh bool) (quic.Connection, error) {
 		}
 		return &h.old[h.phase.Load()]
 	}
-	return quic.DialAddr(ctx, h.addr, h.tls, &quic.Config{
+	cfg := &quic.Config{
 		DisablePathMTUDiscovery: true, Versions: []quic.Version{quic.Version1},
 		Tracer: func(context.Context, logging.Perspective, quic.ConnectionID) *logging.ConnectionTracer {
+			var offsets h3Offsets
 			return &logging.ConnectionTracer{
 				SentLongHeaderPacket: func(*logging.ExtendedHeader, logging.ByteCount, logging.ECN, *logging.AckFrame, []logging.Frame) {
 					packets().sent.Add(1)
 				},
-				SentShortHeaderPacket: func(*logging.ShortHeader, logging.ByteCount, logging.ECN, *logging.AckFrame, []logging.Frame) {
-					packets().sent.Add(1)
+				SentShortHeaderPacket: func(_ *logging.ShortHeader, _ logging.ByteCount, _ logging.ECN, _ *logging.AckFrame, frames []logging.Frame) {
+					p := packets()
+					p.sent.Add(1)
+					offsets.record(p, frames)
 				},
 				LostPacket: func(logging.EncryptionLevel, logging.PacketNumber, logging.PacketLossReason) {
 					packets().lost.Add(1)
@@ -175,7 +239,21 @@ func (h *h3Run) dial(ctx context.Context, fresh bool) (quic.Connection, error) {
 				},
 			}
 		},
-	})
+	}
+	if fresh && len(h.probes) > 0 {
+		// Only reuse UDP sockets. Each probe has its own QUIC connection,
+		// handshake and request. Never retry failed application operations.
+		i := (h.nextProbe.Add(1) - 1) % uint64(len(h.probes))
+		return h.probes[i].Dial(ctx, h.remote, h.tls, cfg)
+	}
+	return quic.DialAddr(ctx, h.addr, h.tls, cfg)
+}
+
+func (h *h3Run) closeProbes() {
+	for _, t := range h.probes {
+		t.Close()
+		t.Conn.Close()
+	}
 }
 
 func h3Payload(id int) []byte {
@@ -368,26 +446,39 @@ func (h *h3Run) health() {
 			return
 		default:
 		}
-		start := preciseNow()
-		ctx, cancel := context.WithTimeout(h.ctx, 4*time.Second)
-		q, err := h.dial(ctx, true)
-		if err != nil {
-			h.result("h3_health_dial_error", start, err)
-		} else {
-			req, _ := http.NewRequestWithContext(ctx, "GET", "https://localhost/health", nil)
-			body, err := h3Response(new(http3.Transport).NewClientConn(q), req)
-			if err == nil {
-				err = h3Check(body, []byte("ok"))
-				body.Close()
-			}
-			h.result("h3_health", start, err)
-			q.CloseWithError(0, "")
-		}
-		cancel()
+		h.gate.run(h.healthProbe)
 	}
 }
 
+func (h *h3Run) healthProbe() {
+	start := preciseNow()
+	ctx, cancel := context.WithTimeout(h.ctx, 4*time.Second)
+	q, err := h.dial(ctx, true)
+	if err != nil {
+		h.result("h3_health_dial_error", start, err)
+	} else {
+		req, _ := http.NewRequestWithContext(ctx, "GET", "https://localhost/health", nil)
+		body, err := h3Response(new(http3.Transport).NewClientConn(q), req)
+		if err == nil {
+			err = h3Check(body, []byte("ok"))
+			body.Close()
+		}
+		h.result("h3_health", start, err)
+		q.CloseWithError(0, "")
+	}
+	cancel()
+}
+
 func (h *h3Run) start() error {
+	// Wait for the first master to own the port selected by endpoint().
+	// measure() defers stop(), which also closes a partially bound pool.
+	for range h.probeSockets {
+		socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return fmt.Errorf("bind HTTP/3 probe socket: %w", err)
+		}
+		h.probes = append(h.probes, &quic.Transport{Conn: socket, ConnectionIDLength: 8})
+	}
 	dialing := make(chan struct{}, 16)
 	for id := range h.clients {
 		h.wg.Add(1)
@@ -421,6 +512,7 @@ func (h *h3Run) stop() map[string]any {
 	close(h.release)
 	timer := time.AfterFunc(20*time.Second, h.cancel)
 	h.wg.Wait()
+	h.closeProbes()
 	timer.Stop()
 	h.cancel()
 	h.origin.CloseClientConnections()

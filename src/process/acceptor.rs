@@ -143,7 +143,7 @@ impl Acceptor {
         connector: &crate::net::Connector,
         timeout_ms: i32,
         ready_tokens: &mut Vec<u64>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let listeners = self
             .listeners
             .iter()

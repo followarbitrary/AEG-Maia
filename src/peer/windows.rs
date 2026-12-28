@@ -1,4 +1,4 @@
-//! Worker-private mailbox. One local message pipe instance accepts one frame
+//! Worker-private mailbox. One ordinary message pipe instance accepts one frame
 //! at a time. A writer never waits for an instance or for a reader. Its handle
 //! closes immediately after the one atomic write. Buffered data and the kernel
 //! client PID remain available until the reader disconnects that instance.
@@ -6,7 +6,7 @@
 use super::*;
 use crate::module::PeerDirectory;
 use crate::platform::windows::{owned, wide};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_BROKEN_PIPE, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-        ERROR_PIPE_LISTENING,
+        ERROR_PIPE_LISTENING, ERROR_PIPE_NOT_CONNECTED,
     },
     Storage::FileSystem::{
         CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
@@ -30,6 +30,14 @@ use windows_sys::Win32::{
 
 const CAPACITY: usize = 8;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(1);
+const QUIC_PIPE_BYTES: u32 = 512 * 1024;
+
+fn quic_address(namespace: &str, peer: &PeerInfo) -> Vec<u16> {
+    wide(&format!(
+        r"\\.\pipe\aeg-maia-quic-v1-{namespace}-{}-{}",
+        peer.slot, peer.incarnation
+    ))
+}
 
 fn address(namespace: &str, peer: &PeerInfo) -> Vec<u16> {
     wide(&format!(
@@ -40,12 +48,14 @@ fn address(namespace: &str, peer: &PeerInfo) -> Vec<u16> {
 
 struct Slot {
     pipe: OwnedHandle,
+    persistent: bool,
+    established: bool,
     // A client pausing between open and write must not occupy a slot forever.
     waiting_since: Option<Instant>,
 }
 
 impl Slot {
-    fn new(name: &[u16], first: bool) -> io::Result<Self> {
+    fn new(name: &[u16], first: bool, persistent: bool) -> io::Result<Self> {
         let flags = PIPE_ACCESS_INBOUND
             | if first {
                 FILE_FLAG_FIRST_PIPE_INSTANCE
@@ -62,15 +72,21 @@ impl Slot {
                     | PIPE_READMODE_MESSAGE
                     | PIPE_NOWAIT
                     | PIPE_REJECT_REMOTE_CLIENTS,
-                CAPACITY as u32,
+                if persistent { 1 } else { CAPACITY as u32 },
                 0,
-                MAX_FRAME_BYTES as u32,
+                if persistent {
+                    QUIC_PIPE_BYTES
+                } else {
+                    MAX_FRAME_BYTES as u32
+                },
                 0,
                 null(),
             ))
         }?;
         Ok(Self {
             pipe,
+            persistent,
+            established: false,
             waiting_since: None,
         })
     }
@@ -78,6 +94,7 @@ impl Slot {
     fn recycle(&mut self) -> io::Result<()> {
         let pipe = self.pipe.as_raw_handle();
         self.waiting_since = None;
+        self.established = false;
         // SAFETY: exclusive access to this live nonblocking server pipe.
         if unsafe { DisconnectNamedPipe(pipe) } == 0 {
             return Err(io::Error::last_os_error());
@@ -112,6 +129,7 @@ impl Slot {
             let error = io::Error::last_os_error();
             match error.raw_os_error().map(|code| code as u32) {
                 Some(ERROR_PIPE_LISTENING) => {}
+                Some(ERROR_NO_DATA) if self.established => {}
                 Some(ERROR_NO_DATA) => {
                     let since = self.waiting_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= CLIENT_TIMEOUT {
@@ -131,7 +149,11 @@ impl Slot {
         // SAFETY: the server end remains connected to the writer of this
         // message until recycle, including when the writer has already closed.
         let identified = unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } != 0;
-        self.recycle()?;
+        if self.persistent && identified && pid != 0 {
+            self.waiting_since = None;
+        } else {
+            self.recycle()?;
+        }
         if !identified || pid == 0 {
             return Err(invalid_data("missing kernel peer credentials"));
         }
@@ -144,12 +166,21 @@ struct Inbox {
     next: usize,
 }
 
+// One ordered lane from the shared UDP reader. Opening a fresh instance
+// for each batch would allow the receiver to observe batches out of order.
+// Regular peer traffic keeps its independent slots and one-write semantics.
+struct QuicInbox {
+    reader: Mutex<Slot>,
+    writers: Mutex<BTreeMap<usize, (PeerInfo, OwnedHandle)>>,
+}
+
 pub(crate) struct PeerSocket {
     namespace: String,
     own: PeerInfo,
     peers: Arc<dyn PeerDirectory>,
     modules: BTreeSet<String>,
     inbox: Mutex<Inbox>,
+    quic: Option<QuicInbox>,
 }
 
 impl PeerSocket {
@@ -164,7 +195,7 @@ impl PeerSocket {
         }
         let name = address(namespace, &own);
         let slots = (0..CAPACITY)
-            .map(|i| Slot::new(&name, i == 0))
+            .map(|i| Slot::new(&name, i == 0, false))
             .collect::<io::Result<Vec<_>>>()?;
         Ok(Self {
             namespace: namespace.to_owned(),
@@ -172,7 +203,62 @@ impl PeerSocket {
             peers,
             modules: modules.into_iter().collect(),
             inbox: Mutex::new(Inbox { slots, next: 0 }),
+            quic: None,
         })
+    }
+
+    pub(crate) fn enable_shared_quic(&mut self) -> io::Result<()> {
+        self.quic = Some(QuicInbox {
+            reader: Mutex::new(Slot::new(
+                &quic_address(&self.namespace, &self.own),
+                true,
+                true,
+            )?),
+            writers: Mutex::default(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn quic_peer_changed(&self, slot: usize) {
+        if let Some(quic) = &self.quic {
+            let mut writers = quic.writers.lock().unwrap();
+            if slot < self.own.slot {
+                // A returning earlier reader must be able to connect.
+                writers.clear();
+            } else {
+                writers.remove(&slot);
+            }
+        }
+    }
+
+    pub(crate) fn quic_receiver(&self) -> impl FnMut() -> io::Result<Option<Vec<u8>>> + '_ {
+        let mut bytes = [0; MAX_FRAME_BYTES];
+        move || {
+            let Some(quic) = &self.quic else {
+                return Ok(None);
+            };
+            let mut reader = quic.reader.lock().unwrap();
+            let Some((pid, size)) = reader.receive(&mut bytes)? else {
+                return Ok(None);
+            };
+            let message = incoming(
+                &self.own,
+                self.peers.as_ref(),
+                &self.modules,
+                pid,
+                &bytes[..size],
+            );
+            if let Ok((module, packet)) = message {
+                if module == crate::net::quic::RELAY_MODULE
+                    && packet.sender.generation == self.own.generation
+                {
+                    reader.established = true;
+                    return Ok(Some(packet.payload));
+                }
+            }
+            reader.recycle()?;
+            Err(invalid_data("invalid shared QUIC sender or message"))
+        }
     }
 
     // The worker is the only reader. Keep one initialized frame for its
@@ -210,6 +296,10 @@ impl PeerSocket {
 
     fn connect(&self, target: &PeerInfo) -> io::Result<OwnedHandle> {
         let name = address(&self.namespace, target);
+        self.connect_pipe(target, &name)
+    }
+
+    fn connect_pipe(&self, target: &PeerInfo, name: &[u16]) -> io::Result<OwnedHandle> {
         // SAFETY: local, NUL-terminated pipe name. No WaitNamedPipe call and
         // SECURITY_SQOS_PRESENT with SECURITY_ANONYMOUS prevents impersonation.
         let handle = unsafe {
@@ -246,6 +336,58 @@ impl PeerSocket {
 
     fn send_frame(&self, target: &PeerInfo, bytes: &[u8]) -> io::Result<()> {
         let handle = self.connect(target)?;
+        Self::write_frame(&handle, bytes)
+    }
+
+    fn send_quic(&self, quic: &QuicInbox, target: &PeerInfo, bytes: &[u8]) -> io::Result<()> {
+        let mut writers = quic.writers.lock().unwrap();
+        if let Some((peer, handle)) = writers.get(&target.slot) {
+            if peer == target {
+                match Self::write_frame(handle, bytes) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                    Err(e) => {
+                        writers.remove(&target.slot);
+                        // Reconnect only after a definite disconnect. Never
+                        // repeat an ambiguous partial write or bypass a full FIFO.
+                        if !matches!(
+                            e.raw_os_error().map(|n| n as u32),
+                            Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA)
+                        ) {
+                            return Err(e);
+                        }
+                    }
+                }
+            } else {
+                writers.remove(&target.slot);
+            }
+        }
+        // All Windows workers in this generation share each QUIC queue in
+        // slot order. After a lower slot returns, outbox retries from the
+        // former reader must not reclaim the only persistent writer.
+        if self
+            .peers
+            .peers()
+            .iter()
+            .any(|p| p.generation == self.own.generation && p.slot < self.own.slot)
+        {
+            return self.send_frame(target, bytes);
+        }
+        let handle = match self.connect_pipe(target, &quic_address(&self.namespace, target)) {
+            Ok(handle) => handle,
+            // More than one reader can be active during a restart or final
+            // drain. Keep the regular authenticated mailbox available then.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return self.send_frame(target, bytes);
+            }
+            Err(e) => return Err(e),
+        };
+        Self::write_frame(&handle, bytes)?;
+        writers.insert(target.slot, (target.clone(), handle));
+        Ok(())
+    }
+
+    fn write_frame(handle: &OwnedHandle, bytes: &[u8]) -> io::Result<()> {
         let mut written = 0;
         // SAFETY: bytes contains one complete bounded frame. No asynchronous
         // operation can retain this buffer beyond WriteFile.
@@ -284,6 +426,12 @@ impl PeerTransport for PeerSocket {
             module,
             payload,
         )?;
+        if let Some(quic) = &self.quic {
+            if module == crate::net::quic::RELAY_MODULE && target.generation == self.own.generation
+            {
+                return self.send_quic(quic, target, &bytes);
+            }
+        }
         self.send_frame(target, &bytes)
     }
 }
@@ -323,6 +471,131 @@ mod tests {
         let (a, da) = bind(1, 2);
         let (b, db) = bind(2, 1);
         (a, b, da, db)
+    }
+
+    #[test]
+    fn shared_quic_batches_are_ordered_bounded_and_independent_of_business_messages() {
+        use crate::net::quic::RELAY_MODULE;
+        let (mut a, mut b, _, db) = pair();
+        for socket in [&mut a, &mut b] {
+            socket.modules.insert(RELAY_MODULE.into());
+            socket.enable_shared_quic().unwrap();
+        }
+        let mut receive = b.quic_receiver();
+        let mut regular = b.receiver();
+        let send = |data: &[u8]| a.try_send(&b.own, RELAY_MODULE, data);
+        let mut accepted = 0;
+        loop {
+            let batch = vec![accepted; MAX_PEER_PAYLOAD];
+            match send(&batch) {
+                Ok(()) => accepted += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("shared write: {e}"),
+            }
+            assert!(accepted < 128);
+        }
+        assert!(usize::from(accepted) > CAPACITY);
+        a.try_send(&b.own, "echo", b"ok").unwrap();
+        assert_eq!(regular().unwrap().unwrap().1.payload, b"ok");
+        assert!(regular().unwrap().is_none());
+        for seq in 0..accepted {
+            assert_eq!(receive().unwrap().unwrap(), vec![seq; MAX_PEER_PAYLOAD]);
+        }
+        assert!(receive().unwrap().is_none());
+        let reader = &b.quic.as_ref().unwrap().reader;
+        assert!(reader.lock().unwrap().waiting_since.is_none());
+
+        // An authenticated connection still checks every sender incarnation.
+        db.0.lock().unwrap()[0].incarnation += 1;
+        send(b"stale").unwrap();
+        assert_eq!(receive().unwrap_err().kind(), io::ErrorKind::InvalidData);
+        db.0.lock().unwrap()[0] = a.own.clone();
+        send(b"reconnected").unwrap();
+        assert_eq!(receive().unwrap().unwrap(), b"reconnected");
+        a.quic_peer_changed(b.own.slot);
+        assert!(receive().unwrap().is_none());
+        send(b"new writer").unwrap();
+        assert_eq!(receive().unwrap().unwrap(), b"new writer");
+    }
+
+    #[test]
+    fn shared_quic_backlog_leaves_the_pipe_for_the_returning_reader() {
+        use crate::net::quic::RELAY_MODULE;
+        use crate::platform::windows::relay::Outbox;
+
+        let (mut standby, mut owner, standby_peers, owner_peers) = pair();
+        let mut first = PeerSocket::bind(
+            &standby.namespace,
+            PeerInfo {
+                slot: 0,
+                incarnation: 20,
+                ..standby.own.clone()
+            },
+            Arc::new(Directory(Mutex::new(vec![owner.own.clone()]))),
+            vec![],
+        )
+        .unwrap();
+        for socket in [&mut first, &mut standby, &mut owner] {
+            socket.modules.insert(RELAY_MODULE.into());
+            socket.enable_shared_quic().unwrap();
+        }
+        let standby = Arc::new(standby);
+        let tx: Arc<dyn PeerTransport> = standby.clone();
+        let outbox = Outbox::default();
+        let mut receive = owner.quic_receiver();
+        let payload = vec![1; MAX_PEER_PAYLOAD];
+        let mut accepted = 0;
+        loop {
+            match standby.try_send(&owner.own, RELAY_MODULE, &payload) {
+                Ok(()) => accepted += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("shared write: {e}"),
+            }
+            assert!(accepted < 128);
+        }
+        outbox.shared(&tx, &owner.own, vec![2; MAX_PEER_PAYLOAD]);
+        assert!(outbox.flush());
+
+        // The first slot is ready but has not sent anything yet. The old
+        // reader closes its writer and the owner recycles the dedicated pipe.
+        for peers in [standby_peers, owner_peers] {
+            peers.0.lock().unwrap().push(first.own.clone());
+        }
+        standby.quic_peer_changed(first.own.slot);
+        for _ in 0..accepted {
+            assert_eq!(receive().unwrap().unwrap(), payload);
+        }
+        assert!(receive().unwrap().is_none());
+        assert!(!outbox.flush());
+        first.try_send(&owner.own, RELAY_MODULE, b"new").unwrap();
+        assert_eq!(receive().unwrap().unwrap(), b"new");
+        assert_eq!(
+            owner.receiver()().unwrap().unwrap().1.payload,
+            vec![2; MAX_PEER_PAYLOAD]
+        );
+    }
+
+    #[test]
+    fn shared_quic_can_change_readers_while_the_old_pipe_is_busy() {
+        use crate::net::quic::RELAY_MODULE;
+        let (mut a, mut b, _, _) = pair();
+        for socket in [&mut a, &mut b] {
+            socket.modules.insert(RELAY_MODULE.into());
+            socket.enable_shared_quic().unwrap();
+        }
+        let mut receive = b.quic_receiver();
+        let pending = a
+            .connect_pipe(&b.own, &quic_address(&a.namespace, &b.own))
+            .unwrap();
+        a.try_send(&b.own, RELAY_MODULE, b"handoff").unwrap();
+        assert_eq!(b.receiver()().unwrap().unwrap().1.payload, b"handoff");
+        assert!(receive().unwrap().is_none());
+        let reader = &b.quic.as_ref().unwrap().reader;
+        *reader.lock().unwrap().waiting_since.as_mut().unwrap() -= CLIENT_TIMEOUT;
+        assert!(receive().unwrap().is_none());
+        drop(pending);
+        a.try_send(&b.own, RELAY_MODULE, b"ready").unwrap();
+        assert_eq!(receive().unwrap().unwrap(), b"ready");
     }
 
     #[test]

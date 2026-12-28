@@ -3,6 +3,7 @@
 use super::handshake::tests::{ALPN, endpoints};
 use super::*;
 use rustls::quic::{self, KeyChange};
+use std::task::Poll;
 use std::time::Duration;
 
 const CLIENT: &[u8] = b"client";
@@ -41,6 +42,7 @@ impl Budget for TestBudget {
 struct Echo {
     validations: Arc<AtomicUsize>,
     busy: Arc<AtomicBool>,
+    defer_open: bool,
     streams: AtomicUsize,
     resets: AtomicUsize,
     uni_time: Mutex<Option<Instant>>,
@@ -88,6 +90,14 @@ impl Application for Echo {
 
     fn open(&self, _: &TestBudget, id: u64, _: Instant) -> Option<Self::Bidi> {
         Some((id, false))
+    }
+
+    fn try_open(&self, budget: &TestBudget, id: u64, now: Instant) -> Poll<Option<Self::Bidi>> {
+        if self.defer_open {
+            Poll::Pending
+        } else {
+            Poll::Ready(self.open(budget, id, now))
+        }
     }
 
     fn wants_write((_, pending): &Self::Bidi) -> bool {
@@ -406,6 +416,46 @@ fn binary_handoff_completes_only_stream_zero_on_an_existing_connection() {
         server.receive(&mut |_| None, route, &wire, arrived);
         drive(&mut server, &mut events, arrived);
         assert_eq!(events, [0]);
+    }
+}
+
+#[test]
+fn binary_handoff_preserves_only_a_lone_deferred_stream_zero_before_expiry() {
+    for (handoff, second_before_drain, retry_ms, expected) in [
+        (true, false, 199, &[0_u64][..]),
+        (true, false, 200, &[]),
+        (true, true, 1, &[]),
+        (false, false, 1, &[]),
+    ] {
+        let Flight {
+            mut server,
+            route,
+            datagram,
+            app,
+            now,
+        } = flight();
+        server.service.app.defer_open = true;
+        server.receive(&mut |_| None, route, &datagram, now);
+        let id = server.connections.keys().next().unwrap();
+        let frame = b"\x0b\x04\x01b";
+        let second = packet::seal(Level::Application, id, CLIENT, 1, frame, &app.local).unwrap();
+        if second_before_drain {
+            server.receive(&mut |_| None, route, &second, now);
+        }
+        let mut events = Vec::new();
+        drive(&mut server, &mut events, now);
+        assert!(events.is_empty());
+
+        // The first STREAM and its FIN are already buffered. No retransmit
+        // should be needed when the admission lock becomes available.
+        start_drain(&mut server, now, handoff);
+        server.service.app.defer_open = false;
+        if !second_before_drain {
+            server.receive(&mut |_| None, route, &second, now);
+        }
+        let retry = now + Duration::from_millis(retry_ms);
+        drive(&mut server, &mut events, retry);
+        assert_eq!(events, expected);
     }
 }
 

@@ -466,7 +466,15 @@ impl<A: Application> Flows<A> {
     }
 
     pub(super) fn wait_for_first(&mut self, until: Instant) -> bool {
-        if self.draining || self.opened[0].next != 0 {
+        // first_use records stream 0 before try_open can defer admission.
+        // Preserve that stream's buffered input and remaining retry budget
+        // only if no other bidirectional stream has been observed.
+        let pending_first = self.opened[0].next == 1
+            && self
+                .open
+                .get(&0)
+                .is_some_and(|flow| matches!(flow.role, Role::Admitting(_)));
+        if self.draining || (self.opened[0].next != 0 && !pending_first) {
             return false;
         }
         self.first_request_until = Some(until);

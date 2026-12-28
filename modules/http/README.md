@@ -324,9 +324,9 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
 ```
 
-同一 HTTP/3 监听地址可由多个 worker 同时接收。配置 `process.workers` 后自动启用。流量按网络路径分配，一条 QUIC 连接内的各个请求流由同一 worker 处理。Linux 首次绑定时至少为每个 worker 建立一个独立 UDP 接收队列。只有一个 QUIC 地址且资源允许时，默认按可用 CPU 数预留至多 4 个队列。
+同一 HTTP/3 监听地址可由多个 worker 分担连接。配置 `process.workers` 后自动启用。流量按网络路径分配，一条 QUIC 连接内的各个请求流由同一 worker 处理。Linux 首次绑定时至少为每个 worker 建立一个独立 UDP 接收队列。只有一个 QUIC 地址且资源允许时，默认按可用 CPU 数预留至多 4 个队列。
 
-预计从 1 热扩到 4 个 worker 时，可在首次启动前于 `[modules.http]` 设置 `http3_receive_queues = 4`，确保每个地址至少有 4 个队列。Linux 支持 1–256，设为 1 可关闭自动预留。重载和二进制热升级都保留已有队列数。新下限超过已绑定数量时，两种操作都会失败，需要完整重启 master。Windows 上各 worker 共享每个地址的一个接收队列，请省略此项。资源边界和共享接收方式见[HTTP/3 多 worker 分流](../../docs/quic-workers.md)。
+预计从 1 热扩到 4 个 worker 时，可在首次启动前于 `[modules.http]` 设置 `http3_receive_queues = 4`，确保每个地址至少有 4 个队列。Linux 支持 1–256，设为 1 可关闭自动预留。重载和二进制热升级都保留已有队列数。新下限超过已绑定数量时，两种操作都会失败，需要完整重启 master。Windows 上各 worker 共享每个地址的一个接收队列，正常运行时由一个 worker 顺序读取，再按路径分流。Windows 请省略此项。资源边界和共享接收方式见[HTTP/3 多 worker 分流](../../docs/quic-workers.md)。
 
 核心的 [`aeg_maia::net::quic::Server`](../../src/net/quic/mod.rs) 实现 QUIC v1，负责 UDP 收发、连接建立、丢包恢复和[流调度](../../src/net/quic/flows.rs)。服务端握手和密码运算复用现有 rustls 与 ring。HTTP/3 上游使用[独立的 QUIC 客户端](../../src/net/quic/client.rs)，由核心的 `quic-client` 特性引入 `quinn-proto`。
 
@@ -344,7 +344,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 - 仅支持固定网络路径，接收的 UDP 载荷最多 1472 字节。支持 [WebSocket 扩展 CONNECT](#websocket-服务端)。不支持连接迁移、NAT 端口变化、0-RTT、服务端推送或通用 CONNECT 隧道。
 - 正常退出或重载时，旧代停止接纳新连接和新请求，向已握手的连接发送 GOAWAY。已接纳的流继续使用原连接，旧 worker 负责处理正文、响应、重传和确认。同址换代时新接收方根据服务端 CID 将旧流的数据报转交原 worker。无接替者的旧 QUIC 地址保留接收权直至排空或再次交接。新请求应在新连接上发送。详见[换代边界与实测](../../docs/http-phase-engine.md#http3-旧流如何完成)。
 
-QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请接收缓冲，Windows 为 8 MiB，其他平台为 2 MiB。保留已有的较大缓冲，实际值受内核限制。该内核队列不计入 HTTP 共享缓冲预算。每个持有监听器的 QUIC 服务端复用一组收包缓冲，Linux 为 16 个槽，其他平台为 1 个槽。每槽存放 1473 字节和地址等元数据，最后一个字节用来识别超长包。Linux 在有积压时使用 `recvmmsg`，内核不支持或过滤该调用时回退到单包读取。
+QUIC 在接管 UDP 监听套接字时，尝试为每个监听套接字申请接收缓冲，Windows 独占队列为 8 MiB、共享队列为 32 MiB，其他平台为 2 MiB。保留已有的较大缓冲，实际值受内核限制。该内核队列不计入 HTTP 共享缓冲预算。每个持有监听器的 QUIC 服务端复用一组收包缓冲，Linux 为 16 个槽，其他平台为 1 个槽。每槽存放 1473 字节和地址等元数据，最后一个字节用来识别超长包。Linux 在有积压时使用 `recvmmsg`，内核不支持或过滤该调用时回退到单包读取。
 
 每轮通常最多接收 64 个包。独占队列收到前 8 个包时，若只有一条连接就绪，先处理该连接的输入和 ACK。Linux 上多个繁忙的独占队列可将本轮上限增至 128 个包。同代共享队列每轮从内核最多读取 16 个新包。Windows 旧 worker 从二进制升级转发管道收包时，即使只有一条连接就绪也可继续接收到 64 个包。详见[接收队列与换代](../../docs/quic-workers.md#接收队列与换代)。
 

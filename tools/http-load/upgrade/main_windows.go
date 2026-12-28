@@ -26,10 +26,22 @@ type workload interface {
 type options struct {
 	Mode                               string
 	InitialBinary                      string `json:",omitempty"`
+	QuiesceInitialH3                   bool   `json:",omitempty"`
+	H3ProbeSockets                     int    `json:",omitempty"`
 	Clients, Steps, Workers, PPS, Size int
 	Baseline                           bool
 	Interval, Edge, DrainWait          time.Duration
 	StopWait                           time.Duration
+}
+
+func (o options) validLoad() bool {
+	if o.H3ProbeSockets < 0 || o.H3ProbeSockets > 2048 || (o.H3ProbeSockets != 0 && o.Mode != "h3") {
+		return false
+	}
+	if o.InitialBinary == "" {
+		return !o.QuiesceInitialH3
+	}
+	return !o.Baseline && (!o.QuiesceInitialH3 || o.Mode == "h3")
 }
 
 type generation struct {
@@ -219,6 +231,7 @@ func (r *run) measure(binary string, result map[string]any) error {
 	}
 	var w workload
 	var m metrics
+	var gate *h3ProbeGate
 	config := fmt.Sprintf("[process]\nworkers=%d\nstartup_timeout_ms=10000\ndrain_timeout_ms=0\nlisten=[]\n", r.Workers)
 	switch r.Mode {
 	case "tcp":
@@ -228,7 +241,10 @@ func (r *run) measure(binary string, result map[string]any) error {
 		w, err = newUDP(r.addr, r.Clients, r.PPS, r.Size, &m)
 	case "h3":
 		var extra string
-		w, extra, err = newH3(dir, r.addr, r.Clients, &m)
+		if r.QuiesceInitialH3 {
+			gate = new(h3ProbeGate)
+		}
+		w, extra, err = newH3(dir, r.addr, r.Clients, &m, gate, r.H3ProbeSockets)
 		config += "\n" + extra
 	default:
 		return errors.New("expected -mode tcp, udp or h3")
@@ -269,12 +285,22 @@ func (r *run) measure(binary string, result map[string]any) error {
 	for i := 0; i < r.Steps; i++ {
 		step := map[string]any{}
 		if !r.Baseline {
+			// Include the wait in the observation window but keep timing
+			// activation from launch. Unblock probes even on a failed launch.
+			var resume func() time.Duration
+			if i == 0 && gate != nil {
+				resume = gate.pause()
+			}
 			t := time.Now()
 			ids, err = r.launch()
+			activation := time.Since(t)
+			if resume != nil {
+				result["initial_h3_pause_ms"] = resume().Milliseconds()
+			}
 			if err != nil {
 				return fmt.Errorf("step %d: %w", i+1, err)
 			}
-			step["activation_ms"] = time.Since(t).Milliseconds()
+			step["activation_ms"] = activation.Milliseconds()
 			step["pids"] = ids
 			if step["overlap"], err = r.processes.sample(); err != nil {
 				return err
@@ -352,6 +378,8 @@ func main() {
 	var r run
 	binary := flag.String("bin", "", "assembled server or UDP probe")
 	flag.StringVar(&r.InitialBinary, "initial-bin", "", "optional previous build for generation zero only")
+	flag.BoolVar(&r.QuiesceInitialH3, "quiesce-initial-h3", false, "simulate an ingress holding fresh HTTP/3 connections during the first upgrade (requires -initial-bin and -mode h3)")
+	flag.IntVar(&r.H3ProbeSockets, "h3-probe-sockets", 0, "rotate fresh HTTP/3 handshakes over this many UDP sockets (0 opens one per handshake)")
 	flag.StringVar(&r.Mode, "mode", "tcp", "tcp / udp / h3")
 	flag.IntVar(&r.Clients, "clients", 128, "concurrent clients")
 	flag.IntVar(&r.Workers, "workers", 2, "workers per master")
@@ -364,7 +392,7 @@ func main() {
 	flag.IntVar(&r.PPS, "pps", 25000, "aggregate UDP datagrams per second")
 	flag.IntVar(&r.Size, "size", 512, "UDP datagram size in bytes")
 	flag.Parse()
-	if *binary == "" || (r.Baseline && r.InitialBinary != "") || r.Clients < 1 || r.Steps < 1 || r.Workers < 1 ||
+	if *binary == "" || !r.validLoad() || r.Clients < 1 || r.Steps < 1 || r.Workers < 1 ||
 		r.Interval <= 0 || r.Edge <= 0 || r.DrainWait <= 0 || r.StopWait <= 0 {
 		flag.Usage()
 		os.Exit(2)

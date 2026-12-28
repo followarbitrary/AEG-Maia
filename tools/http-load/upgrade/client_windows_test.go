@@ -3,13 +3,156 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/quic-go/quic-go/logging"
 )
+
+func TestRequestByteRepeatsSpanPhasesAndExcludeControlStreams(t *testing.T) {
+	var end h3Offsets
+	var before, finish h3Packets
+	end.record(&before, []logging.Frame{
+		&logging.StreamFrame{StreamID: 0, Length: 40},
+		&logging.StreamFrame{StreamID: 4, Length: 80},
+	})
+	end.record(&finish, []logging.Frame{
+		&logging.StreamFrame{StreamID: 0, Offset: 40, Length: 5},
+		&logging.StreamFrame{StreamID: 4, Offset: 60, Length: 50},
+		&logging.StreamFrame{StreamID: 4, Offset: 30, Length: 10},
+		&logging.StreamFrame{StreamID: 2, Length: 100},
+		&logging.PingFrame{},
+	})
+	got := finish.counts()
+	if got["request_bytes"] != 65 || got["repeated_request_bytes"] != 30 || before.repeatedBytes.Load() != 0 {
+		t.Fatalf("request accounting: %v", got)
+	}
+}
+
+func TestInitialH3MigrationOptions(t *testing.T) {
+	for _, tc := range []struct {
+		opts options
+		want bool
+	}{
+		{options{Mode: "h3", Baseline: true}, true},
+		{options{Mode: "h3", H3ProbeSockets: 64}, true},
+		{options{Mode: "h3", H3ProbeSockets: -1}, false},
+		{options{Mode: "h3", H3ProbeSockets: 2049}, false},
+		{options{Mode: "tcp", H3ProbeSockets: 64}, false},
+		{options{Mode: "tcp", InitialBinary: "old"}, true},
+		{options{Mode: "h3", InitialBinary: "old", QuiesceInitialH3: true}, true},
+		{options{Mode: "h3", QuiesceInitialH3: true}, false},
+		{options{Mode: "udp", InitialBinary: "old", QuiesceInitialH3: true}, false},
+		{options{Mode: "tcp", InitialBinary: "old", QuiesceInitialH3: true}, false},
+		{options{Mode: "h3", InitialBinary: "old", Baseline: true, QuiesceInitialH3: true}, false},
+		{options{Mode: "h3", InitialBinary: "old", Baseline: true}, false},
+	} {
+		if tc.opts.validLoad() != tc.want {
+			t.Errorf("validLoad(%+v) should be %t", tc.opts, tc.want)
+		}
+	}
+}
+
+func TestH3ProbeSocketsBindAtStartAndCloseOnFailure(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	var m metrics
+	m.rotate()
+	w, _, err := newH3(t.TempDir(), server.LocalAddr().String(), 1, &m, nil, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := w.(*h3Run)
+	defer func() {
+		probes := h.probes
+		h.stop()
+		for _, probe := range probes {
+			if err := probe.Conn.SetReadDeadline(time.Now()); !errors.Is(err, net.ErrClosed) {
+				t.Errorf("probe socket left open after failed startup: %v", err)
+			}
+		}
+	}()
+	if len(h.probes) != 0 {
+		t.Fatal("probe sockets bound during configuration")
+	}
+	// Abort once the pool is bound, before any health probes can run.
+	h.failed <- io.ErrUnexpectedEOF
+	if err := h.start(); err != io.ErrUnexpectedEOF {
+		t.Fatalf("unexpected startup result: %v", err)
+	}
+	if len(h.probes) != 2 {
+		t.Fatalf("bound %d probe sockets, want 2", len(h.probes))
+	}
+}
+
+func TestInitialH3PauseWaitsForProbesAndResumes(t *testing.T) {
+	var gate h3ProbeGate
+	started := make(chan struct{}, 2)
+	finish := make(chan struct{})
+	for range 2 {
+		go gate.run(func() {
+			started <- struct{}{}
+			<-finish
+		})
+	}
+	timeout := time.After(3 * time.Second)
+	for range 2 {
+		select {
+		case <-started:
+		case <-timeout:
+			t.Fatal("probes did not start concurrently")
+		}
+	}
+	paused := make(chan func() time.Duration, 1)
+	go func() { paused <- gate.pause() }()
+	// Wait until the writer is queued without relying on a scheduling delay.
+	for gate.mu.TryRLock() {
+		gate.mu.RUnlock()
+		select {
+		case <-timeout:
+			t.Fatal("pause did not block new probes")
+		default:
+			runtime.Gosched()
+		}
+	}
+	next := make(chan struct{})
+	go gate.run(func() { close(next) })
+	finish <- struct{}{}
+	select {
+	case <-paused:
+		t.Fatal("pause returned with an active probe")
+	default:
+	}
+	close(finish)
+	var resume func() time.Duration
+	select {
+	case resume = <-paused:
+	case <-timeout:
+		t.Fatal("pause did not finish after both probes completed")
+	}
+	select {
+	case <-next:
+		t.Fatal("probe started during the handoff")
+	default:
+	}
+	if resume() <= 0 {
+		t.Fatal("missing pause duration")
+	}
+	select {
+	case <-next:
+	case <-timeout:
+		t.Fatal("probe did not resume")
+	}
+}
 
 func TestHistogramQuantiles(t *testing.T) {
 	var h histogram

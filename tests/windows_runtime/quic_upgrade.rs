@@ -78,6 +78,81 @@ fn origin_stream(runtime: &Runtime, origin: &TcpListener) -> BufReader<TcpStream
 }
 
 #[test]
+fn shared_http3_survives_reader_failure_and_replacement() {
+    let mut server = Runtime::new();
+    certificates(&server);
+    let (_, udp) = reserve();
+    let addr = udp.local_addr().unwrap();
+    drop(udp);
+    server.start(
+        &(config(addr, "v3", "ready")
+            + r#"
+[process.restart]
+max_retries=1
+window_ms=600000
+[logging]
+format="{message}|{uri}|{http_status}|{tls_alpn}|{slot}|{pid}|{peer_addr}"
+"#),
+    );
+
+    // Match each completed request to its own access record, even when
+    // the logger publishes that record after the response reaches us.
+    let probe = |local| {
+        const ACCESS: &str = "|/health|200|h3|";
+        let count = server.logs().matches(ACCESS).count();
+        assert_eq!(fetch(local, "/health"), "ready");
+        let mut path = None;
+        server.wait_for("HTTP/3 access record", || {
+            path = server
+                .logs()
+                .lines()
+                .filter_map(|line| line.split_once(ACCESS))
+                .nth(count)
+                .map(|(_, path)| path.to_owned());
+            path.is_some()
+        });
+        path.unwrap()
+    };
+    // Each new bridge gets a fresh UDP source port. Keep the bridge to
+    // slot 1 alive so subsequent requests use its pooled HTTP/3 connection.
+    let path_to = |slot| {
+        for _ in 0..48 {
+            let (mut proxy, local) = bridge(&server, addr);
+            let path = probe(local);
+            if path.starts_with(&format!("{slot}|")) {
+                return (proxy, local, path);
+            }
+            proxy.stop();
+        }
+        panic!("no HTTP/3 request reached slot {slot}\n{}", server.logs());
+    };
+    let (mut survivor, local, path) = path_to(1);
+    let crash_reader = || {
+        let (mut reader, _, served) = path_to(0);
+        reader.stop();
+        let pid = served.split('|').nth(1).unwrap().parse().unwrap();
+        server.wait_log(&format!("master: spawned generation=1 slot=0 pid={pid} "));
+        assert_eq!(probe(local), path);
+        super::super::windows::crash_worker(pid);
+    };
+    crash_reader();
+    server.wait_for("replacement reader", || {
+        server
+            .logs()
+            .matches("master: spawned generation=1 slot=0 ")
+            .count()
+            == 2
+    });
+    // Require the replacement to serve a real request, then exhaust its
+    // restart budget. The survivor must read without racing a retry timer.
+    crash_reader();
+    server.wait_log("master: restart limit exhausted slot=0 generation=1");
+    assert_eq!(probe(local), path);
+    survivor.stop();
+    server.stop();
+}
+
+#[test]
 fn binary_upgrade_with_udp_only_keeps_http3_transfer() {
     handoff(false);
 }

@@ -55,6 +55,8 @@ const SHARED_BATCH: usize = 16;
 // Peer messages can each contain a batch. Bound the per-queue inbox and
 // service it in one turn while leaving half the normal budget for UDP.
 const SHARED_INBOX: usize = BATCH / 2;
+#[cfg(windows)]
+pub(crate) const SHARED_MESSAGES: usize = SHARED_INBOX / SHARED_BATCH;
 const MAX_PAYLOAD: usize = 1472;
 type Datagram = Received<{ MAX_PAYLOAD + 1 }>;
 // Leave space for upload bursts while driving application work between
@@ -210,7 +212,8 @@ impl<A: Application> Server<A> {
     /// Attach listeners assigned to this worker. A worker with no sockets
     /// stays inert and can participate in lifecycle callbacks normally.
     /// On activation, request a 2 MiB UDP receive buffer per listener
-    /// where supported. Larger queues are kept. This kernel queue is
+    /// (8 MiB on Windows, 32 MiB for shared Winsock queues).
+    /// Larger queues are kept. This kernel queue is
     /// independent of the per-connection application buffer budget.
     pub fn new(
         config: Config,
@@ -428,6 +431,10 @@ impl<A: Application> Server<A> {
                 .flatten();
             let shared = !revoked && relay.is_some_and(Relay::shared);
             let forward = !revoked && relay.is_some_and(Relay::has_routes);
+            #[cfg(windows)]
+            let read_udp = !shared || self.draining || relay.unwrap().reads_shared_queue();
+            #[cfg(not(windows))]
+            let read_udp = true;
             // A reserved group can put several hot queues on one worker.
             // Share a turn between them, but keep the full budget for a
             // lone reader. Peer inboxes are independent of UDP readiness.
@@ -469,7 +476,7 @@ impl<A: Application> Server<A> {
                         inbox - forwarded
                     };
                     Ok(forwarded)
-                } else if revoked || (shared && shared_budget == 0) {
+                } else if revoked || !read_udp || (shared && shared_budget == 0) {
                     break;
                 } else {
                     inbox = 0;
@@ -595,7 +602,13 @@ impl<A: Application> Server<A> {
                 if !socket.is_receiving() {
                     return true;
                 }
-                let _ = socket.grow_receive_buffer(RECEIVE_BUFFER);
+                // A shared Windows queue absorbs the initial upload credit
+                // of all workers while its reader also runs local streams.
+                let mut target = RECEIVE_BUFFER;
+                if cfg!(windows) && socket.relay().is_some_and(Relay::shared) {
+                    target = 32 << 20;
+                }
+                let _ = socket.grow_receive_buffer(target);
                 false
             });
         }

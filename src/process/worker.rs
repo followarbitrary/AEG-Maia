@@ -251,12 +251,25 @@ pub(super) fn run(
     #[cfg(target_os = "linux")]
     let peer_socket = Arc::new(peer_inbox.into_transport(identity, peers.clone(), modules));
     #[cfg(windows)]
-    let peer_socket = Arc::new(crate::peer::windows::PeerSocket::bind(
-        &bootstrap.namespace,
-        identity,
-        peers.clone(),
-        modules,
-    )?);
+    let shared_quic = listeners.handoff.iter().any(|p| !p.shared.is_empty());
+    #[cfg(windows)]
+    let follower = listeners
+        .handoff
+        .iter()
+        .any(|p| p.shared.first().is_some_and(|t| t.slot != slot));
+    #[cfg(windows)]
+    let peer_socket = {
+        let mut socket = crate::peer::windows::PeerSocket::bind(
+            &bootstrap.namespace,
+            identity,
+            peers.clone(),
+            modules,
+        )?;
+        if shared_quic {
+            socket.enable_shared_quic()?;
+        }
+        Arc::new(socket)
+    };
     #[cfg(target_os = "linux")]
     const PEER_TOKEN: u64 = u64::MAX;
     #[cfg(target_os = "linux")]
@@ -364,6 +377,28 @@ pub(super) fn run(
         #[cfg(windows)]
         let mut peer_poll = PeerPoll::default();
         let mut receive_peer = peer_socket.receiver();
+        #[cfg(windows)]
+        let mut receive_shared = {
+            let mut receive = peer_socket.quic_receiver();
+            let connector = &ctx.connector;
+            move || -> std::io::Result<bool> {
+                let mut seen = false;
+                // Two maximum batches fill one shared inbox. Leave the rest
+                // on the pipe until tick has authenticated these datagrams.
+                for _ in 0..crate::net::quic::SHARED_MESSAGES {
+                    match receive() {
+                        Ok(Some(payload)) => connector.deliver_quic(payload, true),
+                        Ok(None) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => continue,
+                        Err(e) => return Err(e),
+                    }
+                    seen = true;
+                }
+                Ok(seen)
+            }
+        };
+        #[cfg(windows)]
+        let mut last_shared = follower.then(Instant::now);
         // The loop owns its callback buffers. Recursive connector calls
         // during delivery still get independent notification storage.
         let mut notifications = crate::net::Notifications::default();
@@ -373,6 +408,8 @@ pub(super) fn run(
         let mut waiting_for_udp = false;
         let mut last_route_prune = quic_cleanup.then_some(last_reclaim);
         loop {
+            #[cfg(windows)]
+            let mut received_shared = false;
             drain_control(channel, &ready_tokens, |message| {
                 match message {
                     Wire::Activate if !draining => {
@@ -430,6 +467,13 @@ pub(super) fn run(
                         )?;
                     }
                     Wire::UdpRelease(indices) => {
+                        // Collect in-flight Initials while this generation
+                        // still owns the queue. After revocation only known
+                        // CIDs may arrive through a successor.
+                        #[cfg(windows)]
+                        if shared_quic && !draining && !waiting_for_udp && !received_shared {
+                            received_shared = receive_shared()?;
+                        }
                         ctx.connector.release_udp(
                             &indices,
                             #[cfg(target_os = "linux")]
@@ -473,9 +517,22 @@ pub(super) fn run(
                         );
                     }
                     Wire::AddPeer(info) => {
+                        #[cfg(windows)]
+                        let changed = (info.generation == generation).then_some(info.slot);
                         peers.add(slot, info);
+                        #[cfg(windows)]
+                        if let Some(changed) = changed {
+                            peer_socket.quic_peer_changed(changed);
+                        }
                     }
                     Wire::RemovePeer(RemovePeerFrame { peer }) => {
+                        #[cfg(windows)]
+                        if peers
+                            .peer(peer.slot)
+                            .is_some_and(|p| p.generation == generation)
+                        {
+                            peer_socket.quic_peer_changed(peer.slot);
+                        }
                         peers.remove(peer);
                     }
                     _ => {}
@@ -497,7 +554,17 @@ pub(super) fn run(
             #[cfg(target_os = "linux")]
             let poll_upgrade = ready_tokens.contains(&UPGRADE_TOKEN);
             #[cfg(windows)]
-            let poll_upgrade = draining;
+            if shared_quic && !waiting_for_udp && !received_shared {
+                received_shared = receive_shared()?;
+            }
+            #[cfg(windows)]
+            if received_shared {
+                last_shared = Some(Instant::now());
+            }
+            // Finish the tail from the former local reader before admitting
+            // a full successor batch into the very same revoked inbox.
+            #[cfg(windows)]
+            let poll_upgrade = draining && !received_shared;
             if poll_upgrade
                 && upgrade_inbox
                     .as_ref()
@@ -616,23 +683,44 @@ pub(super) fn run(
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
             #[cfg(windows)]
             {
-                let timeout_ms = peer_poll.timeout_ms(timeout_ms);
+                let timeout_ms = if received_shared {
+                    0
+                } else {
+                    peer_poll.timeout_ms(timeout_ms)
+                };
+                // During traffic the receiving pipe needs a short follow-up.
+                // Idle workers return to the normal socket and timer wait.
+                let shared_wait = !draining
+                    && last_shared.is_some_and(|last| last.elapsed() < Duration::from_millis(25));
                 // WSAPoll cannot watch a pipe. Don't let a coarse Winsock
                 // timeout delay an ownership grant or a queued burst of ACKs.
                 let timeout_ms = if timeout_ms > 0
-                    && (waiting_for_udp || pending_relay || (draining && upgrade_inbox.is_some()))
+                    && (shared_wait
+                        || waiting_for_udp
+                        || pending_relay
+                        || (draining && upgrade_inbox.is_some()))
                 {
-                    if waiting_for_udp
+                    if shared_wait
+                        || waiting_for_udp
                         || pending_relay
                         || upgrade_inbox.as_ref().is_some_and(Channel::is_idle)
                     {
-                        std::thread::sleep(Duration::from_micros(250));
+                        std::thread::sleep(Duration::from_micros(if shared_wait {
+                            75
+                        } else {
+                            250
+                        }));
                     }
                     0
                 } else {
                     timeout_ms
                 };
-                acceptor.wait_windows(&ctx.connector, timeout_ms, &mut ready_tokens)?;
+                // A follower wakes on the first UDP packet even before the
+                // pipe is active. If the reader stalls, level readiness must
+                // not keep an otherwise idle follower spinning on that packet.
+                if acceptor.wait_windows(&ctx.connector, timeout_ms, &mut ready_tokens)? {
+                    last_shared = Some(Instant::now());
+                }
                 ready_tokens.extend([CONTROL_TOKEN, NETWORK_TOKEN]);
             }
             #[cfg(target_os = "linux")]

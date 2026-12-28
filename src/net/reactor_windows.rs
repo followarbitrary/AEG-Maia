@@ -113,7 +113,8 @@ impl AsRawSocket for Pin {
 #[derive(Default)]
 struct PollSet {
     fds: Vec<WSAPOLLFD>,
-    udp: Vec<Arc<UdpSocket>>,
+    // Followers watch the shared socket for the first packet after idle.
+    udp: Vec<(Arc<UdpSocket>, bool)>,
     connections: Vec<(u64, Pin, (bool, bool))>,
     signal: Option<Arc<Signal>>,
     reclaim: crate::memory::ConnectionTableReclaim,
@@ -127,10 +128,10 @@ impl PollSet {
     fn wait<'a>(
         &mut self,
         listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
-        udp: impl Iterator<Item = Arc<UdpSocket>>,
+        udp: impl Iterator<Item = (Arc<UdpSocket>, bool)>,
         timeout_ms: i32,
         accepts: &mut Vec<u64>,
-    ) -> io::Result<Vec<u64>> {
+    ) -> io::Result<(Vec<u64>, bool)> {
         accepts.clear();
         // Never sleep on a subset. Listeners, UDP and wakeups are included
         // even if all the hinted connections have since been cancelled.
@@ -143,8 +144,13 @@ impl PollSet {
             fds.push(watch(socket, true, false));
             accepts.push(token);
         }
+        let first_udp = fds.len();
         self.udp.extend(udp);
-        fds.extend(self.udp.iter().map(|socket| watch(&**socket, true, false)));
+        fds.extend(
+            self.udp
+                .iter()
+                .map(|(socket, _)| watch(&**socket, true, false)),
+        );
         let signal = self.signal.as_ref();
         let wake_index = fds.len();
         if let Some(signal) = signal {
@@ -159,7 +165,7 @@ impl PollSet {
             if timeout_ms > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(timeout_ms as u64));
             }
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let count = fds
             .len()
@@ -170,12 +176,12 @@ impl PollSet {
         if result <= 0 {
             accepts.clear();
             if result == 0 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
             // SAFETY: read the calling thread's Winsock error before any other call.
             let error = io::Error::from_raw_os_error(unsafe { WSAGetLastError() });
             if crate::net::socket_interrupted(&error) {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
             return Err(error);
         }
@@ -199,7 +205,12 @@ impl PollSet {
         }
         let mut listener_fds = fds.iter();
         accepts.retain(|_| listener_fds.next().is_some_and(|fd| fd.revents != 0));
-        Ok(std::mem::take(&mut self.ready))
+        let follower_ready = self
+            .udp
+            .iter()
+            .zip(&fds[first_udp..wake_index])
+            .any(|((_, follower), fd)| *follower && fd.revents != 0);
+        Ok((std::mem::take(&mut self.ready), follower_ready))
     }
 
     fn clear(&mut self) {
@@ -276,7 +287,7 @@ impl ConnectionReactor {
         }
         // Standalone connectors without a worker loop perform a zero-time probe.
         let mut poll = self.snapshot(false);
-        let ready = poll.wait(std::iter::empty(), std::iter::empty(), 0, &mut Vec::new())?;
+        let (ready, _) = poll.wait(std::iter::empty(), std::iter::empty(), 0, &mut Vec::new())?;
         poll.clear();
         self.finish_poll(poll, &ready)?;
         Ok(ready)
@@ -295,26 +306,27 @@ impl ConnectionReactor {
 impl Connector {
     /// Called after interest maintenance. Return TCP listener tokens in the
     /// worker's vector. Dispatch consumes the connection tokens after
-    /// control handling. UDP readiness and background wakeups unblock tick.
+    /// control handling. Return whether a shared UDP queue woke a follower.
     pub(crate) fn wait_windows_into<'a>(
         &self,
         listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
         timeout_ms: i32,
         accepts: &mut Vec<u64>,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let mut poll = self
             .reactor
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .snapshot(true);
-        let ready = poll.wait(listeners, self.windows_udp_receivers(), timeout_ms, accepts)?;
+        let (ready, follower_ready) =
+            poll.wait(listeners, self.windows_udp_receivers(), timeout_ms, accepts)?;
         // A concurrent cancellation may have closed the last application
         // owner. Drop pins before locking. Dispatch rechecks each token.
         poll.clear();
         let mut reactor = self.reactor.lock().unwrap_or_else(|p| p.into_inner());
         let backend = reactor.finish_poll(poll, &ready)?;
         backend.ready = Some(ready);
-        Ok(())
+        Ok(follower_ready)
     }
 
     #[cfg(test)]

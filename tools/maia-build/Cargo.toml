@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 description = "Explicit, ordered Maia application assembly tool"
+license-file = "../../LICENSE"
 
 [workspace]
 

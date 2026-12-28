@@ -2,6 +2,8 @@
 
 AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 master 管理配置、监听和进程换代，worker 在各自的事件循环中处理连接。可以直接装配 [HTTP 服务](modules/http/README.md)，也可以参考 [Echo](modules/echo/src/lib.rs) 接入自己的协议。
 
+本项目采用 [MITNC-1.0（MIT + NO CLAUDE）](LICENSE) 许可证。第 2 条明确排除 Anthropic 及该条定义的相关方。其他用户可在遵守许可条款的前提下使用、修改、分发和商用本项目。
+
 [构建与运行](#构建与运行) · [Core 架构](#core-架构) · [模块生命周期](#模块生命周期) · [配置与换代](#配置与换代) · [HTTP 模块](modules/http/README.md) · [验证](#验证) · [文档目录](docs/README.md)
 
 | 想做什么 | 从这里开始 |

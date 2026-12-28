@@ -2,7 +2,7 @@
 
 **4 个 worker 平均每次开流的共享锁获取次数降低 84.7%。** 使用四进程发压，512 并发闭环吞吐提高 3.1%，P99.9 中位数下降 2.9%，P99 上升 1.2%。固定每秒 30 万请求时，发压 CPU 约 52%，P99 和 P99.9 均下降。单进程发压仍有尾延迟回退，结果对发压方式和调度敏感。
 
-[逐轮压测](benchmarks/http3/http3-locks.csv) · [独立插桩](benchmarks/http3/http3-locks-profile.csv) · [上轮收包与热扩容](http3-scale.md)
+[后续固定源端口与 CPU 分解](http3-fixed-rate.md) · [逐轮压测](benchmarks/http3/http3-locks.csv) · [独立插桩](benchmarks/http3/http3-locks-profile.csv) · [上轮收包与热扩容](http3-scale.md)
 
 ## 为什么会争锁
 

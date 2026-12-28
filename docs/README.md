@@ -29,6 +29,7 @@
 | 低并发长尾、连接复用与容量边界 | [反代基线](http-proxy-baselines.md) · [4 vCPU](http-proxy-baselines.md#http-proxy-four-cpu) · [连接池](http-proxy-baselines.md#http-proxy-clock-sched-linux) · [分机容量](http-proxy-baselines.md#http-proxy-capacity-linux) | [回环与分机实验](benchmarks/proxy/) |
 | 解析、复制、流控与发压端成本 | [HTTP/1 与 HTTP/2](http-measurements.md) · [头部扫描](http-measurements.md#http-parser-performance) · [大文件传输](http-measurements.md#http-copy-sendfile) · [客户端](http-measurements.md#http-h1-client) | [HTTP 数据](benchmarks/http/) |
 | HTTP 阶段重构、上传与 CPU 竞争 | [初次重构](http-phase-engine.md#初次重构性能对比) · [跨协议复测](http-phase-tail.md) · [HTTP/3 短响应](http3-phase-tail.md) · [同核竞争](http3-competition.md) | [阶段实验数据](benchmarks/phases/) |
+| HTTP/3 双 worker 与 Linux 唤醒 | [四进程、单进程与三版轮换](http3-wakeup.md) | [逐轮压测](benchmarks/http3/http3-wake.csv) · [多核收发诊断](benchmarks/http3/http3-wake-diagnosis.csv) |
 | HTTP/3 小核数尾延迟与跨核收包空档 | [短响应发送与调度诊断](http3-steady.md) | [配对数据](benchmarks/http3/http3-steady.csv) · [宿主与来宾对时](benchmarks/http3/http3-steady-alignment.csv) |
 | HTTP/3 单进程 512 并发与定速 30 万 | [短响应合包与 P99.9](http3-tail.md) · [闭环与双核实测](http3-closed.md) · [固定源端口和 CPU 分解](http3-fixed-rate.md) · [共享准入](http3-admission.md) | [逐轮复测](benchmarks/http3/http3-tail.csv) · [分核](benchmarks/http3/http3-closed-arm.csv) · [双核共用](benchmarks/http3/http3-closed-2cpu.csv) |
 | HTTP/3 同地址分流 | [1、2、4 个 worker 与热扩容复测](http3-scale.md) · [早期共享队列基线](http3-workers.md) | [逐轮压测](benchmarks/http3/http3-scale.csv) · [进程采样](benchmarks/http3/http3-scale-memory.csv) |

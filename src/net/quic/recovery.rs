@@ -214,7 +214,7 @@ impl Queue {
     // Only match the two length-delimited STREAM frames emitted by
     // SendBuffer for a complete reply, never the suffix of a bulk transfer.
     fn reply_at(&self, index: usize) -> Option<u64> {
-        let (head, fin) = (&self.frames[index], &self.frames[index + 1]);
+        let (head, fin) = (self.frames.get(index)?, self.frames.get(index + 1)?);
         let id = head.single()?;
         if id % 4 != 0
             || fin.single() != Some(id)
@@ -225,6 +225,17 @@ impl Queue {
         }
         let mut fields = &head.data[1..];
         (varint(&mut fields)? == id && varint(&mut fields)? == 0).then_some(id)
+    }
+
+    // Both frames belong to one stream. Keep one ACK and one
+    // retransmission record for their combined encoded length.
+    fn finish_reply(&mut self) {
+        let fin = self.frames.remove(1).unwrap();
+        let head = &mut self.frames[0].data;
+        self.bytes -= fin.data.capacity() + head.capacity();
+        head.reserve_exact(fin.data.len());
+        head.extend_from_slice(&fin.data);
+        self.bytes += head.capacity();
     }
 
     fn cancel(&mut self, id: u64) {
@@ -305,41 +316,42 @@ impl Space {
         {
             return;
         }
-        if q.len() < 6 {
-            let Some(id) = q.reply_at(0) else {
-                return;
-            };
-            let companion = match q.len() {
-                4 => q.reply_at(2).is_some_and(|next| next != id),
-                2 => self.sent.last_key_value().is_some_and(|(_, packet)| {
-                    matches!(&packet.payload, Payload::Frame(frame)
-                        if matches!(frame.delivery, Delivery::Pair { .. })
-                        || frame.single().is_some_and(|other| other != id && other % 4 == 0))
-                }),
-                _ => false,
-            };
-            if companion && q[0].data.len() + q[1].data.len() <= limit {
-                // Both frames belong to one stream. Keep one ACK and one
-                // retransmission record for their combined encoded length.
-                let fin = q.frames.remove(1).unwrap();
-                let head = &mut q.frames[0].data;
-                q.bytes -= fin.data.capacity() + head.capacity();
-                head.reserve_exact(fin.data.len());
-                head.extend_from_slice(&fin.data);
-                q.bytes += head.capacity();
-            }
-            return;
-        }
-
-        // For a longer train use the existing two-stream record and
-        // leave at least one complete reply for a follow-up packet.
-        let (Some(first), Some(second), Some(last)) = (q.reply_at(0), q.reply_at(2), q.reply_at(4))
-        else {
+        let Some(first) = q.reply_at(0) else {
             return;
         };
         let split = q[0].data.len() + q[1].data.len();
+        if split > limit {
+            return;
+        }
+        if q.len() == 2 {
+            if self.sent.last_key_value().is_some_and(|(_, packet)| {
+                matches!(&packet.payload, Payload::Frame(frame)
+                    if matches!(frame.delivery, Delivery::Pair { .. })
+                    || frame.single().is_some_and(|id| id != first && id % 4 == 0))
+            }) {
+                q.finish_reply();
+            }
+            return;
+        }
+        let Some(second) = q.reply_at(2).filter(|&id| id != first) else {
+            return;
+        };
         let size = split + q[2].data.len() + q[3].data.len();
-        if first == second || first == last || second == last || size > limit {
+        if q.len() == 4 {
+            // The last two replies can share a packet when the immediately
+            // preceding packet still carries two other streams. An
+            // ACK-only or blocked send leaves a gap in the tracked numbers.
+            let companion = self.sent.last_key_value().is_some_and(|(&pn, packet)| {
+                pn + 1 == self.next
+                    && matches!(&packet.payload, Payload::Frame(frame)
+                        if matches!(frame.delivery, Delivery::Pair { .. })
+                            && !frame.carries(first) && !frame.carries(second))
+            });
+            if size > limit || !companion {
+                q.finish_reply();
+                return;
+            }
+        } else if size > limit || !q.reply_at(4).is_some_and(|id| id != first && id != second) {
             return;
         }
 
@@ -1002,6 +1014,60 @@ mod tests {
         assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 9)]);
         assert_eq!(space.buffered(), 0);
         assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn last_two_replies_only_share_a_packet_after_an_independent_pair() {
+        let now = Instant::now();
+        for case in 0..9 {
+            let (mut space, mut path) = two_replies();
+            let previous = match case {
+                0 => vec![1].into(),
+                1 => frame(3),
+                2 => frame(8),
+                _ => {
+                    let first = if case == 3 { 4 } else { 8 };
+                    Frame {
+                        data: vec![15, first, 0, 0, 15, 12, 0, 0],
+                        delivery: Delivery::Pair {
+                            first: first.into(),
+                            second: 12,
+                            split: 4,
+                        },
+                    }
+                }
+            };
+            space.track(0, previous, MSS, now, &mut path);
+            space.next = 1;
+            let mut limit = 18;
+            match case {
+                4 => space.next += 1, // A skipped or ACK-only packet.
+                5 => {
+                    ack(&mut space, &mut path, now, &[0, 0, 0, 0]);
+                }
+                6 => limit -= 1,       // The ACK leaves room for just one response.
+                7 => space.cancel(12), // Only one stream remains in the previous packet.
+                _ => {}
+            }
+            let before = space.buffered();
+            space.pack_replies(limit, &path);
+            assert!(space.buffered() <= before);
+            assert_accounting(&space);
+            if case != 8 {
+                assert_eq!(space.queue.len(), 3, "case {case}");
+                continue;
+            }
+            assert_eq!(space.queue.len(), 1);
+            send(&mut space, &mut path, now);
+            space.cancel(0);
+            assert_accounting(&space);
+            assert_eq!(
+                ack(&mut space, &mut path, now, &[1, 0, 0, 1]),
+                [(8, 4), (12, 4), (4, 9)]
+            );
+            assert_eq!(space.buffered(), 0);
+            assert_eq!(path.in_flight, 0);
+        }
     }
 
     #[test]

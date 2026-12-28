@@ -734,6 +734,67 @@ fn readable_queues_share_the_turn_and_keep_level_triggered_backlog() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn busy_private_queues_expand_only_after_saturation_with_spare_drive_capacity() {
+    use std::net::UdpSocket;
+    let normal = BATCH / 2;
+    // One saturated slice suffices, even if the other queue was almost idle.
+    // A single ready connection takes the early feedback path instead.
+    for (previous, first_slice, forwarding, draining, expected) in [
+        (0, normal, false, false, normal),
+        (1, FEEDBACK_BATCH, false, false, normal),
+        (2, normal - 1, false, false, normal),
+        (2, normal, false, false, BATCH),
+        (BATCH, normal, false, false, normal),
+        (2, normal, true, false, normal),
+        (2, normal, false, true, normal),
+    ] {
+        let (connector, poller, mut server) = linux_receivers();
+        connector.set_udp_ownership(true, &poller, 11).unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let first = server.sockets[0].local_addr().unwrap();
+        let second = SocketAddr::from((
+            [127, 0, 0, 2],
+            server.sockets[1].local_addr().unwrap().port(),
+        ));
+        for _ in 0..first_slice {
+            client.send_to(&[0], first).unwrap();
+        }
+        if previous != 1 {
+            client.send_to(&[0], second).unwrap();
+        }
+        for id in 0..previous {
+            server
+                .ready
+                .lock()
+                .unwrap()
+                .push_back([id as u8; size_of::<Cid>()]);
+        }
+        connector.udp_readiness(11, &[11, 12]);
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+
+        server.forward_datagrams = forwarding;
+        server.draining = draining;
+        for address in [first, second] {
+            for seq in 0..=BATCH {
+                client.send_to(&[0, seq as u8], address).unwrap();
+            }
+        }
+        connector.udp_readiness(11, &[11, 12]);
+        server.tick(|_| panic!("unexpected admission")).unwrap();
+        assert!(server.has_pending_work());
+        for socket in &server.sockets {
+            let mut packet = [0; 2];
+            assert_eq!(socket.recv_from(&mut packet).unwrap().0, packet.len());
+            assert_eq!(
+                packet[1] as usize, expected,
+                "previous={previous}, first_slice={first_slice}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn partial_epoll_batch_does_not_forget_a_queue_after_early_feedback() {
     use std::net::UdpSocket;
     let (connector, poller, mut server) = linux_receivers();
@@ -987,6 +1048,13 @@ fn two_short_replies_keep_independent_packet_numbers() {
 }
 
 #[test]
+fn four_short_replies_finish_in_two_packets_even_across_a_blocked_send() {
+    for blocked in [None, Some(0), Some(1)] {
+        short_reply_flight(&[4, 8, 12, 16], blocked);
+    }
+}
+
+#[test]
 fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
     short_reply_flight(&[4, 8, 12], Some(0)); // Both complete replies and the ACK.
     short_reply_flight(&[4, 8, 12], Some(1)); // The entire final reply.
@@ -1054,6 +1122,10 @@ fn short_reply_flight(streams: &[u64], block: Option<usize>) {
     let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
     let expected = match streams {
         [4, 8] => [vec![head(4), fin(4)], vec![head(8), fin(8)]],
+        [4, 8, 12, 16] => [
+            vec![head(4), fin(4), head(8), fin(8)],
+            vec![head(12), fin(12), head(16), fin(16)],
+        ],
         [4, 8, 12] => [
             vec![head(4), fin(4), head(8), fin(8)],
             vec![head(12), fin(12)],

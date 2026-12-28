@@ -382,12 +382,24 @@ impl<A: Application> Server<A> {
         // Count only our own queues, including those that didn't fit in
         // the previous receive turn. Leave the single-socket fast path alone.
         #[cfg(target_os = "linux")]
-        let per_queue = if self.sockets.len() > 1 {
+        let (receive_budget, per_queue) = if self.sockets.len() > 1 {
             let ready = self.sockets.iter().filter(|s| s.readable()).count();
-            BATCH.div_ceil(ready.max(1)).max(FEEDBACK_BATCH)
+            // Let busy private queues collect more requests per connection
+            // when the last turn exhausted a slice or its receive budget.
+            // Check the previous ready list before tick reuses it. Don't
+            // increase intake if the connection scheduler also hit its cap.
+            let busy = ready > 1
+                && self.more
+                && (2..BATCH).contains(&self.ready_ids.len())
+                && !self.draining
+                && !self.forward_datagrams;
+            let total = if busy { 2 * BATCH } else { BATCH };
+            (total, total.div_ceil(ready.max(1)).max(FEEDBACK_BATCH))
         } else {
-            BATCH
+            (BATCH, BATCH)
         };
+        #[cfg(not(target_os = "linux"))]
+        let receive_budget = BATCH;
         let start = self.cursor;
         for offset in 0..self.sockets.len() {
             let index = (start + offset) % self.sockets.len();
@@ -544,7 +556,7 @@ impl<A: Application> Server<A> {
                 if first && budget == 0 {
                     first = false;
                     if shared || self.ready.lock().unwrap().len() != 1 {
-                        budget = BATCH - FEEDBACK_BATCH;
+                        budget = receive_budget - FEEDBACK_BATCH;
                     }
                 }
             }

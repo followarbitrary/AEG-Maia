@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 #[path = "http_runtime/capacity.rs"]
 mod capacity;
+#[path = "http_runtime/fastcgi.rs"]
+mod fastcgi;
 #[path = "http_runtime/h2_client.rs"]
 mod h2_client;
 #[path = "http_runtime/phases.rs"]

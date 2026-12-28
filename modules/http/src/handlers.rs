@@ -80,6 +80,12 @@ impl RouteConfig {
         site: Option<&crate::SiteConfig>,
         tls: &TlsContextManager,
     ) -> Result<Arc<dyn Handler>, String> {
+        if let Some(address) = &self.fastcgi_pass {
+            return Ok(Arc::new(crate::FastCgiHandler::new(
+                address,
+                self.fastcgi_script.as_deref(),
+            )?));
+        }
         if self.proxy_upstream.is_some() {
             return Err("named upstreams require HttpConfig::route_handlers().build(route)".into());
         }

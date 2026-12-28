@@ -400,7 +400,9 @@ access_log_include_query = false
 #   websocket = true enables WebSocket echo or proxy on a GET route.
 #   compression = optional table for dynamic encoding and precompressed files.
 #   static_root = optional file root for this GET or HEAD route only.
-#   proxy_pass = host:port, http://host[:port] or https://host[:port].
+#   fastcgi_pass = host:port or unix:/absolute/path for a FastCGI responder.
+#   fastcgi_script = fixed absolute filename in the PHP-FPM filesystem.
+#   proxy_pass = host:port, http://host[:port], https://host[:port] or unix:/absolute/path.
 #   proxy_backends = weighted nodes for this route only.
 #   proxy_upstream = name of a group defined under modules.http.upstreams.
 # Choose exactly one of those three targets for each proxy route.
@@ -446,6 +448,16 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 path = "/health"
 body = "ok\n"
 headers = { "Content-Type" = "text/plain; charset=utf-8" }
+
+# PHP-FPM example. Set the socket and script paths to match your application.
+# For TCP use fastcgi_pass = "127.0.0.1:9000". Add a second route with
+# method = "POST" for form submissions. The GET route also accepts HEAD.
+# [[modules.http.routes]]
+# match_type = "prefix"
+# path = "/app/"
+# method = "GET"
+# fastcgi_pass = "unix:/run/php/php-fpm.sock"
+# fastcgi_script = "/srv/app/public/index.php"
 
 # Optional echo endpoint at ws://127.0.0.1:8080/ws (wss:// with TLS).
 # v1 uses GET Upgrade (101). v2 and v3 use extended CONNECT (200) per stream.

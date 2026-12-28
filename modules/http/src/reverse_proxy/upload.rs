@@ -129,9 +129,9 @@ pub(super) enum Destination {
     Multiplexed(Arc<multiplexed::Stream>),
 }
 
-pub(super) struct Reader(pub(super) Arc<Mutex<UpstreamBody>>);
+pub(super) struct Reader<T>(pub(super) Arc<Mutex<T>>);
 
-impl Read for Reader {
+impl<T: Read> Read for Reader<T> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).read(out)
     }

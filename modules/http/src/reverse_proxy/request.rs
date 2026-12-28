@@ -320,6 +320,27 @@ fn append_forwarded_for(output: &mut Vec<u8>, ip: IpAddr) {
 }
 
 impl PreparedHead<'_> {
+    /// CGI maps hyphens to underscores. Skip ambiguous names and apply the
+    /// same connection nominations and forwarding policy as the HTTP proxy.
+    pub(super) fn cgi_headers(&self) -> impl Iterator<Item = &Header> {
+        self.request
+            .headers
+            .iter()
+            .zip(self.omit)
+            .filter_map(|(h, skip)| {
+                (!skip
+                    && h.name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !replaced(&h.name, false))
+                .then_some(h)
+            })
+    }
+
+    pub(super) fn authority(&self) -> Option<(&str, &AuthorityRef<'_>)> {
+        self.host.as_ref().map(|(raw, parsed)| (*raw, parsed))
+    }
+
     pub(super) fn accepts_trailers(&self) -> bool {
         !self.websocket
             && (self.request.version.is_multiplexed()

@@ -53,7 +53,9 @@ pub use phase::{
     Continuation, HttpSubmodule, Phase, PhaseAction, PhaseConfig, PhaseHandler, PhaseLog,
     PhaseRegistry,
 };
-pub use reverse_proxy::{ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler};
+pub use reverse_proxy::{
+    FastCgiHandler, ProxyBackend, ProxyHealthConfig, ProxyTlsConfig, ReverseProxyHandler,
+};
 pub use router::Router;
 pub use static_files::StaticFileHandler;
 pub use tls::HttpTlsConfig;
@@ -321,7 +323,8 @@ fn multiplexed_accept_budget(
 fn balance_proxy_connections(config: &HttpConfig) -> bool {
     config.supports("v1")
         && config.all_routes().any(|route| {
-            route.proxy_pass.is_some()
+            route.fastcgi_pass.is_some()
+                || route.proxy_pass.is_some()
                 || route.proxy_backends.is_some()
                 || route.proxy_upstream.is_some()
         })

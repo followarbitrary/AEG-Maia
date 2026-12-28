@@ -445,6 +445,10 @@ pub struct RouteConfig {
     pub compression: Option<CompressionConfig>,
     /// Serve the normalized path under this directory instead of an inline body.
     pub static_root: Option<std::path::PathBuf>,
+    /// FastCGI Responder over host:port or unix:/absolute/path.
+    pub fastcgi_pass: Option<String>,
+    /// Fixed absolute filename on the application host (required by PHP-FPM).
+    pub fastcgi_script: Option<String>,
     /// Proxy origin, e.g. `localhost:9000` or `https://api.example.org`.
     pub proxy_pass: Option<String>,
     /// A weighted group of origins instead of a single proxy_pass.
@@ -479,6 +483,8 @@ impl Default for RouteConfig {
             cache: None,
             compression: None,
             static_root: None,
+            fastcgi_pass: None,
+            fastcgi_script: None,
             proxy_pass: None,
             proxy_backends: None,
             proxy_balance: None,
@@ -958,6 +964,24 @@ impl RouteConfig {
             }
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if let Some(address) = &self.fastcgi_pass {
+            if inline_proxy
+                || self.proxy_upstream.is_some()
+                || self.websocket
+                || self.static_root.is_some()
+                || self.status != 200
+                || !self.body.is_empty()
+                || !self.headers.is_empty()
+            {
+                return Err("fastcgi_pass cannot be combined with another content handler".into());
+            }
+            if self.method == "CONNECT" {
+                return Err("fastcgi_pass does not support CONNECT tunnels".into());
+            }
+            crate::FastCgiHandler::new(address, self.fastcgi_script.as_deref())?;
+        } else if self.fastcgi_script.is_some() {
+            return Err("fastcgi_script requires fastcgi_pass".into());
+        }
         if self.proxy_http_version.is_some() && !inline_proxy && self.proxy_upstream.is_none() {
             return Err("proxy_http_version requires a proxy route".into());
         }
@@ -1146,6 +1170,62 @@ mod tests {
 
     fn parse(text: &str) -> Result<HttpConfig, String> {
         HttpConfig::parse(Some(&text.parse::<toml::Value>().unwrap()))
+    }
+
+    #[test]
+    fn fastcgi_has_a_distinct_transport_and_fixed_script() {
+        let base = "[[routes]]\nfastcgi_pass = '127.0.0.1:9000'\n";
+        let php = format!("{base}fastcgi_script = '/srv/app/index.php'\n");
+        for valid in [
+            base,
+            &php,
+            "[[routes]]\nfastcgi_pass = '[::1]:9000'",
+            "[[sites]]\nserver_names = ['app.test']\n[[sites.routes]]\nfastcgi_pass = 'fpm.local:9000'",
+        ] {
+            let cfg = parse(valid).unwrap();
+            let route = cfg.all_routes().next().unwrap();
+            let app = route.build_handler().unwrap();
+            let ctx = crate::HttpContext::new(
+                crate::v1::parser::parse_request(
+                    b"GET / HTTP/1.1\r\nHost: app.test\r\n\r\n",
+                    crate::v1::parser::ParseLimits {
+                        max_header_bytes: 1024,
+                        max_body_bytes: 0,
+                    },
+                )
+                .unwrap()
+                .unwrap()
+                .request,
+                "id".into(),
+            );
+            assert!(matches!(app.respond(&ctx), crate::Reply::Pending(_)));
+        }
+        for extra in [
+            "proxy_pass = 'localhost:80'",
+            "proxy_backends = [{address = 'localhost:80'}]",
+            "proxy_http_version = 'v2'",
+            "proxy_tls = {}",
+            "static_root = '/srv'",
+            "headers = { foo = 'bar' }",
+            "websocket = true",
+            "body = 'oops'",
+            "method = 'CONNECT'",
+            "fastcgi_script = 'index.php'",
+            "fastcgi_script = '/srv/'",
+        ] {
+            assert!(parse(&format!("{base}{extra}")).is_err(), "{extra}");
+        }
+        for invalid in [
+            "fastcgi_script = '/srv/app/index.php'",
+            "fastcgi_pass = 'http://localhost:9000'",
+            "fastcgi_pass = 'unix:relative.sock'",
+            "fastcgi_pass = '127.0.0.1:0'",
+        ] {
+            assert!(
+                parse(&format!("[[routes]]\n{invalid}")).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

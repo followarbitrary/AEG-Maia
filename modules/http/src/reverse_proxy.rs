@@ -6,6 +6,8 @@ mod balance;
 mod cache_tests;
 mod capacity;
 mod dial;
+mod fastcgi;
+pub use fastcgi::FastCgiHandler;
 mod health;
 pub(crate) mod multiplexed;
 mod pool;

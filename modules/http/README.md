@@ -1,6 +1,6 @@
 # Maia HTTP 模块
 
-[`maia-module-http`](Cargo.toml) 在同一个服务实例中支持 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3。它把各协议的请求交给同一套路由和处理器，可以直接返回内容、提供静态文件、反向代理或建立 WebSocket 会话。[Core](../../README.md#core-架构) 负责进程、监听和通用传输，HTTP 模块负责协议、站点与请求策略。
+[`maia-module-http`](Cargo.toml) 在同一个服务实例中支持 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3。它把各协议的请求交给同一套路由和处理器，可以直接返回内容、提供静态文件、连接 FastCGI 应用、反向代理或建立 WebSocket 会话。[Core](../../README.md#core-架构) 负责进程、监听和通用传输，HTTP 模块负责协议、站点与请求策略。
 
 [快速开始](#快速开始) · [模块架构](#模块架构) · [请求处理流程](#请求处理流程) · [换代与排空](#换代与排空) · [验证与排查](#验证与排查) · [文档目录](../../docs/README.md)
 
@@ -8,7 +8,7 @@
 | --- | --- |
 | 选择传输和站点 | [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
 | 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
-| 连接上游 | [反向代理](#反向代理) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
+| 连接上游 | [FastCGI 与 PHP-FPM](#fastcgi-与-php-fpm) · [反向代理](#反向代理) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
 | 部署与观测 | [资源限额与超时](#http-资源限额与超时) · [容量规划](#http-容量规划) · [可信代理和 NAT](#可信入口代理与共享-nat-出口) · [访问日志](#访问日志与请求-id) |
 
@@ -576,7 +576,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 }
 ```
 
-独立构建时，`config.route_handlers()` 和 `Router::new` 使用各自的 Core 上下文管理器，首次绑定上游时需要能读取凭据文件。`route.build_handler()` 仍可单独构建内联响应、静态文件、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。启用站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
+独立构建时，`config.route_handlers()` 和 `Router::new` 使用各自的 Core 上下文管理器，首次绑定上游时需要能读取凭据文件。`route.build_handler()` 仍可单独构建内联响应、静态文件、`fastcgi_pass`、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。启用站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
 
 | 业务场景 | 接口与行为 |
 | --- | --- |
@@ -737,6 +737,33 @@ If-Range: "3d665aae188f63dd0afdc91318e76172"
 - 其余文件、TLS、HTTP/2、HTTP/3 及其他平台使用文件线程池分块读取。GET 按实际读取块容量计入缓冲预算。普通块最多 8 KiB，且不超过配置预算的一半。选定正文长度达到 64 KiB 时，若共享缓冲余量至少为 128 KiB 且有大块名额，则改用 64 KiB 块。每个 worker 的大块名额为 `max_buffer_bytes / 8 / workers / 65536` 向下取整。名额用完、共享表忙或余量不足时沿用普通块。余量检查只提供选择块大小的依据，并发请求仍可能在最终记账时耗尽预算。
 - Windows 明文 HTTP/1 直接从文件线程池返回的块写入套接字，与同一轮的其他读写共用 32 KiB 限额。短写后保留未发送部分，整块发送完才提交下一次读取。TLS、HTTP/2 和 HTTP/3 仍通过原有读取器传输。
 - 使用仅含公开文件的本地目录，禁止不可信用户写入。目录索引和编码别名可能指向同一文件，例如 `/pub:one/` 与 `/pub%3Aone/index.html`。精确路由仅约束匹配的 URI，受限资源应移出公开根目录，并在最终资源上统一授权。链接计数检查不能替代目录权限。取消请求可以释放排队的读取数据，已经进入内核的文件操作需要等待返回。慢存储可能占满文件线程或延长停机时间。
+
+## FastCGI 与 PHP-FPM
+
+[FastCgiHandler](src/reverse_proxy/fastcgi.rs) 把 HTTP/1、HTTP/2 和 HTTP/3 请求交给 [FastCGI v1 Responder](https://fastcgi-archives.github.io/FastCGI_Specification.html)。PHP-FPM 由外部服务管理。下面两条路由把 `/app/` 下的 GET、HEAD 和 POST 请求交给同一个入口脚本。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/app/"
+method = "GET"
+fastcgi_pass = "unix:/run/php/php-fpm.sock"
+fastcgi_script = "/srv/app/public/index.php"
+
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/app/"
+method = "POST"
+fastcgi_pass = "unix:/run/php/php-fpm.sock"
+fastcgi_script = "/srv/app/public/index.php"
+```
+
+- `fastcgi_pass` 要与应用的监听地址一致。Unix 系统可使用文件系统套接字，worker 需要连接权限。TCP 可写成 `127.0.0.1:9000`、`[::1]:9000` 或 `php-fpm:9000`。每个请求独占一条明文连接，完成或取消后关闭。FastCGI 路由不使用 HTTP 上游组、连接池、TLS 或 WebSocket 选项。
+- `fastcgi_script` 是应用进程可见的绝对文件名。使用 PHP-FPM 时请指定该字段，其他不依赖文件名的应用可省略。Maia 将它原样写入 `SCRIPT_FILENAME`，从文件名和父目录生成 `SCRIPT_NAME` 和 `DOCUMENT_ROOT`。请求路径、正则捕获和查询参数都不会改变执行文件。配置检查不连接上游，也不读取脚本。
+- 例如请求 `/app/orders?id=42` 时，应用收到 `REQUEST_URI=/app/orders?id=42`、`QUERY_STRING=id=42`、`SCRIPT_NAME=/index.php`。其他 [CGI 参数](https://www.rfc-editor.org/rfc/rfc3875.html#section-4.1)包括请求方法、HTTP 版本、Host、有效客户端地址、HTTPS 标志和正文类型。`SERVER_PORT` 取 Host 中的端口，缺省时按 HTTP 或 HTTPS 使用 80 或 443。普通请求头转换为 `HTTP_*`，过滤逐跳头、含下划线的别名、客户端转发头和 `Proxy`，并使用 Maia 生成的请求 ID。
+- 定长上传按批发送 `STDIN`。分块请求和未声明长度的 HTTP/2、HTTP/3 上传先缓冲，再设置 `CONTENT_LENGTH`，受 `max_body_bytes` 和 1 MiB 两个上限约束。客户端 trailers 经校验后丢弃。应用可以在定长上传结束前开始返回响应正文，包括错误响应。只要响应尚未结束且应用仍在接收数据，Maia 就会继续转发上传内容。
+- 响应按流转发。支持 `Status`、`Content-Length` 和多条 `Set-Cookie`。省略 `Status` 时默认 200，带 `Location` 时默认 302。`STDERR` 不写入客户端响应。应用日志应在应用侧收集。
+- 共用 worker 的 `proxy_max_in_flight`、描述符和 HTTP 缓冲预算。等待上游响应沿用 [proxy_response_timeout_ms](#上游响应超时)。发送响应头前，上游连接失败或协议错误返回 502，资源不足返回 503，超时返回 504。发送响应头后遇到错误会中止当前响应。
 
 ## 反向代理
 

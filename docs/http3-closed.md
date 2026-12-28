@@ -4,6 +4,8 @@
 
 [逐对结果](benchmarks/http3/http3-closed-pairs.csv) · [全部 ARM64 轮次](benchmarks/http3/http3-closed-arm.csv) · [双核轮次](benchmarks/http3/http3-closed-2cpu.csv) · [分段记录](benchmarks/http3/http3-closed-stages.csv) · [上一轮定速与 CPU 分解](http3-fixed-rate.md)
 
+本页保留 295d171 的历史结果。关于后续短响应合包和三个版本同机交替测试，参见[HTTP/3 尾延迟复测](http3-tail.md)。
+
 ## 发送路径
 
 以 31d26b1 为基线 base，服务端与 61d9003 一致。新版 packed 为 295d171。之前一个待发送 STREAM 帧占一个独立的受保护包。小响应常在同一连接连续排队，每个包都消耗加密、系统调用、接收端解包和 ACK 处理时间。

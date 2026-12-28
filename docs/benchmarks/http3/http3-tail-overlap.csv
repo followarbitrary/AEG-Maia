@@ -1,0 +1,7 @@
+case,start_us,duration_us,client_start,client_start_inner,client_done,client_done_inner,client_written,client_written_inner,rx,rx_inner,kernel,kernel_inner,dispatch,dispatch_inner,admit,admit_inner,granted,granted_inner,sent,sent_inner
+sb1,227827.562,1289.334,116,0,116,0,116,0,0,0,120,0,11,0,11,0,11,0,131,0
+sb2,2448576.356,1029.791,104,0,104,0,104,0,0,0,111,0,8,0,8,0,8,0,128,0
+sb3,881287.459,1263.208,8,0,9,0,6,0,0,0,12,0,19,0,19,0,19,0,5,0
+sp1,484519.875,15658.167,62,13,62,13,63,13,0,0,61,7,7,0,7,0,7,0,80,6
+sp2,2512083.376,18502.625,25,3,25,3,27,4,0,0,34,9,5,0,5,0,5,0,60,15
+sp3,832013.146,3618.75,123,8,125,8,122,8,0,0,125,8,10,0,10,0,10,0,143,6

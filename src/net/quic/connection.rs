@@ -522,7 +522,12 @@ impl<A: Application> Connection<A> {
                 }
                 let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= FRAME_LIMIT;
                 if with_frame && level == Level::Application {
-                    space.pack_streams(FRAME_LIMIT - ack.len());
+                    let limit = FRAME_LIMIT - ack.len();
+                    if budget >= 2 && self.validated && space.queue[0].data.first() == Some(&0x0e) {
+                        space.pack_replies(limit, &self.path);
+                    } else {
+                        space.pack_streams(limit);
+                    }
                 }
                 let pn = space.next;
                 self.protect(level, ack, with_frame, datagram)?;

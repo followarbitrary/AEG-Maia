@@ -976,16 +976,23 @@ fn rearming_reuses_pending_timer_and_replaces_expired_registration() {
 }
 
 #[test]
-fn encrypted_short_replies_pack_fin_with_headers_of_the_next_stream() {
-    short_reply_flight(false);
+fn encrypted_short_replies_share_a_packet_and_leave_the_last_response_split() {
+    short_reply_flight(&[4, 8, 12], None);
+}
+
+#[test]
+fn two_short_replies_still_share_only_the_middle_packet() {
+    short_reply_flight(&[4, 8], None);
+    short_reply_flight(&[4, 8], Some(1));
 }
 
 #[test]
 fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
-    short_reply_flight(true);
+    short_reply_flight(&[4, 8, 12], Some(0)); // Both complete replies and the ACK.
+    short_reply_flight(&[4, 8, 12], Some(1)); // The final reply's HEADERS.
 }
 
-fn short_reply_flight(block: bool) {
+fn short_reply_flight(streams: &[u64], block: Option<usize>) {
     let Flight {
         mut server,
         route,
@@ -999,10 +1006,10 @@ fn short_reply_flight(block: bool) {
     assert_eq!(events, [0]);
     events.clear();
 
-    // One client packet starts three requests after the handshake flight.
+    // All requests arrive in one client packet after the handshake flight.
     let id = *server.connections.keys().next().unwrap();
     let mut payload = Vec::new();
-    for stream in [4, 8, 12] {
+    for &stream in streams {
         payload.push(0x0b); // STREAM with length and FIN
         put(stream, &mut payload);
         put(SHORT_GET.len() as u64, &mut payload);
@@ -1010,13 +1017,20 @@ fn short_reply_flight(block: bool) {
     }
     let request = packet::seal(Level::Application, &id, CLIENT, 1, &payload, &app.local).unwrap();
     server.receive(&mut |_| None, route, &request, now);
-    let packets = if block {
+    let open = |packet: &[u8]| {
+        let header = packet::parse(packet, CLIENT.len()).unwrap();
+        assert_eq!(header.level, Level::Application);
+        packet::open(&header, &app.remote, 0).unwrap()
+    };
+    let mut failed = None;
+    let packets = if let Some(index) = block {
         let mut sent = Vec::new();
         let conn = &mut server.connections.get_mut(&id).unwrap().conn;
         let retry = conn.drive(
             &server.service,
             |data| {
-                if !sent.is_empty() {
+                if sent.len() == index {
+                    failed = Some(open(data));
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 sent.push(data.to_vec());
@@ -1026,32 +1040,41 @@ fn short_reply_flight(block: bool) {
             Waker::noop(),
             &mut events,
         );
-        assert_eq!(sent.len(), 1);
+        assert_eq!(sent.len(), index);
         assert_eq!(retry, Some(now + Duration::from_millis(1)));
         sent.extend(drive(&mut server, &mut events, retry.unwrap()));
         sent
     } else {
         drive(&mut server, &mut events, now)
     };
-    assert_eq!(events, [4, 8, 12]);
-    assert_eq!(packets.len(), 4, "six STREAM frames in four packets");
+    assert_eq!(events, streams);
+    assert_eq!(packets.len(), 3);
 
     let head = |id| (0x0e, id, 0, SHORT_HEADERS);
     let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
-    let expected = [
-        vec![head(4)],
-        vec![fin(4), head(8)],
-        vec![fin(8), head(12)],
-        vec![fin(12)],
-    ];
+    let expected = match streams {
+        [4, 8] => [vec![head(4)], vec![fin(4), head(8)], vec![fin(8)]],
+        [4, 8, 12] => [
+            vec![head(4), fin(4), head(8), fin(8)],
+            vec![head(12)],
+            vec![fin(12)],
+        ],
+        _ => unreachable!(),
+    };
     let mut previous = None;
     for (i, (packet, frames)) in packets.iter().zip(expected).enumerate() {
-        let header = packet::parse(packet, CLIENT.len()).unwrap();
-        assert_eq!(header.level, Level::Application);
-        let (pn, bytes) = packet::open(&header, &app.remote, 0).unwrap();
+        let (pn, bytes) = open(packet);
+        if block == Some(i) {
+            let (skipped, original) = failed.take().expect("blocked packet");
+            assert_eq!(pn, skipped + 1);
+            assert_eq!(
+                bytes, original,
+                "retry must preserve ACK and all STREAM frames"
+            );
+        }
         let mut input = if let Some(last) = previous.replace(pn) {
             // A blocked send consumes its own packet number.
-            assert_eq!(pn, last + 1 + u64::from(block && i == 1));
+            assert_eq!(pn, last + 1 + u64::from(block == Some(i)));
             bytes.as_slice()
         } else {
             // The first reply acknowledges client application packets 0 and 1.

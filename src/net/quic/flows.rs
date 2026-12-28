@@ -1158,7 +1158,7 @@ impl<A: Application> Flows<A> {
                     let used = base + self.buffered + space.buffered() + flow.rx.buffered_bytes();
                     let available = lease.buffer_limit().saturating_sub(used);
                     let queued = tx.queue(id, space, &mut self.tx_total, peer, slots, available);
-                    // Keep the frames separately ACKable. Only use the spare slot
+                    // Queue two reliable frames. Only use the spare slot
                     // after a complete first write, with the entire reply inside
                     // one scheduling unit. Recheck memory after queuing the prefix.
                     // After a long dispatch gap, let the normal writer finish

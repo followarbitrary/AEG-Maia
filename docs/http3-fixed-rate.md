@@ -2,7 +2,7 @@
 
 **单进程、4 个 worker、30 万 RPS 下，11 对测试的 P99.9 中位数从 2.176 ms 降至 2.099 ms，下降 3.5%。** 10 对下降，其中一对只快了 0.084 µs，另有一对慢 1.8%。两版窗口吞吐差 1 RPS。关闭插桩后测得发压端和服务端每个请求的 CPU 时间在所有 11 对里都下降了。
 
-[逐轮数据](benchmarks/http3/http3-fixed-rate.csv) · [逐流分段](benchmarks/http3/http3-fixed-stages.csv) · [上轮准入对照](http3-admission.md)
+[后续单进程 512 并发闭环与双核复测](http3-closed.md) · [逐轮数据](benchmarks/http3/http3-fixed-rate.csv) · [逐流分段](benchmarks/http3/http3-fixed-stages.csv) · [上轮准入对照](http3-admission.md)
 
 ## 复查尾延迟
 

@@ -339,6 +339,10 @@ impl Exchange for Pending {
         self.source.uses_proxy_timeouts()
     }
 
+    fn independent_of_http_pool(&self) -> bool {
+        self.source.independent_of_http_pool()
+    }
+
     fn upstream_timeout(&mut self) {
         self.source.upstream_timeout();
     }

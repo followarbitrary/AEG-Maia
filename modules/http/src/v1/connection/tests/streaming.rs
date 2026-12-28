@@ -880,11 +880,12 @@ fn passive_health_charges_only_timeouts_waiting_for_the_origin_body() {
     }
 }
 
-fn proxy_gate() -> (impl Handler, Arc<AtomicBool>) {
-    struct Gate(Arc<AtomicBool>);
+fn proxy_gate(independent: bool) -> (impl Handler, Arc<AtomicBool>) {
+    #[derive(Clone)]
+    struct Gate(Arc<AtomicBool>, bool);
     impl Handler for Gate {
         fn respond(&self, _: &HttpContext) -> Reply {
-            Reply::Pending(Box::new(Self(self.0.clone())))
+            Reply::Pending(Box::new(self.clone()))
         }
     }
     impl Exchange for Gate {
@@ -893,6 +894,9 @@ fn proxy_gate() -> (impl Handler, Arc<AtomicBool>) {
         }
         fn uses_proxy_timeouts(&self) -> bool {
             true
+        }
+        fn independent_of_http_pool(&self) -> bool {
+            self.1
         }
         fn buffered_bytes(&self) -> usize {
             0
@@ -916,7 +920,7 @@ fn proxy_gate() -> (impl Handler, Arc<AtomicBool>) {
     }
 
     let open = Arc::new(AtomicBool::new(false));
-    (Gate(open.clone()), open)
+    (Gate(open.clone(), independent), open)
 }
 
 #[test]
@@ -926,7 +930,7 @@ fn repeated_proxy_wait_preserves_the_unread_pipeline() {
         ..HttpConfig::default()
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (gate, _) = proxy_gate();
+    let (gate, _) = proxy_gate(false);
     for pipelined in [false, true] {
         let (stream, _peer) = core_pair(&listener);
         let exchanges = Arc::new(ExchangeContext::new(
@@ -957,7 +961,12 @@ fn repeated_proxy_wait_preserves_the_unread_pipeline() {
 #[test]
 fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for (pipeline, pool) in [(false, 1), (true, 1), (true, 0)] {
+    for (pipeline, pool, independent) in [
+        (false, 1, false),
+        (true, 1, false),
+        (true, 0, false),
+        (true, 0, true),
+    ] {
         let cfg = HttpConfig {
             proxy_response_timeout_ms: Some(3_000),
             proxy_pool_max_idle: pool,
@@ -973,7 +982,7 @@ fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadli
         connector.register_connection(&stream).unwrap();
         let mut conn = Connection::new(stream, Instant::now()).with_exchanges(exchanges);
         conn.watch_io(Waker::noop().clone());
-        let (gate, open) = proxy_gate();
+        let (gate, open) = proxy_gate(independent);
         let drive =
             |conn: &mut Connection| conn.tick(&cfg, &gate, false, &mut |_| Some("id".into()));
         let wait_readable = || {
@@ -995,7 +1004,7 @@ fn proxy_wait_notifies_once_without_consuming_a_pipeline_or_extending_the_deadli
             peer.write_all(&request("/second")).unwrap();
         }
         peer.shutdown(Shutdown::Write).unwrap();
-        if pool != 0 {
+        if pool != 0 || (cfg!(target_os = "linux") && independent) {
             wait_readable();
         } else {
             // With pooling disabled, keep the original suspended watch.

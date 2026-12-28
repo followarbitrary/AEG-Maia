@@ -212,10 +212,7 @@ impl Connection {
                 && self.state.input.is_empty()
                 && !self.state.yielded
                 && self.state.wake_at.is_none()
-                && self.state.waiting_for_proxy_head()
-                // With heavy pool pressure, retaining downstream watches
-                // can bunch up socket returns and increase evictions.
-                && self.state.exchanges.as_ref().is_some_and(|ctx| ctx.upstreams.keep_downstream_watch())
+                && self.state.keep_proxy_watch()
             {
                 // Keep the existing read watch while the upstream handles a
                 // complete request. Pipelined data or EOF can wake us once,
@@ -462,6 +459,19 @@ impl State {
         self.pending
             .as_ref()
             .is_some_and(|p| p.exchange.as_ref().uses_proxy_timeouts())
+    }
+
+    fn keep_proxy_watch(&self) -> bool {
+        let (Some(pending), Some(ctx)) = (&self.pending, &self.exchanges) else {
+            return false;
+        };
+        let exchange = pending.exchange.as_ref();
+        // Retaining downstream watches can bunch up idle socket returns
+        // and increase evictions. FastCGI closes each socket instead, so
+        // avoid toggling epoll even when its permits exceed the idle limit.
+        exchange.uses_proxy_timeouts()
+            && (ctx.upstreams.keep_downstream_watch()
+                || (cfg!(target_os = "linux") && exchange.independent_of_http_pool()))
     }
 
     fn keep_alive_between_requests(&self) -> bool {

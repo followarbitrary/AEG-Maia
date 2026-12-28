@@ -162,7 +162,13 @@ fn script_at_filesystem_root_keeps_the_directory_separator() {
     let ctx = context();
     let prepared = super::prepare(&ctx, false).unwrap();
     for (script, root) in [(r"C:\index.php", "C:\\"), ("/index.php", "/")] {
-        let wire = super::request::encode(&ctx, &prepared, Some(script), 0).unwrap();
+        let wire = super::request::encode(
+            &ctx,
+            &prepared,
+            &super::request::Template::new(Some(script)).unwrap(),
+            0,
+        )
+        .unwrap();
         assert!(String::from_utf8_lossy(&wire).contains(&format!("DOCUMENT_ROOT{root}")));
     }
 }
@@ -182,52 +188,157 @@ fn large_stdin_preserves_the_record_boundary_without_doubling_capacity() {
 }
 
 #[cfg(unix)]
-#[test]
-fn completed_response_survives_a_racing_upload_after_responder_close() {
-    use crate::Exchange;
+mod unix {
+    use super::*;
+    use crate::{Exchange, Http1BodyHint};
     use std::io::Write;
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
 
-    let path = format!("/tmp/maia-fcgi-{}.sock", std::process::id());
-    let listener = UnixListener::bind(&path).unwrap();
-    let app = super::FastCgiHandler::new(&format!("unix:{path}"), None).unwrap();
-    let worker = worker();
-    let ctx = context();
-    let mut pending = app
-        .start(&ctx, super::prepare(&ctx, false).unwrap(), 3)
-        .unwrap();
-    let mut params = vec![0; pending.upload.output.len()];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while !matches!(
-        pending.poll(&worker, Waker::noop(), false).unwrap(),
-        ExchangePoll::Receive
-    ) {
-        assert!(Instant::now() < deadline);
-        std::thread::yield_now();
-    }
-    let (mut peer, _) = listener.accept().unwrap();
-    std::fs::remove_file(path).unwrap();
-    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    peer.read_exact(&mut params).unwrap();
-    let stdout = b"Content-Length: 2\r\n\r\nok";
-    let mut wire = vec![1, 6, 0, 1, 0, stdout.len() as u8, 0, 0];
-    wire.extend(stdout);
-    wire.extend([1, 3, 0, 1, 0, 8, 0, 0]);
-    wire.extend([0; 8]);
-    peer.write_all(&wire).unwrap();
-    drop(peer);
+    const END: [u8; 16] = [1, 3, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-    pending.chunk(b"end").unwrap();
-    let ExchangePoll::Ready { mut response, .. } =
-        pending.poll(&worker, Waker::noop(), true).unwrap()
-    else {
-        panic!("expected early FastCGI response");
-    };
-    // The HTTP transport can poll a pending writer before reading STDOUT.
-    if let Some(mut writer) = pending.take_upload() {
-        writer.poll(&worker, Waker::noop(), true).unwrap();
+    fn exchange(
+        worker: &ExchangeContext,
+        label: &str,
+        size: usize,
+    ) -> (Box<super::super::Responder>, UnixStream) {
+        let path = format!("/tmp/maia-fcgi-{}-{label}.sock", std::process::id());
+        let listener = UnixListener::bind(&path).unwrap();
+        let app = super::super::FastCgiHandler::new(&format!("unix:{path}"), None).unwrap();
+        let ctx = context();
+        let mut pending = app
+            .start(&ctx, super::super::prepare(&ctx, false).unwrap(), size)
+            .unwrap();
+        let complete = size == 0;
+        let mut params = vec![0; pending.upload.output.len() + 8 * usize::from(complete)];
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            assert!(Instant::now() < deadline);
+            match pending
+                .poll_http1(worker, Waker::noop(), complete, &mut None)
+                .unwrap()
+            {
+                ExchangePoll::Wait(None) if complete => break,
+                ExchangePoll::Receive if !complete => break,
+                ExchangePoll::Wait(Some(_)) | ExchangePoll::Yield => std::thread::yield_now(),
+                _ => panic!("unexpected initial FastCGI poll"),
+            }
+        }
+        let (mut peer, _) = listener.accept().unwrap();
+        std::fs::remove_file(path).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.read_exact(&mut params).unwrap();
+        (pending, peer)
     }
-    let mut bytes = Vec::new();
-    response.reader.read_to_end(&mut bytes).unwrap();
-    assert_eq!(bytes, b"ok");
+
+    fn stdout(data: &[u8], end: bool) -> Vec<u8> {
+        let [hi, lo] = u16::try_from(data.len()).unwrap().to_be_bytes();
+        let mut wire = vec![1, 6, 0, 1, hi, lo, 0, 0];
+        wire.extend(data);
+        if end {
+            wire.extend(END);
+        }
+        wire
+    }
+
+    #[test]
+    fn complete_upload_wakes_again_after_a_partial_http1_response_head() {
+        let worker = worker();
+        let (mut pending, mut peer) = exchange(&worker, "split", 0);
+        let mut hint = None;
+        let mut send = |bytes: &[u8]| {
+            peer.write_all(bytes).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while worker.connector.dispatch_network_events().unwrap() == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "missing FastCGI read notification"
+                );
+                std::thread::yield_now();
+            }
+            pending
+                .poll_http1(&worker, Waker::noop(), true, &mut hint)
+                .unwrap()
+        };
+        assert!(matches!(
+            send(&stdout(b"Content-Len", false)),
+            ExchangePoll::Wait(None)
+        ));
+        let ExchangePoll::Ready { mut response, .. } = send(&stdout(b"gth: 2\r\n\r\nok", true))
+        else {
+            panic!("expected complete response after second notification");
+        };
+        assert!(matches!(hint, Some(Http1BodyHint::Complete)));
+        let mut body = [0; 2];
+        response.reader.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"ok");
+    }
+
+    #[test]
+    fn early_fixed_response_stops_upload_only_after_end_request() {
+        for ended in [false, true] {
+            let worker = worker();
+            let (mut pending, mut peer) = exchange(&worker, "early", 3);
+            peer.write_all(&stdout(b"Content-Length: 2\r\n\r\nok", ended))
+                .unwrap();
+            let mut hint = None;
+            let ExchangePoll::Ready { mut response, .. } = pending
+                .poll_http1(&worker, Waker::noop(), false, &mut hint)
+                .unwrap()
+            else {
+                panic!("expected early FastCGI response");
+            };
+            assert_eq!(matches!(hint, Some(Http1BodyHint::Complete)), ended);
+            let writer = pending.take_upload();
+            if ended {
+                assert!(writer.is_none());
+            } else {
+                let mut writer = writer.expect("responder may still need STDIN");
+                writer.chunk(b"end").unwrap();
+                assert!(matches!(
+                    writer.poll(&worker, Waker::noop(), true).unwrap(),
+                    ExchangePoll::Receive
+                ));
+                let mut stdin = [0; 19];
+                peer.read_exact(&mut stdin).unwrap();
+                assert_eq!(&stdin, b"\x01\x05\0\x01\0\x03\0\0end\x01\x05\0\x01\0\0\0\0");
+                peer.write_all(&END).unwrap();
+            }
+            let mut bytes = Vec::new();
+            response.reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"ok");
+        }
+    }
+
+    #[test]
+    fn completed_response_survives_a_racing_upload_after_responder_close() {
+        for fixed in [true, false] {
+            let worker = worker();
+            let (mut pending, mut peer) = exchange(&worker, "race", 3);
+            let data: &[u8] = if fixed {
+                b"Content-Length: 2\r\n\r\nok"
+            } else {
+                b"Content-Type: text/plain\r\n\r\nok"
+            };
+            peer.write_all(&stdout(data, true)).unwrap();
+            drop(peer);
+            pending.chunk(b"end").unwrap();
+            let mut hint = None;
+            let ExchangePoll::Ready { mut response, .. } = pending
+                .poll_http1(&worker, Waker::noop(), true, &mut hint)
+                .unwrap()
+            else {
+                panic!("expected early FastCGI response");
+            };
+            assert_eq!(matches!(hint, Some(Http1BodyHint::Complete)), fixed);
+            // The HTTP transport can poll a pending writer before reading STDOUT.
+            let writer = pending.take_upload();
+            assert_eq!(writer.is_none(), fixed);
+            if let Some(mut writer) = writer {
+                writer.poll(&worker, Waker::noop(), true).unwrap();
+            }
+            let mut bytes = Vec::new();
+            response.reader.read_to_end(&mut bytes).unwrap();
+            assert_eq!(bytes, b"ok");
+        }
+    }
 }

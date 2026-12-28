@@ -30,6 +30,10 @@ thread_local! {
         const { std::cell::RefCell::new([0; BLOCK]) };
 }
 
+pub(super) fn take_fields() -> HeadFields {
+    HeadFields::new(SPARE_FIELDS.take())
+}
+
 pub(crate) fn recycle_fields(fields: Vec<Header>) {
     SPARE_FIELDS.set(crate::v1::parser::recycled_fields(fields));
 }
@@ -800,7 +804,7 @@ fn parse_head(
         return Err(invalid());
     }
     let mut has_upgrade = false;
-    let mut headers = HeadFields::new(SPARE_FIELDS.take());
+    let mut headers = take_fields();
     let mut nominated = ConnectionOptions::default();
     let mut length = None;
     let mut chunked = false;

@@ -412,6 +412,13 @@ pub trait Exchange: Send {
         false
     }
 
+    /// A proxy exchange that never returns its socket to the HTTP idle
+    /// pool can keep the client's one-shot watch even under pool pressure.
+    #[doc(hidden)]
+    fn independent_of_http_pool(&self) -> bool {
+        false
+    }
+
     /// The transport timed out while waiting for this exchange. This is
     /// distinct from a client disconnect or an admission limit.
     fn upstream_timeout(&mut self) {}

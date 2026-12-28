@@ -145,7 +145,7 @@ thread_local! {
 
 // Leave room for the encoded head alongside a small fixed reply.
 // Retain at most six empty wire buffers per thread.
-const MAX_SPARE: usize = 2048;
+pub(crate) const MAX_SPARE: usize = 2048;
 
 pub(crate) fn take<const N: usize>(slots: &'static Slots<N>, capacity: usize) -> Vec<u8> {
     // The driver charges capacity. Reusing a larger allocation would

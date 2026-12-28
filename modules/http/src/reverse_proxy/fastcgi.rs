@@ -24,7 +24,7 @@ use std::time::Instant;
 /// upstream connection. PHP-FPM needs an absolute script filename on its host.
 pub struct FastCgiHandler {
     origin: Arc<Origin>,
-    script: Option<String>,
+    template: request::Template,
     worker_limit: OnceLock<Arc<WorkerLimit>>,
 }
 
@@ -56,7 +56,7 @@ impl FastCgiHandler {
         )?;
         Ok(Self {
             origin: Arc::new(origin),
-            script: script.map(str::to_owned),
+            template: request::Template::new(script)?,
             worker_limit: OnceLock::new(),
         })
     }
@@ -72,7 +72,7 @@ impl FastCgiHandler {
             .get()
             .map(|limit| limit.acquire())
             .transpose()?;
-        let output = request::encode(ctx, &prepared, self.script.as_deref(), size)?;
+        let output = request::encode(ctx, &prepared, &self.template, size)?;
         let now = Instant::now();
         Ok(Box::new(Responder {
             origin: self.origin.clone(),
@@ -158,7 +158,8 @@ impl Responder {
         let buffered_bytes = body.decoder.buffered_bytes();
         // Even after flushing an error response an application may drain
         // STDIN before it sends the rest of STDOUT and END_REQUEST.
-        let response = if (!complete || !self.upload.output.is_empty())
+        let response = if !body.decoder.body_buffered()
+            && (!complete || !self.upload.output.is_empty())
             && crate::response::send_body(head.status, head.length, body.decoder.head_request)
         {
             let shared = Arc::new(Mutex::new(body));
@@ -184,6 +185,10 @@ impl Responder {
 }
 
 impl Exchange for Responder {
+    fn independent_of_http_pool(&self) -> bool {
+        true
+    }
+
     fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
         self.cache_veto = Some(veto);
     }
@@ -210,13 +215,36 @@ impl Exchange for Responder {
         waker: &Waker,
         complete: bool,
     ) -> Result<ExchangePoll, u16> {
+        self.poll_request(worker, waker, complete, None)
+    }
+
+    fn poll_http1(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+        hint: &mut Option<crate::Http1BodyHint>,
+    ) -> Result<ExchangePoll, u16> {
+        self.poll_request(worker, waker, complete, Some(hint))
+    }
+}
+
+impl Responder {
+    fn poll_request(
+        &mut self,
+        worker: &ExchangeContext,
+        waker: &Waker,
+        complete: bool,
+        http1: Option<&mut Option<crate::Http1BodyHint>>,
+    ) -> Result<ExchangePoll, u16> {
         if complete {
             self.upload.finish_stdin()?;
         }
         if self.slot.is_none() {
             self.slot = Some(worker.proxy_limit.acquire()?);
         }
-        if self.socket.is_none() {
+        let acquiring = self.socket.is_none();
+        if acquiring {
             self.socket = self
                 .dial
                 .poll(&self.origin, None, false, false, worker, waker)?;
@@ -231,6 +259,14 @@ impl Exchange for Responder {
             match self.decoder.read_head(io) {
                 Ok(Some(head)) => {
                     io.set_interest(false, false);
+                    if let Some(hint) = http1 {
+                        // Only a validated END_REQUEST guarantees a single
+                        // read can supply the entire declared HTTP body.
+                        *hint = self
+                            .decoder
+                            .body_buffered()
+                            .then_some(crate::Http1BodyHint::Complete);
+                    }
                     return Ok(self.ready(head, complete));
                 }
                 Ok(None) => {}
@@ -251,9 +287,18 @@ impl Exchange for Responder {
                 Err(e) => return Err(gateway_error(e)),
             }
         }
-        io.set_interest_once(true, false);
+        // After a complete HTTP/1 upload, each read edge drives the head
+        // parser. Keep Dial's read watch until handoff. Other waits can be
+        // paused by flow control and must remain one-shot.
+        if complete && http1.is_some() {
+            if !acquiring {
+                io.set_interest(true, false);
+            }
+        } else {
+            io.set_interest_once(true, false);
+        }
         if complete {
-            self.upload.output = Vec::new();
+            request::release(std::mem::take(&mut self.upload.output));
             Ok(ExchangePoll::Wait(None))
         } else {
             Ok(ExchangePoll::Receive)

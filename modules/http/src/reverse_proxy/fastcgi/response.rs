@@ -9,6 +9,11 @@ const STDERR: u8 = 7;
 const END_REQUEST: u8 = 3;
 const BLOCK: usize = 8192;
 
+thread_local! {
+    // Only the prefix up to Records::end belongs to the current response.
+    static READ_BLOCK: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid FastCGI response")
 }
@@ -48,11 +53,22 @@ impl Budget {
     }
 }
 
+impl Drop for Records {
+    fn drop(&mut self) {
+        if self.wire.len() == BLOCK {
+            READ_BLOCK.set(std::mem::take(&mut self.wire));
+        }
+    }
+}
+
 impl Records {
     fn ensure(&mut self, n: usize, input: &mut impl Read, budget: &mut Budget) -> io::Result<()> {
         while self.end - self.start < n {
             budget.reads = budget.reads.checked_sub(1).ok_or(ErrorKind::Interrupted)?;
-            self.wire.resize(BLOCK, 0);
+            if self.wire.is_empty() {
+                self.wire = READ_BLOCK.take();
+                self.wire.resize(BLOCK, 0);
+            }
             self.wire.copy_within(self.start..self.end, 0);
             self.end -= self.start;
             self.start = 0;
@@ -68,6 +84,31 @@ impl Records {
     fn consume(&mut self, n: usize) {
         self.stdout -= n;
         self.start += n;
+    }
+
+    // The last STDOUT can arrive with END_REQUEST. Try the normal parser
+    // past the payload without any socket reads. A split or invalid tail
+    // leaves the streaming cursor unchanged, including its final-byte check.
+    fn check_buffered_end(&mut self, mut budget: Budget) {
+        let start = self.start + self.stdout;
+        if start + self.skip + 16 > self.end {
+            return;
+        }
+        budget.reads = 0;
+        let mut tail = Self {
+            wire: std::mem::take(&mut self.wire),
+            start,
+            end: self.end,
+            skip: self.skip,
+            stderr_closed: self.stderr_closed,
+            ..Self::default()
+        };
+        if let Ok([]) = tail.next(&mut io::empty(), &mut budget) {
+            // next() still serves the current STDOUT before reporting EOF.
+            self.done = true;
+            self.skip = 0;
+        }
+        self.wire = std::mem::take(&mut tail.wire);
     }
 
     // Strip padding and STDERR incrementally. An empty slice means that
@@ -151,6 +192,10 @@ impl Decoder {
                 .map_or(0, |head| crate::types::trailer_bytes(&head.headers))
     }
 
+    pub(super) fn body_buffered(&self) -> bool {
+        self.records.done && self.records.stdout != 0
+    }
+
     pub(super) fn read_head(&mut self, input: &mut impl Read) -> io::Result<Option<Head>> {
         match self.poll_head(input) {
             Ok(head) => Ok(Some(head)),
@@ -196,6 +241,9 @@ impl Decoder {
                     if head.length.is_some_and(|n| n < self.records.stdout as u64) {
                         return Err(invalid());
                     }
+                    if head.length == Some(self.records.stdout as u64) {
+                        self.records.check_buffered_end(budget);
+                    }
                     self.remaining = head.length;
                     return Ok(head);
                 }
@@ -209,6 +257,7 @@ impl Decoder {
         if out.is_empty() {
             return Ok(0);
         }
+        let buffered = self.body_buffered();
         let mut budget = Budget::new();
         loop {
             let data = self.records.next(input, &mut budget)?;
@@ -230,7 +279,7 @@ impl Decoder {
                 *left -= n as u64;
                 // A fixed-length HTTP body ends without another read. Hold
                 // its final byte until END_REQUEST validates the exchange.
-                if *left == 0 {
+                if *left == 0 && !buffered {
                     self.last = Some(data[n - 1]);
                 }
             }
@@ -245,7 +294,7 @@ impl Decoder {
 }
 
 fn parse(bytes: &[u8]) -> io::Result<Head> {
-    let mut headers = Vec::new();
+    let mut headers = super::super::response::take_fields();
     let mut nominated = Vec::new();
     let mut status = None;
     let mut length = None;
@@ -261,9 +310,8 @@ fn parse(bytes: &[u8]) -> io::Result<Head> {
             return Err(invalid());
         }
         let value = value.trim_matches([' ', '\t']);
-        let name = name.to_ascii_lowercase();
-        match name.as_str() {
-            "status" => {
+        match name {
+            _ if name.eq_ignore_ascii_case("status") => {
                 let (code, _) = value.split_once(' ').unwrap_or((value, ""));
                 if status.is_some() || code.len() != 3 || !code.bytes().all(|c| c.is_ascii_digit())
                 {
@@ -272,15 +320,17 @@ fn parse(bytes: &[u8]) -> io::Result<Head> {
                 status = Some(code.parse::<u16>().map_err(|_| invalid())?);
                 continue;
             }
-            "content-length" => {
+            _ if name.eq_ignore_ascii_case("content-length") => {
                 if length.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) {
                     return Err(invalid());
                 }
                 length = Some(value.parse::<u64>().map_err(|_| invalid())?);
                 continue;
             }
-            "transfer-encoding" => return Err(invalid()),
-            "connection" | "proxy-connection" => {
+            _ if name.eq_ignore_ascii_case("transfer-encoding") => return Err(invalid()),
+            _ if name.eq_ignore_ascii_case("connection")
+                || name.eq_ignore_ascii_case("proxy-connection") =>
+            {
                 for field in value.split(',').map(|s| s.trim_matches([' ', '\t'])) {
                     if !is_token(field)
                         || nominated.len() >= MAX_HEADERS
@@ -295,18 +345,26 @@ fn parse(bytes: &[u8]) -> io::Result<Head> {
                 }
                 continue;
             }
-            "location" if location || value.is_empty() => return Err(invalid()),
-            "location" => location = true,
-            "content-type" if content_type || value.is_empty() => return Err(invalid()),
-            "content-type" => content_type = true,
-            "x-request-id" => continue,
-            _ if hop_by_hop(&name) => continue,
+            _ if name.eq_ignore_ascii_case("location") => {
+                if location || value.is_empty() {
+                    return Err(invalid());
+                }
+                location = true;
+            }
+            _ if name.eq_ignore_ascii_case("content-type") => {
+                if content_type || value.is_empty() {
+                    return Err(invalid());
+                }
+                content_type = true;
+            }
+            _ if name.eq_ignore_ascii_case("x-request-id") || hop_by_hop(name) => continue,
             _ => {}
         }
-        headers.push(Header {
-            name,
-            value: value.to_owned(),
-        });
+        headers.push(name, value);
+    }
+    let mut headers = headers.finish();
+    for header in &mut headers {
+        header.name.make_ascii_lowercase();
     }
     // Nominations can hide cache policy such as Cache-Control or Vary.
     let before = headers.len();
@@ -351,6 +409,111 @@ mod tests {
 
     fn end() -> Vec<u8> {
         record(END_REQUEST, &[0; 8])
+    }
+
+    #[test]
+    fn reused_read_block_exposes_only_the_new_input() {
+        let mut decoder = Decoder::new(false);
+        let wire = [record(STDOUT, b"Content-Length: 3\n\nold"), end()].concat();
+        decoder.read_head(&mut wire.as_slice()).unwrap().unwrap();
+        let address = decoder.records.wire.as_ptr();
+        drop(decoder);
+        let bytes = READ_BLOCK.take();
+        assert_eq!(bytes.as_ptr(), address);
+        READ_BLOCK.set(bytes);
+        let mut next = Decoder::new(false);
+        assert_eq!(next.buffered_bytes(), 0);
+        assert!(next.read_head(&mut &wire[..12]).is_err());
+        assert_eq!(next.records.wire.as_ptr(), address);
+    }
+
+    #[test]
+    fn reuse_scrubbed_fields_with_normalized_names_and_no_extra_headers() {
+        let old = parse(b"X-Tag: old\nX-Extra: stale\n\n").unwrap().headers;
+        let address = old.as_ptr();
+        super::super::super::response::recycle_fields(old);
+        let head = parse(b"X-TAG: new\ncOnTent-Length: 2\n\n").unwrap();
+        assert_eq!(head.headers.as_ptr(), address);
+        assert_eq!(head.headers.len(), 1);
+        assert_eq!(head.headers[0].name, "x-tag");
+        assert_eq!(head.headers[0].value, "new");
+        assert_eq!(head.length, Some(2));
+    }
+
+    #[test]
+    fn special_end_to_end_fields_survive_validation_and_reuse() {
+        let head = parse(b"lOcAtIoN: /other\r\nContent-TYPE: text/plain\r\n\r\n").unwrap();
+        assert_eq!(head.status, 302);
+        assert_eq!(head.headers.len(), 2);
+        assert_eq!(head.headers[0].name, "location");
+        assert_eq!(head.headers[0].value, "/other");
+        assert_eq!(head.headers[1].name, "content-type");
+        assert_eq!(head.headers[1].value, "text/plain");
+    }
+
+    #[test]
+    fn validated_fixed_response_reads_in_one_call_or_smaller_slices() {
+        for suffix in [
+            end(),
+            [record(STDERR, b"notice"), record(STDOUT, b""), end()].concat(),
+        ] {
+            let wire = [record(STDOUT, b"Content-Length: 3\r\n\r\nabc"), suffix].concat();
+            for size in [1, 2, 3, 8] {
+                let mut input = wire.as_slice();
+                let mut decoder = Decoder::new(false);
+                decoder.read_head(&mut input).unwrap().unwrap();
+                assert!(decoder.body_buffered());
+                let mut buf = [0; 8];
+                let mut rest = b"abc".as_slice();
+                while !rest.is_empty() {
+                    let n = decoder.read_body(&mut input, &mut buf[..size]).unwrap();
+                    assert_eq!(n, rest.len().min(size));
+                    assert_eq!(&buf[..n], &rest[..n]);
+                    rest = &rest[n..];
+                }
+                assert_eq!(decoder.read_body(&mut input, &mut buf).unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn incomplete_or_invalid_tail_still_withholds_the_last_byte() {
+        let stdout = record(STDOUT, b"Content-Length: 2\n\nok");
+        let wire = [stdout.clone(), end()].concat();
+        for split in stdout.len()..wire.len() {
+            let mut decoder = Decoder::new(false);
+            decoder.read_head(&mut &wire[..split]).unwrap().unwrap();
+            assert!(!decoder.body_buffered());
+            let mut buf = [0; 2];
+            assert_eq!(decoder.read_body(&mut io::empty(), &mut buf).unwrap(), 1);
+            assert_eq!(
+                decoder
+                    .read_body(&mut &wire[split..], &mut buf[1..])
+                    .unwrap(),
+                1
+            );
+            assert_eq!(&buf, b"ok");
+        }
+        let mut bad_status = end();
+        bad_status[12] = 2;
+        let mut bad_id = end();
+        bad_id[3] = 2;
+        for suffix in [
+            end()[..17].to_vec(), // Missing final padding byte.
+            bad_status,
+            bad_id,
+            [record(STDOUT, b"extra"), end()].concat(),
+        ] {
+            let wire = [stdout.clone(), suffix].concat();
+            let mut input = wire.as_slice();
+            let mut decoder = Decoder::new(false);
+            decoder.read_head(&mut input).unwrap().unwrap();
+            assert!(!decoder.body_buffered());
+            let mut buf = [0; 2];
+            assert_eq!(decoder.read_body(&mut input, &mut buf).unwrap(), 1);
+            assert_eq!(buf[0], b'o');
+            assert!(decoder.read_body(&mut input, &mut buf).is_err());
+        }
     }
 
     #[test]

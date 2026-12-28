@@ -1055,6 +1055,15 @@ fn four_short_replies_finish_in_two_packets_even_across_a_blocked_send() {
 }
 
 #[test]
+fn busy_short_reply_runs_finish_in_two_packets_even_across_a_blocked_send() {
+    for n in 5..=8 {
+        for blocked in [None, Some(0), Some(1)] {
+            short_reply_flight(&[4, 8, 12, 16, 20, 24, 28, 32][..n], blocked);
+        }
+    }
+}
+
+#[test]
 fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
     short_reply_flight(&[4, 8, 12], Some(0)); // Both complete replies and the ACK.
     short_reply_flight(&[4, 8, 12], Some(1)); // The entire final reply.
@@ -1130,6 +1139,11 @@ fn short_reply_flight(streams: &[u64], block: Option<usize>) {
             vec![head(4), fin(4), head(8), fin(8)],
             vec![head(12), fin(12)],
         ],
+        ids if (5..=8).contains(&ids.len()) => {
+            let split = (ids.len() - 2).min(4);
+            [&ids[..split], &ids[split..]]
+                .map(|ids| ids.iter().flat_map(|&id| [head(id), fin(id)]).collect())
+        }
         _ => unreachable!(),
     };
     let mut previous = None;

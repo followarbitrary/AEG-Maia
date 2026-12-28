@@ -1,4 +1,32 @@
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
+
+// Older static musl resolvers miss the vDSO on GNU-hash-only kernels.
+// Keep the same realtime clock and precision, with a syscall fallback in rustix.
+// Never use wall time to run timers, expire sockets or update shared state.
+#[inline]
+pub(crate) fn wall_time() -> SystemTime {
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    {
+        use rustix::time::{ClockId, clock_gettime};
+        let ts = clock_gettime(ClockId::Realtime);
+        if let Some(now) = from_realtime(ts.tv_sec, ts.tv_nsec as u32) {
+            return now;
+        }
+    }
+    SystemTime::now()
+}
+
+#[cfg(all(target_os = "linux", any(test, target_env = "musl")))]
+fn from_realtime(seconds: i64, nanos: u32) -> Option<SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    if seconds < 0 {
+        UNIX_EPOCH
+            .checked_sub(Duration::from_secs(seconds.unsigned_abs()))?
+            .checked_add(Duration::from_nanos(nanos.into()))
+    } else {
+        UNIX_EPOCH.checked_add(Duration::new(seconds as u64, nanos))
+    }
+}
 
 // Clock values written to the mapping must have the same origin across fork
 // and worker replacement. Never store a Rust Instant or use wall clock time.
@@ -79,4 +107,27 @@ fn independent_counter_samples_agree_at_the_same_deadline() {
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn origin() -> (Instant, u64) {
     (Instant::now(), 1)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn wall_time_preserves_nanoseconds_on_either_side_of_epoch() {
+    use std::time::{Duration, UNIX_EPOCH};
+    for (seconds, nanos, expected) in [
+        (-2, 1, UNIX_EPOCH - Duration::new(1, 999_999_999)),
+        (-1, 999_999_999, UNIX_EPOCH - Duration::from_nanos(1)),
+        (0, 0, UNIX_EPOCH),
+        (
+            0,
+            999_999_999,
+            UNIX_EPOCH + Duration::from_nanos(999_999_999),
+        ),
+        (
+            1_800_000_000,
+            3,
+            UNIX_EPOCH + Duration::new(1_800_000_000, 3),
+        ),
+    ] {
+        assert_eq!(from_realtime(seconds, nanos), Some(expected));
+    }
 }

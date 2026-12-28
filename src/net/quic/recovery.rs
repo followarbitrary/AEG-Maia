@@ -292,12 +292,12 @@ pub(super) struct Space {
 }
 
 impl Space {
-    // Require another complete reply in the queue and credit for a
-    // follow-up packet. A lone packet can delay ACK feedback. Never
-    // reorder the queue or wait for more input.
+    // A lone response packet can delay ACK feedback. Keep two packets
+    // for an isolated reply. With other replies queued or in flight,
+    // finish the head of the queue without waiting or reordering.
     pub(super) fn pack_replies(&mut self, limit: usize, path: &Path) {
         let q = &mut self.queue;
-        if q.len() < 6
+        if q.len() < 2
             || q.recovered != 0
             || self.probe_pending
             || self.sent.len() + 2 > MAX_IN_FLIGHT_PACKETS
@@ -305,6 +305,34 @@ impl Space {
         {
             return;
         }
+        if q.len() < 6 {
+            let Some(id) = q.reply_at(0) else {
+                return;
+            };
+            let companion = match q.len() {
+                4 => q.reply_at(2).is_some_and(|next| next != id),
+                2 => self.sent.last_key_value().is_some_and(|(_, packet)| {
+                    matches!(&packet.payload, Payload::Frame(frame)
+                        if matches!(frame.delivery, Delivery::Pair { .. })
+                        || frame.single().is_some_and(|other| other != id && other % 4 == 0))
+                }),
+                _ => false,
+            };
+            if companion && q[0].data.len() + q[1].data.len() <= limit {
+                // Both frames belong to one stream. Keep one ACK and one
+                // retransmission record for their combined encoded length.
+                let fin = q.frames.remove(1).unwrap();
+                let head = &mut q.frames[0].data;
+                q.bytes -= fin.data.capacity() + head.capacity();
+                head.reserve_exact(fin.data.len());
+                head.extend_from_slice(&fin.data);
+                q.bytes += head.capacity();
+            }
+            return;
+        }
+
+        // For a longer train use the existing two-stream record and
+        // leave at least one complete reply for a follow-up packet.
         let (Some(first), Some(second), Some(last)) = (q.reply_at(0), q.reply_at(2), q.reply_at(4))
         else {
             return;
@@ -954,6 +982,126 @@ mod tests {
         assert_eq!(space.buffered(), 0);
     }
 
+    #[test]
+    fn two_waiting_replies_can_finish_in_separate_packets() {
+        let (mut space, mut path) = two_replies();
+        let now = Instant::now();
+        let before = space.buffered();
+        space.pack_replies(8, &path);
+        assert_eq!(space.queue.len(), 4);
+        space.pack_replies(9, &path);
+        assert_eq!(space.queue.pending_len(), 3);
+        assert_eq!(space.queue[0].data, [14, 0, 0, 1, 42, 15, 0, 1, 0]);
+        assert!(space.buffered() <= before);
+        send(&mut space, &mut path, now);
+        space.pack_replies(9, &path);
+        assert_eq!(space.queue.pending_len(), 1);
+        assert_eq!(space.queue[0].data, [14, 4, 0, 1, 42, 15, 4, 1, 0]);
+        send(&mut space, &mut path, now);
+        assert_eq!(ack(&mut space, &mut path, now, &[1, 0, 0, 0]), [(4, 9)]);
+        assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 9)]);
+        assert_eq!(space.buffered(), 0);
+        assert_eq!(path.in_flight, 0);
+    }
+
+    #[test]
+    fn isolated_reply_keeps_two_packets_without_other_response_in_flight() {
+        let now = Instant::now();
+        for case in 0..8 {
+            let (mut space, mut path) = two_replies();
+            space.cancel(0);
+            match case {
+                0 => {}
+                1 => space.track(0, vec![1].into(), MSS, now, &mut path),
+                2 => space.track(0, frame(3), MSS, now, &mut path),
+                3 => {
+                    space.track(0, frame(0), MSS, now, &mut path);
+                    space.next = 1;
+                    assert_eq!(ack(&mut space, &mut path, now, &[0, 0, 0, 0]), [(0, 4)]);
+                }
+                4..=6 => {
+                    space.track(0, frame(0), MSS, now, &mut path);
+                    match case {
+                        4 => space.probe_pending = true,
+                        5 => space.queue.frames[0].data[2] = 1,
+                        _ => space.queue.frames[1].delivery = Delivery::Control,
+                    }
+                }
+                7 => space.track(0, frame(4), MSS, now, &mut path),
+                _ => unreachable!(),
+            }
+            space.pack_replies(64, &path);
+            assert_eq!(space.queue.len(), 2, "case {case}");
+            assert_accounting(&space);
+        }
+    }
+
+    #[test]
+    fn short_reply_in_one_packet_retransmits_or_cancels_as_a_unit() {
+        let now = Instant::now();
+        for cancel in [false, true] {
+            let (mut space, mut path) = two_replies();
+            space.pack_replies(64, &path);
+            send(&mut space, &mut path, now);
+            space.pack_replies(64, &path);
+            send(&mut space, &mut path, now);
+            assert!(space.queue.is_empty());
+            for id in [8, 12] {
+                space.queue.push_back(frame(id));
+                send(&mut space, &mut path, now);
+            }
+            assert_eq!(ack(&mut space, &mut path, now, &[3, 0, 0, 0]), [(12, 4)]);
+            assert_eq!(space.queue[0].data, [14, 0, 0, 1, 42, 15, 0, 1, 0]);
+            assert_eq!(space.queue.pending_len(), 0);
+            if cancel {
+                space.cancel(0);
+                assert!(space.queue.is_empty());
+                assert_eq!(
+                    ack(&mut space, &mut path, now, &[3, 0, 0, 3]),
+                    [(4, 9), (8, 4)]
+                );
+            } else {
+                send(&mut space, &mut path, now);
+                assert_eq!(
+                    ack(&mut space, &mut path, now, &[4, 0, 0, 4]),
+                    [(4, 9), (8, 4), (0, 9)]
+                );
+            }
+            assert_eq!(space.buffered(), 0);
+            assert_eq!(path.in_flight, 0);
+        }
+    }
+
+    #[test]
+    fn final_reply_can_grow_its_head_after_a_two_stream_packet() {
+        let (mut space, mut path) = two_replies();
+        let now = Instant::now();
+        let id = 16_384;
+        for (kind, offset) in [(14, 0), (15, 1)] {
+            let mut data = vec![kind];
+            put(id, &mut data);
+            data.extend_from_slice(&[offset, 1, 42]);
+            data.shrink_to_fit();
+            space.queue.push_back(Frame::stream(id, data));
+        }
+        space.pack_replies(18, &path);
+        send(&mut space, &mut path, now);
+        let before = space.buffered();
+        space.pack_replies(15, &path);
+        assert_eq!(space.queue.pending_len(), 2);
+        space.pack_replies(16, &path);
+        assert_eq!(space.queue.pending_len(), 1);
+        assert!(space.buffered() <= before);
+        assert_accounting(&space);
+        send(&mut space, &mut path, now);
+        assert_eq!(
+            ack(&mut space, &mut path, now, &[1, 0, 0, 1]),
+            [(0, 9), (4, 9), (id, 16)]
+        );
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.buffered(), 0);
+    }
+
     fn three_replies() -> (Space, Path) {
         let (mut space, path) = two_replies();
         space
@@ -965,9 +1113,6 @@ mod tests {
 
     #[test]
     fn queued_replies_require_a_following_reply_and_room_for_the_ack() {
-        let (mut pair, path) = two_replies();
-        pair.pack_replies(64, &path);
-        assert_eq!(pair.queue.len(), 4);
         let (mut space, mut path) = three_replies();
         let before = space.buffered();
         space.pack_replies(17, &path);

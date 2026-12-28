@@ -4,6 +4,8 @@
 
 [正式逐轮数据](benchmarks/http3/http3-tail.csv) · [候选数据](benchmarks/http3/http3-tail-candidates.csv) · [独立分段打点](benchmarks/http3/http3-tail-stages.csv) · [上一轮 25 对](http3-closed.md)
 
+后续在[小核数尾延迟与跨核收包空档](http3-steady.md)中复查了下文的 19.55%、2.02% 回退和 18.503 ms 间隔。
+
 ## 历史回退是否还在
 
 上一轮 7.2% 来自 25 对中两版 P99.9 分别取中位数，6.476 → 6.942 ms。为区分版本变化和环境变化，本轮 history 将最初版本 original（31d26b1）、上版 base（1fd227b，服务端与 295d171 一致）、新版 batch（e3bfdd9）放在同一组。三个版本的六种先后次序各跑一次，每组共用同一个来宾、相同源端口。各轮宿主机其他进程平均占用均低于 0.6 核。

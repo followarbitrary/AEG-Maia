@@ -1,0 +1,7 @@
+case,start_us,duration_us,client_start,client_start_inner,client_done,client_done_inner,client_written,client_written_inner,rx,rx_inner,kernel,kernel_inner,dispatch,dispatch_inner,admit,admit_inner,granted,granted_inner,sent,sent_inner,udp_calls,udp_datagrams,udp_inner
+sb7,2034306.917,7181.542,62,9,62,9,60,9,0,0,66,5,8,0,8,0,8,0,133,5,0,0,0
+sp7,1584306.626,18493.166,83,10,83,10,82,10,0,0,93,9,14,0,14,0,14,0,61,8,0,0,0
+sp8,2125358.626,78617.042,59,0,59,0,59,0,0,0,63,3,8,0,8,0,8,0,156,12,0,0,0
+sb8,2853330.668,13369.166,52,8,52,8,52,8,0,0,54,6,7,0,7,0,7,0,66,5,0,0,0
+sb9,363709.0,28027.625,158,20,158,20,161,20,0,0,163,20,18,0,19,0,19,0,136,24,0,0,0
+sp9,26039.125,9993.792,158,8,158,8,160,8,0,0,159,10,2,0,2,0,2,0,111,13,0,0,0

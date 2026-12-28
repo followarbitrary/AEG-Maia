@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 /// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
@@ -721,7 +721,7 @@ impl DateCache {
 }
 
 pub(crate) fn current_http_date() -> Rc<str> {
-    let seconds = SystemTime::now()
+    let seconds = crate::clock::wall_time()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();

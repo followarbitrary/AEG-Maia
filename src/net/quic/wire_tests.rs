@@ -976,12 +976,12 @@ fn rearming_reuses_pending_timer_and_replaces_expired_registration() {
 }
 
 #[test]
-fn encrypted_short_replies_share_a_packet_and_leave_the_last_response_split() {
+fn encrypted_short_replies_finish_in_two_packets() {
     short_reply_flight(&[4, 8, 12], None);
 }
 
 #[test]
-fn two_short_replies_still_share_only_the_middle_packet() {
+fn two_short_replies_keep_independent_packet_numbers() {
     short_reply_flight(&[4, 8], None);
     short_reply_flight(&[4, 8], Some(1));
 }
@@ -989,7 +989,7 @@ fn two_short_replies_still_share_only_the_middle_packet() {
 #[test]
 fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
     short_reply_flight(&[4, 8, 12], Some(0)); // Both complete replies and the ACK.
-    short_reply_flight(&[4, 8, 12], Some(1)); // The final reply's HEADERS.
+    short_reply_flight(&[4, 8, 12], Some(1)); // The entire final reply.
 }
 
 fn short_reply_flight(streams: &[u64], block: Option<usize>) {
@@ -1048,16 +1048,15 @@ fn short_reply_flight(streams: &[u64], block: Option<usize>) {
         drive(&mut server, &mut events, now)
     };
     assert_eq!(events, streams);
-    assert_eq!(packets.len(), 3);
+    assert_eq!(packets.len(), 2);
 
     let head = |id| (0x0e, id, 0, SHORT_HEADERS);
     let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
     let expected = match streams {
-        [4, 8] => [vec![head(4)], vec![fin(4), head(8)], vec![fin(8)]],
+        [4, 8] => [vec![head(4), fin(4)], vec![head(8), fin(8)]],
         [4, 8, 12] => [
             vec![head(4), fin(4), head(8), fin(8)],
-            vec![head(12)],
-            vec![fin(12)],
+            vec![head(12), fin(12)],
         ],
         _ => unreachable!(),
     };

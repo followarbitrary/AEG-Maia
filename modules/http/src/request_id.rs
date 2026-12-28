@@ -61,7 +61,7 @@ pub(crate) fn header_data(input: &[u8]) -> &[u8] {
 /// impossible. This opaque correlation ID is not an authentication credential.
 /// Random-source failure returns None; the transport must close without dispatch.
 pub(crate) fn generate(request_data: &[u8]) -> Option<String> {
-    generate_with(request_data, SystemTime::now(), |random| {
+    generate_with(request_data, crate::clock::wall_time(), |random| {
         SystemRandom::new().fill(random).is_ok()
     })
 }
@@ -71,7 +71,7 @@ pub(crate) fn generate(request_data: &[u8]) -> Option<String> {
 // Give sparse turns one value at a time. Some wakes only drive responses.
 pub(crate) fn for_turn(count: usize) -> impl FnMut(&[u8]) -> Option<String> {
     let mut ids = tick_generator(count, |bytes| SystemRandom::new().fill(bytes).is_ok());
-    move |data| ids(data, SystemTime::now())
+    move |data| ids(data, crate::clock::wall_time())
 }
 
 fn tick_generator(

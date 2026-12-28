@@ -15,6 +15,7 @@ const LEVELS: [Level; 3] = [Level::Initial, Level::Handshake, Level::Application
 const ENCODING: u64 = 7;
 const PROTOCOL: u64 = 10;
 const MAX_QUEUED: usize = 1024;
+const FIRST_REQUEST_GRACE: Duration = Duration::from_millis(200);
 pub(super) const FRAME_LIMIT: usize = 1110;
 
 fn number(input: &mut &[u8]) -> Result<u64, u64> {
@@ -139,6 +140,9 @@ impl<A: Application> Connection<A> {
         let mut next = self.activity + Duration::from_millis(idle).max(3 * self.path.pto());
         if self.handshake.info.is_none() {
             next = next.min(self.started + Duration::from_millis(config.handshake_timeout_ms));
+            if let Some(until) = self.flows.first_request_until {
+                next = next.min(until);
+            }
         }
         next
     }
@@ -390,13 +394,27 @@ impl<A: Application> Connection<A> {
         Ok(())
     }
 
-    pub fn drain(&mut self, now: Instant, config: &Config) {
+    pub fn drain(&mut self, now: Instant, config: &Config, handoff: bool) {
+        if self.worker_draining {
+            return;
+        }
+        self.worker_draining = true;
+        let end = now + Duration::from_millis(config.drain_timeout_ms);
+        self.drain_end = Some(end);
+        // The client can have completed its handshake and sent a request
+        // before we receive its Finished. Only a committed binary handoff
+        // with a forwarding successor can deliver that final flight.
+        if handoff
+            && self
+                .flows
+                .wait_for_first(end.min(now + FIRST_REQUEST_GRACE))
+        {
+            return;
+        }
         if self.handshake.info.is_none() {
             self.closing.get_or_insert(Close::Application(A::NO_ERROR));
         } else {
-            self.worker_draining = true;
             self.flows.shutdown();
-            self.drain_end = Some(now + Duration::from_millis(config.drain_timeout_ms));
         }
     }
 
@@ -440,6 +458,13 @@ impl<A: Application> Connection<A> {
         let mut next = now
             + Duration::from_millis(config.idle_timeout_ms.max(config.keep_alive_timeout_ms))
                 .max(3 * self.path.pto());
+        if let Some(until) = self.flows.first_request_until {
+            if now >= until {
+                self.flows.shutdown();
+            } else {
+                next = next.min(until);
+            }
+        }
         if self.closing.is_none() {
             if let Some(info) = &self.handshake.info {
                 let mut ctx = Context::new(&service.app, info, events, now, waker, next);

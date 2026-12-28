@@ -194,6 +194,28 @@ fn layout(bytes: &[u8], local_cid_len: usize) -> Option<Layout> {
     })
 }
 
+// A client's last handshake flight can coalesce an Initial ACK, Finished
+// and the first 1-RTT stream. Route the whole flight only if every packet
+// has the same complete server CID. The original worker authenticates it.
+#[cfg(windows)]
+pub(super) fn handoff_cid(mut bytes: &[u8], local_cid_len: usize) -> Option<&[u8]> {
+    let datagram_size = bytes.len();
+    let mut destination = None;
+    while !bytes.is_empty() {
+        let packet = layout(bytes, local_cid_len)?;
+        let dcid = &bytes[packet.dcid];
+        if dcid.len() != local_cid_len
+            || *destination.get_or_insert(dcid) != dcid
+            || (packet.level == Level::Initial
+                && (datagram_size < MIN_INITIAL || !packet.token.is_empty()))
+        {
+            return None;
+        }
+        bytes = &bytes[packet.len..];
+    }
+    destination
+}
+
 pub(super) fn split_packet(
     bytes: &mut [u8],
     local_cid_len: usize,

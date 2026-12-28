@@ -1,0 +1,163 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestHistogramQuantiles(t *testing.T) {
+	var h histogram
+	h.add(3*time.Second, io.EOF)
+	if h.failed != 1 || h.count != 0 || h.maxUS != 0 || h.quantile(99) != 0 {
+		t.Fatal("failed request contributed to latency statistics")
+	}
+	for _, us := range []int64{0, 1, 62, 63, 64, 65, 127, 128, 1_000_001, 2_000_000} {
+		h.add(time.Duration(us)*time.Microsecond, nil)
+	}
+	// Sub-microsecond samples count as 1 us. Above 63 us we report the
+	// bucket's inclusive upper bound, capped at the actual maximum.
+	for p, want := range map[int64]int64{
+		1: 1, 30: 62, 40: 63, 41: 65, 50: 65, 60: 65,
+		70: 127, 80: 131, 90: 1_015_807, 99: 2_000_000, 100: 2_000_000,
+	} {
+		if got := h.quantile(p); got != want {
+			t.Errorf("p%d = %d us, want %d", p, got, want)
+		}
+	}
+}
+
+func TestRotateSeparatesPhasesAndFailures(t *testing.T) {
+	var m metrics
+	m.rotate()
+	m.start = time.Now().Add(-time.Second)
+	m.record("tcp", 12*time.Microsecond, nil)
+	m.record("tcp", 18*time.Microsecond, nil)
+	m.record("tcp", time.Second, io.EOF)
+	m.record("connect", time.Second, io.EOF)
+	first := m.rotate()
+	tcp := first["tcp"].(map[string]any)
+	if tcp["ok"] != int64(2) || tcp["errors"] != int64(1) ||
+		tcp["per_s"] != 2/first["seconds"].(float64) ||
+		tcp["p50_us"] != int64(12) || tcp["p99_us"] != int64(18) || tcp["max_us"] != int64(18) {
+		t.Fatalf("unexpected first phase: %v", first)
+	}
+	connect := first["connect"].(map[string]any)
+	if connect["ok"] != int64(0) || connect["errors"] != int64(1) || connect["max_us"] != int64(0) {
+		t.Fatalf("unexpected failed probe: %v", connect)
+	}
+	m.record("tcp", time.Microsecond, nil)
+	second := m.rotate()
+	next := second["tcp"].(map[string]any)
+	if second["connect"] != nil || next["ok"] != int64(1) || next["errors"] != int64(0) ||
+		next["max_us"] != int64(1) || tcp["ok"] != int64(2) {
+		t.Fatalf("metrics leaked across phases: %v, %v", first, second)
+	}
+	// Exercise the non-positive elapsed-time guard deterministically, even
+	// on machines where two consecutive clock reads always differ.
+	m.start = time.Now().Add(time.Hour)
+	m.record("tcp", time.Microsecond, nil)
+	short := m.rotate()
+	if _, err := json.Marshal(short); err != nil || short["seconds"].(float64) <= 0 {
+		t.Fatalf("unusable short phase: %v, %v", short, err)
+	}
+}
+
+func TestEchoStreamIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, pid, request, wantErr string
+	}{
+		{"same_worker", "41", "7/1", ""},
+		{"changed_worker", "42", "7/1", "worker changed"},
+		{"invalid_worker", "0", "7/1", "invalid worker PID"},
+		{"wrong_client", "41", "8/1", "unexpected echo"},
+		{"stale_sequence", "41", "7/0", "unexpected echo"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			s := echoStream{conn: client, r: bufio.NewReader(client)}
+			defer s.close()
+			go func() {
+				defer server.Close()
+				r := bufio.NewReader(server)
+				for seq, reply := range []string{"pid=41 request=7/0", "pid=" + tc.pid + " request=" + tc.request} {
+					line, err := r.ReadString('\n')
+					if err != nil || line != fmt.Sprintf("7/%d\n", seq) {
+						return
+					}
+					fmt.Fprintf(server, "generation=1 slot=0 %s\n", reply)
+				}
+			}()
+			deadline := time.Now().Add(3 * time.Second)
+			if err := s.echo("", 7, 0, deadline); err != nil {
+				t.Fatal(err)
+			}
+			err := s.echo("", 7, 1, deadline)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+			if s.pid != 41 {
+				t.Fatalf("original worker PID changed to %d", s.pid)
+			}
+		})
+	}
+}
+
+func TestUDPAccountsForMissingDuplicateAndCorruptEchoes(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	if err := server.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var m metrics
+	m.rotate()
+	w, err := newUDP(server.LocalAddr().String(), 1, 100, 32, &m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.start(); err != nil {
+		t.Fatal(err)
+	}
+	defer w.stop()
+	// Answer the first request twice, corrupt the next payload and drop
+	// all others. The sender can advance independently of the test clock.
+	packet := make([]byte, 32)
+	for i, copies := range []int{2, 1, 0} {
+		n, peer, err := server.ReadFromUDP(packet)
+		if err != nil || n != len(packet) {
+			t.Fatalf("read %d bytes: %v", n, err)
+		}
+		if i == 1 {
+			packet[16] ^= 1
+		}
+		for range copies {
+			if _, err := server.WriteToUDP(packet, peer); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stats := w.stop()
+	sent := stats["sent"].(int64)
+	if sent < 3 || stats["unique"] != int64(1) || stats["lost"] != sent-1 ||
+		stats["first_missing"] != int64(2) || stats["last_missing"] != sent ||
+		stats["duplicate"] != int64(1) || stats["corrupt"] != int64(1) ||
+		stats["write_errors"] != int64(0) || stats["read_errors"] != int64(0) {
+		t.Fatalf("UDP accounting: %v", stats)
+	}
+	phase := m.rotate()["udp"].(map[string]any)
+	if phase["ok"] != int64(1) || phase["errors"] != int64(1) {
+		t.Fatalf("duplicate or missing datagram counted as a completed echo: %v", phase)
+	}
+}

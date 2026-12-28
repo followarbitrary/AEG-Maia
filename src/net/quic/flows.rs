@@ -404,6 +404,7 @@ pub(super) struct Flows<A: Application> {
     // Connection-owned stream storage only. The application owns its own reservations.
     buffered: usize,
     pub draining: bool,
+    pub(super) first_request_until: Option<Instant>,
 }
 
 impl<A: Application> Flows<A> {
@@ -428,6 +429,7 @@ impl<A: Application> Flows<A> {
             upload_pacing: UploadPacing::default(),
             buffered: 0,
             draining: false,
+            first_request_until: None,
         }
     }
 }
@@ -463,6 +465,14 @@ impl<A: Application> Flows<A> {
         self.open.insert(id, control);
     }
 
+    pub(super) fn wait_for_first(&mut self, until: Instant) -> bool {
+        if self.draining || self.opened[0].next != 0 {
+            return false;
+        }
+        self.first_request_until = Some(until);
+        true
+    }
+
     pub(super) fn shutdown(&mut self) {
         A::shutdown(&mut self.session);
         // The transport may already have stopped admitting streams. Wake
@@ -475,6 +485,7 @@ impl<A: Application> Flows<A> {
 
     pub fn drain(&mut self) {
         if !self.draining {
+            self.first_request_until = None;
             self.draining = true;
             self.take_credit();
             if let Some(control) = self.open.get_mut(&3) {
@@ -714,7 +725,13 @@ impl<A: Application> Flows<A> {
             self.open
                 .insert(id, Flow::new(Role::Uni(Default::default()), 0));
         } else {
-            let result = if self.draining {
+            // The timer may run after a receive batch. Never let a late
+            // stream or an out-of-order higher ID consume the grace.
+            let result = if self.draining
+                || self
+                    .first_request_until
+                    .is_some_and(|until| id != 0 || now >= until)
+            {
                 Poll::Ready(None)
             } else {
                 service.app.try_open(lease, id, now)
@@ -752,7 +769,11 @@ impl<A: Application> Flows<A> {
     fn accepted(&mut self, id: u64, limit: usize) {
         self.next_bidi = self.next_bidi.max(id + 4).min((1 << 62) - 4);
         self.bidi_count += 1;
-        if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
+        if self.first_request_until.is_some() {
+            // Close admission immediately, even to another STREAM frame
+            // in the very same packet. The accepted stream drains normally.
+            self.shutdown();
+        } else if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
             self.drain();
         }
     }

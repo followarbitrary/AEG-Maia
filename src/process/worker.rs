@@ -277,7 +277,15 @@ pub(super) fn run(
     );
     let timer_backend = config.timer.backend;
     let connector = Connector::new().with_udp_listeners(listeners.udp);
-    connector.install_quic_handoff(listeners.handoff, peers.clone(), peer_socket.clone());
+    #[cfg(windows)]
+    let outbox = Arc::new(crate::platform::windows::relay::Outbox::default());
+    connector.install_quic_handoff(
+        listeners.handoff,
+        peers.clone(),
+        peer_socket.clone(),
+        #[cfg(windows)]
+        &outbox,
+    );
     let ctx = WorkerContext {
         slot,
         generation,
@@ -361,6 +369,8 @@ pub(super) fn run(
         let mut notifications = crate::net::Notifications::default();
         let mut last_reclaim = Instant::now();
         let mut quic_cleanup = upgrade_inbox.is_some();
+        #[cfg(windows)]
+        let mut waiting_for_udp = false;
         let mut last_route_prune = quic_cleanup.then_some(last_reclaim);
         loop {
             drain_control(channel, &ready_tokens, |message| {
@@ -370,6 +380,11 @@ pub(super) fn run(
                             #[cfg(target_os = "linux")]
                             &poller,
                         )?;
+                        #[cfg(windows)]
+                        {
+                            ctx.connector.prepare_windows_udp();
+                            waiting_for_udp = upgrade_inbox.is_some();
+                        }
                         ctx.accepting.store(true, Ordering::Release);
                         outgoing.push_back(Wire::Activated);
                     }
@@ -388,7 +403,10 @@ pub(super) fn run(
                         if !draining && ctx.accepting.load(Ordering::Acquire) =>
                     {
                         #[cfg(windows)]
-                        ctx.connector.set_windows_udp_ownership(enabled)?;
+                        {
+                            waiting_for_udp = false;
+                            ctx.connector.set_windows_udp_ownership(enabled)?;
+                        }
                         #[cfg(target_os = "linux")]
                         ctx.connector
                             .set_udp_ownership(enabled, &poller, UDP_TOKEN)?;
@@ -396,6 +414,12 @@ pub(super) fn run(
                     Wire::UdpGrant(indices)
                         if awaiting_udp || (!draining && ctx.accepting.load(Ordering::Acquire)) =>
                     {
+                        #[cfg(windows)]
+                        {
+                            // A partial grant is a local reload. Other sockets
+                            // can stay with their old readers indefinitely.
+                            waiting_for_udp = false;
+                        }
                         ctx.connector.grant_udp(
                             Some(&indices),
                             awaiting_udp,
@@ -413,9 +437,20 @@ pub(super) fn run(
                             #[cfg(target_os = "linux")]
                             UDP_TOKEN,
                         )?;
+                        #[cfg(windows)]
+                        {
+                            // An active reader is about to receive Quit or a
+                            // rollback grant. A retiring reader can also get
+                            // later partial releases with no further command.
+                            waiting_for_udp = !draining;
+                        }
                         outgoing.push_back(Wire::UdpRelease(indices));
                     }
                     Wire::Quit | Wire::QuitAwaitUdp if !draining => {
+                        #[cfg(windows)]
+                        {
+                            waiting_for_udp = false;
+                        }
                         awaiting_udp = matches!(message, Wire::QuitAwaitUdp);
                         draining = true;
                         #[cfg(target_os = "linux")]
@@ -551,7 +586,15 @@ pub(super) fn run(
             }
             // No socket I/O: notice new registrations, writes and handshake timeouts.
             ctx.connector.service_into(&mut notifications)?;
-            if draining && !awaiting_udp && registry.modules().iter().all(|m| m.is_drained()) {
+            #[cfg(windows)]
+            let pending_relay = outbox.flush();
+            #[cfg(target_os = "linux")]
+            let pending_relay = false;
+            if draining
+                && !awaiting_udp
+                && !pending_relay
+                && registry.modules().iter().all(|m| m.is_drained())
+            {
                 return Ok(());
             }
             if last_reclaim.elapsed() >= Duration::from_millis(100) {
@@ -574,10 +617,18 @@ pub(super) fn run(
             #[cfg(windows)]
             {
                 let timeout_ms = peer_poll.timeout_ms(timeout_ms);
-                // WSAPoll cannot watch the private relay pipe. Only a draining
-                // QUIC endpoint needs to poll it for acknowledgements.
-                let timeout_ms = if draining && upgrade_inbox.is_some() {
-                    timeout_ms.min(1)
+                // WSAPoll cannot watch a pipe. Don't let a coarse Winsock
+                // timeout delay an ownership grant or a queued burst of ACKs.
+                let timeout_ms = if timeout_ms > 0
+                    && (waiting_for_udp || pending_relay || (draining && upgrade_inbox.is_some()))
+                {
+                    if waiting_for_udp
+                        || pending_relay
+                        || upgrade_inbox.as_ref().is_some_and(Channel::is_idle)
+                    {
+                        std::thread::sleep(Duration::from_micros(250));
+                    }
+                    0
                 } else {
                     timeout_ms
                 };

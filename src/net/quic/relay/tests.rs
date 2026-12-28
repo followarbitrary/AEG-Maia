@@ -107,6 +107,8 @@ fn previous_labels_precede_shared_routes_and_cannot_target_reused_slots() {
         },
         mailbox.clone(),
         mailbox.clone(),
+        #[cfg(windows)]
+        Arc::default(),
     );
     let mut datagram = Datagram {
         len: 40,
@@ -151,6 +153,8 @@ fn shared_reader_keeps_peer_and_upgrade_datagrams_on_their_own_channels() {
         },
         mailbox.clone(),
         mailbox.clone(),
+        #[cfg(windows)]
+        Arc::default(),
     );
     let peer = (1..=u16::MAX)
         .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
@@ -186,6 +190,38 @@ fn shared_reader_keeps_peer_and_upgrade_datagrams_on_their_own_channels() {
     batch.flush(&relay);
     let framed = [(current.len() as u16).to_be_bytes().as_slice(), &current].concat();
     assert_eq!(*mailbox.0.lock().unwrap(), [(2, framed)]);
+
+    #[cfg(windows)]
+    {
+        use super::super::packet::{self, Level};
+        mailbox.0.lock().unwrap().clear();
+        // A client-chosen 16-byte Initial DCID can look like this reader's
+        // or a local predecessor's label. Only an external match overrides
+        // the network-path owner, which is slot 2 in this test.
+        for route in [77_u64, 11, 99, 9] {
+            let mut cid = Cid::default();
+            cid[8..].copy_from_slice(&route.to_be_bytes());
+            let keys = packet::initial(&cid);
+            let wire =
+                packet::seal(Level::Initial, &cid, b"client", 0, &[1], &keys.remote).unwrap();
+            packet.len = wire.len();
+            packet.bytes[..wire.len()].copy_from_slice(&wire);
+            assert!(relay.forward(&packet, &mut batch));
+            batch.flush(&relay);
+            if route == 9 {
+                let msg = rx.recv::<UpgradeDatagram>().unwrap().unwrap().message;
+                let (index, old) = Forwarded::upgrade(msg.0).unwrap();
+                assert_eq!(index, 3);
+                assert_eq!(&old.payload[old.offset..], wire);
+            } else {
+                let (slot, sent) = mailbox.0.lock().unwrap().pop().unwrap();
+                assert_eq!(slot, 2);
+                assert_eq!(&sent[2..], payload(102, &packet));
+            }
+            assert!(mailbox.0.lock().unwrap().is_empty());
+            assert!(rx.recv::<UpgradeDatagram>().unwrap().is_none());
+        }
+    }
 }
 
 #[test]
@@ -201,6 +237,8 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
         },
         mailbox.clone(),
         mailbox.clone(),
+        #[cfg(windows)]
+        Arc::default(),
     );
     let mut batch = Batch::default();
     let peer = mailbox.peers()[0].clone();
@@ -241,6 +279,8 @@ fn last_detach_releases_queued_packets_and_blocks_delayed_deliveries() {
         },
         mailbox.clone(),
         mailbox,
+        #[cfg(windows)]
+        Arc::default(),
     );
     let mut datagram = Datagram {
         len: 40,
@@ -251,11 +291,11 @@ fn last_detach_releases_queued_packets_and_blocks_delayed_deliveries() {
     let packet = || Forwarded::decode(payload(0, &datagram)).unwrap().1;
     relay.attach();
     relay.attach();
-    relay.deliver(packet(), false, true);
-    relay.deliver(packet(), true, false);
+    relay.deliver(packet(), Source::Previous, true);
+    relay.deliver(packet(), Source::Shared, false);
     assert!(relay.inbox.lock().unwrap().packets.is_empty());
     for _ in 0..=SHARED_BATCH {
-        relay.deliver(packet(), false, false);
+        relay.deliver(packet(), Source::Previous, false);
     }
     relay.detach(false);
     assert_eq!(relay.inbox.lock().unwrap().packets.len(), SHARED_BATCH);
@@ -263,12 +303,12 @@ fn last_detach_releases_queued_packets_and_blocks_delayed_deliveries() {
     assert_eq!(relay.receive(&mut slots), 4);
     assert_eq!(slots[3].bytes[..40], datagram.bytes[..40]);
     std::thread::scope(|scope| {
-        scope.spawn(|| relay.deliver(packet(), false, false));
+        scope.spawn(|| relay.deliver(packet(), Source::Previous, false));
         relay.detach(false);
     });
     assert!(!relay.in_use());
     assert_eq!(relay.inbox.lock().unwrap().packets.capacity(), 0);
-    relay.deliver(packet(), false, false);
+    relay.deliver(packet(), Source::Previous, false);
     relay.attach();
     assert_eq!(relay.receive(&mut slots), 0);
     relay.detach(false);
@@ -304,6 +344,8 @@ fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
             .collect(),
         mailbox.clone(),
         mailbox,
+        #[cfg(windows)]
+        &Arc::default(),
     );
     #[cfg(target_os = "linux")]
     let poller = crate::platform::Poller::new().unwrap();
@@ -363,7 +405,25 @@ fn shared_input_drains_peer_batch_and_rotates_between_hot_udp_queues() {
     }
     server.tick(|_| panic!("unexpected admission")).unwrap();
     assert!(!server.has_pending_work());
-    connector.route_quic(payload(1, &datagram), true);
+    #[cfg(windows)]
+    {
+        // A shared reader can have a final ACK in the peer mailbox when
+        // ownership changes. Only the old connection's owner can take it.
+        connector.release_udp(&[0, 1]).unwrap();
+        let mut ack = Datagram {
+            peer: datagram.peer,
+            len: 40,
+            ..Default::default()
+        };
+        ack.bytes[0] = 0x40;
+        ack.bytes[9..17].copy_from_slice(&relay.label.to_be_bytes());
+        connector.route_quic(payload(1, &ack), Source::Shared);
+        ack.bytes[9..17].copy_from_slice(&7u64.to_be_bytes());
+        connector.route_quic(payload(1, &ack), Source::Shared);
+        assert_eq!(relay.inbox.lock().unwrap().packets.len(), 1);
+        connector.set_windows_udp_ownership(true).unwrap();
+    }
+    connector.route_quic(payload(1, &datagram), Source::Shared);
     drop(server);
     assert!(!relay.in_use());
     assert_eq!(relay.inbox.lock().unwrap().packets.capacity(), 0);

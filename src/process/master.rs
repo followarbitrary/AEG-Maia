@@ -2293,10 +2293,20 @@ impl Master {
             {
                 // Control pipes are nonblocking. Check all children at least once
                 // per supervision turn, independent of Win32's 64-handle wait limit.
-                let timeout_ms = if self.upgrade.busy() {
+                // The candidate already owns socket handles here. Its
+                // bindings are only published after the ownership barrier.
+                let timeout_ms = if !self.upgrade.busy() {
+                    timeout_ms
+                } else if self.udp_listeners.is_empty() {
                     timeout_ms.min(1)
                 } else {
-                    timeout_ms
+                    // A 1ms Win32 wait may round up to a full system tick.
+                    // Several such waits in succession stall UDP reception.
+                    // Use Rust's high-resolution sleep only in handoff.
+                    if timeout_ms > 0 {
+                        std::thread::sleep(Duration::from_micros(250));
+                    }
+                    0
                 };
                 match self.poller.wait(timeout_ms as u32)? {
                     Some(super::Control::Reload) => self.reload(ReloadMode::Force),

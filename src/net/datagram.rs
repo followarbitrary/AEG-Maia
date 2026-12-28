@@ -45,6 +45,8 @@ impl<const N: usize> Default for Received<N> {
 #[derive(Debug)]
 struct Receiver {
     enabled: bool,
+    #[cfg(windows)]
+    binary_handoff: bool,
     // Retire the worker's socket after a binary handoff, even when unrelated
     // TCP connections outlive QUIC. Windows pins each active WSAPoll snapshot.
     #[cfg(not(windows))]
@@ -83,6 +85,7 @@ impl DatagramSocket {
     fn set_receiving(
         &self,
         enabled: bool,
+        #[cfg(windows)] binary_handoff: bool,
         #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
         #[cfg(target_os = "linux")] token: u64,
     ) -> io::Result<()> {
@@ -91,6 +94,10 @@ impl DatagramSocket {
             .receiver
             .lock()
             .map_err(|_| io::Error::other("UDP receiver poisoned"))?;
+        #[cfg(windows)]
+        {
+            receiver.binary_handoff = binary_handoff;
+        }
         if receiver.enabled != enabled {
             #[cfg(target_os = "linux")]
             {
@@ -100,6 +107,15 @@ impl DatagramSocket {
             receiver.enabled = enabled;
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn binary_handoff(&self) -> bool {
+        self.0
+            .receiver
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .binary_handoff
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -153,7 +169,10 @@ impl DatagramSocket {
     /// socket with the preceding generation until the receive handoff.
     pub(super) fn grow_receive_buffer(&self, requested: usize) -> io::Result<()> {
         let receiver = self.require_ownership()?;
-        let udp = self.socket(&receiver)?;
+        Self::grow_queue(self.socket(&receiver)?, requested)
+    }
+
+    fn grow_queue(udp: &UdpSocket, requested: usize) -> io::Result<()> {
         let socket = socket2::SockRef::from(udp);
         let current = socket.recv_buffer_size()?;
         if current >= requested {
@@ -321,6 +340,8 @@ impl Connector {
                         local_ip,
                         receiver: Mutex::new(Receiver {
                             enabled: false,
+                            #[cfg(windows)]
+                            binary_handoff: false,
                             #[cfg(not(windows))]
                             socket: Some(socket),
                             #[cfg(windows)]
@@ -346,6 +367,10 @@ impl Connector {
         if indices.last().is_some_and(|i| *i >= self.udp.len()) {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        // An upgrade revokes every index with an acknowledgement.
+        // A complete local reload uses UdpOwnership(false) instead.
+        #[cfg(windows)]
+        let handoff = indices.len() == self.udp.len();
         for (index, (_, socket)) in self.udp.iter().enumerate() {
             if socket.relay().is_some_and(|relay| relay.in_use())
                 && indices.binary_search(&index).is_err()
@@ -354,6 +379,8 @@ impl Connector {
             }
             socket.set_receiving(
                 false,
+                #[cfg(windows)]
+                handoff,
                 #[cfg(target_os = "linux")]
                 poller,
                 #[cfg(target_os = "linux")]
@@ -392,6 +419,8 @@ impl Connector {
             {
                 socket.set_receiving(
                     true,
+                    #[cfg(windows)]
+                    false,
                     #[cfg(target_os = "linux")]
                     poller,
                     #[cfg(target_os = "linux")]
@@ -404,10 +433,19 @@ impl Connector {
         Ok(())
     }
 
+    // The socket queue is shared. Grow it at activation, before even a
+    // previous binary with a small receive buffer pauses its last reader.
+    #[cfg(windows)]
+    pub(crate) fn prepare_windows_udp(&self) {
+        for (_, handle) in self.udp.iter() {
+            let _ = handle.with_socket(|udp| DatagramSocket::grow_queue(udp, 2 << 20));
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn set_windows_udp_ownership(&self, enabled: bool) -> io::Result<()> {
         for (_, handle) in self.udp.iter() {
-            handle.set_receiving(enabled)?;
+            handle.set_receiving(enabled, false)?;
         }
         Ok(())
     }
@@ -478,6 +516,54 @@ mod tests {
     use crate::net::ListenerBinding;
     #[cfg(target_os = "linux")]
     use crate::platform::Poller;
+
+    #[cfg(windows)]
+    #[test]
+    fn activation_grows_shared_udp_queue_before_handoff_without_reading_or_shrinking() {
+        for size in [8192, 4 << 20] {
+            let original = crate::net::bind_udp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+            socket2::SockRef::from(&original)
+                .set_recv_buffer_size(size)
+                .unwrap();
+            let binding = ListenerBinding {
+                module: "echo".into(),
+                name: "listener".into(),
+                address: original.local_addr().unwrap(),
+            };
+            let connector =
+                Connector::new().with_udp_listeners(vec![(binding, original.try_clone().unwrap())]);
+            let handle = connector.udp_listener("echo", "listener").unwrap();
+            connector.prepare_windows_udp();
+            assert!(!handle.is_receiving());
+            // Existing Winsock handles can cache the original option. Read
+            // the value inherited by a fresh duplicate, as the next worker will.
+            let next = original.try_clone().unwrap();
+            assert_eq!(
+                socket2::SockRef::from(&next).recv_buffer_size().unwrap(),
+                size.max(2 << 20)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn binary_handoff_is_cleared_on_rollback_and_not_set_on_local_reload() {
+        let socket = crate::net::bind_udp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let binding = ListenerBinding {
+            module: "echo".into(),
+            name: "listener".into(),
+            address: socket.local_addr().unwrap(),
+        };
+        let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
+        let handle = connector.udp_listener("echo", "listener").unwrap();
+        connector.set_windows_udp_ownership(true).unwrap();
+        connector.release_udp(&[0]).unwrap();
+        assert!(handle.binary_handoff() && !handle.is_receiving());
+        connector.set_windows_udp_ownership(true).unwrap();
+        assert!(!handle.binary_handoff() && handle.is_receiving());
+        connector.set_windows_udp_ownership(false).unwrap();
+        assert!(!handle.binary_handoff() && !handle.is_receiving());
+    }
 
     #[test]
     fn wildcard_udp_replies_use_the_incoming_destination_ip() {

@@ -1,0 +1,384 @@
+// Loopback-only foreground binary upgrade stress test. Build and run on Windows.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+type workload interface {
+	start() error
+	stop() map[string]any
+}
+
+type options struct {
+	Mode                               string
+	InitialBinary                      string `json:",omitempty"`
+	Clients, Steps, Workers, PPS, Size int
+	Baseline                           bool
+	Interval, Edge, DrainWait          time.Duration
+	StopWait                           time.Duration
+}
+
+type generation struct {
+	cmd  *exec.Cmd
+	log  string
+	done chan struct{}
+	err  error
+}
+
+func (g *generation) wait(timeout time.Duration) error {
+	select {
+	case <-g.done:
+		return g.err
+	case <-time.After(timeout):
+		return errors.New("timed out waiting for drain")
+	}
+}
+
+type run struct {
+	options
+	dir, addr string
+	binaries  [2]string
+	initial   string
+	masters   []*generation
+	processes processSet
+}
+
+func (r *run) command(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = r.dir
+	cmd.Env = append(os.Environ(), "MAIA_UDP_ADDR="+r.addr)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd
+}
+
+func (r *run) cleanup() {
+	for _, g := range r.masters {
+		select {
+		case <-g.done:
+		default:
+			// Only our own foreground masters. Each owns the workers' job.
+			g.cmd.Process.Kill()
+			<-g.done
+		}
+	}
+	r.processes.close()
+	os.RemoveAll(r.dir)
+}
+
+var spawned = regexp.MustCompile("master: spawned generation=1 slot=[0-9]+ pid=([0-9]+)")
+
+func (r *run) launch() ([]int, error) {
+	i := len(r.masters)
+	args := []string{"run"}
+	binary := r.initial
+	if i != 0 {
+		args = []string{"-s", "upgrade"}
+		binary = r.binaries[i%2]
+	}
+	cmd := r.command(binary, args...)
+	log := filepath.Join(r.dir, fmt.Sprintf("master%d.log", i))
+	f, err := os.Create(log)
+	if err != nil {
+		return nil, err
+	}
+	cmd.Stderr = f
+	cmd.Stdout = f
+	err = cmd.Start()
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	g := &generation{cmd: cmd, log: log, done: make(chan struct{})}
+	r.masters = append(r.masters, g)
+	go func() { g.err = cmd.Wait(); close(g.done) }()
+	ids := []int{cmd.Process.Pid}
+	deadline := time.Now().Add(12 * time.Second)
+	for {
+		data, err := os.ReadFile(log)
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case <-g.done:
+			return nil, fmt.Errorf("master %d exited early (%v): %.2048s", i, g.err, data)
+		default:
+		}
+		if strings.Contains(string(data), "master: active generation=1") {
+			pid, err := os.ReadFile(filepath.Join(r.dir, "aeg-maia.pid"))
+			if err != nil || strings.TrimSpace(string(pid)) != strconv.Itoa(ids[0]) {
+				return nil, fmt.Errorf("master %d PID mismatch %q: %v", i, pid, err)
+			}
+			for _, match := range spawned.FindAllSubmatch(data, -1) {
+				pid, _ := strconv.Atoi(string(match[1]))
+				ids = append(ids, pid)
+			}
+			if len(ids) != r.Workers+1 {
+				return nil, fmt.Errorf("unexpected worker count: %.1024s", data)
+			}
+			for _, pid := range ids {
+				if err := r.processes.add(pid); err != nil {
+					return nil, err
+				}
+			}
+			return ids, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, fmt.Errorf("master %d start timed out: %.2048s", i, data)
+		}
+		time.Sleep(3 * time.Millisecond)
+	}
+}
+
+func (r *run) stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, r.binaries[0], "-s", "stop")
+	cmd.Dir = r.dir
+	cmd.Env = append(os.Environ(), "MAIA_UDP_ADDR="+r.addr)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	if data, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("stop: %w: %s", err, data)
+	}
+	for _, g := range r.masters {
+		if err := g.wait(r.StopWait); err != nil {
+			return err
+		}
+		data, err := os.ReadFile(g.log)
+		if err != nil {
+			return err
+		}
+		if len(spawned.FindAll(data, -1)) != r.Workers || strings.Contains(string(data), "[ERROR]") {
+			return fmt.Errorf("worker restart or server error: %.2048s", data)
+		}
+	}
+	return nil
+}
+
+func endpoint(tcp bool) (string, error) {
+	if tcp {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return "", err
+		}
+		defer l.Close()
+		return l.Addr().String(), nil
+	}
+	l, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	defer l.Close()
+	return l.LocalAddr().String(), nil
+}
+
+func (r *run) measure(binary string, result map[string]any) error {
+	dir, err := os.MkdirTemp("", "maia-upgrade-")
+	if err != nil {
+		return err
+	}
+	r.dir = dir
+	defer r.cleanup()
+	exe, err := os.ReadFile(binary)
+	if err != nil {
+		return err
+	}
+	for i := range r.binaries {
+		r.binaries[i] = filepath.Join(dir, fmt.Sprintf("maia-%d.exe", i))
+		if err := os.WriteFile(r.binaries[i], exe, 0700); err != nil {
+			return err
+		}
+	}
+	r.initial = r.binaries[0]
+	if r.InitialBinary != "" {
+		initial, err := os.ReadFile(r.InitialBinary)
+		if err != nil {
+			return err
+		}
+		r.initial = filepath.Join(dir, "maia-initial.exe")
+		if err := os.WriteFile(r.initial, initial, 0700); err != nil {
+			return err
+		}
+	}
+	r.addr, err = endpoint(r.Mode == "tcp")
+	if err != nil {
+		return err
+	}
+	var w workload
+	var m metrics
+	config := fmt.Sprintf("[process]\nworkers=%d\nstartup_timeout_ms=10000\ndrain_timeout_ms=0\nlisten=[]\n", r.Workers)
+	switch r.Mode {
+	case "tcp":
+		config += fmt.Sprintf("[modules.echo]\nlisten=[%q]\nmax_connections=65536\n", r.addr)
+		w = newTCP(r.addr, r.Clients, &m)
+	case "udp":
+		w, err = newUDP(r.addr, r.Clients, r.PPS, r.Size, &m)
+	case "h3":
+		var extra string
+		w, extra, err = newH3(dir, r.addr, r.Clients, &m)
+		config += "\n" + extra
+	default:
+		return errors.New("expected -mode tcp, udp or h3")
+	}
+	if err != nil {
+		return err
+	}
+	m.rotate()
+	stopped := false
+	defer func() {
+		if !stopped {
+			result["traffic"] = w.stop()
+		}
+	}()
+	if err = os.WriteFile(filepath.Join(dir, "maia.toml"), []byte(config), 0600); err != nil {
+		return err
+	}
+	ids, err := r.launch()
+	if err != nil {
+		return err
+	}
+	result["initial_pids"] = ids
+	if result["idle"], err = r.processes.sample(); err != nil {
+		return err
+	}
+	m.rotate()
+	if err = w.start(); err != nil {
+		return err
+	}
+	result["startup"] = m.rotate()
+	time.Sleep(r.Edge)
+	result["before"] = m.rotate()
+	if result["warm"], err = r.processes.sample(); err != nil {
+		return err
+	}
+	steps := make([]map[string]any, 0, r.Steps)
+	start := time.Now()
+	for i := 0; i < r.Steps; i++ {
+		step := map[string]any{}
+		if !r.Baseline {
+			t := time.Now()
+			ids, err = r.launch()
+			if err != nil {
+				return fmt.Errorf("step %d: %w", i+1, err)
+			}
+			step["activation_ms"] = time.Since(t).Milliseconds()
+			step["pids"] = ids
+			if step["overlap"], err = r.processes.sample(); err != nil {
+				return err
+			}
+		}
+		next := start.Add(time.Duration(i+1) * r.Interval)
+		time.Sleep(time.Until(next))
+		if step["total"], err = r.processes.sample(); err != nil {
+			return err
+		}
+		if step["current"], err = r.processes[len(r.processes)-1-r.Workers:].sample(); err != nil {
+			return err
+		}
+		steps = append(steps, step)
+		result["steps"] = steps
+	}
+	result["during"] = m.rotate()
+	time.Sleep(r.Edge)
+	result["after"] = m.rotate()
+	traffic := w.stop()
+	result["traffic"] = traffic
+	stopped = true
+	result["finish"] = m.rotate()
+	released := time.Now()
+	for i, old := range r.masters[:len(r.masters)-1] {
+		if err = old.wait(r.DrainWait); err != nil {
+			result["drain_ms"] = time.Since(released).Milliseconds()
+			return fmt.Errorf("generation %d: %w", i, err)
+		}
+	}
+	result["drain_ms"] = time.Since(released).Milliseconds()
+	// Allow the normal idle reclamation tick to run on the final generation.
+	time.Sleep(1500 * time.Millisecond)
+	drained, err := r.processes.sample()
+	if err != nil {
+		return err
+	}
+	result["drained"] = drained
+	if drained.Processes != 1+r.Workers {
+		return fmt.Errorf("after drain: %+v", drained)
+	}
+	stopStart := time.Now()
+	err = r.stop()
+	result["stop_ms"] = time.Since(stopStart).Milliseconds()
+	if err != nil {
+		return err
+	}
+	end, err := r.processes.sample()
+	if err != nil {
+		return err
+	}
+	result["stopped"] = end
+	if end.Processes != 0 {
+		return fmt.Errorf("after stop: %+v", end)
+	}
+	for i, handle := range r.processes {
+		var code uint32
+		if err := syscall.GetExitCodeProcess(handle, &code); err != nil {
+			return err
+		}
+		if code != 0 {
+			return fmt.Errorf("generation %d process %d exited with code %d", i/(r.Workers+1), i%(r.Workers+1), code)
+		}
+	}
+	if m.failures > 0 {
+		return fmt.Errorf("%d failed workload operations", m.failures)
+	}
+	if r.Mode == "udp" && (traffic["lost"] != int64(0) || traffic["duplicate"] != int64(0)) {
+		return fmt.Errorf("lost %v, duplicate %v UDP replies", traffic["lost"], traffic["duplicate"])
+	}
+	return nil
+}
+
+func main() {
+	var r run
+	binary := flag.String("bin", "", "assembled server or UDP probe")
+	flag.StringVar(&r.InitialBinary, "initial-bin", "", "optional previous build for generation zero only")
+	flag.StringVar(&r.Mode, "mode", "tcp", "tcp / udp / h3")
+	flag.IntVar(&r.Clients, "clients", 128, "concurrent clients")
+	flag.IntVar(&r.Workers, "workers", 2, "workers per master")
+	flag.IntVar(&r.Steps, "steps", 12, "number of handoffs or matched baseline intervals")
+	flag.BoolVar(&r.Baseline, "baseline", false, "run with no upgrades")
+	flag.DurationVar(&r.Interval, "interval", 500*time.Millisecond, "target time between upgrade starts")
+	flag.DurationVar(&r.Edge, "edge", time.Second, "warm and tail measurement period")
+	flag.DurationVar(&r.DrainWait, "drain-wait", 15*time.Second, "time to observe each old master after closing the load")
+	flag.DurationVar(&r.StopWait, "stop-wait", 10*time.Second, "time to observe the final master after requesting graceful stop")
+	flag.IntVar(&r.PPS, "pps", 25000, "aggregate UDP datagrams per second")
+	flag.IntVar(&r.Size, "size", 512, "UDP datagram size in bytes")
+	flag.Parse()
+	if *binary == "" || (r.Baseline && r.InitialBinary != "") || r.Clients < 1 || r.Steps < 1 || r.Workers < 1 ||
+		r.Interval <= 0 || r.Edge <= 0 || r.DrainWait <= 0 || r.StopWait <= 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	result := map[string]any{"options": r.options}
+	err := r.measure(*binary, result)
+	if err != nil {
+		result["error"] = err.Error()
+	}
+	if e := json.NewEncoder(os.Stdout).Encode(result); e != nil {
+		panic(e)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

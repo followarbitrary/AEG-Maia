@@ -59,6 +59,11 @@ const MAX_PAYLOAD: usize = 1472;
 type Datagram = Received<{ MAX_PAYLOAD + 1 }>;
 // Leave space for upload bursts while driving application work between
 // receive batches. The kernel applies its own per-socket cap.
+// Winsock receives one datagram per call. Leave enough space for concurrent
+// clients consuming their initial upload credit while a worker drains a batch.
+#[cfg(windows)]
+const RECEIVE_BUFFER: usize = 8 << 20;
+#[cfg(not(windows))]
 const RECEIVE_BUFFER: usize = 2 << 20;
 
 fn retry_datagram(error: &io::Error) -> bool {
@@ -440,7 +445,7 @@ impl<A: Application> Server<A> {
             let mut inbox = if shared {
                 SHARED_INBOX
             } else if revoked {
-                SHARED_BATCH
+                relay::FORWARD_BATCH
             } else {
                 0
             };
@@ -557,7 +562,10 @@ impl<A: Application> Server<A> {
                 }
                 if first && budget == 0 {
                     first = false;
-                    if shared || self.ready.lock().unwrap().len() != 1 {
+                    if shared
+                        || (cfg!(windows) && from_inbox)
+                        || self.ready.lock().unwrap().len() != 1
+                    {
                         budget = receive_budget - FEEDBACK_BATCH;
                     }
                 }
@@ -677,7 +685,14 @@ impl<A: Application> Server<A> {
         self.draining = true;
         let now = Instant::now();
         for entry in self.connections.values_mut() {
-            entry.conn.drain(now, &self.service.config);
+            #[cfg(windows)]
+            let handoff = self
+                .sockets
+                .get(entry.conn.route.socket)
+                .is_some_and(DatagramSocket::binary_handoff);
+            #[cfg(not(windows))]
+            let handoff = false;
+            entry.conn.drain(now, &self.service.config, handoff);
             entry.signal.wake_by_ref();
         }
     }

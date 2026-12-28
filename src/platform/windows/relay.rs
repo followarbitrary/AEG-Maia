@@ -2,13 +2,18 @@
 //! handle. New masters and workers duplicate the server end, never a control
 //! channel or the receiver's peer directory.
 use super::{Channel, Namespace, duplicate_handle, owned};
+#[cfg(test)]
 use crate::ipc::Packet;
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, VecDeque, btree_map::Entry},
     io,
     os::windows::io::AsRawHandle,
     ptr::null_mut,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::System::{
     Pipes::{
@@ -122,14 +127,175 @@ impl Sender {
         self.0.lock().unwrap().channel.is_idle()
     }
 
+    #[cfg(test)]
     pub fn send<T: Packet>(&self, message: &T, descriptor: Option<()>) -> io::Result<()> {
         self.0.lock().unwrap().channel.send(message, descriptor)
+    }
+
+    // The caller owns the encoded datagram. Retain it only on backpressure.
+    fn blocked(&self, bytes: &[u8]) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .channel
+            .write(bytes)
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+    }
+}
+
+// Charge bursts to the forwarding worker, not to every listening pipe.
+// FIFO per reader, with independent progress if an ancestor stalls.
+// At most 12.75 MiB of encoded datagram bytes, allocated on demand across
+// all routes in this worker. Release a destination's storage on empty.
+const MAX_PENDING: usize = 8192;
+const MAX_AGE: Duration = Duration::from_millis(100);
+
+struct Destination {
+    tx: Arc<Sender>,
+    packets: VecDeque<(Instant, Vec<u8>)>,
+}
+
+#[derive(Default)]
+struct Backlog {
+    blocked: VecDeque<Destination>,
+    count: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct Outbox {
+    pending: AtomicBool,
+    queues: Mutex<Backlog>,
+}
+
+impl Outbox {
+    pub fn forward(&self, tx: &Arc<Sender>, bytes: Vec<u8>) {
+        let mut queues = self.queues.lock().unwrap();
+        let Backlog { blocked, count } = &mut *queues;
+        let dest = if let Some(dest) = blocked.iter_mut().find(|d| Arc::ptr_eq(&d.tx, tx)) {
+            dest
+        } else {
+            if !tx.blocked(&bytes) || *count >= MAX_PENDING {
+                return;
+            }
+            blocked.push_back(Destination {
+                tx: tx.clone(),
+                packets: VecDeque::new(),
+            });
+            blocked.back_mut().unwrap()
+        };
+        if *count < MAX_PENDING {
+            dest.packets.push_back((Instant::now(), bytes));
+            *count += 1;
+            self.pending.store(true, Ordering::Release);
+        }
+    }
+
+    // Return whether a short follow-up turn is needed, even if there are
+    // no further UDP reads. Always leave time for timers and control work.
+    pub fn flush(&self) -> bool {
+        if !self.pending.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut queues = self.queues.lock().unwrap();
+        let Backlog { blocked, count } = &mut *queues;
+        let mut budget = 128;
+        let now = Instant::now();
+        for _ in 0..blocked.len() {
+            let mut dest = blocked.pop_front().unwrap();
+            while let Some((at, bytes)) = dest.packets.front() {
+                budget -= 1;
+                if now.duration_since(*at) < MAX_AGE && dest.tx.blocked(bytes) {
+                    break;
+                }
+                dest.packets.pop_front();
+                *count -= 1;
+                if budget == 0 {
+                    break;
+                }
+            }
+            if !dest.packets.is_empty() {
+                blocked.push_back(dest);
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        let pending = *count != 0;
+        self.pending.store(pending, Ordering::Release);
+        pending
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn full_pipe() -> (Arc<Sender>, Channel) {
+        let (name, channel) = Sender::listen().unwrap();
+        let rx = Channel::connect(&name, std::process::id()).unwrap();
+        let tx = Arc::new(Sender::new(channel, std::process::id(), vec![]));
+        tx.verify().unwrap();
+        loop {
+            match tx.0.lock().unwrap().channel.write(&[0; 1472]) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("fill relay: {e}"),
+            }
+        }
+        (tx, rx)
+    }
+
+    #[test]
+    fn handoff_backpressure_preserves_order_and_independent_readers() {
+        let pending = Outbox::default();
+        let (slow, _blocked) = full_pipe();
+        let (ready, rx) = full_pipe();
+        pending.forward(&slow, vec![3; 1472]);
+        pending.forward(&ready, vec![1; 1472]);
+        pending.forward(&ready, vec![2; 1472]);
+        assert_eq!(pending.queues.lock().unwrap().count, 3);
+        while rx
+            .read(|bytes| {
+                assert_eq!(bytes, &[0; 1472]);
+                Ok(())
+            })
+            .unwrap()
+            .is_some()
+        {}
+        assert!(pending.flush());
+        for sequence in [1, 2] {
+            assert_eq!(
+                rx.read(|bytes| Ok(bytes.to_vec())).unwrap().unwrap(),
+                vec![sequence; 1472]
+            );
+        }
+        assert_eq!(pending.queues.lock().unwrap().count, 1);
+        pending.queues.lock().unwrap().blocked[0].packets[0].0 -= MAX_AGE;
+        assert!(!pending.flush());
+        assert!(pending.queues.lock().unwrap().blocked.is_empty());
+        assert_eq!(Arc::strong_count(&slow), 1);
+    }
+
+    #[test]
+    fn handoff_backlog_is_bounded_and_releases_dead_senders() {
+        let pending = Outbox::default();
+        let (tx, rx) = full_pipe();
+        pending.forward(&tx, vec![1; 1472]);
+        for _ in 0..MAX_PENDING {
+            pending.forward(&tx, vec![1]);
+        }
+        assert_eq!(pending.queues.lock().unwrap().count, MAX_PENDING);
+        drop(rx);
+        drop(tx);
+        assert!(pending.flush());
+        // A bounded turn must also service the supervisor during cleanup.
+        assert_eq!(pending.queues.lock().unwrap().count, MAX_PENDING - 128);
+        for _ in 0..MAX_PENDING / 128 {
+            pending.flush();
+        }
+        assert!(!pending.flush());
+        assert!(pending.queues.lock().unwrap().blocked.is_empty());
+    }
 
     #[test]
     fn relay_requires_the_expected_worker_and_pins_sources_through_ready() {

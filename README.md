@@ -130,6 +130,8 @@ HTTP/3 可由[多个 worker 同址接收](docs/quic-workers.md#二进制热升�
 
 QUIC 新连接由新 worker 接纳。已接纳的 HTTP/3 流保留在旧 worker，新 worker 根据服务端连接 ID 将旧连接的 1-RTT 数据和 ACK 直接转给原 worker，密钥和连接状态留在原进程。Linux 使用专用 Unix 套接字，Windows 使用[独立的本机消息管道](src/platform/windows/relay.rs)。连续升级和重载也只转交一次，无需 eBPF 或额外守护进程。每个 UDP 接收队列最多交接 256 条旧路由，超过上限时拒绝升级。请为套接字和转发通道预留足够的句柄或文件描述符。队列满时仍可能丢包，QUIC 按协议恢复。尚未完成的握手可能需要重试，收到 GOAWAY 后请用新连接发起请求。详见[HTTP/3 旧流如何完成](docs/http-phase-engine.md#http3-旧流如何完成)。
 
+Windows 在激活 worker 时尝试为每个 UDP 监听套接字申请 2 MiB 的内核接收缓冲，QUIC 接管后尝试申请 8 MiB。已有的较大缓冲会保留。二进制升级时，若能按服务端连接 ID 定位到原 worker，原连接最多可再等 200 毫秒接纳首个请求流。详见 [Windows 连续升级压测](docs/windows-upgrade.md)。
+
 **超时与回滚**　旧 master 从接受升级连接起按自己的 `startup_timeout_ms` 限制整个交接，有 UDP 时从请求停读到提交另设 1 秒上限。新 master 用新配置的 `startup_timeout_ms` 分别限制监听接收和 worker 启动，最后的提交确认最多等待 1 秒，且不超过启动期限。升级期间拒绝并发升级和重载。配置不兼容、启动失败或提交前超时，原服务继续运行。若候选进程被外部暂停，需恢复或终止它才能释放其持有的监听副本。提交后如需回退，用支持同一协议的旧二进制及其匹配配置再次执行 `-s upgrade`。
 
 **取消与停服**　`-s stop` 按 PID 文件选择要停止的 master。交接前执行会停止原服务，交接后执行会停止新服务。若只想取消升级，请在候选进程等待监听或启动 worker 时，在 Windows 的候选进程独立控制台按 Ctrl+C，或在 Linux 上直接向候选 master 发送 `SIGTERM`。提交前成功取消时，候选进程以非零状态退出，原服务继续运行。若交接已成功，该操作会停止新服务。

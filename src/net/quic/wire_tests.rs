@@ -353,6 +353,103 @@ fn late_finished_cannot_bypass_the_handshake_deadline() {
     assert_expired(&mut server, late);
 }
 
+fn start_drain(server: &mut Server<Echo>, now: Instant, handoff: bool) {
+    server.draining = true;
+    for entry in server.connections.values_mut() {
+        entry.conn.drain(now, &server.service.config, handoff);
+    }
+}
+
+#[test]
+fn binary_handoff_completes_only_stream_zero_on_an_existing_connection() {
+    for pending in [false, true] {
+        let Flight {
+            mut server,
+            route,
+            datagram,
+            app,
+            now,
+        } = flight();
+        let split = packet::parse(&datagram, size_of::<Cid>()).unwrap().len;
+        if !pending {
+            server.receive(&mut |_| None, route, &datagram[..split], now);
+        }
+        start_drain(&mut server, now, true);
+        let mut events = Vec::new();
+        drive(&mut server, &mut events, now);
+
+        // Even a correctly formed Initial cannot allocate a second connection.
+        server.service.config.max_connections = 2;
+        let other = [9; 16];
+        let initial = packet::initial(&other);
+        let attempt =
+            packet::seal(Level::Initial, &other, CLIENT, 0, &[1], &initial.remote).unwrap();
+        server.receive(
+            &mut |_| panic!("admission during drain"),
+            route,
+            &attempt,
+            now,
+        );
+        assert_eq!(server.connection_count(), 1);
+
+        // Higher IDs arrive both before and after stream 0, in one packet.
+        // In the pending case this also carries the client's TLS Finished.
+        let id = *server.connections.keys().next().unwrap();
+        let mut wire = if pending {
+            datagram[..split].to_vec()
+        } else {
+            vec![]
+        };
+        let payload = b"\x0a\x02\x04echo\x0b\x04\x01b\x0b\x00\x01a\x0b\x08\x01c";
+        wire.extend(packet::seal(Level::Application, &id, CLIENT, 0, payload, &app.local).unwrap());
+        let arrived = now + Duration::from_millis(5);
+        server.receive(&mut |_| None, route, &wire, arrived);
+        drive(&mut server, &mut events, arrived);
+        assert_eq!(events, [0]);
+    }
+}
+
+#[test]
+fn binary_handoff_never_renews_first_stream_grace_or_extends_handshake_timeout() {
+    for (handoff, timeout_ms) in [(false, 1000), (true, 20), (true, 1000)] {
+        let Flight {
+            mut server,
+            route,
+            datagram,
+            now,
+            ..
+        } = flight();
+        server.service.config.handshake_timeout_ms = timeout_ms;
+        start_drain(&mut server, now, handoff);
+        let deadline = now + Duration::from_millis(if handoff { timeout_ms.min(200) } else { 0 });
+        server.receive(&mut |_| None, route, &datagram, deadline);
+        assert_expired(&mut server, deadline);
+    }
+
+    // Confirm the handshake first. Even fresh activity and a second drain
+    // notification cannot admit a late stream before the timer is dispatched.
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        app,
+        now,
+    } = flight();
+    let split = packet::parse(&datagram, size_of::<Cid>()).unwrap().len;
+    server.receive(&mut |_| None, route, &datagram[..split], now);
+    start_drain(&mut server, now, true);
+    let id = server.connections.keys().next().unwrap();
+    let ping = packet::seal(Level::Application, id, CLIENT, 1, &[1], &app.local).unwrap();
+    let active = now + Duration::from_millis(190);
+    server.receive(&mut |_| None, route, &ping, active);
+    start_drain(&mut server, active, true);
+    let deadline = now + Duration::from_millis(200);
+    server.receive(&mut |_| None, route, &datagram[split..], deadline);
+    let mut events = Vec::new();
+    drive(&mut server, &mut events, deadline);
+    assert!(events.is_empty());
+}
+
 #[test]
 fn authenticated_packet_cannot_revive_an_expired_connection() {
     let Flight {
@@ -1370,7 +1467,7 @@ fn draining_extends_only_for_newly_delivered_response_frames() {
             })
             .expect("stream frame");
         let (&id, entry) = server.connections.iter_mut().next().unwrap();
-        entry.conn.drain(now, &server.service.config);
+        entry.conn.drain(now, &server.service.config, false);
         let ack = [2, u8::try_from(number).unwrap(), 0, 0, 0, 1]; // ACK followed by PING
         let send = |pn, ms, server: &mut Server<Echo>| {
             let packet =

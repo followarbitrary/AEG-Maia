@@ -343,9 +343,18 @@ func (r *run) measure(binary string, result map[string]any) error {
 			if i == 0 && gate != nil {
 				resume = gate.pause()
 			}
+			h3, direct := w.(*h3Run)
+			firstDirect := i == 0 && direct && gate == nil && ingress == nil
+			var before probeCounts
+			if firstDirect {
+				before = h3.completedProbes()
+			}
 			t := time.Now()
 			ids, err = r.launch()
 			activation := time.Since(t)
+			if firstDirect {
+				h3.completedProbes().recordSince(before, step)
+			}
 			if resume != nil {
 				result["initial_h3_pause_ms"] = resume().Milliseconds()
 			}

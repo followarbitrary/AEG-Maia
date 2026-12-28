@@ -1,0 +1,1241 @@
+diff --git a/modules/http/src/v3/mod.rs b/modules/http/src/v3/mod.rs
+index 0218a859c681f569951736da0cfb34afd600af63..ef95b1ac119c4cfa4b106ac605ae3adc60e2079b 100644
+--- a/modules/http/src/v3/mod.rs
++++ b/modules/http/src/v3/mod.rs
+@@ -128,6 +128,7 @@ impl quic::Application for Http3 {
+     const REJECTED: u64 = 0x10b;
+     const OVERLOADED: u64 = 0x107;
+     const MIN_WRITE: usize = DATA_PREFIX + 1;
++    const INCREMENTAL_BIDI_INPUT: bool = true;
+
+     const EXTRA_UNI_STREAMS: u64 = 2;
+
+diff --git a/src/net/datagram.rs b/src/net/datagram.rs
+index be83cbdbae53c6dc444530e18ddcd7281ff44e65..1731aecf8838904c2ae3f2b1beaf79ea9859764f 100644
+--- a/src/net/datagram.rs
++++ b/src/net/datagram.rs
+@@ -45,6 +45,8 @@ impl<const N: usize> Default for Received<N> {
+ #[derive(Debug)]
+ struct Receiver {
+     enabled: bool,
++    #[cfg(windows)]
++    binary_handoff: bool,
+     // Retire the worker's socket after a binary handoff, even when unrelated
+     // TCP connections outlive QUIC. Windows pins each active WSAPoll snapshot.
+     #[cfg(not(windows))]
+@@ -80,6 +82,7 @@ impl DatagramSocket {
+     fn set_receiving(
+         &self,
+         enabled: bool,
++        #[cfg(windows)] binary_handoff: bool,
+         #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
+         #[cfg(target_os = "linux")] token: u64,
+     ) -> io::Result<()> {
+@@ -88,6 +91,10 @@ impl DatagramSocket {
+             .receiver
+             .lock()
+             .map_err(|_| io::Error::other("UDP receiver poisoned"))?;
++        #[cfg(windows)]
++        {
++            receiver.binary_handoff = binary_handoff;
++        }
+         if receiver.enabled != enabled {
+             #[cfg(target_os = "linux")]
+             {
+@@ -99,6 +106,15 @@ impl DatagramSocket {
+         Ok(())
+     }
+
++    #[cfg(windows)]
++    pub(super) fn binary_handoff(&self) -> bool {
++        self.0
++            .receiver
++            .lock()
++            .unwrap_or_else(|p| p.into_inner())
++            .binary_handoff
++    }
++
+     pub fn local_addr(&self) -> io::Result<SocketAddr> {
+         self.with_socket(UdpSocket::local_addr)
+     }
+@@ -300,6 +316,8 @@ impl Connector {
+                         local_ip,
+                         receiver: Mutex::new(Receiver {
+                             enabled: false,
++                            #[cfg(windows)]
++                            binary_handoff: false,
+                             #[cfg(target_os = "linux")]
+                             socket: Some(socket),
+                             #[cfg(windows)]
+@@ -333,6 +351,12 @@ impl Connector {
+             }
+             socket.set_receiving(
+                 false,
++                // Only a binary replacement revokes every index by UdpRelease.
++                // A full local reload uses UdpOwnership(false) instead.
++                #[cfg(windows)]
++                {
++                    indices.len() == self.udp.len()
++                },
+                 #[cfg(target_os = "linux")]
+                 poller,
+                 #[cfg(target_os = "linux")]
+@@ -357,6 +381,8 @@ impl Connector {
+             {
+                 socket.set_receiving(
+                     true,
++                    #[cfg(windows)]
++                    false,
+                     #[cfg(target_os = "linux")]
+                     poller,
+                     #[cfg(target_os = "linux")]
+@@ -370,7 +396,7 @@ impl Connector {
+     #[cfg(windows)]
+     pub(crate) fn set_windows_udp_ownership(&self, enabled: bool) -> io::Result<()> {
+         for (_, handle) in self.udp.iter() {
+-            handle.set_receiving(enabled)?;
++            handle.set_receiving(enabled, false)?;
+         }
+         Ok(())
+     }
+@@ -421,6 +447,26 @@ mod tests {
+     #[cfg(target_os = "linux")]
+     use crate::platform::Poller;
+
++    #[cfg(windows)]
++    #[test]
++    fn binary_handoff_is_cleared_on_rollback_and_not_set_on_local_reload() {
++        let socket = crate::net::bind_udp_listener("127.0.0.1:0".parse().unwrap()).unwrap();
++        let binding = ListenerBinding {
++            module: "echo".into(),
++            name: "listener".into(),
++            address: socket.local_addr().unwrap(),
++        };
++        let connector = Connector::new().with_udp_listeners(vec![(binding, socket)]);
++        let handle = connector.udp_listener("echo", "listener").unwrap();
++        connector.set_windows_udp_ownership(true).unwrap();
++        connector.release_udp(&[0]).unwrap();
++        assert!(handle.binary_handoff() && !handle.is_receiving());
++        connector.set_windows_udp_ownership(true).unwrap();
++        assert!(!handle.binary_handoff() && handle.is_receiving());
++        connector.set_windows_udp_ownership(false).unwrap();
++        assert!(!handle.binary_handoff() && !handle.is_receiving());
++    }
++
+     #[test]
+     fn wildcard_udp_replies_use_the_incoming_destination_ip() {
+         for (wildcard, source, destination) in [
+diff --git a/src/net/quic/application.rs b/src/net/quic/application.rs
+index 0a797616af3d0160b626200cf6d6004d46cd1c76..0990b2ef668b89759ac353af1bf97e0bedb37a84 100644
+--- a/src/net/quic/application.rs
++++ b/src/net/quic/application.rs
+@@ -134,6 +134,10 @@ pub trait Application: Sized {
+     const OVERLOADED: u64 = 0;
+     /// Minimum space needed to construct one application fragment.
+     const MIN_WRITE: usize = 1;
++    /// Allow the server to start peer bidirectional streams with a small
++    /// receive window on Windows. Opt in only if the protocol
++    /// consumes partial input without waiting for a complete message.
++    const INCREMENTAL_BIDI_INPUT: bool = false;
+
+     /// Maximum simultaneous peer-initiated bidirectional streams, 1..=1024.
+     /// Read once per connection, independently of the lifetime request limit.
+diff --git a/src/net/quic/connection.rs b/src/net/quic/connection.rs
+index 684bbc3535b37748d8557714dba0f28f781a3e5a..eb05eb89420c549ac6abe21b819d66ccfc1951c5 100644
+--- a/src/net/quic/connection.rs
++++ b/src/net/quic/connection.rs
+@@ -15,6 +15,7 @@ const LEVELS: [Level; 3] = [Level::Initial, Level::Handshake, Level::Application
+ const ENCODING: u64 = 7;
+ const PROTOCOL: u64 = 10;
+ const MAX_QUEUED: usize = 1024;
++const FIRST_REQUEST_GRACE: Duration = Duration::from_millis(200);
+ pub(super) const FRAME_LIMIT: usize = 1110;
+
+ fn number(input: &mut &[u8]) -> Result<u64, u64> {
+@@ -84,10 +85,19 @@ impl<A: Application> Connection<A> {
+         if !(1..=super::MAX_CONCURRENT_BIDI_STREAMS).contains(&bidi_streams) {
+             return Err(1); // INTERNAL_ERROR
+         }
++        // This release assigns the whole listener to a single worker.
++        // During handoff, all existing streams share that worker's pipe.
++        let flows = Flows::new(bidi_streams, cfg!(windows) && A::INCREMENTAL_BIDI_INPUT);
+         let handshake = Handshake::new(
+             service.tls.clone(),
+             header.scid,
+-            params::server(header.dcid, &local, idle, bidi_streams),
++            params::server(
++                header.dcid,
++                &local,
++                idle,
++                bidi_streams,
++                flows.initial_bidi_window(),
++            ),
+             keys,
+         )?;
+         Ok(Self {
+@@ -100,7 +110,7 @@ impl<A: Application> Connection<A> {
+             handshake,
+             spaces: Default::default(),
+             path: Default::default(),
+-            flows: Flows::new(bidi_streams),
++            flows,
+             started: now,
+             activity: now,
+             sent_since_receive: false,
+@@ -131,6 +141,9 @@ impl<A: Application> Connection<A> {
+         let mut next = self.activity + Duration::from_millis(idle).max(3 * self.path.pto());
+         if self.handshake.info.is_none() {
+             next = next.min(self.started + Duration::from_millis(config.handshake_timeout_ms));
++            if let Some(until) = self.flows.first_request_until {
++                next = next.min(until);
++            }
+         }
+         next
+     }
+@@ -382,13 +395,27 @@ impl<A: Application> Connection<A> {
+         Ok(())
+     }
+
+-    pub fn drain(&mut self, now: Instant, config: &Config) {
++    pub fn drain(&mut self, now: Instant, config: &Config, handoff: bool) {
++        if self.worker_draining {
++            return;
++        }
++        self.worker_draining = true;
++        let end = now + Duration::from_millis(config.drain_timeout_ms);
++        self.drain_end = Some(end);
++        // The client can have completed its handshake and sent a request
++        // before we receive its Finished. Only a committed binary handoff
++        // with a forwarding successor can deliver that final flight.
++        if handoff
++            && self
++                .flows
++                .wait_for_first(end.min(now + FIRST_REQUEST_GRACE))
++        {
++            return;
++        }
+         if self.handshake.info.is_none() {
+             self.closing.get_or_insert(Close::Application(A::NO_ERROR));
+         } else {
+-            self.worker_draining = true;
+             self.flows.shutdown();
+-            self.drain_end = Some(now + Duration::from_millis(config.drain_timeout_ms));
+         }
+     }
+
+@@ -412,6 +439,13 @@ impl<A: Application> Connection<A> {
+         let mut next = now
+             + Duration::from_millis(config.idle_timeout_ms.max(config.keep_alive_timeout_ms))
+                 .max(3 * self.path.pto());
++        if let Some(until) = self.flows.first_request_until {
++            if now >= until {
++                self.flows.shutdown();
++            } else {
++                next = next.min(until);
++            }
++        }
+         if self.closing.is_none() {
+             if let Some(info) = &self.handshake.info {
+                 let mut ctx = Context::new(&service.app, info, events, now, waker, next);
+diff --git a/src/net/quic/flows.rs b/src/net/quic/flows.rs
+index c9d637dd4f475adddec343d02cd4f4987a588796..49563270b7d67eda29452645a32ec598051fa5fa 100644
+--- a/src/net/quic/flows.rs
++++ b/src/net/quic/flows.rs
+@@ -11,8 +11,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
+ use std::task::{Poll, Waker};
+ use std::time::{Duration, Instant};
+
+-const WINDOW: u64 = 65536;
+-const CONNECTION_WINDOW: u64 = 524288;
++pub(super) const WINDOW: u64 = 65536;
++pub(super) const CONNECTION_WINDOW: u64 = 524288;
++// One Winsock reader must process the combined initial credit of every
++// uploader. Start with a smaller burst, then grow on sustained consumption.
++pub(super) const SHARED_WINDOW: u64 = 8 << 10;
+ const MAX_STREAMS: u64 = 1 << 60;
+ const FRAME_BYTES: usize = 1024;
+ // Type, stream ID, offset and length, including the largest supported varints.
+@@ -45,27 +48,26 @@ pub(super) struct PathLimits {
+
+ // Advertised offsets never decrease. Only bytes actually consumed by the
+ // application qualify for growth, excluding gaps, resets and discarded data.
+-struct ReceiveWindow<const INITIAL: u64, const MAX: u64> {
++struct ReceiveWindow<const MAX: u64> {
+     size: u64,
+     delivered: u64,
+     previous: Option<Instant>,
+ }
+
+-impl<const INITIAL: u64, const MAX: u64> Default for ReceiveWindow<INITIAL, MAX> {
+-    fn default() -> Self {
++impl<const MAX: u64> ReceiveWindow<MAX> {
++    fn new(size: u64) -> Self {
+         Self {
+-            size: INITIAL,
++            size,
+             delivered: 0,
+             previous: None,
+         }
+     }
+-}
+
+-impl<const INITIAL: u64, const MAX: u64> ReceiveWindow<INITIAL, MAX> {
+     fn advance(
+         &mut self,
+         limit: &mut u64,
+         consumed: u64,
++        initial: u64,
+         now: Instant,
+         rtt: Duration,
+         free: impl FnOnce() -> usize,
+@@ -81,12 +83,12 @@ impl<const INITIAL: u64, const MAX: u64> ReceiveWindow<INITIAL, MAX> {
+                 .is_some_and(|then| now.saturating_duration_since(then) <= rtt.saturating_mul(2));
+         self.previous = active.then_some(now);
+         self.delivered = 0;
+-        if rapid || self.size > INITIAL {
++        if rapid || self.size > initial {
+             // Leave room for reassembly growth and other streams. This is
+             // only a hint; actual storage must still pass Budget::retain.
+             let available = free() as u64 / 2;
+             if available < self.size {
+-                self.size = INITIAL.max(self.size / 2);
++                self.size = initial.max(self.size / 2);
+             } else if rapid && self.size < MAX && available >= 2 * self.size {
+                 self.size *= 2;
+             }
+@@ -266,7 +268,7 @@ enum Role<A: Application> {
+ struct Flow<A: Application> {
+     rx: Recv,
+     limit: u64,
+-    window: ReceiveWindow<WINDOW, { 1 << 20 }>,
++    window: ReceiveWindow<{ 1 << 20 }>,
+     tx: SendBuffer,
+     role: Role<A>,
+     stopped: bool,
+@@ -275,17 +277,17 @@ struct Flow<A: Application> {
+ }
+
+ impl<A: Application> Flow<A> {
+-    fn new(role: Role<A>, limit: u64) -> Self {
++    fn new(role: Role<A>, send_limit: u64, receive_limit: u64) -> Self {
+         Self {
+             rx: Recv::default(),
+-            limit: WINDOW,
+-            window: Default::default(),
++            limit: receive_limit,
++            window: ReceiveWindow::new(receive_limit),
+             role,
+             stopped: false,
+             waker: None,
+             deadline: None,
+             tx: SendBuffer {
+-                limit,
++                limit: send_limit,
+                 ..Default::default()
+             },
+         }
+@@ -378,7 +380,8 @@ pub(super) struct Flows<A: Application> {
+     pub(super) session: A::Session,
+     rx_total: u64,
+     rx_limit: u64,
+-    rx_window: ReceiveWindow<CONNECTION_WINDOW, { 2 << 20 }>,
++    rx_window: ReceiveWindow<{ 2 << 20 }>,
++    small_bidi_window: bool,
+     consumed: u64,
+     tx_total: u64,
+     // The initial window stays fixed while MAX_STREAMS grows cumulatively.
+@@ -395,10 +398,11 @@ pub(super) struct Flows<A: Application> {
+     // Connection-owned stream storage only. The application owns its own reservations.
+     buffered: usize,
+     pub draining: bool,
++    pub(super) first_request_until: Option<Instant>,
+ }
+
+ impl<A: Application> Flows<A> {
+-    pub(super) fn new(bidi_streams: usize) -> Self {
++    pub(super) fn new(bidi_streams: usize, small_bidi_window: bool) -> Self {
+         Self {
+             open: BTreeMap::new(),
+             ready: Ready::default(),
+@@ -406,7 +410,8 @@ impl<A: Application> Flows<A> {
+             session: Default::default(),
+             rx_total: 0,
+             rx_limit: CONNECTION_WINDOW,
+-            rx_window: Default::default(),
++            rx_window: ReceiveWindow::new(CONNECTION_WINDOW),
++            small_bidi_window,
+             consumed: 0,
+             tx_total: 0,
+             bidi_window: bidi_streams as u64,
+@@ -419,6 +424,15 @@ impl<A: Application> Flows<A> {
+             upload_pacing: UploadPacing::default(),
+             buffered: 0,
+             draining: false,
++            first_request_until: None,
++        }
++    }
++
++    pub(super) fn initial_bidi_window(&self) -> u64 {
++        if self.small_bidi_window {
++            SHARED_WINDOW
++        } else {
++            WINDOW
+         }
+     }
+ }
+@@ -448,12 +462,28 @@ impl<A: Application> Flows<A> {
+     }
+
+     fn add_control(&mut self, id: u64, limit: u64, initial: Vec<u8>) {
+-        let mut control = Flow::new(Role::Control, limit);
++        let mut control = Flow::new(Role::Control, limit, WINDOW);
+         control.tx.output.data = initial.into();
+         self.buffered += control.buffered();
+         self.open.insert(id, control);
+     }
+
++    pub(super) fn wait_for_first(&mut self, until: Instant) -> bool {
++        // first_use records stream 0 before try_open can defer admission.
++        // Preserve that stream's buffered input and remaining retry budget
++        // only if no other bidirectional stream has been observed.
++        let pending_first = self.opened[0].next == 1
++            && self
++                .open
++                .get(&0)
++                .is_some_and(|flow| matches!(flow.role, Role::Admitting(_)));
++        if self.draining || (self.opened[0].next != 0 && !pending_first) {
++            return false;
++        }
++        self.first_request_until = Some(until);
++        true
++    }
++
+     pub(super) fn shutdown(&mut self) {
+         A::shutdown(&mut self.session);
+         // The transport may already have stopped admitting streams. Wake
+@@ -466,6 +496,7 @@ impl<A: Application> Flows<A> {
+
+     pub fn drain(&mut self) {
+         if !self.draining {
++            self.first_request_until = None;
+             self.draining = true;
+             self.take_credit();
+             if let Some(control) = self.open.get_mut(&3) {
+@@ -691,9 +722,16 @@ impl<A: Application> Flows<A> {
+         self.ready.pending.insert(id);
+         if uni {
+             self.open
+-                .insert(id, Flow::new(Role::Uni(Default::default()), 0));
++                .insert(id, Flow::new(Role::Uni(Default::default()), 0, WINDOW));
+         } else {
+-            let result = if self.draining {
++            let initial = self.initial_bidi_window();
++            // The timer may run after a receive batch. Never let a late
++            // stream or an out-of-order higher ID consume the grace.
++            let result = if self.draining
++                || self
++                    .first_request_until
++                    .is_some_and(|until| id != 0 || now >= until)
++            {
+                 Poll::Ready(None)
+             } else {
+                 service.app.try_open(lease, id, now)
+@@ -701,14 +739,16 @@ impl<A: Application> Flows<A> {
+             let limit = service.config.max_bidi_total;
+             match result {
+                 Poll::Ready(Some(stream)) => {
+-                    self.open
+-                        .insert(id, Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data));
++                    self.open.insert(
++                        id,
++                        Flow::new(Role::Bidi(Box::new(stream)), peer.bidi_data, initial),
++                    );
+                     self.accepted(id, limit);
+                 }
+                 Poll::Ready(None) => {
+                     self.reject(space, id);
+                     // Still track offsets until FIN or RESET_STREAM.
+-                    let mut flow = Flow::new(Role::Discard, 0);
++                    let mut flow = Flow::new(Role::Discard, 0, initial);
+                     flow.stopped = true;
+                     self.open.insert(id, flow);
+                 }
+@@ -720,7 +760,7 @@ impl<A: Application> Flows<A> {
+                     };
+                     self.open.insert(
+                         id,
+-                        Flow::new(Role::Admitting(Box::new(opening)), peer.bidi_data),
++                        Flow::new(Role::Admitting(Box::new(opening)), peer.bidi_data, initial),
+                     );
+                 }
+             }
+@@ -731,7 +771,11 @@ impl<A: Application> Flows<A> {
+     fn accepted(&mut self, id: u64, limit: usize) {
+         self.next_bidi = self.next_bidi.max(id + 4).min((1 << 62) - 4);
+         self.bidi_count += 1;
+-        if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
++        if self.first_request_until.is_some() {
++            // Close admission immediately, even to another STREAM frame
++            // in the very same packet. The accepted stream drains normally.
++            self.shutdown();
++        } else if (limit != 0 && self.bidi_count >= limit) || id == (1 << 62) - 4 {
+             self.drain();
+         }
+     }
+@@ -962,6 +1006,7 @@ impl<A: Application> Flows<A> {
+         let start = candidates.partition_point(|id| *id < self.next_send);
+         let transport_base = base;
+         let defer_uploads = self.upload_pacing.on_turn(ctx.now);
++        let initial = self.initial_bidi_window();
+         for &id in candidates[start..].iter().chain(&candidates[..start]) {
+             let base = transport_base + A::session_buffered(&self.session);
+             for sid in Self::extra_ids().filter(|&sid| !A::batch_uni(sid)) {
+@@ -1101,6 +1146,7 @@ impl<A: Application> Flows<A> {
+                     && flow.window.advance(
+                         &mut flow.limit,
+                         flow.rx.consumed(),
++                        initial,
+                         ctx.now,
+                         path.rtt,
+                         || {
+@@ -1228,14 +1274,18 @@ impl<A: Application> Flows<A> {
+             ctx.wake_at(at);
+         }
+         let base = transport_base + A::session_buffered(&self.session);
+-        if self
+-            .rx_window
+-            .advance(&mut self.rx_limit, self.consumed, ctx.now, path.rtt, || {
++        if self.rx_window.advance(
++            &mut self.rx_limit,
++            self.consumed,
++            CONNECTION_WINDOW,
++            ctx.now,
++            path.rtt,
++            || {
+                 lease
+                     .buffer_limit()
+                     .saturating_sub(base + space.buffered() + self.buffered)
+-            })
+-        {
++            },
++        ) {
+             command(space, &[0x10, self.rx_limit]);
+         }
+         Ok(())
+diff --git a/src/net/quic/flows/tests.rs b/src/net/quic/flows/tests.rs
+index ae30fc01748a28f1e4dfea7e50be41d2025e9a3d..0df5a2c30f2441fcb99d2b8554517cc26addd502 100644
+--- a/src/net/quic/flows/tests.rs
++++ b/src/net/quic/flows/tests.rs
+@@ -303,7 +303,7 @@ fn service() -> Service<TestApp> {
+ }
+
+ fn request() -> (Flows<TestApp>, Space) {
+-    let mut flows = Flows::new(100);
++    let mut flows = Flows::new(100, false);
+     let mut space = Space::default();
+     flows
+         .open(
+@@ -432,6 +432,10 @@ impl Session {
+     }
+
+     fn with_stream_limit(budget: usize, streams: usize) -> Self {
++        Self::with_windows(budget, streams, false)
++    }
++
++    fn with_windows(budget: usize, streams: usize, small_bidi_window: bool) -> Self {
+         let service = service();
+         let peer = Peer {
+             max_data: 1 << 24,
+@@ -440,7 +444,7 @@ impl Session {
+             uni_streams: 3,
+             ..Default::default()
+         };
+-        let mut flows = Flows::new(streams);
++        let mut flows = Flows::new(streams, small_bidi_window);
+         flows.start(&peer, &service.app);
+         Self {
+             flows,
+@@ -842,6 +846,73 @@ fn buffered_reply_credit_requires_fin_and_an_empty_queue_on_that_stream() {
+     assert_eq!(s.transfer(4).first_reply_credit, 0);
+ }
+
++#[test]
++fn shared_request_credit_also_limits_deferred_and_rejected_final_sizes() {
++    let mut s = Session::with_windows(1 << 20, 100, true);
++    s.open(0).unwrap();
++    s.lease.busy.set(true);
++    s.open(4).unwrap();
++    s.flows.drain();
++    s.open(8).unwrap();
++    s.open(2).unwrap();
++    assert!(matches!(s.flows.open[&0].role, Role::Bidi(_)));
++    assert!(matches!(s.flows.open[&4].role, Role::Admitting(_)));
++    assert!(matches!(s.flows.open[&8].role, Role::Discard));
++    assert_eq!(s.flows.rx_limit, CONNECTION_WINDOW);
++    for (id, limit) in [
++        (0, SHARED_WINDOW),
++        (4, SHARED_WINDOW),
++        (8, SHARED_WINDOW),
++        (2, WINDOW),
++    ] {
++        s.flows.receive(id, limit - 1, b"x", false).unwrap();
++        assert_eq!(s.flows.receive(id, limit, b"x", false), Err(3));
++        assert_eq!(
++            s.flows.cancel(&mut s.space, id, Some(limit + 1)),
++            Err(Close::Transport(3))
++        );
++        s.flows.cancel(&mut s.space, id, Some(limit)).unwrap();
++    }
++}
++
++#[test]
++fn shared_upload_credit_grows_then_returns_to_its_own_floor() {
++    let mut s = Session::with_windows(1 << 20, 100, true);
++    let mut offset = s.begin(0, SINK);
++    let mut other = s.lease.child();
++    for turn in 1..=5 {
++        if turn == 3 {
++            // Enough to hold one real batch, without spare capacity for
++            // another increase or a return to the dedicated queue default.
++            assert!(other.retain(other.buffer_limit() - (SHARED_WINDOW * 3 / 2) as usize));
++        }
++        let len = if turn < 3 {
++            SHARED_WINDOW / 2
++        } else {
++            SHARED_WINDOW
++        };
++        let old_limit = s.flows.open[&0].limit;
++        s.flows
++            .receive(0, offset, &vec![0; len as usize], false)
++            .unwrap();
++        offset += len;
++        s.check_budget();
++        s.tick(turn);
++        s.delivered();
++        let flow = &s.flows.open[&0];
++        assert!(flow.limit >= old_limit);
++        assert_eq!(
++            flow.limit - offset,
++            if turn == 2 {
++                2 * SHARED_WINDOW
++            } else {
++                SHARED_WINDOW
++            }
++        );
++        assert_eq!(flow.rx.consumed(), offset);
++    }
++}
++
+ #[test]
+ fn fast_consumption_grows_receive_credit_only_with_memory_headroom() {
+     for (budget, interval, grow) in [
+diff --git a/src/net/quic/handshake.rs b/src/net/quic/handshake.rs
+index 0b9c22fcb8fefd6ec1fa5311fdbba99d25dbe1d4..033ad5767d84a78bfcdd75a889e570a1731fb4eb 100644
+--- a/src/net/quic/handshake.rs
++++ b/src/net/quic/handshake.rs
+@@ -229,6 +229,7 @@ impl Handshake {
+ #[cfg(test)]
+ pub(super) mod tests {
+     use super::super::DEFAULT_CONCURRENT_BIDI_STREAMS;
++    use super::super::flows::WINDOW;
+     use super::super::packet::{self, varint};
+     use super::*;
+     use rustls::pki_types::PrivatePkcs8KeyDer;
+@@ -288,7 +289,13 @@ pub(super) mod tests {
+         Handshake::new(
+             config,
+             CLIENT,
+-            params::server(ORIGINAL, SERVER, 5000, DEFAULT_CONCURRENT_BIDI_STREAMS),
++            params::server(
++                ORIGINAL,
++                SERVER,
++                5000,
++                DEFAULT_CONCURRENT_BIDI_STREAMS,
++                WINDOW,
++            ),
+             packet::initial(ORIGINAL),
+         )
+         .unwrap()
+@@ -352,7 +359,13 @@ pub(super) mod tests {
+         assert!(!client.is_handshaking());
+         assert_eq!(
+             client.quic_transport_parameters().unwrap(),
+-            params::server(ORIGINAL, SERVER, 5000, DEFAULT_CONCURRENT_BIDI_STREAMS)
++            params::server(
++                ORIGINAL,
++                SERVER,
++                5000,
++                DEFAULT_CONCURRENT_BIDI_STREAMS,
++                WINDOW
++            )
+         );
+         let info = server.info.as_ref().unwrap();
+         assert_eq!(info.server_name.as_deref(), Some("localhost"));
+diff --git a/src/net/quic/mod.rs b/src/net/quic/mod.rs
+index 3a2925b981eff28170b9dd0f0b9b3f369d02e174..085a03eafea3bb42af76af8e2f277d0ec0529660 100644
+--- a/src/net/quic/mod.rs
++++ b/src/net/quic/mod.rs
+@@ -437,7 +437,9 @@ impl<A: Application> Server<A> {
+                 }
+                 if first && budget == 0 {
+                     first = false;
+-                    if self.ready.lock().unwrap().len() != 1 {
++                    // Consume the full pipe batch before polling the next one,
++                    // even when the whole burst belongs to one connection.
++                    if (cfg!(windows) && from_inbox) || self.ready.lock().unwrap().len() != 1 {
+                         budget = BATCH - FEEDBACK_BATCH;
+                     }
+                 }
+@@ -546,7 +548,14 @@ impl<A: Application> Server<A> {
+         self.draining = true;
+         let now = Instant::now();
+         for entry in self.connections.values_mut() {
+-            entry.conn.drain(now, &self.service.config);
++            #[cfg(windows)]
++            let handoff = self
++                .sockets
++                .get(entry.conn.route.socket)
++                .is_some_and(DatagramSocket::binary_handoff);
++            #[cfg(not(windows))]
++            let handoff = false;
++            entry.conn.drain(now, &self.service.config, handoff);
+             entry.signal.wake_by_ref();
+         }
+     }
+diff --git a/src/net/quic/packet.rs b/src/net/quic/packet.rs
+index 80aa81010f3bef8511d1ce3f5b6562eff95523a4..e4fbe10247db3af3c073af0c24a0e6626d4c42c4 100644
+--- a/src/net/quic/packet.rs
++++ b/src/net/quic/packet.rs
+@@ -194,6 +194,28 @@ fn layout(bytes: &[u8], local_cid_len: usize) -> Option<Layout> {
+     })
+ }
+
++// A client's last handshake flight can coalesce an Initial ACK, Finished
++// and the first 1-RTT stream. Route the whole flight only if every packet
++// has the same complete server CID. The original worker authenticates it.
++#[cfg(windows)]
++pub(super) fn handoff_cid(mut bytes: &[u8], local_cid_len: usize) -> Option<&[u8]> {
++    let datagram_size = bytes.len();
++    let mut destination = None;
++    while !bytes.is_empty() {
++        let packet = layout(bytes, local_cid_len)?;
++        let dcid = &bytes[packet.dcid];
++        if dcid.len() != local_cid_len
++            || *destination.get_or_insert(dcid) != dcid
++            || (packet.level == Level::Initial
++                && (datagram_size < MIN_INITIAL || !packet.token.is_empty()))
++        {
++            return None;
++        }
++        bytes = &bytes[packet.len..];
++    }
++    destination
++}
++
+ pub(super) fn split_packet(
+     bytes: &mut [u8],
+     local_cid_len: usize,
+diff --git a/src/net/quic/params.rs b/src/net/quic/params.rs
+index 389a77d6fb983b4fa167ff3a0e3f7b1d262798ad..afc0bac8052880006a88a47318c30a76a0c0f2ae 100644
+--- a/src/net/quic/params.rs
++++ b/src/net/quic/params.rs
+@@ -1,4 +1,5 @@
+ //! QUIC v1 transport parameters exchanged in TLS extension 0x39 (RFC 9000 §18).
++use super::flows::{CONNECTION_WINDOW, WINDOW};
+ use super::packet::{put, varint};
+ use std::collections::BTreeSet;
+
+@@ -18,14 +19,20 @@ fn integer(out: &mut Vec<u8>, id: u64, value: u64) {
+     out[index] = (out.len() - index - 1) as u8;
+ }
+
+-pub(super) fn server(odcid: &[u8], scid: &[u8], idle_ms: u64, bidi_streams: usize) -> Vec<u8> {
++pub(super) fn server(
++    odcid: &[u8],
++    scid: &[u8],
++    idle_ms: u64,
++    bidi_streams: usize,
++    bidi_window: u64,
++) -> Vec<u8> {
+     let mut out = Vec::with_capacity(96);
+     bytes(&mut out, 0, odcid);
+     integer(&mut out, 1, idle_ms);
+     integer(&mut out, 3, 1472); // max_udp_payload_size
+-    integer(&mut out, 4, 524_288); // initial_max_data
+-    integer(&mut out, 6, 65_536); // initial_max_stream_data_bidi_remote
+-    integer(&mut out, 7, 65_536); // initial_max_stream_data_uni
++    integer(&mut out, 4, CONNECTION_WINDOW); // initial_max_data
++    integer(&mut out, 6, bidi_window); // initial_max_stream_data_bidi_remote
++    integer(&mut out, 7, WINDOW); // initial_max_stream_data_uni
+     integer(&mut out, 8, bidi_streams as u64); // initial_max_streams_bidi
+     integer(&mut out, 9, 8); // initial_max_streams_uni
+     integer(&mut out, 11, 25); // max_ack_delay in milliseconds
+@@ -125,11 +132,17 @@ mod tests {
+
+     #[test]
+     fn server_advertises_the_receive_limits_and_both_connection_ids() {
++        check_server_parameters(65_536);
++        check_server_parameters(super::super::flows::SHARED_WINDOW);
++    }
++
++    fn check_server_parameters(bidi_window: u64) {
+         let encoded = server(
+             b"original",
+             b"server",
+             10_000,
+             DEFAULT_CONCURRENT_BIDI_STREAMS,
++            bidi_window,
+         );
+         let mut remaining = encoded.as_slice();
+         let mut values = BTreeMap::new();
+@@ -144,7 +157,7 @@ mod tests {
+             (1, 10_000),
+             (3, 1472),
+             (4, 524_288),
+-            (6, 65_536),
++            (6, bidi_window),
+             (7, 65_536),
+             (8, 128),
+             (9, 8),
+diff --git a/src/net/quic/relay.rs b/src/net/quic/relay.rs
+index 6587b6769a41771c8540df5404f0c9c6b1f51d9d..c72acd67526202dd836a79d4c1b8f3e40468469f 100644
+--- a/src/net/quic/relay.rs
++++ b/src/net/quic/relay.rs
+@@ -1,6 +1,7 @@
+ //! A listener always has one kernel reader. During a generation overlap its
+ //! new owner forwards 1-RTT datagrams for older connections to their original
+-//! worker. Only that worker has the connection, keys and stream state.
++//! worker. A Windows binary handoff also accepts matching handshake flights.
++//! Only the original worker has the connection, keys and stream state.
+ use super::{Cid, Datagram};
+ #[cfg(windows)]
+ use crate::platform::windows::{Channel, relay::Sender};
+@@ -21,6 +22,13 @@ use std::{
+ /// authenticated worker channel, independent of the supervisor control queue.
+ pub(crate) const RELAY_MODULE: &str = "core::quic";
+
++// Match the receiving endpoint's full turn on Windows. Linux retains the
++// existing bound and level-triggered wakeup on the upgrade channel.
++#[cfg(windows)]
++pub(super) const FORWARD_BATCH: usize = super::BATCH;
++#[cfg(target_os = "linux")]
++pub(super) const FORWARD_BATCH: usize = 16;
++
+ #[derive(Debug, serde::Serialize, serde::Deserialize)]
+ pub(crate) struct Target {
+     pub label: u64,
+@@ -374,21 +382,25 @@ impl super::Connector {
+         Ok(!local && !forwarding)
+     }
+
+-    // Return false on EOF or a broken channel so the worker drops its inbox.
+-    // Never let forwarded packets starve the worker's other work.
+-    pub(crate) fn drain_upgrade_inbox(&self, inbox: &Channel) -> bool {
+-        for _ in 0..16 {
++    // Return None on EOF or a broken channel so the worker drops its inbox.
++    // A nonempty batch warrants another probe after the normal worker turn.
++    pub(crate) fn drain_upgrade_inbox(&self, inbox: &Channel) -> Option<usize> {
++        for count in 0..FORWARD_BATCH {
+             match inbox.recv::<UpgradeDatagram>() {
+-                Ok(Some(packet)) => self.deliver_quic(packet.message.0),
+-                Ok(None) => break,
++                Ok(Some(packet)) => self.deliver_forwarded(packet.message.0, true),
++                Ok(None) => return Some(count),
+                 Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+-                Err(_) => return false,
++                Err(_) => return None,
+             }
+         }
+-        true
++        Some(FORWARD_BATCH)
+     }
+
+     pub(crate) fn deliver_quic(&self, payload: Vec<u8>) {
++        self.deliver_forwarded(payload, false);
++    }
++
++    fn deliver_forwarded(&self, payload: Vec<u8>, upgrade: bool) {
+         let Some(split) = payload.iter().take(160).position(|&v| v == b'\n') else {
+             return;
+         };
+@@ -403,13 +415,26 @@ impl super::Connector {
+         let Some(relay) = socket.relay() else { return };
+         let offset = split + 1;
+         let data = &payload[offset..];
+-        if socket.is_receiving() || data.len() > 1472 || label(data) != Some(relay.label) {
++        if socket.is_receiving() || data.len() > 1472 {
++            return;
++        }
++        let route = label(data);
++        #[cfg(windows)]
++        let route = route.or_else(|| {
++            if !upgrade || data.first()? & 0x80 == 0 || !socket.binary_handoff() {
++                return None;
++            }
++            let cid = super::packet::handoff_cid(data, size_of::<Cid>())?;
++            Some(u64::from_be_bytes(cid[8..].try_into().ok()?))
++        });
++        if route != Some(relay.label) {
+             return;
+         }
+-        // Preserve one bounded batch per socket until QUIC can authenticate
+-        // and process it in tick. Both relay paths share this limit.
++        // Preserve one bounded batch until QUIC authenticates it in tick.
++        // Same-master peer traffic retains its original admission limit.
+         let mut inbox = relay.inbox.lock().unwrap();
+-        if inbox.len() < 16 {
++        let limit = if upgrade { FORWARD_BATCH } else { 16 };
++        if inbox.len() < limit {
+             inbox.push_back(Forwarded {
+                 peer,
+                 local,
+@@ -549,7 +574,7 @@ mod tests {
+         assert!(!sender.forward(&packet));
+         packet.bytes[0] = 0x40;
+         assert!(sender.forward(&packet));
+-        assert!(old.drain_upgrade_inbox(&rx));
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(1));
+         let mut delivered = Datagram::default();
+         assert_eq!(receiver.receive(&mut delivered).unwrap(), 1);
+         assert_eq!(delivered.local, packet.local);
+@@ -660,13 +685,91 @@ mod tests {
+     #[test]
+     fn upgrade_inbox_is_bounded_and_reports_eof_after_its_last_batch() {
+         let (tx, rx) = pair();
+-        for _ in 0..17 {
++        for _ in 0..=FORWARD_BATCH {
+             tx.send(&UpgradeDatagram(vec![1]), None).unwrap();
+         }
+         drop(tx);
+         let old = connector(7, vec![]);
+-        assert!(old.drain_upgrade_inbox(&rx));
+-        assert!(!old.drain_upgrade_inbox(&rx));
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(FORWARD_BATCH));
++        assert_eq!(old.drain_upgrade_inbox(&rx), None);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn upgrade_pipe_fills_one_receive_turn_and_preserves_order() {
++        let (tx, rx) = pair();
++        let old = connector(7, vec![]);
++        let relay = old.udp[0].1.relay().unwrap();
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(0));
++        for n in 0..=FORWARD_BATCH {
++            let mut data = [0; 48];
++            data[0] = 0x40;
++            data[9..17].copy_from_slice(&7_u64.to_be_bytes());
++            data[17] = n as u8;
++            let mut bytes = b"[0,\"127.0.0.2:49999\",null]\n".to_vec();
++            bytes.extend(data);
++            tx.send(&UpgradeDatagram(bytes), None).unwrap();
++        }
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(FORWARD_BATCH));
++        let mut slot = Datagram::default();
++        for n in 0..FORWARD_BATCH {
++            assert_eq!(relay.receive(&mut slot).unwrap(), 1);
++            assert_eq!(slot.bytes[17], n as u8);
++        }
++        assert_eq!(
++            relay.receive(&mut slot).unwrap_err().kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(1));
++        assert_eq!(relay.receive(&mut slot).unwrap(), 1);
++        assert_eq!(slot.bytes[17], FORWARD_BATCH as u8);
++    }
++
++    #[cfg(windows)]
++    #[test]
++    fn only_binary_handoff_accepts_a_matching_handshake_from_the_upgrade_pipe() {
++        use super::super::packet::{self, Level};
++        let (tx, rx) = pair();
++        let old = connector(7, vec![]);
++        let socket = &old.udp[0].1;
++        let relay = socket.relay().unwrap();
++        relay.attach();
++        let mut id = Cid::default();
++        id[8..].copy_from_slice(&7_u64.to_be_bytes());
++        let keys = packet::initial(&id);
++        let seal = |id: &[u8]| {
++            packet::seal(Level::Handshake, id, b"client", 0, &[1], &keys.remote).unwrap()
++        };
++        let payload = |data: &[u8]| {
++            let mut bytes = b"[0,\"127.0.0.2:49999\",null]\n".to_vec();
++            bytes.extend_from_slice(data);
++            bytes
++        };
++        let send = |data: &[u8]| tx.send(&UpgradeDatagram(payload(data)), None).unwrap();
++        let handshake = seal(&id);
++        let mut slot = Datagram::default();
++        old.set_windows_udp_ownership(true).unwrap();
++        old.set_windows_udp_ownership(false).unwrap();
++        send(&handshake);
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(1));
++        assert_eq!(
++            relay.receive(&mut slot).unwrap_err().kind(),
++            io::ErrorKind::WouldBlock
++        );
++        old.set_windows_udp_ownership(true).unwrap();
++        old.release_udp(&[0]).unwrap();
++        assert!(socket.binary_handoff());
++        old.deliver_quic(payload(&handshake));
++        send(&seal(&[8; 16]));
++        send(&handshake[..handshake.len() - 1]);
++        send(&handshake);
++        assert_eq!(old.drain_upgrade_inbox(&rx), Some(3));
++        assert_eq!(relay.receive(&mut slot).unwrap(), 1);
++        assert_eq!(&slot.bytes[..slot.len], &handshake);
++        assert_eq!(
++            relay.receive(&mut slot).unwrap_err().kind(),
++            io::ErrorKind::WouldBlock
++        );
+     }
+
+     #[cfg(windows)]
+diff --git a/src/net/quic/wire_tests.rs b/src/net/quic/wire_tests.rs
+index ebd57f6e0f7ffe8507571a325c41f7367cb109fb..d3a8d745076b0f7b6f51147fceb91b3f8daa0ec1 100644
+--- a/src/net/quic/wire_tests.rs
++++ b/src/net/quic/wire_tests.rs
+@@ -3,6 +3,7 @@
+ use super::handshake::tests::{ALPN, endpoints};
+ use super::*;
+ use rustls::quic::{self, KeyChange};
++use std::task::Poll;
+ use std::time::Duration;
+
+ const CLIENT: &[u8] = b"client";
+@@ -36,6 +37,7 @@ impl Budget for TestBudget {
+ struct Echo {
+     validations: Arc<AtomicUsize>,
+     busy: Arc<AtomicBool>,
++    defer_open: bool,
+     streams: AtomicUsize,
+     resets: AtomicUsize,
+     uni_time: Mutex<Option<Instant>>,
+@@ -85,6 +87,14 @@ impl Application for Echo {
+         Some(id)
+     }
+
++    fn try_open(&self, budget: &TestBudget, id: u64, now: Instant) -> Poll<Option<Self::Bidi>> {
++        if self.defer_open {
++            Poll::Pending
++        } else {
++            Poll::Ready(self.open(budget, id, now))
++        }
++    }
++
+     fn wants_write(_: &u64) -> bool {
+         false
+     }
+@@ -247,7 +257,13 @@ fn flight() -> Flight {
+     };
+     assert_eq!(
+         client.quic_transport_parameters().unwrap(),
+-        params::server(ORIGINAL, id, test_config().idle_timeout_ms, 128)
++        params::server(
++            ORIGINAL,
++            id,
++            test_config().idle_timeout_ms,
++            128,
++            flows::WINDOW
++        )
+     );
+     let mut datagram = packet::seal(
+         Level::Handshake,
+@@ -331,6 +347,143 @@ fn late_finished_cannot_bypass_the_handshake_deadline() {
+     assert_expired(&mut server, late);
+ }
+
++fn start_drain(server: &mut Server<Echo>, now: Instant, handoff: bool) {
++    server.draining = true;
++    for entry in server.connections.values_mut() {
++        entry.conn.drain(now, &server.service.config, handoff);
++    }
++}
++
++#[test]
++fn binary_handoff_completes_only_stream_zero_on_an_existing_connection() {
++    for pending in [false, true] {
++        let Flight {
++            mut server,
++            route,
++            datagram,
++            app,
++            now,
++        } = flight();
++        let split = packet::parse(&datagram, size_of::<Cid>()).unwrap().len;
++        if !pending {
++            server.receive(&mut |_| None, route, &datagram[..split], now);
++        }
++        start_drain(&mut server, now, true);
++        let mut events = Vec::new();
++        drive(&mut server, &mut events, now);
++
++        // Even a correctly formed Initial cannot allocate a second connection.
++        server.service.config.max_connections = 2;
++        let other = [9; 16];
++        let initial = packet::initial(&other);
++        let attempt =
++            packet::seal(Level::Initial, &other, CLIENT, 0, &[1], &initial.remote).unwrap();
++        server.receive(
++            &mut |_| panic!("admission during drain"),
++            route,
++            &attempt,
++            now,
++        );
++        assert_eq!(server.connection_count(), 1);
++
++        // Higher IDs arrive both before and after stream 0, in one packet.
++        // In the pending case this also carries the client's TLS Finished.
++        let id = *server.connections.keys().next().unwrap();
++        let mut wire = if pending {
++            datagram[..split].to_vec()
++        } else {
++            vec![]
++        };
++        let payload = b"\x0a\x02\x04echo\x0b\x04\x01b\x0b\x00\x01a\x0b\x08\x01c";
++        wire.extend(packet::seal(Level::Application, &id, CLIENT, 0, payload, &app.local).unwrap());
++        let arrived = now + Duration::from_millis(5);
++        server.receive(&mut |_| None, route, &wire, arrived);
++        drive(&mut server, &mut events, arrived);
++        assert_eq!(events, [0]);
++    }
++}
++
++#[test]
++fn binary_handoff_preserves_only_a_lone_deferred_stream_zero_before_expiry() {
++    for (handoff, second_before_drain, retry_ms, expected) in [
++        (true, false, 199, &[0_u64][..]),
++        (true, false, 200, &[]),
++        (true, true, 1, &[]),
++        (false, false, 1, &[]),
++    ] {
++        let Flight {
++            mut server,
++            route,
++            datagram,
++            app,
++            now,
++        } = flight();
++        server.service.app.defer_open = true;
++        server.receive(&mut |_| None, route, &datagram, now);
++        let id = server.connections.keys().next().unwrap();
++        let frame = b"\x0b\x04\x01b";
++        let second = packet::seal(Level::Application, id, CLIENT, 1, frame, &app.local).unwrap();
++        if second_before_drain {
++            server.receive(&mut |_| None, route, &second, now);
++        }
++        let mut events = Vec::new();
++        drive(&mut server, &mut events, now);
++        assert!(events.is_empty());
++
++        // The first STREAM and its FIN are already buffered. No retransmit
++        // should be needed when the admission lock becomes available.
++        start_drain(&mut server, now, handoff);
++        server.service.app.defer_open = false;
++        if !second_before_drain {
++            server.receive(&mut |_| None, route, &second, now);
++        }
++        let retry = now + Duration::from_millis(retry_ms);
++        drive(&mut server, &mut events, retry);
++        assert_eq!(events, expected);
++    }
++}
++
++#[test]
++fn binary_handoff_never_renews_first_stream_grace_or_extends_handshake_timeout() {
++    for (handoff, timeout_ms) in [(false, 1000), (true, 20), (true, 1000)] {
++        let Flight {
++            mut server,
++            route,
++            datagram,
++            now,
++            ..
++        } = flight();
++        server.service.config.handshake_timeout_ms = timeout_ms;
++        start_drain(&mut server, now, handoff);
++        let deadline = now + Duration::from_millis(if handoff { timeout_ms.min(200) } else { 0 });
++        server.receive(&mut |_| None, route, &datagram, deadline);
++        assert_expired(&mut server, deadline);
++    }
++
++    // Confirm the handshake first. Even fresh activity and a second drain
++    // notification cannot admit a late stream before the timer is dispatched.
++    let Flight {
++        mut server,
++        route,
++        datagram,
++        app,
++        now,
++    } = flight();
++    let split = packet::parse(&datagram, size_of::<Cid>()).unwrap().len;
++    server.receive(&mut |_| None, route, &datagram[..split], now);
++    start_drain(&mut server, now, true);
++    let id = server.connections.keys().next().unwrap();
++    let ping = packet::seal(Level::Application, id, CLIENT, 1, &[1], &app.local).unwrap();
++    let active = now + Duration::from_millis(190);
++    server.receive(&mut |_| None, route, &ping, active);
++    start_drain(&mut server, active, true);
++    let deadline = now + Duration::from_millis(200);
++    server.receive(&mut |_| None, route, &datagram[split..], deadline);
++    let mut events = Vec::new();
++    drive(&mut server, &mut events, deadline);
++    assert!(events.is_empty());
++}
++
+ #[test]
+ fn authenticated_packet_cannot_revive_an_expired_connection() {
+     let Flight {
+@@ -1045,7 +1198,7 @@ fn draining_extends_only_for_newly_delivered_response_frames() {
+             })
+             .expect("stream frame");
+         let (&id, entry) = server.connections.iter_mut().next().unwrap();
+-        entry.conn.drain(now, &server.service.config);
++        entry.conn.drain(now, &server.service.config, false);
+         let ack = [2, u8::try_from(number).unwrap(), 0, 0, 0, 1]; // ACK followed by PING
+         let send = |pn, ms, server: &mut Server<Echo>| {
+             let packet =
+diff --git a/src/process/worker.rs b/src/process/worker.rs
+index 3def2a55bd937c9bc3c276d660c05b3c074889fc..25e0fc826b7f617b0dde2b4570143973e131cc31 100644
+--- a/src/process/worker.rs
++++ b/src/process/worker.rs
+@@ -450,11 +450,11 @@ pub(super) fn run(
+             let poll_upgrade = ready_tokens.contains(&UPGRADE_TOKEN);
+             #[cfg(windows)]
+             let poll_upgrade = draining;
+-            if poll_upgrade
+-                && upgrade_inbox
+-                    .as_ref()
+-                    .is_some_and(|inbox| !ctx.connector.drain_upgrade_inbox(inbox))
+-            {
++            let upgrade_batch = match &upgrade_inbox {
++                Some(inbox) if poll_upgrade => ctx.connector.drain_upgrade_inbox(inbox),
++                _ => Some(0),
++            };
++            if upgrade_batch.is_none() {
+                 upgrade_inbox = None;
+             }
+             #[cfg(target_os = "linux")]
+@@ -562,10 +562,17 @@ pub(super) fn run(
+             #[cfg(windows)]
+             {
+                 let timeout_ms = peer_poll.timeout_ms(timeout_ms);
+-                // WSAPoll cannot watch the private relay pipe. Only a draining
+-                // QUIC endpoint needs to poll it for acknowledgements.
+-                let timeout_ms = if draining && upgrade_inbox.is_some() {
+-                    timeout_ms.min(1)
++                // WSAPoll cannot watch the relay pipe and its one-millisecond
++                // timeout may last a full clock tick. Probe again immediately
++                // after a batch. Only an idle draining endpoint needs a short
++                // sleep, and only while it still owns the receive pipe.
++                let timeout_ms = if draining && timeout_ms > 0 && upgrade_inbox.is_some() {
++                    if upgrade_batch == Some(0)
++                        && upgrade_inbox.as_ref().is_some_and(Channel::is_idle)
++                    {
++                        std::thread::sleep(Duration::from_micros(250));
++                    }
++                    0
+                 } else {
+                     timeout_ms
+                 };

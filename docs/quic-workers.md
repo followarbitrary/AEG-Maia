@@ -68,7 +68,7 @@ Windows 的共享队列避免多个进程交替向同一个连接交付数据。
 - 支持 UDP 交接的旧版本可以把原单队列交给新版本。单队列沿用原升级帧，Linux 多队列使用升级协议 v1 的扩展帧（类型 12）。不支持该扩展的接管程序会拒绝升级。回退前也要核对接管程序的多队列支持。
 - Windows 保留原来的单个套接字，新 master 将其复制给多个 worker。
 
-从 `0eb65e2` 等不接收握手转交的旧版首次升级时，直接连接旧端的在途握手可能失败。需要持续接收新连接时，可预先部署[双后端入口](../tools/http-load/quic-ingress/README.md)，让新连接先转到就绪的备用实例。详见[首次切流验证](http3-upload-cutover.md)。
+Windows 的 `0eb65e2` 原版不接收握手转交，直接升级时可能关闭在途握手。若能在接入连接前准备旧端，可先应用[旧端兼容补丁](../tools/http-load/upgrade/legacy/README.md)，之后在同一 UDP 地址上[持续建连并直接升级](http3-direct-upgrade.md)。仅替换接管端无法改变已运行的原版进程。已有[双后端入口](../tools/http-load/quic-ingress/README.md)的环境也可让新连接先转到就绪的备用实例，详见[首次切流验证](http3-upload-cutover.md)。
 
 每个 master 与自己启动的 worker 使用独立的控制通道。当前控制协议 v6 的 `QuitAwaitUdp`（类型 12）只用于同一 master 内的优雅停机交接。
 

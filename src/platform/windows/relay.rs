@@ -6,7 +6,7 @@ use super::{Channel, Namespace, duplicate_handle, owned};
 use crate::ipc::Packet;
 use crate::{module::PeerInfo, net::quic::RELAY_MODULE, peer::PeerTransport};
 use std::{
-    collections::{BTreeMap, VecDeque, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry},
     io,
     os::windows::io::AsRawHandle,
     ptr::null_mut,
@@ -151,7 +151,7 @@ const MAX_PENDING: usize = 16384;
 const PACKET_BYTES: usize = 160 + 1472;
 const STALL: Duration = Duration::from_millis(100);
 // Older binaries can read only 16 messages per coarse Winsock timeout.
-// Budget one 16 ms turn per batch for a full FIFO, but only while the
+// Budget one 16 ms turn per batch for a full queue, but only while the
 // reader continues making progress. A stalled reader still gets 100 ms.
 const MAX_AGE: Duration = Duration::from_millis(MAX_PENDING.div_ceil(16) as u64 * 16);
 
@@ -179,10 +179,109 @@ impl Route {
     }
 }
 
+type Queued = (Instant, Box<[u8]>);
+
+// One slow reader may be forwarding the uploads of hundreds of clients.
+// Keep the original FIFO for same-generation peer messages. For a blocked
+// upgrade pipe, rotate through the CIDs already validated by the relay.
+enum Packets {
+    Shared(VecDeque<Queued>),
+    Upgrade {
+        flows: BTreeMap<u128, VecDeque<Queued>>,
+        // One entry per live CID. Advancing the round-robin cursor must
+        // never hide stale work behind a fresh packet on a blocked pipe.
+        oldest: BTreeSet<(Instant, u128)>,
+        next: u128,
+    },
+}
+
+impl Packets {
+    fn new(tx: &Route) -> Self {
+        match tx {
+            Route::Shared(..) => Self::Shared(VecDeque::new()),
+            Route::Upgrade(..) => Self::Upgrade {
+                flows: BTreeMap::new(),
+                oldest: BTreeSet::new(),
+                next: 0,
+            },
+        }
+    }
+
+    fn push(&mut self, id: u128, packet: Queued) {
+        match self {
+            Self::Shared(queue) => queue.push_back(packet),
+            Self::Upgrade { flows, oldest, .. } => {
+                let queue = flows.entry(id).or_default();
+                if queue.is_empty() {
+                    oldest.insert((packet.0, id));
+                }
+                queue.push_back(packet);
+            }
+        }
+    }
+
+    fn front(&self, now: Instant, ttl: Duration) -> Option<(u128, &Queued)> {
+        match self {
+            Self::Shared(queue) => Some((0, queue.front()?)),
+            Self::Upgrade {
+                flows,
+                oldest,
+                next,
+            } => {
+                let &(at, id) = oldest.first()?;
+                if now.duration_since(at) >= ttl {
+                    return Some((id, &flows[&id][0]));
+                }
+                let (&id, queue) = flows
+                    .range(*next..)
+                    .next()
+                    .or_else(|| flows.first_key_value())?;
+                Some((id, &queue[0]))
+            }
+        }
+    }
+
+    fn pop(&mut self, id: u128, expired: bool) {
+        match self {
+            Self::Shared(queue) => {
+                queue.pop_front();
+            }
+            Self::Upgrade {
+                flows,
+                oldest,
+                next,
+            } => {
+                let queue = flows.get_mut(&id).unwrap();
+                oldest.remove(&(queue.pop_front().unwrap().0, id));
+                if let Some((at, _)) = queue.front() {
+                    oldest.insert((*at, id));
+                    // A sequence of bursts on different live connections
+                    // must not retain each connection's peak capacity.
+                    if queue.capacity() > 32 && queue.len() <= queue.capacity() / 4 {
+                        queue.shrink_to(2 * queue.len());
+                    }
+                } else {
+                    flows.remove(&id);
+                }
+                if !expired {
+                    *next = id.wrapping_add(1);
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Shared(queue) => queue.is_empty(),
+            Self::Upgrade { flows, .. } => flows.is_empty(),
+        }
+    }
+}
+
 struct Destination {
     tx: Route,
     progress: Instant,
-    packets: VecDeque<(Instant, Box<[u8]>)>,
+    packets: Packets,
 }
 
 #[derive(Default)]
@@ -198,15 +297,15 @@ pub(crate) struct Outbox {
 }
 
 impl Outbox {
-    pub fn forward(&self, tx: &Arc<Sender>, bytes: Vec<u8>) {
-        self.enqueue(Route::Upgrade(tx.clone()), bytes);
+    pub fn forward(&self, tx: &Arc<Sender>, id: u128, bytes: Vec<u8>) {
+        self.enqueue(Route::Upgrade(tx.clone()), id, bytes);
     }
 
     pub fn shared(&self, tx: &Arc<dyn PeerTransport>, peer: &PeerInfo, bytes: Vec<u8>) {
-        self.enqueue(Route::Shared(tx.clone(), peer.clone()), bytes);
+        self.enqueue(Route::Shared(tx.clone(), peer.clone()), 0, bytes);
     }
 
-    fn enqueue(&self, tx: Route, bytes: Vec<u8>) {
+    fn enqueue(&self, tx: Route, id: u128, bytes: Vec<u8>) {
         let cost = bytes.len().div_ceil(PACKET_BYTES).max(1);
         let mut queues = self.queues.lock().unwrap();
         let Backlog { blocked, count } = &mut *queues;
@@ -217,15 +316,15 @@ impl Outbox {
                 return;
             }
             blocked.push_back(Destination {
+                packets: Packets::new(&tx),
                 tx,
                 progress: Instant::now(),
-                packets: VecDeque::new(),
             });
             blocked.back_mut().unwrap()
         };
         if *count + cost <= MAX_PENDING {
             dest.packets
-                .push_back((Instant::now(), bytes.into_boxed_slice()));
+                .push(id, (Instant::now(), bytes.into_boxed_slice()));
             *count += cost;
             self.pending.store(true, Ordering::Release);
         }
@@ -243,19 +342,24 @@ impl Outbox {
         let now = Instant::now();
         for _ in 0..blocked.len() {
             let mut dest = blocked.pop_front().unwrap();
-            while let Some((at, bytes)) = dest.packets.front() {
+            let ttl = if matches!(dest.tx, Route::Upgrade(_))
+                && now.duration_since(dest.progress) < STALL
+            {
+                MAX_AGE
+            } else {
+                STALL
+            };
+            while let Some((id, (at, bytes))) = dest.packets.front(now, ttl) {
                 budget -= 1;
-                let age = now.duration_since(*at);
-                let progressing = matches!(dest.tx, Route::Upgrade(_))
-                    && now.duration_since(dest.progress) < STALL;
-                if age < STALL || (progressing && age < MAX_AGE) {
+                let expired = now.duration_since(*at) >= ttl;
+                if !expired {
                     if dest.tx.blocked(bytes) {
                         break;
                     }
                     dest.progress = now;
                 }
                 *count -= bytes.len().div_ceil(PACKET_BYTES).max(1);
-                dest.packets.pop_front();
+                dest.packets.pop(id, expired);
                 if budget == 0 {
                     break;
                 }
@@ -292,14 +396,47 @@ mod tests {
         (tx, rx)
     }
 
+    fn age_only_packet(dest: &mut Destination, by: Duration) {
+        let Packets::Upgrade { flows, oldest, .. } = &mut dest.packets else {
+            panic!("expected an upgrade queue")
+        };
+        assert_eq!(flows.len(), 1);
+        let (&id, queue) = flows.iter_mut().next().unwrap();
+        assert_eq!(queue.len(), 1);
+        oldest.clear();
+        queue[0].0 -= by;
+        oldest.insert((queue[0].0, id));
+    }
+
+    #[test]
+    fn upgrade_expires_stale_cids_before_retrying_a_fresh_blocked_head() {
+        let pending = Outbox::default();
+        let (tx, rx) = full_pipe();
+        pending.forward(&tx, 9, vec![1; 1472]);
+        {
+            let mut queues = pending.queues.lock().unwrap();
+            age_only_packet(&mut queues.blocked[0], MAX_AGE);
+        }
+        pending.forward(&tx, 9, vec![3; 1472]);
+        pending.forward(&tx, 2, vec![2; 1472]);
+        assert!(pending.flush());
+        assert_eq!(pending.queues.lock().unwrap().count, 2);
+        while rx.read(|_| Ok(())).unwrap().is_some() {}
+        assert!(!pending.flush());
+        for sequence in [2, 3] {
+            assert_eq!(rx.read(|b| Ok(b[1471])).unwrap(), Some(sequence));
+        }
+        assert!(rx.read(|_| Ok(())).unwrap().is_none());
+    }
+
     #[test]
     fn handoff_backpressure_preserves_order_and_independent_readers() {
         let pending = Outbox::default();
         let (slow, _blocked) = full_pipe();
         let (ready, rx) = full_pipe();
-        pending.forward(&slow, vec![3; 1472]);
-        pending.forward(&ready, vec![1; 1472]);
-        pending.forward(&ready, vec![2; 1472]);
+        pending.forward(&slow, 0, vec![3; 1472]);
+        pending.forward(&ready, 0, vec![1; 1472]);
+        pending.forward(&ready, 0, vec![2; 1472]);
         assert_eq!(pending.queues.lock().unwrap().count, 3);
         while rx
             .read(|bytes| {
@@ -317,7 +454,7 @@ mod tests {
             );
         }
         assert_eq!(pending.queues.lock().unwrap().count, 1);
-        pending.queues.lock().unwrap().blocked[0].packets[0].0 -= MAX_AGE;
+        age_only_packet(&mut pending.queues.lock().unwrap().blocked[0], MAX_AGE);
         assert!(!pending.flush());
         assert!(pending.queues.lock().unwrap().blocked.is_empty());
         assert_eq!(Arc::strong_count(&slow), 1);
@@ -327,9 +464,9 @@ mod tests {
     fn handoff_backlog_is_bounded_and_releases_dead_senders() {
         let pending = Outbox::default();
         let (tx, rx) = full_pipe();
-        pending.forward(&tx, vec![1; 1472]);
+        pending.forward(&tx, 0, vec![1; 1472]);
         for _ in 0..MAX_PENDING {
-            pending.forward(&tx, vec![1]);
+            pending.forward(&tx, 0, vec![1]);
         }
         assert_eq!(pending.queues.lock().unwrap().count, MAX_PENDING);
         drop(rx);
@@ -345,15 +482,15 @@ mod tests {
     }
 
     #[test]
-    fn slow_upgrade_reader_keeps_its_fifo_only_while_making_progress() {
+    fn slow_upgrade_reader_keeps_its_backlog_only_while_making_progress() {
         let pending = Outbox::default();
         let (tx, rx) = full_pipe();
-        pending.forward(&tx, vec![1; 1472]);
+        pending.forward(&tx, 0, vec![1; 1472]);
         {
             let mut queues = pending.queues.lock().unwrap();
             let dest = &mut queues.blocked[0];
             // A full backlog can take longer than ten seconds to drain.
-            dest.packets[0].0 -= Duration::from_secs(12);
+            age_only_packet(dest, Duration::from_secs(12));
         }
         while rx.read(|_| Ok(())).unwrap().is_some() {}
         assert!(!pending.flush());
@@ -363,11 +500,11 @@ mod tests {
         );
 
         let (blocked, _reader) = full_pipe();
-        pending.forward(&blocked, vec![2; 1472]);
+        pending.forward(&blocked, 0, vec![2; 1472]);
         {
             let mut queues = pending.queues.lock().unwrap();
             let dest = &mut queues.blocked[0];
-            dest.packets[0].0 -= STALL;
+            age_only_packet(dest, STALL);
             dest.progress -= STALL;
         }
         assert!(!pending.flush());

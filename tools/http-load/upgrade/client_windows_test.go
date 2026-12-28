@@ -143,6 +143,23 @@ func TestInitialH3MigrationOptions(t *testing.T) {
 	}
 }
 
+func TestDirectProbeCountsExcludeEarlierCompletionsAndOldUploads(t *testing.T) {
+	h := &h3Run{
+		ok:     map[string]int{"h3_health": 10, "h3_dial": 256},
+		errors: map[string]int{"h3_health": 2, "h3_health_dial_error": 3},
+	}
+	before := h.completedProbes()
+	h.ok["h3_health"] += 8
+	h.errors["h3_post"]++
+	h.errors["h3_health_dial_error"]++
+	h.errors["h3_health"] += 2
+	step := map[string]any{}
+	h.completedProbes().recordSince(before, step)
+	if step["activation_health_ok"] != 8 || step["activation_dial_errors"] != 1 || step["activation_request_errors"] != 2 {
+		t.Fatalf("wrong direct handoff counts: %v", step)
+	}
+}
+
 func TestProbeProgressRequiresNewWorkOnEveryLane(t *testing.T) {
 	var p probeProgress
 	p[0].Store(90)

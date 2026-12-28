@@ -2,6 +2,8 @@
 
 [文档目录](README.md) · [逐轮结果](benchmarks/windows/http3-upload-cutover.csv) · [重复发送时序](benchmarks/windows/http3-upload-repeats.csv) · [上一轮升级报告](windows-upgrade.md)
 
+后续的[旧端直连升级复测](http3-direct-upgrade.md)保留了未修改旧端的失败对照，并验证预装兼容补丁后持续新建连接的情况。
+
 2026-12-28 在 Windows 11 x64、16 个逻辑处理器的同机 IPv4 回环上测试。服务端为默认装配的 Release 构建，Rust 1.97.1、Go 1.26.5。客户端、源站、服务端和可选的前置入口共享主机。修复前版本为 `d947971`。逐轮记录用 `16KiB` 和 `8KiB` 标出窗口试验，`fixed` 为 HTTP/3 选择 8 KiB 窗口的构建，`age` 另延长仍在推进的跨代队列保留期，`busy` 为加入繁忙监听分批读取的最终构建。所有试验都持续新建连接，不重试失败的应用请求。
 
 每个客户端在一条 QUIC 连接上同时保持 GET 和 POST。GET 每 20 毫秒接收一帧，POST 先传 4 KiB，等所有连接就绪再测量。另有四路探针循环新建 QUIC/TLS 会话并校验健康响应。测量结束后，原连接同时上传剩余 64 KiB，再逐字节校验响应。新建速率和 P99 取测量窗口，成功数和错误数覆盖全程。收尾耗时从释放长流到负载关闭，包含代理回包和客户端校验。

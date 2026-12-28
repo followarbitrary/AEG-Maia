@@ -460,6 +460,24 @@ func (h *h3Run) established(id int, dialing chan struct{}) {
 	<-done
 }
 
+// Count completions on the unmodified direct path. Sampling takes the
+// normal result lock only at the two edges of the first activation.
+type probeCounts struct {
+	ok, dialErrors, requestErrors int
+}
+
+func (h *h3Run) completedProbes() probeCounts {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return probeCounts{h.ok["h3_health"], h.errors["h3_health_dial_error"], h.errors["h3_health"]}
+}
+
+func (after probeCounts) recordSince(before probeCounts, step map[string]any) {
+	step["activation_health_ok"] = after.ok - before.ok
+	step["activation_dial_errors"] = after.dialErrors - before.dialErrors
+	step["activation_request_errors"] = after.requestErrors - before.requestErrors
+}
+
 func (h *h3Run) health(lane int) {
 	defer h.wg.Done()
 	for {

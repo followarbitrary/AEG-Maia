@@ -38,6 +38,7 @@
 | Linux 多协议容量与 CPU 亲和性 | [Linux 负载](linux-performance.md) · [混合流量](linux-performance.md#linux-mix) · [绑核上传](linux-performance.md#linux-pinned-upload) · [生产定时器基准](linux-performance.md#linux-components) | [Linux 数据](benchmarks/linux/) · [历史定时器数据](benchmarks/timer/) |
 | Windows 短连接、私有内存与重载 | [Windows 负载](windows-performance.md) · [并发与重载](windows-performance.md#windows-load) · [内存与小预算](windows-performance.md#windows-memory) · [突发建连](windows-performance.md#windows-performance-comparison) | [Windows 数据](benchmarks/windows/) |
 | Windows 二进制热升级 | [连续升级期间的 TCP、UDP 和 HTTP/3](windows-upgrade.md) · [HTTP/3 集中上传和首次切流](http3-upload-cutover.md) | [上传与切流复测](benchmarks/windows/http3-upload-cutover.csv) · [共享队列复测](benchmarks/windows/http3-shared-upgrade.csv) · [逐轮结果](benchmarks/windows/windows-upgrade.csv) · [逐代资源](benchmarks/windows/windows-upgrade-resources.csv) |
+| Windows HTTP/3 旧端直连升级 | [握手与集中上传](http3-direct-upgrade.md) · [旧端兼容补丁](../tools/http-load/upgrade/legacy/README.md) | [逐轮结果](benchmarks/windows/http3-direct-upgrade.csv) · [重发样本](benchmarks/windows/http3-direct-repeats.csv) |
 
 ### 看懂积压
 

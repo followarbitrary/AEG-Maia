@@ -338,20 +338,25 @@ impl std::fmt::Debug for Relay {
 }
 
 #[cfg(windows)]
-fn handshake_label(packet: &[u8]) -> Option<u64> {
+fn handshake_cid(packet: &[u8]) -> Option<&Cid> {
     if packet.first()? & 0x80 == 0 {
         return None;
     }
-    let cid = super::packet::handoff_cid(packet, size_of::<Cid>())?;
-    Some(u64::from_be_bytes(cid[8..].try_into().ok()?))
+    super::packet::handoff_cid(packet, size_of::<Cid>())?
+        .try_into()
+        .ok()
 }
 
-fn label(packet: &[u8]) -> Option<u64> {
+fn short_cid(packet: &[u8]) -> Option<&Cid> {
     // Short header with a complete local CID and header protection sample.
     if packet.len() < 1 + size_of::<Cid>() + 20 || packet[0] & 0xc0 != 0x40 {
         return None;
     }
-    Some(u64::from_be_bytes(packet[9..17].try_into().ok()?))
+    packet[1..1 + size_of::<Cid>()].try_into().ok()
+}
+
+fn label(cid: &Cid) -> u64 {
+    u64::from_be_bytes(cid[8..].try_into().unwrap())
 }
 
 impl Relay {
@@ -498,16 +503,17 @@ impl Relay {
         let data = &datagram.bytes[..datagram.len];
         // Established connections in a draining worker take precedence.
         // Never trust a packet-supplied slot or listener index.
-        let short = label(data);
+        let id = short_cid(data);
+        let short = id.map(label);
         if short == Some(self.label) {
             return false;
         }
         #[cfg(any(target_os = "linux", windows))]
         if self.has_external.load(Ordering::Relaxed) {
-            let route = short;
             #[cfg(windows)]
-            let route = route.or_else(|| handshake_label(data));
-            if let Some(route) = route {
+            let id = id.or_else(|| handshake_cid(data));
+            if let Some(id) = id {
+                let route = label(id);
                 let targets = self.external.lock().unwrap();
                 if let Some(target) = targets.iter().find(|p| p.label == route) {
                     if let Ok(mut bytes) =
@@ -516,7 +522,8 @@ impl Relay {
                         bytes.push(b'\n');
                         bytes.extend_from_slice(data);
                         #[cfg(windows)]
-                        self.outbox.forward(&target.tx, bytes);
+                        self.outbox
+                            .forward(&target.tx, u128::from_be_bytes(*id), bytes);
                         #[cfg(target_os = "linux")]
                         let _ = target.tx.send(&UpgradeDatagram(bytes), None);
                     }
@@ -583,13 +590,13 @@ impl Relay {
             }
         } else {
             let bytes = &packet.payload[packet.offset..];
-            let route = label(bytes);
+            let id = short_cid(bytes);
             #[cfg(windows)]
-            let route = match source {
-                Source::Upgrade => route.or_else(|| handshake_label(bytes)),
-                _ => route,
+            let id = match source {
+                Source::Upgrade => id.or_else(|| handshake_cid(bytes)),
+                _ => id,
             };
-            if receiving || route != Some(self.label) {
+            if receiving || id.map(label) != Some(self.label) {
                 return;
             }
         }
@@ -1021,6 +1028,66 @@ mod upgrade_tests {
         assert_eq!(receiver.receive(std::slice::from_mut(&mut delivered)), 0);
         drop(rx);
         assert!(!sender.serves_previous());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_upgrade_rotates_full_cids_and_keeps_each_flight_in_order() {
+        use super::super::packet::{self, Level};
+
+        let (tx, rx) = pair();
+        // Leave less room than even the smallest packet in this test.
+        let filler = UpgradeDatagram(vec![9; 64]);
+        loop {
+            match tx.send(&filler, None) {
+                Ok(()) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("relay send: {e}"),
+            }
+        }
+        let old = connector(u64::MAX, vec![]);
+        let next = connector(
+            8,
+            vec![UpgradeTarget {
+                label: u64::MAX,
+                index: 0,
+                tx: Arc::new(tx),
+            }],
+        );
+        let sender = next.udp[0].1.relay().unwrap();
+        let receiver = old.udp[0].1.relay().unwrap();
+        receiver.attach();
+
+        // All share a route label. The largest CID also tests cursor wrap.
+        let mut packets = Vec::new();
+        for prefix in [0, u64::MAX, 1] {
+            let mut cid = [0xff; 16];
+            cid[..8].copy_from_slice(&prefix.to_be_bytes());
+            let keys = packet::initial(&cid);
+            for level in [Level::Handshake, Level::Application] {
+                let bytes =
+                    packet::seal(level, &cid, b"client", 0, &[1; 64], &keys.remote).unwrap();
+                let mut slot = Datagram {
+                    len: bytes.len(),
+                    ..Default::default()
+                };
+                slot.bytes[..slot.len].copy_from_slice(&bytes);
+                assert!(sender.forward(&slot, &mut Batch::default()));
+                packets.push(bytes);
+            }
+        }
+        assert!(sender.outbox.flush());
+        while let Some(packet) = rx.recv::<UpgradeDatagram>().unwrap() {
+            assert_eq!(packet.message.0, filler.0);
+        }
+        assert!(!sender.outbox.flush());
+        assert!(old.drain_upgrade_inbox(&rx));
+        let mut slot = Datagram::default();
+        for index in [0, 4, 2, 1, 5, 3] {
+            assert_eq!(receiver.receive(std::slice::from_mut(&mut slot)), 1);
+            assert_eq!(&slot.bytes[..slot.len], packets[index]);
+        }
+        assert_eq!(receiver.receive(std::slice::from_mut(&mut slot)), 0);
     }
 
     #[cfg(windows)]

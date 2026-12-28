@@ -64,35 +64,33 @@ fn key(req: &Request, kind: CacheKind) -> Option<Key> {
             && (h.value.eq_ignore_ascii_case("keep-alive") || h.value.eq_ignore_ascii_case("close"))
         {
             // Any other Connection option could change what reaches the origin.
-        } else if let Some(index) = [
-            "accept",
-            "accept-encoding",
-            "accept-language",
-            "origin",
-            "user-agent",
-            "referer",
-            "sec-fetch-dest",
-            "sec-fetch-mode",
-            "sec-fetch-site",
-            "sec-fetch-user",
-            "sec-ch-ua",
-            "sec-ch-ua-mobile",
-            "sec-ch-ua-platform",
-            "upgrade-insecure-requests",
-            "priority",
-        ]
-        .iter()
-        .position(|name| name.eq_ignore_ascii_case(&h.name))
-        {
+        } else {
+            // Bypass credentials, cookies, ranges, conditionals, cache
+            // directives, upload framing and unrecognized application headers.
+            let index = [
+                "accept",
+                "accept-encoding",
+                "accept-language",
+                "origin",
+                "user-agent",
+                "referer",
+                "sec-fetch-dest",
+                "sec-fetch-mode",
+                "sec-fetch-site",
+                "sec-fetch-user",
+                "sec-ch-ua",
+                "sec-ch-ua-mobile",
+                "sec-ch-ua-platform",
+                "upgrade-insecure-requests",
+                "priority",
+            ]
+            .iter()
+            .position(|name| name.eq_ignore_ascii_case(&h.name))?;
             if kind != CacheKind::Static {
                 let hash = variant.get_or_insert_with(|| Context::new(&SHA256));
                 hash.update(&[index as u8]);
                 field(hash, &h.value);
             }
-        } else {
-            // Includes credentials, cookies, ranges, conditionals, cache
-            // directives, upload framing and unrecognized application headers.
-            return None;
         }
     }
     has_host.then(|| {

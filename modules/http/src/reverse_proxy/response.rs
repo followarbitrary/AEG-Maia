@@ -983,7 +983,7 @@ mod tests {
     #[test]
     fn short_fixed_responses_reuse_an_exact_drained_buffer() {
         let mut previous = None;
-        for fill in [b'x', b'y'] {
+        for fill in *b"xy" {
             let mut wire = b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n".to_vec();
             wire.extend_from_slice(&[fill; 1024]);
             let mut decoder = Decoder::new(false);

@@ -3,9 +3,12 @@
 
 use super::PoolKey;
 use super::capacity::{self, Limit, Permit};
+use super::dial::{Candidates, Endpoint};
 use super::multiplexed::{Registry, Shared};
 use crate::HttpConfig;
-use aeg_maia::net::{ConnectedConnection, RemoteEndpoint};
+use aeg_maia::net::ConnectedConnection;
+#[cfg(test)]
+use aeg_maia::net::RemoteEndpoint;
 use aeg_maia::timer::{TimerId, TimerService};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 #[cfg(test)]
@@ -16,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct Socket {
     pub(super) connection: ConnectedConnection,
-    pub(super) endpoint: RemoteEndpoint,
+    pub(super) endpoint: Endpoint,
     pub(super) _descriptor: Permit,
     idle_wake: Option<Arc<IdleWake>>,
 }
@@ -24,7 +27,7 @@ pub(super) struct Socket {
 impl Socket {
     pub(super) fn new(
         connection: ConnectedConnection,
-        endpoint: RemoteEndpoint,
+        endpoint: Endpoint,
         descriptor: Permit,
     ) -> Self {
         Self {
@@ -84,18 +87,18 @@ struct Entries {
 
 #[derive(PartialEq, Eq, Hash)]
 enum IdleTarget {
-    Http(Arc<PoolKey>, RemoteEndpoint),
+    Http(Arc<PoolKey>, Endpoint),
     // The entry retains a strong reference while its address is indexed.
     Extended(usize),
 }
 
 impl Idle {
-    fn matches_http(&self, key: &PoolKey, peers: &[RemoteEndpoint]) -> bool {
+    fn matches_http(&self, key: &PoolKey, peers: Candidates<'_>) -> bool {
         #[cfg(test)]
         KEY_CHECKS.set(KEY_CHECKS.get() + 1);
         let pooled = self.key.as_ref();
         (std::ptr::eq(pooled, key) || pooled == key)
-            && matches!(&self.socket, Resource::Http(s) if peers.contains(&s.endpoint))
+            && matches!(&self.socket, Resource::Http(s) if peers.contains(s.endpoint))
     }
 
     fn target(&self) -> IdleTarget {
@@ -185,7 +188,7 @@ impl Entries {
         Some(node.idle)
     }
 
-    fn take_http(&mut self, key: &Arc<PoolKey>, peers: &[RemoteEndpoint]) -> Option<Idle> {
+    fn take_http(&mut self, key: &Arc<PoolKey>, peers: Candidates<'_>) -> Option<Idle> {
         if let Some(i) = self
             .recent
             .iter()
@@ -199,7 +202,7 @@ impl Entries {
         // Prefer the newest eligible socket globally, irrespective of DNS order.
         let id = peers
             .iter()
-            .filter_map(|peer| self.latest.get(&IdleTarget::Http(key.clone(), *peer)))
+            .filter_map(|peer| self.latest.get(&IdleTarget::Http(key.clone(), peer)))
             .copied()
             .max()?;
         self.remove(id)
@@ -317,7 +320,7 @@ impl Pool {
     pub(super) fn checkout(
         &self,
         key: &Arc<PoolKey>,
-        peers: &[RemoteEndpoint],
+        peers: Candidates<'_>,
         waker: &Waker,
     ) -> Option<Socket> {
         // A late FIN or unsolicited byte on the newest socket should not
@@ -568,7 +571,11 @@ mod idle_tests {
             std::thread::yield_now();
         };
         (
-            Socket::new(connection, endpoint, pool.reserve_socket().unwrap()),
+            Socket::new(
+                connection,
+                Endpoint::Ip(endpoint),
+                pool.reserve_socket().unwrap(),
+            ),
             peer,
         )
     }
@@ -615,7 +622,9 @@ mod idle_tests {
         }
         let endpoints = [RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap()];
         KEY_CHECKS.set(0);
-        let checked = pool.checkout(&name(8), &endpoints, Waker::noop()).unwrap();
+        let checked = pool
+            .checkout(&name(8), Candidates::Ip(&endpoints), Waker::noop())
+            .unwrap();
         assert!(
             KEY_CHECKS.get() <= 2,
             "unexpected pool scan: {}",
@@ -628,9 +637,15 @@ mod idle_tests {
         pool.put(name(8), checked);
         let (next, _peer) = pair(&pool, &connector, &listener);
         pool.put(name(SMALL_POOL + 1), next);
-        assert!(pool.checkout(&name(0), &endpoints, Waker::noop()).is_none());
+        assert!(
+            pool.checkout(&name(0), Candidates::Ip(&endpoints), Waker::noop())
+                .is_none()
+        );
         for i in 1..=SMALL_POOL + 1 {
-            assert!(pool.checkout(&name(i), &endpoints, Waker::noop()).is_some());
+            assert!(
+                pool.checkout(&name(i), Candidates::Ip(&endpoints), Waker::noop())
+                    .is_some()
+            );
         }
         assert_eq!(pool.descriptors.used(), 0);
     }
@@ -659,7 +674,9 @@ mod idle_tests {
         pool.remove(2);
         pool.remove(2);
         for (endpoints, i) in [(&[a][..], 2), (&[a, b], 4), (&[a, b], 3), (&[a], 0)] {
-            let socket = pool.checkout(&key(), endpoints, Waker::noop()).unwrap();
+            let socket = pool
+                .checkout(&key(), Candidates::Ip(endpoints), Waker::noop())
+                .unwrap();
             assert_eq!(
                 socket.connection.local_addr().unwrap(),
                 peers[i].peer_addr().unwrap()
@@ -679,17 +696,28 @@ mod idle_tests {
         );
         let (first, _peer) = socket(&pool);
         let (second, closing) = socket(&pool);
-        let peers = [second.endpoint];
-        assert!(pool.checkout(&key(), &peers, Waker::noop()).is_none());
+        let peers = [second.endpoint.ip()];
+        assert!(
+            pool.checkout(&key(), Candidates::Ip(&peers), Waker::noop())
+                .is_none()
+        );
         pool.put(key(), first);
-        assert!(pool.checkout(&key(), &[], Waker::noop()).is_none());
+        assert!(
+            pool.checkout(&key(), Candidates::Ip(&[]), Waker::noop())
+                .is_none()
+        );
         assert_eq!(pool.descriptors.used(), 2);
         pool.put(key(), second);
         assert_eq!(pool.descriptors.used(), 1);
-        let mut checked = pool.checkout(&key(), &peers, Waker::noop()).unwrap();
+        let mut checked = pool
+            .checkout(&key(), Candidates::Ip(&peers), Waker::noop())
+            .unwrap();
         wait_for_fin(&mut checked, &closing);
         pool.put(key(), checked);
-        assert!(pool.checkout(&key(), &peers, Waker::noop()).is_none());
+        assert!(
+            pool.checkout(&key(), Candidates::Ip(&peers), Waker::noop())
+                .is_none()
+        );
         assert_eq!(pool.descriptors.used(), 0);
     }
 
@@ -710,7 +738,7 @@ mod idle_tests {
             tls: None,
         });
         let (good, good_peer) = pair(&worker.upstreams, &worker.connector, &listener);
-        let peers = [good.endpoint];
+        let peers = [good.endpoint.ip()];
         pool.put(key.clone(), good);
         let (foreign, _foreign_peer) = pair(&worker.upstreams, &worker.connector, &listener);
         pool.put(other.clone(), foreign);
@@ -719,14 +747,22 @@ mod idle_tests {
         pool.put(key.clone(), stale);
         assert_eq!(timers.len(), 1);
         let timer = current_timer(pool);
-        let socket = pool.checkout(&key, &peers, Waker::noop()).unwrap();
+        let socket = pool
+            .checkout(&key, Candidates::Ip(&peers), Waker::noop())
+            .unwrap();
         assert_eq!(
             socket.connection.local_addr().unwrap(),
             good_peer.peer_addr().unwrap()
         );
         assert_eq!(timers.len(), 1);
-        assert!(pool.checkout(&key, &peers, Waker::noop()).is_none());
-        assert!(pool.checkout(&other, &peers, Waker::noop()).is_some());
+        assert!(
+            pool.checkout(&key, Candidates::Ip(&peers), Waker::noop())
+                .is_none()
+        );
+        assert!(
+            pool.checkout(&other, Candidates::Ip(&peers), Waker::noop())
+                .is_some()
+        );
         // An empty queue keeps its shared deadline until expiry or drain.
         assert_eq!(current_timer(pool), timer);
         pool.close();
@@ -826,13 +862,17 @@ mod idle_tests {
         for _ in 0..4 {
             assert!(matches!(poll(&mut relay), ExchangePoll::Yield));
             pool.put(key.clone(), socket);
-            socket = pool.checkout(&key, &[endpoint], Waker::noop()).unwrap();
+            socket = pool
+                .checkout(&key, Candidates::Ip(&[endpoint]), Waker::noop())
+                .unwrap();
         }
         let mut stalled = handler.start(&request, false).unwrap();
         for _ in 0..4 {
             assert!(matches!(poll(&mut stalled), ExchangePoll::Yield));
             pool.put(key.clone(), socket);
-            socket = pool.checkout(&key, &[endpoint], Waker::noop()).unwrap();
+            socket = pool
+                .checkout(&key, Candidates::Ip(&[endpoint]), Waker::noop())
+                .unwrap();
         }
         assert!(matches!(poll(&mut stalled), ExchangePoll::Yield));
         assert!(matches!(poll(&mut stalled), ExchangePoll::Wait(_)));
@@ -842,7 +882,9 @@ mod idle_tests {
         for _ in 0..10 {
             assert!(matches!(poll(&mut bounded), ExchangePoll::Yield));
             pool.put(key.clone(), socket);
-            socket = pool.checkout(&key, &[endpoint], Waker::noop()).unwrap();
+            socket = pool
+                .checkout(&key, Candidates::Ip(&[endpoint]), Waker::noop())
+                .unwrap();
         }
         assert!(matches!(poll(&mut bounded), ExchangePoll::Wait(_)));
         assert!(!bounded.dial.reused);
@@ -918,7 +960,9 @@ mod idle_tests {
         pool.put(other.clone(), socket);
         assert!(matches!(poll(&mut miss), ExchangePoll::Wait(_)));
         assert!(!miss.dial.reused);
-        socket = pool.checkout(&other, &[endpoint], Waker::noop()).unwrap();
+        socket = pool
+            .checkout(&other, Candidates::Ip(&[endpoint]), Waker::noop())
+            .unwrap();
 
         // Returns consumed by competing requests advance a pool-wide hint.
         // They cannot push this request past the absolute turn bound.
@@ -926,7 +970,9 @@ mod idle_tests {
         for _ in 0..10 {
             assert!(matches!(poll(&mut bounded), ExchangePoll::Yield));
             pool.put(other.clone(), socket);
-            socket = pool.checkout(&other, &[endpoint], Waker::noop()).unwrap();
+            socket = pool
+                .checkout(&other, Candidates::Ip(&[endpoint]), Waker::noop())
+                .unwrap();
         }
         assert!(matches!(poll(&mut bounded), ExchangePoll::Wait(_)));
         assert!(!bounded.dial.reused);
@@ -1034,11 +1080,13 @@ mod idle_tests {
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (a, _peer_a) = socket(&pool);
         let (b, _peer_b) = socket(&pool);
-        let b_addr = b.endpoint;
+        let b_addr = b.endpoint.ip();
         pool.put(key(), a);
         pool.put(key(), b);
         assert_eq!(pool.timers.len(), 1);
-        let active = pool.checkout(&key(), &[b_addr], Waker::noop()).unwrap();
+        let active = pool
+            .checkout(&key(), Candidates::Ip(&[b_addr]), Waker::noop())
+            .unwrap();
         assert_eq!(pool.timers.len(), 1);
         pool.close();
         assert!(pool.timers.is_empty());
@@ -1063,15 +1111,23 @@ mod idle_tests {
     fn shared_pool_key_still_checks_peers_and_equivalent_keys_can_reuse() {
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (socket, _peer) = socket(&pool);
-        let peers = [socket.endpoint];
+        let peers = [socket.endpoint.ip()];
         let shared = key();
         pool.put(shared.clone(), socket);
-        assert!(pool.checkout(&shared, &[], Waker::noop()).is_none());
+        assert!(
+            pool.checkout(&shared, Candidates::Ip(&[]), Waker::noop())
+                .is_none()
+        );
         let equivalent = key();
         assert!(!Arc::ptr_eq(&shared, &equivalent));
-        let checked = pool.checkout(&equivalent, &peers, Waker::noop()).unwrap();
+        let checked = pool
+            .checkout(&equivalent, Candidates::Ip(&peers), Waker::noop())
+            .unwrap();
         pool.put(shared.clone(), checked);
-        assert!(pool.checkout(&shared, &peers, Waker::noop()).is_some());
+        assert!(
+            pool.checkout(&shared, Candidates::Ip(&peers), Waker::noop())
+                .is_some()
+        );
     }
 
     #[test]
@@ -1085,14 +1141,14 @@ mod idle_tests {
 
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (socket, _peer) = socket(&pool);
-        let peers = [socket.endpoint];
+        let peers = [socket.endpoint.ip()];
         let key = key();
         pool.put(key.clone(), socket);
         let mut allocation = None;
         for id in 1..=3 {
             let request = Arc::new(Request);
             let checked = pool
-                .checkout(&key, &peers, &Waker::from(request.clone()))
+                .checkout(&key, Candidates::Ip(&peers), &Waker::from(request.clone()))
                 .unwrap();
             assert_eq!(Arc::strong_count(&request), 2);
             let wake = checked.idle_wake.as_ref().unwrap();
@@ -1110,7 +1166,7 @@ mod idle_tests {
     fn late_read_wake_and_early_timer_cannot_retire_a_reused_socket() {
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (a, _peer) = socket(&pool);
-        let endpoint = a.endpoint;
+        let endpoint = a.endpoint.ip();
         pool.put(key(), a);
         let first = current_timer(&pool);
         let id = pool
@@ -1123,7 +1179,9 @@ mod idle_tests {
             .front()
             .unwrap()
             .id;
-        let checked = pool.checkout(&key(), &[endpoint], Waker::noop()).unwrap();
+        let checked = pool
+            .checkout(&key(), Candidates::Ip(&[endpoint]), Waker::noop())
+            .unwrap();
         // Keep an actual notification from the previous idle interval alive.
         let stale = checked.idle_wake.as_ref().unwrap().clone();
         pool.put(key(), checked);
@@ -1136,7 +1194,10 @@ mod idle_tests {
         let second = current_timer(&pool);
         assert_ne!(second, first);
         assert_eq!(pool.timers.len(), 1);
-        assert!(pool.checkout(&key(), &[endpoint], Waker::noop()).is_some());
+        assert!(
+            pool.checkout(&key(), Candidates::Ip(&[endpoint]), Waker::noop())
+                .is_some()
+        );
         pool.close();
         assert!(pool.timers.is_empty());
     }
@@ -1152,7 +1213,7 @@ mod idle_tests {
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (a, _peer_a) = socket(&pool);
         let (b, _peer_b) = socket(&pool);
-        let endpoint = b.endpoint;
+        let endpoint = b.endpoint.ip();
         pool.put(key(), a);
         pool.put(key(), b);
         let first = current_timer(&pool);
@@ -1167,7 +1228,10 @@ mod idle_tests {
         assert_eq!(pool.timers.dispatch_with_budget(budget).callbacks, 1);
         assert_eq!(pool.descriptors.used(), 1);
         assert_eq!(pool.timers.len(), 1);
-        assert!(pool.checkout(&key(), &[endpoint], Waker::noop()).is_none());
+        assert!(
+            pool.checkout(&key(), Candidates::Ip(&[endpoint]), Waker::noop())
+                .is_none()
+        );
         assert_eq!(pool.descriptors.used(), 0);
         assert_eq!(pool.timers.dispatch_with_budget(budget).callbacks, 1);
         assert!(pool.timers.is_empty());
@@ -1177,9 +1241,11 @@ mod idle_tests {
     fn returning_last_checkout_after_timer_shutdown_drops_the_socket() {
         let pool = Pool::new(TimerService::new(), &HttpConfig::default());
         let (a, _peer) = socket(&pool);
-        let endpoint = a.endpoint;
+        let endpoint = a.endpoint.ip();
         pool.put(key(), a);
-        let active = pool.checkout(&key(), &[endpoint], Waker::noop()).unwrap();
+        let active = pool
+            .checkout(&key(), Candidates::Ip(&[endpoint]), Waker::noop())
+            .unwrap();
         pool.timers.shutdown();
         pool.put(key(), active);
         assert_eq!(pool.descriptors.used(), 0);

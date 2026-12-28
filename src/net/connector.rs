@@ -1,10 +1,12 @@
-//! Outbound TCP establishment. No resolver, executor, threads, or blocking waits.
+//! Outbound stream establishment. No resolver, executor, threads, or blocking waits.
 
 use super::{ConnectedConnection, Connection, reactor::ConnectionReactor};
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Protocol, SockAddr, Socket, Type};
 use std::io;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
+use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// A validated numeric remote address; wildcards and port zero are not peers.
@@ -37,6 +39,65 @@ impl FromStr for RemoteEndpoint {
                 .parse::<SocketAddr>()
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
         )
+    }
+}
+
+/// A filesystem Unix stream endpoint. Parsing `unix:/absolute/path` validates
+/// the pathname without accessing the filesystem or opening a descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnixEndpoint(Arc<Path>);
+
+impl UnixEndpoint {
+    /// Construct from a pathname without the `unix:` prefix.
+    pub fn new(path: impl AsRef<Path>) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let path = path.as_ref();
+            let bytes = path.as_os_str().as_bytes();
+            if !path.is_absolute()
+                || path.file_name().is_none()
+                || bytes.ends_with(b"/")
+                || bytes.ends_with(b"/.")
+                || bytes.contains(&0)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Unix endpoint requires an absolute socket pathname",
+                ));
+            }
+            // Check the native sun_path capacity, including the terminator.
+            SockAddr::unix(path)?;
+            Ok(Self(path.into()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix sockets unavailable",
+            ))
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl FromStr for UnixEndpoint {
+    type Err = io::Error;
+
+    fn from_str(address: &str) -> io::Result<Self> {
+        Self::new(address.strip_prefix("unix:").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "expected unix:/absolute/path")
+        })?)
+    }
+}
+
+impl std::fmt::Display for UnixEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "unix:{}", self.path().display())
     }
 }
 
@@ -106,8 +167,8 @@ impl ConnectRequest {
     }
 }
 
-/// Worker-private UDP handles and active TCP connections, distinct from the passive
-/// acceptor. Construction is resource-free; call `connect` only from worker
+/// Worker-private UDP handles and active TCP or Unix stream connections, distinct
+/// from the passive acceptor. Construction is resource-free; connect only from worker
 /// start/tick callbacks, never from master/configuration callbacks. Each attempt
 /// owns its descriptor locally. After a pending poll, use [`Connecting::watch_io`]
 /// to wait for a readiness event and arm the returned deadline.
@@ -220,30 +281,50 @@ impl Connector {
 
     /// Initiate one numeric-address connection without waiting for the peer.
     pub fn connect(&self, request: ConnectRequest) -> io::Result<Connecting> {
-        let deadline = Instant::now()
-            .checked_add(request.options.timeout)
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "connect deadline overflow")
-            })?;
-        let address = request.endpoint.address();
+        self.connect_stream(request.endpoint.address().into(), request.options)
+    }
+
+    /// Initiate a local stream connection through the same worker reactor as
+    /// TCP. The connect timeout applies, but TCP_NODELAY is ignored. Neither
+    /// connecting nor dropping a connection removes the peer's socket file.
+    pub fn connect_unix(
+        &self,
+        endpoint: &UnixEndpoint,
+        options: ConnectOptions,
+    ) -> io::Result<Connecting> {
+        #[cfg(unix)]
+        {
+            self.connect_stream(SockAddr::unix(endpoint.path())?, options)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (endpoint, options);
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn connect_stream(&self, address: SockAddr, options: ConnectOptions) -> io::Result<Connecting> {
+        let deadline = Instant::now().checked_add(options.timeout).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "connect deadline overflow")
+        })?;
+        let tcp = address.is_ipv4() || address.is_ipv6();
         // socket2 sets Unix CLOEXEC / Windows noninheritability at creation.
-        let socket = Socket::new(
-            Domain::for_address(address),
-            Type::STREAM,
-            Some(Protocol::TCP),
-        )?;
+        let socket = Socket::new(address.domain(), Type::STREAM, tcp.then_some(Protocol::TCP))?;
         // Must precede connect: even the very first system call cannot block.
         socket.set_nonblocking(true)?;
-        if let Some(enabled) = request.options.tcp_nodelay {
+        if let Some(enabled) = options.tcp_nodelay.filter(|_| tcp) {
             socket.set_tcp_nodelay(enabled)?;
         }
-        match socket.connect(&address.into()) {
+        match socket.connect(&address) {
             Ok(()) => {}
+            // A full Linux AF_UNIX listen queue returns EAGAIN without starting
+            // an attempt. Watching the orphan socket for writability would spin.
+            Err(error) if !tcp && error.kind() == io::ErrorKind::WouldBlock => return Err(error),
             Err(error) if connect_pending(&error) => {}
             Err(error) => return Err(error), // RAII closes every failed socket.
         }
         Ok(Connecting {
-            stream: Some(Connection::connected(socket.into())),
+            stream: Some(Connection::connected(socket, tcp)),
             deadline,
             reactor: self.reactor.clone(),
         })
@@ -302,10 +383,10 @@ impl Connecting {
             } else if now >= self.deadline {
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "TCP connect timed out",
+                    "stream connect timed out",
                 ))
             } else {
-                check_connected(state.socket().expect("active TCP attempt"))
+                check_connected(state.socket().expect("active stream attempt"))
             }
         };
         match result {
@@ -354,7 +435,7 @@ fn peer_pending(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotConnected || connect_pending(error)
 }
 
-fn check_connected(stream: &TcpStream) -> io::Result<bool> {
+fn check_connected(stream: &Socket) -> io::Result<bool> {
     let readiness = match sys::readiness(stream) {
         Ok(None) => return Ok(false),
         Ok(Some(readiness)) => readiness,
@@ -375,7 +456,7 @@ fn check_connected(stream: &TcpStream) -> io::Result<bool> {
         Err(error) if peer_pending(&error) && !readiness.closed => Ok(false),
         Err(error) if peer_pending(&error) => Err(io::Error::new(
             io::ErrorKind::ConnectionAborted,
-            "socket closed before TCP connect completed",
+            "socket closed before stream connect completed",
         )),
         Err(error) => Err(error),
     }
@@ -390,7 +471,7 @@ mod sys {
     use super::*;
     use std::os::fd::AsRawFd;
 
-    pub(super) fn readiness(stream: &TcpStream) -> io::Result<Option<Readiness>> {
+    pub(super) fn readiness(stream: &Socket) -> io::Result<Option<Readiness>> {
         let mut descriptor = libc::pollfd {
             fd: stream.as_raw_fd(),
             events: libc::POLLOUT,
@@ -418,7 +499,7 @@ mod sys {
         POLLERR, POLLHUP, POLLNVAL, POLLWRNORM, WSAENOTSOCK, WSAGetLastError, WSAPOLLFD, WSAPoll,
     };
 
-    pub(super) fn readiness(stream: &TcpStream) -> io::Result<Option<Readiness>> {
+    pub(super) fn readiness(stream: &Socket) -> io::Result<Option<Readiness>> {
         let mut descriptor = WSAPOLLFD {
             fd: stream.as_raw_socket() as _,
             events: POLLWRNORM,
@@ -444,10 +525,10 @@ mod sys {
 mod sys {
     use super::*;
 
-    pub(super) fn readiness(_: &TcpStream) -> io::Result<Option<Readiness>> {
+    pub(super) fn readiness(_: &Socket) -> io::Result<Option<Readiness>> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "TCP readiness backend unavailable",
+            "stream readiness backend unavailable",
         ))
     }
 }

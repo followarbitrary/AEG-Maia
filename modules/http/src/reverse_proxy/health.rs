@@ -54,7 +54,7 @@ impl Probe {
         let (output, opening) = if version == ProxyHttpVersion::V1 {
             let head = format!(
                 "GET {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                origin.key.authority
+                origin.authority()
             );
             (head.into_bytes(), None)
         } else {

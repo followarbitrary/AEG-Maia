@@ -5,7 +5,9 @@ use super::{ConnectionReactor, DISPATCH_BUDGET};
 use crate::net::Connector;
 use std::collections::VecDeque;
 use std::io;
-use std::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(test)]
+use std::net::TcpStream;
+use std::net::{TcpListener, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +83,7 @@ fn watch(socket: &impl AsRawSocket, read: bool, write: bool) -> WSAPOLLFD {
 }
 
 enum Pin {
-    Tcp(Arc<TcpStream>),
+    Stream(Arc<socket2::Socket>),
     #[cfg(feature = "quic-client")]
     Udp(Arc<UdpSocket>),
 }
@@ -89,7 +91,7 @@ enum Pin {
 impl super::Source {
     fn pin(&self) -> Option<Pin> {
         match self {
-            Self::Tcp { socket, .. } => socket.upgrade().map(Pin::Tcp),
+            Self::Stream { socket, .. } => socket.upgrade().map(Pin::Stream),
             #[cfg(feature = "quic-client")]
             Self::Udp(state) => Some(Pin::Udp(state.upgrade()?.socket.clone())),
         }
@@ -99,7 +101,7 @@ impl super::Source {
 impl AsRawSocket for Pin {
     fn as_raw_socket(&self) -> std::os::windows::io::RawSocket {
         match self {
-            Self::Tcp(socket) => socket.as_raw_socket(),
+            Self::Stream(socket) => socket.as_raw_socket(),
             #[cfg(feature = "quic-client")]
             Self::Udp(socket) => socket.as_raw_socket(),
         }
@@ -418,7 +420,7 @@ mod tests {
         );
 
         let (cancelled, _peer) = pairs.pop().unwrap();
-        let socket = Arc::downgrade(&cancelled.lock().socket().unwrap().0);
+        let socket = Arc::downgrade(&cancelled.lock().socket().unwrap().inner);
         drop(cancelled);
         assert_eq!(socket.strong_count(), 0);
         pairs[DISPATCH_BUDGET].0.set_interest(false, false);

@@ -52,10 +52,10 @@ pub(super) struct ConnectionReactor {
     cursor: u64,
 }
 enum Source {
-    Tcp {
+    Stream {
         state: Weak<Mutex<ConnectionState>>,
         #[cfg(windows)]
-        socket: Weak<std::net::TcpStream>,
+        socket: Weak<socket2::Socket>,
     },
     #[cfg(feature = "quic-client")]
     Udp(Weak<DatagramState>),
@@ -131,12 +131,12 @@ impl ConnectionReactor {
         self.entries.insert(
             token,
             Entry {
-                source: Source::Tcp {
+                source: Source::Stream {
                     state: Arc::downgrade(&connection.state),
                     #[cfg(windows)]
                     socket: state
                         .socket()
-                        .map(|s| Arc::downgrade(&s.0))
+                        .map(|s| Arc::downgrade(&s.inner))
                         .unwrap_or_default(),
                 },
                 interest: (false, false),
@@ -227,7 +227,7 @@ impl ConnectionReactor {
             return Ok(false);
         };
         let state = match &entry.source {
-            Source::Tcp { state, .. } => state,
+            Source::Stream { state, .. } => state,
             #[cfg(feature = "quic-client")]
             Source::Udp(state) => {
                 let Some(state) = state
@@ -289,8 +289,10 @@ impl ConnectionReactor {
                 #[cfg(not(test))]
                 let injected = None;
                 let backend = self.backend()?;
-                let result = injected
-                    .map_or_else(|| backend.interest(socket.0.as_ref(), token, old, new), Err);
+                let result = injected.map_or_else(
+                    || backend.interest(socket.inner.as_ref(), token, old, new),
+                    Err,
+                );
                 if let Err(error) = result {
                     let disabled = (false, false);
                     if new == disabled || !registration_pressure(&error) {
@@ -299,7 +301,7 @@ impl ConnectionReactor {
                     // A failed MOD leaves the old watch live. Failing to
                     // remove it is fatal: stale readiness could spin the loop.
                     if old != disabled {
-                        backend.interest(socket.0.as_ref(), token, old, disabled)?;
+                        backend.interest(socket.inner.as_ref(), token, old, disabled)?;
                     }
                     state.failure = Some(error);
                     new = disabled;
@@ -364,11 +366,11 @@ impl ConnectionReactor {
                     continue;
                 }
                 match &entry.source {
-                    Source::Tcp { state, .. } => {
+                    Source::Stream { state, .. } => {
                         if let Some(state) = state.upgrade() {
                             let state = state.lock().unwrap_or_else(|p| p.into_inner());
                             if let Some(socket) = state.socket() {
-                                if sys::ready(socket.0.as_ref(), entry.interest)? {
+                                if sys::ready(socket.inner.as_ref(), entry.interest)? {
                                     ready.push(token);
                                 }
                             }

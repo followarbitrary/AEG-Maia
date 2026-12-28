@@ -228,6 +228,29 @@ fn reverse_proxy_refusal_before_first_write_preserves_post_and_rewrites_host() {
 }
 
 #[test]
+fn reverse_proxy_full_unix_backlog_fails_over_before_first_write() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let directory = TempDirectory::new("backlog");
+    let path = directory.0.join("busy.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    // Linux accepts one pending client at backlog zero. Keep it queued so
+    // the proxy sees EAGAIN from this listener while the TCP peer is healthy.
+    socket2::SockRef::from(&listener).listen(0).unwrap();
+    let _queued = UnixStream::connect(&path).unwrap();
+    let first = format!("unix:{}", path.display());
+    let second = Origin::new("127.0.0.1");
+    let mut runtime = balanced("POST", &first, &second.authority, "");
+    let mut client = runtime.connect();
+    client.send(POST);
+    let mut peer = second.receive_post();
+    peer.send("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(client.response(false).status, 201);
+    second.assert_no_connection();
+    runtime.stop();
+}
+
+#[test]
 fn reverse_proxy_exhausted_candidates_then_all_backends_unavailable() {
     let (_a, first) = refused_origin();
     let (_b, second) = refused_origin();

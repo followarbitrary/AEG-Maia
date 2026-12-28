@@ -1,20 +1,20 @@
 //! A file worker may hold the socket while the reactor continues polling it.
 use super::{Connection, ConnectionState, Transport};
+use socket2::Socket;
 use std::fs::File;
 use std::io;
-use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, Weak};
 
 /// Plain TCP sendfile capability. No socket or descriptor is exposed.
 /// Drop before upgrading the connection or starting another transfer.
 pub struct FileSender {
-    socket: Weak<TcpStream>,
+    socket: Weak<Socket>,
     state: Weak<Mutex<ConnectionState>>,
 }
 
 impl ConnectionState {
-    fn available_file_socket(&self) -> io::Result<&Arc<TcpStream>> {
+    fn available_file_socket(&self) -> io::Result<&Arc<Socket>> {
         if self.cancelled {
             return Err(io::ErrorKind::NotConnected.into());
         }
@@ -22,10 +22,11 @@ impl ConnectionState {
         let Some(Transport::Plain(socket)) = &self.transport else {
             return Err(io::ErrorKind::Unsupported.into());
         };
-        if Arc::weak_count(&socket.0) != 0 {
+        let stream = socket.tcp_socket()?;
+        if Arc::weak_count(stream) != 0 {
             return Err(io::Error::other("file transfer in progress"));
         }
-        Ok(&socket.0)
+        Ok(stream)
     }
 }
 
@@ -43,7 +44,7 @@ impl Connection {
         // readable slice. No pointers are retained after send returns.
         let n = unsafe {
             libc::send(
-                socket.0.as_raw_fd(),
+                socket.tcp_socket()?.as_raw_fd(),
                 bytes.as_ptr().cast(),
                 bytes.len(),
                 libc::MSG_MORE | libc::MSG_NOSIGNAL,
@@ -101,7 +102,7 @@ impl FileSender {
         Self::send_pinned(&pinned, file, offset, len)
     }
 
-    fn send_pinned(pinned: &TcpStream, file: &File, offset: u64, len: usize) -> io::Result<usize> {
+    fn send_pinned(pinned: &Socket, file: &File, offset: u64, len: usize) -> io::Result<usize> {
         if len == 0 {
             return Ok(0);
         }
@@ -164,7 +165,7 @@ impl FileSender {
 mod tests {
     use super::*;
     use std::io::{Read, Seek, SeekFrom, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant};
 
     #[cfg(target_os = "linux")]

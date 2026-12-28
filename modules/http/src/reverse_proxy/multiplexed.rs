@@ -1,6 +1,7 @@
 //! Ordinary requests and WebSocket CONNECT over worker-local HTTP/2 and HTTP/3 origins.
 mod http;
 mod shared;
+use super::dial::Endpoint;
 use super::{
     ExchangeContext, ExchangePoll, Peer, Permit, Relay, RelayPoll, Socket, gateway_error, request,
 };
@@ -395,13 +396,13 @@ impl Opening {
                 return Ok(Some(ExchangePoll::Wait(Some(dial.deadline))));
             }
             self.waiting = None;
-            let peers = dial.candidates();
+            let peers = dial.candidates(origin);
             let route = Route {
                 key: origin.key.clone(),
                 version: self.version,
-                endpoint: *peers.first().ok_or(502u16)?,
+                endpoint: peers.iter().next().ok_or(502u16)?,
             };
-            let fields = Self::request(&self.fields, &origin.key.authority)?;
+            let fields = Self::request(&self.fields, origin.authority())?;
             match pool
                 .extended
                 .checkout(route, peers, &fields, waker)
@@ -454,7 +455,7 @@ impl Opening {
                 };
                 let client =
                     crate::v3::client::Client::new(connection, &notify).map_err(gateway_error)?;
-                (Box::new(client), permit, endpoint)
+                (Box::new(client), permit, Endpoint::Ip(endpoint))
             }
         };
         let route = Route {
@@ -464,7 +465,7 @@ impl Opening {
         };
         let fields = match request {
             Some(fields) => fields,
-            None => Self::request(&self.fields, &origin.key.authority)?,
+            None => Self::request(&self.fields, origin.authority())?,
         };
         self.stream = Some(
             Stream::first(
@@ -746,7 +747,7 @@ mod tests {
         let route = Route {
             key: relay.origin.key.clone(),
             version: ProxyHttpVersion::V3,
-            endpoint,
+            endpoint: Endpoint::Ip(endpoint),
         };
         let permit = worker.proxy_limit.acquire().unwrap();
         let opening = relay.opening.as_mut().unwrap();

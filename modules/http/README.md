@@ -746,7 +746,7 @@ If-Range: "3d665aae188f63dd0afdc91318e76172"
 
 | 路由字段 | 适用场景 | 策略配置 |
 | --- | --- | --- |
-| `proxy_pass` | 一个 HTTP 或 HTTPS 地址 | 路由的 `proxy_tls`、`proxy_health` |
+| `proxy_pass` | 一个 HTTP、HTTPS 地址或 Unix 套接字 | 路由的 `proxy_tls`、`proxy_health` |
 | `proxy_backends` | 一条路由独享一组节点 | 路由的 `proxy_balance`、`proxy_tls`、`proxy_health` |
 | `proxy_upstream` | 多条路径或方法共用一个[命名上游组](#命名上游组) | 组的 `balance`、`tls`、`health` |
 
@@ -766,7 +766,17 @@ method = "POST"
 proxy_pass = "localhost:9000"
 ```
 
-`proxy_pass` 接受 ASCII 域名、IPv4 或带方括号的 IPv6 地址。可以写 `http://api.example.com` 或 `https://api.example.com`，默认端口分别为 80 和 443。省略协议时必须指定非零端口，例如 `localhost:9000`、`127.0.0.1:9000` 或 `[::1]:9000`，默认使用明文 HTTP。上游地址不接受路径、查询串或用户信息。同一条路由不能同时配置 `static_root`、自定义 `status`、`body` 或 `headers`。
+`proxy_pass` 接受 ASCII 域名、IPv4 或带方括号的 IPv6 地址。可以写 `http://api.example.com` 或 `https://api.example.com`，默认端口分别为 80 和 443。省略协议时必须指定非零端口，例如 `localhost:9000`、`127.0.0.1:9000` 或 `[::1]:9000`，默认使用明文 HTTP。网络地址不接受路径、查询串或用户信息。同一条路由不能同时配置 `static_root`、自定义 `status`、`body` 或 `headers`。
+
+在 Unix 系统上，`proxy_pass` 和节点的 `address` 还接受 `unix:/绝对路径`。例如，下面的路由通过 [Core 的非阻塞连接接口](../../README.md#worker-的主动连接与域名解析)访问本机应用，worker 需要连接该文件的权限。
+
+```toml
+[[modules.http.routes]]
+path = "/local"
+proxy_pass = "unix:/run/app.sock"
+```
+
+Unix 上游支持明文 HTTP/1.1 和 HTTP/2。普通请求、WebSocket 代理和健康检查都用 `localhost` 作为上游 Host 或 `:authority`。连接池按套接字路径隔离。配置检查会拒绝 Unix 上游的 TLS 和 HTTP/3 选项。
 
 自定义路由工厂可用 `ReverseProxyHandler::from_authority("https://api.example.com")?` 创建处理器。需要指定证书名称或 CA 时调用 `ReverseProxyHandler::from_upstream(peer, Some(&policy))?`，其中 `policy` 为 [`ProxyTlsConfig`](src/reverse_proxy/tls.rs)。已有 `RemoteEndpoint` 时可用 `ReverseProxyHandler::new(upstream)` 创建明文 HTTP 处理器。
 

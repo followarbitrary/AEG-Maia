@@ -285,7 +285,7 @@ fn windows_wait_separates_accepts_from_connection_readiness() {
 fn windows_poll_allows_concurrent_cancel_and_releases_socket_pins() {
     let connector = Connector::new();
     let (mut conn, _peer) = pair();
-    let socket = Arc::downgrade(&conn.lock().socket().unwrap().0);
+    let socket = Arc::downgrade(&conn.lock().socket().unwrap().inner);
     connector.register_connection(&conn).unwrap();
     let ready = Arc::new(ReadyCounter(AtomicUsize::new(0)));
     conn.watch_io(ready.clone().into());
@@ -315,18 +315,51 @@ fn windows_poll_allows_concurrent_cancel_and_releases_socket_pins() {
     assert!(connector.reactor.lock().unwrap().no_registrations());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn oversized_write_vectored_makes_partial_progress() {
+    let (mut stream, _peer) = pair();
+    let slices = vec![IoSlice::new(b"x"); 1025];
+    let written = stream.write_vectored(&slices).unwrap();
+    assert!((1..=1024).contains(&written));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn oversized_read_vectored_makes_partial_progress() {
+    let (mut stream, mut peer) = pair();
+    peer.write_all(b"x").unwrap();
+    let mut bytes = [0; 1025];
+    let mut slices: Vec<_> = bytes.chunks_mut(1).map(IoSliceMut::new).collect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match stream.read_vectored(&mut slices) {
+            Ok(1) => break,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            result => panic!("expected one byte, got {result:?}"),
+        }
+    }
+    assert_eq!(bytes[0], b'x');
+}
+
 #[test]
 fn tcp_nodelay_changes_only_the_selected_accepted_socket() {
     let (connection, _peer) = pair();
     let (other, _other_peer) = pair();
-    let original = other.lock().socket().unwrap().nodelay().unwrap();
+    let original = other.lock().socket().unwrap().tcp_nodelay().unwrap();
     for enabled in [true, false] {
         connection.set_tcp_nodelay(enabled).unwrap();
         assert_eq!(
-            connection.lock().socket().unwrap().nodelay().unwrap(),
+            connection.lock().socket().unwrap().tcp_nodelay().unwrap(),
             enabled
         );
-        assert_eq!(other.lock().socket().unwrap().nodelay().unwrap(), original);
+        assert_eq!(
+            other.lock().socket().unwrap().tcp_nodelay().unwrap(),
+            original
+        );
     }
 }
 
@@ -850,7 +883,7 @@ fn replacing_plain_waker_keeps_read_watch_without_requeuing_maintenance() {
     peer.write_all(b"c").unwrap();
     // A successful peer write need not be visible on this socket yet.
     // Wait without consuming the byte or dispatching another notification.
-    while !matches!(connection.lock().socket().unwrap().peek(&mut [0]), Ok(1)) {
+    while !matches!(connection.lock().socket().unwrap().peek_byte(), Ok(1)) {
         assert!(Instant::now() < end);
         std::thread::yield_now();
     }
@@ -1260,7 +1293,7 @@ fn tls_client_pool_probe_accepts_tickets_but_rejects_partial_records_and_fin() {
     for fragment in [&wire[..3], &wire[3..7], &wire[7..]] {
         peer.write_all(fragment).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while !matches!(client.lock().socket().unwrap().peek(&mut [0]), Ok(1)) {
+        while !matches!(client.lock().socket().unwrap().peek_byte(), Ok(1)) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }

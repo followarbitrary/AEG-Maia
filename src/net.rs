@@ -1,4 +1,4 @@
-//! Declarative listeners and worker-private, nonblocking TCP and UDP capabilities.
+//! Declarative listeners and worker-private, nonblocking TCP, Unix stream and UDP capabilities.
 //!
 //! The master owns cross-worker listener setup, not all network descriptors.
 //! Workers accept passive connections and initiate active connections through
@@ -24,13 +24,18 @@ mod reactor;
 mod resolver;
 pub mod tls;
 
-pub use connector::{ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint};
+pub use connector::{
+    ConnectOptions, ConnectRequest, Connecting, Connector, RemoteEndpoint, UnixEndpoint,
+};
 pub use datagram::DatagramSocket;
 pub use resolver::{ResolveWatch, Resolver};
 
 use serde::{Deserialize, Serialize};
+use socket2::Socket;
 use std::io::{self, IoSlice, IoSliceMut, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
+#[cfg(any(target_os = "linux", windows, test))]
+use std::net::TcpStream;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -208,30 +213,55 @@ impl Notifications {
 }
 // Pin sockets during Windows polling and off-thread file sends without
 // holding the reactor lock or exposing a raw socket to a module.
-struct TransportSocket(Arc<TcpStream>);
+struct TransportSocket {
+    inner: Arc<Socket>,
+    tcp: bool,
+}
+impl TransportSocket {
+    // socket2 passes the entire vector to recvmsg/sendmsg. Like TcpStream,
+    // submit a legal prefix so oversized requests can make partial progress.
+    fn iov_count(len: usize) -> usize {
+        #[cfg(target_os = "linux")]
+        let len = len.min(libc::UIO_MAXIOV as usize);
+        #[cfg(target_os = "macos")]
+        let len = len.min(libc::IOV_MAX as usize);
+        len
+    }
+    fn peek_byte(&self) -> io::Result<usize> {
+        self.peek(&mut [std::mem::MaybeUninit::uninit()])
+    }
+    fn tcp_socket(&self) -> io::Result<&Arc<Socket>> {
+        if !self.tcp {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(&self.inner)
+    }
+}
 impl std::ops::Deref for TransportSocket {
-    type Target = TcpStream;
-    fn deref(&self) -> &TcpStream {
-        &self.0
+    type Target = Socket;
+    fn deref(&self) -> &Socket {
+        &self.inner
     }
 }
 impl Read for TransportSocket {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.as_ref().read(buf)
+        self.inner.as_ref().read(buf)
     }
     fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        self.0.as_ref().read_vectored(bufs)
+        let count = Self::iov_count(bufs.len());
+        self.inner.as_ref().read_vectored(&mut bufs[..count])
     }
 }
 impl Write for TransportSocket {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.as_ref().write(buf)
+        self.inner.as_ref().write(buf)
     }
     fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
-        self.0.as_ref().write_vectored(bufs)
+        let count = Self::iov_count(bufs.len());
+        self.inner.as_ref().write_vectored(&bufs[..count])
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.as_ref().flush()
+        self.inner.as_ref().flush()
     }
 }
 
@@ -298,7 +328,7 @@ impl ConnectionState {
             }
             None => return false,
         };
-        matches!(socket.peek(&mut [0; 1]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        matches!(socket.peek_byte(), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
     }
     fn info(&self) -> Option<TlsHandshakeInfo> {
         match self.transport.as_ref()? {
@@ -377,7 +407,7 @@ impl ConnectionState {
         }
     }
 }
-/// Owned TCP capability. TLS upgrades replace its internal Read/Write dispatch.
+/// Owned TCP or Unix stream capability. TLS upgrades replace its internal Read/Write dispatch.
 /// The reactor retains only Weak state; neither socket extraction nor cloning is exposed.
 pub struct Connection {
     state: std::sync::Arc<std::sync::Mutex<ConnectionState>>,
@@ -394,8 +424,11 @@ impl std::fmt::Debug for Connection {
 pub type AcceptedConnection = Connection;
 pub type ConnectedConnection = Connection;
 impl Connection {
-    fn from_stream(stream: TcpStream, origin: ConnectionOrigin) -> Self {
-        let stream = TransportSocket(Arc::new(stream));
+    fn from_stream(stream: Socket, origin: ConnectionOrigin, tcp: bool) -> Self {
+        let stream = TransportSocket {
+            inner: Arc::new(stream),
+            tcp,
+        };
         Self {
             origin,
             state: std::sync::Arc::new(std::sync::Mutex::new(ConnectionState {
@@ -419,10 +452,10 @@ impl Connection {
     }
     #[cfg(any(target_os = "linux", windows, test))]
     pub(crate) fn new(stream: TcpStream) -> Self {
-        Self::from_stream(stream, ConnectionOrigin::Accepted)
+        Self::from_stream(stream.into(), ConnectionOrigin::Accepted, true)
     }
-    fn connected(stream: TcpStream) -> Self {
-        Self::from_stream(stream, ConnectionOrigin::Connected)
+    fn connected(stream: Socket, tcp: bool) -> Self {
+        Self::from_stream(stream, ConnectionOrigin::Connected, tcp)
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -505,25 +538,33 @@ impl Connection {
         }
     }
 
+    /// The remote IP address, or `Unsupported` for a Unix stream.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.lock()
             .socket()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
-            .peer_addr()
+            .peer_addr()?
+            .as_socket()
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
+    /// The local IP address, or `Unsupported` for a Unix stream.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.lock()
             .socket()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
-            .local_addr()
+            .local_addr()?
+            .as_socket()
+            .ok_or_else(|| io::ErrorKind::Unsupported.into())
     }
     /// Change TCP_NODELAY on this connection without exposing the socket.
     /// Accepted sockets keep their OS defaults until their module opts in.
+    /// Returns `Unsupported` for a Unix stream.
     pub fn set_tcp_nodelay(&self, enabled: bool) -> io::Result<()> {
         self.lock()
             .socket()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?
-            .set_nodelay(enabled)
+            .tcp_socket()?
+            .set_tcp_nodelay(enabled)
     }
     /// Create the per-connection TLS engine after admission using the
     /// worker's prepared server policy. No file access or registry lookup.
@@ -588,7 +629,10 @@ impl Connection {
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         // Only a live FileSender holds a weak socket reference.
-        if state.socket().is_some_and(|s| Arc::weak_count(&s.0) != 0) {
+        if state
+            .socket()
+            .is_some_and(|s| Arc::weak_count(&s.inner) != 0)
+        {
             return Err(io::Error::other("plaintext file transfer in progress"));
         }
         if timeout.is_zero() || std::time::Instant::now().checked_add(timeout).is_none() {
@@ -646,7 +690,7 @@ impl Connection {
             && matches!(&state.transport, Some(Transport::Tls(s)) if s.is_handshaking())
     }
     /// Return false while the handshake is pending, true on success, or the
-    /// sticky failure (including timeout). Plain TCP is an invalid input.
+    /// sticky failure (including timeout). Plain streams are invalid input.
     /// This checks the deadline without driving any network I/O.
     pub fn tls_ready(&self) -> io::Result<bool> {
         let mut state = self.lock();
@@ -663,7 +707,7 @@ impl Connection {
         }
     }
 
-    /// A Linux TCP short read exhausted that edge. A coalesced close/error
+    /// A Linux stream short read exhausted that edge. A coalesced close/error
     /// or any subsequent readiness notification requires a fresh read.
     #[cfg(target_os = "linux")]
     pub fn can_park_read(&self) -> bool {

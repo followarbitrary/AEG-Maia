@@ -2,7 +2,9 @@
 //! strong references. The registry and the reactor never pin a descriptor.
 use super::{Field, Multiplexer, ProxyHttpVersion, RequestFields};
 use crate::admission::{BufferHint, UpstreamBuffers};
+use crate::reverse_proxy::dial::{Candidates, Endpoint};
 use crate::reverse_proxy::{Permit, Pool, PoolKey};
+#[cfg(test)]
 use aeg_maia::net::RemoteEndpoint;
 use aeg_maia::timer::{TimerId, TimerService};
 use std::io;
@@ -27,12 +29,12 @@ struct Index {
 pub(super) struct Route {
     pub key: Arc<PoolKey>,
     pub version: ProxyHttpVersion,
-    pub endpoint: RemoteEndpoint,
+    pub endpoint: Endpoint,
 }
 
 impl Route {
-    fn matches(&self, route: &Self, peers: &[RemoteEndpoint]) -> bool {
-        self.version == route.version && self.key == route.key && peers.contains(&self.endpoint)
+    fn matches(&self, route: &Self, peers: Candidates<'_>) -> bool {
+        self.version == route.version && self.key == route.key && peers.contains(self.endpoint)
     }
 }
 
@@ -82,7 +84,7 @@ impl Registry {
     pub(super) fn checkout(
         &self,
         route: Route,
-        peers: &[RemoteEndpoint],
+        peers: Candidates<'_>,
         fields: RequestFields<'_>,
         waker: &Waker,
     ) -> io::Result<Checkout> {
@@ -674,7 +676,7 @@ mod tests {
                 tls: None,
             }),
             version: ProxyHttpVersion::V2,
-            endpoint: RemoteEndpoint::new(([127, 0, 0, 1], port).into()).unwrap(),
+            endpoint: Endpoint::Ip(RemoteEndpoint::new(([127, 0, 0, 1], port).into()).unwrap()),
         }
     }
 
@@ -692,8 +694,10 @@ mod tests {
         let count = Arc::new(Count::default());
         let waker = Waker::from(count.clone());
         let checkout = |route: Route| {
-            let peers = [route.endpoint];
-            registry.checkout(route, &peers, &[], &waker).unwrap()
+            let peers = [route.endpoint.ip()];
+            registry
+                .checkout(route, Candidates::Ip(&peers), &[], &waker)
+                .unwrap()
         };
         let primary = route(80);
         let Checkout::Dial(leader) = checkout(primary.clone()) else {
@@ -878,7 +882,7 @@ mod driver_tests {
         let route = super::tests::route(listener.local_addr().unwrap().port());
         let mut attempt = connector
             .connect(ConnectRequest::new(
-                route.endpoint,
+                route.endpoint.ip(),
                 ConnectOptions::default().with_tcp_nodelay(true),
             ))
             .unwrap();
@@ -930,7 +934,7 @@ mod driver_tests {
                 .extended
                 .checkout(
                     route.clone(),
-                    &[route.endpoint],
+                    Candidates::Ip(&[route.endpoint.ip()]),
                     fields,
                     &count.clone().into(),
                 )

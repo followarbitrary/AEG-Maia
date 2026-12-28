@@ -1,7 +1,8 @@
 use super::*;
 use crate::net::ConnectionOrigin;
+use socket2::Domain;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 
 fn request(address: SocketAddr) -> ConnectRequest {
     ConnectRequest::new(
@@ -138,7 +139,7 @@ fn loopback_roundtrip(listener: TcpListener) {
     assert_eq!(connection.peer_addr().unwrap(), address);
     assert_eq!(connection.local_addr().unwrap(), peer.peer_addr().unwrap());
     assert_eq!(connection.peer_addr().unwrap(), peer.local_addr().unwrap());
-    assert!(connection.lock().socket().unwrap().nodelay().unwrap());
+    assert!(connection.lock().socket().unwrap().tcp_nodelay().unwrap());
     let mut byte = [0; 1];
     assert_eq!(
         connection.read(&mut byte).unwrap_err().kind(),
@@ -317,13 +318,12 @@ fn watched_attempts_wake_once_and_cancel_without_leaking_interest() {
 fn zero_so_error_on_unconnected_socket_is_not_success() {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
     socket.set_nonblocking(true).unwrap();
-    let stream: TcpStream = socket.into();
-    assert!(stream.take_error().unwrap().is_none());
+    assert!(socket.take_error().unwrap().is_none());
     // poll can say writable/error for an unconnected socket. A peer check must
     // still reject it, even though SO_ERROR is zero.
-    assert!(!matches!(check_connected(&stream), Ok(true)));
+    assert!(!matches!(check_connected(&socket), Ok(true)));
     let mut attempt = Connecting {
-        stream: Some(Connection::connected(stream)),
+        stream: Some(Connection::connected(socket, true)),
         deadline: Instant::now() + Duration::from_secs(5),
         reactor: Default::default(),
     };
@@ -353,7 +353,10 @@ fn a_nonready_socket_stays_pending_until_cancelled() {
         // the only readiness probe. If it transfers ownership, the original
         // handle lets us continue filling the same socket.
         let mut probe = Connecting {
-            stream: Some(Connection::connected(stream.try_clone().unwrap())),
+            stream: Some(Connection::connected(
+                stream.try_clone().unwrap().into(),
+                true,
+            )),
             deadline,
             reactor: Default::default(),
         };
@@ -391,4 +394,171 @@ fn outbound_socket_is_cloexec_and_nonblocking() {
         unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_NONBLOCK,
         0
     );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unix_endpoint_is_unsupported() {
+    assert_eq!(
+        "unix:/tmp/php.sock"
+            .parse::<UnixEndpoint>()
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Unsupported
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_endpoint_requires_a_valid_absolute_socket_path() {
+    for bad in [
+        "unix:",
+        "unix:relative.sock",
+        "/tmp/php.sock",
+        "unix:/",
+        "unix:/tmp/",
+        "unix:/tmp/a\0b",
+        "unix:@abstract",
+    ] {
+        assert_eq!(
+            bad.parse::<UnixEndpoint>().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    assert!(UnixEndpoint::new(format!("/{}", "a".repeat(256))).is_err());
+    let endpoint: UnixEndpoint = "unix:/run/php/php-fpm.sock".parse().unwrap();
+    assert_eq!(
+        endpoint.path(),
+        std::path::Path::new("/run/php/php-fpm.sock")
+    );
+    assert_eq!(endpoint.to_string(), "unix:/run/php/php-fpm.sock");
+    assert_eq!(endpoint, UnixEndpoint::new(endpoint.path()).unwrap());
+}
+
+#[cfg(unix)]
+fn unix_listener(label: &str) -> (UnixEndpoint, std::os::unix::net::UnixListener) {
+    // Keep the pathname short enough for Darwin's sockaddr_un.
+    let endpoint =
+        UnixEndpoint::new(format!("/tmp/maia-{}-{label}.sock", std::process::id())).unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap();
+    (endpoint, listener)
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_connection_uses_reactor_and_nonblocking_stream_io() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    struct Ready(AtomicBool);
+    impl std::task::Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let (endpoint, listener) = unix_listener("io");
+    let connector = Connector::new();
+    let options = ConnectOptions::default().with_tcp_nodelay(true);
+    let mut attempt = connector.connect_unix(&endpoint, options).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    std::fs::remove_file(endpoint.path()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    let ready = Arc::new(Ready(AtomicBool::new(false)));
+    let deadline = attempt.watch_io(ready.clone().into()).unwrap();
+    let wait = || {
+        while !ready.0.swap(false, Ordering::Relaxed) {
+            assert!(Instant::now() < deadline, "no Unix socket readiness");
+            connector.dispatch_network_events().unwrap();
+        }
+    };
+    wait();
+    let mut stream = finish(&mut attempt).unwrap();
+    assert_terminal(&mut attempt);
+    assert_eq!(stream.origin(), ConnectionOrigin::Connected);
+    assert_eq!(
+        stream.peer_addr().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        stream.local_addr().unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    assert_eq!(
+        stream.set_tcp_nodelay(true).unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+
+    let mut bytes = [0; 4];
+    assert_eq!(
+        stream.read(&mut bytes).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(stream.try_watch_idle(ready.clone().into()));
+    connector.service_connections().unwrap();
+    stream.write_all(b"ping").unwrap();
+    peer.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"ping");
+    peer.write_all(b"pong").unwrap();
+    wait();
+    assert!(!stream.try_watch_idle(ready.clone().into()));
+    stream.read_exact(&mut bytes).unwrap();
+    assert_eq!(&bytes, b"pong");
+    drop(peer);
+    wait();
+    assert_eq!(stream.read(&mut bytes).unwrap(), 0);
+    drop(stream);
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_cancellation_and_deadline_release_socket_and_registration() {
+    let (endpoint, listener) = unix_listener("cancel");
+    let connector = Connector::new();
+    for cancel in [true, false] {
+        let mut attempt = connector
+            .connect_unix(&endpoint, ConnectOptions::default())
+            .unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let deadline = attempt.watch_io(std::task::Waker::noop().clone()).unwrap();
+        connector.service_connections().unwrap();
+        if cancel {
+            attempt.cancel();
+        } else {
+            assert_eq!(
+                attempt.poll_at(deadline).unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+        }
+        assert_terminal(&mut attempt);
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        connector.service_connections().unwrap();
+        assert!(connector.reactor.lock().unwrap().no_registrations());
+    }
+    std::fs::remove_file(endpoint.path()).unwrap();
+    assert_eq!(
+        connector
+            .connect_unix(&endpoint, ConnectOptions::default())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unix_full_listen_queue_is_a_failed_attempt_not_a_writable_connection() {
+    let (endpoint, listener) = unix_listener("busy");
+    socket2::SockRef::from(&listener).listen(0).unwrap();
+    let connector = Connector::new();
+    let _first = connector
+        .connect_unix(&endpoint, ConnectOptions::default())
+        .unwrap();
+    let full = connector.connect_unix(&endpoint, ConnectOptions::default());
+    std::fs::remove_file(endpoint.path()).unwrap();
+    assert_eq!(full.unwrap_err().kind(), io::ErrorKind::WouldBlock);
 }

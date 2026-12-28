@@ -149,7 +149,7 @@ flowchart TB
     Master -->|"绑定或复用"| Listeners
     Master <-->|"控制通道"| Loop["worker 事件循环<br/>控制消息 · 定时器"]
     Listeners --> IO
-    Loop --> IO["Acceptor / Connector<br/>TCP · TLS · UDP · QUIC"]
+    Loop --> IO["Acceptor / Connector<br/>TCP · Unix · TLS · UDP · QUIC"]
     Loop --> Local["worker 私有服务<br/>事件总线 · 内存池 · 日志"]
     IO --> Mods["业务模块<br/>HTTP · Echo · 自定义模块"]
     Local --> Mods
@@ -269,8 +269,9 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 ```
 
 - `RemoteEndpoint` 只接受具体的数字 IP 和非零端口。使用域名时，先调用 [`Resolver::lookup(host, port)`](<src/net/resolver.rs>)，再将返回的候选地址交给 `Connector`。调用方负责安排后续轮询和超时。返回 `Ok(None)` 表示查询正在排队或执行，`Ok(Some(peers))` 包含至多 8 个去重后的 IPv4 或 IPv6 地址。
+- Unix 平台可用 `let peer: aeg_maia::net::UnixEndpoint = "unix:/run/app.sock".parse()?;` 描述本机流式套接字，调用 `ctx.connector.connect_unix(&peer, ConnectOptions::default())?` 得到同样的 `Connecting`。路径必须是绝对路径，配置检查不访问文件系统。套接字文件由上游服务创建和清理。非 Unix 平台会返回 `Unsupported`。
 - `Connector` 在连接前将 socket 设为非阻塞。`poll` 以零等待探测就绪状态，结合 `SO_ERROR` 和对端地址确认连接。默认超时 5 秒，使用单调时钟。回调不应循环忙等。
-- `Connection` 统一提供 `Read`、`Write` 和地址查询。`AcceptedConnection` 和 `ConnectedConnection` 是兼容别名，`ConnectionOrigin` 区分来源。模块不能提取或克隆底层 socket。
+- `Connection` 统一提供 `Read` 和 `Write`。Unix 连接的 IP 地址查询和 TCP 专属选项返回 `Unsupported`。`AcceptedConnection` 和 `ConnectedConnection` 是兼容别名，`ConnectionOrigin` 区分来源。模块不能提取或克隆底层 socket。
 - 模块在后续 tick 中调用 `Connecting::poll`。成功建立的连接随即注册到 worker 的网络事件循环，可以通过 `Connection::watch_io` 等待读写就绪。应用层协议、候选地址回退和连接池由各模块管理，HTTP 的实现见[反向代理](modules/http/README.md#反向代理)。
 
 反向代理使用 `Resolver::lookup_watched` 等待解析结果，持有 `ResolveWatch` 直到再次查询或取消。在 Linux 和 Windows 上，解析完成后都会唤醒 worker。建连期间若 `Connecting::poll` 返回 `Ok(None)`，可调用 `Connecting::watch_io` 注册一次性通知，并用返回的截止时间安排超时检查。在通知或期限到达时再次检查连接，仍处于等待状态时重新订阅。

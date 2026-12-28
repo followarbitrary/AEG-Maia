@@ -37,7 +37,7 @@ use crate::{
     Reply, Request, Response, StreamResponse, WebSocketUpstream,
 };
 use aeg_maia::net::tls::{ClientTlsKey, TlsContextManager};
-use aeg_maia::net::{ConnectOptions, RemoteEndpoint};
+use aeg_maia::net::{ConnectOptions, RemoteEndpoint, UnixEndpoint};
 pub(crate) use pool::Pool;
 use pool::Socket;
 use response::Decoder;
@@ -52,6 +52,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone)]
 enum Target {
     Fixed(Arc<[RemoteEndpoint]>),
+    Unix(UnixEndpoint),
     Name { host: Arc<str>, port: u16 },
 }
 
@@ -68,13 +69,24 @@ struct PoolKey {
 
 struct Upstream {
     host: String,
-    port: u16,
-    peer: Option<RemoteEndpoint>,
+    target: Target,
     tls: Option<ProxyTlsConfig>,
 }
 
 impl Upstream {
     fn parse(value: &str, options: Option<&ProxyTlsConfig>) -> Result<Self, String> {
+        // A bare unix:9000 still names a DNS host and a TCP port.
+        if value.starts_with("unix:/") {
+            if options.is_some() {
+                return Err("proxy_tls conflicts with a Unix socket upstream".into());
+            }
+            let endpoint = value.parse::<UnixEndpoint>().map_err(|e| e.to_string())?;
+            return Ok(Self {
+                host: "localhost".into(),
+                target: Target::Unix(endpoint),
+                tls: None,
+            });
+        }
         let (authority, default_port, tls) = match value.split_once("://") {
             Some((scheme, rest))
                 if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("wss") =>
@@ -98,8 +110,10 @@ impl Upstream {
             .or(default_port)
             .ok_or("missing upstream port")?;
         let mut host = parsed.host;
-        let peer = if let Ok(ip) = host.parse::<IpAddr>() {
-            Some(RemoteEndpoint::new(SocketAddr::new(ip, port)).map_err(|e| e.to_string())?)
+        let target = if let Ok(ip) = host.parse::<IpAddr>() {
+            Target::Fixed(Arc::from([
+                RemoteEndpoint::new(SocketAddr::new(ip, port)).map_err(|e| e.to_string())?
+            ]))
         } else {
             if host.bytes().all(|b| b.is_ascii_digit()) {
                 return Err("invalid numeric hostname".into());
@@ -112,20 +126,19 @@ impl Upstream {
             {
                 host.push('.');
             }
-            None
+            Target::Name {
+                host: Arc::from(host.as_str()),
+                port,
+            }
         };
-        Ok(Self {
-            host,
-            port,
-            peer,
-            tls,
-        })
+        Ok(Self { host, target, tls })
     }
 
     fn authority(&self) -> String {
-        match self.peer {
-            Some(peer) => peer.address().to_string(),
-            None => format!("{}:{}", self.host, self.port),
+        match &self.target {
+            Target::Fixed(peers) => peers[0].address().to_string(),
+            Target::Unix(endpoint) => endpoint.to_string(),
+            Target::Name { host, port } => format!("{host}:{port}"),
         }
     }
 
@@ -141,20 +154,13 @@ impl Upstream {
             .tls
             .map(|policy| tls::ClientTls::prepare(contexts, &policy, &self.host))
             .transpose()?;
-        let target = match self.peer {
-            Some(peer) => Target::Fixed(Arc::from([peer])),
-            None => Target::Name {
-                host: self.host.into(),
-                port: self.port,
-            },
-        };
         Ok(Origin {
             key: Arc::new(PoolKey {
                 site,
                 authority,
                 tls: tls.as_ref().map(|client| client.http1.key().clone()),
             }),
-            target,
+            target: self.target,
             tls: tls.map(Arc::new),
             weight,
             max_in_flight,
@@ -169,6 +175,17 @@ struct Origin {
     tls: Option<Arc<tls::ClientTls>>,
     weight: u16,
     max_in_flight: usize,
+}
+
+impl Origin {
+    // The pool and balancing key includes the full Unix path. Never put
+    // that filesystem name in Host, :authority or a health probe.
+    fn authority(&self) -> &str {
+        match self.target {
+            Target::Unix(_) => "localhost",
+            _ => &self.key.authority,
+        }
+    }
 }
 
 /// One worker's HTTP and WebSocket upstreams. Clones share scheduling and health.
@@ -313,6 +330,7 @@ impl ReverseProxyHandler {
     }
 
     /// Accept `host:port`, `http://host[:port]` or `https://host[:port]`.
+    /// On Unix, `unix:/absolute/path` selects a local stream socket.
     /// The `ws` and `wss` aliases select the same transports as HTTP and HTTPS.
     /// Call [`Self::with_websocket`] to enable upgrades on the handler.
     pub fn from_authority(value: &str) -> Result<Self, String> {
@@ -543,7 +561,7 @@ impl ReverseProxyHandler {
                 Some(multiplexed::Opening::new(version, fields)),
             )
         } else {
-            let head = prepared.encode(&origin.key.authority, self.forwarded_hosts.get())?;
+            let head = prepared.encode(origin.authority(), self.forwarded_hosts.get())?;
             (
                 RequestBody {
                     output: head.bytes,
@@ -935,14 +953,14 @@ impl Relay {
         // The encoder recorded the exact span of the synthetic Host. Retain
         // all other header and body bytes, including buffered chunk framing.
         if self.opening.is_none() {
-            let old_len = self.origin.key.authority.len();
-            self.head_len = self.head_len - old_len + origin.key.authority.len();
+            let old_len = self.origin.authority().len();
+            self.head_len = self.head_len - old_len + origin.authority().len();
             if self.head_len > request::MAX_HEAD_BYTES {
                 return Err(431);
             }
             self.upload.output.splice(
                 self.host_offset..self.host_offset + old_len,
-                origin.key.authority.bytes(),
+                origin.authority().bytes(),
             );
         }
         self.socket = None;
@@ -2184,6 +2202,149 @@ mod tests {
                 assert_eq!(wire.contains("Public.test:8080"), expected, "{wire}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_proxy_reuses_only_the_same_socket_path_and_sends_localhost() {
+        use std::os::unix::net::UnixListener;
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let mut listeners = Vec::new();
+        for suffix in ["a", "b"] {
+            let path = format!("/tmp/maia-proxy-{}-{suffix}.sock", std::process::id());
+            let listener = UnixListener::bind(&path).unwrap();
+            let handler = ReverseProxyHandler::from_authority(&format!("unix:{path}")).unwrap();
+            listeners.push((listener, handler, path));
+        }
+        let mut peers = [None, None];
+        for (index, reused) in [(0, false), (1, false), (0, true)] {
+            let (listener, handler, path) = &listeners[index];
+            let mut relay = handler.start(&test_request(), false).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let poll = |r: &mut Relay| {
+                assert!(Instant::now() < deadline);
+                r.poll(&worker, Waker::noop(), true).unwrap()
+            };
+            while !matches!(poll(&mut relay), ExchangePoll::Wait(None)) {
+                std::thread::yield_now();
+            }
+            assert_eq!(relay.dial.reused, reused);
+            let mut peer = if reused {
+                peers[index].take().unwrap()
+            } else {
+                listener.accept().unwrap().0
+            };
+            peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+            let mut bytes = Vec::new();
+            while !bytes.ends_with(b"\r\n\r\n") {
+                let mut buf = [0; 1024];
+                let n = peer.read(&mut buf).unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&buf[..n]);
+            }
+            let wire = std::str::from_utf8(&bytes).unwrap();
+            assert!(wire.contains("\r\nHost: localhost\r\n"));
+            assert!(!wire.contains(path));
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            let mut response = loop {
+                if let ExchangePoll::Ready { response, .. } = poll(&mut relay) {
+                    break response;
+                }
+                std::thread::yield_now();
+            };
+            let mut body = [0; 2];
+            response.reader.read_exact(&mut body).unwrap();
+            assert_eq!(&body, b"ok");
+            peers[index] = Some(peer);
+        }
+        for (_, _, path) in listeners {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_proxy_reconnects_after_a_stale_checkout_without_checking_out_again() {
+        use std::os::unix::net::UnixListener;
+        let path = format!("/tmp/maia-retry-{}.sock", std::process::id());
+        let listener = UnixListener::bind(&path).unwrap();
+        let handler = ReverseProxyHandler::from_authority(&format!("unix:{path}")).unwrap();
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &crate::HttpConfig::default(),
+        );
+        let mut relay = handler.start(&test_request(), false).unwrap();
+        let idle = || {
+            let mut dial = Dial::new(Instant::now(), relay.setup_deadline, 1);
+            let socket = loop {
+                if let Some(socket) = dial
+                    .poll(&relay.origin, None, false, false, &worker, Waker::noop())
+                    .unwrap()
+                {
+                    break socket;
+                }
+                std::thread::yield_now();
+            };
+            worker.upstreams.put(relay.origin.key.clone(), socket);
+            listener.accept().unwrap().0
+        };
+        let _older = idle();
+        let newest = idle();
+        relay.socket = relay
+            .dial
+            .poll(
+                &relay.origin,
+                relay.selected.as_ref(),
+                true,
+                false,
+                &worker,
+                Waker::noop(),
+            )
+            .unwrap();
+        assert!(relay.dial.reused);
+        // Close after the idle probe and before the first request byte.
+        drop(newest);
+        let poll = |relay: &mut Relay| relay.poll(&worker, Waker::noop(), true).unwrap();
+        assert!(matches!(poll(&mut relay), ExchangePoll::Yield));
+        assert!(!relay.started && relay.socket.is_none());
+        while !matches!(poll(&mut relay), ExchangePoll::Wait(None)) {
+            std::thread::yield_now();
+        }
+        std::fs::remove_file(path).unwrap();
+        assert!(!relay.dial.reused);
+        listener.set_nonblocking(true).unwrap();
+        listener.accept().expect("fresh Unix connection");
+    }
+
+    #[test]
+    fn unix_hostname_with_a_port_remains_a_dns_target() {
+        let tls = ProxyTlsConfig::default();
+        for policy in [None, Some(&tls)] {
+            let upstream = Upstream::parse("unix:9000", policy).unwrap();
+            assert_eq!(upstream.authority(), "unix:9000");
+            assert!(matches!(upstream.target, Target::Name { port: 9000, .. }));
+            assert_eq!(upstream.tls.is_some(), policy.is_some());
+        }
+        assert!(Upstream::parse("unix:relative.sock", None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_backend_config_validates_transport_before_dial() {
+        let parse = |t: &str| crate::HttpConfig::parse(Some(&toml::from_str(t).unwrap()));
+        let base = "[[routes]]\nproxy_pass = 'unix:/run/app.sock'\n";
+        assert!(parse(base).is_ok());
+        assert!(parse(&format!("{base}proxy_http_version = 'v2'")).is_ok());
+        assert!(parse(&format!("{base}proxy_http_version = 'v3'")).is_err());
+        assert!(parse(&format!("{base}proxy_tls = {{}}")).is_err());
+        assert!(parse("[[routes]]\nproxy_pass = 'unix:app.sock'").is_err());
+        assert!(parse("[upstreams.app]\nbackends = [{address='unix:/run/app.sock'}]\n[[routes]]\nproxy_upstream = 'app'").is_ok());
     }
 
     #[test]

@@ -270,7 +270,7 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 
 - `RemoteEndpoint` 只接受具体的数字 IP 和非零端口。使用域名时，先调用 [`Resolver::lookup(host, port)`](<src/net/resolver.rs>)，再将返回的候选地址交给 `Connector`。调用方负责安排后续轮询和超时。返回 `Ok(None)` 表示查询正在排队或执行，`Ok(Some(peers))` 包含至多 8 个去重后的 IPv4 或 IPv6 地址。
 - Unix 平台可用 `let peer: aeg_maia::net::UnixEndpoint = "unix:/run/app.sock".parse()?;` 描述本机流式套接字，调用 `ctx.connector.connect_unix(&peer, ConnectOptions::default())?` 得到同样的 `Connecting`。路径必须是绝对路径，配置检查不访问文件系统。套接字文件由上游服务创建和清理。非 Unix 平台会返回 `Unsupported`。
-- `Connector` 在连接前将 socket 设为非阻塞。`poll` 以零等待探测就绪状态，结合 `SO_ERROR` 和对端地址确认连接。默认超时 5 秒，使用单调时钟。回调不应循环忙等。
+- `Connector` 在连接前将 socket 设为非阻塞。如果系统调用已同步成功，`poll` 会跳过重复探测。异步连接会以零等待探测就绪状态，结合 `SO_ERROR` 和对端地址确认连接。默认超时 5 秒，使用单调时钟。回调不应循环忙等。
 - `Connection` 统一提供 `Read` 和 `Write`。Unix 连接的 IP 地址查询和 TCP 专属选项返回 `Unsupported`。`AcceptedConnection` 和 `ConnectedConnection` 是兼容别名，`ConnectionOrigin` 区分来源。模块不能提取或克隆底层 socket。
 - 模块在后续 tick 中调用 `Connecting::poll`。成功建立的连接随即注册到 worker 的网络事件循环，可以通过 `Connection::watch_io` 等待读写就绪。应用层协议、候选地址回退和连接池由各模块管理，HTTP 的实现见[反向代理](modules/http/README.md#反向代理)。
 

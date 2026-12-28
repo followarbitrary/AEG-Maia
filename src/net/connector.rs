@@ -309,22 +309,27 @@ impl Connector {
         })?;
         let tcp = address.is_ipv4() || address.is_ipv6();
         // socket2 sets Unix CLOEXEC / Windows noninheritability at creation.
-        let socket = Socket::new(address.domain(), Type::STREAM, tcp.then_some(Protocol::TCP))?;
-        // Must precede connect: even the very first system call cannot block.
+        // Set SOCK_NONBLOCK at creation on Linux to avoid two fcntl calls.
+        let kind = Type::STREAM;
+        #[cfg(target_os = "linux")]
+        let kind = kind.nonblocking();
+        let socket = Socket::new(address.domain(), kind, tcp.then_some(Protocol::TCP))?;
+        #[cfg(not(target_os = "linux"))]
         socket.set_nonblocking(true)?;
         if let Some(enabled) = options.tcp_nodelay.filter(|_| tcp) {
             socket.set_tcp_nodelay(enabled)?;
         }
-        match socket.connect(&address) {
-            Ok(()) => {}
+        let connected = match socket.connect(&address) {
+            Ok(()) => true,
             // A full Linux AF_UNIX listen queue returns EAGAIN without starting
             // an attempt. Watching the orphan socket for writability would spin.
             Err(error) if !tcp && error.kind() == io::ErrorKind::WouldBlock => return Err(error),
-            Err(error) if connect_pending(&error) => {}
+            Err(error) if connect_pending(&error) => false,
             Err(error) => return Err(error), // RAII closes every failed socket.
-        }
+        };
         Ok(Connecting {
             stream: Some(Connection::connected(socket, tcp)),
+            connected,
             deadline,
             reactor: self.reactor.clone(),
         })
@@ -338,9 +343,10 @@ impl Connector {
 #[derive(Debug)]
 #[must_use = "poll the attempt on worker ticks or drop/cancel it"]
 pub struct Connecting {
-    // A pending socket shares the normal one-shot readiness path. Only a
-    // successful peer and SO_ERROR check can transfer the I/O capability.
     stream: Option<Connection>,
+    // Only an explicit success from connect(2) can skip the readiness,
+    // SO_ERROR and peer checks required for an asynchronous attempt.
+    connected: bool,
     deadline: Instant,
     pub(super) reactor: std::sync::Arc<std::sync::Mutex<ConnectionReactor>>,
 }
@@ -385,6 +391,8 @@ impl Connecting {
                     io::ErrorKind::TimedOut,
                     "stream connect timed out",
                 ))
+            } else if self.connected {
+                Ok(true)
             } else {
                 check_connected(state.socket().expect("active stream attempt"))
             }

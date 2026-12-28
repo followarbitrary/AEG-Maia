@@ -324,6 +324,7 @@ fn zero_so_error_on_unconnected_socket_is_not_success() {
     assert!(!matches!(check_connected(&socket), Ok(true)));
     let mut attempt = Connecting {
         stream: Some(Connection::connected(socket, true)),
+        connected: false,
         deadline: Instant::now() + Duration::from_secs(5),
         reactor: Default::default(),
     };
@@ -357,6 +358,7 @@ fn a_nonready_socket_stays_pending_until_cancelled() {
                 stream.try_clone().unwrap().into(),
                 true,
             )),
+            connected: false,
             deadline,
             reactor: Default::default(),
         };
@@ -442,6 +444,58 @@ fn unix_listener(label: &str) -> (UnixEndpoint, std::os::unix::net::UnixListener
         UnixEndpoint::new(format!("/tmp/maia-{}-{label}.sock", std::process::id())).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(endpoint.path()).unwrap();
     (endpoint, listener)
+}
+
+#[cfg(unix)]
+#[test]
+fn synchronous_unix_connect_does_not_wait_for_write_credit_again() {
+    let (endpoint, listener) = unix_listener("credit");
+    let connector = Connector::new();
+    let mut attempt = connector
+        .connect_unix(&endpoint, ConnectOptions::default())
+        .unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    std::fs::remove_file(endpoint.path()).unwrap();
+
+    // Fill the socket through the test's private handle. A second readiness
+    // probe would now call an already established connection pending.
+    let stream = attempt.stream.as_mut().unwrap();
+    let data = [0; 8192];
+    loop {
+        assert!(Instant::now() < attempt.deadline);
+        match stream.write(&data) {
+            Ok(0) => panic!("zero write before send buffer full"),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("fill send buffer: {e}"),
+        }
+    }
+    let stream = attempt.poll().unwrap().expect("connect already succeeded");
+    assert_terminal(&mut attempt);
+    drop(stream);
+    connector.service_connections().unwrap();
+    assert!(connector.reactor.lock().unwrap().no_registrations());
+}
+
+#[cfg(unix)]
+#[test]
+fn synchronous_unix_connect_preserves_deferred_registration_failure() {
+    let (endpoint, listener) = unix_listener("failed-watch");
+    let connector = Connector::new();
+    let mut attempt = connector
+        .connect_unix(&endpoint, ConnectOptions::default())
+        .unwrap();
+    let (_peer, _) = listener.accept().unwrap();
+    std::fs::remove_file(endpoint.path()).unwrap();
+    let deadline = attempt.watch_io(std::task::Waker::noop().clone()).unwrap();
+    connector.reactor.lock().unwrap().next_interest_error =
+        Some(io::Error::from_raw_os_error(libc::ENOSPC));
+    connector.service_connections().unwrap();
+    assert_eq!(
+        attempt.poll_at(deadline).unwrap_err().raw_os_error(),
+        Some(libc::ENOSPC)
+    );
+    assert_terminal(&mut attempt);
 }
 
 #[cfg(unix)]

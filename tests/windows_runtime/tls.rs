@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 #[path = "../http_runtime/h2_client.rs"]
 mod h2_client;
+#[path = "quic_upgrade.rs"]
+mod quic_upgrade;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -398,11 +400,21 @@ fn verified_http3_get_over_msquic_before_and_after_reload() {
     certificates(&runtime);
     let addr = udp_listener();
     runtime.start(&config(addr, "v3", "first"));
-    for expected in ["first", "second"] {
+    for expected in ["first", "second", "third"] {
         if expected == "second" {
             runtime.reload(&config(addr, "v3", expected));
             runtime.wait_log("master: active generation=2");
             runtime.wait_log("master: reaped generation=1 slot=0");
+        } else if expected == "third" {
+            runtime.write(&config(addr, "v3", expected));
+            runtime.upgrade("third").wait();
+            runtime.wait_for("HTTP/3 successor activation", || {
+                runtime
+                    .logs()
+                    .matches("master: active generation=1")
+                    .count()
+                    == 2
+            });
         }
         let response = Command::new("pwsh")
             .current_dir(&runtime.dir)

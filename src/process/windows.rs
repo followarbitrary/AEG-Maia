@@ -17,7 +17,8 @@ use crate::{
     module::{PeerInfo, Registry},
     net::ListenerBinding,
     platform::windows::{
-        Channel, FileId, Job, Namespace, Winsock, duplicate, file_id, import, owned, wide,
+        Channel, FileId, Job, Namespace, Winsock, duplicate, duplicate_handle, file_id, import,
+        owned, wide,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -33,7 +34,7 @@ use std::{
     },
     path::Path,
     process::{Command, Stdio},
-    ptr::{null, null_mut},
+    ptr::null,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -64,25 +65,7 @@ impl LogFile {
     }
 
     fn duplicate(&self, master: &OwnedHandle) -> io::Result<File> {
-        let mut raw = null_mut();
-        // SAFETY: the source handle belongs to the PID-checked pipe server.
-        // DuplicateHandle creates a new, noninheritable handle in this process.
-        // Never take ownership of a raw value read directly from the wire.
-        let copy = unsafe {
-            if DuplicateHandle(
-                master.as_raw_handle(),
-                self.handle as HANDLE,
-                GetCurrentProcess(),
-                &mut raw,
-                0,
-                0,
-                DUPLICATE_SAME_ACCESS,
-            ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            File::from(owned(raw)?)
-        };
+        let copy = File::from(duplicate_handle(master, self.handle)?);
         if file_id(&copy)? != self.id {
             return Err(io::Error::other("worker log file identity mismatch"));
         }
@@ -161,11 +144,23 @@ fn pid_file(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-// Windows byte locks are mandatory. Lock a byte beyond any PID text, so
-// control clients can still read the PID. Closing the handle releases the lock.
-fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
+const MAX_PID_BYTES: u64 = 32;
+const PID_SLOT: u32 = 4096;
+const PUBLICATION: u32 = PID_SLOT + 2;
+
+// Byte-range locks belong to the locking process. Each successor locks the
+// other byte before publication. Control readers test both in one operation.
+fn try_lock(file: &File, slot: Option<u32>) -> io::Result<bool> {
+    match slot {
+        Some(index) => try_lock_range(file, PID_SLOT + index, 1, true),
+        None => try_lock_range(file, PID_SLOT, 2, false),
+    }
+}
+
+// The lock is released by closing this independent open of the PID file.
+fn try_lock_range(file: &File, offset: u32, len: u32, exclusive: bool) -> io::Result<bool> {
     let mut position = OVERLAPPED::default();
-    position.Anonymous.Anonymous.Offset = 4096;
+    position.Anonymous.Anonymous.Offset = offset;
     let flags = LOCKFILE_FAIL_IMMEDIATELY
         | if exclusive {
             LOCKFILE_EXCLUSIVE_LOCK
@@ -173,7 +168,7 @@ fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
             0
         };
     // SAFETY: synchronous file and stack-owned offset for the whole call.
-    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut position) } != 0 {
+    if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, len, 0, &mut position) } != 0 {
         return Ok(true);
     }
     let err = io::Error::last_os_error();
@@ -184,13 +179,25 @@ fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
     }
 }
 
+fn try_publish(file: &File) -> io::Result<bool> {
+    try_lock_range(file, PUBLICATION, 1, true)
+}
+
 struct PidFile {
     file: File,
     id: FileId,
+    // Only the write handle is duplicated. Dropping the separate lock file
+    // always frees this master's byte, even while a successor is running.
+    _lock: Option<File>,
+    slot: u32,
 }
 impl PidFile {
     fn prepare(path: &Path, configs: &[ConfigSource]) -> Result<Self> {
-        let file = match pid_file(path, true) {
+        Self::open(path, configs, true)
+    }
+
+    fn open(path: &Path, configs: &[ConfigSource], create: bool) -> Result<Self> {
+        let file = match pid_file(path, create) {
             Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
                 return Err(format!("master already running or PID file in use: {e}").into());
             }
@@ -200,10 +207,31 @@ impl PidFile {
         if configs.iter().any(|source| id == source.id) {
             return Err("PID file must not refer to the configuration file".into());
         }
-        if !try_lock(&file, true)? {
+        if !create {
+            return Ok(Self {
+                file,
+                id,
+                _lock: None,
+                slot: 0,
+            });
+        }
+        Self::locked(file, pid_file(path, false)?, 0)
+    }
+
+    fn locked(file: File, lock: File, slot: u32) -> Result<Self> {
+        let id = file_id(&file)?;
+        if slot > 1 || file_id(&lock)? != id {
+            return Err("invalid PID lock identity".into());
+        }
+        if !try_lock(&lock, Some(slot))? {
             return Err("master already running".into());
         }
-        Ok(Self { file, id })
+        Ok(Self {
+            file,
+            id,
+            _lock: Some(lock),
+            slot,
+        })
     }
     fn publish(&self) -> io::Result<()> {
         self.file.set_len(0)?;
@@ -214,7 +242,7 @@ impl PidFile {
 
 pub fn is_master_running(path: &Path) -> bool {
     pid_file(path, false)
-        .and_then(|file| try_lock(&file, false))
+        .and_then(|file| try_lock(&file, None))
         .is_ok_and(|free| !free)
 }
 
@@ -238,19 +266,39 @@ fn event(id: FileId, pid: u32, control: Control) -> Vec<u16> {
     ))
 }
 
+fn running_master(path: &Path) -> Result<(File, i32)> {
+    let file = pid_file(path, false)?;
+    let pid = read_running_pid(&file)?;
+    Ok((file, pid))
+}
+
+fn read_running_pid(file: &File) -> Result<i32> {
+    if try_lock(file, None)? {
+        return Err("pid file is not locked by a running master".into());
+    }
+    let mut value = String::new();
+    file.take(MAX_PID_BYTES + 1).read_to_string(&mut value)?;
+    let pid: i32 = value.trim().parse()?;
+    if pid <= 1 || value.len() as u64 > MAX_PID_BYTES {
+        return Err("invalid master pid".into());
+    }
+    Ok(pid)
+}
+
 /// Success acknowledges event delivery. The running master validates reloads.
 pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String> {
     (|| -> Result<i32> {
+        // Keep PID selection and event delivery on the same side of commit.
+        // A tentative PID may still be rolled back until the decision is final.
         let file = pid_file(path, false)?;
-        if try_lock(&file, false)? {
-            return Err("pid file is not locked by a running master".into());
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !try_lock_range(&file, PUBLICATION, 1, false)? {
+            if Instant::now() >= deadline {
+                return Err("timed out waiting for PID publication".into());
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
-        let mut value = String::new();
-        (&file).take(32).read_to_string(&mut value)?;
-        let pid: i32 = value.trim().parse()?;
-        if pid <= 1 {
-            return Err("invalid master pid".into());
-        }
+        let pid = read_running_pid(&file)?;
         let name = event(file_id(&file)?, pid as u32, command);
         // SAFETY: name is NUL-terminated and the event is owned until SetEvent returns.
         unsafe {
@@ -303,6 +351,20 @@ struct Poller {
     _console: ConsoleHandler,
 }
 impl Poller {
+    // A stop can arrive after the last supervisor wait and before PID
+    // publication. Preserve it for the next turn if it vetoes a handoff.
+    fn stop_pending(&self) -> io::Result<bool> {
+        // SAFETY: this is a zero-time wait on our live auto-reset stop event.
+        match unsafe { WaitForSingleObject(self.stop.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => {
+                INTERRUPTED.store(true, Ordering::Release);
+                Ok(true)
+            }
+            WAIT_TIMEOUT => Ok(INTERRUPTED.load(Ordering::Acquire)),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
     fn new(pid: &PidFile) -> io::Result<Self> {
         let create = |control| -> io::Result<OwnedHandle> {
             let name = event(pid.id, std::process::id(), control);
@@ -352,6 +414,16 @@ impl Poller {
 }
 
 #[derive(Serialize, Deserialize)]
+struct RelayRoute {
+    listener: usize,
+    label: u64,
+    index: usize,
+    handle: usize,
+}
+
+type RelaySender = crate::platform::windows::relay::Sender;
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Snapshot {
     tls_certificates: [u8; 32],
@@ -359,6 +431,10 @@ struct Snapshot {
     tcp: Vec<ListenerBinding>,
     udp: Vec<ListenerBinding>,
     handoff: Vec<crate::net::quic::Handoff>,
+    relay_token: Option<String>,
+    routes: Vec<RelayRoute>,
+    // One (incarnation, source handle) per local predecessor, shared across listeners.
+    local_inboxes: BTreeMap<usize, (u64, usize)>,
     peers: Vec<PeerInfo>,
     reaped: BTreeMap<usize, u64>,
     logs: Vec<LogFile>,
@@ -381,15 +457,49 @@ fn spawn_worker<'a>(
     live: impl Iterator<Item = PeerInfo>,
     reaped: &BTreeMap<usize, u64>,
     logger: &Logger,
-) -> Result<(i32, Channel)> {
+) -> Result<(i32, Channel, Option<Arc<RelaySender>>)> {
     let (tcp, tcp_sockets): (Vec<_>, Vec<_>) = tcp.map(|(b, s)| (b.clone(), s)).unzip();
     let (udp, udp_sockets): (Vec<_>, Vec<_>) = udp.map(|(b, s)| (b.clone(), s)).unzip();
+    let mut pinned = BTreeMap::new();
+    let mut routes = Vec::new();
+    let mut local_inboxes = BTreeMap::new();
+    for (listener, plan) in handoff.iter().enumerate() {
+        for target in &plan.previous {
+            if let Some(inbox) = &target.inbox {
+                local_inboxes.entry(target.slot).or_insert_with(|| {
+                    let (incarnation, sender) = inbox.snapshot();
+                    let handle = sender.handle();
+                    pinned.insert(handle, sender);
+                    (incarnation, handle)
+                });
+            }
+        }
+        for target in &plan.external {
+            let handle = target.tx.handle();
+            pinned.entry(handle).or_insert_with(|| target.tx.clone());
+            routes.push(RelayRoute {
+                listener,
+                label: target.label,
+                index: target.index,
+                handle,
+            });
+        }
+    }
+    let (relay_token, relay) = if udp.is_empty() {
+        (None, None)
+    } else {
+        let (token, relay) = RelaySender::listen()?;
+        (Some(token), Some(relay))
+    };
     let snapshot = serde_json::to_vec(&Snapshot {
         tls_certificates,
         namespace: namespace.0.clone(),
         tcp,
         udp,
         handoff,
+        relay_token,
+        routes,
+        local_inboxes,
         peers: live.collect(),
         reaped: reaped.clone(),
         logs: logger
@@ -428,7 +538,9 @@ fn spawn_worker<'a>(
             return Err(e);
         }
     }
-    Ok((pid as i32, channel))
+    let sender =
+        relay.map(|pipe| Arc::new(RelaySender::new(pipe, pid, pinned.into_values().collect())));
+    Ok((pid as i32, channel, sender))
 }
 
 pub(crate) fn is_worker() -> bool {
@@ -474,16 +586,51 @@ fn run_child(bootstrap: &str, registry: Registry) -> Result<()> {
 }
 
 fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i32> {
+    use crate::net::quic::{LocalInbox, UpgradeTarget};
     let deadline = Instant::now() + Duration::from_secs(30);
     let snapshot: Snapshot = serde_json::from_slice(&channel.initial(deadline)?)?;
-    if snapshot.tcp.len() + snapshot.udp.len() > 4096 {
+    if snapshot.tcp.len() + snapshot.udp.len() > 4096
+        || snapshot.udp.len() != snapshot.handoff.len()
+        || snapshot.udp.is_empty() != snapshot.relay_token.is_none()
+    {
         return Err("invalid worker listener count".into());
     }
     let _winsock = Winsock::start()?;
     let mut listeners = worker::Listeners {
         handoff: snapshot.handoff,
+        upgrade_inbox: snapshot
+            .relay_token
+            .map(|token| Channel::connect(&token, pid))
+            .transpose()?,
         ..Default::default()
     };
+    let mut senders = BTreeMap::new();
+    let mut local_inboxes = BTreeMap::new();
+    for (slot, (incarnation, handle)) in snapshot.local_inboxes {
+        let tx = RelaySender::import(&mut senders, pid, handle)?;
+        local_inboxes.insert(slot, LocalInbox::new(incarnation, tx.clone()));
+    }
+    for plan in &mut listeners.handoff {
+        for target in &mut plan.previous {
+            target.inbox = local_inboxes.get(&target.slot).cloned();
+        }
+    }
+    drop(local_inboxes);
+    for route in snapshot.routes {
+        let plan = listeners
+            .handoff
+            .get_mut(route.listener)
+            .ok_or("invalid QUIC relay listener")?;
+        let tx = RelaySender::import(&mut senders, pid, route.handle)?;
+        plan.external.push(UpgradeTarget {
+            label: route.label,
+            index: route.index,
+            tx: tx.clone(),
+        });
+    }
+    // The per-listener plans now own the live routes. Don't pin stale
+    // handles on the bootstrap stack for the entire worker lifetime.
+    drop(senders);
     for binding in snapshot.tcp {
         let socket = TcpListener::from(import(&channel.initial(deadline)?)?);
         if socket.local_addr()? != binding.address {
@@ -529,12 +676,45 @@ fn bootstrap_worker(channel: &Channel, pid: u32, registry: Registry) -> Result<i
 }
 
 pub fn run(path: &Path, registry: Registry) -> std::result::Result<(), String> {
+    run_or_bootstrap(path, registry, None).map_err(|e| e.to_string())
+}
+
+/// Become the new foreground master using a running Windows master's listeners.
+/// Workers re-enter the same command line and consume only their private bootstrap.
+pub fn upgrade(
+    path: &Path,
+    pid_file: &Path,
+    registry: Registry,
+) -> std::result::Result<(), String> {
+    run_or_bootstrap(path, registry, Some(pid_file)).map_err(|e| format!("upgrade: {e}"))
+}
+
+fn run_or_bootstrap(path: &Path, registry: Registry, from: Option<&Path>) -> Result<()> {
     match std::env::var(BOOTSTRAP) {
         Ok(token) => run_child(&token, registry),
-        Err(std::env::VarError::NotPresent) => master::run(path, registry),
+        Err(std::env::VarError::NotPresent) => master::run(path, registry, from),
         Err(e) => Err(e.into()),
     }
-    .map_err(|e| e.to_string())
+}
+
+#[test]
+fn control_times_out_without_reading_a_tentative_pid() {
+    let path =
+        std::env::temp_dir().join(format!("maia-control-{}.pid", Namespace::new().unwrap().0));
+    let pid = PidFile::prepare(&path, &[]).unwrap();
+    let publication = pid_file(&path, false).unwrap();
+    assert!(try_publish(&publication).unwrap());
+    // Until publication completes, even a locked, empty PID file must not
+    // be parsed or used for delivery. A stuck writer cannot hang the CLI.
+    assert_eq!(
+        control(&path, Control::Stop).unwrap_err(),
+        "timed out waiting for PID publication"
+    );
+    pid.publish().unwrap();
+    drop(publication);
+    assert_eq!(running_master(&path).unwrap().1, std::process::id() as i32);
+    drop(pid);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -547,6 +727,7 @@ fn pending_controls_prioritize_stop_then_unconditional_reload() {
     for command in [Control::ReloadIfChanged, Control::Reload, Control::Stop] {
         assert_eq!(control(&path, command).unwrap(), std::process::id() as i32);
     }
+    assert!(poller.stop_pending().unwrap());
     assert!(matches!(poller.wait(0).unwrap(), Some(Control::Stop)));
     assert!(matches!(poller.wait(0).unwrap(), Some(Control::Reload)));
     assert!(matches!(

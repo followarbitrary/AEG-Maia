@@ -2,8 +2,10 @@
 //! new owner forwards 1-RTT datagrams for older connections to their original
 //! worker. Only that worker has the connection, keys and stream state.
 use super::{Cid, Datagram};
+#[cfg(windows)]
+use crate::platform::windows::{Channel, relay::Sender};
 #[cfg(target_os = "linux")]
-use crate::platform::{Channel, Poller};
+use crate::platform::{Channel, Channel as Sender, Poller};
 use crate::{module::PeerDirectory, peer::PeerTransport};
 use std::{
     collections::VecDeque,
@@ -25,6 +27,11 @@ pub(crate) struct Target {
     pub generation: u64,
     pub slot: usize,
     pub index: usize,
+    // Local traffic still uses the peer transport. Only the QUIC inbox
+    // closes when a worker finishes QUIC but keeps unrelated TCP streams.
+    #[cfg(any(target_os = "linux", windows))]
+    #[serde(skip)]
+    pub inbox: Option<Arc<LocalInbox>>,
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -32,27 +39,35 @@ pub(crate) struct Target {
 pub(crate) struct Handoff {
     pub label: u64,
     pub previous: Vec<Target>,
-    // Only the master transfers descriptors. Linux workers inherit these
-    // routes directly, without merging two independent peer directories.
-    #[cfg(target_os = "linux")]
+    // Inherited by fork, or imported separately from the Windows snapshot.
     #[serde(skip)]
     pub external: Vec<UpgradeTarget>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Clone, Debug)]
 pub(crate) struct UpgradeTarget {
     pub label: u64,
     pub index: usize,
-    pub tx: Arc<Channel>,
+    pub tx: Arc<Sender>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl UpgradeTarget {
     pub fn is_alive(&self) -> bool {
+        inbox_alive(&self.tx)
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn inbox_alive(sender: &Sender) -> bool {
+    #[cfg(windows)]
+    return sender.is_alive();
+    #[cfg(target_os = "linux")]
+    {
         use std::os::fd::AsRawFd;
         let mut fd = libc::pollfd {
-            fd: self.tx.as_raw_fd(),
+            fd: sender.as_raw_fd(),
             events: 0,
             revents: 0,
         };
@@ -64,12 +79,49 @@ impl UpgradeTarget {
     }
 }
 
-// One dedicated sequenced packet carries exactly the same address header
+// One observer per local worker, shared by all matching listeners. A
+// closed inbox is final for this incarnation, even if its slot is reused.
+#[cfg(any(target_os = "linux", windows))]
+#[derive(Debug)]
+pub(crate) struct LocalInbox {
+    incarnation: u64,
+    sender: Mutex<Option<Arc<Sender>>>,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl LocalInbox {
+    pub fn new(incarnation: u64, sender: Arc<Sender>) -> Arc<Self> {
+        Arc::new(Self {
+            incarnation,
+            sender: Mutex::new(Some(sender)),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn snapshot(&self) -> (u64, Arc<Sender>) {
+        // The master snapshots a fresh plan before any worker-side pruning.
+        (
+            self.incarnation,
+            self.sender.lock().unwrap().as_ref().unwrap().clone(),
+        )
+    }
+
+    fn is_alive(&self) -> bool {
+        let mut sender = self.sender.lock().unwrap();
+        if sender.as_deref().is_some_and(inbox_alive) {
+            return true;
+        }
+        *sender = None;
+        false
+    }
+}
+
+// One dedicated message carries exactly the same address header
 // and original datagram as a local RELAY_MODULE payload, without peer IDs.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 struct UpgradeDatagram(Vec<u8>);
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 impl crate::ipc::Packet for UpgradeDatagram {
     fn encode(&self) -> io::Result<Vec<u8>> {
         Ok(self.0.clone())
@@ -97,15 +149,15 @@ struct Forwarded {
 pub(in crate::net) struct Relay {
     label: u64,
     previous: Vec<Target>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     external: Mutex<Vec<UpgradeTarget>>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     has_external: AtomicBool,
     peers: Arc<dyn PeerDirectory>,
     transport: Arc<dyn PeerTransport>,
     inbox: Mutex<VecDeque<Forwarded>>,
     attached: AtomicBool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     drained: AtomicBool,
 }
 
@@ -137,7 +189,7 @@ impl Relay {
         self.attached.load(Ordering::Relaxed)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     pub(super) fn finish_drain(&self) {
         self.drained.store(true, Ordering::Relaxed);
     }
@@ -149,7 +201,7 @@ impl Relay {
     // A final graceful Quit keeps the last UDP owner alive to relay ACKs.
     // All edges point to strictly earlier generations, never to a successor.
     pub(in crate::net) fn serves_previous(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.has_external.load(Ordering::Relaxed)
             && self
                 .external
@@ -161,14 +213,24 @@ impl Relay {
             return true;
         }
         self.previous.iter().any(|target| {
-            self.peers
-                .peer(target.slot)
-                .is_some_and(|peer| peer.generation == target.generation)
+            let Some(peer) = self.peers.peer(target.slot) else {
+                return false;
+            };
+            if peer.generation != target.generation {
+                return false;
+            }
+            // A replacement can have acquired connections after the plan
+            // was built. Never apply a stale observer to the replacement.
+            #[cfg(any(target_os = "linux", windows))]
+            if let Some(inbox) = &target.inbox {
+                return inbox.incarnation != peer.incarnation || inbox.is_alive();
+            }
+            true
         })
     }
 
     pub(super) fn has_routes(&self) -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.has_external.load(Ordering::Relaxed) {
             return true;
         }
@@ -194,7 +256,7 @@ impl Relay {
             bytes.extend_from_slice(data);
             Some(bytes)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.has_external.load(Ordering::Relaxed) {
             let targets = self.external.lock().unwrap();
             if let Some(target) = targets.iter().find(|p| p.label == route) {
@@ -246,26 +308,29 @@ impl super::Connector {
             socket.install_relay(Relay {
                 label: plan.label,
                 previous: plan.previous,
-                #[cfg(target_os = "linux")]
                 has_external: AtomicBool::new(!plan.external.is_empty()),
-                #[cfg(target_os = "linux")]
                 external: Mutex::new(plan.external),
                 peers: peers.clone(),
                 transport: transport.clone(),
                 inbox: Mutex::default(),
                 attached: Default::default(),
-                #[cfg(target_os = "linux")]
                 drained: Default::default(),
             });
         }
     }
 
-    // The master's copy cannot release this fork's references. Once a worker
-    // has no external routes it never gains more, even across later upgrades.
-    #[cfg(target_os = "linux")]
+    // The master's copy cannot release this worker's references. The set
+    // of inherited inboxes can only shrink, even across later upgrades.
     pub(crate) fn prune_upgrade_routes(&self) -> bool {
         let mut remaining = false;
         for relay in self.udp.iter().filter_map(|(_, socket)| socket.relay()) {
+            for inbox in relay
+                .previous
+                .iter()
+                .filter_map(|target| target.inbox.as_ref())
+            {
+                remaining |= inbox.is_alive();
+            }
             if relay.has_external.load(Ordering::Relaxed) {
                 let mut targets = relay.external.lock().unwrap();
                 targets.retain(UpgradeTarget::is_alive);
@@ -282,10 +347,9 @@ impl super::Connector {
     // The inbox serves our own connections. A removed listener may still
     // need to read and forward to earlier workers after our inbox can close.
     // Return true when neither duty requires another cleanup pass.
-    #[cfg(target_os = "linux")]
     pub(crate) fn finish_quic_handoff(
         &self,
-        poller: &Poller,
+        #[cfg(target_os = "linux")] poller: &Poller,
         inbox: &mut Option<Channel>,
     ) -> io::Result<bool> {
         let mut local = false;
@@ -297,7 +361,10 @@ impl super::Connector {
                 } else if socket.is_receiving() && relay.serves_previous() {
                     forwarding = true;
                 } else {
-                    socket.close_drained_quic(poller)?;
+                    socket.close_drained_quic(
+                        #[cfg(target_os = "linux")]
+                        poller,
+                    )?;
                 }
             }
         }
@@ -307,9 +374,8 @@ impl super::Connector {
         Ok(!local && !forwarding)
     }
 
-    // Return false on EOF or a broken channel so the worker drops its epoll
-    // watch. Never let forwarded packets starve the worker's other work.
-    #[cfg(target_os = "linux")]
+    // Return false on EOF or a broken channel so the worker drops its inbox.
+    // Never let forwarded packets starve the worker's other work.
     pub(crate) fn drain_upgrade_inbox(&self, inbox: &Channel) -> bool {
         for _ in 0..16 {
             match inbox.recv::<UpgradeDatagram>() {
@@ -354,11 +420,30 @@ impl super::Connector {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests {
     use super::*;
-    use crate::{module::PeerInfo, net::ListenerBinding, platform::Channel};
+    use crate::{module::PeerInfo, net::ListenerBinding};
     use std::net::UdpSocket;
+
+    #[cfg(target_os = "linux")]
+    fn pair() -> (Sender, Channel) {
+        Channel::pair().unwrap()
+    }
+
+    #[cfg(windows)]
+    fn pair() -> (Sender, Channel) {
+        let pid = std::process::id();
+        let (token, pipe) = Sender::listen().unwrap();
+        let rx = Channel::connect(&token, pid).unwrap();
+        let old = Sender::new(pipe, pid, vec![]);
+        old.verify().unwrap();
+        // As on a second upgrade, don't rely on the first duplicate or the
+        // creating master's handle staying open.
+        let next = Sender::duplicate_from(pid, old.handle()).unwrap();
+        let tx = Sender::duplicate_from(pid, next.handle()).unwrap();
+        (tx, rx)
+    }
 
     struct LocalPeers;
     impl PeerDirectory for LocalPeers {
@@ -373,6 +458,17 @@ mod tests {
     }
 
     fn connector(label: u64, external: Vec<UpgradeTarget>) -> super::super::Connector {
+        planned_connector(
+            Handoff {
+                label,
+                previous: vec![],
+                external,
+            },
+            Arc::new(LocalPeers),
+        )
+    }
+
+    fn planned_connector(plan: Handoff, peers: Arc<dyn PeerDirectory>) -> super::super::Connector {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let binding = ListenerBinding {
             module: "probe".into(),
@@ -380,21 +476,56 @@ mod tests {
             address: socket.local_addr().unwrap(),
         };
         let connector = super::super::Connector::new().with_udp_listeners(vec![(binding, socket)]);
-        connector.install_quic_handoff(
-            vec![Handoff {
-                label,
-                previous: vec![],
-                external,
-            }],
-            Arc::new(LocalPeers),
-            Arc::new(LocalPeers),
-        );
+        connector.install_quic_handoff(vec![plan], peers, Arc::new(LocalPeers));
         connector
     }
 
     #[test]
+    fn closed_local_inbox_releases_its_sender_without_masking_a_replacement() {
+        struct Directory(Mutex<PeerInfo>);
+        impl PeerDirectory for Directory {
+            fn peers(&self) -> Vec<PeerInfo> {
+                vec![self.0.lock().unwrap().clone()]
+            }
+        }
+        let peers = Arc::new(Directory(Mutex::new(PeerInfo {
+            slot: 0,
+            pid: 123,
+            generation: 1,
+            incarnation: 9,
+        })));
+        let (tx, rx) = pair();
+        let tx = Arc::new(tx);
+        let observer = Arc::downgrade(&tx);
+        let worker = planned_connector(
+            Handoff {
+                label: 8,
+                previous: vec![Target {
+                    label: 7,
+                    generation: 1,
+                    slot: 0,
+                    index: 0,
+                    inbox: Some(LocalInbox::new(9, tx)),
+                }],
+                external: vec![],
+            },
+            peers.clone(),
+        );
+        let relay = worker.udp[0].1.relay().unwrap();
+        assert!(relay.serves_previous() && worker.prune_upgrade_routes());
+        drop(rx);
+        assert!(!worker.prune_upgrade_routes());
+        assert!(observer.upgrade().is_none());
+        assert!(!relay.serves_previous());
+        peers.0.lock().unwrap().incarnation = 10;
+        assert!(relay.serves_previous());
+        peers.0.lock().unwrap().generation = 2;
+        assert!(!relay.serves_previous());
+    }
+
+    #[test]
     fn upgrade_routes_only_short_packets_to_the_matching_live_inbox() {
-        let (tx, rx) = Channel::pair().unwrap();
+        let (tx, rx) = pair();
         let old = connector(7, vec![]);
         let next = connector(
             8,
@@ -437,7 +568,7 @@ mod tests {
 
     #[test]
     fn drained_reader_keeps_forwarding_on_removed_address_without_its_inbox() {
-        let (tx, rx) = Channel::pair().unwrap();
+        let (tx, rx) = pair();
         let worker = connector(
             8,
             vec![UpgradeTarget {
@@ -446,16 +577,31 @@ mod tests {
                 tx: Arc::new(tx),
             }],
         );
-        let poller = Poller::new().unwrap();
-        worker.register_udp(&poller, 42).unwrap();
-        worker.set_udp_ownership(true, &poller, 42).unwrap();
+        #[cfg(target_os = "linux")]
+        let poller = {
+            let poller = Poller::new().unwrap();
+            worker.register_udp(&poller, 42).unwrap();
+            worker.set_udp_ownership(true, &poller, 42).unwrap();
+            poller
+        };
+        #[cfg(windows)]
+        worker.set_windows_udp_ownership(true).unwrap();
         let socket = &worker.udp[0].1;
         let relay = socket.relay().unwrap();
         relay.attach();
         relay.finish_drain();
-        let (_sender, receiver) = Channel::pair().unwrap();
+        let (_sender, receiver) = pair();
         let mut inbox = Some(receiver);
-        assert!(!worker.finish_quic_handoff(&poller, &mut inbox).unwrap());
+        let finish = |inbox: &mut Option<Channel>| {
+            worker
+                .finish_quic_handoff(
+                    #[cfg(target_os = "linux")]
+                    &poller,
+                    inbox,
+                )
+                .unwrap()
+        };
+        assert!(!finish(&mut inbox));
         assert!(inbox.is_none());
         assert!(socket.is_receiving());
         let mut packet = Datagram {
@@ -468,7 +614,7 @@ mod tests {
         assert!(rx.recv::<UpgradeDatagram>().unwrap().is_some());
 
         drop(rx);
-        assert!(worker.finish_quic_handoff(&poller, &mut inbox).unwrap());
+        assert!(finish(&mut inbox));
         assert!(!socket.is_receiving());
         assert_eq!(
             socket.local_addr().unwrap_err().kind(),
@@ -478,8 +624,8 @@ mod tests {
 
     #[test]
     fn worker_prunes_dead_relay_fds_without_losing_live_routes() {
-        let (first, first_rx) = Channel::pair().unwrap();
-        let (second, second_rx) = Channel::pair().unwrap();
+        let (first, first_rx) = pair();
+        let (second, second_rx) = pair();
         let first = Arc::new(first);
         let second = Arc::new(second);
         let first_fd = Arc::downgrade(&first);
@@ -513,7 +659,7 @@ mod tests {
 
     #[test]
     fn upgrade_inbox_is_bounded_and_reports_eof_after_its_last_batch() {
-        let (tx, rx) = Channel::pair().unwrap();
+        let (tx, rx) = pair();
         for _ in 0..17 {
             tx.send(&UpgradeDatagram(vec![1]), None).unwrap();
         }
@@ -521,5 +667,34 @@ mod tests {
         let old = connector(7, vec![]);
         assert!(old.drain_upgrade_inbox(&rx));
         assert!(!old.drain_upgrade_inbox(&rx));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn full_upgrade_pipe_retains_whole_datagrams_and_resumes_after_drain() {
+        let (tx, rx) = pair();
+        let packet = UpgradeDatagram(vec![9; 1472]);
+        let mut queued = 0;
+        loop {
+            match tx.send(&packet, None) {
+                Ok(()) => queued += 1,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("relay send: {e}"),
+            }
+            assert!(queued < 1024);
+        }
+        assert!(queued > 0 && tx.is_alive());
+        for _ in 0..queued {
+            assert_eq!(
+                rx.recv::<UpgradeDatagram>().unwrap().unwrap().message.0,
+                packet.0
+            );
+        }
+        assert!(rx.recv::<UpgradeDatagram>().unwrap().is_none());
+        tx.send(&packet, None).unwrap();
+        assert_eq!(
+            rx.recv::<UpgradeDatagram>().unwrap().unwrap().message.0,
+            packet.0
+        );
     }
 }

@@ -179,7 +179,7 @@ sequenceDiagram
     N-->>C: 用新代配置响应
 ```
 
-同一 master 下的重载经 peer 通道转交。[Linux 二进制热升级](../../README.md#linux-二进制热升级)通过独立的 Unix 套接字把数据报交回旧进程，两个 master 分别计算准入和上游额度。
+同一 master 下的重载经 peer 通道转交。[二进制热升级](../../README.md#二进制热升级)通过专用通道把数据报交回原 worker，Linux 使用 Unix 套接字，Windows 使用本机消息管道。两个 master 分别计算准入和上游额度。
 
 `GOAWAY` 后的新请求须使用新连接。以上过程不转移连接、密钥或阶段任务。转交实现见 [QUIC relay](../../src/net/quic/relay.rs)，适用范围与退出条件见 [HTTP/3 旧流如何完成](../../docs/http-phase-engine.md#http3-旧流如何完成)。
 

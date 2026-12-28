@@ -5,6 +5,8 @@
 mod limits;
 #[path = "windows_runtime/tls.rs"]
 mod tls;
+#[path = "windows_runtime/upgrade.rs"]
+mod upgrade;
 #[path = "common/windows.rs"]
 mod windows;
 
@@ -60,13 +62,18 @@ impl Runtime {
     fn write(&self, config: &str) {
         fs::write(self.dir.join("maia.toml"), config).unwrap();
     }
-    fn launch(&self, args: &[&str]) -> Child {
-        let log = fs::File::create(self.dir.join("stderr.log")).unwrap();
-        self.command().args(args).stderr(log).spawn().unwrap()
+    fn launch(&self, command: &mut Command) -> Child {
+        // The original and upgraded masters write concurrently during drain.
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("stderr.log"))
+            .unwrap();
+        command.stderr(log).spawn().unwrap()
     }
     fn start(&mut self, config: &str) {
         self.write(config);
-        self.child = Some(self.launch(&["run"]));
+        self.child = Some(self.launch(self.command().arg("run")));
         self.wait_log("master: active generation=1");
     }
     fn logs(&self) -> String {
@@ -98,23 +105,46 @@ impl Runtime {
         let child = self.child.take().unwrap();
         self.wait_child_exit(child);
     }
-    fn wait_child_exit(&self, mut child: Child) {
-        let end = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                assert!(status.success(), "{status}\n{}", self.logs());
-                break;
-            }
-            if Instant::now() >= end {
-                windows::cleanup(&mut child);
-                panic!("master failed to exit\n{}", self.logs());
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        }
+    fn wait_child_exit(&self, child: Child) {
+        let status = DrainingMaster(child).status();
+        assert!(status.success(), "{status}\n{}", self.logs());
     }
     fn stop(&mut self) {
         self.control("stop");
         self.wait_exit();
+    }
+}
+
+// Each upgrade can leave another independent master and job draining.
+struct DrainingMaster(Child);
+impl DrainingMaster {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+    fn assert_running(&mut self) {
+        assert!(
+            self.0.try_wait().unwrap().is_none(),
+            "master {} exited",
+            self.id()
+        );
+    }
+    fn status(mut self) -> std::process::ExitStatus {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < end, "master {} failed to exit", self.id());
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    }
+    fn wait(self) {
+        assert!(self.status().success());
+    }
+}
+impl Drop for DrainingMaster {
+    fn drop(&mut self) {
+        windows::cleanup(&mut self.0);
     }
 }
 impl Drop for Runtime {

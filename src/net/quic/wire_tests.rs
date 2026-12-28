@@ -1102,6 +1102,7 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
                             generation: 1,
                             slot: 1,
                             index: 0,
+                            inbox: None,
                         }]
                     } else {
                         vec![]

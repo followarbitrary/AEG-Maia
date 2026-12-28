@@ -12,7 +12,7 @@ USAGE:
   aeg-maia run [-c PATH]
   aeg-maia check [-c PATH]
   aeg-maia -s reload|reload-if-changed|stop|restart [-c PATH] [-p PIDFILE]
-  aeg-maia -s upgrade [-c PATH] [-p PIDFILE]  (Linux, TCP and UDP/QUIC)
+  aeg-maia -s upgrade [-c PATH] [-p PIDFILE]  (TCP and UDP/QUIC)
   aeg-maia --help
 
 OPTIONS:
@@ -27,7 +27,7 @@ CONTROL (Linux and Windows):
   stop               Gracefully drain every generation
   restart            Stop, wait for exit, then run in this foreground process.
                      -p selects the old master.
-  upgrade            Run this binary as the new foreground master on Linux.
+  upgrade            Run this binary as the new foreground master.
                      Keep the PID file, TCP/UDP addresses and UDP module names.
                      Old workers drain accepted connections and QUIC streams.
                      Shared memory starts fresh.
@@ -149,13 +149,13 @@ fn execute(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
             }
         }
         Action::Upgrade => {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             {
                 crate::process::upgrade(&args.config, &args.pid_file, make_registry()?)
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", windows)))]
             {
-                Err("Unsupported: binary upgrade requires Linux".into())
+                Err("Unsupported: binary upgrade requires Linux or Windows".into())
             }
         }
         Action::Reload | Action::ReloadIfChanged | Action::Stop | Action::Restart => {
@@ -253,7 +253,7 @@ mod tests {
         assert!(HELP.contains("-s upgrade"));
         assert!(parse(&["-s", "upgrade", "-s", "stop"]).is_err());
         let result = execute(args, || Err("new binary modules".to_string())).unwrap_err();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", windows)) {
             assert_eq!(result, "new binary modules");
         } else {
             assert!(result.contains("Unsupported"), "{result}");

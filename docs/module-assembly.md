@@ -229,13 +229,13 @@ pid_file = "aeg-maia-core.pid"
 
 `process.listen` 只是 Echo 主实例的兼容模板，core 不直接据此绑定端口；业务未编入时不要期待这一字段自动生成服务器。配置检查不打开日志文件，也不保证运行时资源可取得。
 
-运行 CLI 的 `check -c PATH` 检查配置。装配工具的 `check` 只做生成工程的 Cargo 检查。使用 [`-s reload-if-changed`](../README.md#按配置变化重载) 可在入口文件、递归导入文件和通配符匹配列表均未变化时跳过换代。仅更新模块自行读取的外部资源时，请用 `-s reload` 强制重载。两条命令都由 master 异步处理。更改模块组合需重新装配并启动新 master。Linux 上的 TCP、UDP 和 QUIC 服务可用新程序执行 [`-s upgrade`](../README.md#linux-二进制热升级) 保留原监听，独立使用 Core 的程序也可调用 `aeg_maia::process::upgrade(config_path, pid_path, registry)`。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
+运行 CLI 的 `check -c PATH` 检查配置。装配工具的 `check` 只做生成工程的 Cargo 检查。使用 [`-s reload-if-changed`](../README.md#按配置变化重载) 可在入口文件、递归导入文件和通配符匹配列表均未变化时跳过换代。仅更新模块自行读取的外部资源时，请用 `-s reload` 强制重载。两条命令都由 master 异步处理。更改模块组合需重新装配并启动新 master。Linux 和 Windows 上的 TCP、UDP 和 QUIC 服务可用新程序执行 [`-s upgrade`](../README.md#二进制热升级) 保留原监听，独立使用 Core 的程序也可调用 `aeg_maia::process::upgrade(config_path, pid_path, registry)`。PID、排空与回滚限制见[配置与换代](<../README.md#配置与换代>)。
 
 HTTP 可以通过 `phase_modules` 增删已编入的子模块实例、修改参数和调整执行顺序。每个 worker 按本代配置生成只读的[阶段执行表](http-phase-engine.md#初始化和资源所有权)，旧请求在原表上恢复。
 
 UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取返回 `WouldBlock`，仍可发送最后的数据报。重载提交后，master 收回冲突地址和普通 UDP 的旧代接收权。旧 QUIC 地址无人接手时，原 worker 继续接收在途数据，直至排空或新一代重新启用该地址。新 worker 在其所有冲突地址的旧接收方确认释放或退出后开始接收。相同地址和模块的旧连接数据报经核心保留的 `core::quic` peer 目标直接交回所属 worker。正常退出时保留接收权，由模块在 `quiesce` 中停止接纳新业务，继续处理在途数据。
 
-Linux 二进制热升级会在提交前暂停 UDP 读取，回滚时恢复。模块应将 `WouldBlock` 视为暂时无数据，只有 `quiesce` 才表示进入排空。两端须保持每个 UDP 地址的模块名及协议用途一致。使用 Core QUIC 的模块通过专用通道接收原连接的数据报。普通 UDP 模块需自行处理跨进程的会话连续性。
+二进制热升级会在提交前暂停 UDP 读取，回滚时恢复。模块应将 `WouldBlock` 视为暂时无数据，只有 `quiesce` 才表示进入排空。两端须保持每个 UDP 地址的模块名及协议用途一致。使用 Core QUIC 的模块通过专用通道接收原连接的数据报。普通 UDP 模块需自行处理跨进程的会话连续性。
 
 模块通过 `Module::shared_zones` 或兼容的 `Module::shared_regions` 声明[跨代共享区](shared-memory.md#模块接入)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、区域头、分片锁、状态和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、布局、业务键语义、分片数、`memory.shared_bytes` 或 `memory.region_bytes` 均需启动新 master，热升级会新建独立映射。
 

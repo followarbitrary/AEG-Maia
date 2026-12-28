@@ -111,6 +111,7 @@ impl AsRawSocket for Pin {
 #[derive(Default)]
 struct PollSet {
     fds: Vec<WSAPOLLFD>,
+    udp: Vec<Arc<UdpSocket>>,
     connections: Vec<(u64, Pin, (bool, bool))>,
     signal: Option<Arc<Signal>>,
     reclaim: crate::memory::ConnectionTableReclaim,
@@ -121,10 +122,10 @@ struct PollSet {
 }
 
 impl PollSet {
-    fn wait<'a, 'b>(
+    fn wait<'a>(
         &mut self,
         listeners: impl Iterator<Item = (u64, &'a TcpListener)>,
-        udp: impl Iterator<Item = &'b UdpSocket>,
+        udp: impl Iterator<Item = Arc<UdpSocket>>,
         timeout_ms: i32,
         accepts: &mut Vec<u64>,
     ) -> io::Result<Vec<u64>> {
@@ -140,7 +141,8 @@ impl PollSet {
             fds.push(watch(socket, true, false));
             accepts.push(token);
         }
-        fds.extend(udp.map(|socket| watch(socket, true, false)));
+        self.udp.extend(udp);
+        fds.extend(self.udp.iter().map(|socket| watch(&**socket, true, false)));
         let signal = self.signal.as_ref();
         let wake_index = fds.len();
         if let Some(signal) = signal {
@@ -207,6 +209,7 @@ impl PollSet {
             self.reclaim.target(self.fds.len(), self.fds.capacity())
         };
         self.connections.clear();
+        self.udp.clear();
         self.signal = None;
         self.fds.clear();
         if let Some(slots) = target {

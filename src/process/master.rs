@@ -3,7 +3,6 @@ use super::{
     protocol::{FailureFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
     worker,
 };
-#[cfg(target_os = "linux")]
 #[path = "upgrade.rs"]
 mod upgrade;
 use crate::{
@@ -258,6 +257,8 @@ struct Child {
     // Private sender for a successor's QUIC relay, never a worker control channel.
     #[cfg(target_os = "linux")]
     upgrade_tx: Option<Arc<Channel>>,
+    #[cfg(windows)]
+    upgrade_tx: Option<Arc<crate::platform::windows::relay::Sender>>,
     udp_granted: bool,
     // Indices retained only while draining a removed QUIC address. A later
     // generation may claim the address again before this worker is reaped.
@@ -442,7 +443,6 @@ struct Master {
     logger: Logger,
     #[cfg(target_os = "linux")]
     signals: Signals,
-    #[cfg(target_os = "linux")]
     upgrade: upgrade::Endpoint,
     #[cfg(windows)]
     job: Job,
@@ -477,13 +477,12 @@ struct Master {
     pid_file: Option<PidFile>,
 }
 
-pub(super) fn run(
-    path: &Path,
-    registry: Registry,
-    #[cfg(target_os = "linux")] upgrade_from: Option<&Path>,
-) -> Result<()> {
+pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) -> Result<()> {
     #[cfg(target_os = "linux")]
     require_single_thread()?;
+    // The first socket in a successor can come from WSASocketW, before std::net.
+    #[cfg(windows)]
+    let _winsock = crate::platform::windows::Winsock::start()?;
     crate::config::input_file_name(path, "configuration")?;
     // Freeze the entry's CWD, not its symlink target: every reload follows the
     // current entry. PID/log relative paths retain their existing CWD semantics.
@@ -500,14 +499,11 @@ pub(super) fn run(
     let _signal_mask = super::SignalMask::save()?;
     #[cfg(target_os = "linux")]
     let signals = Signals::new()?;
-    #[cfg(target_os = "linux")]
     let pid_file = if upgrade_from.is_some() {
         PidFile::open(&config.process.pid_file, &sources, false)?
     } else {
         PidFile::prepare(&config.process.pid_file, &sources)?
     };
-    #[cfg(windows)]
-    let pid_file = PidFile::prepare(&config.process.pid_file, &sources)?;
     #[cfg(windows)]
     let poller = Poller::new(&pid_file)?;
     // Linux workers inherit these sinks. Windows workers reopen and verify them.
@@ -515,13 +511,10 @@ pub(super) fn run(
         LoggingModule::prepare(&config.logging, variables)?.with_context("master", None, None);
     validate_logs(&logger, &pid_file, &sources)?;
     // Do not overwrite an existing log that aliases the PID path.
-    #[cfg(windows)]
-    pid_file.publish()?;
     #[cfg(target_os = "linux")]
     let poller = Poller::new()?;
     #[cfg(target_os = "linux")]
     poller.add(signals.as_raw_fd(), 0)?;
-    #[cfg(target_os = "linux")]
     let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, upgrade_from)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let peer_namespace = PeerNamespace::new()?;
@@ -542,7 +535,6 @@ pub(super) fn run(
         logger: logger.clone(),
         #[cfg(target_os = "linux")]
         signals,
-        #[cfg(target_os = "linux")]
         upgrade,
         #[cfg(windows)]
         job: Job::new()?,
@@ -581,7 +573,6 @@ pub(super) fn run(
         logger,
     })?;
     master.event_loop()?;
-    #[cfg(target_os = "linux")]
     if upgrade_from.is_some() && !master.ever_active {
         return Err("binary upgrade cancelled before commit".into());
     }
@@ -616,12 +607,14 @@ impl Master {
             tls: std::mem::take(&mut candidate.tls),
             ..Bindings::plan(&self.registry, &config, &slots)?
         });
-        #[cfg(target_os = "linux")]
         if let Some(source) = &self.upgrade.source {
             let inherited = source.receive_listeners(
                 &bindings,
                 config.process.startup_timeout_ms,
+                #[cfg(target_os = "linux")]
                 &self.signals,
+                #[cfg(windows)]
+                &self.poller,
             )?;
             self.listeners = inherited.tcp;
             self.udp_listeners = inherited.udp;
@@ -766,7 +759,7 @@ impl Master {
         generation: u64,
         bindings: &Bindings,
     ) -> Vec<crate::net::quic::Handoff> {
-        use crate::net::quic::{Handoff, Target};
+        use crate::net::quic::{Handoff, LocalInbox, Target};
         use std::hash::BuildHasher;
         let Some(assigned) = bindings.udp.get(&slot) else {
             return vec![];
@@ -781,12 +774,23 @@ impl Master {
             .map(|b| Handoff {
                 label: bindings.udp_labels.hash_one(b.address),
                 previous: vec![],
-                #[cfg(target_os = "linux")]
                 external: self.upgrade.routes.for_binding(b),
             })
             .collect();
         let mut include = |owner: usize, old_generation: u64, old: &Bindings| {
             if let Some(sockets) = old.udp.get(&owner) {
+                // Windows verifies the dedicated pipe at Ready. During a
+                // restart gap the live peer directory remains authoritative.
+                let inbox = self
+                    .children
+                    .get(&owner)
+                    .filter(|child| child.ready && child.info.generation == old_generation)
+                    .and_then(|child| {
+                        Some(LocalInbox::new(
+                            child.info.incarnation,
+                            child.upgrade_tx.as_ref()?.clone(),
+                        ))
+                    });
                 for (index, b) in sockets.iter().enumerate() {
                     if let Some(&i) = indices.get(&(b.address, b.module.as_str())) {
                         plan[i].previous.push(Target {
@@ -794,6 +798,7 @@ impl Master {
                             generation: old_generation,
                             slot: owner,
                             index,
+                            inbox: inbox.clone(),
                         });
                     }
                 }
@@ -862,12 +867,7 @@ impl Master {
             self.pid_file().file.as_raw_fd(),
             self.upgrade.listener.as_raw_fd(),
         ];
-        close_fds.extend(
-            upgrade_tx
-                .iter()
-                .chain(self.children.values().filter_map(|c| c.upgrade_tx.as_ref()))
-                .map(|tx| tx.as_raw_fd()),
-        );
+        close_fds.extend(upgrade_tx.iter().map(|tx| tx.as_raw_fd()));
         close_fds.extend(self.children.values().map(|c| c.channel.as_raw_fd()));
         close_fds.extend(self.listeners.values().map(AsRawFd::as_raw_fd));
         close_fds.extend(self.udp_listeners.values().map(AsRawFd::as_raw_fd));
@@ -904,6 +904,11 @@ impl Master {
             // Also contain unwinding during writer initialization or cleanup.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.upgrade.discard_in_worker();
+                // Drop the supervisor's references, preserving only the
+                // senders selected by this worker's local handoff plan.
+                for previous in self.children.values_mut() {
+                    previous.upgrade_tx.take();
+                }
                 let peers = self.take_worker_peers();
                 run_worker(&child, worker_logger, |logger| {
                     inherited_listeners.tls = bindings.tls.for_worker()?;
@@ -943,7 +948,7 @@ impl Master {
         let (pid, parent, upgrade_tx) =
             self.fork_worker(slot, generation, incarnation, &bindings, logger)?;
         #[cfg(windows)]
-        let (pid, parent) = {
+        let (pid, parent, upgrade_tx) = {
             let tcp = bindings
                 .tcp
                 .iter()
@@ -1000,7 +1005,6 @@ impl Master {
                 ready: false,
                 activated: false,
                 quiesced: false,
-                #[cfg(target_os = "linux")]
                 upgrade_tx,
                 udp_granted: false,
                 udp_retained: BTreeSet::new(),
@@ -1097,6 +1101,14 @@ impl Master {
                     Wire::Ready => {
                         #[cfg(windows)]
                         if !self.children[&slot].ready {
+                            let child = self.children.get_mut(&slot).unwrap();
+                            if let Err(error) =
+                                child.upgrade_tx.as_ref().map(|tx| tx.verify()).transpose()
+                            {
+                                child.fail_channel(&self.poller, &self.logger, error);
+                                child.cancel_timers(&self.timers);
+                                return;
+                            }
                             self.announce(&self.children[&slot].info.clone());
                         }
                         if let Some(c) = self.children.get_mut(&slot) {
@@ -1209,7 +1221,6 @@ impl Master {
     }
 
     fn reload(&mut self, mode: ReloadMode) {
-        #[cfg(target_os = "linux")]
         if self.upgrade.busy() {
             self.logger.report(
                 Level::Warn,
@@ -1361,7 +1372,6 @@ impl Master {
             self.abort_pending("startup timeout");
             return;
         }
-        #[cfg(target_os = "linux")]
         if let Some(mut source) = self.upgrade.source.take() {
             let deadline = self.pending.as_ref().unwrap().startup_deadline;
             match source.commit(self, deadline) {
@@ -1552,7 +1562,6 @@ impl Master {
     }
     fn abort_pending(&mut self, reason: &str) {
         if let Some(pending) = self.pending.take() {
-            #[cfg(target_os = "linux")]
             self.upgrade.source.take();
             self.listeners_dirty = true;
             self.timers.cancel(pending.startup_timer);
@@ -1871,7 +1880,6 @@ impl Master {
             .retain(|address, _| udp.contains(address));
     }
     fn stop(&mut self, fast: bool) {
-        #[cfg(target_os = "linux")]
         self.cancel_upgrade();
         self.stopping = true;
         self.listeners_dirty = true;
@@ -1894,9 +1902,7 @@ impl Master {
         // Activated, but must not take connections that rollback would sever.
         // Hold only the new mapping's mutex, after all initial forks and until
         // commit. The serving master and its workers use a separate mapping.
-        #[cfg(target_os = "linux")]
         let shared = self.shared.clone();
-        #[cfg(target_os = "linux")]
         let mut accept_gate = if self.upgrade.source.is_some() {
             Some(
                 shared
@@ -1906,8 +1912,6 @@ impl Master {
         } else {
             None
         };
-        #[cfg(windows)]
-        let mut accept_gate = None;
         loop {
             self.flush();
             // next_timeout returns zero for due/unfinished timer work, including
@@ -1947,6 +1951,11 @@ impl Master {
             {
                 // Control pipes are nonblocking. Check all children at least once
                 // per supervision turn, independent of Win32's 64-handle wait limit.
+                let timeout_ms = if self.upgrade.busy() {
+                    timeout_ms.min(1)
+                } else {
+                    timeout_ms
+                };
                 match self.poller.wait(timeout_ms as u32)? {
                     Some(super::Control::Reload) => self.reload(ReloadMode::Force),
                     Some(super::Control::ReloadIfChanged) => self.reload(ReloadMode::IfChanged),
@@ -1958,11 +1967,15 @@ impl Master {
                 }
             }
             self.reap();
-            #[cfg(target_os = "linux")]
+            // Consume queued UDP release acknowledgements from a cancelled
+            // offer before snapshotting owners for an immediate retry.
+            #[cfg(windows)]
+            if !self.upgrade.busy() {
+                self.accept_upgrade();
+            }
             self.progress_upgrade();
             if Instant::now() >= self.next_health {
                 self.next_health = Instant::now() + Duration::from_secs(1);
-                #[cfg(target_os = "linux")]
                 self.upgrade.routes.prune();
                 for (name, shard) in self.shared.quarantined() {
                     if self.reported_zones.insert((name.to_owned(), shard)) {

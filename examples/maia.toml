@@ -5,9 +5,10 @@
 #   curl -i http://localhost:8080/health
 #   aeg-maia -s reload -p aeg-maia.pid
 #   aeg-maia -s stop -p aeg-maia.pid
-# To take over a running Linux service, launch the new binary in another terminal
+# To take over a running Linux or Windows service, launch the new binary in another terminal
 # while the old master is still serving. Both binaries must support upgrade.
 #   ./aeg-maia.next -s upgrade -p aeg-maia.pid -c examples/maia.toml
+#   .\aeg-maia.next.exe -s upgrade -p aeg-maia.pid -c examples/maia.toml
 # To restart a running master instead of stopping it, use
 #   aeg-maia -s restart -p aeg-maia.pid -c examples/maia.toml
 #
@@ -78,9 +79,9 @@ max_backoff_ms = 5000
 # On Windows each command signals a named event. Check master logs for the result.
 # stop requests a graceful drain. restart waits for stop, then starts a NEW foreground master.
 # Neither reload command nor stop reads -c. Use -p for a custom PID file.
-# Linux upgrade keeps the PID file, TCP/UDP addresses and UDP module names.
+# Binary upgrade keeps the PID file, TCP/UDP addresses and UDP module names.
 # New QUIC connections use the new binary. Accepted HTTP/3 streams drain in the old one.
-# Shared memory starts fresh. Windows does not support binary upgrade.
+# Shared memory starts fresh. Plain UDP modules own their session state.
 # Changing pid_file requires a full restart. Changing timer.backend, memory.shared_bytes,
 # memory.region_bytes or the shared region layout requires a new master.
 
@@ -122,7 +123,7 @@ region_bytes = 1048576
 # ============================================================================
 [timer]
 # "wheel" (default) or "rbtree"; applies to master/worker private timer services.
-# Changing the backend requires a new master via restart or Linux binary upgrade.
+# Changing the backend requires a new master via restart or binary upgrade.
 backend = "wheel"
 
 # ============================================================================

@@ -203,7 +203,6 @@ pub(super) struct Listeners {
     pub(super) tcp: Vec<(ListenerBinding, TcpListener)>,
     pub(super) udp: Vec<(ListenerBinding, UdpSocket)>,
     pub(super) handoff: Vec<crate::net::quic::Handoff>,
-    #[cfg(target_os = "linux")]
     pub(super) upgrade_inbox: Option<Channel>,
 }
 
@@ -264,7 +263,6 @@ pub(super) fn run(
     poller.add(peer_socket.as_raw_fd(), PEER_TOKEN)?;
     #[cfg(target_os = "linux")]
     const UPGRADE_TOKEN: u64 = u64::MAX - 1;
-    #[cfg(target_os = "linux")]
     let mut upgrade_inbox = listeners.upgrade_inbox;
     #[cfg(target_os = "linux")]
     if let Some(inbox) = &upgrade_inbox {
@@ -363,9 +361,7 @@ pub(super) fn run(
         // during delivery still get independent notification storage.
         let mut notifications = crate::net::Notifications::default();
         let mut last_reclaim = Instant::now();
-        #[cfg(target_os = "linux")]
         let mut quic_cleanup = upgrade_inbox.is_some();
-        #[cfg(target_os = "linux")]
         let mut last_route_prune = quic_cleanup.then_some(last_reclaim);
         loop {
             drain_control(channel, &ready_tokens, |message| {
@@ -451,7 +447,10 @@ pub(super) fn run(
             // Control is processed first. Bound direct-message work so a busy
             // mailbox cannot starve lifecycle handling, accepts or module ticks.
             #[cfg(target_os = "linux")]
-            if ready_tokens.contains(&UPGRADE_TOKEN)
+            let poll_upgrade = ready_tokens.contains(&UPGRADE_TOKEN);
+            #[cfg(windows)]
+            let poll_upgrade = draining;
+            if poll_upgrade
                 && upgrade_inbox
                     .as_ref()
                     .is_some_and(|inbox| !ctx.connector.drain_upgrade_inbox(inbox))
@@ -531,11 +530,12 @@ pub(super) fn run(
             for module in registry.modules() {
                 module.tick(&ctx)?;
             }
-            #[cfg(target_os = "linux")]
             if draining && !awaiting_udp && quic_cleanup {
-                quic_cleanup = !ctx
-                    .connector
-                    .finish_quic_handoff(&poller, &mut upgrade_inbox)?;
+                quic_cleanup = !ctx.connector.finish_quic_handoff(
+                    #[cfg(target_os = "linux")]
+                    &poller,
+                    &mut upgrade_inbox,
+                )?;
             }
             // No socket I/O: notice new registrations, writes and handshake timeouts.
             ctx.connector.service_into(&mut notifications)?;
@@ -545,7 +545,6 @@ pub(super) fn run(
             if last_reclaim.elapsed() >= Duration::from_millis(100) {
                 ctx.pool.reclaim_idle();
                 last_reclaim = Instant::now();
-                #[cfg(target_os = "linux")]
                 if last_route_prune
                     .is_some_and(|at| last_reclaim.duration_since(at) >= Duration::from_secs(1))
                 {
@@ -563,6 +562,13 @@ pub(super) fn run(
             #[cfg(windows)]
             {
                 let timeout_ms = peer_poll.timeout_ms(timeout_ms);
+                // WSAPoll cannot watch the private relay pipe. Only a draining
+                // QUIC endpoint needs to poll it for acknowledgements.
+                let timeout_ms = if draining && upgrade_inbox.is_some() {
+                    timeout_ms.min(1)
+                } else {
+                    timeout_ms
+                };
                 acceptor.wait_windows(&ctx.connector, timeout_ms, &mut ready_tokens)?;
                 ready_tokens.extend([CONTROL_TOKEN, NETWORK_TOKEN]);
             }

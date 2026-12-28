@@ -241,4 +241,4 @@ cargo test --locked --features runtime-tests --test https_runtime
 cargo test --locked --features runtime-tests --test https_runtime http3_verified_reload -- --ignored
 ```
 
-Windows 上的 [进程测试](<../tests/windows_runtime/tls.rs>) 使用默认装配，自动生成测试证书，覆盖 HTTPS、HTTP/2 ALPN、静态文件传输和通配地址 UDP 交接。在支持 MsQuic 的 PowerShell 7.4 及以上环境中，还可强制执行 HTTP/3 请求并验证重载前后的证书和响应，命令见 [README](<../README.md#验证>)。Linux epoll / fork 回归仍在 Linux 上单独执行。
+Windows 上的 [进程测试](<../tests/windows_runtime/tls.rs>) 使用默认装配，自动生成测试证书，覆盖 HTTPS、HTTP/2 ALPN、静态文件传输和通配地址 UDP 交接。[HTTP/3 热升级回归](../tests/windows_runtime/quic_upgrade.rs) 校验在途请求体和响应体，并检查旧 HTTPS 连接存续时已排空的 UDP 套接字能否释放。在支持 MsQuic 的 PowerShell 7.4 及以上环境中，还可强制执行 HTTP/3 请求并验证重载、热升级前后的证书和响应，命令见 [README](<../README.md#验证>)。Linux epoll / fork 回归仍在 Linux 上单独执行。

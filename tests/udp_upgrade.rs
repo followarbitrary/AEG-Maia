@@ -1,31 +1,36 @@
-//! Standalone so each master can fork workers from a single thread.
-#[cfg(not(target_os = "linux"))]
+//! Standalone so Linux can fork from a single thread and Windows workers
+//! can re-enter their master's command line.
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn main() {
-    linux::run();
+    runtime::run();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", windows))]
+mod runtime {
     use aeg_maia::{
         config::Config,
         module::{Module, Registry, WorkerContext},
         net::{DatagramSocket, ListenerSpec},
         process::{self, Control},
     };
+    #[cfg(target_os = "linux")]
     use socket2::{Domain, SockAddr, Socket, Type};
     use std::{
-        fs,
-        io::{self, Read},
+        fs, io,
         net::{SocketAddr, UdpSocket},
-        os::unix::{fs::MetadataExt, process::CommandExt},
         path::{Path, PathBuf},
         process::{Child, Command},
         sync::{Arc, OnceLock},
         thread,
         time::{Duration, Instant},
+    };
+    #[cfg(target_os = "linux")]
+    use std::{
+        io::Read,
+        os::unix::{fs::MetadataExt, process::CommandExt},
     };
 
     struct Probe {
@@ -36,21 +41,36 @@ mod linux {
 
     impl Module for Probe {
         fn name(&self) -> &str {
-            "probe"
+            if self.version == "renamed" {
+                "other_probe"
+            } else {
+                "probe"
+            }
         }
 
-        fn udp_listeners(&self, _: &Config) -> Result<Vec<ListenerSpec>, String> {
-            Ok(vec![ListenerSpec {
+        fn udp_listeners(&self, config: &Config) -> Result<Vec<ListenerSpec>, String> {
+            let mut bindings = vec![ListenerSpec {
                 name: "echo".into(),
                 address: self.address,
-            }])
+            }];
+            if let Some(extra) = config.process.listen.first() {
+                bindings.push(ListenerSpec {
+                    name: "secondary".into(),
+                    address: extra.parse().unwrap(),
+                });
+            }
+            Ok(bindings)
         }
 
         fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
-            let socket = ctx.connector.udp_listener(self.name(), "echo").unwrap();
+            let socket = ctx
+                .connector
+                .udp_listener(self.name(), "echo")
+                .or_else(|| ctx.connector.udp_listener(self.name(), "secondary"))
+                .unwrap();
             assert!(!socket.is_receiving());
             self.socket.set(socket).unwrap();
-            if self.version == "broken" {
+            if ctx.slot == 0 && matches!(self.version.as_str(), "broken" | "renamed") {
                 fs::write("failed-start", "").unwrap();
                 return Err("injected startup failure".into());
             }
@@ -60,7 +80,23 @@ mod linux {
         fn tick(&self, ctx: &WorkerContext) -> Result<(), String> {
             // Keep attempting reads during drain to catch missing revocation.
             let socket = self.socket.get().unwrap();
-            if self.version == "old" && !socket.is_receiving() && Path::new("watch-pause").exists()
+            #[cfg(windows)]
+            if self.version == "old"
+                && ctx.slot == 1
+                && socket.is_receiving()
+                && Path::new("hold").exists()
+            {
+                fs::rename("hold", "held").unwrap();
+                wait("resume secondary worker", || {
+                    Path::new("resume").exists().then_some(())
+                });
+                // Process queued release/restore commands before the next read.
+                return Ok(());
+            }
+            if self.version == "old"
+                && ctx.slot == 0
+                && !socket.is_receiving()
+                && Path::new("watch-pause").exists()
             {
                 fs::rename("watch-pause", "paused").unwrap();
             }
@@ -77,7 +113,9 @@ mod linux {
         }
 
         fn is_drained(&self) -> bool {
-            if self.version != "old" {
+            if self.version != "old"
+                || self.socket.get().unwrap().local_addr().unwrap() != self.address
+            {
                 return true;
             }
             if !self.socket.get().unwrap().is_receiving() && !Path::new("revoked").exists() {
@@ -89,6 +127,7 @@ mod linux {
 
     // Model a successor which receives the lock but exits before Commit. Read
     // only the v1 header of each SEQPACKET. The kernel discards ancillary FDs.
+    #[cfg(target_os = "linux")]
     fn before_commit(pid: &Path, old: u32) -> Socket {
         let file = fs::metadata(pid).unwrap();
         let name = format!("\0maia-upgrade-v1/{old}/{}/{}", file.dev(), file.ino());
@@ -137,11 +176,16 @@ mod linux {
 
     impl Master {
         fn spawn(dir: &Path, version: &str, address: SocketAddr) -> Self {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            if matches!(version, "broken" | "renamed") {
+                command.stderr(fs::File::create(dir.join("rejection.log")).unwrap());
+            }
+            #[cfg(target_os = "linux")]
+            command.process_group(0);
             Self(
-                Command::new(std::env::current_exe().unwrap())
+                command
                     .current_dir(dir)
                     .args(["--master", version, &address.to_string()])
-                    .process_group(0)
                     .spawn()
                     .unwrap(),
             )
@@ -155,16 +199,25 @@ mod linux {
     impl Drop for Master {
         fn drop(&mut self) {
             if matches!(self.0.try_wait(), Ok(None)) {
-                let group = -(self.0.id() as i32);
-                // SAFETY: only kill and reap this master's dedicated process group.
-                unsafe { libc::kill(group, libc::SIGKILL) };
-                let _ = self.0.wait();
-                let end = Instant::now() + Duration::from_secs(2);
-                while Instant::now() < end {
-                    match unsafe { libc::waitpid(group, std::ptr::null_mut(), libc::WNOHANG) } {
-                        -1 => break,
-                        0 => thread::sleep(Duration::from_millis(10)),
-                        _ => (),
+                #[cfg(windows)]
+                {
+                    // Closing the master's job also terminates its workers.
+                    let _ = self.0.kill();
+                    let _ = self.0.wait();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let group = -(self.0.id() as i32);
+                    // SAFETY: only kill and reap this master's dedicated process group.
+                    unsafe { libc::kill(group, libc::SIGKILL) };
+                    let _ = self.0.wait();
+                    let end = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < end {
+                        match unsafe { libc::waitpid(group, std::ptr::null_mut(), libc::WNOHANG) } {
+                            -1 => break,
+                            0 => thread::sleep(Duration::from_millis(10)),
+                            _ => (),
+                        }
                     }
                 }
             }
@@ -205,6 +258,7 @@ mod linux {
         }
 
         // SAFETY: adopt orphaned workers only in the standalone test parent.
+        #[cfg(target_os = "linux")]
         assert_eq!(
             unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
             0
@@ -213,19 +267,27 @@ mod linux {
         fs::create_dir(&path).unwrap();
         let dir = Directory(path);
         let pid = dir.0.join("aeg-maia.pid");
-        fs::write(
-            dir.0.join("maia.toml"),
-            "[process]\nworkers=1\ndrain_timeout_ms=0\n",
-        )
-        .unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
         client
             .set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
-        let address = UdpSocket::bind("127.0.0.1:0")
+        let reservation = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap();
+        #[cfg(target_os = "linux")]
+        let listeners = "workers=1\nlisten=[]";
+        #[cfg(windows)]
+        let secondary = UdpSocket::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap();
+        #[cfg(windows)]
+        let listeners = format!("workers=2\nlisten=['{secondary}']");
+        fs::write(
+            dir.0.join("maia.toml"),
+            format!("[process]\n{listeners}\ndrain_timeout_ms=0\n"),
+        )
+        .unwrap();
+        drop(reservation);
         let receive = || {
             let mut reply = [0; 64];
             let (n, peer) = client.recv_from(&mut reply).ok()?;
@@ -245,27 +307,58 @@ mod linux {
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        fs::write(dir.0.join("watch-pause"), "").unwrap();
-        let interrupted = before_commit(&pid, old.0.id());
-        wait("old worker to suspend reads", || {
-            dir.0.join("paused").exists().then_some(())
-        });
-        client.send_to(b"?", address).unwrap();
-        drop(interrupted);
-        assert_eq!(receive().expect("queued packet after rollback"), first);
+        #[cfg(windows)]
+        {
+            // One owner acknowledges release. The other stays inside a module
+            // callback, so the master must time out and restore both readers.
+            fs::write(dir.0.join("hold"), "").unwrap();
+            wait("secondary worker held", || {
+                dir.0.join("held").exists().then_some(())
+            });
+            fs::write(dir.0.join("watch-pause"), "").unwrap();
+            let mut stalled = Master::spawn(&dir.0, "stalled", address);
+            wait("primary UDP reads suspended", || {
+                assert!(stalled.0.try_wait().unwrap().is_none());
+                dir.0.join("paused").exists().then_some(())
+            });
+            assert_eq!(request().expect("queued packet after rollback"), first);
+            assert!(!stalled.exited_successfully());
+            fs::write(dir.0.join("resume"), "").unwrap();
+            client.send_to(b"?", secondary).unwrap();
+            let mut reply = [0; 64];
+            let (n, peer) = client.recv_from(&mut reply).unwrap();
+            assert_eq!(peer, secondary);
+            assert!(reply[..n].starts_with(b"old 1 "));
+        }
+        #[cfg(target_os = "linux")]
+        let stalled = {
+            fs::write(dir.0.join("watch-pause"), "").unwrap();
+            let interrupted = before_commit(&pid, old.0.id());
+            wait("old worker to suspend reads", || {
+                dir.0.join("paused").exists().then_some(())
+            });
+            client.send_to(b"?", address).unwrap();
+            drop(interrupted);
+            assert_eq!(receive().expect("queued packet after rollback"), first);
 
-        // An unresponsive successor must not hold reads indefinitely, or
-        // prolong the PID lock after the actual successor stops.
-        let stalled = before_commit(&pid, old.0.id());
-        assert_eq!(
-            request().expect("queued packet after handoff timeout"),
-            first
-        );
-        // A mismatched UDP address must fail before even starting the worker.
+            // An unresponsive successor must not hold reads indefinitely, or
+            // prolong the PID lock after the actual successor stops.
+            let stalled = before_commit(&pid, old.0.id());
+            assert_eq!(
+                request().expect("queued packet after handoff timeout"),
+                first
+            );
+            stalled
+        };
+        // A mismatched UDP address or module must fail before worker startup.
         let other = SocketAddr::from(([127, 0, 0, 2], address.port()));
-        assert!(!Master::spawn(&dir.0, "broken", other).exited_successfully());
-        assert!(!dir.0.join("failed-start").exists());
-        assert_eq!(request().unwrap(), first);
+        for (version, addr) in [("broken", other), ("renamed", address)] {
+            assert!(!Master::spawn(&dir.0, version, addr).exited_successfully());
+            let log = fs::read_to_string(dir.0.join("rejection.log")).unwrap();
+            assert!(log.contains("unexpected UDP listener"), "{log}");
+            assert!(!dir.0.join("failed-start").exists());
+            assert_eq!(request().unwrap(), first);
+        }
         assert!(!Master::spawn(&dir.0, "broken", address).exited_successfully());
         assert!(dir.0.join("failed-start").exists());
         assert_eq!(request().unwrap(), first);
@@ -300,7 +393,10 @@ mod linux {
         process::control(&pid, Control::Stop).unwrap();
         assert!(new.exited_successfully());
         assert!(!process::is_master_running(&pid));
+        #[cfg(target_os = "linux")]
         drop(stalled);
         UdpSocket::bind(address).unwrap();
+        #[cfg(windows)]
+        UdpSocket::bind(secondary).unwrap();
     }
 }

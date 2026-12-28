@@ -1,5 +1,6 @@
 //! Local supervision primitives. One message pipe per child, kept distinct
 //! from its peer mailbox. All handles here are non-inheritable.
+pub(crate) mod relay;
 use crate::ipc::{MAX_FRAME_SIZE, Packet};
 use std::{
     cell::{Cell, RefCell},
@@ -137,6 +138,28 @@ pub(crate) unsafe fn owned(raw: HANDLE) -> io::Result<OwnedHandle> {
     }
 }
 
+/// Copy only from a verified peer. Never take ownership of a numerical handle
+/// supplied on a pipe in our own process.
+pub(crate) fn duplicate_handle(peer: &OwnedHandle, handle: usize) -> io::Result<OwnedHandle> {
+    let mut raw = null_mut();
+    // SAFETY: the process handle stays live. Success returns a new, private handle.
+    unsafe {
+        if DuplicateHandle(
+            peer.as_raw_handle(),
+            handle as HANDLE,
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            &mut raw,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        ) == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        owned(raw)
+    }
+}
+
 /// Last handle closes on master death, including TerminateProcess. No worker
 /// receives any listener or configuration before this assignment succeeds.
 pub(crate) struct Job(OwnedHandle);
@@ -187,6 +210,10 @@ fn pipe_name(token: &str) -> Vec<u16> {
 
 impl Channel {
     pub fn listen(token: &str) -> io::Result<Self> {
+        Self::listen_sized(token, MAX_FRAME_SIZE as u32, MAX_FRAME_SIZE as u32)
+    }
+
+    fn listen_sized(token: &str, output_bytes: u32, input_bytes: u32) -> io::Result<Self> {
         let name = pipe_name(token);
         // SAFETY: the name is terminated, both message buffers fit a whole frame.
         let pipe = unsafe {
@@ -198,8 +225,8 @@ impl Channel {
                     | PIPE_NOWAIT
                     | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
-                MAX_FRAME_SIZE as u32,
-                MAX_FRAME_SIZE as u32,
+                output_bytes,
+                input_bytes,
                 0,
                 null(),
             ))
@@ -261,13 +288,24 @@ impl Channel {
     }
 
     fn verify_client(&self, expected_pid: u32) -> io::Result<bool> {
+        let Some(pid) = self.client_pid()? else {
+            return Ok(false);
+        };
+        if pid != expected_pid {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.verified.set(true);
+        Ok(true)
+    }
+
+    fn client_pid(&self) -> io::Result<Option<u32>> {
         let mut pid = 0;
         // SAFETY: PIPE_NOWAIT prevents a stalled child from blocking the master.
         let pipe = self.pipe.as_raw_handle();
         if unsafe { ConnectNamedPipe(pipe, null_mut()) } == 0 {
             let err = io::Error::last_os_error();
             match err.raw_os_error().map(|n| n as u32) {
-                Some(ERROR_PIPE_LISTENING) => return Ok(false),
+                Some(ERROR_PIPE_LISTENING) => return Ok(None),
                 Some(ERROR_PIPE_CONNECTED) => {}
                 _ => return Err(err),
             }
@@ -276,11 +314,28 @@ impl Channel {
         if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        if pid != expected_pid {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        Ok(Some(pid))
+    }
+
+    /// Upgrade clients are independently launched. Authenticate the kernel's
+    /// PID before allowing any protocol messages or Winsock transfers.
+    pub(crate) fn accept_client<T>(
+        &self,
+        verify: impl FnOnce(u32) -> io::Result<T>,
+    ) -> io::Result<Option<T>> {
+        let Some(pid) = self.client_pid()? else {
+            return Ok(None);
+        };
+        let client = verify(pid)?;
         self.verified.set(true);
-        Ok(true)
+        Ok(Some(client))
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.verified.set(false);
+        // SAFETY: only the upgrade server reuses a listening pipe. Discard
+        // all unread messages from the failed session before accepting again.
+        unsafe { DisconnectNamedPipe(self.pipe.as_raw_handle()) };
     }
 
     fn write(&self, bytes: &[u8]) -> io::Result<()> {
@@ -378,6 +433,27 @@ impl Channel {
         })
     }
 
+    // Probe an established pipe without stealing pending messages from the
+    // supervisor if a concurrent commit wins the race against cancellation.
+    pub(crate) fn is_idle(&self) -> bool {
+        if !self.verified.get() {
+            return false;
+        }
+        let mut available = 0;
+        // SAFETY: the pipe is live and nonblocking. Only query the byte count.
+        unsafe {
+            PeekNamedPipe(
+                self.pipe.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            ) != 0
+                && available == 0
+        }
+    }
+
     pub fn initial(&self, deadline: std::time::Instant) -> io::Result<Vec<u8>> {
         loop {
             if let Some(bytes) = self.read(|bytes| Ok(bytes.to_vec()))? {
@@ -452,7 +528,7 @@ pub(crate) fn exclusive(socket: &socket2::Socket) -> io::Result<()> {
 }
 
 /// Target-specific Winsock records never enter the portable control codec.
-/// Only the same executable consumes the records on this local, PID-checked pipe.
+/// Only the designated process consumes the records on a local, PID-checked pipe.
 pub(crate) fn duplicate(socket: &impl AsRawSocket, pid: u32) -> io::Result<Vec<u8>> {
     let mut info = std::mem::MaybeUninit::<WSAPROTOCOL_INFOW>::zeroed();
     // SAFETY: allocate aligned storage and initialize padding before Winsock writes.
@@ -549,12 +625,15 @@ mod tests {
         let received = client.recv::<Wire>().unwrap().unwrap();
         assert_eq!(received.message.encode().unwrap(), encoded);
         assert!(client.recv::<Wire>().unwrap().is_none());
+        assert!(server.is_idle());
         client.send(&Wire::Ready, None).unwrap();
+        assert!(!server.is_idle());
         drop(client);
         assert!(matches!(
             server.recv::<Wire>().unwrap().unwrap().message,
             Wire::Ready
         ));
+        assert!(!server.is_idle());
         assert!(
             matches!(server.recv::<Wire>(), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof)
         );

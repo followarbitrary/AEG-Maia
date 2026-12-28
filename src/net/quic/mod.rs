@@ -18,10 +18,8 @@ mod reassembly;
 mod recovery;
 mod relay;
 pub(super) use relay::Relay;
-#[cfg(target_os = "linux")]
-pub(crate) use relay::UpgradeTarget;
 #[cfg(any(target_os = "linux", windows))]
-pub(crate) use relay::{Handoff, RELAY_MODULE, Target};
+pub(crate) use relay::{Handoff, LocalInbox, RELAY_MODULE, Target, UpgradeTarget};
 #[cfg(test)]
 mod wire_tests;
 
@@ -524,7 +522,7 @@ impl<A: Application> Server<A> {
                     .remove(&(entry.conn.route, entry.conn.original));
             }
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         if self.draining && self.connections.is_empty() {
             for relay in self.sockets.iter().filter_map(DatagramSocket::relay) {
                 relay.finish_drain();

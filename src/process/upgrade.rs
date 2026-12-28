@@ -1,11 +1,11 @@
-//! Linux binary upgrade. Masters exchange versioned frames and private QUIC
+//! Binary upgrade. Masters exchange versioned frames and private QUIC
 //! relay endpoints. Each keeps its own worker ABI, mappings and peers.
 //!
-//! successor <- running master     Welcome / Busy      (same effective UID)
+//! successor <- running master     Welcome / Busy      (authenticated local peer)
 //! successor -> running master     Request
 //! successor <- running master     Listener* (Datagram Route+)* End
 //! successor -> running master     Activated           (all workers confirmed)
-//! successor <- running master     Lock                (UDP reads revoked, same flock)
+//! successor <- running master     Lock                (UDP reads revoked)
 //! successor -> running master     Commit              (lock verified)
 //! successor <- running master     Committed           (PID published, drain)
 //!
@@ -13,30 +13,65 @@
 //! session and leaves the running generation and its listener table intact.
 #[path = "upgrade/udp.rs"]
 mod udp;
+#[cfg(windows)]
+#[path = "upgrade/windows.rs"]
+mod windows;
 
-use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result, Signals};
+#[cfg(windows)]
+use super::Poller as Signals;
+#[cfg(target_os = "linux")]
+use super::Signals;
+use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result};
+#[cfg(target_os = "linux")]
+use crate::platform::Received;
 use crate::{
     ipc::Packet,
-    platform::Received,
     process::{MAX_PID_BYTES, running_master},
 };
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(target_os = "linux")]
+use socket2::{Domain, SockAddr, Socket};
+use socket2::{Protocol, Type};
+#[cfg(target_os = "linux")]
+use std::os::{
+    fd::{AsRawFd, RawFd},
+    unix::fs::{FileExt, MetadataExt},
+};
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::{
     collections::BTreeMap,
     fs::File,
     io,
     net::{SocketAddr, TcpListener, UdpSocket},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::fs::{FileExt, MetadataExt},
-    },
-    path::Path,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+use std::{os::windows::fs::FileExt, rc::Rc};
+#[cfg(windows)]
+use windows::same_file;
 
 // Master epoll uses 0 for signals and slot + 1 for worker controls.
+#[cfg(target_os = "linux")]
 pub(super) const LISTEN: u64 = u64::MAX;
+#[cfg(target_os = "linux")]
 pub(super) const SESSION: u64 = u64::MAX - 1;
+
+enum Resource<'a> {
+    Tcp(&'a TcpListener),
+    Udp(&'a UdpSocket),
+    Relay(&'a crate::net::quic::UpgradeTarget),
+}
+
+#[cfg(target_os = "linux")]
+impl AsRawFd for Resource<'_> {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(socket) => socket.as_raw_fd(),
+            Self::Udp(socket) => socket.as_raw_fd(),
+            Self::Relay(target) => target.tx.as_raw_fd(),
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Frame {
@@ -120,6 +155,7 @@ impl Packet for Frame {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn address(file: &File, pid: i32) -> io::Result<SockAddr> {
     let meta = file.metadata()?;
     // Linux abstract namespace. No on-disk socket to unlink or replace.
@@ -130,10 +166,12 @@ fn address(file: &File, pid: i32) -> io::Result<SockAddr> {
     ))
 }
 
+#[cfg(target_os = "linux")]
 fn socket() -> io::Result<Socket> {
     Socket::new(Domain::UNIX, Type::SEQPACKET.nonblocking(), None)
 }
 
+#[cfg(target_os = "linux")]
 fn peer_pid(socket: &Socket) -> Result<i32> {
     let mut cred = libc::ucred {
         pid: 0,
@@ -164,6 +202,7 @@ fn peer_pid(socket: &Socket) -> Result<i32> {
     Ok(cred.pid)
 }
 
+#[cfg(target_os = "linux")]
 fn same_file(a: &File, b: &File) -> Result<()> {
     let (a, b) = (a.metadata()?, b.metadata()?);
     if (a.dev(), a.ino()) != (b.dev(), b.ino()) {
@@ -173,13 +212,17 @@ fn same_file(a: &File, b: &File) -> Result<()> {
 }
 
 pub(super) struct Endpoint {
+    #[cfg(target_os = "linux")]
     pub(super) listener: Socket,
+    #[cfg(windows)]
+    listener: Rc<Channel>,
     pub(super) source: Option<Source>,
     offer: Option<Offer>,
     pub(super) routes: udp::Routes,
 }
 
 impl Endpoint {
+    #[cfg(target_os = "linux")]
     pub(super) fn prepare(poller: &Poller, pid: &PidFile, from: Option<&Path>) -> Result<Self> {
         let listener = socket()?;
         listener.bind(&address(&pid.file, std::process::id() as i32)?)?;
@@ -216,6 +259,7 @@ impl Endpoint {
     // The forked worker never drops its inherited Master. Drop these
     // references explicitly, so only the relays selected by its handoff
     // remain live. Their last Arc can close the fd when an ancestor exits.
+    #[cfg(target_os = "linux")]
     pub(super) fn discard_in_worker(&mut self) {
         self.source = None;
         self.offer = None;
@@ -236,6 +280,8 @@ pub(super) struct Inherited {
 
 pub(super) struct Source {
     channel: Channel,
+    #[cfg(windows)]
+    peer: windows::Peer,
     old_pid: i32,
     requested_lock: bool,
 }
@@ -253,6 +299,7 @@ fn listener_key(mut address: SocketAddr) -> SocketAddr {
     address
 }
 
+#[cfg(target_os = "linux")]
 fn watch(fd: RawFd) -> libc::pollfd {
     libc::pollfd {
         fd,
@@ -261,6 +308,7 @@ fn watch(fd: RawFd) -> libc::pollfd {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn wait_readable(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<()> {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -291,6 +339,7 @@ fn wait_readable(fds: &mut [libc::pollfd], deadline: Instant) -> io::Result<()> 
 impl Source {
     // Only the starting process waits. A queued batch must not bypass the
     // aggregate transfer deadline or a pending cancellation.
+    #[cfg(target_os = "linux")]
     fn receive(&self, deadline: Instant, signals: &Signals) -> Result<Received<Frame>> {
         let mut fds = [watch(self.channel.as_raw_fd()), watch(signals.as_raw_fd())];
         loop {
@@ -314,6 +363,7 @@ impl Source {
 
     // After Activated, a worker can only report failure or close its channel.
     // Monitor every candidate until the serving master publishes its decision.
+    #[cfg(target_os = "linux")]
     fn confirm(&self, master: &Master, deadline: Instant) -> Result<()> {
         let mut fds = vec![watch(self.channel.as_raw_fd())];
         fds.extend(
@@ -388,11 +438,15 @@ impl Source {
                 }
                 Frame::End => return Ok(listeners),
                 Frame::Listener if current_udp.is_none() => {
+                    #[cfg(target_os = "linux")]
                     let socket = Socket::from(packet.fd.unwrap());
-                    if !socket.is_listener()?
-                        || !socket.nonblocking()?
-                        || socket.protocol()? != Some(Protocol::TCP)
-                    {
+                    #[cfg(windows)]
+                    let socket = windows::import_listener(packet.fd, true)?;
+                    #[cfg(target_os = "linux")]
+                    if !socket.is_listener()? || !socket.nonblocking()? {
+                        return Err("invalid TCP listener for binary upgrade".into());
+                    }
+                    if socket.protocol()? != Some(Protocol::TCP) {
                         return Err("invalid TCP listener for binary upgrade".into());
                     }
                     let listener = TcpListener::from(socket);
@@ -403,9 +457,15 @@ impl Source {
                     listeners.tcp.insert(requested, listener);
                 }
                 Frame::Datagram(module) => {
+                    #[cfg(target_os = "linux")]
                     let socket = Socket::from(packet.fd.unwrap());
+                    #[cfg(windows)]
+                    let socket = windows::import_listener(packet.fd, false)?;
+                    #[cfg(target_os = "linux")]
+                    if !socket.nonblocking()? {
+                        return Err("blocking UDP listener for binary upgrade".into());
+                    }
                     if socket.r#type()? != Type::DGRAM
-                        || !socket.nonblocking()?
                         || socket.protocol()? != Some(Protocol::UDP)
                         || !matches!(socket.peer_addr(), Err(e) if e.kind() == io::ErrorKind::NotConnected)
                     {
@@ -427,7 +487,13 @@ impl Source {
                         addr,
                         label,
                         index,
+                        #[cfg(target_os = "linux")]
                         Socket::from(packet.fd.unwrap()),
+                        #[cfg(windows)]
+                        (
+                            self.old_pid as u32,
+                            packet.fd.ok_or("missing QUIC relay handle")?,
+                        ),
                         &mut senders,
                     )?;
                 }
@@ -436,6 +502,7 @@ impl Source {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn commit(&mut self, master: &Master, deadline: Instant) -> Result<Option<PidFile>> {
         // Stay in the supervisor loop through lock delivery. Each turn reaps
         // children and rechecks worker health and the aggregate deadline.
@@ -480,10 +547,14 @@ enum Stage {
     Activated,
     Releasing,
     Commit,
+    Publishing,
 }
 
 struct Offer {
+    #[cfg(target_os = "linux")]
     channel: Channel,
+    #[cfg(windows)]
+    channel: windows::Session,
     pid: i32,
     deadline: Instant,
     stage: Stage,
@@ -492,7 +563,10 @@ struct Offer {
 
 impl Offer {
     fn rollback(&self, master: &mut Master) {
-        if matches!(self.stage, Stage::Releasing | Stage::Commit) {
+        if matches!(
+            self.stage,
+            Stage::Releasing | Stage::Commit | Stage::Publishing
+        ) {
             self.udp.restore(master);
         }
     }
@@ -502,9 +576,15 @@ impl Offer {
             return Err("binary upgrade timed out".into());
         }
         let released = self.udp.check(master)?;
+        if matches!(self.stage, Stage::Publishing) {
+            return self.publish(master);
+        }
         if matches!(self.stage, Stage::Releasing) && released {
+            #[cfg(target_os = "linux")]
             self.channel
                 .send(&Frame::Lock, Some(master.pid_file().file.as_raw_fd()))?;
+            #[cfg(windows)]
+            self.channel.send_lock(master.pid_file())?;
             self.stage = Stage::Commit;
             return Ok(false);
         }
@@ -513,20 +593,28 @@ impl Offer {
             // Retry the exact unsent descriptor after backpressure. The active
             // table is pinned by rejecting reload until this session ends.
             for _ in 0..128 {
-                let (frame, fd) = if let Some(binding) = tcp.get(*index) {
+                let (frame, resource) = if let Some(binding) = tcp.get(*index) {
                     (
                         Frame::Listener,
-                        Some(master.listeners[&binding.address].as_raw_fd()),
+                        Some(Resource::Tcp(&master.listeners[&binding.address])),
                     )
                 } else if let Some((frame, fd)) = self.udp.descriptor(master, *index - tcp.len()) {
                     (frame, Some(fd))
                 } else {
                     (Frame::End, None)
                 };
-                match self.channel.send(&frame, fd) {
+                #[cfg(target_os = "linux")]
+                let sent = self
+                    .channel
+                    .send(&frame, resource.as_ref().map(AsRawFd::as_raw_fd));
+                #[cfg(windows)]
+                let sent = self
+                    .channel
+                    .send_resource(frame, resource.as_ref(), self.pid as u32);
+                match sent {
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
                     Err(e) => return Err(e.into()),
-                    Ok(()) if fd.is_none() => {
+                    Ok(()) if resource.is_none() => {
                         self.stage = Stage::Activated;
                         return Ok(false);
                     }
@@ -554,22 +642,50 @@ impl Offer {
                 self.progress(master)
             }
             (Stage::Commit, Frame::Commit) => {
-                let file = &master.pid_file().file;
-                let (target, current) = running_master(&master.config.process.pid_file)?;
-                same_file(&target, file)?;
-                if current != std::process::id() as i32 {
-                    return Err("PID changed during binary upgrade".into());
-                }
-                if let Err(error) = replace_pid(file, self.pid)
-                    .and_then(|()| self.channel.send(&Frame::Committed, None))
-                {
-                    replace_pid(file, current)?;
-                    return Err(error.into());
-                }
-                Ok(true)
+                self.stage = Stage::Publishing;
+                self.publish(master)
             }
             _ => Err("unexpected binary upgrade frame".into()),
         }
+    }
+
+    fn publish(&self, master: &Master) -> Result<bool> {
+        let file = &master.pid_file().file;
+        let (target, current) = running_master(&master.config.process.pid_file)?;
+        same_file(&target, file)?;
+        if current != std::process::id() as i32 {
+            return Err("PID changed during binary upgrade".into());
+        }
+        #[cfg(windows)]
+        {
+            self.channel.check_lock(&target, master.pid_file())?;
+            // Keep the independent target open (and locked) through any
+            // rollback. Never block the supervisor on a control process.
+            if !crate::process::try_publish(&target)? {
+                return Ok(false);
+            }
+        }
+        let confirm = || {
+            #[cfg(windows)]
+            if master.poller.stop_pending()? {
+                return Err(io::Error::other("master stopping"));
+            }
+            if Instant::now() >= self.deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            #[cfg(target_os = "linux")]
+            return self.channel.send(&Frame::Committed, None);
+            #[cfg(windows)]
+            self.channel.commit()
+        };
+        if Instant::now() >= self.deadline {
+            return Err("binary upgrade timed out".into());
+        }
+        if let Err(error) = replace_pid(file, self.pid).and_then(|()| confirm()) {
+            replace_pid(file, current)?;
+            return Err(error.into());
+        }
+        Ok(true)
     }
 }
 
@@ -583,7 +699,11 @@ fn replace_pid(file: &File, pid: i32) -> io::Result<()> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     text.resize(len.max(old_len as usize), b'\n');
-    if file.write_at(&text, 0)? != text.len() {
+    #[cfg(target_os = "linux")]
+    let written = file.write_at(&text, 0)?;
+    #[cfg(windows)]
+    let written = file.seek_write(&text, 0)?;
+    if written != text.len() {
         return Err(io::ErrorKind::WriteZero.into());
     }
     if len < text.len() {
@@ -594,11 +714,20 @@ fn replace_pid(file: &File, pid: i32) -> io::Result<()> {
 
 impl Master {
     pub(super) fn accept_upgrade(&mut self) {
-        let Ok((socket, _)) = self.upgrade.listener.accept() else {
+        #[cfg(target_os = "linux")]
+        let (channel, pid) = {
+            let Ok((socket, _)) = self.upgrade.listener.accept() else {
+                return;
+            };
+            let Ok(pid) = peer_pid(&socket) else { return };
+            (Channel::from_owned(socket.into()), pid)
+        };
+        #[cfg(windows)]
+        let Some((channel, pid)) = windows::Session::accept(&self.upgrade.listener) else {
             return;
         };
-        let Ok(pid) = peer_pid(&socket) else { return };
-        let channel = Channel::from_owned(socket.into());
+        let deadline =
+            Instant::now() + Duration::from_millis(self.config.process.startup_timeout_ms);
         if self.stopping
             || self.active.is_none()
             || self.pending.is_some()
@@ -623,6 +752,7 @@ impl Master {
         if channel.send(&Frame::Welcome, None).is_err() {
             return;
         }
+        #[cfg(target_os = "linux")]
         if let Err(error) = self.poller.add(channel.as_raw_fd(), SESSION) {
             self.logger.report(
                 Level::Warn,
@@ -634,8 +764,7 @@ impl Master {
         self.upgrade.offer = Some(Offer {
             channel,
             pid,
-            deadline: Instant::now()
-                + Duration::from_millis(self.config.process.startup_timeout_ms),
+            deadline,
             stage: Stage::Request,
             udp,
         });
@@ -670,7 +799,7 @@ impl Master {
                 );
             }
             Ok(true) => {
-                // Closing just our reference preserves the successor's flock.
+                // The successor holds its lock before we close our reference.
                 // An unlimited old drain must not outlive the new PID lock.
                 self.pid_file.take();
                 // No more forks after commit. Draining workers keep their
@@ -690,7 +819,7 @@ impl Master {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use crate::net::ListenerBinding;

@@ -1,22 +1,21 @@
 //! A UDP socket has one reader even across masters. A Route carries only the
 //! right to deliver QUIC datagrams to an older worker, never its control pipe.
-use super::{Frame, Master, Result};
+use super::{Frame, Master, Resource, Result};
+#[cfg(target_os = "linux")]
+use crate::platform::Channel;
+#[cfg(windows)]
+use crate::platform::windows::relay::Sender;
 use crate::{
     ipc::{ControlMessage as Wire, EncodedControl},
     net::{ListenerBinding, quic::UpgradeTarget},
-    platform::Channel,
 };
+#[cfg(target_os = "linux")]
 use socket2::{Domain, Socket, Type};
+use std::{collections::BTreeMap, hash::BuildHasher, net::SocketAddr, sync::Arc};
+#[cfg(target_os = "linux")]
 use std::{
-    collections::BTreeMap,
     fs::File,
-    hash::BuildHasher,
-    net::SocketAddr,
-    os::{
-        fd::{AsRawFd, OwnedFd, RawFd},
-        unix::fs::MetadataExt,
-    },
-    sync::Arc,
+    os::{fd::OwnedFd, unix::fs::MetadataExt},
 };
 
 // Bound both per-packet lookup and the number of received rights. If many
@@ -36,26 +35,39 @@ impl Routes {
         addr: SocketAddr,
         label: u64,
         index: u32,
-        tx: Socket,
-        senders: &mut BTreeMap<(u64, u64), Arc<Channel>>,
+        #[cfg(target_os = "linux")] tx: Socket,
+        #[cfg(target_os = "linux")] senders: &mut BTreeMap<(u64, u64), Arc<Channel>>,
+        #[cfg(windows)] tx: (u32, Vec<u8>),
+        #[cfg(windows)] senders: &mut BTreeMap<usize, Arc<Sender>>,
     ) -> Result<()> {
         let (_, targets) = self.0.get_mut(&addr).ok_or("missing UDP listener")?;
-        if targets.len() >= MAX_ROUTES
-            || targets.iter().any(|t| t.label == label)
-            || tx.domain()? != Domain::UNIX
-            || tx.r#type()? != Type::SEQPACKET
-            || !tx.nonblocking()?
-            || tx.peer_addr().is_err()
-        {
+        if targets.len() >= MAX_ROUTES || targets.iter().any(|t| t.label == label) {
             return Err("invalid or duplicate QUIC upgrade route".into());
         }
-        // SCM_RIGHTS duplicates the same sender for every listener served
-        // by this old worker. Keep just one fd per live kernel socket.
-        let file = File::from(OwnedFd::from(tx));
-        let meta = file.metadata()?;
-        let tx = senders
-            .entry((meta.dev(), meta.ino()))
-            .or_insert_with(|| Arc::new(Channel::from_owned(file.into())));
+        #[cfg(target_os = "linux")]
+        let tx = {
+            if tx.domain()? != Domain::UNIX
+                || tx.r#type()? != Type::SEQPACKET
+                || !tx.nonblocking()?
+                || tx.peer_addr().is_err()
+            {
+                return Err("invalid or duplicate QUIC upgrade route".into());
+            }
+            // SCM_RIGHTS duplicates the same sender for every listener served
+            // by this old worker. Keep just one fd per live kernel socket.
+            let file = File::from(OwnedFd::from(tx));
+            let meta = file.metadata()?;
+            senders
+                .entry((meta.dev(), meta.ino()))
+                .or_insert_with(|| Arc::new(Channel::from_owned(file.into())))
+        };
+        #[cfg(windows)]
+        let tx = {
+            let (pid, bytes) = tx;
+            let handle =
+                usize::from_le_bytes(bytes.try_into().map_err(|_| "invalid QUIC relay handle")?);
+            Sender::import(senders, pid, handle)?
+        };
         targets.push(UpgradeTarget {
             label,
             index: index as usize,
@@ -158,18 +170,22 @@ impl Snapshot {
         })
     }
 
-    pub(super) fn descriptor(&self, master: &Master, index: usize) -> Option<(Frame, RawFd)> {
+    pub(super) fn descriptor<'a>(
+        &'a self,
+        master: &'a Master,
+        index: usize,
+    ) -> Option<(Frame, Resource<'a>)> {
         Some(match self.descriptors.get(index)? {
             Descriptor::Listener(addr, module) => (
                 Frame::Datagram(module.clone()),
-                master.udp_listeners[addr].as_raw_fd(),
+                Resource::Udp(&master.udp_listeners[addr]),
             ),
             Descriptor::Relay(t) => (
                 Frame::Route {
                     label: t.label,
                     index: t.index as u32,
                 },
-                t.tx.as_raw_fd(),
+                Resource::Relay(t),
             ),
         })
     }

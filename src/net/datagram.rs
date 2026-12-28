@@ -45,16 +45,16 @@ impl<const N: usize> Default for Received<N> {
 #[derive(Debug)]
 struct Receiver {
     enabled: bool,
-    // Linux can retire the worker's descriptor after a binary handoff,
-    // even when unrelated TCP connections outlive the QUIC endpoint.
-    #[cfg(target_os = "linux")]
+    // Retire the worker's socket after a binary handoff, even when unrelated
+    // TCP connections outlive QUIC. Windows pins each active WSAPoll snapshot.
+    #[cfg(not(windows))]
     socket: Option<UdpSocket>,
+    #[cfg(windows)]
+    socket: Option<Arc<UdpSocket>>,
 }
 
 #[derive(Debug)]
 struct Datagram {
-    #[cfg(not(target_os = "linux"))]
-    socket: UdpSocket,
     #[cfg(target_os = "linux")]
     single_receive: AtomicBool,
     #[cfg(windows)]
@@ -103,40 +103,36 @@ impl DatagramSocket {
         self.with_socket(UdpSocket::local_addr)
     }
 
-    fn socket<'a>(&'a self, _receiver: &'a Receiver) -> io::Result<&'a UdpSocket> {
-        #[cfg(target_os = "linux")]
-        return _receiver
+    fn socket<'a>(&self, receiver: &'a Receiver) -> io::Result<&'a UdpSocket> {
+        Ok(receiver
             .socket
             .as_ref()
-            .ok_or(io::ErrorKind::NotConnected.into());
-        #[cfg(not(target_os = "linux"))]
-        Ok(&self.0.socket)
+            .ok_or(io::ErrorKind::NotConnected)?)
     }
 
-    // Writes do not require read ownership, including during drain. On
-    // Linux serialize them with closing the last worker-local descriptor.
+    // Writes do not require read ownership, including during drain.
+    // Serialize them with closing the last worker-local socket.
     fn with_socket<T>(&self, f: impl FnOnce(&UdpSocket) -> io::Result<T>) -> io::Result<T> {
-        #[cfg(target_os = "linux")]
-        {
-            let receiver = self.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
-            f(self.socket(&receiver)?)
-        }
-        #[cfg(not(target_os = "linux"))]
-        f(&self.0.socket)
+        let receiver = self.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
+        f(self.socket(&receiver)?)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn close_drained_quic(&self, poller: &crate::platform::Poller) -> io::Result<()> {
-        use std::os::fd::AsRawFd;
+    #[cfg(any(target_os = "linux", windows))]
+    pub(super) fn close_drained_quic(
+        &self,
+        #[cfg(target_os = "linux")] poller: &crate::platform::Poller,
+    ) -> io::Result<()> {
         let mut receiver = self.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "linux")]
         if let Some(socket) = &receiver.socket {
+            use std::os::fd::AsRawFd;
             // A removed address may still have EPOLLIN enabled. Closing a
             // duplicate alone leaves the watch alive while the master owns
             // the same open file description.
             poller.delete(socket.as_raw_fd())?;
-            receiver.enabled = false;
-            receiver.socket.take();
         }
+        receiver.enabled = false;
+        receiver.socket.take();
         Ok(())
     }
 
@@ -266,7 +262,7 @@ impl DatagramSocket {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         #[cfg(windows)]
-        return self.0.packet_reader.send(&self.0.socket, buffer, ip, peer);
+        return self.with_socket(|socket| self.0.packet_reader.send(socket, buffer, ip, peer));
         #[cfg(target_os = "linux")]
         return self.with_socket(|socket| super::packet_info::send(socket, buffer, ip, peer));
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -297,8 +293,6 @@ impl Connector {
                 (
                     binding,
                     DatagramSocket(Arc::new(Datagram {
-                        #[cfg(not(target_os = "linux"))]
-                        socket,
                         #[cfg(target_os = "linux")]
                         single_receive: AtomicBool::new(false),
                         #[cfg(windows)]
@@ -308,6 +302,8 @@ impl Connector {
                             enabled: false,
                             #[cfg(target_os = "linux")]
                             socket: Some(socket),
+                            #[cfg(windows)]
+                            socket: Some(Arc::new(socket)),
                         }),
                         relay: Default::default(),
                     })),
@@ -380,11 +376,15 @@ impl Connector {
     }
 
     #[cfg(windows)]
-    pub(super) fn windows_udp_receivers(&self) -> impl Iterator<Item = &UdpSocket> {
-        self.udp
-            .iter()
-            .filter(|(_, handle)| handle.is_receiving())
-            .map(|(_, handle)| &handle.0.socket)
+    pub(super) fn windows_udp_receivers(&self) -> impl Iterator<Item = Arc<UdpSocket>> {
+        self.udp.iter().filter_map(|(_, handle)| {
+            let receiver = handle.0.receiver.lock().unwrap_or_else(|e| e.into_inner());
+            if receiver.enabled {
+                receiver.socket.clone()
+            } else {
+                None
+            }
+        })
     }
 
     #[cfg(target_os = "linux")]

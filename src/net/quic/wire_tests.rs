@@ -10,6 +10,11 @@ const ORIGINAL: &[u8] = b"original";
 const PARAMS: &[u8] = b"\x0f\x06client\x09\x01\x03\x04\x02\x60\x00\x05\x02\x60\x00\x07\x02\x60\x00";
 
 const MESSAGE: &[u8] = b"\x00\xffping";
+// One fixture exercises the HTTP/3 two-write pattern over the echo transport.
+// Static QPACK HEADERS for GET https://localhost/ and :status 200, then DATA.
+const SHORT_GET: &[u8] = b"\x01\x10\x00\x00\xd1\xd7\xc1\x50\x09localhost";
+const SHORT_HEADERS: &[u8] = b"\x01\x03\x00\x00\xd9";
+const SHORT_DATA: &[u8] = b"\x00\x02ok";
 
 use std::sync::atomic::AtomicUsize;
 
@@ -46,7 +51,7 @@ impl Application for Echo {
     type Event = u64;
     type Session = bool;
     type Uni = ();
-    type Bidi = u64;
+    type Bidi = (u64, bool); // stream ID and pending short DATA
 
     fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
@@ -81,17 +86,25 @@ impl Application for Echo {
         Ok(())
     }
 
-    fn open(&self, _: &TestBudget, id: u64, _: Instant) -> Option<u64> {
-        Some(id)
+    fn open(&self, _: &TestBudget, id: u64, _: Instant) -> Option<Self::Bidi> {
+        Some((id, false))
     }
 
-    fn wants_write(_: &u64) -> bool {
-        false
+    fn wants_write((_, pending): &Self::Bidi) -> bool {
+        *pending
+    }
+
+    fn take_buffered_fin((_, pending): &mut Self::Bidi, limit: usize) -> Option<VecDeque<u8>> {
+        if !*pending || limit < SHORT_DATA.len() {
+            return None;
+        }
+        *pending = false;
+        Some(SHORT_DATA.to_vec().into())
     }
 
     fn poll(
         ready: &mut bool,
-        id: &mut u64,
+        (id, pending): &mut Self::Bidi,
         input: &mut Input<'_>,
         output: &mut Output,
         ctx: &mut Context<'_, Self>,
@@ -101,11 +114,20 @@ impl Application for Echo {
             assert_eq!(ctx.tls.server_name.as_deref(), Some("localhost"));
             assert_eq!(ctx.tls.negotiated_alpn.as_deref(), Some(ALPN));
             assert_eq!(ctx.tls.protocol_version, Some(0x0304));
-            output.data.extend(input.available());
+            if input.available() == SHORT_GET {
+                output.data.extend(SHORT_HEADERS);
+                *pending = true;
+            } else {
+                output.data.extend(input.available());
+                output.finish = true;
+            }
             input.consume(input.available().len());
             assert!(input.finished());
-            output.finish = true;
             ctx.events.push(*id);
+        } else if *pending && ctx.allowance >= SHORT_DATA.len() {
+            output.data.extend(SHORT_DATA);
+            output.finish = true;
+            *pending = false;
         }
         Ok(Action::Continue)
     }
@@ -951,6 +973,101 @@ fn rearming_reuses_pending_timer_and_replaces_expired_registration() {
     entry.arm(timers, now + Duration::from_secs(6)).unwrap();
     assert_ne!(entry.timer, Some(first));
     assert_eq!(timers.len(), 1);
+}
+
+#[test]
+fn encrypted_short_replies_pack_fin_with_headers_of_the_next_stream() {
+    short_reply_flight(false);
+}
+
+#[test]
+fn blocked_packed_reply_retries_without_reordering_or_replaying_streams() {
+    short_reply_flight(true);
+}
+
+fn short_reply_flight(block: bool) {
+    let Flight {
+        mut server,
+        route,
+        datagram,
+        now,
+        app,
+    } = flight();
+    server.receive(&mut |_| None, route, &datagram, now);
+    let mut events = Vec::new();
+    drive(&mut server, &mut events, now);
+    assert_eq!(events, [0]);
+    events.clear();
+
+    // One client packet starts three requests after the handshake flight.
+    let id = *server.connections.keys().next().unwrap();
+    let mut payload = Vec::new();
+    for stream in [4, 8, 12] {
+        payload.push(0x0b); // STREAM with length and FIN
+        put(stream, &mut payload);
+        put(SHORT_GET.len() as u64, &mut payload);
+        payload.extend_from_slice(SHORT_GET);
+    }
+    let request = packet::seal(Level::Application, &id, CLIENT, 1, &payload, &app.local).unwrap();
+    server.receive(&mut |_| None, route, &request, now);
+    let packets = if block {
+        let mut sent = Vec::new();
+        let conn = &mut server.connections.get_mut(&id).unwrap().conn;
+        let retry = conn.drive(
+            &server.service,
+            |data| {
+                if !sent.is_empty() {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                sent.push(data.to_vec());
+                Ok(data.len())
+            },
+            now,
+            Waker::noop(),
+            &mut events,
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(retry, Some(now + Duration::from_millis(1)));
+        sent.extend(drive(&mut server, &mut events, retry.unwrap()));
+        sent
+    } else {
+        drive(&mut server, &mut events, now)
+    };
+    assert_eq!(events, [4, 8, 12]);
+    assert_eq!(packets.len(), 4, "six STREAM frames in four packets");
+
+    let head = |id| (0x0e, id, 0, SHORT_HEADERS);
+    let fin = |id| (0x0f, id, SHORT_HEADERS.len() as u64, SHORT_DATA);
+    let expected = [
+        vec![head(4)],
+        vec![fin(4), head(8)],
+        vec![fin(8), head(12)],
+        vec![fin(12)],
+    ];
+    let mut previous = None;
+    for (i, (packet, frames)) in packets.iter().zip(expected).enumerate() {
+        let header = packet::parse(packet, CLIENT.len()).unwrap();
+        assert_eq!(header.level, Level::Application);
+        let (pn, bytes) = packet::open(&header, &app.remote, 0).unwrap();
+        let mut input = if let Some(last) = previous.replace(pn) {
+            // A blocked send consumes its own packet number.
+            assert_eq!(pn, last + 1 + u64::from(block && i == 1));
+            bytes.as_slice()
+        } else {
+            // The first reply acknowledges client application packets 0 and 1.
+            bytes
+                .strip_prefix(&[2, 1, 0, 0, 1])
+                .expect("piggybacked ACK")
+        };
+        for (kind, stream, offset, data) in frames {
+            assert_eq!(varint(&mut input), Some(kind));
+            assert_eq!(varint(&mut input), Some(stream));
+            assert_eq!(varint(&mut input), Some(offset));
+            assert_eq!(varint(&mut input), Some(data.len() as u64));
+            input = input.strip_prefix(data).expect("complete HTTP/3 frame");
+        }
+        assert!(input.is_empty());
+    }
 }
 
 #[test]

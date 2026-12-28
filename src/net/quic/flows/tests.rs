@@ -541,7 +541,7 @@ impl Session {
     fn delivered(&mut self) -> Vec<(u64, usize)> {
         let mut frames = Vec::new();
         while let Some(frame) = self.space.queue.pop_front() {
-            if let Some(id) = frame.stream {
+            if let Some(id) = frame.single() {
                 let mut input = &frame.data[1..];
                 assert_eq!(varint(&mut input), Some(id));
                 varint(&mut input).unwrap();
@@ -711,7 +711,7 @@ fn pending_stream_credit_fits_even_when_another_download_fills_the_budget() {
     s.tick(0);
     s.tick(0);
     assert!(s.flows.pending_bidi.is_some());
-    assert!(s.space.queue.iter().any(|f| f.stream == Some(4)));
+    assert!(s.space.queue.iter().any(|f| f.single() == Some(4)));
     assert_eq!(s.lease.held, 512);
     s.tick(1);
     assert_eq!(s.flows.max_bidi, 101);
@@ -847,10 +847,7 @@ fn initial_reply_gets_at_most_one_frame_of_available_credit() {
 fn short_reply_check_uses_final_size_not_remaining_bytes() {
     let mut s = Session::new(1 << 20);
     s.begin(0, DOWNLOAD);
-    s.space.queue.push_back(Frame {
-        data: vec![1],
-        stream: Some(0),
-    });
+    s.space.queue.push_back(Frame::stream(0, vec![1]));
     let tx = &mut s.flows.open.get_mut(&0).unwrap().tx;
     tx.offset = WRITE_QUANTUM as u64;
     tx.outstanding = 1;

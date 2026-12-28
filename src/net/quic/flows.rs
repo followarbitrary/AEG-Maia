@@ -237,10 +237,7 @@ impl SendBuffer {
             self.outstanding += data.len();
             available -= data.capacity();
             queued.progress = true;
-            space.queue.push_back(Frame {
-                data,
-                stream: Some(id),
-            });
+            space.queue.push_back(Frame::stream(id, data));
             if self.output.data.is_empty() {
                 // Reliable frames now own this batch. Don't retain a second
                 // allocation until the next read or the final acknowledgment.
@@ -502,7 +499,7 @@ impl<A: Application> Flows<A> {
             && space
                 .queue
                 .front()
-                .and_then(|frame| frame.stream)
+                .and_then(Frame::single)
                 .filter(|id| id % 4 == 0)
                 .and_then(|id| self.open.get(&id))
                 .is_some_and(|flow| flow.tx.fin_queued && flow.tx.offset <= WRITE_QUANTUM as u64)

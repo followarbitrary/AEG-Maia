@@ -510,7 +510,7 @@ impl<A: Application> Connection<A> {
             }
             self.spaces[i].recover(&mut self.path, now);
             while budget > 0 {
-                let space = &self.spaces[i];
+                let space = &mut self.spaces[i];
                 let with_frame =
                     !space.queue.is_empty() && (space.probe_pending || space.writable(&self.path));
                 if !space.ack && !with_frame {
@@ -521,6 +521,9 @@ impl<A: Application> Connection<A> {
                     space.write_ack(ack);
                 }
                 let with_frame = with_frame && ack.len() + space.queue[0].data.len() <= FRAME_LIMIT;
+                if with_frame && level == Level::Application {
+                    space.pack_streams(FRAME_LIMIT - ack.len());
+                }
                 let pn = space.next;
                 self.protect(level, ack, with_frame, datagram)?;
                 if !self.validated && self.sent + datagram.len() > self.received.saturating_mul(3) {

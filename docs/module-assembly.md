@@ -30,7 +30,7 @@ manifest = "../modules/echo/module.toml"
 - `manifest` 相对**计划文件所在目录**解析；`[[modules]]` 的出现顺序就是业务注册组顺序。
 - 工具不按名字排序、不做拓扑排序、不自动补业务模块。模块自己的 Rust 依赖仍由其 Cargo 清单声明、由 Cargo 解析；这不会自动把另一个 crate 的注册入口加入应用。
 - [HTTP-only 计划](<../builds/http-only.toml>) 只选择 HTTP；[core-only 计划](<../builds/core-only.toml>) 显式使用 `modules = []`。Logging 不出现在任何业务计划中。
-- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时选择 `version = "v1"`（默认）、[`"v2"`](../modules/http/README.md#启用-http2) 或 [`"v3"`](../modules/http/README.md#启用-http3)。也可以用 [`versions` 同时启用多个协议](../modules/http/README.md#多协议共存与-alpn)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，须启用模块默认 TLS 或[监听独立的 TLS](../modules/http/README.md#按监听配置协议和-tls)，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
+- [HTTPS 计划](<../builds/https.toml>) 与 HTTP-only 一样只注册 HTTP。所有包含 HTTP 的构建均可在运行时[按监听配置协议和 TLS](../modules/http/README.md#按监听配置协议和-tls)。`listen` 内联表中的 `versions` 数组可同时选择 `"v1"`、[`"v2"`](../modules/http/README.md#启用-http2) 和 [`"v3"`](../modules/http/README.md#启用-http3)。HTTP/3 使用核心的 QUIC v1 服务端和独立 UDP 监听，必须在内联表中设置 `tls = true` 并配置 `[modules.http.tls]`，无需新增注册组或依赖。证书配置见 [TLS 说明](tls.md)。
 - 必须给 `--plan` 或至少一个 `--module`；两种选择方式互斥。**没有参数不等于默认计划，也不自动启用全部模块。** 空业务应用使用 core-only 计划。
 - 一个注册入口可加入多个实例。Echo 的 `echo` / `echo_secondary` 是同一注册组；编译者只控制组与组的顺序，不承诺可拆开选择或重排组内实例。组内一致性由模块作者维护。
 
@@ -221,7 +221,7 @@ Linux worker 通过 fork 继承注册表。Windows master 使用相同的可执�
 
 ## 5. 运行配置与 reload
 
-[统一运行配置](../examples/maia.toml) 适用于默认和仅包含 HTTP 的构建。示例启用 HTTP/1，`process.listen = []` 使已注册的 Echo 实例保持空闲。编入 Echo 后可启用对应配置段。TLS、Session 和 SNI 示例在同一文件中，启用前需准备有效证书。core-only 应省略全部业务表且仅使用核心日志变量。
+[统一运行配置](../examples/maia.toml)适用于默认和仅包含 HTTP 的构建。`[modules.http]` 下的 `listen = [{ address = "127.0.0.1:8080" }]` 默认提供明文 HTTP/1。`process.listen = []` 使已注册的 Echo 实例保持空闲。编入 Echo 后可启用对应配置段。要试用 HTTPS，请按[证书与启动说明](tls.md#装配与运行)准备证书、启用 OPTIONAL TLS 段并在对应的监听项中设置 `tls = true`。core-only 应省略全部业务表且仅使用核心日志变量。
 
 ```toml
 [process]

@@ -63,6 +63,8 @@ Linux ARM64 7.1.3，Apple Virtualization 独立虚拟机，2,200 MiB 内存。�
 
 使用 Rust 1.95.0 的 `aarch64-unknown-linux-musl` Release [HTTPS 装配](../builds/https.toml)和 Go 1.22.1 的[仓库压测客户端](../tools/http-load/main.go)（quic-go 0.48.2）。客户端验证带 `localhost` SAN 的服务端证书，预先建立 QUIC v1 连接，闭环发起 `GET /bench`，逐次检查 HTTP/3、200 和两字节正文 `ok`。虚拟机的 `rmem_max` 和 `wmem_max` 都设为 8 MiB，`max_dgram_qlen` 为 10。测试配置将单 IP 上限调至 512，避免回环连接受默认 64 条限制。
 
+下面用当前的监听语法复现原来的 HTTP/3 单协议配置。
+
 ```toml
 [process]
 workers = 4
@@ -71,8 +73,7 @@ drain_timeout_ms = 3000
 worker_cpu_affinity = "auto"
 
 [modules.http]
-version = "v3"
-listen = ["127.0.0.1:9843"]
+listen = [{ address = "127.0.0.1:9843", versions = ["v3"], tls = true }]
 access_log = false
 max_connections_per_ip = 512
 idle_timeout_ms = 3000

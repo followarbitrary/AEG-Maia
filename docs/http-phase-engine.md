@@ -14,8 +14,7 @@ listen = []
 workers = 1
 
 [modules.http]
-listen = ["127.0.0.1:8080"]
-version = "v1"
+listen = [{ address = "127.0.0.1:8080" }]
 phase_modules = [
   { name = "alias", kind = "server_rewrite", options = { from = "/old", to = "/service" } },
   { name = "rewrite", options = { from = "/service", to = "/health" } },

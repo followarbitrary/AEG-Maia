@@ -111,12 +111,11 @@ pid_file = "maia.pid"
 drain_timeout_ms = 500
 
 [modules.http]
-listen = ["10.77.1.2:8080"]
+listen = [{ address = "10.77.1.2:8080" }]
 access_log = false
 max_connections = 2048
 max_connections_per_ip = 2048
 idle_timeout_ms = 30000
-version = "v1"
 proxy_max_in_flight = 2048
 proxy_pool_max_idle = 128
 

@@ -5,6 +5,56 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
 
+/// A table in `listen` opts into protocols and TLS independently. In
+/// particular, adding a certificate for another port must not change it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InlineListener {
+    address: String,
+    versions: Option<Vec<String>>,
+    #[serde(default)]
+    tls: bool,
+}
+
+/// Keep all-string lists on the shared legacy context. When tables are
+/// present, preserve the list order for TCP, UDP and TLS context indices.
+pub(super) fn take_inline_listen(
+    value: &mut toml::Value,
+) -> Result<Vec<HttpListenerConfig>, String> {
+    let Some(entries) = value.get_mut("listen").and_then(toml::Value::as_array_mut) else {
+        return Ok(Vec::new());
+    };
+    if entries.iter().all(toml::Value::is_str) {
+        return Ok(Vec::new());
+    }
+    entries
+        .drain(..)
+        .enumerate()
+        .map(|(i, entry)| {
+            if let toml::Value::String(address) = entry {
+                return Ok(HttpListenerConfig {
+                    address,
+                    ..Default::default()
+                });
+            }
+            if !entry.is_table() {
+                return Err(format!(
+                    "HTTP listen[{i}] must be an address string or table"
+                ));
+            }
+            let listener = entry
+                .try_into::<InlineListener>()
+                .map_err(|error| format!("HTTP listen[{i}]: {error}"))?;
+            Ok(HttpListenerConfig {
+                address: listener.address,
+                version: None,
+                versions: Some(listener.versions.unwrap_or_else(|| vec!["v1".into()])),
+                tls: Some(ListenerTls::Enabled(listener.tls)),
+            })
+        })
+        .collect()
+}
+
 /// One additional listener. Omitted protocols and TLS inherit module defaults.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -139,18 +189,20 @@ impl HttpConfig {
             return Err("HTTP version and versions are mutually exclusive".into());
         }
         validate_versions(self.enabled_versions())?;
-        for (i, listener) in self.listeners.iter().enumerate() {
+        for listener in &self.listeners {
+            let address = &listener.address;
             if listener.version.is_some() && listener.versions.is_some() {
                 return Err(format!(
-                    "HTTP listeners[{i}]: version and versions are mutually exclusive"
+                    "HTTP listener {address:?}: version and versions are mutually exclusive"
                 ));
             }
             if let Some(versions) = listener.protocols() {
-                validate_versions(versions).map_err(|e| format!("HTTP listeners[{i}]: {e}"))?;
+                validate_versions(versions)
+                    .map_err(|e| format!("HTTP listener {address:?}: {e}"))?;
             }
             if matches!(listener.tls, Some(ListenerTls::Enabled(true))) && self.tls.is_none() {
                 return Err(format!(
-                    "HTTP listeners[{i}].tls = true requires [modules.http.tls]"
+                    "HTTP listener {address:?}: tls = true requires [modules.http.tls]"
                 ));
             }
         }
@@ -186,7 +238,7 @@ impl HttpConfig {
                 v3 = true;
                 let tls = group.tls.ok_or_else(|| {
                     format!(
-                        "HTTP v3 requires [modules.http.tls] or listener TLS on {:?}",
+                        "HTTP v3 requires [modules.http.tls] with tls = true or independent listener TLS on {:?}",
                         group.addresses
                     )
                 })?;

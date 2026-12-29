@@ -15,13 +15,13 @@ readiness callback -> 有界握手状态机 -> 完成 / 失败回调
 incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 ```
 
-`Connection::start_tls_context` 与 `Connection::start_tls_client_context` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据 `[modules.http]` 的 `version` 或 `versions` 选择入站 ALPN。普通代理请求和主动探测根据[上游 HTTP 版本](../modules/http/README.md#上游-http-版本)选择出站 ALPN。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
+`Connection::start_tls_context` 与 `Connection::start_tls_client_context` 升级同一连接的读写实现。协议层沿用 `Read`、`Write` 和 `flush`，由核心处理底层套接字。HTTP 适配层根据每个监听启用的协议选择入站 ALPN。普通代理请求和主动探测根据[上游 HTTP 版本](../modules/http/README.md#上游-http-版本)选择出站 ALPN。HTTP/3 入站使用[独立的 QUIC 握手流程](#http3-入站-tls)。
 
 ## 入站上下文的生命周期
 
 [核心 TLS 管理器](../src/net/tls/context.rs)按模块名和本地名称管理入站上下文。可复用的 `rustls::ServerConfig` 对应 OpenSSL 的 `SSL_CTX`。每条 TCP 或 QUIC 连接在 worker 内创建独立的 `ServerConnection`，对应 `SSL`。同一连接上的 HTTP 请求或多路复用流沿用该连接的握手结果。
 
-1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。使用 `listen` 的地址共用 `http::default`。每个启用 TLS 的 `[[modules.http.listeners]]` 表声明独立的 `http::listener-N`，按该监听的协议指定 TCP 和 QUIC 的 ALPN。核心校验证书、私钥、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
+1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。每个启用 TLS 的 `listen` 内联表或 `[[modules.http.listeners]]` 表都有独立的 TLS 上下文，按该监听的协议指定 TCP 和 QUIC 的 ALPN。`listen` 全为字符串时，共用 `http::default` 上下文。混用字符串和内联表时，字符串地址仍继承模块设置，每个启用 TLS 的地址各有独立上下文。核心校验证书、私钥、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
 2. [Linux master](../src/process/master.rs) 将模板与本代监听分配一起保存。worker 在 `fork` 后调用 `for_worker()`，复用已加载的证书解析器和客户端证书校验器，给每个传输创建私有 Session 缓存。同代补拉沿用该代模板，不重新打开入站 PEM 文件。
 3. [Windows worker](../src/process/windows.rs) 从 `Init` 配置快照重建上下文，复用这次校验的结果。master 在启动消息中附上公开证书链和客户端 CA 的摘要。文件缺失、密钥不匹配或证书摘要不同都会阻止 worker 就绪。私钥内容和 TLS 对象不写入 IPC 或共享内存。
 4. [HTTP 启动](../modules/http/src/lib.rs)时通过 `ctx.tls.tcp` 和 `ctx.tls.quic` 取得各监听所需的类型化句柄。缺少必需的上下文会使启动失败。连接路径无需解析配置、查找上下文或读取证书文件。
@@ -126,17 +126,23 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 ## 装配与运行
 
-从仓库根目录执行：
-
-[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令用 `target/assembled/http-tls` 避开旧的 `target/assembled/https` 产物。生成证书后，在[统一配置](<../examples/maia.toml>)中启用 OPTIONAL TLS 段并将 `modules.http.listen` 改为 `["127.0.0.1:8443"]`。无需启用 OPTIONAL ECHO 和 OPTIONAL SNI。只改端口或构建计划不会启用 TLS。
-
-要在同一端口验证三个协议，将 `version = "v1"` **替换为** `versions = ["v1", "v2", "v3"]`，保留 `chunked_response = false`。TCP 上通过 ALPN 协商 HTTP/1.1 或 HTTP/2，UDP 上通过 QUIC 提供 HTTP/3。单独验证某个协议时保留 `version`，按需设为 `"v1"`、`"v2"` 或 `"v3"`。
+[HTTPS 构建计划](<../builds/https.toml>)只装配 HTTP 模块。以下命令从仓库根目录执行，使用 `target/assembled/http-tls` 作为构建目录。
 
 ```sh
 cargo run --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/https.toml --output-dir target/assembled/http-tls --release
 mkdir -p certs
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.pem -out certs/localhost.pem -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
-# 按上文编辑 examples/maia.toml，再检查并启动服务。
+```
+
+[统一配置](../examples/maia.toml)默认在 `127.0.0.1:8080` 提供明文 HTTP/1。要在 8443 验证三个协议，请启用第 8 节的 `OPTIONAL TLS` 段，把第 5 节 `[modules.http]` 下的 `listen` 替换为下方设置，保留 `chunked_response = false`。`OPTIONAL ECHO` 和 `OPTIONAL SNI` 保持注释。
+
+```toml
+listen = [{ address = "127.0.0.1:8443", versions = ["v1", "v2", "v3"], tls = true }]
+```
+
+TCP 上通过 ALPN 协商 HTTP/1.1 或 HTTP/2，UDP 上通过 QUIC 提供 HTTP/3。要单独验证一个协议，只在 `versions` 数组中保留对应项。也可以使用[双端口示例](../examples/http-listeners.toml)，它在所有 IPv4 接口的 80 端口提供明文 HTTP/1，在 443 端口提供三种协议的 HTTPS。
+
+```sh
 ./target/assembled/http-tls/target/release/aeg-maia check -c examples/maia.toml
 ./target/assembled/http-tls/target/release/aeg-maia run -c examples/maia.toml
 # 在另一终端依次运行三条命令，核对响应状态行中的协议版本。单协议模式只运行对应命令。
@@ -150,10 +156,13 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 
 示例证书仅供开发；生产使用受信任 CA 签发的证书链（叶证书在前），私钥为未加密 PEM，限制文件权限，不提交真实私钥。Windows 上的程序名为 `aeg-maia.exe`，可运行 `check`、`run` 和进程控制命令。若用上述命令生成证书，需自行准备 OpenSSL。
 
+### 监听与证书
+
+以下配置只在 8443 启用 HTTP/2 over TLS。
+
 ```toml
 [modules.http]
-version = "v2"
-listen = ["127.0.0.1:8443"]
+listen = [{ address = "127.0.0.1:8443", versions = ["v2"], tls = true }]
 
 [modules.http.tls]
 certificate = "certs/localhost.pem"
@@ -165,12 +174,22 @@ handshake_timeout_ms = 10000
 
 `check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、客户端 CA、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
-`[modules.http.tls]` 提供入站默认值。可[按监听配置协议和 TLS](../modules/http/README.md#按监听配置协议和-tls)，在同一实例中同时使用明文和 HTTPS。HTTP/3 监听必须继承默认 TLS 或设置 `[modules.http.listeners.tls]`。完全被覆盖的默认策略只检查结构，不加载未引用的文件。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。可通过 `client_auth` 与 `client_ca_file` 启用[入站 mTLS](inbound-tls.md)，默认关闭。暂不支持自动签证。
+`listen` 内联表只接受以下三个字段。
 
-- `version = "v1"` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
-- `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../modules/http/README.md#启用-http2>)，不支持 HTTP/1.1 升级。
-- `version = "v3"` 只监听 UDP，要求 TLS 1.3 和 ALPN `h3`。
-- [多协议模式](../modules/http/README.md#多协议共存与-alpn)使用 `versions = ["v1", "v2", "v3"]` 替换 `version`。TCP 按服务端优先级选择 `h2`、`http/1.1`，缺少 ALPN 时使用 HTTP/1。QUIC 仅使用 `h3`。两种传输共享证书选择器，Session 缓存独立。
+| 字段 | 取值与默认行为 |
+| --- | --- |
+| `address` | 必填，使用数字 IP 和非零端口，例如 `"127.0.0.1:8443"` 或 `"[::1]:8443"`。 |
+| `versions` | 默认 `["v1"]`。可选 `"v1"`、`"v2"`、`"v3"`，数组非空且不得重复。 |
+| `tls` | 布尔值，默认 `false`。**即使配置了 `[modules.http.tls]`，省略该字段仍使用明文。** `true` 要求存在该证书配置。包含 `"v3"` 时必须设为 `true`。 |
+
+内联表不继承模块的协议和 TLS 开关。旧式字符串数组和高级 `[[modules.http.listeners]]` 表保留继承规则。需要为单个地址指定独立证书或客户端认证策略时，使用[高级监听配置](../modules/http/README.md#按监听配置协议和-tls)中的 `[modules.http.listeners.tls]`。未被任何监听引用的模块 TLS 策略只检查结构，不加载证书文件。
+
+通过 `client_auth` 与 `client_ca_file` 可启用[入站 mTLS](inbound-tls.md)，默认关闭。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。暂不支持自动签证。
+
+- `versions = ["v1"]` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
+- `versions = ["v2"]` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../modules/http/README.md#启用-http2>)，不支持 HTTP/1.1 升级。
+- `versions = ["v3"]` 只监听 UDP，要求 TLS 1.3 和 ALPN `h3`。
+- [多协议模式](../modules/http/README.md#多协议共存与-alpn)下，`versions = ["v1", "v2", "v3"]` 同时启用 TCP 和 QUIC。TCP 按服务端优先级选择 `h2`、`http/1.1`，缺少 ALPN 时使用 HTTP/1。QUIC 仅使用 `h3`。两种传输共享证书选择器，Session 缓存独立。
 - SNI 在握手时选择证书。`allowed_hosts` 在握手后按各请求的 Host 或 HTTP/2、HTTP/3 的 `:authority` 独立校验。
 
 ## Session 策略

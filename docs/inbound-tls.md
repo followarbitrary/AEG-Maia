@@ -6,8 +6,7 @@
 
 ```toml
 [modules.http]
-listen = ["127.0.0.1:8443"]
-versions = ["v1", "v2", "v3"]
+listen = [{ address = "127.0.0.1:8443", versions = ["v1", "v2", "v3"], tls = true }]
 allowed_hosts = ["api.edge.test", "www.edge.test"]
 
 [modules.http.tls]
@@ -28,6 +27,8 @@ private_key = "certs/api-key.pem"
 path = "/health"
 body = "ok\n"
 ```
+
+内联监听需要显式设置 `tls = true` 才会使用 `[modules.http.tls]` 中的客户端认证策略。同一 HTTP 实例的监听共用路由。如果所有请求都必须提供客户端证书，请确保每个入口都启用了 TLS 和 `client_auth = "required"`。
 
 ## 客户端证书
 

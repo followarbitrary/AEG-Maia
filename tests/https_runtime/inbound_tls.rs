@@ -136,6 +136,23 @@ tls = false
         assert_eq!(h2c.body(1), b"second");
     }
     assert_h2_alpn_required(&runtime);
+
+    // Inline listeners opt into the shared certificate explicitly. Omitting
+    // tls on the first entry must keep it cleartext across the reload.
+    let third = configuration(&runtime.directory.0, secure, "third").replace(
+        &format!("listen = [\"{secure}\"]"),
+        &format!(
+            r#"listen = [
+    {{ address = "{plain}" }},
+    {{ address = "{secure}", versions = ["v1", "v2"], tls = true }},
+]"#
+        ),
+    );
+    runtime.reload(&third);
+    runtime.wait_log("master: active generation=3");
+    runtime.wait_log("master: reaped generation=2 ");
+    check_both(&runtime, "third");
+    runtime.health("third");
     stop(&mut runtime);
 }
 

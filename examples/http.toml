@@ -1,10 +1,10 @@
 # Included under [modules.http] by http-sites.toml.
-listen = ["127.0.0.1:8080"]
-versions = ["v1", "v2"]
+listen = [{ address = "127.0.0.1:8080", versions = ["v1", "v2"] }]
 allowed_hosts = ["localhost", "api.example.test"]
 
-# To enable all three versions, add "v3" to versions, prepare the two
-# certificate pairs, then uncomment the TLS tables here and in sites/api.toml.
+# To enable all three versions, replace listen above with the following line,
+# prepare both certificate pairs and enable TLS here and in sites/api.toml.
+# listen = [{ address = "127.0.0.1:8080", versions = ["v1", "v2", "v3"], tls = true }]
 # [tls]
 # certificate = "certs/localhost.pem"
 # private_key = "certs/localhost-key.pem"

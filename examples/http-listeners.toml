@@ -1,18 +1,16 @@
-# Same routes on plain HTTP and HTTPS. Generate the localhost certificate
-# as described in docs/tls.md, then run from the repository root.
+# One instance serves /health over HTTP on 80 and HTTPS on 443.
+# Generate the localhost certificate as described in docs/tls.md.
+# For local-only testing, replace 0.0.0.0 with 127.0.0.1 in both entries.
 [process]
 listen = []
 
-[[modules.http.listeners]]
-address = "127.0.0.1:80"
-version = "v1"
-tls = false
+[modules.http]
+listen = [
+    { address = "0.0.0.0:80" },
+    { address = "0.0.0.0:443", versions = ["v1", "v2", "v3"], tls = true }
+]
 
-[[modules.http.listeners]]
-address = "127.0.0.1:443"
-versions = ["v1", "v2"]
-
-[modules.http.listeners.tls]
+[modules.http.tls]
 certificate = "certs/localhost.pem"
 private_key = "certs/localhost-key.pem"
 

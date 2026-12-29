@@ -192,28 +192,23 @@ error = ["console", "file:error.log"]
 # 5. HTTP service (the only active business configuration in this example)
 # ============================================================================
 [modules.http]
-# String addresses in listen inherit the module protocol and TLS defaults.
-# The default is HTTP/1.0 and HTTP/1.1 over TCP. For separate HTTP and HTTPS
-# ports, see [[modules.http.listeners]] in examples/http-listeners.toml.
-# Use unique numeric IPv4:port or [IPv6]:port addresses with nonzero ports.
+# Each address uses a numeric IPv4:port or [IPv6]:port with a nonzero port.
+# Defaults per entry: versions = ["v1"] (HTTP/1.0 and HTTP/1.1), tls = false.
 # Keep loopback for local testing. Wildcard addresses expose all interfaces.
-version = "v1"
-listen = ["127.0.0.1:8080"]
+listen = [{ address = "127.0.0.1:8080" }]
 
-# To share this TCP port, replace version above with versions = ["v1", "v2"].
-# Cleartext selects HTTP/2 by its preface. TLS prefers h2, then http/1.1.
-# With TLS, versions = ["v1", "v2", "v3"] also binds UDP on the same port.
+# For separate HTTP and HTTPS ports, see examples/http-listeners.toml.
 # For nested includes at HTTP, site and route level, see examples/http-sites.toml.
-# For HTTP/2 over TCP, set version = "v2" above. Use section 8 for TLS.
-# Cleartext clients must use prior knowledge. Test the default address with
+# To enable cleartext HTTP/2, replace the listen line above with:
+# listen = [{ address = "127.0.0.1:8080", versions = ["v1", "v2"] }]
+# Use ["v2"] for HTTP/2 only. Cleartext clients must use prior knowledge:
 #   curl -i --http2-prior-knowledge http://127.0.0.1:8080/health
 # Maia does not support h2c Upgrade, general CONNECT or push.
 # HTTP/2 and HTTP/3 advertise extended CONNECT when a WebSocket route exists.
 #
-# For HTTP/3, replace the two active lines above with the next two settings,
-# enable OPTIONAL TLS in section 8 and keep chunked_response = false below.
-# version = "v3"
-# listen = ["127.0.0.1:8443"]
+# For HTTP/3 only, replace the listen line, enable OPTIONAL TLS in section 8
+# and keep chunked_response = false below. This binds UDP only.
+# listen = [{ address = "127.0.0.1:8443", versions = ["v3"], tls = true }]
 # Linux only. Reserve at least this many UDP queues per address at first
 # bind for later growth. Omit for automatic reservation or set 1 to opt out.
 # Reload and binary upgrade keep the original group, even when workers change.
@@ -794,8 +789,8 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # 8. TLS is optional for HTTP/1 and HTTP/2 and required for HTTP/3
 # ============================================================================
 # 1) Generate/deploy certs/localhost.pem and certs/localhost-key.pem (see docs/tls.md).
-# 2) Set version or versions in section 5 and set listen to
-#    ["127.0.0.1:8443"] for the commands below. Keep one [modules.http] table.
+# 2) Replace the listen line in section 5 to serve all three versions:
+# listen = [{ address = "127.0.0.1:8443", versions = ["v1", "v2", "v3"], tls = true }]
 # 3) Enable OPTIONAL TLS. Leave OPTIONAL SNI commented unless serving another name.
 # 4) Validate with aeg-maia check, then start the server with aeg-maia run
 #    as shown at the top. In a second terminal, run one command per enabled
@@ -803,8 +798,8 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 # v3    curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
-# [modules.http.tls] enables TLS by default. Explicit listeners can select
-# plaintext with tls = false or set their own [modules.http.listeners.tls].
+# Set tls = true on each entry that uses [modules.http.tls]. Other table
+# entries stay cleartext. TLS prefers h2 over http/1.1. Only v3 binds UDP.
 # Failed TLS handshakes never fall back to plaintext.
 # v1 and v2 support TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.
 # v3 requires TLS 1.3 and ALPN h3 over UDP. Check that curl -V includes HTTP3.

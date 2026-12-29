@@ -137,18 +137,30 @@ fn unified_example_optional_tls_session_and_sni_validate_with_real_pem() {
     let private_key = scratch.0.join("private-key.pem");
     std::fs::write(&certificate, cert.cert.pem()).unwrap();
     std::fs::write(&private_key, cert.key_pair.serialize_pem()).unwrap();
-    let tls = config
-        .modules
-        .get_mut("http")
+    let http = config.modules.get_mut("http").unwrap();
+    http["listen"][0]
+        .as_table_mut()
         .unwrap()
-        .get_mut("tls")
-        .unwrap();
+        .insert("tls".into(), true.into());
+    let tls = &mut http["tls"];
     tls["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
     tls["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
     tls["sni"][0]["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
     tls["sni"][0]["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
     let result = scratch.check(&config);
     assert!(result.status.success(), "{:?}", result);
+
+    let mut mixed: Config =
+        toml::from_str(include_str!("../examples/http-listeners.toml")).unwrap();
+    let tls = &mut mixed.modules.get_mut("http").unwrap()["tls"];
+    tls["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
+    tls["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
+    let result = scratch.check(&mixed);
+    assert!(result.status.success(), "{:?}", result);
+
+    std::fs::remove_file(private_key).unwrap();
+    assert!(!scratch.check(&config).status.success());
+    assert!(!scratch.check(&mixed).status.success());
 }
 
 #[test]

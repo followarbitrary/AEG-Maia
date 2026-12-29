@@ -139,23 +139,23 @@ fn http3_per_listener_certificates_and_transport_bindings() {
     let config = configuration(&directory.0, mixed, "shared")
         .replace(
             &format!("listen = [\"{mixed}\"]"),
-            "http3_receive_queues = 2",
+            &format!(
+                r#"http3_receive_queues = 2
+listen = [
+    {{ address = "{plain}" }},
+    {{ address = "{mixed}", versions = ["v1", "v2", "v3"], tls = true }},
+]"#
+            ),
         )
         .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
         + &format!(
             r#"
-[[modules.http.listeners]]
-address = "{plain}"
-tls = false
 [[modules.http.listeners]]
 address = "{quic}"
 versions = ["v3"]
 [modules.http.listeners.tls]
 certificate = "quic.pem"
 private_key = "quic-key.pem"
-[[modules.http.listeners]]
-address = "{mixed}"
-versions = ["v1", "v3"]
 "#
         );
     fs::write(directory.0.join("https.toml"), config).unwrap();

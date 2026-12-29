@@ -445,6 +445,122 @@ fn v3_uses_only_udp_and_requires_valid_tls_at_check() {
 }
 
 #[test]
+fn inline_listen_defaults_are_independent_of_module_settings() {
+    let section: toml::Value = r#"
+        version = "v2"
+        listen = [
+            { address = "0.0.0.0:80" },
+            { address = "0.0.0.0:443", versions = ["v1", "v2", "v3"], tls = true },
+            { address = "127.0.0.1:8080", versions = ["v1", "v2"], tls = false },
+            { address = "[::]:8443", versions = ["v2"], tls = true },
+        ]
+        [tls]
+        certificate = "main.crt"
+        private_key = "main.key"
+    "#
+    .parse()
+    .unwrap();
+    let config = HttpConfig::parse(Some(&section)).unwrap();
+    let groups: Vec<_> = config.listener_groups().collect();
+    assert_eq!(groups.len(), 4);
+    assert!(groups[0].supports("v1"));
+    assert!(!groups[0].supports("v2"));
+    assert!(!groups[0].supports("v3"));
+    assert!(groups[0].tls.is_none());
+    assert!(groups[2].supports("v1") && groups[2].supports("v2"));
+    assert!(groups[2].tls.is_none());
+    let specs = HttpModule::new()
+        .validate_and_declare_tls(Some(&section))
+        .unwrap();
+    assert_eq!(specs.len(), 2);
+    assert_eq!(
+        specs[0].tcp_alpn,
+        Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+    );
+    assert_eq!(specs[0].quic_alpn, Some(vec![b"h3".to_vec()]));
+    assert_eq!(specs[1].tcp_alpn, Some(vec![b"h2".to_vec()]));
+    assert_eq!(specs[1].quic_alpn, None);
+}
+
+#[test]
+fn inline_listen_deserializes_for_embedded_http_configs() {
+    let config: HttpConfig = toml::from_str(
+        r#"
+        listen = [{ address = "127.0.0.1:80" }, { address = "127.0.0.1:443", tls = true }]
+        [tls]
+        certificate = "main.crt"
+        private_key = "main.key"
+        "#,
+    )
+    .unwrap();
+    let groups: Vec<_> = config.listener_groups().collect();
+    assert_eq!(groups.len(), 2);
+    assert!(groups[0].tls.is_none());
+    assert_eq!(groups[1].tls.unwrap().certificate, "main.crt");
+}
+
+#[test]
+fn inline_listen_preserves_order_and_legacy_inheritance() {
+    let config = parse(
+        r#"
+        version = "v2"
+        listen = [{ address = "127.0.0.1:80" }, "127.0.0.1:443"]
+        [tls]
+        certificate = "main.crt"
+        private_key = "main.key"
+        [[listeners]]
+        address = "[::]:8443"
+    "#,
+    )
+    .unwrap();
+    let groups: Vec<_> = config.listener_groups().collect();
+    assert_eq!(groups.len(), 3);
+    assert_eq!(groups[0].addresses, ["127.0.0.1:80"]);
+    assert_eq!(groups[1].addresses, ["127.0.0.1:443"]);
+    assert_eq!(groups[2].addresses, ["[::]:8443"]);
+    for group in &groups[1..] {
+        assert!(group.supports("v2") && !group.supports("v1"));
+        assert_eq!(group.tls.unwrap().certificate, "main.crt");
+    }
+}
+
+#[test]
+fn inline_listen_rejects_malformed_or_ambiguous_entries() {
+    for entry in [
+        "{}",
+        "['127.0.0.1:80', ['v1'], false]",
+        "{ip='127.0.0.1', port=80}",
+        "{address='localhost:80'}",
+        "{address='127.0.0.1:0'}",
+        "{address='127.0.0.1:80', version='v2'}",
+        "{address='127.0.0.1:80', versions='v2'}",
+        "{address='127.0.0.1:80', versions=[]}",
+        "{address='127.0.0.1:80', versions=['v1','v1']}",
+        "{address='127.0.0.1:80', versions=['v4']}",
+        "{address='127.0.0.1:80', tls='true'}",
+        "{address='127.0.0.1:80', tls={certificate='c',private_key='k'}}",
+        "{address='127.0.0.1:80', tls=true}",
+        "{address='127.0.0.1:80'}, '127.0.0.1:80'",
+        "'https://:443'",
+    ] {
+        assert!(parse(&format!("listen=[{entry}]")).is_err(), "{entry}");
+    }
+    let error = parse(
+        r#"
+        listen = [{ address = "127.0.0.1:443", versions = ["v3"] }]
+        [tls]
+        certificate = "c"
+        private_key = "k"
+        "#,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("v3") && error.contains("tls = true"),
+        "{error}"
+    );
+}
+
+#[test]
 fn per_listener_transport_plans_share_indices_but_keep_tls_and_alpn_separate() {
     let mut config = Config::default();
     let section: toml::Value = r#"

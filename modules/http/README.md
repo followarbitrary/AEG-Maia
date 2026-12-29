@@ -45,8 +45,7 @@ curl -i -X POST http://127.0.0.1:8080/health # 405，带 Allow
 listen = []
 
 [modules.http]
-version = "v1"
-listen = ["127.0.0.1:8080"]
+listen = [{ address = "127.0.0.1:8080" }]
 allowed_hosts = ["localhost", "127.0.0.1", "api.example.com"]
 
 [[modules.http.routes]]
@@ -185,47 +184,52 @@ sequenceDiagram
 
 ## 协议与站点
 
-`[modules.http]` 下的 `version` 或 `versions` 指定默认协议。单版本模式默认 `"v1"` 接受 HTTP/1.0 和 HTTP/1.1，`"v2"` 仅接受 HTTP/2，`"v3"` 仅接受 HTTP/3。
-
 ### 按监听配置协议和 TLS
 
-[双端口示例](../../examples/http-listeners.toml)在同一个 HTTP 实例中用 80 提供明文 HTTP/1，用 443 提供 HTTPS，支持 HTTP/1.1 和 HTTP/2。两个端口都能访问同一条 `/health` 路由。端口号不会自动启用 TLS 或重定向。
+在 `[modules.http]` 的 `listen` 数组里，每个地址写一行。[双端口示例](../../examples/http-listeners.toml)用 80 提供明文 HTTP/1，用 443 提供 HTTPS，支持 HTTP/1.1、HTTP/2 和 HTTP/3。两个端口共用同一条 `/health` 路由。
 
 ```toml
-[[modules.http.listeners]]
-address = "127.0.0.1:80"
-version = "v1"
-tls = false
+[modules.http]
+listen = [
+    { address = "0.0.0.0:80" },
+    { address = "0.0.0.0:443", versions = ["v1", "v2", "v3"], tls = true }
+]
 
-[[modules.http.listeners]]
-address = "127.0.0.1:443"
-versions = ["v1", "v2"]
-
-[modules.http.listeners.tls]
+[modules.http.tls]
 certificate = "certs/localhost.pem"
 private_key = "certs/localhost-key.pem"
 ```
 
-按[证书与启动说明](../../docs/tls.md#装配与运行)生成本地证书。从仓库根目录运行 `aeg-maia check -c examples/http-listeners.toml`，再执行 `aeg-maia run -c examples/http-listeners.toml`。若进程无权绑定低端口，可将地址改为 8080 和 8443，并相应调整请求端口。
+| 内联表字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `address` | 必填 | 数字 IPv4 或方括号包裹的 IPv6 加非零端口，例如 `"127.0.0.1:8080"` 或 `"[::1]:8443"`。 |
+| `versions` | `["v1"]` | 可多选，数组不能为空或包含重复项。`v1` 接受 HTTP/1.0 和 HTTP/1.1，`v2` 启用 HTTP/2，`v3` 启用 HTTP/3。 |
+| `tls` | `false` | 设为 `true` 时使用 `[modules.http.tls]` 的证书和策略。启用 `v3` 必须设为 `true`。 |
+
+**内联表省略 `tls` 时始终使用明文。** 端口号和模块证书都不会自动开启 HTTPS，也不会触发重定向。同一地址的 TCP 和 UDP 监听各只能声明一次。只需要 HTTP/1.1 和 HTTP/2 的 HTTPS 时，将 443 的 `versions` 改为 `["v1", "v2"]`，此时只绑定 TCP。
+
+按[证书与启动说明](../../docs/tls.md#装配与运行)生成本地证书。从仓库根目录运行 `aeg-maia check -c examples/http-listeners.toml`，再执行 `aeg-maia run -c examples/http-listeners.toml`。`0.0.0.0` 监听所有 IPv4 接口，仅本机测试时可改为 `127.0.0.1`。若进程无权绑定低端口，可改用 8080 和 8443，并相应调整请求端口。
 
 ```sh
 curl -i http://127.0.0.1/health
 curl -i --http2 --cacert certs/localhost.pem https://localhost/health
+curl -i --http3-only --resolve localhost:443:127.0.0.1 --cacert certs/localhost.pem https://localhost/health
 ```
 
-- 原有 `listen = ["地址", ...]` 继续使用模块默认协议和 `[modules.http.tls]`。可以与 `[[modules.http.listeners]]` 并用，两者的监听会合并。每个表的 `address` 必填，使用数字 IP 和非零端口。同一地址的 TCP 或 UDP 监听各只能声明一次，可分别声明 TCP 和 UDP。
-- 监听内的 `version` 和 `versions` 互斥。任一项都会替换默认协议列表，两项都省略时继承模块默认值。只有启用 `v3` 的地址才绑定 UDP，每个这样的监听都必须启用 TLS。
-- 省略 `tls` 时继承 `[modules.http.tls]`，没有默认配置时使用明文。`tls = false` 强制明文，`tls = true` 要求存在模块默认 TLS 配置。`[modules.http.listeners.tls]` 提供完整的独立配置，字段与模块 TLS 相同，须写在对应监听下。使用独立配置时请一并指定所需的客户端认证、SNI 和会话策略。
-- 所有监听共用站点、路由、连接和缓冲限额。**任何明文监听也能访问同一套路由**。若某条路由要求客户端证书，须确保所有可达入口都实施所需的访问控制。重载时新连接按新监听配置处理，旧代连接按原配置排空。
+所有监听共用站点、路由、连接和缓冲限额。**任何明文监听也能访问同一套路由**。若某条路由要求客户端证书，须确保所有可达入口都实施所需的访问控制。重载时新连接按新监听配置处理，旧代连接按原配置排空。
+
+**兼容旧配置和独立证书**
+
+- 原有字符串地址仍使用模块的 `version` 或 `versions` 和 `[modules.http.tls]`。字符串和内联表可在同一个 `listen` 数组中混用。将字符串改写为内联表时，需显式写出所需的 `versions` 和 `tls = true` 才能保留原有 HTTPS 行为。
+- 需要独立证书或客户端认证策略时，可追加 `[[modules.http.listeners]]`。这些监听排在 `listen` 之后，省略协议或 TLS 时继承模块默认值。`version` 和 `versions` 互斥。`tls = false` 强制明文，`tls = true` 要求模块证书。也可以在对应监听下写完整的 `[modules.http.listeners.tls]`，字段与模块 TLS 相同，须一并指定所需的客户端认证、SNI 和会话策略。
 
 ### 多协议共存与 ALPN
 
-同一个 HTTP 实例可以在每个监听地址上启用多个协议。将单版本的 `version` 换成 `versions`，两者互斥。列表至少包含一项，只能使用 `v1`、`v2`、`v3`，不能重复。省略两项时沿用 HTTP/1。
+在同一个地址上启用多种协议时，把协议写入该地址的 `versions` 数组。例如，下面的 8443 端口同时监听 TCP 和 UDP。
 
 ```toml
 [modules.http]
-listen = ["127.0.0.1:8443"]
-versions = ["v1", "v2", "v3"]
+listen = [{ address = "127.0.0.1:8443", versions = ["v1", "v2", "v3"], tls = true }]
 
 [modules.http.tls]
 certificate = "certs/localhost.pem"
@@ -312,8 +316,7 @@ curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:808
 
 ```toml
 [modules.http]
-version = "v2"
-listen = ["127.0.0.1:8080"]
+listen = [{ address = "127.0.0.1:8080", versions = ["v2"] }]
 allowed_hosts = ["localhost", "127.0.0.1"]
 max_concurrent_streams = 128
 ```
@@ -322,8 +325,8 @@ max_concurrent_streams = 128
 
 | 接入方式 | 配置 | 验证命令 |
 | --- | --- | --- |
-| 明文 prior knowledge | 不配置 `[modules.http.tls]`，客户端直接发送 HTTP/2 连接前言和 SETTINGS | `curl -i --http2-prior-knowledge http://localhost:8080/health` |
-| HTTPS | 按[证书示例](../../docs/tls.md#装配与运行)启用 TLS 并改为监听 `8443`，ALPN 必须协商出 `h2` | `curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health` |
+| 明文 prior knowledge | 保留默认的 `tls = false`，客户端直接发送 HTTP/2 连接前言和 SETTINGS | `curl -i --http2-prior-knowledge http://localhost:8080/health` |
+| HTTPS | 按[证书示例](../../docs/tls.md#装配与运行)配置证书，将监听地址改为 `127.0.0.1:8443` 并设置 `tls = true`，ALPN 必须协商出 `h2` | `curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health` |
 
 - 每条连接的 HPACK 请求解码表和响应编码表相互独立，容量各为 4096 字节。响应表按对端的 `SETTINGS_HEADER_TABLE_SIZE` 缩小，设为 0 时清空并停用，调高后可恢复，最多 4096 字节。响应只索引日期、内容类型、长度、缓存策略等可复用字段。`Cookie`、`Set-Cookie`、`Authorization` 和 `Proxy-Authorization` 标记为禁止索引，`X-Request-Id` 不入表。
 - 每条 TCP 连接最多同时处理 `max_concurrent_streams` 个流，默认 128，取值 1 到 1024。超过并发上限或[跨代共享准入表](#http-容量规划)的流记录耗尽时，用 `REFUSED_STREAM` 拒绝新流。`keep_alive = false` 只接收一个请求，达到 `keep_alive_max_requests` 或进入排空时发送 `GOAWAY`，已接收的流继续处理。
@@ -348,7 +351,7 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 ### 启用 HTTP/3
 
 1. 按[证书与运行说明](../../docs/tls.md#装配与运行)准备证书和私钥。在 [examples/maia.toml](../../examples/maia.toml) 中取消 `BEGIN OPTIONAL TLS` 与 `END OPTIONAL TLS` 之间的注释。
-2. 在已有的 `[modules.http]` 中改为 `version = "v3"` 和 `listen = ["127.0.0.1:8443"]`，保留 `chunked_response = false`。缺少 TLS 配置或启用 chunked 响应都会导致检查失败。
+2. 在已有的 `[modules.http]` 中改为 `listen = [{ address = "127.0.0.1:8443", versions = ["v3"], tls = true }]`，保留 `chunked_response = false`。缺少 TLS 配置或启用 chunked 响应都会导致检查失败。
 3. 使用上面的 HTTP 构建执行 `check` 和 `run`。该实例只监听 UDP，远程部署时须放行对应的 UDP 端口。在另一终端用支持 HTTP/3 的 curl 验证。`--http3-only` 禁止回退到 TCP，成功时可见 `HTTP/3 200` 和正文 `ok`。
 
 ```sh
@@ -397,11 +400,10 @@ QUIC 发送队列不会为了合包等待后续响应或重排流。它可以用
 
 切换 IP 时，HTTP 先检查新地址的直连 IP 配额，禁止跨越可信代理与普通客户端的边界。通过后转移连接名额，重置路径往返时间和拥塞窗口。只变端口时保留这些估计值。已打开的请求流继续使用原地址快照，新流使用经验证的地址。
 
-**0-RTT 默认关闭。** 可在已有 TLS 配置的 v3 服务上按需启用。以下两行写入现有 HTTP 表，已使用 `versions` 启用 v3 时只加开关。
+**0-RTT 默认关闭。** 已有监听启用 `v3` 时，在 `[modules.http]` 中添加以下开关即可。
 
 ```toml
 [modules.http]
-version = "v3"
 http3_zero_rtt = true
 ```
 
@@ -483,7 +485,7 @@ path = '/items/[0-9]+' # 自动全路径匹配；无需手写锚点
 body = "matched a numeric item\n"
 ```
 
-- `listen` 和 `listeners[].address` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1 和 HTTP/2，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
+- `listen[].address` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1 和 HTTP/2，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
 - Linux 多 worker 同时启用 HTTP/2 和 HTTP/3 时，单个 worker 每轮对每个监听地址最多接收 2 条新 TCP 连接，减少一批长连接集中在同一个 worker 的机会。该上限与 HTTP/3 监听地址数量无关。启用 HTTP/1 反代接入均衡的实例沿用原有策略。接入时尚未协商 ALPN，因此混合监听上的 HTTP/1.1 新连接也受影响。已建立的连接仍沿用原来的每轮处理预算。
 - `[modules.http]` 下的 `tcp_nodelay` 默认 `true`，只对 HTTP/1 和 HTTP/2 有效。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
 - `allowed_hosts` 默认 `["*"]`。域名大小写不敏感，支持 IPv4、括号 IPv6 及可选端口。未配置端口时允许请求使用任意端口，配置端口后要求精确匹配。不做 DNS、IDNA 或子域通配。生产部署应显式限制域名。
@@ -1136,8 +1138,7 @@ ca_file = "certs/origin-ca.pem"
 
 ```toml
 [modules.http]
-version = "v2"
-listen = ["127.0.0.1:8080"]
+listen = [{ address = "127.0.0.1:8080", versions = ["v2"] }]
 max_body_bytes = 4194304
 
 [[modules.http.routes]]
@@ -1148,7 +1149,7 @@ proxy_pass = "http://127.0.0.1:50051"
 proxy_http_version = "v2"
 ```
 
-- 将路径替换为实际的 `/包名.服务名/`。明文使用 h2c 直接连接。启用入站 TLS 时配置 `[modules.http.tls]`，加密上游使用 `https://` 和[上游 TLS](#上游-tls) 设置，双方各自通过 ALPN 协商 `h2`。
+- 将路径替换为实际的 `/包名.服务名/`。明文使用 h2c 直接连接。启用入站 TLS 时，在该监听中设置 `tls = true` 并配置 `[modules.http.tls]`。加密上游使用 `https://` 和[上游 TLS](#上游-tls) 设置，双方各自通过 ALPN 协商 `h2`。
 - Maia 为上游生成 `te: trailers`，透传 gRPC 消息、`grpc-timeout`、消息压缩设置和二进制元数据。上游的 `grpc-status`、`grpc-message` 和其他尾部字段随流结束交付。仅含最终头部的 Trailers-Only 响应也可转发。代理自身的连接和超时错误仍按 HTTP 状态或流重置处理。
 - `max_body_bytes` 限制**整条 RPC 的请求体**，包括消息帧头，默认 64 KiB。示例提高到 4 MiB。长连接还需按最长通话时间和消息间隔配置 `body_timeout_ms`、`write_timeout_ms` 和 [`proxy_response_timeout_ms`](#上游响应超时)。代理不解析 Protobuf 消息，也不做 gRPC-Web 转码。
 - Linux 上可用 [grpcio 互操作测试](../../tests/common/grpc_proxy.py) 验证明文和双端 TLS，运行方式见[验证](../../README.md#验证)。

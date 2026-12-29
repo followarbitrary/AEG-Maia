@@ -61,15 +61,15 @@ pub(crate) enum TcpMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(remote = "Self", default, deny_unknown_fields)]
 pub struct HttpConfig {
     /// Legacy single protocol, default v1. Mutually exclusive with versions in TOML.
     pub version: String,
     /// Default protocols for listeners. TCP prefers h2, QUIC uses h3.
     pub versions: Option<Vec<String>>,
-    /// Addresses using module defaults.
+    /// Plain string address lists use the module defaults.
     pub listen: Vec<String>,
-    /// Additional addresses with optional protocol and TLS overrides.
+    /// Inline `listen` entries followed by any explicit `listeners` tables.
     pub listeners: Vec<HttpListenerConfig>,
     /// Disable Nagle's algorithm for HTTP and HTTPS connections.
     pub tcp_nodelay: bool,
@@ -155,6 +155,14 @@ pub struct HttpConfig {
     pub access_log: bool,
     /// Include potentially sensitive query strings in the uri and request_url log fields.
     pub access_log_include_query: bool,
+}
+
+// Serde's remote derive supplies the ordinary field decoder. Both embedded
+// configurations and the runtime must normalize `listen` before decoding.
+impl<'de> Deserialize<'de> for HttpConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_section(toml::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
 }
 
 impl Default for HttpConfig {
@@ -598,16 +606,21 @@ impl HttpConfig {
             .fold(self.effective_proxy_response_timeout_ms(), u64::max)
     }
 
-    /// Deserialize and validate a module TOML table without performing I/O.
-    pub fn parse(value: Option<&toml::Value>) -> Result<Self, String> {
-        if value.is_some_and(|v| v.get("versions").is_some() && v.get("version").is_some()) {
+    fn from_section(mut value: toml::Value) -> Result<Self, String> {
+        if value.get("versions").is_some() && value.get("version").is_some() {
             return Err("HTTP version and versions are mutually exclusive".into());
         }
+        let inline = listeners::take_inline_listen(&mut value)?;
+        let mut config = Self::deserialize(value)
+            .map_err(|error| format!("invalid HTTP configuration: {error}"))?;
+        config.listeners.splice(..0, inline);
+        Ok(config)
+    }
+
+    /// Deserialize and validate a module TOML table without performing I/O.
+    pub fn parse(value: Option<&toml::Value>) -> Result<Self, String> {
         let config = match value {
-            Some(value) => value
-                .clone()
-                .try_into::<Self>()
-                .map_err(|error| format!("invalid HTTP configuration: {error}"))?,
+            Some(value) => Self::from_section(value.clone())?,
             None => Self::default(),
         };
         config.validate()?;
@@ -1457,7 +1470,10 @@ mod tests {
                 .expect("valid unified core configuration");
         config.validate().unwrap();
         let http = HttpConfig::parse(config.modules.get("http")).unwrap();
-        assert_eq!(http.listen, ["127.0.0.1:8080"]);
+        let groups: Vec<_> = http.listener_groups().collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].addresses, ["127.0.0.1:8080"]);
+        assert!(groups[0].tls.is_none());
         assert_eq!(http.routes.len(), 6);
         assert!(http.tls.is_none());
         assert_eq!(config.modules.len(), 1);

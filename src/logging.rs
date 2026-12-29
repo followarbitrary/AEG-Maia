@@ -90,20 +90,22 @@ pub struct LogConfig {
     pub rotation: LogRotation,
 }
 
-/// Automatic rotation is supervised by a running master. Absent limits
-/// disable the respective triggers. An absent keep limit retains all archives.
+/// The running master rotates a file when any enabled trigger fires.
+/// All triggers default to off. An absent keep limit retains all archives.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogRotation {
     pub max_bytes: Option<u64>,
     pub interval_secs: Option<u64>,
+    /// Rotate at midnight in the host's local time zone.
+    pub daily: bool,
     pub keep: Option<u32>,
     pub compress: bool,
 }
 
 impl LogRotation {
     pub fn enabled(&self) -> bool {
-        self.max_bytes.is_some() || self.interval_secs.is_some()
+        self.daily || self.max_bytes.is_some() || self.interval_secs.is_some()
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -111,7 +113,7 @@ impl LogRotation {
             return Err("logging.rotation limits must be positive".into());
         }
         if !self.enabled() && (self.keep.is_some() || self.compress) {
-            return Err("logging.rotation needs max_bytes or interval_secs".into());
+            return Err("logging.rotation needs max_bytes, interval_secs or daily = true".into());
         }
         Ok(())
     }

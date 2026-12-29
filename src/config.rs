@@ -427,6 +427,7 @@ error = ["console"]
 [logging.rotation]
 max_bytes = 1048576
 interval_secs = 3600
+daily = true
 keep = 7
 compress = true
 "#,
@@ -468,6 +469,30 @@ compress = true
     }
 
     #[test]
+    fn daily_rotation_is_optional_and_can_be_the_only_trigger() {
+        let defaults = Config::default().logging.rotation;
+        assert!(!defaults.enabled());
+        let disabled: Config = toml::from_str("[logging.rotation]\ndaily = false").unwrap();
+        assert_eq!(disabled.logging.rotation, defaults);
+        for extra in [
+            "",
+            "keep = 3\ncompress = true",
+            "max_bytes = 1",
+            "interval_secs = 1",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[logging.rotation]\ndaily = true\n{extra}")).unwrap();
+            config.validate().unwrap();
+            assert!(config.logging.rotation.enabled());
+            assert_eq!(
+                worker_snapshot(&config).logging.rotation,
+                config.logging.rotation
+            );
+        }
+        assert!(toml::from_str::<Config>("[logging.rotation]\ndaily = 1").is_err());
+    }
+
+    #[test]
     fn rotation_requires_a_trigger_and_positive_limits() {
         for fields in [
             "max_bytes = 0",
@@ -475,6 +500,11 @@ compress = true
             "compress = true",
             "keep = 3",
             "max_bytes = 10\nkeep = 0",
+            "daily = false\nkeep = 3",
+            "daily = false\ncompress = true",
+            "daily = true\nkeep = 0",
+            "daily = true\ninterval_secs = 0",
+            "daily = true\nmax_bytes = 0",
         ] {
             let config: Config = toml::from_str(&format!("[logging.rotation]\n{fields}")).unwrap();
             assert!(
@@ -652,6 +682,10 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.modules.len(), 1);
         assert!(config.modules.contains_key("http"));
         let snapshot = worker_snapshot(&config);
+        assert!(snapshot.logging.rotation.daily);
+        assert!(snapshot.logging.rotation.compress);
+        assert_eq!(snapshot.logging.rotation.max_bytes, None);
+        assert_eq!(snapshot.logging.rotation.interval_secs, None);
         assert_eq!(snapshot.timer.backend, config.timer.backend);
         assert_eq!(snapshot.modules, config.modules);
     }

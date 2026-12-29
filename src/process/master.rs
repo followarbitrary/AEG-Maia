@@ -654,6 +654,7 @@ struct Candidate {
 struct Pending {
     generation: u64,
     candidate: Candidate,
+    log_days: Vec<logs::Day>,
     startup_timer: TimerId,
     // Final commit guard only: dispatch's clock snapshot (and wheel rounding)
     // must not let activation cross the aggregate hard startup boundary.
@@ -882,6 +883,9 @@ impl Master {
         for file in candidate.logger.files() {
             crate::logging::archive::mark_writer(&file)?;
         }
+        // Snapshot dates before startup messages can change file mtimes.
+        // No archive is published until this generation actually commits.
+        let log_days = self.log_days(&config.logging, candidate.logger.files())?;
         bindings.sources = std::mem::take(&mut candidate.sources);
         bindings.tls = std::mem::take(&mut candidate.tls);
         let bindings = Arc::new(bindings);
@@ -971,6 +975,7 @@ impl Master {
         self.pending = Some(Pending {
             generation,
             candidate,
+            log_days,
             startup_timer,
             startup_deadline,
             bindings: bindings.clone(),
@@ -1829,7 +1834,8 @@ impl Master {
         let previous = self.active.replace(generation);
         self.logger = pending.candidate.logger;
         self.config = pending.candidate.config;
-        self.logs.reconfigure(&self.config.logging);
+        self.logs
+            .reconfigure(&self.config.logging, pending.log_days);
         self.fingerprint = pending.candidate.fingerprint;
         self.bindings = pending.bindings;
         self.listeners_dirty = true;
@@ -2709,7 +2715,7 @@ mod tests {
         true
     }
 
-    fn with_test_master<T>(
+    pub(super) fn with_test_master<T>(
         backend: crate::timer::TimerBackend,
         test: impl FnOnce(&mut Master) -> T,
     ) -> T {
@@ -2930,6 +2936,7 @@ mod tests {
                 master.pending = Some(Pending {
                     generation: 1,
                     candidate: test_candidate(master),
+                    log_days: vec![],
                     startup_timer: current,
                     startup_deadline: Instant::now() + Duration::from_secs(60),
                     bindings: master.bindings.clone(),
@@ -3841,6 +3848,7 @@ mod tests {
             master.pending = Some(Pending {
                 generation: 3,
                 candidate: test_candidate(master),
+                log_days: vec![],
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(3)),
                 startup_deadline: Instant::now() + Duration::from_secs(60),
                 bindings: Arc::default(),
@@ -3955,6 +3963,7 @@ mod tests {
             master.pending = Some(Pending {
                 generation: 2,
                 candidate: test_candidate(master),
+                log_days: vec![],
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
                 startup_deadline: Instant::now() + Duration::from_secs(60),
                 bindings: master.children[&1].bindings.clone(),
@@ -4220,6 +4229,7 @@ mod tests {
                 master.pending = Some(Pending {
                     generation: 2,
                     candidate: test_candidate(master),
+                    log_days: vec![],
                     startup_timer: startup,
                     startup_deadline: Instant::now() + Duration::from_secs(60),
                     bindings: master.bindings.clone(),
@@ -4254,6 +4264,7 @@ mod tests {
             master.pending = Some(Pending {
                 generation: 2,
                 candidate: test_candidate(master),
+                log_days: vec![],
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
                 startup_deadline: Instant::now() + Duration::from_secs(10),
                 bindings: master.bindings.clone(),
@@ -4287,6 +4298,7 @@ mod tests {
                 master.pending = Some(Pending {
                     generation: 2,
                     candidate: test_candidate(master),
+                    log_days: vec![],
                     startup_timer: startup,
                     startup_deadline: Instant::now() - Duration::from_secs(1),
                     bindings: master.bindings.clone(),

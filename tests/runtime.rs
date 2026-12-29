@@ -3265,6 +3265,129 @@ body = "ok"
     assert!(seen.into_iter().eq(0..total), "missing request ID");
 }
 
+fn daily_log_runtime(contents: &str, age_hours: u64, local_hour: i32) -> Runtime {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let directory = TempDirectory::new("logging-daily");
+    let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reservation.local_addr().unwrap();
+    let routes = logging_config(
+        "{pid}|{role}|{generation}|{message}",
+        [
+            &[],
+            &[],
+            &["console", "file:app.log"],
+            &["console"],
+            &["console"],
+        ],
+    );
+    fs::write(
+        directory.0.join("maia.toml"),
+        config(address, 1) + &routes + "[logging.rotation]\ndaily = true\ncompress = true\n",
+    )
+    .unwrap();
+    let mut file = fs::File::create(directory.0.join("app.log")).unwrap();
+    file.write_all(contents.as_bytes()).unwrap();
+    let now = SystemTime::now();
+    file.set_modified(now - Duration::from_secs(age_hours * 3600))
+        .unwrap();
+    drop(file);
+
+    // Set only this child's POSIX timezone to put its local clock well
+    // away from midnight. POSIX offsets are added to local time to get UTC.
+    let utc_hour = (now.duration_since(UNIX_EPOCH).unwrap().as_secs() / 3600 % 24) as i32;
+    let offset = (utc_hour - local_hour + 12).rem_euclid(24) - 12;
+    let tz = format!("UTC{offset}");
+    drop(reservation);
+    let master = ManagedChild::spawn_configured(
+        &directory.0,
+        "master",
+        &["run"],
+        None,
+        &[("TZ", Path::new(&tz))],
+    );
+    Runtime {
+        master,
+        directory,
+        address,
+    }
+}
+
+#[test]
+fn logging_rotation_daily_compresses_a_cold_log_once_across_reopen_and_reload() {
+    // Multiple paced 64 KiB batches let us observe the unpublished gzip.
+    let historical = "historical event\n".repeat(256 * 1024);
+    let mut runtime = daily_log_runtime(&historical, 48, 12);
+    let part = poll("daily compression in progress", || {
+        runtime.master.assert_running();
+        log_archives(&runtime).find(|p| p.extension().is_some_and(|ext| ext == "part"))
+    });
+    let (mut held, first) = runtime.wait_client_generation(1);
+    let gzip = part.with_extension("");
+    let raw = gzip.with_extension("");
+    poll("finished daily gzip", || {
+        (gzip.is_file() && !raw.exists() && !part.exists()).then_some(())
+    });
+    // The worker and master can append startup messages before the cut.
+    assert!(read_gzip(&gzip).starts_with(&historical));
+    assert_eq!(held.request("after daily cut").unwrap().pid, first.pid);
+
+    runtime.signal("reopen");
+    runtime.wait_file_log("app.log", "master: reopened 1 log file");
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(held.request("after reopen").unwrap().pid, first.pid);
+    assert_eq!(log_archives(&runtime).count(), 1);
+
+    runtime.signal("reload");
+    let second = runtime.wait_generation(2);
+    assert_ne!(second.pid, first.pid);
+    drop(held);
+    runtime.wait_reaped(first.pid);
+    thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        runtime.connect().request("after reload").unwrap().pid,
+        second.pid
+    );
+    runtime.stop();
+    assert_eq!(log_archives(&runtime).collect::<Vec<_>>(), [gzip]);
+    let active = runtime.file_logs("app.log");
+    assert!(active.contains("master: reopened 1 log file"));
+    assert!(active.contains("master: active generation=2"));
+    assert!(active.contains("worker|2|module stopped"));
+}
+
+#[test]
+fn logging_rotation_daily_ignores_an_empty_file_from_an_earlier_day() {
+    let mut runtime = daily_log_runtime("", 48, 12);
+    runtime.wait_generation(1);
+    thread::sleep(Duration::from_millis(1200));
+    runtime.stop();
+    assert_eq!(log_archives(&runtime).count(), 0);
+    assert!(
+        runtime
+            .file_logs("app.log")
+            .contains("master: active generation=1")
+    );
+}
+
+#[test]
+fn logging_rotation_daily_uses_the_local_calendar_day() {
+    // At 06:xx the prior 12 hours span two dates. At 18:xx they span one.
+    let mut morning = daily_log_runtime("yesterday\n", 12, 6);
+    morning.wait_generation(1);
+    let mut evening = daily_log_runtime("today\n", 12, 18);
+    evening.wait_generation(1);
+    thread::sleep(Duration::from_millis(1200));
+    let gzip = poll("morning log from the previous day", || {
+        log_archives(&morning).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+    });
+    morning.stop();
+    evening.stop();
+    assert!(read_gzip(&gzip).starts_with("yesterday\n"));
+    assert_eq!(log_archives(&evening).count(), 0);
+    assert!(evening.file_logs("app.log").starts_with("today\n"));
+}
+
 #[test]
 fn logging_rotation_by_interval_archives_an_idle_file_without_compression() {
     let mut runtime = logging_runtime(

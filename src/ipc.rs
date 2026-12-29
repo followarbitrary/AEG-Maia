@@ -1,8 +1,10 @@
-//! Portable, bounded version-8 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-9 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 8 adds worker_queue_records:u32 and
+//! flags:u16, reserved:u32. Version 9 adds rotation.daily (u8, 0 or 1)
+//! between interval_secs and keep in Init.
+//! Version 8 added worker_queue_records:u32 and
 //! worker_queue_wait_ms:u64 after rotation.compress in Init.
 //! Version 7 added rotation settings after log outputs,
 //! log replacement (14 on Linux, 15 on Windows) and its acknowledgement (16).
@@ -34,7 +36,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 8;
+pub const FRAME_VERSION: u16 = 9;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -582,6 +584,7 @@ impl Encoder {
                 self.u64(value)?;
             }
         }
+        self.u8(u8::from(rotation.daily))?;
         self.u8(u8::from(rotation.keep.is_some()))?;
         if let Some(keep) = rotation.keep {
             self.u32(keep)?;
@@ -896,6 +899,7 @@ impl<'a> Decoder<'a> {
             rotation: LogRotation {
                 max_bytes: self.limit()?,
                 interval_secs: self.limit()?,
+                daily: self.present()?,
                 keep: self.present()?.then(|| self.u32()).transpose()?,
                 compress: self.present()?,
             },
@@ -1181,7 +1185,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 9, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -1195,7 +1199,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 8, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 9, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1212,6 +1216,20 @@ mod tests {
             let mut invalid = bytes.clone();
             invalid[offset..offset + 8].copy_from_slice(&size.to_le_bytes());
             invalid_frame(&invalid);
+        }
+    }
+
+    #[test]
+    fn init_daily_rotation_flag_between_interval_and_keep_is_strict() {
+        for daily in [false, true] {
+            let config: Config =
+                toml::from_str(&format!("[logging.rotation]\ndaily = {daily}")).unwrap();
+            let mut bytes = roundtrip(&init(config)).encode().unwrap();
+            // Five rotation tags precede the queue limits, timer and empty module count.
+            let end = bytes.len() - 17;
+            assert_eq!(&bytes[end - 5..end], &[0, 0, u8::from(daily), 0, 0]);
+            bytes[end - 3] = 2;
+            invalid_frame(&bytes);
         }
     }
 

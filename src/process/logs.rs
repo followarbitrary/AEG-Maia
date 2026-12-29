@@ -71,9 +71,39 @@ fn size_delay(elapsed: Duration, growth: u64, remaining: u64) -> Duration {
     Duration::from_millis(millis.clamp(4, SIZE_INTERVAL.as_millis()) as u64)
 }
 
+// Compare local calendar dates, not elapsed 24-hour periods. A day can
+// have 23 or 25 hours, and the ordinal starts over at the new year.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Day(i32, i32);
+
+impl Day {
+    fn local(seconds: u64) -> io::Result<Self> {
+        let time = seconds.try_into().map_err(io::Error::other)?;
+        let mut parts = std::mem::MaybeUninit::<libc::tm>::uninit();
+        // SAFETY: the input and writable output live through the call.
+        #[cfg(target_os = "linux")]
+        let ok = !unsafe { libc::localtime_r(&time, parts.as_mut_ptr()) }.is_null();
+        #[cfg(windows)]
+        let ok = unsafe { libc::localtime_s(parts.as_mut_ptr(), &time) } == 0;
+        if !ok {
+            return Err(io::Error::other("cannot determine local log rotation date"));
+        }
+        // SAFETY: both APIs initialize the caller-owned tm on success.
+        let parts = unsafe { parts.assume_init() };
+        Ok(Self(parts.tm_year, parts.tm_yday))
+    }
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 struct Output {
     path: PathBuf,
     opened: Instant,
+    day: Option<Day>,
     sampled: Instant,
     length: u64,
     retry: Option<Instant>,
@@ -86,6 +116,7 @@ pub(super) struct Management {
     // A predecessor has a separate control plane and may still be draining.
     pub(super) predecessor: Option<super::upgrade::Predecessor>,
     outputs: Vec<Output>,
+    sampled_day: Option<(u64, Option<Day>)>,
     size_check: Option<Instant>,
     pending: BTreeMap<usize, Transfer>,
     // Never overlap descriptor transfers. Only this batch waits for ACKs.
@@ -99,8 +130,9 @@ pub(super) struct Management {
 }
 
 impl Management {
-    pub(super) fn reset_intervals(&mut self, config: &LogConfig) {
+    fn reset_intervals(&mut self, config: &LogConfig, days: Vec<Day>) {
         let now = Instant::now();
+        let mut days = days.into_iter();
         self.size_check = config.rotation.max_bytes.map(|_| now + SIZE_INTERVAL);
         self.outputs.clear();
         if config.rotation.enabled() {
@@ -108,17 +140,24 @@ impl Management {
                 .extend(config.file_paths().into_iter().map(|path| Output {
                     path,
                     opened: now,
+                    day: days.next(),
                     sampled: now,
                     length: 0,
                     retry: None,
                 }));
         }
+        debug_assert!(days.next().is_none());
+        debug_assert!(
+            self.outputs
+                .iter()
+                .all(|o| o.day.is_some() == config.rotation.daily)
+        );
     }
 
     // Re-evaluate outstanding scans on reload. A cursor using the old keep
     // value must not prune files published under a more generous policy.
-    pub(super) fn reconfigure(&mut self, config: &LogConfig) {
-        self.reset_intervals(config);
+    pub(super) fn reconfigure(&mut self, config: &LogConfig, days: Vec<Day>) {
+        self.reset_intervals(config, days);
         if let Some((path, _)) = self.pruning.take() {
             if let Some(keep) = config.rotation.keep {
                 self.schedule_retention(path, keep);
@@ -137,6 +176,22 @@ impl Management {
                 archive.policy.keep = config.rotation.keep;
             }
         }
+    }
+
+    // Size sampling can run every 4 ms. Convert to local time at most
+    // once per wall-clock second for the entire supervisor.
+    fn today(&mut self, logger: &Logger) -> Option<Day> {
+        let now = unix_seconds(SystemTime::now());
+        if let Some((sample, day)) = self.sampled_day {
+            if now == sample {
+                return day;
+            }
+        }
+        let day = Day::local(now)
+            .inspect_err(|error| logger.report(Level::Warn, "master", error))
+            .ok();
+        self.sampled_day = Some((now, day));
+        day
     }
 
     fn due(&mut self, health: bool) -> bool {
@@ -282,6 +337,41 @@ fn archive_delay(work: Duration) -> Duration {
 }
 
 impl Master {
+    // The order matches file_paths(). Preserve dates by file identity
+    // across reload/reopen, even if paths or output indices have changed.
+    pub(super) fn log_days(
+        &self,
+        config: &LogConfig,
+        files: impl Iterator<Item = Arc<File>>,
+    ) -> io::Result<Vec<Day>> {
+        if !config.rotation.daily {
+            return Ok(Vec::new());
+        }
+        let now = unix_seconds(SystemTime::now());
+        let today = Day::local(now)?;
+        let mut previous = BTreeMap::new();
+        for (output, file) in self.logs.outputs.iter().zip(self.logger.files()) {
+            if let Some(day) = output.day {
+                previous.insert(archive::file_id(&file)?, day);
+            }
+        }
+        files
+            .map(|file| {
+                let prior = previous.get(&archive::file_id(&file)?).copied();
+                let meta = file.metadata()?;
+                if meta.len() == 0 {
+                    return Ok(prior.unwrap_or(today).max(today));
+                }
+                if let Some(day) = prior {
+                    return Ok(day);
+                }
+                // First seen after downtime. A future mtime must not suppress
+                // subsequent cuts if the host clock was corrected.
+                Day::local(unix_seconds(meta.modified()?).min(now))
+            })
+            .collect()
+    }
+
     fn archive_step(&mut self) -> io::Result<()> {
         // Retention takes priority over gzip. Do not publish a gzip in
         // the middle of a scan that may still be holding the raw name.
@@ -388,8 +478,8 @@ impl Master {
         let manual = std::mem::take(&mut self.logs.requested);
         let files = if manual {
             match self.reopen_files() {
-                Ok(files) => {
-                    self.logs.reset_intervals(&self.config.logging);
+                Ok((files, days)) => {
+                    self.logs.reset_intervals(&self.config.logging, days);
                     files
                 }
                 Err(error) => {
@@ -407,7 +497,12 @@ impl Master {
             if self.logs.predecessor.is_some() {
                 return;
             }
-            self.rotate_files()
+            let today = if self.config.logging.rotation.daily {
+                self.logs.today(&self.logger)
+            } else {
+                None
+            };
+            self.rotate_files(today)
         };
         if !files.is_empty() {
             self.install_files(&files);
@@ -452,8 +547,9 @@ impl Master {
 
     /// Prepare every distinct active/draining path before switching any. A
     /// failed open or identity check leaves all running processes untouched.
-    fn reopen_files(&self) -> Result<Files> {
-        let mut paths: BTreeSet<_> = self.config.logging.file_paths().into_iter().collect();
+    fn reopen_files(&self) -> Result<(Files, Vec<Day>)> {
+        let active = self.config.logging.file_paths();
+        let mut paths: BTreeSet<_> = active.iter().cloned().collect();
         let mut sources = self.bindings.sources.clone();
         let mut generations = BTreeSet::from([self.active.unwrap()]);
         for child in self.children.values() {
@@ -483,7 +579,11 @@ impl Master {
             }
             files.insert(path, Arc::new(file));
         }
-        Ok(files)
+        let days = self.log_days(
+            &self.config.logging,
+            active.iter().map(|path| files[path].clone()),
+        )?;
+        Ok((files, days))
     }
 
     fn install_files(&mut self, files: &Files) {
@@ -539,7 +639,7 @@ impl Master {
         self.logs.progress(&self.children, &self.logger);
     }
 
-    fn rotate_files(&mut self) -> Files {
+    fn rotate_files(&mut self, today: Option<Day>) -> Files {
         let mut files = Files::new();
         let config = &self.config.logging;
         let policy = config.rotation;
@@ -548,6 +648,14 @@ impl Master {
         let now = Instant::now();
         for (output, file) in self.logs.outputs.iter_mut().zip(self.logger.files()) {
             if output.retry.is_some_and(|at| now < at) {
+                continue;
+            }
+            let time_due = today > output.day
+                || policy
+                    .interval_secs
+                    .is_some_and(|secs| now.duration_since(output.opened).as_secs() >= secs);
+            // Calendar-only logging needs no file stat on ordinary ticks.
+            if !time_due && policy.max_bytes.is_none() {
                 continue;
             }
             let path = &output.path;
@@ -562,29 +670,32 @@ impl Master {
                     ));
                     output.sampled = now;
                     output.length = len;
+                    if !time_due && len < limit {
+                        return Ok(());
+                    }
                 }
-                let due = policy.max_bytes.is_some_and(|limit| len >= limit)
-                    || policy
-                        .interval_secs
-                        .is_some_and(|secs| now.duration_since(output.opened).as_secs() >= secs);
-                if len == 0 || !due {
+                if len == 0 {
+                    // Do not archive the first write after an idle midnight.
+                    output.day = output.day.max(today);
                     return Ok(());
                 }
                 let id = archive::file_id(&file)?;
-                if rotated.contains(&id) {
-                    return Ok(());
+                if !rotated.contains(&id) {
+                    let (raw, next) = rotate(path, &file)?;
+                    rotated.insert(id);
+                    files.insert(path.clone(), Arc::new(next));
+                    self.logs.switching.push(Archive {
+                        active: path.clone(),
+                        raw,
+                        id,
+                        policy,
+                    });
                 }
-                let (raw, next) = rotate(path, &file)?;
-                rotated.insert(id);
+                // Commit only after success, including any path aliases.
+                // Keep the high-water mark across backward clock changes.
+                output.day = output.day.max(today);
                 output.opened = now;
                 output.length = 0;
-                files.insert(path.clone(), Arc::new(next));
-                self.logs.switching.push(Archive {
-                    active: path.clone(),
-                    raw,
-                    id,
-                    policy,
-                });
                 Ok(())
             })();
             if let Err(error) = result {
@@ -723,6 +834,72 @@ fn rotate_windows(path: &Path, current: &File, raw: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn daily_cut_survives_reopen_and_retries_without_rotating_twice() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let dir = master.path.parent().unwrap();
+            let path = dir.join("current.log");
+            let moved = dir.join("moved.log");
+            let logging = &mut Arc::make_mut(&mut master.config).logging;
+            logging.directory = dir.to_owned();
+            logging.outputs.info = vec!["file:current.log".into()];
+            logging.rotation.daily = true;
+            master.logger = Logger::open(logging).unwrap();
+            let yesterday = Day(125, 364);
+            let today = Day(126, 0);
+            master.logs.reconfigure(logging, vec![yesterday]);
+            master.logger.info("test", "old record").unwrap();
+
+            // Even if writes have touched mtime after midnight, reopening
+            // the same inode must not lose the outstanding daily cut.
+            master.logs.requested = true;
+            master.manage_logs(true);
+            assert_eq!(master.logs.outputs[0].day, Some(yesterday));
+            fs::rename(&path, &moved).unwrap();
+            assert!(master.rotate_files(Some(today)).is_empty());
+            assert_eq!(master.logs.outputs[0].day, Some(yesterday));
+            fs::rename(&moved, &path).unwrap();
+            master.logs.outputs[0].retry = None;
+            let files = master.rotate_files(Some(today));
+            assert_eq!(files.len(), 1);
+            master.install_files(&files);
+            assert_eq!(master.logs.switching.len(), 1);
+            master.logger.info("test", "new record").unwrap();
+            for date in [today, yesterday, today] {
+                assert!(master.rotate_files(Some(date)).is_empty());
+            }
+            assert!(fs::read_to_string(&path).unwrap().contains("new record"));
+            assert_eq!(master.rotate_files(Some(Day(126, 4))).len(), 1);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_midnight_and_combined_triggers_advance_the_daily_boundary_once() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let logging = &mut Arc::make_mut(&mut master.config).logging;
+            logging.directory = master.path.parent().unwrap().to_owned();
+            logging.outputs.info = vec!["file:current.log".into()];
+            logging.rotation.daily = true;
+            logging.rotation.max_bytes = Some(256);
+            master.logger = Logger::open(logging).unwrap();
+            master.logs.reconfigure(logging, vec![Day(126, 1)]);
+            let today = Day(126, 2);
+            assert!(master.rotate_files(Some(today)).is_empty());
+            master.logger.info("test", "first record of day").unwrap();
+            assert!(master.rotate_files(Some(today)).is_empty());
+            master.logger.info("test", "x".repeat(300)).unwrap();
+            let tomorrow = Day(126, 3);
+            let files = master.rotate_files(Some(tomorrow));
+            assert_eq!(files.len(), 1);
+            master.install_files(&files);
+            master.logger.info("test", "after cut").unwrap();
+            assert!(master.rotate_files(Some(tomorrow)).is_empty());
+            assert_eq!(master.logs.switching.len(), 1);
+        });
+    }
 
     #[test]
     fn size_sampling_tracks_recent_growth_without_busy_polling() {

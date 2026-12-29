@@ -196,16 +196,19 @@ error = ["console", "file:error.log"]
 # Keep logs separate from the PID file and configuration, including hard links.
 # Reload prepares new sinks before promotion. Old workers retain their old logger.
 # For external rotation rename the files, then use aeg-maia -s reopen -p <pidfile>.
-# For automatic rotation uncomment this table and at least one positive trigger.
-# Size checks adapt to growth (4..20 ms). Time-only checks run about once a
-# second. The first trigger wins. Actual file sizes can exceed max_bytes.
-# Rotation continues while gzip runs. When compression falls behind, a full
-# 32-job queue leaves new archives plain. Size storage for uncompressed logs.
-# [logging.rotation]
-# max_bytes = 104857600
-# interval_secs = 86400
-# compress = true
+# Rotate nonempty files at local midnight, independent of startup or reload.
+# The master checks about once a second. The timestamp in the log stays UTC.
+# After writers switch, gzip runs one file at a time in paced 64 KiB chunks.
+# A full 32-job compression queue leaves new archives plain. Size storage for
+# uncompressed logs. No automatic deletion unless keep is set.
+[logging.rotation]
+daily = true
+compress = true
 # keep = 7  # newest archives per file, unlimited if omitted
+# Optional extra triggers can cause more than one cut per day. First wins.
+# Size checks adapt to growth (4..20 ms). Actual sizes can exceed max_bytes.
+# max_bytes = 104857600
+# interval_secs = 86400  # elapsed seconds since activation, reopen or last cut
 
 # ============================================================================
 # 5. HTTP service (the only active business configuration in this example)

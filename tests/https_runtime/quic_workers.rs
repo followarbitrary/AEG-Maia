@@ -100,11 +100,9 @@ fn bound_queues(address: SocketAddr) -> BTreeSet<u64> {
         .collect()
 }
 
-fn exercise_resize(initial: usize, minimum: usize) {
-    let directory = TempDirectory::new();
-    certificates(&directory.0);
+fn client_tls(certificate: &Path) -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
-    let pem = fs::read(directory.0.join("cert.pem")).unwrap();
+    let pem = fs::read(certificate).unwrap();
     roots
         .add(
             aeg_maia::net::tls::parse_certificates(&pem)
@@ -120,7 +118,76 @@ fn exercise_resize(initial: usize, minimum: usize) {
         .with_root_certificates(roots)
         .with_no_client_auth();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let tls = Arc::new(tls);
+    Arc::new(tls)
+}
+
+#[test]
+fn http3_per_listener_certificates_and_transport_bindings() {
+    let directory = TempDirectory::new();
+    for (cert, key) in [("cert.pem", "key.pem"), ("quic.pem", "quic-key.pem")] {
+        let identity = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        fs::write(directory.0.join(cert), identity.cert.pem()).unwrap();
+        fs::write(directory.0.join(key), identity.key_pair.serialize_pem()).unwrap();
+    }
+    // Occupy the unused transports throughout startup to catch extra binds.
+    let (plain_tcp, _plain_udp) = reserve_tcp_udp();
+    let (_quic_tcp, quic_udp) = reserve_tcp_udp();
+    let (mixed_tcp, mixed_udp) = reserve_tcp_udp();
+    let plain = plain_tcp.local_addr().unwrap();
+    let quic = quic_udp.local_addr().unwrap();
+    let mixed = mixed_tcp.local_addr().unwrap();
+    let config = configuration(&directory.0, mixed, "shared")
+        .replace(
+            &format!("listen = [\"{mixed}\"]"),
+            "http3_receive_queues = 2",
+        )
+        .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
+        + &format!(
+            r#"
+[[modules.http.listeners]]
+address = "{plain}"
+tls = false
+[[modules.http.listeners]]
+address = "{quic}"
+versions = ["v3"]
+[modules.http.listeners.tls]
+certificate = "quic.pem"
+private_key = "quic-key.pem"
+[[modules.http.listeners]]
+address = "{mixed}"
+versions = ["v1", "v3"]
+"#
+        );
+    fs::write(directory.0.join("https.toml"), config).unwrap();
+    drop((plain_tcp, quic_udp, mixed_tcp, mixed_udp));
+    let mut runtime = Runtime::launch(directory, mixed, &[]);
+
+    let mut http = TcpStream::connect_timeout(&plain, WAIT).unwrap();
+    http.set_read_timeout(Some(WAIT)).unwrap();
+    http.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    http.read_to_string(&mut reply).unwrap();
+    assert!(
+        reply.starts_with("HTTP/1.1 200 ") && reply.ends_with("\r\n\r\nshared"),
+        "{reply}"
+    );
+    runtime.health("shared");
+
+    // Both certificates name localhost. Each connection trusts just one key.
+    for (address, cert) in [(quic, "quic.pem"), (mixed, "cert.pem")] {
+        assert_eq!(bound_queues(address).len(), 2);
+        let mut client = connect(address, client_tls(&runtime.directory.0.join(cert)));
+        let id = get(&mut client, b"/health");
+        assert_eq!(response(&mut client, id), b"shared");
+    }
+    stop(&mut runtime);
+}
+
+fn exercise_resize(initial: usize, minimum: usize) {
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    let tls = client_tls(&directory.0.join("cert.pem"));
 
     let origin = TcpListener::bind("127.0.0.1:0").unwrap();
     origin.set_nonblocking(true).unwrap();

@@ -1,5 +1,7 @@
 //! Pure, bounded HTTP module configuration. No listener is opened here.
 
+mod listeners;
+
 pub use super::proxy::TrustedProxy;
 use super::tls::HttpTlsConfig;
 use super::types::{
@@ -7,9 +9,10 @@ use super::types::{
     parse_authority, valid_h2_h3_field, valid_header_value,
 };
 use aeg_maia::net::quic::{DEFAULT_CONCURRENT_BIDI_STREAMS, MAX_CONCURRENT_BIDI_STREAMS};
+pub use listeners::{HttpListenerConfig, ListenerTls};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 const MAX_SITES: usize = 256;
 const MAX_ROUTES: usize = 1024;
@@ -49,7 +52,7 @@ pub enum MatchType {
     Regex,
 }
 
-/// Selection performed once at worker startup for the shared TCP addresses.
+/// Selection performed once per TCP listener at worker startup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TcpMode {
     Http1,
@@ -62,9 +65,12 @@ pub(crate) enum TcpMode {
 pub struct HttpConfig {
     /// Legacy single protocol, default v1. Mutually exclusive with versions in TOML.
     pub version: String,
-    /// Enabled protocols on every address. TCP prefers h2, QUIC uses h3.
+    /// Default protocols for listeners. TCP prefers h2, QUIC uses h3.
     pub versions: Option<Vec<String>>,
+    /// Addresses using module defaults.
     pub listen: Vec<String>,
+    /// Additional addresses with optional protocol and TLS overrides.
+    pub listeners: Vec<HttpListenerConfig>,
     /// Disable Nagle's algorithm for HTTP and HTTPS connections.
     pub tcp_nodelay: bool,
     /// Allow tiny synchronous HTTP/3 replies to share a turn with HEADERS
@@ -79,7 +85,7 @@ pub struct HttpConfig {
     /// Request streams allowed to wait for QPACK inserts (0..=16).
     /// Zero permits dynamic references only after the decoder confirms them.
     pub http3_qpack_blocked_streams: u8,
-    /// Inline server TLS configuration; applies to all HTTP listeners when present.
+    /// Default inbound TLS configuration.
     pub tls: Option<HttpTlsConfig>,
     pub allowed_hosts: Vec<String>,
     pub routes: Vec<RouteConfig>,
@@ -157,6 +163,7 @@ impl Default for HttpConfig {
             version: "v1".into(),
             versions: None,
             listen: Vec::new(),
+            listeners: Vec::new(),
             tcp_nodelay: true,
             http3_coalesce_small_responses: false,
             http3_zero_rtt: false,
@@ -607,27 +614,6 @@ impl HttpConfig {
         Ok(config)
     }
 
-    /// Effective protocol list. Use this instead of reading the legacy
-    /// `version` field when configurations may specify multiple protocols.
-    pub fn enabled_versions(&self) -> &[String] {
-        self.versions
-            .as_deref()
-            .unwrap_or_else(|| std::slice::from_ref(&self.version))
-    }
-
-    pub fn supports(&self, version: &str) -> bool {
-        self.enabled_versions().iter().any(|v| v == version)
-    }
-
-    pub(crate) fn tcp_mode(&self) -> Option<TcpMode> {
-        match (self.supports("v1"), self.supports("v2")) {
-            (true, true) => Some(TcpMode::Negotiate),
-            (true, false) => Some(TcpMode::Http1),
-            (false, true) => Some(TcpMode::Http2),
-            (false, false) => None,
-        }
-    }
-
     pub(crate) fn all_routes(&self) -> impl Iterator<Item = &RouteConfig> {
         self.routes
             .iter()
@@ -694,44 +680,11 @@ impl HttpConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.versions.is_some() && self.version != "v1" {
-            return Err("HTTP version and versions are mutually exclusive".into());
-        }
-        let versions = self.enabled_versions();
-        if versions.is_empty() {
-            return Err("HTTP versions must not be empty".into());
-        }
-        for (index, version) in versions.iter().enumerate() {
-            if !matches!(version.as_str(), "v1" | "v2" | "v3") {
-                return Err(format!(
-                    "unsupported HTTP version {version:?}; expected v1, v2 or v3"
-                ));
-            }
-            if versions[..index].contains(version) {
-                return Err(format!("HTTP versions contains duplicate {version:?}"));
-            }
-        }
-        if self.supports("v3") {
-            if self.tls.is_none() {
-                return Err("HTTP v3 requires [modules.http.tls]".into());
-            }
-            if self.chunked_response && !self.supports("v1") {
-                return Err("HTTP v3 does not support chunked_response".into());
-            }
-        }
+        self.validate_listeners()?;
         if !(1..=MAX_CONCURRENT_BIDI_STREAMS as u32).contains(&self.max_concurrent_streams) {
             return Err(format!(
                 "HTTP max_concurrent_streams must be between 1 and {MAX_CONCURRENT_BIDI_STREAMS}"
             ));
-        }
-        if self.http3_zero_rtt
-            && (!self.supports("v3")
-                || self
-                    .tls
-                    .as_ref()
-                    .is_none_or(|tls| !tls.session.enabled || tls.session.tls13_tickets == 0))
-        {
-            return Err("HTTP http3_zero_rtt requires v3, tls.session.enabled and tls.session.tls13_tickets > 0".into());
         }
         if let Some(count) = self.http3_receive_queues {
             aeg_maia::module::QuicReceiveQueues::AtLeast(count)
@@ -801,22 +754,11 @@ impl HttpConfig {
             return Err("HTTP sites accept at most 256 server_names per site".into());
         }
         crate::router::SiteIndex::new(self)?;
-        if let Some(tls) = self.effective_tls()? {
+        for tls in self.effective_tls()? {
             tls.validate_structure()?;
         }
         if !(128..=65536).contains(&self.max_header_bytes) {
             return Err("HTTP max_header_bytes must be between 128 and 65536".into());
-        }
-        if self.supports("v2") || self.supports("v3") {
-            // Allow at least GET / with a one-byte :authority, including
-            // 32 bytes per pseudo-field and the extra 's' in https.
-            let minimum_head = 166 + usize::from(self.tls.is_some());
-            if self.max_header_bytes < minimum_head {
-                return Err(format!(
-                    "HTTP {} max_header_bytes must be at least {minimum_head} for a request",
-                    if self.supports("v2") { "v2" } else { "v3" }
-                ));
-            }
         }
         if self.supports("v2") {
             let minimum = crate::v2::minimum_buffer_bytes(self);
@@ -854,22 +796,6 @@ impl HttpConfig {
         }
         if self.keep_alive_max_requests > 1000000 {
             return Err("HTTP keep_alive_max_requests must not exceed 1000000".into());
-        }
-        let mut addresses = BTreeSet::new();
-        for address in &self.listen {
-            let parsed = address.parse::<SocketAddr>().map_err(|error| {
-                format!("HTTP listen requires a numeric socket address {address:?}: {error}")
-            })?;
-            if parsed.port() == 0 {
-                return Err(format!(
-                    "HTTP listen address {address:?} must have a nonzero port"
-                ));
-            }
-            if !addresses.insert(parsed) {
-                return Err(format!(
-                    "HTTP listen contains duplicate address {address:?}"
-                ));
-            }
         }
         for host in &self.allowed_hosts {
             if host != "*" {

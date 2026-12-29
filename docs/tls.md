@@ -4,7 +4,7 @@
 
 ## 分层设计
 
-TCP 入站和出站 TLS 共享核心层的 `aeg_maia::net::tls` 和 `Connection`，握手与密文收发均由 reactor 驱动。HTTP 模块将 `[modules.http.tls]` 和各站点的证书映射、SNI 策略、ALPN 与会话参数声明给核心。出站 TLS 策略可以配置在代理路由、命名上游组或单个节点上。其他协议可以独立配置证书和 ALPN。
+TCP 入站和出站 TLS 共享核心层的 `aeg_maia::net::tls` 和 `Connection`，握手与密文收发均由 reactor 驱动。HTTP 模块按监听向核心声明证书映射、SNI 策略、ALPN 与会话参数。出站 TLS 策略可以配置在代理路由、命名上游组或单个节点上。其他协议可以独立配置证书和 ALPN。
 
 ```text
 core socket / readiness reactor
@@ -21,10 +21,10 @@ incoming wire bytes -> 有界 ClientHello 采集 -> 后续指纹算法
 
 [核心 TLS 管理器](../src/net/tls/context.rs)按模块名和本地名称管理入站上下文。可复用的 `rustls::ServerConfig` 对应 OpenSSL 的 `SSL_CTX`。每条 TCP 或 QUIC 连接在 worker 内创建独立的 `ServerConnection`，对应 `SSL`。同一连接上的 HTTP 请求或多路复用流沿用该连接的握手结果。
 
-1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。HTTP 启用入站 TLS 时声明 `http::default`，指定 TCP 和 QUIC 各自的 ALPN。核心校验证书、私钥、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
+1. [模块校验](../src/module.rs)时，`Module::validate_and_declare_tls` 返回 `TlsContextSpec` 列表。使用 `listen` 的地址共用 `http::default`。每个启用 TLS 的 `[[modules.http.listeners]]` 表声明独立的 `http::listener-N`，按该监听的协议指定 TCP 和 QUIC 的 ALPN。核心校验证书、私钥、客户端 CA 和所有 SNI 项，构建所需的上下文。`check` 完成后释放校验结果。
 2. [Linux master](../src/process/master.rs) 将模板与本代监听分配一起保存。worker 在 `fork` 后调用 `for_worker()`，复用已加载的证书解析器和客户端证书校验器，给每个传输创建私有 Session 缓存。同代补拉沿用该代模板，不重新打开入站 PEM 文件。
 3. [Windows worker](../src/process/windows.rs) 从 `Init` 配置快照重建上下文，复用这次校验的结果。master 在启动消息中附上公开证书链和客户端 CA 的摘要。文件缺失、密钥不匹配或证书摘要不同都会阻止 worker 就绪。私钥内容和 TLS 对象不写入 IPC 或共享内存。
-4. [HTTP 启动](../modules/http/src/lib.rs)时通过 `ctx.tls.tcp("http", "default")` 和 `ctx.tls.quic("http", "default")` 取得所需的类型化句柄。缺少必需的上下文会使启动失败。连接路径无需解析配置、查找上下文或读取证书文件。
+4. [HTTP 启动](../modules/http/src/lib.rs)时通过 `ctx.tls.tcp` 和 `ctx.tls.quic` 取得各监听所需的类型化句柄。缺少必需的上下文会使启动失败。连接路径无需解析配置、查找上下文或读取证书文件。
 
 ## 出站 TLS
 
@@ -101,11 +101,11 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 ## HTTP/3 入站 TLS
 
-启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)声明 ALPN `h3`，核心为 QUIC 构建仅支持 TLS 1.3 的上下文。worker 通过 `ctx.connector.quic_server_with_context` 将句柄交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束。
+启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)声明 ALPN `h3`，核心为 QUIC 构建仅支持 TLS 1.3 的上下文。worker 通过 `ctx.connector.udp_listeners` 取得各监听的全部接收队列，按 TLS 上下文交给独立的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束。
 
 [HTTP/3 入站 0-RTT](../modules/http/README.md#连接迁移nat-重绑定与-0-rtt) 默认关闭。`[modules.http]` 下的 `http3_zero_rtt = true` 仅对 QUIC 的 TLS 上下文生效，要求启用有状态会话缓存和 TLS 1.3 票据。票据单次使用，按 worker、配置代、初始双向流数量及接收窗口隔离。[早期数据](../src/net/quic/early.rs) 和 1-RTT 共用应用包号空间。验证客户端 Finished 之前不调用应用层处理器，也不向上游转发早期请求。
 
-证书、客户端认证、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载或[二进制热升级](quic-workers.md#二进制热升级)时，已接纳的请求仍由原 QUIC 连接处理。新接收方转交数据报，原 worker 继续使用原来的密钥和客户端认证结果。详见 [HTTP/3 运行限制](../modules/http/README.md#启用-http3)。
+证书、客户端认证、SNI 和 Session 策略由对应监听的 TLS 配置决定。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载或[二进制热升级](quic-workers.md#二进制热升级)时，已接纳的请求仍由原 QUIC 连接处理。新接收方转交数据报，原 worker 继续使用原来的密钥和客户端认证结果。详见 [HTTP/3 运行限制](../modules/http/README.md#启用-http3)。
 
 ## rustls 与 OpenSSL 的选择
 
@@ -165,7 +165,7 @@ handshake_timeout_ms = 10000
 
 `check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、客户端 CA、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
-`[modules.http.tls]` 对 HTTP/1 和 HTTP/2 可选，省略时使用明文。HTTP/3 必须配置此段。同一实例的所有入站监听共用版本和证书策略。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。可通过 `client_auth` 与 `client_ca_file` 启用[入站 mTLS](inbound-tls.md)，默认关闭。暂不支持自动签证。
+`[modules.http.tls]` 提供入站默认值。可[按监听配置协议和 TLS](../modules/http/README.md#按监听配置协议和-tls)，在同一实例中同时使用明文和 HTTPS。HTTP/3 监听必须继承默认 TLS 或设置 `[modules.http.listeners.tls]`。完全被覆盖的默认策略只检查结构，不加载未引用的文件。上游 TLS 可按路由独立启用。配置检查会拒绝旧的 `tls_profile` 字段和独立 TLS 模块配置。可通过 `client_auth` 与 `client_ca_file` 启用[入站 mTLS](inbound-tls.md)，默认关闭。暂不支持自动签证。
 
 - `version = "v1"` 只声明 `http/1.1`，也接受未发送 ALPN 的客户端。
 - `version = "v2"` 只声明 `h2`。若未协商出 `h2`，连接在分派请求前关闭，不回退 HTTP/1.1。明文 HTTP/2 使用 [prior knowledge](<../modules/http/README.md#启用-http2>)，不支持 HTTP/1.1 升级。
@@ -187,13 +187,13 @@ tls13_tickets = 2      # 0..=8
 
 `enabled = false` 同时禁用服务器 Session 缓存和新 ticket 签发。`tls13_tickets = 0` 只控制 TLS 1.3 新 ticket 数量，不表示禁用 TLS 1.2 Session。当前使用有状态恢复，显式关闭无状态 ticket 加密器；`lifetime_secs` 是本地缓存保留时间，不修改 rustls 向客户端声明的 ticket lifetime，实际恢复还受协议和客户端限制。
 
-同一 worker 内，HTTP/1 和 HTTP/2 共用 TCP 的 Session 缓存，可恢复 TLS 1.2 和 1.3 会话。QUIC 使用独立的缓存，仅恢复 TLS 1.3 会话。不同配置实例、worker 和代的缓存相互隔离，不持久化会话。重载会建立新缓存。跨 SNI 恢复仍须通过 rustls 的服务名校验。
+同一 worker 的同一个 TLS 上下文内，HTTP/1 和 HTTP/2 共用 TCP 的 Session 缓存，可恢复 TLS 1.2 和 1.3 会话。QUIC 使用独立的缓存，仅恢复 TLS 1.3 会话。不同 TLS 上下文、worker 和代的缓存相互隔离，不持久化会话。重载会建立新缓存。跨 SNI 恢复仍须通过 rustls 的服务名校验。
 
 容量满时采用 FIFO 淘汰；读取不刷新插入次序或 TTL，替换同一个 key 则重新计时。到期项在访问缓存时清理，不启动额外线程或定时器。
 
 ## HTTP SNI 证书选择
 
-HTTP/1、HTTP/2 和 HTTP/3 共用 HTTP 声明的域名策略，由核心根据 ClientHello 的 SNI 选择证书。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../modules/http/README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。所有证书映射统一检查名称冲突。
+同一监听上的 HTTP/1、HTTP/2 和 HTTP/3 共用该监听的域名策略，由核心根据 ClientHello 的 SNI 选择证书。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../modules/http/README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。所有证书映射统一检查名称冲突。
 
 ```toml
 [modules.http.tls]

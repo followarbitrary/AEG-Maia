@@ -68,6 +68,78 @@ fn request(runtime: &Runtime, auth: &ClientTlsPolicy, allowed: bool) {
 }
 
 #[test]
+fn per_listener_plain_http_and_https_follow_their_own_protocols_across_reload() {
+    const GET: &[u8] = b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let https = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain = http.local_addr().unwrap();
+    let secure = https.local_addr().unwrap();
+    let base = |dir: &Path, body: &str| {
+        configuration(dir, secure, body).replace(&format!("listen = [\"{secure}\"]\n"), "")
+    };
+    // The mixed HTTPS listener must use ALPN even without module-level TLS.
+    let first = base(&directory.0, "first")
+        .replace("[modules.http.tls", "[modules.http.listeners.tls")
+        .replace(
+            "[modules.http.listeners.tls]",
+            &format!(
+                r#"[[modules.http.listeners]]
+address = "{plain}"
+versions = ["v1"]
+[[modules.http.listeners]]
+address = "{secure}"
+versions = ["v1", "v2"]
+[modules.http.listeners.tls]"#
+            ),
+        );
+    fs::write(directory.0.join("https.toml"), first).unwrap();
+    drop((http, https));
+    let mut runtime = Runtime::launch(directory, secure, &[]);
+    let check_both = |runtime: &Runtime, body: &str| {
+        let mut http = Runtime::connect_to(plain);
+        http.write_all(GET).unwrap();
+        let mut response = String::new();
+        http.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, body);
+
+        check_h2_tls_health(runtime, body);
+        let mut wrong_port = runtime.connect();
+        wrong_port.write_all(GET).unwrap();
+        assert_closed(&mut wrong_port);
+    };
+    check_both(&runtime, "first");
+    runtime.health("first");
+
+    // Reuse both sockets in reversed order. Only the cleartext listener
+    // should sniff the preface, even with a module-level TLS default.
+    let second = base(&runtime.directory.0, "second")
+        + &format!(
+            r#"[[modules.http.listeners]]
+address = "{secure}"
+versions = ["v2"]
+[[modules.http.listeners]]
+address = "{plain}"
+versions = ["v1", "v2"]
+tls = false
+"#
+        );
+    runtime.reload(&second);
+    runtime.wait_log("master: active generation=2");
+    runtime.wait_log("master: reaped generation=1 ");
+    check_both(&runtime, "second");
+    {
+        let mut h2c = h2_client::H2Client::new(Runtime::connect_to(plain), false);
+        h2c.request(1, "GET", "localhost", "/health");
+        assert_eq!(h2c.body(1), b"second");
+    }
+    assert_h2_alpn_required(&runtime);
+    stop(&mut runtime);
+}
+
+#[test]
 fn wildcard_sni_enforces_client_trust_across_reload() {
     exercise_rotation(false);
 }

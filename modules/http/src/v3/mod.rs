@@ -12,7 +12,7 @@ use crate::admission::{Lease, StreamAdmission};
 use crate::types::AccessFields;
 use crate::{AccessLog, ExchangeContext, Handler, HttpConfig, WorkerState};
 use aeg_maia::module::WorkerContext;
-use aeg_maia::net::{TlsHandshakeInfo, quic, tls::QuicTlsContext};
+use aeg_maia::net::{DatagramSocket, TlsHandshakeInfo, quic, tls::QuicTlsContext};
 use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::Instant;
@@ -53,6 +53,7 @@ pub(super) fn start(
     state: &WorkerState,
     tls: &QuicTlsContext,
     limits: quic::Config,
+    sockets: Vec<DatagramSocket>,
 ) -> Server {
     let app = Http3 {
         config: Arc::clone(&state.config),
@@ -60,8 +61,13 @@ pub(super) fn start(
         exchanges: state.exchanges.clone(),
         fields: state.access_fields,
     };
-    ctx.connector
-        .quic_server_with_context("http", limits, tls, app, ctx.timers.clone())
+    Server::new(
+        limits,
+        tls.server_config().clone(),
+        app,
+        sockets,
+        ctx.timers.clone(),
+    )
 }
 
 impl quic::Budget for Lease {

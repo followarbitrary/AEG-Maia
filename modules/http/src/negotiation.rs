@@ -54,7 +54,7 @@ impl Connection {
 impl Negotiation {
     pub(crate) fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
         // Only the core owns the TLS handshake timer.
-        if config.tls.is_some() {
+        if self.socket.is_tls() {
             return None;
         }
         let idle = self.last + Duration::from_millis(config.idle_timeout_ms);
@@ -79,7 +79,7 @@ impl Negotiation {
             read_this_turn: 0,
             input: Vec::new(),
         };
-        let h2 = if config.tls.is_some() {
+        let h2 = if self.socket.is_tls() {
             if !self.socket.tls_ready().ok()? {
                 return Some(Connection::Negotiating(Some(self)));
             }

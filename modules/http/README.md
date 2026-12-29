@@ -6,7 +6,7 @@
 
 | 配置任务 | 参考 |
 | --- | --- |
-| 选择传输和站点 | [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
+| 选择传输和站点 | [按监听配置协议和 TLS](#按监听配置协议和-tls) · [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
 | 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
 | 连接上游 | [FastCGI 与 PHP-FPM](#fastcgi-与-php-fpm) · [反向代理](#反向代理) · [路由级代理配置](#路由级代理配置) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
@@ -185,7 +185,38 @@ sequenceDiagram
 
 ## 协议与站点
 
-`[modules.http]` 下的 `version` 或 `versions` 对全部监听生效。单版本模式默认 `"v1"` 接受 HTTP/1.0 和 HTTP/1.1，`"v2"` 仅接受 HTTP/2，`"v3"` 仅接受 HTTP/3。
+`[modules.http]` 下的 `version` 或 `versions` 指定默认协议。单版本模式默认 `"v1"` 接受 HTTP/1.0 和 HTTP/1.1，`"v2"` 仅接受 HTTP/2，`"v3"` 仅接受 HTTP/3。
+
+### 按监听配置协议和 TLS
+
+[双端口示例](../../examples/http-listeners.toml)在同一个 HTTP 实例中用 80 提供明文 HTTP/1，用 443 提供 HTTPS，支持 HTTP/1.1 和 HTTP/2。两个端口都能访问同一条 `/health` 路由。端口号不会自动启用 TLS 或重定向。
+
+```toml
+[[modules.http.listeners]]
+address = "127.0.0.1:80"
+version = "v1"
+tls = false
+
+[[modules.http.listeners]]
+address = "127.0.0.1:443"
+versions = ["v1", "v2"]
+
+[modules.http.listeners.tls]
+certificate = "certs/localhost.pem"
+private_key = "certs/localhost-key.pem"
+```
+
+按[证书与启动说明](../../docs/tls.md#装配与运行)生成本地证书。从仓库根目录运行 `aeg-maia check -c examples/http-listeners.toml`，再执行 `aeg-maia run -c examples/http-listeners.toml`。若进程无权绑定低端口，可将地址改为 8080 和 8443，并相应调整请求端口。
+
+```sh
+curl -i http://127.0.0.1/health
+curl -i --http2 --cacert certs/localhost.pem https://localhost/health
+```
+
+- 原有 `listen = ["地址", ...]` 继续使用模块默认协议和 `[modules.http.tls]`。可以与 `[[modules.http.listeners]]` 并用，两者的监听会合并。每个表的 `address` 必填，使用数字 IP 和非零端口。同一地址的 TCP 或 UDP 监听各只能声明一次，可分别声明 TCP 和 UDP。
+- 监听内的 `version` 和 `versions` 互斥。任一项都会替换默认协议列表，两项都省略时继承模块默认值。只有启用 `v3` 的地址才绑定 UDP，每个这样的监听都必须启用 TLS。
+- 省略 `tls` 时继承 `[modules.http.tls]`，没有默认配置时使用明文。`tls = false` 强制明文，`tls = true` 要求存在模块默认 TLS 配置。`[modules.http.listeners.tls]` 提供完整的独立配置，字段与模块 TLS 相同，须写在对应监听下。使用独立配置时请一并指定所需的客户端认证、SNI 和会话策略。
+- 所有监听共用站点、路由、连接和缓冲限额。**任何明文监听也能访问同一套路由**。若某条路由要求客户端证书，须确保所有可达入口都实施所需的访问控制。重载时新连接按新监听配置处理，旧代连接按原配置排空。
 
 ### 多协议共存与 ALPN
 
@@ -214,7 +245,7 @@ headers = { "Alt-Svc" = 'h3=":8443"' }
 
 Linux 上，协商和选定协议后的请求处理共用同一个连接槽位。若一次网络通知同时带来部分 HTTP/2 前言和对端写入结束信号，worker 会安排[下一轮读取](#http-资源限额与超时)，及时关闭连接并归还准入额度。
 
-所有 TCP 监听共用 TLS 开关。仅启用 v2 的 HTTPS 仍要求协商出 `h2`。启用 v3 时须配置 `[modules.http.tls]`。TCP 与 QUIC 共用证书和准入限额，各有独立的 Session 缓存。客户端可通过示例中的 `Alt-Svc` 获知 HTTP/3 的对外端口，服务端不会自动添加该字段。验证时可按[证书与运行说明](../../docs/tls.md#装配与运行)依次使用 `--http1.1`、`--http2` 和 `--http3-only`。
+仅启用 v2 的 HTTPS 要求协商出 `h2`。在同一个监听中，TCP 与 QUIC 共用证书，各有独立的 Session 缓存。客户端可通过示例中的 `Alt-Svc` 获知 HTTP/3 的对外端口，服务端不会自动添加该字段。验证时可按[证书与运行说明](../../docs/tls.md#装配与运行)依次使用 `--http1.1`、`--http2` 和 `--http3-only`。
 
 ### 虚拟主机与独立站点
 
@@ -261,10 +292,10 @@ curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:808
 **哪些设置属于站点**
 
 - 主文件中可写 `[[modules.http.sites.routes]]`、`[modules.http.sites.upstreams.api]` 和可选的 `[modules.http.sites.tls]`。若在某个站点内导入子文件，子文件中直接写 `[[routes]]`、`[upstreams.api]` 和 `[tls]`。若只拆出一条路由，在该路由的 `[[routes]]` 下写 `include`，子文件直接写 `path`、`body` 等字段。
-- 各站点分别编译路由、方法表和缓存。同名上游优先使用站点内的定义，未定义时可以引用全局组。站点内的独立上游按 `server_names` 中的首个名称区分跨代状态。仅更改域名大小写、尾点、等价的 IPv6 写法或端口前导零时，保留原有的健康状态和调度进度。更换首个名称或增删显式端口会切换到另一组状态。监听、协议、连接额度、缓冲预算、超时和日志策略全局共享。
-- 站点证书用 `certificate` 和 `private_key` 配置，需要全局 TLS 默认证书。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能重复声明在全局 TLS 的 `server_names` 或 `sni` 中。省略站点证书时沿用全局 SNI 规则。使用 `unknown_sni = "reject"` 时，全局 TLS 的 `server_names` 或 `sni` 须能匹配这些域名。全局 SNI 支持单标签通配符，精确名称优先。所有站点共用[入站 mTLS 策略](../../docs/inbound-tls.md)。
+- 各站点分别编译路由、方法表和缓存。同名上游优先使用站点内的定义，未定义时可以引用全局组。站点内的独立上游按 `server_names` 中的首个名称区分跨代状态。仅更改域名大小写、尾点、等价的 IPv6 写法或端口前导零时，保留原有的健康状态和调度进度。更换首个名称或增删显式端口会切换到另一组状态。协议与 TLS 由监听决定，连接额度、缓冲预算、HTTP 超时和日志策略全局共享。
+- 站点证书用 `certificate` 和 `private_key` 配置，加入每个启用 TLS 的监听的 SNI 映射。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能与任一生效 TLS 配置的 `server_names` 或 `sni` 重复。省略站点证书时沿用当前监听的 SNI 规则。使用 `unknown_sni = "reject"` 时，监听的 `server_names` 或 `sni` 须能匹配这些域名。SNI 支持单标签通配符，精确名称优先。同一监听上的所有站点共用[入站 mTLS 策略](../../docs/inbound-tls.md)。
 - 每层 `include` 路径相对当前引用文件所在目录解析，证书、静态目录等资源路径仍相对启动工作目录。修改站点配置后检查入口文件，再执行 [`-s reload-if-changed`](../../README.md#按配置变化重载)。文件缺失或校验失败时原配置继续生效。若只替换了证书或私钥，请用 `-s reload` 强制重载。
-- 最多 256 个站点，每站最多 256 个名称。站点独立证书和全局 `tls.sni` 合计最多 128 项，另有一份默认证书。全局和各站点合计最多 1024 条路由、1024 个上游组。整套配置还受 [Core 的文件与快照限制](../../README.md#用-include-拆分配置)。
+- 最多 256 个站点，每站最多 256 个名称。每个 TLS 上下文的站点独立证书和 `tls.sni` 合计最多 128 项，另有一份默认证书。全局和各站点合计最多 1024 条路由、1024 个上游组。整套配置还受 [Core 的文件与快照限制](../../README.md#用-include-拆分配置)。
 
 ### HTTP/1 传输与限制
 
@@ -452,7 +483,7 @@ path = '/items/[0-9]+' # 自动全路径匹配；无需手写锚点
 body = "matched a numeric item\n"
 ```
 
-- `listen` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1 和 HTTP/2，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
+- `listen` 和 `listeners[].address` 使用数字 IP 和端口。master 创建监听。worker 通过 `Connection` 处理 HTTP/1 和 HTTP/2，通过核心 QUIC 服务端处理 HTTP/3 的传输。HTTP 连接状态、缓冲和请求 ID 均为 worker 私有。
 - Linux 多 worker 同时启用 HTTP/2 和 HTTP/3 时，单个 worker 每轮对每个监听地址最多接收 2 条新 TCP 连接，减少一批长连接集中在同一个 worker 的机会。该上限与 HTTP/3 监听地址数量无关。启用 HTTP/1 反代接入均衡的实例沿用原有策略。接入时尚未协商 ALPN，因此混合监听上的 HTTP/1.1 新连接也受影响。已建立的连接仍沿用原来的每轮处理预算。
 - `[modules.http]` 下的 `tcp_nodelay` 默认 `true`，只对 HTTP/1 和 HTTP/2 有效。HTTP 在接纳连接后、TLS 握手前设置 `TCP_NODELAY`，减少流水线小响应等待 TCP 确认的延迟。设为 `false` 可重新启用 Nagle 算法。该选项覆盖本 HTTP 实例的明文和 HTTPS 连接，其他模块的 TCP 默认值保持不变。
 - `allowed_hosts` 默认 `["*"]`。域名大小写不敏感，支持 IPv4、括号 IPv6 及可选端口。未配置端口时允许请求使用任意端口，配置端口后要求精确匹配。不做 DNS、IDNA 或子域通配。生产部署应显式限制域名。
@@ -1184,7 +1215,7 @@ cargo check --locked --manifest-path modules/http/Cargo.toml --example streaming
 
 | 现象 | 优先检查 |
 | --- | --- |
-| `check` 通过，端口没有监听 | `check` 只做预检。检查 `run` 日志、`modules.http.listen` 和监听协议。只启用 v3 时没有 TCP 端口。 |
+| `check` 通过，端口没有监听 | `check` 只做预检。检查 `run` 日志、`modules.http.listen`、`modules.http.listeners` 和监听协议。只启用 v3 时没有 TCP 端口。 |
 | 双站点示例返回 403 或 421 | 使用示例的 Host。先核对 `allowed_hosts`，再看站点、默认路由和 TLS SNI 是否对应同一站点。 |
 | 路由不符合预期 | 核对改写后的路径、末尾斜杠和请求方法。前缀 `/api` 也包含 `/apix`，`/api/` 则不包含。 |
 | 降低连接上限后新连接被拒绝 | 查看 `HTTP connection rejected` 或 `HTTP/3 connection attempts rejected`，核对跨代占用、单 IP 限额和[共享记录容量](#http-容量规划)。`HTTP reservations refused` 单独统计准入表繁忙和缓冲增额失败。 |

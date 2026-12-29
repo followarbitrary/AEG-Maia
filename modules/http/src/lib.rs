@@ -43,8 +43,9 @@ pub mod websocket;
 mod wire;
 
 pub use config::{
-    CacheConfig, CompressionConfig, HttpConfig, MatchType, ProxyBalance, ProxyHttpVersion,
-    RouteConfig, SiteConfig, SiteTlsConfig, TrustedProxy, UpstreamConfig, WebSocketUpstream,
+    CacheConfig, CompressionConfig, HttpConfig, HttpListenerConfig, ListenerTls, MatchType,
+    ProxyBalance, ProxyHttpVersion, RouteConfig, SiteConfig, SiteTlsConfig, TrustedProxy,
+    UpstreamConfig, WebSocketUpstream,
 };
 #[doc(hidden)]
 pub use exchange::ResponseTrailers;
@@ -75,6 +76,7 @@ use aeg_maia::variables::RegistryBuilder;
 use config::TcpMode;
 use scheduler::Scheduler;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -181,8 +183,13 @@ impl ExchangeContext {
     }
 }
 
+struct TcpListenerPolicy {
+    mode: TcpMode,
+    tls: Option<TcpTlsContext>,
+}
+
 struct WorkerState {
-    tcp: Option<TcpMode>,
+    tcp: HashMap<String, TcpListenerPolicy>,
     config: Arc<HttpConfig>,
     #[cfg(target_os = "linux")]
     balance_proxy_connections: bool,
@@ -193,13 +200,12 @@ struct WorkerState {
     // request or assign application buffers to one of these sockets.
     #[cfg(windows)]
     rejected: Vec<(Instant, AcceptedConnection)>,
-    quic: Option<v3::Server>,
+    quic: Vec<v3::Server>,
     // Stop after draining/dropping requests and before dropping worker services.
     _phase_modules: phase::Started,
     exchanges: Arc<ExchangeContext>,
     admission: Admission,
     draining: bool,
-    tls: Option<TcpTlsContext>,
 }
 
 #[cfg(windows)]
@@ -274,27 +280,26 @@ impl HttpModule {
 
 fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, String> {
     let config = HttpConfig::parse(config.modules.get("http"))?;
-    let enabled = if udp {
-        config.supports("v3")
-    } else {
-        config.tcp_mode().is_some()
-    };
-    if !enabled {
-        return Ok(Vec::new());
-    }
-    config
-        .listen
-        .iter()
-        .enumerate()
-        .map(|(index, address)| {
-            Ok(ListenerSpec {
-                name: format!("http-{index}"),
+    let mut specs = Vec::new();
+    for group in config.listener_groups() {
+        let enabled = if udp {
+            group.supports("v3")
+        } else {
+            group.tcp_mode().is_some()
+        };
+        if !enabled {
+            continue;
+        }
+        for (offset, address) in group.addresses.iter().enumerate() {
+            specs.push(ListenerSpec {
+                name: group.name(offset),
                 address: address
                     .parse()
-                    .map_err(|error| format!("http.listen[{index}]: {error}"))?,
-            })
-        })
-        .collect()
+                    .map_err(|error| format!("HTTP listen {address}: {error}"))?,
+            });
+        }
+    }
+    Ok(specs)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -329,8 +334,24 @@ fn worker_config(mut config: HttpConfig) -> Arc<HttpConfig> {
     config.sites = Vec::new();
     config.upstreams.clear();
     // The core resolver owns the normalized SNI index and certified keys.
-    // Keep the TLS marker used by TCP negotiation, but release the source
-    // lists and their backing allocations before retaining the worker policy.
+    // Listener policies have already been bound. Keep the union of protocols
+    // for shared capacity and scheduling decisions, without scanning listeners
+    // on every accept or retaining their TLS source material.
+    if !config.listeners.is_empty() {
+        config.versions = Some(
+            ["v1", "v2", "v3"]
+                .into_iter()
+                .filter(|version| config.supports(version))
+                .map(str::to_owned)
+                .collect(),
+        );
+        config.version = "v1".into();
+        config.listen.extend(
+            std::mem::take(&mut config.listeners)
+                .into_iter()
+                .map(|l| l.address),
+        );
+    }
     if let Some(tls) = &mut config.tls {
         tls.server_names = Vec::new();
         tls.sni = Vec::new();
@@ -367,7 +388,7 @@ impl Module for HttpModule {
     ) -> Result<Vec<TlsContextSpec>, String> {
         let config = HttpConfig::parse(config)?;
         phase::PhaseEngine::compile(&config, &self.submodules)?;
-        Ok(config.effective_tls()?.into_iter().collect())
+        config.effective_tls()
     }
 
     fn client_tls_policies(
@@ -499,22 +520,45 @@ impl Module for HttpModule {
         let mut config = HttpConfig::parse(ctx.config.modules.get(self.name()))?;
         let phases = phase::PhaseEngine::compile(&config, &self.submodules)?;
         config.access_log &= ctx.logger.enabled(Level::Info);
-        let enabled = !config.listen.is_empty();
-        // Resolve every required handle up front. A missing context must fail
-        // startup before the worker can accept connections or run HTTP hooks.
-        let tcp = config.tcp_mode();
-        let tls = if tcp.is_some() && config.tls.is_some() {
-            Some(ctx.tls.tcp(self.name(), tls::DEFAULT_CONTEXT)?.clone())
-        } else {
-            None
-        };
-        let quic = if config.supports("v3") {
-            let tls = ctx.tls.quic(self.name(), tls::DEFAULT_CONTEXT)?;
-            // Derive the drain guard before worker_config drops route definitions.
-            Some((tls, v3::limits(&config, tls.handshake_timeout_ms())))
-        } else {
-            None
-        };
+        let enabled = config.has_listeners();
+        // Resolve every handle before starting hooks. Each QUIC endpoint owns
+        // all receive queues for its listeners and no queues from other policies.
+        let mut tcp = HashMap::new();
+        let mut quic = Vec::new();
+        for group in config.listener_groups() {
+            if group.addresses.is_empty() {
+                continue;
+            }
+            let context = group.context_name();
+            if let Some(mode) = group.tcp_mode() {
+                let tls = group
+                    .tls
+                    .map(|_| ctx.tls.tcp(self.name(), &context).cloned())
+                    .transpose()?;
+                for offset in 0..group.addresses.len() {
+                    tcp.insert(
+                        group.name(offset),
+                        TcpListenerPolicy {
+                            mode,
+                            tls: tls.clone(),
+                        },
+                    );
+                }
+            }
+            if group.supports("v3") {
+                let tls = ctx.tls.quic(self.name(), &context)?;
+                let mut sockets = Vec::new();
+                for offset in 0..group.addresses.len() {
+                    sockets.extend(
+                        ctx.connector
+                            .udp_listeners(self.name(), &group.name(offset)),
+                    );
+                }
+                // Derive the drain guard before worker_config drops route definitions.
+                let limits = v3::limits(&config, tls.handshake_timeout_ms());
+                quic.push((tls, limits, sockets));
+            }
+        }
         let custom = self
             .handler_factory
             .as_ref()
@@ -561,7 +605,7 @@ impl Module for HttpModule {
             tcp,
             #[cfg(target_os = "linux")]
             balance_proxy_connections,
-            quic: None,
+            quic: Vec::with_capacity(quic.len()),
             admission,
             access_fields: types::AccessFields::for_logger(&ctx.logger),
             exchanges: Arc::new(exchanges),
@@ -571,12 +615,13 @@ impl Module for HttpModule {
             #[cfg(windows)]
             rejected: Vec::new(),
             draining: false,
-            tls,
         };
         if enabled {
             state.handler.on_worker_start(&state.exchanges)?;
-            if let Some((tls, limits)) = quic {
-                state.quic = Some(v3::start(ctx, &state, tls, limits));
+            for (tls, limits, sockets) in quic {
+                state
+                    .quic
+                    .push(v3::start(ctx, &state, tls, limits, sockets));
             }
         }
         *self.state.lock().map_err(|_| "http state poisoned")? = Some(state);
@@ -602,7 +647,11 @@ impl Module for HttpModule {
                 // Count both locally, including pending handshakes, so the
                 // worker's TCP budget reflects its actual combined load.
                 state.connections.len()
-                    + state.quic.as_ref().map_or(0, v3::Server::connection_count),
+                    + state
+                        .quic
+                        .iter()
+                        .map(v3::Server::connection_count)
+                        .sum::<usize>(),
                 ctx.config.process.workers,
                 budget,
             ),
@@ -615,27 +664,35 @@ impl Module for HttpModule {
 
     fn on_connection(
         &self,
-        _listener: &str,
+        listener: &str,
         connection: AcceptedConnection,
         ctx: &WorkerContext,
     ) -> Result<(), String> {
         let mut connection = connection;
         let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
         let state = guard.as_mut().ok_or("HTTP module has not started")?;
-        let mode = state.tcp.ok_or("HTTP v3 requires a UDP listener")?;
+        let policy = state
+            .tcp
+            .get(listener)
+            .ok_or_else(|| format!("unknown HTTP TCP listener {listener:?}"))?;
+        let mode = policy.mode;
+        let transport = admission::Transport::Tcp {
+            http1_only: mode == TcpMode::Http1,
+            tls: policy.tls.is_some(),
+        };
         let now = Instant::now();
         let lease = if state.draining || !ctx.accepting.load(Ordering::Acquire) {
             None
         } else {
-            connection
-                .peer_addr()
-                .ok()
-                .and_then(|peer| state.admission.acquire(peer, &state.config))
+            connection.peer_addr().ok().and_then(|peer| {
+                state
+                    .admission
+                    .acquire_transport(peer, &state.config, transport)
+            })
         };
         let Some(lease) = lease else {
             let warning = state.admission.rejection_warning(now);
-            let plaintext_v1 = state.tls.is_none() && mode == TcpMode::Http1;
-            if plaintext_v1 {
+            if transport.plain_http1() {
                 #[cfg(windows)]
                 state.reject_http1(connection, now);
                 #[cfg(not(windows))]
@@ -658,7 +715,7 @@ impl Module for HttpModule {
         connection
             .set_tcp_nodelay(state.config.tcp_nodelay)
             .map_err(|error| format!("set TCP_NODELAY: {error}"))?;
-        if let Some(tls) = &state.tls {
+        if let Some(tls) = &policy.tls {
             if connection.start_tls_context(tls).is_err() {
                 // TLS setup failure affects only this connection.
                 return Ok(());
@@ -720,7 +777,7 @@ impl Module for HttpModule {
                 shared.flush()?;
             }
             let accepting = !state.draining && ctx.accepting.load(Ordering::Acquire);
-            let h3_workers = if accepting && state.quic.is_some() {
+            let h3_workers = if accepting && !state.quic.is_empty() {
                 ctx.config.process.workers
             } else {
                 0
@@ -730,23 +787,27 @@ impl Module for HttpModule {
                 state.exchanges.poll_health_checks();
             }
             // Both transports get their own bounded turn on mixed listeners.
-            let tcp_logs = if state.tcp.is_some() {
+            let tcp_logs = if !state.tcp.is_empty() {
                 state
                     .connections
                     .tick(&state.config, state.handler.as_ref(), state.draining)?
             } else {
                 Vec::new()
             };
-            let udp_logs = if let Some(quic) = &mut state.quic {
+            let mut udp_logs = Vec::new();
+            let mut rejected = 0u64;
+            for quic in &mut state.quic {
                 let logs = quic.tick(|peer| state.admission.acquire_quic(peer, &state.config))?;
-                let rejected = quic.take_capacity_rejections();
-                if rejected > 0 {
-                    warning = state.admission.rejection_batch(Instant::now(), rejected);
+                rejected = rejected.saturating_add(quic.take_capacity_rejections());
+                if udp_logs.is_empty() {
+                    udp_logs = logs;
+                } else {
+                    udp_logs.extend(logs);
                 }
-                logs
-            } else {
-                Vec::new()
-            };
+            }
+            if rejected > 0 {
+                warning = state.admission.rejection_batch(Instant::now(), rejected);
+            }
             (tcp_logs, udp_logs)
         };
         // Resolve getters and enqueue rendered records outside the state mutex.
@@ -787,8 +848,7 @@ impl Module for HttpModule {
     fn has_pending_work(&self) -> bool {
         self.state.lock().is_ok_and(|state| {
             state.as_ref().is_some_and(|s| {
-                s.connections.has_pending_work()
-                    || s.quic.as_ref().is_some_and(v3::Server::has_pending_work)
+                s.connections.has_pending_work() || s.quic.iter().any(v3::Server::has_pending_work)
             })
         })
     }
@@ -808,10 +868,10 @@ impl Module for HttpModule {
                         .unwrap_or_else(|p| p.into_inner())
                         .clear();
                     state.connections.wake_all();
-                    if let Some(quic) = &mut state.quic {
+                    for quic in &mut state.quic {
                         quic.quiesce();
                     }
-                    !state.config.listen.is_empty()
+                    state.config.has_listeners()
                 })
             })
             .unwrap_or(false);
@@ -830,7 +890,7 @@ impl Module for HttpModule {
                         return false;
                     }
                     state.connections.is_empty()
-                        && state.quic.as_ref().is_none_or(v3::Server::is_drained)
+                        && state.quic.iter().all(v3::Server::is_drained)
                         && state
                             .exchanges
                             .shared
@@ -844,7 +904,7 @@ impl Module for HttpModule {
     fn stop(&self, ctx: &WorkerContext) {
         // Let request destructors and submodule stop callbacks run outside the lock.
         let state = self.state.lock().ok().and_then(|mut state| state.take());
-        let enabled = state.is_some_and(|state| !state.config.listen.is_empty());
+        let enabled = state.is_some_and(|state| state.config.has_listeners());
         if enabled {
             let _ = ctx.logger.info(self.name(), "HTTP module stopped");
         }
@@ -924,7 +984,10 @@ mod tests {
         };
         let config = worker_config(config);
         assert!(config.supports("v3"));
-        assert!(matches!(config.tcp_mode(), Some(TcpMode::Negotiate)));
+        assert!(matches!(
+            config.listener_groups().next().unwrap().tcp_mode(),
+            Some(TcpMode::Negotiate)
+        ));
         let tls = config.tls.as_ref().unwrap();
         assert_eq!(tls.sni.capacity(), 0);
         assert_eq!(tls.server_names.capacity(), 0);

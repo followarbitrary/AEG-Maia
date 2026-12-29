@@ -192,8 +192,9 @@ error = ["console", "file:error.log"]
 # 5. HTTP service (the only active business configuration in this example)
 # ============================================================================
 [modules.http]
-# All listeners use the same protocol set. The default is HTTP/1.0
-# and HTTP/1.1 over TCP. No listeners are configured unless you set listen.
+# String addresses in listen inherit the module protocol and TLS defaults.
+# The default is HTTP/1.0 and HTTP/1.1 over TCP. For separate HTTP and HTTPS
+# ports, see [[modules.http.listeners]] in examples/http-listeners.toml.
 # Use unique numeric IPv4:port or [IPv6]:port addresses with nonzero ports.
 # Keep loopback for local testing. Wildcard addresses expose all interfaces.
 version = "v1"
@@ -802,8 +803,9 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # v1    curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
 # v2    curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 # v3    curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
-# Without [modules.http.tls], v1 and v2 are plain HTTP. With it, ALL HTTP listeners
-# use TLS: one instance cannot mix plaintext and TLS. No automatic fallback to plaintext.
+# [modules.http.tls] enables TLS by default. Explicit listeners can select
+# plaintext with tls = false or set their own [modules.http.listeners.tls].
+# Failed TLS handshakes never fall back to plaintext.
 # v1 and v2 support TLS 1.2/1.3. v1 advertises http/1.1 and v2 requires h2 via ALPN.
 # v3 requires TLS 1.3 and ALPN h3 over UDP. Check that curl -V includes HTTP3.
 # Inbound client_auth defaults to "off". For mTLS, insert both options under

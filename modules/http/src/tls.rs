@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub(super) const DEFAULT_CONTEXT: &str = "default";
 
-/// Inline `[modules.http.tls]` settings shared by this module's listeners.
+/// Complete inbound TLS policy for the module or one listener.
 /// Rust Default supports test construction; serde still requires both paths.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,29 +104,33 @@ impl HttpTlsConfig {
 impl HttpConfig {
     /// Site certificates participate in the same SNI index and
     /// duplicate checks as the legacy tls.sni entries.
-    pub(super) fn effective_tls(&self) -> Result<Option<TlsContextSpec>, String> {
-        let mut tls = self
-            .tls
-            .clone()
-            .map(|tls| tls.into_spec(self.tcp_mode(), self.supports("v3")));
-        if let Some(spec) = &mut tls {
-            spec.quic_zero_rtt = self.http3_zero_rtt;
+    pub(super) fn effective_tls(&self) -> Result<Vec<TlsContextSpec>, String> {
+        let mut contexts = Vec::new();
+        for group in self.listener_groups() {
+            let Some(tls) = group.tls else { continue };
+            let quic = group.supports("v3");
+            let mut spec = tls.clone().into_spec(group.tcp_mode(), quic);
+            spec.name = group.context_name();
+            spec.quic_zero_rtt = quic && self.http3_zero_rtt;
+            contexts.push(spec);
         }
         for (index, site) in self.sites.iter().enumerate() {
             let Some(pair) = &site.tls else { continue };
-            let server = tls
-                .as_mut()
-                .ok_or_else(|| format!("HTTP sites[{index}].tls requires [modules.http.tls]"))?;
+            if contexts.is_empty() {
+                return Err(format!("HTTP sites[{index}].tls requires a TLS listener"));
+            }
             for name in &site.server_names {
                 normalize_server_name(name).map_err(|e| format!("HTTP sites[{index}]: {e}"))?;
             }
-            server.sni.push(SniCertificateConfig {
-                server_names: site.server_names.clone(),
-                certificate: pair.certificate.clone(),
-                private_key: pair.private_key.clone(),
-            });
+            for server in &mut contexts {
+                server.sni.push(SniCertificateConfig {
+                    server_names: site.server_names.clone(),
+                    certificate: pair.certificate.clone(),
+                    private_key: pair.private_key.clone(),
+                });
+            }
         }
-        Ok(tls)
+        Ok(contexts)
     }
 }
 

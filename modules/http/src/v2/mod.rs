@@ -239,7 +239,7 @@ impl Connection {
             if self.tls.is_none() {
                 self.tls = self.socket.tls_info().map(Arc::new);
             }
-            if config.tls.is_some()
+            if self.socket.is_tls()
                 && self
                     .tls
                     .as_ref()

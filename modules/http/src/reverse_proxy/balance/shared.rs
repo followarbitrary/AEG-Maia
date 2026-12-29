@@ -100,7 +100,7 @@ pub(in crate::reverse_proxy) fn inline(
 
 fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, Layout> {
     let mut groups = BTreeMap::new();
-    if config.listen.is_empty() {
+    if !config.has_listeners() {
         return groups;
     }
     for (name, (group, version)) in config.referenced_upstreams() {

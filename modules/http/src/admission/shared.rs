@@ -2,7 +2,8 @@
 //! held across callbacks, I/O, or a return to the event loop.
 use super::table::{self, Owner, Table};
 use super::{
-    Deferred, Refusals, SMALL_HTTP1_CHARGE, STATIC_HTTP1_CHARGE, StreamAdmission, can_reuse_http1,
+    Deferred, Refusals, SMALL_HTTP1_CHARGE, STATIC_HTTP1_CHARGE, StreamAdmission, Transport,
+    can_reuse_http1,
 };
 use crate::HttpConfig;
 use aeg_maia::memory::{LayoutKind, Region, RegionSpec, SharedMemory};
@@ -50,7 +51,7 @@ pub(crate) fn region(config: &HttpConfig, bytes: usize) -> Result<RegionSpec, St
     let capacity = capacity(bytes);
     let streams = stream_reserve(config);
     let required = config.max_connections + streams;
-    if !config.listen.is_empty() && required > capacity {
+    if config.has_listeners() && required > capacity {
         return Err(format!(
             "HTTP max_connections = {} plus {streams} stream records exceeds shared capacity {capacity}, set memory.region_bytes to at least {}",
             config.max_connections,
@@ -236,8 +237,6 @@ impl Shared {
                 >= super::MIN_AVERAGE_BUDGET,
             budget: config.max_buffer_bytes,
             static_http1: can_reuse_http1(config)
-                && !config.supports("v2")
-                && config.tls.is_none()
                 && config.all_routes().any(|route| route.static_root.is_some()),
             clock: crate::clock::origin(),
             reaped: Arc::default(),
@@ -276,12 +275,12 @@ impl Shared {
         ip: Option<IpAddr>,
         limit: usize,
         max_connections: usize,
-        unverified: bool,
+        transport: Transport,
         proxy_http1: bool,
     ) -> Option<(usize, usize)> {
         let mut owner = self.owner;
         let budget = self.budget;
-        let reserve = if !unverified && self.static_http1 {
+        let reserve = if transport.plain_http1() && self.static_http1 {
             STATIC_HTTP1_CHARGE
         } else if proxy_http1 {
             SMALL_HTTP1_CHARGE
@@ -290,7 +289,7 @@ impl Shared {
         };
         let result = self
             .reserve(|table| {
-                let id = if unverified {
+                let id = if matches!(transport, Transport::Quic) {
                     table.acquire_handshake(&mut owner, ip, limit, max_connections)
                 } else {
                     table.acquire(&mut owner, ip, limit, max_connections)
@@ -800,6 +799,41 @@ mod layout_tests {
         assert!(b.retain(1024));
         drop((a, b));
         assert_eq!(hint.free_bytes(), budget);
+    }
+
+    #[test]
+    fn per_listener_static_reservation_and_shared_connection_limit() {
+        let mut config = static_config();
+        config.max_connections = 1;
+        config.versions = Some(vec!["v1".into(), "v2".into()]);
+        let admission = static_worker(&config);
+        let peer = "192.0.2.1:1".parse().unwrap();
+        let tcp = |mode, tls| {
+            admission.acquire_transport(
+                peer,
+                &config,
+                Transport::Tcp {
+                    http1_only: mode == crate::TcpMode::Http1,
+                    tls,
+                },
+            )
+        };
+        let hint = admission.buffer_hint();
+        let plain = tcp(crate::TcpMode::Http1, false).unwrap();
+        assert_eq!(
+            hint.free_bytes(),
+            config.max_buffer_bytes - STATIC_HTTP1_CHARGE
+        );
+        assert!(tcp(crate::TcpMode::Http1, true).is_none());
+        assert!(admission.acquire_quic(peer, &config).is_none());
+        drop(plain);
+        for (mode, tls) in [
+            (crate::TcpMode::Http1, true),
+            (crate::TcpMode::Negotiate, false),
+        ] {
+            let _lease = tcp(mode, tls).unwrap();
+            assert_eq!(hint.free_bytes(), config.max_buffer_bytes);
+        }
     }
 
     #[test]

@@ -433,7 +433,10 @@ impl Runtime {
         }
     }
     fn connect(&self) -> TcpStream {
-        let stream = TcpStream::connect_timeout(&self.address, Duration::from_secs(1)).unwrap();
+        Self::connect_to(self.address)
+    }
+    fn connect_to(address: SocketAddr) -> TcpStream {
+        let stream = TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -549,10 +552,17 @@ fn http2_reload_requires_h2_alpn_before_serving_tls_requests() {
     runtime.wait_log("|master: active generation=2|");
     runtime.wait_log("master: reaped generation=1 ");
 
+    assert_h2_alpn_required(&runtime);
+    check_h2_tls_health(&runtime, "h2-health\n");
+    runtime.wait_log("|uri=/health|status=200|TLS|sni=localhost|alpn=h2|");
+    stop(&mut runtime);
+}
+
+fn assert_h2_alpn_required(runtime: &Runtime) {
     // An HTTP/1-only offer should fail negotiation. A missing offer can
     // complete TLS but must be rejected before any application data is sent.
     for alpn in [&[b"http/1.1".as_slice()][..], &[]] {
-        let mut tls = tls_client_with_alpn(&runtime, alpn);
+        let mut tls = tls_client_with_alpn(runtime, alpn);
         let result = tls
             .write_all(h2_client::PREFACE)
             .and_then(|()| tls.flush())
@@ -570,18 +580,16 @@ fn http2_reload_requires_h2_alpn_before_serving_tls_requests() {
             result => panic!("expected rejection for ALPN {alpn:?}, got {result:?}"),
         }
     }
+}
 
-    let mut tls = tls_client_with_alpn(&runtime, &[b"http/1.1", b"h2"]);
+fn check_h2_tls_health(runtime: &Runtime, expected: &str) {
+    let mut tls = tls_client_with_alpn(runtime, &[b"http/1.1", b"h2"]);
     {
         let mut client = h2_client::H2Client::new(&mut tls, true);
         client.request(1, "GET", "localhost", "/health");
-        assert_eq!(client.body(1), b"h2-health\n");
+        assert_eq!(client.body(1), expected.as_bytes());
     }
     assert_eq!(tls.conn.alpn_protocol(), Some(b"h2".as_slice()));
-    runtime.wait_log("|uri=/health|status=200|TLS|sni=localhost|alpn=h2|");
-    drop(tls);
-    runtime.master.signal(libc::SIGQUIT);
-    assert!(runtime.master.wait().success());
 }
 
 fn read_head(reader: &mut impl BufRead) -> String {

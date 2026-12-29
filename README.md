@@ -253,7 +253,7 @@ Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每�
 
 普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列，单地址且资源允许时会为热扩容预留队列。可用 `modules.http.http3_receive_queues` 指定初始队列数下限。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。新连接按路径分配，已建立的连接按服务端连接 ID 返回原 worker。HTTP/3 支持[连接迁移、NAT 重绑定与可选的 0-RTT](modules/http/README.md#连接迁移nat-重绑定与-0-rtt)。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
 
-`process.listen` 只为主 Echo 实例提供缺省监听地址。省略时默认为 `["127.0.0.1:8080"]`，所以[默认装配的示例](examples/maia.toml)显式设置 `process.listen = []`，让 HTTP 单独占用 8080。各模块通过自己的 `modules.<name>.listen` 申报监听。
+`process.listen` 只为主 Echo 实例提供缺省监听地址。省略时默认为 `["127.0.0.1:8080"]`，所以[默认装配的示例](examples/maia.toml)显式设置 `process.listen = []`，让 HTTP 单独占用 8080。HTTP 还可以通过 [`[[modules.http.listeners]]`](modules/http/README.md#按监听配置协议和-tls) 为每个地址单独配置协议和 TLS。
 
 ### Worker 的主动连接与域名解析
 
@@ -496,7 +496,7 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 ## 核心 TLS 与 HTTP 内部 HTTPS 适配
 
-TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN `http/1.1` 和 `h2`。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN `h3`。三者共用 `[modules.http.tls]` 证书配置。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和握手细节见 [TLS 设计说明](<docs/tls.md>)。
+TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN `http/1.1` 和 `h2`。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN `h3`。同一监听上的协议共用一套证书配置，可继承 `[modules.http.tls]`，也可在 `[modules.http.listeners.tls]` 中独立指定。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和握手细节见 [TLS 设计说明](<docs/tls.md>)。
 
 master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#入站上下文的生命周期)和[出站代理客户端上下文](docs/tls.md#出站-tls)。HTTP 声明证书、信任策略和协议。Linux worker 继承本代模板，Windows worker 按快照重建并核对证书和信任根摘要。worker 只在新建 TLS 连接时创建握手实例。上游 Keepalive 命中时沿用同一条 TLS 连接。
 
@@ -504,7 +504,7 @@ master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#�
 
 ## HTTP 模块
 
-[HTTP 模块 README](modules/http/README.md) 包含[独立构建与最小配置](modules/http/README.md#快速开始)、[架构图](modules/http/README.md#模块架构)、[请求流程图](modules/http/README.md#请求处理流程)和 [HTTP/3 换代时序](modules/http/README.md#换代与排空)。同一个 HTTP 实例可在同一端口上通过 TCP 提供 HTTP/1 和 HTTP/2，通过 UDP 提供 HTTP/3。默认装配已包含 HTTP，监听由 `[modules.http]` 声明。
+[HTTP 模块 README](modules/http/README.md) 包含[独立构建与最小配置](modules/http/README.md#快速开始)、[架构图](modules/http/README.md#模块架构)、[请求流程图](modules/http/README.md#请求处理流程)和 [HTTP/3 换代时序](modules/http/README.md#换代与排空)。同一个 HTTP 实例可[同时提供 80 明文和 443 HTTPS](examples/http-listeners.toml)，也可在同一端口上通过 TCP 提供 HTTP/1 和 HTTP/2，通过 UDP 提供 HTTP/3。默认装配已包含 HTTP，监听由 `[modules.http]` 声明。
 
 | 场景 | 配置与实现 |
 | --- | --- |

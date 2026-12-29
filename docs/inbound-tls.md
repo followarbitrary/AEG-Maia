@@ -38,7 +38,7 @@ body = "ok\n"
 | `required` | 拒绝 | 必须验证通过 | 必填 |
 
 - [核心上下文](../src/net/tls/context.rs)在握手时使用 rustls 校验客户端证书链和握手签名。仅信任指定 PEM 文件中的信任锚，文件上限为 1 MiB。系统 CA 和出站代理的 `ca_file` 不参与入站校验。
-- 每个 `TlsContextSpec` 的客户端认证策略覆盖该上下文的全部服务端证书。HTTP 实例共用一个入站上下文，站点和路由均无法覆盖。未启用 CRL 或在线吊销检查。
+- 每个 `TlsContextSpec` 的客户端认证策略覆盖该上下文的全部服务端证书。可以[按监听配置不同的客户端认证策略](../modules/http/README.md#按监听配置协议和-tls)。同一监听上的站点和路由均无法覆盖该策略。未启用 CRL 或在线吊销检查。
 - 业务代码可从 `TlsHandshakeInfo.client_cert_sha256` 获取已验证客户端叶证书 DER 的 SHA-256 指纹。匿名连接和出站连接返回 `None`。HTTP 日志模板可显式使用 `{tls_client_cert_sha256}` 记录 64 位小写十六进制指纹，缺失时显示 `-`。客户端证书不会自动转发给上游。
 - 同代同一 worker 内的会话恢复会沿用原认证身份。若要求每次连接都重新提交证书，可在 `[modules.http.tls.session]` 设置 `enabled = false`，同时保持 `[modules.http]` 下的 `http3_zero_rtt` 关闭。替换 CA、证书或私钥后请用 `-s reload` 强制重载。仅文件内容变化时，`-s reload-if-changed` 会跳过重载。候选配置校验失败时旧代继续服务。新代不会复用旧代的会话缓存。
 

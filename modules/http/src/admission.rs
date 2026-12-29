@@ -60,6 +60,24 @@ pub(crate) enum StreamAdmission {
 /// and bounding the number of later attempts may opt into deferral.
 pub(crate) struct Deferred;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Transport {
+    Tcp { http1_only: bool, tls: bool },
+    Quic,
+}
+
+impl Transport {
+    pub(crate) fn plain_http1(self) -> bool {
+        matches!(
+            self,
+            Self::Tcp {
+                http1_only: true,
+                tls: false
+            }
+        )
+    }
+}
+
 pub(crate) struct Admission {
     usage: Arc<Mutex<Shared>>,
     rejected: u64,
@@ -274,24 +292,38 @@ impl Admission {
             .flush(reaped, h3_workers)
     }
 
+    #[cfg(test)]
     pub(crate) fn acquire(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
-        self.acquire_transport(peer_addr, config, false)
+        let group = config.listener_groups().next().unwrap();
+        // Fixtures also use this helper to occupy ordinary connection
+        // slots alongside unvalidated QUIC handshakes.
+        let transport = Transport::Tcp {
+            http1_only: group.tcp_mode() == Some(crate::TcpMode::Http1),
+            tls: group.tls.is_some(),
+        };
+        self.acquire_transport(peer_addr, config, transport)
     }
 
     pub(crate) fn acquire_quic(&self, peer_addr: SocketAddr, config: &HttpConfig) -> Option<Lease> {
-        self.acquire_transport(peer_addr, config, true)
+        self.acquire_transport(peer_addr, config, Transport::Quic)
     }
 
-    fn acquire_transport(
+    pub(crate) fn acquire_transport(
         &self,
         peer_addr: SocketAddr,
         config: &HttpConfig,
-        quic: bool,
+        transport: Transport,
     ) -> Option<Lease> {
         let ip = peer_addr.ip().to_canonical();
         // Pooled proxies reserve TCP capacity here and IP capacity at each head.
         let trusted_proxy = config.is_trusted_proxy(ip);
-        let http1 = !quic && config.tcp_mode() == Some(crate::TcpMode::Http1);
+        let http1 = matches!(
+            transport,
+            Transport::Tcp {
+                http1_only: true,
+                ..
+            }
+        );
         let (id, charged) = self
             .usage
             .lock()
@@ -300,7 +332,7 @@ impl Admission {
                 (!trusted_proxy).then_some(ip),
                 config.connection_limit_for(ip),
                 config.max_connections,
-                quic,
+                transport,
                 http1 && trusted_proxy && can_reuse_http1(config),
             )?;
         let mut lease = Lease {
@@ -314,7 +346,7 @@ impl Admission {
             reuse_limit: 0,
             prepaid_head: false,
             clean_h3: false,
-            quic_headroom: quic
+            quic_headroom: matches!(transport, Transport::Quic)
                 && config.max_buffer_bytes / config.max_connections.max(1) >= MIN_AVERAGE_BUDGET,
         };
         if http1 {

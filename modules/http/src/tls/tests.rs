@@ -443,3 +443,179 @@ fn v3_uses_only_udp_and_requires_valid_tls_at_check() {
     drop(fixture);
     assert!(registry.validate(&config).unwrap_err().contains("tls"));
 }
+
+#[test]
+fn per_listener_transport_plans_share_indices_but_keep_tls_and_alpn_separate() {
+    let mut config = Config::default();
+    let section: toml::Value = r#"
+        versions = ["v1", "v2"]
+        [tls]
+        certificate = "main.crt"
+        private_key = "main.key"
+        client_auth = "required"
+        client_ca_file = "main.ca"
+        [[listeners]]
+        address = "0.0.0.0:80"
+        version = "v1"
+        tls = false
+        [[listeners]]
+        address = "0.0.0.0:8443"
+        version = "v3"
+        [listeners.tls]
+        certificate = "quic.crt"
+        private_key = "quic.key"
+        handshake_timeout_ms = 1234
+        [[listeners]]
+        address = "0.0.0.0:443"
+        tls = true
+        [[listeners]]
+        address = "[::]:443"
+        versions = ["v2", "v3"]
+        [[sites]]
+        server_names = ["site.example"]
+        [sites.tls]
+        certificate = "site.crt"
+        private_key = "site.key"
+    "#
+    .parse()
+    .unwrap();
+    let http = HttpModule::new();
+    let specs = http.validate_and_declare_tls(Some(&section)).unwrap();
+    assert_eq!(specs.len(), 3);
+    assert_eq!(specs[0].tcp_alpn, None);
+    assert_eq!(specs[0].quic_alpn, Some(vec![b"h3".to_vec()]));
+    assert_eq!(specs[0].certificate, "quic.crt");
+    assert_eq!(specs[0].handshake_timeout_ms, 1234);
+    assert_eq!(specs[0].client_auth, ClientAuth::Off);
+    assert_eq!(
+        specs[1].tcp_alpn,
+        Some(vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+    );
+    assert_eq!(specs[1].quic_alpn, None);
+    assert_eq!(specs[2].tcp_alpn, Some(vec![b"h2".to_vec()]));
+    assert_eq!(specs[2].quic_alpn, Some(vec![b"h3".to_vec()]));
+    for spec in &specs[1..] {
+        assert_eq!(spec.certificate, "main.crt");
+        assert_eq!(spec.client_auth, ClientAuth::Required);
+    }
+    for (i, spec) in specs.iter().enumerate() {
+        assert!(specs[..i].iter().all(|other| other.name != spec.name));
+        assert_eq!(spec.sni[0].server_names, ["site.example"]);
+    }
+    config.modules.insert("http".into(), section);
+    let bindings = |entries: Vec<aeg_maia::net::ListenerSpec>| {
+        entries
+            .into_iter()
+            .map(|entry| format!("{}@{}", entry.name, entry.address))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        bindings(http.listeners(&config).unwrap()),
+        ["http-0@0.0.0.0:80", "http-2@0.0.0.0:443", "http-3@[::]:443",]
+    );
+    assert_eq!(
+        bindings(http.udp_listeners(&config).unwrap()),
+        ["http-1@0.0.0.0:8443", "http-3@[::]:443",]
+    );
+}
+
+#[test]
+fn per_listener_checks_use_effective_protocols_and_tls() {
+    let tls = "tls = { certificate='cert', private_key='key' }";
+    let address = "[[listeners]]\naddress='127.0.0.1:443'";
+    let v2 = format!("{address}\nversion='v2'");
+    let v3 = format!("{address}\nversion='v3'");
+    let config = parse(&v2).unwrap();
+    assert!(config.supports("v2") && !config.supports("v1"));
+    parse(&format!(
+        "max_header_bytes=166\n{v2}\n[[listeners]]\naddress='[::1]:443'\n{tls}"
+    ))
+    .unwrap();
+    parse(&format!("http3_zero_rtt=true\n{v3}\n{tls}")).unwrap();
+    parse(&format!("listen=['127.0.0.1:80']\n{v2}\n{tls}")).unwrap();
+    for bad in [
+        format!("{address}\nversions=[]"),
+        format!("{address}\nversions=['v1','v1']"),
+        format!("{address}\nversion='v4'"),
+        format!("{address}\nversion='v1'\nversions=['v2']"),
+        format!("{address}\ntls=true"),
+        format!("{address}\ntls={{certificate='c'}}"),
+        format!("{address}\ntls='false'"),
+        format!("{address}\nunknown=true"),
+        format!("{v3}\ntls=false"),
+        format!("{tls}\n{v3}\ntls=false"),
+        format!("{v3}\n[[listeners]]\naddress='[::1]:443'\n{tls}"),
+        format!(
+            "http3_zero_rtt=true\n{v3}\n[listeners.tls]\ncertificate='c'\nprivate_key='k'\n[listeners.tls.session]\nenabled=false"
+        ),
+        format!("listen=['127.0.0.1:443']\n{address}"),
+        format!("{address}\n{address}"),
+        format!("max_header_bytes=166\n{v2}\n{tls}"),
+        format!("max_buffer_bytes=32768\n{v2}"),
+        format!("{v2}\n[[routes]]\nheaders={{HTTP2-Settings='x'}}"),
+        "[[listeners]]\naddress='localhost:80'".into(),
+        "[[listeners]]\naddress='[::1]:0'".into(),
+    ] {
+        assert!(parse(&bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn per_listener_registry_checks_each_certificate_and_keeps_legacy_listeners() {
+    let first = Fixture::new();
+    let other = Fixture::new();
+    let mut config = first.config();
+    config
+        .modules
+        .get_mut("http")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert(
+            "listeners".into(),
+            toml::Value::Array(vec![toml::Value::Table(toml::toml! {
+                address = "127.0.0.1:9443"
+                [tls]
+                certificate = (other.tls.certificate.clone())
+                private_key = (other.tls.private_key.clone())
+            })]),
+        );
+    let registry = http_registry();
+    registry.validate(&config).unwrap();
+    assert_eq!(registry.listener_plan(&config).unwrap().len(), 2);
+    std::fs::remove_file(&other.tls.private_key).unwrap();
+    assert!(registry.validate(&config).is_err());
+}
+
+#[test]
+fn per_listener_same_address_allows_disjoint_transports_only() {
+    let tcp = "listen=['127.0.0.1:443']\nversion='v2'";
+    let udp = "[[listeners]]\naddress='127.0.0.1:443'\nversion='v3'\ntls={certificate='c',private_key='k'}";
+    let http = parse(&format!("{tcp}\n{udp}")).unwrap();
+    assert!(http.supports("v2") && http.supports("v3"));
+    assert!(
+        parse(&format!("{udp}\n{udp}"))
+            .unwrap_err()
+            .contains("duplicate")
+    );
+    let mixed = udp.replace("version='v3'", "versions=['v1','v3']");
+    assert!(
+        parse(&format!("{tcp}\n{mixed}"))
+            .unwrap_err()
+            .contains("duplicate")
+    );
+}
+
+#[test]
+fn per_listener_overrides_do_not_hide_an_invalid_tls_default() {
+    let config = r#"
+        [tls]
+        certificate = "bad.crt"
+        private_key = "bad.key"
+        handshake_timeout_ms = 0
+        [[listeners]]
+        address = "127.0.0.1:80"
+        tls = false
+    "#;
+    assert!(parse(config).unwrap_err().contains("handshake_timeout_ms"));
+}

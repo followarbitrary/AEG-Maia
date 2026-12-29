@@ -2812,17 +2812,23 @@ mod tests {
                 chunked_response: true,
                 ..HttpConfig::default()
             };
+            let handler = Arc::new(TestHandler {
+                body_size: Some(65536),
+                ..TestHandler::new()
+            });
             scheduler
-                .insert(Connection::new(server_socket, now), &config)
+                .insert(
+                    Connection::new(server_socket, now),
+                    &config,
+                    handler.clone(),
+                )
                 .unwrap();
             assert!(timers.is_empty(), "TLS still owns the handshake timeout");
-            let mut handler = TestHandler::new();
-            handler.body_size = Some(65536);
             let mut logs = Vec::new();
             let deadline = now + Duration::from_secs(5);
             loop {
                 connector.dispatch_network_events().unwrap();
-                logs.extend(scheduler.tick(&config, &handler, false).unwrap());
+                logs.extend(scheduler.tick(&config, false).unwrap());
                 if scheduler.is_empty() {
                     break;
                 }
@@ -3001,18 +3007,24 @@ mod tests {
         let timers = TimerService::new();
         let mut scheduler = Scheduler::new(timers.clone());
         let config = HttpConfig::default();
-        let mut handler = TestHandler::new();
-        handler.body_size = Some(65536);
+        let handler = Arc::new(TestHandler {
+            body_size: Some(65536),
+            ..TestHandler::new()
+        });
         let (stream, mut peer) = core_pair(&listener);
         connector.register_connection(&stream).unwrap();
         scheduler
-            .insert(Connection::new(stream, Instant::now()), &config)
+            .insert(
+                Connection::new(stream, Instant::now()),
+                &config,
+                handler.clone(),
+            )
             .unwrap();
         peer.write_all(&request("/ready")).unwrap();
         connector.service_connections().unwrap();
         // Data is in the kernel, but no dispatch occurred: an idle tick must
         // neither probe the connection nor run a handler.
-        assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+        assert!(scheduler.tick(&config, false).unwrap().is_empty());
         assert!(!scheduler.has_pending_work());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !scheduler.has_pending_work() {
@@ -3024,7 +3036,7 @@ mod tests {
         for _ in 0..4 {
             connector.dispatch_network_events().unwrap();
         }
-        assert_eq!(scheduler.tick(&config, &handler, false).unwrap().len(), 1);
+        assert_eq!(scheduler.tick(&config, false).unwrap().len(), 1);
         assert!(scheduler.has_pending_work());
         assert_eq!(timers.len(), 1);
         peer.set_nonblocking(true).unwrap();
@@ -3041,7 +3053,7 @@ mod tests {
             if !scheduler.has_pending_work() {
                 connector.dispatch_network_events().unwrap();
             }
-            assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+            assert!(scheduler.tick(&config, false).unwrap().is_empty());
             assert!(Instant::now() < deadline);
         }
         assert_eq!(handler.count(), 1);
@@ -3049,7 +3061,7 @@ mod tests {
         assert_eq!(connector.dispatch_network_events().unwrap(), 0);
         assert_eq!(timers.len(), 1);
         scheduler.wake_all();
-        scheduler.tick(&config, &handler, true).unwrap();
+        scheduler.tick(&config, true).unwrap();
         // A recently written Windows keep-alive reply gets a short grace
         // interval. Its timer alone must finish draining a silent peer.
         #[cfg(windows)]
@@ -3058,7 +3070,7 @@ mod tests {
             assert_eq!(timers.len(), 1);
             std::thread::sleep(Duration::from_millis(1));
             timers.dispatch(1);
-            assert!(scheduler.tick(&config, &handler, true).unwrap().is_empty());
+            assert!(scheduler.tick(&config, true).unwrap().is_empty());
         }
         assert_eq!(handler.count(), 1);
         assert!(scheduler.is_empty() && timers.is_empty());
@@ -3069,19 +3081,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut scheduler = Scheduler::new(TimerService::new());
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
+        let hot_handler = Arc::new(TestHandler::new());
+        let returning_handler = Arc::new(TestHandler::new());
         // Independent reactors let us deliver notifications in a known order.
-        let mut add = || {
+        let mut add = |handler: Arc<dyn Handler>| {
             let connector = Connector::new();
             let (stream, peer) = core_pair(&listener);
             connector.register_connection(&stream).unwrap();
             scheduler
-                .insert(Connection::new(stream, Instant::now()), &config)
+                .insert(Connection::new(stream, Instant::now()), &config, handler)
                 .unwrap();
             (connector, peer)
         };
-        let mut hot = add();
-        let mut returning = add();
+        let mut hot = add(hot_handler.clone());
+        let mut returning = add(returning_handler.clone());
         let notify = |(connector, peer): &mut (Connector, TcpStream), path: &str| {
             peer.write_all(&request(path)).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -3091,18 +3104,18 @@ mod tests {
         };
         for peer in [&mut returning, &mut hot] {
             notify(peer, "/warm");
-            assert_eq!(scheduler.tick(&config, &handler, false).unwrap().len(), 1);
+            assert_eq!(scheduler.tick(&config, false).unwrap().len(), 1);
         }
         notify(&mut hot, "/hot");
         notify(&mut returning, "/returning");
         let now = Instant::now();
-        let logs = scheduler
-            .tick_with_clock(&config, &handler, false, || now)
-            .unwrap();
+        let logs = scheduler.tick_with_clock(&config, false, || now).unwrap();
         assert_eq!(
             logs.iter().map(AccessLog::path).collect::<Vec<_>>(),
             [Some("/hot"), Some("/returning")]
         );
+        assert_eq!(hot_handler.count(), 2);
+        assert_eq!(returning_handler.count(), 2);
         assert!(!scheduler.has_pending_work());
     }
 
@@ -3112,6 +3125,7 @@ mod tests {
         scheduler: &mut Scheduler,
         listener: &TcpListener,
         config: &HttpConfig,
+        handler: Arc<dyn Handler>,
         input: &[u8],
     ) -> (u64, TcpStream) {
         let (mut stream, mut peer) = core_pair(listener);
@@ -3122,7 +3136,7 @@ mod tests {
             std::thread::yield_now();
         }
         let id = scheduler
-            .insert(Connection::new(stream, Instant::now()), config)
+            .insert(Connection::new(stream, Instant::now()), config, handler)
             .unwrap();
         (id, peer)
     }
@@ -3137,11 +3151,17 @@ mod tests {
             keep_alive_timeout_ms: Some(60000),
             ..HttpConfig::default()
         };
-        let handler = TestHandler::new();
-        let (id, mut peer) = slot_with_input(&mut scheduler, &listener, &config, &request("/one"));
+        let handler = Arc::new(TestHandler::new());
+        let (id, mut peer) = slot_with_input(
+            &mut scheduler,
+            &listener,
+            &config,
+            handler.clone(),
+            &request("/one"),
+        );
         assert_eq!(
             scheduler
-                .network_ready(&[id], &config, &handler, false)
+                .network_ready(&[id], &config, false)
                 .unwrap()
                 .len(),
             1
@@ -3153,12 +3173,12 @@ mod tests {
             assert!(Instant::now() < end);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+        assert!(scheduler.tick(&config, false).unwrap().is_empty());
         assert_eq!(handler.count(), 1);
         assert_eq!(timers.len(), 1);
         assert_eq!(
             scheduler
-                .network_ready(&[id], &config, &handler, false)
+                .network_ready(&[id], &config, false)
                 .unwrap()
                 .len(),
             1
@@ -3176,22 +3196,21 @@ mod tests {
             keep_alive_timeout_ms: Some(250),
             ..HttpConfig::default()
         };
-        let handler = TestHandler::new();
-        let (id, _peer) = slot_with_input(&mut scheduler, &listener, &config, &request("/one"));
-        scheduler
-            .network_ready(&[id], &config, &handler, false)
-            .unwrap();
+        let (id, _peer) = slot_with_input(
+            &mut scheduler,
+            &listener,
+            &config,
+            Arc::new(TestHandler::new()),
+            &request("/one"),
+        );
+        scheduler.network_ready(&[id], &config, false).unwrap();
         assert!(timers.next_timeout(Duration::from_secs(60)) <= Duration::from_secs(1));
         timers.shutdown();
         let config = HttpConfig {
             keep_alive_timeout_ms: Some(60_000),
             ..config
         };
-        assert!(
-            scheduler
-                .network_ready(&[id], &config, &handler, false)
-                .is_err()
-        );
+        assert!(scheduler.network_ready(&[id], &config, false).is_err());
     }
 
     #[test]
@@ -3199,21 +3218,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut scheduler = Scheduler::new(TimerService::new());
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
+        let handler = Arc::new(TestHandler::new());
         let mut sockets = Vec::new();
         for n in 0..=crate::CONNECTIONS_PER_TICK {
             sockets.push(slot_with_input(
                 &mut scheduler,
                 &listener,
                 &config,
+                handler.clone(),
                 &request(&format!("/{n}")),
             ));
         }
         assert!(!scheduler.has_pending_work());
         let ids = sockets.iter().rev().map(|(id, _)| *id).collect::<Vec<_>>();
-        let logs = scheduler
-            .network_ready(&ids, &config, &handler, false)
-            .unwrap();
+        let logs = scheduler.network_ready(&ids, &config, false).unwrap();
         assert_eq!(logs.len(), sockets.len());
         for (n, log) in logs.iter().rev().enumerate() {
             assert_eq!(log.path().unwrap(), format!("/{n}"));
@@ -3226,22 +3244,20 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut scheduler = Scheduler::new(TimerService::new());
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
         let (id, _peer) = slot_with_input(
             &mut scheduler,
             &listener,
             &config,
+            Arc::new(TestHandler::new()),
             &request("/pipe").repeat(REQUEST_BUDGET + 1),
         );
         // A timer was already pending before the client and upstream socket
         // woke the same exchange in the current kernel batch.
         scheduler.wake_all();
-        let logs = scheduler
-            .network_ready(&[id, id], &config, &handler, false)
-            .unwrap();
+        let logs = scheduler.network_ready(&[id, id], &config, false).unwrap();
         assert_eq!(logs.len(), REQUEST_BUDGET);
         assert!(scheduler.has_pending_work());
-        assert_eq!(scheduler.tick(&config, &handler, false).unwrap().len(), 1);
+        assert_eq!(scheduler.tick(&config, false).unwrap().len(), 1);
         assert!(!scheduler.has_pending_work());
     }
 
@@ -3251,40 +3267,47 @@ mod tests {
         let timers = TimerService::new();
         let mut scheduler = Scheduler::new(timers.clone());
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
+        let handler = Arc::new(TestHandler::new());
         let (old, _old_peer) = slot_with_input(
             &mut scheduler,
             &listener,
             &config,
+            handler.clone(),
             b"GET /old HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n",
         );
         scheduler.wake_all();
         assert_eq!(
             scheduler
-                .network_ready(&[old], &config, &handler, false)
+                .network_ready(&[old], &config, false)
                 .unwrap()
                 .len(),
             1
         );
         assert!(scheduler.is_empty() && timers.is_empty());
-        let (new, _new_peer) =
-            slot_with_input(&mut scheduler, &listener, &config, &request("/new"));
+        let replacement = Arc::new(TestHandler::new());
+        let (new, _new_peer) = slot_with_input(
+            &mut scheduler,
+            &listener,
+            &config,
+            replacement.clone(),
+            &request("/new"),
+        );
         assert_eq!(old as u16, new as u16);
         assert_ne!(old, new);
         assert!(
             scheduler
-                .network_ready(&[old], &config, &handler, false)
+                .network_ready(&[old], &config, false)
                 .unwrap()
                 .is_empty()
         );
-        assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+        assert!(scheduler.tick(&config, false).unwrap().is_empty());
         assert_eq!(handler.count(), 1);
         assert_eq!(timers.len(), 1);
-        let logs = scheduler
-            .network_ready(&[new], &config, &handler, false)
-            .unwrap();
+        let logs = scheduler.network_ready(&[new], &config, false).unwrap();
         assert_eq!(logs.len(), 1);
         assert_eq!(logs[0].path(), Some("/new"));
+        assert_eq!(handler.count(), 1);
+        assert_eq!(replacement.count(), 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -3318,21 +3341,25 @@ mod tests {
     fn scheduler_budget_yields_without_losing_a_wake_during_drain() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
+        let handler = Arc::new(TestHandler::new());
         let timers = TimerService::new();
         let mut scheduler = Scheduler::new(timers.clone());
         let mut peers = Vec::new();
         for _ in 0..3 {
             let (stream, peer) = core_pair(&listener);
             scheduler
-                .insert(Connection::new(stream, Instant::now()), &config)
+                .insert(
+                    Connection::new(stream, Instant::now()),
+                    &config,
+                    handler.clone(),
+                )
                 .unwrap();
             peers.push(peer);
         }
         scheduler.wake_all();
         let mut next = Instant::now();
         scheduler
-            .tick_with_clock(&config, &handler, true, || {
+            .tick_with_clock(&config, true, || {
                 let now = next;
                 next += Duration::from_millis(2);
                 now
@@ -3342,9 +3369,7 @@ mod tests {
         assert_eq!(timers.len(), 2);
         assert!(scheduler.has_pending_work());
         scheduler.wake_all();
-        scheduler
-            .tick_with_clock(&config, &handler, true, || next)
-            .unwrap();
+        scheduler.tick_with_clock(&config, true, || next).unwrap();
         assert!(scheduler.is_empty() && timers.is_empty());
         assert!(!scheduler.has_pending_work());
     }
@@ -3356,11 +3381,15 @@ mod tests {
         let timers = TimerService::new();
         let mut scheduler = Scheduler::new(timers.clone());
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
+        let handler = Arc::new(TestHandler::new());
         let (stream, mut peer) = core_pair(&listener);
         connector.register_connection(&stream).unwrap();
         scheduler
-            .insert(Connection::new(stream, Instant::now()), &config)
+            .insert(
+                Connection::new(stream, Instant::now()),
+                &config,
+                handler.clone(),
+            )
             .unwrap();
         peer.write_all(&request("/").repeat(REQUEST_BUDGET * 2 + 1))
             .unwrap();
@@ -3371,7 +3400,7 @@ mod tests {
         }
         for expected in [REQUEST_BUDGET, REQUEST_BUDGET, 1] {
             assert!(scheduler.has_pending_work());
-            let logs = scheduler.tick(&config, &handler, false).unwrap();
+            let logs = scheduler.tick(&config, false).unwrap();
             assert_eq!(logs.len(), expected);
             assert_eq!(timers.len(), 1);
         }
@@ -3387,13 +3416,17 @@ mod tests {
         let timers = TimerService::new();
         let mut scheduler = Scheduler::new(timers.clone());
         let config = HttpConfig::default();
-        let handler = TestHandler::new();
+        let handler = Arc::new(TestHandler::new());
         let mut peers = Vec::new();
         for _ in 0..=crate::CONNECTIONS_PER_TICK {
             let (stream, peer) = core_pair(&listener);
             connector.register_connection(&stream).unwrap();
             scheduler
-                .insert(Connection::new(stream, Instant::now()), &config)
+                .insert(
+                    Connection::new(stream, Instant::now()),
+                    &config,
+                    handler.clone(),
+                )
                 .unwrap();
             peers.push(peer);
         }
@@ -3402,13 +3435,11 @@ mod tests {
         scheduler.wake_all();
         assert!(scheduler.has_pending_work());
         let now = Instant::now();
-        scheduler
-            .tick_with_clock(&config, &handler, true, || now)
-            .unwrap();
+        scheduler.tick_with_clock(&config, true, || now).unwrap();
         assert_eq!(scheduler.len(), 1);
         assert_eq!(timers.len(), 1);
         assert!(scheduler.has_pending_work());
-        scheduler.tick(&config, &handler, true).unwrap();
+        scheduler.tick(&config, true).unwrap();
         assert!(scheduler.is_empty() && timers.is_empty());
         assert!(!scheduler.has_pending_work());
     }
@@ -3421,23 +3452,27 @@ mod tests {
             let timers = TimerService::with_backend(backend);
             let mut scheduler = Scheduler::new(timers.clone());
             let config = HttpConfig::default();
-            let handler = TestHandler::new();
+            let handler = Arc::new(TestHandler::new());
             let (expired, _idle) = core_pair(&listener);
             let (live, _other) = core_pair(&listener);
             connector.register_connection(&expired).unwrap();
             connector.register_connection(&live).unwrap();
             let past = Instant::now() - Duration::from_millis(config.idle_timeout_ms + 1);
             scheduler
-                .insert(Connection::new(expired, past), &config)
+                .insert(Connection::new(expired, past), &config, handler.clone())
                 .unwrap();
             scheduler
-                .insert(Connection::new(live, Instant::now()), &config)
+                .insert(
+                    Connection::new(live, Instant::now()),
+                    &config,
+                    handler.clone(),
+                )
                 .unwrap();
             assert_eq!(timers.len(), 2);
             assert!(!scheduler.has_pending_work());
             timers.dispatch(8);
             assert!(scheduler.has_pending_work());
-            assert!(scheduler.tick(&config, &handler, false).unwrap().is_empty());
+            assert!(scheduler.tick(&config, false).unwrap().is_empty());
             assert_eq!(scheduler.len(), 1);
             assert!(!scheduler.has_pending_work());
             assert_eq!(timers.len(), 1);

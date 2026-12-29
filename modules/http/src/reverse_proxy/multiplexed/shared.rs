@@ -735,7 +735,7 @@ mod tests {
         assert!(matches!(checkout(other), Checkout::Dial(_)));
         // An identical origin in another site cannot join this dial.
         let mut local = route(80);
-        Arc::get_mut(&mut local.key).unwrap().site = Some("api.test".into());
+        Arc::get_mut(&mut local.key).unwrap().site = Some(Arc::new(("api.test".into(), None)));
         assert!(matches!(checkout(local), Checkout::Dial(_)));
         drop(leader);
         assert!(!waiter.pending());

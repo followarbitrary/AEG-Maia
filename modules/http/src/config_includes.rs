@@ -134,3 +134,76 @@ fn check_rejects_legacy_site_files() {
     let error = aeg_maia::check(&main, &registry()).unwrap_err();
     assert!(error.contains("unknown field `site_files`"), "{error}");
 }
+
+#[test]
+fn split_listener_files_share_fragments_but_freeze_independent_routes() {
+    let temp = Directory::new();
+    let main = temp.0.join("maia.toml");
+    let listeners = temp.0.join("listeners");
+    let sites = temp.0.join("sites");
+    let routes = temp.0.join("routes");
+    for dir in [&listeners, &sites, &routes] {
+        fs::create_dir(dir).unwrap();
+    }
+    fs::write(
+        &main,
+        r#"
+        [process]
+        listen = []
+        [[modules.http.listeners]]
+        address = "127.0.0.1:8010"
+        include = "listeners/one.toml"
+        [[modules.http.listeners]]
+        address = "127.0.0.1:8011"
+        include = "listeners/two.toml"
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        listeners.join("one.toml"),
+        r#"
+        [[routes]]
+        include = "../routes/health.toml"
+        body = "first"
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        listeners.join("two.toml"),
+        r#"
+        [[sites]]
+        include = "../sites/example.toml"
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        sites.join("example.toml"),
+        r#"
+        server_names = ["example.test"]
+        [[routes]]
+        include = "../routes/health.toml"
+        body = "second"
+    "#,
+    )
+    .unwrap();
+    let fragment = routes.join("health.toml");
+    fs::write(&fragment, "path='/health'\nheaders={X='shared'}").unwrap();
+
+    let registry = registry();
+    let snapshot = aeg_maia::check(&main, &registry).unwrap();
+    fs::remove_file(&fragment).unwrap();
+    registry.validate(&snapshot).unwrap();
+    let config = HttpConfig::parse(snapshot.modules.get("http")).unwrap();
+    assert_eq!(config.all_routes().count(), 2);
+    let first = &config.listeners[0].routes.as_ref().unwrap()[0];
+    let site = &config.listeners[1].sites.as_ref().unwrap()[0];
+    let second = &site.routes[0];
+    assert_eq!((&*first.body, &*second.body), ("first", "second"));
+    assert_eq!(first.path, "/health");
+    assert_eq!(first.path, second.path);
+    assert_eq!(first.headers, second.headers);
+    assert!(config.site_for_route(first).is_none());
+    assert!(std::ptr::eq(config.site_for_route(second).unwrap(), site));
+    let error = aeg_maia::check(&main, &registry).unwrap_err();
+    assert!(error.contains("health.toml"), "{error}");
+}

@@ -16,8 +16,9 @@ pub(super) fn request(
     fields: Vec<Field>,
     tls: bool,
     config: &HttpConfig,
+    advertised_connect: bool,
 ) -> Result<(Request, Option<usize>), u16> {
-    fields::request(fields, Protocol::H2 { tls }, config).map_err(failure)
+    fields::request(fields, Protocol::H2 { tls }, config, advertised_connect).map_err(failure)
 }
 
 pub(super) fn trailers(
@@ -32,6 +33,14 @@ pub(super) fn trailers(
 mod tests {
     use super::*;
     use crate::{Header, Version, types::MAX_HEADERS};
+
+    fn request(
+        fields: Vec<Field>,
+        tls: bool,
+        config: &HttpConfig,
+    ) -> Result<(Request, Option<usize>), u16> {
+        super::request(fields, tls, config, false)
+    }
 
     fn response(
         status: u16,

@@ -3,7 +3,7 @@
 
 use super::{Http3, frame, qpack, stream::Stream};
 use crate::admission::{Admission, Lease};
-use crate::router::GuardedHandler;
+use crate::router::VirtualHostMatcher;
 use crate::types::AccessFields;
 use crate::{
     AccessLog, BodyMode, BodySink, Exchange, ExchangeContext, ExchangePoll, Handler, HttpConfig,
@@ -53,14 +53,16 @@ struct Session {
 impl Session {
     fn new(config: HttpConfig, handler: impl Handler + 'static) -> Self {
         let admission = Admission::new(config.max_buffer_bytes);
-        Self {
+        let mut session = Self {
             control: frame::Control::default(),
             start: Instant::now(),
             lease: admission
                 .acquire("10.0.0.1:4433".parse().unwrap(), &config)
                 .unwrap(),
             app: Http3 {
-                handler: Arc::new(GuardedHandler::new(&config, Arc::new(handler)).unwrap()),
+                handler: Arc::new(
+                    VirtualHostMatcher::with_custom(&config, Arc::new(handler)).unwrap(),
+                ),
                 exchanges: Arc::new(ExchangeContext::new(
                     Connector::new(),
                     TimerService::new(),
@@ -79,7 +81,11 @@ impl Session {
                 resumed: false,
             }),
             logs: Vec::new(),
-        }
+        };
+        // Most stream tests skip sending the connection's control preface.
+        session.control.advertised_connect =
+            session.app.handler.websocket_enabled(&session.app.config);
+        session
     }
 
     fn config_mut(&mut self) -> &mut HttpConfig {
@@ -1449,6 +1455,45 @@ fn minimum_rates_count_entity_bytes_and_enforce_the_grace_period() {
     assert!(!download.stream.reset);
     download.tick_limited(&mut session, 5, 0).unwrap();
     assert!(download.stream.reset);
+}
+
+#[test]
+fn quic_streams_inherit_the_listener_even_for_identical_sni_and_authority() {
+    let config: HttpConfig = toml::from_str(
+        r#"
+        versions=["v3"]
+        [tls]
+        certificate = "cert.pem"
+        private_key = "key.pem"
+        [[listeners]]
+        address="127.0.0.1:8443"
+        [[listeners.sites]]
+        server_names = ["example.test"]
+        [[listeners.sites.routes]]
+        body = "first"
+        [[listeners]]
+        address="127.0.0.1:9443"
+        [[listeners.sites]]
+        server_names = ["example.test"]
+        [[listeners.sites.routes]]
+        body = "second"
+        "#,
+    )
+    .unwrap();
+    let router = Router::new(&config).unwrap();
+    let get = method_head(b"GET", b"/", &[]);
+    for (listener, expected) in config.listener_groups().zip(["first", "second"]) {
+        let mut session = Session::new(config.clone(), Echo);
+        session.app.handler = Arc::new(
+            router
+                .for_listener(listener.routing.key().as_deref())
+                .unwrap(),
+        );
+        for id in [0, 4] {
+            let mut ch = session.open_id(id, &get, true);
+            assert_eq!(ch.reply(&mut session, 0, 200), expected.as_bytes());
+        }
+    }
 }
 
 #[test]

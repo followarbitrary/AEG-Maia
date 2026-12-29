@@ -333,7 +333,7 @@ fn access_waker_resumes_bodyless_denial_and_preserves_the_next_request() {
     let (stream, _peer) = core_pair(&listener);
     let now = Instant::now();
     let cfg = HttpConfig::default();
-    let app = TestHandler::new();
+    let app = Arc::new(TestHandler::new());
     let (mut state, gate) = gated(now, &cfg);
     // Preload the pipeline so the only event after suspension is the
     // continuation's notification through the real connection scheduler.
@@ -343,13 +343,13 @@ fn access_waker_resumes_bodyless_denial_and_preserves_the_next_request() {
     let mut conn = Connection::new(stream, now);
     conn.state = state;
     let mut scheduler = Scheduler::new(TimerService::new());
-    scheduler.insert(conn, &cfg).unwrap();
+    scheduler.insert(conn, &cfg, app.clone()).unwrap();
     scheduler.wake_all();
-    assert!(scheduler.tick(&cfg, &app, false).unwrap().is_empty());
+    assert!(scheduler.tick(&cfg, false).unwrap().is_empty());
     assert!(!scheduler.has_pending_work());
     gate.complete(Err(403));
     assert!(scheduler.has_pending_work());
-    let logs = scheduler.tick(&cfg, &app, false).unwrap();
+    let logs = scheduler.tick(&cfg, false).unwrap();
     assert_eq!(
         logs.iter().map(|r| r.status).collect::<Vec<_>>(),
         [403, 200]

@@ -1,12 +1,12 @@
 # Maia HTTP 模块
 
-[`maia-module-http`](Cargo.toml) 在同一个服务实例中支持 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3。它把各协议的请求交给同一套路由和处理器，可以直接返回内容、提供静态文件、连接 FastCGI 应用、反向代理或建立 WebSocket 会话。[Core](../../README.md#core-架构) 负责进程、监听和通用传输，HTTP 模块负责协议、站点与请求策略。
+[`maia-module-http`](Cargo.toml) 在同一个服务实例中支持 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3。它按监听和请求主机选择站点，再把各协议的请求交给该站点的路由和处理器，可以直接返回内容、提供静态文件、连接 FastCGI 应用、反向代理或建立 WebSocket 会话。[Core](../../README.md#core-架构) 负责进程、监听和通用传输，HTTP 模块负责协议、站点与请求策略。
 
 [快速开始](#快速开始) · [模块架构](#模块架构) · [请求处理流程](#请求处理流程) · [换代与排空](#换代与排空) · [验证与排查](#验证与排查) · [文档目录](../../docs/README.md)
 
 | 配置任务 | 参考 |
 | --- | --- |
-| 选择传输和站点 | [按监听配置协议和 TLS](#按监听配置协议和-tls) · [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
+| 选择传输和站点 | [按监听配置协议和 TLS](#按监听配置协议和-tls) · [按监听配置独立路由](#按监听配置独立路由) · [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
 | 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
 | 连接上游 | [FastCGI 与 PHP-FPM](#fastcgi-与-php-fpm) · [反向代理](#反向代理) · [路由级代理配置](#路由级代理配置) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
@@ -14,7 +14,7 @@
 
 ## 快速开始
 
-以下 Linux 命令使用 [HTTP-only 计划](../../builds/http-only.toml)，从**仓库根目录**执行。Windows 可用[默认装配与 PowerShell 命令](../../README.md#windows-快速开始)。[统一示例](../../examples/maia.toml)监听 `127.0.0.1:8080`，无需证书或上游。
+以下 Linux 命令使用 [HTTP-only 计划](../../builds/http-only.toml)，从**仓库根目录**执行。Windows 可用[默认装配与 PowerShell 命令](../../README.md#windows-快速开始)。[主配置](../../examples/maia.toml)在 `127.0.0.1:8080` 提供明文 HTTP/1，无需证书或上游。
 
 若已启动根 README 的默认示例，直接执行下面的 `curl` 请求即可。此时停止、重载和切换配置都使用原来的 `default` 程序，跳过 `http-only` 的构建和启动。
 
@@ -35,6 +35,16 @@ curl -i -X POST http://127.0.0.1:8080/health # 405，带 Allow
 ```
 
 使用本页装配时，执行 `./target/assembled/http-only/target/release/aeg-maia -s stop` 停止服务。使用默认装配时，按[根文档](../../README.md#构建与运行)停止服务。
+
+推荐在主配置中集中声明监听，按监听拆分路由。修改子文件后，仍用 `-c examples/maia.toml` 检查整套配置。服务运行中可以用 [`-s reload-if-changed`](../../README.md#按配置变化重载) 加载修改。
+
+| 文件 | 配置内容 |
+| --- | --- |
+| [maia.toml](../../examples/maia.toml) | 进程、定时器、日志和 HTTP 模块选项。每个 `[[modules.http.listeners]]` 指定地址、协议、TLS 和要导入的文件。 |
+| [listeners/http.toml](../../examples/listeners/http.toml) | 8080 监听的六条 `[[routes]]`，其中 `/health` 返回 `ok`。 |
+| [listeners/https.toml](../../examples/listeners/https.toml) | 启用 `OPTIONAL TLS` 后，8443 监听使用 `[[sites]]` 和 `[[sites.routes]]` 为 `localhost` 提供 `/health` 和 `/admin`。 |
+
+下文的独立示例常用 `[[modules.http.routes]]` 声明模块顶层路由。将这些路由添加到 8080 时，在 `listeners/http.toml` 中写 `[[routes]]`。添加到 8443 的 `localhost` 站点时，在该站点下写 `[[sites.routes]]`。更多用法见[配置示例](../../docs/config-examples.md)。
 
 ### 最小配置
 
@@ -79,7 +89,8 @@ flowchart TB
     V1 --> Ctx["HttpContext · 请求准入"]
     V2 --> Ctx
     V3 --> Ctx
-    Ctx --> Policy["站点 · 阶段引擎 · Router"]
+    Ctx --> Match["Listener · VirtualHostMatcher<br/>按主机名选择虚拟主机"]
+    Match --> Policy["VirtualHost · Router<br/>按路径和方法选路"]
     Policy --> Local["内联 · 静态文件<br/>自定义 Handler"]
     Policy --> Proxy["反向代理<br/>上游连接池"]
     Policy --> WS["WebSocket<br/>回显或代理"]
@@ -88,7 +99,7 @@ flowchart TB
     classDef runtime fill:#e0f2fe,stroke:#0369a1,color:#0c4a6e
     classDef service fill:#dcfce7,stroke:#15803d,color:#14532d
     class TCP,UDP runtime
-    class Ctx,Policy service
+    class Ctx,Match,Policy service
 ```
 
 | 要跟踪的代码 | 入口与边界 |
@@ -146,7 +157,7 @@ phase_modules = [
 | `GET /private` | `Access` 拒绝，路由的 404 回退没有执行 | 403 |
 | `GET /missing` | 未改写，路径组未命中且没有扩展认领响应 | 404 |
 
-处理器从 `ctx.uri` 读取当前目标，用 `ctx.original_uri()` 取得最初的 URI。最小配置的默认日志模板没有路径。像[统一示例](../../examples/maia.toml)那样在模板中加入 `{path}`，即可看到改写后的 `/health`，不含查询串。
+处理器从 `ctx.uri` 读取当前目标，用 `ctx.original_uri()` 取得最初的 URI。最小配置的默认日志模板没有路径。在 `[logging]` 的 `format` 模板中加入 `{path}`，即可看到改写后的 `/health`，不含查询串。
 
 内置扩展还包括 `server_rewrite` 和 `delay`。新实现通过 `HttpModule::with_submodule` 注册。`phase_modules` 可以随重载调整已编入的实例和顺序，新 Rust 实现需要重新构建。详见[九阶段执行引擎](../../docs/http-phase-engine.md#阶段与结果)。
 
@@ -187,9 +198,12 @@ sequenceDiagram
 
 ### 按监听配置协议和 TLS
 
-在 `[modules.http]` 的 `listen` 数组里，每个地址写一行。[双端口示例](../../examples/http-listeners.toml)用 80 提供明文 HTTP/1，用 443 提供 HTTPS，支持 HTTP/1.1、HTTP/2 和 HTTP/3。两个端口共用同一条 `/health` 路由。
+[主配置](../../examples/maia.toml)为每个地址声明一个 `[[modules.http.listeners]]`，便于[按监听导入独立路由](#按监听配置独立路由)。原有的 `listen` 数组和模块顶层路由仍然可用。例如，下面的配置用 80 提供明文 HTTP/1，用 443 提供支持 HTTP/1.1、HTTP/2 和 HTTP/3 的 HTTPS。两个监听都省略了自己的 `routes` 和 `sites`，因此共用顶层的 `/health` 路由。
 
 ```toml
+[process]
+listen = []
+
 [modules.http]
 listen = [
     { address = "0.0.0.0:80" },
@@ -199,17 +213,23 @@ listen = [
 [modules.http.tls]
 certificate = "certs/localhost.pem"
 private_key = "certs/localhost-key.pem"
+
+[[modules.http.routes]]
+path = "/health"
+body = "ok\n"
 ```
 
 | 内联表字段 | 默认值 | 说明 |
 | --- | --- | --- |
 | `address` | 必填 | 数字 IPv4 或方括号包裹的 IPv6 加非零端口，例如 `"127.0.0.1:8080"` 或 `"[::1]:8443"`。 |
 | `versions` | `["v1"]` | 可多选，数组不能为空或包含重复项。`v1` 接受 HTTP/1.0 和 HTTP/1.1，`v2` 启用 HTTP/2，`v3` 启用 HTTP/3。 |
+| `routes` | 省略 | [监听的默认路由](#按监听配置独立路由)，每个元素为一个路由表。 |
+| `sites` | 省略 | 该监听的虚拟主机列表，每个元素包含 `server_names` 和自己的 `routes`。 |
 | `tls` | `false` | 设为 `true` 时使用 `[modules.http.tls]` 的证书和策略。启用 `v3` 必须设为 `true`。 |
 
 **内联表省略 `tls` 时始终使用明文。** 端口号和模块证书都不会自动开启 HTTPS，也不会触发重定向。同一地址的 TCP 和 UDP 监听各只能声明一次。只需要 HTTP/1.1 和 HTTP/2 的 HTTPS 时，将 443 的 `versions` 改为 `["v1", "v2"]`，此时只绑定 TCP。
 
-按[证书与启动说明](../../docs/tls.md#装配与运行)生成本地证书。从仓库根目录运行 `aeg-maia check -c examples/http-listeners.toml`，再执行 `aeg-maia run -c examples/http-listeners.toml`。`0.0.0.0` 监听所有 IPv4 接口，仅本机测试时可改为 `127.0.0.1`。若进程无权绑定低端口，可改用 8080 和 8443，并相应调整请求端口。
+要试用这份兼容配置，先按[证书说明](../../docs/tls.md#装配与运行)生成本地证书。将上面的 TOML 单独保存为 `target/shared.toml`，把[快速开始](#快速开始)中 `check` 和 `run` 的 `-c` 参数改为该路径。`0.0.0.0` 监听所有 IPv4 接口，仅本机测试时可改为 `127.0.0.1`。若进程无权绑定低端口，可改用 8080 和 8443，并相应调整请求端口。
 
 ```sh
 curl -i http://127.0.0.1/health
@@ -217,12 +237,70 @@ curl -i --http2 --cacert certs/localhost.pem https://localhost/health
 curl -i --http3-only --resolve localhost:443:127.0.0.1 --cacert certs/localhost.pem https://localhost/health
 ```
 
-所有监听共用站点、路由、连接和缓冲限额。**任何明文监听也能访问同一套路由**。若某条路由要求客户端证书，须确保所有可达入口都实施所需的访问控制。重载时新连接按新监听配置处理，旧代连接按原配置排空。
+若某条路由要求[客户端证书](../../docs/inbound-tls.md)，请只在要求客户端认证的监听下配置它。重载时新连接按新配置处理，旧代连接按原配置排空。
 
 **兼容旧配置和独立证书**
 
 - 原有字符串地址仍使用模块的 `version` 或 `versions` 和 `[modules.http.tls]`。字符串和内联表可在同一个 `listen` 数组中混用。将字符串改写为内联表时，需显式写出所需的 `versions` 和 `tls = true` 才能保留原有 HTTPS 行为。
 - 需要独立证书或客户端认证策略时，可追加 `[[modules.http.listeners]]`。这些监听排在 `listen` 之后，省略协议或 TLS 时继承模块默认值。`version` 和 `versions` 互斥。`tls = false` 强制明文，`tls = true` 要求模块证书。也可以在对应监听下写完整的 `[modules.http.listeners.tls]`，字段与模块 TLS 相同，须一并指定所需的客户端认证、SNI 和会话策略。
+
+### 按监听配置独立路由
+
+**推荐分文件配置**。在入口文件集中声明监听地址、协议和 TLS，每个监听用 `include` 导入自己的路由和站点文件。每个 `Listener` 持有自己的 `VirtualHostMatcher`，根据 Host 或 `:authority` 选择虚拟主机。每个 `VirtualHost` 持有独立的 `Router`，按路径和方法选择处理器。连接额度、缓冲预算、HTTP 超时和日志策略仍由模块统一配置。
+
+[主配置](../../examples/maia.toml)默认只启用 8080。按 [TLS 说明](../../docs/tls.md#装配与运行)生成本地证书，取消 `BEGIN OPTIONAL TLS` 与 `END OPTIONAL TLS` 之间配置项的注释，就会额外启用 8443。下面是启用后的两张监听表。
+
+```toml
+[[modules.http.listeners]]
+address = "127.0.0.1:8080"
+versions = ["v1"]
+tls = false
+include = "listeners/http.toml"
+
+[[modules.http.listeners]]
+address = "127.0.0.1:8443"
+versions = ["v1", "v2", "v3"]
+tls = true
+include = "listeners/https.toml"
+```
+
+[Core 的 `include`](../../README.md#用-include-拆分配置) 相对**当前文件所在目录**解析，证书和私钥路径仍相对启动工作目录解析。
+
+- [listeners/http.toml](../../examples/listeners/http.toml) 用 `[[routes]]` 直接声明 8080 的路由。
+- [listeners/https.toml](../../examples/listeners/https.toml) 用 `[[sites]]` 声明 `server_names = ["localhost"]`，再用 `[[sites.routes]]` 定义该站点的路由。8443 的 HTTP/1、HTTP/2 和 HTTP/3 都使用这个站点。
+
+按[快速开始](#快速开始)检查并启动主配置。若服务已经运行，检查通过后执行 `"$maia" -s reload-if-changed`。在另一终端验证两个入口。即使在 Host 中写入 8443，连到 8080 的请求仍然无法访问 `/admin`。
+
+```sh
+curl -i http://localhost:8080/health                                 # 200 ok
+curl -i -H 'Host: localhost:8443' http://127.0.0.1:8080/admin         # 404
+curl -i --cacert certs/localhost.pem https://localhost:8443/health    # 200 admin
+curl -i --cacert certs/localhost.pem https://localhost:8443/admin     # 200 TLS only
+```
+
+**继承和匹配规则**
+
+| 监听下的声明 | 生效的路由和站点 |
+| --- | --- |
+| 同时省略 `routes` 和 `sites`，或使用字符串地址 | 继承模块顶层的 `routes` 和 `sites`。 |
+| 声明 `routes` 或 `sites` 中的任一个 | 只使用监听自己的路由和站点。直属 `routes` 处理未匹配站点的请求。若有站点但没有默认站点或默认路由，未知主机返回 421。 |
+| 显式设置 `routes = []` 或 `sites = []` | 同样停止继承。若该监听既无路由也无站点，请求返回 404。 |
+
+没有监听继承时，顶层 `routes` 和 `sites` 仍参与配置校验及总数限制。运行时会在调用 worker 工厂前移除这些未发布的路由和站点，避免为它们创建处理器或启动探测。各监听仍可引用模块级 `upstreams`。
+
+用 Rust 直接构造 `HttpListenerConfig` 时，新增的 `routes` 和 `sites` 字段均为 `Option`。原来逐项填写的结构体字面量可补上两个 `None`，或用 `..Default::default()` 保留继承行为。
+
+全局 `allowed_hosts` 先于站点匹配生效。命中站点后，缺少路径返回 404，不再尝试默认路由。名称与默认站点的冲突在各监听内检查，详见[站点如何匹配](#虚拟主机与独立站点)。Host 或 `:authority` 中的端口只参与本监听内的名称匹配。路径改写、多路复用和 QUIC 连接迁移均保留原监听。
+
+也可将路由直接写入 `[[modules.http.listeners.routes]]`，站点和站点路由分别写入 `[[modules.http.listeners.sites]]` 和 `[[modules.http.listeners.sites.routes]]`。路由较少时，可在 `listen` 内联表直接写 `routes` 或 `sites`。
+
+```toml
+[modules.http]
+listen = [
+    { address = "127.0.0.1:8080", routes = [{ path = "/health", body = "public\n" }] },
+    { address = "127.0.0.1:8081", sites = [{ server_names = ["localhost"], routes = [{ path = "/health", body = "local\n" }] }] }
+]
+```
 
 ### 多协议共存与 ALPN
 
@@ -254,53 +332,58 @@ Linux 上，协商和选定协议后的请求处理共用同一个连接槽位�
 
 ### 虚拟主机与独立站点
 
-[双站点示例](../../examples/http-sites.toml)使用 [Core 的 `include`](../../README.md#用-include-拆分配置) 分三步导入 HTTP 配置。每次导入都从当前表继续写。
+推荐像 [listeners/https.toml](../../examples/listeners/https.toml) 一样，在监听导入的文件中用 `[[sites]]` 声明站点。要试用其中的第二个站点，请为 `api.example.test` 准备证书，在[主配置](../../examples/maia.toml)中将该域名加入 `allowed_hosts`，启用 `OPTIONAL TLS` 和 `OPTIONAL SNI`，再取消站点配置的注释。
 
-| 文件 | 导入位置 | 导入内容 |
-| --- | --- | --- |
-| [http-sites.toml](../../examples/http-sites.toml) | `[modules.http]` | `include = "http.toml"` 导入全部 HTTP 配置 |
-| [http.toml](../../examples/http.toml) | 第二个 `[[sites]]` | `include = "sites/api.toml"` 填入 API 站点的字段 |
-| [sites/api.toml](../../examples/sites/api.toml) | 文件顶层，仍属于该站点 | `include = "api-routes.toml"` 导入[两条路由](../../examples/sites/api-routes.toml) |
-
-**从旧配置迁移**　已移除 `site_files`，保留该字段会导致配置校验失败。若主文件原来在 `[modules.http]` 下使用 `site_files = ["sites/api.toml"]`，删除该行，在原有站点之后添加以下内容。旧站点文件可以继续从 `server_names` 开始。多个独立站点各写一个表数组元素。
+需要多个监听共享全部站点时，可以沿用模块顶层的 `[[modules.http.sites]]`。例如，下面两个明文地址共用两个站点，同一路径按 Host 返回不同内容。
 
 ```toml
+[process]
+listen = []
+
+[modules.http]
+listen = ["127.0.0.1:8080", "127.0.0.1:8081"]
+versions = ["v1", "v2"]
+allowed_hosts = ["localhost", "api.example.test"]
+
 [[modules.http.sites]]
-include = "sites/api.toml"
+server_names = ["localhost"]
+
+[[modules.http.sites.routes]]
+path = "/health"
+body = "main\n"
+
+[[modules.http.sites]]
+server_names = ["api.example.test"]
+
+[[modules.http.sites.routes]]
+path = "/health"
+body = "api\n"
 ```
 
-若希望按目录批量导入站点，可在 `[modules.http]` 中写 `include = "sites.d/*.toml"`。采用这种写法时，每个匹配文件都要用 `[[sites]]` 声明站点。请将单独的路由文件放到其他目录，以免同时匹配。
-
-示例中的 `localhost` 和 `api.example.test` 都提供 `/health`，分别返回 `main` 和 `api`。该示例也使用 8080 和默认 PID 文件。先停止原实例，再用前面构建的程序启动。
+把这份兼容配置单独保存为 `target/shared-sites.toml`。先停止占用相同端口或 PID 文件的实例，再把[快速开始](#快速开始)中 `check` 和 `run` 的 `-c` 参数改为该路径。在另一终端指定 Host 即可验证，无需修改 DNS。最后一条命令需要支持 HTTP/2 的 curl。
 
 ```sh
-bin=./target/assembled/http-only/target/release/aeg-maia
-"$bin" check -c examples/http-sites.toml
-"$bin" run -c examples/http-sites.toml
+curl -i -H 'Host: localhost' http://127.0.0.1:8080/health                              # main
+curl -i -H 'Host: api.example.test' http://127.0.0.1:8080/health                       # api
+curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:8081/health # api
 ```
 
-在另一终端使用两个不同的 Host，无需改动 DNS。最后一条用支持 HTTP/2 的 curl 验证明文 prior knowledge。
-
-```sh
-curl -i -H 'Host: localhost' http://127.0.0.1:8080/health
-curl -i -H 'Host: api.example.test' http://127.0.0.1:8080/health
-curl -i --http2-prior-knowledge -H 'Host: api.example.test' http://127.0.0.1:8080/health
-```
+**从旧配置迁移**　已移除 `site_files`，保留该字段会导致配置校验失败。每个原有站点可用一张 `[[modules.http.sites]]` 表和一行 `include` 导入。子文件从 `server_names` 开始写。若在 `[modules.http]` 中用 `include = "sites.d/*.toml"` 批量导入，每个匹配文件都要用 `[[sites]]` 声明站点。请将单独的路由文件放到其他目录，以免同时匹配。
 
 **站点如何匹配**
 
 1. 每个请求先通过全局 `allowed_hosts` 检查，未获允许返回 403。HTTP/1 使用有效 Host，HTTP/2 和 HTTP/3 使用已校验的 `:authority` 或 Host。
-2. 每个 `[[modules.http.sites]]` 声明一组 `server_names`。优先匹配带显式端口的名称，再匹配不带端口的名称。域名忽略大小写和末尾的点，支持 IPv4 和带方括号的 IPv6。重复名称会导致配置检查失败。
-3. 可用 `server_names = ["*"]` 指定默认站点，也可保留顶层 `[[modules.http.routes]]` 处理未匹配的主机。两种默认方式互斥。配置了站点且没有默认站点时，未知主机返回 421。命中站点后，找不到路径或方法只在该站点内返回 404 或 405。
+2. 每个 `[[sites]]` 在模块或监听中声明一组 `server_names`。优先匹配带显式端口的名称，再匹配不带端口的名称。域名忽略大小写和末尾的点，支持 IPv4 和带方括号的 IPv6。同一监听可见的重复名称会导致配置检查失败。
+3. 可用 `server_names = ["*"]` 指定默认站点，也可用与 `sites` 同级的 `routes` 处理未匹配的主机。两种默认方式在同一监听上互斥。配置了站点且没有默认站点时，未知主机返回 421。命中站点后，找不到路径或方法只在该站点内返回 404 或 405。
 4. 启用虚拟主机且客户端发送 SNI 时，SNI 和请求主机须在该请求端口上指向同一站点，允许同站别名。跨站请求返回 421。每个请求或流都会重新检查，上传在接收正文前检查。缺少 SNI 时沿用 `missing_sni` 策略。
 
 **哪些设置属于站点**
 
-- 主文件中可写 `[[modules.http.sites.routes]]`、`[modules.http.sites.upstreams.api]` 和可选的 `[modules.http.sites.tls]`。若在某个站点内导入子文件，子文件中直接写 `[[routes]]`、`[upstreams.api]` 和 `[tls]`。若只拆出一条路由，在该路由的 `[[routes]]` 下写 `include`，子文件直接写 `path`、`body` 等字段。
-- 各站点分别编译路由、方法表和缓存。同名上游优先使用站点内的定义，未定义时可以引用全局组。站点内的独立上游按 `server_names` 中的首个名称区分跨代状态。仅更改域名大小写、尾点、等价的 IPv6 写法或端口前导零时，保留原有的健康状态和调度进度。更换首个名称或增删显式端口会切换到另一组状态。协议与 TLS 由监听决定，连接额度、缓冲预算、HTTP 超时和日志策略全局共享。
-- 站点证书用 `certificate` 和 `private_key` 配置，加入每个启用 TLS 的监听的 SNI 映射。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能与任一生效 TLS 配置的 `server_names` 或 `sni` 重复。省略站点证书时沿用当前监听的 SNI 规则。使用 `unknown_sni = "reject"` 时，监听的 `server_names` 或 `sni` 须能匹配这些域名。SNI 支持单标签通配符，精确名称优先。同一监听上的所有站点共用[入站 mTLS 策略](../../docs/inbound-tls.md)。
+- 独立监听的站点使用 `[[modules.http.listeners.sites.routes]]`、`[modules.http.listeners.sites.upstreams.api]` 和可选的 `[modules.http.listeners.sites.tls]`。模块顶层站点沿用 `modules.http.sites` 前缀。若在某个站点内导入子文件，子文件中直接写 `[[routes]]`、`[upstreams.api]` 和 `[tls]`。若只拆出一条路由，在该路由的 `[[routes]]` 下写 `include`，子文件直接写 `path`、`body` 等字段。
+- 各站点分别编译路由、方法表和缓存。同名上游优先使用站点内的定义，未定义时可以引用全局组。站点内的独立上游按 `server_names` 中的首个名称区分跨代状态。独立配置路由的监听还按接入地址和传输区分，调整监听声明顺序不会切换状态。仅更改域名大小写、尾点、等价的 IPv6 写法或端口前导零时，保留原有的健康状态和调度进度。更换首个名称或增删显式端口会切换到另一组状态。协议与 TLS 由监听决定。
+- 站点证书用 `certificate` 和 `private_key` 配置，只加入提供该站点的 TLS 监听的 SNI 映射。指定证书时至少要有一个这样的监听。该站点所有名称都必须是精确 DNS 名，不能含端口、尾点、IP 或通配符，也不能与该监听生效的 TLS 配置的 `server_names` 或 `sni` 重复。省略站点证书时沿用当前监听的 SNI 规则。使用 `unknown_sni = "reject"` 时，监听的 `server_names` 或 `sni` 须能匹配这些域名。SNI 支持单标签通配符，精确名称优先。同一监听上的所有站点共用[入站 mTLS 策略](../../docs/inbound-tls.md)。
 - 每层 `include` 路径相对当前引用文件所在目录解析，证书、静态目录等资源路径仍相对启动工作目录。修改站点配置后检查入口文件，再执行 [`-s reload-if-changed`](../../README.md#按配置变化重载)。文件缺失或校验失败时原配置继续生效。若只替换了证书或私钥，请用 `-s reload` 强制重载。
-- 最多 256 个站点，每站最多 256 个名称。每个 TLS 上下文的站点独立证书和 `tls.sni` 合计最多 128 项，另有一份默认证书。全局和各站点合计最多 1024 条路由、1024 个上游组。整套配置还受 [Core 的文件与快照限制](../../README.md#用-include-拆分配置)。
+- 最多 256 个站点，每站最多 256 个名称。每个 TLS 上下文的站点独立证书和 `tls.sni` 合计最多 128 项，另有一份默认证书。模块顶层、各监听和各站点合计最多 1024 条路由、1024 个上游组。整套配置还受 [Core 的文件与快照限制](../../README.md#用-include-拆分配置)。
 
 ### HTTP/1 传输与限制
 
@@ -351,9 +434,9 @@ HTTP/2 的接收窗口按连接和流分别计量。握手时，从这条连接�
 
 ### 启用 HTTP/3
 
-1. 按[证书与运行说明](../../docs/tls.md#装配与运行)准备证书和私钥。在 [examples/maia.toml](../../examples/maia.toml) 中取消 `BEGIN OPTIONAL TLS` 与 `END OPTIONAL TLS` 之间的注释。
-2. 在已有的 `[modules.http]` 中改为 `listen = [{ address = "127.0.0.1:8443", versions = ["v3"], tls = true }]`，保留 `chunked_response = false`。缺少 TLS 配置或启用 chunked 响应都会导致检查失败。
-3. 使用上面的 HTTP 构建执行 `check` 和 `run`。该实例只监听 UDP，远程部署时须放行对应的 UDP 端口。在另一终端用支持 HTTP/3 的 curl 验证。`--http3-only` 禁止回退到 TCP，成功时可见 `HTTP/3 200` 和正文 `ok`。
+1. 按[证书与运行说明](../../docs/tls.md#装配与运行)准备证书和私钥，在[主配置](../../examples/maia.toml)中取消 `BEGIN OPTIONAL TLS` 与 `END OPTIONAL TLS` 之间配置项的注释。8080 继续提供明文 HTTP，8443 通过 TCP 提供 HTTP/1 和 HTTP/2，通过 UDP 提供 HTTP/3。
+2. 若 8443 只需 HTTP/3，把该监听的 `versions` 改为 `["v3"]`，保留 `tls = true` 和 `include = "listeners/https.toml"`。远程部署时须放行对应的 UDP 端口。
+3. 使用[快速开始](#快速开始)中的 `check` 和 `run` 命令启动。在另一终端用支持 HTTP/3 的 curl 验证。`--http3-only` 禁止回退到 TCP，成功时可见 `HTTP/3 200` 和正文 `admin`。
 
 ```sh
 curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost.pem https://localhost:8443/health
@@ -442,7 +525,7 @@ websocket = true
 | `"v2"` | HTTP/2 扩展 CONNECT（[RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html)） | 200 | 单条 HTTP/2 流 |
 | `"v3"` | HTTP/3 扩展 CONNECT（[RFC 9220](https://www.rfc-editor.org/rfc/rfc9220.html)） | 200 | 单条 QUIC 双向流 |
 
-顶层或任一站点配置了 WebSocket 路由时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`。这项能力按连接通告。每次握手仍会先根据请求的主机名和 TLS SNI 选择站点，再匹配该站点的 GET 路由。客户端收到后可用 `:method = CONNECT`、`:protocol = websocket`、`:scheme`、`:authority` 和 `:path` 发起握手，省略 `Connection`、`Upgrade`、`Sec-WebSocket-Key` 和 `Content-Length`。成功响应不含 `Sec-WebSocket-Accept`。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。
+当该监听发布的路由中包含 WebSocket 时，HTTP/2 和 HTTP/3 服务端会在 SETTINGS 中发送 `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`。这项能力按连接通告。每次握手仍会先根据请求的主机名和 TLS SNI 选择站点，再匹配该站点的 GET 路由。客户端收到后可用 `:method = CONNECT`、`:protocol = websocket`、`:scheme`、`:authority` 和 `:path` 发起握手，省略 `Connection`、`Upgrade`、`Sec-WebSocket-Key` 和 `Content-Length`。成功响应不含 `Sec-WebSocket-Accept`。握手后双方用 DATA 传送 WebSocket 帧，同一连接上的其他流仍可处理普通 HTTP 请求。
 
 启动后可在同源页面的浏览器控制台运行以下代码。连接建立后会收到一条“你好”，随后正常关闭。
 
@@ -467,7 +550,7 @@ ws.onmessage = event => {
 
 ### 路由与运行限制
 
-在[最小配置](#最小配置)末尾可以添加以下前缀和正则路由。[统一示例](../../examples/maia.toml)已包含这三条路由，不要重复追加。
+在[最小配置](#最小配置)末尾可以添加以下前缀和正则路由。[默认监听的路由文件](../../examples/listeners/http.toml)已用 `[[routes]]` 声明这三条路由，无需重复追加。
 
 ```toml
 [[modules.http.routes]]
@@ -536,7 +619,7 @@ body = "matched a numeric item\n"
 
 Core 按 HTTP 模块申报的[共享区布局](../../README.md#跨代共享区)预留准入表、上游状态池和缓存失效计数器。即使最初没有 HTTP 监听，也可以在 reload 时启用。三个区域与其他模块共用 `region_bytes`，实际 HTTP 请求和响应缓冲仍在 worker 进程内，单独受 `max_buffer_bytes` 限制。
 
-三个 Zone 的布局版本均为 1。准入表用 `LEASEIP1` 标识租约和 IP 键的解释规则，上游池用 `UPGROUP1` 标识有效组配置的键规则，缓存用 `CACHEEP1` 标识失效计数器。Worker 在启动时挂接各自的 Region。准入表和上游池各用一把独立锁，前者需要同时扣减全局总量和 IP 配额，后者需要原子维护组目录、节点快照及负载计数。两把锁不嵌套。调低限额或增删后端沿用现有映射。变更键规则需更新兼容标识并启动新 master。热升级期间，新旧 master 各自分配并使用独立的准入表和上游池。Zone 头、锁、状态和对齐空间也计入预算，升级时请先用新程序执行 `check`。
+三个 Zone 的布局版本均为 1。准入表用 `LEASEIP1` 标识租约和 IP 键的解释规则，上游池用 `UPGROUP1` 标识有效组配置的键规则，缓存用 `CACHEEP2` 标识按监听端点划分的失效计数器。Worker 在启动时挂接各自的 Region。准入表和上游池各用一把独立锁，前者需要同时扣减全局总量和 IP 配额，后者需要原子维护组目录、节点快照及负载计数。两把锁不嵌套。调低限额或增删后端沿用现有映射。从使用 `CACHEEP1` 的版本升级时需启动新 master，之后修改路由可正常 reload。热升级期间，新旧 master 各自分配并使用独立的准入表和上游池。Zone 头、锁、状态和对齐空间也计入预算，升级时请先用新程序执行 `check`。
 
 持锁者死亡或更新中断后，准入表先核对已提交租约的类型、归属、IP 引用和计费总量，上游池先核对目录、节点链、快照选择和负载行。校验通过后各自重建派生索引或计数。校验失败会隔离对应的 Zone，后续操作返回错误。上游池为候选代登记组之前先检查可用块数，空间不足时保留旧组快照供原代补拉使用。
 
@@ -608,7 +691,7 @@ format = "{timestamp} {http_status} id={request_id} rt={request_time} urt={upstr
 
 ### 自定义 Handler 和流式传输
 
-默认注册入口在每个 worker 启动时调用 `Router::new(config)`。路由器通过 [`RouteHandlers`](src/handlers.rs) 绑定内联响应处理器、[`StaticFileHandler`](src/static_files.rs) 或 [`ReverseProxyHandler`](src/reverse_proxy.rs)。同一 worker 内引用同一个[命名上游组](#命名上游组)的路由共享调度和健康状态，各自的代理选项独立生效。内置和自定义处理器都实现 [`Handler`](src/types.rs)，沿用模块的 Host 白名单、路径校验、请求 ID、连接限额和超时策略。
+每个 worker 启动时为每个站点编译一次[路由表](src/router/virtual_host.rs)，再把[主机匹配器](src/router.rs)绑定到各监听。路由器通过 [`RouteHandlers`](src/handlers.rs) 绑定内联响应处理器、[`StaticFileHandler`](src/static_files.rs) 或 [`ReverseProxyHandler`](src/reverse_proxy.rs)。同一 worker 内引用同一个[命名上游组](#命名上游组)的路由共享调度和健康状态，各自的代理选项独立生效。内置和自定义处理器都实现 [`Handler`](src/types.rs)，沿用模块的 Host 白名单、路径校验、请求 ID、连接限额和超时策略。
 
 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3 都通过 [`HttpContext`](src/types.rs) 向处理器传递请求。每个请求独享一个上下文，包含解析后的 `ctx.request`、服务端生成的 `ctx.request_id` 和上传期间选定的处理器。响应头 `X-Request-Id` 和访问日志使用同一个 ID。客户端传来的同名请求头只能通过 `ctx.header("x-request-id")` 等请求头接口读取。连接复用、帧解析、头压缩和流量控制由各协议实现管理。
 
@@ -657,7 +740,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 }
 ```
 
-独立构建时，`config.route_handlers()` 和 `Router::new` 使用各自的 Core 上下文管理器，首次绑定上游时需要能读取凭据文件。`route.build_handler()` 仍可单独构建内联响应、静态文件、`fastcgi_pass`、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。启用站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
+上例返回的 `Router` 会在 worker 启动时绑定到实际接入的监听。如果用中间件包装 `Router`，请把原 `HttpContext` 传给内部路由器，保留接入监听和站点匹配信息。独立调用 `Router::new` 得到的默认匹配器只使用模块顶层的 `routes` 和 `sites`。独立构建时，`config.route_handlers()` 和 `Router::new` 使用各自的 Core 上下文管理器，首次绑定上游时需要能读取凭据文件。`route.build_handler()` 仍可单独构建内联响应、静态文件、`fastcgi_pass`、`proxy_pass` 和 `proxy_backends` 路由。遇到 `proxy_upstream` 时，它会因缺少组配置而报错。自定义工厂可用 `config.site_for_route(route)` 查看所属站点。站点代理和命名上游请将工厂收到的原始路由引用传给 `handlers.build(route)`，以便绑定站点的上游和健康状态。使用独立监听路由或站点后，此方法会拒绝克隆、自行构造或来自另一份配置的代理路由，避免误用同名全局上游。如果自定义处理器包装了其他处理器，请转发 `Handler::on_worker_start`，让内部代理绑定 Host 策略和共享状态、注册探测，并让静态文件处理器初始化线程池。未绑定 worker 策略的代理会省略 `X-Forwarded-Host`。`Router` 会为每个不同的处理器实例调用一次该方法。
 
 | 业务场景 | 接口与行为 |
 | --- | --- |
@@ -681,11 +764,18 @@ HTTP/1 调用 `Exchange::poll_http1`，默认实现转调 `poll`。只转发 `po
 
 普通 `BodySink` 在上传完成后返回最终响应。回调和 `Read` 数据源在 worker 上同步执行，应尽快返回。普通流式响应遇到读取错误（含 `WouldBlock`）或定长响应提前结束时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置该流。只有通过 `ExchangePoll::Ready` 交付的非阻塞读取器可以在注册唤醒后返回 `WouldBlock`，等待下一次就绪事件。
 
-[完整流式示例](examples/streaming.rs) 在 worker 工厂中追加两条路由，用 `Router::with_handler_factory` 绑定上传和下载处理器。`POST /count` 返回收到的字节数，`GET /bytes` 生成 2 MiB 正文。下列命令在 Linux 仓库根目录运行，将上传上限设为 8 MiB。
+[完整流式示例](demos/streaming.rs) 在 worker 工厂中向模块顶层的 `config.routes` 追加两条路由，用 `Router::with_handler_factory` 绑定上传和下载处理器。`POST /count` 返回收到的字节数，`GET /bytes` 生成 2 MiB 正文。下面使用独立配置，让监听继承这两条顶层路由，并将上传上限设为 8 MiB。请先停止占用 8080 的示例服务，再从 Linux 仓库根目录运行。
 
 ```sh
 mkdir -p target
-sed 's/^max_body_bytes = 65536$/max_body_bytes = 8388608/' examples/maia.toml > target/streaming.toml
+cat > target/streaming.toml <<'TOML'
+[process]
+listen = []
+
+[modules.http]
+listen = [{ address = "127.0.0.1:8080" }]
+max_body_bytes = 8388608
+TOML
 cargo run --manifest-path modules/http/Cargo.toml --example streaming -- run -c target/streaming.toml
 # 在另一个终端运行
 head -c 2097152 /dev/zero | curl --http1.1 -H 'Expect: 100-continue' --data-binary @- http://localhost:8080/count
@@ -775,10 +865,11 @@ disk_max_bytes = 268435456
 
 #### 复用和失效
 
-- 仅存完整的无请求体 GET 的 200 响应。隐式 HEAD 可命中 GET，独立配置的 HEAD 走自己的处理器。命中响应带 `Age`，每次生成新的 `X-Request-Id`。缓存键区分明文和 TLS、Host（忽略大小写，保留端口）、当前 `Request.uri` 中的编码路径与查询串，并区分 `Accept`、`Accept-Encoding`、`Accept-Language`、`Origin`、`User-Agent` 等[受支持的请求头](src/cache.rs)。每个 worker 的内存缓存对同一目标最多保留 32 种表示。未开启压缩且未配置 `Vary` 的内置静态文件处理器对这些请求头返回相同的内容，复用同一份缓存。反代和自定义处理器保留请求头区分。
+- 仅存完整的无请求体 GET 的 200 响应。隐式 HEAD 可命中 GET，独立配置的 HEAD 走自己的处理器。命中响应带 `Age`，每次生成新的 `X-Request-Id`。独立配置路由时，缓存和失效操作按监听隔离。缓存键及失效目标区分明文和 TLS、Host（忽略大小写，保留端口）、当前 `Request.uri` 中的编码路径与查询串。缓存键还区分 `Accept`、`Accept-Encoding`、`Accept-Language`、`Origin`、`User-Agent` 等[受支持的请求头](src/cache.rs)。每个 worker 的内存缓存对同一目标最多保留 32 种表示。未开启压缩且未配置 `Vary` 的内置静态文件处理器对这些请求头返回相同的内容，复用同一份缓存。反代和自定义处理器保留请求头区分。
 - 带 Cookie、授权、范围、条件、缓存指令或未识别请求头的请求直接访问原处理器，不读取或更新缓存。含 `private`、`no-store`、`no-cache`、`Set-Cookie` 等的响应不入缓存。`Vary` 只接受 `Accept`、`Accept-Encoding`、`Accept-Language`。响应的 `s-maxage`、`max-age`、`Expires` 依次优先，扣除已消耗的时间后还受本地 TTL 限制。缺少这些指令时使用配置 TTL。默认过期后重新取完整响应。
 - 内置路由器上的 POST、PUT、DELETE 等写请求得到 2xx 或 3xx 后，**同一 master 下所有 worker** 的目标版本同时失效，包括各请求头变体、过期副本、在途填充和磁盘副本。其他 worker 在查找、接收响应头、发布正文和过期回退时核对[共享计数器](src/cache/shared.rs)。同槽的其他目标可能多一次未命中。已开始发给客户端的响应可以继续完成。上游提前发出 2xx 且继续双向传输时，响应结束或取消会再次失效。旧 worker 即使未配置该目标的缓存，也会发布写入失效。独立 master 和其他机器之间不共享计数。
-- 静态文件命中时不重新检查源文件。替换文件后，可从本机发送 `curl -i -X PURGE -H 'Host: edge.test' http://127.0.0.1:8080/catalog`。协议、Host（含端口）、编码路径和查询串须与目标一致。成功返回 204，即使条目已不存在。直连对端和有效客户端地址都必须是回环地址，否则返回 403。配置了 `cache.purge` 的路由组不能再声明同名方法。前置代理应拒绝外部 PURGE，尤其是通过本机代理转发时。
+- reload 期间，旧 worker 在排空时完成的写请求仍会使同一监听端点上的新缓存失效，包括默认路由与独立路由互换、同地址的 TCP 与 UDP 监听拆分或合并。继承默认路由的监听继续共用缓存。独立路由每次核对 1 到 2 个端点计数器。多个端点继承默认路由时，连续命中只需读取一次变更通知。收到通知后再核对各端点和模块计数器。详见[共享内存](../../docs/shared-memory.md)。
+- 静态文件命中时不重新检查源文件。替换文件后，可从本机发送 `curl -i -X PURGE -H 'Host: edge.test' http://127.0.0.1:8080/catalog`。协议、Host（含端口）、编码路径和查询串须与目标一致。独立配置路由时，须向缓存该响应的监听发送请求。成功返回 204，即使条目已不存在。直连对端和有效客户端地址都必须是回环地址，否则返回 403。配置了 `cache.purge` 的路由组不能再声明同名方法。前置代理应拒绝外部 PURGE，尤其是通过本机代理转发时。
 
 #### 回源与过期策略
 
@@ -799,7 +890,7 @@ disk_max_bytes = 268435456
 
 ### 静态文件服务
 
-只有在 `[[modules.http.routes]]` 中设置 `static_root` 的路由才启用文件服务。每条路由可指定独立目录。`[modules.http]` 顶层不接受此字段。要公开 `public/images/` 下的文件，请先创建该目录，然后加入以下路由。
+只有设置了 `static_root` 的路由才启用文件服务。每条路由可指定独立目录。`[modules.http]` 顶层不接受此字段。要公开 `public/images/` 下的文件，请先创建该目录，然后加入以下路由。
 
 ```toml
 [[modules.http.routes]]
@@ -1235,7 +1326,7 @@ Unix 上可读取文件描述符软上限时，代理套接字预算为软上限
 
 ### 上游连接池
 
-每个 worker 的所有代理路由和客户端共享一个上游连接池的容量。站点内的代理路由和本站命名组只能在该站点及其别名之间复用连接。顶层代理路由和全局命名组共用全局分区，多个站点引用同一全局组时也使用这个分区。只有规范化后的主机名或 IP、端口一致，且连接的对端地址仍在当前候选列表中，才会复用该连接。两个域名即使解析到同一 IP 也不会共用连接。明文和 TLS 连接分开复用。HTTPS 还要求校验开关、证书名称、信任根策略和客户端身份相同。自定义 CA 和客户端证书链按内容的 SHA-256 指纹区分。复用时无需重新建连或握手。以下字段放在 `[modules.http]` 中。
+每个 worker 的所有代理路由和客户端共享一个上游连接池的容量。监听直属代理路由有自己的连接池分区。站点内的代理路由和本站命名组只能在该站点及其别名之间复用连接。顶层代理路由和全局命名组共用全局分区，多个站点引用同一全局组时也使用这个分区。只有规范化后的主机名或 IP、端口一致，且连接的对端地址仍在当前候选列表中，才会复用该连接。两个域名即使解析到同一 IP 也不会共用连接。明文和 TLS 连接分开复用。HTTPS 还要求校验开关、证书名称、信任根策略和客户端身份相同。自定义 CA 和客户端证书链按内容的 SHA-256 指纹区分。复用时无需重新建连或握手。以下字段放在 `[modules.http]` 中。
 
 | 字段 | 默认值 | 范围 | 行为 |
 | --- | --- | --- | --- |

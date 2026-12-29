@@ -9,6 +9,7 @@ use super::types::{
     parse_authority, valid_h2_h3_field, valid_header_value,
 };
 use aeg_maia::net::quic::{DEFAULT_CONCURRENT_BIDI_STREAMS, MAX_CONCURRENT_BIDI_STREAMS};
+pub(crate) use listeners::RoutingScope;
 pub use listeners::{HttpListenerConfig, ListenerTls};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use std::collections::{BTreeMap, BTreeSet};
@@ -236,19 +237,44 @@ pub struct SiteConfig {
 pub(crate) struct ResolvedUpstream<'a> {
     pub key: String,
     pub group: &'a UpstreamConfig,
-    pub site: Option<&'a SiteConfig>,
+    pub scope: Option<ProxyScope>,
 }
 
-impl SiteConfig {
-    // Keep shared groups across equivalent TOML spellings of the primary
-    // authority. Separate the port so IPv6 literals remain unambiguous.
-    pub(crate) fn upstream_identity(&self) -> Option<(String, Option<u16>)> {
-        let primary = self.server_names.first()?;
-        if primary == "*" {
-            return Some((primary.clone(), None));
-        }
-        let authority = parse_authority(primary).ok()?;
-        Some((authority.host, authority.port))
+// Keep the original authority tuple for legacy shared-memory identities.
+pub(crate) type ProxyScope = (String, Option<u16>);
+
+pub(crate) struct ProxyTable<'a> {
+    pub routing: RoutingScope<'a>,
+    pub site: Option<(usize, &'a SiteConfig)>,
+    pub routes: &'a [RouteConfig],
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PROXY_TABLE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static DRAIN_TIMEOUT_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl ProxyTable<'_> {
+    pub fn scope(&self) -> Option<ProxyScope> {
+        // '@' and '/' cannot occur in a canonical authority. An independent
+        // listener's default routes also need a partition of their own.
+        let listener = self.routing.key();
+        let Some((_, site)) = self.site else {
+            return listener.map(|key| (format!("@{key}"), None));
+        };
+        let primary = site.server_names.first()?;
+        let (host, port) = if primary == "*" {
+            (primary.clone(), None)
+        } else {
+            let authority = parse_authority(primary).ok()?;
+            (authority.host, authority.port)
+        };
+        let host = match listener {
+            Some(key) => format!("@{key}/{host}"),
+            None => host,
+        };
+        Some((host, port))
     }
 }
 
@@ -639,6 +665,8 @@ impl HttpConfig {
 
     /// A draining HTTP/3 connection can still serve any admitted route.
     pub(crate) fn max_proxy_response_timeout_ms(&self) -> u64 {
+        #[cfg(test)]
+        DRAIN_TIMEOUT_SCANS.set(DRAIN_TIMEOUT_SCANS.get() + 1);
         self.all_routes()
             .filter_map(|route| route.proxy_response_timeout_ms)
             .fold(self.effective_proxy_response_timeout_ms(), u64::max)
@@ -665,59 +693,104 @@ impl HttpConfig {
         Ok(config)
     }
 
+    // Validate and count all definitions first. Shared memory planning and
+    // worker startup only need published routes. Named module upstreams can
+    // still be referenced by any listener, even when none inherit routes.
+    pub(crate) fn parse_for_runtime(value: Option<&toml::Value>) -> Result<Self, String> {
+        let mut config = Self::parse(value)?;
+        if !config.uses_default_routing() {
+            config.routes = Vec::new();
+            config.sites = Vec::new();
+        }
+        Ok(config)
+    }
+
     pub(crate) fn all_routes(&self) -> impl Iterator<Item = &RouteConfig> {
-        self.routes
-            .iter()
-            .chain(self.sites.iter().flat_map(|s| &s.routes))
+        self.routing_scopes().flat_map(|scope| {
+            scope
+                .routes
+                .iter()
+                .chain(scope.sites.iter().flat_map(|site| &site.routes))
+        })
+    }
+
+    // Standalone handlers without a listener matcher use all configured routes.
+    // Worker sessions advertise and validate CONNECT from their bound matcher.
+    #[doc(hidden)]
+    pub fn has_websocket_routes(&self) -> bool {
+        self.websocket_routes_compiled || self.all_routes().any(|route| route.websocket)
     }
 
     /// Identify a borrowed route supplied to Router::with_handler_factory.
     /// A detached route does not belong to a site. Only used during startup.
     pub fn site_for_route(&self, route: &RouteConfig) -> Option<&SiteConfig> {
-        self.sites
-            .iter()
+        self.routing_scopes()
+            .flat_map(|scope| scope.sites)
             .find(|site| route.belongs_to(&site.routes))
+    }
+
+    pub(crate) fn proxy_tables(&self) -> impl Iterator<Item = ProxyTable<'_>> {
+        #[cfg(test)]
+        PROXY_TABLE_SCANS.set(PROXY_TABLE_SCANS.get() + 1);
+        self.routing_scopes().flat_map(|routing| {
+            let default = ProxyTable {
+                routing,
+                site: None,
+                routes: routing.routes,
+            };
+            std::iter::once(default).chain(routing.sites.iter().enumerate().map(
+                move |(index, site)| ProxyTable {
+                    routing,
+                    site: Some((index, site)),
+                    routes: &site.routes,
+                },
+            ))
+        })
     }
 
     // Global references intentionally share a single handler. A site's own
     // groups take precedence and are keyed independently of site order.
     pub(crate) fn resolve_upstream<'a>(
         &'a self,
-        site: Option<&'a SiteConfig>,
+        table: &ProxyTable<'a>,
         name: &str,
     ) -> Option<ResolvedUpstream<'a>> {
-        if let Some(site) = site {
+        if let Some((_, site)) = table.site {
             if let Some(group) = site.upstreams.get(name) {
+                let scope = table.scope()?;
                 return Some(ResolvedUpstream {
-                    key: format!("site {:?}/{name}", site.upstream_identity()?),
+                    key: format!("site {scope:?}/{name}"),
                     group,
-                    site: Some(site),
+                    scope: Some(scope),
                 });
             }
         }
         self.upstreams.get(name).map(|group| ResolvedUpstream {
             key: name.into(),
             group,
-            site: None,
+            scope: None,
         })
     }
 
-    // Compute one protocol for each shared health schedule. Walk routes in
-    // their own scopes so a site fallback contributes to the global group.
+    // Compute one protocol for each shared health schedule. TLS preflight
+    // retains unpublished tables to check files, but their references must
+    // not activate groups or alter the protocol used by published routes.
     pub(crate) fn referenced_upstreams(
         &self,
     ) -> BTreeMap<String, (&UpstreamConfig, ProxyHttpVersion)> {
         let mut used = BTreeMap::new();
-        let scopes = std::iter::once((None, &self.routes))
-            .chain(self.sites.iter().map(|site| (Some(site), &site.routes)));
-        for (site, routes) in scopes {
-            for route in routes {
+        let defaults = self.uses_default_routing();
+        for table in self.proxy_tables() {
+            if !defaults && table.routing.listener.is_none() {
+                continue;
+            }
+            for route in table.routes {
                 let Some(name) = &route.proxy_upstream else {
                     continue;
                 };
                 // A standalone factory can be created before validation.
                 // RouteHandlers::build reports unresolved names to its caller.
-                let Some(resolved) = self.resolve_upstream(site, name) else {
+                let Some(resolved) = self.resolve_upstream(&table, name) else {
                     continue;
                 };
                 let version = route.proxy_http_version.unwrap_or_default();
@@ -796,15 +869,22 @@ impl HttpConfig {
         if self.max_buffer_bytes == 0 {
             return Err("HTTP max_buffer_bytes must be positive".into());
         }
-        if self.sites.len() > MAX_SITES {
+        if self
+            .routing_scopes()
+            .map(|scope| scope.sites.len())
+            .sum::<usize>()
+            > MAX_SITES
+        {
             return Err(format!(
                 "HTTP sites must not contain more than {MAX_SITES} entries"
             ));
         }
-        if self.sites.iter().any(|s| s.server_names.len() > 256) {
-            return Err("HTTP sites accept at most 256 server_names per site".into());
+        for scope in self.routing_scopes() {
+            if scope.sites.iter().any(|s| s.server_names.len() > 256) {
+                return Err("HTTP sites accept at most 256 server_names per site".into());
+            }
+            crate::router::SiteIndex::new(scope)?;
         }
-        crate::router::SiteIndex::new(self)?;
         for tls in self.effective_tls()? {
             tls.validate_structure()?;
         }
@@ -855,7 +935,12 @@ impl HttpConfig {
                 })?;
             }
         }
-        if self.upstreams.len() + self.sites.iter().map(|s| s.upstreams.len()).sum::<usize>()
+        if self.upstreams.len()
+            + self
+                .routing_scopes()
+                .flat_map(|scope| scope.sites)
+                .map(|s| s.upstreams.len())
+                .sum::<usize>()
             > MAX_UPSTREAMS
         {
             return Err(format!(
@@ -867,19 +952,27 @@ impl HttpConfig {
                 "HTTP routes must not contain more than {MAX_ROUTES} entries"
             ));
         }
-        self.validate_routes(&self.routes, &self.upstreams)?;
-        for (index, site) in self.sites.iter().enumerate() {
-            self.validate_routes(&site.routes, &site.upstreams)
-                .map_err(|e| format!("HTTP sites[{index}]: {e}"))?;
+        Self::validate_upstreams(&self.upstreams)?;
+        for scope in self.routing_scopes() {
+            let multiplexed = scope.multiplexed_version(self);
+            let prefix = scope.prefix();
+            self.validate_routes(scope.routes, None, multiplexed)
+                .map_err(|e| {
+                    if prefix.is_empty() {
+                        e
+                    } else {
+                        format!("HTTP {}: {e}", prefix.trim_end_matches('.'))
+                    }
+                })?;
+            for (index, site) in scope.sites.iter().enumerate() {
+                self.validate_routes(&site.routes, Some(site), multiplexed)
+                    .map_err(|e| format!("HTTP {prefix}sites[{index}]: {e}"))?;
+            }
         }
         Ok(())
     }
 
-    fn validate_routes(
-        &self,
-        entries: &[RouteConfig],
-        upstreams: &BTreeMap<String, UpstreamConfig>,
-    ) -> Result<(), String> {
+    fn validate_upstreams(upstreams: &BTreeMap<String, UpstreamConfig>) -> Result<(), String> {
         for (name, group) in upstreams {
             validate_upstream_name(name)
                 .and_then(|()| {
@@ -890,25 +983,36 @@ impl HttpConfig {
                 .and_then(|()| crate::ReverseProxyHandler::validate_group(group))
                 .map_err(|error| format!("HTTP upstreams[{name:?}]: {error}"))?;
         }
+        Ok(())
+    }
+
+    fn validate_routes(
+        &self,
+        entries: &[RouteConfig],
+        site: Option<&SiteConfig>,
+        multiplexed: Option<u8>,
+    ) -> Result<(), String> {
+        if let Some(site) = site {
+            Self::validate_upstreams(&site.upstreams)?;
+        }
         let mut routes = BTreeSet::new();
         let mut methods_per_path: BTreeMap<(MatchType, &str), usize> = BTreeMap::new();
         for (index, route) in entries.iter().enumerate() {
             route
                 .validate()
                 .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
-            if self.supports("v2") || self.supports("v3") {
+            if let Some(version) = multiplexed {
                 for (name, value) in &route.headers {
                     if !valid_h2_h3_field(name, value) {
                         return Err(format!(
-                            "HTTP routes[{index}]: invalid HTTP/{} response header {name:?}",
-                            if self.supports("v2") { "2" } else { "3" }
+                            "HTTP routes[{index}]: invalid HTTP/{version} response header {name:?}"
                         ));
                     }
                 }
             }
             if let Some(name) = &route.proxy_upstream {
-                let group = upstreams
-                    .get(name)
+                let group = site
+                    .and_then(|s| s.upstreams.get(name))
                     .or_else(|| self.upstreams.get(name))
                     .ok_or_else(|| {
                         format!(
@@ -1507,16 +1611,28 @@ mod tests {
 
     #[test]
     fn unified_runtime_example_keeps_optional_tables_disabled() {
-        let config: aeg_maia::config::Config =
-            toml::from_str(include_str!("../../../examples/maia.toml"))
-                .expect("valid unified core configuration");
-        config.validate().unwrap();
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
+        let config = aeg_maia::config::Config::load(root.join("examples/maia.toml")).unwrap();
         let http = HttpConfig::parse(config.modules.get("http")).unwrap();
         let groups: Vec<_> = http.listener_groups().collect();
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].addresses, ["127.0.0.1:8080"]);
         assert!(groups[0].tls.is_none());
-        assert_eq!(http.routes.len(), 6);
+        assert_eq!(http.allowed_hosts, ["localhost", "127.0.0.1", "[::1]"]);
+        assert!(http.keep_alive);
+        // The example pins the between-request timeout independently of idle_timeout_ms.
+        assert_eq!(http.keep_alive_timeout_ms, Some(15_000));
+        assert!(http.access_log);
+        assert!(!http.access_log_include_query);
+        assert!(http.routes.is_empty());
+        let routes = groups[0].routing.routes;
+        assert_eq!(routes.len(), 6);
+        let health = routes.iter().find(|route| route.path == "/health").unwrap();
+        assert_eq!(health.body, "ok\n");
         assert!(http.tls.is_none());
         assert_eq!(config.modules.len(), 1);
         assert!(config.process.listen.is_empty());

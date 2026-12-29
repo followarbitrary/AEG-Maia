@@ -144,7 +144,7 @@ fn cached_stream_sends_the_pinned_slice_through_partial_writes_without_double_ch
     let expected: Arc<[u8]> = (0..SIZE).map(|i| (i % 251) as u8).collect();
     let router =
         crate::Router::with_handler_factory(&cfg, |_| Ok(Arc::new(App(expected.clone())))).unwrap();
-    let handler = crate::router::GuardedHandler::new(&cfg, Arc::new(router)).unwrap();
+    let handler = crate::router::VirtualHostMatcher::with_custom(&cfg, Arc::new(router)).unwrap();
     let now = Instant::now();
     let mut state = State::new(now);
     let mut io = ScriptedIo::new(&request("/"));
@@ -197,7 +197,7 @@ fn cached_stream_sends_the_pinned_slice_through_partial_writes_without_double_ch
 
 #[test]
 fn fragmented_uploads_resolve_each_policy_once_and_never_reuse_a_pipeline_route() {
-    use crate::router::{GuardedHandler, POLICY_CHECKS};
+    use crate::router::{POLICY_CHECKS, VirtualHostMatcher};
     let cfg = HttpConfig {
         allowed_hosts: vec!["test".into()],
         routes: vec![crate::RouteConfig {
@@ -211,7 +211,7 @@ fn fragmented_uploads_resolve_each_policy_once_and_never_reuse_a_pipeline_route(
         let app = Arc::new(TestHandler::new());
         let router = crate::Router::with_handler_factory(&cfg, |_| Ok(app.clone())).unwrap();
         let handler: Arc<dyn Handler> = if guarded {
-            Arc::new(GuardedHandler::new(&cfg, Arc::new(router)).unwrap())
+            Arc::new(VirtualHostMatcher::with_custom(&cfg, Arc::new(router)).unwrap())
         } else {
             Arc::new(router)
         };
@@ -515,7 +515,7 @@ fn custom_handlers_keep_module_policy_and_can_read_a_buffered_request() {
         ..Default::default()
     };
     let app = Arc::new(TestHandler::new());
-    let handler = crate::router::GuardedHandler::new(&cfg, app.clone()).unwrap();
+    let handler = crate::router::VirtualHostMatcher::with_custom(&cfg, app.clone()).unwrap();
     let now = Instant::now();
     let mut io = ScriptedIo::new(
         b"GET / HTTP/1.1\r\nHost: other\r\n\r\n\

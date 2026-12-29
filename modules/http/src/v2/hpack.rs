@@ -516,7 +516,8 @@ mod tests {
                 .all(|(name, _)| matches!(name, Cow::Borrowed(_)))
         );
         assert!(matches!(fields[4].0, Cow::Owned(_)));
-        let (req, _) = crate::v2::message::request(fields, true, &Default::default()).unwrap();
+        let (req, _) =
+            crate::v2::message::request(fields, true, &Default::default(), false).unwrap();
         assert_eq!(req.host(), Some("a"));
         assert_eq!(req.header("x"), Some("v"));
     }
@@ -585,7 +586,7 @@ mod tests {
         assert_eq!(fields.len(), 5);
         assert_eq!(fields[4], pair(":path", "/"));
         assert_eq!(
-            super::super::message::request(fields, false, &crate::HttpConfig::default()),
+            super::super::message::request(fields, false, &crate::HttpConfig::default(), false),
             Err(super::super::message::PROTOCOL_ERROR)
         );
         assert_eq!(d.decode(&[0xbe], 34), Ok(Some(vec![pair("x", "y")])));

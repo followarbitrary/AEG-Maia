@@ -1,0 +1,32 @@
+# Loaded by the optional HTTPS listener in section 8 of ../maia.toml.
+[[sites]]
+server_names = ["localhost"]  # Match the HTTP Host or :authority on port 8443.
+
+[[sites.routes]]
+path = "/health"  # Match the same path as the cleartext health check.
+body = "admin\n"  # Identify the HTTPS site in the response.
+headers = { "Content-Type" = "text/plain; charset=utf-8" } # Declare the text encoding.
+
+[[sites.routes]]
+path = "/admin"      # Serve this endpoint only on the HTTPS site.
+body = "TLS only\n"  # Send this text on a successful request.
+
+# A site can own its upstream groups. Only its routes can use this group.
+# [sites.upstreams.local]
+# backends = [{ address = "127.0.0.1:9001" }] # List the origins for this site.
+# [[sites.routes]]
+# path = "/local"           # Match an endpoint on this site.
+# proxy_upstream = "local"  # Forward the request to the site-local group.
+
+# A site may supply its own certificate. First remove its names from the
+# module TLS server_names and SNI entries to avoid duplicate certificate names.
+# [sites.tls]
+# certificate = "certs/localhost.pem"      # Serve the site's PEM certificate chain.
+# private_key = "certs/localhost-key.pem"  # Load its matching private key.
+
+# To add a site, enable OPTIONAL SNI and add its name to allowed_hosts in ../maia.toml.
+# [[sites]]
+# server_names = ["api.example.test"]  # Match the second site's host name.
+# [[sites.routes]]
+# path = "/health"  # Give the second site its own health check.
+# body = "api\n"    # Identify this site independently of localhost.

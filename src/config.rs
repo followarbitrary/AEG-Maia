@@ -725,8 +725,10 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
 
     #[test]
     fn unified_example_selects_wheel_and_survives_worker_snapshots() {
-        let config: Config = toml::from_str(include_str!("../examples/maia.toml")).unwrap();
-        config.validate().unwrap();
+        let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let config = Config::load(root.join("examples/maia.toml")).unwrap();
         assert_eq!(config.timer.backend, crate::timer::TimerBackend::Wheel);
         assert!(config.process.listen.is_empty());
         assert_eq!(config.modules.len(), 1);

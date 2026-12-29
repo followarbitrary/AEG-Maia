@@ -51,13 +51,14 @@ pub(super) fn limits(c: &HttpConfig, handshake_timeout_ms: u64) -> quic::Config 
 pub(super) fn start(
     ctx: &WorkerContext,
     state: &WorkerState,
+    handler: Arc<dyn Handler>,
     tls: &QuicTlsContext,
     limits: quic::Config,
     sockets: Vec<DatagramSocket>,
 ) -> Server {
     let app = Http3 {
         config: Arc::clone(&state.config),
-        handler: state.handler.clone(),
+        handler,
         exchanges: state.exchanges.clone(),
         fields: state.access_fields,
     };
@@ -182,10 +183,11 @@ impl quic::Application for Http3 {
     fn start(&self, control: &mut Self::Session) -> Option<Vec<u8>> {
         control.instructions.push(2);
         control.feedback.push(3);
+        control.advertised_connect = self.handler.websocket_enabled(&self.config);
         Some(frame::settings(
             self.config.max_header_bytes,
             self.config.http3_qpack_blocked_streams,
-            crate::websocket::extended::enabled(&self.config),
+            control.advertised_connect,
         ))
     }
 

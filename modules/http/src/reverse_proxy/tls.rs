@@ -7,7 +7,6 @@ use aeg_maia::net::tls::{
     ClientTlsDeclaration, ClientTlsProtocol, QuicClientTlsContext, TcpClientTlsContext,
     TlsContextManager,
 };
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 const HTTP1: &[u8] = b"http/1.1";
@@ -70,53 +69,47 @@ pub(crate) fn declarations(
     config: &crate::HttpConfig,
 ) -> Result<Vec<ClientTlsDeclaration>, String> {
     // Resolve site overrides and fallback exactly as RouteHandlers does.
-    let mut used = BTreeSet::new();
-    for route in config.all_routes() {
-        if let Some(name) = &route.proxy_upstream {
-            let upstream = config
-                .resolve_upstream(config.site_for_route(route), name)
-                .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
-            used.insert(upstream.key);
-        }
-    }
-
+    let used = config.referenced_upstreams();
+    let defaults = config.uses_default_routing();
     let mut declarations = Vec::new();
-    let scopes = std::iter::once((None, String::new())).chain(
-        config
-            .sites
-            .iter()
-            .enumerate()
-            .map(|(index, site)| (Some(site), format!("sites[{index}]."))),
-    );
-    for (site, prefix) in scopes {
-        let (groups, routes) = match site {
-            Some(site) => (&site.upstreams, &site.routes),
-            None => (&config.upstreams, &config.routes),
+    for table in config.proxy_tables() {
+        let mut prefix = table.routing.prefix();
+        let groups = match table.site {
+            Some((index, site)) => {
+                prefix.push_str(&format!("sites[{index}]."));
+                Some(&site.upstreams)
+            }
+            None if table.routing.listener.is_none() => Some(&config.upstreams),
+            None => None,
         };
-        for (name, group) in groups {
+        for (name, group) in groups.into_iter().flatten() {
             let upstream = config
-                .resolve_upstream(site, name)
+                .resolve_upstream(&table, name)
                 .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
             declare_nodes(
                 &mut declarations,
-                used.contains(&upstream.key),
+                used.contains_key(&upstream.key),
                 group.tls.as_ref(),
                 format!("{prefix}upstreams[{name:?}].tls"),
                 &group.backends,
                 format!("{prefix}upstreams[{name:?}].backends"),
             )?;
         }
-        for (index, route) in routes.iter().enumerate() {
+        let bound = defaults || table.routing.listener.is_some();
+        for (index, route) in table.routes.iter().enumerate() {
             if let Some(nodes) = &route.proxy_backends {
                 declare_nodes(
                     &mut declarations,
-                    true,
+                    bound,
                     route.proxy_tls.as_ref(),
                     format!("{prefix}routes[{index}].proxy_tls"),
                     nodes,
                     format!("{prefix}routes[{index}].proxy_backends"),
                 )?;
             } else if let Some(address) = &route.proxy_pass {
+                if !bound && route.proxy_tls.is_none() {
+                    continue;
+                }
                 if let Some(policy) = Upstream::parse(address, route.proxy_tls.as_ref())?.tls {
                     let field = if route.proxy_tls.is_some() {
                         "proxy_tls"
@@ -126,7 +119,7 @@ pub(crate) fn declarations(
                     declarations.push(declaration(
                         format!("{prefix}routes[{index}].{field}"),
                         policy,
-                        true,
+                        bound,
                     ));
                 }
             }
@@ -164,6 +157,61 @@ impl ClientTls {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn listener_tls_declarations_resolve_local_and_shared_groups_once() {
+        let value = toml::from_str(
+            r#"
+            [upstreams.api]
+            backends = [{address = "https://shared.test"}]
+            [[listeners]]
+            address = "127.0.0.1:8000"
+            [[listeners.routes]]
+            proxy_upstream = "api"
+            [[listeners.routes]]
+            path = "/inline"
+            proxy_pass = "https://origin.test"
+            [[listeners.sites]]
+            server_names = ["edge.test"]
+            [listeners.sites.upstreams.api]
+            backends = [{address = "https://local.test"}]
+            [[listeners.sites.routes]]
+            proxy_upstream = "api"
+            [[listeners]]
+            address = "127.0.0.1:8001"
+            [[listeners.sites]]
+            server_names = ["edge.test"]
+            [listeners.sites.upstreams.api]
+            tls = {ca_file = "unused.pem"}
+            backends = [{address = "https://unused.test"}]
+            [[listeners.sites.routes]]
+            proxy_backends = [{address = "https://other.test"}]
+            "#,
+        )
+        .unwrap();
+        let config = crate::HttpConfig::parse(Some(&value)).unwrap();
+        let declarations = declarations(&config).unwrap();
+        let locations: Vec<_> = declarations
+            .iter()
+            .map(|d| (d.location.as_str(), !d.protocols.is_empty()))
+            .collect();
+        assert_eq!(
+            locations,
+            [
+                (r#"upstreams["api"].backends[0].address"#, true),
+                ("listeners[0].routes[1].proxy_pass", true),
+                (
+                    r#"listeners[0].sites[0].upstreams["api"].backends[0].address"#,
+                    true
+                ),
+                (r#"listeners[1].sites[0].upstreams["api"].tls"#, false),
+                (
+                    "listeners[1].sites[0].routes[0].proxy_backends[0].address",
+                    true
+                ),
+            ]
+        );
+    }
 
     #[test]
     fn upstream_contexts_offer_only_the_selected_http_protocol() {

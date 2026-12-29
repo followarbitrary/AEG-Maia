@@ -272,6 +272,42 @@ fn one_schedule_per_group_uses_highest_ordinary_version_in_any_order() {
 }
 
 #[test]
+fn unpublished_defaults_do_not_start_probes_or_change_the_live_protocol() {
+    use crate::{Handler, HttpConfig, ProxyHttpVersion::V1};
+    let value = toml::from_str(
+        r#"
+        [upstreams.api]
+        backends = [{address = "127.0.0.1:8082"}]
+        health = {path = "/ready"}
+        [[routes]]
+        proxy_upstream = "api"
+        proxy_http_version = "v2"
+        [[sites]]
+        server_names = ["inactive.test"]
+        [[sites.routes]]
+        proxy_pass = "127.0.0.1:8083"
+        proxy_health = {path = "/health"}
+        [[listeners]]
+        address = "127.0.0.1:8080"
+        routes = [{proxy_upstream = "api"}]
+        "#,
+    )
+    .unwrap();
+    let config = HttpConfig::parse_for_runtime(Some(&value)).unwrap();
+    let worker = ExchangeContext::new(
+        aeg_maia::net::Connector::new(),
+        aeg_maia::timer::TimerService::new(),
+        &config,
+    );
+    let (handler, _) = crate::router::worker_handler(&config, None, &Default::default()).unwrap();
+    handler.on_worker_start(&worker).unwrap();
+    let checks = worker.checks.lock().unwrap();
+    assert_eq!(checks.due.len(), 1);
+    assert!(checks.registered.values().copied().eq([V1]));
+    assert_eq!(config.referenced_upstreams()["api"].1, V1);
+}
+
+#[test]
 fn active_check_uses_http2_for_a_group_shared_with_http1_routes() {
     use super::{ProxyBackend, ProxyHealthConfig, ReverseProxyHandler};
     use crate::Handler;

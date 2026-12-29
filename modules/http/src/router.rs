@@ -1,9 +1,16 @@
 //! Select a handler by host policy, normalized path and method.
 
 mod sites;
+mod virtual_host;
+use virtual_host::VirtualHost;
+
+/// Compatibility name for standalone dispatch and custom module factories.
+/// Each selected virtual host owns the router for its paths and methods.
+pub use VirtualHostMatcher as Router;
+
 pub(crate) use sites::SiteIndex;
 
-use super::config::{HttpConfig, MatchType, RouteConfig};
+use super::config::{HttpConfig, MatchType, RouteConfig, RoutingScope};
 use super::matcher;
 use super::types::{
     Authority, AuthorityRef, BodyMode, Handler, Header, HttpContext, Reply, Response, Version,
@@ -115,7 +122,6 @@ impl PrefixIndex {
 struct RequestPolicy {
     any_host: bool,
     allowed_hosts: HostIndex,
-    sites: Option<Arc<SiteIndex>>,
 }
 
 /// Canonical authorities shared by the worker's router and upstream encoders.
@@ -156,17 +162,15 @@ pub(super) fn worker_handler(
     config: &HttpConfig,
     custom: Option<Arc<dyn Handler>>,
     tls: &TlsContextManager,
-) -> Result<(Arc<dyn Handler>, HostIndex), String> {
-    if let Some(custom) = custom {
-        let guarded = GuardedHandler::new(config, custom)?;
-        let hosts = guarded.policy.allowed_hosts.clone();
-        Ok((Arc::new(guarded), hosts))
+) -> Result<(VirtualHostMatcher, HostIndex), String> {
+    let matcher = if let Some(custom) = custom {
+        VirtualHostMatcher::with_custom(config, custom)?
     } else {
         let mut handlers = config.route_handlers_with_tls(tls);
-        let router = Router::with_handler_factory(config, |route| handlers.build(route))?;
-        let hosts = router.policy.allowed_hosts.clone();
-        Ok((Arc::new(router), hosts))
-    }
+        VirtualHostMatcher::with_handler_factory(config, |route| handlers.build(route))?
+    };
+    let hosts = matcher.policy.allowed_hosts.clone();
+    Ok((matcher, hosts))
 }
 
 impl RequestPolicy {
@@ -192,39 +196,54 @@ impl RequestPolicy {
         Ok(Self {
             any_host,
             allowed_hosts,
-            sites: if config.sites.is_empty() {
-                None
-            } else {
-                Some(Arc::new(SiteIndex::new(config)?))
-            },
         })
     }
+}
 
-    fn checked_target<'a>(&self, request: &'a HttpContext) -> Result<(usize, Cow<'a, str>), u16> {
-        #[cfg(test)]
-        POLICY_CHECKS.set(POLICY_CHECKS.get() + 1);
+impl VirtualHostMatcher {
+    fn checked_site(&self, request: &HttpContext) -> Result<(&Dispatch, usize), u16> {
         let host = match request.host() {
             Some(raw_host) => {
                 let host = parse_authority_ref(raw_host).map_err(|_| 400u16)?;
-                if !self.any_host && !self.allowed_hosts.matches(&host) {
+                if !self.policy.any_host && !self.policy.allowed_hosts.matches(&host) {
                     return Err(403);
                 }
                 Some(host)
             }
             None if request.version != Version::Http10 => return Err(400),
-            None if !self.any_host => return Err(403),
+            None if !self.policy.any_host => return Err(403),
             None => None,
         };
-        let site = match &self.sites {
+        // A router behind a user-supplied wrapper cannot bind at startup.
+        // Already-bound matchers have no worker table and skip this lookup.
+        let routing = if let Some(worker) = &self.worker {
+            match request.routing_listener.get() {
+                Some(key) => worker.listeners.get(key.as_ref()).ok_or(421u16)?,
+                None => &self.routing,
+            }
+        } else {
+            &self.routing
+        };
+        let site = match &routing.sites {
             Some(sites) => sites.select(host.as_ref(), request.routing_sni())?,
             None => 0,
         };
+        Ok((&routing.dispatch, site))
+    }
+
+    fn checked_target<'a>(
+        &self,
+        request: &'a HttpContext,
+    ) -> Result<(&Dispatch, usize, Cow<'a, str>), u16> {
+        #[cfg(test)]
+        POLICY_CHECKS.set(POLICY_CHECKS.get() + 1);
+        let (dispatch, site) = self.checked_site(request)?;
         let path = if request.method == "OPTIONS" && request.uri == "*" {
             Cow::Borrowed("*")
         } else {
             matcher::normalize_path(request.path()).ok_or(400u16)?
         };
-        Ok((site, path))
+        Ok((dispatch, site, path))
     }
 }
 
@@ -236,18 +255,25 @@ pub struct PhaseTarget<'a> {
     routes: PhaseRoutes<'a>,
 }
 
+#[derive(Clone, Copy)]
 enum PhaseRoutes<'a> {
-    Table(&'a RouteTable),
+    Table(&'a virtual_host::Router),
     Custom(&'a Arc<dyn Handler>),
+}
+
+impl<'a> PhaseRoutes<'a> {
+    fn lookup(self, ctx: &HttpContext, path: &str) -> Selection<'a> {
+        match self {
+            Self::Table(router) => router.lookup(ctx, path),
+            Self::Custom(h) => Selection::Handler(h),
+        }
+    }
 }
 
 impl PhaseTarget<'_> {
     pub(crate) fn select(&self, ctx: &HttpContext, path: &str) -> Arc<dyn Handler> {
-        match self.routes {
-            PhaseRoutes::Table(table) => match table.lookup(ctx, path) {
-                Selection::Handler(h) | Selection::Fallback(h) => h.clone(),
-            },
-            PhaseRoutes::Custom(h) => h.clone(),
+        match self.routes.lookup(ctx, path) {
+            Selection::Handler(h) | Selection::Fallback(h) => h.clone(),
         }
     }
 }
@@ -259,167 +285,186 @@ fn decoded_path(path: Cow<'_, str>) -> Option<String> {
     }
 }
 
-/// Custom dispatch preserves the same module-wide checks as the router.
-pub(crate) struct GuardedHandler {
-    policy: RequestPolicy,
-    inner: Arc<dyn Handler>,
-}
-
-impl GuardedHandler {
-    pub(crate) fn new(config: &HttpConfig, inner: Arc<dyn Handler>) -> Result<Self, String> {
-        Ok(Self {
-            policy: RequestPolicy::new(config)?,
-            inner,
-        })
-    }
-}
-
-impl Handler for GuardedHandler {
-    fn phase_target(&self, ctx: &HttpContext) -> Result<Option<PhaseTarget<'_>>, u16> {
-        let (_, path) = self.policy.checked_target(ctx)?;
-        Ok(Some(PhaseTarget {
-            normalized: decoded_path(path),
-            routes: PhaseRoutes::Custom(&self.inner),
-        }))
-    }
-
-    fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
-        self.policy.checked_target(ctx).map_err(Response::empty)?;
-        self.inner.websocket(ctx)
-    }
-
-    fn check_target(&self, ctx: &HttpContext) -> Result<(), u16> {
-        self.policy.checked_target(ctx).map(|_| ())
-    }
-
-    fn select_target(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
-        self.check_target(ctx)?;
-        Ok(Some(self.inner.clone()))
-    }
-
-    fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
-        self.inner.on_worker_start(worker)
-    }
-
-    fn prepare_upload(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
-        self.policy.checked_target(ctx)?;
-        prepare_child(&self.inner, ctx)
-    }
-
-    fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
-        self.policy.checked_target(ctx)?;
-        self.inner.validate_head(ctx)
-    }
-
-    fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
-        self.policy.checked_target(ctx)?;
-        self.inner.begin_body(ctx)
-    }
-
-    fn respond_http1(
-        &self,
-        ctx: &HttpContext,
-        payload: &mut Option<crate::cache::StoredBody>,
-    ) -> Reply {
-        match self.policy.checked_target(ctx) {
-            Ok(_) => self.inner.respond_http1(ctx, payload),
-            Err(status) => Response::empty(status).into(),
-        }
-    }
-
-    fn respond_multiplexed(&self, ctx: &HttpContext) -> crate::handlers::Multiplexed {
-        match self.policy.checked_target(ctx) {
-            Ok(_) => self.inner.respond_multiplexed(ctx),
-            Err(status) => crate::handlers::Multiplexed::Ordinary(Response::empty(status).into()),
-        }
-    }
-
-    fn respond(&self, ctx: &HttpContext) -> Reply {
-        match self.policy.checked_target(ctx) {
-            Ok(_) => self.inner.respond(ctx),
-            Err(status) => Response::empty(status).into(),
-        }
-    }
-}
-
 enum Selection<'a> {
     Handler(&'a Arc<dyn Handler>),
     Fallback(&'a Arc<dyn Handler>),
 }
 
-/// The worker selects a site before looking up its path and method. A miss
-/// on a named site never falls through to another site's routes.
+/// Match authorities against the accepting listener's virtual hosts.
+/// A standalone matcher uses the legacy module routes. Binding a listener
+/// selects its compiled tables once, before any connections are accepted.
 #[derive(Clone)]
-pub struct Router {
+pub struct VirtualHostMatcher {
     policy: RequestPolicy,
-    startup: Arc<[Arc<dyn Handler>]>,
-    tables: Arc<[RouteTable]>,
+    routing: CompiledRoutes,
+    // Only the unbound worker factory needs the other listeners and hooks.
+    worker: Option<Arc<WorkerRoutes>>,
 }
 
-struct RouteTable {
-    caches: Vec<Arc<crate::cache::Cache>>,
-    server_options: Arc<dyn Handler>,
-    not_found: Arc<dyn Handler>,
-    routes: BTreeMap<String, Methods>,
-    prefixes: PrefixIndex,
-    regexes: matcher::RegexGroups,
-    regex_methods: Vec<Methods>,
+#[derive(Default)]
+struct WorkerRoutes {
+    listeners: BTreeMap<String, CompiledRoutes>,
+    startup: Vec<Arc<dyn Handler>>,
 }
 
-impl std::fmt::Debug for Router {
+#[derive(Clone)]
+struct CompiledRoutes {
+    sites: Option<Arc<SiteIndex>>,
+    websocket: bool,
+    dispatch: Dispatch,
+}
+
+#[derive(Clone)]
+enum Dispatch {
+    Hosts(Arc<[VirtualHost]>),
+    // A module-level handler replaces configured paths but still passes
+    // through the accepting listener's host and SNI checks.
+    Custom(Arc<dyn Handler>, Option<Arc<str>>),
+}
+
+impl Dispatch {
+    fn routes(&self, site: usize, ctx: &HttpContext) -> Result<PhaseRoutes<'_>, u16> {
+        match self {
+            Self::Hosts(hosts) => Ok(PhaseRoutes::Table(&hosts[site].router)),
+            Self::Custom(handler, key) => {
+                if let Some(key) = key {
+                    if ctx.routing_listener.get_or_init(|| key.clone()) != key {
+                        return Err(421);
+                    }
+                }
+                Ok(PhaseRoutes::Custom(handler))
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for VirtualHostMatcher {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Router")
+        f.debug_struct("VirtualHostMatcher")
             .field("policy", &self.policy)
-            .field("tables", &self.tables.len())
             .finish_non_exhaustive()
     }
 }
 
-impl Router {
-    /// Bind each route to its configured handler at worker startup.
+impl VirtualHostMatcher {
+    fn compile(
+        config: &HttpConfig,
+        mut build: impl FnMut(
+            RoutingScope<'_>,
+            Option<&str>,
+            &mut Vec<Arc<dyn Handler>>,
+        ) -> Result<Dispatch, String>,
+    ) -> Result<Self, String> {
+        let policy = RequestPolicy::new(config)?;
+        let mut worker = WorkerRoutes::default();
+        let mut compile = |scope: RoutingScope<'_>, key: Option<&str>| {
+            let sites = if scope.sites.is_empty() {
+                None
+            } else {
+                Some(Arc::new(SiteIndex::new(scope)?))
+            };
+            let websocket = scope
+                .routes
+                .iter()
+                .chain(scope.sites.iter().flat_map(|s| &s.routes))
+                .any(|route| route.websocket);
+            let dispatch = build(scope, key, &mut worker.startup)?;
+            Ok::<_, String>(CompiledRoutes {
+                sites,
+                websocket,
+                dispatch,
+            })
+        };
+        let routing = compile(config.default_routing(), None)?;
+        for scope in config.routing_scopes().skip(1) {
+            let key = scope.key().expect("explicit listener scope");
+            let local = compile(scope, Some(&key))?;
+            worker.listeners.insert(key, local);
+        }
+        Ok(Self {
+            policy,
+            routing,
+            worker: Some(Arc::new(worker)),
+        })
+    }
+
+    pub(crate) fn with_custom(
+        config: &HttpConfig,
+        inner: Arc<dyn Handler>,
+    ) -> Result<Self, String> {
+        Self::compile(config, |_, key, startup| {
+            if key.is_none() {
+                startup.push(inner.clone());
+            }
+            Ok(match inner.bind_listener(key)? {
+                Some(bound) => Dispatch::Custom(bound, None),
+                None => Dispatch::Custom(inner.clone(), key.map(Arc::from)),
+            })
+        })
+    }
+
+    pub(crate) fn for_listener(&self, key: Option<&str>) -> Result<Self, String> {
+        let routing = match key {
+            None => &self.routing,
+            Some(key) => self
+                .worker
+                .as_ref()
+                .and_then(|worker| worker.listeners.get(key))
+                .ok_or_else(|| format!("router has no routes for HTTP listener {key}"))?,
+        };
+        Ok(Self {
+            policy: self.policy.clone(),
+            routing: routing.clone(),
+            worker: None,
+        })
+    }
+
+    /// Compile each configured virtual host once. Standalone calls use the
+    /// implicit listener. HttpModule binds the matcher to each listener's
+    /// published sites, including when returned from a custom factory.
     pub fn new(config: &HttpConfig) -> Result<Self, String> {
         let mut handlers = config.route_handlers();
         Self::with_handler_factory(config, |route| handlers.build(route))
     }
 
     /// Validate all tables, then call the factory once per route, starting
-    /// with top-level routes and then each site in declaration order.
+    /// with the module defaults and then each independent listener in order.
     pub fn with_handler_factory(
         config: &HttpConfig,
         mut build: impl FnMut(&RouteConfig) -> Result<Arc<dyn Handler>, String>,
     ) -> Result<Self, String> {
         config.validate()?;
-        let policy = RequestPolicy::new(config)?;
-        let mut startup = Vec::new();
         let mut seen = BTreeSet::new();
-        let mut bind = |route: &RouteConfig| {
-            let handler = build(route)?;
-            // Deduplicate across sites before decorating individual routes
-            // with their own caches. Shared backends only start once.
-            if seen.insert(Arc::as_ptr(&handler).cast::<()>()) {
-                startup.push(handler.clone());
-            }
-            Ok(handler)
-        };
-        let mut tables = Vec::with_capacity(config.sites.len() + 1);
-        tables
-            .push(RouteTable::new(0, &config.routes, &mut bind).map_err(|e| format!("HTTP {e}"))?);
-        for (i, site) in config.sites.iter().enumerate() {
-            tables.push(
-                RouteTable::new(i + 1, &site.routes, &mut bind)
-                    .map_err(|e| format!("HTTP sites[{i}].{e}"))?,
+        Self::compile(config, |scope, key, startup| {
+            let mut bind = |route: &RouteConfig| {
+                let handler = build(route)?;
+                // Deduplicate across sites before decorating individual routes
+                // with their own caches. Shared backends only start once.
+                if seen.insert(Arc::as_ptr(&handler).cast::<()>()) {
+                    startup.push(handler.clone());
+                }
+                Ok(handler)
+            };
+            let prefix = scope.prefix();
+            let cache_scope = crate::cache::shared::Scope::new(config, scope, key);
+            let mut hosts = Vec::with_capacity(scope.sites.len() + 1);
+            hosts.push(
+                VirtualHost::new(0, &cache_scope, scope.routes, &mut bind)
+                    .map_err(|e| format!("HTTP {prefix}{e}"))?,
             );
-        }
-        Ok(Self {
-            policy,
-            startup: startup.into(),
-            tables: tables.into(),
+            for (i, site) in scope.sites.iter().enumerate() {
+                hosts.push(
+                    VirtualHost::new(i + 1, &cache_scope, &site.routes, &mut bind)
+                        .map_err(|e| format!("HTTP {prefix}sites[{i}].{e}"))?,
+                );
+            }
+            Ok(Dispatch::Hosts(hosts.into()))
         })
     }
 
     fn lookup(&self, request: &HttpContext) -> Result<Selection<'_>, u16> {
-        let (site, path) = self.policy.checked_target(request)?;
-        Ok(self.tables[site].lookup(request, &path))
+        let (dispatch, site, path) = self.checked_target(request)?;
+        Ok(dispatch.routes(site, request)?.lookup(request, &path))
     }
 
     /// Return the selected handler, or the router's own HTTP reply when no
@@ -432,154 +477,20 @@ impl Router {
     }
 }
 
-impl RouteTable {
-    fn lookup(&self, request: &HttpContext, path: &str) -> Selection<'_> {
-        if path == "*" {
-            return Selection::Fallback(&self.server_options);
-        }
-        let Some(methods) = self.methods_for_path(path) else {
-            return Selection::Fallback(&self.not_found);
-        };
-        // Extended CONNECT addresses the same WebSocket endpoint as an
-        // HTTP/1.1 GET Upgrade. Keep CONNECT visible to callbacks and logs.
-        let method = if request.version.is_multiplexed() && request.method == "CONNECT" {
-            "GET"
-        } else {
-            request.method.as_str()
-        };
-        let handler = methods.handlers.get(method).or_else(|| {
-            if request.method == "HEAD" {
-                methods.handlers.get("GET")
-            } else {
-                None
-            }
-        });
-        match handler {
-            Some(handler) => Selection::Handler(handler),
-            None => Selection::Fallback(&methods.not_allowed),
-        }
+impl Handler for VirtualHostMatcher {
+    fn bind_listener(&self, key: Option<&str>) -> Result<Option<Arc<dyn Handler>>, String> {
+        Ok(Some(Arc::new(self.for_listener(key)?)))
     }
 
-    fn new(
-        site: usize,
-        configured: &[RouteConfig],
-        build: &mut impl FnMut(&RouteConfig) -> Result<Arc<dyn Handler>, String>,
-    ) -> Result<Self, String> {
-        let mut allow = BTreeSet::from(["OPTIONS"]);
-        let mut routes: BTreeMap<String, Handlers> = BTreeMap::new();
-        let mut prefixes: BTreeMap<String, Handlers> = BTreeMap::new();
-        let mut patterns = Vec::new();
-        let mut regex_methods = Vec::new();
-        let mut indices = BTreeMap::new();
-        // Each GET shares invalidation with writes to the same path group,
-        // independently of route order and of any shared upstream handler.
-        let caches: BTreeMap<_, _> = configured
-            .iter()
-            .enumerate()
-            .filter_map(|(index, route)| {
-                let options = route.cache.as_ref()?;
-                Some((
-                    (route.match_type, route.path.as_str()),
-                    crate::cache::Cache::for_route(options, site, index),
-                ))
-            })
-            .collect();
-        // During reload, an in-flight write can finish on a worker whose
-        // configuration has no cache for this target. A single write-only
-        // wrapper per table still publishes the master-wide epoch change.
-        let mut writes = None;
-        for (index, route) in configured.iter().enumerate() {
-            allow.insert(&route.method);
-            let methods = match route.match_type {
-                MatchType::Exact => routes.entry(route.path.clone()).or_default(),
-                MatchType::Prefix => prefixes.entry(route.path.clone()).or_default(),
-                MatchType::Regex => {
-                    let index = indices.entry(route.path.as_str()).or_insert_with(|| {
-                        let index = patterns.len();
-                        patterns.push(route.path.as_str());
-                        regex_methods.push(Handlers::new());
-                        index
-                    });
-                    &mut regex_methods[*index]
-                }
-            };
-            let handler = build(route).map_err(|error| format!("routes[{index}]: {error}"))?;
-            // Static files negotiate before evaluating preconditions. Cache
-            // encoded GET variants, but invalidate on the original write
-            // status even when negotiation later produces a 406.
-            let compress = |handler| match route.compression {
-                Some(config) if config.gzip || config.brotli => {
-                    crate::compression::bind(handler, config)
-                }
-                _ => handler,
-            };
-            let handler = match caches.get(&(route.match_type, route.path.as_str())) {
-                Some(cache) if route.method == "GET" => {
-                    if let Some(purge) = cache.purge_handler() {
-                        methods.insert("PURGE".into(), purge);
-                        allow.insert("PURGE");
-                    }
-                    cache.bind(compress(handler))
-                }
-                _ if matches!(route.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") => {
-                    compress(handler)
-                }
-                cache => {
-                    let cache = cache.unwrap_or_else(|| {
-                        writes.get_or_insert_with(|| {
-                            crate::cache::Cache::for_route(&Default::default(), site, index)
-                        })
-                    });
-                    compress(cache.bind(handler))
-                }
-            };
-            methods.insert(route.method.clone(), handler);
-        }
-        if allow.contains("GET") {
-            allow.insert("HEAD");
-        }
-        let allow = allow.into_iter().collect::<Vec<_>>().join(", ");
-        Ok(Self {
-            caches: caches.into_values().chain(writes).collect(),
-            // Allow is optional on OPTIONS. Omit an oversized union instead
-            // of emitting an invalid head or advertising a partial list.
-            server_options: Fallback::reply(204, (allow.len() <= 8 * 1024).then_some(allow)),
-            not_found: Fallback::reply(404, None),
-            routes: routes
-                .into_iter()
-                .map(|(path, methods)| (path, Methods::new(methods)))
-                .collect(),
-            prefixes: PrefixIndex::new(prefixes),
-            regexes: matcher::RegexGroups::new(&patterns)?,
-            regex_methods: regex_methods.into_iter().map(Methods::new).collect(),
-        })
+    fn websocket_enabled(&self, _config: &HttpConfig) -> bool {
+        self.routing.websocket
     }
 
-    // Select the path group before the method. A more general route must not
-    // bypass a more specific route's method restrictions. Prefixes use longest
-    // literal match; only regex groups retain first-appearance config order.
-    fn methods_for_path(&self, path: &str) -> Option<&Methods> {
-        self.routes
-            .get(path)
-            .or_else(|| {
-                self.prefixes
-                    .lookup(path)
-                    .map(|index| &self.prefixes.groups[index])
-            })
-            .or_else(|| {
-                self.regexes
-                    .first_match(path)
-                    .map(|index| &self.regex_methods[index])
-            })
-    }
-}
-
-impl Handler for Router {
     fn phase_target(&self, ctx: &HttpContext) -> Result<Option<PhaseTarget<'_>>, u16> {
-        let (site, path) = self.policy.checked_target(ctx)?;
+        let (dispatch, site, path) = self.checked_target(ctx)?;
         Ok(Some(PhaseTarget {
             normalized: decoded_path(path),
-            routes: PhaseRoutes::Table(&self.tables[site]),
+            routes: dispatch.routes(site, ctx)?,
         }))
     }
 
@@ -588,7 +499,7 @@ impl Handler for Router {
     }
 
     fn check_target(&self, ctx: &HttpContext) -> Result<(), u16> {
-        self.policy.checked_target(ctx).map(|_| ())
+        self.checked_target(ctx).map(|_| ())
     }
 
     fn select_target(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
@@ -598,12 +509,19 @@ impl Handler for Router {
     }
 
     fn on_worker_start(&self, worker: &crate::ExchangeContext) -> Result<(), String> {
-        for table in self.tables.iter() {
-            for cache in &table.caches {
-                cache.start(worker);
+        let Some(compiled) = &self.worker else {
+            return Ok(());
+        };
+        for routing in std::iter::once(&self.routing).chain(compiled.listeners.values()) {
+            if let Dispatch::Hosts(hosts) = &routing.dispatch {
+                for host in hosts.iter() {
+                    for cache in &host.caches {
+                        cache.start(worker);
+                    }
+                }
             }
         }
-        for handler in self.startup.iter() {
+        for handler in &compiled.startup {
             handler.on_worker_start(worker)?;
         }
         Ok(())
@@ -668,9 +586,15 @@ impl Handler for Router {
 #[cfg(test)]
 mod tests {
     mod sites;
-
     use super::*;
     use crate::Request;
+
+    fn root_routes(matcher: &VirtualHostMatcher) -> &virtual_host::Router {
+        let Dispatch::Hosts(hosts) = &matcher.routing.dispatch else {
+            unreachable!()
+        };
+        &hosts[0].router
+    }
 
     fn request(method: &str, uri: &str, host: Option<&str>) -> HttpContext {
         let request = Request {
@@ -732,7 +656,7 @@ mod tests {
         let ctx = Arc::new(request("GET", "/hello", Some("allowed")));
         let router =
             Router::with_handler_factory(&cfg, |_| Ok(Arc::new(App(ctx.clone())))).unwrap();
-        let guarded = GuardedHandler::new(&cfg, Arc::new(router)).unwrap();
+        let guarded = VirtualHostMatcher::with_custom(&cfg, Arc::new(router)).unwrap();
         let selected = guarded.prepare_upload(&ctx).unwrap().unwrap();
         for reply in [guarded.respond(&ctx), selected.respond(&ctx)] {
             let Reply::Buffered(reply) = reply else {
@@ -1071,7 +995,7 @@ mod tests {
                     .copied()
                     .filter(|prefix| path.starts_with(prefix))
                     .max_by_key(|prefix| prefix.len());
-                let actual = router.tables[0].methods_for_path(&path).map(|methods| {
+                let actual = root_routes(&router).methods_for_path(&path).map(|methods| {
                     methods.handlers["GET"]
                         .handle(&request("GET", &path, Some("host")))
                         .body
@@ -1101,7 +1025,7 @@ mod tests {
         }
         let router = Router::new(&config).unwrap();
         assert!(matches!(
-            router.tables[0].regexes,
+            root_routes(&router).regexes,
             matcher::RegexGroups::Set(_)
         ));
         for (method, path, status, body) in [

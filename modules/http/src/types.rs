@@ -108,6 +108,9 @@ pub struct HttpContext {
     // The router checks SNI before pinning an upload handler, while public
     // transport fields still follow the validate_head callback contract.
     pub(crate) pending_tls: Option<Arc<TlsHandshakeInfo>>,
+    // A custom module handler may delegate to an unbound Router. Only that
+    // path needs to pass the accepting listener through the callback.
+    pub(crate) routing_listener: OnceLock<Arc<str>>,
 }
 
 impl std::fmt::Debug for HttpContext {
@@ -137,6 +140,7 @@ impl HttpContext {
             phases: None,
             access_timer: None,
             pending_tls: None,
+            routing_listener: OnceLock::new(),
         }
     }
 
@@ -567,6 +571,19 @@ pub trait BodySink: Send {
 }
 
 pub trait Handler: Send + Sync {
+    /// Bind a router returned by a module factory to its accepting listener.
+    /// Ordinary handlers can be shared as-is.
+    #[doc(hidden)]
+    fn bind_listener(&self, _key: Option<&str>) -> Result<Option<Arc<dyn Handler>>, String> {
+        Ok(None)
+    }
+
+    /// Whether this listener publishes a WebSocket route.
+    #[doc(hidden)]
+    fn websocket_enabled(&self, config: &crate::HttpConfig) -> bool {
+        config.has_websocket_routes()
+    }
+
     // The outer worker dispatcher enforces policy before module callbacks.
     #[doc(hidden)]
     fn check_target(&self, _ctx: &HttpContext) -> Result<(), u16> {

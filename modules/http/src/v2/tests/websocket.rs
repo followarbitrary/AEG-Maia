@@ -12,7 +12,7 @@ pub(super) fn enabled(mut client: Client) -> Client {
         ..Default::default()
     });
     client.session = Session::new(client.session.lease);
-    client.session.start(&client.cfg, client.start);
+    client.session.start(&client.cfg, &Echo, client.start);
     client
 }
 
@@ -287,4 +287,57 @@ fn partial_websocket_frame_expires_without_ending_its_sibling() {
     assert_eq!(data(&c, 1), b"\x88\x02\x03\xe9");
     assert_eq!(data(&c, 3), b"\x81\x02ok");
     assert_eq!(c.session.streams.len(), 1);
+}
+
+#[test]
+fn extended_connect_settings_and_dispatch_follow_the_tcp_listener() {
+    let cfg: HttpConfig = toml::from_str(
+        r#"
+        listen = [{address="127.0.0.1:8080", versions=["v2"]}]
+        routes = [{body = "public"}]
+        [[listeners]]
+        address = "127.0.0.1:8081"
+        versions = ["v2"]
+        [[listeners.sites]]
+        server_names = ["a"]
+        routes = [{websocket = true}]
+        "#,
+    )
+    .unwrap();
+    let router = crate::Router::new(&cfg).unwrap();
+    let compiled = crate::worker_config(cfg.clone());
+    for (listener, allowed) in cfg.listener_groups().zip([false, true]) {
+        let mut client = Client::new();
+        client.cfg = (*compiled).clone();
+        client.session = Session::new(client.session.lease);
+        let handler = router
+            .for_listener(listener.routing.key().as_deref())
+            .unwrap();
+        client.session.start(&client.cfg, &handler, client.start);
+        let settings = parse(&client.session.output).unwrap().unwrap();
+        assert_eq!(
+            settings
+                .payload
+                .chunks_exact(6)
+                .any(|v| v == [0, 8, 0, 0, 0, 1]),
+            allowed
+        );
+        headers(&mut client.peer.input, 1, false, CONNECT);
+        let unknown = hpack::Encoder::request(&[
+            (b":method", b"CONNECT"),
+            (b":protocol", b"other"),
+            (b":scheme", b"http"),
+            (b":authority", b"a"),
+            (b":path", b"/"),
+        ]);
+        headers(&mut client.peer.input, 3, true, &unknown);
+        assert!(client.tick_with(0, &handler));
+        for id in [1, 3] {
+            let rejected = frames(&client.peer.wire)
+                .any(|f| f.id == id && f.kind == RST_STREAM && number(f.payload) == PROTOCOL_ERROR);
+            assert_eq!(rejected, !allowed, "stream {id}");
+        }
+        assert_eq!(client.logs.iter().any(|log| log.status == 200), allowed);
+        assert_eq!(client.logs.iter().any(|log| log.status == 501), allowed);
+    }
 }

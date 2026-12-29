@@ -106,32 +106,50 @@ impl HttpConfig {
     /// duplicate checks as the legacy tls.sni entries.
     pub(super) fn effective_tls(&self) -> Result<Vec<TlsContextSpec>, String> {
         let mut contexts = Vec::new();
+        let mut inherited_tls = false;
         for group in self.listener_groups() {
-            let Some(tls) = group.tls else { continue };
+            let scope = group.routing;
+            let Some(tls) = group.tls else {
+                if scope.listener.is_some() {
+                    require_plain_sites(scope)?;
+                }
+                continue;
+            };
+            inherited_tls |= scope.listener.is_none();
             let quic = group.supports("v3");
             let mut spec = tls.clone().into_spec(group.tcp_mode(), quic);
             spec.name = group.context_name();
             spec.quic_zero_rtt = quic && self.http3_zero_rtt;
-            contexts.push(spec);
-        }
-        for (index, site) in self.sites.iter().enumerate() {
-            let Some(pair) = &site.tls else { continue };
-            if contexts.is_empty() {
-                return Err(format!("HTTP sites[{index}].tls requires a TLS listener"));
-            }
-            for name in &site.server_names {
-                normalize_server_name(name).map_err(|e| format!("HTTP sites[{index}]: {e}"))?;
-            }
-            for server in &mut contexts {
-                server.sni.push(SniCertificateConfig {
+            for (index, site) in scope.sites.iter().enumerate() {
+                let Some(pair) = &site.tls else { continue };
+                for name in &site.server_names {
+                    normalize_server_name(name)
+                        .map_err(|e| format!("HTTP {}sites[{index}]: {e}", scope.prefix()))?;
+                }
+                spec.sni.push(SniCertificateConfig {
                     server_names: site.server_names.clone(),
                     certificate: pair.certificate.clone(),
                     private_key: pair.private_key.clone(),
                 });
             }
+            contexts.push(spec);
+        }
+        if !inherited_tls {
+            require_plain_sites(self.default_routing())?;
         }
         Ok(contexts)
     }
+}
+
+// A certificate needs a TLS listener that actually uses these routes.
+fn require_plain_sites(scope: crate::config::RoutingScope<'_>) -> Result<(), String> {
+    if let Some(index) = scope.sites.iter().position(|site| site.tls.is_some()) {
+        return Err(format!(
+            "HTTP {}sites[{index}].tls requires a TLS listener",
+            scope.prefix()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

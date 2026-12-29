@@ -112,17 +112,26 @@ pub(crate) struct Cache {
     disk: Option<disk::Disk>,
     disk_scope: OnceLock<Target>,
     route: (usize, usize),
+    listener_key: Option<Arc<str>>,
 }
 
 impl Cache {
     #[cfg(test)]
     pub(crate) fn new(options: &CacheConfig) -> Arc<Self> {
-        Self::for_route(options, 0, 0)
+        let config = crate::HttpConfig::default();
+        let scope = shared::Scope::new(&config, config.default_routing(), None);
+        Self::for_route(options, 0, 0, &scope)
     }
 
-    pub(crate) fn for_route(options: &CacheConfig, site: usize, index: usize) -> Arc<Self> {
+    pub(crate) fn for_route(
+        options: &CacheConfig,
+        site: usize,
+        index: usize,
+        scope: &shared::Scope,
+    ) -> Arc<Self> {
         Arc::new(Self {
             route: (site, index),
+            listener_key: scope.listener_key.clone(),
             flights: flight::Flights::default(),
             refreshes: OnceLock::new(),
             disk: options.disk_path.as_deref().map(|path| {
@@ -130,7 +139,7 @@ impl Cache {
             }),
             disk_scope: OnceLock::new(),
             options: options.clone(),
-            state: Mutex::default(),
+            state: Mutex::new(State::default().with_endpoints(scope.endpoints.clone())),
         })
     }
 
@@ -151,6 +160,11 @@ impl Cache {
         hash.update(&worker.cache_generation.to_be_bytes());
         hash.update(&self.route.0.to_be_bytes());
         hash.update(&self.route.1.to_be_bytes());
+        // Two independent listeners can have the same site and route indices
+        // in the same generation and use the same disk directory.
+        if let Some(key) = &self.listener_key {
+            field(&mut hash, key);
+        }
         hash.finish().as_ref().try_into().unwrap()
     }
 

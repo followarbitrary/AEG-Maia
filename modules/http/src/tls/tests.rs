@@ -735,3 +735,43 @@ fn per_listener_overrides_do_not_hide_an_invalid_tls_default() {
     "#;
     assert!(parse(config).unwrap_err().contains("handshake_timeout_ms"));
 }
+
+#[test]
+fn site_sni_certificates_only_join_the_listeners_serving_that_site() {
+    let config = r#"
+        listen = ["127.0.0.1:443"]
+        [tls]
+        certificate = "main.pem"
+        private_key = "main.key"
+        [[sites]]
+        server_names = ["app.test"]
+        tls = {certificate = "legacy.pem", private_key = "legacy.key"}
+        [[listeners]]
+        address = "127.0.0.1:8443"
+        tls = true
+        [[listeners.sites]]
+        server_names = ["app.test", "public.test"]
+        tls = {certificate = "public.pem", private_key = "public.key"}
+        [[listeners]]
+        address = "127.0.0.1:9443"
+        versions = ["v2", "v3"]
+        [[listeners.sites]]
+        server_names = ["app.test", "internal.test"]
+        tls = {certificate = "private.pem", private_key = "private.key"}
+    "#;
+    let specs = parse(config).unwrap().effective_tls().unwrap();
+    assert_eq!(specs.len(), 3);
+    for (spec, cert) in specs
+        .iter()
+        .zip(["legacy.pem", "public.pem", "private.pem"])
+    {
+        assert_eq!(spec.sni.len(), 1);
+        assert_eq!(spec.sni[0].certificate, cert);
+    }
+    let plain = config.replace("tls = true", "tls = false");
+    let error = parse(&plain).unwrap_err();
+    assert!(
+        error.contains("listeners[0].sites[0].tls requires a TLS listener"),
+        "{error}"
+    );
+}

@@ -1,7 +1,7 @@
 //! Map the effective request authority to one immutable routing table.
-//! Index zero is the top-level table. Sites follow in configuration order.
+//! Index zero is this listener’s default host. Named authorities follow in order.
 
-use crate::HttpConfig;
+use crate::config::RoutingScope;
 use crate::types::{AuthorityRef, parse_authority, parse_authority_ref};
 use std::collections::BTreeMap;
 
@@ -13,7 +13,8 @@ pub(crate) struct SiteIndex {
 }
 
 impl SiteIndex {
-    pub(crate) fn new(config: &HttpConfig) -> Result<Self, String> {
+    pub(crate) fn new(config: RoutingScope<'_>) -> Result<Self, String> {
+        let prefix = config.prefix();
         let mut index = Self {
             hosts: BTreeMap::new(),
             ports: BTreeMap::new(),
@@ -21,19 +22,21 @@ impl SiteIndex {
         };
         for (i, site) in config.sites.iter().enumerate() {
             if site.server_names.is_empty() {
-                return Err(format!("HTTP sites[{i}].server_names must not be empty"));
+                return Err(format!(
+                    "HTTP {prefix}sites[{i}].server_names must not be empty"
+                ));
             }
             for name in &site.server_names {
                 let previous = if name == "*" {
                     if !config.routes.is_empty() {
                         return Err(format!(
-                            "HTTP sites[{i}].server_names wildcard conflicts with top-level routes"
+                            "HTTP {prefix}sites[{i}].server_names wildcard conflicts with top-level routes"
                         ));
                     }
                     index.fallback.replace(i + 1)
                 } else {
                     let host = parse_authority(name).map_err(|error| {
-                        format!("HTTP sites[{i}].server_names contains invalid authority {name:?}: {error}")
+                        format!("HTTP {prefix}sites[{i}].server_names contains invalid authority {name:?}: {error}")
                     })?;
                     let names = match host.port {
                         Some(port) => index.ports.entry(port).or_default(),
@@ -43,7 +46,7 @@ impl SiteIndex {
                 };
                 if previous.is_some() {
                     return Err(format!(
-                        "HTTP sites[{i}].server_names contains duplicate authority {name:?}"
+                        "HTTP {prefix}sites[{i}].server_names contains duplicate authority {name:?}"
                     ));
                 }
             }

@@ -1,6 +1,0 @@
-# Run from the repository root. The two sites share one TCP address.
-[process]
-listen = []
-
-[modules.http]
-include = "http.toml"

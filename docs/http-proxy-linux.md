@@ -137,7 +137,7 @@ GOMAXPROCS=2 ./client -proto h1 -target 10.77.1.2:8080 -c 512 \
 - 继续复用仍有效且不晚于新期限的 HTTP/1 定时检查，减少未变状态的内存核算和短字符串分配。[16 对复测](benchmarks/proxy/serial/proxy-serial-contrast.csv)中 worker CPU 均值从 8.391 降到 8.345 µs。平均积压中位数由 2,066.5 降到 1,802.6，算术均值却从 3,529.8 升至 4,330.0。截止均值从 3,735.6 升至 6,870.5 笔。仅看 15 对低干扰样本，平均积压均值降低 20.97%，截止均值仍增加 39.51%。
 - 20 万 RPS × 35 秒的基线验证在生成结果时耗尽客户端 1 GiB 内存，未得到有效样本。[12 万 RPS × 35 秒](benchmarks/proxy/serial/proxy-serial-extended.csv)两版各一次，未见跨过首次 30 秒检查时出现秒级降速。高负载长时稳定性仍待验证。
 
-[进程配置](../examples/maia.toml)的 `network_event_batch` 允许 1–65,536，默认 512，控制单次等待最多返回的总事件数。事件就绪即可返回，无需凑满。配置由新一代 worker 接收，[IPC 快照](../src/ipc.rs)当前使用 v6，部署时 master 和 worker 要使用同一版本。
+[进程配置](../README.md#进程表与补拉)的 `network_event_batch` 允许 1–65,536，默认 512，控制单次等待最多返回的总事件数。事件就绪即可返回，无需凑满。配置由新一代 worker 接收，[IPC 快照](../src/ipc.rs)当前使用 v6，部署时 master 和 worker 要使用同一版本。
 
 <a id="http-proxy-napi-linux"></a>
 

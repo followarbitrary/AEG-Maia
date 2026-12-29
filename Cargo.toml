@@ -6,10 +6,15 @@ rust-version = "1.85"
 description = "Thin modular multi-process worker runtime for Linux and Windows"
 license-file = "LICENSE"
 autobins = false
+autoexamples = false
 
 [lib]
 name = "aeg_maia"
 path = "src/lib.rs"
+
+[[example]]
+name = "udp_stress"
+path = "tools/http-load/upgrade/udp_stress.rs"
 
 [[test]]
 name = "peer_runtime"

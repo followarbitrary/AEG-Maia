@@ -1,13 +1,15 @@
 //! Master-wide write barriers shared across worker generations.
 
+use crate::{HttpConfig, config::RoutingScope};
 use aeg_maia::memory::{LayoutKind, Region, RegionSpec, SharedMemory, ZoneSpec};
+use std::net::SocketAddr;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
 
 pub(crate) const NAME: &str = "cache_epochs";
-const SCHEMA: u64 = u64::from_le_bytes(*b"CACHEEP1");
+const SCHEMA: u64 = u64::from_le_bytes(*b"CACHEEP2");
 
 pub(crate) fn region(bytes: usize) -> RegionSpec {
     // 1/32 of the region budget, independently of route and worker count.
@@ -21,9 +23,69 @@ pub(crate) fn zone(spec: RegionSpec) -> ZoneSpec {
     ZoneSpec::atomic(spec.name, spec.bytes).schema(1, SCHEMA)
 }
 
+/// Disk entries are local to a routing table. Write barriers must also
+/// reach workers whose table previously served any of the same endpoints.
+pub(crate) struct Scope {
+    pub(super) listener_key: Option<Arc<str>>,
+    pub(super) endpoints: Arc<[u64]>,
+}
+
+impl Scope {
+    pub(crate) fn new(config: &HttpConfig, routing: RoutingScope<'_>, key: Option<&str>) -> Self {
+        let mut endpoints = Vec::new();
+        let mut add = |address: &str, tcp: bool, udp: bool, tls: bool| {
+            let address = address.parse::<SocketAddr>().expect("validated listener");
+            // One inherited table may serve both schemes. A later switch
+            // from cleartext to TLS must not link two unrelated TLS ports.
+            let scheme = if tls { "https" } else { "http" };
+            for (transport, enabled) in [("tcp", tcp), ("udp", udp)] {
+                if enabled {
+                    let endpoint = format!("{scheme}/{transport}/{address}");
+                    let digest = ring::digest::digest(&ring::digest::SHA256, endpoint.as_bytes());
+                    endpoints.push(u64::from_le_bytes(digest.as_ref()[..8].try_into().unwrap()));
+                }
+            }
+        };
+        if let Some(listener) = routing.listener {
+            add(
+                &listener.address,
+                routing.supports("v1") || routing.supports("v2"),
+                routing.supports("v3"),
+                listener.effective_tls(config).is_some(),
+            );
+        } else {
+            for group in config
+                .listener_groups()
+                .filter(|g| g.routing.listener.is_none())
+            {
+                for address in group.addresses {
+                    add(
+                        address,
+                        group.tcp_mode().is_some(),
+                        group.supports("v3"),
+                        group.tls.is_some(),
+                    );
+                }
+            }
+            // Preserve the legacy module-wide counter across complete address
+            // changes and for standalone routers with no configured listener.
+            endpoints.push(0);
+        }
+        Self {
+            listener_key: key.map(Into::into),
+            endpoints: endpoints.into(),
+        }
+    }
+}
+
 pub(crate) struct Epochs {
     counters: Region,
     nonce: [u8; 16],
+}
+
+#[cfg(test)]
+thread_local! {
+    static VERSION_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Epochs {
@@ -51,9 +113,7 @@ impl Epochs {
         self.nonce
     }
 
-    fn counter(&self, target: &[u8; 32]) -> &AtomicU64 {
-        // The target is already a digest. Collisions only force extra misses.
-        let hash = u64::from_le_bytes(target[..8].try_into().unwrap());
+    fn counter(&self, hash: u64) -> &AtomicU64 {
         let words = self.counters.spec().bytes / size_of::<u64>();
         let offset = (hash % words as u64) as usize * size_of::<u64>();
         self.counters
@@ -61,21 +121,57 @@ impl Epochs {
             .expect("checked atomic zone")
     }
 
-    pub(crate) fn generation(&self, target: &[u8; 32]) -> u64 {
-        self.counter(target).load(Ordering::Acquire)
+    // A target-wide change notification, never the authority for eviction.
+    // Complementing the hash reduces overlap with the module-wide counter.
+    fn notification(&self, target: &[u8; 32]) -> &AtomicU64 {
+        self.counter(!u64::from_le_bytes(target[..8].try_into().unwrap()))
     }
 
-    pub(crate) fn invalidate(&self, target: &[u8; 32]) {
-        self.counter(target).fetch_add(1, Ordering::AcqRel);
+    pub(super) fn revision(&self, target: &[u8; 32]) -> u64 {
+        self.notification(target).load(Ordering::Acquire)
+    }
+
+    fn counters<'a>(
+        &'a self,
+        target: &[u8; 32],
+        endpoints: &'a [u64],
+    ) -> impl Iterator<Item = &'a AtomicU64> {
+        // Use target-dependent mixing so endpoints with the same low bits
+        // do not collide for every URI in a power-of-two zone.
+        let hash = u64::from_le_bytes(target[..8].try_into().unwrap());
+        let multiplier = u64::from_le_bytes(target[8..16].try_into().unwrap()) | 1;
+        endpoints
+            .iter()
+            .map(move |salt| self.counter(hash ^ salt.wrapping_mul(multiplier).rotate_right(32)))
+    }
+
+    pub(super) fn generation(&self, target: &[u8; 32], endpoints: &[u64]) -> u64 {
+        #[cfg(test)]
+        VERSION_CHECKS.set(VERSION_CHECKS.get() + 1);
+        // Counters only increase. Summing catches changes on either side
+        // of a split or merge, including a write to a shared bucket.
+        self.counters(target, endpoints).fold(0u64, |sum, counter| {
+            sum.wrapping_add(counter.load(Ordering::Acquire))
+        })
+    }
+
+    pub(super) fn invalidate(&self, target: &[u8; 32], endpoints: &[u64]) {
+        for counter in self.counters(target, endpoints) {
+            counter.fetch_add(1, Ordering::AcqRel);
+        }
+        // Publish only after every affected endpoint has been updated.
+        // Another generation may serve this endpoint in a larger group.
+        self.notification(target).fetch_add(1, Ordering::Release);
     }
 }
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::{ExchangeContext, Handler, Router};
     use aeg_maia::{config::Config, module::Registry};
 
-    fn mapping() -> Arc<SharedMemory> {
+    pub(in crate::cache) fn mapping() -> Arc<SharedMemory> {
         let mut registry = Registry::new();
         crate::register(&mut registry).unwrap();
         let mut config = Config::default();
@@ -95,51 +191,205 @@ mod tests {
         let writer = Epochs::attach(&memory).unwrap();
         let mut alias = [0; 32];
         alias[0] = 64; // 16 KiB / 256 bytes per counter.
-        writer.invalidate(&[0; 32]);
-        assert_eq!(reader.generation(&[0; 32]), 1);
-        assert_eq!(reader.generation(&alias), 1);
-        assert_eq!(reader.generation(&[1; 32]), 0);
+        writer.invalidate(&[0; 32], &[0]);
+        assert_eq!(reader.generation(&[0; 32], &[0]), 1);
+        assert_eq!(reader.generation(&alias, &[0]), 1);
+        assert_eq!(reader.generation(&[1; 32], &[0]), 0);
         drop(writer);
         let replacement = Epochs::attach(&memory).unwrap();
         assert_eq!(reader.nonce(), replacement.nonce());
-        assert_eq!(replacement.generation(&[0; 32]), 1);
-        replacement.invalidate(&alias);
-        assert_eq!(reader.generation(&[0; 32]), 2);
+        assert_eq!(replacement.generation(&[0; 32], &[0]), 1);
+        replacement.invalidate(&alias, &[0]);
+        assert_eq!(reader.generation(&[0; 32], &[0]), 2);
         let separate = Epochs::attach(&mapping()).unwrap();
         assert_ne!(reader.nonce(), separate.nonce());
-        assert_eq!(separate.generation(&[0; 32]), 0);
+        assert_eq!(separate.generation(&[0; 32], &[0]), 0);
     }
 
-    #[test]
-    fn writes_from_an_uncached_generation_revoke_cached_gets() {
-        use crate::{ExchangeContext, Handler, HttpConfig, Router};
+    fn generation(memory: &Arc<SharedMemory>, text: &str) -> (Router, ExchangeContext) {
+        let config: HttpConfig = toml::from_str(text).unwrap();
+        let router = Router::new(&config).unwrap();
+        let mut worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &config,
+        );
+        worker.cache_epochs = Some(Epochs::attach(memory).unwrap());
+        router.on_worker_start(&worker).unwrap();
+        (router, worker)
+    }
+
+    fn check_reload(
+        old: (&str, Option<&str>),
+        new: (&str, Option<&str>),
+        tls: bool,
+        invalidate: bool,
+    ) -> usize {
         let memory = mapping();
-        let build = |text: &str| {
-            let config: HttpConfig = toml::from_str(text).unwrap();
-            let router = Router::new(&config).unwrap();
-            let mut worker = ExchangeContext::new(
-                aeg_maia::net::Connector::new(),
-                aeg_maia::timer::TimerService::new(),
-                &config,
-            );
-            worker.cache_epochs = Some(Epochs::attach(&memory).unwrap());
-            router.on_worker_start(&worker).unwrap();
-            (router, worker)
+        // An old write-only worker completes its POST after the new worker
+        // has already cached the response for the same authority and URI.
+        let (writer, _previous) = generation(
+            &memory,
+            &format!("{}\nroutes = [{{method='POST',status=204}}]", old.0),
+        );
+        let (reader, _current) = generation(
+            &memory,
+            &format!("{}\nroutes = [{{cache={{}},body='file'}}]", new.0),
+        );
+        let writer = writer.for_listener(old.1).unwrap();
+        let reader = reader.for_listener(new.1).unwrap();
+        let request = |method| {
+            let mut ctx = super::super::tests::request(method, "/", "Host: a");
+            if tls {
+                ctx.request.tls = Some(Arc::new(aeg_maia::net::TlsHandshakeInfo {
+                    server_name: Some("a".into()),
+                    client_cert_sha256: None,
+                    negotiated_alpn: None,
+                    protocol_version: None,
+                    cipher_suite: None,
+                    resumed: false,
+                    client_hello: None,
+                }));
+            }
+            ctx
         };
-        let (old, _previous) = build("[[routes]]\nmethod='POST'\nstatus=204");
-        let (reader, _current) = build("[[routes]]\ncache={}\nbody='file'");
-        let request = |method| super::super::tests::request(method, "/", "Host: a");
         let hit = || {
-            reader
-                .handle(&request("GET"))
+            let response = reader.handle(&request("GET"));
+            assert_eq!(response.body.as_ref(), b"file");
+            response
                 .headers
                 .iter()
                 .any(|h| h.name.eq_ignore_ascii_case("age"))
         };
         assert!(!hit());
         assert!(hit());
-        assert_eq!(old.handle(&request("POST")).status, 204);
-        assert!(!hit());
+        VERSION_CHECKS.set(0);
+        assert!(hit());
+        let steady_checks = VERSION_CHECKS.get();
+        assert_eq!(writer.handle(&request("POST")).status, 204);
+        assert_eq!(hit(), !invalidate, "{old:?} -> {new:?}");
+        steady_checks
+    }
+
+    #[test]
+    fn writes_from_an_uncached_generation_revoke_cached_gets() {
+        check_reload(("", None), ("", None), false, true);
+        // The module-wide cache identity historically survives a complete
+        // change of listen addresses, even without an overlapping socket.
+        check_reload(
+            ("listen = ['127.0.0.1:8080']", None),
+            ("listen = ['127.0.0.1:8081']", None),
+            false,
+            true,
+        );
+    }
+
+    #[test]
+    fn listener_epochs_survive_default_route_migrations_without_crossing_ports() {
+        let shared = ("listen = ['127.0.0.1:8080','127.0.0.1:8081']", None);
+        let partial = (
+            "listen = ['127.0.0.1:8080', {address='127.0.0.1:8081', routes=[]}]",
+            None,
+        );
+        let local = (
+            "[[listeners]]\naddress = '127.0.0.1:8081'",
+            Some("tcp/127.0.0.1:8081"),
+        );
+        let other = (
+            "[[listeners]]\naddress = '127.0.0.1:8082'",
+            Some("tcp/127.0.0.1:8082"),
+        );
+        check_reload(shared, local, false, true);
+        check_reload(local, shared, false, true);
+        check_reload(partial, local, false, false);
+        check_reload(local, partial, false, false);
+        check_reload(shared, other, false, false);
+        check_reload(local, other, false, false);
+    }
+
+    #[test]
+    fn steady_shared_hits_skip_endpoint_scans_until_a_write() {
+        let shared = (
+            "listen = ['127.0.0.1:8080','127.0.0.1:8081','127.0.0.1:8083']",
+            None,
+        );
+        let local = (
+            "[[listeners]]\naddress = '127.0.0.1:8081'",
+            Some("tcp/127.0.0.1:8081"),
+        );
+        let other = (
+            "[[listeners]]\naddress = '127.0.0.1:8082'",
+            Some("tcp/127.0.0.1:8082"),
+        );
+        assert_eq!(check_reload(shared, shared, false, true), 0);
+        assert_eq!(check_reload(local, shared, false, true), 0);
+        assert_eq!(check_reload(other, shared, false, false), 0);
+    }
+
+    #[test]
+    fn listener_epochs_follow_both_transports_on_split_and_merge() {
+        let prefix = "tls = {certificate='cert', private_key='key'}\n[[listeners]]\naddress='127.0.0.1:8443'";
+        let tcp = (prefix, Some("tcp/127.0.0.1:8443"));
+        let quic = format!("{prefix}\nversions = ['v3']");
+        let udp = (quic.as_str(), Some("udp/127.0.0.1:8443"));
+        let both = format!("{prefix}\nversions = ['v1','v3']");
+        let mixed = (both.as_str(), tcp.1);
+        for split in [tcp, udp] {
+            check_reload(split, mixed, true, true);
+            check_reload(mixed, split, true, true);
+        }
+        check_reload(tcp, udp, true, false);
+        check_reload(udp, tcp, true, false);
+    }
+
+    #[test]
+    fn listener_epochs_only_overlap_when_the_endpoint_serves_the_same_scheme() {
+        let shared = (
+            r#"
+                tls = {certificate="cert", private_key="key"}
+                listen = [{address="127.0.0.1:8080"}, {address="127.0.0.1:8443", tls=true}]
+            "#,
+            None,
+        );
+        let local = (
+            "tls = {certificate='cert', private_key='key'}\n[[listeners]]\naddress='127.0.0.1:8080'",
+            Some("tcp/127.0.0.1:8080"),
+        );
+        check_reload(shared, local, true, false);
+        check_reload(local, shared, true, false);
+    }
+
+    #[test]
+    fn disk_namespaces_isolate_matching_route_indices_on_distinct_listeners() {
+        use crate::cache::Cache;
+        let config: HttpConfig = toml::from_str(
+            r#"
+                listen = ["127.0.0.1:8080"]
+                tls = {certificate="cert", private_key="key"}
+                [[listeners]]
+                address = "127.0.0.1:8443"
+                routes = [{cache={}}]
+                [[listeners]]
+                address = "127.0.0.1:8443"
+                versions = ["v3"]
+                routes = [{cache={}}]
+            "#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let (_, worker) = generation(&mapping(), "");
+        let namespaces = || {
+            config
+                .routing_scopes()
+                .map(|routing| {
+                    let scope = Scope::new(&config, routing, routing.key().as_deref());
+                    Cache::for_route(&Default::default(), 0, 0, &scope).namespace(&worker)
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = namespaces();
+        assert_eq!(before.len(), 3);
+        assert_eq!(namespaces(), before);
     }
 
     #[test]
@@ -213,6 +463,7 @@ mod tests {
         for zone in [
             ZoneSpec::raw("http::cache_epochs", 8),
             ZoneSpec::atomic("http::cache_epochs", 8),
+            ZoneSpec::atomic("http::cache_epochs", 8).schema(1, u64::from_le_bytes(*b"CACHEEP1")),
         ] {
             let zones = [ZoneSpec::raw("http::admission", 8), zone];
             let memory = Arc::new(SharedMemory::create_with_zones(4096, &zones).unwrap());

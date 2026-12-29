@@ -333,7 +333,7 @@ fn invalid_actions_are_closed_and_claimed_uploads_discard_only_after_access() {
 
 #[test]
 fn custom_upload_dispatch_retains_original_validation_and_metadata_order() {
-    use crate::{admission::Admission, router::GuardedHandler};
+    use crate::{admission::Admission, router::VirtualHostMatcher};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
@@ -365,7 +365,7 @@ fn custom_upload_dispatch_retains_original_validation_and_metadata_order() {
     let c = config("{name='server_rewrite',options={from='/from',to='/to'}}");
     let w = worker(&c);
     let inner = Arc::new(Upload::default());
-    let outer = GuardedHandler::new(&c, inner.clone()).unwrap();
+    let outer = VirtualHostMatcher::with_custom(&c, inner.clone()).unwrap();
     let admission = Admission::new(c.max_buffer_bytes);
     let mut lease = admission
         .acquire("192.0.2.8:1234".parse().unwrap(), &c)

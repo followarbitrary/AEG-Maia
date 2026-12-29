@@ -378,7 +378,7 @@ mod tests {
                 .all(|(name, _)| matches!(name, Cow::Borrowed(_)))
         );
         assert!(matches!(fields[4].0, Cow::Owned(_)));
-        let (req, _) = crate::v3::headers::request(fields, &Default::default()).unwrap();
+        let (req, _) = crate::v3::headers::request(fields, &Default::default(), false).unwrap();
         assert_eq!(req.host(), Some("a"));
         assert_eq!(req.header("x"), Some("v"));
     }

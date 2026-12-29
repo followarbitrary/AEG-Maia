@@ -401,7 +401,8 @@ impl RequestStream {
             qpack::put_integer(&mut control.feedback, 0x80, 7, self.id);
         }
         if self.phase == Phase::Head {
-            let (head, length) = headers::request(fields, config).map_err(Http)?;
+            let (head, length) =
+                headers::request(fields, config, control.advertised_connect).map_err(Http)?;
             self.phase = if head.method == "CONNECT" {
                 Phase::WebSocket
             } else {
@@ -477,6 +478,8 @@ pub(crate) struct Control {
     blocked: Vec<Waiter>,
     critical: [bool; 4],
     settings: bool,
+    // The local setting controls request decoding, independently of the peer's.
+    pub(super) advertised_connect: bool,
     // Only the upstream client consumes the peer's extended CONNECT setting.
     upstream: bool,
     connect_enabled: bool,
@@ -497,6 +500,7 @@ impl Default for Control {
             blocked: Vec::new(),
             critical: [false; 4],
             settings: false,
+            advertised_connect: false,
             upstream: false,
             connect_enabled: false,
             max_push_id: None,

@@ -74,11 +74,11 @@ pub(in crate::reverse_proxy) fn named(
 
 pub(in crate::reverse_proxy) fn inline(
     route: &crate::RouteConfig,
-    site: Option<&crate::SiteConfig>,
+    scope: Option<&crate::config::ProxyScope>,
 ) -> Key {
     key(format!(
         "route {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
-        site.and_then(crate::SiteConfig::upstream_identity),
+        scope,
         route.match_type,
         route.method,
         route.path,
@@ -111,13 +111,16 @@ fn requested(config: &crate::HttpConfig) -> BTreeMap<Key, Layout> {
             );
         }
     }
-    for route in config.all_routes().filter(|r| r.proxy_upstream.is_none()) {
-        let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
-        if nodes > 1 || route.proxy_health.is_some() {
-            groups.insert(
-                inline(route, config.site_for_route(route)),
-                Layout::new(nodes, route.proxy_balance.unwrap_or_default()),
-            );
+    for table in config.proxy_tables() {
+        let scope = table.scope();
+        for route in table.routes.iter().filter(|r| r.proxy_upstream.is_none()) {
+            let nodes = route.proxy_backends.as_ref().map_or(1, Vec::len);
+            if nodes > 1 || route.proxy_health.is_some() {
+                groups.insert(
+                    inline(route, scope.as_ref()),
+                    Layout::new(nodes, route.proxy_balance.unwrap_or_default()),
+                );
+            }
         }
     }
     groups
@@ -550,6 +553,50 @@ mod tests {
         });
         assert!(matches!(result, Err(Access::Failed)));
         assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn listener_routes_and_same_name_sites_have_distinct_pool_and_health_keys() {
+        let listener = r#"
+            [[listeners]]
+            address = "127.0.0.1:8000"
+            [[listeners.routes]]
+            proxy_pass = "127.0.0.1:8080"
+            proxy_health = {path = "/health"}
+            [[listeners.sites]]
+            server_names = ["edge.test"]
+            [[listeners.sites.routes]]
+            proxy_pass = "127.0.0.1:8080"
+            proxy_health = {path = "/health"}
+            [listeners.sites.upstreams.api]
+            backends = [{address = "127.0.0.1:8080"}]
+            health = {path = "/health"}
+            [[listeners.sites.routes]]
+            path = "/api"
+            proxy_upstream = "api"
+        "#;
+        let text = format!("{listener}{}", listener.replace(":8000", ":8001"));
+        let mut config = HttpConfig::parse(Some(&text.parse().unwrap())).unwrap();
+        let keys = |config: &HttpConfig| {
+            let regions = requested(config);
+            assert_eq!(regions.len(), 6);
+            let mut pools = std::collections::HashSet::new();
+            for table in config.proxy_tables().skip(1) {
+                let proxy = crate::ReverseProxyHandler::from_route(
+                    &table.routes[0],
+                    table.scope(),
+                    &Default::default(),
+                )
+                .unwrap();
+                assert!(pools.insert(proxy.group.nodes[0].key.clone()));
+                assert!(regions.contains_key(&proxy.region.unwrap()));
+            }
+            assert_eq!(pools.len(), 4);
+            (pools, regions)
+        };
+        let before = keys(&config);
+        config.listeners.reverse();
+        assert_eq!(keys(&config), before);
     }
 
     #[test]

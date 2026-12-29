@@ -10,8 +10,13 @@ fn failure(error: fields::Error) -> u16 {
     }
 }
 
-pub(super) fn request(fields: Fields, config: &HttpConfig) -> Result<(Request, Option<u64>), u16> {
-    let (request, len) = fields::request(fields, Protocol::H3, config).map_err(failure)?;
+pub(super) fn request(
+    fields: Fields,
+    config: &HttpConfig,
+    advertised_connect: bool,
+) -> Result<(Request, Option<u64>), u16> {
+    let (request, len) =
+        fields::request(fields, Protocol::H3, config, advertised_connect).map_err(failure)?;
     Ok((request, len.map(|v| v as u64)))
 }
 
@@ -116,7 +121,7 @@ mod tests {
     }
 
     fn parse(fields: Fields) -> Result<(Request, Option<u64>), u16> {
-        request(fields, &HttpConfig::default())
+        request(fields, &HttpConfig::default(), false)
     }
 
     #[test]

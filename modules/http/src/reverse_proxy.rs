@@ -17,7 +17,7 @@ mod tls;
 mod upload;
 use upload::{Destination, RequestBody, Upload};
 
-use crate::config::{default_group_limit, validate_proxy_limit};
+use crate::config::{ProxyScope, default_group_limit, validate_proxy_limit};
 pub(crate) use balance::shared::{SharedWorker, regions};
 use balance::{
     Group, Policy, Selection,
@@ -62,9 +62,9 @@ enum Target {
 // to match, even when two routes resolve to the same socket address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
-    // Site-local proxies share idle sockets only within their site.
+    // Local proxies share sockets only within their listener and site.
     // Explicit global groups use the worker's original, unscoped pool.
-    site: Option<Arc<str>>,
+    site: Option<Arc<ProxyScope>>,
     authority: String,
     // Keep both the transport destination (including Unix paths) and the
     // HTTP virtual host in the identity used by all three connection pools.
@@ -151,7 +151,7 @@ impl Upstream {
         self,
         weight: u16,
         max_in_flight: usize,
-        site: Option<Arc<str>>,
+        site: Option<Arc<ProxyScope>>,
         contexts: &TlsContextManager,
     ) -> Result<Origin, String> {
         let authority = self.authority();
@@ -440,13 +440,13 @@ impl ReverseProxyHandler {
     pub(crate) fn from_named(
         name: &str,
         config: &crate::UpstreamConfig,
-        site: Option<&crate::SiteConfig>,
+        scope: Option<ProxyScope>,
         group_version: ProxyHttpVersion,
         contexts: &TlsContextManager,
     ) -> Result<Self, String> {
-        let mut proxy = Self::build_in_site(
+        let mut proxy = Self::build_in_scope(
             contexts,
-            site,
+            scope,
             &config.backends,
             config.tls.as_ref(),
             config.health.as_ref(),
@@ -463,12 +463,13 @@ impl ReverseProxyHandler {
 
     pub(crate) fn from_route(
         route: &crate::RouteConfig,
-        site: Option<&crate::SiteConfig>,
+        scope: Option<ProxyScope>,
         contexts: &TlsContextManager,
     ) -> Result<Self, String> {
-        let mut proxy = Self::build_in_site(
+        let region = shared::inline(route, scope.as_ref());
+        let mut proxy = Self::build_in_scope(
             contexts,
-            site,
+            scope,
             &route_nodes(route)?,
             route.proxy_tls.as_ref(),
             route.proxy_health.as_ref(),
@@ -481,7 +482,7 @@ impl ReverseProxyHandler {
                 sticky_cookie: route.proxy_sticky_cookie.as_deref(),
             },
         )?;
-        proxy.region = Some(shared::inline(route, site));
+        proxy.region = Some(region);
         proxy.with_route_options(route)
     }
 
@@ -502,7 +503,7 @@ impl ReverseProxyHandler {
         health: Option<&ProxyHealthConfig>,
         max_in_flight: usize,
     ) -> Result<Self, String> {
-        Self::build_in_site(
+        Self::build_in_scope(
             &TlsContextManager::default(),
             None,
             backends,
@@ -513,9 +514,9 @@ impl ReverseProxyHandler {
         )
     }
 
-    fn build_in_site(
+    fn build_in_scope(
         contexts: &TlsContextManager,
-        site: Option<&crate::SiteConfig>,
+        scope: Option<ProxyScope>,
         backends: &[ProxyBackend],
         options: Option<&ProxyTlsConfig>,
         health: Option<&ProxyHealthConfig>,
@@ -526,17 +527,7 @@ impl ReverseProxyHandler {
             .balance
             .validate(policy.hash_key, policy.sticky_cookie)?;
         validate_proxy_limit("max_in_flight", max_in_flight)?;
-        // The pool never crosses a worker generation. A validated primary
-        // name is unique within this config and shared by all aliases.
-        let scope: Option<Arc<str>> = match site {
-            Some(site) => Some(Arc::from(
-                site.server_names
-                    .first()
-                    .ok_or("proxy site requires a server name")?
-                    .as_str(),
-            )),
-            None => None,
-        };
+        let scope = scope.map(Arc::new);
         let nodes = parse_nodes(backends, options, health)?
             .into_iter()
             .zip(backends)

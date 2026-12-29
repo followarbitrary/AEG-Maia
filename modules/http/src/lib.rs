@@ -70,7 +70,7 @@ use aeg_maia::config::Config;
 use aeg_maia::logging::Level;
 use aeg_maia::module::{Module, QuicReceiveQueues, WorkerContext};
 use aeg_maia::net::tls::{ClientTlsDeclaration, TcpTlsContext, TlsContextManager, TlsContextSpec};
-use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver};
+use aeg_maia::net::{AcceptedConnection, Connector, ListenerSpec, Resolver, quic};
 use aeg_maia::timer::TimerService;
 use aeg_maia::variables::RegistryBuilder;
 use config::TcpMode;
@@ -194,6 +194,7 @@ impl ExchangeContext {
 struct TcpListenerPolicy {
     mode: TcpMode,
     tls: Option<TcpTlsContext>,
+    matcher: Arc<router::VirtualHostMatcher>,
 }
 
 struct WorkerState {
@@ -202,7 +203,6 @@ struct WorkerState {
     #[cfg(target_os = "linux")]
     balance_proxy_connections: bool,
     access_fields: types::AccessFields,
-    handler: Arc<dyn Handler>,
     connections: Scheduler,
     // A rejected connection can only receive the fixed 503. Never parse a
     // request or assign application buffers to one of these sockets.
@@ -311,6 +311,20 @@ fn listener_specs(config: &Config, udp: bool) -> Result<Vec<ListenerSpec>, Strin
     Ok(specs)
 }
 
+fn quic_listener_limits(
+    config: &HttpConfig,
+    shared: &mut Option<quic::Config>,
+    handshake_timeout_ms: u64,
+) -> quic::Config {
+    // The drain timeout scans every published route. Only the handshake
+    // timeout varies between the worker's QUIC listeners.
+    let base = shared.get_or_insert_with(|| v3::limits(config, handshake_timeout_ms));
+    quic::Config {
+        handshake_timeout_ms,
+        ..*base
+    }
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn multiplexed_accept_budget(config: &HttpConfig, workers: usize, budget: usize) -> usize {
     // ALPN is still unknown at accept time. A TLS burst can grow the core
@@ -338,6 +352,7 @@ fn balance_proxy_connections(config: &HttpConfig) -> bool {
 // Admission has recorded whether HTTP/1 can serve static files. TCP and
 // HTTP/3 share one immutable worker policy after route compilation.
 fn worker_config(mut config: HttpConfig) -> Arc<HttpConfig> {
+    config.websocket_routes_compiled = config.has_websocket_routes();
     config.routes = Vec::new();
     config.phase_modules = Vec::new();
     config.sites = Vec::new();
@@ -511,7 +526,7 @@ impl Module for HttpModule {
     }
 
     fn shared_regions(&self, config: &Config) -> Result<Vec<aeg_maia::memory::RegionSpec>, String> {
-        let http = HttpConfig::parse(config.modules.get(self.name()))?;
+        let http = HttpConfig::parse_for_runtime(config.modules.get(self.name()))?;
         // Keep one immutable layout across changes to listeners, routing,
         // worker counts and live limits. Older workers may still be draining.
         let bytes = config.memory.region_bytes;
@@ -541,19 +556,27 @@ impl Module for HttpModule {
     }
 
     fn start(&self, ctx: &WorkerContext) -> Result<(), String> {
-        let mut config = HttpConfig::parse(ctx.config.modules.get(self.name()))?;
+        let mut config = HttpConfig::parse_for_runtime(ctx.config.modules.get(self.name()))?;
         let phases = phase::PhaseEngine::compile(&config, &self.submodules)?;
         config.access_log &= ctx.logger.enabled(Level::Info);
         let enabled = config.has_listeners();
+        let custom = self
+            .handler_factory
+            .as_ref()
+            .map(|factory| factory(ctx, &config))
+            .transpose()?;
+        let (handler, forwarded_hosts) = router::worker_handler(&config, custom, &ctx.tls)?;
         // Resolve every handle before starting hooks. Each QUIC endpoint owns
         // all receive queues for its listeners and no queues from other policies.
         let mut tcp = HashMap::new();
         let mut quic = Vec::new();
+        let mut shared_limits = None;
         for group in config.listener_groups() {
             if group.addresses.is_empty() {
                 continue;
             }
             let context = group.context_name();
+            let matcher = Arc::new(handler.for_listener(group.routing.key().as_deref())?);
             if let Some(mode) = group.tcp_mode() {
                 let tls = group
                     .tls
@@ -565,6 +588,7 @@ impl Module for HttpModule {
                         TcpListenerPolicy {
                             mode,
                             tls: tls.clone(),
+                            matcher: matcher.clone(),
                         },
                     );
                 }
@@ -579,16 +603,11 @@ impl Module for HttpModule {
                     );
                 }
                 // Derive the drain guard before worker_config drops route definitions.
-                let limits = v3::limits(&config, tls.handshake_timeout_ms());
-                quic.push((tls, limits, sockets));
+                let limits =
+                    quic_listener_limits(&config, &mut shared_limits, tls.handshake_timeout_ms());
+                quic.push((matcher, tls, limits, sockets));
             }
         }
-        let custom = self
-            .handler_factory
-            .as_ref()
-            .map(|factory| factory(ctx, &config))
-            .transpose()?;
-        let (handler, forwarded_hosts) = router::worker_handler(&config, custom, &ctx.tls)?;
         let mut exchanges = ExchangeContext::for_worker(
             ctx.connector.clone(),
             ctx.timers.clone(),
@@ -607,7 +626,6 @@ impl Module for HttpModule {
         )?);
         #[cfg(target_os = "linux")]
         let balance_proxy_connections = balance_proxy_connections(&config);
-        config.websocket_routes_compiled = websocket::extended::enabled(&config);
         let admission = Admission::shared(
             memory,
             &config,
@@ -641,18 +659,17 @@ impl Module for HttpModule {
             exchanges: Arc::new(exchanges),
             refresh_allowed: false,
             config,
-            handler,
             connections: Scheduler::new(ctx.timers.clone()),
             #[cfg(windows)]
             rejected: Vec::new(),
             draining: false,
         };
         if enabled {
-            state.handler.on_worker_start(&state.exchanges)?;
-            for (tls, limits, sockets) in quic {
+            handler.on_worker_start(&state.exchanges)?;
+            for (matcher, tls, limits, sockets) in quic {
                 state
                     .quic
-                    .push(v3::start(ctx, &state, tls, limits, sockets));
+                    .push(v3::start(ctx, &state, matcher, tls, limits, sockets));
             }
         }
         *self.state.lock().map_err(|_| "http state poisoned")? = Some(state);
@@ -770,7 +787,7 @@ impl Module for HttpModule {
         };
         state
             .connections
-            .insert(connection, &state.config)
+            .insert(connection, &state.config, policy.matcher.clone())
             .map(|_| ())
     }
 
@@ -778,12 +795,9 @@ impl Module for HttpModule {
         let logs = {
             let mut guard = self.state.lock().map_err(|_| "http state poisoned")?;
             let state = guard.as_mut().ok_or("HTTP module has not started")?;
-            state.connections.network_ready(
-                ids,
-                &state.config,
-                state.handler.as_ref(),
-                state.draining,
-            )?
+            state
+                .connections
+                .network_ready(ids, &state.config, state.draining)?
         };
         // As with callbacks in tick, never invoke log resolvers under the state lock.
         for access in logs {
@@ -821,9 +835,7 @@ impl Module for HttpModule {
             }
             // Both transports get their own bounded turn on mixed listeners.
             let tcp_logs = if !state.tcp.is_empty() {
-                state
-                    .connections
-                    .tick(&state.config, state.handler.as_ref(), state.draining)?
+                state.connections.tick(&state.config, state.draining)?
             } else {
                 Vec::new()
             };
@@ -995,7 +1007,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let limits = v3::limits(&config, 5_000);
+        config::DRAIN_TIMEOUT_SCANS.set(0);
+        let mut shared_limits = None;
+        let limits = quic_listener_limits(&config, &mut shared_limits, 5_000);
+        let other = quic_listener_limits(&config, &mut shared_limits, 7_000);
+        assert_eq!(limits.handshake_timeout_ms, 5_000);
+        assert_eq!(other.handshake_timeout_ms, 7_000);
+        assert_eq!(limits.drain_timeout_ms, other.drain_timeout_ms);
+        assert_eq!(config::DRAIN_TIMEOUT_SCANS.get(), 1);
         let config = worker_config(config);
         assert_eq!(config.effective_proxy_response_timeout_ms(), 1000);
         assert_eq!(limits.drain_timeout_ms, 30_000 + 15_000 + 60_000 + 30_000);
@@ -1164,6 +1183,93 @@ mod tests {
         }
         config.memory.region_bytes = 8 * 1024 * 1024;
         assert!(registry.shared_plan(&config).is_ok());
+    }
+
+    #[test]
+    fn unpublished_defaults_still_validate_but_do_not_open_static_directories() {
+        let source = r#"
+            listen = [{address = "127.0.0.1:8080", sites = []}]
+            routes = [{static_root = "missing/unused-static-root"}]
+        "#;
+        let value = source.parse().unwrap();
+        let configured = HttpConfig::parse(Some(&value)).unwrap();
+        assert!(Router::new(&configured).is_err());
+        let runtime = HttpConfig::parse_for_runtime(Some(&value)).unwrap();
+        router::worker_handler(&runtime, None, &Default::default()).unwrap();
+        let invalid = source
+            .replace("missing/unused-static-root", "")
+            .parse()
+            .unwrap();
+        let error = HttpConfig::parse_for_runtime(Some(&invalid)).unwrap_err();
+        assert!(error.contains("static_root"), "{error}");
+    }
+
+    #[test]
+    fn unpublished_default_probes_do_not_reserve_stream_capacity() {
+        let mut config = Config::default();
+        let capacity = admission::capacity(config.memory.region_bytes);
+        let source = format!(
+            r#"
+            max_connections = {capacity}
+            [upstreams.api]
+            backends = [{{address = "127.0.0.1:8082"}}]
+            health = {{path = "/ready"}}
+            [[routes]]
+            proxy_upstream = "api"
+            proxy_http_version = "v2"
+            [[listeners]]
+            address = "127.0.0.1:8080"
+            routes = [{{proxy_upstream = "api"}}]
+            "#
+        );
+        let module = HttpModule::new();
+        config
+            .modules
+            .insert("http".into(), source.parse().unwrap());
+        module.shared_regions(&config).unwrap();
+        let inherited = format!("{source}\n[[listeners]]\naddress='127.0.0.1:8081'");
+        config
+            .modules
+            .insert("http".into(), inherited.parse().unwrap());
+        let error = module.shared_regions(&config).unwrap_err();
+        assert!(error.contains("plus 1 stream records"), "{error}");
+    }
+
+    #[test]
+    fn unpublished_defaults_validate_explicit_tls_files_without_binding_contexts() {
+        let value = toml::from_str(
+            r#"
+            [upstreams.api]
+            backends = [{address = "https://live.test"}]
+            tls = {verify = false}
+            [upstreams.unused]
+            backends = [{address = "https://unused.test"}]
+            [[routes]]
+            proxy_upstream = "unused"
+            [[sites]]
+            server_names = ["inactive.test"]
+            [[sites.routes]]
+            proxy_pass = "https://inactive.test"
+            proxy_tls = {ca_file = "missing/roots.pem"}
+            [[listeners]]
+            address = "127.0.0.1:8080"
+            routes = [{proxy_upstream = "api"}]
+            "#,
+        )
+        .unwrap();
+        let module = HttpModule::new();
+        let declarations = module.client_tls_policies(Some(&value)).unwrap();
+        let bound: Vec<_> = declarations
+            .iter()
+            .filter(|decl| !decl.protocols.is_empty())
+            .map(|decl| decl.location.as_str())
+            .collect();
+        assert_eq!(bound, [r#"upstreams["api"].tls"#]);
+        let error = module.validate(Some(&value)).unwrap_err();
+        assert!(
+            error.contains("sites[0].routes[0].proxy_tls.ca_file"),
+            "{error}"
+        );
     }
 
     #[test]

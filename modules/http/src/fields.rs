@@ -175,6 +175,7 @@ pub(crate) fn request(
     fields: Vec<Field>,
     protocol: Protocol,
     config: &HttpConfig,
+    advertised_connect: bool,
 ) -> Result<(Request, Option<usize>), Error> {
     let tls = !matches!(protocol, Protocol::H2 { tls: false });
     let h3 = matches!(protocol, Protocol::H3);
@@ -193,11 +194,7 @@ pub(crate) fn request(
     // Ordinary CONNECT never reaches a route. Only an advertised WebSocket
     // extended CONNECT can enter the multiplexed WebSocket stream driver.
     let extended = if let Some(name) = pseudo.protocol {
-        if method != "CONNECT"
-            || !is_token(&name)
-            || authority.is_none()
-            || !crate::websocket::extended::enabled(config)
-        {
+        if !advertised_connect || method != "CONNECT" || !is_token(&name) || authority.is_none() {
             return Err(Error::Malformed);
         }
         if name != "websocket" {

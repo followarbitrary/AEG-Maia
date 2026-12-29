@@ -64,6 +64,7 @@ pub(super) struct Session {
     pub(super) drain_until: Option<Instant>,
     pub(super) settings_deadline: Option<Instant>,
     pub(super) initial_settings: bool,
+    advertised_connect: bool,
     pub(super) hpack: hpack::Context,
     block: Option<Block>,
     admission_deferrals: u8,
@@ -97,6 +98,7 @@ impl Session {
             drain_until: None,
             settings_deadline: None,
             initial_settings: true,
+            advertised_connect: false,
             hpack: hpack::Context::default(),
             block: None,
             admission_deferrals: 0,
@@ -113,7 +115,12 @@ impl Session {
         }
     }
 
-    pub(super) fn start(&mut self, config: &HttpConfig, now: Instant) {
+    pub(super) fn start(
+        &mut self,
+        config: &HttpConfig,
+        handler: &dyn crate::Handler,
+        now: Instant,
+    ) {
         let mut settings = [0; 24];
         let mut len = 12;
         settings[1] = 3;
@@ -135,7 +142,8 @@ impl Session {
             settings[14..18].copy_from_slice(&(self.stream_receive_limit as u32).to_be_bytes());
             len = 18;
         }
-        if crate::websocket::extended::enabled(config) {
+        self.advertised_connect = handler.websocket_enabled(config);
+        if self.advertised_connect {
             // RFC 8441 §3. Only advertise Extended CONNECT on opted-in listeners.
             settings[len..len + 6].copy_from_slice(&[0, 8, 0, 0, 0, 1]);
             len += 6;
@@ -446,7 +454,16 @@ impl Session {
         };
         self.last_accepted = id;
         turn.rate_now = self.streams.rate_now(turn.now);
-        let stream = match Stream::new(id, fields, end, started, self.initial_window, lease, turn) {
+        let decoded = fields.ok_or(431u16).and_then(|fields| {
+            super::message::request(
+                fields,
+                turn.tls.is_some(),
+                turn.config,
+                self.advertised_connect,
+            )
+        });
+        let stream = match Stream::new(id, decoded, end, started, self.initial_window, lease, turn)
+        {
             Ok(stream) => stream,
             Err(code) => {
                 self.reset(id, code);

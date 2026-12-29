@@ -12,6 +12,13 @@ fn invoke(args: &[&str]) -> Output {
     Command::new(binary).args(args).output().unwrap()
 }
 
+fn examples() -> PathBuf {
+    std::env::var_os("AEG_MAIA_TEST_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .join("examples")
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn new() -> Self {
@@ -22,6 +29,21 @@ impl Scratch {
         ));
         std::fs::create_dir(&path).unwrap();
         Self(path)
+    }
+    fn unified_example(&self, options: &[&str]) -> Config {
+        let source = examples();
+        let mut text = std::fs::read_to_string(source.join("maia.toml")).unwrap();
+        for name in options {
+            text = enable_optional(&text, name);
+        }
+        // Preserve relative includes while editing only the temporary entry file.
+        std::fs::create_dir_all(self.0.join("listeners")).unwrap();
+        for relative in ["listeners/http.toml", "listeners/https.toml"] {
+            std::fs::copy(source.join(relative), self.0.join(relative)).unwrap();
+        }
+        let entry = self.0.join("maia.toml");
+        std::fs::write(&entry, text).unwrap();
+        Config::load(entry).unwrap()
     }
     fn check(&self, config: &Config) -> Output {
         let path = self.0.join("config.toml");
@@ -43,15 +65,10 @@ fn assembled_cli_preserves_help_and_example_checks() {
     assert!(usage.contains("USAGE:"));
     assert!(usage.contains("reload-if-changed"));
     assert!(usage.contains("reopen"));
-    let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    for example in ["examples/maia.toml", "examples/http-sites.toml"] {
-        let path = root.join(example);
-        let result = invoke(&["check", "-c", path.to_str().unwrap()]);
-        assert!(result.status.success(), "{example}: {result:?}");
-        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
-    }
+    let path = examples().join("maia.toml");
+    let result = invoke(&["check", "-c", path.to_str().unwrap()]);
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "ok");
 }
 
 #[test]
@@ -117,8 +134,7 @@ fn enable_optional(text: &str, name: &str) -> String {
 #[test]
 fn unified_example_optional_echo_tables_validate() {
     let scratch = Scratch::new();
-    let text = enable_optional(include_str!("../examples/maia.toml"), "ECHO");
-    let config: Config = toml::from_str(&text).unwrap();
+    let config = scratch.unified_example(&["ECHO"]);
     assert!(config.modules.contains_key("echo"));
     assert!(config.modules.contains_key("echo_secondary"));
     let result = scratch.check(&config);
@@ -126,11 +142,79 @@ fn unified_example_optional_echo_tables_validate() {
 }
 
 #[test]
+fn unified_example_appends_optional_routes_to_the_http_include() {
+    let scratch = Scratch::new();
+    let config = scratch.unified_example(&["PROXY", "UPSTREAM", "BALANCED"]);
+    let http = &config.modules["http"];
+    assert!(http.get("routes").is_none());
+    let routes = http["listeners"][0]["routes"].as_array().unwrap();
+    for path in ["/health", "/api/", "/shared/", "/balanced/"] {
+        assert!(
+            routes.iter().any(|r| r["path"].as_str() == Some(path)),
+            "{path}"
+        );
+    }
+    let result = scratch.check(&config);
+    assert!(result.status.success(), "{result:?}");
+}
+
+fn check_listener_routes(config: &Config) {
+    fn body<'a>(owner: &'a toml::Value, path: &str) -> Option<&'a str> {
+        let routes = owner["routes"].as_array().unwrap();
+        let route = routes
+            .iter()
+            .find(|route| route["path"].as_str() == Some(path))?;
+        route["body"].as_str()
+    }
+
+    let listeners = config.modules["http"]["listeners"].as_array().unwrap();
+    assert_eq!(listeners.len(), 2);
+    let http = &listeners[0];
+    assert_eq!(http["address"].as_str(), Some("127.0.0.1:8080"));
+    assert_eq!(http["tls"].as_bool(), Some(false));
+    assert_eq!(http["routes"].as_array().unwrap().len(), 6);
+    assert_eq!(body(http, "/health"), Some("ok\n"));
+    assert_eq!(body(http, "/admin"), None);
+
+    let https = &listeners[1];
+    assert_eq!(https["address"].as_str(), Some("127.0.0.1:8443"));
+    assert_eq!(https["tls"].as_bool(), Some(true));
+    assert_eq!(
+        https["versions"],
+        toml::Value::try_from(["v1", "v2", "v3"]).unwrap()
+    );
+    let site = &https["sites"][0];
+    assert_eq!(site["server_names"][0].as_str(), Some("localhost"));
+    assert_eq!(body(site, "/health"), Some("admin\n"));
+    assert_eq!(body(site, "/admin"), Some("TLS only\n"));
+}
+
+#[test]
 fn unified_example_optional_tls_session_and_sni_validate_with_real_pem() {
     let scratch = Scratch::new();
-    let text = enable_optional(include_str!("../examples/maia.toml"), "TLS");
-    let text = enable_optional(&text, "SNI");
-    let mut config: Config = toml::from_str(&text).unwrap();
+    let mut config = scratch.unified_example(&["TLS"]);
+    check_listener_routes(&config);
+    let mut with_sni = scratch.unified_example(&["TLS", "SNI"]);
+    // Legacy listeners share both top-level routes and virtual hosts.
+    let mut shared: Config = toml::from_str(
+        r#"
+        [process]
+        listen = []
+
+        [modules.http]
+        listen = [
+            { address = "127.0.0.1:8080" },
+            { address = "127.0.0.1:8443", versions = ["v1", "v2", "v3"], tls = true }
+        ]
+        routes = [{ path = "/health", body = "ok" }]
+        sites = [{ server_names = ["api.example.test"], routes = [{ path = "/health", body = "api" }] }]
+
+        [modules.http.tls]
+        certificate = "certs/localhost.pem"
+        private_key = "certs/localhost-key.pem"
+        "#,
+    )
+    .unwrap();
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".into(), "api.example.test".into()])
             .unwrap();
@@ -138,30 +222,22 @@ fn unified_example_optional_tls_session_and_sni_validate_with_real_pem() {
     let private_key = scratch.0.join("private-key.pem");
     std::fs::write(&certificate, cert.cert.pem()).unwrap();
     std::fs::write(&private_key, cert.key_pair.serialize_pem()).unwrap();
-    let http = config.modules.get_mut("http").unwrap();
-    http["listen"][0]
-        .as_table_mut()
-        .unwrap()
-        .insert("tls".into(), true.into());
-    let tls = &mut http["tls"];
-    tls["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
-    tls["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
-    tls["sni"][0]["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
-    tls["sni"][0]["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
-    let result = scratch.check(&config);
-    assert!(result.status.success(), "{:?}", result);
+    let http = with_sni.modules.get_mut("http").unwrap();
+    http["tls"]["sni"][0]["certificate"] = certificate.to_str().unwrap().into();
+    http["tls"]["sni"][0]["private_key"] = private_key.to_str().unwrap().into();
 
-    let mut mixed: Config =
-        toml::from_str(include_str!("../examples/http-listeners.toml")).unwrap();
-    let tls = &mut mixed.modules.get_mut("http").unwrap()["tls"];
-    tls["certificate"] = toml::Value::String(certificate.to_str().unwrap().into());
-    tls["private_key"] = toml::Value::String(private_key.to_str().unwrap().into());
-    let result = scratch.check(&mixed);
-    assert!(result.status.success(), "{:?}", result);
+    for example in [&mut config, &mut with_sni, &mut shared] {
+        let tls = &mut example.modules.get_mut("http").unwrap()["tls"];
+        tls["certificate"] = certificate.to_str().unwrap().into();
+        tls["private_key"] = private_key.to_str().unwrap().into();
+        let result = scratch.check(example);
+        assert!(result.status.success(), "{result:?}");
+    }
 
     std::fs::remove_file(private_key).unwrap();
-    assert!(!scratch.check(&config).status.success());
-    assert!(!scratch.check(&mixed).status.success());
+    for example in [&config, &with_sni, &shared] {
+        assert!(!scratch.check(example).status.success());
+    }
 }
 
 #[test]

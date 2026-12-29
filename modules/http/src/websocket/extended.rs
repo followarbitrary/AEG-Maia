@@ -12,10 +12,6 @@ use std::io::{self, Read, Write};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
-pub(crate) fn enabled(cfg: &HttpConfig) -> bool {
-    cfg.websocket_routes_compiled || cfg.all_routes().any(|route| route.websocket)
-}
-
 pub(crate) struct Opening {
     request: Option<Result<Upgrade, Response>>,
     started: Instant,

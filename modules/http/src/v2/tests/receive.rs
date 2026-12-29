@@ -124,7 +124,7 @@ fn initial_upload_windows_follow_the_available_buffer_budget() {
     let mut sibling = client.session.lease.for_stream().unwrap();
     assert!(sibling.retain(client.cfg.max_buffer_bytes - minimum));
     client.session = Session::new(client.session.lease);
-    client.session.start(&client.cfg, client.start);
+    client.session.start(&client.cfg, &App, client.start);
     assert!(client.tick(0));
     assert_eq!(advertised(&client), (65_535, 65_535));
 }

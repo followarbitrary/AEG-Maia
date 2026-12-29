@@ -43,7 +43,7 @@ fn with_stream(
     .map(|(name, value)| (name.as_bytes().into(), value.as_bytes().to_vec()));
     let mut stream = Stream::new(
         1,
-        Some(fields.into()),
+        message::request(fields.into(), false, &config, false),
         end,
         turn.now,
         0,

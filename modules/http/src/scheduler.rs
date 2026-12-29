@@ -248,6 +248,9 @@ struct Alarm {
 
 struct Entry {
     connection: Connection,
+    // The accepting listener owns dispatch, even when negotiation replaces
+    // the codec or a timer resumes the connection in a later turn.
+    handler: Arc<dyn Handler>,
     signal: Arc<Signal>,
     timer: Option<Alarm>,
     last_batch: u64,
@@ -401,6 +404,7 @@ impl Scheduler {
         &mut self,
         connection: impl Into<Connection>,
         config: &HttpConfig,
+        handler: Arc<dyn Handler>,
     ) -> Result<u64, String> {
         let id = self.pool.next_id()?;
         let signal = Arc::new(Signal {
@@ -417,6 +421,7 @@ impl Scheduler {
         }
         let mut entry = Entry {
             connection,
+            handler,
             signal,
             timer: None,
             last_batch: 0,
@@ -455,7 +460,6 @@ impl Scheduler {
         &mut self,
         ids: &[u64],
         config: &HttpConfig,
-        handler: &dyn Handler,
         draining: bool,
     ) -> Result<Vec<AccessLog>, String> {
         let mut logs = Vec::new();
@@ -477,14 +481,8 @@ impl Scheduler {
             ) {
                 entry.signal.continuation.swap(SATISFIED, Ordering::AcqRel);
             }
-            let outcome = entry.drive(
-                &self.timers,
-                config,
-                handler,
-                draining,
-                &mut next_id,
-                Instant::now(),
-            )?;
+            let outcome =
+                entry.drive(&self.timers, config, draining, &mut next_id, Instant::now())?;
             logs.extend(outcome.logs);
             if !outcome.alive {
                 self.pool.release(id);
@@ -496,16 +494,14 @@ impl Scheduler {
     pub(super) fn tick(
         &mut self,
         config: &HttpConfig,
-        handler: &dyn Handler,
         draining: bool,
     ) -> Result<Vec<AccessLog>, String> {
-        self.tick_with_clock(config, handler, draining, Instant::now)
+        self.tick_with_clock(config, draining, Instant::now)
     }
 
     pub(crate) fn tick_with_clock(
         &mut self,
         config: &HttpConfig,
-        handler: &dyn Handler,
         draining: bool,
         mut now: impl FnMut() -> Instant,
     ) -> Result<Vec<AccessLog>, String> {
@@ -560,14 +556,7 @@ impl Scheduler {
                 QUEUED | TIMER_ONLY => {}
                 _ => continue,
             }
-            let outcome = entry.drive(
-                &self.timers,
-                config,
-                handler,
-                draining,
-                &mut next_id,
-                current,
-            )?;
+            let outcome = entry.drive(&self.timers, config, draining, &mut next_id, current)?;
             logs.extend(outcome.logs);
             if !outcome.alive {
                 self.pool.release(id);
@@ -582,7 +571,6 @@ impl Entry {
         &mut self,
         timers: &TimerService,
         config: &HttpConfig,
-        handler: &dyn Handler,
         draining: bool,
         next_id: &mut dyn FnMut(&[u8]) -> Option<String>,
         now: Instant,
@@ -597,6 +585,7 @@ impl Entry {
                 self.connection = next;
             }
         }
+        let handler = self.handler.as_ref();
         let result = match &mut self.connection {
             Connection::Negotiating(slot) => TickResult {
                 alive: slot.is_some(),

@@ -311,3 +311,123 @@ fn exercise_resize(initial: usize, minimum: usize) {
     }
     stop(&mut runtime);
 }
+
+#[test]
+fn listener_routes_isolate_the_same_authority_and_reload_nested_includes() {
+    let directory = TempDirectory::new();
+    certificates(&directory.0);
+    let (plain, udp) = reserve_tcp_udp();
+    let (tcp, mixed_udp) = reserve_tcp_udp();
+    let shared = plain.local_addr().unwrap();
+    let mixed = tcp.local_addr().unwrap();
+    // Only cleartext TCP inherits the legacy module routes. UDP at the
+    // same address has direct routes, and mixed TLS has a nested site.
+    let config = configuration(&directory.0, mixed, "public")
+        .replace(
+            &format!("listen = [\"{mixed}\"]"),
+            &format!(r#"listen = [{{ address = "{shared}", versions = ["v1", "v2"] }}]"#),
+        )
+        .replace("handshake_timeout_ms = 500", "handshake_timeout_ms = 5000")
+        + r#"
+[[modules.http.routes]]
+path = "/legacy"
+body = "legacy"
+[[modules.http.listeners]]
+include = "listeners/mixed.toml"
+[[modules.http.listeners]]
+include = "listeners/udp.toml"
+"#;
+    fs::write(directory.0.join("https.toml"), config).unwrap();
+    let listeners = directory.0.join("listeners");
+    fs::create_dir(&listeners).unwrap();
+    fs::write(
+        listeners.join("udp.toml"),
+        format!(
+            r#"address = "{shared}"
+versions = ["v3"]
+[[routes]]
+path = "/health"
+body = "edge"
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(
+        listeners.join("mixed.toml"),
+        format!(
+            r#"address = "{mixed}"
+versions = ["v1", "v2", "v3"]
+tls = true
+[[sites]]
+server_names = ["localhost"]
+include = "localhost.toml"
+"#
+        ),
+    )
+    .unwrap();
+    let routes = listeners.join("localhost.toml");
+    fs::write(
+        &routes,
+        r#"[[routes]]
+path = "/health"
+body = "private"
+[[routes]]
+path = "/admin"
+body = "secret"
+"#,
+    )
+    .unwrap();
+    drop((plain, udp, tcp, mixed_udp));
+    let mut runtime = Runtime::launch(directory, mixed, &[]);
+    let tls = client_tls(&runtime.directory.0.join("cert.pem"));
+    for (generation, https) in [(1, "private"), (2, "updated")] {
+        if generation == 2 {
+            // reload-if-changed must notice a change two includes deep.
+            fs::write(&routes, "[[routes]]\npath = '/health'\nbody = 'updated'\n").unwrap();
+            runtime.master.signal(libc::SIGUSR1);
+            runtime.wait_log("|master: active generation=2|");
+            runtime.wait_log("master: reaped generation=1 ");
+        }
+        let mut clear = Runtime::connect_to(shared);
+        write!(
+            clear,
+            "GET /admin HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
+            mixed.port()
+        )
+        .unwrap();
+        let mut wire = String::new();
+        clear.read_to_string(&mut wire).unwrap();
+        assert!(wire.starts_with("HTTP/1.1 404 "), "{wire}");
+        let mut h2c = h2_client::H2Client::new(Runtime::connect_to(shared), false);
+        h2c.request(1, "GET", "localhost", "/health");
+        assert_eq!(h2c.body(1), b"public");
+        h2c.request(3, "GET", "localhost", "/legacy");
+        assert_eq!(h2c.body(3), b"legacy");
+        drop(h2c);
+        runtime.health(https);
+        check_h2_tls_health(&runtime, https);
+        // The updated site drops /admin.
+        let mut admin = tls_client(&runtime);
+        admin
+            .write_all(b"GET /admin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let head = read_head(&mut BufReader::new(admin));
+        let status = if generation == 1 { 200 } else { 404 };
+        assert!(head.starts_with(&format!("HTTP/1.1 {status} ")), "{head}");
+        for (address, expected) in [(mixed, https), (shared, "edge")] {
+            let mut client = connect(address, tls.clone());
+            let id = get(&mut client, b"/health");
+            assert_eq!(response(&mut client, id), expected.as_bytes());
+            let id = get(&mut client, b"/admin");
+            let admin = if address == mixed && generation == 1 {
+                "secret"
+            } else {
+                ""
+            };
+            assert_eq!(response(&mut client, id), admin.as_bytes());
+            let id = get(&mut client, b"/legacy");
+            assert!(response(&mut client, id).is_empty());
+        }
+    }
+    stop(&mut runtime);
+}

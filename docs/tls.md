@@ -134,20 +134,25 @@ mkdir -p certs
 openssl req -x509 -newkey rsa:2048 -nodes -days 30 -keyout certs/localhost-key.pem -out certs/localhost.pem -subj /CN=localhost -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1'
 ```
 
-[统一配置](../examples/maia.toml)默认在 `127.0.0.1:8080` 提供明文 HTTP/1。要在 8443 验证三个协议，请启用第 8 节的 `OPTIONAL TLS` 段，把第 5 节 `[modules.http]` 下的 `listen` 替换为下方设置，保留 `chunked_response = false`。`OPTIONAL ECHO` 和 `OPTIONAL SNI` 保持注释。
+[主配置](../examples/maia.toml)默认在 `127.0.0.1:8080` 提供明文 HTTP/1.1。生成证书后，取消 `BEGIN OPTIONAL TLS` 和 `END OPTIONAL TLS` 之间所有配置项和表头的注释。该段已包含第二个监听和模块证书配置。保留 8080 监听，标记行、`OPTIONAL SNI` 和 `OPTIONAL ECHO` 仍保持注释。
 
-```toml
-listen = [{ address = "127.0.0.1:8443", versions = ["v1", "v2", "v3"], tls = true }]
-```
+每个 `[[modules.http.listeners]]` 用 `include` 加载自己的路由文件。路径相对于主配置所在目录解析。
 
-TCP 上通过 ALPN 协商 HTTP/1.1 或 HTTP/2，UDP 上通过 QUIC 提供 HTTP/3。要单独验证一个协议，只在 `versions` 数组中保留对应项。也可以使用[双端口示例](../examples/http-listeners.toml)，它在所有 IPv4 接口的 80 端口提供明文 HTTP/1，在 443 端口提供三种协议的 HTTPS。
+| 监听 | 路由文件 | `GET /health` | `GET /admin` |
+| --- | --- | --- | --- |
+| `http://localhost:8080` | [listeners/http.toml](../examples/listeners/http.toml) | `ok` | 404 |
+| `https://localhost:8443` | [listeners/https.toml](../examples/listeners/https.toml) 中的 `localhost` 站点 | `admin` | `TLS only` |
+
+8443 在 TCP 上通过 ALPN 协商 HTTP/1.1 或 HTTP/2，在 UDP 上通过 QUIC 提供 HTTP/3。要单独验证一个协议，只在第二个监听的 `versions` 数组中保留对应项。
 
 ```sh
 ./target/assembled/http-tls/target/release/aeg-maia check -c examples/maia.toml
 ./target/assembled/http-tls/target/release/aeg-maia run -c examples/maia.toml
-# 在另一终端依次运行三条命令，核对响应状态行中的协议版本。单协议模式只运行对应命令。
-# v1
+# 在另一终端比较两个监听的响应。
+curl -i http://localhost:8080/health
+curl -i http://localhost:8080/admin
 curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/health
+curl -i --http1.1 --cacert certs/localhost.pem https://localhost:8443/admin
 # v2，curl -V 应列出 HTTP2，响应状态行应为 HTTP/2 200。
 curl -i --http2 --cacert certs/localhost.pem https://localhost:8443/health
 # v3，curl -V 的功能列表须包含 HTTP3
@@ -158,7 +163,7 @@ curl -i --http3-only --resolve localhost:8443:127.0.0.1 --cacert certs/localhost
 
 ### 监听与证书
 
-以下配置只在 8443 启用 HTTP/2 over TLS。
+建议按上例用 `[[modules.http.listeners]]` 和 `include` 分文件管理监听路由。也可以沿用 `listen` 内联表。以下独立片段只在 8443 启用 HTTP/2 over TLS。
 
 ```toml
 [modules.http]
@@ -174,13 +179,14 @@ handshake_timeout_ms = 10000
 
 `check` 会验证 PEM 和密钥匹配，不创建套接字或线程。启动时，核心按实际打开的文件身份检查入站证书、客户端 CA、出站 CA、客户端证书和相关私钥与 PID、日志文件的冲突。证书文件只接受一个或多个 X.509 证书段，私钥文件只接受一个受支持的私钥段。段外只允许空白字符，不能混入其他类型的 PEM 段或说明文字。worker 启动时取得本代上下文。TCP 通过 `ctx.connector.register_connection` 注册到核心 reactor。证书缺失、密钥错误或握手失败时不会回退到明文。
 
-`listen` 内联表只接受以下三个字段。
+`listen` 内联表支持以下字段。
 
 | 字段 | 取值与默认行为 |
 | --- | --- |
 | `address` | 必填，使用数字 IP 和非零端口，例如 `"127.0.0.1:8443"` 或 `"[::1]:8443"`。 |
 | `versions` | 默认 `["v1"]`。可选 `"v1"`、`"v2"`、`"v3"`，数组非空且不得重复。 |
 | `tls` | 布尔值，默认 `false`。**即使配置了 `[modules.http.tls]`，省略该字段仍使用明文。** `true` 要求存在该证书配置。包含 `"v3"` 时必须设为 `true`。 |
+| `routes`、`sites` | 可选的默认路由和站点列表。任一字段存在时，即使为空数组，也只使用该监听自己的路由和站点。 |
 
 内联表不继承模块的协议和 TLS 开关。旧式字符串数组和高级 `[[modules.http.listeners]]` 表保留继承规则。需要为单个地址指定独立证书或客户端认证策略时，使用[高级监听配置](../modules/http/README.md#按监听配置协议和-tls)中的 `[modules.http.listeners.tls]`。未被任何监听引用的模块 TLS 策略只检查结构，不加载证书文件。
 
@@ -194,7 +200,7 @@ handshake_timeout_ms = 10000
 
 ## Session 策略
 
-核心 `SessionPolicy` / `configure_sessions` 提供协议无关、有界、带单调时钟 TTL 的内存 Session 存储。HTTP 只解析配置并映射该策略，不自行存储会话。默认开启、容量 256、缓存 TTL 86400 秒、每次 TLS 1.3 握手最多签发 2 个 ticket：
+核心 `SessionPolicy` / `configure_sessions` 提供协议无关、有界、带单调时钟 TTL 的内存 Session 存储。HTTP 只解析配置并映射该策略，不自行存储会话。[主配置](../examples/maia.toml)的 `OPTIONAL TLS` 段将会话设置放在以下子表中，四项均取默认值。
 
 ```toml
 [modules.http.tls.session]
@@ -212,7 +218,11 @@ tls13_tickets = 2      # 0..=8
 
 ## HTTP SNI 证书选择
 
-同一监听上的 HTTP/1、HTTP/2 和 HTTP/3 共用该监听的域名策略，由核心根据 ClientHello 的 SNI 选择证书。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../modules/http/README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。所有证书映射统一检查名称冲突。
+同一监听上的 HTTP/1、HTTP/2 和 HTTP/3 共用该监听的域名策略，由核心根据 ClientHello 的 SNI 选择证书。顶层证书是 fallback 证书，`server_names` 将明确名称绑定到它。额外名称和证书可以放在 `sni` 列表中，或通过[站点 TLS 配置](../modules/http/README.md#虚拟主机与独立站点)绑定该站点的全部精确 DNS 名。
+
+每个 TLS 监听只将自己提供的站点证书加入 SNI 映射。每个 TLS 上下文独立检查名称冲突，不同监听可以为同一域名提供不同站点和证书。监听 TLS 配置中的 `server_names` 和 `sni` 负责握手时的证书选择。要[按监听配置独立路由](../modules/http/README.md#按监听配置独立路由)，在监听下声明 `routes` 或 `sites`。两者都省略时，该监听继承模块顶层的路由和站点。
+
+要在示例的 8443 监听上增加 `api.example.test`，请先启用 `OPTIONAL TLS`，准备该域名的证书和私钥。然后启用[主配置](../examples/maia.toml)中的 `OPTIONAL SNI`，将该域名加入 `allowed_hosts`，并取消 [listeners/https.toml](../examples/listeners/https.toml) 中第二个站点及其路由的注释。以下片段独立演示多证书配置。
 
 ```toml
 [modules.http.tls]

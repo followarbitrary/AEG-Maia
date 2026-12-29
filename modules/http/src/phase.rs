@@ -460,6 +460,7 @@ impl HttpContext {
     // Only the live transport owns phase continuations and log observers.
     pub(crate) fn for_cache_lookup(&self) -> Self {
         let mut ctx = Self::new(self.request.clone(), self.request_id.clone());
+        ctx.routing_listener.clone_from(&self.routing_listener);
         if let Some(original) = self
             .phases
             .as_ref()

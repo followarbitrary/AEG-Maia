@@ -2,7 +2,7 @@
 
 use crate::{
     BodyMode, Handler, Header, HttpContext, Reply, Response, ReverseProxyHandler, RouteConfig,
-    StaticFileHandler, StreamResponse,
+    StaticFileHandler, StreamResponse, config::ProxyTable,
 };
 use aeg_maia::net::tls::TlsContextManager;
 use std::io::Cursor;
@@ -68,16 +68,16 @@ pub(crate) fn inline_reply(ctx: &HttpContext, response: Response) -> Reply {
 impl RouteConfig {
     /// Construct the built-in handler for a validated route. Call this in the
     /// worker, since a handler may own resources such as an open directory.
-    /// For named upstreams and site-local proxies, use
+    /// For named upstreams and listener- or site-local proxies, use
     /// [`crate::HttpConfig::route_handlers`] with the original route reference
     /// so the handler binds the correct worker and shared state.
     pub fn build_handler(&self) -> Result<Arc<dyn Handler>, String> {
-        self.build_in_site(None, &TlsContextManager::default())
+        self.build_in_scope(None, &TlsContextManager::default())
     }
 
-    fn build_in_site(
+    fn build_in_scope(
         &self,
-        site: Option<&crate::SiteConfig>,
+        scope: Option<crate::config::ProxyScope>,
         tls: &TlsContextManager,
     ) -> Result<Arc<dyn Handler>, String> {
         if let Some(address) = &self.fastcgi_pass {
@@ -90,7 +90,7 @@ impl RouteConfig {
             return Err("named upstreams require HttpConfig::route_handlers().build(route)".into());
         }
         if self.proxy_pass.is_some() || self.proxy_backends.is_some() {
-            return Ok(Arc::new(ReverseProxyHandler::from_route(self, site, tls)?));
+            return Ok(Arc::new(ReverseProxyHandler::from_route(self, scope, tls)?));
         }
         if self.websocket {
             return Ok(Arc::new(crate::websocket::Echo));
@@ -125,11 +125,45 @@ enum Contexts<'a> {
     Standalone(Box<TlsContextManager>),
 }
 
+// Each nonempty table borrows a disjoint slice of the immutable config.
+// Index those ranges once, even for factories that build in arbitrary order.
+struct ProxyIndex<'a> {
+    default: ProxyTable<'a>,
+    // None allows detached legacy routes. An empty local table still makes
+    // the scope of a detached route ambiguous, so keep Some([]) distinct.
+    local: Option<Vec<ProxyTable<'a>>>,
+}
+
+impl<'a> ProxyIndex<'a> {
+    fn new(config: &'a crate::HttpConfig) -> Self {
+        let mut tables = config.proxy_tables().peekable();
+        let default = tables.next().expect("module routing table");
+        let local = tables.peek().is_some().then(|| {
+            let mut entries: Vec<_> = tables.filter(|t| !t.routes.is_empty()).collect();
+            entries.sort_unstable_by_key(|t| t.routes.as_ptr());
+            entries
+        });
+        Self { default, local }
+    }
+
+    fn find(&self, route: &RouteConfig) -> Option<&ProxyTable<'a>> {
+        let Some(local) = &self.local else {
+            return Some(&self.default);
+        };
+        if route.belongs_to(self.default.routes) {
+            return Some(&self.default);
+        }
+        let end = local.partition_point(|t| t.routes.as_ptr() <= std::ptr::from_ref(route));
+        local[..end].last().filter(|t| route.belongs_to(t.routes))
+    }
+}
+
 /// Bind configured handlers once per worker. Reuse this factory when combining
 /// custom routes with named upstreams in Router::with_handler_factory.
 pub struct RouteHandlers<'a> {
     config: &'a crate::HttpConfig,
     tls: Contexts<'a>,
+    proxies: Option<ProxyIndex<'a>>,
     referenced:
         std::collections::BTreeMap<String, (&'a crate::UpstreamConfig, crate::ProxyHttpVersion)>,
     named: std::collections::BTreeMap<String, Arc<ReverseProxyHandler>>,
@@ -141,6 +175,7 @@ impl crate::HttpConfig {
         RouteHandlers {
             config: self,
             tls: Contexts::Standalone(Box::default()),
+            proxies: None,
             referenced: self.referenced_upstreams(),
             named: Default::default(),
         }
@@ -151,6 +186,7 @@ impl crate::HttpConfig {
         RouteHandlers {
             config: self,
             tls: Contexts::Worker(tls),
+            proxies: None,
             referenced: self.referenced_upstreams(),
             named: Default::default(),
         }
@@ -158,9 +194,9 @@ impl crate::HttpConfig {
 }
 
 impl RouteHandlers<'_> {
-    /// Pass the original borrowed route so that site-local groups and
-    /// per-route health state are scoped to their owning site. In a config
-    /// with sites, proxy routes from outside the config are ambiguous.
+    /// Pass the original borrowed route so local groups and per-route health
+    /// state are scoped to the owning listener and site. Detached proxy
+    /// routes are ambiguous when more than one routing table exists.
     pub fn build(&mut self, route: &RouteConfig) -> Result<Arc<dyn Handler>, String> {
         let tls: &TlsContextManager = match &self.tls {
             Contexts::Worker(contexts) => contexts,
@@ -170,21 +206,23 @@ impl RouteHandlers<'_> {
             && route.proxy_pass.is_none()
             && route.proxy_backends.is_none()
         {
-            return route.build_in_site(None, tls);
+            return route.build_in_scope(None, tls);
         }
-        let site = self.config.site_for_route(route);
-        if site.is_none() && !self.config.sites.is_empty() && !route.belongs_to(&self.config.routes)
-        {
-            return Err(
-                "cannot determine proxy site: pass the original route reference from the same HttpConfig to RouteHandlers::build".into(),
-            );
-        }
+        let table = self
+            .proxies
+            .get_or_insert_with(|| ProxyIndex::new(self.config))
+            .find(route)
+            .ok_or("cannot determine proxy scope: pass the original route reference from the same HttpConfig to RouteHandlers::build")?;
         let Some(name) = &route.proxy_upstream else {
-            return route.build_in_site(site, tls);
+            let scope = table.scope();
+            if table.site.is_some() && scope.is_none() {
+                return Err("invalid proxy site".into());
+            }
+            return route.build_in_scope(scope, tls);
         };
         let upstream = self
             .config
-            .resolve_upstream(site, name)
+            .resolve_upstream(table, name)
             .ok_or_else(|| format!("unknown HTTP upstream group {name:?}"))?;
         let handler = if let Some(handler) = self.named.get(&upstream.key) {
             handler.clone()
@@ -196,7 +234,7 @@ impl RouteHandlers<'_> {
             let proxy = ReverseProxyHandler::from_named(
                 &upstream.key,
                 upstream.group,
-                upstream.site,
+                upstream.scope,
                 version,
                 tls,
             )
@@ -271,6 +309,110 @@ mod tests {
         let mut handlers = config.route_handlers();
         let detached = config.routes[0].clone();
         assert!(handlers.build(&detached).is_ok());
+    }
+
+    #[test]
+    fn proxy_binding_scans_listener_tables_once_and_only_on_demand() {
+        use crate::config::PROXY_TABLE_SCANS;
+        let value = toml::from_str(
+            r#"
+            [upstreams.api]
+            backends = [{address = "localhost:8081"}]
+            [[listeners]]
+            address = "127.0.0.1:8080"
+            routes = [{body = "local"}, {path = "/one", proxy_upstream = "api"}]
+            [[listeners]]
+            address = "127.0.0.1:8082"
+            routes = []
+            [[listeners]]
+            address = "127.0.0.1:8083"
+            routes = [{proxy_upstream = "api"}, {path = "/two", proxy_upstream = "api"}]
+            "#,
+        )
+        .unwrap();
+        let config = HttpConfig::parse(Some(&value)).unwrap();
+        let mut handlers = config.route_handlers();
+        let first = config.listeners[0].routes.as_ref().unwrap();
+        let last = config.listeners[2].routes.as_ref().unwrap();
+        PROXY_TABLE_SCANS.set(0);
+        handlers.build(&first[0]).unwrap();
+        assert_eq!(PROXY_TABLE_SCANS.get(), 0);
+        let shared = handlers.build(&last[1]).unwrap();
+        for route in [&first[1], &last[0], &last[1]] {
+            assert!(Arc::ptr_eq(&shared, &handlers.build(route).unwrap()));
+            assert!(handlers.build(&route.clone()).is_err());
+        }
+        assert_eq!(PROXY_TABLE_SCANS.get(), 1);
+    }
+
+    #[test]
+    fn empty_local_tables_still_make_detached_proxies_ambiguous() {
+        let value = toml::from_str(
+            r#"
+            listen = ["127.0.0.1:8080", {address = "127.0.0.1:8081"}]
+            routes = [{proxy_pass = "localhost:9000"}]
+            [[listeners]]
+            address = "127.0.0.1:8082"
+            routes = []
+            "#,
+        )
+        .unwrap();
+        let mut config = HttpConfig::parse(Some(&value)).unwrap();
+        let detached = config.routes[0].clone();
+        assert!(config.route_handlers().build(&detached).is_err());
+        config.listeners.last_mut().unwrap().routes = None;
+        assert!(config.route_handlers().build(&detached).is_ok());
+    }
+
+    #[test]
+    fn independent_listeners_share_only_global_upstreams() {
+        let listener = r#"
+            [[listeners]]
+            address = "127.0.0.1:8000"
+            [[listeners.routes]]
+            proxy_upstream = "api"
+            [[listeners.sites]]
+            server_names = ["edge.test"]
+            [listeners.sites.upstreams.api]
+            backends = [{address = "localhost:8081"}]
+            [[listeners.sites.routes]]
+            proxy_upstream = "api"
+            [[listeners.sites.routes]]
+            path = "/other"
+            proxy_upstream = "api"
+            [[listeners.sites.routes]]
+            path = "/fallback"
+            proxy_upstream = "shared"
+        "#;
+        let text = format!(
+            r#"
+            [upstreams.api]
+            backends = [{{address = "localhost:8080"}}]
+            [upstreams.shared]
+            backends = [{{address = "localhost:8082"}}]
+            {listener}{}
+            "#,
+            listener.replace(":8000", ":8001")
+        );
+        let config = HttpConfig::parse(Some(&text.parse().unwrap())).unwrap();
+        assert_eq!(config.referenced_upstreams().len(), 4);
+        let mut handlers = config.route_handlers();
+        let mut bind = |index: usize| {
+            let listener = &config.listeners[index];
+            let direct = &listener.routes.as_ref().unwrap()[0];
+            let site = &listener.sites.as_ref().unwrap()[0].routes;
+            let global = handlers.build(direct).unwrap();
+            let local = handlers.build(&site[0]).unwrap();
+            assert!(Arc::ptr_eq(&local, &handlers.build(&site[1]).unwrap()));
+            assert!(!Arc::ptr_eq(&global, &local));
+            assert!(handlers.build(&direct.clone()).is_err());
+            (global, local, handlers.build(&site[2]).unwrap())
+        };
+        let (global, local, fallback) = bind(0);
+        let (other_global, other_local, other_fallback) = bind(1);
+        assert!(Arc::ptr_eq(&global, &other_global));
+        assert!(Arc::ptr_eq(&fallback, &other_fallback));
+        assert!(!Arc::ptr_eq(&local, &other_local));
     }
 
     #[test]

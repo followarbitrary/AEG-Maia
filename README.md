@@ -12,12 +12,14 @@ AEG Maia 是面向 Linux 和 Windows 的 Rust 多进程运行时。单线程 mas
 | 在线更换程序 | [二进制热升级](#二进制热升级) · [配置重载](#重载时序) |
 | 看懂一个请求经过哪些组件 | [Core 事件循环](#worker-事件循环) → [HTTP 协议入口](modules/http/README.md#模块架构) → [请求处理流程](modules/http/README.md#请求处理流程) |
 | 编写模块 | [装配工具](tools/maia-build/) · [模块契约](src/module.rs) · [新建模块示例](docs/module-assembly.md#4-新建业务模块) |
-| 配置运行时 | [用 include 拆分配置](#用-include-拆分配置) · [监听](#监听资源归属) · [TLS](docs/tls.md) · [定时器](docs/timer-runtime.md) · [日志](#日志系统) · [IPC 与内存](#ipc-与内存) |
+| 配置运行时 | [配置示例](docs/config-examples.md) · [用 include 拆分配置](#用-include-拆分配置) · [监听](#监听资源归属) · [TLS](docs/tls.md) · [定时器](docs/timer-runtime.md) · [日志](#日志系统) · [IPC 与内存](#ipc-与内存) |
 | 检查行为和性能 | [进程测试](tests/) · [HTTP 压测工具](tools/http-load/README.md) · [Windows 测试工具](tools/windows-bench/) · [按问题查性能报告](docs/README.md#按问题查性能报告) |
 
 ## 构建与运行
 
 使用 Rust 2024，生产构建要求 Rust 1.85+，Core 和 HTTP 的测试证书依赖要求 Rust 1.88+。下面的命令都在仓库根目录执行。根包 `aeg-maia` 只提供库 `aeg_maia`，`cargo build` 只编译 Core。要得到可执行程序，用 `maia-build` 选择业务模块并生成独立应用。
+
+Linux 和 Windows 都用 [examples/maia.toml](examples/maia.toml) 作为主配置，默认在 `127.0.0.1:8080` 提供明文 HTTP/1。主配置声明运行时选项和监听地址，每个监听通过 [`include`](#用-include-拆分配置) 加载自己的路由。默认启用 [HTTP 路由](examples/listeners/http.toml)，按 [TLS 说明](docs/tls.md#装配与运行)启用 8443 后，还可访问 [HTTPS 站点](examples/listeners/https.toml)。
 
 ### Linux 快速开始
 
@@ -254,7 +256,10 @@ Linux 和 Windows 上多个 worker 共享 TCP 监听时，每个 worker 从每�
 
 普通 UDP 监听按地址轮流分配给本代 worker，每个地址同时只有一个接收方。HTTP/3 使用[多 Worker 分流](docs/quic-workers.md)。Linux 首次绑定时为每个 worker 建立独立接收队列，单地址且资源允许时会为热扩容预留队列。可用 `modules.http.http3_receive_queues` 指定初始队列数下限。扩容超出已有队列数时，多个 worker 可共享同一队列。Windows 使用共享接收和进程间转交。新连接按路径分配，已建立的连接按服务端连接 ID 返回原 worker。HTTP/3 支持[连接迁移、NAT 重绑定与可选的 0-RTT](modules/http/README.md#连接迁移nat-重绑定与-0-rtt)。模块接入方式见[生命周期契约](docs/module-assembly.md#必须遵守的-fork--生命周期契约)。
 
-`process.listen` 只为主 Echo 实例提供缺省监听地址。省略时默认为 `["127.0.0.1:8080"]`，所以[默认装配的示例](examples/maia.toml)显式设置 `process.listen = []`，让 HTTP 单独占用 8080。HTTP 在 [`modules.http.listen`](modules/http/README.md#按监听配置协议和-tls) 中为每个地址单独指定协议和 TLS。[双端口示例](examples/http-listeners.toml)在同一实例中用 80 提供明文 HTTP，用 443 提供 HTTPS。
+`process.listen` 只为主 Echo 实例提供缺省监听地址。省略时默认为 `["127.0.0.1:8080"]`，所以[主配置](examples/maia.toml)显式设置 `process.listen = []`，让 HTTP 单独占用 8080。HTTP 可以按监听配置协议、TLS 和路由。
+
+- [独立路由](modules/http/README.md#按监听配置独立路由)使用 `[[modules.http.listeners]]` 分别导入[明文](examples/listeners/http.toml)和 [HTTPS](examples/listeners/https.toml) 监听的路由文件。只要监听声明了 `routes` 或 `sites`，就只使用自己的路由和站点。启用 `OPTIONAL TLS` 后，`localhost` 的 `/health` 在 8080 返回 `ok`，在 8443 返回 `admin`，只有 8443 提供 `/admin`。
+- [共用路由](modules/http/README.md#按监听配置协议和-tls)时，各监听都省略 `routes` 和 `sites`，继承模块顶层的路由和站点。原有的 `listen` 数组写法仍然可用。
 
 ### Worker 的主动连接与域名解析
 
@@ -287,7 +292,7 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 
 ## 配置与换代
 
-[统一示例](examples/maia.toml)显式设置 `drain_timeout_ms = 5000`，默认配置则允许无限排空。下表列出 `[process]` 的代码默认值，时间单位为毫秒。
+[主配置](examples/maia.toml)显式设置 `drain_timeout_ms = 5000`，默认配置则允许无限排空。下表列出 `[process]` 的代码默认值，时间单位为毫秒。
 
 | 参数 | 默认值 | 控制范围 |
 | --- | ---: | --- |
@@ -308,34 +313,29 @@ fn begin(ctx: &WorkerContext, address: SocketAddr) -> std::io::Result<Connecting
 
 在运行配置的任意表中写 `include`，Core 会把子文件的根表合入**写下这行的表**。可用于文件顶层、普通表、内联表和表数组中的单个元素。每个文件都要能独立解析为 TOML。子文件中只写当前位置需要的字段，省去外层表名。
 
-例如，将 HTTP 配置放进 `http/main.toml`，再单独管理路由，三个文件可以这样写。
+以[主配置](examples/maia.toml)中的 `/health` 为例，8080 监听导入 [listeners/http.toml](examples/listeners/http.toml)。下面只列出相关设置。
 
 ```toml
-# maia.toml
-[process]
-listen = []
-
-[modules.http]
-include = "http/main.toml"
+# examples/maia.toml
+[[modules.http.listeners]]
+address = "127.0.0.1:8080"
+versions = ["v1"]
+tls = false
+include = "listeners/http.toml"
 ```
 
 ```toml
-# http/main.toml
-listen = [{ address = "127.0.0.1:8080" }]
-include = "routes/*.toml"
-```
-
-```toml
-# http/routes/health.toml
+# examples/listeners/http.toml
 [[routes]]
 path = "/health"
 body = "ok\n"
+headers = { "Content-Type" = "text/plain; charset=utf-8" }
 ```
 
-展开后，`/health` 属于 `[[modules.http.routes]]`。若把 `http/main.toml` 中的 `include` 移到该文件的某个 `[[sites]]` 下，路由就只属于这个站点。可运行的[双站点示例](examples/http-sites.toml)演示了[模块、站点和路由的嵌套导入](modules/http/README.md#虚拟主机与独立站点)。
+展开后，`/health` 属于 `[[modules.http.listeners.routes]]`，只对 8080 生效。启用 `OPTIONAL TLS` 后，8443 监听导入 [listeners/https.toml](examples/listeners/https.toml)。其中的 `[[sites.routes]]` 属于这个监听下的 [`localhost` 站点](modules/http/README.md#按监听配置独立路由)。
 
 - `include` 是保留键。同一文件的同一张表只写一次。模块实例不能命名为 `include`。可用单个路径或非空路径数组，例如 `include = ["base.toml", "routes/*.toml"]`。Core 按列表顺序逐项展开，先处理完当前文件的所有嵌套引用。
-- **同名表递归合并，同名数组按书写顺序拼接**，包括表数组。上例若在 `include` 后再写 `[[routes]]`，本地路由排在导入的路由之后。标量重复或类型冲突会报错，不允许用后一个文件覆盖前一个文件的值。
+- **同名表递归合并，同名数组按书写顺序拼接**，包括表数组。上例若在主配置的 `include = "listeners/http.toml"` 后再写 `[[modules.http.listeners.routes]]`，本地路由排在导入的路由之后。标量重复或类型冲突会报错，不允许用后一个文件覆盖前一个文件的值。
 - 支持绝对路径。相对路径从**写下该条 `include` 的文件所在目录**解析。PID、证书和静态目录等资源路径仍按各自原有规则处理。
 - 通配符只用于文件名，`*` 匹配零个或多个字符，`?` 匹配单个字符。匹配区分大小写，不递归扫描子目录。每个模式的结果按文件名排序。没有匹配项或匹配到无法用 UTF-8 表示的文件名时，整次加载失败。
 - 一次加载最多引入 1024 个文件，最多嵌套 32 层，两项均不含入口。入口和子文件总计不超过 8 MiB。重复引用按次数计入文件数和字节数。展开后的 TOML 嵌套深度最多 64 层。[控制协议](src/ipc.rs)另限制模块配置值的深度为 32 层，完整 `Init` 帧不超过 256 KiB。
@@ -497,7 +497,7 @@ let stats = timers.dispatch_with_budget(DispatchBudget {
 
 ## 核心 TLS 与 HTTP 内部 HTTPS 适配
 
-TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN `http/1.1` 和 `h2`。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN `h3`。同一监听上的协议共用一套证书配置。在 `listen` 内联表中设置 `tls = true` 即可使用 `[modules.http.tls]`，省略 `tls` 时该地址保持明文。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和握手细节见 [TLS 设计说明](<docs/tls.md>)。
+TCP `Connection` 通过 rustls 支持 TLS 1.2 和 TLS 1.3，握手与密文收发由核心 reactor 驱动。启用 TLS 后，TCP 上的 HTTP/1 和 HTTP/2 分别使用 ALPN `http/1.1` 和 `h2`。HTTP/3 仅通过 UDP 上的 QUIC 使用 TLS 1.3 和 ALPN `h3`。同一监听上的协议共用一套证书配置。在 `[[modules.http.listeners]]` 或 `listen` 内联表中设置 `tls = true` 即可使用 `[modules.http.tls]`。省略 `tls` 时，前者继承模块的 TLS 设置，后者保持明文。含 HTTP 的构建都可以启用 TLS，无需额外模块。证书准备和启动步骤见 [TLS 说明](docs/tls.md#装配与运行)。
 
 master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#入站上下文的生命周期)和[出站代理客户端上下文](docs/tls.md#出站-tls)。HTTP 声明证书、信任策略和协议。Linux worker 继承本代模板，Windows worker 按快照重建并核对证书和信任根摘要。worker 只在新建 TLS 连接时创建握手实例。上游 Keepalive 命中时沿用同一条 TLS 连接。
 
@@ -505,7 +505,7 @@ master 在配置阶段通过 Core 创建[入站服务端上下文](docs/tls.md#�
 
 ## HTTP 模块
 
-[HTTP 模块 README](modules/http/README.md) 包含[独立构建与最小配置](modules/http/README.md#快速开始)、[架构图](modules/http/README.md#模块架构)、[请求流程图](modules/http/README.md#请求处理流程)和 [HTTP/3 换代时序](modules/http/README.md#换代与排空)。同一个 HTTP 实例可[同时提供 80 明文和 443 HTTPS](examples/http-listeners.toml)，也可在同一端口上通过 TCP 提供 HTTP/1 和 HTTP/2，通过 UDP 提供 HTTP/3。默认装配已包含 HTTP，监听由 `[modules.http]` 声明。
+[HTTP 模块 README](modules/http/README.md) 包含[独立构建与最小配置](modules/http/README.md#快速开始)、[架构图](modules/http/README.md#模块架构)、[请求流程图](modules/http/README.md#请求处理流程)和 [HTTP/3 换代时序](modules/http/README.md#换代与排空)。同一个 HTTP 实例可[同时提供明文和 HTTPS](modules/http/README.md#按监听配置独立路由)，也可在同一端口上通过 TCP 提供 HTTP/1 和 HTTP/2，通过 UDP 提供 HTTP/3。默认装配已包含 HTTP，监听由 `[modules.http]` 声明。
 
 | 场景 | 配置与实现 |
 | --- | --- |
@@ -639,7 +639,7 @@ Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用�
 
 ### 日志轮转与 reopen
 
-省略轮转配置时，日志持续追加，自动轮转和压缩均关闭。[示例配置](examples/maia.toml) 默认每天午夜轮转并分批压缩。要改成每天凌晨 02:30 轮转，可使用以下设置。
+省略轮转配置时，日志持续追加，自动轮转和压缩均关闭。[主配置](examples/maia.toml)默认每天午夜轮转并分批压缩。要改成每天凌晨 02:30 轮转，可使用以下设置。
 
 ```toml
 [logging.rotation]

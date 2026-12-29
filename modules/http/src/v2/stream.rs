@@ -169,16 +169,13 @@ fn response_bytes(source: &Source, read_capacity: usize) -> usize {
 impl Stream {
     pub(super) fn new(
         id: u32,
-        fields: Option<Fields>,
+        decoded: Result<(crate::Request, Option<usize>), u16>,
         end: bool,
         started: Instant,
         window: i64,
         mut lease: Lease,
         turn: &Turn<'_>,
     ) -> Result<Self, u32> {
-        let decoded = fields
-            .ok_or(431u16)
-            .and_then(|fields| message::request(fields, turn.tls.is_some(), turn.config));
         if matches!(decoded, Err(message::PROTOCOL_ERROR)) {
             return Err(frame::PROTOCOL_ERROR);
         }

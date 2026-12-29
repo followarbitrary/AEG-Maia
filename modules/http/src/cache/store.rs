@@ -14,6 +14,7 @@ use aeg_maia::timer::{TimerId, TimerService};
 pub(crate) use snapshot::SnapshotReader;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
+use std::num::NonZeroU64;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering::Relaxed},
@@ -146,14 +147,21 @@ struct Fill {
     charge: usize,
 }
 
+struct Ready {
+    order: u64,
+    entry: Arc<Entry>,
+    checked_at: Option<NonZeroU64>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
-    ready: BTreeMap<Arc<Key>, (u64, Arc<Entry>)>,
+    ready: BTreeMap<Arc<Key>, Ready>,
     lru: BTreeMap<u64, Arc<Key>>,
     pending: BTreeMap<Arc<Key>, Fill>,
     // A stale entry and its replacement may coexist, even at equal deadlines.
     deadlines: BTreeSet<(Instant, Arc<Key>, bool)>,
     epochs: Option<Arc<Epochs>>,
+    endpoints: Arc<[u64]>,
     timers: Option<TimerService>,
     alarm: Option<(Instant, TimerId)>,
     bytes: Arc<AtomicUsize>,
@@ -162,8 +170,13 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn with_endpoints(mut self, endpoints: Arc<[u64]>) -> Self {
+        self.endpoints = endpoints;
+        self
+    }
+
     fn remove(&mut self, key: &Key) {
-        if let Some((key, (order, entry))) = self.ready.remove_entry(key) {
+        if let Some((key, Ready { order, entry, .. })) = self.ready.remove_entry(key) {
             self.lru.remove(&order);
             self.deadlines.remove(&(entry.deadline(), key, false));
         }
@@ -221,7 +234,7 @@ impl State {
         let old = self.ready.get_key_value(replacing).map(|(key, _)| key);
         let others = self.lru.values().filter(|key| key.as_ref() != replacing);
         for key in old.into_iter().chain(others).take(MAX_EVICTIONS) {
-            let entry = &self.ready[key].1;
+            let entry = &self.ready[key].entry;
             if Arc::strong_count(entry) == 1 {
                 used = used.saturating_sub(entry.charge);
             } else if key.as_ref() != replacing {
@@ -238,7 +251,7 @@ impl State {
     fn variants(&self, target: Target) -> impl Iterator<Item = (Key, u64)> + '_ {
         self.ready
             .range::<Key, _>(Key(target, [0; 32])..=Key(target, [255; 32]))
-            .map(|(key, (order, _))| (**key, *order))
+            .map(|(key, ready)| (**key, ready.order))
     }
 
     fn trim_variants(&mut self, target: Target) {
@@ -261,8 +274,34 @@ impl State {
     fn generation(&self, target: Target) -> u64 {
         self.epochs.as_ref().map_or_else(
             || self.generations[usize::from(target[0]) % self.generations.len()],
-            |epochs| epochs.generation(&target),
+            |epochs| epochs.generation(&target, &self.endpoints),
         )
+    }
+
+    fn lookup_generation(&mut self, key: &Key, now: Instant) -> (u64, Option<&mut Ready>) {
+        let mut ready = self.ready.get_mut(key);
+        let Some(epochs) = &self.epochs else {
+            return (
+                self.generations[usize::from(key.0[0]) % self.generations.len()],
+                ready,
+            );
+        };
+        // One or two endpoints are cheap to check directly. For larger
+        // groups, read the notification BEFORE scanning. A concurrent write
+        // then either participates in this scan or forces the next one.
+        // Misses and expired entries must use the current full generation
+        // for refill, even if only a colliding target changed a counter.
+        if let Some(hit) = ready
+            .as_deref_mut()
+            .filter(|hit| self.endpoints.len() > 2 && now < hit.entry.expires)
+        {
+            let revision = NonZeroU64::new(epochs.revision(&key.0).wrapping_add(1));
+            if revision.is_some() && revision == hit.checked_at {
+                return (hit.entry.generation, ready);
+            }
+            hit.checked_at = revision;
+        }
+        (epochs.generation(&key.0, &self.endpoints), ready)
     }
 
     fn next(&mut self) -> u64 {
@@ -370,10 +409,13 @@ impl Cache {
         let mut finished = Vec::new();
         let mut state = self.lock();
         state.expire(now, &mut finished);
-        let generation = state.generation(key.0);
         let order = state.next();
+        let (generation, ready) = state.lookup_generation(&key, now);
         let mut stale = false;
-        if let Some((tick, entry)) = state.ready.get_mut(&key) {
+        if let Some(Ready {
+            order: tick, entry, ..
+        }) = ready
+        {
             if entry.generation != generation || now >= entry.deadline() {
                 state.remove(&key);
             } else if now < entry.expires {
@@ -411,7 +453,7 @@ impl Cache {
 
     fn invalidate_locked(state: &mut State, target: Target, finished: &mut Vec<Leader>) {
         if let Some(epochs) = &state.epochs {
-            epochs.invalidate(&target);
+            epochs.invalidate(&target, &state.endpoints);
         } else {
             let index = usize::from(target[0]) % state.generations.len();
             state.generations[index] = state.generations[index].wrapping_add(1);
@@ -470,7 +512,7 @@ impl Miss {
             return None;
         }
         let state = self.cache.lock();
-        let entry = &state.ready.get(&self.key)?.1;
+        let entry = &state.ready.get(&self.key)?.entry;
         let now = Instant::now();
         let until = if refresh {
             entry.refresh_until
@@ -520,7 +562,7 @@ impl Miss {
             && state
                 .ready
                 .get(&self.key)
-                .is_none_or(|(_, entry)| entry.expires <= self.started)
+                .is_none_or(|ready| ready.entry.expires <= self.started)
         {
             Cache::invalidate_locked(&mut state, self.key.0, &mut finished);
         }
@@ -665,7 +707,7 @@ impl Miss {
             || state
                 .ready
                 .get(&self.key)
-                .is_some_and(|(_, entry)| entry.expires > now)
+                .is_some_and(|ready| ready.entry.expires > now)
             || state.pending.contains_key(&self.key)
             || state
                 .pending
@@ -912,7 +954,14 @@ impl State {
         self.deadlines
             .insert((entry.deadline(), key.clone(), false));
         self.lru.insert(order, key.clone());
-        self.ready.insert(key.clone(), (order, entry));
+        self.ready.insert(
+            key.clone(),
+            Ready {
+                order,
+                entry,
+                checked_at: None,
+            },
+        );
         fill.leader
     }
 }
@@ -950,6 +999,37 @@ mod tests {
             .reserve(&[], Some(1))
             .unwrap()
             .publish(Body::Buffered(Arc::from([1])));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn an_endpoint_collision_cannot_block_refilling_an_expired_entry() {
+        let epochs = Epochs::attach(&crate::cache::shared::tests::mapping()).unwrap();
+        let store = Cache::new(&CacheConfig {
+            stale_if_error_secs: 60,
+            ..Default::default()
+        });
+        {
+            let mut state = store.lock();
+            state.epochs = Some(epochs.clone());
+            state.endpoints = Arc::from([0, 1 << 32, 2 << 32]);
+        }
+        put(&store, key(0));
+        assert!(matches!(
+            store.lookup(key(0), Instant::now()),
+            Lookup::Hit(_)
+        ));
+        let expires = store.lock().ready[&key(0)].entry.expires;
+        // The targets share endpoint counter 1. Their notifications
+        // occupy separate slots (62 and 63).
+        let mut other = [0; 32];
+        other[0] = 1;
+        epochs.invalidate(&other, &[0]);
+        let Lookup::Miss(miss) = store.lookup(key(0), expires) else {
+            panic!("expected an expired entry");
+        };
+        assert!(!miss.stale);
+        assert!(miss.reserve(&[], Some(1)).is_some());
     }
 
     #[test]
@@ -1017,7 +1097,7 @@ mod tests {
         });
         put(&store, key(1));
         put(&store, key(2));
-        let until = store.lock().ready[&key(1)].1.expires;
+        let until = store.lock().ready[&key(1)].entry.expires;
         assert!(matches!(
             store.lookup(key(1), until - Duration::from_millis(1)),
             Lookup::Hit(_)
@@ -1211,7 +1291,7 @@ mod tests {
         let mut new = miss(&store, key(1)).reserve_stream(&[], Some(1)).unwrap();
         assert!(!old.append(b"a", false));
         assert!(!new.append(b"b", false));
-        assert_eq!(store.lock().ready[&key(1)].1.body.bytes(), b"b");
+        assert_eq!(store.lock().ready[&key(1)].entry.body.bytes(), b"b");
     }
 
     #[test]
@@ -1305,7 +1385,7 @@ mod tests {
             .reserve_file(&[], Some(size as u64))
             .unwrap();
         assert!(!slot.append(&vec![b'x'; size], false));
-        let entry = store.lock().ready[&key(1)].1.clone();
+        let entry = store.lock().ready[&key(1)].entry.clone();
         let mut a = SnapshotReader::new(entry.clone());
         let mut b = SnapshotReader::new(entry);
         assert!(a.file().write_at(b"y", 0).is_err());

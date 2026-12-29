@@ -93,7 +93,7 @@ impl Client {
             .unwrap();
         assert!(lease.retain(connection_reserve()));
         let mut session = Session::new(lease);
-        session.start(&cfg, start);
+        session.start(&cfg, &App, start);
         let mut peer = Peer::default();
         peer.input.extend_from_slice(PREFACE);
         push(&mut peer.input, SETTINGS, 0, 0, &[]);

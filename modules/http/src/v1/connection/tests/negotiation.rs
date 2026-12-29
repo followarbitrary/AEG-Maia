@@ -9,7 +9,7 @@ struct Mixed {
     scheduler: Scheduler,
     id: u64,
     timers: TimerService,
-    handler: TestHandler,
+    handler: Arc<TestHandler>,
     admission: Admission,
     peer: TcpStream,
 }
@@ -45,6 +45,7 @@ impl Mixed {
             accepted -= Duration::from_millis(config.idle_timeout_ms + 1);
         }
         connector.register_connection(&stream).unwrap();
+        let handler = Arc::new(TestHandler::new());
         let id = scheduler
             .insert(
                 scheduler::Connection::negotiate(
@@ -55,6 +56,7 @@ impl Mixed {
                     AccessFields::ALL,
                 ),
                 &config,
+                handler.clone(),
             )
             .unwrap();
         Self {
@@ -63,7 +65,7 @@ impl Mixed {
             scheduler,
             id,
             timers,
-            handler: TestHandler::new(),
+            handler,
             admission,
             peer,
         }
@@ -76,9 +78,7 @@ impl Mixed {
             self.connector.dispatch_network_events().unwrap();
             assert!(Instant::now() < end, "missing wake");
         }
-        self.scheduler
-            .tick(&self.config, &self.handler, false)
-            .unwrap()
+        self.scheduler.tick(&self.config, false).unwrap()
     }
 
     fn fragment(&mut self, bytes: &[u8]) {
@@ -106,17 +106,11 @@ fn direct_network_batch_selects_http1_once_and_continues_the_pipeline() {
     // Coalesce the queued wake and both direct reports for the same socket.
     let logs = io
         .scheduler
-        .network_ready(&[io.id, io.id], &io.config, &io.handler, false)
+        .network_ready(&[io.id, io.id], &io.config, false)
         .unwrap();
     assert_eq!(logs.len(), REQUEST_BUDGET);
     assert!(io.scheduler.has_pending_work());
-    assert_eq!(
-        io.scheduler
-            .tick(&io.config, &io.handler, false)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(io.scheduler.tick(&io.config, false).unwrap().len(), 1);
     assert_eq!(io.handler.count(), REQUEST_BUDGET + 1);
     assert!(!io.scheduler.has_pending_work());
     assert_eq!(io.timers.len(), 1);
@@ -134,12 +128,7 @@ fn partial_preface_and_fin_release_the_lease_without_a_timer_wake() {
     while !io.scheduler.is_empty() {
         io.connector.dispatch_network_events().unwrap();
         if io.scheduler.has_pending_work() {
-            assert!(
-                io.scheduler
-                    .tick(&io.config, &io.handler, false)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert!(io.scheduler.tick(&io.config, false).unwrap().is_empty());
         }
         assert!(Instant::now() < end, "partial preface parked after FIN");
         std::thread::yield_now();
@@ -234,12 +223,7 @@ fn partial_preface_cannot_outlive_deadline_or_drain() {
                 }
             }
         }
-        assert!(
-            io.scheduler
-                .tick(&io.config, &io.handler, draining)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(io.scheduler.tick(&io.config, draining).unwrap().is_empty());
         assert!(io.scheduler.is_empty() && io.timers.is_empty(), "{cause}");
         assert!(io.admission.acquire(peer, &io.config).is_some());
         assert_eq!(io.handler.count(), 0);
@@ -284,7 +268,7 @@ fn fragmented_tls_hello_selects_one_codec_and_starts_a_fresh_http_timer() {
                 assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
             }
             io.connector.dispatch_network_events().unwrap();
-            let mut logs = io.scheduler.tick(&io.config, &io.handler, false).unwrap();
+            let mut logs = io.scheduler.tick(&io.config, false).unwrap();
             assert_eq!(io.scheduler.len(), 1);
             if let Some(log) = logs.pop() {
                 break log;
@@ -317,12 +301,7 @@ fn handshake_expiry_or_drain_releases_the_pending_lease_without_http() {
         } else {
             io.connector.service_connections().unwrap();
         }
-        assert!(
-            io.scheduler
-                .tick(&io.config, &io.handler, drain)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(io.scheduler.tick(&io.config, drain).unwrap().is_empty());
         assert!(io.scheduler.is_empty() && io.timers.is_empty());
         assert_eq!(io.handler.count(), 0);
         assert!(
@@ -430,7 +409,7 @@ fn fragmented_preface_keeps_the_scheduler_waker_for_buffered_streams() {
             break;
         }
         assert!(io.scheduler.has_pending_work());
-        logs.extend(io.scheduler.tick(&io.config, &io.handler, false).unwrap());
+        logs.extend(io.scheduler.tick(&io.config, false).unwrap());
     }
     assert_eq!(logs.len(), 17);
     assert!(logs.iter().all(|log| log.status == 200));

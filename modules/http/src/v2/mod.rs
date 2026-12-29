@@ -253,7 +253,7 @@ impl Connection {
             }
             self.io.last_activity = now;
             self.io.tls_written = self.socket.tls_write_progress();
-            self.session.start(config, now);
+            self.session.start(config, handler, now);
             self.started = true;
         }
         if self.tls.is_some() {

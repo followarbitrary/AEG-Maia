@@ -165,7 +165,7 @@ CSV 的 `version` 列用 `0eb65e2`、`fixed` 和 `migration` 区分旧版、修�
 
 ## 复现
 
-在仓库根目录使用 PowerShell 7。需要 Rust 的 Windows MSVC 工具链、Go 1.22 或更高版本和构建依赖。压测 [Go 客户端](../tools/http-load/upgrade/) 在临时目录内生成配置、证书和两个可执行文件副本。普通 UDP 使用注册了回显模块的 [Rust 示例](../examples/udp_stress.rs)。所有服务只绑定回环地址。每次执行都会启动独立的服务和负载，建议串行运行。
+在仓库根目录使用 PowerShell 7。需要 Rust 的 Windows MSVC 工具链、Go 1.22 或更高版本和构建依赖。压测 [Go 客户端](../tools/http-load/upgrade/) 在临时目录内生成配置、证书和两个可执行文件副本。普通 UDP 使用[UDP 回显服务](../tools/http-load/upgrade/udp_stress.rs)。所有服务只绑定回环地址。每次执行都会启动独立的服务和负载，建议串行运行。
 
 ```powershell
 cargo run --locked --manifest-path tools/maia-build/Cargo.toml -- build --plan builds/default.toml --output-dir target/assembled/default --release

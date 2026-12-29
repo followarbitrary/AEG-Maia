@@ -426,3 +426,43 @@ fn message_deadline_and_limit_apply_across_data_frames() {
     assert_eq!(pump(&mut slow, &mut s, 50, 8), b"\x88\x02\x03\xe9");
     assert!(slow.tx.finish);
 }
+
+#[test]
+fn only_quic_endpoints_with_websocket_routes_enable_extended_connect() {
+    let cfg: HttpConfig = toml::from_str(
+        r#"
+        versions = ["v3"]
+        tls = {certificate = "cert.pem", private_key = "key.pem"}
+        routes = [{body = "public"}]
+        [[listeners]]
+        address = "127.0.0.1:8443"
+        [[listeners.sites]]
+        server_names = ["example.test"]
+        routes = [{path = "/ws", websocket = true}]
+        [[listeners]]
+        address = "127.0.0.1:9443"
+        "#,
+    )
+    .unwrap();
+    let router = Router::new(&cfg).unwrap();
+    let compiled = crate::worker_config(cfg.clone());
+    for (listener, allowed) in cfg.listener_groups().zip([true, false]) {
+        let mut s = Session::new(cfg.clone(), Echo);
+        s.app.config = compiled.clone();
+        s.app.handler = Arc::new(
+            router
+                .for_listener(listener.routing.key().as_deref())
+                .unwrap(),
+        );
+        let settings = s.app.start(&mut s.control).unwrap();
+        assert_eq!(settings.ends_with(&[8, 1]), allowed);
+        if allowed {
+            accept(&mut s, 0, &connect(&[]));
+        } else {
+            s.open(&connect(&[]), false).reply(&mut s, 0, 400);
+        }
+        let other = method_head(b"CONNECT", b"/ws", &[(b":protocol", b"other")]);
+        s.open_id(4, &other, false)
+            .reply(&mut s, 0, if allowed { 501 } else { 400 });
+    }
+}

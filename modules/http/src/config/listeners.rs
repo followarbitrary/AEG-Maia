@@ -1,6 +1,6 @@
 //! Resolve listener defaults once per configuration operation. TCP, UDP and
 //! TLS planning must use the same names even when they select different ports.
-use super::{HttpConfig, HttpTlsConfig, TcpMode};
+use super::{HttpConfig, HttpTlsConfig, RouteConfig, SiteConfig, TcpMode};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -12,6 +12,8 @@ use std::net::SocketAddr;
 struct InlineListener {
     address: String,
     versions: Option<Vec<String>>,
+    routes: Option<Vec<RouteConfig>>,
+    sites: Option<Vec<SiteConfig>>,
     #[serde(default)]
     tls: bool,
 }
@@ -47,6 +49,8 @@ pub(super) fn take_inline_listen(
                 .map_err(|error| format!("HTTP listen[{i}]: {error}"))?;
             Ok(HttpListenerConfig {
                 address: listener.address,
+                routes: listener.routes,
+                sites: listener.sites,
                 version: None,
                 versions: Some(listener.versions.unwrap_or_else(|| vec!["v1".into()])),
                 tls: Some(ListenerTls::Enabled(listener.tls)),
@@ -60,6 +64,10 @@ pub(super) fn take_inline_listen(
 #[serde(deny_unknown_fields)]
 pub struct HttpListenerConfig {
     pub address: String,
+    /// Declaring either table replaces both module defaults. An explicit
+    /// empty list must not accidentally publish the module's routes.
+    pub routes: Option<Vec<RouteConfig>>,
+    pub sites: Option<Vec<SiteConfig>>,
     pub version: Option<String>,
     pub versions: Option<Vec<String>>,
     pub tls: Option<ListenerTls>,
@@ -70,6 +78,14 @@ impl HttpListenerConfig {
         self.versions
             .as_deref()
             .or_else(|| self.version.as_ref().map(std::slice::from_ref))
+    }
+
+    pub(crate) fn effective_tls<'a>(&'a self, config: &'a HttpConfig) -> Option<&'a HttpTlsConfig> {
+        match &self.tls {
+            Some(ListenerTls::Enabled(false)) => None,
+            Some(ListenerTls::Inline(tls)) => Some(tls.as_ref()),
+            _ => config.tls.as_ref(),
+        }
     }
 }
 
@@ -82,10 +98,67 @@ pub enum ListenerTls {
     Inline(Box<HttpTlsConfig>),
 }
 
+/// A single routing configuration. All listeners inheriting the module's
+/// routes share one scope, independent listeners each have their own.
+#[derive(Clone, Copy)]
+pub(crate) struct RoutingScope<'a> {
+    pub routes: &'a [RouteConfig],
+    pub sites: &'a [SiteConfig],
+    pub listener: Option<&'a HttpListenerConfig>,
+    index: usize,
+    versions: &'a [String],
+}
+
+impl RoutingScope<'_> {
+    // The scope's own protocol list. Inheriting listeners can override
+    // module protocols, so consult their ListenerGroup for actual support.
+    pub(crate) fn supports(&self, version: &str) -> bool {
+        self.versions.iter().any(|v| v == version)
+    }
+
+    /// Stable across declaration order and equivalent address spellings.
+    /// TCP and UDP may be split into separate listeners on the same port.
+    pub fn key(&self) -> Option<String> {
+        let listener = self.listener?;
+        let address = listener
+            .address
+            .parse::<SocketAddr>()
+            .map(|a| a.to_string())
+            .unwrap_or_else(|_| listener.address.clone());
+        let transport = if self.supports("v1") || self.supports("v2") {
+            "tcp"
+        } else {
+            "udp"
+        };
+        Some(format!("{transport}/{address}"))
+    }
+
+    pub fn prefix(&self) -> String {
+        self.listener
+            .map_or_else(String::new, |_| format!("listeners[{}].", self.index))
+    }
+
+    pub(super) fn multiplexed_version(&self, config: &HttpConfig) -> Option<u8> {
+        [("v2", 2), ("v3", 3)]
+            .into_iter()
+            .find(|(version, _)| {
+                if self.listener.is_some() {
+                    self.supports(version)
+                } else {
+                    config
+                        .listener_groups()
+                        .any(|group| group.routing.listener.is_none() && group.supports(version))
+                }
+            })
+            .map(|(_, n)| n)
+    }
+}
+
 /// Legacy string addresses share one context. Each explicit listener has
 /// its own context, even when it inherits the same certificate paths.
 pub(crate) struct ListenerGroup<'a> {
     index: Option<usize>,
+    pub routing: RoutingScope<'a>,
     pub addresses: &'a [String],
     versions: &'a [String],
     pub tls: Option<&'a HttpTlsConfig>,
@@ -156,32 +229,67 @@ impl HttpConfig {
         self.listener_groups().any(|group| group.supports(version))
     }
 
+    pub(crate) fn default_routing(&self) -> RoutingScope<'_> {
+        RoutingScope {
+            routes: &self.routes,
+            sites: &self.sites,
+            listener: None,
+            index: 0,
+            versions: self.enabled_versions(),
+        }
+    }
+
+    fn listener_routing(&self, index: usize) -> Option<RoutingScope<'_>> {
+        let listener = &self.listeners[index];
+        if listener.routes.is_none() && listener.sites.is_none() {
+            return None;
+        }
+        Some(RoutingScope {
+            routes: listener.routes.as_deref().unwrap_or_default(),
+            sites: listener.sites.as_deref().unwrap_or_default(),
+            listener: Some(listener),
+            index,
+            versions: listener
+                .protocols()
+                .unwrap_or_else(|| self.enabled_versions()),
+        })
+    }
+
+    /// Visit each definition once, even when several listeners inherit it.
+    pub(crate) fn routing_scopes(&self) -> impl Iterator<Item = RoutingScope<'_>> {
+        std::iter::once(self.default_routing())
+            .chain((0..self.listeners.len()).filter_map(|i| self.listener_routing(i)))
+    }
+
+    // With no listeners the implicit group keeps standalone module defaults.
+    pub(crate) fn uses_default_routing(&self) -> bool {
+        self.listener_groups()
+            .any(|group| group.routing.listener.is_none())
+    }
+
     pub(crate) fn listener_groups(&self) -> impl Iterator<Item = ListenerGroup<'_>> {
         let defaults = self.enabled_versions();
         let legacy =
             (!self.listen.is_empty() || self.listeners.is_empty()).then_some(ListenerGroup {
                 index: None,
+                routing: self.default_routing(),
                 addresses: &self.listen,
                 versions: defaults,
                 tls: self.tls.as_ref(),
             });
         legacy
             .into_iter()
-            .chain(
-                self.listeners
-                    .iter()
-                    .enumerate()
-                    .map(move |(i, listener)| ListenerGroup {
-                        index: Some(self.listen.len() + i),
-                        addresses: std::slice::from_ref(&listener.address),
-                        versions: listener.protocols().unwrap_or(defaults),
-                        tls: match &listener.tls {
-                            Some(ListenerTls::Enabled(false)) => None,
-                            Some(ListenerTls::Inline(tls)) => Some(tls.as_ref()),
-                            _ => self.tls.as_ref(),
-                        },
-                    }),
-            )
+            .chain(self.listeners.iter().enumerate().map(move |(i, listener)| {
+                ListenerGroup {
+                    index: Some(self.listen.len() + i),
+                    routing: self
+                        .listener_routing(i)
+                        .unwrap_or_else(|| self.default_routing()),
+                    addresses: std::slice::from_ref(&listener.address),
+                    versions: listener.protocols().unwrap_or(defaults),
+                    tls: listener.effective_tls(self),
+                }
+            }))
     }
 
     pub(super) fn validate_listeners(&self) -> Result<(), String> {

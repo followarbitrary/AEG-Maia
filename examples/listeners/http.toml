@@ -1,0 +1,46 @@
+# Default routes for the HTTP listener in ../maia.toml.
+# The router checks exact paths, then the longest prefix, then regexes in order.
+# More route options and examples are in section 6 of ../maia.toml.
+
+[[routes]]
+path = "/"                                  # Match the home page.
+body = "Hello from Maia HTTP!\n"             # Send this UTF-8 text as the response body.
+headers = { "Content-Type" = "text/plain; charset=utf-8" } # Set response headers.
+match_type = "exact"                        # Match the entire literal path by default.
+method = "GET"                              # Accept GET and implicit HEAD by default.
+status = 200                                # Set the final HTTP status for an inline response.
+
+# BEGIN OPTIONAL COMPRESSION
+# [routes.compression]                      # Compress eligible home page responses.
+# gzip = true                               # Allow gzip when the client accepts it.
+# brotli = true                             # Allow Brotli when the client accepts it.
+# min_length = 0                            # Compress even this small body. The default is 1024 bytes.
+# END OPTIONAL COMPRESSION
+
+[[routes]]
+# Health checks use this exact path on port 8080.
+path = "/health"
+body = "ok\n"                               # Return a short success message.
+headers = { "Content-Type" = "text/plain; charset=utf-8" } # Mark the body as plain text.
+
+[[routes]]
+path = "/json"                              # Match the JSON endpoint.
+body = '{"service":"maia","ok":true}'       # Send the JSON document verbatim.
+headers = { "Content-Type" = "application/json", "X-Example" = "maia" } # Set the media type and a custom header.
+
+[[routes]]
+match_type = "prefix"                       # Match paths starting with the literal prefix.
+path = "/users/"                            # Include /users/ and its descendants.
+body = "matched users\n"                    # Return the same message for every matching user path.
+headers = { "Content-Type" = "text/plain; charset=utf-8" } # Identify the text encoding.
+
+[[routes]]
+match_type = "prefix"                       # Match the whole asset subtree.
+path = "/assets/"                           # Require the trailing slash after assets.
+body = "matched assets\n"                   # Return a message without reading files.
+
+[[routes]]
+match_type = "regex"                        # Match a Rust regular expression against the full path.
+path = '/items/[0-9]+'                      # Require a numeric item ID.
+body = "matched a numeric item\n"           # Return a fixed response for any matching ID.
+headers = { "Content-Type" = "text/plain; charset=utf-8" } # Identify the text encoding.

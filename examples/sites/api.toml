@@ -1,7 +1,0 @@
-# The second [[sites]] entry in ../http.toml imports these fields.
-server_names = ["api.example.test"]
-include = "api-routes.toml"
-
-# [tls]
-# certificate = "certs/api.pem"
-# private_key = "certs/api-key.pem"

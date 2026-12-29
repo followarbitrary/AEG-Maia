@@ -87,10 +87,231 @@ fn handoff_preserves_full_paths_and_rejects_invalid_lengths_and_tags() {
 }
 
 #[test]
+fn shared_queues_route_rebound_short_headers_by_cid_and_early_data_by_path() {
+    let mailbox = Arc::new(Mailbox::default());
+    let relay = |label| {
+        Relay::new(
+            Handoff {
+                #[cfg(target_os = "linux")]
+                group: None,
+                #[cfg(any(target_os = "linux", windows))]
+                external: vec![],
+                label,
+                shared: vec![target(1, 11), target(2, 22)],
+                previous: vec![],
+            },
+            mailbox.clone(),
+            mailbox.clone(),
+            #[cfg(windows)]
+            Arc::default(),
+        )
+    };
+    let sender = relay(11);
+    let receiver = relay(22);
+    receiver.attach();
+    let mut datagram = Datagram {
+        peer: (1..=u16::MAX)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)))
+            .find(|peer| sender.owner(*peer, None).unwrap().label == sender.label)
+            .unwrap(),
+        len: 40,
+        ..Datagram::default()
+    };
+    datagram.bytes[0] = 0x40;
+    datagram.bytes[9..17].copy_from_slice(&receiver.label());
+    let mut batch = Batch::default();
+    assert!(sender.forward(&datagram, &mut batch));
+    batch.flush(&sender);
+    let (slot, bytes) = mailbox
+        .0
+        .lock()
+        .unwrap()
+        .pop()
+        .expect("route by server CID");
+    assert_eq!(slot, 2);
+    let (index, packet) = Forwarded::decode(bytes[2..].to_vec()).unwrap();
+    assert_eq!(index, 102);
+    receiver.deliver(packet, Source::Shared, true);
+    let mut received = Datagram::default();
+    assert_eq!(receiver.receive(std::slice::from_mut(&mut received)), 1);
+    assert_eq!(received.peer, datagram.peer);
+    datagram.bytes[9..17].copy_from_slice(&sender.label());
+    let packet = Forwarded::decode(payload(102, &datagram)).unwrap().1;
+    receiver.deliver(packet, Source::Shared, true);
+    assert_eq!(receiver.receive(std::slice::from_mut(&mut received)), 0);
+
+    // A 16-byte client DCID with a matching suffix is not a server CID.
+    for first in [0xc0, 0xd0] {
+        datagram.bytes[..6].copy_from_slice(&[first, 0, 0, 0, 1, 16]);
+        datagram.bytes[14..22].copy_from_slice(&receiver.label());
+        assert!(!sender.forward(&datagram, &mut batch));
+        assert!(receiver.forward(&datagram, &mut batch));
+        batch.flush(&receiver);
+        let (slot, _) = mailbox.0.lock().unwrap().pop().unwrap();
+        assert_eq!(slot, 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn dedicated_queues_forward_by_cid_and_drain_inboxes_without_kernel_readiness() {
+    let mailbox = Arc::new(Mailbox::default());
+    let sockets = crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+    let address = sockets[0].local_addr().unwrap();
+    let binding = ListenerBinding {
+        address,
+        module: "quic".into(),
+        name: "test".into(),
+    };
+    let connector = Connector::new()
+        .with_udp_listeners(sockets.into_iter().map(|s| (binding.clone(), s)).collect());
+    let mut plans: Vec<_> = (7..=8)
+        .map(|label| Handoff {
+            group: None,
+            label,
+            external: vec![],
+            shared: vec![],
+            previous: vec![],
+        })
+        .collect();
+    Handoff::share_routes(&mut plans, vec![target(2, 12)], vec![], vec![], None);
+    connector.install_quic_handoff(plans, mailbox.clone(), mailbox.clone());
+    let mut poller = crate::platform::Poller::new().unwrap();
+    connector.register_udp(&poller, 11).unwrap();
+    connector.grant_udp(None, false, &poller, 11).unwrap();
+    let mut server = relay_server(&connector);
+    let relay = connector.udp[1].1.relay().unwrap();
+    assert!(relay.same_listener(connector.udp[0].1.relay().unwrap()));
+    assert!(!relay.shared());
+
+    // Real ingress on either kernel queue. Two local labels and one unknown
+    // label stay off the peer mailbox. Only the remote CID is routed.
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut datagram = Datagram {
+        peer: client.local_addr().unwrap(),
+        local: Some(address.ip()),
+        len: 40,
+        ..Default::default()
+    };
+    datagram.bytes[0] = 0x40;
+    for route in [7_u64, 8, 99, 12] {
+        datagram.bytes[9..17].copy_from_slice(&route.to_be_bytes());
+        client.send_to(&datagram.bytes[..40], address).unwrap();
+    }
+    connector.udp_readiness(11, &poller.wait(1000).unwrap());
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    let sent = std::mem::take(&mut *mailbox.0.lock().unwrap());
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, 2);
+    assert_eq!(sent[0].1[2..], payload(102, &datagram));
+
+    // A different worker received this queue's CID. No EPOLLIN is pending.
+    assert!(poller.wait(0).unwrap().is_empty());
+    datagram.bytes[9..17].copy_from_slice(&relay.label());
+    let packet = payload(1, &datagram);
+    let mut frame = (packet.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&packet);
+    connector.deliver_quic(frame.repeat(SHARED_BATCH), true);
+    assert!(relay.pending());
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!relay.pending());
+    assert!(mailbox.0.lock().unwrap().is_empty());
+
+    // A new reader of another queue can already be forwarding to a
+    // previous owner which still owns this queue during a partial grant.
+    connector.deliver_quic(packet, false);
+    assert!(relay.pending());
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!relay.pending());
+
+    // The delivery budget shrinks when this queue is released. Peer data
+    // already read from another queue still needs a follow-up turn.
+    connector.release_udp(&[1], &poller, 11).unwrap();
+    server.quiesce();
+    for _ in 0..2 {
+        connector.deliver_quic(frame.repeat(SHARED_BATCH), true);
+    }
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(relay.pending() && server.has_pending_work());
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!relay.pending());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn drained_queue_still_relays_migrated_packets_until_its_sibling_drains() {
+    let sockets = crate::net::bind_quic_group("127.0.0.1:0".parse().unwrap(), 2).unwrap();
+    let address = sockets[0].local_addr().unwrap();
+    let activity =
+        Arc::new(SharedMemory::create(SharedMemory::minimum_bytes(&[]).unwrap() + 8).unwrap());
+    let mailbox = Arc::new(Mailbox::default());
+    let mut poller = Poller::new().unwrap();
+    let mut workers = vec![];
+    for (i, socket) in sockets.iter().enumerate() {
+        // The master retains both queues even when the listener is removed.
+        let binding = ListenerBinding {
+            address,
+            module: "quic".into(),
+            name: "test".into(),
+        };
+        let worker =
+            Connector::new().with_udp_listeners(vec![(binding, socket.try_clone().unwrap())]);
+        let mut plans = vec![Handoff {
+            label: 11 + i as u64,
+            group: None,
+            shared: vec![],
+            previous: vec![],
+            external: vec![],
+        }];
+        let sibling = target(2 - i, 12 - i as u64);
+        Handoff::share_routes(
+            &mut plans,
+            vec![sibling],
+            vec![],
+            vec![],
+            Some((activity.clone(), i)),
+        );
+        worker.install_quic_handoff(plans, mailbox.clone(), mailbox.clone());
+        worker.register_udp(&poller, 10 + i as u64).unwrap();
+        worker
+            .grant_udp(None, false, &poller, 10 + i as u64)
+            .unwrap();
+        workers.push(worker);
+    }
+    let mut servers: Vec<_> = workers.iter().map(relay_server).collect();
+    // Find which queue the migrated tuple hashes to. Its connection lives
+    // in the other worker, which has not finished its own drain yet.
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client.send_to(&[0], address).unwrap();
+    let ingress = poller.wait(1000).unwrap()[0] as usize - 10;
+    let worker = &workers[ingress];
+    let server = &mut servers[ingress];
+    server.quiesce();
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert!(!worker.finish_quic_handoff(&poller, &mut None).unwrap());
+    assert!(!server.is_drained());
+    let mut short = [0x40; 40];
+    short[9..17].copy_from_slice(&(12 - ingress as u64).to_be_bytes());
+    client.send_to(&short, address).unwrap();
+    server.tick(|_| panic!("unexpected admission")).unwrap();
+    assert_eq!(mailbox.0.lock().unwrap().pop().unwrap().0, 2 - ingress);
+
+    let other = &mut servers[1 - ingress];
+    other.quiesce();
+    other.tick(|_| panic!("unexpected admission")).unwrap();
+    for (worker, server) in workers.iter().zip(servers) {
+        assert!(worker.finish_quic_handoff(&poller, &mut None).unwrap());
+        assert!(server.is_drained());
+    }
+}
+
+#[test]
 fn previous_labels_precede_shared_routes_and_cannot_target_reused_slots() {
     let mailbox = Arc::new(Mailbox::default());
     let relay = Relay::new(
         Handoff {
+            #[cfg(target_os = "linux")]
+            group: None,
             #[cfg(any(target_os = "linux", windows))]
             external: vec![],
             label: 77,
@@ -136,6 +357,8 @@ fn shared_reader_keeps_peer_and_upgrade_datagrams_on_their_own_channels() {
     let (tx, rx) = super::upgrade_tests::pair();
     let relay = Relay::new(
         Handoff {
+            #[cfg(target_os = "linux")]
+            group: None,
             label: 77,
             shared: vec![
                 Target {
@@ -229,6 +452,8 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
     let mailbox = Arc::new(Mailbox::default());
     let relay = Relay::new(
         Handoff {
+            #[cfg(target_os = "linux")]
+            group: None,
             #[cfg(any(target_os = "linux", windows))]
             external: vec![],
             label: 7,
@@ -264,6 +489,16 @@ fn shared_messages_group_by_peer_and_preserve_packet_boundaries() {
     assert_eq!(count, SHARED_BATCH);
     assert_eq!(sent[2].0, 2);
     assert!(batch.0.is_empty());
+    drop(sent);
+    // Dedicated Linux readers can process more than one peer batch per turn.
+    for _ in 0..SHARED_BATCH + 1 {
+        batch.push(peer.clone(), &[7; HEADER + 1], &relay);
+    }
+    batch.flush(&relay);
+    let sent = mailbox.0.lock().unwrap();
+    assert_eq!(sent.len(), 5);
+    assert_eq!(sent[3].1.len(), SHARED_BATCH * (HEADER + 3));
+    assert_eq!(sent[4].1.len(), HEADER + 3);
 }
 
 #[test]
@@ -271,6 +506,8 @@ fn last_detach_releases_queued_packets_and_blocks_delayed_deliveries() {
     let mailbox = Arc::new(Mailbox::default());
     let relay = Relay::new(
         Handoff {
+            #[cfg(target_os = "linux")]
+            group: None,
             #[cfg(any(target_os = "linux", windows))]
             external: vec![],
             label: 7,
@@ -333,6 +570,8 @@ fn shared_connector(queues: u64, mailbox: Arc<Mailbox>) -> Connector {
     connector.install_quic_handoff(
         (0..queues)
             .map(|i| Handoff {
+                #[cfg(target_os = "linux")]
+                group: None,
                 #[cfg(any(target_os = "linux", windows))]
                 external: vec![],
                 label: 7 + i,

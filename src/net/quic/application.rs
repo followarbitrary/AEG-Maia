@@ -145,6 +145,12 @@ pub trait Application: Sized {
         super::DEFAULT_CONCURRENT_BIDI_STREAMS
     }
 
+    /// Reassign the connection's admission lease after path validation.
+    /// On refusal the original path and lease must remain usable.
+    fn migrate(&self, _budget: &mut Self::Budget, _peer: std::net::SocketAddr) -> bool {
+        true
+    }
+
     /// Initial bytes of the optional server unidirectional stream.
     fn start(&self, _session: &mut Self::Session) -> Option<Vec<u8>> {
         None

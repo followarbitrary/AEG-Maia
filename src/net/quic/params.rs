@@ -36,7 +36,7 @@ pub(super) fn server(
     integer(&mut out, 8, bidi_streams as u64); // initial_max_streams_bidi
     integer(&mut out, 9, 8); // initial_max_streams_uni
     integer(&mut out, 11, 25); // max_ack_delay in milliseconds
-    bytes(&mut out, 12, &[]); // disable_active_migration
+    integer(&mut out, 14, super::cid::PEER_LIMIT as u64); // active_connection_id_limit
     bytes(&mut out, 15, scid);
     out
 }
@@ -152,7 +152,7 @@ mod tests {
         }
         assert_eq!(values.remove(&0).unwrap(), b"original");
         assert_eq!(values.remove(&15).unwrap(), b"server");
-        assert!(values.remove(&12).unwrap().is_empty());
+        assert!(!values.contains_key(&12), "active migration is supported");
         for (id, value) in [
             (1, 10_000),
             (3, 1472),
@@ -162,6 +162,7 @@ mod tests {
             (8, 128),
             (9, 8),
             (11, 25),
+            (14, 4),
         ] {
             assert_eq!(number(values.remove(&id).unwrap()), Some(value));
         }

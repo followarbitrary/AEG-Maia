@@ -59,6 +59,9 @@ pub struct TlsContextSpec {
     pub session: SessionPolicy,
     pub tcp_alpn: Option<Vec<Vec<u8>>>,
     pub quic_alpn: Option<Vec<Vec<u8>>>,
+    /// Allow QUIC early data with this context's worker-local session cache.
+    /// TCP always waits for the handshake.
+    pub quic_zero_rtt: bool,
 }
 
 impl Default for TlsContextSpec {
@@ -77,6 +80,7 @@ impl Default for TlsContextSpec {
             session: SessionPolicy::default(),
             tcp_alpn: None,
             quic_alpn: None,
+            quic_zero_rtt: false,
         }
     }
 }
@@ -143,6 +147,13 @@ impl TlsContextSpec {
         }
         if self.quic_alpn.as_ref().is_some_and(Vec::is_empty) {
             return Err("QUIC requires at least one ALPN identifier".into());
+        }
+        if self.quic_zero_rtt
+            && (self.quic_alpn.is_none()
+                || !self.session.enabled
+                || self.session.tls13_tickets == 0)
+        {
+            return Err("QUIC 0-RTT requires QUIC ALPN and stateful TLS 1.3 tickets".into());
         }
         for protocols in self.tcp_alpn.iter().chain(&self.quic_alpn) {
             let mut encoded = 0;
@@ -331,6 +342,10 @@ impl TlsContextSpec {
             .with_client_cert_verifier(verifier)
             .with_cert_resolver(resolver);
         server.alpn_protocols = protocols.to_vec();
+        if QUIC && self.quic_zero_rtt {
+            // RFC 9001 §4.6.1. QUIC flow control sets the actual byte limit.
+            server.max_early_data_size = u32::MAX;
+        }
         configure_sessions(&mut server, &self.session).map_err(|e| format!("tls.session: {e}"))?;
         Ok(ServerContext {
             config: Arc::new(server),

@@ -1,5 +1,6 @@
 //! TLS 1.3 over independent QUIC CRYPTO flows (RFC 9001 §4).
 use super::{
+    early::Early,
     packet::{KeyPhase, Level, put},
     params::{self, Peer},
     reassembly::Recv,
@@ -48,7 +49,7 @@ pub(super) struct Handshake {
     writing: Level,
     input: [Recv; 3],
     sent: [u64; 3],
-    client_cid: Vec<u8>,
+    pub(super) client_cid: Vec<u8>,
     client_chain_bytes: usize,
     hello: Option<Arc<ClientHello>>,
     #[cfg(not(windows))]
@@ -56,6 +57,7 @@ pub(super) struct Handshake {
     unconfirmed: Option<Peer>,
     pub(super) keys: [Option<quic::Keys>; 3],
     pub(super) phase: Option<KeyPhase>,
+    pub(super) early: Option<Box<Early>>,
     pub(super) info: Option<Arc<TlsHandshakeInfo>>,
     pub(super) peer: Peer,
 }
@@ -67,9 +69,8 @@ impl Handshake {
         transport_parameters: Vec<u8>,
         initial: quic::Keys,
     ) -> Result<Self, u64> {
-        let mut tls = quic::ServerConnection::new(config, quic::Version::V1, transport_parameters)
+        let tls = quic::ServerConnection::new(config, quic::Version::V1, transport_parameters)
             .map_err(|_| INTERNAL_ERROR)?;
-        tls.reject_early_data();
         Ok(Self {
             tls,
             reading: Level::Initial,
@@ -84,6 +85,7 @@ impl Handshake {
             unconfirmed: None,
             keys: [Some(initial), None, None],
             phase: None,
+            early: None,
             info: None,
             peer: Peer::default(),
         })
@@ -101,6 +103,7 @@ impl Handshake {
         #[cfg(not(windows))]
         let hello_bytes = self.hello_bytes;
         self.client_cid.capacity()
+            + self.early.as_deref().map_or(0, Early::buffered)
             + hello_bytes
             + self.client_chain_bytes
             + self.tls.quic_transport_parameters().map_or(0, <[u8]>::len)
@@ -204,6 +207,8 @@ impl Handshake {
                         params::client(params, &self.client_cid)
                             .ok_or(TRANSPORT_PARAMETER_ERROR)?,
                     );
+                    // rustls only supplies keys for accepted stateful resumption.
+                    self.early = self.tls.zero_rtt_keys().map(Early::new);
                     self.keys[Level::Handshake as usize] = Some(keys);
                     self.writing = Level::Handshake;
                     self.reading = Level::Handshake;

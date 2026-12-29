@@ -472,6 +472,33 @@ impl<'a> Table<'a> {
         }
     }
 
+    // Keep the lease, worker links and buffer charge intact. Release the old
+    // key first so a full table of distinct addresses needs no spare record.
+    // Both changes and any rollback run under the same region lock.
+    pub(super) fn migrate(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
+        let entry = self.connection(id);
+        let old = self.index(entry + IP);
+        if old == 0 || self.bytes[entry + IS_STREAM] != 0 || self.bytes[entry + HANDSHAKE] != 0 {
+            return false;
+        }
+        let node = self.address(old);
+        let key = &self.bytes[node..node + 16];
+        let previous = IpLookup {
+            key: key.try_into().unwrap(),
+            bucket: self.bucket(key),
+        };
+        self.begin(entry);
+        self.release_ip(entry);
+        let next = self.reserve_ip(self.lookup_ip(ip), limit);
+        let slot = next.unwrap_or_else(|| {
+            // Restoring the existing charge cannot be subject to a new cap.
+            self.reserve_ip(previous, 0).expect("one IP per lease")
+        });
+        self.set_index(entry + IP, slot);
+        self.publish(entry);
+        next.is_some()
+    }
+
     // A worker's upstream buffers can outlive the downstream connection
     // that opened them. Use one spare stream record, without an IP charge.
     pub(super) fn upstream_buffers(&mut self, worker: &mut Owner, limit: usize) -> Option<usize> {
@@ -760,6 +787,41 @@ mod tests {
             );
             assert_eq!(bad, before);
         }
+    }
+
+    #[test]
+    fn migration_reuses_the_last_address_record_and_survives_rebuild() {
+        let hash = RandomState::new();
+        let mut storage = vec![0; size(2)];
+        let mut owner = Owner {
+            slot: 1,
+            incarnation: 1,
+            offset: 0,
+        };
+        let mut table = Table::open(&mut storage, 2, &hash, false);
+        let first = IpAddr::from([192, 0, 2, 1]);
+        let second = IpAddr::from([192, 0, 2, 2]);
+        let third = IpAddr::from([192, 0, 2, 3]);
+        let a = table
+            .acquire_handshake(&mut owner, Some(first), 1, 2)
+            .unwrap();
+        let b = table.acquire(&mut owner, Some(second), 1, 2).unwrap();
+        assert!(table.retain(a, 1024, 64));
+        assert!(!table.migrate(a, third, 1));
+        table.validated(a);
+        assert_eq!(table.index(FREE_IP), 0);
+        assert!(!table.migrate(a, second, 1));
+        assert_eq!(table.index(FREE_IP), 0);
+        assert!(table.migrate(a, third, 1));
+        let mut table = Table::open(&mut storage, 2, &hash, true);
+        assert_eq!(table.index(ACTIVE), 2);
+        assert_eq!(table.free_bytes(1024), 960);
+        table.release(b, true);
+        assert!(table.acquire(&mut owner, Some(third), 1, 2).is_none());
+        assert!(table.acquire(&mut owner, Some(first), 1, 2).is_some());
+        table.release(a, true);
+        assert_eq!(table.free_bytes(1024), 1024);
+        assert!(table.acquire(&mut owner, Some(third), 1, 2).is_some());
     }
 
     #[test]

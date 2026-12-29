@@ -1,11 +1,14 @@
 //! Server-side QUIC v1 state. Authentication precedes ACK processing, stream
 //! dispatch, receive credit and all address/accounting changes.
+mod migration;
+use super::cid;
 use super::flows::{Flows, PathLimits};
 use super::handshake::Handshake;
 use super::packet::{self, Header, Level, put, varint};
 use super::params;
 use super::recovery::{Path, Space};
 use super::{Application, Budget, Cid, Config, Context, Route, Service};
+use migration::Migration;
 use rustls::quic::Keys;
 use std::io;
 use std::task::Waker;
@@ -56,8 +59,10 @@ pub(super) struct Connection<A: Application> {
     pub route: Route,
     pub original: Vec<u8>,
     local: Cid,
-    peer: Vec<u8>,
-    peer_sequence: u64,
+    pub initial_route: Route,
+    pub ids: cid::Local,
+    peer: cid::Peer,
+    migration: Migration,
     lease: A::Budget,
     handshake: Handshake,
     spaces: [Space; 3],
@@ -103,7 +108,7 @@ impl<A: Application> Connection<A> {
                 .is_some_and(super::Relay::shared);
         let flows = Flows::new(bidi_streams, use_small_window);
         let handshake = Handshake::new(
-            service.tls.clone(),
+            super::early::scoped_tls(&service.tls, bidi_streams, flows.initial_bidi_window()),
             header.scid,
             params::server(
                 header.dcid,
@@ -118,8 +123,17 @@ impl<A: Application> Connection<A> {
             route,
             local,
             original: header.dcid.to_vec(),
-            peer: header.scid.to_vec(),
-            peer_sequence: 0,
+            initial_route: route,
+            ids: cid::Local::new(
+                local,
+                server
+                    .sockets
+                    .get(route.socket)
+                    .and_then(super::DatagramSocket::relay)
+                    .is_some(),
+            ),
+            peer: cid::Peer::new(header.scid),
+            migration: Migration::new(local),
             lease,
             handshake,
             spaces: Default::default(),
@@ -168,29 +182,100 @@ impl<A: Application> Connection<A> {
         protected: &'a mut [u8],
     ) -> Option<(u64, &'a [u8])> {
         let level = header.level;
-        if level != Level::Application && header.scid != self.peer {
+        if level != Level::Application && header.scid != self.handshake.client_cid {
             return None;
         }
-        if level == Level::Application && self.handshake.info.is_none() {
+        if level == Level::Application
+            && (self.handshake.info.is_none() || !self.ids.accepts(header.dcid))
+        {
             return None;
         }
         let keys = self.handshake.keys[level as usize].as_mut()?;
         let expected = self.spaces[level as usize].expected;
         if level == Level::Application {
-            self.handshake
+            let packet = self
+                .handshake
                 .phase
                 .as_mut()?
-                .open_in_place(header, protected, keys, expected)
+                .open_in_place(header, protected, keys, expected)?;
+            // 0-RTT and 1-RTT share the packet number space on all paths.
+            // A probe on a new path can precede the first active-path 1-RTT.
+            if let Some(early) = &mut self.handshake.early {
+                early.first_one_rtt = early.first_one_rtt.min(packet.0);
+            }
+            Some(packet)
         } else {
             packet::open_in_place(header, protected, &keys.remote, expected)
         }
     }
 
-    pub fn receive(
+    /// Authenticate and reserve the Application packet number immediately.
+    /// No ACK can leave that space before Finished. Release the payload only
+    /// after the client's proof of liveness, even on a resumed handshake.
+    pub fn receive_early(
+        &mut self,
+        header: &Header<'_>,
+        protected: &mut [u8],
+        credit: &mut usize,
+        service: &Service<A>,
+        now: Instant,
+    ) -> bool {
+        if self.closing.is_some() || self.gone || header.scid != self.handshake.client_cid {
+            return false;
+        }
+        let Some(early) = &mut self.handshake.early else {
+            return false;
+        };
+        let space = &mut self.spaces[Level::Application as usize];
+        let (pn, payload) = match early.open(header, protected, space.expected, now) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => return false,
+            Err(code) => {
+                self.closing = Some(code.into());
+                return true;
+            }
+        };
+        self.received = self.received.saturating_add(std::mem::take(credit));
+        if !space.fresh(pn) {
+            return true;
+        }
+        self.activity = now;
+        self.sent_since_receive = false;
+        if self.handshake.info.is_none() {
+            early.push(payload);
+        } else if let Err(code) =
+            self.frames(Level::Application, true, self.local, payload, service, now)
+        {
+            self.closing = Some(code);
+        }
+        self.check_budget();
+        true
+    }
+
+    pub fn sync_ids(
+        &mut self,
+        aliases: &mut std::collections::HashMap<Cid, Cid>,
+        service: &Service<A>,
+    ) {
+        if self.handshake.info.is_some() && self.closing.is_none() && !self.gone {
+            let queue = &mut self.spaces[2].queue;
+            let count = queue.pending_len();
+            if let Err(code) =
+                self.ids
+                    .sync(aliases, service.tls.crypto_provider().secure_random, queue)
+            {
+                self.closing = Some(code.into());
+            } else if queue.pending_len() != count {
+                self.check_budget();
+            }
+        }
+    }
+
+    fn receive(
         &mut self,
         level: Level,
-        pn: u64,
-        payload: &[u8],
+        dcid: Cid,
+        (pn, payload): (u64, &[u8]),
         credit: usize,
         service: &Service<A>,
         now: Instant,
@@ -209,8 +294,10 @@ impl<A: Application> Connection<A> {
             self.lease.validated();
             self.discard(Level::Initial);
         }
-        if let Err(code) = self.frames(level, payload, service, now) {
-            self.closing = Some(code);
+        match self.frames(level, false, dcid, payload, service, now) {
+            Err(code) => self.closing = Some(code),
+            Ok(true) if level == Level::Application => self.active_packet(pn, dcid),
+            Ok(_) => {}
         }
         if self.handshake.info.is_some() && self.handshake.keys[1].is_some() {
             self.discard(Level::Handshake);
@@ -219,6 +306,18 @@ impl<A: Application> Connection<A> {
             self.path.ack_max = Duration::from_millis(peer.max_ack_delay);
             self.spaces[2].queue.push_back(vec![0x1e].into()); // HANDSHAKE_DONE
             self.flows.start(peer, &service.app);
+            if let Some(early) = &mut self.handshake.early {
+                for bytes in early.take(now + 3 * self.path.pto()) {
+                    if self.gone || self.closing.is_some() {
+                        break;
+                    }
+                    if let Err(code) =
+                        self.frames(Level::Application, true, self.local, &bytes, service, now)
+                    {
+                        self.closing = Some(code);
+                    }
+                }
+            }
         }
         self.check_budget();
     }
@@ -235,6 +334,7 @@ impl<A: Application> Connection<A> {
             return;
         }
         let bytes = self.handshake.buffered_bytes()
+            + self.migration.buffered()
             + self.spaces.iter().map(Space::buffered).sum::<usize>();
         if !self.flows.retain(&mut self.lease, bytes) {
             self.closing = Some(Close::Transport(1));
@@ -244,20 +344,29 @@ impl<A: Application> Connection<A> {
     fn frames(
         &mut self,
         level: Level,
+        zero_rtt: bool,
+        dcid: Cid,
         mut input: &[u8],
         service: &Service<A>,
         now: Instant,
-    ) -> Result<(), Close> {
+    ) -> Result<bool, Close> {
+        let mut non_probing = false;
         while !input.is_empty() {
             let space = &mut self.spaces[level as usize];
             // All supported frame types are one-byte integers. A QUIC frame
             // type, unlike its payload integers, must use its shortest encoding.
             let kind = input[0];
+            non_probing |= !migration::probing(kind);
             input = &input[1..];
             if !matches!(kind, 0 | 2 | 3 | 0x1c | 0x1d) {
                 space.ack = true;
             }
             if level != Level::Application && !matches!(kind, 0..=3 | 6 | 0x1c) {
+                return Err(Close::Transport(PROTOCOL));
+            }
+            // RFC 9000 §12.5. In particular, 0-RTT cannot acknowledge 1-RTT
+            // data, retire a server CID, or confirm a path challenge.
+            if zero_rtt && matches!(kind, 2 | 3 | 6 | 7 | 0x19 | 0x1b | 0x1e) {
                 return Err(Close::Transport(PROTOCOL));
             }
             if space.queue.pending_len() >= MAX_QUEUED {
@@ -370,43 +479,19 @@ impl<A: Application> Connection<A> {
                     number(&mut input)?;
                     number(&mut input)?;
                 }
-                0x18 => {
-                    let seq = number(&mut input)?;
-                    let retire = number(&mut input)?;
-                    let length = take(&mut input, 1)?[0];
-                    if !(1..=20).contains(&length) || retire > seq || self.peer.is_empty() {
-                        return Err(Close::Transport(ENCODING));
-                    }
-                    let cid = take(&mut input, length.into())?;
-                    take(&mut input, 16)?;
-                    // Migration is disabled. Retain the active peer CID until
-                    // the peer explicitly retires it.
-                    if retire > self.peer_sequence {
-                        let mut frame = vec![0x19];
-                        put(self.peer_sequence, &mut frame);
-                        space.queue.push_back(frame.into());
-                        self.peer_sequence = seq;
-                        self.peer = cid.to_vec();
-                    }
-                }
-                0x19 => return Err(Close::Transport(PROTOCOL)), // We issue only the current CID.
-                0x1a => {
-                    let mut frame = vec![0x1b];
-                    frame.extend(take(&mut input, 8)?);
-                    space.queue.push_back(frame.into());
-                }
-                0x1b => {
-                    take(&mut input, 8)?;
-                }
+                0x18 => self.peer.receive(&mut input, &mut space.queue)?,
+                0x19 => self.ids.retire(number(&mut input)?, &dcid)?,
+                0x1a => self.migration.respond(take(&mut input, 8)?),
+                0x1b => self.migration.validate(take(&mut input, 8)?, now),
                 0x1c | 0x1d => {
                     self.gone = true;
-                    return Ok(());
+                    return Ok(non_probing);
                 }
                 7 | 0x1e => return Err(Close::Transport(PROTOCOL)),
                 _ => return Err(Close::Transport(ENCODING)),
             }
         }
-        Ok(())
+        Ok(non_probing)
     }
 
     pub fn drain(&mut self, now: Instant, config: &Config, handoff: bool) {
@@ -437,14 +522,14 @@ impl<A: Application> Connection<A> {
     pub fn drive(
         &mut self,
         service: &Service<A>,
-        send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
         now: Instant,
         waker: &Waker,
         events: &mut Vec<A::Event>,
     ) -> Option<Instant> {
         self.drive_with_scratch(
             service,
-            send,
+            |_, data| send(data),
             now,
             waker,
             events,
@@ -455,7 +540,7 @@ impl<A: Application> Connection<A> {
     pub(super) fn drive_with_scratch(
         &mut self,
         service: &Service<A>,
-        mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+        mut send: impl FnMut(Route, &[u8]) -> io::Result<usize>,
         now: Instant,
         waker: &Waker,
         events: &mut Vec<A::Event>,
@@ -473,6 +558,13 @@ impl<A: Application> Connection<A> {
         let mut next = now
             + Duration::from_millis(config.idle_timeout_ms.max(config.keep_alive_timeout_ms))
                 .max(3 * self.path.pto());
+        if let Some(expires) = self.handshake.early.as_ref().and_then(|e| e.expires) {
+            if now >= expires {
+                self.handshake.early = None;
+            } else {
+                next = next.min(expires);
+            }
+        }
         if let Some(until) = self.flows.first_request_until {
             if now >= until {
                 self.flows.shutdown();
@@ -488,7 +580,7 @@ impl<A: Application> Connection<A> {
                     &self.handshake.peer,
                     &mut ctx,
                     &mut self.lease,
-                    self.handshake.buffered_bytes(),
+                    self.handshake.buffered_bytes() + self.migration.buffered(),
                     PathLimits {
                         send: self.path.window(),
                         rtt: self.path.measured_rtt(),
@@ -529,8 +621,17 @@ impl<A: Application> Connection<A> {
             self.check_budget();
         }
         if let Some(reason) = self.closing.take() {
-            self.close(send, reason, scratch);
+            let route = self.route;
+            self.close(|bytes| send(route, bytes), reason, scratch);
             return None;
+        }
+        if self.migration.pending() {
+            self.drive_paths(service, &mut send, now, &mut next, scratch)?;
+        }
+        // Hold ordinary replies until the destination is verified and
+        // has a usable CID. Retire Prior To may leave only a reserved ID.
+        if self.migration.switching() || self.peer.active().is_none() {
+            return Some(next.min(self.deadline(config)));
         }
         // Interleave busy connections without waiting for more input.
         // An exhausted send budget requeues this connection below.
@@ -574,7 +675,7 @@ impl<A: Application> Connection<A> {
                 if !self.validated && self.sent + datagram.len() > self.received.saturating_mul(3) {
                     break;
                 }
-                if let Err(e) = send(datagram) {
+                if let Err(e) = send(self.route, datagram) {
                     if super::retry_datagram(&e) {
                         next = next.min(now + Duration::from_millis(1));
                         break;
@@ -591,6 +692,9 @@ impl<A: Application> Connection<A> {
                         self.activity = now;
                     }
                     let frame = space.queue.pop_front()?;
+                    if level == Level::Application {
+                        self.ids.sent(&frame.data);
+                    }
                     space.track(pn, frame, datagram.len(), now, &mut self.path);
                 }
                 if level == Level::Application && burst != 0 {
@@ -634,7 +738,7 @@ impl<A: Application> Connection<A> {
         let keys = self.handshake.keys[level as usize].as_mut()?;
         if level == Level::Application {
             self.handshake.phase.as_mut()?.seal_into(
-                &self.peer,
+                self.peer.active()?,
                 number,
                 data,
                 keys,
@@ -644,7 +748,7 @@ impl<A: Application> Connection<A> {
         } else {
             packet::seal_into(
                 level,
-                &self.peer,
+                self.peer.active()?,
                 &self.local,
                 number,
                 data,

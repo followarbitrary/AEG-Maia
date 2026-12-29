@@ -101,7 +101,9 @@ QUIT 不停止核心对仍存活 TLS 连接的服务。HTTP 对尚未完成握�
 
 ## HTTP/3 入站 TLS
 
-启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)声明 ALPN `h3`，核心为 QUIC 构建仅支持 TLS 1.3 的上下文。worker 通过 `ctx.connector.quic_server_with_context` 将句柄交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束，禁用 0-RTT。
+启用 `v3` 时，[HTTP 模块](../modules/http/src/tls.rs)声明 ALPN `h3`，核心为 QUIC 构建仅支持 TLS 1.3 的上下文。worker 通过 `ctx.connector.quic_server_with_context` 将句柄交给核心的 [`aeg_maia::net::quic::Server`](../src/net/quic/mod.rs)。核心通过 `DatagramSocket` 收发 UDP 数据报，在 [QUIC 握手](../src/net/quic/handshake.rs)中按加密级别重组 CRYPTO 帧并调用 rustls。握手受 `handshake_timeout_ms` 和连接空闲期限约束。
+
+[HTTP/3 入站 0-RTT](../modules/http/README.md#连接迁移nat-重绑定与-0-rtt) 默认关闭。`[modules.http]` 下的 `http3_zero_rtt = true` 仅对 QUIC 的 TLS 上下文生效，要求启用有状态会话缓存和 TLS 1.3 票据。票据单次使用，按 worker、配置代、初始双向流数量及接收窗口隔离。[早期数据](../src/net/quic/early.rs) 和 1-RTT 共用应用包号空间。验证客户端 Finished 之前不调用应用层处理器，也不向上游转发早期请求。
 
 证书、客户端认证、SNI 和 Session 策略沿用 `[modules.http.tls]`。同一连接上的请求流共享握手快照。正常退出时取消未完成的握手，已完成握手的连接通过 GOAWAY 排空。重载或[二进制热升级](quic-workers.md#二进制热升级)时，已接纳的请求仍由原 QUIC 连接处理。新接收方转交数据报，原 worker 继续使用原来的密钥和客户端认证结果。详见 [HTTP/3 运行限制](../modules/http/README.md#启用-http3)。
 

@@ -360,6 +360,29 @@ impl Lease {
             .validated(self.id);
     }
 
+    /// A validated path changes the connection and future stream leases.
+    /// Existing streams keep their original peer and any forwarded IP charge.
+    pub(crate) fn migrate_quic(&mut self, peer: SocketAddr, config: &HttpConfig) -> bool {
+        let ip = peer.ip().to_canonical();
+        if ip != self.peer_addr.ip().to_canonical() {
+            // Preserve how every stream on this connection interprets XFF.
+            if config.is_trusted_proxy(ip) != self.trusted_proxy {
+                return false;
+            }
+            if !self.trusted_proxy
+                && !self
+                    .usage
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .migrate(self.id, ip, config.connection_limit_for(ip))
+            {
+                return false;
+            }
+        }
+        self.peer_addr = peer;
+        true
+    }
+
     /// Direct clients hold their IP charge on the connection. A proxy can
     /// hold several independent client IPs concurrently on the same socket.
     pub(crate) fn for_stream(&self) -> Option<Self> {

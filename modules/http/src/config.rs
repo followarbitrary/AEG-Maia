@@ -71,6 +71,8 @@ pub struct HttpConfig {
     /// while a MAX_STREAMS update is pending. Credit batching is independent.
     /// Opt in after measuring the target client's tail latency.
     pub http3_coalesce_small_responses: bool,
+    /// Accept 0-RTT packets on session resumption. Dispatch after client Finished.
+    pub http3_zero_rtt: bool,
     /// Minimum Linux receive queues per HTTP/3 address. One disables
     /// automatic reservation. Existing groups never resize in place.
     pub http3_receive_queues: Option<usize>,
@@ -157,6 +159,7 @@ impl Default for HttpConfig {
             listen: Vec::new(),
             tcp_nodelay: true,
             http3_coalesce_small_responses: false,
+            http3_zero_rtt: false,
             http3_receive_queues: None,
             http3_qpack_blocked_streams: 0,
             tls: None,
@@ -695,6 +698,15 @@ impl HttpConfig {
             return Err(format!(
                 "HTTP max_concurrent_streams must be between 1 and {MAX_CONCURRENT_BIDI_STREAMS}"
             ));
+        }
+        if self.http3_zero_rtt
+            && (!self.supports("v3")
+                || self
+                    .tls
+                    .as_ref()
+                    .is_none_or(|tls| !tls.session.enabled || tls.session.tls13_tickets == 0))
+        {
+            return Err("HTTP http3_zero_rtt requires v3, tls.session.enabled and tls.session.tls13_tickets > 0".into());
         }
         if let Some(count) = self.http3_receive_queues {
             aeg_maia::module::QuicReceiveQueues::AtLeast(count)

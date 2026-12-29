@@ -13,6 +13,28 @@
 | 代理连接复用和跨机吞吐 | [Linux 分机运行](#linux-分机运行) · [连接池诊断](#linux-反代连接池诊断) |
 | 结果是否可比 | [网络损伤矩阵](#网络损伤矩阵) · [测量口径](#测量口径) |
 
+## HTTP/3 迁移与 0-RTT 互通测试
+
+在 Linux 回环地址上启动 Maia，启用 v3、`http3_zero_rtt = true` 和默认 TLS 会话配置。使用单个 worker，允许主机名 `localhost`，让 `GET /` 返回固定的 200 响应，正文不超过 1 MiB。测试只接受 IPv4 回环目标，允许自签名测试证书。在仓库根目录运行以下命令。
+
+```sh
+cd tools/http-load
+AEG_MAIA_H3_MIGRATION_ADDR=127.0.0.1:9443 \
+AEG_MAIA_H3_0RTT_ADDR=127.0.0.1:9443 \
+CGO_ENABLED=0 go test -count=1 -v -run '^TestH3(Migration|ZeroRTT)$' .
+```
+
+- `TestH3Migration` 仅在 Linux 编译。同一连接先更换源端口，再切换到 `127.0.0.2`，检查两次路径验证和三次请求的响应。多 worker 场景可以只设置迁移测试的地址。
+- `TestH3ZeroRTT` 取得票据后重连，首个 ClientHello 携带 P-384 密钥份额以避免 HelloRetryRequest。测试在放行服务端握手包前观察到请求流 0 的 0-RTT 数据，并核对会话恢复、早期数据接受、包确认和 HTTP/3 响应。
+
+未设置对应环境变量的测试会跳过。使用 `-count=1` 可避免复用 Go 测试缓存。
+
+**跨队列迁移与排空**　Linux 上还可以用独立测试启动两个 worker 和两个 UDP 队列。测试用进程 ID 验证换端口后的流量确实到达另一队列，确认原连接仍由原 worker 处理。随后在三条各 128 KiB 的响应仍在传输时，分别执行优雅停机、重载切换到 TCP、同址重载，逐条核对响应并等待旧 worker 退出。使用绝对路径指定 Maia 程序，在 `tools/http-load` 下运行。
+
+```sh
+AEG_MAIA_TEST_BIN=/absolute/path/to/aeg-maia go test -count=1 -v -run '^TestH3MigrationDrain$' ./reload
+```
+
 ## HTTP 阶段执行与换代
 
 [HTTP 阶段引擎对比](../../docs/http-phase-engine.md#如何复测) 使用 [phases.py](phases.py) 在相同 CPU 分配下交替运行重构前后的二进制。另有 [HTTP/3 换代测试](reload/h3_linux_test.go)，让上游阻塞原连接上的并发流，新连接收到新代响应后再放行旧流。

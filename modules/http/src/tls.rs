@@ -75,6 +75,7 @@ impl HttpTlsConfig {
                 TcpMode::Negotiate => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
             }),
             quic_alpn: quic.then(|| vec![b"h3".to_vec()]),
+            quic_zero_rtt: false,
         }
     }
 
@@ -108,6 +109,9 @@ impl HttpConfig {
             .tls
             .clone()
             .map(|tls| tls.into_spec(self.tcp_mode(), self.supports("v3")));
+        if let Some(spec) = &mut tls {
+            spec.quic_zero_rtt = self.http3_zero_rtt;
+        }
         for (index, site) in self.sites.iter().enumerate() {
             let Some(pair) = &site.tls else { continue };
             let server = tls

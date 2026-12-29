@@ -5,11 +5,13 @@
 //! Supply a TLS 1.3 server configuration with the intended ALPN identifiers.
 //! The worker calls [Server::tick] and forwards readiness and drain signals.
 mod application;
+mod cid;
 #[cfg(feature = "quic-client")]
 mod client;
 #[cfg(feature = "quic-client")]
 pub use client::{Client, MAX_CLIENT_BIDI_STREAMS};
 mod connection;
+mod early;
 mod flows;
 mod handshake;
 mod packet;
@@ -86,7 +88,7 @@ pub const DEFAULT_CONCURRENT_BIDI_STREAMS: usize = 128;
 /// Largest supported bidirectional stream limit per connection.
 pub const MAX_CONCURRENT_BIDI_STREAMS: usize = 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Route {
     socket: usize,
     peer: SocketAddr,
@@ -164,6 +166,8 @@ pub struct Server<A: Application> {
     ready_ids: Vec<Cid>,
     send_scratch: connection::SendScratch,
     connections: HashMap<Cid, Entry<A>>,
+    // Additional advertised IDs point to the stable scheduler key.
+    aliases: HashMap<Cid, Cid>,
     reclaim: ConnectionTableReclaim,
     // Client-chosen Initial CIDs are meaningful only on their original path.
     initial: HashMap<(Route, Vec<u8>), Cid>,
@@ -222,9 +226,9 @@ impl<A: Application> Server<A> {
         sockets: Vec<DatagramSocket>,
         timers: TimerService,
     ) -> Self {
-        // Handoff plans are fixed before module startup. Avoid a relay lookup
-        // for dedicated queues in the initial generation. Attach every listener
-        // so that a later generation can return traffic to this worker.
+        // Handoff plans are fixed before module startup. Dedicated queues
+        // may receive migrated traffic even in the initial generation. Keep
+        // their normal adaptive budget until sharing or a handoff is needed.
         let mut forward_datagrams = false;
         let mut attached_relays = Vec::new();
         for (index, socket) in sockets.iter().enumerate() {
@@ -250,6 +254,7 @@ impl<A: Application> Server<A> {
             ready_ids: Vec::new(),
             send_scratch: connection::SendScratch::default(),
             connections: HashMap::new(),
+            aliases: HashMap::new(),
             reclaim: ConnectionTableReclaim::default(),
             initial: HashMap::new(),
             draining: false,
@@ -291,26 +296,66 @@ impl<A: Application> Server<A> {
                 return;
             }
             let existing = match self.connections.get_mut(header.dcid) {
-                None if initial => self
+                None if header.level == Level::Application && !header.zero_rtt() => self
+                    .aliases
+                    .get(header.dcid)
+                    .and_then(|cid| self.connections.get_mut(cid)),
+                None if initial || header.zero_rtt() => self
                     .initial
                     .get(&(route, header.dcid.to_vec()))
                     .and_then(|cid| self.connections.get_mut(cid)),
                 entry => entry,
             };
             let config = &self.service.config;
+            let mut route = route;
             let (entry, decoded) = if let Some(entry) = existing {
-                if entry.conn.route != route {
-                    return;
+                let active = entry.conn.route;
+                if active != route {
+                    // Early keys are scoped to the handshake path. The next
+                    // packet can independently authenticate a 1-RTT probe.
+                    if header.zero_rtt() {
+                        continue;
+                    }
+                    if header.level != Level::Application || active.local != route.local {
+                        return;
+                    }
+                    // A changed source tuple can hash to a different SO_REUSEPORT
+                    // queue. Keep sending on the original listener, never another
+                    // service or destination address.
+                    if active.socket != route.socket {
+                        let relay = |i: usize| self.sockets.get(i)?.relay();
+                        if !relay(active.socket)
+                            .zip(relay(route.socket))
+                            .is_some_and(|(a, b)| a.same_listener(b))
+                        {
+                            return;
+                        }
+                        route.socket = active.socket;
+                    }
                 }
                 if now >= entry.conn.deadline(config) {
                     entry.signal.wake_by_ref();
                     return;
+                }
+                if header.zero_rtt() {
+                    if entry
+                        .conn
+                        .receive_early(&header, protected, &mut credit, &self.service, now)
+                    {
+                        entry.signal.wake_by_ref();
+                    }
+                    continue;
                 }
                 let Some(decoded) = entry.conn.open(&header, protected) else {
                     continue;
                 };
                 (entry, decoded)
             } else {
+                // A coalesced Initial can follow 0-RTT. Skip just this
+                // packet until keys are available (RFC 9000 §12.2).
+                if header.zero_rtt() {
+                    continue;
+                }
                 if !initial || self.draining || header.dcid.len() < 8 {
                     return;
                 }
@@ -345,7 +390,7 @@ impl<A: Application> Server<A> {
                 {
                     id[8..].copy_from_slice(&relay.label());
                 }
-                if self.connections.contains_key(&id) {
+                if self.connections.contains_key(&id) || self.aliases.contains_key(&id) {
                     return;
                 }
                 let Ok(conn) = Connection::new(self, route, id, &header, keys, lease, now) else {
@@ -357,6 +402,7 @@ impl<A: Application> Server<A> {
                     queued: AtomicBool::new(false),
                 });
                 self.initial.insert((route, conn.original.clone()), id);
+                self.aliases.insert(id, id);
                 (
                     self.connections.entry(id).or_insert(Entry {
                         conn,
@@ -366,14 +412,15 @@ impl<A: Application> Server<A> {
                     decoded,
                 )
             };
-            entry.conn.receive(
-                header.level,
-                decoded.0,
-                decoded.1,
+            entry.conn.receive_on(
+                route,
+                &header,
+                decoded,
                 std::mem::take(&mut credit),
                 &self.service,
                 now,
             );
+            entry.conn.sync_ids(&mut self.aliases, &self.service);
             entry.signal.wake_by_ref();
         }
     }
@@ -432,11 +479,13 @@ impl<A: Application> Server<A> {
             let mut burst = false;
             let socket = &self.sockets[index];
             let revoked = self.draining && !socket.is_receiving();
-            let relay = (revoked || self.forward_datagrams)
-                .then(|| socket.relay())
-                .flatten();
+            let relay = socket.relay();
             let shared = !revoked && relay.is_some_and(Relay::shared);
-            let forward = !revoked && relay.is_some_and(Relay::has_routes);
+            let forward = !revoked
+                && relay.is_some_and(|r| {
+                    r.has_siblings() || (self.forward_datagrams && r.has_routes())
+                });
+            let pending = relay.is_some_and(Relay::pending);
             #[cfg(windows)]
             let read_udp = !shared || self.draining || relay.unwrap().reads_shared_queue();
             #[cfg(not(windows))]
@@ -446,7 +495,7 @@ impl<A: Application> Server<A> {
             // lone reader. Peer inboxes are independent of UDP readiness.
             #[cfg(target_os = "linux")]
             let mut slice = if !shared && !revoked && self.sockets.len() > 1 {
-                if !socket.take_readable() {
+                if !socket.take_readable() && !pending {
                     continue;
                 }
                 per_queue
@@ -455,10 +504,10 @@ impl<A: Application> Server<A> {
             };
             #[cfg(not(target_os = "linux"))]
             let mut slice = BATCH;
-            let mut inbox = if shared {
-                SHARED_INBOX
-            } else if revoked {
+            let mut inbox = if revoked {
                 relay::FORWARD_BATCH
+            } else if shared || pending {
+                SHARED_INBOX
             } else {
                 0
             };
@@ -581,16 +630,18 @@ impl<A: Application> Server<A> {
                 }
                 if first && budget == 0 {
                     first = false;
-                    if shared
-                        || (cfg!(windows) && from_inbox)
-                        || self.ready.lock().unwrap().len() != 1
-                    {
+                    if shared || from_inbox || self.ready.lock().unwrap().len() != 1 {
                         budget = receive_budget - FEEDBACK_BATCH;
                     }
                 }
             }
-            if shared {
+            if forward {
                 batch.flush(self.sockets[index].relay().unwrap());
+            }
+            // A released queue can still hold a larger same-generation
+            // batch. Its remaining packets cannot trigger UDP readiness.
+            if revoked && pending {
+                saturated |= self.sockets[index].relay().is_some_and(Relay::pending);
             }
             if budget == 0 {
                 break;
@@ -632,13 +683,14 @@ impl<A: Application> Server<A> {
         let received = self.receive_datagrams(&mut slots, &mut admit);
         self.datagrams = slots;
         received.map_err(|e| format!("QUIC UDP receive: {e}"))?;
-        // Both indices hold one entry per live connection. Their keys and
+        // Primary and Initial indices hold one entry per connection. Their keys and
         // queued signals stay valid when large inline connections move.
         if let Some(target) = self.reclaim.target(
             self.connections.len(),
             self.connections.capacity().max(self.initial.capacity()),
         ) {
             self.connections.shrink_to(target);
+            self.aliases.shrink_to(target.saturating_mul(3));
             self.initial.shrink_to(target);
             self.ready.lock().unwrap().shrink_to(target);
         }
@@ -655,12 +707,12 @@ impl<A: Application> Server<A> {
             };
             entry.signal.queued.store(false, Ordering::Release);
             let waker = Waker::from(entry.signal.clone());
-            let route = entry.conn.route;
-            let socket = &self.sockets[route.socket];
             let now = Instant::now();
             let next = entry.conn.drive_with_scratch(
                 &self.service,
-                |packet| socket.send_from_to(packet, route.local, route.peer),
+                |route, packet| {
+                    self.sockets[route.socket].send_from_to(packet, route.local, route.peer)
+                },
                 now,
                 &waker,
                 &mut events,
@@ -679,8 +731,9 @@ impl<A: Application> Server<A> {
                 waker.wake();
             } else {
                 let entry = self.connections.remove(&id).unwrap();
+                entry.conn.ids.remove(&mut self.aliases);
                 self.initial
-                    .remove(&(entry.conn.route, entry.conn.original));
+                    .remove(&(entry.conn.initial_route, entry.conn.original));
             }
         }
         if self.draining && self.connections.is_empty() && !self.relays_drained {

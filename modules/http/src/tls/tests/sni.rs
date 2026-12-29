@@ -518,3 +518,60 @@ fn mixed_protocols_keep_alpn_and_sessions_separate_and_share_the_sni_resolver() 
         assert!(handshake(server, unsupported, "other.example").is_err());
     }
 }
+
+#[test]
+fn http3_zero_rtt_is_opt_in_and_isolated_from_tcp_and_other_workers() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config();
+    let registry = http_registry();
+    let http = config
+        .modules
+        .get_mut("http")
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    http.insert(
+        "versions".into(),
+        toml::Value::try_from(["v1", "v3"]).unwrap(),
+    );
+    for enabled in [false, true] {
+        if enabled {
+            config
+                .modules
+                .get_mut("http")
+                .unwrap()
+                .as_table_mut()
+                .unwrap()
+                .insert("http3_zero_rtt".into(), true.into());
+        }
+        let (_, template) = registry.validate_with_contexts(&config).unwrap();
+        let worker = template.for_worker().unwrap();
+        let server = worker.quic("http", "default").unwrap().server_config();
+        assert_eq!(
+            server.max_early_data_size,
+            if enabled { u32::MAX } else { 0 }
+        );
+        assert_eq!(tcp_server(&worker).max_early_data_size, 0);
+        assert!(!server.ticketer.enabled());
+        assert!(!Arc::ptr_eq(
+            &server.session_storage,
+            &template
+                .quic("http", "default")
+                .unwrap()
+                .server_config()
+                .session_storage
+        ));
+    }
+    for session in [toml::toml! {enabled=false}, toml::toml! {tls13_tickets=0}] {
+        config.modules.get_mut("http").unwrap()["tls"]
+            .as_table_mut()
+            .unwrap()
+            .insert("session".into(), toml::Value::Table(session));
+        assert!(
+            registry
+                .validate(&config)
+                .unwrap_err()
+                .contains("http3_zero_rtt")
+        );
+    }
+}

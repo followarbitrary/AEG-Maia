@@ -136,6 +136,10 @@ impl quic::Application for Http3 {
         self.config.max_concurrent_streams as usize
     }
 
+    fn migrate(&self, lease: &mut Lease, peer: std::net::SocketAddr) -> bool {
+        lease.migrate_quic(peer, &self.config)
+    }
+
     fn batch_uni(id: u64) -> bool {
         id == QPACK_DECODER_STREAM
     }

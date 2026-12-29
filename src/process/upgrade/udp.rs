@@ -94,6 +94,21 @@ impl Routes {
             .map(|(_, targets)| targets.iter().filter(|t| t.is_alive()).cloned().collect())
             .unwrap_or_default()
     }
+
+    // Upgrade snapshots stay per queue. The live CID lookup spans all
+    // queues of the same listener so a second upgrade preserves ownership
+    // without multiplying the number of exported descriptors.
+    #[cfg(target_os = "linux")]
+    pub fn for_listener(&self, binding: &UdpAssignment) -> Vec<UpgradeTarget> {
+        let address = binding.binding.address;
+        self.0
+            .range((address, 0)..=(address, usize::MAX))
+            .filter(|(_, (module, _))| module == &binding.binding.module)
+            .flat_map(|(_, (_, targets))| targets)
+            .filter(|t| t.is_alive())
+            .cloned()
+            .collect()
+    }
 }
 
 enum Descriptor {

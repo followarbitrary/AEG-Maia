@@ -629,6 +629,11 @@ impl Shared {
         }
     }
 
+    pub(super) fn migrate(&mut self, id: usize, ip: IpAddr, limit: usize) -> bool {
+        self.reserve(|table| table.migrate(id, ip, limit))
+            .unwrap_or(false)
+    }
+
     pub(super) fn release(&mut self, id: usize, close: bool) {
         // A deferred refund stays charged until the next successful access.
         // Never yield the worker while returning capacity to a busy table.

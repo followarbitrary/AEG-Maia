@@ -222,6 +222,10 @@ listen = ["127.0.0.1:8080"]
 # Compare tail latency and stream creation per connection before rollout.
 # Leave max_streams_per_sec in force even when coalescing is enabled.
 # http3_coalesce_small_responses = true
+# Optional v3 inbound early data. Requires TLS sessions and TLS 1.3
+# tickets. Only the issuing worker can resume. Requests are dispatched
+# after the client's Finished is verified. Default is false.
+# http3_zero_rtt = true
 # Request streams that may wait for missing QPACK inserts (0..16).
 # The default allows dynamic references after confirmation.
 # http3_qpack_blocked_streams = 0
@@ -229,8 +233,9 @@ listen = ["127.0.0.1:8080"]
 # All v3 listeners use QUIC v1 over UDP with TLS 1.3 and ALPN h3. Allow UDP
 # on the chosen port for remote clients. Each address distributes new flows across workers.
 # After GOAWAY, use a new connection for new requests. Accepted streams
-# drain on their original connection. Clients cannot migrate to a new
-# address or port. The largest accepted UDP payload is 1472 bytes.
+# drain on their original connection. Client migration and NAT rebinding
+# use path validation on the same listener after handshake confirmation.
+# The largest accepted UDP payload is 1472 bytes.
 # Each connection allows 8 unidirectional streams in addition to request
 # streams. If shared stream slots run out, new requests get H3_REQUEST_REJECTED
 # while existing streams continue. QPACK allows a 4096-byte request table
@@ -822,7 +827,7 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # session.lifetime_secs: 1..604800, default 86400; local cache TTL, not ticket lifetime.
 # session.tls13_tickets: 0..8, default 2; 0 alone does NOT disable TLS 1.2 sessions.
 # TCP and QUIC have separate FIFO/TTL caches per worker, config and generation.
-# No 0-RTT; do not assume sessions survive reload. Certificates are not auto-watched.
+# Reload starts with empty session caches. Certificates are not auto-watched.
 # Replace files atomically, then use -s reload. reload-if-changed does not track certificate files.
 
 # Extra SNI entries and site certificates share a limit of 128 in total.

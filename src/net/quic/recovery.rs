@@ -471,6 +471,35 @@ impl Space {
         self.sent.len() < MAX_IN_FLIGHT_PACKETS && path.writable()
     }
 
+    // Consult the replay floor without ACKing data awaiting IP admission.
+    pub(super) fn seen(&self, pn: u64) -> bool {
+        pn < self.seen.floor
+            || self
+                .seen
+                .ranges
+                .iter()
+                .rev()
+                .any(|r| (r.low..=r.high).contains(&pn))
+    }
+
+    // A new IP starts with fresh congestion and RTT estimates. Move each
+    // undelivered frame once; keep PN, ACK history and key-phase state.
+    pub(super) fn migrate(&mut self, path: &mut Path) {
+        self.cancel_probe();
+        for (_, sent) in std::mem::take(&mut self.sent).into_iter().rev() {
+            if let Payload::Frame(frame) = sent.payload {
+                self.queue.push_front(frame);
+            }
+        }
+        self.sent_bytes = 0;
+        self.probes = 0;
+        *path = Path {
+            ack_exp: path.ack_exp,
+            ack_max: path.ack_max,
+            ..Default::default()
+        };
+    }
+
     pub(super) fn fresh(&mut self, number: u64) -> bool {
         if !self.seen.insert(number) {
             self.ack = true;
@@ -2171,6 +2200,78 @@ mod tests {
         assert_eq!(space.probes, 0);
         assert_eq!(path.in_flight, 10 * MSS);
         assert_eq!(space.deadline(&path), Some(sent + path.pto()));
+    }
+
+    #[test]
+    fn ip_migration_requeues_outstanding_data_once_and_resets_only_path_state() {
+        let now = Instant::now();
+        let (mut space, mut path) = flight(3, now);
+        path.ack_exp = 6;
+        path.ack_max = ms(37);
+        assert_eq!(
+            ack(&mut space, &mut path, now + ms(20), &[0, 0, 0, 0]),
+            [(0, 4)]
+        );
+        path.loss(now, now + ms(20));
+        assert_eq!(path.measured_rtt(), ms(20));
+        assert_ne!(path.window(), Path::default().window());
+        assert!(space.fresh(7) && space.fresh(5));
+        let history = space.acknowledgment();
+
+        // PN 3 copies PN 1. The next probe borrows PN 2's payload but
+        // UDP blocks after protection, so PN 4 must stay unused.
+        let due = space.deadline(&path).unwrap();
+        space.recover(&mut path, due);
+        send(&mut space, &mut path, due);
+        let blocked = space.deadline(&path).unwrap();
+        space.recover(&mut path, blocked);
+        space.next += 1;
+        assert_eq!(space.probes, 1);
+        assert!(matches!(
+            space.generated_probe,
+            Some(GeneratedProbe::Retransmit(2))
+        ));
+        space.queue.push_back(frame(12));
+        let bytes = space.buffered();
+
+        space.migrate(&mut path);
+        assert_accounting(&space);
+        assert_eq!(space.buffered(), bytes);
+        assert!(space.sent.is_empty());
+        assert_eq!(space.queue.len(), 3);
+        assert_eq!(space.queue.pending_len(), 1);
+        assert_eq!(space.queue.back().unwrap().single(), Some(12));
+        assert!(!space.probe_pending && space.generated_probe.is_none());
+        assert_eq!(space.probes, 0);
+        assert_eq!(space.deadline(&path), None);
+        assert_eq!((space.next, space.expected), (5, 8));
+        assert_eq!(space.acknowledged, Some(0));
+        assert_eq!(space.acknowledgment(), history);
+        assert!(!space.fresh(5));
+        let initial = Path::default();
+        assert_eq!((path.ack_exp, path.ack_max), (6, ms(37)));
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(path.window(), initial.window());
+        assert_eq!(path.threshold, initial.threshold);
+        assert_eq!(path.recovery, None);
+        assert_eq!(path.measured_rtt(), Duration::ZERO);
+        assert_eq!(path.pto(), initial.pto() + ms(37));
+
+        for _ in 0..3 {
+            send(&mut space, &mut path, blocked);
+        }
+        // A late ACK from the old address cannot deliver the new flight
+        // or feed its congestion controller and RTT estimator.
+        assert!(ack(&mut space, &mut path, blocked + ms(1), &[3, 0, 0, 2]).is_empty());
+        assert_eq!(path.in_flight, 3 * MSS);
+        assert_eq!(path.window(), initial.window());
+        assert_eq!(path.measured_rtt(), Duration::ZERO);
+        let mut delivered = ack(&mut space, &mut path, blocked + ms(8), &[7, 0, 0, 2]);
+        delivered.sort_unstable();
+        assert_eq!(delivered, [(4, 4), (8, 4), (12, 4)]);
+        assert_eq!(path.measured_rtt(), ms(8));
+        assert_eq!(path.in_flight, 0);
+        assert_eq!(space.buffered(), 0);
     }
 
     #[test]

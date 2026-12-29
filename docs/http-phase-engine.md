@@ -122,7 +122,7 @@ WebSocket 握手同样执行路由改写和访问检查。Access 挂起时，提
 
 在基线 `cd09be6` 上，同地址重载会撤销 UDP 接收权并立即关闭旧连接。真实 quic-go 客户端在上游返回前收到 `H3_NO_ERROR`。仅让旧 Worker 继续运行仍然不够，它需要收到客户端后续的 DATA、FIN、流控和 ACK。
 
-1. [Master](../src/process/master.rs) 在启动候选时按监听地址、接收队列和模块建立到各旧代的路由。16 字节服务端 CID 保留 8 字节连接随机部分，另 8 字节标识本代 Worker 的监听队列。路由信息随 Linux 启动上下文或 Windows 启动快照传递。同一地址可由[多个 Worker 分流](quic-workers.md)，共享队列上的多个接收方都有到原 Worker 的转交路由。
+1. [Master](../src/process/master.rs) 在启动候选时按监听地址、接收队列和模块建立到各旧代的路由。16 字节服务端 CID 保留 8 字节连接随机部分，另 8 字节标识本代 Worker 的监听队列。路由信息随 Linux 启动上下文或 Windows 启动快照传递。同一地址可由[多个 Worker 分流](quic-workers.md)，共享队列上的多个接收方都有到原 Worker 的转交路由。Linux 同一模块和监听地址下的所有队列都能按 CID 找到原 Worker，客户端更换地址或端口后也可转交。
 2. 新接收方把命中旧代的短头数据报通过[有界通道](../src/net/quic/relay.rs)交回原 Worker，保留来源和本地 IP。同一 Master 内经 peer 通道校验进程身份。二进制热升级时，两端 Master 核对身份后传递[专用转发通道](../src/process/upgrade/udp.rs)，新 Worker 只能按 Master 给出的路由选择目的地。原 Worker 持有连接、密钥、流、阶段表和原 UDP 发送句柄，继续验证数据包并发送。转交只跳一次。满队列与普通 UDP 丢包一样交由 QUIC 恢复。
 3. 旧地址暂时停用时原接收方继续服务已接纳的流。重新启用该地址时，使用 `UdpRelease`（类型 11）按递增监听索引请求并确认释放。同一队列的所有旧接收方确认释放或退出后，Master 可用 `UdpGrant`（类型 13）按索引授予新 Worker 读取权。该 Worker 的全部队列都已就绪时，用 `UdpOwnership(true)`（类型 10）整组授权。正常退出时，最后一个接收方会等旧 Worker 的 QUIC 转发通道关闭。旧 Worker 可继续处理未完成的 TCP 请求。若启动期间旧 Worker 被补拉，无法确认新实例的转发通道状态时，会等该实例退出。
 4. [原连接](../src/net/quic/connection.rs) 发送 GOAWAY，停止接纳新的请求流。保护时间为 `max(header_timeout_ms, body_timeout_ms) + idle_timeout_ms + effective_proxy_response_timeout_ms + write_timeout_ms`。排空中仅新确认的响应流数据会刷新这一保护时间。重复 ACK、控制流和 PING 无法续期。

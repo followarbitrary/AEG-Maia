@@ -200,13 +200,13 @@ impl Pair {
             return;
         }
         self.server.ready.lock().unwrap().clear();
-        let peer = entry.conn.route.peer;
-        self.next = entry.conn.drive(
+        self.next = entry.conn.drive_with_scratch(
             &self.server.service,
-            |data| self.socket.send_to(data, peer),
+            |route, data| self.socket.send_to(data, route.peer),
             now,
             &entry.signal.clone().into(),
             &mut self.events,
+            &mut self.server.send_scratch,
         );
     }
 
@@ -253,6 +253,48 @@ fn read_available(client: &mut Client, id: u64, reply: &mut Vec<u8>) -> bool {
         reply.extend_from_slice(&bytes[..n]);
     }
     false
+}
+
+#[test]
+fn outbound_client_rotates_cid_and_keeps_a_stream_open_across_migration() {
+    let mut pair = Pair::new();
+    let id = pair.client.open(true).unwrap();
+    assert_eq!(pair.client.write(id, b"before").unwrap(), 6);
+    let mut reply = Vec::new();
+    pair.until(|client| {
+        assert!(!read_available(client, id, &mut reply));
+        reply == b"before"
+    });
+    let original = pair.server.aliases.clone();
+    assert_eq!(original.len(), 2);
+    // Keep the first socket alive without reading it. Only the new one
+    // can return the validation response or deliver the rest of the echo.
+    let (peer, _previous) = pair
+        .client
+        .rebind_for_test(&pair.connector, &pair.signal.clone().into());
+    assert_eq!(pair.client.write(id, b"after").unwrap(), 5);
+    pair.client.finish(id).unwrap();
+    pair.until(|client| read_available(client, id, &mut reply) && client.flushed(id));
+    assert_eq!(reply, b"beforeafter");
+    assert_eq!(pair.events, [id]);
+    assert_eq!(pair.server.connections.len(), 1);
+    assert_eq!(
+        pair.server
+            .connections
+            .values()
+            .next()
+            .unwrap()
+            .conn
+            .route
+            .peer,
+        peer
+    );
+    assert!(
+        pair.server
+            .aliases
+            .keys()
+            .any(|id| !original.contains_key(id))
+    );
 }
 
 #[test]

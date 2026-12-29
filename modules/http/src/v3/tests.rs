@@ -447,6 +447,61 @@ fn concurrent_streams_share_one_direct_quota_but_keep_their_own_bodies_and_ids()
 }
 
 #[test]
+fn migration_moves_only_the_connection_quota_and_new_streams() {
+    let initial = "192.0.2.1:3000".parse().unwrap();
+    let rebound = "[::ffff:192.0.2.1]:3010".parse().unwrap();
+    let target = "[2001:db8::1]:3020".parse().unwrap();
+    let proxy = "10.0.0.1:3030".parse().unwrap();
+    let config = HttpConfig {
+        max_connections_per_ip: 1,
+        trusted_proxies: vec!["10.0.0.1".parse().unwrap()],
+        ..Default::default()
+    };
+    let admission = Admission::new(config.max_buffer_bytes);
+    let mut session = Session::new(config, Echo);
+    session.lease = admission
+        .acquire_quic(initial, &session.app.config)
+        .unwrap();
+    session.lease.address_validated();
+    let request = head(b"/", &[(b"x-forwarded-for", b"192.0.2.9")]);
+    let mut old = session.open_id(0, &request, false);
+    old.tick(&mut session, 0).unwrap();
+
+    let app = &session.app;
+    let lease = &mut session.lease;
+    admission.set_fixture_busy(true);
+    assert!(app.migrate(lease, rebound));
+    assert_eq!(lease.peer_addr, rebound);
+    assert!(!app.migrate(lease, target));
+    admission.set_fixture_busy(false);
+    let occupied = admission.acquire(target, &app.config).unwrap();
+    assert!(!app.migrate(lease, target));
+    assert!(!app.migrate(lease, proxy));
+    assert_eq!(lease.peer_addr, rebound);
+    assert!(admission.acquire(initial, &app.config).is_none());
+    drop(occupied);
+    assert!(app.migrate(lease, target));
+    assert!(admission.acquire(initial, &app.config).is_some());
+    assert!(admission.acquire(target, &app.config).is_none());
+    let mut trusted = admission.acquire_quic(proxy, &app.config).unwrap();
+    trusted.address_validated();
+    assert!(!app.migrate(&mut trusted, initial));
+    assert_eq!(trusted.peer_addr, proxy);
+
+    session
+        .open_id(4, &request, true)
+        .reply(&mut session, 1, 200);
+    old.append(&[], true);
+    old.reply(&mut session, 2, 200);
+    assert_eq!(session.logs[0].peer_addr, Some(target));
+    assert_eq!(session.logs[0].client_ip, Some(target.ip()));
+    assert_eq!(session.logs[1].peer_addr, Some(initial));
+    assert_eq!(session.logs[1].client_ip, Some(initial.ip()));
+    drop(session.lease);
+    assert!(admission.acquire(target, &session.app.config).is_some());
+}
+
+#[test]
 fn proxy_quota_follows_the_forwarded_client_until_each_stream_is_retired() {
     let config = HttpConfig {
         max_connections_per_ip: 1,

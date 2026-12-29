@@ -6,6 +6,8 @@ use rustls::quic::{self, KeyChange};
 use std::task::Poll;
 use std::time::Duration;
 
+mod early;
+
 const CLIENT: &[u8] = b"client";
 const ORIGINAL: &[u8] = b"original";
 const PARAMS: &[u8] = b"\x0f\x06client\x09\x01\x03\x04\x02\x60\x00\x05\x02\x60\x00\x07\x02\x60\x00";
@@ -43,6 +45,7 @@ struct Echo {
     validations: Arc<AtomicUsize>,
     busy: Arc<AtomicBool>,
     defer_open: bool,
+    refuse_migration: bool,
     streams: AtomicUsize,
     resets: AtomicUsize,
     uni_time: Mutex<Option<Instant>>,
@@ -56,6 +59,10 @@ impl Application for Echo {
     type Bidi = (u64, bool); // stream ID and pending short DATA
 
     const INCREMENTAL_BIDI_INPUT: bool = true;
+
+    fn migrate(&self, _: &mut TestBudget, _: SocketAddr) -> bool {
+        !self.refuse_migration
+    }
 
     fn start(&self, _: &mut bool) -> Option<Vec<u8>> {
         Some(b"ready".to_vec())
@@ -212,8 +219,18 @@ pub(super) fn assert_listener_window(socket: DatagramSocket, expected: u64) {
 }
 
 fn flight_on(sockets: Vec<DatagramSocket>, expected_bidi_window: u64) -> Flight {
-    let now = Instant::now();
     let (tls, mut client) = endpoints(ALPN, PARAMS);
+    client_flight(sockets, expected_bidi_window, tls, &mut client, &[])
+}
+
+fn client_flight(
+    sockets: Vec<DatagramSocket>,
+    expected_bidi_window: u64,
+    tls: Arc<rustls::ServerConfig>,
+    client: &mut quic::ClientConnection,
+    early: &[u8],
+) -> Flight {
+    let now = Instant::now();
     let mut server = Server::new(
         test_config(),
         tls,
@@ -255,11 +272,14 @@ fn flight_on(sockets: Vec<DatagramSocket>, expected_bidi_window: u64) -> Flight 
     server.receive(&mut admit, route, &wire, now);
     assert_eq!(server.connection_count(), 0);
     wire[100] ^= 1;
+    wire.extend_from_slice(early);
     server.receive(&mut admit, route, &wire, now);
     assert_eq!(server.connection_count(), 1);
     assert_eq!(admissions, 1);
     let flight = drive(&mut server, &mut events, now);
     assert!(events.is_empty());
+    assert_eq!(server.service.app.streams.load(Ordering::Relaxed), 0);
+    assert_eq!(server.service.app.resets.load(Ordering::Relaxed), 0);
     let first = packet::parse(&flight[0], CLIENT.len()).unwrap();
     let id = first.scid;
     assert_eq!(first.dcid, CLIENT);
@@ -1582,6 +1602,8 @@ fn routing_to_previous_workers_depends_on_the_plan_not_current_peer_liveness() {
         connector.install_quic_handoff(
             (0..2)
                 .map(|i| Handoff {
+                    #[cfg(target_os = "linux")]
+                    group: None,
                     label: 10 + i,
                     external: vec![],
                     shared: vec![],
@@ -1653,3 +1675,5 @@ pub(super) fn relay_server(connector: &Connector) -> Server<impl Application> {
         TimerService::new(),
     )
 }
+
+mod migration;

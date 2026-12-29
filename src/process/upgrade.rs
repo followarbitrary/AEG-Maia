@@ -1027,6 +1027,12 @@ mod tests {
             assert_eq!(targets.len(), 1);
             assert_eq!(targets[0].label, 40 + queue as u64);
             assert_eq!(targets[0].index, queue);
+            let group = inherited.routes.for_listener(&assignment(queue));
+            assert_eq!(group.len(), 2);
+            assert_eq!(group[1 - queue].index, 1 - queue);
         }
+        let mut other = assignment(0);
+        other.binding.module = "other".into();
+        assert!(inherited.routes.for_listener(&other).is_empty());
     }
 }

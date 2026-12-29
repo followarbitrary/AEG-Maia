@@ -80,6 +80,22 @@ pub struct Client {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(super) fn rebind_for_test(
+        &mut self,
+        connector: &Connector,
+        waker: &Waker,
+    ) -> (SocketAddr, DatagramWatch) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.connect(self.remote).unwrap();
+        let addr = socket.local_addr().unwrap();
+        let watch = DatagramWatch::new(connector, socket, waker).unwrap();
+        let previous = self.io.replace(watch).unwrap();
+        self.conn.local_address_changed();
+        (addr, previous)
+    }
+
     /// Start the TLS 1.3 handshake using the supplied server identity and
     /// trust policy. The sole configured ALPN must be negotiated by the peer.
     pub fn connect(

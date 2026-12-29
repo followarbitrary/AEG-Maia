@@ -236,6 +236,10 @@ struct Bindings {
     tcp: Vec<ListenerBinding>,
     udp: BTreeMap<usize, Vec<UdpAssignment>>,
     udp_queues: BTreeMap<SocketAddr, usize>,
+    // Anonymous and private to this generation. Each worker counts its
+    // undrained multi-queue QUIC endpoints in one dense slot.
+    #[cfg(target_os = "linux")]
+    udp_activity: Option<Arc<SharedMemory>>,
     // Stable across same-generation respawn. The public routing label is
     // opaque, independent of the worker's slot, PID and incarnation.
     udp_labels: std::hash::RandomState,
@@ -327,6 +331,13 @@ fn budget_quic_queues(
 }
 
 impl Bindings {
+    #[cfg(target_os = "linux")]
+    fn activity_slot(&self, slot: usize) -> Option<(Arc<SharedMemory>, usize)> {
+        let activity = self.udp_activity.as_ref()?;
+        let index = self.udp.keys().position(|&owner| owner == slot)?;
+        Some((activity.clone(), index))
+    }
+
     fn label(&self, slot: usize, assigned: &UdpAssignment) -> u64 {
         use std::hash::BuildHasher;
         self.udp_labels.hash_one((slot, assigned.key()))
@@ -423,6 +434,15 @@ impl Bindings {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        let udp_activity = if udp_queues.values().any(|&queues| queues > 1) {
+            // minimum_bytes includes slot zero. This mapping needs neither
+            // application regions nor changes to the upgrade protocol.
+            let bytes = SharedMemory::minimum_bytes(&[])? + (udp.len() - 1) * size_of::<u64>();
+            Some(Arc::new(SharedMemory::create(bytes)?))
+        } else {
+            None
+        };
         Ok(Self {
             tls: Default::default(),
             cpus: slots
@@ -438,6 +458,8 @@ impl Bindings {
             tcp,
             udp,
             udp_queues,
+            #[cfg(target_os = "linux")]
+            udp_activity,
             udp_labels: Default::default(),
         })
     }
@@ -988,13 +1010,34 @@ impl Master {
             .enumerate()
             .map(|(i, b)| (b.key(), i))
             .collect();
+        // Linux can choose a different SO_REUSEPORT queue after a path
+        // change. Keep a single CID table per module and listener, even
+        // when this worker owns many of its queues after a shrink.
+        #[cfg(target_os = "linux")]
+        let mut groups = BTreeMap::new();
+        #[cfg(target_os = "linux")]
+        for (index, b) in assigned.iter().enumerate() {
+            if bindings.udp_queues[&b.binding.address] > 1 {
+                let (range, _, _) = groups
+                    .entry(b.binding.address)
+                    .or_insert_with(|| (index..index, vec![], vec![]));
+                // Bindings::plan emits one contiguous group per listener.
+                range.end = index + 1;
+            }
+        }
         let mut plan: Vec<_> = assigned
             .iter()
             .map(|b| Handoff {
                 label: bindings.label(slot, b),
                 shared: vec![],
                 previous: vec![],
-                external: self.upgrade.routes.for_binding(b),
+                #[cfg(target_os = "linux")]
+                group: None,
+                external: if bindings.udp_queues[&b.binding.address] == 1 {
+                    self.upgrade.routes.for_binding(b)
+                } else {
+                    vec![]
+                },
             })
             .collect();
         let mut include = |owner: usize, old_generation: u64, old: &Bindings| {
@@ -1016,29 +1059,39 @@ impl Master {
                         ))
                     });
                 for (index, b) in sockets.iter().enumerate() {
+                    let target = || Target {
+                        label: old.label(owner, b),
+                        generation: old_generation,
+                        slot: owner,
+                        index,
+                        inbox: inbox.clone(),
+                    };
+                    #[cfg(target_os = "linux")]
+                    if let Some((range, current, previous)) = groups.get_mut(&b.binding.address) {
+                        if assigned[range.start].binding.module != b.binding.module {
+                            continue;
+                        }
+                        if old_generation != generation {
+                            previous.push(target());
+                            continue;
+                        }
+                        if owner != slot {
+                            current.push(target());
+                        }
+                    }
                     if let Some(&i) = indices.get(&b.key()) {
-                        let target = Target {
-                            label: old.label(owner, b),
-                            generation: old_generation,
-                            slot: owner,
-                            index,
-                            inbox: inbox.clone(),
-                        };
                         if old_generation == generation {
-                            plan[i].shared.push(target);
+                            plan[i].shared.push(target());
                         } else {
-                            plan[i].previous.push(target);
+                            plan[i].previous.push(target());
                         }
                     }
                 }
             }
         };
         // Every reader of the same kernel queue must see the same ordered
-        // list, including itself. Dedicated queues skip peer routing entirely.
-        if assigned
-            .iter()
-            .any(|b| bindings.udp_queues[&b.binding.address] < bindings.udp.len())
-        {
+        // list, including itself. Sibling queues only need CID routes.
+        if assigned.iter().any(|b| b.quic) {
             for &owner in bindings.udp.keys() {
                 include(owner, generation, bindings);
             }
@@ -1060,6 +1113,19 @@ impl Master {
             if handoff.shared.len() == 1 {
                 handoff.shared.clear();
             }
+        }
+        #[cfg(target_os = "linux")]
+        let activity = bindings.activity_slot(slot);
+        #[cfg(target_os = "linux")]
+        for (_, (range, current, previous)) in groups {
+            let external = self.upgrade.routes.for_listener(&assigned[range.start]);
+            Handoff::share_routes(
+                &mut plan[range],
+                current,
+                previous,
+                external,
+                activity.clone(),
+            );
         }
         plan
     }
@@ -1935,6 +2001,12 @@ impl Master {
                 continue;
             };
             let mut child = self.children.remove(&slot).unwrap();
+            // A crashed worker cannot release its endpoint counts. Reset
+            // only after waitpid and before the same slot can be restarted.
+            #[cfg(target_os = "linux")]
+            if let Some((activity, index)) = child.bindings.activity_slot(slot) {
+                activity.store(index, 0).expect("worker index");
+            }
             self.listeners_dirty = true;
             let pid = child.info.pid;
             // A replacement can be the only survivor; it cannot rely on
@@ -3510,6 +3582,42 @@ mod tests {
     }
 
     #[test]
+    fn quic_reap_releases_only_the_dead_workers_multi_queue_activity() {
+        if isolated_test("quic_reap_releases_only_the_dead_workers_multi_queue_activity") {
+            return;
+        }
+        with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let address = SocketAddr::from(([127, 0, 0, 1], 8443));
+            master
+                .registry
+                .register(Arc::new(TestQuic(
+                    vec![address],
+                    QuicReceiveQueues::PerWorker,
+                )))
+                .unwrap();
+            let plan = |width| {
+                Bindings::plan(&master.registry, &master.config, &[3, 8], |_| Some(width)).unwrap()
+            };
+            assert!(plan(1).udp_activity.is_none());
+            master.bindings = Arc::new(plan(2));
+            let (activity, first) = master.bindings.activity_slot(3).unwrap();
+            let (_, second) = master.bindings.activity_slot(8).unwrap();
+            assert_eq!((activity.len(), first, second), (2, 0, 1));
+            activity.store(first, 1).unwrap();
+            activity.store(second, 3).unwrap();
+
+            let _peer = insert_test_child(master, 8);
+            let child = master.children.get_mut(&8).unwrap();
+            child.bindings = master.bindings.clone();
+            child.kill();
+            wait_child_exit(master, 8);
+            master.reap();
+            assert_eq!(activity.load(first).unwrap(), 1);
+            assert_eq!(activity.load(second).unwrap(), 0);
+        });
+    }
+
+    #[test]
     fn quic_handoff_releases_independent_queues_and_handles_partial_stop() {
         if isolated_test("quic_handoff_releases_independent_queues_and_handles_partial_stop") {
             return;
@@ -3531,6 +3639,16 @@ mod tests {
                     Bindings::plan(&master.registry, &master.config, &[0, 1], |_| None).unwrap(),
                 );
                 assert_eq!(master.bindings.udp_queues[&address], 2);
+                let dedicated = master.udp_handoff(0, 1, &master.bindings);
+                assert!(dedicated[0].shared.is_empty());
+                let group = dedicated[0].group.as_ref().unwrap();
+                assert!(group.previous.is_empty());
+                assert_eq!(group.current.len(), 1);
+                assert_eq!(group.current[0].slot, 1);
+                assert_eq!(
+                    group.current[0].label,
+                    master.bindings.label(1, &master.bindings.udp[&1][0])
+                );
                 master.udp_listeners.insert(address, sockets);
                 let old = [insert_test_child(master, 0), insert_test_child(master, 1)];
                 for (slot, peer) in old.iter().enumerate() {
@@ -3557,12 +3675,19 @@ mod tests {
                 );
                 let handoff = master.udp_handoff(2, 2, &new);
                 assert_eq!(handoff.len(), 3);
-                for (queue, route) in handoff[..2].iter().enumerate() {
-                    assert_eq!(route.previous.len(), 1);
-                    assert_eq!(route.previous[0].slot, queue);
-                    assert_eq!(route.previous[0].index, 0);
+                let group = handoff[0].group.as_ref().unwrap();
+                assert!(Arc::ptr_eq(group, handoff[1].group.as_ref().unwrap()));
+                assert!(handoff[2].group.is_none() && handoff[2].previous.is_empty());
+                assert!(group.current.is_empty());
+                assert_eq!(group.previous.len(), 2);
+                for slot in 0..2 {
+                    let target = group.previous.iter().find(|t| t.slot == slot).unwrap();
+                    assert_eq!(target.index, 0);
+                    assert_eq!(
+                        target.label,
+                        master.bindings.label(slot, &master.bindings.udp[&slot][0])
+                    );
                 }
-                assert_ne!(handoff[0].previous[0].label, handoff[1].previous[0].label);
                 let next = insert_test_child(master, 2);
                 let candidate = master.children.get_mut(&2).unwrap();
                 candidate.info.generation = 2;

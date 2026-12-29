@@ -1,6 +1,6 @@
 //! QUIC v1 packet boundaries, number spaces and protection (RFC 9000 §§16–17,
 //! RFC 9001 §§5–6). TLS supplies all key derivation, AEAD and header masks.
-//! This server does not accept 0-RTT, Retry or version-negotiation packets.
+//! This server does not accept Retry or version-negotiation packets.
 
 use crate::net::tls::rustls::{
     Side,
@@ -75,6 +75,14 @@ pub(super) struct Header<'a> {
     pub(super) len: usize,
     #[cfg(test)]
     protected: &'a [u8],
+}
+
+impl Header<'_> {
+    // 0-RTT and 1-RTT use different keys and header forms but share
+    // the Application packet number space (RFC 9000 §12.3).
+    pub(super) fn zero_rtt(&self) -> bool {
+        self.prefix[0] & 0xf0 == 0xd0
+    }
 }
 
 // Keep only offsets while parsing, so the caller can split one datagram
@@ -160,6 +168,7 @@ fn layout(bytes: &[u8], local_cid_len: usize) -> Option<Layout> {
     } else {
         let level = match (first >> 4) & 3 {
             0 => Level::Initial,
+            1 => Level::Application,
             2 => Level::Handshake,
             _ => return None,
         };
@@ -271,8 +280,29 @@ pub(super) fn open_in_place<'a>(
     keys: &DirectionalKeys,
     expected: u64,
 ) -> Option<(u64, &'a [u8])> {
-    let (number, frames, _) = decrypt(header, protected, keys, expected, false, None)?;
-    Some((number, frames))
+    open_checked_in_place(header, protected, keys, expected)
+        .ok()
+        .flatten()
+}
+
+// Only an authenticated packet can signal a transport error. Failed
+// authentication must remain indistinguishable from an unrecognized packet.
+pub(super) fn open_checked_in_place<'a>(
+    header: &Header<'_>,
+    protected: &'a mut [u8],
+    keys: &DirectionalKeys,
+    expected: u64,
+) -> Result<Option<(u64, &'a [u8])>, u64> {
+    match decrypt(header, protected, keys, expected, false, None) {
+        None => Ok(None),
+        Some(Decrypted::Packet(number, frames, _)) => Ok(Some((number, frames))),
+        Some(Decrypted::Violation) => Err(10), // PROTOCOL_VIOLATION
+    }
+}
+
+enum Decrypted<'a> {
+    Packet(u64, &'a [u8], bool),
+    Violation,
 }
 
 fn decrypt<'a>(
@@ -282,7 +312,7 @@ fn decrypt<'a>(
     expected: u64,
     phase: bool,
     next: Option<&dyn PacketKey>,
-) -> Option<(u64, &'a [u8], bool)> {
+) -> Option<Decrypted<'a>> {
     let offset = header.prefix.len();
     let sample = protected.get(4..)?.get(..keys.header.sample_len())?;
     // Only unmask a header copy. Up to three bytes of the four-byte
@@ -306,18 +336,18 @@ fn decrypt<'a>(
     let first = prefix[0];
     let width = usize::from(first & 3) + 1;
     let number = expand(expected, &rest[..width])?;
-    let short = header.level == Level::Application;
+    let short = first & 0x80 == 0;
     let changed = short && (first & 4 != 0) != phase;
     let key = if changed { next? } else { keys.packet.as_ref() };
     let start = offset + width;
     let body = key
         .decrypt_in_place(number, &aad[..start], &mut protected[width..])
         .ok()?;
-    // Only inspect reserved bits after packet authentication.
+    // RFC 9000 §§12.4, 17.2 and 17.3.1.
     if body.is_empty() || first & (if short { 0x18 } else { 0x0c }) != 0 {
-        return None;
+        return Some(Decrypted::Violation);
     }
-    Some((number, body, changed))
+    Some(Decrypted::Packet(number, body, changed))
 }
 
 #[cfg(test)]
@@ -463,11 +493,13 @@ impl KeyPhase {
         keys: &mut Keys,
         expected: u64,
     ) -> Option<(u64, &'a [u8])> {
-        if header.level != Level::Application || self.failed >= keys.remote.packet.integrity_limit()
+        if header.level != Level::Application
+            || header.zero_rtt()
+            || self.failed >= keys.remote.packet.integrity_limit()
         {
             return None;
         }
-        let Some((number, frames, changed)) = decrypt(
+        let Some(Decrypted::Packet(number, frames, changed)) = decrypt(
             header,
             protected,
             &keys.remote,

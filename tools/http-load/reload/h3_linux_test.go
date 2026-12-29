@@ -78,14 +78,14 @@ func (b *heldBody) Read(p []byte) (int, error) {
 	}
 }
 
-func exchange(ctx context.Context, c *http3.ClientConn, flow int, want, upload []byte, release <-chan struct{}) error {
+func exchange(ctx context.Context, c *http3.ClientConn, path string, flow int, want, upload []byte, release <-chan struct{}) error {
 	method := "GET"
 	var bodyReader io.Reader
 	if upload != nil {
 		method = "POST"
 		bodyReader = io.MultiReader(bytes.NewReader(upload[:prefixLen]), &heldBody{ctx, release, bytes.NewReader(upload[prefixLen:])})
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "https://localhost/slow", bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, "https://localhost"+path, bodyReader)
 	if err != nil {
 		return err
 	}
@@ -115,7 +115,7 @@ func exchange(ctx context.Context, c *http3.ClientConn, flow int, want, upload [
 
 func TestH3Reload(t *testing.T) {
 	for _, name := range []string{"same_address_and_graceful_stop", "stop_during_handoff", "remove_during_handoff", "switch_to_tcp", "remove_and_restore_one_listener", "phase_rewrite_delay", "post_body_and_fin", "parallel_uploads"} {
-		t.Run(name, func(t *testing.T) { runReload(t, name) })
+		t.Run(name, func(t *testing.T) { runReload(t, name, false) })
 	}
 }
 
@@ -144,7 +144,7 @@ func reserveListener(t *testing.T, switchTCP bool) (net.PacketConn, net.Listener
 	return nil, nil
 }
 
-func runReload(t *testing.T, mode string) {
+func runReload(t *testing.T, mode string, migrated bool) {
 	switchTCP := mode == "switch_to_tcp"
 	stopDuringHandoff := mode == "stop_during_handoff"
 	removeDuringHandoff := mode == "remove_during_handoff"
@@ -178,14 +178,19 @@ func runReload(t *testing.T, mode string) {
 	}
 	write := func(generation, workers int, route string, addresses ...string) {
 		version := "v3"
-		var phase string
+		var options string
 		// A rewrite on each generation keeps the client URL fixed but changes
 		// the matching route and the target seen by the real upstream. Suspend
 		// in Access too. Waiting for this upstream uses its own timeout budget.
 		if phases {
-			phase = fmt.Sprintf(`phase_modules = [{name="rewrite",options={from="/slow",to=%q}}, {name="delay",options={ms=5}}]
+			options = fmt.Sprintf(`phase_modules = [{name="rewrite",options={from="/slow",to=%q}}, {name="delay",options={ms=5}}]
 body_timeout_ms = 300
 write_timeout_ms = 300`, path(generation))
+		}
+		if migrated && generation == 1 {
+			workers = 2
+			options = "http3_receive_queues = 2"
+			route += "\n[[modules.http.routes]]\npath = \"/owner\"\nbody = \"ready\""
 		}
 		if len(addresses) == 0 {
 			version = "v1"
@@ -213,7 +218,7 @@ drain_timeout_ms = 0
 max_draining_generations = 2
 [logging]
 directory = "logs"
-format = "{generation}|{role}|{message}|{uri}|{http_status}|{tls_alpn}"
+format = "{pid}|{generation}|{role}|{message}|{uri}|{http_status}|{tls_alpn}"
 [logging.outputs]
 info = ["file:events.log"]
 warn = ["file:events.log"]
@@ -233,7 +238,7 @@ server_names = ["localhost"]
 [[modules.http.routes]]
 path = %q
 %s
-`, workers, batch, version, strings.Join(listeners, ","), phase, path(generation), route)
+`, workers, batch, version, strings.Join(listeners, ","), options, path(generation), route)
 		if version == "v1" {
 			conf = conf[:strings.Index(conf, "[modules.http.tls]")] + conf[strings.Index(conf, "[[modules.http.routes]]"):]
 		}
@@ -284,7 +289,7 @@ path = %q
 	// Hold requests across successive generations. Bodies exceed the initial
 	// congestion window, so ACKs must reach the original connection owners.
 	generations := 2
-	if switchTCP || stopDuringHandoff || removeDuringHandoff {
+	if switchTCP || stopDuringHandoff || removeDuringHandoff || migrated {
 		generations = 1
 	}
 	for gen := 0; gen < generations; gen++ {
@@ -368,10 +373,15 @@ path = %q
 		}
 		wait(fmt.Sprintf("master: active generation=%d", gen+1))
 		for j := 0; j < connections; j++ {
-			c := dial(listeners[0])
+			var c *http3.ClientConn
+			if migrated {
+				c = migratedClient(t, ctx, listeners[0], cfg, logs)
+			} else {
+				c = dial(listeners[0])
+			}
 			for k := 0; k < streams; k++ {
 				i := j*streams + k
-				go func() { results[gen] <- exchange(ctx, c, i, bodies[i], uploads[i], release[gen]) }()
+				go func() { results[gen] <- exchange(ctx, c, "/slow", i, bodies[i], uploads[i], release[gen]) }()
 			}
 		}
 		for i := 0; i < count; i++ {
@@ -414,9 +424,18 @@ path = %q
 			}
 		}()
 	}
-	write(generations+1, 1, `body = "new-generation"`, listeners...)
-	must(t, master.Process.Signal(syscall.SIGHUP))
-	wait(fmt.Sprintf("master: active generation=%d", generations+1))
+	if mode == "quit" {
+		must(t, quit())
+		listeners = nil
+	} else {
+		write(generations+1, 1, `body = "new-generation"`, listeners...)
+		must(t, master.Process.Signal(syscall.SIGHUP))
+		wait(fmt.Sprintf("master: active generation=%d", generations+1))
+	}
+	if migrated {
+		wait("worker: draining generation=1 slot=0")
+		wait("worker: draining generation=1 slot=1")
+	}
 	if stopDuringHandoff || removeDuringHandoff {
 		if removeDuringHandoff {
 			// G1 still owns the UDP queue. G2 needs its grant to relay
@@ -441,7 +460,7 @@ path = %q
 		}
 	}
 	for _, a := range listeners {
-		must(t, exchange(ctx, dial(a), -1, []byte("new-generation"), nil, nil))
+		must(t, exchange(ctx, dial(a), "/slow", -1, []byte("new-generation"), nil, nil))
 		t.Logf("fresh connection at %s answered before releasing the origins", a)
 	}
 	if switchTCP || removeDuringHandoff {
@@ -492,7 +511,10 @@ path = %q
 				t.Fatal(ctx.Err())
 			}
 		}
-		if gen == 0 {
+		if migrated {
+			wait("master: reaped generation=1 slot=0")
+			wait("master: reaped generation=1 slot=1")
+		} else if gen == 0 {
 			wait("master: reaped generation=1 ")
 		}
 		t.Logf("generation %d: all %d original responses verified", gen+1, count)

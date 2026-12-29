@@ -1,30 +1,31 @@
-//! Dedicated queues go straight to the local QUIC server. Readers sharing a
-//! queue agree on one owner for each fixed network path. Across generations,
-//! the new readers relay 1-RTT datagrams back to the original connection.
+//! Initial flights follow the network path. Once a server CID is in use,
+//! its label identifies the owner even if the path or receive queue changes.
+//! Across generations, new readers relay 1-RTT datagrams to the original worker.
 //! On Windows, a binary successor can also relay its final handshake flight.
-#[cfg(any(test, target_os = "linux", windows))]
-use super::SHARED_BATCH;
-use super::{Cid, Datagram, MAX_PAYLOAD};
+use super::{Cid, Datagram, MAX_PAYLOAD, SHARED_BATCH};
 #[cfg(windows)]
 use crate::platform::windows::{
     Channel,
     relay::{Outbox, Sender},
 };
 #[cfg(target_os = "linux")]
-use crate::platform::{Channel, Channel as Sender, Poller};
+use crate::{
+    memory::SharedMemory,
+    platform::{Channel, Channel as Sender, Poller},
+};
 use crate::{
     module::{PeerDirectory, PeerInfo},
     peer::{MAX_PEER_PAYLOAD, PeerTransport},
 };
+#[cfg(any(target_os = "linux", windows))]
+use std::io;
 use std::{
     collections::VecDeque,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
-};
-#[cfg(any(target_os = "linux", windows))]
-use std::{
-    io,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// Business module names cannot contain "::". This stays on the direct
@@ -36,7 +37,7 @@ pub(super) const FORWARD_BATCH: usize = super::BATCH;
 #[cfg(not(windows))]
 pub(super) const FORWARD_BATCH: usize = super::SHARED_BATCH;
 
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Target {
     pub label: u64,
     pub generation: u64,
@@ -57,6 +58,9 @@ pub(crate) struct Handoff {
     /// including self, is installed in each reader of this queue.
     pub shared: Vec<Target>,
     pub previous: Vec<Target>,
+    #[cfg(target_os = "linux")]
+    #[serde(skip)]
+    pub group: Option<Arc<Routes>>,
     // Inherited by fork, or imported separately from the Windows snapshot.
     #[cfg(any(target_os = "linux", windows))]
     #[serde(skip)]
@@ -199,30 +203,35 @@ fn encode<'a>(index: usize, datagram: &Datagram, out: &'a mut Frame) -> Option<&
     Some(out)
 }
 
-// Only readers of the same shared queue batch their messages. Collect at
+// All readers in the same generation batch their messages. Collect at
 // most SHARED_BATCH packets at a time and send before leaving that
 // socket. On Windows only the bounded outbox can retain blocked batches.
 #[derive(Default)]
-pub(super) struct Batch(Vec<(PeerInfo, Vec<u8>)>);
+pub(super) struct Batch(Vec<(PeerInfo, Vec<u8>, usize)>);
 
 impl Batch {
     fn push(&mut self, peer: PeerInfo, packet: &[u8], relay: &Relay) {
         let size = packet.len() + 2;
-        let buf = if let Some((_, buf)) = self.0.iter_mut().find(|(p, _)| *p == peer) {
-            if buf.len() + size > MAX_PEER_PAYLOAD {
-                relay.send_batch(&peer, buf);
-            }
-            buf
-        } else {
-            self.0.push((peer, Vec::with_capacity(size.max(512))));
-            &mut self.0.last_mut().unwrap().1
-        };
+        let index = self
+            .0
+            .iter()
+            .position(|(p, _, _)| *p == peer)
+            .unwrap_or_else(|| {
+                self.0.push((peer, Vec::with_capacity(size.max(512)), 0));
+                self.0.len() - 1
+            });
+        let (peer, buf, count) = &mut self.0[index];
+        if *count == SHARED_BATCH || buf.len() + size > MAX_PEER_PAYLOAD {
+            relay.send_batch(peer, buf);
+            *count = 0;
+        }
+        *count += 1;
         buf.extend_from_slice(&(packet.len() as u16).to_be_bytes());
         buf.extend_from_slice(packet);
     }
 
     pub(super) fn flush(&mut self, relay: &Relay) {
-        for (peer, mut buf) in self.0.drain(..) {
+        for (peer, mut buf, _) in self.0.drain(..) {
             relay.send_batch(&peer, &mut buf);
         }
     }
@@ -312,19 +321,78 @@ struct Inbox {
     packets: VecDeque<Forwarded>,
 }
 
+// All local queues for one address/module share the same bounded table.
+// The ordered readers used for a *new* connection remain queue-specific.
+#[derive(Debug)]
+pub(crate) struct Routes {
+    local: Vec<u64>,
+    pub current: Vec<Target>,
+    pub previous: Vec<Target>,
+    // A retained SO_REUSEPORT queue can be the return path for a sibling
+    // even after the last local connection has gone away.
+    #[cfg(target_os = "linux")]
+    activity: Option<(Arc<SharedMemory>, usize)>,
+    #[cfg(any(target_os = "linux", windows))]
+    external: Mutex<Vec<UpgradeTarget>>,
+    #[cfg(any(target_os = "linux", windows))]
+    has_external: AtomicBool,
+}
+
+#[cfg(any(test, target_os = "linux", windows))]
+impl Routes {
+    fn new(
+        mut local: Vec<u64>,
+        mut current: Vec<Target>,
+        mut previous: Vec<Target>,
+        #[cfg(any(target_os = "linux", windows))] mut external: Vec<UpgradeTarget>,
+        #[cfg(target_os = "linux")] activity: Option<(Arc<SharedMemory>, usize)>,
+    ) -> Arc<Self> {
+        local.sort_unstable();
+        current.sort_unstable_by_key(|t| t.label);
+        previous.sort_unstable_by_key(|t| t.label);
+        #[cfg(any(target_os = "linux", windows))]
+        external.sort_unstable_by_key(|t| t.label);
+        Arc::new(Self {
+            local,
+            current,
+            previous,
+            #[cfg(target_os = "linux")]
+            activity,
+            #[cfg(any(target_os = "linux", windows))]
+            has_external: AtomicBool::new(!external.is_empty()),
+            #[cfg(any(target_os = "linux", windows))]
+            external: Mutex::new(external),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Handoff {
+    pub fn share_routes(
+        plans: &mut [Self],
+        current: Vec<Target>,
+        previous: Vec<Target>,
+        external: Vec<UpgradeTarget>,
+        activity: Option<(Arc<SharedMemory>, usize)>,
+    ) {
+        let local = plans.iter().map(|plan| plan.label).collect();
+        let group = Routes::new(local, current, previous, external, activity);
+        for plan in plans {
+            plan.group = Some(group.clone());
+        }
+    }
+}
+
 pub(in crate::net) struct Relay {
     label: u64,
     shared: Vec<Target>,
-    previous: Vec<Target>,
-    #[cfg(any(target_os = "linux", windows))]
-    external: Mutex<Vec<UpgradeTarget>>,
+    routes: Arc<Routes>,
     #[cfg(windows)]
     outbox: Arc<Outbox>,
-    #[cfg(any(target_os = "linux", windows))]
-    has_external: AtomicBool,
     peers: Arc<dyn PeerDirectory>,
     transport: Arc<dyn PeerTransport>,
     inbox: Mutex<Inbox>,
+    pending: AtomicBool,
 }
 
 impl std::fmt::Debug for Relay {
@@ -332,7 +400,7 @@ impl std::fmt::Debug for Relay {
         f.debug_struct("Relay")
             .field("label", &self.label)
             .field("shared", &self.shared)
-            .field("previous", &self.previous)
+            .field("routes", &self.routes)
             .finish_non_exhaustive()
     }
 }
@@ -379,27 +447,49 @@ impl Relay {
         #[cfg(windows)] outbox: Arc<Outbox>,
     ) -> Self {
         // Never reorder shared: every reader hashes into that exact order.
-        plan.previous.sort_unstable_by_key(|target| target.label);
-        plan.previous.shrink_to_fit();
         plan.shared.shrink_to_fit();
+        let standalone = || {
+            Routes::new(
+                vec![],
+                plan.shared.clone(),
+                plan.previous,
+                #[cfg(any(target_os = "linux", windows))]
+                plan.external,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        };
+        #[cfg(target_os = "linux")]
+        let routes = plan.group.unwrap_or_else(standalone);
+        #[cfg(not(target_os = "linux"))]
+        let routes = standalone();
         Self {
             label: plan.label,
             shared: plan.shared,
-            previous: plan.previous,
-            #[cfg(any(target_os = "linux", windows))]
-            has_external: AtomicBool::new(!plan.external.is_empty()),
-            #[cfg(any(target_os = "linux", windows))]
-            external: Mutex::new(plan.external),
+            routes,
             #[cfg(windows)]
             outbox,
             peers,
             transport,
             inbox: Mutex::default(),
+            pending: AtomicBool::new(false),
         }
     }
 
     pub(super) fn attach(&self) {
         self.inbox.lock().unwrap().users += 1;
+        #[cfg(target_os = "linux")]
+        self.change_activity(1);
+    }
+
+    // Count endpoint attachments only until they drain. Forwarding on
+    // behalf of another queue must never itself keep the group alive.
+    #[cfg(target_os = "linux")]
+    fn change_activity(&self, delta: u64) {
+        if let Some((activity, slot)) = &self.routes.activity {
+            let before = activity.fetch_add(*slot, delta).expect("worker index");
+            debug_assert!(delta == 1 || before > 0);
+        }
     }
 
     // Each server reports its own drain once. Do not close a shared handle
@@ -408,15 +498,22 @@ impl Relay {
         let mut inbox = self.inbox.lock().unwrap();
         inbox.drained += 1;
         debug_assert!(inbox.drained <= inbox.users);
+        #[cfg(target_os = "linux")]
+        self.change_activity(u64::MAX);
     }
 
     pub(super) fn detach(&self, drained: bool) {
         let mut inbox = self.inbox.lock().unwrap();
         inbox.drained -= usize::from(drained);
         inbox.users -= 1;
+        #[cfg(target_os = "linux")]
+        if !drained {
+            self.change_activity(u64::MAX);
+        }
         if inbox.users == 0 {
             // The connector can outlive the server or attach a replacement.
             inbox.packets = VecDeque::new();
+            self.pending.store(false, Ordering::Release);
         }
     }
 
@@ -429,12 +526,20 @@ impl Relay {
         self.label.to_be_bytes()
     }
 
-    // A final graceful Quit keeps the last UDP owner alive to relay ACKs.
-    // All edges point to strictly earlier generations, never to a successor.
+    // Retained readers relay ACKs on removal or final graceful Quit. Same-
+    // generation readers wait only for local endpoints, never one another's
+    // forwarding work. Cross-generation edges always point to older workers.
     pub(in crate::net) fn serves_previous(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some((activity, _)) = &self.routes.activity {
+            if (0..activity.len()).any(|i| activity.load(i).expect("worker index") != 0) {
+                return true;
+            }
+        }
         #[cfg(any(target_os = "linux", windows))]
-        if self.has_external.load(Ordering::Relaxed)
+        if self.routes.has_external.load(Ordering::Relaxed)
             && self
+                .routes
                 .external
                 .lock()
                 .unwrap()
@@ -443,7 +548,7 @@ impl Relay {
         {
             return true;
         }
-        self.previous.iter().any(|target| {
+        self.routes.previous.iter().any(|target| {
             let Some(peer) = self.peers.peer(target.slot) else {
                 return false;
             };
@@ -462,10 +567,22 @@ impl Relay {
 
     pub(super) fn has_routes(&self) -> bool {
         #[cfg(any(target_os = "linux", windows))]
-        if self.has_external.load(Ordering::Relaxed) {
+        if self.routes.has_external.load(Ordering::Relaxed) {
             return true;
         }
-        self.shared() || !self.previous.is_empty()
+        self.shared() || !self.routes.previous.is_empty()
+    }
+
+    pub(super) fn has_siblings(&self) -> bool {
+        !self.routes.current.is_empty()
+    }
+
+    pub(super) fn same_listener(&self, other: &Relay) -> bool {
+        Arc::ptr_eq(&self.routes, &other.routes)
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
     pub(super) fn shared(&self) -> bool {
@@ -488,9 +605,7 @@ impl Relay {
             })
     }
 
-    // The path is fixed for the lifetime of a Maia QUIC connection. This
-    // covers the first Initial, retransmits, coalesced long headers and all
-    // later packets even as the DCID changes during the handshake.
+    // Initial, 0-RTT and handshake packets stay on their original path.
     fn owner(&self, peer: SocketAddr, local: Option<IpAddr>) -> Option<&Target> {
         use std::hash::{DefaultHasher, Hash, Hasher};
         let salt = self.shared.first()?.label;
@@ -505,17 +620,20 @@ impl Relay {
         // Never trust a packet-supplied slot or listener index.
         let id = short_cid(data);
         let short = id.map(label);
-        if short == Some(self.label) {
+        if short == Some(self.label)
+            || short.is_some_and(|id| self.routes.local.binary_search(&id).is_ok())
+        {
             return false;
         }
         #[cfg(any(target_os = "linux", windows))]
-        if self.has_external.load(Ordering::Relaxed) {
+        if self.routes.has_external.load(Ordering::Relaxed) {
             #[cfg(windows)]
             let id = id.or_else(|| handshake_cid(data));
             if let Some(id) = id {
                 let route = label(id);
-                let targets = self.external.lock().unwrap();
-                if let Some(target) = targets.iter().find(|p| p.label == route) {
+                let targets = self.routes.external.lock().unwrap();
+                if let Ok(index) = targets.binary_search_by_key(&route, |p| p.label) {
+                    let target = &targets[index];
                     if let Ok(mut bytes) =
                         serde_json::to_vec(&(target.index, datagram.peer, datagram.local))
                     {
@@ -534,13 +652,18 @@ impl Relay {
         // A new client's Initial may itself carry a 16-byte destination.
         // Without an external match, route long headers by path as usual.
         let (target, batchable) = if let Some(route) = short {
-            if let Ok(index) = self.previous.binary_search_by_key(&route, |t| t.label) {
-                (&self.previous[index], false)
-            } else if let Some(owner) = self
-                .owner(datagram.peer, datagram.local)
-                .filter(|t| t.label == route)
+            if let Ok(index) = self
+                .routes
+                .previous
+                .binary_search_by_key(&route, |t| t.label)
             {
-                (owner, true)
+                (&self.routes.previous[index], false)
+            } else if let Ok(index) = self
+                .routes
+                .current
+                .binary_search_by_key(&route, |t| t.label)
+            {
+                (&self.routes.current[index], true)
             } else {
                 // No live connection can carry an unassigned listener label.
                 return true;
@@ -580,23 +703,29 @@ impl Relay {
 
     #[cfg(any(test, target_os = "linux", windows))]
     fn deliver(&self, packet: Forwarded, source: Source, receiving: bool) {
+        let bytes = &packet.payload[packet.offset..];
+        let id = short_cid(bytes);
+        // Linux grants ownership queue by queue. A migrated packet may
+        // cross a queue boundary whose handoff has already completed while
+        // this queue still belongs to the old worker, or vice versa.
+        let cross_queue = !self.routes.local.is_empty() && id.is_some();
         if source == Source::Shared {
-            if !receiving
-                || self
-                    .owner(packet.peer, packet.local)
-                    .is_none_or(|owner| owner.label != self.label)
-            {
+            let assigned = id.map(label).or_else(|| {
+                self.owner(packet.peer, packet.local)
+                    .map(|owner| owner.label)
+            });
+            if (!receiving && !cross_queue) || assigned != Some(self.label) {
                 return;
             }
         } else {
-            let bytes = &packet.payload[packet.offset..];
-            let id = short_cid(bytes);
             #[cfg(windows)]
             let id = match source {
                 Source::Upgrade => id.or_else(|| handshake_cid(bytes)),
                 _ => id,
             };
-            if receiving || id.map(label) != Some(self.label) {
+            if (receiving && !(cross_queue && source == Source::Previous))
+                || id.map(label) != Some(self.label)
+            {
                 return;
             }
         }
@@ -611,6 +740,7 @@ impl Relay {
         };
         if inbox.users != 0 && inbox.packets.len() < capacity {
             inbox.packets.push_back(packet);
+            self.pending.store(true, Ordering::Release);
         }
     }
 
@@ -624,6 +754,8 @@ impl Relay {
             slot.peer = forwarded.peer;
             slot.local = forwarded.local;
         }
+        self.pending
+            .store(!inbox.packets.is_empty(), Ordering::Release);
         count
     }
 }
@@ -685,9 +817,10 @@ impl super::Connector {
             // Keep only packets for this worker's existing connections.
             #[cfg(windows)]
             let source = if source == Source::Shared && !receiving && socket.binary_handoff() {
-                if relay
-                    .owner(packet.peer, packet.local)
-                    .is_none_or(|owner| owner.label != relay.label)
+                if short_cid(&packet.payload[packet.offset..]).is_none()
+                    && relay
+                        .owner(packet.peer, packet.local)
+                        .is_none_or(|owner| owner.label != relay.label)
                 {
                     return;
                 }
@@ -706,19 +839,26 @@ impl super::Connector {
     // of inherited inboxes can only shrink, even across later upgrades.
     pub(crate) fn prune_upgrade_routes(&self) -> bool {
         let mut remaining = false;
+        let mut last = None;
         for relay in self.udp.iter().filter_map(|(_, socket)| socket.relay()) {
+            // Consecutive SO_REUSEPORT queues share the same senders.
+            if last.is_some_and(|prior| relay.same_listener(prior)) {
+                continue;
+            }
+            last = Some(relay);
             for inbox in relay
+                .routes
                 .previous
                 .iter()
                 .filter_map(|target| target.inbox.as_ref())
             {
                 remaining |= inbox.is_alive();
             }
-            if relay.has_external.load(Ordering::Relaxed) {
-                let mut targets = relay.external.lock().unwrap();
+            if relay.routes.has_external.load(Ordering::Relaxed) {
+                let mut targets = relay.routes.external.lock().unwrap();
                 targets.retain(UpgradeTarget::is_alive);
                 if targets.is_empty() {
-                    relay.has_external.store(false, Ordering::Relaxed);
+                    relay.routes.has_external.store(false, Ordering::Relaxed);
                 } else {
                     remaining = true;
                 }
@@ -828,6 +968,8 @@ mod upgrade_tests {
     fn connector(label: u64, external: Vec<UpgradeTarget>) -> super::super::Connector {
         planned_connector(
             Handoff {
+                #[cfg(target_os = "linux")]
+                group: None,
                 label,
                 shared: vec![],
                 previous: vec![],
@@ -868,6 +1010,8 @@ mod upgrade_tests {
         for shared in [false, true] {
             let worker = planned_connector(
                 Handoff {
+                    #[cfg(target_os = "linux")]
+                    group: None,
                     label: 7,
                     shared: if shared {
                         (0..2)
@@ -907,6 +1051,8 @@ mod upgrade_tests {
         })));
         let worker = planned_connector(
             Handoff {
+                #[cfg(target_os = "linux")]
+                group: None,
                 label: 8,
                 shared: (0..2)
                     .map(|slot| Target {
@@ -955,6 +1101,8 @@ mod upgrade_tests {
         let observer = Arc::downgrade(&tx);
         let worker = planned_connector(
             Handoff {
+                #[cfg(target_os = "linux")]
+                group: None,
                 label: 8,
                 shared: vec![],
                 previous: vec![Target {

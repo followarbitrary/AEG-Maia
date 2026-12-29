@@ -42,7 +42,7 @@ impl Action {
         prefix: &[u8],
         veto: Option<Arc<AtomicBool>>,
     ) {
-        let Some(miss) = self.on_status(response.status) else {
+        let Some(miss) = self.on_status(response.status, &response.headers) else {
             return;
         };
         if veto
@@ -79,7 +79,17 @@ impl Pending {
             Ok(ExchangePoll::Ready { response, .. }) => response.status,
             _ => return poll,
         };
-        self.replace_error(status).map(Ok).unwrap_or(poll)
+        if let Some(replacement) = self.replace_error(status) {
+            return Ok(replacement);
+        }
+        // A terminal Err(404/410/...) is just as definitive as a Ready
+        // response. No response head will reach observe in this case.
+        if poll.is_err() {
+            if let Some(action) = self.action.take() {
+                action.on_status(status, &[]);
+            }
+        }
+        poll
     }
 
     fn observe(&mut self, mut poll: ExchangePoll, prefix: &[u8]) -> ExchangePoll {
@@ -270,7 +280,7 @@ impl Exchange for Pending {
                 if let Some(slot) = self
                     .action
                     .take()
-                    .and_then(|action| action.on_status(response.status))
+                    .and_then(|action| action.on_status(response.status, &response.headers))
                     .and_then(|miss| miss.reserve_file(&response.headers, response.length))
                 {
                     (response.reader, *buffered_bytes) =

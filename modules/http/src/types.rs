@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 /// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
@@ -416,6 +416,13 @@ pub trait Exchange: Send {
     /// enabled. Wrappers must forward both methods to the same exchange.
     fn proxy_response_timeout_ms(&self) -> Option<u64> {
         None
+    }
+
+    /// A bounded cache lookup can defer starting the final head timeout.
+    /// Once origin work starts, keep this time fixed across all polls.
+    #[doc(hidden)]
+    fn response_wait_start(&self, completed: Instant) -> Instant {
+        completed
     }
 
     /// A proxy exchange that never returns its socket to the HTTP idle

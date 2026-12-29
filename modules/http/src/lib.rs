@@ -203,6 +203,7 @@ struct WorkerState {
     // Stop after draining/dropping requests and before dropping worker services.
     _phase_modules: phase::Started,
     exchanges: Arc<ExchangeContext>,
+    refresh_allowed: bool,
     admission: Admission,
     draining: bool,
     tls: Option<TcpTlsContext>,
@@ -579,6 +580,7 @@ impl Module for HttpModule {
             admission,
             access_fields: types::AccessFields::for_logger(&ctx.logger),
             exchanges: Arc::new(exchanges),
+            refresh_allowed: false,
             config,
             handler,
             connections: Scheduler::new(ctx.timers.clone()),
@@ -740,6 +742,7 @@ impl Module for HttpModule {
                 0
             };
             refusals = state.admission.begin_turn(reaped, h3_workers)?;
+            state.refresh_allowed = accepting;
             if accepting {
                 state.exchanges.poll_health_checks();
                 state.exchanges.poll_cache_refreshes();
@@ -802,7 +805,10 @@ impl Module for HttpModule {
     fn has_pending_work(&self) -> bool {
         self.state.lock().is_ok_and(|state| {
             state.as_ref().is_some_and(|s| {
-                s.connections.has_pending_work()
+                s.exchanges
+                    .cache_refreshes
+                    .has_pending_work(s.refresh_allowed)
+                    || s.connections.has_pending_work()
                     || s.quic.as_ref().is_some_and(v3::Server::has_pending_work)
             })
         })

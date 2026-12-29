@@ -86,12 +86,11 @@ impl Disk {
     }
 
     pub(super) fn start(&self, worker: &crate::ExchangeContext) {
+        self.directory.bind(worker);
         #[cfg(any(target_os = "linux", windows))]
         if let Ok(signal) = worker.connector.worker_waker() {
             let _ = self.worker.set(signal);
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let _ = worker;
         self.pool();
     }
 

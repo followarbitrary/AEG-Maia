@@ -128,6 +128,81 @@ fn capacity_applies_to_the_directory_and_only_complete_responses_are_replaced() 
 }
 
 #[test]
+fn a_reload_cannot_spend_the_directory_budget_under_two_shard_layouts() {
+    const MIB: usize = 1024 * 1024;
+    let dir = Dir::new();
+    let old = Directory::new(&dir.0, MIB as u64, MIB);
+    let current = Directory::new(&dir.0, MIB as u64, 64 * 1024);
+    let large = entry(&vec![1; 900 * 1024]);
+    let small = entry(&vec![2; 60 * 1024]);
+    old.write([0; 32], &large).unwrap();
+    for key in 1..=3 {
+        current.write([key; 32], &small).unwrap();
+    }
+    // The old writer used a single shard. A new layout reserves space in
+    // other shards, so the old object must go before the periodic sweep.
+    assert!(old.read([0; 32]).is_none());
+    assert!(old.write([0; 32], &large).is_none());
+    for bucket in old.buckets() {
+        old.clean(&bucket);
+    }
+    for key in 1..=3 {
+        assert!(current.read([key; 32]).is_some());
+    }
+}
+
+#[test]
+fn layout_change_waits_for_previous_shard_owners_without_blocking() {
+    let dir = Dir::new();
+    let old = Directory::new(&dir.0, 1 << 20, 4096);
+    let current = Directory::new(&dir.0, 256, 128);
+    old.write([7; 32], &entry(&[1; 256])).unwrap();
+    let shard = directory::lock(&dir.0.join("maia-v1/07")).unwrap();
+    assert!(current.write([0; 32], &entry(b"new")).is_none());
+    assert!(old.read([7; 32]).is_some());
+    drop(shard);
+    current.write([0; 32], &entry(b"new")).unwrap();
+    assert!(old.read([7; 32]).is_none());
+}
+
+fn worker(generation: u64) -> crate::ExchangeContext {
+    let mut worker = crate::ExchangeContext::new(
+        aeg_maia::net::Connector::new(),
+        aeg_maia::timer::TimerService::new(),
+        &crate::HttpConfig::default(),
+    );
+    worker.cache_generation = generation;
+    worker
+}
+
+#[test]
+fn a_cold_old_worker_cannot_revert_the_new_budget() {
+    let dir = Dir::new();
+    let old = Disk::new(&dir.0, 1 << 20, 4096);
+    old.start(&worker(1));
+    let current = Disk::new(&dir.0, 256, 128);
+    current.start(&worker(2));
+    current.directory.write([0; 32], &entry(b"new")).unwrap();
+    // This is the previous generation's first attempt to use the directory.
+    assert!(old.directory.write([7; 32], &entry(&[1; 256])).is_none());
+    current.directory.write([1; 32], &entry(b"later")).unwrap();
+    assert!(current.directory.read([1; 32]).is_some());
+}
+
+#[test]
+fn standalone_routers_can_change_layout_and_reclaim_inactive_shards() {
+    let dir = Dir::new();
+    let old = Directory::new(&dir.0, 1 << 20, 4096);
+    let current = Directory::new(&dir.0, 256, 128);
+    old.bind(&worker(0));
+    current.bind(&worker(0));
+    old.write([7; 32], &entry(&[1; 256])).unwrap();
+    current.write([0; 32], &entry(b"new")).unwrap();
+    assert!(old.read([7; 32]).is_none());
+    assert!(current.read([0; 32]).is_some());
+}
+
+#[test]
 fn expired_records_future_timestamps_and_unusable_paths_are_misses() {
     let dir = Dir::new();
     let disk = Disk::new(&dir.0, 4096, 1024);

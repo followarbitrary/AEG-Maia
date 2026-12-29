@@ -141,7 +141,8 @@ struct Deferred {
     ctx: Option<HttpContext>,
     key: Key,
     waiting: Option<Waiting>,
-    deadline: Instant,
+    // Initially the scheduled retry, then the actual start of origin work.
+    origin_at: Instant,
     source: Option<Box<dyn Exchange>>,
 }
 
@@ -160,7 +161,7 @@ impl Cached {
                 ctx: Some(ctx.for_cache_lookup()),
                 key,
                 waiting: Some(waiting),
-                deadline: Instant::now() + Duration::from_millis(delay),
+                origin_at: Instant::now() + Duration::from_millis(delay),
                 source: None,
             }))
         };
@@ -201,7 +202,7 @@ impl Cached {
     fn origin(miss: Miss, get: bool, run: impl FnOnce() -> Reply) -> Reply {
         if get {
             Action::Fill(miss).observe(run())
-        } else if miss.stale {
+        } else if miss.stale_enabled() {
             Action::Head(miss).observe(run())
         } else {
             run()
@@ -216,19 +217,20 @@ impl Deferred {
         match self.waiting.as_mut()? {
             Waiting::Fill(signal) => {
                 let mut slot = signal.lock().unwrap_or_else(|e| e.into_inner());
-                if !slot.finished && now < self.deadline {
+                if !slot.finished && now < self.origin_at {
                     slot.waker = Some(waker.clone());
                     return None;
                 }
                 stale_generation = slot.stale_generation;
             }
             Waiting::Read(job, miss) => match job.poll(waker) {
-                Poll::Pending if now < self.deadline => return None,
+                Poll::Pending if now < self.origin_at => return None,
                 Poll::Ready(Some(record)) => miss.restore(record),
                 _ => {}
             },
         }
         let waiting = self.waiting.take()?;
+        self.origin_at = now;
         let ctx = self.ctx.take()?;
         let run = || self.handler.inner.respond(&ctx);
         Some(match self.handler.cache.lookup(self.key, Instant::now()) {
@@ -275,6 +277,14 @@ impl Exchange for Deferred {
     fn proxy_response_timeout_ms(&self) -> Option<u64> {
         self.source.as_ref()?.proxy_response_timeout_ms()
     }
+    fn response_wait_start(&self, _: Instant) -> Instant {
+        if self.waiting.is_some() {
+            // A late wake must still poll the lookup before timing out.
+            self.origin_at.max(Instant::now())
+        } else {
+            self.origin_at
+        }
+    }
     fn upstream_timeout(&mut self) {
         if let Some(source) = &mut self.source {
             source.upstream_timeout();
@@ -300,7 +310,7 @@ impl Exchange for Deferred {
     ) -> Result<ExchangePoll, u16> {
         if self.source.is_none() {
             match self.resume(waker) {
-                None => return Ok(ExchangePoll::Wait(Some(self.deadline))),
+                None => return Ok(ExchangePoll::Wait(Some(self.origin_at))),
                 Some(Reply::Pending(source)) => self.source = Some(source),
                 Some(reply) => {
                     if let Reply::Buffered(response) = &reply {

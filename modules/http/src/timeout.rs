@@ -31,6 +31,16 @@ pub(crate) enum ResponseWait {
 }
 
 impl ResponseWait {
+    pub(crate) fn head_deadline(
+        exchange: &dyn Exchange,
+        config: &HttpConfig,
+        completed: Instant,
+    ) -> Option<Instant> {
+        exchange
+            .response_wait_start(completed)
+            .checked_add(Self::for_exchange(exchange).duration(config))
+    }
+
     pub(crate) fn for_exchange(exchange: &dyn Exchange) -> Self {
         if exchange.uses_proxy_timeouts() {
             exchange
@@ -58,13 +68,14 @@ impl BodyMode {
         last_progress: Instant,
         complete: bool,
     ) -> Instant {
-        let wait = match self {
-            Self::Exchange(e) if complete => ResponseWait::for_exchange(e.as_ref()),
-            _ => ResponseWait::Idle,
-        };
-        let idle = last_progress + wait.duration(config);
+        let idle = last_progress + ResponseWait::Idle.duration(config);
         if complete {
-            idle
+            match self {
+                Self::Exchange(e) => {
+                    ResponseWait::head_deadline(e.as_ref(), config, last_progress).unwrap_or(idle)
+                }
+                _ => idle,
+            }
         } else {
             idle.min(config.body_deadline(started))
         }

@@ -5,12 +5,14 @@ use super::record::{DIGEST, OVERHEAD, checksum};
 use super::{Charge, Id, Record};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 const ENTRIES: usize = 256;
@@ -21,6 +23,8 @@ pub(super) struct Directory {
     shards: u64,
     quota: u64,
     max_body: usize,
+    bound: AtomicBool,
+    owner: OnceLock<([u8; 16], u64)>,
 }
 
 fn name(id: Id) -> String {
@@ -48,6 +52,7 @@ pub(super) fn lock(path: &Path) -> io::Result<File> {
     #[cfg(windows)]
     options.share_mode(0);
     let file = options
+        .read(true)
         .write(true)
         .create(true)
         .truncate(false)
@@ -74,6 +79,20 @@ impl Directory {
             shards,
             quota: max_bytes / shards,
             max_body,
+            bound: AtomicBool::new(false),
+            owner: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn bind(&self, worker: &crate::ExchangeContext) {
+        // Standalone routers have no generation ordering.
+        if worker.cache_generation != 0 {
+            let mut master = [0; 16];
+            if let Some(epochs) = &worker.cache_epochs {
+                let hash = ring::digest::digest(&ring::digest::SHA256, &epochs.nonce());
+                master.copy_from_slice(&hash.as_ref()[..16]);
+            }
+            let _ = self.owner.set((master, worker.cache_generation));
         }
     }
 
@@ -83,22 +102,76 @@ impl Directory {
     }
 
     pub(super) fn buckets(&self) -> impl Iterator<Item = PathBuf> {
-        self.root
-            .symlink_metadata()
-            .ok()
-            .filter(|info| info.is_dir())
-            .and_then(|_| fs::read_dir(&self.root).ok())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|item| {
-                let name = item.file_name();
-                let bytes = name.as_encoded_bytes();
-                bytes.len() == 2
-                    && bytes.iter().all(u8::is_ascii_hexdigit)
-                    && item.file_type().is_ok_and(|ty| ty.is_dir())
-            })
-            .map(|item| item.path())
+        self.list_shards().unwrap_or_default().into_iter()
+    }
+
+    fn list_shards(&self) -> io::Result<Vec<PathBuf>> {
+        if !self.root.symlink_metadata()?.is_dir() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut dirs = Vec::new();
+        for item in fs::read_dir(&self.root)? {
+            let item = item?;
+            let name = item.file_name();
+            let bytes = name.as_encoded_bytes();
+            if bytes.len() == 2
+                && bytes.iter().all(u8::is_ascii_hexdigit)
+                && item.file_type()?.is_dir()
+            {
+                dirs.push(item.path());
+            }
+        }
+        Ok(dirs)
+    }
+
+    fn limit(&self, dir: &Path) -> Option<u64> {
+        let index = u64::from_str_radix(dir.file_name()?.to_str()?, 16).ok()?;
+        Some(if index < self.shards { self.quota } else { 0 })
+    }
+
+    // Lock the directory only until we hold the destination shard. A layout
+    // change must acquire each old shard in turn before publishing its new
+    // limits. A busy writer or incomplete scan leaves the old layout in force.
+    fn lock_shard(&self, dir: &Path) -> Option<File> {
+        let mut root = lock(&self.root).ok()?;
+        // The root lock stores two lengths, a master fingerprint and its
+        // big-endian generation number. Incomplete markers force a rescan.
+        let mut previous = [0; 40];
+        let mut layout = [0; 40];
+        layout[..8].copy_from_slice(&self.shards.to_le_bytes());
+        layout[8..16].copy_from_slice(&self.quota.to_le_bytes());
+        if let Some((master, generation)) = self.owner.get() {
+            layout[16..32].copy_from_slice(master);
+            layout[32..].copy_from_slice(&generation.to_be_bytes());
+        }
+        let complete = match root.read_exact(&mut previous) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => false,
+            Err(_) => return None,
+        };
+        if !complete || previous != layout {
+            // A draining worker may not have touched this directory until
+            // after the new generation took over. Compare only within a master.
+            let changed = !complete || previous[..16] != layout[..16];
+            let superseded = self.bound.load(Ordering::Relaxed)
+                || (self.owner.get().is_some()
+                    && previous[16..32] == layout[16..32]
+                    && previous[32..] >= layout[32..]);
+            if complete && superseded {
+                return if changed { None } else { lock(dir).ok() };
+            }
+            if changed {
+                for path in self.list_shards().ok()? {
+                    let _guard = lock(&path).ok()?;
+                    trim(&path, self.limit(&path)?, None).ok()?;
+                }
+            }
+            root.rewind().ok()?;
+            root.set_len(0).ok()?;
+            root.write_all(&layout).ok()?;
+        }
+        self.bound.store(true, Ordering::Relaxed);
+        lock(dir).ok()
     }
 
     pub(super) fn read(&self, id: Id) -> Option<(Record, Charge)> {
@@ -142,7 +215,7 @@ impl Directory {
         if !dir.symlink_metadata().ok()?.is_dir() {
             return None;
         }
-        let _guard = lock(&dir).ok()?;
+        let _guard = self.lock_shard(&dir)?;
         let target = dir.join(name(id));
         trim(&dir, available, Some(&target)).ok()?;
         let temp = dir.join(TEMP);
@@ -164,13 +237,7 @@ impl Directory {
     }
 
     pub(super) fn clean(&self, dir: &Path) {
-        let index = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| u64::from_str_radix(s, 16).ok());
-        if let (Some(index), Ok(_guard)) = (index, lock(dir)) {
-            // A smaller disk budget can reduce the number of shards.
-            let quota = if index < self.shards { self.quota } else { 0 };
+        if let (Some(quota), Some(_guard)) = (self.limit(dir), self.lock_shard(dir)) {
             let _ = trim(dir, quota, None);
         }
     }

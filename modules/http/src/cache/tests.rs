@@ -350,6 +350,36 @@ fn simultaneous_gets_share_a_stream_only_after_completion_and_recover_from_cance
     assert_eq!(handler.0.load(Ordering::Relaxed), 3);
 }
 
+#[test]
+fn expired_fill_releases_followers_even_if_the_first_reader_is_parked() {
+    let (router, worker) = configured(
+        "ttl_secs=1, coalesce=true, coalesce_timeout_ms=60000",
+        Arc::new(Streams(AtomicU8::new(0))),
+    );
+    let get = || router.respond(&request("GET", "/", "Host: a"));
+    let parked = get();
+    let Reply::Pending(mut follower) = get() else {
+        panic!("expected a waiter");
+    };
+    let poll = |exchange: &mut dyn crate::Exchange| {
+        exchange
+            .poll(&worker, std::task::Waker::noop(), true)
+            .unwrap()
+    };
+    assert!(matches!(
+        poll(follower.as_mut()),
+        crate::ExchangePoll::Wait(_)
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    worker.timers.dispatch(8);
+    let crate::ExchangePoll::Ready { response, .. } = poll(follower.as_mut()) else {
+        panic!("waiter still attached to an expired fill");
+    };
+    assert_eq!(collect(Reply::Stream(response), &worker), [1]);
+    assert_eq!(collect(parked, &worker), [0]);
+    assert_eq!(collect(get(), &worker), [1]);
+}
+
 struct Unavailable(AtomicU8);
 impl Handler for Unavailable {
     fn respond(&self, _: &HttpContext) -> Reply {
@@ -424,12 +454,34 @@ fn disk_restores_an_evicted_object_and_respects_purge() {
 
 #[test]
 fn refresh_that_retracts_an_object_must_retire_the_stale_copy() {
+    struct Gone;
+    impl crate::Exchange for Gone {
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn poll(
+            &mut self,
+            _: &crate::ExchangeContext,
+            _: &std::task::Waker,
+            _: bool,
+        ) -> Result<crate::ExchangePoll, u16> {
+            Err(410)
+        }
+    }
+
     struct Retract(AtomicU8);
     impl Handler for Retract {
         fn respond(&self, ctx: &HttpContext) -> Reply {
             let n = self.0.fetch_add(1, Ordering::Relaxed);
             if n == 0 {
                 return Response::empty(200).into();
+            }
+            if ctx.uri == "/?async" && n == 1 {
+                return Reply::Pending(Box::new(Gone));
             }
             if ctx.uri == "/?private" {
                 let mut response = Response::empty(200);
@@ -443,7 +495,7 @@ fn refresh_that_retracts_an_object_must_retire_the_stale_copy() {
             Response::empty(404).into()
         }
     }
-    let routers = ["/", "/?private"].map(|uri| {
+    let routers = ["/", "/?private", "/?async"].map(|uri| {
         let (router, worker) = configured(
             "ttl_secs=1, max_object_bytes=1, stale_while_revalidate_secs=30",
             Arc::new(Retract(AtomicU8::new(0))),
@@ -509,6 +561,50 @@ fn a_deferred_origin_preserves_the_buffered_response_limit() {
             _ => panic!("invalid buffered body escaped through an asynchronous lookup"),
         }
     }
+}
+
+#[test]
+fn multiplexed_cache_wait_preserves_the_resumed_origin_timeout() {
+    use crate::{BodyMode, ExchangePoll, RouteConfig};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = RouteConfig {
+        proxy_pass: Some(listener.local_addr().unwrap().to_string()),
+        proxy_response_timeout_ms: Some(75),
+        ..Default::default()
+    };
+    let cfg = HttpConfig {
+        idle_timeout_ms: 50,
+        ..Default::default()
+    };
+    let (router, worker) = configured("coalesce=true", proxy.build_handler().unwrap());
+    let mut ctx = request("GET", "/", "Host: a");
+    ctx.request.version = Version::Http2;
+    let leader = router.respond(&ctx);
+    let Reply::Pending(mut follower) = router.respond(&ctx) else {
+        panic!("expected a coalesced wait")
+    };
+    let waker = std::task::Waker::noop();
+    let ExchangePoll::Wait(Some(retry)) = follower.poll(&worker, waker, true).unwrap() else {
+        panic!("missing retry deadline")
+    };
+    let completed = Instant::now() - Duration::from_millis(250);
+    let deadline = |mode: &BodyMode| mode.request_deadline(&cfg, completed, completed, true);
+    let mut mode = BodyMode::Exchange(follower);
+    assert!(deadline(&mode) > retry);
+    drop(leader);
+    let BodyMode::Exchange(follower) = &mut mode else {
+        unreachable!()
+    };
+    let before = Instant::now();
+    assert!(matches!(
+        follower.poll(&worker, waker, true),
+        Ok(ExchangePoll::Wait(_) | ExchangePoll::Yield)
+    ));
+    let timeout = Duration::from_millis(75);
+    let end = deadline(&mode);
+    assert!((before + timeout..=Instant::now() + timeout).contains(&end));
 }
 
 #[test]

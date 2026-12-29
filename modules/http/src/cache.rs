@@ -251,6 +251,10 @@ impl Cached {
 }
 
 impl Handler for Cached {
+    fn cache_kind(&self) -> CacheKind {
+        self.kind
+    }
+
     fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
         self.inner.websocket(ctx)
     }
@@ -337,9 +341,15 @@ enum Action {
 }
 
 impl Action {
-    fn on_status(self, status: u16) -> Option<Miss> {
+    fn on_status(self, status: u16, headers: &[crate::Header]) -> Option<Miss> {
         match self {
             Self::Fill(miss) if status == 200 => Some(miss),
+            Self::Head(miss) if status == 200 => {
+                // A HEAD can revoke permission to reuse the cached GET,
+                // but must never replace its body.
+                miss.check_head(headers);
+                None
+            }
             Self::Fill(miss) | Self::Head(miss)
                 if (201..500).contains(&status) && status != 304 =>
             {
@@ -372,14 +382,17 @@ impl Action {
                     return stale;
                 }
                 if response.body.len() > crate::types::MAX_RESPONSE_BODY_BYTES {
-                    if let Some(miss) = self.on_status(response.status) {
+                    if let Some(miss) = self.on_status(response.status, &response.headers) {
                         miss.withdraw();
                     }
                     return response.into();
                 }
-                if let Some(reservation) = self.on_status(response.status).and_then(|miss| {
-                    miss.reserve(&response.headers, Some(response.body.len() as u64))
-                }) {
+                if let Some(reservation) = self
+                    .on_status(response.status, &response.headers)
+                    .and_then(|miss| {
+                        miss.reserve(&response.headers, Some(response.body.len() as u64))
+                    })
+                {
                     reservation.publish(store::Body::Buffered(response.body.clone()));
                 }
                 response.into()

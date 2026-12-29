@@ -64,6 +64,31 @@ fn http_context_follows_a_fragmented_upload_and_changes_on_the_next_request() {
 }
 
 #[test]
+fn cache_wait_outlasts_short_idle_timeout_before_origin_poll() {
+    use crate::parity::{Case, Probe};
+
+    let cfg: HttpConfig = toml::from_str(
+        "idle_timeout_ms=50\n[[routes]]\ncache={coalesce=true, coalesce_timeout_ms=1000}",
+    )
+    .unwrap();
+    let router = crate::Router::with_handler_factory(&cfg, |_| {
+        Ok(Arc::new(Probe::new(Case::PendingResponse)))
+    })
+    .unwrap();
+    let now = Instant::now();
+    let mut leader = parity_state(now, &cfg);
+    let mut follower = parity_state(now, &cfg);
+    for state in [&mut leader, &mut follower] {
+        let mut io = ScriptedIo::new(&request("/"));
+        let result = tick(state, &mut io, &cfg, &router, false, now);
+        assert!(result.logs.is_empty());
+    }
+    // The coalescing timer is a wakeup to retry, never a 504.
+    assert!(follower.wake_at.is_some());
+    assert_eq!(follower.deadline(&cfg), follower.wake_at);
+}
+
+#[test]
 fn pipelined_cache_hit_uses_the_second_request_id() {
     let cfg = HttpConfig {
         routes: vec![crate::RouteConfig {

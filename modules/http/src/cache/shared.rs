@@ -143,6 +143,72 @@ mod tests {
     }
 
     #[test]
+    fn cold_workers_can_revoke_stale_gets_on_not_found_or_private_head() {
+        use super::super::{Cache, CacheKind, Lookup, disk, key, tests::request};
+        use crate::{
+            CacheConfig, ExchangeContext, Handler, Header, HttpConfig, HttpContext, Response,
+        };
+        use std::time::{Duration, Instant, SystemTime};
+
+        struct Origin;
+        impl Handler for Origin {
+            fn handle(&self, ctx: &HttpContext) -> Response {
+                if ctx.method == "GET" {
+                    return Response::empty(404);
+                }
+                let mut reply = Response::empty(200);
+                reply.headers.push(Header {
+                    name: "Cache-Control".into(),
+                    value: "private, no-store".into(),
+                });
+                reply
+            }
+        }
+
+        let memory = mapping();
+        let worker = || {
+            let mut ctx = ExchangeContext::new(
+                aeg_maia::net::Connector::new(),
+                aeg_maia::timer::TimerService::new(),
+                &HttpConfig::default(),
+            );
+            ctx.cache_epochs = Some(Epochs::attach(&memory).unwrap());
+            let cache = Cache::new(&CacheConfig {
+                stale_if_error_secs: 30,
+                ..Default::default()
+            });
+            cache.start(&ctx);
+            (cache, ctx)
+        };
+        let (warm, _first) = worker();
+        let (cold, _second) = worker();
+        let handler = cold.bind(Arc::new(Origin));
+        for method in ["GET", "HEAD"] {
+            let req = request(method, "/", "Host: example");
+            let key = key(&req, CacheKind::Ordinary).unwrap();
+            let stale = || {
+                let Lookup::Miss(miss) = warm.lookup(key, Instant::now()) else {
+                    panic!("unexpected hit")
+                };
+                miss
+            };
+            stale().restore(disk::Record {
+                headers: vec![],
+                body: Arc::from([1]),
+                stored: SystemTime::now() - Duration::from_secs(3),
+                lifetime: Duration::from_secs(2),
+                retention: Duration::from_secs(32),
+                age: Duration::ZERO,
+            });
+            let pending = stale();
+            assert!(pending.stale_reply(false).is_some());
+            drop(handler.respond(&req));
+            assert!(pending.stale_reply(false).is_none(), "{method}");
+            assert!(!stale().stale);
+        }
+    }
+
+    #[test]
     fn epochs_reject_a_raw_or_incompatible_mapping() {
         for zone in [
             ZoneSpec::raw("http::cache_epochs", 8),

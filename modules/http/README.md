@@ -8,7 +8,7 @@
 | --- | --- |
 | 选择传输和站点 | [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
 | 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
-| 连接上游 | [FastCGI 与 PHP-FPM](#fastcgi-与-php-fpm) · [反向代理](#反向代理) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
+| 连接上游 | [FastCGI 与 PHP-FPM](#fastcgi-与-php-fpm) · [反向代理](#反向代理) · [路由级代理配置](#路由级代理配置) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
 | 部署与观测 | [资源限额与超时](#http-资源限额与超时) · [容量规划](#http-容量规划) · [可信代理和 NAT](#可信入口代理与共享-nat-出口) · [访问日志](#访问日志与请求-id) |
 
@@ -490,7 +490,7 @@ body = "matched a numeric item\n"
 - Linux worker 在同一个 epoll 上等待控制、监听、已连接 TCP 和后台唤醒事件。已连接 TCP 使用边沿触发（ET）。HTTP/1 和 HTTP/2 在 worker 私有的分页连接池内复用槽位，使用代数校验迟到事件。普通网络事件保持 epoll 返回顺序，直接交给 HTTP，不再进入就绪队列排序。同一批内的上下游事件命中同一连接时合并处理。每次等待的事件数上限由 `process.network_event_batch` 控制，默认 512。控制、监听和 UDP 保留各自的处理预算和触发方式。
 - 定时器、异步完成、排空和预算耗尽后的续跑仍使用独立队列，每轮最多处理 64 项，达到 1 ms 后在两条连接之间让出。首项保证推进，单次回调耗时可能超过预算。自定义 TCP 模块应读写至 `WouldBlock`，提前让出时必须主动续跑。Windows 沿用原生等待机制。
 - HTTP/1 和 HTTP/2 每条连接按 32 KiB 的 I/O 预算推进。文件线程上的原生发送单独按批次限制。每轮每连接 HTTP/1 最多处理 4 个请求。HTTP/2 最多解析 64 帧（其中 HEADERS 最多 4 帧），轮流推进最多 8 个就绪或超时的流。发送窗口恢复后，优先调度等待最久且有可用窗口的流。等待读写的明文连接只订阅所需事件，TLS 兴趣由核心维护。连接超时由 worker 定时器唤醒，支持 wheel 和 rbtree。预算耗尽或还有就绪连接时，下一轮网络轮询零等待，已缓冲的流水请求无需额外网络事件。
-- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。HTTP/3 排空保护时间为头部和正文期限中的较大值，加上空闲、有效上游响应和写出期限。新确认的响应流数据会刷新此保护时间，各阶段自身期限不变。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 请求和已接纳的 QUIC 请求流按旧快照排空。
+- QUIT 唤醒所有 HTTP 连接，关闭空闲 keep-alive，在途请求仍受原有期限约束。排空期间 HTTP/1 连接还受 `header_timeout_ms`、`body_timeout_ms`、`idle_timeout_ms` 三者最大值限制，HTTP/2 连接受 `body_timeout_ms` 和 `write_timeout_ms` 中较大值限制。HTTP/3 排空保护时间为头部和正文期限中的较大值，加上空闲、最长上游响应和写出期限。最长上游响应期限取模块默认值与各路由覆盖值中的最大值。新确认的响应流数据会刷新此保护时间，各阶段自身期限不变。进程级 `drain_timeout_ms` 可更早终止排空，0 保留原有的无进程级期限语义。重载成功后新 worker 使用新路由，旧 TCP 请求和已接纳的 QUIC 请求流按旧快照排空。
 - Windows 上刚写完响应的 HTTP/1 长连接在排空时会短暂等待客户端紧接着发来的请求。定时器在最后一次活动后 50 毫秒唤醒连接，仍受更早的超时限制。唤醒后再检查一次套接字，仍无数据就关闭。旧 worker 最多再处理一个请求，回复时声明 `Connection: close`。从未处理过请求的空闲连接立即关闭。
 - HTTP/1 未完成请求缓存解析进度：头部只扫描新增数据及最多3字节的分隔符重叠，完整头部仅解码一次，避免细分片输入造成二次复杂度；没有新输入时不重新解析或复制请求头。CRLF / 头结束标记搜索及换行校验使用 `memchr` 的 SIMD 加速（支持的 CPU 自动选择、其他平台回退），不需要 nightly 或 `target-cpu=native`。已缓存的 pipeline 仍按每tick预算继续推进。已可靠识别为 HEAD 的请求即使被协议检查拒绝，错误响应也不发送 body。
 - HTTP 各版本共用 token、URI 和字段值的字节校验。HTTP/2、HTTP/3 在一次扫描中校验普通字段名的合法字符和小写约束。x86_64 使用 SSSE3，AArch64 使用 NEON。长度从 8 字节起启用向量查表，所有加载均在切片内完成。更短的输入和不支持相应指令的 CPU 走标量路径。
@@ -557,7 +557,7 @@ max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 
 ### 自定义 Handler 和流式传输
 
-默认注册入口在每个 worker 启动时调用 `Router::new(config)`。路由器通过 [`RouteHandlers`](src/handlers.rs) 绑定内联响应处理器、[`StaticFileHandler`](src/static_files.rs) 或 [`ReverseProxyHandler`](src/reverse_proxy.rs)。同一 worker 内引用同一个[命名上游组](#命名上游组)的路由共用一个代理处理器。内置和自定义处理器都实现 [`Handler`](src/types.rs)，沿用模块的 Host 白名单、路径校验、请求 ID、连接限额和超时策略。
+默认注册入口在每个 worker 启动时调用 `Router::new(config)`。路由器通过 [`RouteHandlers`](src/handlers.rs) 绑定内联响应处理器、[`StaticFileHandler`](src/static_files.rs) 或 [`ReverseProxyHandler`](src/reverse_proxy.rs)。同一 worker 内引用同一个[命名上游组](#命名上游组)的路由共享调度和健康状态，各自的代理选项独立生效。内置和自定义处理器都实现 [`Handler`](src/types.rs)，沿用模块的 Host 白名单、路径校验、请求 ID、连接限额和超时策略。
 
 HTTP/1.0、HTTP/1.1、HTTP/2 和 HTTP/3 都通过 [`HttpContext`](src/types.rs) 向处理器传递请求。每个请求独享一个上下文，包含解析后的 `ctx.request`、服务端生成的 `ctx.request_id` 和上传期间选定的处理器。响应头 `X-Request-Id` 和访问日志使用同一个 ID。客户端传来的同名请求头只能通过 `ctx.header("x-request-id")` 等请求头接口读取。连接复用、帧解析、头压缩和流量控制由各协议实现管理。
 
@@ -621,7 +621,7 @@ pub fn register_http(registry: &mut Registry) -> Result<(), String> {
 三个 HTTP 版本的上传请求均通过 `Handler::prepare_upload` 校验并选定处理器，默认实现调用 `validate_head`。路由器将匹配结果保留到本次请求完成，不在正文处理期间重新匹配。
 
 - HTTP/1 的非零定长请求和 chunked 请求，以及 HTTP/2 和 HTTP/3 在请求头之后仍开放的上传流，都会在接收正文前调用一次 `begin_body`。即使后续只收到结束标记，处理器也可以在此拒绝上传。请求头已标记流结束时跳过上传回调。
-- 上传期间 `Wait` 和 `Yield` 暂停最低读速率计时。`body_timeout_ms` 到期统一返回 408，不触发 `upstream_timeout`。暂停期间若空闲期限先到，返回 504。处理器主动 `Yield` 时不会因此报告上游故障。请求收齐后，等待异步响应头使用 `idle_timeout_ms`，代理使用 `proxy_response_timeout_ms`，超时返回 504。
+- 上传期间 `Wait` 和 `Yield` 暂停最低读速率计时。`body_timeout_ms` 到期统一返回 408，不触发 `upstream_timeout`。暂停期间若空闲期限先到，返回 504。处理器主动 `Yield` 时不会因此报告上游故障。请求收齐后，等待异步响应头使用 `idle_timeout_ms`，代理使用 `proxy_response_timeout_ms`，超时返回 504。自定义 `Exchange` 包装器要同时转发 `uses_proxy_timeouts()` 和 `proxy_response_timeout_ms()`，以保留路由的响应超时。
 - 处理器提供的响应头先检查 64 项上限，再移除全部自定义 `X-Request-Id`。系统补齐响应头后再次校验数量和大小。无效的同步响应头返回 500，通过 `ExchangePoll::Ready` 返回的无效响应头返回 502。
 
 HTTP/2 和 HTTP/3 的未知长度响应在用完流量控制额度时允许有界预读，以便在恰好读完正文时及时结束流。HTTP/3 在定长读取器从上游等待中唤醒时也允许预读，最多在流内暂存一个字节。HTTP/2 发送较短的定长同步响应时，若流控允许且当前批次连同帧头和正文不超过预留的 8 KiB，会在排入响应头的同一轮读取一次正文。HTTP/3 通过 `http3_coalesce_small_responses` 单独控制此行为。这两个版本的异步读取器仍等待单独调度。HTTP/1 在上游响应头之后已经收齐不超过 4 KiB 的定长正文且预算允许时，会合并写出。Linux 和 macOS 上的明文 HTTP/1 可以直接接管超过 4 KiB 的定长预读数据，连同响应头分片写出，之后复用这块空间接收余下正文。对于上游分块响应，解码器每次最多合并 64 段已缓冲的有效载荷，且不超过 8 KiB 或调用方提供的空间。已有数据可交付时，不再等待读取下一块。
@@ -797,7 +797,7 @@ fastcgi_script = "/srv/app/public/index.php"
 
 ## 反向代理
 
-[上游 HTTP 版本](#上游-http-版本) · [缓存与上游时序](#缓存和上游请求时序) · [WebSocket](#websocket-反向代理) · [命名上游组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [TLS](#上游-tls) · [转发规则](#请求与响应转发) · [超时](#上游响应超时) · [并发](#上游并发与文件描述符) · [连接池](#上游连接池)
+[路由级代理配置](#路由级代理配置) · [上游 HTTP 版本](#上游-http-版本) · [缓存与上游时序](#缓存和上游请求时序) · [WebSocket](#websocket-反向代理) · [命名上游组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [TLS](#上游-tls) · [转发规则](#请求与响应转发) · [超时](#上游响应超时) · [并发](#上游并发与文件描述符) · [连接池](#上游连接池)
 
 在 `[[modules.http.routes]]` 中选择一种代理目标。已有的单节点和内联多节点配置可继续使用。
 
@@ -833,9 +833,43 @@ path = "/local"
 proxy_pass = "unix:/run/app.sock"
 ```
 
-Unix 上游支持明文 HTTP/1.1 和 HTTP/2。普通请求、WebSocket 代理和健康检查都用 `localhost` 作为上游 Host 或 `:authority`。连接池按套接字路径隔离。配置检查会拒绝 Unix 上游的 TLS 和 HTTP/3 选项。
+Unix 上游支持明文 HTTP/1.1 和 HTTP/2。普通请求、WebSocket 代理和健康检查默认用 `localhost` 作为上游 Host 或 `:authority`。连接池按套接字路径和 `proxy_host` 隔离。配置检查会拒绝 Unix 上游的 TLS 和 HTTP/3 选项。
 
 自定义路由工厂可用 `ReverseProxyHandler::from_authority("https://api.example.com")?` 创建处理器。需要指定证书名称或 CA 时调用 `ReverseProxyHandler::from_upstream(peer, Some(&policy))?`，其中 `policy` 为 [`ProxyTlsConfig`](src/reverse_proxy/tls.rs)。已有 `RemoteEndpoint` 时可用 `ReverseProxyHandler::new(upstream)` 创建明文 HTTP 处理器。
+
+### 路由级代理配置
+
+以下选项可用于全局和站点内的 `proxy_pass`、`proxy_backends`、`proxy_upstream` 路由。它们也作用于 WebSocket 的上游握手。省略时沿用原有行为。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/api/"
+proxy_pass = "127.0.0.1:9000"
+proxy_connect_timeout_ms = 1500
+proxy_response_timeout_ms = 10000
+proxy_host = "api.internal.test:9000"
+proxy_set_headers = { X-Service = "catalog" }
+proxy_add_headers = { X-Tag = "edge" }
+proxy_remove_headers = ["X-Debug", "X-Internal-Token"]
+```
+
+| 路由字段 | 转发行为 |
+| --- | --- |
+| `proxy_connect_timeout_ms` | 显式设置时，DNS、建连、TLS 或 QUIC 握手和故障转移共享该总时限。节点自身的握手时限仍生效。省略时沿用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限。 |
+| `proxy_response_timeout_ms` | 覆盖模块的[上游响应超时](#上游响应超时)，分别限制最终响应头和每次等待后续正文的时间。 |
+| `proxy_host` | 将指定值原样写入 HTTP/1.1 的 `Host` 或 HTTP/2、HTTP/3 的 `:authority`。可用 ASCII 域名、IPv4 或带方括号的 IPv6，可带非零端口，最长 260 字节。省略端口时不会补上节点端口。 |
+| `proxy_set_headers` | 移除入站请求中同名字段的全部值，再写入配置的值。原来没有该字段时直接新增。 |
+| `proxy_add_headers` | 保留已有值，追加一条同名字段。适合允许重复的字段。 |
+| `proxy_remove_headers` | 按名称列表删除同名字段的全部值。 |
+
+两个超时的范围均为 1 到 86400000 毫秒。响应头计时从请求收齐开始，包含剩余的建连和发送时间。两个期限重叠时先到者生效。WebSocket 握手成功后按会话的空闲和帧读写期限处理。
+
+- `proxy_host` 不改变 DNS、连接地址、TLS 的 SNI 和证书校验名称。不同的 `proxy_host` 使用独立的连接池条目。主动健康检查继续使用节点自己的 Host 和探测时限，不附带路由的请求头。
+- 请求头名称忽略大小写，同一个名称只能配置一次。值是固定字符串，空字符串表示发送空值。Maia 先校验入站请求并过滤逐跳字段，再写入路由配置的值。改动只作用于上游请求头，入站路由、负载均衡键、日志、`X-Forwarded-Host` 及请求尾部仍使用原有规则。
+- 配置检查会拒绝非法名称、换行、首尾空格或制表符，以及 `Host`、`Content-Length`、逐跳头、`Expect`、`X-Request-Id` 和[由代理管理的转发头](src/reverse_proxy/request.rs)。WebSocket 路由还保留 `Origin` 和 `Sec-WebSocket-*`。
+- 增删改合计最多 64 项，按每项名称和值的字节数加 32 计算，合计最多 64 KiB。应用规则后，普通转发字段超过 64 项或完整上游请求头超过 64 KiB 时返回 431。
+- 缓存查找和压缩协商基于入站请求。路由写入 `Authorization`、`Cookie`、`Cache-Control`、`Pragma`、`Range` 或 `If-*` 时，不填充响应缓存。覆盖 `Accept-Encoding` 前请确认客户端能处理上游返回的编码。
 
 ### 上游 HTTP 版本
 
@@ -923,7 +957,7 @@ websocket_upstream_version = "v3"
 - 可选 `proxy_pass`、`proxy_backends` 或 `proxy_upstream`。上游 `ws://` 和 `wss://` 分别沿用 HTTP 和 HTTPS 的端口及 TLS 策略。使用这两种地址的路由都要开启 WebSocket。普通路由与升级路由共用命名上游时，用 `http://`、`https://` 或主机加端口。客户端与上游的 TLS 可独立配置。
 - 握手沿用[服务端](#websocket-服务端)的同源检查。Maia 保留客户端的 `Origin` 和子协议列表，去除扩展提议，按代理规则重建 `Host` 和转发头。如果上游也检查来源，应允许对外服务的源。
 - 连接 HTTP/1.1 上游时，Maia 转发 HTTP/1.1 客户端的握手密钥，或为每条入站扩展 CONNECT 流生成新的密钥，并校验上游 101 和 `Sec-WebSocket-Accept`。
-- 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
+- 连接 HTTP/2、HTTP/3 上游时，Maia 等待上游在 SETTINGS 中启用扩展 CONNECT，再发送 `:protocol = websocket`。`:authority` 优先使用路由的 `proxy_host`，省略时取自选中节点，`:scheme` 取决于上游 TLS。上游握手不携带 HTTP/1.1 升级头或密钥。每个会话独占一条双向流。上游未启用扩展 CONNECT 或 ALPN 不匹配时返回 502，不自动降级。
 - 校验上游握手和子协议后，Maia 向 HTTP/1.1 客户端返回 101 及对应的 `Sec-WebSocket-Accept`，向 HTTP/2 或 HTTP/3 客户端返回 200。无效的握手返回 502。上游扩展 CONNECT 的 3xx、4xx、5xx 拒绝响应在收完后转发，正文上限为 64 KiB，超限或长度不符返回 502。握手成功后，`max_body_bytes` 按每条 WebSocket 消息计算。
 - 同一路由上的普通 HTTP 请求和主动健康检查使用 [`proxy_http_version`](#上游-http-版本)。上游只提供 HTTP/2 或 HTTP/3 时，请同时设置这两个版本字段。
 - 同一 worker 下的 HTTP/2、HTTP/3 上游自动[复用连接](src/reverse_proxy/multiplexed/shared.rs)。先按负载均衡和健康状态选节点，再匹配[连接池分区](#上游连接池)、协议、含端口的上游 authority、当前解析结果和 TLS 身份。同一站点内的并发握手可共用一次建连。跨站点共享上游连接需显式引用全局组。每条连接的并发会话数受 `[modules.http]` 下的 `max_concurrent_streams`（默认 128，取值 1 到 1024）和上游流额度共同限制。该配置与 HTTP/2、HTTP/3 入站连接共用，HTTP/1.1 入口转发到这两种上游时也生效。额度不足或收到 GOAWAY 后，新会话可另建连接。单流取消不影响其他会话，物理连接故障会影响该连接上的会话。已发送的 CONNECT 不会重放。
@@ -1016,9 +1050,9 @@ HTTP/2 和 HTTP/3 主动探测没有下游请求可分摊缓冲用量，必须�
 
 **每组的每个节点每轮由一个 worker 发起探测。** 同组的多条路由和新旧 worker 共用探测计划。每次探测的租期为 `timeout_ms` 加 100 毫秒。若负责探测的 worker 退出，其他 worker 可在租期到期后接手。过期的结果或节点摘除前启动的旧探测不能恢复节点。每个 worker 最多同时运行 32 个探测，超出时按到期顺序等待。停止接收新请求时取消探测。没有可选节点时立即返回 503。
 
-仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + proxy_response_timeout_ms + write_timeout_ms + 100` 毫秒。
+仅启用被动检查时，同一节点在冷却结束后同时只允许一个试探请求。试探期间的 worker 若异常退出，其他 worker 在试探期限结束后可重新尝试。期限覆盖请求读取、等待上游响应和响应写入，总计 `max(header_timeout_ms, body_timeout_ms) + proxy_response_timeout_ms + write_timeout_ms + 100` 毫秒，其中响应超时取本次试探路由的有效值。
 
-**故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时更新 `Host` 或 `:authority`，保留当前请求目标和正文。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用 5 秒建连预算，HTTPS 额外计入组内最长的握手时限，客户端侧的超时仍然生效。
+**故障转移只发生在上游接受第一个 HTTP 请求字节之前。** 代理按剩余候选节点分配建连时间，依次尝试其他健康节点，每个节点至多选择一次。切换节点时默认更新 `Host` 或 `:authority`，显式设置的 `proxy_host` 保持不变。请求目标和正文始终保留。写入开始后发生的错误不会触发重发，已收到的 5xx 响应仍返回给当前客户端。所有节点共用[路由建连预算](#路由级代理配置)，客户端侧的超时仍然生效。
 
 HTTP 使用[跨代共享区](../../README.md#跨代共享区)保存上游状态。需要跨 worker 协同时，在配置中声明代理路由，并通过 [`RouteHandlers`](#自定义-handler-和流式传输) 绑定。直接在 worker 工厂中调用 `ReverseProxyHandler::from_backends(&nodes, tls, health)?` 创建的组仅在这个 worker 内共享状态。
 
@@ -1060,10 +1094,10 @@ ca_file = "certs/origin-ca.pem"
 - **HTTP/2 双工上传**　两端使用 HTTP/2 时，上一批上传写完且没有排队数据，代理可以直接接收一个 DATA 帧，最多 16 KiB。后续帧仍按流排队。明文上游可一次写出帧头和正文，短写时保留未发送的数据。上传仍受接收窗口、上游发送窗口和共享缓冲预算限制。
 - **请求 trailers**　尾部字段在正文结束时单独校验和转发，保留同名字段的顺序。请求头中有 `Trailer` 声明时，只接受声明内的字段。禁止通过 trailers 改写消息边界、路由或认证信息。代理会按上游协议重建可转发的声明。
 - **HTTP/1.1 上游**　HTTP/1 的定长请求仍按 `Content-Length` 转发。分块请求和来自 HTTP/2、HTTP/3 的流式上传使用 chunked。即使入站流声明了长度，代理也会逐段核对字节数，并在收到流结束标记且校验成功后才发送终止块和 trailers。这样也能传送未预先声明的尾部字段。
-- **HTTP/2 和 HTTP/3 上游**　用所选节点的主机名和端口生成 `:authority`，按上游 TLS 设置生成 `:scheme`。通过 DATA 流式转发正文并保留声明的长度。有尾部字段时，在最后一段 DATA 之后发送 HEADERS，再用 HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN 结束请求。
+- **HTTP/2 和 HTTP/3 上游**　用 `proxy_host` 或所选节点的主机名和端口生成 `:authority`，按上游 TLS 设置生成 `:scheme`。通过 DATA 流式转发正文并保留声明的长度。有尾部字段时，在最后一段 DATA 之后发送 HEADERS，再用 HTTP/2 的 `END_STREAM` 或 QUIC 的 FIN 结束请求。
 - **响应 trailers**　HTTP/2 和 HTTP/3 客户端从末尾的 HEADERS 接收尾部字段。HTTP/1.1 客户端须用 [`TE: trailers`](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.4) 表示支持，并发送 `Connection: TE`。代理将可转发的字段写入 chunked 终止块之后，无需启用 `chunked_response`。HTTP/1.0 不接收 trailers。代理核对上游声明的正文长度。响应头预算允许且未改变内容编码时，代理会保留上游 `Trailer` 声明中可转发的字段名，实际值只在尾部发送。声明或实际携带 trailers 的响应不写入缓存。
 - 已发送最终响应头后，若正文长度不符、尾部校验失败或传输超时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置对应流，避免发送第二个状态码。
-- 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](../../README.md#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，**单次解析与建连合计最多 5 秒**。请求开始写入后不会自动重发。
+- 数字 IP 直接作为连接目标。域名通过 [worker 的共享解析器](../../README.md#worker-的主动连接与域名解析) 查询，解析队列已满且无法接纳新主机名时返回 503。没有可复用的上游连接时，代理通过 `Connector` 按顺序尝试最多 8 个候选地址，单次解析与建连默认合计最多 5 秒，可通过路由的 `proxy_connect_timeout_ms` 调整。请求开始写入后不会自动重发。
 
 ### gRPC 反向代理
 
@@ -1090,10 +1124,10 @@ proxy_http_version = "v2"
 
 ### 上游响应超时
 
-在 `[modules.http]` 下配置 `proxy_response_timeout_ms`，取值为 1 到 86400000 毫秒，省略时沿用 `idle_timeout_ms`（默认 15000）。此设置适用于所有代理路由，独立于连接池回收和健康检查。
+响应超时优先使用[代理路由](#路由级代理配置)的 `proxy_response_timeout_ms`，其次使用 `[modules.http]` 下的同名字段，最后回退到 `idle_timeout_ms`（默认 15000）。取值范围为 1 到 86400000 毫秒。连接池回收和主动健康检查有各自的时限。
 
 - 请求接收完成后，等待完整最终响应头的时间包含余下的建连和发送时间。零散的响应头不会延长期限。此时超时返回 504，连接失败或响应格式错误返回 502。上传期间仍受 `body_timeout_ms` 限制，因上游背压而暂停读取的时间不计入客户端最低读取速率。
-- 响应开始后，每次等待下一段上游正文都受该超时限制。等待期间暂停客户端最低写速率计时，`write_timeout_ms` 仍限制整个响应的发送时间。已发送最终响应头后发生超时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置对应的流。
+- 响应开始后，每次等待下一段上游正文都受该超时限制。全双工代理提前收到 2xx 时，从请求收齐到最后一批上传写完也单独受该超时限制，响应正文的进展不会延长上传期限。等待期间暂停客户端最低写速率计时，`write_timeout_ms` 仍限制整个响应的发送时间。已发送最终响应头后发生超时，HTTP/1 关闭连接，HTTP/2 和 HTTP/3 重置对应的流。
 - HTTP/3 还受 QUIC 连接空闲期限约束。长轮询时，服务端 `idle_timeout_ms` 和对端协商的空闲上限都要容纳预期的静默时间。
 
 例如，允许上游在 60 秒内返回响应头，或在两段正文间最多静默 60 秒，单次 SSE 响应最长发送 10 分钟。把以下字段合并到现有的 `[modules.http]`，并让上游在空闲期限前发送心跳。写入总时限到期后客户端需要重连。

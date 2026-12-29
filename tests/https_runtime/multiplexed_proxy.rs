@@ -21,6 +21,72 @@ fn routes(version: &str, destination: &str, paths: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn named_upstream_applies_authority_and_request_headers_per_route() {
+    let sink = TcpListener::bind("127.0.0.1:0").unwrap();
+    sink.set_nonblocking(true).unwrap();
+    let paths = [("GET", "/custom"), ("GET", "/default")];
+    for version in ["v1", "v2", "v3"] {
+        // The second hop exposes the received Host or :authority in a trusted
+        // X-Forwarded-Host and lets us inspect duplicate fields on one wire.
+        let mut origin = configured(
+            version,
+            &routes(
+                "v1",
+                &format!("proxy_pass = '{}'", sink.local_addr().unwrap()),
+                &paths,
+            ),
+            "allowed_hosts = ['127.0.0.1', 'virtual.test:8443']",
+        );
+        let address = origin.address.to_string();
+        let group = format!(
+            "\n[modules.http.upstreams.api]\nbackends = [{{ address = 'https://{address}' }}]\n\
+             tls = {{ server_name = 'localhost', ca_file = {} }}\n",
+            quoted_path(&origin.directory.0.join("cert.pem")),
+        );
+        let destination = "proxy_upstream = 'api'";
+        let config = group
+            + &routes(version, destination, &paths[..1])
+            + "proxy_host = 'virtual.test:8443'\nproxy_set_headers = { X-Mode = 'chosen' }\n\
+               proxy_add_headers = { X-Tag = 'two' }\nproxy_remove_headers = ['X-Remove']\n"
+            + &routes(version, destination, &paths[1..]);
+        let mut front = configured("v1", &config, "");
+        for (_, path) in paths {
+            let mut client = tls_client(&front);
+            write!(
+                client,
+                "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+                 x-mode: original\r\nX-Mode: client\r\nX-TAG: one\r\nx-remove: secret\r\n\r\n"
+            )
+            .unwrap();
+            client.flush().unwrap();
+            let mut peer = accept_origin(&sink);
+            let head = read_head(&mut BufReader::new(&peer)).to_ascii_lowercase();
+            let fields = |prefix: &str| {
+                head.lines()
+                    .filter_map(|l| l.strip_prefix(prefix))
+                    .collect::<Vec<_>>()
+            };
+            if path == "/custom" {
+                assert_eq!(fields("x-forwarded-host: "), ["virtual.test:8443"]);
+                assert_eq!(fields("x-mode: "), ["chosen"]);
+                assert_eq!(fields("x-tag: "), ["one", "two"]);
+                assert!(!head.contains("\r\nx-remove:"), "{version}: {head}");
+            } else {
+                assert_eq!(fields("x-forwarded-host: "), [address.as_str()]);
+                assert_eq!(fields("x-mode: "), ["original", "client"]);
+                assert_eq!(fields("x-tag: "), ["one"]);
+                assert_eq!(fields("x-remove: "), ["secret"]);
+            }
+            peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            assert!(read_head(&mut BufReader::new(client)).starts_with("HTTP/1.1 204 "));
+        }
+        stop(&mut front);
+        stop(&mut origin);
+    }
+}
+
+#[test]
 fn ordinary_h2_and_h3_origins_accept_requests_without_extended_connect() {
     for (version, alpn) in [("v2", "h2"), ("v3", "h3")] {
         let mut origin = configured(

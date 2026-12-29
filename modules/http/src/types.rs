@@ -412,6 +412,12 @@ pub trait Exchange: Send {
         false
     }
 
+    /// Override the worker's response timeout when `uses_proxy_timeouts` is
+    /// enabled. Wrappers must forward both methods to the same exchange.
+    fn proxy_response_timeout_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// A proxy exchange that never returns its socket to the HTTP idle
     /// pool can keep the client's one-shot watch even under pool pressure.
     #[doc(hidden)]

@@ -3,8 +3,9 @@
 use super::*;
 
 pub(super) struct Upload {
-    // None until the parser hands off the last validated batch.
-    pub(super) complete: Option<Box<dyn Exchange>>,
+    // The last validated batch starts a fixed flush deadline. Response
+    // progress must not refresh it while the upstream writer is blocked.
+    pub(super) complete: Option<(Box<dyn Exchange>, Instant)>,
     pub(super) receiving: bool,
 }
 
@@ -41,8 +42,8 @@ impl State {
             let upload = self.duplex.as_mut().expect("active upload");
             upload.receiving = false;
             let complete = upload.complete.is_some();
-            let writer = match upload.complete.as_deref_mut() {
-                Some(writer) => writer,
+            let writer = match &mut upload.complete {
+                Some((writer, _)) => writer.as_mut(),
                 None => self.parser.exchange().expect("open upload"),
             };
             let (Some(worker), Some(waker)) = (&self.exchanges, &self.waker) else {
@@ -121,7 +122,7 @@ impl State {
                     let BodyMode::Exchange(writer) = self.parser.take_body_mode() else {
                         return false;
                     };
-                    self.duplex.as_mut().unwrap().complete = Some(writer);
+                    self.duplex.as_mut().unwrap().complete = Some((writer, now));
                     self.parser.reset();
                     self.input = Vec::new();
                     self.input_start = 0;

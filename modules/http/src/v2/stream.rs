@@ -797,7 +797,10 @@ impl Incoming {
                 send_continue();
             }
         }
-        if let BodyMode::Exchange(exchange) = &mut self.mode {
+        // Once the last DATA has been delivered, a blocked flush belongs
+        // to the response wait. No further Receive is needed to accept FIN.
+        let finished = !self.complete && ended && self.data.is_empty();
+        if let (false, BodyMode::Exchange(exchange)) = (finished, &mut self.mode) {
             // The upload is drained. A response-only wake still checks
             // deadlines above, but doesn't need another upstream flush.
             if self.direct && !ended {
@@ -848,7 +851,7 @@ impl Incoming {
             }
         }
         if !self.complete {
-            if self.buffered_credit != 0 {
+            if self.buffered_credit != 0 && !matches!(self.mode, BodyMode::Exchange(_)) {
                 // Keep the same per-turn quantum and window-update timing
                 // as the streaming path, without moving the bytes again.
                 self.buffered_credit = self.buffered_credit.saturating_sub(CHUNK);
@@ -858,11 +861,14 @@ impl Incoming {
             if !self.data.is_empty() {
                 self.consume(turn.config, lease)?;
                 self.last_progress = turn.now;
-                return Ok(InputStep::Progress);
+                if !ended || !self.data.is_empty() {
+                    return Ok(InputStep::Progress);
+                }
             }
             if !ended {
                 return Ok(InputStep::Pending);
             }
+            self.buffered_credit = 0;
             self.complete = true;
             self.last_progress = turn.now;
             if matches!(self.mode, BodyMode::Exchange(_)) {

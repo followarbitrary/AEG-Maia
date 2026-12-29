@@ -330,7 +330,7 @@ impl Group {
         tried: u64,
         now: Instant,
     ) -> Result<Option<Selection>, Access> {
-        self.select_for(tried, now, &Preference::None)
+        self.select_for(tried, now, &Preference::None, None)
     }
 
     /// Select and reserve together, so the next worker sees the new load.
@@ -339,6 +339,7 @@ impl Group {
         tried: u64,
         now: Instant,
         preference: &Preference,
+        response_timeout_ms: Option<u64>,
     ) -> Result<Option<Selection>, Access> {
         if self.states.is_none() && tried != 0 {
             return Ok(None);
@@ -402,10 +403,9 @@ impl Group {
                 // A killed worker must not own the only half-open attempt forever.
                 // Reject a late completion after another worker takes over.
                 state.generation = state.generation.wrapping_add(1);
-                state.trial_until = self
-                    .shared
-                    .get()
-                    .map_or(u64::MAX, |region| now + region.worker.trial_timeout_ms);
+                state.trial_until = self.shared.get().map_or(u64::MAX, |region| {
+                    now + region.worker.trial_timeout_ms(response_timeout_ms)
+                });
             }
             Ok(Some(Selection {
                 group: self.clone(),

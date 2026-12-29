@@ -26,11 +26,10 @@ pub(super) struct Http3 {
     fields: AccessFields,
 }
 
-pub(super) fn start(ctx: &WorkerContext, state: &WorkerState, tls: &QuicTlsContext) -> Server {
-    let c = &state.config;
-    let limits = quic::Config {
+pub(super) fn limits(c: &HttpConfig, handshake_timeout_ms: u64) -> quic::Config {
+    quic::Config {
         max_connections: c.max_connections,
-        handshake_timeout_ms: tls.handshake_timeout_ms(),
+        handshake_timeout_ms,
         idle_timeout_ms: c.idle_timeout_ms,
         keep_alive_timeout_ms: c.effective_keep_alive_timeout_ms(),
         // A stream admitted before GOAWAY may still need to finish its upload,
@@ -39,16 +38,24 @@ pub(super) fn start(ctx: &WorkerContext, state: &WorkerState, tls: &QuicTlsConte
         // refreshes this additional guard against a non-reading peer.
         drain_timeout_ms: c.header_timeout_ms.max(c.body_timeout_ms)
             + c.idle_timeout_ms
-            + c.effective_proxy_response_timeout_ms()
+            + c.max_proxy_response_timeout_ms()
             + c.write_timeout_ms,
         max_bidi_total: if c.keep_alive {
             c.keep_alive_max_requests
         } else {
             1
         },
-    };
+    }
+}
+
+pub(super) fn start(
+    ctx: &WorkerContext,
+    state: &WorkerState,
+    tls: &QuicTlsContext,
+    limits: quic::Config,
+) -> Server {
     let app = Http3 {
-        config: Arc::clone(c),
+        config: Arc::clone(&state.config),
         handler: state.handler.clone(),
         exchanges: state.exchanges.clone(),
         fields: state.access_fields,

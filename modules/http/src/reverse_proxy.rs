@@ -60,12 +60,15 @@ enum Target {
 
 // The HTTP virtual host, verified server identity and trust roots all have
 // to match, even when two routes resolve to the same socket address.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
     // Site-local proxies share idle sockets only within their site.
     // Explicit global groups use the worker's original, unscoped pool.
     site: Option<Arc<str>>,
     authority: String,
+    // Keep both the transport destination (including Unix paths) and the
+    // HTTP virtual host in the identity used by all three connection pools.
+    proxy_host: Option<Arc<str>>,
     tls: Option<ClientTlsKey>,
 }
 
@@ -160,6 +163,7 @@ impl Upstream {
             key: Arc::new(PoolKey {
                 site,
                 authority,
+                proxy_host: None,
                 tls: tls.as_ref().map(|client| client.http1.key().clone()),
             }),
             target: self.target,
@@ -170,7 +174,7 @@ impl Upstream {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Origin {
     key: Arc<PoolKey>,
     target: Target,
@@ -183,10 +187,56 @@ impl Origin {
     // The pool and balancing key includes the full Unix path. Never put
     // that filesystem name in Host, :authority or a health probe.
     fn authority(&self) -> &str {
-        match self.target {
+        self.key.proxy_host.as_deref().unwrap_or(match self.target {
             Target::Unix(_) => "localhost",
             _ => &self.key.authority,
-        }
+        })
+    }
+}
+
+pub(crate) fn validate_proxy_headers(route: &crate::RouteConfig) -> Result<(), String> {
+    request::HeaderRules::compile(route).map(drop)
+}
+
+/// Bound once per customized route. The underlying group still owns scheduling,
+/// concurrency and probes, including for routes that send a different Host.
+#[derive(Debug)]
+struct RouteOverrides {
+    connect_timeout: Option<Duration>,
+    response_timeout_ms: Option<u64>,
+    origins: Option<Box<[Arc<Origin>]>>,
+    headers: Option<request::HeaderRules>,
+}
+
+impl RouteOverrides {
+    fn bind(route: &crate::RouteConfig, group: &Group) -> Result<Self, String> {
+        route.validate_proxy_timeouts_and_host()?;
+        let headers = request::HeaderRules::compile(route)?;
+        let origins = route.proxy_host.as_deref().map(|host| {
+            let host: Arc<str> = Arc::from(host);
+            group
+                .nodes
+                .iter()
+                .map(|node| {
+                    let mut origin = node.as_ref().clone();
+                    Arc::make_mut(&mut origin.key).proxy_host = Some(host.clone());
+                    Arc::new(origin)
+                })
+                .collect()
+        });
+        Ok(Self {
+            connect_timeout: route.proxy_connect_timeout_ms.map(Duration::from_millis),
+            response_timeout_ms: route.proxy_response_timeout_ms,
+            origins,
+            headers,
+        })
+    }
+
+    fn origin(route: Option<&Self>, group: &Group, index: usize) -> Arc<Origin> {
+        let nodes = route
+            .and_then(|r| r.origins.as_deref())
+            .unwrap_or(&group.nodes);
+        nodes[index].clone()
     }
 }
 
@@ -198,6 +248,7 @@ impl Origin {
 pub struct ReverseProxyHandler {
     version: ProxyHttpVersion,
     websocket: Option<WebSocketUpstream>,
+    overrides: Option<Arc<RouteOverrides>>,
     reserve_compression: bool,
     group: Arc<Group>,
     region: Option<shared::Key>,
@@ -275,6 +326,9 @@ impl ReverseProxyHandler {
 
     pub(crate) fn with_route_options(mut self, route: &crate::RouteConfig) -> Result<Self, String> {
         self = self.with_http_version(route.proxy_http_version.unwrap_or_default())?;
+        if route.has_proxy_overrides() {
+            self.overrides = Some(Arc::new(RouteOverrides::bind(route, &self.group)?));
+        }
         self.reserve_compression = route
             .compression
             .is_some_and(crate::CompressionConfig::enabled);
@@ -313,6 +367,7 @@ impl ReverseProxyHandler {
             key: Arc::new(PoolKey {
                 site: None,
                 authority: upstream.address().to_string(),
+                proxy_host: None,
                 tls: None,
             }),
             target: Target::Fixed(Arc::from([upstream])),
@@ -323,6 +378,7 @@ impl ReverseProxyHandler {
         Self {
             version: ProxyHttpVersion::V1,
             websocket: None,
+            overrides: None,
             reserve_compression: false,
             region: None,
             forwarded_hosts: OnceLock::new(),
@@ -498,6 +554,7 @@ impl ReverseProxyHandler {
         Ok(Self {
             version: ProxyHttpVersion::V1,
             websocket: None,
+            overrides: None,
             reserve_compression: false,
             region: None,
             forwarded_hosts: OnceLock::new(),
@@ -523,13 +580,15 @@ impl ReverseProxyHandler {
             self.version
         };
         let multiplexed = version != ProxyHttpVersion::V1;
+        let route = self.overrides.as_deref();
         let prepared = if upgrade && multiplexed {
             request::prepare_extended(request)?
         } else if upgrade {
             request::prepare_websocket(request)?
         } else {
             request::prepare(request, streaming)?
-        };
+        }
+        .with_rules(route.and_then(|r| r.headers.as_ref()))?;
         let bound = self.worker_limit.get();
         let worker_slot = bound.map(|limit| limit.acquire()).transpose()?;
         // The request keeps its group slot while waiting for shared state
@@ -540,7 +599,12 @@ impl ReverseProxyHandler {
             .group
             .affinity
             .prepare(request, self.reserve_compression);
-        let (selected, pending) = match self.group.select_for(0, now, &preference) {
+        let (selected, pending) = match self.group.select_for(
+            0,
+            now,
+            &preference,
+            route.and_then(|r| r.response_timeout_ms),
+        ) {
             Ok(Some(selected)) => (Some(selected), None),
             Ok(None) | Err(Access::Failed) => return Err(503),
             Err(Access::Full) => return Err(reject()),
@@ -548,7 +612,7 @@ impl ReverseProxyHandler {
             Err(Access::Busy) => (None, Some((self.group.clone(), 503))),
         };
         let index = selected.as_ref().map_or(0, |s| s.index);
-        let origin = self.group.nodes[index].clone();
+        let origin = RouteOverrides::origin(route, &self.group, index);
         let forward_trailers = prepared.accepts_trailers();
         let poolable = !prepared.private && (!upgrade || multiplexed);
         let (upload, host_offset, opening) = if multiplexed {
@@ -575,15 +639,20 @@ impl ReverseProxyHandler {
                 None,
             )
         };
-        let setup_deadline =
-            now + ConnectOptions::default().timeout() + self.group.handshake_budget;
-        let dial = Dial::new(
+        let connect_timeout = route.and_then(|r| r.connect_timeout);
+        let setup_deadline = now
+            + connect_timeout.unwrap_or_else(|| {
+                ConnectOptions::default().timeout() + self.group.handshake_budget
+            });
+        let dial = Dial::for_route(
             now,
             setup_deadline,
             selected.as_ref().map_or(1, |s| s.eligible),
+            connect_timeout,
         );
         Ok(Box::new(Relay {
             origin,
+            overrides: self.overrides.clone(),
             dial,
             preference,
             tried: if selected.is_some() { 1u64 << index } else { 0 },
@@ -706,6 +775,7 @@ pub(crate) enum RelayPoll {
 
 pub(crate) struct Relay {
     origin: Arc<Origin>,
+    overrides: Option<Arc<RouteOverrides>>,
     selected: Option<Selection>,
     worker_slot: Option<Permit>,
     group_slot: Option<Permit>,
@@ -771,7 +841,13 @@ impl Exchange for Relay {
     fn prepare_cache(&mut self, veto: Arc<AtomicBool>) {
         // A cache hit would bypass affinity, including when a full response
         // head prevents us from issuing the first routing cookie.
-        if matches!(self.preference, Preference::Sticky { .. }) {
+        if matches!(self.preference, Preference::Sticky { .. })
+            || self
+                .overrides
+                .as_ref()
+                .and_then(|r| r.headers.as_ref())
+                .is_some_and(|h| h.bypass_cache)
+        {
             veto.store(true, Ordering::Relaxed);
             return;
         }
@@ -789,6 +865,10 @@ impl Exchange for Relay {
 
     fn uses_proxy_timeouts(&self) -> bool {
         true
+    }
+
+    fn proxy_response_timeout_ms(&self) -> Option<u64> {
+        self.overrides.as_ref().and_then(|r| r.response_timeout_ms)
     }
 
     fn buffered_bytes(&self) -> usize {
@@ -939,7 +1019,12 @@ impl Relay {
         if now >= self.setup_deadline {
             return Err(504);
         }
-        let next = match group.select_for(self.tried, now, &self.preference) {
+        let next = match group.select_for(
+            self.tried,
+            now,
+            &self.preference,
+            self.proxy_response_timeout_ms(),
+        ) {
             Ok(Some(selected)) => selected,
             Ok(None) => return Err(status),
             Err(Access::Failed) => return Err(503),
@@ -951,10 +1036,11 @@ impl Relay {
                 ))));
             }
         };
-        let origin = group.nodes[next.index].clone();
+        let route = self.overrides.as_deref();
+        let origin = RouteOverrides::origin(route, &group, next.index);
         // The encoder recorded the exact span of the synthetic Host. Retain
         // all other header and body bytes, including buffered chunk framing.
-        if self.opening.is_none() {
+        if self.opening.is_none() && self.origin.authority() != origin.authority() {
             let old_len = self.origin.authority().len();
             self.head_len = self.head_len - old_len + origin.authority().len();
             if self.head_len > request::MAX_HEAD_BYTES {
@@ -968,7 +1054,12 @@ impl Relay {
         self.socket = None;
         self.origin = origin;
         self.tried |= 1u64 << next.index;
-        self.dial = Dial::new(now, self.setup_deadline, next.eligible);
+        self.dial = Dial::for_route(
+            now,
+            self.setup_deadline,
+            next.eligible,
+            route.and_then(|r| r.connect_timeout),
+        );
         self.selected = Some(next);
         Ok(None)
     }
@@ -1165,10 +1256,7 @@ impl Relay {
             let buffered_bytes = body.decoder.buffered_bytes();
             let response = if duplex {
                 let shared = Arc::new(std::sync::Mutex::new(body));
-                self.continuation = Some(Box::new(Upload {
-                    body: std::mem::take(&mut self.upload),
-                    destination: Destination::Http1(shared.clone()),
-                }));
+                self.continuation = Some(Upload::take(self, Destination::Http1(shared.clone())));
                 StreamResponse::new(
                     head.status,
                     head.headers,
@@ -1348,6 +1436,86 @@ mod tests {
         .unwrap()
         .unwrap()
         .request
+    }
+
+    #[test]
+    fn proxy_route_host_and_connect_budget_survive_failover_without_changing_group() {
+        let config = crate::HttpConfig::parse(Some(
+            &toml::from_str(
+                r#"
+            [[routes]]
+            proxy_backends = [{address="127.0.0.1:80"}, {address="127.0.0.1:8081"}]
+            proxy_host = "app.example:9443"
+            proxy_connect_timeout_ms = 24000
+            proxy_response_timeout_ms = 100
+        "#,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        let worker = ExchangeContext::new(
+            aeg_maia::net::Connector::new(),
+            aeg_maia::timer::TimerService::new(),
+            &config,
+        );
+        let handler =
+            ReverseProxyHandler::from_route(&config.routes[0], None, &Default::default()).unwrap();
+        let start = Instant::now();
+        let mut relay = handler.start(&test_request(), false).unwrap();
+        let end = relay.setup_deadline;
+        assert!(end >= start + Duration::from_secs(24));
+        assert!(end <= Instant::now() + Duration::from_secs(24));
+        // Each eligible node gets a share, without the legacy five-second cap.
+        assert!(relay.dial.deadline >= start + Duration::from_secs(12));
+        assert_eq!(relay.dial.deadline, relay.dial.setup_deadline);
+        assert!(relay.dial.deadline < end);
+        let head = relay.upload.output.clone();
+        assert!(
+            std::str::from_utf8(&head)
+                .unwrap()
+                .contains("\r\nHost: app.example:9443\r\n")
+        );
+        assert_ne!(relay.origin.key, handler.group.nodes[0].key);
+        assert_eq!(handler.group.nodes[0].authority(), "127.0.0.1:80");
+        assert!(matches!(relay.on_failure(502), Ok(ExchangePoll::Yield)));
+        let (group, status) = relay.pending.take().unwrap();
+        assert!(
+            relay
+                .select_pending(&worker, group, status)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(relay.origin.key.authority, "127.0.0.1:8081");
+        assert_eq!(relay.origin.authority(), "app.example:9443");
+        assert_eq!(relay.upload.output, head);
+        assert_eq!(relay.dial.deadline, end);
+    }
+
+    #[test]
+    fn proxy_route_connect_budget_caps_tls_without_changing_identity() {
+        let config = crate::HttpConfig::parse(Some(
+            &toml::from_str(
+                r#"
+            [[routes]]
+            proxy_pass = "https://127.0.0.1:443"
+            proxy_host = "app.example"
+            proxy_tls = { verify = false, handshake_timeout_ms = 8000 }
+            proxy_connect_timeout_ms = 50
+        "#,
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+        let handler =
+            ReverseProxyHandler::from_route(&config.routes[0], None, &Default::default()).unwrap();
+        let relay = handler.start(&test_request(), false).unwrap();
+        assert!(relay.setup_deadline <= Instant::now() + Duration::from_millis(50));
+        assert_eq!(relay.dial.deadline, relay.setup_deadline);
+        let node = &handler.group.nodes[0];
+        assert_eq!(relay.origin.key.tls, node.key.tls);
+        assert_eq!(relay.origin.key.authority, node.key.authority);
+        assert_eq!(relay.origin.authority(), "app.example");
+        assert_eq!(node.authority(), "127.0.0.1:443");
     }
 
     #[test]

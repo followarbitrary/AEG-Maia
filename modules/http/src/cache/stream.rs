@@ -139,6 +139,10 @@ impl Exchange for Pending {
         self.source.uses_proxy_timeouts()
     }
 
+    fn proxy_response_timeout_ms(&self) -> Option<u64> {
+        self.source.proxy_response_timeout_ms()
+    }
+
     fn independent_of_http_pool(&self) -> bool {
         self.source.independent_of_http_pool()
     }

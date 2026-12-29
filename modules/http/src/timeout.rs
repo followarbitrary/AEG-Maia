@@ -18,14 +18,34 @@ impl HttpConfig {
     pub(crate) fn body_deadline(&self, started: Instant) -> Instant {
         started + Duration::from_millis(self.body_timeout_ms)
     }
+}
 
-    /// Applies before the response head and during a wait for the next
-    /// response fragment. Only an enqueued response has a write deadline.
-    pub(crate) fn response_wait(&self, proxy: bool) -> Duration {
-        Duration::from_millis(if proxy {
-            self.effective_proxy_response_timeout_ms()
+/// The response reader can outlive its exchange. Carry the same timeout
+/// policy from the wait for the final head into each body read.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ResponseWait {
+    #[default]
+    Idle,
+    Proxy,
+    Route(u64),
+}
+
+impl ResponseWait {
+    pub(crate) fn for_exchange(exchange: &dyn Exchange) -> Self {
+        if exchange.uses_proxy_timeouts() {
+            exchange
+                .proxy_response_timeout_ms()
+                .map_or(Self::Proxy, Self::Route)
         } else {
-            self.idle_timeout_ms
+            Self::Idle
+        }
+    }
+
+    pub(crate) fn duration(self, config: &HttpConfig) -> Duration {
+        Duration::from_millis(match self {
+            Self::Idle => config.idle_timeout_ms,
+            Self::Proxy => config.effective_proxy_response_timeout_ms(),
+            Self::Route(ms) => ms,
         })
     }
 }
@@ -38,8 +58,11 @@ impl BodyMode {
         last_progress: Instant,
         complete: bool,
     ) -> Instant {
-        let proxy = complete && matches!(self, Self::Exchange(e) if e.uses_proxy_timeouts());
-        let idle = last_progress + config.response_wait(proxy);
+        let wait = match self {
+            Self::Exchange(e) if complete => ResponseWait::for_exchange(e.as_ref()),
+            _ => ResponseWait::Idle,
+        };
+        let idle = last_progress + wait.duration(config);
         if complete {
             idle
         } else {

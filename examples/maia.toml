@@ -320,6 +320,7 @@ proxy_pool_idle_timeout_ms = 30000
 # After the upload, bound the wait for the complete final upstream head.
 # The same limit applies to each wait for more upstream body data.
 # Range 1..86400000 ms. Omit to inherit idle_timeout_ms (default 15000).
+# A proxy route can override this value independently.
 # proxy_response_timeout_ms = 60000
 # Total retained HTTP input, parser and output buffers across all workers in bytes.
 # With at least 32 KiB per configured connection, HTTP/1 can reuse an existing
@@ -600,7 +601,15 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # Omit static_root, status, body and headers on proxy routes.
 # The worker resolves names on demand. It caches successes for 60s and failures
 # for 5s. Resolution and sequential connection attempts to up to 8 unique IPs
-# share a 5s deadline. Requests are never replayed after writing starts.
+# share a 5s deadline by default. Requests are never replayed after writing starts.
+# For proxy_pass, proxy_backends and proxy_upstream routes, an explicit
+# proxy_connect_timeout_ms covers DNS, retries and TLS/QUIC handshakes together.
+# Both route timeouts accept 1..86400000 ms. The response timer starts when
+# the upload finishes and includes any remaining connection setup.
+# proxy_host changes only Host or :authority. Set TLS server_name separately.
+# Header names are case-insensitive. Set replaces all values or inserts a new
+# field, add appends one value, and remove drops all values. Use one rule per
+# name. Framing, forwarding and WebSocket handshake fields are managed by Maia.
 # proxy_http_version selects the ordinary upstream protocol per route.
 # v1 (default) uses HTTP/1.1 with Connection: keep-alive. Streamed v2 and v3
 # uploads keep their declared Content-Length. Maia holds the last byte (the
@@ -626,6 +635,12 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # path = "/api/"
 # method = "GET"
 # proxy_pass = "localhost:9000"
+# proxy_connect_timeout_ms = 1500
+# proxy_response_timeout_ms = 10000
+# proxy_host = "api.internal.test:9000"
+# proxy_set_headers = { X-Service = "catalog" }
+# proxy_add_headers = { X-Tag = "edge" }
+# proxy_remove_headers = ["X-Debug", "X-Internal-Token"]
 #
 # [[modules.http.routes]]
 # match_type = "prefix"

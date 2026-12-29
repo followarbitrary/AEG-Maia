@@ -1104,17 +1104,31 @@ fn blocked_exchange_pauses_client_reads_and_the_rate_clock_but_not_the_upload_li
 
 #[test]
 fn proxy_response_timeout_allows_sparse_bytes_but_still_bounds_client_stalls() {
-    for (idle, proxy) in [(10_000, 3_000), (100, 4_000)] {
-        let value = toml::from_str(&format!(
-            "idle_timeout_ms = {idle}\nproxy_response_timeout_ms = {proxy}"
-        ))
-        .unwrap();
-        let cfg = HttpConfig::parse(Some(&value)).unwrap();
+    for (idle, global, route) in [
+        (10_000, 3_000, None),
+        (100, 4_000, None),
+        (10_000, 9_000, Some(3_000)),
+        (100, 500, Some(4_000)),
+    ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let app =
-            crate::ReverseProxyHandler::from_authority(&listener.local_addr().unwrap().to_string())
-                .unwrap();
+        let cfg = HttpConfig {
+            idle_timeout_ms: idle,
+            proxy_response_timeout_ms: Some(global),
+            routes: vec![crate::RouteConfig {
+                proxy_pass: Some(listener.local_addr().unwrap().to_string()),
+                proxy_response_timeout_ms: route,
+                // Both wrappers must preserve the selected exchange's policy.
+                cache: route.map(|_| Default::default()),
+                compression: route.map(|_| crate::CompressionConfig {
+                    gzip: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let app = crate::Router::new(&cfg).unwrap();
         let now = Instant::now();
         let mut state = State::new(now);
         state.exchanges = Some(Arc::new(ExchangeContext::new(
@@ -1135,7 +1149,7 @@ fn proxy_response_timeout_allows_sparse_bytes_but_still_bounds_client_stalls() {
             }
         };
         peer.set_nonblocking(false).unwrap();
-        let gap = Duration::from_millis(proxy);
+        let gap = Duration::from_millis(route.unwrap_or(global));
         while state.wake_at.is_some() {
             assert!(Instant::now() < limit);
             assert!(tick(&mut state, &mut io, &cfg, &app, false, now).alive);
@@ -2217,6 +2231,91 @@ fn proxy_duplex_streams_both_directions_and_keeps_trailers_separate() {
     );
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].status, 200);
+}
+
+#[test]
+fn duplex_response_progress_cannot_extend_the_final_upload_deadline() {
+    enum Duplex {
+        Pending,
+        Reply,
+        Writer,
+    }
+    impl Handler for Duplex {
+        fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
+            Ok(BodyMode::Exchange(Box::new(Self::Pending)))
+        }
+    }
+    impl Exchange for Duplex {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            Ok(())
+        }
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+        fn uses_proxy_timeouts(&self) -> bool {
+            true
+        }
+        fn proxy_response_timeout_ms(&self) -> Option<u64> {
+            Some(30)
+        }
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            _: &Waker,
+            complete: bool,
+        ) -> Result<ExchangePoll, u16> {
+            Ok(match self {
+                Self::Pending => {
+                    *self = Self::Reply;
+                    ExchangePoll::Wait(None)
+                }
+                Self::Reply => ExchangePoll::Ready {
+                    response: StreamResponse::new(200, vec![], Some(256 * 1024), io::repeat(b'x')),
+                    buffered_bytes: 0,
+                },
+                Self::Writer if !complete => ExchangePoll::Receive,
+                Self::Writer => ExchangePoll::Wait(None),
+            })
+        }
+        fn take_upload(&mut self) -> Option<Box<dyn Exchange>> {
+            Some(Box::new(Self::Writer))
+        }
+    }
+
+    let cfg = HttpConfig {
+        proxy_response_timeout_ms: Some(500),
+        ..Default::default()
+    };
+    let now = Instant::now();
+    for complete_before_reply in [false, true] {
+        let mut state = parity_state(now, &cfg);
+        let mut client =
+            ScriptedIo::new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\na");
+        if complete_before_reply {
+            client.input.push_back(b'b');
+        }
+        let at = |ms| now + Duration::from_millis(ms);
+        let drive = |state: &mut State, client: &mut ScriptedIo, ms| {
+            tick(state, client, &cfg, &Duplex::Pending, false, at(ms))
+        };
+        assert!(drive(&mut state, &mut client, 0).alive);
+        let reply = drive(&mut state, &mut client, 10);
+        assert!(reply.alive && reply.logs[0].status == 200);
+        let end = if complete_before_reply {
+            30
+        } else {
+            client.input.push_back(b'b');
+            assert!(drive(&mut state, &mut client, 20).alive);
+            50
+        };
+        let written = client.output.len();
+        assert!(drive(&mut state, &mut client, end - 1).alive);
+        assert!(client.output.len() > written);
+        assert_eq!(state.deadline(&cfg), Some(at(end)));
+        let expired = drive(&mut state, &mut client, end);
+        assert!(!expired.alive && expired.logs.is_empty());
+        assert_eq!(text(&client).matches("HTTP/1.1").count(), 1);
+    }
 }
 
 #[test]

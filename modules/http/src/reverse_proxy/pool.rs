@@ -547,6 +547,7 @@ mod idle_tests {
 
     fn key() -> Arc<PoolKey> {
         Arc::new(PoolKey {
+            proxy_host: None,
             site: None,
             authority: "pool.test".into(),
             tls: None,
@@ -609,6 +610,7 @@ mod idle_tests {
         let connector = Connector::new();
         let name = |i| {
             Arc::new(PoolKey {
+                proxy_host: None,
                 site: None,
                 authority: format!("site-{i}.test"),
                 tls: None,
@@ -621,6 +623,14 @@ mod idle_tests {
             pool.put(name(i), socket);
         }
         let endpoints = [RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap()];
+        // An otherwise identical route with a custom Host must leave the
+        // original connection available for its own virtual host.
+        let mut custom = name(8);
+        Arc::get_mut(&mut custom).unwrap().proxy_host = Some("custom.test".into());
+        assert!(
+            pool.checkout(&custom, Candidates::Ip(&endpoints), Waker::noop())
+                .is_none()
+        );
         KEY_CHECKS.set(0);
         let checked = pool
             .checkout(&name(8), Candidates::Ip(&endpoints), Waker::noop())
@@ -728,11 +738,13 @@ mod idle_tests {
         let worker = ExchangeContext::new(Connector::new(), timers.clone(), &HttpConfig::default());
         let pool = &worker.upstreams;
         let key = Arc::new(PoolKey {
+            proxy_host: None,
             site: None,
             authority: "a.example".into(),
             tls: None,
         });
         let other = Arc::new(PoolKey {
+            proxy_host: None,
             site: None,
             authority: "b.example".into(),
             tls: None,

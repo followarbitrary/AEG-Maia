@@ -138,8 +138,21 @@ impl<T: Read> Read for Reader<T> {
 }
 
 pub(super) struct Upload {
-    pub(super) body: RequestBody,
-    pub(super) destination: Destination,
+    body: RequestBody,
+    destination: Destination,
+    response_timeout_ms: Option<u64>,
+}
+
+impl Upload {
+    // After a successful early response the final upload flush can still
+    // block. Keep the same route timeout when ownership leaves the relay.
+    pub(super) fn take(relay: &mut super::Relay, destination: Destination) -> Box<Self> {
+        Box::new(Self {
+            body: std::mem::take(&mut relay.upload),
+            destination,
+            response_timeout_ms: relay.proxy_response_timeout_ms(),
+        })
+    }
 }
 
 impl Exchange for Upload {
@@ -161,6 +174,10 @@ impl Exchange for Upload {
 
     fn uses_proxy_timeouts(&self) -> bool {
         true
+    }
+
+    fn proxy_response_timeout_ms(&self) -> Option<u64> {
+        self.response_timeout_ms
     }
 
     fn poll(

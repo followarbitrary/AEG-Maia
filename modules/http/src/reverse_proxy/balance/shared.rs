@@ -154,7 +154,8 @@ pub(crate) fn regions(
 pub(crate) struct SharedWorker {
     pool: PoolRegion,
     bindings: BTreeMap<Key, Binding>,
-    pub(super) trial_timeout_ms: u64,
+    trial_overhead_ms: u64,
+    response_timeout_ms: u64,
     // Completion and cancellation can run in Drop, so enqueue when another
     // worker holds the region. Keep pending refunds alive independently
     // of the last handler, without retaining the worker through its group.
@@ -164,6 +165,12 @@ pub(crate) struct SharedWorker {
 }
 
 impl SharedWorker {
+    // The route that acquired the trial owns its deadline. A long-polling
+    // route must not extend the recovery delay for every other route.
+    pub(super) fn trial_timeout_ms(&self, response_timeout_ms: Option<u64>) -> u64 {
+        self.trial_overhead_ms + response_timeout_ms.unwrap_or(self.response_timeout_ms)
+    }
+
     pub(crate) fn new(
         memory: Arc<SharedMemory>,
         config: &crate::HttpConfig,
@@ -220,14 +227,13 @@ impl SharedWorker {
         // A passive trial may still be uploading, waiting for the response
         // head or streaming the body. Only reclaim an abandoned attempt after
         // all three bounded phases could have completed.
-        let trial_timeout_ms = config.header_timeout_ms.max(config.body_timeout_ms)
-            + config.effective_proxy_response_timeout_ms()
-            + config.write_timeout_ms
-            + 100;
+        let trial_overhead_ms =
+            config.header_timeout_ms.max(config.body_timeout_ms) + config.write_timeout_ms + 100;
         Ok(Arc::new(Self {
             pool,
             bindings,
-            trial_timeout_ms,
+            trial_overhead_ms,
+            response_timeout_ms: config.effective_proxy_response_timeout_ms(),
             deferred: Mutex::default(),
             final_flush: OnceLock::new(),
             reaped: groups.values().any(|g| g.rows != 0).then(Mutex::default),
@@ -954,14 +960,14 @@ mod tests {
         let pref = Preference::Ranked(Box::new([0, 1]));
         let now = Instant::now();
         let before = published();
-        let pick = a.select_for(0, now, &pref).unwrap().unwrap();
+        let pick = a.select_for(0, now, &pref, None).unwrap().unwrap();
         assert_eq!(published(), before);
         b.select(2, now).unwrap().report(false, now);
         let lock = memory.try_region(POOL).unwrap().unwrap();
         pick.report(true, now);
         assert!(region.worker.is_drained(now));
         drop(lock);
-        assert_eq!(a.select_for(0, now, &pref).unwrap().unwrap().index, 1);
+        assert_eq!(a.select_for(0, now, &pref, None).unwrap().unwrap().index, 1);
         // Check the exact millisecond boundary on the clock that marked
         // the failure. Other workers can round a tick differently.
         let due = now + b.policy.interval();
@@ -1366,6 +1372,30 @@ mod tests {
 
     #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
+    fn passive_trial_lease_uses_the_response_budget_of_the_selected_route() {
+        use super::super::Preference;
+        for timeout in [1_000, 90_000] {
+            let (memory, config) =
+                setup("backends = [{address='localhost:8081'}]\nhealth = {fall=1}");
+            let group = make_group(&memory, &config, 0);
+            let peer = make_group(&memory, &config, 1);
+            let now = Instant::now();
+            group.select(0, now).unwrap().report(false, now);
+            let due = now + group.policy.interval();
+            let trial = group
+                .select_for(0, due, &Preference::None, Some(timeout))
+                .unwrap()
+                .unwrap();
+            // The worker's 15 s global budget would release the trial at 105.1 s.
+            let until = due + Duration::from_millis(30_000 + timeout + 60_000 + 100);
+            assert!(peer.select(0, until - Duration::from_millis(10)).is_none());
+            assert!(peer.select(0, until + Duration::from_millis(10)).is_some());
+            drop(trial);
+        }
+    }
+
+    #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
+    #[test]
     fn contended_completions_keep_their_order_and_trial_leases_cover_long_transfers() {
         let (memory, mut config) =
             setup("backends = [{address='localhost:8081'}]\nhealth = {fall=2}");
@@ -1396,7 +1426,7 @@ mod tests {
             b.select(0, due + std::time::Duration::from_secs(120))
                 .is_none()
         );
-        let later = due + std::time::Duration::from_millis(worker.trial_timeout_ms + 10);
+        let later = due + std::time::Duration::from_millis(worker.trial_timeout_ms(None) + 10);
         let replacement = b.select(0, later).unwrap();
         trial.report(true, later);
         assert!(a.select(0, later).is_none());

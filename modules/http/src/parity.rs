@@ -18,6 +18,7 @@ pub(crate) enum Case {
     RejectedHead,
     PausedUpload,
     PausedUploadIdle,
+    FinalUploadWait,
     YieldingUpload,
     PendingResponse,
     EmptyUpload,
@@ -52,6 +53,7 @@ impl Case {
             Self::RejectedHead
                 | Self::PausedUpload
                 | Self::PausedUploadIdle
+                | Self::FinalUploadWait
                 | Self::YieldingUpload
                 | Self::BufferedUpload
                 | Self::StreamedUpload
@@ -64,6 +66,7 @@ impl Case {
 pub(crate) struct Probe {
     case: Case,
     timeouts: Arc<AtomicUsize>,
+    received: bool,
 }
 
 impl Probe {
@@ -71,6 +74,7 @@ impl Probe {
         Self {
             case,
             timeouts: Arc::default(),
+            received: false,
         }
     }
 
@@ -83,7 +87,10 @@ impl Probe {
             Case::TooManyRequestIds => 500,
             Case::RejectedHead | Case::EmptyUpload => 422,
             Case::PausedUpload => 408,
-            Case::PendingResponse | Case::PausedUploadIdle | Case::YieldingUpload => 504,
+            Case::PendingResponse
+            | Case::PausedUploadIdle
+            | Case::YieldingUpload
+            | Case::FinalUploadWait => 504,
             Case::BufferedUpload => 200,
             Case::StreamedUpload => 205,
             Case::DiscardedUpload => 204,
@@ -93,9 +100,13 @@ impl Probe {
             // An empty slice ends an unknown-length upload on a later turn.
             let body = match (self.case, ms) {
                 (Case::EmptyUpload, 1) => Some(&[][..]),
-                (Case::BufferedUpload | Case::StreamedUpload | Case::DiscardedUpload, 1) => {
-                    Some(&b"abc"[..])
-                }
+                (
+                    Case::BufferedUpload
+                    | Case::StreamedUpload
+                    | Case::DiscardedUpload
+                    | Case::FinalUploadWait,
+                    1,
+                ) => Some(&b"abc"[..]),
                 _ => None,
             };
             let mut logs = tick(ms, body);
@@ -108,11 +119,16 @@ impl Probe {
             match self.case {
                 Case::EmptyUpload => assert_eq!(ms, 0, "begin_body must run before FIN"),
                 Case::PausedUpload => assert_eq!(ms, 20),
-                Case::PausedUploadIdle | Case::YieldingUpload => assert_eq!(ms, 10),
+                Case::PausedUploadIdle | Case::YieldingUpload | Case::FinalUploadWait => {
+                    assert_eq!(ms, 10)
+                }
                 Case::PendingResponse => assert_eq!(ms, 100),
                 _ => assert!(ms < 19),
             }
-            let timeout = matches!(self.case, Case::PausedUploadIdle | Case::PendingResponse);
+            let timeout = matches!(
+                self.case,
+                Case::PausedUploadIdle | Case::PendingResponse | Case::FinalUploadWait
+            );
             assert_eq!(self.timeouts.load(Ordering::Relaxed), usize::from(timeout));
             assert!(!log.request_id.is_empty());
             assert_eq!(log.method.as_deref(), Some("POST"));
@@ -134,9 +150,10 @@ impl Handler for Probe {
 
     fn begin_body(&self, _: &HttpContext) -> Result<BodyMode, u16> {
         match self.case {
-            Case::PausedUpload | Case::PausedUploadIdle | Case::YieldingUpload => {
-                Ok(BodyMode::Exchange(Box::new(self.clone())))
-            }
+            Case::PausedUpload
+            | Case::PausedUploadIdle
+            | Case::YieldingUpload
+            | Case::FinalUploadWait => Ok(BodyMode::Exchange(Box::new(self.clone()))),
             Case::EmptyUpload => Err(422),
             Case::BufferedUpload => Ok(BodyMode::Buffer),
             Case::StreamedUpload => Ok(BodyMode::Stream(Box::new(Sink(Vec::new())))),
@@ -201,8 +218,19 @@ impl BodySink for Sink {
 }
 
 impl Exchange for Probe {
-    fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
-        panic!("unexpected upload data")
+    fn chunk(&mut self, bytes: &[u8]) -> Result<(), u16> {
+        assert!(self.case == Case::FinalUploadWait);
+        assert_eq!(bytes, b"abc");
+        self.received = true;
+        Ok(())
+    }
+
+    fn uses_proxy_timeouts(&self) -> bool {
+        self.case == Case::FinalUploadWait
+    }
+
+    fn proxy_response_timeout_ms(&self) -> Option<u64> {
+        self.uses_proxy_timeouts().then_some(9)
     }
 
     fn buffered_bytes(&self) -> usize {
@@ -219,6 +247,14 @@ impl Exchange for Probe {
         _: &Waker,
         complete: bool,
     ) -> Result<ExchangePoll, u16> {
+        if self.case == Case::FinalUploadWait {
+            // The last DATA arrived at 1 ms, but the upstream cannot flush it.
+            return Ok(if self.received {
+                ExchangePoll::Wait(None)
+            } else {
+                ExchangePoll::Receive
+            });
+        }
         assert_eq!(
             complete,
             !matches!(
@@ -367,6 +403,10 @@ macro_rules! tests {
             #[test]
             fn idle_paused_upload_notifies_upstream() {
                 super::run_parity(Case::PausedUploadIdle);
+            }
+            #[test]
+            fn stalled_final_upload_uses_route_response_timeout() {
+                super::run_parity(Case::FinalUploadWait);
             }
             #[test]
             fn local_yield_does_not_report_upstream_failure() {

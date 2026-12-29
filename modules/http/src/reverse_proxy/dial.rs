@@ -7,7 +7,7 @@ use aeg_maia::net::{
 use std::io;
 use std::sync::Arc;
 use std::task::Waker;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // PoolKey already identifies the configured Unix path. For Internet
 // origins we must additionally match a member of the current DNS answer.
@@ -74,10 +74,21 @@ pub(super) struct Dial {
 
 impl Dial {
     pub(super) fn new(now: Instant, end: Instant, eligible: u32) -> Self {
+        Self::for_route(now, end, eligible, None)
+    }
+
+    pub(super) fn for_route(
+        now: Instant,
+        end: Instant,
+        eligible: u32,
+        connect_timeout: Option<Duration>,
+    ) -> Self {
         // Reserve time for the other currently healthy origins. A stalled
         // DNS lookup, TCP connection or handshake cannot consume their share.
         let setup_deadline = now + end.saturating_duration_since(now) / eligible;
-        let deadline = setup_deadline.min(now + ConnectOptions::default().timeout());
+        // Only the legacy setup budget has an extra allowance for TLS.
+        let limit = connect_timeout.unwrap_or_else(|| ConnectOptions::default().timeout());
+        let deadline = setup_deadline.min(now + limit);
         Self {
             deadline,
             wake_at: deadline,

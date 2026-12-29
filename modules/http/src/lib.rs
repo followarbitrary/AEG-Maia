@@ -509,7 +509,9 @@ impl Module for HttpModule {
             None
         };
         let quic = if config.supports("v3") {
-            Some(ctx.tls.quic(self.name(), tls::DEFAULT_CONTEXT)?)
+            let tls = ctx.tls.quic(self.name(), tls::DEFAULT_CONTEXT)?;
+            // Derive the drain guard before worker_config drops route definitions.
+            Some((tls, v3::limits(&config, tls.handshake_timeout_ms())))
         } else {
             None
         };
@@ -573,8 +575,8 @@ impl Module for HttpModule {
         };
         if enabled {
             state.handler.on_worker_start(&state.exchanges)?;
-            if let Some(tls) = quic {
-                state.quic = Some(v3::start(ctx, &state, tls));
+            if let Some((tls, limits)) = quic {
+                state.quic = Some(v3::start(ctx, &state, tls, limits));
             }
         }
         *self.state.lock().map_err(|_| "http state poisoned")? = Some(state);
@@ -878,6 +880,27 @@ mod tests {
             #[cfg(windows)]
             assert!(result.unwrap_err().contains("requires Linux"));
         }
+    }
+
+    #[test]
+    fn http3_drain_covers_site_proxy_timeouts_without_changing_the_default() {
+        let config = HttpConfig {
+            proxy_response_timeout_ms: Some(1000),
+            sites: vec![SiteConfig {
+                server_names: vec!["tenant.test".into()],
+                routes: vec![RouteConfig {
+                    proxy_pass: Some("localhost:9000".into()),
+                    proxy_response_timeout_ms: Some(60_000),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let limits = v3::limits(&config, 5_000);
+        let config = worker_config(config);
+        assert_eq!(config.effective_proxy_response_timeout_ms(), 1000);
+        assert_eq!(limits.drain_timeout_ms, 30_000 + 15_000 + 60_000 + 30_000);
     }
 
     #[test]

@@ -468,6 +468,18 @@ pub struct RouteConfig {
     pub proxy_upstream: Option<String>,
     /// Ordinary requests use HTTP/1.1 unless v2 or v3 is selected.
     pub proxy_http_version: Option<ProxyHttpVersion>,
+    /// Total setup budget for resolution, connection, handshakes and retries.
+    pub proxy_connect_timeout_ms: Option<u64>,
+    /// Override the module's response head and body read timeouts.
+    pub proxy_response_timeout_ms: Option<u64>,
+    /// Exact HTTP Host or :authority, independent of the dial target and SNI.
+    pub proxy_host: Option<String>,
+    /// Replace all matching incoming fields, or insert a missing field.
+    pub proxy_set_headers: BTreeMap<String, String>,
+    /// Append an additional field after the forwarded request headers.
+    pub proxy_add_headers: BTreeMap<String, String>,
+    /// Omit all matching incoming fields.
+    pub proxy_remove_headers: Vec<String>,
     /// Per-worker group limit for proxy_pass or proxy_backends.
     pub proxy_max_in_flight: Option<usize>,
     /// Passive health policy and optional active GET checks.
@@ -499,6 +511,12 @@ impl Default for RouteConfig {
             proxy_sticky_cookie: None,
             proxy_upstream: None,
             proxy_http_version: None,
+            proxy_connect_timeout_ms: None,
+            proxy_response_timeout_ms: None,
+            proxy_host: None,
+            proxy_set_headers: BTreeMap::new(),
+            proxy_add_headers: BTreeMap::new(),
+            proxy_remove_headers: Vec::new(),
             proxy_max_in_flight: None,
             proxy_health: None,
             proxy_tls: None,
@@ -564,6 +582,13 @@ impl HttpConfig {
     pub fn effective_proxy_response_timeout_ms(&self) -> u64 {
         self.proxy_response_timeout_ms
             .unwrap_or(self.idle_timeout_ms)
+    }
+
+    /// A draining HTTP/3 connection can still serve any admitted route.
+    pub(crate) fn max_proxy_response_timeout_ms(&self) -> u64 {
+        self.all_routes()
+            .filter_map(|route| route.proxy_response_timeout_ms)
+            .fold(self.effective_proxy_response_timeout_ms(), u64::max)
     }
 
     /// Deserialize and validate a module TOML table without performing I/O.
@@ -950,6 +975,34 @@ impl HttpConfig {
 }
 
 impl RouteConfig {
+    pub(crate) fn has_proxy_overrides(&self) -> bool {
+        self.proxy_connect_timeout_ms.is_some()
+            || self.proxy_response_timeout_ms.is_some()
+            || self.proxy_host.is_some()
+            || !self.proxy_set_headers.is_empty()
+            || !self.proxy_add_headers.is_empty()
+            || !self.proxy_remove_headers.is_empty()
+    }
+
+    pub(crate) fn validate_proxy_timeouts_and_host(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("proxy_connect_timeout_ms", self.proxy_connect_timeout_ms),
+            ("proxy_response_timeout_ms", self.proxy_response_timeout_ms),
+        ] {
+            if value.is_some_and(|ms| !(1..=86_400_000).contains(&ms)) {
+                return Err(format!("{name} must be between 1 and 86400000"));
+            }
+        }
+        if let Some(host) = &self.proxy_host {
+            parse_authority(host).map_err(|error| format!("proxy_host: {error}"))?;
+            // Bound the original spelling too (a decimal port may have leading zeros).
+            if host.len() > 260 {
+                return Err("proxy_host must not exceed 260 bytes".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn requires_quic(&self) -> bool {
         self.proxy_http_version == Some(ProxyHttpVersion::V3)
             || self.websocket_upstream_version == Some(WebSocketUpstream::V3)
@@ -985,6 +1038,13 @@ impl RouteConfig {
             }
         }
         let inline_proxy = self.proxy_pass.is_some() || self.proxy_backends.is_some();
+        if self.has_proxy_overrides() {
+            if !inline_proxy && self.proxy_upstream.is_none() {
+                return Err("proxy timeouts, proxy_host and request header rules require proxy_pass, proxy_backends or proxy_upstream".into());
+            }
+            self.validate_proxy_timeouts_and_host()?;
+            crate::reverse_proxy::validate_proxy_headers(self)?;
+        }
         if let Some(address) = &self.fastcgi_pass {
             if inline_proxy
                 || self.proxy_upstream.is_some()
@@ -1367,6 +1427,80 @@ mod tests {
             assert!(cfg.routes[0].websocket);
         }
         assert!(parse("[[routes]]\nproxy_pass = 'ws://example.test'").is_err());
+    }
+
+    #[test]
+    fn proxy_route_overrides_accept_inline_named_and_site_proxies_only() {
+        let options = r#"
+            proxy_connect_timeout_ms = 1
+            proxy_response_timeout_ms = 86400000
+            proxy_host = "[2001:db8::1]:8443"
+            proxy_set_headers = { X-User = "edge" }
+            proxy_add_headers = { X-Tag = "new" }
+            proxy_remove_headers = ["X-Other"]
+        "#;
+        for source in [
+            "[[routes]]\nproxy_pass = 'localhost:9000'",
+            "[[routes]]\nproxy_backends = [{address='localhost:9000'}]",
+            "[[sites]]\nserver_names=['edge.test']\n[sites.upstreams.api]\nbackends=[{address='localhost:9000'}]\n[[sites.routes]]\nproxy_upstream='api'",
+        ] {
+            let config = parse(&format!("{source}\n{options}")).unwrap();
+            let mut handlers = config.route_handlers();
+            handlers.build(config.all_routes().next().unwrap()).unwrap();
+        }
+        for option in options.lines().map(str::trim).filter(|s| !s.is_empty()) {
+            for other in [
+                "",
+                "websocket=true",
+                "static_root='.'",
+                "fastcgi_pass='localhost:9000'",
+            ] {
+                assert!(
+                    parse(&format!("[[routes]]\n{other}\n{option}")).is_err(),
+                    "{other}: {option}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proxy_route_timeouts_and_authority_are_checked_before_startup() {
+        let parse_route = |option: &str| {
+            parse(&format!(
+                "[[routes]]\nproxy_pass='localhost:9000'\n{option}"
+            ))
+        };
+        for timeout in ["proxy_connect_timeout_ms", "proxy_response_timeout_ms"] {
+            for ms in [0, 86400001] {
+                assert!(parse_route(&format!("{timeout}={ms}")).is_err());
+            }
+            for ms in [1, 86400000] {
+                parse_route(&format!("{timeout}={ms}")).unwrap();
+            }
+        }
+        for host in [
+            "",
+            "https://a",
+            "example.org/dir",
+            "name@a",
+            "a:0",
+            "::1",
+            "a\r\nFoo: bar",
+            "*",
+        ] {
+            assert!(
+                parse_route(&format!("proxy_host={host:?}")).is_err(),
+                "{host:?}"
+            );
+        }
+        for host in [
+            "example.test",
+            "Api.Example.test:9443",
+            "127.0.0.1",
+            "[::1]",
+        ] {
+            parse_route(&format!("proxy_host={host:?}")).unwrap();
+        }
     }
 
     #[test]

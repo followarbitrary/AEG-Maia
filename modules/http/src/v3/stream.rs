@@ -600,7 +600,9 @@ impl Stream {
             // Receive permits another upload fragment. The upstream remains
             // readable and can wake us with a final response before that
             // fragment arrives. A poll with no new input must be bounded.
-            if let BodyMode::Exchange(exchange) = &mut self.mode {
+            // Validate FIN before polling a potentially blocked final write.
+            let finished = !self.complete && rx.finished() && !self.decoder.blocked();
+            if let (false, BodyMode::Exchange(exchange)) = (finished, &mut self.mode) {
                 let poll = exchange
                     .poll(ctx.exchanges, ctx.waker, self.complete)
                     .map_err(Error::Http)?;
@@ -639,7 +641,7 @@ impl Stream {
                     }
                 }
             }
-            if let Some(start) = self.body_started {
+            if let Some(start) = self.body_started.filter(|_| self.paused.is_none()) {
                 if let Some(at) = c.read_rate_deadline(start, self.received) {
                     if ctx.now >= at {
                         return Err(Error::Http(408));
@@ -647,7 +649,7 @@ impl Stream {
                     ctx.wake_at(at);
                 }
             }
-            if rx.finished() && !self.decoder.blocked() {
+            if finished {
                 self.decoder.finish()?;
                 let http = self.context.as_mut().ok_or(Error::Http(400))?;
                 self.complete = true;

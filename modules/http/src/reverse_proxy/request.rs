@@ -69,11 +69,89 @@ fn replaced(name: &str, websocket: bool) -> bool {
         .any(|field| name.eq_ignore_ascii_case(field))
 }
 
-fn grpc(request: &Request) -> bool {
-    request.method == "POST"
-        && request
-            .header("content-type")
-            .is_some_and(crate::types::grpc_type)
+/// Compiled once per route. Never edit the client's request, which is still
+/// needed for routing, affinity, cache selection and WebSocket validation.
+#[derive(Debug)]
+pub(super) struct HeaderRules {
+    suppress: Vec<String>,
+    append: Vec<Header>,
+    pub(super) bypass_cache: bool,
+}
+
+impl HeaderRules {
+    pub(super) fn compile(route: &crate::RouteConfig) -> Result<Option<Self>, String> {
+        let set = &route.proxy_set_headers;
+        let add = &route.proxy_add_headers;
+        let remove = &route.proxy_remove_headers;
+        let count = set.len() + add.len() + remove.len();
+        if count == 0 {
+            return Ok(None);
+        }
+        if count > MAX_HEADERS {
+            return Err(format!(
+                "at most {MAX_HEADERS} proxy request header rules are allowed"
+            ));
+        }
+        let mut names = std::collections::BTreeSet::new();
+        let mut remaining = MAX_HEAD_BYTES;
+        let mut suppress = Vec::with_capacity(set.len() + remove.len());
+        let mut append = Vec::with_capacity(set.len() + add.len());
+        let mut bypass_cache = false;
+        for (name, value, drop_original) in set
+            .iter()
+            .map(|(k, v)| (k, Some(v), true))
+            .chain(add.iter().map(|(k, v)| (k, Some(v), false)))
+            .chain(remove.iter().map(|k| (k, None, true)))
+        {
+            remaining = remaining
+                .checked_sub(32 + name.len() + value.map_or(0, String::len))
+                .ok_or_else(|| {
+                    format!("proxy request header rules exceed {MAX_HEAD_BYTES} bytes")
+                })?;
+            if !is_token(name)
+                || replaced(name, route.websocket)
+                || (route.websocket
+                    && (name.eq_ignore_ascii_case("origin")
+                        || crate::websocket::handshake::websocket_field(name)))
+            {
+                return Err(format!("invalid or reserved proxy request header {name:?}"));
+            }
+            let lower = name.to_ascii_lowercase();
+            // The cache has checked the client head, but these fields only
+            // appear on the upstream request and can change its semantics.
+            bypass_cache |= value.is_some()
+                && (matches!(
+                    lower.as_str(),
+                    "authorization" | "cookie" | "cache-control" | "pragma" | "range"
+                ) || lower.starts_with("if-"));
+            if !names.insert(lower) {
+                return Err(format!("duplicate proxy request header rule for {name:?}"));
+            }
+            if let Some(value) = value {
+                if !crate::types::valid_h2_h3_field(name, value) {
+                    return Err(format!("invalid value for proxy request header {name:?}"));
+                }
+                append.push(Header {
+                    name: name.clone(),
+                    value: value.clone(),
+                });
+            }
+            if drop_original {
+                suppress.push(name.clone());
+            }
+        }
+        Ok(Some(Self {
+            suppress,
+            append,
+            bypass_cache,
+        }))
+    }
+}
+
+fn connection_bound(value: &str) -> bool {
+    value.split_ascii_whitespace().next().is_some_and(|scheme| {
+        scheme.eq_ignore_ascii_case("NTLM") || scheme.eq_ignore_ascii_case("Negotiate")
+    })
 }
 
 pub(super) fn filter_trailers(fields: &mut Vec<Header>) -> Result<(), u16> {
@@ -140,6 +218,7 @@ pub(super) struct EncodedHead {
 
 pub(super) struct PreparedHead<'a> {
     request: &'a Request,
+    extra: &'a [Header],
     bytes: usize,
     host: Option<(&'a str, AuthorityRef<'a>)>,
     length: Option<usize>,
@@ -167,14 +246,22 @@ pub(super) fn prepare_websocket(request: &Request) -> Result<PreparedHead<'_>, u
 }
 
 pub(super) fn prepare_extended(request: &Request) -> Result<PreparedHead<'_>, u16> {
-    if request.version == Version::Http11 {
-        return prepare_websocket(request);
-    }
-    if !request.version.is_multiplexed() || request.method != "CONNECT" || !request.body.is_empty()
+    let mut head = if request.version == Version::Http11 {
+        prepare_websocket(request)?
+    } else if request.version.is_multiplexed()
+        && request.method == "CONNECT"
+        && request.body.is_empty()
     {
+        prepare_head(request, false, true)?
+    } else {
         return Err(400);
+    };
+    // Extended CONNECT omits the HTTP/1 challenge. Exclude it before
+    // applying the route's forwarded header count and byte limits.
+    for (header, skip) in request.headers.iter().zip(&mut head.omit) {
+        *skip |= header.name.eq_ignore_ascii_case("sec-websocket-key");
     }
-    prepare_head(request, false, true)
+    Ok(head)
 }
 
 fn prepare_head(
@@ -258,9 +345,7 @@ fn prepare_head(
                 .any(|v| v.trim_matches([' ', '\t']).eq_ignore_ascii_case("trailers"));
         } else if name.eq_ignore_ascii_case("authorization") {
             // Connection-bound authentication must never cross clients in the pool.
-            private |= value.split_ascii_whitespace().next().is_some_and(|scheme| {
-                scheme.eq_ignore_ascii_case("NTLM") || scheme.eq_ignore_ascii_case("Negotiate")
-            });
+            private |= connection_bound(value);
         }
     }
     if (request.version != Version::Http10 && host.is_none()) || (chunked && length.is_some()) {
@@ -282,6 +367,7 @@ fn prepare_head(
 
     Ok(PreparedHead {
         request,
+        extra: &[],
         bytes,
         host,
         length,
@@ -319,7 +405,50 @@ fn append_forwarded_for(output: &mut Vec<u8>, ip: IpAddr) {
     output.extend_from_slice(b"\r\n");
 }
 
-impl PreparedHead<'_> {
+impl<'a> PreparedHead<'a> {
+    pub(super) fn with_rules(mut self, rules: Option<&'a HeaderRules>) -> Result<Self, u16> {
+        let Some(rules) = rules else {
+            return Ok(self);
+        };
+        for (h, skip) in self.request.headers.iter().zip(&mut self.omit) {
+            *skip |= rules
+                .suppress
+                .iter()
+                .any(|name| h.name.eq_ignore_ascii_case(name));
+        }
+        self.extra = &rules.append;
+        let mut bytes = self.request.method.len() + self.request.uri.len();
+        let mut private = false;
+        for (index, Header { name, value }) in self.forwarded().enumerate() {
+            bytes += name.len() + value.len();
+            if index >= MAX_HEADERS || bytes > MAX_HEAD_BYTES {
+                return Err(431);
+            }
+            private |= name.eq_ignore_ascii_case("authorization") && connection_bound(value);
+        }
+        self.bytes = bytes;
+        self.private = private;
+        Ok(self)
+    }
+
+    // Client Connection nominations never suppress fields added by the proxy.
+    fn forwarded(&self) -> impl Iterator<Item = &Header> {
+        self.request
+            .headers
+            .iter()
+            .zip(&self.omit)
+            .filter_map(|(h, &skip)| (!skip && !replaced(&h.name, self.websocket)).then_some(h))
+            .chain(self.extra)
+    }
+
+    fn grpc(&self) -> bool {
+        self.request.method == "POST"
+            && self
+                .forwarded()
+                .find(|h| h.name.eq_ignore_ascii_case("content-type"))
+                .is_some_and(|h| crate::types::grpc_type(&h.value))
+    }
+
     /// CGI maps hyphens to underscores. Skip ambiguous names and apply the
     /// same connection nominations and forwarding policy as the HTTP proxy.
     pub(super) fn cgi_headers(&self) -> impl Iterator<Item = &Header> {
@@ -386,7 +515,8 @@ impl PreparedHead<'_> {
     ) -> Result<Vec<crate::fields::Field>, u16> {
         let request = self.request;
         let scheme = if secure { "https" } else { "http" };
-        let mut fields: Vec<crate::fields::Field> = Vec::with_capacity(request.headers.len() + 6);
+        let mut fields: Vec<crate::fields::Field> =
+            Vec::with_capacity(request.headers.len() + self.extra.len() + 6);
         if self.websocket {
             fields.push((b":method".into(), b"CONNECT".to_vec()));
             fields.push((b":protocol".into(), b"websocket".to_vec()));
@@ -395,7 +525,7 @@ impl PreparedHead<'_> {
         }
         fields.push((b":scheme".into(), scheme.as_bytes().to_vec()));
         fields.push((b":path".into(), request.uri.as_bytes().to_vec()));
-        if !self.websocket && (self.te_trailers || grpc(request)) {
+        if !self.websocket && (self.te_trailers || self.grpc()) {
             fields.push((b"te".into(), b"trailers".to_vec()));
         }
         if let Some(declared) = self.declaration()? {
@@ -415,17 +545,12 @@ impl PreparedHead<'_> {
         fields.push((b"x-forwarded-proto".into(), proto.as_bytes().to_vec()));
         if let Some((host, _)) = self
             .host
+            .as_ref()
             .filter(|(_, parsed)| forwarded_hosts.is_some_and(|hosts| hosts.matches(parsed)))
         {
             fields.push((b"x-forwarded-host".into(), host.as_bytes().to_vec()));
         }
-        for (Header { name, value }, skip) in request.headers.iter().zip(self.omit) {
-            if skip
-                || replaced(name, self.websocket)
-                || (self.websocket && name.eq_ignore_ascii_case("sec-websocket-key"))
-            {
-                continue;
-            }
+        for Header { name, value } in self.forwarded() {
             if !crate::types::valid_h2_h3_field(name, value) {
                 return Err(400);
             }
@@ -447,14 +572,13 @@ impl PreparedHead<'_> {
         let Self {
             request,
             bytes,
-            host,
+            ref host,
             length,
             chunked,
             streaming,
             websocket,
             te_trailers,
             connection_te,
-            omit,
             ..
         } = self;
         let chunked = chunked || (streaming && request.version.is_multiplexed());
@@ -462,7 +586,7 @@ impl PreparedHead<'_> {
         // Only normalized origin-form (or OPTIONS *) goes on the upstream wire.
         let mut output = crate::wire::take(
             &crate::wire::REQUEST,
-            bytes + 256 + request.headers.len() * 4,
+            bytes + 256 + (request.headers.len() + self.extra.len()) * 4,
         );
         output.extend_from_slice(request.method.as_bytes());
         output.push(b' ');
@@ -497,18 +621,17 @@ impl PreparedHead<'_> {
         } else {
             b"X-Forwarded-Proto: http\r\n"
         });
-        if let Some((host, _)) =
-            host.filter(|(_, parsed)| forwarded_hosts.is_some_and(|hosts| hosts.matches(parsed)))
+        if let Some((host, _)) = host
+            .as_ref()
+            .filter(|(_, parsed)| forwarded_hosts.is_some_and(|hosts| hosts.matches(parsed)))
         {
             write!(output, "X-Forwarded-Host: {host}\r\n").expect("write to Vec");
         }
-        for (Header { name, value }, skip) in request.headers.iter().zip(omit) {
-            if !skip && !replaced(name, websocket) {
-                output.extend_from_slice(name.as_bytes());
-                output.extend_from_slice(b": ");
-                output.extend_from_slice(value.as_bytes());
-                output.extend_from_slice(b"\r\n");
-            }
+        for Header { name, value } in self.forwarded() {
+            output.extend_from_slice(name.as_bytes());
+            output.extend_from_slice(b": ");
+            output.extend_from_slice(value.as_bytes());
+            output.extend_from_slice(b"\r\n");
         }
         output.extend_from_slice(b"\r\n");
         if output.len() > MAX_HEAD_BYTES {
@@ -554,6 +677,153 @@ mod tests {
         prepare(request, false)?
             .encode(address, Some(&hosts))
             .map(|head| String::from_utf8(head.bytes).unwrap())
+    }
+
+    #[test]
+    fn route_header_rules_apply_after_client_filtering_and_preserve_original_request() {
+        let route = toml::from_str(
+            r#"
+            proxy_pass = "localhost:8080"
+            proxy_set_headers = { X-User = "trusted", X-Missing = "new" }
+            proxy_add_headers = { X-Log = "third" }
+            proxy_remove_headers = ["X-Remove"]
+            "#,
+        )
+        .unwrap();
+        let handler =
+            crate::ReverseProxyHandler::from_route(&route, None, &Default::default()).unwrap();
+        let request = parsed(concat!(
+            "GET / HTTP/1.1\r\nHost: public.test\r\n",
+            "Connection: X-Missing\r\nX-Missing: old\r\n",
+            "x-user: first\r\nX-USER: second\r\n",
+            "X-Log: first\r\nx-log: second\r\n",
+            "x-remove: old\r\nX-Remove: older\r\n\r\n",
+        ));
+        let relay = handler.start(&request, false).unwrap();
+        let upstream = parsed(std::str::from_utf8(&relay.upload.output).unwrap());
+        let values = |name: &str| {
+            upstream
+                .headers
+                .iter()
+                .filter(|h| h.name.eq_ignore_ascii_case(name))
+                .map(|h| h.value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("x-user"), ["trusted"]);
+        assert_eq!(values("x-missing"), ["new"]);
+        assert_eq!(values("x-log"), ["first", "second", "third"]);
+        assert!(values("x-remove").is_empty());
+        assert_eq!(request.header("x-user"), Some("first"));
+        assert_eq!(request.header("x-remove"), Some("old"));
+    }
+
+    #[test]
+    fn route_header_rules_validate_all_operations_and_reserve_managed_fields() {
+        for invalid in [
+            r#"proxy_set_headers = { "x bad" = "a" }"#,
+            r#"proxy_add_headers = { X = "a\r\nb: 1" }"#,
+            r#"proxy_set_headers = { X = "bad " }"#,
+            r#"proxy_remove_headers = [":authority"]"#,
+            r#"proxy_remove_headers = ["Foo", "fOO"]"#,
+            r#"proxy_add_headers = { X = "a", x = "b" }"#,
+            "proxy_set_headers = { X = 'a' }\nproxy_remove_headers = ['x']",
+            "proxy_add_headers = { X = 'a' }\nproxy_set_headers = { x = 'b' }",
+            r#"proxy_remove_headers = ["HOST"]"#,
+            r#"proxy_set_headers = { Content-Length = "3" }"#,
+            r#"proxy_remove_headers = ["Transfer_Encoding"]"#,
+            r#"proxy_add_headers = { Connection = "close" }"#,
+            r#"proxy_remove_headers = ["TE"]"#,
+            r#"proxy_set_headers = { X_Forwarded_Proto = "https" }"#,
+            r#"proxy_add_headers = { X-Request-Id = "id" }"#,
+            "websocket = true\nproxy_remove_headers = ['origin']",
+            "websocket = true\nproxy_set_headers = { Sec-WebSocket-Protocol = 'v2' }",
+            "websocket = true\nproxy_add_headers = { Sec_WebSocket_Key = 'bad' }",
+        ] {
+            let route: crate::RouteConfig =
+                toml::from_str(&format!("proxy_pass = 'localhost:8080'\n{invalid}")).unwrap();
+            assert!(route.validate().is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn route_header_rules_isolate_connection_bound_authorization() {
+        let request = parsed("GET / HTTP/1.1\r\nHost: public.test\r\n\r\n");
+        for (value, poolable) in [
+            ("NTLM token", false),
+            ("neGotiate", false),
+            ("Bearer token", true),
+        ] {
+            let route = toml::from_str(&format!(
+                "proxy_pass = 'localhost:8080'\nproxy_set_headers = {{ Authorization = '{value}' }}"
+            ))
+            .unwrap();
+            let handler =
+                crate::ReverseProxyHandler::from_route(&route, None, &Default::default()).unwrap();
+            assert_eq!(handler.start(&request, false).unwrap().poolable, poolable);
+        }
+    }
+
+    #[test]
+    fn route_header_rules_use_effective_content_type_for_multiplexed_grpc() {
+        for (original, rule, grpc) in [
+            (
+                "text/plain",
+                "proxy_set_headers = { Content-Type = 'application/grpc' }",
+                true,
+            ),
+            (
+                "application/grpc",
+                "proxy_remove_headers = ['Content-Type']",
+                false,
+            ),
+        ] {
+            let request = parsed(&format!(
+                "POST / HTTP/1.1\r\nHost: public.test\r\nContent-Type: {original}\r\nX-Log: first\r\n\r\n"
+            ));
+            let route = toml::from_str(&format!(
+                "{rule}\nproxy_add_headers = {{ X-Log = 'second' }}"
+            ))
+            .unwrap();
+            let rules = super::HeaderRules::compile(&route).unwrap();
+            let fields = prepare(&request, true)
+                .unwrap()
+                .with_rules(rules.as_ref())
+                .unwrap()
+                .fields(true, None)
+                .unwrap();
+            assert_eq!(fields.contains(&(b"te".into(), b"trailers".to_vec())), grpc);
+            assert_eq!(
+                fields
+                    .iter()
+                    .filter(|(k, _)| k.as_ref() == b"x-log")
+                    .map(|(_, v)| v.as_slice())
+                    .collect::<Vec<_>>(),
+                [b"first".as_slice(), b"second"]
+            );
+        }
+    }
+
+    #[test]
+    fn route_header_rules_bound_both_configuration_and_forwarded_fields() {
+        let mut route = crate::RouteConfig {
+            proxy_remove_headers: (0..=super::MAX_HEADERS).map(|i| format!("x-{i}")).collect(),
+            ..Default::default()
+        };
+        assert!(super::HeaderRules::compile(&route).is_err());
+        route.proxy_remove_headers.clear();
+        route
+            .proxy_add_headers
+            .insert("X".into(), "a".repeat(super::MAX_HEAD_BYTES));
+        assert!(super::HeaderRules::compile(&route).is_err());
+        route.proxy_add_headers = (0..super::MAX_HEADERS)
+            .map(|i| (format!("X-{i}"), String::new()))
+            .collect();
+        let rules = super::HeaderRules::compile(&route).unwrap();
+        let request = parsed("GET / HTTP/1.1\r\nHost: public.test\r\nUser-Agent: a\r\n\r\n");
+        assert!(matches!(
+            prepare(&request, false).unwrap().with_rules(rules.as_ref()),
+            Err(431)
+        ));
     }
 
     #[test]
@@ -651,6 +921,54 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["a=1", "b=2"]
         );
+    }
+
+    #[test]
+    fn extended_connect_counts_only_forwarded_websocket_headers_after_route_rules() {
+        let route = crate::RouteConfig {
+            websocket: true,
+            proxy_add_headers: (1..super::MAX_HEADERS)
+                .map(|i| (format!("X-Extra-{i}"), String::new()))
+                .collect(),
+            ..Default::default()
+        };
+        let rules = super::HeaderRules::compile(&route).unwrap();
+        let mut request = handshake().request;
+        // Version plus the added fields fit exactly. Only HTTP/1 forwards the key.
+        let fields = super::prepare_extended(&request)
+            .unwrap()
+            .with_rules(rules.as_ref())
+            .unwrap()
+            .fields(false, None)
+            .unwrap();
+        assert!(
+            !fields
+                .iter()
+                .any(|(k, _)| k.as_ref() == b"sec-websocket-key")
+        );
+        assert!(fields.contains(&(b"sec-websocket-version".into(), b"13".to_vec())));
+        assert_eq!(
+            fields
+                .iter()
+                .filter(|(k, _)| k.starts_with(b"x-extra-"))
+                .count(),
+            super::MAX_HEADERS - 1
+        );
+        assert!(matches!(
+            prepare_websocket(&request)
+                .unwrap()
+                .with_rules(rules.as_ref()),
+            Err(431)
+        ));
+        request
+            .headers
+            .push(header("Origin", "http://example.test"));
+        assert!(matches!(
+            super::prepare_extended(&request)
+                .unwrap()
+                .with_rules(rules.as_ref()),
+            Err(431)
+        ));
     }
 
     #[test]

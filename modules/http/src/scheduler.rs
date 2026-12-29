@@ -1,5 +1,6 @@
 //! Linux network batches address worker-private connection slots directly.
 //! Only deferred work and portable event loops need the continuation queue.
+use crate::timeout::ResponseWait;
 use crate::{AccessLog, CONNECTIONS_PER_TICK, Handler, HttpConfig, request_id, v1, v2};
 #[cfg(windows)]
 use aeg_maia::memory::ConnectionTableReclaim;
@@ -36,7 +37,7 @@ pub(crate) fn rate_deadline(
 /// Keep the original absolute deadline even across repeated file or upstream waits.
 #[derive(Default)]
 pub(crate) struct WriteProgress {
-    proxy: bool,
+    source_wait: ResponseWait,
     waiting_since: Option<Instant>,
     paused: Duration,
 }
@@ -54,7 +55,7 @@ pub(crate) enum BodyRead {
 impl WriteProgress {
     pub(crate) fn for_exchange(exchange: &dyn crate::Exchange) -> Self {
         Self {
-            proxy: exchange.uses_proxy_timeouts(),
+            source_wait: ResponseWait::for_exchange(exchange),
             ..Self::default()
         }
     }
@@ -105,7 +106,7 @@ impl WriteProgress {
 
     fn source_deadline(&self, config: &HttpConfig) -> Option<Instant> {
         self.waiting_since?
-            .checked_add(config.response_wait(self.proxy))
+            .checked_add(self.source_wait.duration(config))
     }
 
     /// A delayed timer can observe both deadlines expired. Only attribute

@@ -173,6 +173,22 @@ fn collect((mut response, mut body): (StreamResponse, Vec<u8>)) -> io::Result<Ve
 }
 
 #[test]
+fn route_injected_credentials_and_cache_directives_prevent_proxy_cache_fills() {
+    for rule in [
+        "proxy_set_headers = { Authorization = 'Bearer service' }",
+        "proxy_add_headers = { cookie = 'tenant=a' }",
+        "proxy_set_headers = { Cache-Control = 'no-store' }",
+        "proxy_set_headers = { Range = 'bytes=1-' }",
+        "proxy_add_headers = { If-None-Match = '*' }",
+    ] {
+        let proxy = Proxy::with_get_options(rule);
+        let wire = "Content-Length: 3\r\n\r\nabc";
+        assert_eq!(collect(proxy.forward("GET", wire)).unwrap(), b"abc");
+        assert!(matches!(proxy.request("GET"), Reply::Pending(_)), "{rule}");
+    }
+}
+
+#[test]
 fn cached_get_and_head_include_the_entire_http1_prefetch_and_reader_tail() {
     for size in [6144, 12288] {
         let proxy = Proxy::new();

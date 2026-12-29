@@ -690,6 +690,34 @@ fn reverse_proxy_tls_streams_upload_and_chunked_reply_then_reuses_connection() {
 }
 
 #[test]
+fn route_connect_timeout_bounds_the_tls_handshake() {
+    let mut runtime = Runtime::start();
+    let origin = Origin::signed(&runtime.directory.0, None);
+    install_routes(
+        &mut runtime,
+        &format!(
+            r#"
+[[modules.http.routes]]
+path = "/connect"
+proxy_pass = "https://{}"
+proxy_tls = {{ ca_file = "ca.pem", handshake_timeout_ms = 5000 }}
+proxy_connect_timeout_ms = 250
+proxy_response_timeout_ms = 5000
+"#,
+            origin.listener.local_addr().unwrap()
+        ),
+    );
+    let client = request(&runtime, "/connect");
+    let mut stalled = accept_origin(&origin.listener);
+    let mut record_type = [0];
+    stalled.read_exact(&mut record_type).unwrap();
+    assert_eq!(record_type, [22], "expected a TLS handshake");
+    // The client read limit is two seconds, below both 5 s fallback timers.
+    expect_status(client, 504);
+    stop(&mut runtime);
+}
+
+#[test]
 fn reverse_proxy_tls_handshake_deadline_returns_504() {
     let mut runtime = Runtime::start();
     let origin = Origin::new(&mut runtime);

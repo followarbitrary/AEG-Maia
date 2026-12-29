@@ -307,6 +307,8 @@ fn parse_response(ctx: Option<&HttpContext>, fields: Vec<Field>) -> Result<Respo
 pub(super) struct Opening {
     version: ProxyHttpVersion,
     fields: Vec<Field>,
+    // Uncompressed field section size without the selected authority's value.
+    base_size: usize,
     stream: Option<Stream>,
     flight: Option<Arc<Flight>>,
     waiting: Option<Waiter>,
@@ -318,9 +320,15 @@ pub(super) struct Opening {
 
 impl Opening {
     pub(super) fn new(version: ProxyHttpVersion, fields: Vec<Field>) -> Box<Self> {
+        // The fields are bounded at admission. Only :authority may change
+        // on failover, so repeated DNS, connect and TLS polls need no scan.
+        let base_size = fields.iter().fold(32 + b":authority".len(), |n, (k, v)| {
+            n + 32 + k.len() + v.len()
+        });
         Box::new(Self {
             version,
             fields,
+            base_size,
             stream: None,
             flight: None,
             waiting: None,
@@ -358,10 +366,7 @@ impl Opening {
 
     // Retain the original fields for failover; both encoders borrow the
     // exact same payloads, including when checkout probes multiple sockets.
-    fn request<'a>(
-        original: &'a [Field],
-        authority: &'a str,
-    ) -> Result<Vec<RequestField<'a>>, u16> {
+    fn request<'a>(original: &'a [Field], authority: &'a str) -> Vec<RequestField<'a>> {
         let mut fields = Vec::with_capacity(original.len() + 1);
         fields.push((b":authority".as_slice(), authority.as_bytes()));
         fields.extend(
@@ -369,11 +374,7 @@ impl Opening {
                 .iter()
                 .map(|(name, value)| (name.as_ref(), value.as_slice())),
         );
-        let size: usize = fields.iter().map(|(k, v)| k.len() + v.len() + 32).sum();
-        if size > request::MAX_HEAD_BYTES {
-            return Err(431);
-        }
-        Ok(fields)
+        fields
     }
 
     fn connect(
@@ -383,6 +384,9 @@ impl Opening {
         waker: &Waker,
     ) -> Result<Option<ExchangePoll>, u16> {
         let origin = &relay.origin;
+        if self.base_size + origin.authority().len() > request::MAX_HEAD_BYTES {
+            return Err(431);
+        }
         let dial = &mut relay.dial;
         let pool = &worker.upstreams;
         // DNS completion belongs to the downstream task, including when
@@ -402,7 +406,7 @@ impl Opening {
                 version: self.version,
                 endpoint: peers.iter().next().ok_or(502u16)?,
             };
-            let fields = Self::request(&self.fields, origin.authority())?;
+            let fields = Self::request(&self.fields, origin.authority());
             match pool
                 .extended
                 .checkout(route, peers, &fields, waker)
@@ -465,7 +469,7 @@ impl Opening {
         };
         let fields = match request {
             Some(fields) => fields,
-            None => Self::request(&self.fields, origin.authority())?,
+            None => Self::request(&self.fields, origin.authority()),
         };
         self.stream = Some(
             Stream::first(
@@ -731,7 +735,11 @@ mod tests {
         );
         let endpoint = RemoteEndpoint::new(([127, 0, 0, 1], 443).into()).unwrap();
         let handler = ReverseProxyHandler::new(endpoint)
-            .with_http_version(ProxyHttpVersion::V2)
+            .with_route_options(&crate::RouteConfig {
+                proxy_http_version: Some(ProxyHttpVersion::V2),
+                proxy_response_timeout_ms: Some(45_000),
+                ..Default::default()
+            })
             .unwrap();
         let mut req = super::super::tests::test_request();
         req.method = "POST".into();
@@ -771,6 +779,7 @@ mod tests {
             panic!()
         };
         let mut upload = relay.take_upload().expect("pending request writer");
+        assert_eq!(upload.proxy_response_timeout_ms(), Some(45_000));
         assert!(!upload.large_http2_uploads());
         assert_eq!(response.length, None);
         assert!(matches!(poll(&mut *upload), ExchangePoll::Wait(_)));
@@ -960,6 +969,44 @@ mod tests {
     }
 
     #[test]
+    fn oversized_route_headers_are_rejected_before_dns_even_on_private_connections() {
+        use crate::{Exchange, HttpConfig, ReverseProxyHandler};
+        use aeg_maia::{net::Connector, timer::TimerService};
+
+        for version in [ProxyHttpVersion::V2, ProxyHttpVersion::V3] {
+            // The rule fits by itself. Generated fields and section overhead
+            // push the complete upstream request over the limit.
+            let route = crate::RouteConfig {
+                proxy_pass: Some("https://localhost:443".into()),
+                proxy_http_version: Some(version),
+                proxy_tls: Some(crate::ProxyTlsConfig {
+                    verify: false,
+                    ..Default::default()
+                }),
+                proxy_add_headers: [("X".into(), "a".repeat(request::MAX_HEAD_BYTES - 128))].into(),
+                ..Default::default()
+            };
+            let handler =
+                ReverseProxyHandler::from_route(&route, None, &Default::default()).unwrap();
+            for private in [false, true] {
+                let worker = ExchangeContext::new(
+                    Connector::new(),
+                    TimerService::new(),
+                    &HttpConfig::default(),
+                );
+                let mut req = super::super::tests::test_request();
+                if private {
+                    req.headers.push(header("Authorization", "NTLM token"));
+                }
+                let mut relay = handler.start(&req, false).unwrap();
+                assert_eq!(relay.poolable, !private);
+                // A cold DNS lookup would return Wait on this first poll.
+                assert_eq!(relay.poll(&worker, Waker::noop(), true).err(), Some(431));
+            }
+        }
+    }
+
+    #[test]
     fn ordinary_responses_allow_streaming_lengths_and_validate_framing() {
         for (status, length) in [("200", "65537"), ("304", "65537"), ("205", "0")] {
             let head = parse_response(
@@ -1053,7 +1100,11 @@ mod tests {
             .unwrap();
         let opening = Opening::new(ProxyHttpVersion::V3, request);
         for authority in ["server.example:443", "[::1]:8443"] {
-            let request = Opening::request(&opening.fields, authority).unwrap();
+            let request = Opening::request(&opening.fields, authority);
+            assert_eq!(
+                request_section_size(&request).unwrap(),
+                opening.base_size + authority.len()
+            );
             assert_eq!(request[0].1.as_ptr(), authority.as_ptr());
             for ((name, value), (n, v)) in request[1..].iter().zip(&opening.fields) {
                 assert_eq!(name.as_ptr(), n.as_ptr());

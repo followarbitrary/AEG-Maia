@@ -15,6 +15,7 @@ use crate::config::HttpConfig;
 use crate::exchange::{Pause, Progress};
 use crate::reverse_proxy::{Relay, RelayPoll};
 use crate::scheduler::{TickResult, WriteProgress};
+use crate::timeout::ResponseWait;
 use crate::types::{
     AccessFields, AccessLog, BodyMode, Exchange, ExchangePoll, Handler, HttpContext, Reply, Version,
 };
@@ -455,12 +456,6 @@ impl State {
         absolute.into_iter().chain(rate).min()
     }
 
-    fn waiting_for_proxy_head(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|p| p.exchange.as_ref().uses_proxy_timeouts())
-    }
-
     fn keep_proxy_watch(&self) -> bool {
         let (Some(pending), Some(ctx)) = (&self.pending, &self.exchanges) else {
             return false;
@@ -505,21 +500,29 @@ impl State {
         let idle = if self.keep_alive_between_requests() {
             Duration::from_millis(config.effective_keep_alive_timeout_ms())
         } else {
-            config.response_wait(self.waiting_for_proxy_head())
+            self.pending
+                .as_ref()
+                .map_or(ResponseWait::Idle, |p| {
+                    ResponseWait::for_exchange(p.exchange.as_ref())
+                })
+                .duration(config)
         };
         self.last_activity.checked_add(idle)
     }
 
-    fn active_read_deadline(&self, config: &HttpConfig) -> Option<Instant> {
-        if !self.closed
-            && (self.output.is_empty()
-                || self.interim
-                || self.duplex.as_ref().is_some_and(|u| u.complete.is_none()))
-        {
-            self.read_deadline(config)
-        } else {
-            None
+    fn active_request_deadline(&self, config: &HttpConfig) -> Option<Instant> {
+        if self.closed {
+            return None;
         }
+        if let Some(upload) = &self.duplex {
+            if let Some((writer, since)) = &upload.complete {
+                let wait = ResponseWait::for_exchange(writer.as_ref());
+                return since.checked_add(wait.duration(config));
+            }
+        } else if !self.output.is_empty() && !self.interim {
+            return None;
+        }
+        self.read_deadline(config)
     }
 
     fn deadline(&self, config: &HttpConfig) -> Option<Instant> {
@@ -527,7 +530,7 @@ impl State {
             .into_iter()
             .chain(self.drain_deadline)
             .chain(self.wake_at)
-            .chain(self.active_read_deadline(config))
+            .chain(self.active_request_deadline(config))
             .min()
     }
 
@@ -539,7 +542,7 @@ impl State {
                 self.duplex
                     .as_ref()
                     .and_then(|u| u.complete.as_ref())
-                    .map_or(0, |u| u.buffered_bytes()),
+                    .map_or(0, |(writer, _)| writer.buffered_bytes()),
             )
             .saturating_add(
                 self.tunnel
@@ -665,7 +668,7 @@ impl State {
             if let Some(end) = self.deadline(config).filter(|end| now >= *end) {
                 if was_waiting
                     && self.drain_deadline != Some(end)
-                    && self.active_read_deadline(config) != Some(end)
+                    && self.active_request_deadline(config) != Some(end)
                     && self.write_started.is_some_and(|start| {
                         self.write_progress.source_timed_out(config, start, now)
                     })
@@ -1706,7 +1709,8 @@ impl State {
             self.request_started = (!self.input.is_empty()).then_some(self.last_read);
             if let Some(writer) = upload {
                 self.duplex = Some(duplex::Upload {
-                    complete: Some(writer),
+                    // Preserve the request completion time across an early head.
+                    complete: Some((writer, self.last_activity)),
                     receiving: false,
                 });
             }

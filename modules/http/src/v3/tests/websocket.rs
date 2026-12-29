@@ -105,6 +105,21 @@ fn pump(stream: &mut Channel, s: &mut Session, now: u64, max: usize) -> Vec<u8> 
 }
 
 #[test]
+fn extended_connect_proxy_response_timeout_uses_the_route_until_upgrade() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut cfg = config();
+    cfg.proxy_response_timeout_ms = Some(10);
+    cfg.routes[0].proxy_pass = Some(listener.local_addr().unwrap().to_string());
+    cfg.routes[0].proxy_response_timeout_ms = Some(50);
+    let mut s = session(cfg);
+    let mut stream = s.open(&connect(&[]), false);
+    stream.tick(&mut s, 0).unwrap();
+    stream.tick(&mut s, 49).unwrap();
+    assert!(stream.drain().is_empty() && s.logs.is_empty());
+    stream.reply(&mut s, 50, 504);
+}
+
+#[test]
 fn extended_connect_requires_an_advertised_route_and_an_open_request_stream() {
     let mut disabled = Session::new(HttpConfig::default(), Echo);
     disabled

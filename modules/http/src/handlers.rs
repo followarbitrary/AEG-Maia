@@ -209,6 +209,7 @@ impl RouteHandlers<'_> {
         // scheduling, health and concurrency state.
         if route.websocket
             || route.proxy_http_version.is_some()
+            || route.has_proxy_overrides()
             || (upstream.group.balance == crate::ProxyBalance::Sticky
                 && route
                     .compression

@@ -671,6 +671,7 @@ mod tests {
     pub(super) fn route(port: u16) -> Route {
         Route {
             key: Arc::new(PoolKey {
+                proxy_host: None,
                 site: None,
                 authority: "example.test".into(),
                 tls: None,
@@ -716,10 +717,21 @@ mod tests {
         assert!(matches!(checkout(other), Checkout::Dial(_)));
         let mut other = primary.clone();
         other.key = Arc::new(PoolKey {
+            proxy_host: None,
             site: None,
             authority: "other.test".into(),
             tls: None,
         });
+        assert!(matches!(checkout(other), Checkout::Dial(_)));
+        // A different route Host must not join another virtual host's dial.
+        let mut custom = route(80);
+        Arc::get_mut(&mut custom.key).unwrap().proxy_host = Some("custom.test".into());
+        let Checkout::Dial(_custom_leader) = checkout(custom.clone()) else {
+            panic!("custom authority joined the default dial")
+        };
+        assert!(matches!(checkout(custom), Checkout::Wait(_)));
+        let mut other = route(80);
+        Arc::get_mut(&mut other.key).unwrap().proxy_host = Some("other.test".into());
         assert!(matches!(checkout(other), Checkout::Dial(_)));
         // An identical origin in another site cannot join this dial.
         let mut local = route(80);

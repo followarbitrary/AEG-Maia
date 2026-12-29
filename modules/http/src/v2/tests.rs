@@ -413,6 +413,39 @@ fn streaming_handler_sees_metadata_after_validation_and_finishes_after_trailers(
 }
 
 #[test]
+fn proxy_response_timeout_is_per_stream_even_on_one_named_upstream() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let value = toml::from_str(&format!(
+        r#"
+            version = "v2"
+            proxy_response_timeout_ms = 80
+            [upstreams.shared]
+            backends = [{{address = "{}"}}]
+            [[routes]]
+            proxy_upstream = "shared"
+            proxy_response_timeout_ms = 30
+            [[routes]]
+            method = "POST"
+            proxy_upstream = "shared"
+        "#,
+        listener.local_addr().unwrap()
+    ))
+    .unwrap();
+    let mut client = Client::new();
+    client.cfg = HttpConfig::parse(Some(&value)).unwrap();
+    let router = crate::Router::new(&client.cfg).unwrap();
+    headers(&mut client.peer.input, 1, true, b"\x82\x86\x84\x01\x01a");
+    headers(&mut client.peer.input, 3, true, POST);
+    for (ms, finished) in [(0, 0), (29, 0), (30, 1), (79, 1), (80, 2)] {
+        assert!(client.tick_with(ms, &router));
+        assert_eq!(client.logs.len(), finished, "at {ms} ms");
+    }
+    assert_eq!(client.logs[0].method.as_deref(), Some("GET"));
+    assert_eq!(client.logs[1].method.as_deref(), Some("POST"));
+    assert!(client.logs.iter().all(|log| log.status == 504));
+}
+
+#[test]
 fn only_expired_source_waits_with_client_credit_mark_the_reader_failed() {
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Origin(Arc<AtomicBool>);

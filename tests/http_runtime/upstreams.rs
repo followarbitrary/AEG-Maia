@@ -187,6 +187,55 @@ proxy_upstream = "common"
 }
 
 #[test]
+fn named_upstream_routes_can_shorten_or_extend_the_response_timeout() {
+    for (global, route) in [(5000, 200), (200, 5000)] {
+        let origin = Origin::new("127.0.0.1");
+        let mut runtime =
+            Runtime::start_configured("route-timeout", "root", &["edge.test"], |text| {
+                let text = text.replace(
+                    "[modules.http]",
+                    &format!("[modules.http]\nproxy_response_timeout_ms = {global}"),
+                );
+                format!(
+                    r#"{text}
+[modules.http.upstreams.api]
+backends = [{{ address = "{}" }}]
+[[modules.http.routes]]
+path = "/custom"
+proxy_upstream = "api"
+proxy_response_timeout_ms = {route}
+[[modules.http.routes]]
+path = "/default"
+proxy_upstream = "api"
+"#,
+                    origin.authority
+                )
+            });
+        for (path, timeout) in [("/custom", route), ("/default", global)] {
+            let mut client = runtime.connect();
+            client.send(&format!(
+                "GET {path} HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n"
+            ));
+            let (mut peer, _) = upstream_request(&origin.listener, &format!("GET {path}"));
+            if timeout == 200 {
+                // The client's 2 s read timeout will fail the test for a 5 s wait.
+                assert_eq!(client.response(false).status, 504);
+                peer.assert_closed();
+            } else {
+                // Both the initial response and the next body fragment take
+                // longer than the shorter of the two configured deadlines.
+                thread::sleep(Duration::from_millis(350));
+                peer.send("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\na");
+                thread::sleep(Duration::from_millis(350));
+                peer.send("b");
+                assert_eq!(client.response(false).body, b"ab");
+            }
+        }
+        runtime.stop();
+    }
+}
+
+#[test]
 fn reverse_proxy_smooth_weighted_round_robin_selects_before_pool_checkout() {
     let origins = [Origin::new("127.0.0.1"), Origin::new("localhost")];
     let mut runtime = balanced("GET", &origins[0].authority, &origins[1].authority, "");

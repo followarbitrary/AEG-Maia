@@ -72,6 +72,7 @@ impl Probe {
         };
         let relay = Relay {
             origin,
+            overrides: None,
             selected: None,
             worker_slot: None,
             group_slot: None,

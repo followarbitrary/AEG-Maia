@@ -6,6 +6,7 @@ use super::{Action, Target, Upgrade, handshake, local, tunnel};
 use crate::exchange::{Pause, Progress, Source};
 use crate::response::{Body, Outbound};
 use crate::reverse_proxy::RelayPoll;
+use crate::timeout::ResponseWait;
 use crate::{Exchange, ExchangeContext, Handler, Header, HttpConfig, HttpContext, Response};
 use std::io::{self, Read, Write};
 use std::task::Waker;
@@ -18,6 +19,7 @@ pub(crate) fn enabled(cfg: &HttpConfig) -> bool {
 pub(crate) struct Opening {
     request: Option<Result<Upgrade, Response>>,
     started: Instant,
+    wait: ResponseWait,
     wake_at: Option<Instant>,
     paused: Option<Pause>,
 }
@@ -65,9 +67,17 @@ impl Opening {
     }
 
     fn from_request(request: Result<Upgrade, Response>, now: Instant) -> Box<Self> {
+        let wait = match &request {
+            Ok(Upgrade {
+                target: Target::Proxy { relay, .. },
+                ..
+            }) => ResponseWait::for_exchange(relay.as_ref()),
+            _ => ResponseWait::Proxy,
+        };
         Box::new(Self {
             request: Some(request),
             started: now,
+            wait,
             wake_at: None,
             paused: None,
         })
@@ -96,7 +106,7 @@ impl Opening {
     }
 
     pub(crate) fn deadline(&self, cfg: &HttpConfig) -> Instant {
-        let end = self.started + cfg.response_wait(true);
+        let end = self.started + self.wait.duration(cfg);
         self.wake_at.map_or(end, |at| end.min(at))
     }
 
@@ -155,7 +165,7 @@ impl Opening {
                 mut relay,
                 upstream,
             } => {
-                if now >= self.started + cfg.response_wait(true) {
+                if now >= self.started + self.wait.duration(cfg) {
                     return Err(crate::timeout::exchange_timeout(
                         Some(relay.as_mut()),
                         self.paused,

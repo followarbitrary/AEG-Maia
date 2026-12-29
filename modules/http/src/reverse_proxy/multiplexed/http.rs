@@ -141,10 +141,10 @@ impl Opening {
         let (buffered_bytes, trailers_possible) = stream.response_info();
         let stream = if duplex {
             let stream = Arc::new(stream);
-            relay.continuation = Some(Box::new(Upload {
-                body: std::mem::take(&mut relay.upload),
-                destination: Destination::Multiplexed(stream.clone()),
-            }));
+            relay.continuation = Some(Upload::take(
+                relay,
+                Destination::Multiplexed(stream.clone()),
+            ));
             ResponseStream::Duplex(stream)
         } else {
             ResponseStream::Exclusive(stream)

@@ -2873,6 +2873,192 @@ fn read_gzip(path: &Path) -> String {
     contents
 }
 
+// A sparse file keeps the paced compressor busy for at least eight seconds
+// at 64 KiB per 4 ms, without writing or decoding 128 MiB in the test.
+fn start_slow_log_compression(runtime: &Runtime) -> (PathBuf, PathBuf) {
+    const SIZE: u64 = 128 * 1024 * 1024;
+    OpenOptions::new()
+        .append(true)
+        .open(runtime.directory.0.join("app.log"))
+        .unwrap()
+        .set_len(SIZE)
+        .unwrap();
+    poll("large archive being compressed", || {
+        let part =
+            log_archives(runtime).find(|p| p.extension().is_some_and(|ext| ext == "part"))?;
+        let raw = part.with_extension("").with_extension("");
+        (raw.metadata().ok()?.len() >= SIZE).then_some((raw, part))
+    })
+}
+
+// Wait on the inode change and the actual worker descriptors. A full second
+// allows plenty of scheduling slack but cannot hide waiting on the large gzip.
+fn rotate_log_block(runtime: &Runtime, marker: u8) {
+    use std::os::unix::fs::MetadataExt;
+
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let workers = runtime.children();
+    let mut current = OpenOptions::new().append(true).open(&active).unwrap();
+    let before = current.metadata().unwrap().ino();
+    current.write_all(&[marker; 4096]).unwrap();
+    let start = Instant::now();
+    poll("size rotation and worker file switch", || {
+        if active.metadata().ok()?.ino() != before
+            && workers
+                .iter()
+                .all(|&pid| log_fds(pid) == std::slice::from_ref(&active))
+        {
+            return Some(());
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "rotation blocked for marker {marker}"
+        );
+        None
+    });
+}
+
+fn assert_log_block(path: &Path, marker: u8) {
+    let bytes = if path.extension().is_some_and(|ext| ext == "gz") {
+        read_gzip(path).into_bytes()
+    } else {
+        fs::read(path).unwrap()
+    };
+    // The asynchronous worker may also have flushed startup messages.
+    let block = [marker; 4096];
+    assert!(
+        bytes.windows(block.len()).any(|w| w == block),
+        "missing marker {marker} in {path:?}"
+    );
+}
+
+#[test]
+fn logging_rotation_keeps_switching_files_while_gzip_is_busy() {
+    let mut runtime = logging_runtime(
+        "logging-backlog",
+        2,
+        "[logging.rotation]\nmax_bytes = 4096\ncompress = true\n",
+    );
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let (raw, part) = start_slow_log_compression(&runtime);
+    for marker in b'1'..=b'3' {
+        rotate_log_block(&runtime, marker);
+        assert!(
+            raw.exists() && part.exists(),
+            "first gzip must still be in progress"
+        );
+    }
+    // Interrupt the long compression. Every cut must be retained without
+    // publishing an incomplete stream or leaving temporary files behind.
+    runtime.stop();
+    assert!(!part.exists());
+    let mut archives: Vec<_> = log_archives(&runtime).collect();
+    archives.sort();
+    assert_eq!(archives.len(), 4, "{archives:?}");
+    assert_eq!(archives[0], raw);
+    for (path, marker) in archives[1..].iter().zip(b'1'..=b'3') {
+        assert_log_block(path, marker);
+    }
+}
+
+#[test]
+fn logging_rotation_keep_expires_gzip_and_cancels_obsolete_compression() {
+    let mut runtime = logging_runtime(
+        "logging-keep-backlog",
+        1,
+        "[logging.rotation]\nmax_bytes = 4096\ncompress = true\nkeep = 2\n",
+    );
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    rotate_log_block(&runtime, b'a');
+    let first = poll("initial complete gzip", || {
+        log_archives(&runtime).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+    });
+    let (raw, part) = start_slow_log_compression(&runtime);
+
+    // The in-progress archive counts as one cut. The previous gzip must
+    // expire promptly even though its successor has barely started.
+    rotate_log_block(&runtime, b'c');
+    let start = Instant::now();
+    poll("earlier gzip pruned during compression", || {
+        assert!(
+            raw.exists() && part.exists(),
+            "second cut is still within keep"
+        );
+        if !first.exists() {
+            return Some(());
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "retention blocked by gzip"
+        );
+        None
+    });
+
+    // Now the in-progress cut itself expires. Its output must never reappear.
+    rotate_log_block(&runtime, b'd');
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let start = Instant::now();
+    poll("obsolete compressor and files released", || {
+        if raw.exists() || part.exists() {
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "expired gzip not cancelled"
+            );
+            return None;
+        }
+        let names: Vec<_> = log_archives(&runtime).collect();
+        (names.len() == 2 && log_fds(runtime.master.id()) == std::slice::from_ref(&active))
+            .then_some(())
+    });
+    runtime.stop();
+    let mut archives: Vec<_> = log_archives(&runtime).collect();
+    archives.sort();
+    assert_eq!(archives.len(), 2, "{archives:?}");
+    for (path, marker) in archives.iter().zip(b'c'..=b'd') {
+        assert_log_block(path, marker);
+    }
+}
+
+#[test]
+fn logging_rotation_keep_preserves_a_live_writer_until_release() {
+    use std::os::fd::AsRawFd;
+
+    let mut runtime = logging_runtime(
+        "logging-keep-writer",
+        1,
+        "[logging.rotation]\nmax_bytes = 4096\nkeep = 1\n",
+    );
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let mut writer = OpenOptions::new()
+        .append(true)
+        .open(runtime.directory.0.join("app.log"))
+        .unwrap();
+    // Model a draining writer outside this master's acknowledgement set.
+    // SAFETY: the file remains open until the explicit drop below.
+    assert_eq!(
+        unsafe { libc::flock(writer.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
+        0
+    );
+    rotate_log_block(&runtime, b'a');
+    let pinned = log_archives(&runtime).next().unwrap();
+    rotate_log_block(&runtime, b'b');
+    let previous = log_archives(&runtime).find(|p| p != &pinned).unwrap();
+    rotate_log_block(&runtime, b'c');
+    poll("unlocked older cut pruned", || {
+        (!previous.exists()).then_some(())
+    });
+    writer.write_all(b"last record\n").unwrap();
+    assert!(fs::read(&pinned).unwrap().ends_with(b"last record\n"));
+
+    drop(writer);
+    rotate_log_block(&runtime, b'd');
+    poll("released cut pruned", || {
+        (log_archives(&runtime).count() == 1 && !pinned.exists()).then_some(())
+    });
+    runtime.stop();
+    assert_log_block(&log_archives(&runtime).next().unwrap(), b'd');
+}
+
 #[test]
 fn logging_rotation_by_size_compresses_and_retains_complete_archives() {
     let mut runtime = logging_runtime(

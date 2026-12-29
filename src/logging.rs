@@ -83,6 +83,10 @@ pub struct LogConfig {
     pub directory: PathBuf,
     pub format: String,
     pub outputs: LogOutputs,
+    /// Per-worker capacity, in rendered records.
+    pub worker_queue_records: usize,
+    /// Maximum time to wait for a full worker queue. Zero keeps submission nonblocking.
+    pub worker_queue_wait_ms: u64,
     pub rotation: LogRotation,
 }
 
@@ -119,6 +123,8 @@ impl Default for LogConfig {
             directory: std::env::temp_dir().join("maia"),
             format: DEFAULT_FORMAT.into(),
             outputs: LogOutputs::default(),
+            worker_queue_records: 1024,
+            worker_queue_wait_ms: 0,
             rotation: LogRotation::default(),
         }
     }
@@ -269,6 +275,12 @@ impl LogConfig {
     /// output. Duplicate output strings (including equivalent null aliases) fail.
     pub fn validate(&self) -> Result<(), String> {
         self.rotation.validate()?;
+        if self.worker_queue_wait_ms > 1000 {
+            return Err("logging.worker_queue_wait_ms must be in 0..=1000".into());
+        }
+        if !(1..=65536).contains(&self.worker_queue_records) {
+            return Err("logging.worker_queue_records must be in 1..=65536".into());
+        }
         if self.directory.as_os_str().is_empty() {
             return Err("log directory cannot be empty".into());
         }
@@ -477,6 +489,10 @@ enum Sink {
 
 #[derive(Debug)]
 struct Inner {
+    #[cfg(any(target_os = "linux", windows, test))]
+    worker_queue_records: usize,
+    #[cfg(any(target_os = "linux", windows, test))]
+    worker_queue_wait_ms: u64,
     variables: variables::Registry,
     parts: Vec<Part>,
     routes: [Vec<Sink>; 5],
@@ -619,6 +635,10 @@ impl Logger {
         Ok(Self {
             queue: None,
             inner: Arc::new(Inner {
+                #[cfg(any(target_os = "linux", windows, test))]
+                worker_queue_records: config.worker_queue_records,
+                #[cfg(any(target_os = "linux", windows, test))]
+                worker_queue_wait_ms: config.worker_queue_wait_ms,
                 variables: vars,
                 parts,
                 routes,
@@ -730,7 +750,8 @@ impl Logger {
     /// failure rejects this record without changing routes or future records.
     /// Disabled routes never query the context or format the message.
     /// In workers success means the rendered record was queued. A full queue
-    /// drops the new record and returns `WouldBlock`; a stopped writer returns
+    /// drops the new record and returns `WouldBlock` after the optional
+    /// capacity wait (zero by default). A stopped writer returns
     /// `BrokenPipe`. Standalone and master loggers return sink errors directly.
     pub fn log_with_context(
         &self,
@@ -2980,6 +3001,8 @@ mod tests {
         let logger = Logger {
             queue: None,
             inner: Arc::new(Inner {
+                worker_queue_records: LogConfig::default().worker_queue_records,
+                worker_queue_wait_ms: 0,
                 variables: builtin_variables(),
                 parts: parse_template("{message}").unwrap(),
                 routes,
@@ -3006,6 +3029,14 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn worker_does_not_block_on_slow_output_and_rejects_excess_records() {
+        assert_eq!(LogConfig::default().worker_queue_records, 1024);
+        for capacity in [1024, 4096] {
+            check_blocked_worker_queue(capacity);
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_blocked_worker_queue(capacity: usize) {
         use std::io::Read;
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
         use std::time::Duration;
@@ -3024,23 +3055,30 @@ mod tests {
         sink.set_write_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut logger = Logger::default().with_context("worker", Some(1), Some(0));
+        let mut logger = Logger::open(&LogConfig {
+            worker_queue_records: capacity,
+            format: "{message}".into(),
+            ..LogConfig::default()
+        })
+        .unwrap()
+        .with_context("worker", Some(1), Some(0));
         let inner = Arc::get_mut(&mut logger.inner).unwrap();
-        inner.parts = parse_template("{message}").unwrap();
         inner
             .files
             .push(RwLock::new(Arc::new(File::from(OwnedFd::from(sink)))));
         inner.routes[Level::Info.index()] = vec![Sink::File(0)];
         let (logger, writer) = logger.with_worker_writer().unwrap();
         let mut sent = 0;
-        for _ in 0..2048 {
+        // A blocked writer can hold one file batch of up to 1024 short
+        // records in addition to those still in the queue.
+        for _ in 0..=capacity + 1024 {
             match logger.info("test", "queued") {
                 Ok(()) => sent += 1,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 other => panic!("unexpected queue result: {other:?}"),
             }
         }
-        assert!((1024..=1088).contains(&sent));
+        assert!((capacity..=capacity + 1024).contains(&sent));
         assert_eq!(logger.dropped_records(), 1);
         peer.read_exact(&mut vec![0; filled]).unwrap();
         let expected = "queued\n".repeat(sent);

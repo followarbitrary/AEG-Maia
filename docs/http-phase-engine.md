@@ -110,7 +110,7 @@ impl PhaseHandler for Gate {
 
 Content 回调此时只看到请求头。依赖正文的业务使用已有的 `Handler::prepare_upload`、`begin_body`、`BodySink` 和 `Exchange`。执行器保留 `Reply::Buffered`、`Stream`、`Pending` 及缓存专用的传输路径。等待访问判定的任务用 `buffered_bytes` 报告持有量，重新轮询后更新预算。任务在 Pending 前注册对应 Waker，在 Drop 中撤销定时器和外部等待。
 
-Linux 将普通 TCP 就绪事件直接交给 HTTP。[控制协议 v7](../src/ipc.rs) 的 Init 快照在 `workers` 之后编码 `process.network_event_batch`，控制新一代 Worker 每次 epoll 等待最多返回的事件数，默认 512。阶段任务的异步完成、定时器和预算耗尽后的续跑仍使用 [Worker 调度队列](../modules/http/src/scheduler.rs)，无需等待新的网络事件。
+Linux 将普通 TCP 就绪事件直接交给 HTTP。[控制协议 v8](../src/ipc.rs) 的 Init 快照在 `workers` 之后编码 `process.network_event_batch`，控制新一代 Worker 每次 epoll 等待最多返回的事件数，默认 512。阶段任务的异步完成、定时器和预算耗尽后的续跑仍使用 [Worker 调度队列](../modules/http/src/scheduler.rs)，无需等待新的网络事件。
 
 - [HTTP/1](../modules/http/src/v1/connection.rs) 保留已解析的头、同包正文和后续流水请求，唤醒时无需额外网络输入。无正文拒绝可继续使用连接。未消费上传时错误响应后关闭。
 - [HTTP/2](../modules/http/src/v2/stream.rs) 按流订阅唤醒，约束等待中的 DATA 和流控窗口，允许兄弟流先完成。RST 释放原任务。
@@ -149,7 +149,7 @@ macOS ARM64 的 core 和 HTTP 单测分别通过 405 和 738 项。Linux ARM64 �
 - [阶段单测](../modules/http/src/phase/tests.rs)验证九阶段顺序、优先级同值时的顺序、启动去重和逆序回滚、路径循环、缓存命中前检查、重复挂起和取消。各协议的测试还覆盖同包正文、兄弟流并行、超时与唤醒竞争、RST 后迟到的唤醒、内存增长与释放。
 - [Linux 进程回归](../tests/http_runtime/phases.rs)在真实 SIGHUP 前后验证 HTTP/1 挂起上传时的 IP 占用和 `100 Continue`、HTTP/2 两步 GOAWAY 后的原流恢复、候选配置回滚和优先级切换。
 - [HTTP/3 互操作](../tools/http-load/reload/h3_linux_test.go)使用 quic-go v0.48.2 的单连接客户端直接发起请求。每个旧代在同一连接上阻塞 3 条流，正常换代先验证新连接，再逐代放行原流，逐字节比对每条 128 KiB 响应。无自动重试和 HTTP/1 降级。另测同端口切到 TCP、混合监听移除再添加、上游等待 450 毫秒超过单项 300 毫秒期限、换代后优雅退出。POST 场景在每条旧流的前 4096 字节到达上游后重载，随后完成 140000 字节上传和 FIN。客户端延后 300 毫秒读取响应，以覆盖已确认未读完的情况。
-- 优雅停机也可能恰好发生在旧代撤权与新代获权之间。此时 Master 发送 `QuitAwaitUdp`，已提交的新代立即停止接纳新请求，等待交接完成，只启用旧 QUIC 流的转交。该消息在当前控制协议 v7 中为类型 12。测试暂停旧 Worker，使其无法确认撤权，在新代激活并收到停机指令后恢复旧 Worker，验证其 3 条原流都能完成。
+- 优雅停机也可能恰好发生在旧代撤权与新代获权之间。此时 Master 发送 `QuitAwaitUdp`，已提交的新代立即停止接纳新请求，等待交接完成，只启用旧 QUIC 流的转交。该消息在当前控制协议 v8 中为类型 12。测试暂停旧 Worker，使其无法确认撤权，在新代激活并收到停机指令后恢复旧 Worker，验证其 3 条原流都能完成。
 
 ## 初次重构性能对比
 

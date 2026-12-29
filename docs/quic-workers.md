@@ -76,7 +76,7 @@ Linux 删除监听或优雅停机时，客户端换地址后发来的包可能�
 
 Windows 的 `0eb65e2` 原版不接收握手转交，直接升级时可能关闭在途握手。若能在接入连接前准备旧端，可先应用[旧端兼容补丁](../tools/http-load/upgrade/legacy/README.md)，之后在同一 UDP 地址上[持续建连并直接升级](http3-direct-upgrade.md)。仅替换接管端无法改变已运行的原版进程。已有[双后端入口](../tools/http-load/quic-ingress/README.md)的环境也可让新连接先转到就绪的备用实例，详见[首次切流验证](http3-upload-cutover.md)。
 
-每个 master 与自己启动的 worker 使用独立的控制通道。当前控制协议 v7 的 `QuitAwaitUdp`（类型 12）只用于同一 master 内的优雅停机交接。
+每个 master 与自己启动的 worker 使用独立的控制通道。当前控制协议 v8 的 `QuitAwaitUdp`（类型 12）只用于同一 master 内的优雅停机交接。
 
 ## 容量与故障
 

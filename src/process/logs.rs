@@ -58,44 +58,140 @@ struct Archive {
     policy: LogRotation,
 }
 
+// Start at the normal supervisor tick. When traffic grows, aim halfway
+// to the estimated cut, with a floor even under extreme bursts.
+const SIZE_INTERVAL: Duration = Duration::from_millis(20);
+
+fn size_delay(elapsed: Duration, growth: u64, remaining: u64) -> Duration {
+    if growth == 0 {
+        return SIZE_INTERVAL;
+    }
+    let millis =
+        elapsed.as_millis().saturating_mul(u128::from(remaining)) / (2 * u128::from(growth));
+    Duration::from_millis(millis.clamp(4, SIZE_INTERVAL.as_millis()) as u64)
+}
+
+struct Output {
+    path: PathBuf,
+    opened: Instant,
+    sampled: Instant,
+    length: u64,
+    retry: Option<Instant>,
+}
+
 #[derive(Default)]
 pub(super) struct Management {
     pub(super) requested: bool,
     confirming: Option<usize>,
     // A predecessor has a separate control plane and may still be draining.
     pub(super) predecessor: Option<super::upgrade::Predecessor>,
-    opened: BTreeMap<PathBuf, Instant>,
+    outputs: Vec<Output>,
+    size_check: Option<Instant>,
     pending: BTreeMap<usize, Transfer>,
-    archives: VecDeque<Archive>,
-    compression: Option<archive::Compression>,
-    pruning: Option<archive::Pruner>,
+    // Never overlap descriptor transfers. Only this batch waits for ACKs.
+    switching: Vec<Archive>,
+    compressor: archive::Compressor,
+    overflow_warning: Option<Instant>,
+    retention: VecDeque<(PathBuf, u32)>,
+    pruning: Option<(PathBuf, archive::Pruner)>,
+    compress_next: bool,
     archive_after: Option<Instant>,
 }
 
 impl Management {
     pub(super) fn reset_intervals(&mut self, config: &LogConfig) {
-        self.opened.clear();
+        let now = Instant::now();
+        self.size_check = config.rotation.max_bytes.map(|_| now + SIZE_INTERVAL);
+        self.outputs.clear();
         if config.rotation.enabled() {
-            let now = Instant::now();
-            self.opened
-                .extend(config.file_paths().into_iter().map(|path| (path, now)));
+            self.outputs
+                .extend(config.file_paths().into_iter().map(|path| Output {
+                    path,
+                    opened: now,
+                    sampled: now,
+                    length: 0,
+                    retry: None,
+                }));
         }
+    }
+
+    // Re-evaluate outstanding scans on reload. A cursor using the old keep
+    // value must not prune files published under a more generous policy.
+    pub(super) fn reconfigure(&mut self, config: &LogConfig) {
+        self.reset_intervals(config);
+        if let Some((path, _)) = self.pruning.take() {
+            if let Some(keep) = config.rotation.keep {
+                self.schedule_retention(path, keep);
+            }
+        }
+        let paths: BTreeSet<_> = self.outputs.iter().map(|output| &output.path).collect();
+        self.retention.retain_mut(|(path, keep)| {
+            if let Some(limit) = config.rotation.keep {
+                *keep = limit;
+                return paths.contains(path);
+            }
+            false
+        });
+        for archive in &mut self.switching {
+            if paths.contains(&archive.active) {
+                archive.policy.keep = config.rotation.keep;
+            }
+        }
+    }
+
+    fn due(&mut self, health: bool) -> bool {
+        let Some(next) = self.size_check.as_mut() else {
+            return health && !self.outputs.is_empty();
+        };
+        let now = Instant::now();
+        if now < *next {
+            return false;
+        }
+        // Advance even during a reload or a stalled transfer: an overdue
+        // deadline must never keep the supervisor in a zero-wait loop.
+        *next = now + SIZE_INTERVAL;
+        true
     }
 
     pub(super) fn poll_limit(&self) -> Duration {
         let idle = Duration::from_millis(20);
-        if self.pending.is_empty() {
-            if let Some(at) = self.archive_after {
-                return at.saturating_duration_since(Instant::now()).min(idle);
-            }
-        }
-        idle
+        let next = match (self.size_check, self.archive_after) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => return idle,
+        };
+        next.saturating_duration_since(Instant::now()).min(idle)
     }
 
     #[cfg(target_os = "linux")]
     pub(super) fn close_in_child(&self, fds: &mut Vec<RawFd>) {
-        if let Some(job) = &self.compression {
-            fds.extend(job.fds());
+        self.compressor.close_in_child(fds);
+    }
+
+    fn schedule_retention(&mut self, path: PathBuf, keep: u32) {
+        // A new cut during a scan requests one more pass. Never restart a
+        // large directory before reaching its end.
+        if !self.retention.iter().any(|(p, _)| p == &path) {
+            self.retention.push_back((path, keep));
+        }
+    }
+
+    fn release_archives(&mut self, logger: &Logger) {
+        for archive in std::mem::take(&mut self.switching) {
+            if let Some(keep) = archive.policy.keep {
+                self.schedule_retention(archive.active, keep);
+            }
+            if archive.policy.compress && !self.compressor.enqueue(archive.raw, archive.id) {
+                let now = Instant::now();
+                if self.overflow_warning.is_none_or(|next| now >= next) {
+                    self.overflow_warning = Some(now + Duration::from_secs(60));
+                    logger.report(
+                        Level::Warn,
+                        "master",
+                        "master: log compression queue full, retaining plain archives subject to keep",
+                    );
+                }
+            }
         }
     }
 
@@ -186,57 +282,59 @@ fn archive_delay(work: Duration) -> Duration {
 }
 
 impl Master {
-    fn archive_step(&mut self) -> io::Result<bool> {
-        let logs = &mut self.logs;
-        let archive = logs.archives.front().unwrap();
-        if logs.pruning.is_none() {
-            if archive.policy.compress {
-                if logs.compression.is_none() {
-                    logs.compression = Some(archive::Compression::start(&archive.raw, archive.id)?);
-                }
-                if !logs.compression.as_mut().unwrap().step()? {
-                    return Ok(false);
-                }
-                logs.compression = None;
+    fn archive_step(&mut self) -> io::Result<()> {
+        // Retention takes priority over gzip. Do not publish a gzip in
+        // the middle of a scan that may still be holding the raw name.
+        if self.logs.pruning.is_none() {
+            // Reserve a turn between scans even if another busy log has
+            // already requested retention. Otherwise gzip could starve.
+            if std::mem::take(&mut self.logs.compress_next) && !self.logs.compressor.is_empty() {
+                return self.logs.compressor.step();
             }
-            let Some(keep) = archive.policy.keep else {
-                return Ok(true);
+            let Some((path, keep)) = self.logs.retention.pop_front() else {
+                return self.logs.compressor.step();
             };
-            logs.pruning = Some(archive::Pruner::start(&archive.active, keep)?);
+            let scan = archive::Pruner::start(&path, keep)?;
+            self.logs.pruning = Some((path, scan));
         }
-        self.prune_logs()
+        if self.prune_logs()? {
+            self.logs.pruning = None;
+            self.logs.compress_next = !self.logs.compressor.is_empty();
+        }
+        Ok(())
     }
 
     fn progress_archive(&mut self) {
-        if self.logs.archives.is_empty() {
+        if self.logs.pruning.is_none()
+            && self.logs.retention.is_empty()
+            && self.logs.compressor.is_empty()
+        {
+            self.logs.archive_after = None;
             return;
         }
         let start = Instant::now();
         if self.logs.archive_after.is_some_and(|at| start < at) {
             return;
         }
-        match self.archive_step() {
-            Ok(false) => {}
-            result => {
-                self.logs.compression = None;
-                self.logs.pruning = None;
-                let archive = self.logs.archives.pop_front().unwrap();
-                if let Err(error) = result {
-                    self.logger.report(
-                        Level::Warn,
-                        "master",
-                        format_args!("master: archive {:?}: {error}", archive.raw),
-                    );
-                }
-            }
+        if let Err(error) = self.archive_step() {
+            self.logs.pruning = None;
+            self.logger.report(
+                Level::Warn,
+                "master",
+                format_args!("master: log archive maintenance: {error}"),
+            );
         }
-        self.logs.archive_after = (!self.logs.archives.is_empty()).then(|| {
-            let done = Instant::now();
-            done + archive_delay(done.duration_since(start))
-        });
+        let done = Instant::now();
+        self.logs.archive_after = Some(done + archive_delay(done.duration_since(start)));
     }
 
     pub(super) fn manage_logs(&mut self, health: bool) {
+        self.manage_switches(health);
+        // Never stall an older, already released batch on new worker ACKs.
+        self.progress_archive();
+    }
+
+    fn manage_switches(&mut self, health: bool) {
         if health
             && self
                 .logs
@@ -259,12 +357,14 @@ impl Master {
                 );
             }
         }
+        let automatic = self.logs.due(health);
         if !self.logs.pending.is_empty() {
             self.logs.progress(&self.children, &self.logger);
             if !self.logs.pending.is_empty() {
                 return;
             }
         }
+        self.logs.release_archives(&self.logger);
         if self.logs.predecessor.is_none() {
             if let Some(count) = self.logs.confirming.take() {
                 self.logger.report(
@@ -274,10 +374,7 @@ impl Master {
                 );
             }
         }
-        self.progress_archive();
 
-        let automatic =
-            health && self.config.logging.rotation.enabled() && self.logs.archives.is_empty();
         if (!self.logs.requested && !automatic)
             || self.stopping
             || self.active.is_none()
@@ -326,6 +423,7 @@ impl Master {
             return Ok(true);
         };
         let mut protected = vec![archive::file_id(&pid.file)?];
+        protected.extend(self.logs.switching.iter().map(|a| a.id));
         if let Ok((_, current)) = ConfigSource::open(&self.path) {
             protected.push(current.id);
         }
@@ -344,7 +442,12 @@ impl Master {
                 protected.push(archive::file_id(&file)?);
             }
         }
-        self.logs.pruning.as_mut().unwrap().step(&protected)
+        self.logs
+            .pruning
+            .as_mut()
+            .unwrap()
+            .1
+            .step(&protected, &mut self.logs.compressor)
     }
 
     /// Prepare every distinct active/draining path before switching any. A
@@ -441,15 +544,29 @@ impl Master {
         let config = &self.config.logging;
         let policy = config.rotation;
         let mut rotated = BTreeSet::new();
+        let mut delay = SIZE_INTERVAL;
         let now = Instant::now();
-        for (path, file) in config.file_paths().into_iter().zip(self.logger.files()) {
-            let since = self.logs.opened.entry(path.clone()).or_insert(now);
+        for (output, file) in self.logs.outputs.iter_mut().zip(self.logger.files()) {
+            if output.retry.is_some_and(|at| now < at) {
+                continue;
+            }
+            let path = &output.path;
             let result = (|| -> io::Result<()> {
                 let len = file.metadata()?.len();
+                if let Some(limit) = policy.max_bytes {
+                    let remaining = if len >= limit { limit } else { limit - len };
+                    delay = delay.min(size_delay(
+                        now.duration_since(output.sampled),
+                        len.saturating_sub(output.length),
+                        remaining,
+                    ));
+                    output.sampled = now;
+                    output.length = len;
+                }
                 let due = policy.max_bytes.is_some_and(|limit| len >= limit)
                     || policy
                         .interval_secs
-                        .is_some_and(|secs| now.duration_since(*since).as_secs() >= secs);
+                        .is_some_and(|secs| now.duration_since(output.opened).as_secs() >= secs);
                 if len == 0 || !due {
                     return Ok(());
                 }
@@ -457,11 +574,12 @@ impl Master {
                 if rotated.contains(&id) {
                     return Ok(());
                 }
-                let (raw, next) = rotate(&path, &file)?;
+                let (raw, next) = rotate(path, &file)?;
                 rotated.insert(id);
-                *since = now;
+                output.opened = now;
+                output.length = 0;
                 files.insert(path.clone(), Arc::new(next));
-                self.logs.archives.push_back(Archive {
+                self.logs.switching.push(Archive {
                     active: path.clone(),
                     raw,
                     id,
@@ -470,12 +588,17 @@ impl Master {
                 Ok(())
             })();
             if let Err(error) = result {
+                // A broken path must not cause one warning per size tick.
+                output.retry = Some(now + Duration::from_secs(1));
                 self.logger.report(
                     Level::Warn,
                     "master",
                     format_args!("master: rotate {path:?}: {error}"),
                 );
             }
+        }
+        if policy.max_bytes.is_some() {
+            self.logs.size_check = Some(now + delay);
         }
         files
     }
@@ -600,6 +723,17 @@ fn rotate_windows(path: &Path, current: &File, raw: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn size_sampling_tracks_recent_growth_without_busy_polling() {
+        let ms = Duration::from_millis;
+        // At 1 MiB/ms with 12 MiB left, sample halfway to the trigger.
+        assert_eq!(size_delay(ms(20), 20, 12), ms(6));
+        assert_eq!(size_delay(ms(20), 20, 1), ms(4));
+        assert_eq!(size_delay(ms(20), 0, 1), ms(20));
+        assert_eq!(size_delay(ms(20), 1, u64::MAX), ms(20));
+        assert_eq!(size_delay(Duration::ZERO, u64::MAX, 0), ms(4));
+    }
 
     #[test]
     fn archival_paces_fast_chunks_and_backs_off_after_slow_work() {

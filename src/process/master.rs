@@ -1829,7 +1829,7 @@ impl Master {
         let previous = self.active.replace(generation);
         self.logger = pending.candidate.logger;
         self.config = pending.candidate.config;
-        self.logs.reset_intervals(&self.config.logging);
+        self.logs.reconfigure(&self.config.logging);
         self.fingerprint = pending.candidate.fingerprint;
         self.bindings = pending.bindings;
         self.listeners_dirty = true;

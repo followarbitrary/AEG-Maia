@@ -2,7 +2,7 @@
 //! every writer has released the rotated file.
 use flate2::write::GzEncoder;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read, Seek, Write},
@@ -99,7 +99,72 @@ pub(crate) fn verify_name(file: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) struct Compression {
+/// The FIFO owns only names and identities. Only its head can have open
+/// files. Backpressure must not pin a live log or consume unbounded memory.
+#[derive(Default)]
+pub(crate) struct Compressor {
+    waiting: VecDeque<(PathBuf, FileId)>,
+    current: Option<Compression>,
+}
+
+impl Compressor {
+    const CAPACITY: usize = 32;
+
+    pub(crate) fn enqueue(&mut self, raw: PathBuf, id: FileId) -> bool {
+        if self.waiting.len() >= Self::CAPACITY {
+            // Keep the uncompressed file. Retention applies independently.
+            return false;
+        }
+        self.waiting.push_back((raw, id));
+        true
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn close_in_child(&self, fds: &mut Vec<std::os::fd::RawFd>) {
+        if let Some(job) = &self.current {
+            fds.extend(job.fds());
+        }
+    }
+
+    pub(crate) fn step(&mut self) -> io::Result<()> {
+        let Some((path, id)) = self.waiting.front() else {
+            return Ok(());
+        };
+        let result = (|| {
+            if self.current.is_none() {
+                self.current = Some(Compression::start(path, *id)?);
+            }
+            self.current.as_mut().unwrap().step()
+        })();
+        if !matches!(result, Ok(false)) {
+            self.current = None;
+            let (path, _) = self.waiting.pop_front().unwrap();
+            result.map_err(|e| io::Error::new(e.kind(), format!("compress {path:?}: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn owns(&self, path: &Path) -> bool {
+        self.current.as_ref().is_some_and(|job| job.raw == path)
+    }
+
+    fn cancel(&mut self, path: &Path, id: FileId) {
+        if let Some(index) = self.waiting.iter().position(|(p, i)| *i == id && p == path) {
+            if index == 0 {
+                // Drop the exclusive input lock and remove only our .part
+                // before the pruner re-opens and revalidates the raw file.
+                self.current = None;
+            }
+            self.waiting.remove(index);
+        }
+    }
+}
+
+struct Compression {
     raw: PathBuf,
     input: File,
     original: Metadata,
@@ -111,7 +176,7 @@ pub(crate) struct Compression {
 }
 
 impl Compression {
-    pub(crate) fn start(path: &Path, expected: FileId) -> io::Result<Self> {
+    fn start(path: &Path, expected: FileId) -> io::Result<Self> {
         let input = open_raw(path, true)?;
         if file_id(&input)? != expected {
             return Err(io::Error::other("log archive replaced before compression"));
@@ -142,7 +207,7 @@ impl Compression {
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn fds(&self) -> Vec<std::os::fd::RawFd> {
+    fn fds(&self) -> Vec<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
         vec![self.input.as_raw_fd(), self.output.get_ref().as_raw_fd()]
     }
@@ -183,7 +248,7 @@ impl Compression {
 
     /// Compress at most one chunk per supervision turn. Bound reads by the
     /// original length so even an unexpected appender cannot keep us busy.
-    pub(crate) fn step(&mut self) -> io::Result<bool> {
+    fn step(&mut self) -> io::Result<bool> {
         self.check_output(false)?;
         let n = self.remaining.min(self.buffer.len() as u64) as usize;
         self.input.read_exact(&mut self.buffer[..n])?;
@@ -256,13 +321,32 @@ impl Pruner {
         })
     }
 
-    pub(crate) fn step(&mut self, protected: &[FileId]) -> io::Result<bool> {
+    pub(crate) fn step(
+        &mut self,
+        protected: &[FileId],
+        compressor: &mut Compressor,
+    ) -> io::Result<bool> {
         let start = Instant::now();
         for _ in 0..128 {
             let Some(entry) = self.entries.next() else {
                 return Ok(true);
             };
-            self.consider(entry?, protected)?;
+            if let Err(error) = self.consider(entry?, protected, compressor) {
+                // External rotation and other masters can change a directory
+                // between batches. A vanished or still-open file isn't fatal.
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
+                ) {
+                    #[cfg(windows)]
+                    if error.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+                    {
+                        continue;
+                    }
+                    return Err(error);
+                }
+            }
             if start.elapsed() >= Duration::from_micros(500) {
                 break;
             }
@@ -270,7 +354,12 @@ impl Pruner {
         Ok(false)
     }
 
-    fn consider(&mut self, entry: fs::DirEntry, protected: &[FileId]) -> io::Result<()> {
+    fn consider(
+        &mut self,
+        entry: fs::DirEntry,
+        protected: &[FileId],
+        compressor: &mut Compressor,
+    ) -> io::Result<()> {
         if !archive_name(
             self.name.as_encoded_bytes(),
             entry.file_name().as_encoded_bytes(),
@@ -279,11 +368,9 @@ impl Pruner {
             return Ok(());
         }
         let path = entry.path();
-        let file = match open_raw(&path, true) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        // Count our own in-progress raw file even while the compressor
+        // holds its exclusive lock. All deletions still require a fresh lock.
+        let file = open_raw(&path, !compressor.owns(&path))?;
         let id = file_id(&file)?;
         if protected.contains(&id) {
             return Ok(());
@@ -301,6 +388,7 @@ impl Pruner {
                 if protected.contains(&expected) {
                     continue;
                 }
+                compressor.cancel(&old, expected);
                 let file = open_raw(&old, true)?;
                 if file_id(&file)? == expected {
                     verify_name(&file, &old)?;
@@ -348,8 +436,37 @@ mod tests {
 
     fn prune(active: &Path, keep: u32, protected: &[FileId]) -> io::Result<()> {
         let mut job = Pruner::start(active, keep)?;
-        while !job.step(protected)? {}
+        while !job.step(protected, &mut Compressor::default())? {}
         Ok(())
+    }
+
+    #[test]
+    fn bounded_compression_queue_leaves_overflow_as_plain_logs() {
+        let dir = Dir::new();
+        let mut queue = Compressor::default();
+        let mut paths = Vec::new();
+        for i in 0..=Compressor::CAPACITY {
+            let raw = dir.path(&format!(".maia-{i:020}-0000000002"));
+            fs::write(&raw, "record").unwrap();
+            assert_eq!(
+                queue.enqueue(raw.clone(), id(&raw)),
+                i < Compressor::CAPACITY
+            );
+            paths.push(raw);
+        }
+        let mut pruner = Pruner::start(&dir.path(""), 2).unwrap();
+        while !pruner.step(&[], &mut queue).unwrap() {}
+        assert_eq!(queue.waiting.len(), 1);
+        queue.step().unwrap();
+        assert!(queue.is_empty());
+        assert!(
+            fs::read_dir(&dir.0).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "gz"))
+        );
+        assert_eq!(fs::read(paths.last().unwrap()).unwrap(), b"record");
     }
 
     #[test]
@@ -359,9 +476,9 @@ mod tests {
             fs::write(dir.path(&format!(".maia-{i:020}-0000000002")), []).unwrap();
         }
         let mut job = Pruner::start(&dir.path(""), 3).unwrap();
-        assert!(!job.step(&[]).unwrap());
-        assert!(!job.step(&[]).unwrap());
-        while !job.step(&[]).unwrap() {}
+        assert!(!job.step(&[], &mut Compressor::default()).unwrap());
+        assert!(!job.step(&[], &mut Compressor::default()).unwrap());
+        while !job.step(&[], &mut Compressor::default()).unwrap() {}
         assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
         for i in 297..300 {
             assert!(dir.path(&format!(".maia-{i:020}-0000000002")).exists());

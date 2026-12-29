@@ -241,7 +241,7 @@ UDP 监听的接收权由 master 控制。`is_receiving()` 为 `false` 时读取
 
 模块通过 `Module::shared_zones` 或兼容的 `Module::shared_regions` 声明[跨代共享区](shared-memory.md#模块接入)，所有 worker 通过 `ctx.shared` 读写同一块映射。补拉和 reload 会继承原有数据。请为可热更新的配置预留固定容量，避免根据当前 worker 数或路由数改变区域布局。所有模块的具名区域、区域头、分片锁、状态和对齐开销共用 `memory.region_bytes` 预算。更改区域名称、大小、顺序、布局、业务键语义、分片数、`memory.shared_bytes` 或 `memory.region_bytes` 均需启动新 master，热升级会新建独立映射。
 
-`timer.backend` 在运行时选择。更换后端需要新 master，现有定时器队列不会迁移。控制协议 v7 的配置快照包含 `process.network_event_batch`、worker 绑核策略、可选身份和资源限额、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。日志输出列表之后编码轮转阈值、保留份数和压缩开关。类型 14 和 15 分别用于 Linux 和 Windows 的日志文件切换，类型 16 确认单个文件的切换结果。类型 13 的 `UdpGrant(indices)` 依次启用已完成交接的接收队列，使用与类型 11 相同的严格递增索引编码。该 worker 的全部接收队列都就绪时发送 `UdpOwnership(true)`。peer 业务数据协议保持不变。
+`timer.backend` 在运行时选择。更换后端需要新 master，现有定时器队列不会迁移。控制协议 v8 的配置快照包含 `process.network_event_batch`、worker 绑核策略、可选身份和资源限额、定时器后端标记和 `memory.shared_bytes`、`memory.region_bytes` 两项内存参数。`UdpOwnership(bool)` 控制帧使用类型 10，载荷 1 字节，0 撤销、1 授予接收权，不携带 FD。`UdpRelease(indices)` 使用类型 11，请求和回执均带严格递增的监听索引，用于部分交接和再次启用旧地址。类型 12 的 `QuitAwaitUdp` 让优雅停机时尚未获权的接收方停止接纳新业务并等待交接，随后只服务于 QUIC 排空。日志输出列表之后编码轮转阈值、保留份数和压缩开关，随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。类型 14 和 15 分别用于 Linux 和 Windows 的日志文件切换，类型 16 确认单个文件的切换结果。类型 13 的 `UdpGrant(indices)` 依次启用已完成交接的接收队列，使用与类型 11 相同的严格递增索引编码。该 worker 的全部接收队列都就绪时发送 `UdpOwnership(true)`。peer 业务数据协议保持不变。
 
 ## 验证与交付
 

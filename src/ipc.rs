@@ -1,8 +1,10 @@
-//! Portable, bounded version-7 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-8 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 7 adds rotation settings after log outputs,
+//! flags:u16, reserved:u32. Version 8 adds worker_queue_records:u32 and
+//! worker_queue_wait_ms:u64 after rotation.compress in Init.
+//! Version 7 added rotation settings after log outputs,
 //! log replacement (14 on Linux, 15 on Windows) and its acknowledgement (16).
 //! Version 6 added affinity, credentials and
 //! limits after network_event_batch in Init and UdpGrant (13) for partial
@@ -32,7 +34,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 7;
+pub const FRAME_VERSION: u16 = 8;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -585,6 +587,11 @@ impl Encoder {
             self.u32(keep)?;
         }
         self.u8(u8::from(rotation.compress))?;
+        self.u32(
+            u32::try_from(config.logging.worker_queue_records)
+                .map_err(|_| invalid("worker queue size exceeds wire range"))?,
+        )?;
+        self.u64(config.logging.worker_queue_wait_ms)?;
         self.u8(match config.timer.backend {
             TimerBackend::Wheel => TIMER_BACKEND_WHEEL,
             TimerBackend::RbTree => TIMER_BACKEND_RBTREE,
@@ -892,6 +899,9 @@ impl<'a> Decoder<'a> {
                 keep: self.present()?.then(|| self.u32()).transpose()?,
                 compress: self.present()?,
             },
+            worker_queue_records: usize::try_from(self.u32()?)
+                .map_err(|_| invalid("worker queue size exceeds platform usize"))?,
+            worker_queue_wait_ms: self.u64()?,
         };
         let timer = TimerConfig {
             backend: match self.u8()? {
@@ -1032,6 +1042,8 @@ mod tests {
         };
         c.timer.backend = TimerBackend::RbTree;
         c.logging.directory = PathBuf::from("custom/logs");
+        c.logging.worker_queue_records = 8192;
+        c.logging.worker_queue_wait_ms = 37;
         c.logging.format = "{level:<7}|{message}|{custom_name}".into();
         c.logging.outputs = LogOutputs {
             trace: vec![],
@@ -1169,7 +1181,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 7, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 8, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -1183,7 +1195,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 7, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 8, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1200,6 +1212,53 @@ mod tests {
             let mut invalid = bytes.clone();
             invalid[offset..offset + 8].copy_from_slice(&size.to_le_bytes());
             invalid_frame(&invalid);
+        }
+    }
+
+    #[test]
+    fn init_worker_queue_limits_follow_compression_and_reject_invalid_values() {
+        let mut config = Config::default();
+        assert_eq!(config.logging.worker_queue_records, 1024);
+        assert_eq!(config.logging.worker_queue_wait_ms, 0);
+        config.logging.rotation.max_bytes = Some(4096);
+        config.logging.rotation.compress = true;
+        for (size, wait_ms) in [(1u32, 0u64), (1024, 1), (0x1234, 0x0123), (65_536, 1000)] {
+            config.logging.worker_queue_records = size as usize;
+            config.logging.worker_queue_wait_ms = wait_ms;
+            let message = init(config.clone());
+            let bytes = message.encode().unwrap();
+            // Compression byte, queue size (u32), wait (u64), timer backend, empty module count.
+            let offset = bytes.len() - 17;
+            assert_eq!(bytes[offset - 1], 1);
+            assert_eq!(&bytes[offset..offset + 4], &size.to_le_bytes());
+            assert_eq!(&bytes[offset + 4..offset + 12], &wait_ms.to_le_bytes());
+            roundtrip(&message);
+        }
+        let bytes = init(config.clone()).encode().unwrap();
+        let offset = bytes.len() - 17;
+        for size in [0u32, 65_537, u32::MAX] {
+            let mut malformed = bytes.clone();
+            malformed[offset..offset + 4].copy_from_slice(&size.to_le_bytes());
+            invalid_frame(&malformed);
+        }
+        for size in [0, 65_537, usize::MAX] {
+            let mut invalid = config.clone();
+            invalid.logging.worker_queue_records = size;
+            assert_eq!(
+                init(invalid).encode().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        for wait_ms in [1001u64, u64::MAX] {
+            let mut malformed = bytes.clone();
+            malformed[offset + 4..offset + 12].copy_from_slice(&wait_ms.to_le_bytes());
+            invalid_frame(&malformed);
+            let mut invalid = config.clone();
+            invalid.logging.worker_queue_wait_ms = wait_ms;
+            assert_eq!(
+                init(invalid).encode().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
         }
     }
 
@@ -1386,7 +1445,7 @@ mod tests {
                 incarnation: 1,
             }),
         ] {
-            for version in [0, 1, 2, 3, 4, 5, 6, FRAME_VERSION + 1, u16::MAX] {
+            for version in (0..FRAME_VERSION).chain([FRAME_VERSION + 1, u16::MAX]) {
                 let mut bytes = message.encode().unwrap();
                 bytes[4..6].copy_from_slice(&version.to_le_bytes());
                 assert_eq!(

@@ -152,6 +152,13 @@ backend = "wheel"
 # File sink base directory. Code default: OS temporary directory / maia.
 # This example chooses <startup CWD>/logs/maia. Absolute file sinks ignore this base.
 directory = "logs/maia"
+# Rendered records per worker, 1..65536 (default 1024). Estimate from peak
+# records/s per worker times the disk stall to absorb. Overflow drops new
+# records. At 32768, full queues can hold 128 MiB of text per worker plus overhead.
+# worker_queue_records = 32768
+# Optional capacity wait on overflow, 0..1000 ms. A nonzero setting can
+# delay requests and worker control messages. Default 0 drops immediately.
+# worker_queue_wait_ms = 0
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
 # request_time and upstream_response_time (seconds to final response headers, 3 decimals),
@@ -190,7 +197,10 @@ error = ["console", "file:error.log"]
 # Reload prepares new sinks before promotion. Old workers retain their old logger.
 # For external rotation rename the files, then use aeg-maia -s reopen -p <pidfile>.
 # For automatic rotation uncomment this table and at least one positive trigger.
-# The master checks nonempty files about once a second. The first trigger wins.
+# Size checks adapt to growth (4..20 ms). Time-only checks run about once a
+# second. The first trigger wins. Actual file sizes can exceed max_bytes.
+# Rotation continues while gzip runs. When compression falls behind, a full
+# 32-job queue leaves new archives plain. Size storage for uncompressed logs.
 # [logging.rotation]
 # max_bytes = 104857600
 # interval_secs = 86400

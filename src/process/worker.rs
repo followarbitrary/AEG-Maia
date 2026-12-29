@@ -724,7 +724,10 @@ pub(super) fn run(
             let timeout = if registry.modules().iter().any(|m| m.has_pending_work()) {
                 Duration::ZERO
             } else {
-                ctx.timers.next_timeout(Duration::from_millis(10))
+                // Retry an in-flight log swap promptly after a busy writer
+                // releases the file, without spinning on a slow write.
+                let limit = if pending_log.is_some() { 1 } else { 10 };
+                ctx.timers.next_timeout(Duration::from_millis(limit))
             };
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
             #[cfg(windows)]

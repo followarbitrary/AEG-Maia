@@ -416,6 +416,8 @@ mod tests {
 [logging]
 format = "{level:>5}|{pid}|{target}|{message}|{http_host}|{request_id}|{uri}|{request_url}"
 directory = "custom-logs"
+worker_queue_records = 32768
+worker_queue_wait_ms = 50
 [logging.outputs]
 trace = []
 debug = ["/dev/null"]
@@ -444,6 +446,24 @@ compress = true
             assert_eq!(snapshot.logging.outputs.warn, ["console", "file:warn.log"]);
             assert_eq!(snapshot.logging.outputs.info, ["file:app.log"]);
             assert!(snapshot.logging.outputs.trace.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_log_queue_has_a_bounded_capacity() {
+        for records in [0, 1, 32768, 65536, 65537] {
+            let config: Config =
+                toml::from_str(&format!("[logging]\nworker_queue_records = {records}")).unwrap();
+            assert_eq!(config.validate().is_ok(), (1..=65536).contains(&records));
+        }
+    }
+
+    #[test]
+    fn worker_log_queue_wait_is_optional_and_bounded() {
+        for ms in [0, 1, 1000, 1001] {
+            let config: Config =
+                toml::from_str(&format!("[logging]\nworker_queue_wait_ms = {ms}")).unwrap();
+            assert_eq!(config.validate().is_ok(), ms <= 1000);
         }
     }
 

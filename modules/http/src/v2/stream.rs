@@ -188,7 +188,11 @@ impl Stream {
         let request_id = request_id::generate(sample).ok_or(frame::INTERNAL_ERROR)?;
         let (context, expected, error) = match decoded {
             Ok((_, Some(n))) if end && n != 0 => return Err(frame::PROTOCOL_ERROR),
-            Ok((request, length)) => (Ok(HttpContext::new(request, request_id)), length, None),
+            Ok((request, length)) => {
+                let mut ctx = HttpContext::new(request, request_id);
+                turn.fields.start(&mut ctx, turn.config, started);
+                (Ok(ctx), length, None)
+            }
             Err(status) => (Err(RejectedHead::new(&request_id)), None, Some(status)),
         };
         let mut incoming = Incoming {
@@ -1026,7 +1030,20 @@ impl Incoming {
 
     fn log(&mut self, turn: &mut Turn<'_>, lease: &Lease, status: u16) {
         if let Err(rejected) = &mut self.context {
+            // These observers outlive the discarded request. Sample the
+            // elapsed time before notifying them, as for a retained head.
+            if turn.config.access_log {
+                turn.fields.record(
+                    turn.logs,
+                    turn.config,
+                    status,
+                    || Err((rejected.id().to_owned(), self.started)),
+                    Some(lease),
+                    turn.tls.as_ref(),
+                );
+            }
             rejected.finish(Some(status));
+            return;
         }
         // Keep only the original trailer declarations for an ongoing upload.
         if self.response_charge.is_some()
@@ -1044,8 +1061,10 @@ impl Incoming {
                         self.head_bytes = ctx.head_bytes();
                         return Ok(log);
                     }
-                    std::mem::replace(&mut self.context, Err(RejectedHead::default()))
-                        .map_err(|rejected| rejected.id().to_owned())
+                    Ok(
+                        std::mem::replace(&mut self.context, Err(RejectedHead::default()))
+                            .expect("retained request"),
+                    )
                 },
                 Some(lease),
                 turn.tls.as_ref(),

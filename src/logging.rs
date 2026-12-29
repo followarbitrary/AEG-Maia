@@ -30,12 +30,15 @@ use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, RawFd};
 
+#[cfg(any(target_os = "linux", windows, test))]
+pub(crate) mod archive;
+pub(crate) mod schedule;
 mod writer;
 
 const MAX_RECORD_BYTES: usize = 4096;
@@ -81,6 +84,52 @@ pub struct LogConfig {
     pub directory: PathBuf,
     pub format: String,
     pub outputs: LogOutputs,
+    /// Per-worker capacity, in rendered records.
+    pub worker_queue_records: usize,
+    /// Maximum time to wait for a full worker queue. Zero keeps submission nonblocking.
+    pub worker_queue_wait_ms: u64,
+    pub rotation: LogRotation,
+}
+
+/// The running master rotates a file when any enabled trigger fires.
+/// All triggers default to off. An absent keep limit retains all archives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogRotation {
+    pub max_bytes: Option<u64>,
+    pub interval_secs: Option<u64>,
+    /// Rotate at local midnight unless daily_at specifies another time.
+    pub daily: bool,
+    /// Local HH:MM or HH:MM:SS. Specifying a time enables daily rotation.
+    pub daily_at: Option<String>,
+    /// Five fields in local time: minute, hour, day of month, month, weekday.
+    pub cron: Option<String>,
+    pub keep: Option<u32>,
+    pub compress: bool,
+}
+
+impl LogRotation {
+    pub fn enabled(&self) -> bool {
+        self.daily
+            || self.daily_at.is_some()
+            || self.cron.is_some()
+            || self.max_bytes.is_some()
+            || self.interval_secs.is_some()
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        schedule::Schedule::compile(self)?;
+        if self.max_bytes == Some(0) || self.interval_secs == Some(0) || self.keep == Some(0) {
+            return Err("logging.rotation limits must be positive".into());
+        }
+        if !self.enabled() && (self.keep.is_some() || self.compress) {
+            return Err(
+                "logging.rotation needs max_bytes, interval_secs, daily = true, daily_at or cron"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for LogConfig {
@@ -89,6 +138,9 @@ impl Default for LogConfig {
             directory: std::env::temp_dir().join("maia"),
             format: DEFAULT_FORMAT.into(),
             outputs: LogOutputs::default(),
+            worker_queue_records: 1024,
+            worker_queue_wait_ms: 0,
+            rotation: LogRotation::default(),
         }
     }
 }
@@ -219,10 +271,31 @@ impl LogConfig {
         }
     }
 
+    /// File indices follow the first appearance of each resolved path.
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn file_paths(&self) -> Vec<PathBuf> {
+        let mut seen = BTreeSet::new();
+        self.outputs
+            .levels()
+            .into_iter()
+            .flatten()
+            .filter_map(|value| value.strip_prefix("file:"))
+            .map(|path| self.resolve_file_path(path))
+            .filter(|path| seen.insert(path.clone()))
+            .collect()
+    }
+
     /// Purely static validation: no file lookup, creation, or opening occurs here.
     /// Null aliases are equivalent; a null sink cannot be mixed with any other
     /// output. Duplicate output strings (including equivalent null aliases) fail.
     pub fn validate(&self) -> Result<(), String> {
+        self.rotation.validate()?;
+        if self.worker_queue_wait_ms > 1000 {
+            return Err("logging.worker_queue_wait_ms must be in 0..=1000".into());
+        }
+        if !(1..=65536).contains(&self.worker_queue_records) {
+            return Err("logging.worker_queue_records must be in 1..=65536".into());
+        }
         if self.directory.as_os_str().is_empty() {
             return Err("log directory cannot be empty".into());
         }
@@ -426,30 +499,36 @@ fn parse_template(template: &str) -> Result<Vec<Part>, String> {
 #[derive(Debug)]
 enum Sink {
     Console,
-    File(Arc<File>),
-}
-
-impl Sink {
-    fn write(&self, record: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Console => write_record(record, console_write),
-            Self::File(file) => write_record(record, |bytes| (&**file).write(bytes)),
-        }
-    }
+    File(usize),
 }
 
 #[derive(Debug)]
 struct Inner {
+    #[cfg(any(target_os = "linux", windows, test))]
+    worker_queue_records: usize,
+    #[cfg(any(target_os = "linux", windows, test))]
+    worker_queue_wait_ms: u64,
     variables: variables::Registry,
     parts: Vec<Part>,
     routes: [Vec<Sink>; 5],
+    // First-use order is shared with worker bootstrap and live replacements.
+    // Only the writer takes a read lock, once per file and batch. Producers
+    // never acquire it. A successful swap proves no write to the old file remains.
+    files: Vec<RwLock<Arc<File>>>,
 }
 
 impl Inner {
     fn write(&self, level: Level, bytes: &[u8]) -> io::Result<()> {
         let mut first_error = None;
         for sink in &self.routes[level.index()] {
-            if let Err(error) = sink.write(bytes) {
+            let result = match sink {
+                Sink::Console => write_record(bytes, console_write),
+                Sink::File(index) => {
+                    let file = self.files[*index].read().unwrap_or_else(|e| e.into_inner());
+                    write_record(bytes, |bytes| (&**file).write(bytes))
+                }
+            };
+            if let Err(error) = result {
                 first_error.get_or_insert(error);
             }
         }
@@ -491,34 +570,42 @@ impl Logger {
     /// Prepare immutable routes and a per-generation variable snapshot. All
     /// template names are checked before any mkdir or file open is attempted.
     pub fn open_with_variables(config: &LogConfig, vars: variables::Registry) -> io::Result<Self> {
-        Self::open_with_files(config, vars, |path| {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                builder.create(parent).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("create log directory {parent:?}: {error}"),
-                    )
-                })?;
-            }
-            let mut options = OpenOptions::new();
-            options.append(true).create(true);
+        Self::open_with_files(config, vars, Self::open_file)
+    }
+
+    pub(crate) fn open_file(path: &Path) -> io::Result<File> {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
             }
-            let file = options.open(path).map_err(|error| {
-                io::Error::new(error.kind(), format!("open log file {path:?}: {error}"))
+            builder.create(parent).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("create log directory {parent:?}: {error}"),
+                )
             })?;
-            Ok(file)
-        })
+        }
+        let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC);
+        }
+        let file = options.open(path).map_err(|error| {
+            io::Error::new(error.kind(), format!("open log file {path:?}: {error}"))
+        })?;
+        if !file.metadata()?.is_file() {
+            return Err(invalid_input(format!(
+                "log output is not a regular file: {}",
+                path.display()
+            )));
+        }
+        Ok(file)
     }
 
     /// Resolve one file per distinct path, in first-use order. A Windows
@@ -530,7 +617,8 @@ impl Logger {
     ) -> io::Result<Self> {
         config.validate_registered(&vars).map_err(invalid_input)?;
         let parts = parse_template(&config.format).map_err(invalid_input)?;
-        let mut files = BTreeMap::<PathBuf, Arc<File>>::new();
+        let mut indices = BTreeMap::new();
+        let mut files = Vec::new();
         let mut routes: [Vec<Sink>; 5] = std::array::from_fn(|_| Vec::new());
         for (index, outputs) in config.outputs.levels().iter().enumerate() {
             for output in *outputs {
@@ -539,8 +627,8 @@ impl Logger {
                     Output::Null => {}
                     Output::File(path) => {
                         let path = config.resolve_file_path(path);
-                        let file = if let Some(file) = files.get(&path) {
-                            Arc::clone(file)
+                        let file = if let Some(&index) = indices.get(&path) {
+                            index
                         } else {
                             let file = open(&path)?;
                             if !file.metadata()?.is_file() {
@@ -549,9 +637,10 @@ impl Logger {
                                     path.display()
                                 )));
                             }
-                            let file = Arc::new(file);
-                            files.insert(path, Arc::clone(&file));
-                            file
+                            let index = files.len();
+                            indices.insert(path, index);
+                            files.push(RwLock::new(Arc::new(file)));
+                            index
                         };
                         routes[index].push(Sink::File(file));
                     }
@@ -561,9 +650,14 @@ impl Logger {
         Ok(Self {
             queue: None,
             inner: Arc::new(Inner {
+                #[cfg(any(target_os = "linux", windows, test))]
+                worker_queue_records: config.worker_queue_records,
+                #[cfg(any(target_os = "linux", windows, test))]
+                worker_queue_wait_ms: config.worker_queue_wait_ms,
                 variables: vars,
                 parts,
                 routes,
+                files,
             }),
             context: Arc::new(Context {
                 role: "unknown".into(),
@@ -671,7 +765,8 @@ impl Logger {
     /// failure rejects this record without changing routes or future records.
     /// Disabled routes never query the context or format the message.
     /// In workers success means the rendered record was queued. A full queue
-    /// drops the new record and returns `WouldBlock`; a stopped writer returns
+    /// drops the new record and returns `WouldBlock` after the optional
+    /// capacity wait (zero by default). A stopped writer returns
     /// `BrokenPipe`. Standalone and master loggers return sink errors directly.
     pub fn log_with_context(
         &self,
@@ -849,36 +944,35 @@ impl Logger {
         }
     }
 
-    #[cfg(windows)]
-    pub(crate) fn files(&self) -> impl Iterator<Item = &File> {
-        let mut seen = BTreeSet::new();
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn files(&self) -> impl Iterator<Item = Arc<File>> + '_ {
         self.inner
-            .routes
+            .files
             .iter()
-            .flatten()
-            .filter_map(|sink| match sink {
-                Sink::File(file) => Some(file.as_ref()),
-                Sink::Console => None,
-            })
-            .filter(move |file| seen.insert(std::ptr::from_ref(*file)))
+            .map(|file| file.read().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Unique owned descriptors, for child-side closure of other generations
-    /// after direct fork. Callers must never close descriptors retained by this
-    /// child's active logger, or reuse an inherited logger after closing its fds.
+    /// Don't block the worker event loop on a slow disk. Retry after a
+    /// concurrent write finishes and only then acknowledge the replacement.
+    #[cfg(any(target_os = "linux", windows, test))]
+    pub(crate) fn try_replace_file(&self, index: usize, file: &Arc<File>) -> io::Result<bool> {
+        let slot = self
+            .inner
+            .files
+            .get(index)
+            .ok_or_else(|| invalid_input("invalid log file index"))?;
+        let mut current = match slot.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        *current = file.clone();
+        Ok(true)
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn file_fds(&self) -> Vec<RawFd> {
-        self.inner
-            .routes
-            .iter()
-            .flatten()
-            .filter_map(|sink| match sink {
-                Sink::File(file) => Some(file.as_raw_fd()),
-                Sink::Console => None,
-            })
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        self.files().map(|file| file.as_raw_fd()).collect()
     }
 
     #[cfg(test)]
@@ -2883,30 +2977,51 @@ mod tests {
     }
 
     #[test]
+    fn replacing_a_shared_file_waits_for_writes_and_updates_all_clones() {
+        let dir = TestDir::new();
+        let path = dir.path("old.log");
+        let config = file_config("{message}", &path);
+        assert_eq!(config.file_paths(), std::slice::from_ref(&path));
+        let logger = Logger::open(&config).unwrap();
+        let clone = logger.clone();
+        let next = dir.path("new.log");
+        let file = Arc::new(Logger::open_file(&next).unwrap());
+        assert_eq!(logger.files().count(), 1);
+        let writing = logger.inner.files[0].read().unwrap();
+        assert!(!logger.try_replace_file(0, &file).unwrap());
+        drop(writing);
+        logger.warn("x", "old").unwrap();
+        assert!(logger.try_replace_file(0, &file).unwrap());
+        assert!(logger.try_replace_file(1, &file).is_err());
+        clone.info("x", "new").unwrap();
+        logger.error("x", "also new").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(next).unwrap(), "new\nalso new\n");
+    }
+
+    #[test]
     fn failed_sink_still_attempts_later_sinks_and_returns_first_error() {
         let dir = TestDir::new();
         let bad_path = dir.path("read-only.log");
         std::fs::write(&bad_path, "untouched\n").unwrap();
         let good_path = dir.path("good.log");
         let mut routes: [Vec<Sink>; 5] = std::array::from_fn(|_| vec![]);
-        let bad_file = Arc::new(File::open(&bad_path).unwrap());
-        routes[Level::Info.index()] = vec![
-            Sink::File(Arc::clone(&bad_file)),
-            Sink::File(Arc::new(
-                OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(&good_path)
-                    .unwrap(),
-            )),
-            Sink::File(bad_file),
-        ];
+        let bad = File::open(&bad_path).unwrap();
+        let good = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&good_path)
+            .unwrap();
+        routes[Level::Info.index()] = vec![Sink::File(0), Sink::File(1), Sink::File(0)];
         let logger = Logger {
             queue: None,
             inner: Arc::new(Inner {
+                worker_queue_records: LogConfig::default().worker_queue_records,
+                worker_queue_wait_ms: 0,
                 variables: builtin_variables(),
                 parts: parse_template("{message}").unwrap(),
                 routes,
+                files: vec![RwLock::new(Arc::new(bad)), RwLock::new(Arc::new(good))],
             }),
             context: Arc::clone(&Logger::default().context),
             fields: Arc::new(BTreeMap::new()),
@@ -2929,6 +3044,14 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn worker_does_not_block_on_slow_output_and_rejects_excess_records() {
+        assert_eq!(LogConfig::default().worker_queue_records, 1024);
+        for capacity in [1024, 4096] {
+            check_blocked_worker_queue(capacity);
+        }
+    }
+
+    #[cfg(unix)]
+    fn check_blocked_worker_queue(capacity: usize) {
         use std::io::Read;
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
         use std::time::Duration;
@@ -2947,21 +3070,30 @@ mod tests {
         sink.set_write_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let mut logger = Logger::default().with_context("worker", Some(1), Some(0));
+        let mut logger = Logger::open(&LogConfig {
+            worker_queue_records: capacity,
+            format: "{message}".into(),
+            ..LogConfig::default()
+        })
+        .unwrap()
+        .with_context("worker", Some(1), Some(0));
         let inner = Arc::get_mut(&mut logger.inner).unwrap();
-        inner.parts = parse_template("{message}").unwrap();
-        inner.routes[Level::Info.index()] =
-            vec![Sink::File(Arc::new(File::from(OwnedFd::from(sink))))];
+        inner
+            .files
+            .push(RwLock::new(Arc::new(File::from(OwnedFd::from(sink)))));
+        inner.routes[Level::Info.index()] = vec![Sink::File(0)];
         let (logger, writer) = logger.with_worker_writer().unwrap();
         let mut sent = 0;
-        for _ in 0..2048 {
+        // A blocked writer can hold one file batch of up to 1024 short
+        // records in addition to those still in the queue.
+        for _ in 0..=capacity + 1024 {
             match logger.info("test", "queued") {
                 Ok(()) => sent += 1,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 other => panic!("unexpected queue result: {other:?}"),
             }
         }
-        assert!((1024..=1088).contains(&sent));
+        assert!((capacity..=capacity + 1024).contains(&sent));
         assert_eq!(logger.dropped_records(), 1);
         peer.read_exact(&mut vec![0; filled]).unwrap();
         let expected = "queued\n".repeat(sent);

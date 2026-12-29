@@ -73,6 +73,7 @@ impl FastCgiHandler {
             .map(|limit| limit.acquire())
             .transpose()?;
         let output = request::encode(ctx, &prepared, &self.template, size)?;
+        ctx.start_upstream();
         let now = Instant::now();
         Ok(Box::new(Responder {
             origin: self.origin.clone(),

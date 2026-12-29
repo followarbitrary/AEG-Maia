@@ -4,7 +4,7 @@ use super::{
     protocol::{FailureFrame, InitFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
 };
 #[cfg(windows)]
-use crate::platform::windows::Channel;
+use crate::platform::windows::{Channel, Received};
 use crate::{
     event::EventBus,
     logging::{Level, Logger},
@@ -25,7 +25,7 @@ use std::{
 use {
     crate::{
         peer::linux::PeerInbox,
-        platform::{Channel, Poller},
+        platform::{Channel, Poller, Received},
     },
     std::os::fd::AsRawFd,
 };
@@ -178,15 +178,17 @@ fn receive_init(channel: &Channel, poller: &mut Poller) -> Result<InitFrame> {
 fn drain_control(
     channel: &Channel,
     ready_tokens: &[u64],
-    mut handle: impl FnMut(Wire) -> Result<()>,
+    mut handle: impl FnMut(Received<Wire>) -> Result<()>,
 ) -> Result<()> {
     if ready_tokens.contains(&CONTROL_TOKEN) {
         // Level-triggered epoll reports any backlog again on the next turn.
         for _ in 0..64 {
-            let Some(packet) = channel.recv::<Wire>()? else {
-                break;
-            };
-            handle(packet.message)?;
+            #[cfg(target_os = "linux")]
+            let packet = channel.recv_worker_control()?;
+            #[cfg(windows)]
+            let packet = channel.recv::<Wire>()?;
+            let Some(packet) = packet else { break };
+            handle(packet)?;
         }
     }
     Ok(())
@@ -362,6 +364,7 @@ pub(super) fn run(
     }
     let result = (|| -> Result<()> {
         let mut outgoing = VecDeque::from([Wire::Ready]);
+        let mut pending_log = None;
         let mut draining = false;
         let mut awaiting_udp = false;
         // Master may already have queued peer updates behind Init.
@@ -410,8 +413,42 @@ pub(super) fn run(
         loop {
             #[cfg(windows)]
             let mut received_shared = false;
-            drain_control(channel, &ready_tokens, |message| {
+            drain_control(channel, &ready_tokens, |packet| {
+                let message = packet.message;
                 match message {
+                    #[cfg(target_os = "linux")]
+                    Wire::ReopenLog(index) => {
+                        if let Some(fd) = packet.fd {
+                            pending_log = Some((index, Arc::new(std::fs::File::from(fd))));
+                        } else {
+                            // The descriptor table is full. Keep serving on the
+                            // previous file and ask for a fresh descriptor later.
+                            outgoing.push_back(Wire::LogReopened {
+                                index,
+                                success: false,
+                            });
+                        }
+                    }
+                    #[cfg(windows)]
+                    Wire::ReopenHandle {
+                        index,
+                        pid,
+                        handle,
+                        id,
+                    } => match super::reopen_handle(pid, handle, id) {
+                        Ok(file) => pending_log = Some((index, Arc::new(file))),
+                        Err(error) => {
+                            ctx.logger.report(
+                                Level::Warn,
+                                "worker",
+                                format_args!("worker: reopen failed: {error}"),
+                            );
+                            outgoing.push_back(Wire::LogReopened {
+                                index,
+                                success: false,
+                            });
+                        }
+                    },
                     Wire::Activate if !draining => {
                         acceptor.activate(
                             #[cfg(target_os = "linux")]
@@ -539,6 +576,15 @@ pub(super) fn run(
                 }
                 Ok(())
             })?;
+            if let Some((index, file)) = &pending_log {
+                if ctx.logger.try_replace_file(*index, file)? {
+                    outgoing.push_back(Wire::LogReopened {
+                        index: *index,
+                        success: true,
+                    });
+                    pending_log = None;
+                }
+            }
             // Flush acknowledgements in the same turn, even on immediate drain.
             while let Some(message) = outgoing.front() {
                 match channel.send(message, None) {
@@ -678,7 +724,10 @@ pub(super) fn run(
             let timeout = if registry.modules().iter().any(|m| m.has_pending_work()) {
                 Duration::ZERO
             } else {
-                ctx.timers.next_timeout(Duration::from_millis(10))
+                // Retry an in-flight log swap promptly after a busy writer
+                // releases the file, without spinning on a slow write.
+                let limit = if pending_log.is_some() { 1 } else { 10 };
+                ctx.timers.next_timeout(Duration::from_millis(limit))
             };
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(10) as i32;
             #[cfg(windows)]
@@ -842,7 +891,7 @@ mod tests {
         );
         let mut quit = false;
         let error = drain_control(&worker, &poller.wait(100).unwrap(), |message| {
-            quit = matches!(message, Wire::Quit);
+            quit = matches!(message.message, Wire::Quit);
             Ok(())
         })
         .unwrap_err();
@@ -869,14 +918,14 @@ mod tests {
         }
         let mut count = 0;
         drain_control(&worker, &poller.wait(100).unwrap(), |message| {
-            assert!(matches!(message, Wire::Activate));
+            assert!(matches!(message.message, Wire::Activate));
             count += 1;
             Ok(())
         })
         .unwrap();
         assert_eq!(count, 64);
         drain_control(&worker, &poller.wait(100).unwrap(), |message| {
-            assert!(matches!(message, Wire::Quit));
+            assert!(matches!(message.message, Wire::Quit));
             count += 1;
             Ok(())
         })

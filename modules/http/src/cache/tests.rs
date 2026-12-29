@@ -334,7 +334,10 @@ fn simultaneous_gets_share_a_stream_only_after_completion_and_recover_from_cance
     let (router, worker) = configured("coalesce=true", handler.clone());
     let get = |path| router.respond(&request("GET", path, "Host: a"));
     let first = get("/");
-    let Reply::Pending(mut second) = get("/") else {
+    let mut ctx = request("GET", "/", "Host: a");
+    let fields = crate::types::AccessFields::ALL;
+    fields.start(&mut ctx, &HttpConfig::default(), std::time::Instant::now());
+    let Reply::Pending(mut second) = router.respond(&ctx) else {
         panic!("expected a waiter")
     };
     assert!(matches!(
@@ -343,6 +346,10 @@ fn simultaneous_gets_share_a_stream_only_after_completion_and_recover_from_cance
     ));
     assert_eq!(collect(first, &worker), [0]);
     assert_eq!(collect(Reply::Pending(second), &worker), [0]);
+    // Neither the coalesced hit nor a separate refresh is a foreground
+    // origin exchange for the waiting request.
+    ctx.for_cache_lookup().start_upstream();
+    assert!(fields.elapsed(&ctx).1.is_none());
     let first = get("/?cancel");
     let second = get("/?cancel");
     drop(first);
@@ -582,6 +589,8 @@ fn multiplexed_cache_wait_preserves_the_resumed_origin_timeout() {
     let mut ctx = request("GET", "/", "Host: a");
     ctx.request.version = Version::Http2;
     let leader = router.respond(&ctx);
+    let fields = crate::types::AccessFields::ALL;
+    fields.start(&mut ctx, &cfg, Instant::now());
     let Reply::Pending(mut follower) = router.respond(&ctx) else {
         panic!("expected a coalesced wait")
     };
@@ -589,6 +598,7 @@ fn multiplexed_cache_wait_preserves_the_resumed_origin_timeout() {
     let ExchangePoll::Wait(Some(retry)) = follower.poll(&worker, waker, true).unwrap() else {
         panic!("missing retry deadline")
     };
+    assert!(fields.elapsed(&ctx).1.is_none());
     let completed = Instant::now() - Duration::from_millis(250);
     let deadline = |mode: &BodyMode| mode.request_deadline(&cfg, completed, completed, true);
     let mut mode = BodyMode::Exchange(follower);
@@ -605,6 +615,11 @@ fn multiplexed_cache_wait_preserves_the_resumed_origin_timeout() {
     let timeout = Duration::from_millis(75);
     let end = deadline(&mode);
     assert!((before + timeout..=Instant::now() + timeout).contains(&end));
+    let upstream = fields
+        .elapsed(&ctx)
+        .1
+        .expect("resumed origin must be timed");
+    assert!(upstream <= before.elapsed());
 }
 
 #[test]

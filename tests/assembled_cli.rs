@@ -42,6 +42,7 @@ fn assembled_cli_preserves_help_and_example_checks() {
     let usage = String::from_utf8_lossy(&help.stdout);
     assert!(usage.contains("USAGE:"));
     assert!(usage.contains("reload-if-changed"));
+    assert!(usage.contains("reopen"));
     let root = std::env::var_os("AEG_MAIA_TEST_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
@@ -54,13 +55,13 @@ fn assembled_cli_preserves_help_and_example_checks() {
 }
 
 #[test]
-fn reload_commands_ignore_invalid_configuration_and_target_the_pid_file() {
+fn reload_and_reopen_ignore_invalid_configuration_and_target_the_pid_file() {
     let scratch = Scratch::new();
     let config = scratch.0.join("invalid.toml");
     std::fs::write(&config, "invalid").unwrap();
     let pid = scratch.0.join("unlocked.pid");
     std::fs::write(&pid, "0\n").unwrap();
-    for command in ["reload", "reload-if-changed"] {
+    for command in ["reload", "reload-if-changed", "reopen"] {
         let result = invoke(&[
             "-s",
             command,

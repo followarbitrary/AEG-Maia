@@ -129,13 +129,30 @@ impl Channel {
 
     /// Receive one packet. None means WouldBlock; peer EOF is UnexpectedEof.
     pub fn recv<T: crate::ipc::Packet>(&self) -> io::Result<Option<Received<T>>> {
+        self.recv_with(None)
+    }
+
+    /// At RLIMIT_NOFILE Linux may deliver a complete control frame but discard
+    /// its SCM_RIGHTS. Let the worker reject that reopen and keep its old log.
+    pub(crate) fn recv_worker_control(
+        &self,
+    ) -> io::Result<Option<Received<crate::ipc::ControlMessage>>> {
+        self.recv_with(Some(|message| {
+            matches!(message, crate::ipc::ControlMessage::ReopenLog(_))
+        }))
+    }
+
+    fn recv_with<T: crate::ipc::Packet>(
+        &self,
+        allow_lost_fd: Option<fn(&T) -> bool>,
+    ) -> io::Result<Option<Received<T>>> {
         // Take the buffers out while decoding: a custom Packet::decode may
         // itself receive another packet without aliasing the current frame.
         let mut buffers = RECEIVE_BUFFERS.take().unwrap_or_else(|| ReceiveBuffers {
             bytes: vec![0; MAX_PACKET],
             control: control_buffer(CONTROL_FDS),
         });
-        let result = self.recv_into(&mut buffers);
+        let result = self.recv_into(&mut buffers, allow_lost_fd);
         RECEIVE_BUFFERS.set(Some(buffers));
         result
     }
@@ -143,6 +160,7 @@ impl Channel {
     fn recv_into<T: crate::ipc::Packet>(
         &self,
         buffers: &mut ReceiveBuffers,
+        allow_lost_fd: Option<fn(&T) -> bool>,
     ) -> io::Result<Option<Received<T>>> {
         let ReceiveBuffers { bytes, control } = buffers;
         loop {
@@ -175,7 +193,19 @@ impl Channel {
             // Adopt all installed descriptors BEFORE validating anything else.
             // Every error path then closes them, including decode and EOF errors.
             let mut descriptors = collect_descriptors(&header)?;
-            if header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+            let truncation = header.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC);
+            if truncation != 0 {
+                if let Some(allowed) = allow_lost_fd.filter(|_| {
+                    truncation == libc::MSG_CTRUNC
+                        && header.msg_controllen == 0
+                        && descriptors.is_empty()
+                        && length > 0
+                }) {
+                    let message = T::decode(&bytes[..length as usize])?;
+                    if allowed(&message) {
+                        return Ok(Some(Received { message, fd: None }));
+                    }
+                }
                 return Err(invalid_data("truncated IPC packet or ancillary data"));
             }
             if descriptors.len() > 1 {
@@ -620,8 +650,7 @@ mod tests {
         ControlMessage::Failed(FailureFrame { message })
     }
 
-    // Runtime control messages never pass FDs. Keep Channel's generic SCM_RIGHTS
-    // support covered with a separate packet that explicitly requires one.
+    // Keep generic SCM_RIGHTS coverage independent of the control codec.
     #[derive(Debug)]
     struct DescriptorPacket;
 
@@ -1077,6 +1106,104 @@ mod tests {
         let received = receiver.recv::<ControlMessage>().unwrap().unwrap();
         assert!(matches!(received.message, ControlMessage::Ready));
         assert!(received.fd.is_none());
+    }
+
+    #[test]
+    fn only_worker_reopen_survives_descriptor_exhaustion() {
+        // RLIMIT_NOFILE affects the whole process. Queue every descriptor
+        // before lowering it so only recvmsg encounters the limit.
+        const CHILD: &str = "AEG_MAIA_PLATFORM_NOFILE_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "platform::linux::tests::only_worker_reopen_survives_descriptor_exhaustion",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let (sender, receiver) = Channel::pair().unwrap();
+        let (reader, writer) = pipe();
+        let reopen = ControlMessage::ReopenLog(7).encode().unwrap();
+        let ready = ControlMessage::Ready.encode().unwrap();
+        for bytes in [
+            &reopen[..],
+            &reopen[..],
+            &ready[..],
+            &reopen[..reopen.len() - 1],
+        ] {
+            send_packet(sender.as_raw_fd(), bytes, &[writer.as_raw_fd()]).unwrap();
+        }
+        let mut oversized = reopen.clone();
+        oversized.push(0);
+        send_packet(sender.as_raw_fd(), &oversized, &[writer.as_raw_fd()]).unwrap();
+        drop(writer);
+        sender.send(&ControlMessage::Ready, None).unwrap();
+        // SAFETY: both limits are initialized. Only this isolated child
+        // reduces its soft limit, leaving all previously opened FDs valid.
+        unsafe {
+            let mut limits: libc::rlimit = mem::zeroed();
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits), 0);
+            limits.rlim_cur = 0;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limits), 0);
+        }
+
+        let packet = receiver.recv_worker_control().unwrap().unwrap();
+        assert!(matches!(packet.message, ControlMessage::ReopenLog(7)));
+        assert!(packet.fd.is_none());
+        assert_eq!(
+            receiver.recv::<ControlMessage>().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        // Neither a different control nor an incomplete reopen is recoverable.
+        for _ in 0..2 {
+            assert_eq!(
+                receiver.recv_worker_control().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        // Even a valid prefix is rejected when MSG_TRUNC accompanies MSG_CTRUNC.
+        let mut buffers = RECEIVE_BUFFERS.take().unwrap();
+        buffers.bytes.truncate(reopen.len());
+        RECEIVE_BUFFERS.set(Some(buffers));
+        assert_eq!(
+            receiver.recv_worker_control().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(matches!(
+            receiver.recv_worker_control().unwrap().unwrap().message,
+            ControlMessage::Ready
+        ));
+        assert_pipe_eof(&reader);
+    }
+
+    #[test]
+    fn worker_reopen_still_requires_exactly_one_descriptor_without_exhaustion() {
+        let (sender, receiver) = Channel::pair().unwrap();
+        let (reader, writer) = pipe();
+        let reopen = ControlMessage::ReopenLog(3);
+        for count in [0, 2, CONTROL_FDS * 2] {
+            send_packet(
+                sender.as_raw_fd(),
+                &reopen.encode().unwrap(),
+                &vec![writer.as_raw_fd(); count],
+            )
+            .unwrap();
+            assert_eq!(
+                receiver.recv_worker_control().unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        sender.send(&reopen, Some(writer.as_raw_fd())).unwrap();
+        drop(writer);
+        let packet = receiver.recv_worker_control().unwrap().unwrap();
+        assert!(matches!(packet.message, ControlMessage::ReopenLog(3)));
+        assert!(packet.fd.is_some());
+        drop(packet);
+        assert_pipe_eof(&reader);
     }
 
     #[test]

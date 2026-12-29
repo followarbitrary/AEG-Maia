@@ -1,6 +1,6 @@
 //! Reusable command-line frontend for applications supplying business modules.
 //! The factory runs for check, run, or the new master in restart or upgrade.
-//! Help, both reload commands, and stop never construct a registry or validate configuration.
+//! Help, both reload commands, reopen, and stop never construct a registry or validate configuration.
 use crate::module::Registry;
 use std::env;
 use std::ffi::OsString;
@@ -11,7 +11,7 @@ const HELP: &str = "aeg-maia - foreground modular worker runtime
 USAGE:
   aeg-maia run [-c PATH]
   aeg-maia check [-c PATH]
-  aeg-maia -s reload|reload-if-changed|stop|restart [-c PATH] [-p PIDFILE]
+  aeg-maia -s reload|reload-if-changed|reopen|stop|restart [-c PATH] [-p PIDFILE]
   aeg-maia -s upgrade [-c PATH] [-p PIDFILE]  (TCP and UDP/QUIC)
   aeg-maia --help
 
@@ -24,6 +24,7 @@ OPTIONS:
 CONTROL (Linux and Windows):
   reload             Reload even if the TOML files are unchanged (e.g. new TLS keys)
   reload-if-changed  Reload only if TOML contents or include matches changed
+  reopen             Reopen log files without reloading or replacing workers
   stop               Gracefully drain every generation
   restart            Stop, wait for exit, then run in this foreground process.
                      -p selects the old master.
@@ -32,7 +33,7 @@ CONTROL (Linux and Windows):
                      Old workers drain accepted connections and QUIC streams.
                      Shared memory starts fresh.
 
-Both reload commands are asynchronous. The master reads its own configuration.
+Both reload commands and reopen are asynchronous. Reopen uses the current log paths.
 Run, check, restart and upgrade use -c. For upgrade, -p must point to the
 configured process.pid_file. Relative PID paths use the current
 directory. Run and control require Linux or Windows.
@@ -45,6 +46,7 @@ enum Action {
     Check,
     Reload,
     ReloadIfChanged,
+    Reopen,
     Stop,
     Restart,
     Upgrade,
@@ -78,12 +80,13 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
                 let command = match args.next().as_deref().and_then(|arg| arg.to_str()) {
                     Some("reload") => Action::Reload,
                     Some("reload-if-changed") => Action::ReloadIfChanged,
+                    Some("reopen") => Action::Reopen,
                     Some("stop") => Action::Stop,
                     Some("restart") => Action::Restart,
                     Some("upgrade") => Action::Upgrade,
                     _ => {
                         return Err(
-                            "-s requires reload, reload-if-changed, stop, restart, or upgrade"
+                            "-s requires reload, reload-if-changed, reopen, stop, restart, or upgrade"
                                 .into(),
                         );
                     }
@@ -105,8 +108,8 @@ fn parse_arguments(args: impl IntoIterator<Item = OsString>) -> Result<Arguments
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
-    let action =
-        action.ok_or("expected run, check, or -s reload|reload-if-changed|stop|restart|upgrade")?;
+    let action = action
+        .ok_or("expected run, check, or -s reload|reload-if-changed|reopen|stop|restart|upgrade")?;
     if pid_file.is_some() && matches!(action, Action::Run | Action::Check) {
         return Err(
             "-p is only supported for control commands; set process.pid_file for run".into(),
@@ -158,9 +161,11 @@ fn execute(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
                 Err("Unsupported: binary upgrade requires Linux or Windows".into())
             }
         }
-        Action::Reload | Action::ReloadIfChanged | Action::Stop | Action::Restart => {
-            control(args, make_registry)
-        }
+        Action::Reload
+        | Action::ReloadIfChanged
+        | Action::Reopen
+        | Action::Stop
+        | Action::Restart => control(args, make_registry),
     }
 }
 
@@ -170,6 +175,7 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
     let command = match args.action {
         Action::Reload => Control::Reload,
         Action::ReloadIfChanged => Control::ReloadIfChanged,
+        Action::Reopen => Control::Reopen,
         Action::Stop | Action::Restart => Control::Stop,
         _ => unreachable!("expected a control command"),
     };
@@ -200,7 +206,7 @@ fn control(args: Arguments, make_registry: fn() -> Result<Registry, String>) -> 
 }
 
 /// Run the shared CLI with an inert, fork-safe business-module registry factory.
-/// Help, stop, and both reload commands skip the registry factory.
+/// Help, stop, reopen, and both reload commands skip the registry factory.
 pub fn main(make_registry: fn() -> Result<Registry, String>) -> std::process::ExitCode {
     match parse_arguments(env::args_os().skip(1)).and_then(|args| execute(args, make_registry)) {
         Ok(()) => std::process::ExitCode::SUCCESS,
@@ -278,6 +284,21 @@ mod tests {
             let error = parse(invalid).unwrap_err();
             assert!(error.contains("reload-if-changed"), "{error}");
         }
+    }
+
+    #[test]
+    fn reopen_targets_the_pid_file_without_loading_modules() {
+        let args = parse(&["-s", "reopen", "-p", "other.pid", "-c", "unused.toml"]).unwrap();
+        assert_eq!(args.action, Action::Reopen);
+        assert_eq!(args.pid_file, PathBuf::from("other.pid"));
+        assert!(parse(&["-s", "reopen", "-s", "reload"]).is_err());
+        assert!(HELP.contains("reopen"));
+        assert!(parse(&["-s", "unknown"]).unwrap_err().contains("reopen"));
+        let invalid_target = parse(&["-s", "reopen", "-p", ""]).unwrap();
+        execute(invalid_target, || {
+            panic!("reopen must not construct a registry")
+        })
+        .unwrap_err();
     }
 
     #[test]

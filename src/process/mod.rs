@@ -23,9 +23,10 @@ pub enum Control {
     Reload,
     Stop,
     ReloadIfChanged,
+    Reopen,
 }
 
-/// Sends a signal only. A successful reload command does not imply config acceptance.
+/// Success acknowledges signal delivery. The master handles commands asynchronously.
 pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String> {
     (|| -> Result<i32> {
         let (_file, pid) = running_master(path)?;
@@ -34,6 +35,7 @@ pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String
             match command {
                 Control::Reload => libc::SIGHUP,
                 Control::ReloadIfChanged => libc::SIGUSR1,
+                Control::Reopen => libc::SIGUSR2,
                 Control::Stop => libc::SIGQUIT,
             },
         )?;

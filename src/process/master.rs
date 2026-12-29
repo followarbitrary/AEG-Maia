@@ -3,10 +3,12 @@ use super::{
     protocol::{FailureFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
     worker,
 };
+#[path = "logs.rs"]
+mod logs;
 #[path = "upgrade.rs"]
 mod upgrade;
 use crate::{
-    config::{Config, ConfigFingerprint, DrainingOverflow},
+    config::{Config, ConfigFingerprint, ConfigSource, DrainingOverflow},
     ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
@@ -25,7 +27,6 @@ use std::{
 use {
     super::require_single_thread,
     crate::{
-        config::ConfigSource,
         peer::linux::PeerNamespace,
         platform::{Channel, Poller, Signals, reset_worker_signals},
     },
@@ -230,6 +231,8 @@ impl UdpAssignment {
 /// A replacement for the same slot always inherits the same assignments.
 #[derive(Default)]
 struct Bindings {
+    // Keep input identities until the last worker of this generation exits.
+    sources: Vec<ConfigSource>,
     // Resolved once from the supervisor mask in generation-local order.
     cpus: BTreeMap<usize, usize>,
     tls: GenerationTls,
@@ -444,6 +447,7 @@ impl Bindings {
             None
         };
         Ok(Self {
+            sources: Vec::new(),
             tls: Default::default(),
             cpus: slots
                 .iter()
@@ -641,6 +645,7 @@ enum ReloadMode {
 // Keep these together even if the generation is deferred. The files may
 // have changed again by the time its workers are started or activated.
 struct Candidate {
+    sources: Vec<ConfigSource>,
     tls: GenerationTls,
     config: Arc<Config>,
     fingerprint: ConfigFingerprint,
@@ -649,6 +654,7 @@ struct Candidate {
 struct Pending {
     generation: u64,
     candidate: Candidate,
+    log_calendar: logs::CalendarPlan,
     startup_timer: TimerId,
     // Final commit guard only: dispatch's clock snapshot (and wheel rounding)
     // must not let activation cross the aggregate hard startup boundary.
@@ -663,6 +669,7 @@ struct Restart {
     bindings: Arc<Bindings>,
 }
 struct Master {
+    logs: logs::Management,
     peer_namespace: PeerNamespace,
     path: PathBuf,
     registry: Registry,
@@ -743,6 +750,13 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
     let poller = Poller::new()?;
     #[cfg(target_os = "linux")]
     poller.add(signals.as_raw_fd(), 0)?;
+    // Snapshot deadlines before connecting: the serving master may defer
+    // rotation during the handshake while its workers keep updating mtime.
+    let logs = if upgrade_from.is_some() {
+        logs::Management::prepare_upgrade(&config.logging, &logger)?
+    } else {
+        logs::Management::default()
+    };
     let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, upgrade_from)?;
     let (bytes, regions) = crate::shared_layout(&config, &registry)?;
     let peer_namespace = PeerNamespace::new()?;
@@ -755,6 +769,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         &regions,
     )?);
     let mut master = Master {
+        logs,
         peer_namespace,
         path,
         registry,
@@ -795,6 +810,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         pid_file: Some(pid_file),
     };
     master.begin_generation(Candidate {
+        sources,
         tls: generation_tls(tls),
         config,
         fingerprint,
@@ -839,6 +855,7 @@ impl Master {
         let config = candidate.config.clone();
         self.check_shared_layout(&config)?;
         let (slots, mut bindings) = self.plan_generation(&config)?;
+        let mut inherited_logs = None;
         if let Some(source) = &self.upgrade.source {
             let inherited = source.receive_listeners(
                 &bindings,
@@ -849,6 +866,7 @@ impl Master {
                 &self.poller,
             )?;
             self.listeners = inherited.tcp;
+            inherited_logs = Some(inherited.logs);
             self.udp_listeners = inherited.udp;
             self.upgrade.routes = inherited.routes;
             // Socket group widths survive a binary upgrade, just as on
@@ -860,6 +878,32 @@ impl Master {
                 })?;
             }
         }
+        // The predecessor may have rotated between our first open and
+        // accepting the upgrade. It now defers rotations until the decision.
+        if self.upgrade.source.is_some() {
+            let logger =
+                LoggingModule::prepare(&config.logging, candidate.logger.variables().clone())?
+                    .with_context("master", None, None);
+            validate_logs(&logger, self.pid_file(), &candidate.sources)?;
+            candidate.logger = logger;
+        }
+        #[cfg(target_os = "linux")]
+        for file in candidate.logger.files() {
+            crate::logging::archive::mark_writer(&file)?;
+        }
+        // Plan calendar deadlines before startup messages can change file mtimes.
+        // No archive is published until this generation actually commits.
+        let upgrading = self.upgrade.source.is_some();
+        let mut log_calendar = self.logs.calendar_plan(
+            &config.logging,
+            candidate.logger.files(),
+            (self.active.is_some() || upgrading).then_some(&self.logger),
+        )?;
+        if let Some(logs) = inherited_logs {
+            log_calendar.inherit(&candidate.logger, &logs)?;
+            self.logger = candidate.logger.clone();
+        }
+        bindings.sources = std::mem::take(&mut candidate.sources);
         bindings.tls = std::mem::take(&mut candidate.tls);
         let bindings = Arc::new(bindings);
         // validate_loaded already encoded this immutable worker snapshot
@@ -948,6 +992,7 @@ impl Master {
         self.pending = Some(Pending {
             generation,
             candidate,
+            log_calendar,
             startup_timer,
             startup_deadline,
             bindings: bindings.clone(),
@@ -1196,6 +1241,7 @@ impl Master {
         {
             close_fds.extend(supervisor_logger.file_fds());
         }
+        self.logs.close_in_child(&mut close_fds);
         let close_fds = child_close_fds(&logger.file_fds(), close_fds);
         let worker_logger = logger.with_context("worker", Some(generation), Some(slot));
         let master_pid = std::process::id() as i32;
@@ -1214,6 +1260,7 @@ impl Master {
             // Also contain unwinding during policy setup and writer initialization.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.upgrade.discard_in_worker();
+                self.logs.discard_in_worker();
                 // Drop the supervisor's references, preserving only the
                 // senders selected by this worker's local handoff plan.
                 for previous in self.children.values_mut() {
@@ -1458,6 +1505,10 @@ impl Master {
                             }
                         }
                     }
+                    Wire::LogReopened { index, success } => {
+                        self.logs
+                            .acknowledge(&self.children[&slot].info, index, success);
+                    }
                     Wire::Activated => {
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.activated = true;
@@ -1628,12 +1679,16 @@ impl Master {
             if config.process.pid_file != self.config.process.pid_file {
                 return Err("pid_file is immutable until master restart".into());
             }
+            // Do not starve an overdue cut with back-to-back reloads. A
+            // failed cut must not prevent a reload repairing the log path.
+            self.settle_log_deadline();
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&config.logging, variables)?
                 .with_context("master", None, None);
             validate_logs(&logger, self.pid_file(), &sources)?;
             let candidate = Candidate {
+                sources,
                 tls: generation_tls(tls),
                 config: Arc::new(config),
                 fingerprint,
@@ -1784,7 +1839,10 @@ impl Master {
                     self.upgrade.source = Some(source);
                     return;
                 }
-                Ok(Some(locked)) => self.pid_file = Some(locked),
+                Ok(Some(locked)) => {
+                    self.logs.predecessor = Some(source.predecessor);
+                    self.pid_file = Some(locked);
+                }
                 Err(error) => {
                     self.abort_pending(&format!("binary upgrade failed: {error}"));
                     return;
@@ -1796,6 +1854,8 @@ impl Master {
         let previous = self.active.replace(generation);
         self.logger = pending.candidate.logger;
         self.config = pending.candidate.config;
+        self.logs
+            .reconfigure(&self.config.logging, pending.log_calendar);
         self.fingerprint = pending.candidate.fingerprint;
         self.bindings = pending.bindings;
         self.listeners_dirty = true;
@@ -2330,7 +2390,7 @@ impl Master {
             self.flush();
             // next_timeout returns zero for due/unfinished timer work, including
             // maintenance or callbacks left over by the default dual budget.
-            let timeout = self.timers.next_timeout(Duration::from_millis(20));
+            let timeout = self.timers.next_timeout(self.logs.poll_limit());
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(20) as i32;
             #[cfg(target_os = "linux")]
             {
@@ -2349,10 +2409,13 @@ impl Master {
                             self.stop(true);
                         } else if signals.contains(&libc::SIGQUIT) {
                             self.stop(false);
-                        } else if signals.contains(&libc::SIGHUP) {
-                            self.reload(ReloadMode::Force);
-                        } else if signals.contains(&libc::SIGUSR1) {
-                            self.reload(ReloadMode::IfChanged);
+                        } else {
+                            self.logs.requested |= signals.contains(&libc::SIGUSR2);
+                            if signals.contains(&libc::SIGHUP) {
+                                self.reload(ReloadMode::Force);
+                            } else if signals.contains(&libc::SIGUSR1) {
+                                self.reload(ReloadMode::IfChanged);
+                            }
                         }
                     } else if token == upgrade::LISTEN {
                         self.accept_upgrade();
@@ -2384,6 +2447,7 @@ impl Master {
                     Some(super::Control::Reload) => self.reload(ReloadMode::Force),
                     Some(super::Control::ReloadIfChanged) => self.reload(ReloadMode::IfChanged),
                     Some(super::Control::Stop) => self.stop(false),
+                    Some(super::Control::Reopen) => self.logs.requested = true,
                     None => {}
                 }
                 for slot in self.children.keys().copied().collect::<Vec<_>>() {
@@ -2398,7 +2462,9 @@ impl Master {
                 self.accept_upgrade();
             }
             self.progress_upgrade();
-            if Instant::now() >= self.next_health {
+            let health = Instant::now() >= self.next_health;
+            self.manage_logs(health);
+            if health {
                 self.next_health = Instant::now() + Duration::from_secs(1);
                 self.upgrade.routes.prune();
                 for (name, shard) in self.shared.quarantined() {
@@ -2486,10 +2552,9 @@ mod tests {
     struct TestDir(PathBuf);
     impl TestDir {
         fn new(label: &str) -> Self {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let unique = SERIAL.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
                 "maia-master-{label}-{}-{unique}",
                 std::process::id()
@@ -2669,7 +2734,7 @@ mod tests {
         true
     }
 
-    fn with_test_master<T>(
+    pub(super) fn with_test_master<T>(
         backend: crate::timer::TimerBackend,
         test: impl FnOnce(&mut Master) -> T,
     ) -> T {
@@ -2692,6 +2757,7 @@ mod tests {
         .unwrap();
         let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, None).unwrap();
         let mut master = Master {
+            logs: logs::Management::default(),
             peer_namespace: PeerNamespace::new().unwrap(),
             path: path.clone(),
             registry: Registry::new(),
@@ -2732,6 +2798,7 @@ mod tests {
 
     fn test_candidate(master: &Master) -> Candidate {
         Candidate {
+            sources: Vec::new(),
             tls: Default::default(),
             config: master.config.clone(),
             logger: master.logger.clone(),
@@ -2888,6 +2955,7 @@ mod tests {
                 master.pending = Some(Pending {
                     generation: 1,
                     candidate: test_candidate(master),
+                    log_calendar: Default::default(),
                     startup_timer: current,
                     startup_deadline: Instant::now() + Duration::from_secs(60),
                     bindings: master.bindings.clone(),
@@ -3799,6 +3867,7 @@ mod tests {
             master.pending = Some(Pending {
                 generation: 3,
                 candidate: test_candidate(master),
+                log_calendar: Default::default(),
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(3)),
                 startup_deadline: Instant::now() + Duration::from_secs(60),
                 bindings: Arc::default(),
@@ -3913,6 +3982,7 @@ mod tests {
             master.pending = Some(Pending {
                 generation: 2,
                 candidate: test_candidate(master),
+                log_calendar: Default::default(),
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
                 startup_deadline: Instant::now() + Duration::from_secs(60),
                 bindings: master.children[&1].bindings.clone(),
@@ -4178,6 +4248,7 @@ mod tests {
                 master.pending = Some(Pending {
                     generation: 2,
                     candidate: test_candidate(master),
+                    log_calendar: Default::default(),
                     startup_timer: startup,
                     startup_deadline: Instant::now() + Duration::from_secs(60),
                     bindings: master.bindings.clone(),
@@ -4212,6 +4283,7 @@ mod tests {
             master.pending = Some(Pending {
                 generation: 2,
                 candidate: test_candidate(master),
+                log_calendar: Default::default(),
                 startup_timer: future_event(master, SupervisorAction::PendingStartup(2)),
                 startup_deadline: Instant::now() + Duration::from_secs(10),
                 bindings: master.bindings.clone(),
@@ -4245,6 +4317,7 @@ mod tests {
                 master.pending = Some(Pending {
                     generation: 2,
                     candidate: test_candidate(master),
+                    log_calendar: Default::default(),
                     startup_timer: startup,
                     startup_deadline: Instant::now() - Duration::from_secs(1),
                     bindings: master.bindings.clone(),

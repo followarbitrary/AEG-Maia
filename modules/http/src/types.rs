@@ -4,9 +4,9 @@ use aeg_maia::net::TlsHandshakeInfo;
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::{Instant, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
@@ -104,6 +104,7 @@ pub struct HttpContext {
     // Retain the selected route across a fragmented upload without re-routing.
     pub(crate) upload_handler: Option<Arc<dyn Handler>>,
     pub(crate) phases: Option<Box<crate::phase::RequestState>>,
+    access_timer: Option<AccessTimer>,
     // The router checks SNI before pinning an upload handler, while public
     // transport fields still follow the validate_head callback contract.
     pub(crate) pending_tls: Option<Arc<TlsHandshakeInfo>>,
@@ -134,6 +135,7 @@ impl HttpContext {
             request_id,
             upload_handler: None,
             phases: None,
+            access_timer: None,
             pending_tls: None,
         }
     }
@@ -941,6 +943,10 @@ pub struct AccessLog {
     pub tls: Option<Arc<TlsHandshakeInfo>>,
     pub http_host: Option<String>,
     pub request_id: String,
+    /// First request data through final response head commitment.
+    pub request_time: Option<Duration>,
+    /// Proxy dispatch through that same commitment, including retries.
+    pub upstream_response_time: Option<Duration>,
     pub uri: Option<String>,
     pub request_url: Option<String>,
     pub method: Option<String>,
@@ -976,6 +982,8 @@ impl AccessLog {
             tls: request.tls.clone(),
             http_host,
             request_id,
+            request_time: None,
+            upstream_response_time: None,
             uri: Some(uri.to_owned()),
             request_url,
             method: Some(bounded_field(request.method.clone(), MAX_METHOD_BYTES)),
@@ -1029,7 +1037,7 @@ fn request_url(tls: bool, host: &str, uri: &str) -> String {
     url
 }
 
-/// Plan string capture once per worker. Addresses, request ID and the shared
+/// Plan string and timing capture once per worker. Addresses, request ID and the shared
 /// TLS handle already belong to the request and need no additional allocation.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct AccessFields {
@@ -1038,15 +1046,83 @@ pub(crate) struct AccessFields {
     path: bool,
     uri: bool,
     url: bool,
+    pub(crate) request_time: bool,
+    upstream_response_time: bool,
+}
+
+/// Handlers receive a shared context. Record the first accepted upstream
+/// exchange once, even when retries or middleware wrap its polling.
+#[derive(Clone)]
+struct AccessTimer {
+    started: Instant,
+    upstream: Option<OnceLock<UpstreamStart>>,
+}
+
+#[derive(Clone)]
+enum UpstreamStart {
+    Direct(Instant),
+    Deferred(Arc<OnceLock<Instant>>),
+}
+
+impl HttpContext {
+    // Only a deferred foreground lookup needs to share the start time with
+    // the transport. Background refreshes keep their independent context.
+    pub(crate) fn share_upstream_timer(&self, deferred: &mut Self) {
+        if let Some(upstream) = self.access_timer.as_ref().and_then(|t| t.upstream.as_ref()) {
+            upstream.get_or_init(|| UpstreamStart::Deferred(Arc::default()));
+            deferred.access_timer = self.access_timer.clone();
+        }
+    }
+
+    pub(crate) fn start_upstream(&self) {
+        if let Some(upstream) = self.access_timer.as_ref().and_then(|t| t.upstream.as_ref()) {
+            if let UpstreamStart::Deferred(start) =
+                upstream.get_or_init(|| UpstreamStart::Direct(Instant::now()))
+            {
+                start.get_or_init(Instant::now);
+            }
+        }
+    }
 }
 
 impl AccessFields {
+    pub(crate) fn start(self, ctx: &mut HttpContext, config: &crate::HttpConfig, started: Instant) {
+        if config.access_log && (self.request_time || self.upstream_response_time) {
+            ctx.access_timer = Some(AccessTimer {
+                started,
+                upstream: self.upstream_response_time.then(OnceLock::new),
+            });
+        }
+    }
+
+    pub(crate) fn elapsed(self, ctx: &HttpContext) -> (Option<Duration>, Option<Duration>) {
+        let Some(timer) = &ctx.access_timer else {
+            return (None, None);
+        };
+        let upstream = match timer.upstream.as_ref().and_then(OnceLock::get) {
+            Some(UpstreamStart::Direct(start)) => Some(start),
+            Some(UpstreamStart::Deferred(start)) => start.get(),
+            None => None,
+        };
+        if !self.request_time && upstream.is_none() {
+            return (None, None);
+        }
+        let now = Instant::now();
+        (
+            self.request_time
+                .then(|| now.saturating_duration_since(timer.started)),
+            upstream.map(|&start| now.saturating_duration_since(start)),
+        )
+    }
+
     pub(crate) const ALL: Self = Self {
         host: true,
         method: true,
         path: true,
         uri: true,
         url: true,
+        request_time: true,
+        upstream_response_time: true,
     };
 
     pub(crate) fn for_logger(logger: &aeg_maia::logging::Logger) -> Self {
@@ -1058,6 +1134,8 @@ impl AccessFields {
                 "path" => fields.path = true,
                 "uri" => fields.uri = true,
                 "request_url" => fields.url = true,
+                "request_time" => fields.request_time = true,
+                "upstream_response_time" => fields.upstream_response_time = true,
                 // Third-party getters may inspect arbitrary AccessLog fields.
                 _ if !crate::VARIABLES.contains(&name) => return Self::ALL,
                 _ => {}
@@ -1125,6 +1203,8 @@ impl AccessFields {
             tls: request.tls,
             http_host: host.filter(|_| self.host),
             request_id,
+            request_time: None,
+            upstream_response_time: None,
             uri: (self.path || self.uri).then_some(uri),
             request_url,
             method: self

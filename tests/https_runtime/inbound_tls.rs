@@ -237,6 +237,17 @@ private_key = "wildcard-key.pem"
     request(&runtime, &old, true);
     runtime.wait_log("|status=200|TLS|sni=api.edge.test|alpn=http/1.1|");
 
+    if drop_worker {
+        // The worker cannot traverse this root-only directory. Only the
+        // supervisor can open the replacement and pass its descriptor.
+        let log = runtime.directory.0.join("runtime-logs/events.log");
+        fs::rename(&log, log.with_extension("old")).unwrap();
+        runtime.master.signal(libc::SIGUSR2);
+        runtime.wait_log("master: reopened 1 log file");
+        request(&runtime, &old, true);
+        runtime.wait_log("|status=200|TLS|sni=api.edge.test|alpn=http/1.1|");
+    }
+
     // A failed CA rotation keeps the previous worker's trust set intact.
     let ca = runtime.directory.0.join("old-ca.pem");
     fs::write(&ca, "invalid").unwrap();

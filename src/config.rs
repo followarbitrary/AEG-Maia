@@ -416,12 +416,22 @@ mod tests {
 [logging]
 format = "{level:>5}|{pid}|{target}|{message}|{http_host}|{request_id}|{uri}|{request_url}"
 directory = "custom-logs"
+worker_queue_records = 32768
+worker_queue_wait_ms = 50
 [logging.outputs]
 trace = []
 debug = ["/dev/null"]
 info = ["file:app.log"]
 warn = ["console", "file:warn.log"]
 error = ["console"]
+[logging.rotation]
+max_bytes = 1048576
+interval_secs = 3600
+daily = true
+daily_at = "03:14:15"
+cron = "*/10 8-18/2 * * 1,3,5"
+keep = 7
+compress = true
 "#,
         )
         .unwrap();
@@ -431,10 +441,126 @@ error = ["console"]
         for snapshot in [from_binary, from_toml] {
             snapshot.validate().unwrap();
             assert_eq!(snapshot.logging.format, config.logging.format);
+            assert_eq!(
+                toml::to_string(&snapshot.logging).unwrap(),
+                toml::to_string(&config.logging).unwrap()
+            );
             assert_eq!(snapshot.logging.directory, PathBuf::from("custom-logs"));
             assert_eq!(snapshot.logging.outputs.warn, ["console", "file:warn.log"]);
             assert_eq!(snapshot.logging.outputs.info, ["file:app.log"]);
             assert!(snapshot.logging.outputs.trace.is_empty());
+        }
+    }
+
+    #[test]
+    fn worker_log_queue_has_a_bounded_capacity() {
+        for records in [0, 1, 32768, 65536, 65537] {
+            let config: Config =
+                toml::from_str(&format!("[logging]\nworker_queue_records = {records}")).unwrap();
+            assert_eq!(config.validate().is_ok(), (1..=65536).contains(&records));
+        }
+    }
+
+    #[test]
+    fn worker_log_queue_wait_is_optional_and_bounded() {
+        for ms in [0, 1, 1000, 1001] {
+            let config: Config =
+                toml::from_str(&format!("[logging]\nworker_queue_wait_ms = {ms}")).unwrap();
+            assert_eq!(config.validate().is_ok(), ms <= 1000);
+        }
+    }
+
+    #[test]
+    fn daily_rotation_is_optional_and_can_be_the_only_trigger() {
+        let defaults = Config::default().logging.rotation;
+        assert!(!defaults.enabled());
+        let disabled: Config = toml::from_str("[logging.rotation]\ndaily = false").unwrap();
+        assert_eq!(disabled.logging.rotation, defaults);
+        for extra in [
+            "",
+            "keep = 3\ncompress = true",
+            "max_bytes = 1",
+            "interval_secs = 1",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[logging.rotation]\ndaily = true\n{extra}")).unwrap();
+            config.validate().unwrap();
+            assert!(config.logging.rotation.enabled());
+            assert_eq!(
+                worker_snapshot(&config).logging.rotation,
+                config.logging.rotation
+            );
+        }
+        assert!(toml::from_str::<Config>("[logging.rotation]\ndaily = 1").is_err());
+    }
+
+    #[test]
+    fn daily_at_and_cron_can_trigger_rotation_independently_or_together() {
+        for fields in [
+            "daily_at = '00:00'",
+            "daily_at = '23:59:59'",
+            "daily = true\ndaily_at = '03:04'",
+            "cron = '*/15 * * * *'",
+            "cron = '0 0 * * MON'",
+            "daily_at = '18:30:01'\ncron = '0,30 8-18/2 * * 1-5'",
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[logging.rotation]\n{fields}\nkeep = 3\ncompress = true"
+            ))
+            .unwrap();
+            config.validate().unwrap();
+            assert!(config.logging.rotation.enabled());
+            assert_eq!(
+                worker_snapshot(&config).logging.rotation,
+                config.logging.rotation
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_rotation_schedules_are_rejected_even_with_another_trigger() {
+        for field in [
+            "daily_at = ''",
+            "daily_at = '1:02'",
+            "daily_at = '24:00'",
+            "daily_at = '12:60'",
+            "daily_at = '12:00:60'",
+            "cron = ''",
+            "cron = '* * * *'",
+            "cron = '0 0 0 * * *'",
+            "cron = '*/0 * * * *'",
+            "cron = '60 0 * * *'",
+            "cron = '0 0 * * XYZ'",
+            "cron = '0 0 31 2 *'",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[logging.rotation]\ndaily = true\n{field}")).unwrap();
+            assert!(config.validate().is_err(), "accepted {field}");
+        }
+        for field in ["daily_at = 12:34:56", "cron = true"] {
+            assert!(toml::from_str::<Config>(&format!("[logging.rotation]\n{field}")).is_err());
+        }
+    }
+
+    #[test]
+    fn rotation_requires_a_trigger_and_positive_limits() {
+        for fields in [
+            "max_bytes = 0",
+            "interval_secs = 0",
+            "compress = true",
+            "keep = 3",
+            "max_bytes = 10\nkeep = 0",
+            "daily = false\nkeep = 3",
+            "daily = false\ncompress = true",
+            "daily = true\nkeep = 0",
+            "daily = true\ninterval_secs = 0",
+            "daily = true\nmax_bytes = 0",
+        ] {
+            let config: Config = toml::from_str(&format!("[logging.rotation]\n{fields}")).unwrap();
+            assert!(
+                config.validate().unwrap_err().contains("logging"),
+                "{fields}"
+            );
         }
     }
 
@@ -606,6 +732,10 @@ format = "{timestamp} [{level:<5}] [{target}] {message} {http_host} {request_id}
         assert_eq!(config.modules.len(), 1);
         assert!(config.modules.contains_key("http"));
         let snapshot = worker_snapshot(&config);
+        assert!(snapshot.logging.rotation.daily);
+        assert!(snapshot.logging.rotation.compress);
+        assert_eq!(snapshot.logging.rotation.max_bytes, None);
+        assert_eq!(snapshot.logging.rotation.interval_secs, None);
         assert_eq!(snapshot.timer.backend, config.timer.backend);
         assert_eq!(snapshot.modules, config.modules);
     }

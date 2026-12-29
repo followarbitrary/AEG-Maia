@@ -155,8 +155,16 @@ backend = "wheel"
 # File sink base directory. Code default: OS temporary directory / maia.
 # This example chooses <startup CWD>/logs/maia. Absolute file sinks ignore this base.
 directory = "logs/maia"
+# Rendered records per worker, 1..65536 (default 1024). Estimate from peak
+# records/s per worker times the disk stall to absorb. Overflow drops new
+# records. At 32768, full queues can hold 128 MiB of text per worker plus overhead.
+# worker_queue_records = 32768
+# Optional capacity wait on overflow, 0..1000 ms. A nonzero setting can
+# delay requests and worker control messages. Default 0 drops immediately.
+# worker_queue_wait_ms = 0
 # Built-ins: timestamp (UTC/ms), unix_ms, level, pid, role, generation, slot, target, message.
 # HTTP registers: http_host, request_id, path, uri, request_url, http_method, http_status,
+# request_time and upstream_response_time (seconds to final response headers, 3 decimals),
 # client_ip / remote_addr (effective client IP), remote_port (TCP or QUIC peer port),
 # peer_addr (original TCP or QUIC peer IP and port, even behind a proxy),
 # tls_server_name, tls_alpn, tls_version, tls_cipher_suite, tls_resumed, tls_client_cert_sha256.
@@ -167,7 +175,7 @@ directory = "logs/maia"
 # Each rendered record fits in 4096 bytes including the final newline.
 # Generic/core-only alternative: "{timestamp} [{level:<5}] [{target}] {message}".
 # Keep status, ID and method before variable-length request fields. {path} never includes a query.
-format = "{timestamp} [{level:<5}] [{target}] status={http_status} id={request_id} client={client_ip} peer={peer_addr} method={http_method} host={http_host} path={path} {message}"
+format = "{timestamp} [{level:<5}] [{target}] status={http_status} id={request_id} rt={request_time} urt={upstream_response_time} client={client_ip} peer={peer_addr} method={http_method} host={http_host} path={path} {message}"
 
 [logging.outputs]
 # Each level is routed separately; [] disables it. To capture all levels in one file,
@@ -182,14 +190,35 @@ debug = ["null"]
 info = ["console", "file:access.log"]
 warn = ["console", "file:error.log"]
 error = ["console", "file:error.log"]
-# File sinks append without rotation. Master writes synchronously. Each worker
+# File sinks append by default. Master writes synchronously. Each worker
 # queues up to 1024 rendered records and batches writes on a private thread.
 # Full queues discard new records. On exit the worker waits up to 1s to drain.
 # run/reload create missing FILE parent directories; console/null do not create them.
 # check validates log settings without opening log files or creating directories.
 # It still reads configured certificates and keys. Use regular files for logs.
 # Keep logs separate from the PID file and configuration, including hard links.
-# Reload prepares new sinks before promotion; old workers retain their old logger.
+# Reload prepares new sinks before promotion. Old workers retain their old logger.
+# For external rotation rename the files, then use aeg-maia -s reopen -p <pidfile>.
+# Rotate nonempty files at local midnight, independent of startup or reload.
+# The master checks about once a second. The timestamp in the log stays UTC.
+# After writers switch, gzip runs one file at a time in paced 64 KiB chunks.
+# A full 32-job compression queue leaves new archives plain. Size storage for
+# uncompressed logs. No automatic deletion unless keep is set.
+[logging.rotation]
+daily = true
+# Optional local HH:MM or HH:MM:SS. Enables daily rotation on its own
+# and overrides the midnight time implied by daily = true.
+# daily_at = "02:30"
+# Five local fields (minute hour day-of-month month weekday).
+# Remove daily and daily_at for cron alone. Coincident times cause one cut.
+# cron = "0 */6 * * *"          # every six hours starting at midnight
+# cron = "30 2 * * MON-FRI"   # weekdays at 02:30, choose one expression
+compress = true
+# keep = 7  # newest archives per file, unlimited if omitted
+# Optional extra triggers can cause more than one cut per day. First wins.
+# Size checks adapt to growth (4..20 ms). Actual sizes can exceed max_bytes.
+# max_bytes = 104857600
+# interval_secs = 86400  # elapsed seconds since activation, reopen or last cut
 
 # ============================================================================
 # 5. HTTP service (the only active business configuration in this example)

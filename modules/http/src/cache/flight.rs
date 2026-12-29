@@ -156,9 +156,11 @@ impl Cached {
         let get = ctx.method == "GET";
         let key = miss.key;
         let defer = |waiting, delay| {
+            let mut deferred = ctx.for_cache_lookup();
+            ctx.share_upstream_timer(&mut deferred);
             Reply::Pending(Box::new(Deferred {
                 handler: self.clone(),
-                ctx: Some(ctx.for_cache_lookup()),
+                ctx: Some(deferred),
                 key,
                 waiting: Some(waiting),
                 origin_at: Instant::now() + Duration::from_millis(delay),

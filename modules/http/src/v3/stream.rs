@@ -579,14 +579,18 @@ impl Stream {
                     },
                 ));
             }
-            return Err(Error::Http(self.mode.request_timeout(
-                c,
-                self.started,
-                ctx.now,
-                self.complete,
-                self.paused,
-                false,
-            )));
+            let response = self
+                .mode
+                .request_timeout(
+                    c.body_deadline(self.started),
+                    ctx.now,
+                    self.complete,
+                    self.paused,
+                    false,
+                    self.writing.is_some(),
+                )
+                .map_err(Error::Http)?;
+            return Ok(Some(Reply::Http(response.into())));
         }
         if self.phase_pending() {
             if self.context.as_ref().unwrap().method == "CONNECT" {

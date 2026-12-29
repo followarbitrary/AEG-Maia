@@ -1571,6 +1571,9 @@ fn run_parity(case: crate::parity::Case) {
     });
     let (fields, body) = split_response(&io.output);
     crate::parity::check_fields(&log, &fields);
+    if case == Case::TimeoutFallback {
+        assert_eq!(body, b"stale");
+    }
     if matches!(log.status, 204 | 205) {
         assert!(body.is_empty());
     }

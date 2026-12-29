@@ -384,6 +384,17 @@ pub struct CacheConfig {
     pub max_bytes: usize,
     /// Maximum response body size eligible for storage.
     pub max_object_bytes: usize,
+    /// Collapse concurrent cache misses on this worker.
+    pub coalesce: bool,
+    pub coalesce_timeout_ms: u64,
+    /// Stale windows after freshness expires. Zero disables each policy.
+    pub stale_if_error_secs: u64,
+    pub stale_while_revalidate_secs: u64,
+    /// Allow PURGE only from a loopback client over a loopback connection.
+    pub purge: bool,
+    /// Dedicated second-level cache directory, outside the served tree.
+    pub disk_path: Option<std::path::PathBuf>,
+    pub disk_max_bytes: u64,
 }
 
 impl Default for CacheConfig {
@@ -393,6 +404,13 @@ impl Default for CacheConfig {
             max_entries: 1024,
             max_bytes: 8 * 1024 * 1024,
             max_object_bytes: MAX_RESPONSE_BODY_BYTES,
+            coalesce: false,
+            coalesce_timeout_ms: 1000,
+            stale_if_error_secs: 0,
+            stale_while_revalidate_secs: 0,
+            purge: false,
+            disk_path: None,
+            disk_max_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -412,6 +430,26 @@ impl CacheConfig {
             return Err(format!(
                 "cache.max_object_bytes must be between 1 and {MAX_CACHE_OBJECT_BYTES}"
             ));
+        }
+        if !(1..=86_400_000).contains(&self.coalesce_timeout_ms) {
+            return Err("cache.coalesce_timeout_ms must be between 1 and 86400000".into());
+        }
+        if self
+            .stale_if_error_secs
+            .max(self.stale_while_revalidate_secs)
+            > 604_800
+        {
+            return Err("cache stale windows must not exceed 604800 seconds".into());
+        }
+        if self
+            .disk_path
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err("cache.disk_path must not be empty".into());
+        }
+        if self.disk_max_bytes == 0 {
+            return Err("cache.disk_max_bytes must be positive".into());
         }
         if self.max_object_bytes > self.max_bytes {
             return Err("cache.max_object_bytes must not exceed cache.max_bytes".into());
@@ -953,7 +991,11 @@ impl HttpConfig {
                     ));
                 }
             }
-            if !routes.insert((route.match_type, &route.method, &route.path)) {
+            let purge = route.cache.as_ref().is_some_and(|cache| cache.purge);
+            if purge && !routes.insert((route.match_type, "PURGE", &route.path)) {
+                return Err("cache.purge conflicts with an explicit PURGE route".into());
+            }
+            if !routes.insert((route.match_type, route.method.as_str(), &route.path)) {
                 return Err(format!(
                     "HTTP routes contains duplicate {:?} {} {}",
                     route.match_type, route.method, route.path
@@ -962,7 +1004,7 @@ impl HttpConfig {
             let methods = methods_per_path
                 .entry((route.match_type, route.path.as_str()))
                 .or_default();
-            *methods += 1;
+            *methods += 1 + usize::from(purge);
             if *methods > MAX_METHODS_PER_PATH {
                 return Err(format!(
                     "HTTP {:?} route path {:?} must not contain more than {MAX_METHODS_PER_PATH} distinct methods (reserved Allow response budget)",
@@ -1922,6 +1964,8 @@ mod tests {
         assert_eq!(config.routes[2].cache.as_ref().unwrap().ttl_secs, 5);
 
         for settings in [
+            "coalesce=true, stale_if_error_secs=30, stale_while_revalidate_secs=5, purge=true",
+            "disk_path='cache', disk_max_bytes=1048576",
             "ttl_secs=1, max_entries=1, max_bytes=1, max_object_bytes=1",
             "ttl_secs=604800, max_entries=65536, max_bytes=16777216, max_object_bytes=16777216",
         ] {
@@ -1938,6 +1982,11 @@ mod tests {
             "ttl_secs='60'",
             "ttl_secs=0",
             "ttl_secs=604801",
+            "stale_if_error_secs=604801",
+            "stale_while_revalidate_secs=604801",
+            "disk_path=''",
+            "disk_path='cache', disk_max_bytes=0",
+            "coalesce_timeout_ms=0",
             "max_entries=0",
             "max_entries=65537",
             "max_bytes=0",

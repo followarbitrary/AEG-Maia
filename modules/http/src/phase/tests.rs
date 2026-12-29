@@ -63,6 +63,7 @@ fn rewrite_keeps_query_and_selects_the_new_handler() {
         .unwrap();
     assert_eq!(ctx.uri, "/to?q=%61");
     assert_eq!(ctx.original_uri(), "/from?q=%61");
+    assert_eq!(ctx.for_cache_lookup().original_uri(), ctx.original_uri());
     let Reply::Buffered(r) = ctx.finish_http1(&router, BodyMode::Buffer, &mut None) else {
         panic!()
     };

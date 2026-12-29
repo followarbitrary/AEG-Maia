@@ -3,7 +3,7 @@
 
 #[cfg(target_os = "linux")]
 mod snapshot;
-use super::{Cache, Key, Target, freshness};
+use super::{Cache, Key, Target, disk, flight::Leader, freshness, shared::Epochs};
 use crate::types::{
     MAX_HEADERS, MAX_RESPONSE_HEADER_BYTES, current_http_date, forbidden_response_header, is_token,
     valid_h2_h3_field,
@@ -28,6 +28,7 @@ const MAX_EVICTIONS: usize = 32;
 pub(super) enum Body {
     Buffered(Arc<[u8]>),
     Streamed(Box<[u8]>),
+    Shared(Arc<[u8]>),
     #[cfg(target_os = "linux")]
     Snapshot(snapshot::Snapshot),
 }
@@ -35,7 +36,7 @@ pub(super) enum Body {
 impl Body {
     fn bytes(&self) -> &[u8] {
         match self {
-            Self::Buffered(bytes) => bytes,
+            Self::Buffered(bytes) | Self::Shared(bytes) => bytes,
             Self::Streamed(bytes) => bytes,
             #[cfg(target_os = "linux")]
             Self::Snapshot(_) => unreachable!(),
@@ -49,6 +50,9 @@ struct Entry {
     budget: Arc<AtomicUsize>,
     received: Instant,
     expires: Instant,
+    error_until: Instant,
+    refresh_until: Instant,
+    generation: u64,
     age: Duration,
     charge: usize,
 }
@@ -70,6 +74,10 @@ impl AsRef<[u8]> for StoredBody {
 }
 
 impl Entry {
+    fn deadline(&self) -> Instant {
+        self.error_until.max(self.refresh_until)
+    }
+
     fn reply(self: Arc<Self>, now: Instant, payload: Option<&mut Option<StoredBody>>) -> Reply {
         let mut headers = Vec::with_capacity(self.headers.len() + 1);
         headers.extend_from_slice(&self.headers);
@@ -101,8 +109,8 @@ impl Entry {
                     StreamResponse::new(200, headers, Some(length), reader).into()
                 }
             }
-            Body::Streamed(bytes) => {
-                let length = Some(bytes.len() as u64);
+            Body::Streamed(_) | Body::Shared(_) => {
+                let length = Some(self.body.bytes().len() as u64);
                 let body = StoredBody(self);
                 if let Some(out) = payload.filter(|_| length != Some(0)) {
                     *out = Some(body);
@@ -118,6 +126,9 @@ impl Entry {
 // All indexes share the same key allocation. A reservation uses the Arc's
 // identity too, so a delayed reader cannot cancel a new fill of the same URI.
 struct Fill {
+    write_disk: bool,
+    stored: SystemTime,
+    deadline: Instant,
     #[cfg(target_os = "linux")]
     snapshot: Option<snapshot::Snapshot>,
     headers: Vec<Header>,
@@ -125,6 +136,9 @@ struct Fill {
     length: Option<usize>,
     received: Instant,
     expires: Instant,
+    error_until: Instant,
+    refresh_until: Instant,
+    generation: u64,
     age: Duration,
     charge: usize,
 }
@@ -134,7 +148,9 @@ pub(super) struct State {
     ready: BTreeMap<Arc<Key>, (u64, Arc<Entry>)>,
     lru: BTreeMap<u64, Arc<Key>>,
     pending: BTreeMap<Arc<Key>, Fill>,
-    deadlines: BTreeSet<(Instant, Arc<Key>)>,
+    // A stale entry and its replacement may coexist, even at equal deadlines.
+    deadlines: BTreeSet<(Instant, Arc<Key>, bool)>,
+    epochs: Option<Arc<Epochs>>,
     timers: Option<TimerService>,
     alarm: Option<(Instant, TimerId)>,
     bytes: Arc<AtomicUsize>,
@@ -146,9 +162,13 @@ impl State {
     fn remove(&mut self, key: &Key) {
         if let Some((key, (order, entry))) = self.ready.remove_entry(key) {
             self.lru.remove(&order);
-            self.deadlines.remove(&(entry.expires, key));
-        } else if let Some((key, fill)) = self.pending.remove_entry(key) {
-            self.deadlines.remove(&(fill.expires, key));
+            self.deadlines.remove(&(entry.deadline(), key, false));
+        }
+    }
+
+    fn cancel(&mut self, key: &Key) {
+        if let Some((key, fill)) = self.pending.remove_entry(key) {
+            self.deadlines.remove(&(fill.deadline, key, true));
             self.bytes.fetch_sub(fill.charge, Relaxed);
         }
     }
@@ -163,14 +183,18 @@ impl State {
     // shared an expiry. Lookups independently reject stale representations.
     fn expire(&mut self, now: Instant) {
         for _ in 0..MAX_EVICTIONS {
-            let Some((deadline, key)) = self.deadlines.first() else {
+            let Some((deadline, key, pending)) = self.deadlines.first() else {
                 break;
             };
             if *deadline > now {
                 break;
             }
             let key = **key;
-            self.remove(&key);
+            if *pending {
+                self.cancel(&key);
+            } else {
+                self.remove(&key);
+            }
         }
     }
 
@@ -221,9 +245,11 @@ impl State {
         }
     }
 
-    // Only GETs still waiting for their headers use this conservative guard.
-    fn generation(&mut self, target: Target) -> &mut u64 {
-        &mut self.generations[usize::from(target[0]) % self.generations.len()]
+    fn generation(&self, target: Target) -> u64 {
+        self.epochs.as_ref().map_or_else(
+            || self.generations[usize::from(target[0]) % self.generations.len()],
+            |epochs| epochs.generation(&target),
+        )
     }
 
     fn next(&mut self) -> u64 {
@@ -241,9 +267,11 @@ impl Drop for State {
 }
 
 pub(super) struct Miss {
-    cache: Arc<Cache>,
-    key: Key,
-    generation: u64,
+    pub(super) cache: Arc<Cache>,
+    pub(super) key: Key,
+    pub(super) generation: u64,
+    pub(super) stale: bool,
+    pub(super) leader: Option<Leader>,
     started: Instant,
 }
 
@@ -255,7 +283,13 @@ pub(super) enum Lookup {
 
 impl Cache {
     pub(crate) fn start(self: &Arc<Self>, worker: &crate::ExchangeContext) {
+        if let Some(disk) = &self.disk {
+            disk.start(worker);
+            self.disk_scope.get_or_init(|| self.namespace(worker));
+        }
+        let _ = self.refreshes.set(Arc::downgrade(&worker.cache_refreshes));
         let mut state = self.lock();
+        state.epochs.clone_from(&worker.cache_epochs);
         state.timers.get_or_insert_with(|| worker.timers.clone());
         self.arm(&mut state);
     }
@@ -266,7 +300,7 @@ impl Cache {
         let Some(timers) = &state.timers else {
             return;
         };
-        let Some(&(deadline, _)) = state.deadlines.first() else {
+        let Some(&(deadline, _, _)) = state.deadlines.first() else {
             return;
         };
         if let Some((when, id)) = state.alarm {
@@ -321,38 +355,51 @@ impl Cache {
     ) -> Lookup {
         let mut state = self.lock();
         state.expire(now);
+        let generation = state.generation(key.0);
         let order = state.next();
+        let mut stale = false;
         if let Some((tick, entry)) = state.ready.get_mut(&key) {
-            if now < entry.expires {
+            if entry.generation != generation || now >= entry.deadline() {
+                state.remove(&key);
+            } else if now < entry.expires {
                 let previous = std::mem::replace(tick, order);
                 let hit = entry.clone();
                 let shared_key = state.lru.remove(&previous).unwrap();
                 state.lru.insert(order, shared_key);
                 drop(state);
                 return Lookup::Hit(hit.reply(now, payload));
+            } else {
+                stale = true;
             }
-            state.remove(&key);
         }
         if let Some(fill) = state.pending.get(&key) {
-            if now < fill.expires {
+            if now >= fill.deadline || fill.generation != generation {
+                state.cancel(&key);
+            } else if !self.options.coalesce && !stale {
                 return Lookup::Bypass;
             }
-            state.remove(&key);
         }
         Lookup::Miss(Miss {
             cache: self.clone(),
             key,
-            generation: *state.generation(key.0),
+            generation,
             started: now,
+            stale,
+            leader: None,
         })
     }
 
     pub(super) fn invalidate(&self, target: Target) {
-        let mut state = self.lock();
-        // Prevent even a GET which has not received its head yet from
-        // republishing the previous representation after a successful write.
-        let generation = state.generation(target);
-        *generation = generation.wrapping_add(1);
+        Self::invalidate_locked(&mut self.lock(), target);
+    }
+
+    fn invalidate_locked(state: &mut State, target: Target) {
+        if let Some(epochs) = &state.epochs {
+            epochs.invalidate(&target);
+        } else {
+            let index = usize::from(target[0]) % state.generations.len();
+            state.generations[index] = state.generations[index].wrapping_add(1);
+        }
         let variants: Vec<_> = state
             .variants(target)
             .map(|(key, _)| key)
@@ -365,6 +412,7 @@ impl Cache {
             .collect();
         for key in variants {
             state.remove(&key);
+            state.cancel(&key);
         }
     }
 }
@@ -379,40 +427,116 @@ enum Storage {
 }
 
 impl Miss {
-    pub(super) fn reserve_inline(self, fields: &[Header], length: u64) -> Option<Reservation> {
-        self.admit(fields, Some(length), Storage::Inline)
+    // Re-read both the epoch and the clock at the point where stale data
+    // would be served. The origin may have spent seconds waiting for I/O.
+    pub(super) fn stale_reply(&self, refresh: bool) -> Option<Reply> {
+        self.stale_entry(refresh)
+            .map(|entry| entry.reply(Instant::now(), None))
     }
 
-    pub(super) fn reserve(self, fields: &[Header], length: Option<u64>) -> Option<Reservation> {
-        self.admit(fields, length, Storage::Buffered)
+    pub(super) fn stale_stream(&self) -> Option<StreamResponse> {
+        let entry = self.stale_entry(false)?;
+        let response = match entry.clone().reply(Instant::now(), None) {
+            Reply::Stream(stream) => stream,
+            Reply::Buffered(response) => StreamResponse::new(
+                200,
+                response.headers,
+                Some(response.body.len() as u64),
+                Cursor::new(StoredBody(entry)),
+            ),
+            Reply::Pending(_) => unreachable!(),
+        };
+        Some(response)
+    }
+
+    fn stale_entry(&self, refresh: bool) -> Option<Arc<Entry>> {
+        if !self.stale {
+            return None;
+        }
+        let state = self.cache.lock();
+        let entry = &state.ready.get(&self.key)?.1;
+        let now = Instant::now();
+        let until = if refresh {
+            entry.refresh_until
+        } else {
+            entry.error_until
+        };
+        if now >= until
+            || now < entry.expires
+            || self.generation != entry.generation
+            || self.generation != state.generation(self.key.0)
+        {
+            return None;
+        }
+        Some(entry.clone())
+    }
+
+    // A definitive withdrawal (for example 404 or private) is different
+    // from a failed refresh. Retire the old disk ID as well as local bytes.
+    pub(super) fn withdraw(&self) {
+        if !self.stale {
+            return;
+        }
+        let mut state = self.cache.lock();
+        if self.generation == state.generation(self.key.0)
+            && state
+                .ready
+                .get(&self.key)
+                .is_none_or(|(_, entry)| entry.expires <= self.started)
+        {
+            Cache::invalidate_locked(&mut state, self.key.0);
+        }
+    }
+
+    pub(super) fn restore(&mut self, record: disk::Record) {
+        if let Some(slot) = self.admit(
+            &record.headers,
+            Some(record.body.len() as u64),
+            Storage::Buffered,
+            Some(&record),
+        ) {
+            slot.publish(Body::Shared(record.body));
+        }
+    }
+
+    pub(super) fn reserve_inline(mut self, fields: &[Header], length: u64) -> Option<Reservation> {
+        self.admit(fields, Some(length), Storage::Inline, None)
+    }
+
+    pub(super) fn reserve(mut self, fields: &[Header], length: Option<u64>) -> Option<Reservation> {
+        self.admit(fields, length, Storage::Buffered, None)
     }
 
     pub(super) fn reserve_stream(
-        self,
+        mut self,
         fields: &[Header],
         length: Option<u64>,
     ) -> Option<Reservation> {
-        self.admit(fields, length, Storage::Stream)
+        self.admit(fields, length, Storage::Stream, None)
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(super) fn reserve_file(
-        self,
+        mut self,
         fields: &[Header],
         length: Option<u64>,
     ) -> Option<Reservation> {
-        self.admit(fields, length, Storage::Native)
+        self.admit(fields, length, Storage::Native, None)
     }
 
     fn admit(
-        self,
+        &mut self,
         fields: &[Header],
         length: Option<u64>,
         storage: Storage,
+        disk: Option<&disk::Record>,
     ) -> Option<Reservation> {
         let options = &self.cache.options;
         let capacity = usize::try_from(length.unwrap_or(0)).ok()?;
-        if capacity > options.max_object_bytes || fields.len() > MAX_HEADERS - 6 {
+        if capacity > options.max_object_bytes
+            || fields.len() > MAX_HEADERS - 6 + usize::from(disk.is_some())
+        {
+            self.withdraw();
             return None;
         }
         // Leave room for the additional Age field and framing on every wire
@@ -420,21 +544,47 @@ impl Miss {
         let mut bytes = 0usize;
         for field in fields {
             bytes = bytes.checked_add(field.name.len() + field.value.len() + 4)?;
-            if bytes > MAX_RESPONSE_HEADER_BYTES - 544
+            if bytes > MAX_RESPONSE_HEADER_BYTES - 544 + 48 * usize::from(disk.is_some())
                 || !is_token(&field.name)
                 || forbidden_response_header(&field.name)
                 || !valid_h2_h3_field(&field.name, &field.value)
             {
+                self.withdraw();
                 return None;
             }
         }
-        let received = Instant::now();
-        let (age, lifetime) = freshness::evaluate(
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let stored = disk.map_or(wall, |r| r.stored);
+        let received = now.checked_sub(wall.duration_since(stored).ok()?)?;
+        let Some(policy) = freshness::evaluate(
             fields,
-            Duration::from_secs(options.ttl_secs),
+            options,
             received.saturating_duration_since(self.started),
-            SystemTime::now(),
-        )?;
+            stored,
+            disk.map(|r| r.age),
+        ) else {
+            if disk.is_none() {
+                self.withdraw();
+            }
+            return None;
+        };
+        let age = policy.age;
+        let lifetime = disk.map_or(policy.remaining, |r| r.lifetime.min(policy.remaining));
+        let expires = received.checked_add(lifetime)?;
+        let mut error_until = expires.checked_add(policy.on_error)?;
+        let mut refresh_until = expires.checked_add(policy.refresh)?;
+        let deadline = if let Some(record) = disk {
+            let limit = received.checked_add(record.retention)?;
+            error_until = error_until.min(limit);
+            refresh_until = refresh_until.min(limit);
+            error_until.max(refresh_until)
+        } else {
+            expires
+        };
+        if now >= deadline {
+            return None;
+        }
         let mut headers = Vec::with_capacity(fields.len() + 1);
         headers.extend(
             fields
@@ -471,9 +621,12 @@ impl Miss {
             capacity
         })?;
         let mut state = self.cache.lock();
-        state.expire(received);
-        if self.generation != *state.generation(self.key.0)
-            || state.ready.contains_key(&self.key)
+        state.expire(now);
+        if self.generation != state.generation(self.key.0)
+            || state
+                .ready
+                .get(&self.key)
+                .is_some_and(|(_, entry)| entry.expires > now)
             || state.pending.contains_key(&self.key)
             || state
                 .pending
@@ -497,7 +650,10 @@ impl Miss {
                 return None;
             }
             #[cfg(target_os = "linux")]
-            if storage == Storage::Native && capacity >= snapshot::MIN_SIZE {
+            if storage == Storage::Native
+                && capacity >= snapshot::MIN_SIZE
+                && self.cache.disk.is_none()
+            {
                 snapshot = Some(snapshot::Snapshot::new()?);
             }
             #[cfg(target_os = "linux")]
@@ -514,10 +670,17 @@ impl Miss {
             }
         }
         let key = Arc::new(self.key);
-        let expires = received + lifetime;
         state.pending.insert(
             key.clone(),
             Fill {
+                write_disk: disk.is_none()
+                    && storage != Storage::Inline
+                    && self.cache.disk.is_some(),
+                stored,
+                generation: self.generation,
+                deadline,
+                error_until,
+                refresh_until,
                 #[cfg(target_os = "linux")]
                 snapshot,
                 headers,
@@ -529,12 +692,17 @@ impl Miss {
                 charge,
             },
         );
-        state.deadlines.insert((expires, key.clone()));
+        state.deadlines.insert((deadline, key.clone(), true));
         state.bytes.fetch_add(charge, Relaxed);
         self.cache.arm(&mut state);
         drop(state);
         Some(Reservation {
-            cache: self.cache,
+            cache: self.cache.clone(),
+            _leader: if disk.is_some() {
+                None
+            } else {
+                self.leader.take()
+            },
             key,
             active: true,
         })
@@ -544,6 +712,7 @@ impl Miss {
 // Keep captured storage in State so a timer or write can release the actual
 // allocation even when the transport is parked and never polls this reader.
 pub(super) struct Reservation {
+    _leader: Option<Leader>,
     cache: Arc<Cache>,
     key: Arc<Key>,
     active: bool,
@@ -553,10 +722,10 @@ impl Reservation {
     pub(super) fn publish(mut self, body: Body) {
         let mut state = self.cache.lock();
         if state.owns(&self.key) {
-            if Instant::now() < state.pending[&self.key].expires {
-                state.publish(&self.key, Some(body), &self.cache.options);
+            if Instant::now() < state.pending[&self.key].deadline {
+                state.publish(&self.key, Some(body), &self.cache);
             } else {
-                state.remove(&self.key);
+                state.cancel(&self.key);
             }
         }
         self.active = false;
@@ -590,16 +759,12 @@ impl Reservation {
                 }
                 if data.seal() {
                     let snapshot = fill.snapshot.take().unwrap();
-                    state.publish(
-                        &self.key,
-                        Some(Body::Snapshot(snapshot)),
-                        &self.cache.options,
-                    );
+                    state.publish(&self.key, Some(Body::Snapshot(snapshot)), &self.cache);
                     self.active = false;
                     return false;
                 }
             }
-            state.remove(&self.key);
+            state.cancel(&self.key);
             self.active = false;
             return false;
         }
@@ -635,29 +800,41 @@ impl Reservation {
                 if !complete {
                     return true;
                 }
-                state.publish(&self.key, None, &self.cache.options);
+                state.publish(&self.key, None, &self.cache);
                 self.active = false;
                 return false;
             }
         }
-        state.remove(&self.key);
+        state.cancel(&self.key);
         self.active = false;
         false
     }
 }
 
 impl State {
-    fn publish(&mut self, key: &Arc<Key>, body: Option<Body>, options: &crate::CacheConfig) {
+    fn publish(&mut self, key: &Arc<Key>, body: Option<Body>, cache: &Cache) {
+        if self.pending[key].generation != self.generation(key.0) {
+            self.cancel(key);
+            return;
+        }
         let fill = self.pending.remove(key).unwrap();
+        self.deadlines.remove(&(fill.deadline, key.clone(), true));
+        self.remove(key);
         self.trim_variants(key.0);
         let order = self.next();
         let unused = fill.bytes.capacity() - fill.bytes.len();
-        let body = body.unwrap_or_else(|| Body::Streamed(fill.bytes.into_boxed_slice()));
+        let body = body.unwrap_or_else(|| {
+            if cache.disk.is_some() {
+                Body::Shared(fill.bytes.into())
+            } else {
+                Body::Streamed(fill.bytes.into_boxed_slice())
+            }
+        });
         if unused > 0 {
             self.bytes.fetch_sub(unused, Relaxed);
         }
         // Commit a slot replacement only once the body is complete.
-        if self.ready.len() >= options.max_entries {
+        if self.ready.len() >= cache.options.max_entries {
             let key = **self.lru.values().next().unwrap();
             self.remove(&key);
         }
@@ -666,10 +843,34 @@ impl State {
             body,
             received: fill.received,
             expires: fill.expires,
+            generation: fill.generation,
+            refresh_until: fill.refresh_until,
+            error_until: fill.error_until,
             age: fill.age,
             budget: self.bytes.clone(),
             charge: fill.charge - unused,
         });
+        if fill.write_disk {
+            if let (Some(disk), Some(id), Body::Shared(bytes) | Body::Buffered(bytes)) = (
+                &cache.disk,
+                cache.disk_id(**key, fill.generation),
+                &entry.body,
+            ) {
+                disk.write(
+                    id,
+                    disk::Record {
+                        headers: entry.headers.clone(),
+                        body: bytes.clone(),
+                        stored: fill.stored,
+                        age: entry.age,
+                        lifetime: entry.expires - entry.received,
+                        retention: entry.deadline() - entry.received,
+                    },
+                );
+            }
+        }
+        self.deadlines
+            .insert((entry.deadline(), key.clone(), false));
         self.lru.insert(order, key.clone());
         self.ready.insert(key.clone(), (order, entry));
     }
@@ -680,7 +881,7 @@ impl Drop for Reservation {
         if self.active {
             let mut state = self.cache.lock();
             if state.owns(&self.key) {
-                state.remove(&self.key);
+                state.cancel(&self.key);
             }
         }
     }
@@ -707,6 +908,39 @@ mod tests {
             .reserve(&[], Some(1))
             .unwrap()
             .publish(Body::Buffered(Arc::from([1])));
+    }
+
+    #[test]
+    fn restored_stale_windows_expire_independently_and_a_write_revokes_fallback() {
+        let store = Cache::new(&CacheConfig {
+            ttl_secs: 2,
+            stale_while_revalidate_secs: 5,
+            stale_if_error_secs: 20,
+            ..Default::default()
+        });
+        let restore = |k, elapsed| {
+            miss(&store, k).restore(disk::Record {
+                headers: vec![],
+                body: Arc::from([1]),
+                stored: SystemTime::now() - Duration::from_secs(elapsed),
+                lifetime: Duration::from_secs(2),
+                retention: Duration::from_secs(22),
+                age: Duration::ZERO,
+            });
+            miss(&store, k)
+        };
+        let early = restore(key(1), 3);
+        assert!(early.stale_reply(true).is_some());
+        assert!(early.stale_reply(false).is_some());
+        let later = restore(key(2), 10);
+        assert!(later.stale_reply(true).is_none());
+        assert!(later.stale_reply(false).is_some());
+        store.invalidate(key(2).0);
+        assert!(later.stale_stream().is_none());
+        assert!(later.stale_reply(false).is_none());
+        let expired = restore(key(3), 23);
+        assert!(!expired.stale);
+        assert!(expired.stale_reply(false).is_none());
     }
 
     #[test]

@@ -767,14 +767,15 @@ impl Incoming {
                     },
                 );
             }
-            return Err(self.mode.request_timeout(
-                turn.config,
-                self.started,
+            let response = self.mode.request_timeout(
+                turn.config.body_deadline(self.started),
                 turn.now,
                 self.complete,
                 self.paused,
                 turn.write_blocked,
-            ));
+                self.response_charge.is_some(),
+            )?;
+            return Ok(InputStep::Reply((response.into(), Source::default())));
         }
         if self.phase_pending() {
             let ctx = self.context.as_mut().unwrap();

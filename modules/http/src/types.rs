@@ -429,6 +429,14 @@ pub trait Exchange: Send {
     /// distinct from a client disconnect or an admission limit.
     fn upstream_timeout(&mut self) {}
 
+    /// After upstream_timeout, optionally supply a complete cached response
+    /// while the transport is still waiting for a final head. The reader
+    /// must be synchronous and its storage must already be accounted for.
+    #[doc(hidden)]
+    fn take_timeout_response(&mut self) -> Option<StreamResponse> {
+        None
+    }
+
     /// Immediately after accepting [`ExchangePoll::Ready`], the transport takes
     /// this optional flag once. Share an initially false flag with the response
     /// reader. Before dropping the reader, the transport sets it to true with

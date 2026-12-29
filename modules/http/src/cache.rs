@@ -1,7 +1,12 @@
-//! Optional worker-local response caching, after host and route selection.
+//! Route-local response caching with master-wide invalidation.
 //! Only enable on public routes. The handler may be skipped entirely on a hit.
 
+mod disk;
+mod flight;
 mod freshness;
+mod refresh;
+pub(crate) use refresh::Refreshes;
+pub(crate) mod shared;
 mod store;
 mod stream;
 #[cfg(test)]
@@ -13,7 +18,7 @@ use crate::{
     Response,
 };
 use ring::digest::{Context, SHA256};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 #[cfg(target_os = "linux")]
 pub(crate) use store::SnapshotReader;
@@ -102,14 +107,67 @@ fn key(req: &Request, kind: CacheKind) -> Option<Key> {
 pub(crate) struct Cache {
     options: CacheConfig,
     state: Mutex<State>,
+    flights: flight::Flights,
+    refreshes: OnceLock<Weak<Refreshes>>,
+    disk: Option<disk::Disk>,
+    disk_scope: OnceLock<Target>,
+    route: (usize, usize),
 }
 
 impl Cache {
+    #[cfg(test)]
     pub(crate) fn new(options: &CacheConfig) -> Arc<Self> {
+        Self::for_route(options, 0, 0)
+    }
+
+    pub(crate) fn for_route(options: &CacheConfig, site: usize, index: usize) -> Arc<Self> {
         Arc::new(Self {
+            route: (site, index),
+            flights: flight::Flights::default(),
+            refreshes: OnceLock::new(),
+            disk: options.disk_path.as_deref().map(|path| {
+                disk::Disk::new(path, options.disk_max_bytes, options.max_object_bytes)
+            }),
+            disk_scope: OnceLock::new(),
             options: options.clone(),
             state: Mutex::default(),
         })
+    }
+
+    fn namespace(&self, worker: &ExchangeContext) -> Target {
+        // Never carry entries into a different master or configuration.
+        // Standalone routers have no shared invalidation channel.
+        use ring::rand::{SecureRandom, SystemRandom};
+        let mut hash = Context::new(&SHA256);
+        let nonce = worker.cache_epochs.as_ref().map_or_else(
+            || {
+                let mut nonce = [0; 16];
+                SystemRandom::new().fill(&mut nonce).expect("cache nonce");
+                nonce
+            },
+            |epochs| epochs.nonce(),
+        );
+        hash.update(&nonce);
+        hash.update(&worker.cache_generation.to_be_bytes());
+        hash.update(&self.route.0.to_be_bytes());
+        hash.update(&self.route.1.to_be_bytes());
+        hash.finish().as_ref().try_into().unwrap()
+    }
+
+    fn disk_id(&self, key: Key, generation: u64) -> Option<Target> {
+        let scope = self.disk_scope.get()?;
+        let mut hash = Context::new(&SHA256);
+        hash.update(scope);
+        hash.update(&key.0);
+        hash.update(&key.1);
+        hash.update(&generation.to_be_bytes());
+        Some(hash.finish().as_ref().try_into().unwrap())
+    }
+
+    pub(crate) fn purge_handler(self: &Arc<Self>) -> Option<Arc<dyn Handler>> {
+        self.options
+            .purge
+            .then(|| Arc::new(Purge(self.clone())) as Arc<dyn Handler>)
     }
 
     pub(crate) fn bind(self: &Arc<Self>, inner: Arc<dyn Handler>) -> Arc<dyn Handler> {
@@ -121,6 +179,21 @@ impl Cache {
     }
 }
 
+struct Purge(Arc<Cache>);
+
+impl Handler for Purge {
+    fn handle(&self, ctx: &HttpContext) -> Response {
+        if !ctx.peer_addr.is_some_and(|addr| addr.ip().is_loopback())
+            || !ctx.client_ip.is_some_and(|ip| ip.is_loopback())
+        {
+            return Response::empty(403);
+        }
+        self.0.invalidate(target(ctx));
+        Response::empty(204)
+    }
+}
+
+#[derive(Clone)]
 struct Cached {
     kind: CacheKind,
     inner: Arc<dyn Handler>,
@@ -132,6 +205,7 @@ impl Cached {
         &self,
         ctx: &HttpContext,
         payload: Option<&mut Option<StoredBody>>,
+        asynchronous: bool,
         run: impl FnOnce() -> Reply,
     ) -> Reply {
         if !matches!(ctx.method.as_str(), "GET" | "HEAD") {
@@ -147,6 +221,9 @@ impl Cached {
         };
         match lookup {
             Lookup::Hit(reply) => reply,
+            Lookup::Miss(miss) if asynchronous && self.kind != CacheKind::Inline => {
+                self.fetch(ctx, miss, run)
+            }
             Lookup::Miss(miss) if ctx.method == "GET" => {
                 let reply = run();
                 if self.kind == CacheKind::Inline {
@@ -210,7 +287,7 @@ impl Handler for Cached {
     }
 
     fn respond_http1(&self, ctx: &HttpContext, payload: &mut Option<StoredBody>) -> Reply {
-        self.dispatch(ctx, Some(payload), || self.inner.respond(ctx))
+        self.dispatch(ctx, Some(payload), true, || self.inner.respond(ctx))
     }
 
     fn respond_multiplexed(&self, ctx: &HttpContext) -> Multiplexed {
@@ -227,11 +304,12 @@ impl Handler for Cached {
         if self.kind == CacheKind::Inline {
             return inline_reply(ctx, self.handle(ctx));
         }
-        self.dispatch(ctx, None, || self.inner.respond(ctx))
+        self.dispatch(ctx, None, true, || self.inner.respond(ctx))
     }
 
     fn handle(&self, ctx: &HttpContext) -> Response {
-        let Reply::Buffered(response) = self.dispatch(ctx, None, || self.inner.handle(ctx).into())
+        let Reply::Buffered(response) =
+            self.dispatch(ctx, None, false, || self.inner.handle(ctx).into())
         else {
             // Compatibility calls cannot return an existing stream.
             return self.inner.handle(ctx);
@@ -254,6 +332,7 @@ impl BodySink for WriteSink {
 
 enum Action {
     Fill(Miss),
+    Head(Miss),
     Invalidate(Arc<Cache>, Target),
 }
 
@@ -261,6 +340,12 @@ impl Action {
     fn on_status(self, status: u16) -> Option<Miss> {
         match self {
             Self::Fill(miss) if status == 200 => Some(miss),
+            Self::Fill(miss) | Self::Head(miss)
+                if (201..500).contains(&status) && status != 304 =>
+            {
+                miss.withdraw();
+                None
+            }
             Self::Invalidate(cache, target) if (200..400).contains(&status) => {
                 cache.invalidate(target);
                 None
@@ -269,10 +354,27 @@ impl Action {
         }
     }
 
+    fn fallback(&self, status: u16) -> Option<Reply> {
+        match self {
+            Self::Fill(miss) | Self::Head(miss) if matches!(status, 500 | 502 | 503 | 504) => {
+                let stale = miss.stale_reply(false)?;
+                miss.notify_stale();
+                Some(stale)
+            }
+            _ => None,
+        }
+    }
+
     fn observe(self, reply: Reply) -> Reply {
         match reply {
             Reply::Buffered(response) => {
+                if let Some(stale) = self.fallback(response.status) {
+                    return stale;
+                }
                 if response.body.len() > crate::types::MAX_RESPONSE_BODY_BYTES {
+                    if let Some(miss) = self.on_status(response.status) {
+                        miss.withdraw();
+                    }
                     return response.into();
                 }
                 if let Some(reservation) = self.on_status(response.status).and_then(|miss| {
@@ -283,10 +385,38 @@ impl Action {
                 response.into()
             }
             Reply::Stream(mut response) => {
+                if let Some(stale) = self.fallback(response.status) {
+                    return stale;
+                }
                 self.capture(&mut response, &[], None);
                 response.into()
             }
             Reply::Pending(exchange) => Reply::Pending(self.pending(exchange)),
         }
+    }
+}
+
+// A deferred cache lookup has to finish through the exchange interface.
+// Streamed hits already pin their cache charge through StoredBody.
+fn ready(reply: Reply) -> crate::ExchangePoll {
+    let (response, buffered_bytes) = match reply {
+        Reply::Buffered(r) => {
+            let bytes = r.body.len();
+            (
+                crate::StreamResponse::new(
+                    r.status,
+                    r.headers,
+                    Some(bytes as u64),
+                    std::io::Cursor::new(r.body),
+                ),
+                bytes,
+            )
+        }
+        Reply::Stream(response) => (response, 0),
+        Reply::Pending(_) => unreachable!("pending exchange must be polled"),
+    };
+    crate::ExchangePoll::Ready {
+        response,
+        buffered_bytes,
     }
 }

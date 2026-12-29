@@ -2,7 +2,7 @@
 //! clock so flow control and a paused upload do not penalize the client.
 use crate::exchange::Pause;
 use crate::scheduler::rate_deadline;
-use crate::{BodyMode, Exchange, HttpConfig};
+use crate::{BodyMode, Exchange, HttpConfig, StreamResponse};
 use std::time::{Duration, Instant};
 
 impl HttpConfig {
@@ -74,21 +74,27 @@ impl BodyMode {
     /// That budget includes client reads, so do not blame the upstream.
     pub(crate) fn request_timeout(
         &mut self,
-        config: &HttpConfig,
-        started: Instant,
+        body_deadline: Instant,
         now: Instant,
         complete: bool,
         paused: Option<Pause>,
         write_blocked: bool,
-    ) -> u16 {
-        if !complete && (paused.is_none() || now >= config.body_deadline(started)) {
-            return 408;
+        committed: bool,
+    ) -> Result<StreamResponse, u16> {
+        if !complete && (paused.is_none() || now >= body_deadline) {
+            return Err(408);
         }
-        let exchange = match self {
-            Self::Exchange(exchange) if !write_blocked => Some(exchange.as_mut()),
-            _ => None,
+        let Self::Exchange(exchange) = self else {
+            return Err(504);
         };
-        exchange_timeout(exchange, paused)
+        if write_blocked {
+            return Err(504);
+        }
+        let status = exchange_timeout(Some(exchange.as_mut()), paused);
+        if complete && !committed {
+            return take_response(exchange.as_mut(), paused).ok_or(status);
+        }
+        Err(status)
     }
 }
 
@@ -100,4 +106,14 @@ pub(crate) fn exchange_timeout(
         exchange.upstream_timeout();
     }
     504
+}
+
+// A cache hit here replaces only a missing final head. Never inherit
+// the failed exchange's upload, transport hints, timeout flag or trailers.
+pub(crate) fn take_response(
+    exchange: &mut dyn Exchange,
+    paused: Option<Pause>,
+) -> Option<StreamResponse> {
+    paused.filter(|pause| !pause.yielded)?;
+    exchange.take_timeout_response()
 }

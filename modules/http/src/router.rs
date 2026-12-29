@@ -402,10 +402,11 @@ impl Router {
             Ok(handler)
         };
         let mut tables = Vec::with_capacity(config.sites.len() + 1);
-        tables.push(RouteTable::new(&config.routes, &mut bind).map_err(|e| format!("HTTP {e}"))?);
+        tables
+            .push(RouteTable::new(0, &config.routes, &mut bind).map_err(|e| format!("HTTP {e}"))?);
         for (i, site) in config.sites.iter().enumerate() {
             tables.push(
-                RouteTable::new(&site.routes, &mut bind)
+                RouteTable::new(i + 1, &site.routes, &mut bind)
                     .map_err(|e| format!("HTTP sites[{i}].{e}"))?,
             );
         }
@@ -460,6 +461,7 @@ impl RouteTable {
     }
 
     fn new(
+        site: usize,
         configured: &[RouteConfig],
         build: &mut impl FnMut(&RouteConfig) -> Result<Arc<dyn Handler>, String>,
     ) -> Result<Self, String> {
@@ -473,14 +475,19 @@ impl RouteTable {
         // independently of route order and of any shared upstream handler.
         let caches: BTreeMap<_, _> = configured
             .iter()
-            .filter_map(|route| {
+            .enumerate()
+            .filter_map(|(index, route)| {
                 let options = route.cache.as_ref()?;
                 Some((
                     (route.match_type, route.path.as_str()),
-                    crate::cache::Cache::new(options),
+                    crate::cache::Cache::for_route(options, site, index),
                 ))
             })
             .collect();
+        // During reload, an in-flight write can finish on a worker whose
+        // configuration has no cache for this target. A single write-only
+        // wrapper per table still publishes the master-wide epoch change.
+        let mut writes = None;
         for (index, route) in configured.iter().enumerate() {
             allow.insert(&route.method);
             let methods = match route.match_type {
@@ -507,11 +514,24 @@ impl RouteTable {
                 _ => handler,
             };
             let handler = match caches.get(&(route.match_type, route.path.as_str())) {
-                Some(cache) if route.method == "GET" => cache.bind(compress(handler)),
-                Some(cache) if !matches!(route.method.as_str(), "HEAD" | "OPTIONS" | "TRACE") => {
+                Some(cache) if route.method == "GET" => {
+                    if let Some(purge) = cache.purge_handler() {
+                        methods.insert("PURGE".into(), purge);
+                        allow.insert("PURGE");
+                    }
+                    cache.bind(compress(handler))
+                }
+                _ if matches!(route.method.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE") => {
+                    compress(handler)
+                }
+                cache => {
+                    let cache = cache.unwrap_or_else(|| {
+                        writes.get_or_insert_with(|| {
+                            crate::cache::Cache::for_route(&Default::default(), site, index)
+                        })
+                    });
                     compress(cache.bind(handler))
                 }
-                _ => compress(handler),
             };
             methods.insert(route.method.clone(), handler);
         }
@@ -520,7 +540,7 @@ impl RouteTable {
         }
         let allow = allow.into_iter().collect::<Vec<_>>().join(", ");
         Ok(Self {
-            caches: caches.into_values().collect(),
+            caches: caches.into_values().chain(writes).collect(),
             // Allow is optional on OPTIONS. Omit an oversized union instead
             // of emitting an invalid head or advertising a partial list.
             server_options: Fallback::reply(204, (allow.len() <= 8 * 1024).then_some(allow)),

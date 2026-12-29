@@ -1694,7 +1694,18 @@ impl State {
                     }),
                 )
             }
-            Err(status) => (Err(status), None),
+            Err(status) => {
+                let fallback = match &mut self.pending {
+                    Some(Pending {
+                        exchange: Work::Http(exchange),
+                        ..
+                    }) if expired && status == 504 => {
+                        crate::timeout::take_response(exchange.as_mut(), self.paused)
+                    }
+                    _ => None,
+                };
+                (fallback.map(Reply::Stream).ok_or(status), None)
+            }
         };
         if upload.is_none() || self.pending.is_some() {
             self.paused = None;

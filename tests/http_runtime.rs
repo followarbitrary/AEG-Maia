@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "http_runtime/cache.rs"]
+mod cache;
 #[path = "http_runtime/capacity.rs"]
 mod capacity;
 #[path = "http_runtime/fastcgi.rs"]

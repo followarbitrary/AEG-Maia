@@ -120,8 +120,9 @@ shared_bytes = 1048576
 # Both budgets default to 1 MiB. region_bytes accepts 0..isize::MAX, but the
 # registered modules must fit. The master allocates only the space they need.
 # Use either region_bytes or its legacy alias generation_shared_bytes.
-# Registering HTTP reserves space for admission and upstream state even before
-# enabling listeners. The admission table holds C = min(floor(region_bytes / 128),
+# Registering HTTP reserves space for admission, upstream state and cache
+# invalidation even before enabling listeners.
+# The admission table holds C = min(floor(region_bytes / 128),
 # 131072) records. Budget 72 * C bytes plus 48 bytes on Linux or 56 bytes
 # on Windows, plus locks and alignment.
 # Each TCP or QUIC connection and each in-flight v2 or v3 request stream uses
@@ -133,6 +134,8 @@ shared_bytes = 1048576
 # Active v2/v3 probes need a worker record. If all records are in use,
 # a probe skips that round without changing the node's health state.
 # The upstream state pool uses 3/8 of region_bytes across all generations.
+# The cache uses clamp(floor(region_bytes / 256), 1, 65536) shared 8-byte
+# counters (32 KiB by default), plus a zone header, lock and alignment.
 # Each registered Echo instance also needs 8 bytes for counters plus lock
 # and alignment space, even when it has no listeners.
 region_bytes = 1048576
@@ -575,7 +578,14 @@ headers = { "Content-Type" = "text/plain; charset=utf-8" }
 # cache = {} uses 60s, 1024 entries, 8 MiB per route per worker and 64 KiB per body.
 # Budget for headers, indexes and in-flight data as well as cached bodies.
 # Streamed fills need free bytes until complete. A failed fill preserves old hits.
-# Hits skip the handler and disk checks. Old content may last until TTL or reload.
+# Hits skip the handler. Successful writes to the same route invalidate all
+# variants for that Host, scheme and URI across workers of the same master.
+# Advanced options for a cache table (all opt-in):
+# coalesce = true, coalesce_timeout_ms = 1000 (concurrent GETs per worker)
+# stale_if_error_secs = 60, stale_while_revalidate_secs = 5
+# purge = true (loopback PURGE only, block external PURGE at any local proxy)
+# disk_path = "/var/cache/maia/images", disk_max_bytes = 268435456
+# Keep a dedicated directory outside static roots. Reload starts cold.
 # Only enable for content that all clients can share.
 # BEGIN OPTIONAL STATIC
 # [[modules.http.routes]]

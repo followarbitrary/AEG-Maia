@@ -136,6 +136,9 @@ pub struct ExchangeContext {
     proxy_limit: Arc<reverse_proxy::WorkerLimit>,
     checks: Mutex<reverse_proxy::Checks>,
     shared: Option<Arc<reverse_proxy::SharedWorker>>,
+    cache_refreshes: Arc<cache::Refreshes>,
+    cache_generation: u64,
+    cache_epochs: Option<Arc<cache::shared::Epochs>>,
     files: static_files::Files,
     timers: TimerService,
     phases: phase::PhaseEngine,
@@ -170,6 +173,9 @@ impl ExchangeContext {
             proxy_limit: reverse_proxy::WorkerLimit::new(config.proxy_max_in_flight),
             checks: Mutex::default(),
             shared: None,
+            cache_refreshes: cache::Refreshes::new(config),
+            cache_generation: 0,
+            cache_epochs: None,
             files: static_files::Files::new(config, workers),
         }
     }
@@ -475,6 +481,7 @@ impl Module for HttpModule {
         let admission = admission::region(&http, bytes)?;
         let mut regions = reverse_proxy::regions(&http, bytes / 8 * 3, config.process.workers)?;
         regions.push(admission);
+        regions.push(cache::shared::region(bytes));
         Ok(regions)
     }
 
@@ -488,6 +495,7 @@ impl Module for HttpModule {
                 let keys = match spec.name.as_str() {
                     "admission" => *b"LEASEIP1",
                     "upstream_pool" => *b"UPGROUP1",
+                    cache::shared::NAME => return Ok(cache::shared::zone(spec)),
                     _ => return Err(format!("unknown HTTP shared region {:?}", spec.name)),
                 };
                 Ok(aeg_maia::memory::ZoneSpec::from(spec).schema(1, u64::from_le_bytes(keys)))
@@ -530,6 +538,8 @@ impl Module for HttpModule {
         );
         exchanges.phases = phases;
         let memory = ctx.shared.clone();
+        exchanges.cache_generation = ctx.generation;
+        exchanges.cache_epochs = Some(cache::shared::Epochs::attach(&memory)?);
         exchanges.shared = Some(reverse_proxy::SharedWorker::new(
             memory.clone(),
             &config,
@@ -551,6 +561,10 @@ impl Module for HttpModule {
         admission.flush(ctx.peers.reaped())?;
         exchanges.files.budget = Some(admission.buffer_hint());
         exchanges.upstream_buffers = Some(admission.buffer_hint());
+        let _ = exchanges
+            .cache_refreshes
+            .budget
+            .set(admission.buffer_hint());
         let phase_modules = if enabled {
             exchanges.phases.start(ctx, &exchanges)?
         } else {
@@ -728,6 +742,7 @@ impl Module for HttpModule {
             refusals = state.admission.begin_turn(reaped, h3_workers)?;
             if accepting {
                 state.exchanges.poll_health_checks();
+                state.exchanges.poll_cache_refreshes();
             }
             // Both transports get their own bounded turn on mixed listeners.
             let tcp_logs = if state.tcp.is_some() {
@@ -800,6 +815,7 @@ impl Module for HttpModule {
             .map(|mut state| {
                 state.as_mut().is_some_and(|state| {
                     state.draining = true;
+                    state.exchanges.cache_refreshes.close();
                     state.exchanges.upstreams.close();
                     state
                         .exchanges
@@ -990,8 +1006,11 @@ mod tests {
         register(&mut registry).unwrap();
         let mut config = Config::default();
         let zones = registry.zone_plan(&config).unwrap();
-        assert_eq!(zones.len(), 2);
+        assert_eq!(zones.len(), 3);
+        assert_eq!(zones[2].kind, aeg_maia::memory::LayoutKind::Atomic);
         assert_ne!(zones[0].compatibility, zones[1].compatibility);
+        assert_ne!(zones[0].compatibility, zones[2].compatibility);
+        assert_ne!(zones[1].compatibility, zones[2].compatibility);
         assert!(
             zones
                 .iter()
@@ -1008,6 +1027,7 @@ mod tests {
             backends = [{address='localhost:8081'}, {address='localhost:8082'}]
             [[routes]]
             proxy_upstream = "api"
+            cache = {}
         "#,
             )
             .unwrap(),
@@ -1021,9 +1041,11 @@ mod tests {
         register(&mut registry).unwrap();
         let mut config = Config::default();
         let plan = registry.shared_plan(&config).unwrap();
-        assert_eq!(plan.len(), 2);
+        assert_eq!(plan.len(), 3);
         assert_eq!(plan[0].name, "http::upstream_pool");
         assert_eq!(plan[1].name, "http::admission");
+        assert_eq!(plan[2].name, "http::cache_epochs");
+        assert_eq!(plan[2].bytes, 32 * 1024);
         assert!(plan.iter().map(|s| s.bytes).sum::<usize>() < config.memory.region_bytes);
         for (workers, limit) in [(1, 1), (2, 1024), (8, 8192), (1, 8193), (2, 65536)] {
             config.process.workers = workers;

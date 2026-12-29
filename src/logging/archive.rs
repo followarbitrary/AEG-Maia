@@ -1,0 +1,473 @@
+//! Incremental archival for the single-threaded master. Only start after
+//! every writer has released the rotated file.
+use flate2::write::GzEncoder;
+use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
+    fs::{self, File, Metadata, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+};
+
+#[cfg(unix)]
+pub(crate) type FileId = (u64, u64);
+#[cfg(windows)]
+pub(crate) type FileId = crate::platform::windows::FileId;
+
+#[cfg(unix)]
+pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(windows)]
+pub(crate) use crate::platform::windows::file_id;
+
+#[cfg(unix)]
+fn lock(file: &File, mode: libc::c_int) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: flock references an open descriptor and never waits.
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// A shared lock follows the open file description through fork and
+/// SCM_RIGHTS. An earlier master may still be draining across several upgrades.
+#[cfg(unix)]
+pub(crate) fn mark_writer(file: &File) -> io::Result<()> {
+    lock(file, libc::LOCK_SH)
+}
+
+fn regular(meta: &Metadata) -> bool {
+    #[cfg(windows)]
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return false;
+    }
+    meta.is_file()
+}
+
+fn open_raw(path: &Path, idle: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if idle {
+            // Do not archive while any process still has write access.
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    if idle {
+        lock(&file, libc::LOCK_EX)?;
+    }
+    if !regular(&file.metadata()?) {
+        return Err(io::Error::other("expected a regular log archive"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn verify_name(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    let same = {
+        let opened = file.metadata()?;
+        let named = fs::symlink_metadata(path)?;
+        regular(&named) && opened.dev() == named.dev() && opened.ino() == named.ino()
+    };
+    #[cfg(windows)]
+    let same = { file_id(file)? == file_id(&open_raw(path, false)?)? };
+    if !same {
+        return Err(io::Error::other("log archive name was replaced"));
+    }
+    Ok(())
+}
+
+pub(crate) struct Compression {
+    raw: PathBuf,
+    input: File,
+    original: Metadata,
+    remaining: u64,
+    buffer: Box<[u8]>,
+    partial: PathBuf,
+    output: GzEncoder<File>,
+}
+
+impl Compression {
+    pub(crate) fn start(path: &Path, expected: FileId) -> io::Result<Self> {
+        let input = open_raw(path, true)?;
+        if file_id(&input)? != expected {
+            return Err(io::Error::other("log archive replaced before compression"));
+        }
+        let original = input.metadata()?;
+        let mut partial = path.as_os_str().to_owned();
+        partial.push(".gz.part");
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&partial)?;
+        Ok(Self {
+            raw: path.to_owned(),
+            input,
+            remaining: original.len(),
+            buffer: vec![0; original.len().min(128 * 1024) as usize].into_boxed_slice(),
+            original,
+            partial: partial.into(),
+            output: GzEncoder::new(file, flate2::Compression::fast()),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn fds(&self) -> Vec<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        vec![self.input.as_raw_fd(), self.output.get_ref().as_raw_fd()]
+    }
+
+    fn verify_input(&self) -> io::Result<()> {
+        let after = self.input.metadata()?;
+        #[cfg(unix)]
+        let changed = (after.ctime(), after.ctime_nsec())
+            != (self.original.ctime(), self.original.ctime_nsec());
+        #[cfg(windows)]
+        let changed = false;
+        if changed
+            || after.len() != self.original.len()
+            || after.modified()? != self.original.modified()?
+        {
+            return Err(io::Error::other("log archive changed while compressing"));
+        }
+        verify_name(&self.input, &self.raw)
+    }
+
+    /// Compress at most one chunk per supervision turn. Bound reads by the
+    /// original length so even an unexpected appender cannot keep us busy.
+    pub(crate) fn step(&mut self) -> io::Result<bool> {
+        let n = self.remaining.min(self.buffer.len() as u64) as usize;
+        self.input.read_exact(&mut self.buffer[..n])?;
+        self.output.write_all(&self.buffer[..n])?;
+        self.remaining -= n as u64;
+        if self.remaining > 0 {
+            return Ok(false);
+        }
+        self.output.try_finish()?;
+        self.verify_input()?;
+        verify_name(self.output.get_ref(), &self.partial)?;
+        let gzip = self.partial.with_extension("");
+        // A hard link publishes the finished stream without overwriting a
+        // competing archive. Unsupported filesystems retain the plain file.
+        fs::hard_link(&self.partial, &gzip)?;
+        verify_name(self.output.get_ref(), &gzip)?;
+        self.verify_input()?;
+        fs::remove_file(&self.raw)?;
+        Ok(true)
+    }
+}
+
+impl Drop for Compression {
+    fn drop(&mut self) {
+        if verify_name(self.output.get_ref(), &self.partial).is_ok() {
+            let _ = fs::remove_file(&self.partial);
+        }
+    }
+}
+
+fn archive_name(active: &[u8], name: &[u8]) -> bool {
+    let Some(suffix) = name
+        .strip_prefix(active)
+        .and_then(|s| s.strip_prefix(b".maia-"))
+    else {
+        return false;
+    };
+    let suffix = suffix.strip_suffix(b".gz").unwrap_or(suffix);
+    suffix.len() == 31
+        && suffix[20] == b'-'
+        && suffix[..20].iter().all(u8::is_ascii_digit)
+        && suffix[21..].iter().all(u8::is_ascii_digit)
+}
+
+/// Fixed-width timestamp and PID make lexicographic order chronological.
+/// Retain at most `keep` names in memory, regardless of directory size.
+pub(crate) fn prune(active: &Path, keep: u32, protected: &[FileId]) -> io::Result<()> {
+    let name = active
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing log name"))?;
+    let parent = active
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut newest = BinaryHeap::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !archive_name(
+            name.as_encoded_bytes(),
+            entry.file_name().as_encoded_bytes(),
+        ) || !regular(&entry.metadata()?)
+        {
+            continue;
+        }
+        let file = match open_raw(&entry.path(), true) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        };
+        let id = file_id(&file)?;
+        if protected.contains(&id) {
+            continue;
+        }
+        drop(file);
+        newest.push(Reverse((entry.path(), id)));
+        if newest.len() > keep as usize {
+            let Reverse((old, expected)) = newest.pop().unwrap();
+            let file = open_raw(&old, true)?;
+            if file_id(&file)? == expected {
+                fs::remove_file(old)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::read::GzDecoder;
+    use std::fs;
+    use std::io::Read;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "maia-archive-{}-{}",
+                std::process::id(),
+                SERIAL.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self, suffix: &str) -> PathBuf {
+            self.0.join(format!("access.log{suffix}"))
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn id(path: &Path) -> FileId {
+        file_id(&File::open(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn rejects_an_archive_replaced_while_workers_were_switching() {
+        let dir = Dir::new();
+        let raw = dir.path("");
+        fs::write(&raw, "original").unwrap();
+        let expected = id(&raw);
+        fs::rename(&raw, dir.path(".moved")).unwrap();
+        fs::write(&raw, "other").unwrap();
+        assert!(Compression::start(&raw, expected).is_err());
+        assert_eq!(fs::read(&raw).unwrap(), b"other");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_inherited_writer_prevents_compression_and_pruning() {
+        let dir = Dir::new();
+        let raw = dir.path(".maia-00000000000000000001-0000000002");
+        fs::write(&raw, "original").unwrap();
+        let writer = OpenOptions::new().append(true).open(&raw).unwrap();
+        mark_writer(&writer).unwrap();
+        let inherited = writer.try_clone().unwrap();
+        drop(writer);
+        assert!(Compression::start(&raw, id(&raw)).is_err());
+        prune(&dir.path(""), 0, &[]).unwrap();
+        assert!(raw.exists());
+        drop(inherited);
+        prune(&dir.path(""), 0, &[id(&raw)]).unwrap();
+        assert!(raw.exists());
+        finish(&mut Compression::start(&raw, id(&raw)).unwrap()).unwrap();
+    }
+
+    fn finish(job: &mut Compression) -> io::Result<()> {
+        for _ in 0..64 {
+            if job.step()? {
+                return Ok(());
+            }
+        }
+        panic!("archive failed to make progress");
+    }
+
+    #[test]
+    fn gzip_is_incremental_and_only_publishes_a_complete_stream() {
+        let dir = Dir::new();
+        let raw = dir.path("");
+        let bytes = b"test log\n".repeat(65536);
+        fs::write(&raw, &bytes).unwrap();
+        let mut job = Compression::start(&raw, id(&raw)).unwrap();
+        for _ in 0..4 {
+            assert!(!job.step().unwrap());
+            assert!(raw.exists());
+            assert!(!dir.path(".gz").exists());
+        }
+        finish(&mut job).unwrap();
+        drop(job);
+        let mut decoded = Vec::new();
+        GzDecoder::new(fs::File::open(dir.path(".gz")).unwrap())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, bytes);
+        assert!(!raw.exists());
+        assert!(!dir.path(".gz.part").exists());
+    }
+
+    #[test]
+    fn dropping_or_losing_a_publication_race_preserves_the_original() {
+        let dir = Dir::new();
+        let raw = dir.path("");
+        fs::write(&raw, "original").unwrap();
+        let partial = dir.path(".gz.part");
+        let job = Compression::start(&raw, id(&raw)).unwrap();
+        assert!(partial.exists());
+        assert!(Compression::start(&raw, id(&raw)).is_err());
+        drop(job);
+        assert!(!partial.exists());
+        let mut job = Compression::start(&raw, id(&raw)).unwrap();
+        fs::write(dir.path(".gz"), "winner").unwrap();
+        assert!(finish(&mut job).is_err());
+        drop(job);
+        assert_eq!(fs::read(&raw).unwrap(), b"original");
+        assert_eq!(fs::read(dir.path(".gz")).unwrap(), b"winner");
+        assert!(!partial.exists());
+    }
+
+    #[test]
+    fn changing_or_replacing_the_input_or_partial_cancels_publication() {
+        for case in ["modified", "replaced", "partial"] {
+            let dir = Dir::new();
+            let raw = dir.path("");
+            let part = dir.path(".gz.part");
+            fs::write(&raw, "initial").unwrap();
+            let mut job = Compression::start(&raw, id(&raw)).unwrap();
+            match case {
+                #[cfg(unix)]
+                "modified" => fs::write(&raw, "modified").unwrap(),
+                #[cfg(windows)]
+                "modified" => {
+                    // The reader withholds FILE_SHARE_WRITE, so the OS
+                    // refuses an in-place change before it can happen.
+                    assert!(fs::write(&raw, "modified").is_err());
+                    drop(job);
+                    assert_eq!(fs::read(&raw).unwrap(), b"initial");
+                    assert!(!part.exists());
+                    continue;
+                }
+                "replaced" => {
+                    fs::rename(&raw, dir.path(".old")).unwrap();
+                    fs::write(&raw, "changed").unwrap();
+                }
+                _ => {
+                    fs::rename(&part, dir.path(".old")).unwrap();
+                    fs::write(&part, "foreign").unwrap();
+                }
+            }
+            let expected = fs::read(&raw).unwrap();
+            assert!(finish(&mut job).is_err(), "{case}");
+            drop(job);
+            assert_eq!(fs::read(&raw).unwrap(), expected);
+            assert!(!dir.path(".gz").exists());
+            if case == "partial" {
+                assert_eq!(fs::read(part).unwrap(), b"foreign");
+            } else {
+                assert!(!part.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archives_never_follow_log_or_output_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = Dir::new();
+        let raw = dir.path("");
+        let other = dir.path(".other");
+        fs::write(&other, "other").unwrap();
+        symlink(&other, &raw).unwrap();
+        assert!(Compression::start(&raw, id(&raw)).is_err());
+        fs::remove_file(&raw).unwrap();
+        fs::write(&raw, "raw").unwrap();
+        symlink(&other, dir.path(".gz.part")).unwrap();
+        assert!(Compression::start(&raw, id(&raw)).is_err());
+        fs::remove_file(dir.path(".gz.part")).unwrap();
+        let mut job = Compression::start(&raw, id(&raw)).unwrap();
+        symlink(&other, dir.path(".gz")).unwrap();
+        assert!(finish(&mut job).is_err());
+        drop(job);
+        assert_eq!(fs::read(&raw).unwrap(), b"raw");
+        assert_eq!(fs::read(other).unwrap(), b"other");
+        assert!(dir.path(".gz").is_symlink());
+    }
+
+    #[test]
+    fn prune_keeps_the_newest_raw_and_gzip_archives_by_exact_name() {
+        let dir = Dir::new();
+        let active = dir.path("");
+        let archive =
+            |time: u64, suffix: &str| dir.path(&format!(".maia-{time:020}-0000000123{suffix}"));
+        for path in [archive(3, ".gz"), archive(2, ""), archive(1, ".gz")] {
+            fs::write(path, "archive").unwrap();
+        }
+        let preserve = [
+            active.clone(),
+            archive(0, ".gz.part"),
+            archive(0, ".gz.gz"),
+            dir.path(".maia-00000000000000000000-0000000foo"),
+            dir.path(".maia-0000000000000000000a-0000000000"),
+            dir.path(".maia-0000000000000000000-0000000000"),
+            dir.path(".maia-00000000000000000000-000000000"),
+            dir.path(".1.maia-00000000000000000000-0000000000"),
+        ];
+        for item in &preserve {
+            fs::write(item, "keep").unwrap();
+        }
+        fs::create_dir(archive(4, "")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&active, archive(5, "")).unwrap();
+        prune(&active, 2, &[]).unwrap();
+        assert!(!archive(1, ".gz").exists());
+        assert!(archive(2, "").exists());
+        assert!(archive(3, ".gz").exists());
+        prune(&active, 0, &[]).unwrap();
+        assert!(!archive(2, "").exists());
+        assert!(!archive(3, ".gz").exists());
+        for item in preserve {
+            assert_eq!(fs::read(item).unwrap(), b"keep");
+        }
+        assert!(archive(4, "").is_dir());
+        #[cfg(unix)]
+        assert!(archive(5, "").is_symlink());
+    }
+}

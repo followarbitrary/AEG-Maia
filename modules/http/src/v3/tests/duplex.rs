@@ -133,6 +133,9 @@ fn proxy_round_trip(access_log: bool) {
         ]
     );
     assert!(wire.is_empty());
+    if access_log {
+        crate::access::assert_upstream_time(&session.logs[0]);
+    }
     assert_eq!(session.logs.len(), usize::from(access_log));
     assert_eq!(session.lease.buffer_limit(), budget);
 }

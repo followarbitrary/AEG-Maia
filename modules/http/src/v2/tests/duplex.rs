@@ -125,6 +125,7 @@ impl Proxy {
         }
         assert_eq!(blocks.len(), expected_blocks);
         assert_eq!(self.client.logs.len(), 1);
+        crate::access::assert_upstream_time(&self.client.logs[0]);
         assert_eq!(self.client.logs[0].uri.as_deref(), Some("/echo.Chat/Chat"));
         (blocks, body)
     }

@@ -1064,6 +1064,13 @@ impl State {
                                 });
                             };
                             ctx.request_id = id;
+                            // The parser may advance to a pipelined suffix before
+                            // this request's asynchronous response is committed.
+                            self.access_fields.start(
+                                ctx,
+                                config,
+                                self.request_started.unwrap_or(now),
+                            );
                         }
                         if raw.is_some() || self.admission_deferrals != 0 {
                             let can_defer = self.admission_deferrals < MAX_ADMISSION_DEFERRALS;
@@ -2029,12 +2036,12 @@ impl State {
                 )) else {
                     return false;
                 };
-                Err(id)
+                Err((id, self.request_started.unwrap_or(self.last_read)))
             }
         };
         let request_id = match &request {
             Ok(ctx) => &ctx.request_id,
-            Err(id) => id,
+            Err((id, _)) => id,
         };
         self.input = Vec::new();
         self.input_start = 0;
@@ -2414,6 +2421,41 @@ mod tests {
 
     fn text(io: &ScriptedIo) -> String {
         String::from_utf8(io.output.clone()).unwrap()
+    }
+
+    #[test]
+    fn request_time_tracks_first_fragment_and_resets_for_the_pipeline_and_errors() {
+        let config = HttpConfig::default();
+        let handler = TestHandler::new();
+        let then = Instant::now() - Duration::from_millis(350);
+        let mut state = State::new(then);
+        let mut io = ScriptedIo::new(b"GET /");
+        assert!(
+            tick(&mut state, &mut io, &config, &handler, false, then)
+                .logs
+                .is_empty()
+        );
+        io.input
+            .extend(b"first HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        io.input.extend(request("/next"));
+        io.input.extend(b"GET /bad HTTP/1.1\r\nMalformed\r\n\r\n");
+        let result = tick(
+            &mut state,
+            &mut io,
+            &config,
+            &handler,
+            false,
+            Instant::now(),
+        );
+        assert_eq!(result.logs.len(), 3);
+        assert_eq!(result.logs[2].status, 400);
+        for access in &result.logs {
+            assert!(access.request_time.is_some());
+            assert!(access.upstream_response_time.is_none());
+        }
+        let first = result.logs[0].request_time.unwrap();
+        assert!(first >= Duration::from_millis(350));
+        assert!(first > result.logs[1].request_time.unwrap());
     }
 
     #[test]
@@ -3879,7 +3921,7 @@ mod tests {
     }
 
     #[test]
-    fn access_record_retains_only_strings_used_by_template() {
+    fn access_record_retains_only_fields_used_by_template() {
         use aeg_maia::{config::Config, logging::Logger, module::Registry};
 
         let mut registry = Registry::new();
@@ -3897,6 +3939,8 @@ mod tests {
             ("{uri:<10}", false, false, true, false),
             ("{path}", false, false, true, false),
             ("{request_url}", false, false, false, true),
+            ("{request_time}", false, false, false, false),
+            ("{upstream_response_time}", false, false, false, false),
         ] {
             let mut config = Config::default();
             config.logging.format = format.into();
@@ -3924,6 +3968,8 @@ mod tests {
             );
             assert_eq!(access.http_host.is_some(), host, "{format}");
             assert_eq!(access.method.is_some(), method, "{format}");
+            assert_eq!(access.request_time.is_some(), format == "{request_time}");
+            assert!(access.upstream_response_time.is_none());
         }
     }
 

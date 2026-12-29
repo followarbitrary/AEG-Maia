@@ -2230,6 +2230,7 @@ fn proxy_duplex_streams_both_directions_and_keeps_trailers_separate() {
             .ends_with("1\r\ny\r\n0\r\nx-end: one\r\nx-end: two\r\n\r\n")
     );
     assert_eq!(logs.len(), 1);
+    crate::access::assert_upstream_time(&logs[0]);
     assert_eq!(logs[0].status, 200);
 }
 

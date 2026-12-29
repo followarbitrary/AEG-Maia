@@ -495,6 +495,112 @@ info=["console", "file:{log}"]
 }
 
 #[test]
+fn windows_reopen_switches_master_and_worker_logs_without_reloading() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    rt.start(&format!(
+        r#"[process]
+workers=1
+listen=['{addr}']
+[logging]
+directory="."
+[logging.outputs]
+debug=["file:current.log"]
+info=["console", "file:current.log"]
+"#
+    ));
+    let current = rt.dir.join("current.log");
+    let archive = rt.dir.join("archive.log");
+    let worker = echo_pid(&echo(&mut connect(addr)));
+    rt.wait_for("worker writing to original log", || {
+        fs::read_to_string(&current)
+            .unwrap_or_default()
+            .contains("connection accepted")
+    });
+    fs::rename(&current, &archive).unwrap();
+    rt.write("invalid = [");
+    rt.control("reopen");
+    rt.wait_for("master reopening current log", || current.exists());
+    rt.wait_for("same worker writing to reopened log", || {
+        let line = echo(&mut connect(addr));
+        assert_eq!(echo_pid(&line), worker);
+        assert!(line.contains("generation=1 "), "{line}");
+        fs::read_to_string(&current)
+            .unwrap_or_default()
+            .contains("connection accepted")
+    });
+    rt.stop();
+    let contents = fs::read_to_string(current).unwrap();
+    assert!(
+        contents.contains("master: reaped generation=1"),
+        "{contents}"
+    );
+    assert!(contents.contains("module stopped"), "{contents}");
+    assert!(
+        !fs::read_to_string(archive)
+            .unwrap()
+            .contains("module stopped")
+    );
+    assert!(!rt.logs().contains("reload rejected"));
+}
+
+#[test]
+fn windows_rotation_archives_worker_records_and_keeps_the_same_process() {
+    let mut rt = Runtime::new();
+    let addr = address();
+    rt.start(&format!(
+        r#"[process]
+workers=1
+listen=['{addr}']
+[logging]
+directory="."
+[logging.outputs]
+debug=["file:current.log"]
+info=["console", "file:current.log"]
+[logging.rotation]
+max_bytes=8192
+compress=true
+keep=2
+"#
+    ));
+    let current = rt.dir.join("current.log");
+    let worker = echo_pid(&echo(&mut connect(addr)));
+    rt.wait_for("first worker record", || {
+        fs::read_to_string(&current)
+            .unwrap_or_default()
+            .contains("connection accepted")
+    });
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&current)
+        .unwrap()
+        .write_all(&[b'x'; 8192])
+        .unwrap();
+    rt.wait_for("completed gzip", || {
+        let Some(archive) = fs::read_dir(&rt.dir).unwrap().flatten().find(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("current.log.maia-") && name.ends_with(".gz")
+        }) else {
+            return false;
+        };
+        let mut contents = String::new();
+        flate2::read::GzDecoder::new(fs::File::open(archive.path()).unwrap())
+            .read_to_string(&mut contents)
+            .unwrap();
+        assert!(contents.contains("connection accepted"));
+        true
+    });
+    assert_eq!(echo_pid(&echo(&mut connect(addr))), worker);
+    rt.stop();
+    assert!(
+        fs::read_to_string(current)
+            .unwrap()
+            .contains("module stopped")
+    );
+}
+
+#[test]
 fn windows_respawn_keeps_the_open_log_until_reload() {
     let mut rt = Runtime::new();
     let addr = address();

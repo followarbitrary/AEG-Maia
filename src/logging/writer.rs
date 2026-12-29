@@ -1,5 +1,5 @@
-//! One worker-local producer queue and writer. No thread, channel or lock is
-//! constructed by the master. Only rendered, bounded records cross threads.
+//! One producer queue and writer per worker, created after fork. Only
+//! rendered, bounded records cross threads through this queue.
 
 use super::{Level, Logger};
 use std::{

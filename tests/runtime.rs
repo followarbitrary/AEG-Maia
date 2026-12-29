@@ -2617,6 +2617,306 @@ fn logging_appends_and_keeps_multiworker_records_on_complete_lines() {
     );
 }
 
+fn logging_runtime(label: &str, workers: usize, extra: &str) -> Runtime {
+    let file = &["file:app.log"][..];
+    let routes = logging_config(
+        "{pid}|{role}|{generation}|{message}",
+        [&[], file, file, &["console"], &["console"]],
+    );
+    Runtime::start_logged(label, workers, |text| text + &routes + extra)
+}
+
+#[test]
+fn logging_reopen_switches_master_and_workers_without_loading_changed_config() {
+    let mut runtime = logging_runtime("logging-reopen", 2, "");
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let (mut held, before) = runtime.wait_response_generation(1);
+    let workers = runtime.children();
+    assert_eq!(workers.len(), 2);
+
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let archived = active.with_file_name("app.log.external");
+    fs::rename(&active, &archived).unwrap();
+    runtime.write_text("this is not valid TOML".into());
+    runtime.signal("reopen");
+    // Control delivery is asynchronous. Check every process, including the
+    // worker that did not serve the held connection, before issuing new work.
+    poll("reopened master and worker file descriptors", || {
+        workers
+            .iter()
+            .copied()
+            .chain([runtime.master.id()])
+            .all(|pid| {
+                let files = open_fd_paths(pid);
+                files.contains(&active) && !files.contains(&archived)
+            })
+            .then_some(())
+    });
+    runtime.wait_file_log("app.log", "master: reopened 1 log file");
+    let snapshot = fs::read(&archived).unwrap();
+    assert_eq!(held.request("still connected").unwrap().pid, before.pid);
+    let next = runtime.connect().request("after reopen").unwrap();
+    assert_eq!(next.generation, 1);
+    runtime.wait_file_log(
+        "app.log",
+        &format!("{}|worker|1|connection accepted", next.pid),
+    );
+    runtime.wait_children(workers.clone());
+    drop(held);
+    runtime.stop();
+    let logs = runtime.file_logs("app.log");
+    for pid in workers {
+        assert!(
+            logs.contains(&format!("{pid}|worker|1|module stopped")),
+            "{logs}"
+        );
+    }
+    assert!(logs.contains("master: reaped generation=1"), "{logs}");
+    assert_eq!(fs::read(archived).unwrap(), snapshot);
+    assert!(!runtime.master.logs().contains("reload rejected"));
+}
+
+#[test]
+fn logging_reopen_refuses_pid_and_config_aliases_and_preserves_open_files() {
+    let mut runtime = logging_runtime("logging-reopen-alias", 1, "");
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let worker = runtime.children()[0];
+    let path = runtime.directory.0.join("app.log");
+    fs::rename(&path, runtime.directory.0.join("prior.log")).unwrap();
+    for input in [runtime.pidfile(), runtime.directory.0.join("maia.toml")] {
+        let original = fs::read(&input).unwrap();
+        fs::hard_link(&input, &path).unwrap();
+        let offset = runtime.master.logs().len();
+        runtime.signal("reopen");
+        poll("reopen rejection", || {
+            runtime
+                .master
+                .logs()
+                .get(offset..)?
+                .contains("reopen")
+                .then_some(())
+        });
+        let count = || {
+            runtime
+                .file_logs("prior.log")
+                .matches("connection accepted")
+                .count()
+        };
+        let before = count();
+        assert_eq!(
+            runtime.connect().request("still logging").unwrap().pid,
+            worker
+        );
+        poll("worker still appending to the previous log", || {
+            (count() > before).then_some(())
+        });
+        assert_eq!(fs::read(input).unwrap(), original);
+        fs::remove_file(&path).unwrap();
+    }
+    runtime.stop();
+    assert!(
+        runtime
+            .file_logs("prior.log")
+            .contains("master: reaped generation=1")
+    );
+}
+
+fn log_archives(runtime: &Runtime) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(&runtime.directory.0)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("app.log.maia-")
+        })
+}
+
+fn read_gzip(path: &Path) -> String {
+    use std::io::Read;
+    let mut contents = String::new();
+    flate2::read::GzDecoder::new(fs::File::open(path).unwrap())
+        .read_to_string(&mut contents)
+        .unwrap();
+    contents
+}
+
+#[test]
+fn logging_rotation_by_size_compresses_and_retains_complete_archives() {
+    let mut runtime = logging_runtime(
+        "logging-gzip",
+        1,
+        "[logging.rotation]\nmax_bytes = 4096\ncompress = true\nkeep = 2\n",
+    );
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    runtime.wait_file_log("app.log", "worker|1|module started");
+    let (held, worker) = runtime.wait_response_generation(1);
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let mut previous = BTreeSet::new();
+    let mut latest = None;
+    for index in 0..3 {
+        // Cross the limit in one append. The worker's own records immediately
+        // preceding the marker must also be present in the finished gzip.
+        runtime.wait_file_log("app.log", "worker|1|connection accepted");
+        let marker = format!("round {index} {}\n", "x".repeat(4096));
+        OpenOptions::new()
+            .append(true)
+            .open(&active)
+            .unwrap()
+            .write_all(marker.as_bytes())
+            .unwrap();
+        let archives = poll("published gzip and retention", || {
+            let names: BTreeSet<_> = log_archives(&runtime)
+                .filter(|path| path.extension().is_some_and(|ext| ext == "gz"))
+                .collect();
+            (names.len() == (index + 1).min(2) && names != previous).then_some(names)
+        });
+        let new = archives.difference(&previous).next().unwrap();
+        let contents = read_gzip(new);
+        assert!(contents.contains(&marker));
+        assert!(contents.contains("worker|1|connection accepted"));
+        if index == 0 {
+            assert!(contents.contains("master: active generation=1"));
+            assert!(contents.contains("worker|1|module started"));
+        }
+        if let Some(last) = latest.replace(new.clone()) {
+            assert!(archives.contains(&last), "must prune the oldest archive");
+        }
+        previous = archives;
+        let reply = runtime.connect().request("after rotation").unwrap();
+        assert_eq!((reply.pid, reply.generation), (worker.pid, 1));
+    }
+    drop(held);
+    runtime.stop();
+    assert!(
+        runtime
+            .file_logs("app.log")
+            .contains("worker|1|module stopped")
+    );
+}
+
+#[test]
+fn logging_rotation_by_interval_archives_an_idle_file_without_compression() {
+    let mut runtime = logging_runtime(
+        "logging-interval",
+        1,
+        "[logging.rotation]\ninterval_secs = 1\n",
+    );
+    let (mut held, started) = runtime.wait_response_generation(1);
+    poll("plain archive after an idle interval", || {
+        let archived = log_archives(&runtime).any(|path| {
+            fs::read_to_string(path)
+                .unwrap_or_default()
+                .contains("master: active generation=1")
+        });
+        (archived && runtime.directory.0.join("app.log").is_file()).then_some(())
+    });
+    assert_eq!(held.request("same worker").unwrap().pid, started.pid);
+    drop(held);
+    runtime.stop();
+}
+
+#[test]
+fn logging_rotation_switches_a_draining_worker_using_a_relative_alias() {
+    let mut runtime = logging_runtime("logging-alias-drain", 1, "");
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let (mut held, old) = runtime.wait_response_generation(1);
+    let path = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let absolute = format!("file:{}", path.display());
+    // Same inode, different path spelling and file index in the new generation.
+    let routes = logging_config(
+        "{pid}|{role}|{generation}|{message}",
+        [
+            &[],
+            &["file:other.log"],
+            &[&absolute],
+            &["console"],
+            &["console"],
+        ],
+    );
+    runtime.write_text(
+        config(runtime.address, 1)
+            + &routes
+            + "[logging.rotation]\nmax_bytes = 4096\ncompress = true\n",
+    );
+    runtime.signal("reload");
+    runtime.wait_file_log("app.log", "master: active generation=2");
+    runtime.wait_file_log("app.log", "worker|1|module quiescing");
+    OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap()
+        .write_all(&[b'x'; 4096])
+        .unwrap();
+    let gzip = poll("gzip while generation 1 drains", || {
+        log_archives(&runtime).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+    });
+    assert!(read_gzip(&gzip).contains("master: active generation=2"));
+    assert_eq!(held.request("still draining").unwrap().pid, old.pid);
+    drop(held);
+    runtime.wait_file_log("app.log", &format!("{}|worker|1|module stopped", old.pid));
+    assert_eq!(
+        runtime
+            .connect()
+            .request("after alias rotation")
+            .unwrap()
+            .generation,
+        2
+    );
+    runtime.stop();
+    assert!(
+        runtime
+            .file_logs("app.log")
+            .contains("worker|2|module stopped")
+    );
+}
+
+#[test]
+fn logging_rotation_waits_for_a_stopped_worker_before_compressing() {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut runtime = logging_runtime(
+        "logging-wait-ack",
+        1,
+        "[logging.rotation]\nmax_bytes = 4096\ncompress = true\n",
+    );
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let (mut held, worker) = runtime.wait_response_generation(1);
+    let path = runtime.directory.0.join("app.log");
+    let mut old = OpenOptions::new().append(true).open(&path).unwrap();
+    let identity = |meta: fs::Metadata| (meta.dev(), meta.ino());
+    let original = identity(old.metadata().unwrap());
+    // ManagedChild kills and reaps the entire process group on test failure,
+    // including workers still stopped before the SIGCONT below.
+    send_signal(worker.pid, libc::SIGSTOP);
+    wait_stopped(worker.pid);
+    old.write_all(&[b'x'; 4096]).unwrap();
+    // Rotation can publish a hard link then replace the active directory entry.
+    // A /proc FD symlink can still show "app.log (deleted)" in that case.
+    let archive = poll("old inode archived and active file replaced", || {
+        if identity(fs::metadata(&path).ok()?) == original {
+            return None;
+        }
+        log_archives(&runtime).find(|p| fs::metadata(p).map(identity).ok() == Some(original))
+    });
+    // Let another maintenance interval pass while acknowledgement is impossible.
+    // A writer finishing an old batch must still reach the final gzip.
+    thread::sleep(Duration::from_millis(1200));
+    assert!(archive.is_file());
+    assert!(!log_archives(&runtime).any(|p| p.extension().is_some_and(|ext| ext == "gz")));
+    old.write_all(b"\nlast record before reopen\n").unwrap();
+    drop(old);
+    send_signal(worker.pid, libc::SIGCONT);
+    let gzip = poll("gzip after worker resumes", || {
+        log_archives(&runtime).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+    });
+    assert!(read_gzip(&gzip).contains("last record before reopen"));
+    assert_eq!(held.request("resumed").unwrap().pid, worker.pid);
+    drop(held);
+    runtime.stop();
+}
+
 #[test]
 fn logging_http_template_uses_registered_provider_without_creating_outputs_in_check() {
     // The binary now loads the real HTTP module. Its default has no listeners,

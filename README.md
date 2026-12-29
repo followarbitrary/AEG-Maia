@@ -83,11 +83,12 @@ Windows 下的控制命令须与 master 处于同一登录会话，能访问 PID
 | `check -c PATH` / `run -c PATH` | 读取指定配置。`run` 使用其中的 `process.pid_file`。 |
 | `-s reload-if-changed` | [按配置变化重载](#按配置变化重载)。配置文件和通配符匹配列表均未变化时，保留当前 worker。 |
 | `-s reload` | 强制重载。即使配置未变，也会尝试换代。适用于在原路径替换 TLS 证书等情况。 |
+| `-s reopen` | [重新打开日志文件](#日志轮转与-reopen)，保留配置、worker 和连接。 |
 | `-s stop` | 请求目标 master 及其管理的所有代优雅退出。 |
 | `-s restart` | `-p` 指向旧 master，`-c` 指定新服务的配置。若旧进程已经退出，使用 `run`。 |
 | `-s upgrade` | 在 Linux 和 Windows 上用新二进制执行。新 master 接管 TCP、UDP/QUIC 监听和 PID 文件，旧进程排空已接纳的请求。 |
 
-两种重载和 `stop` 都通过 `-p PIDFILE` 选择目标。控制端不读取 `-c` 指定的配置。重载时，master 异步读取启动时的配置路径。
+两种重载、`reopen` 和 `stop` 都通过 `-p PIDFILE` 选择目标。控制端不读取 `-c` 指定的配置。重载时，master 异步读取启动时的配置路径。
 
 Linux 用 `flock` 独占 PID 文件，子进程关闭继承的锁 fd。Windows 用 [`LockFileEx`](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex) 在 PID 正文外为 master 预留两个锁位，平时只锁一个。热升级时新 master 先锁另一个位置，旧 master 再释放原锁，worker 不继承锁。另一个字节锁保护控制命令从读取 PID 到发送事件的全过程。若 PID 正在切换，控制端最多等待 1 秒。**请保留 PID 文件**，控制端通过锁判断 master 是否仍在运行，避免向陈旧 PID 发送信号。Linux master 在发布 PID 前已接管控制信号。查看[重载日志](#重载时序)确认 worker 已就绪。
 
@@ -420,7 +421,7 @@ sequenceDiagram
 
 - [TCP 接收](src/process/acceptor.rs)使用 Winsock 的 `SOMAXCONN_HINT(4096)` 请求监听队列容量，提供程序不支持时回退到原来的 1024 参数。实际队列容量由系统决定。
 - [Windows 进程入口](src/process/windows.rs)为每次启动创建独立的本机消息管道，双方检查内核报告的对端 PID。master 把 worker 加入带 `KILL_ON_JOB_CLOSE` 的 Job Object 后才发送启动数据，master 异常退出时由系统清理已加入的进程。宿主需要允许创建子进程并加入该作业。
-- Windows worker 以相同参数重新进入程序，按传入的 v6 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。即使日志被改名，补拉进程仍写入本代原文件，成功 reload 后才切换到新路径。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
+- Windows worker 以相同参数重新进入程序，按传入的 v7 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。外部改名后，补拉进程仍沿用 master 当前持有的文件。执行 `-s reopen` 可切换到原路径下的新文件。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
 - [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，普通 UDP 每个地址只有一个接收方，HTTP/3 支持同地址多 worker。
 - [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。每轮最多派发 64 条连接。全量轮询发现至少 128 条连接就绪时，最多保留后续 3 个完整批次的连接编号。随后每轮按当前订阅的读写事件复查一批，超时设为 0，同时检查监听、UDP 和后台唤醒。网络等待上限为 10 ms。
 - [worker](src/process/worker.rs) 每轮优先处理控制管道。正常接收业务时，若首次检查 [peer 邮箱](src/peer/windows.rs)未读到消息，100 微秒内可跳过重复检查，该轮网络等待上限降到 1 ms。一次用完 16 次接收机会时，下一轮零等待。启动和排空期间每轮均检查邮箱。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。这些是等待参数，实际响应时间还受系统调度和回调影响。
@@ -607,6 +608,7 @@ format = "{timestamp} [{level:<5}] [{target}] {message} id={request_id} host={ht
 | 上下文 | 日志模板可引用的名字 |
 | --- | --- |
 | HTTP 请求 | `http_method`、`http_host`、`http_status`、`request_id`、`path`、`uri`、`request_url` |
+| HTTP 耗时（秒，三位小数） | `request_time`、`upstream_response_time` |
 | 客户端和直连对端 | `client_ip`、`remote_addr`、`peer_addr`、`remote_port` |
 | HTTP 的 TLS 握手 | `tls_server_name`、`tls_alpn`、`tls_version`、`tls_cipher_suite`、`tls_resumed`、`tls_client_cert_sha256` |
 | Echo 监听 | `listener` |
@@ -629,25 +631,50 @@ Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用�
 
 **队列满时丢弃新记录并返回 `WouldBlock`**。入队成功不代表写入成功。`Logger::dropped_records()` 统计满队列丢弃条数，`failed_batches()` 统计至少一个目标写入失败的批次数。worker 正常退出时最多等待 1 秒排空，超时或强制退出可能丢失未写完的记录。不保证跨进程或跨文件顺序、网络文件系统上的记录原子性或 fsync 持久性。
 
-手动 reload 同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。Linux 新 worker 会关闭不属于自身日志快照的继承 fd，避免多次换代积累无用日志句柄。check校验语法/模板及变量注册关系，不求值getter、不创建日志文件或目录，因此不保证输出路径在运行时可打开。失败换代可能留下已创建的日志目录/空文件，不会删除它们以免误删其他进程的数据。当前不自动轮转/压缩，不提供独立reopen信号。
+手动 reload 同时更新日志配置：候选代先验证模板并预打开新输出，失败保留活跃代及原日志；成功promotion后master切换，新的worker使用新配置，旧代排空仍保留旧日志快照。Linux 新 worker 会关闭不属于自身日志快照的继承 fd，避免多次换代积累无用日志句柄。check校验语法/模板及变量注册关系，不求值getter、不创建日志文件或目录，因此不保证输出路径在运行时可打开。失败换代可能留下已创建的日志目录/空文件，不会删除它们以免误删其他进程的数据。
+
+### 日志轮转与 reopen
+
+默认按追加方式写入，自动轮转和压缩均关闭。需要自动管理时，在顶层配置中加入以下表。示例按文件独立轮转，达到 100 MiB 或运行满 24 小时就归档，并为每个文件保留最近 7 份 gzip 归档。
+
+```toml
+[logging.rotation]
+max_bytes = 104857600
+interval_secs = 86400
+keep = 7
+compress = true
+```
+
+- `max_bytes` 和 `interval_secs` 均为正整数，可任选一个或两个。设置 `compress = true` 或正整数 `keep` 时至少需要一个触发条件。省略 `keep` 会保留全部归档。多个等级共享同一文件时只轮转一次。
+- 运行中的 master 约每秒检查活跃代的非空文件。计时从本代激活、成功 reopen 或该文件最近一次轮转开始。检查间隔、上次归档耗时和等待 worker 确认都可能使文件超过阈值。独立创建的 `Logger` 不运行调度器。
+- 归档位于原目录，命名为 `原文件名.maia-20位Unix纳秒-10位PID`，启用压缩时追加 `.gz`。请为归档保留该命名空间。使用可信、支持硬链接和同目录原子替换的本地文件系统，直接配置普通文件路径。Linux 为运行中的日志持有共享 `flock`，自动轮转跳过多硬链接文件。新建的轮转文件和压缩文件在 Linux 上使用 `0600` 并受 umask 约束。
+- master 先切换文件，再逐个通知共享该路径的 worker，包括本 master 下正在排空的旧代。未写出的队列记录可能进入新文件。等待旧句柄释放后，master 每次循环最多压缩 128 KiB 输入，完整发布 gzip 后才移除原始归档。压缩失败或停机中断时保留未压缩文件。成功归档后按文件名顺序清理超出 `keep` 的新旧格式归档。
+
+使用外部工具轮转时，先将日志改名，再执行以下命令。建议同一文件只选一种轮转方式。
+
+```sh
+aeg-maia -s reopen -p aeg-maia.pid
+```
+
+Linux 发送 `SIGUSR2`，Windows 触发独立命名事件。命令异步返回。master 按已加载的路径预打开全部文件并校验文件身份，缺少的文件会新建。打开或校验失败时保留原句柄并向标准错误报告。成功后，master 将新句柄交给各代 worker，收到全部确认或相应进程退出后记录 `master: reopened N log files`（info）。在此之前请保留外部改名的文件。该命令不解析 TOML、不执行换代，也不压缩外部归档。修改模板或轮转策略请使用 `-s reload`。
 
 ## IPC 与内存
 
 ### 通信 fd
 
-本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端都使用 v6 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的[二进制热升级协议](#二进制热升级)，各自与本代 worker 通信。直接用 Rust 结构体字面量构造 `ProcessConfig`、`TlsContextSpec`、`HttpTlsConfig` 或 `TlsHandshakeInfo` 的调用方需补齐新增字段或沿用默认值。
+本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端都使用 v7 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的[二进制热升级协议](#二进制热升级)，各自与本代 worker 通信。直接用 Rust 结构体字面量构造 `LogConfig`、`AccessLog`、`ProcessConfig`、`TlsContextSpec`、`HttpTlsConfig` 或 `TlsHandshakeInfo` 的调用方需补齐新增字段或沿用默认值。
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v6](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v7](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。Init 在日志输出列表后编码轮转策略。Linux 的 `ReopenLog`（类型 14）按文件首次出现的顺序传递索引和一个 `SCM_RIGHTS` 描述符。Windows 的 `ReopenHandle`（类型 15）携带索引、master PID、句柄值和文件身份。worker 使用 `LogReopened`（类型 16）确认结果。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
-InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。v1 到 v4 控制帧及旧 JSON 帧都会被拒绝。
+InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeader 封装相关字段。解码拒绝错误的 magic、版本或类型、非零保留位、异常长度、尾随字节、无效 UTF-8、过深嵌套、重复键和错误的 FD 声明。除类型 14 外，所有运行时控制消息（包括 AddPeer）必须携带 0 个 FD。Channel 核验实际收到的 FD 数，遇到解码、截断或数量错误就释放 OwnedFd。Linux worker 因描述符耗尽未收到新日志 FD 时保留原文件并请求重试。v1 到 v6 控制帧及旧 JSON 帧都会被拒绝。
 
 worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。`WorkerContext::incarnation` 标识本次启动，`PeerDirectory::reaped()` 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v6，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
+PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v7，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。
@@ -767,4 +794,4 @@ cargo test --locked --features runtime-tests --test windows_runtime -- --ignored
 
 ## 尚未扩展
 
-当前未提供动态库模块、通用可靠共享内存消息队列、模块依赖排序、监控导出和日志轮转。
+当前未提供动态库模块、通用可靠共享内存消息队列、模块依赖排序和监控导出。

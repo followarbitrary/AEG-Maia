@@ -188,7 +188,11 @@ impl Stream {
         let request_id = request_id::generate(sample).ok_or(frame::INTERNAL_ERROR)?;
         let (context, expected, error) = match decoded {
             Ok((_, Some(n))) if end && n != 0 => return Err(frame::PROTOCOL_ERROR),
-            Ok((request, length)) => (Ok(HttpContext::new(request, request_id)), length, None),
+            Ok((request, length)) => {
+                let mut ctx = HttpContext::new(request, request_id);
+                turn.fields.start(&mut ctx, turn.config, started);
+                (Ok(ctx), length, None)
+            }
             Err(status) => (Err(RejectedHead::new(&request_id)), None, Some(status)),
         };
         let mut incoming = Incoming {
@@ -1044,7 +1048,7 @@ impl Incoming {
                         return Ok(log);
                     }
                     std::mem::replace(&mut self.context, Err(RejectedHead::default()))
-                        .map_err(|rejected| rejected.id().to_owned())
+                        .map_err(|rejected| (rejected.id().to_owned(), self.started))
                 },
                 Some(lease),
                 turn.tls.as_ref(),

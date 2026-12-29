@@ -422,6 +422,11 @@ debug = ["/dev/null"]
 info = ["file:app.log"]
 warn = ["console", "file:warn.log"]
 error = ["console"]
+[logging.rotation]
+max_bytes = 1048576
+interval_secs = 3600
+keep = 7
+compress = true
 "#,
         )
         .unwrap();
@@ -431,10 +436,31 @@ error = ["console"]
         for snapshot in [from_binary, from_toml] {
             snapshot.validate().unwrap();
             assert_eq!(snapshot.logging.format, config.logging.format);
+            assert_eq!(
+                toml::to_string(&snapshot.logging).unwrap(),
+                toml::to_string(&config.logging).unwrap()
+            );
             assert_eq!(snapshot.logging.directory, PathBuf::from("custom-logs"));
             assert_eq!(snapshot.logging.outputs.warn, ["console", "file:warn.log"]);
             assert_eq!(snapshot.logging.outputs.info, ["file:app.log"]);
             assert!(snapshot.logging.outputs.trace.is_empty());
+        }
+    }
+
+    #[test]
+    fn rotation_requires_a_trigger_and_positive_limits() {
+        for fields in [
+            "max_bytes = 0",
+            "interval_secs = 0",
+            "compress = true",
+            "keep = 3",
+            "max_bytes = 10\nkeep = 0",
+        ] {
+            let config: Config = toml::from_str(&format!("[logging.rotation]\n{fields}")).unwrap();
+            assert!(
+                config.validate().unwrap_err().contains("logging"),
+                "{fields}"
+            );
         }
     }
 

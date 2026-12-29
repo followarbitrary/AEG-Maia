@@ -2643,6 +2643,72 @@ fn access_logs_resolve_real_request_variables_and_missing_lifecycle_data() {
 }
 
 #[test]
+fn access_log_timings_reset_from_proxy_to_static_file_on_keep_alive() {
+    fn millis(value: &str) -> u64 {
+        let (seconds, fraction) = value.split_once('.').unwrap();
+        assert_eq!(fraction.len(), 3, "{value}");
+        assert!(
+            seconds
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        );
+        seconds.parse::<u64>().unwrap() * 1000 + fraction.parse::<u64>().unwrap()
+    }
+
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let directory = TempDirectory::new("log-timing");
+    fs::create_dir(directory.0.join("site")).unwrap();
+    fs::write(directory.0.join("site/local.txt"), "local").unwrap();
+    let mut runtime = Runtime::start_in(directory, "root", &["edge.test"], |text| {
+        text.replace("|END", "|times={request_time},{upstream_response_time}|END")
+            + &format!(
+                r#"
+[[modules.http.routes]]
+path = "/slow"
+proxy_pass = "{}"
+[[modules.http.routes]]
+path = "/local.txt"
+static_root = "site"
+"#,
+                origin.local_addr().unwrap()
+            )
+    });
+    let mut client = runtime.connect();
+    client.send("GET /slow HTTP/1.1\r\nHost: edge.test\r\n\r\n");
+    let (mut upstream, _) = upstream_request(&origin, "GET /slow");
+    thread::sleep(Duration::from_millis(50));
+    upstream.send("HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nremote");
+    drop(upstream);
+    let remote = client.response(false);
+    assert_eq!(remote.body, b"remote");
+    client.send("GET /local.txt HTTP/1.1\r\nHost: edge.test\r\nConnection: close\r\n\r\n");
+    let local = client.response(false);
+    assert_eq!(local.body, b"local");
+
+    let logs = runtime.wait_log(local.header("x-request-id"));
+    let times = |response: &Response| {
+        let line = logs
+            .lines()
+            .find(|line| line.contains(response.header("x-request-id")))
+            .unwrap();
+        let (_, times) = line
+            .strip_suffix("|END")
+            .unwrap()
+            .split_once("|times=")
+            .unwrap();
+        let (request, upstream) = times.split_once(',').unwrap();
+        (millis(request), (upstream != "-").then(|| millis(upstream)))
+    };
+    let (request, upstream) = times(&remote);
+    let upstream = upstream.expect("missing upstream_response_time");
+    assert!(request >= upstream && upstream >= 45, "{logs}");
+    assert_eq!(times(&local).1, None, "{logs}");
+    runtime.stop();
+}
+
+#[test]
 fn access_log_query_opt_in_preserves_path_privacy() {
     let mut runtime = Runtime::start_configured("log-query", "root", &["*"], |text| {
         text.replace(

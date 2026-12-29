@@ -1,15 +1,17 @@
-//! Portable, bounded version-6 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-7 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 6 adds affinity, credentials and
+//! flags:u16, reserved:u32. Version 7 adds rotation settings after log outputs,
+//! log replacement (14 on Linux, 15 on Windows) and its acknowledgement (16).
+//! Version 6 added affinity, credentials and
 //! limits after network_event_batch in Init and UdpGrant (13) for partial
 //! receive grants. It retains the v4 region_bytes
 //! field after shared_bytes and the v3 timer backend byte before modules.
-//! All messages require zero fd_count/flags/reserved, including
+//! Only kind 14 takes an FD. All other kinds require zero FDs, including
 //! metadata-only AddPeer. Earlier versions are rejected. Header size and other
 //! payload layouts are unchanged.
-//! Message kinds 1..=13 follow `ControlMessage`
+//! Message kinds 1..=16 follow `ControlMessage`
 //! declaration order. Payloads use fixed-width scalar fields, u32 byte/collection
 //! lengths and recursively tagged TOML values. Strings
 //! are UTF-8. Paths additionally support native Unix bytes and Windows UTF-16LE,
@@ -19,7 +21,7 @@ use crate::config::{
     Config, DrainingOverflow, MemoryConfig, ProcessConfig, RestartConfig, TimerConfig,
     WorkerCpuAffinity, WorkerCredentials, WorkerLimits,
 };
-use crate::logging::{LogConfig, LogOutputs};
+use crate::logging::{LogConfig, LogOutputs, LogRotation};
 use crate::module::PeerInfo;
 use crate::timer::TimerBackend;
 use std::collections::BTreeMap;
@@ -30,7 +32,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 6;
+pub const FRAME_VERSION: u16 = 7;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -96,6 +98,20 @@ pub enum ControlMessage {
     /// Enable a subset of this worker's queues while old readers of other
     /// queues are still quiescing. UdpOwnership(true) completes the grant.
     UdpGrant(Vec<usize>),
+    /// Replace one file in first-use order using SCM_RIGHTS.
+    ReopenLog(usize),
+    /// Duplicate the master's Windows handle and verify its file identity.
+    ReopenHandle {
+        index: usize,
+        pid: u32,
+        handle: usize,
+        id: (u32, u32, u32),
+    },
+    /// One replacement at a time per worker. A negative ack retains the old file.
+    LogReopened {
+        index: usize,
+        success: bool,
+    },
 }
 
 /// Parsed wire header, not a native-memory or ABI representation.
@@ -116,7 +132,8 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 fn expected_descriptors(kind: u16) -> io::Result<u16> {
     match kind {
-        1..=13 => Ok(0),
+        1..=13 | 15 | 16 => Ok(0),
+        14 => Ok(1),
         _ => Err(invalid("unknown control message kind")),
     }
 }
@@ -220,7 +237,7 @@ impl EncodedControl {
 
 impl Packet for ControlMessage {
     fn descriptor_count(&self) -> usize {
-        0
+        usize::from(matches!(self, Self::ReopenLog(_)))
     }
 
     fn encode(&self) -> io::Result<Vec<u8>> {
@@ -270,6 +287,29 @@ impl Packet for ControlMessage {
                 }
             }
             Self::QuitAwaitUdp => 12,
+            Self::ReopenLog(index) => {
+                w.usize(*index)?;
+                14
+            }
+            Self::ReopenHandle {
+                index,
+                pid,
+                handle,
+                id,
+            } => {
+                w.usize(*index)?;
+                w.u32(*pid)?;
+                w.usize(*handle)?;
+                for value in [id.0, id.1, id.2] {
+                    w.u32(value)?;
+                }
+                15
+            }
+            Self::LogReopened { index, success } => {
+                w.usize(*index)?;
+                w.u8(u8::from(*success))?;
+                16
+            }
         };
         w.finish(kind)
     }
@@ -339,6 +379,17 @@ impl Packet for ControlMessage {
                 }
             }
             12 => Self::QuitAwaitUdp,
+            14 => Self::ReopenLog(r.usize()?),
+            15 => Self::ReopenHandle {
+                index: r.usize()?,
+                pid: r.u32()?,
+                handle: r.usize()?,
+                id: (r.u32()?, r.u32()?, r.u32()?),
+            },
+            16 => Self::LogReopened {
+                index: r.usize()?,
+                success: r.present()?,
+            },
             _ => return Err(invalid("unknown control message kind")),
         };
         if !r.remaining().is_empty() {
@@ -522,6 +573,18 @@ impl Encoder {
         ] {
             self.strings(values)?;
         }
+        let rotation = config.logging.rotation;
+        for value in [rotation.max_bytes, rotation.interval_secs] {
+            self.u8(u8::from(value.is_some()))?;
+            if let Some(value) = value {
+                self.u64(value)?;
+            }
+        }
+        self.u8(u8::from(rotation.keep.is_some()))?;
+        if let Some(keep) = rotation.keep {
+            self.u32(keep)?;
+        }
+        self.u8(u8::from(rotation.compress))?;
         self.u8(match config.timer.backend {
             TimerBackend::Wheel => TIMER_BACKEND_WHEEL,
             TimerBackend::RbTree => TIMER_BACKEND_RBTREE,
@@ -823,6 +886,12 @@ impl<'a> Decoder<'a> {
                 warn: self.strings()?,
                 error: self.strings()?,
             },
+            rotation: LogRotation {
+                max_bytes: self.limit()?,
+                interval_secs: self.limit()?,
+                keep: self.present()?.then(|| self.u32()).transpose()?,
+                compress: self.present()?,
+            },
         };
         let timer = TimerConfig {
             backend: match self.u8()? {
@@ -1071,12 +1140,36 @@ mod tests {
     }
 
     #[test]
+    fn only_log_fd_replacement_requires_a_descriptor() {
+        let frame = roundtrip(&ControlMessage::ReopenLog(42));
+        assert_eq!(frame.descriptor_count(), 1);
+        assert!(EncodedControl::message(&frame).is_err());
+        let mut bytes = frame.encode().unwrap();
+        bytes[12] = 0;
+        invalid_frame(&bytes);
+        roundtrip(&ControlMessage::ReopenHandle {
+            index: 1,
+            pid: 1000,
+            handle: 0x4321,
+            id: (11, 12, 13),
+        });
+        let mut ack = roundtrip(&ControlMessage::LogReopened {
+            index: 2,
+            success: true,
+        })
+        .encode()
+        .unwrap();
+        *ack.last_mut().unwrap() = 2;
+        invalid_frame(&ack);
+    }
+
+    #[test]
     fn header_golden_bytes_fix_version_kind_and_endianness() {
         let ready = ControlMessage::Ready.encode().unwrap();
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 6, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 7, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -1090,7 +1183,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 6, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 7, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1293,7 +1386,7 @@ mod tests {
                 incarnation: 1,
             }),
         ] {
-            for version in [0, 1, 2, 3, 4, 5, FRAME_VERSION + 1, u16::MAX] {
+            for version in [0, 1, 2, 3, 4, 5, 6, FRAME_VERSION + 1, u16::MAX] {
                 let mut bytes = message.encode().unwrap();
                 bytes[4..6].copy_from_slice(&version.to_le_bytes());
                 assert_eq!(

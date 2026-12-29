@@ -63,6 +63,7 @@ runtime-tests = []
 quic-client = ["dep:quinn-proto"]
 
 [dependencies]
+flate2 = "1"
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-ring"], optional = true }
 libc = "0.2"
 ring = "0.17"

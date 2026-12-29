@@ -316,7 +316,7 @@ pub(super) struct Source {
     channel: Channel,
     #[cfg(windows)]
     peer: windows::Peer,
-    old_pid: i32,
+    pub(super) old_pid: i32,
     requested_lock: bool,
 }
 

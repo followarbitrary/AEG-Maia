@@ -85,13 +85,15 @@ use std::time::Instant;
 const CONNECTIONS_PER_TICK: usize = 64;
 const UNAVAILABLE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-pub const VARIABLES: [&str; 17] = [
+pub const VARIABLES: [&str; 19] = [
     "remote_addr",
     "client_ip",
     "remote_port",
     "peer_addr",
     "http_host",
     "request_id",
+    "request_time",
+    "upstream_response_time",
     "path",
     "uri",
     "request_url",
@@ -338,6 +340,14 @@ fn worker_config(mut config: HttpConfig) -> Arc<HttpConfig> {
     Arc::new(config)
 }
 
+fn log_seconds(elapsed: std::time::Duration) -> Cow<'static, str> {
+    Cow::Owned(format!(
+        "{}.{:03}",
+        elapsed.as_secs(),
+        elapsed.subsec_millis()
+    ))
+}
+
 fn tls_log_hex(prefix: &str, bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hex = String::with_capacity(prefix.len() + bytes.len() * 2);
@@ -397,6 +407,8 @@ impl Module for HttpModule {
                     "peer_addr" => access.peer_addr.map(|addr| Cow::Owned(addr.to_string())),
                     "http_host" => access.http_host.as_deref().map(Cow::Borrowed),
                     "request_id" => Some(Cow::Borrowed(access.request_id.as_str())),
+                    "request_time" => access.request_time.map(log_seconds),
+                    "upstream_response_time" => access.upstream_response_time.map(log_seconds),
                     "path" => access.path().map(Cow::Borrowed),
                     "uri" => access.uri.as_deref().map(Cow::Borrowed),
                     "request_url" => access.request_url.as_deref().map(Cow::Borrowed),
@@ -1262,7 +1274,13 @@ mod tests {
             }],
             body: vec![],
         };
-        let access = AccessLog::from_request(&request, "r-42".into(), 200);
+        let mut access = AccessLog::from_request(&request, "r-42".into(), 200);
+        let scope = Scope::new().with_data(&access);
+        for name in ["request_time", "upstream_response_time"] {
+            assert!(variables.resolve(name, &scope).unwrap().is_none());
+        }
+        access.request_time = Some(std::time::Duration::from_micros(1_002_999));
+        access.upstream_response_time = Some(std::time::Duration::ZERO);
         let scope = Scope::new().with_data(&access);
         for (name, expected) in [
             ("remote_addr", "192.0.2.4"),
@@ -1271,6 +1289,8 @@ mod tests {
             ("peer_addr", "[2001:db8::1]:1234"),
             ("http_host", "audit.test:7777"),
             ("request_id", "r-42"),
+            ("request_time", "1.002"),
+            ("upstream_response_time", "0.000"),
             ("uri", "/health"),
             ("request_url", "http://audit.test:7777/health"),
             ("path", "/health"),
@@ -1303,6 +1323,8 @@ mod tests {
             })),
             http_host: None,
             request_id: "error-id".into(),
+            request_time: None,
+            upstream_response_time: None,
             uri: None,
             request_url: None,
             method: None,
@@ -1398,7 +1420,7 @@ mod tests {
         let mut modules = Registry::new();
         modules.register(Arc::new(HttpModule::new())).unwrap();
         let mut config = Config::default();
-        config.logging.format = "{http_host} {request_id} {uri} {request_url} {http_status} {tls_server_name} {tls_alpn} {tls_version} {tls_cipher_suite} {tls_resumed} {tls_client_cert_sha256}".into();
+        config.logging.format = "{http_host} {request_id} {request_time} {upstream_response_time} {uri} {request_url} {http_status} {tls_server_name} {tls_alpn} {tls_version} {tls_cipher_suite} {tls_resumed} {tls_client_cert_sha256}".into();
         modules.validate(&config).unwrap();
         config.logging.format = "{http_typo}".into();
         assert!(modules.validate(&config).unwrap_err().contains("http_typo"));

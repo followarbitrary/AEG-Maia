@@ -687,6 +687,7 @@ impl Handler for ReverseProxyHandler {
         let relay = self
             .prepare_relay(upstream.as_deref().unwrap_or(ctx), false, true)
             .map_err(Response::empty)?;
+        ctx.start_upstream();
         Ok(crate::websocket::Upgrade {
             target: crate::websocket::Target::Proxy { relay, upstream },
             protocol: None,
@@ -718,7 +719,9 @@ impl Handler for ReverseProxyHandler {
     }
 
     fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
-        Ok(BodyMode::Exchange(self.start(ctx, true)?))
+        let relay = self.start(ctx, true)?;
+        ctx.start_upstream();
+        Ok(BodyMode::Exchange(relay))
     }
 
     fn respond(&self, ctx: &HttpContext) -> Reply {
@@ -738,7 +741,10 @@ impl Handler for ReverseProxyHandler {
             Ok(exchange)
         });
         match pending {
-            Ok(exchange) => Reply::Pending(exchange),
+            Ok(exchange) => {
+                ctx.start_upstream();
+                Reply::Pending(exchange)
+            }
             Err(status) => Response {
                 status,
                 headers: vec![],

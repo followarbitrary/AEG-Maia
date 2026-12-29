@@ -547,10 +547,26 @@ max_connections_per_ip_overrides = { "203.0.113.8" = 256 }
 
 ### 访问日志与请求 ID
 
+在顶层日志模板中加入耗时字段即可记录 HTTP/1、HTTP/2、HTTP/3 的请求和上游耗时。文件管理见[日志轮转与 reopen](../../README.md#日志轮转与-reopen)。
+
+```toml
+[logging]
+format = "{timestamp} {http_status} id={request_id} rt={request_time} urt={upstream_response_time} {path} {message}"
+```
+
+两项耗时使用单调时钟，单位为秒，截取到毫秒并固定显示三位小数。例如 `rt=0.053 urt=0.050` 表示请求处理 53 毫秒，其中上游阶段用时 50 毫秒。
+
+| 变量 | 开始时点 |
+| --- | --- |
+| `{request_time}` | HTTP/1 开始接收本次请求，或 HTTP/2、HTTP/3 对应请求流开始计时。连接复用时逐请求重置。 |
+| `{upstream_response_time}` | 内置反向代理或 FastCGI 接受上游交换，包含之后的连接、上传和重试等待。没有发起上游交换的本地响应、缓存命中等显示 `-`。 |
+
+两者都截至本次访问日志对应的最终响应头提交，包含提交前的失败等待。后续流式正文传输、客户端接收和 WebSocket 会话时长不计入。生命周期日志缺少请求上下文时两项都显示 `-`。独立构造的 `AccessLog::from_request` 没有运行时计时数据，两个 `Option<Duration>` 字段均为 `None`。
+
 - `access_log` 默认 `true`。日志变量 `{path}` 只保留当前目标的编码路径，不含查询串。若阶段回调改写了路径，日志使用改写后的值。`{uri}` 和 `{request_url}` 默认也省略查询串，后者包含协议和请求 Host。仅当 `[modules.http]` 显式设置 `access_log_include_query = true` 时，这两个字段才包含查询串，可能将令牌等敏感信息写入所有 info 输出。三个字段各自最多 1024 字节，按 UTF-8 边界截断，URL 的协议和 Host 也计入上限。`{http_host}` 和 `{http_method}` 分别限为 512 和 32 字节，过长时末尾保留 `...` 标志。建议把状态码、请求 ID 和客户端来源放在可变长度字段之前。
 - worker 启动时根据日志模板选择要保留的字段。模板引用其他模块定义的变量时，HTTP 会保留全部访问字段供自定义 getter 读取，仍按相同规则移除查询串和限制长度。独立调用 `AccessLog::from_request` 始终使用默认策略。业务处理器可以读取含查询串的 `Request.uri`。
 - `Request.client_ip` 和 `AccessLog.client_ip` 为本次请求用于限额的 IP，对应日志变量 `client_ip` 和 `remote_addr`。`Request.peer_addr`、`AccessLog.peer_addr` 和日志变量 `peer_addr` 始终保留原始 TCP 或 QUIC 对端地址。`remote_port` 始终是对端端口，经过代理时无法从转发头推断客户端端口。请求头无法解析或未收齐时，客户端 IP 回退为对端 IP。`http_host` 是请求 Host。无 HTTP 上下文的生命周期日志为 `-`。日志在 HTTP 状态锁外渲染入队，不记录请求体。handled 表示已处理请求或已排队响应，不承诺客户端已收到完整响应。
-- 请求头解析成功后，即使准入、上传校验或正文读取失败，访问日志仍按模板采集请求方法、Host 和 URI，查询串遵循同一脱敏规则。请求头尚未解析成功或缓冲预算不足以保留请求头时，只记录请求 ID、状态码和已知的连接信息。
+- 请求头解析成功后，即使准入、上传校验或正文读取失败，访问日志仍按模板采集请求方法、Host 和 URI，查询串遵循同一脱敏规则。请求头尚未解析成功或缓冲预算不足以保留请求头时，仍可记录请求 ID、状态码、请求耗时和已知的连接信息。
 - `request_id` 由系统时间戳、32 字节系统安全随机数和有界样本做 SHA-256，截取 128 位编码为 32 位小写十六进制。每次从前 1 KiB 随机选取最多 256 字节，HTTP/1 采样请求行和头部，HTTP/2 采样不含查询串的路径，HTTP/3 采样解析出的 URI，解析失败时样本可为空。请求体不参与。响应头和访问日志使用同一个 ID。随机源失败时，HTTP/1 关闭连接，HTTP/2 重置当前流，HTTP/3 拒绝请求，均不分派业务。请求 ID 用于关联日志，不能用作鉴权凭据。
 
 ## 内容处理

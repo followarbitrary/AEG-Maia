@@ -3,10 +3,12 @@ use super::{
     protocol::{FailureFrame, PeerKey, RemovePeerFrame, Wire, WorkerIdentity},
     worker,
 };
+#[path = "logs.rs"]
+mod logs;
 #[path = "upgrade.rs"]
 mod upgrade;
 use crate::{
-    config::{Config, ConfigFingerprint, DrainingOverflow},
+    config::{Config, ConfigFingerprint, ConfigSource, DrainingOverflow},
     ipc::EncodedControl,
     logging::{Level, Logger, LoggingModule},
     memory::SharedMemory,
@@ -25,7 +27,6 @@ use std::{
 use {
     super::require_single_thread,
     crate::{
-        config::ConfigSource,
         peer::linux::PeerNamespace,
         platform::{Channel, Poller, Signals, reset_worker_signals},
     },
@@ -230,6 +231,8 @@ impl UdpAssignment {
 /// A replacement for the same slot always inherits the same assignments.
 #[derive(Default)]
 struct Bindings {
+    // Keep input identities until the last worker of this generation exits.
+    sources: Vec<ConfigSource>,
     // Resolved once from the supervisor mask in generation-local order.
     cpus: BTreeMap<usize, usize>,
     tls: GenerationTls,
@@ -444,6 +447,7 @@ impl Bindings {
             None
         };
         Ok(Self {
+            sources: Vec::new(),
             tls: Default::default(),
             cpus: slots
                 .iter()
@@ -641,6 +645,7 @@ enum ReloadMode {
 // Keep these together even if the generation is deferred. The files may
 // have changed again by the time its workers are started or activated.
 struct Candidate {
+    sources: Vec<ConfigSource>,
     tls: GenerationTls,
     config: Arc<Config>,
     fingerprint: ConfigFingerprint,
@@ -663,6 +668,7 @@ struct Restart {
     bindings: Arc<Bindings>,
 }
 struct Master {
+    logs: logs::Management,
     peer_namespace: PeerNamespace,
     path: PathBuf,
     registry: Registry,
@@ -755,6 +761,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         &regions,
     )?);
     let mut master = Master {
+        logs: logs::Management::default(),
         peer_namespace,
         path,
         registry,
@@ -795,6 +802,7 @@ pub(super) fn run(path: &Path, registry: Registry, upgrade_from: Option<&Path>) 
         pid_file: Some(pid_file),
     };
     master.begin_generation(Candidate {
+        sources,
         tls: generation_tls(tls),
         config,
         fingerprint,
@@ -860,6 +868,21 @@ impl Master {
                 })?;
             }
         }
+        // The predecessor may have rotated between our first open and
+        // accepting the upgrade. It now defers rotations until the decision.
+        if self.upgrade.source.is_some() {
+            let logger =
+                LoggingModule::prepare(&config.logging, candidate.logger.variables().clone())?
+                    .with_context("master", None, None);
+            validate_logs(&logger, self.pid_file(), &candidate.sources)?;
+            self.logger = logger.clone();
+            candidate.logger = logger;
+        }
+        #[cfg(target_os = "linux")]
+        for file in candidate.logger.files() {
+            crate::logging::archive::mark_writer(&file)?;
+        }
+        bindings.sources = std::mem::take(&mut candidate.sources);
         bindings.tls = std::mem::take(&mut candidate.tls);
         let bindings = Arc::new(bindings);
         // validate_loaded already encoded this immutable worker snapshot
@@ -1196,6 +1219,7 @@ impl Master {
         {
             close_fds.extend(supervisor_logger.file_fds());
         }
+        self.logs.close_in_child(&mut close_fds);
         let close_fds = child_close_fds(&logger.file_fds(), close_fds);
         let worker_logger = logger.with_context("worker", Some(generation), Some(slot));
         let master_pid = std::process::id() as i32;
@@ -1214,6 +1238,7 @@ impl Master {
             // Also contain unwinding during policy setup and writer initialization.
             let code = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.upgrade.discard_in_worker();
+                self.logs.discard_in_worker();
                 // Drop the supervisor's references, preserving only the
                 // senders selected by this worker's local handoff plan.
                 for previous in self.children.values_mut() {
@@ -1458,6 +1483,10 @@ impl Master {
                             }
                         }
                     }
+                    Wire::LogReopened { index, success } => {
+                        self.logs
+                            .acknowledge(&self.children[&slot].info, index, success);
+                    }
                     Wire::Activated => {
                         if let Some(c) = self.children.get_mut(&slot) {
                             c.activated = true;
@@ -1634,6 +1663,7 @@ impl Master {
                 .with_context("master", None, None);
             validate_logs(&logger, self.pid_file(), &sources)?;
             let candidate = Candidate {
+                sources,
                 tls: generation_tls(tls),
                 config: Arc::new(config),
                 fingerprint,
@@ -1784,7 +1814,10 @@ impl Master {
                     self.upgrade.source = Some(source);
                     return;
                 }
-                Ok(Some(locked)) => self.pid_file = Some(locked),
+                Ok(Some(locked)) => {
+                    self.logs.predecessor = Some(source.old_pid);
+                    self.pid_file = Some(locked);
+                }
                 Err(error) => {
                     self.abort_pending(&format!("binary upgrade failed: {error}"));
                     return;
@@ -1796,6 +1829,7 @@ impl Master {
         let previous = self.active.replace(generation);
         self.logger = pending.candidate.logger;
         self.config = pending.candidate.config;
+        self.logs.reset_intervals(&self.config.logging);
         self.fingerprint = pending.candidate.fingerprint;
         self.bindings = pending.bindings;
         self.listeners_dirty = true;
@@ -2330,7 +2364,7 @@ impl Master {
             self.flush();
             // next_timeout returns zero for due/unfinished timer work, including
             // maintenance or callbacks left over by the default dual budget.
-            let timeout = self.timers.next_timeout(Duration::from_millis(20));
+            let timeout = self.timers.next_timeout(self.logs.poll_limit());
             let timeout_ms = timeout.as_nanos().div_ceil(1_000_000).min(20) as i32;
             #[cfg(target_os = "linux")]
             {
@@ -2349,10 +2383,13 @@ impl Master {
                             self.stop(true);
                         } else if signals.contains(&libc::SIGQUIT) {
                             self.stop(false);
-                        } else if signals.contains(&libc::SIGHUP) {
-                            self.reload(ReloadMode::Force);
-                        } else if signals.contains(&libc::SIGUSR1) {
-                            self.reload(ReloadMode::IfChanged);
+                        } else {
+                            self.logs.requested |= signals.contains(&libc::SIGUSR2);
+                            if signals.contains(&libc::SIGHUP) {
+                                self.reload(ReloadMode::Force);
+                            } else if signals.contains(&libc::SIGUSR1) {
+                                self.reload(ReloadMode::IfChanged);
+                            }
                         }
                     } else if token == upgrade::LISTEN {
                         self.accept_upgrade();
@@ -2384,6 +2421,7 @@ impl Master {
                     Some(super::Control::Reload) => self.reload(ReloadMode::Force),
                     Some(super::Control::ReloadIfChanged) => self.reload(ReloadMode::IfChanged),
                     Some(super::Control::Stop) => self.stop(false),
+                    Some(super::Control::Reopen) => self.logs.requested = true,
                     None => {}
                 }
                 for slot in self.children.keys().copied().collect::<Vec<_>>() {
@@ -2398,7 +2436,9 @@ impl Master {
                 self.accept_upgrade();
             }
             self.progress_upgrade();
-            if Instant::now() >= self.next_health {
+            let health = Instant::now() >= self.next_health;
+            self.manage_logs(health);
+            if health {
                 self.next_health = Instant::now() + Duration::from_secs(1);
                 self.upgrade.routes.prune();
                 for (name, shard) in self.shared.quarantined() {
@@ -2692,6 +2732,7 @@ mod tests {
         .unwrap();
         let upgrade = upgrade::Endpoint::prepare(&poller, &pid_file, None).unwrap();
         let mut master = Master {
+            logs: logs::Management::default(),
             peer_namespace: PeerNamespace::new().unwrap(),
             path: path.clone(),
             registry: Registry::new(),
@@ -2732,6 +2773,7 @@ mod tests {
 
     fn test_candidate(master: &Master) -> Candidate {
         Candidate {
+            sources: Vec::new(),
             tls: Default::default(),
             config: master.config.clone(),
             logger: master.logger.clone(),

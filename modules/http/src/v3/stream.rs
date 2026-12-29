@@ -696,6 +696,7 @@ impl Stream {
                     rx.consume(consumed);
                     let id = request_id::generate(req.uri.as_bytes()).ok_or(Error::Http(500))?;
                     let mut http = HttpContext::new(req, id);
+                    ctx.fields.start(&mut http, c, self.started);
                     // FIN immediately after HEADERS needs no upload callbacks.
                     // finish() still rejects a promised but missing body.
                     let at_end = rx.finished();
@@ -920,7 +921,7 @@ impl Stream {
                 ctx.logs,
                 ctx.config,
                 status,
-                || log.ok_or(rejection_id),
+                || log.ok_or((rejection_id, self.started)),
                 Some(&self.lease),
                 Some(ctx.tls),
             );

@@ -73,6 +73,12 @@ impl LogFile {
     }
 }
 
+fn reopen_handle(pid: u32, handle: usize, id: FileId) -> io::Result<File> {
+    // SAFETY: request a non-inheritable, scoped handle to the supervisor.
+    let master = unsafe { owned(OpenProcess(PROCESS_DUP_HANDLE, 0, pid)) }?;
+    LogFile { handle, id }.duplicate(&master)
+}
+
 fn worker_logger(
     pid: u32,
     init: &InitFrame,
@@ -105,7 +111,7 @@ fn worker_logger(
 
 fn validate_logs(logger: &Logger, pid: &PidFile, configs: &[ConfigSource]) -> Result<()> {
     for file in logger.files() {
-        let id = file_id(file)?;
+        let id = file_id(&file)?;
         if id == pid.id || configs.iter().any(|source| id == source.id) {
             return Err("logging file must not refer to the PID file or configuration file".into());
         }
@@ -118,6 +124,7 @@ pub enum Control {
     Reload,
     Stop,
     ReloadIfChanged,
+    Reopen,
 }
 
 fn pid_file(path: &Path, create: bool) -> io::Result<File> {
@@ -285,7 +292,7 @@ fn read_running_pid(file: &File) -> Result<i32> {
     Ok(pid)
 }
 
-/// Success acknowledges event delivery. The running master validates reloads.
+/// Success acknowledges event delivery. The master handles commands asynchronously.
 pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String> {
     (|| -> Result<i32> {
         // Keep PID selection and event delivery on the same side of commit.
@@ -348,6 +355,7 @@ struct Poller {
     stop: OwnedHandle,
     reload: OwnedHandle,
     reload_if_changed: OwnedHandle,
+    reopen: OwnedHandle,
     _console: ConsoleHandler,
 }
 impl Poller {
@@ -381,11 +389,13 @@ impl Poller {
         let stop = create(Control::Stop)?;
         let reload = create(Control::Reload)?;
         let reload_if_changed = create(Control::ReloadIfChanged)?;
+        let reopen = create(Control::Reopen)?;
         INTERRUPTED.store(false, Ordering::Release);
         Ok(Self {
             stop,
             reload,
             reload_if_changed,
+            reopen,
             _console: ConsoleHandler::install(),
         })
     }
@@ -395,11 +405,12 @@ impl Poller {
             return Ok(Some(Control::Stop));
         }
         // Wait-any selects the first signalled handle. A stop takes precedence
-        // over either reload, and an unconditional reload takes precedence over a check.
+        // over reloads and reopen. A forced reload precedes a conditional one.
         let events = [
             self.stop.as_raw_handle(),
             self.reload.as_raw_handle(),
             self.reload_if_changed.as_raw_handle(),
+            self.reopen.as_raw_handle(),
         ];
         // SAFETY: all handles remain live through this bounded synchronous wait.
         match unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, timeout_ms) }
@@ -407,6 +418,7 @@ impl Poller {
             WAIT_OBJECT_0 => Ok(Some(Control::Stop)),
             1 => Ok(Some(Control::Reload)),
             2 => Ok(Some(Control::ReloadIfChanged)),
+            3 => Ok(Some(Control::Reopen)),
             WAIT_TIMEOUT => Ok(None),
             _ => Err(io::Error::last_os_error()),
         }
@@ -507,7 +519,7 @@ fn spawn_worker<'a>(
         reaped: reaped.clone(),
         logs: logger
             .files()
-            .map(LogFile::snapshot)
+            .map(|file| LogFile::snapshot(&file))
             .collect::<io::Result<_>>()?,
     })?;
     if snapshot.len() > MAX_FRAME_SIZE || (tcp_sockets.len() + udp_sockets.len()) > 4096 {
@@ -730,7 +742,12 @@ fn pending_controls_prioritize_stop_then_unconditional_reload() {
     let pid = PidFile::prepare(&path, &[]).unwrap();
     let poller = Poller::new(&pid).unwrap();
     pid.publish().unwrap();
-    for command in [Control::ReloadIfChanged, Control::Reload, Control::Stop] {
+    for command in [
+        Control::Reopen,
+        Control::ReloadIfChanged,
+        Control::Reload,
+        Control::Stop,
+    ] {
         assert_eq!(control(&path, command).unwrap(), std::process::id() as i32);
     }
     assert!(poller.stop_pending().unwrap());
@@ -740,6 +757,7 @@ fn pending_controls_prioritize_stop_then_unconditional_reload() {
         poller.wait(0).unwrap(),
         Some(Control::ReloadIfChanged)
     ));
+    assert!(matches!(poller.wait(0).unwrap(), Some(Control::Reopen)));
     assert!(poller.wait(0).unwrap().is_none());
     drop(pid);
     std::fs::remove_file(path).unwrap();

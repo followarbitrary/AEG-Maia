@@ -341,6 +341,9 @@ fn worker_config(mut config: HttpConfig) -> Arc<HttpConfig> {
 }
 
 fn log_seconds(elapsed: std::time::Duration) -> Cow<'static, str> {
+    if elapsed < std::time::Duration::from_millis(1) {
+        return Cow::Borrowed("0.000");
+    }
     Cow::Owned(format!(
         "{}.{:03}",
         elapsed.as_secs(),
@@ -941,6 +944,16 @@ mod tests {
         assert_eq!(tls.sni.capacity(), 0);
         assert_eq!(tls.server_names.capacity(), 0);
         assert_eq!(tls.client_auth, tls::ClientAuth::Required);
+    }
+
+    #[test]
+    fn log_seconds_borrows_submillisecond_values() {
+        use std::time::Duration;
+        for elapsed in [Duration::ZERO, Duration::from_nanos(999_999)] {
+            assert!(matches!(log_seconds(elapsed), Cow::Borrowed("0.000")));
+        }
+        assert_eq!(log_seconds(Duration::from_millis(1)), "0.001");
+        assert_eq!(log_seconds(Duration::from_secs(1)), "1.000");
     }
 
     #[test]

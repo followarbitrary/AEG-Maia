@@ -23,6 +23,7 @@ struct Transfer {
     sent: bool,
     next: usize,
     retry: Option<Instant>,
+    warned: bool,
 }
 
 impl Transfer {
@@ -62,11 +63,13 @@ pub(super) struct Management {
     pub(super) requested: bool,
     confirming: Option<usize>,
     // A predecessor has a separate control plane and may still be draining.
-    pub(super) predecessor: Option<i32>,
+    pub(super) predecessor: Option<super::upgrade::Predecessor>,
     opened: BTreeMap<PathBuf, Instant>,
     pending: BTreeMap<usize, Transfer>,
     archives: VecDeque<Archive>,
     compression: Option<archive::Compression>,
+    pruning: Option<archive::Pruner>,
+    archive_after: Option<Instant>,
 }
 
 impl Management {
@@ -80,7 +83,13 @@ impl Management {
     }
 
     pub(super) fn poll_limit(&self) -> Duration {
-        Duration::from_millis(if self.compression.is_some() { 1 } else { 20 })
+        let idle = Duration::from_millis(20);
+        if self.pending.is_empty() {
+            if let Some(at) = self.archive_after {
+                return at.saturating_duration_since(Instant::now()).min(idle);
+            }
+        }
+        idle
     }
 
     #[cfg(target_os = "linux")]
@@ -96,6 +105,9 @@ impl Management {
         // Drop these extra references, otherwise a later swap in this worker
         // would keep the previous file and its shared lock until process exit.
         self.pending.clear();
+        // The worker never drops the inherited supervisor stack. Close the
+        // directory cursor here as well as the file descriptors above.
+        self.pruning = None;
     }
 
     pub(super) fn acknowledge(&mut self, peer: &PeerInfo, index: usize, success: bool) {
@@ -111,6 +123,7 @@ impl Management {
         transfer.sent = false;
         if success {
             transfer.next += 1;
+            transfer.warned = false;
         } else {
             transfer.retry = Some(Instant::now() + Duration::from_secs(1));
         }
@@ -126,6 +139,17 @@ impl Management {
             {
                 return false;
             }
+            if transfer.retry.is_some() && !transfer.warned {
+                transfer.warned = true;
+                logger.report(
+                    Level::Warn,
+                    "master",
+                    format_args!(
+                        "master: worker slot={slot} could not install log index={}, retrying",
+                        transfer.files[transfer.next].0
+                    ),
+                );
+            }
             // Never bypass an existing control backlog or count a disconnected
             // worker as finished while its writer might still be draining.
             if !transfer.sent
@@ -138,11 +162,14 @@ impl Management {
                     Ok(()) => transfer.sent = true,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                     Err(e) => {
-                        logger.report(
-                            Level::Warn,
-                            "master",
-                            format_args!("master: reopen slot={slot}: {e}"),
-                        );
+                        if !transfer.warned {
+                            transfer.warned = true;
+                            logger.report(
+                                Level::Warn,
+                                "master",
+                                format_args!("master: reopen slot={slot}: {e}, retrying"),
+                            );
+                        }
                         transfer.retry = Some(Instant::now() + Duration::from_secs(1));
                     }
                 }
@@ -150,53 +177,104 @@ impl Management {
             true
         });
     }
+}
 
-    fn archive_step(&mut self) -> io::Result<bool> {
-        let archive = self.archives.front().unwrap();
-        if archive.policy.compress {
-            if self.compression.is_none() {
-                self.compression = Some(archive::Compression::start(&archive.raw, archive.id)?);
-            }
-            if !self.compression.as_mut().unwrap().step()? {
-                return Ok(false);
-            }
-            self.compression = None;
-        }
-        Ok(true)
-    }
+// No accumulated credit: even a busy poller or a long idle period permits
+// just one 64 KiB chunk per 4 ms. A slow chunk gets proportionally more rest.
+fn archive_delay(work: Duration) -> Duration {
+    work.saturating_mul(5).max(Duration::from_millis(4))
 }
 
 impl Master {
+    fn archive_step(&mut self) -> io::Result<bool> {
+        let logs = &mut self.logs;
+        let archive = logs.archives.front().unwrap();
+        if logs.pruning.is_none() {
+            if archive.policy.compress {
+                if logs.compression.is_none() {
+                    logs.compression = Some(archive::Compression::start(&archive.raw, archive.id)?);
+                }
+                if !logs.compression.as_mut().unwrap().step()? {
+                    return Ok(false);
+                }
+                logs.compression = None;
+            }
+            let Some(keep) = archive.policy.keep else {
+                return Ok(true);
+            };
+            logs.pruning = Some(archive::Pruner::start(&archive.active, keep)?);
+        }
+        self.prune_logs()
+    }
+
+    fn progress_archive(&mut self) {
+        if self.logs.archives.is_empty() {
+            return;
+        }
+        let start = Instant::now();
+        if self.logs.archive_after.is_some_and(|at| start < at) {
+            return;
+        }
+        match self.archive_step() {
+            Ok(false) => {}
+            result => {
+                self.logs.compression = None;
+                self.logs.pruning = None;
+                let archive = self.logs.archives.pop_front().unwrap();
+                if let Err(error) = result {
+                    self.logger.report(
+                        Level::Warn,
+                        "master",
+                        format_args!("master: archive {:?}: {error}", archive.raw),
+                    );
+                }
+            }
+        }
+        self.logs.archive_after = (!self.logs.archives.is_empty()).then(|| {
+            let done = Instant::now();
+            done + archive_delay(done.duration_since(start))
+        });
+    }
+
     pub(super) fn manage_logs(&mut self, health: bool) {
+        if health
+            && self
+                .logs
+                .predecessor
+                .as_ref()
+                .is_some_and(|p| !p.is_alive())
+        {
+            self.logs.predecessor = None;
+        }
+        if self.logs.requested {
+            // Coalesce signals received during a transfer. Only confirm
+            // the most recent request, once every potential writer is gone.
+            self.logs.confirming = None;
+            if self.stopping {
+                self.logs.requested = false;
+                self.logger.report(
+                    Level::Warn,
+                    "master",
+                    "master: reopen rejected while stopping, retry on the new master after upgrade",
+                );
+            }
+        }
         if !self.logs.pending.is_empty() {
             self.logs.progress(&self.children, &self.logger);
             if !self.logs.pending.is_empty() {
                 return;
             }
         }
-        if let Some(count) = self.logs.confirming.take() {
-            self.logger.report(
-                Level::Info,
-                "master",
-                format_args!("master: reopened {count} log files"),
-            );
-        }
-        if !self.logs.archives.is_empty() {
-            match self.logs.archive_step() {
-                Ok(false) => {}
-                result => {
-                    self.logs.compression = None;
-                    let archive = self.logs.archives.pop_front().unwrap();
-                    if let Err(error) = result.and_then(|_| self.prune_logs(&archive)) {
-                        self.logger.report(
-                            Level::Warn,
-                            "master",
-                            format_args!("master: archive {:?}: {error}", archive.raw),
-                        );
-                    }
-                }
+        if self.logs.predecessor.is_none() {
+            if let Some(count) = self.logs.confirming.take() {
+                self.logger.report(
+                    Level::Info,
+                    "master",
+                    format_args!("master: reopened {count} log files"),
+                );
             }
         }
+        self.progress_archive();
 
         let automatic =
             health && self.config.logging.rotation.enabled() && self.logs.archives.is_empty();
@@ -229,10 +307,9 @@ impl Master {
                 }
             }
         } else {
-            if self.logs.predecessor.is_some_and(crate::process::is_alive) {
+            if self.logs.predecessor.is_some() {
                 return;
             }
-            self.logs.predecessor = None;
             self.rotate_files()
         };
         if !files.is_empty() {
@@ -243,9 +320,10 @@ impl Master {
         }
     }
 
-    fn prune_logs(&self, archive: &Archive) -> io::Result<()> {
-        let (Some(keep), Some(pid)) = (archive.policy.keep, self.pid_file.as_ref()) else {
-            return Ok(());
+    fn prune_logs(&mut self) -> io::Result<bool> {
+        // Reload or upgrade can change protected inputs between scan batches.
+        let Some(pid) = self.pid_file.as_ref() else {
+            return Ok(true);
         };
         let mut protected = vec![archive::file_id(&pid.file)?];
         if let Ok((_, current)) = ConfigSource::open(&self.path) {
@@ -266,7 +344,7 @@ impl Master {
                 protected.push(archive::file_id(&file)?);
             }
         }
-        archive::prune(&archive.active, keep, &protected)
+        self.logs.pruning.as_mut().unwrap().step(&protected)
     }
 
     /// Prepare every distinct active/draining path before switching any. A
@@ -350,6 +428,7 @@ impl Master {
                         sent: false,
                         next: 0,
                         retry: None,
+                        warned: false,
                     },
                 );
             }
@@ -361,6 +440,7 @@ impl Master {
         let mut files = Files::new();
         let config = &self.config.logging;
         let policy = config.rotation;
+        let mut rotated = BTreeSet::new();
         let now = Instant::now();
         for (path, file) in config.file_paths().into_iter().zip(self.logger.files()) {
             let since = self.logs.opened.entry(path.clone()).or_insert(now);
@@ -374,10 +454,11 @@ impl Master {
                     return Ok(());
                 }
                 let id = archive::file_id(&file)?;
-                if self.logs.archives.iter().any(|archive| archive.id == id) {
+                if rotated.contains(&id) {
                     return Ok(());
                 }
                 let (raw, next) = rotate(&path, &file)?;
+                rotated.insert(id);
                 *since = now;
                 files.insert(path.clone(), Arc::new(next));
                 self.logs.archives.push_back(Archive {
@@ -417,32 +498,91 @@ fn rotate(path: &Path, current: &File) -> io::Result<(PathBuf, File)> {
         .as_nanos();
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".maia-{nanos:020}-{:010}", std::process::id()));
-    let raw = PathBuf::from(&name);
-    name.push(".next");
-    let staged = PathBuf::from(name);
-    let mut options = OpenOptions::new();
-    options.create_new(true).append(true);
+    let raw = PathBuf::from(name);
     #[cfg(target_os = "linux")]
-    {
+    let next = {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // The empty replacement reserves the final archive name. One
+        // exchange gives both inodes their final names, with no intermediate
+        // multi-link active log that a crash could leave unrotatable.
+        let next = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .mode(0o600)
+            .open(&raw)?;
+        let publish = || -> io::Result<()> {
+            archive::mark_writer(&next)?;
+            archive::verify_name(&next, &raw)?;
+            archive::verify_name(current, path)?;
+            exchange(path, &raw)?;
+            if let Err(error) = archive::verify_name(current, &raw) {
+                // An external rename raced the exchange. Restore its file
+                // if our empty replacement is still at the active path.
+                archive::verify_name(&next, path)?;
+                exchange(path, &raw)?;
+                return Err(error);
+            }
+            Ok(())
+        };
+        if let Err(error) = publish() {
+            if archive::verify_name(&next, &raw).is_ok() && next.metadata()?.len() == 0 {
+                let _ = fs::remove_file(&raw);
+            }
+            return Err(error);
+        }
+        next
+    };
+    #[cfg(windows)]
+    let next = rotate_windows(path, current, &raw)?;
+    Ok((raw, next))
+}
+
+#[cfg(target_os = "linux")]
+fn exchange(active: &Path, raw: &Path) -> io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let active = CString::new(active.as_os_str().as_bytes())?;
+    let raw = CString::new(raw.as_os_str().as_bytes())?;
+    // SAFETY: both NUL-terminated paths live through the syscall. Use the
+    // kernel ABI directly for libc implementations without a renameat2 shim.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            active.as_ptr(),
+            libc::AT_FDCWD,
+            raw.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
-    let next = options.open(&staged)?;
+}
+
+#[cfg(windows)]
+fn rotate_windows(path: &Path, current: &File, raw: &Path) -> io::Result<File> {
+    let mut staged = raw.as_os_str().to_owned();
+    staged.push(".next");
+    let staged = PathBuf::from(staged);
+    let next = OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&staged)?;
     let publish = || -> io::Result<()> {
-        #[cfg(target_os = "linux")]
-        archive::mark_writer(&next)?;
-        fs::hard_link(path, &raw)?;
+        fs::hard_link(path, raw)?;
         let replace = || -> io::Result<()> {
-            archive::verify_name(current, &raw)?;
+            archive::verify_name(current, raw)?;
             archive::verify_name(current, path)?;
             archive::verify_name(&next, &staged)?;
             fs::rename(&staged, path)
         };
         if let Err(error) = replace() {
-            if archive::verify_name(current, &raw).is_ok()
+            if archive::verify_name(current, raw).is_ok()
                 && archive::verify_name(current, path).is_ok()
             {
-                let _ = fs::remove_file(&raw);
+                let _ = fs::remove_file(raw);
             }
             return Err(error);
         }
@@ -454,5 +594,23 @@ fn rotate(path: &Path, current: &File) -> io::Result<(PathBuf, File)> {
         }
         return Err(error);
     }
-    Ok((raw, next))
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archival_paces_fast_chunks_and_backs_off_after_slow_work() {
+        let ms = Duration::from_millis;
+        assert_eq!(archive_delay(Duration::ZERO), ms(4));
+        assert_eq!(archive_delay(ms(3)), ms(15));
+        let mut logs = Management::default();
+        assert_eq!(logs.poll_limit(), ms(20));
+        logs.archive_after = Some(Instant::now() + ms(1000));
+        assert_eq!(logs.poll_limit(), ms(20));
+        logs.archive_after = Some(Instant::now());
+        assert_eq!(logs.poll_limit(), Duration::ZERO);
+    }
 }

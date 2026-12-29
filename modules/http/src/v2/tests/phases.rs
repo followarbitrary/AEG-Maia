@@ -228,9 +228,12 @@ fn log_observer_sees_commit_reset_and_head_budget_failure_with_access_log_off() 
 }
 
 #[test]
-fn log_phase_keeps_committed_status_with_access_logging_off() {
+fn log_phase_sees_committed_status_and_is_excluded_from_rejected_head_timing() {
     #[derive(Clone, Default)]
-    struct Observer(Arc<Mutex<Vec<Option<u16>>>>);
+    struct Observer {
+        statuses: Arc<Mutex<Vec<Option<u16>>>>,
+        entered: Arc<Mutex<Option<Instant>>>,
+    }
 
     impl crate::HttpSubmodule for Observer {
         fn name(&self) -> &'static str {
@@ -246,7 +249,8 @@ fn log_phase_keeps_committed_status_with_access_logging_off() {
     }
     impl crate::PhaseHandler for Observer {
         fn log(&self, record: crate::PhaseLog<'_>) {
-            self.0.lock().unwrap().push(record.status);
+            *self.entered.lock().unwrap() = Some(Instant::now());
+            self.statuses.lock().unwrap().push(record.status);
         }
     }
 
@@ -263,7 +267,18 @@ fn log_phase_keeps_committed_status_with_access_logging_off() {
     assert!(client.tick(0));
     assert_eq!(statuses(&client.peer.wire), [(1, 200)]);
     assert!(client.logs.is_empty());
-    assert_eq!(*observer.0.lock().unwrap(), [Some(200)]);
+    assert_eq!(*observer.statuses.lock().unwrap(), [Some(200)]);
+
+    // A head that cannot fit the lease keeps only its ID and Log observers.
+    // Its elapsed time must stop before the callback, just like a normal head.
+    client.cfg.access_log = true;
+    assert!(client.session.lease.retain(client.cfg.max_buffer_bytes));
+    headers(&mut client.peer.input, 3, true, POST);
+    assert!(client.tick(0));
+    assert_eq!(*observer.statuses.lock().unwrap(), [Some(200), Some(503)]);
+    let entered = observer.entered.lock().unwrap().unwrap();
+    assert_eq!(client.logs[0].status, 503);
+    assert!(client.logs[0].request_time.unwrap() <= entered.duration_since(client.start));
 }
 
 #[test]

@@ -1029,7 +1029,20 @@ impl Incoming {
 
     fn log(&mut self, turn: &mut Turn<'_>, lease: &Lease, status: u16) {
         if let Err(rejected) = &mut self.context {
+            // These observers outlive the discarded request. Sample the
+            // elapsed time before notifying them, as for a retained head.
+            if turn.config.access_log {
+                turn.fields.record(
+                    turn.logs,
+                    turn.config,
+                    status,
+                    || Err((rejected.id().to_owned(), self.started)),
+                    Some(lease),
+                    turn.tls.as_ref(),
+                );
+            }
             rejected.finish(Some(status));
+            return;
         }
         // Keep only the original trailer declarations for an ongoing upload.
         if self.response_charge.is_some()
@@ -1047,8 +1060,10 @@ impl Incoming {
                         self.head_bytes = ctx.head_bytes();
                         return Ok(log);
                     }
-                    std::mem::replace(&mut self.context, Err(RejectedHead::default()))
-                        .map_err(|rejected| (rejected.id().to_owned(), self.started))
+                    Ok(
+                        std::mem::replace(&mut self.context, Err(RejectedHead::default()))
+                            .expect("retained request"),
+                    )
                 },
                 Some(lease),
                 turn.tls.as_ref(),

@@ -2,11 +2,12 @@
 //! every writer has released the rotated file.
 use flate2::write::GzEncoder;
 use std::{
-    cmp::Reverse,
-    collections::BinaryHeap,
+    collections::BTreeMap,
+    ffi::OsString,
     fs::{self, File, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 #[cfg(unix)]
@@ -106,6 +107,7 @@ pub(crate) struct Compression {
     buffer: Box<[u8]>,
     partial: PathBuf,
     output: GzEncoder<File>,
+    synced: u64,
 }
 
 impl Compression {
@@ -121,15 +123,21 @@ impl Compression {
         options.write(true).create_new(true);
         #[cfg(unix)]
         options.mode(0o600);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
         let file = options.open(&partial)?;
         Ok(Self {
             raw: path.to_owned(),
             input,
             remaining: original.len(),
-            buffer: vec![0; original.len().min(128 * 1024) as usize].into_boxed_slice(),
+            buffer: vec![0; original.len().min(64 * 1024) as usize].into_boxed_slice(),
             original,
             partial: partial.into(),
             output: GzEncoder::new(file, flate2::Compression::fast()),
+            synced: 0,
         })
     }
 
@@ -155,9 +163,28 @@ impl Compression {
         verify_name(&self.input, &self.raw)
     }
 
+    // An external truncate keeps the inode but leaves our file position
+    // beyond EOF. A later write would silently fill the gap with zeroes.
+    fn check_output(&mut self, finished: bool) -> io::Result<()> {
+        let file = self.output.get_mut();
+        let written = file.stream_position()?;
+        if written != file.metadata()?.len() {
+            return Err(io::Error::other("partial gzip changed during compression"));
+        }
+        // Spread writeback across large archives, and catch delayed write
+        // errors before removing the original. The scheduler charges sync
+        // time to this chunk just like compression and read time.
+        if finished || written.saturating_sub(self.synced) >= 4 * 1024 * 1024 {
+            file.sync_data()?;
+            self.synced = written;
+        }
+        Ok(())
+    }
+
     /// Compress at most one chunk per supervision turn. Bound reads by the
     /// original length so even an unexpected appender cannot keep us busy.
     pub(crate) fn step(&mut self) -> io::Result<bool> {
+        self.check_output(false)?;
         let n = self.remaining.min(self.buffer.len() as u64) as usize;
         self.input.read_exact(&mut self.buffer[..n])?;
         self.output.write_all(&self.buffer[..n])?;
@@ -166,6 +193,7 @@ impl Compression {
             return Ok(false);
         }
         self.output.try_finish()?;
+        self.check_output(true)?;
         self.verify_input()?;
         verify_name(self.output.get_ref(), &self.partial)?;
         let gzip = self.partial.with_extension("");
@@ -201,46 +229,87 @@ fn archive_name(active: &[u8], name: &[u8]) -> bool {
         && suffix[21..].iter().all(u8::is_ascii_digit)
 }
 
-/// Fixed-width timestamp and PID make lexicographic order chronological.
-/// Retain at most `keep` names in memory, regardless of directory size.
-pub(crate) fn prune(active: &Path, keep: u32, protected: &[FileId]) -> io::Result<()> {
-    let name = active
-        .file_name()
-        .ok_or_else(|| io::Error::other("missing log name"))?;
-    let parent = active
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut newest = BinaryHeap::new();
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
+/// Keep the directory cursor between supervisor turns. The fixed-width
+/// timestamp and PID sort chronologically within each log. A raw file and
+/// its published gzip can coexist after interruption and count as one cut.
+pub(crate) struct Pruner {
+    name: OsString,
+    entries: fs::ReadDir,
+    keep: usize,
+    newest: BTreeMap<PathBuf, Vec<(PathBuf, FileId)>>,
+}
+
+impl Pruner {
+    pub(crate) fn start(active: &Path, keep: u32) -> io::Result<Self> {
+        let name = active
+            .file_name()
+            .ok_or_else(|| io::Error::other("missing log name"))?;
+        let parent = active
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        Ok(Self {
+            name: name.to_owned(),
+            entries: fs::read_dir(parent)?,
+            keep: keep as usize,
+            newest: BTreeMap::new(),
+        })
+    }
+
+    pub(crate) fn step(&mut self, protected: &[FileId]) -> io::Result<bool> {
+        let start = Instant::now();
+        for _ in 0..128 {
+            let Some(entry) = self.entries.next() else {
+                return Ok(true);
+            };
+            self.consider(entry?, protected)?;
+            if start.elapsed() >= Duration::from_micros(500) {
+                break;
+            }
+        }
+        Ok(false)
+    }
+
+    fn consider(&mut self, entry: fs::DirEntry, protected: &[FileId]) -> io::Result<()> {
         if !archive_name(
-            name.as_encoded_bytes(),
+            self.name.as_encoded_bytes(),
             entry.file_name().as_encoded_bytes(),
         ) || !regular(&entry.metadata()?)
         {
-            continue;
+            return Ok(());
         }
-        let file = match open_raw(&entry.path(), true) {
+        let path = entry.path();
+        let file = match open_raw(&path, true) {
             Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
             Err(e) => return Err(e),
         };
         let id = file_id(&file)?;
         if protected.contains(&id) {
-            continue;
+            return Ok(());
         }
         drop(file);
-        newest.push(Reverse((entry.path(), id)));
-        if newest.len() > keep as usize {
-            let Reverse((old, expected)) = newest.pop().unwrap();
-            let file = open_raw(&old, true)?;
-            if file_id(&file)? == expected {
-                fs::remove_file(old)?;
+        let key = if path.extension().is_some_and(|ext| ext == "gz") {
+            path.with_extension("")
+        } else {
+            path.clone()
+        };
+        self.newest.entry(key).or_default().push((path, id));
+        if self.newest.len() > self.keep {
+            let (_, expired) = self.newest.pop_first().unwrap();
+            for (old, expected) in expired {
+                if protected.contains(&expected) {
+                    continue;
+                }
+                let file = open_raw(&old, true)?;
+                if file_id(&file)? == expected {
+                    verify_name(&file, &old)?;
+                    fs::remove_file(old)?;
+                }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -274,6 +343,28 @@ mod tests {
     impl Drop for Dir {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn prune(active: &Path, keep: u32, protected: &[FileId]) -> io::Result<()> {
+        let mut job = Pruner::start(active, keep)?;
+        while !job.step(protected)? {}
+        Ok(())
+    }
+
+    #[test]
+    fn large_directories_are_scanned_across_turns() {
+        let dir = Dir::new();
+        for i in 0..300 {
+            fs::write(dir.path(&format!(".maia-{i:020}-0000000002")), []).unwrap();
+        }
+        let mut job = Pruner::start(&dir.path(""), 3).unwrap();
+        assert!(!job.step(&[]).unwrap());
+        assert!(!job.step(&[]).unwrap());
+        while !job.step(&[]).unwrap() {}
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+        for i in 297..300 {
+            assert!(dir.path(&format!(".maia-{i:020}-0000000002")).exists());
         }
     }
 
@@ -342,6 +433,43 @@ mod tests {
         assert_eq!(decoded, bytes);
         assert!(!raw.exists());
         assert!(!dir.path(".gz.part").exists());
+    }
+
+    #[test]
+    fn truncating_the_partial_stream_preserves_the_original() {
+        let dir = Dir::new();
+        let raw = dir.path("");
+        let bytes = b"test log\n".repeat(65536);
+        fs::write(&raw, &bytes).unwrap();
+        let mut job = Compression::start(&raw, id(&raw)).unwrap();
+        assert!(!job.step().unwrap());
+        let part = dir.path(".gz.part");
+        assert!(part.metadata().unwrap().len() > 0);
+        // A copytruncate-style operation preserves the inode.
+        if fs::write(&part, []).is_ok() {
+            assert!(finish(&mut job).is_err());
+        }
+        drop(job);
+        assert_eq!(fs::read(&raw).unwrap(), bytes);
+        assert!(!dir.path(".gz").exists());
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn pruning_does_not_count_an_unremoved_raw_copy_twice() {
+        let dir = Dir::new();
+        let first = dir.path(".maia-00000000000000000001-0000000002");
+        let second = dir.path(".maia-00000000000000000002-0000000002");
+        fs::write(&first, "first").unwrap();
+        fs::write(&second, "second").unwrap();
+        fs::write(
+            dir.path(".maia-00000000000000000002-0000000002.gz"),
+            "second",
+        )
+        .unwrap();
+        prune(&dir.path(""), 2, &[]).unwrap();
+        assert!(first.exists());
+        assert!(second.exists());
     }
 
     #[test]

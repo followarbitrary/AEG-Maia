@@ -84,7 +84,7 @@ fn identity(process: HANDLE) -> io::Result<(u32, i32, u32)> {
     ))
 }
 
-pub(super) struct Peer(OwnedHandle);
+pub(in crate::process::master) struct Peer(OwnedHandle);
 
 impl Peer {
     fn open(pid: u32) -> io::Result<Self> {
@@ -106,9 +106,15 @@ impl Peer {
         Ok(peer)
     }
 
-    fn check(&self) -> io::Result<()> {
+    pub(in crate::process::master) fn is_alive(&self) -> bool {
+        // Keep the authenticated handle across commit so PID reuse does not
+        // make an unrelated process look like the draining master.
         // SAFETY: this process handle remains live during the zero-time wait.
-        if unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } != WAIT_TIMEOUT {
+        unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) == WAIT_TIMEOUT }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if !self.is_alive() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         Ok(())
@@ -149,7 +155,7 @@ impl Endpoint {
             };
             Some(Source {
                 channel,
-                peer,
+                predecessor: peer,
                 old_pid,
                 requested_lock: false,
             })
@@ -547,7 +553,7 @@ impl Source {
         // Transfer::decode validated the exact record size for this platform.
         let decision = Decision::open(&record[WORD + 4..])?;
         let handle = usize::from_le_bytes(record[..WORD].try_into().unwrap());
-        let writer = File::from(duplicate_handle(&self.peer.0, handle)?);
+        let writer = File::from(duplicate_handle(&self.predecessor.0, handle)?);
         let slot = u32::from_le_bytes(record[WORD..WORD + 4].try_into().unwrap());
         let (target, current) = running_master(&master.config.process.pid_file)?;
         same_file(&master.pid_file().file, &writer)?;
@@ -573,7 +579,7 @@ impl Source {
                 "binary upgrade cancelled during commit"
             } else if Instant::now() >= deadline {
                 "binary upgrade timed out"
-            } else if self.peer.check().is_err() {
+            } else if self.predecessor.check().is_err() {
                 "running master lost during binary upgrade"
             } else if master
                 .children

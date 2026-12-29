@@ -2676,6 +2676,137 @@ fn logging_reopen_switches_master_and_workers_without_loading_changed_config() {
     assert!(!runtime.master.logs().contains("reload rejected"));
 }
 
+// Include stale /proc links ending in " (deleted)", temporary gzip files
+// and any leaked duplicates of the current descriptor.
+fn log_fds(pid: i32) -> Vec<PathBuf> {
+    open_fd_paths(pid)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.as_encoded_bytes().starts_with(b"app.log"))
+        })
+        .collect()
+}
+
+#[test]
+fn logging_reopen_retries_descriptor_exhaustion_without_leaking_files() {
+    let mut runtime = logging_runtime("logging-reopen-retry", 2, "");
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let (mut held, worker) = runtime.wait_response_generation(1);
+    let workers = runtime.children();
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let external = active.with_file_name("app.log.external");
+
+    // Limit only an existing worker. Its established connection and append
+    // handle still work, but recvmsg cannot install the incoming SCM_RIGHTS.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid writable storage and the PID of our running worker.
+    assert_eq!(
+        unsafe {
+            libc::prlimit(
+                worker.pid,
+                libc::RLIMIT_NOFILE,
+                std::ptr::null(),
+                &mut limit,
+            )
+        },
+        0
+    );
+    let set_limit = |new: libc::rlimit| {
+        // SAFETY: only change the soft limit of that worker.
+        assert_eq!(
+            unsafe { libc::prlimit(worker.pid, libc::RLIMIT_NOFILE, &new, std::ptr::null_mut()) },
+            0
+        );
+    };
+    set_limit(libc::rlimit {
+        rlim_cur: 0,
+        ..limit
+    });
+    fs::rename(&active, &external).unwrap();
+    runtime.signal("reopen");
+    runtime.wait_log("could not install log index=0, retrying");
+    assert!(open_fd_paths(worker.pid).contains(&external));
+    assert_eq!(held.request("still serving").unwrap().pid, worker.pid);
+    assert!(!runtime.file_logs("app.log").contains("master: reopened"));
+    set_limit(limit);
+    runtime.wait_file_log("app.log", "master: reopened 1 log file");
+
+    for round in 0..16 {
+        fs::rename(&active, active.with_file_name(format!("app.log.{round}"))).unwrap();
+        runtime.signal("reopen");
+        runtime.wait_file_log("app.log", "master: reopened 1 log file");
+        for pid in workers.iter().copied().chain([runtime.master.id()]) {
+            assert_eq!(
+                log_fds(pid),
+                std::slice::from_ref(&active),
+                "pid={pid}, round={round}"
+            );
+        }
+    }
+    runtime.wait_children(workers);
+    drop(held);
+    runtime.stop();
+}
+
+#[test]
+fn logging_reopen_waits_for_previous_master_drain_but_not_its_reaping() {
+    let mut runtime = logging_runtime(
+        "logging-reopen-upgrade",
+        1,
+        "[logging.rotation]\nmax_bytes = 65536\ncompress = true\n",
+    );
+    let (mut held, worker) = runtime.wait_response_generation(1);
+    let next = ManagedChild::spawn(&runtime.directory.0, "next", &["-s", "upgrade"]);
+    let mut previous = std::mem::replace(&mut runtime.master, next);
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    poll("upgrade commit", || {
+        runtime.master.assert_running();
+        let pid = fs::read_to_string(runtime.pidfile()).ok()?;
+        (pid.trim().parse::<i32>().ok()? == runtime.master.id()
+            && runtime
+                .file_logs("app.log")
+                .contains("master: binary upgrade committed"))
+        .then_some(())
+    });
+    let external = active.with_file_name("app.log.external");
+    fs::rename(&active, &external).unwrap();
+    runtime.signal("reopen");
+    poll("successor installs new descriptor", || {
+        let children = runtime.children();
+        (children.len() == 1 && log_fds(children[0]) == [active.clone()]).then_some(())
+    });
+    previous.assert_running();
+    assert_eq!(held.request("draining").unwrap().pid, worker.pid);
+    assert!(log_fds(worker.pid).contains(&external));
+    assert!(!runtime.file_logs("app.log").contains("master: reopened"));
+
+    drop(held);
+    // Do not call wait() until the new master has observed exit and
+    // successfully rotated. The old PID is still occupied in the meantime.
+    runtime.wait_file_log("app.log", "master: reopened 1 log file");
+    assert!(
+        runtime
+            .file_logs("app.log.external")
+            .contains("module stopped")
+    );
+    OpenOptions::new()
+        .append(true)
+        .open(&active)
+        .unwrap()
+        .write_all(&[b'x'; 65536])
+        .unwrap();
+    let gzip = poll("rotation with unreaped predecessor", || {
+        log_archives(&runtime).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+    });
+    assert!(read_gzip(&gzip).contains("master: reopened 1 log file"));
+    assert!(previous.wait().success());
+    runtime.stop();
+}
+
 #[test]
 fn logging_reopen_refuses_pid_and_config_aliases_and_preserves_open_files() {
     let mut runtime = logging_runtime("logging-reopen-alias", 1, "");
@@ -2797,6 +2928,158 @@ fn logging_rotation_by_size_compresses_and_retains_complete_archives() {
 }
 
 #[test]
+fn logging_rotation_and_reopen_preserve_numbered_requests_and_release_old_files() {
+    use std::io::Read;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut runtime = Runtime::start_logged("logging-continuous", 2, |text| {
+        drop(listener);
+        format!(
+            r#"{text}
+[logging]
+directory = "."
+format = "{{pid}}|{{path}}|{{http_status}}|{{message}}"
+[logging.outputs]
+info = ["file:app.log"]
+[logging.rotation]
+max_bytes = 4096
+compress = true
+[modules.http]
+version = "v1"
+listen = ["{address}"]
+allowed_hosts = ["logs.test"]
+access_log = true
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/seq/"
+body = "ok"
+"#
+        )
+    });
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let workers = runtime.children();
+    assert_eq!(workers.len(), 2);
+    let master = runtime.master.id();
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let external = active.with_file_name("app.log.external");
+    let check_files = || {
+        poll("one current log descriptor per process", || {
+            workers
+                .iter()
+                .copied()
+                .chain([master])
+                .all(|pid| log_fds(pid) == std::slice::from_ref(&active))
+                .then_some(())
+        });
+    };
+    check_files();
+
+    let issued = AtomicU64::new(0);
+    thread::scope(|scope| {
+        // Closing the channels stops the paced producers, including on panic.
+        // Fresh connections distribute numbered requests across both workers.
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let (tx, rx) = channel::<()>();
+            clients.push(tx);
+            let issued = &issued;
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) =
+                    rx.recv_timeout(Duration::from_millis(10))
+                {
+                    let id = issued.fetch_add(1, Ordering::Relaxed);
+                    poll("admitted HTTP request", || {
+                        let timeout = Some(Duration::from_secs(2));
+                        let mut socket =
+                            TcpStream::connect_timeout(&address, Duration::from_secs(2)).unwrap();
+                        socket.set_read_timeout(timeout).unwrap();
+                        socket.set_write_timeout(timeout).unwrap();
+                        write!(
+                            socket,
+                            "GET /seq/{id} HTTP/1.1\r\nHost: logs.test\r\nConnection: close\r\n\r\n"
+                        )
+                        .unwrap();
+                        let mut response = String::new();
+                        socket.read_to_string(&mut response).unwrap();
+                        // An accept rejected before parsing has no access log.
+                        // Retry only that response, with the same sequence ID.
+                        if response.starts_with("HTTP/1.1 503 ") {
+                            return None;
+                        }
+                        assert!(
+                            response.starts_with("HTTP/1.1 200 ") && response.ends_with("ok"),
+                            "{response}"
+                        );
+                        Some(())
+                    });
+                }
+            });
+        }
+
+        for round in 1..=3 {
+            poll("gzip and subsequent traffic", || {
+                let count = log_archives(&runtime)
+                    .filter(|p| p.extension().is_some_and(|ext| ext == "gz"))
+                    .count();
+                (count >= round && runtime.file_logs("app.log").contains("|/seq/")).then_some(())
+            });
+            check_files();
+            if round == 1 {
+                // Hold the supervisor across the external rename so that
+                // workers definitely append to the old inode before reopen.
+                send_signal(master, libc::SIGSTOP);
+                wait_stopped(master);
+                fs::rename(&active, &external).unwrap();
+                let before = fs::metadata(&external).unwrap().len();
+                runtime.signal("reopen");
+                poll("in-flight writes after external rename", || {
+                    (fs::metadata(&external).unwrap().len() > before).then_some(())
+                });
+                send_signal(master, libc::SIGCONT);
+                runtime.wait_file_log("app.log", "master: reopened 1 log file");
+                check_files();
+            }
+        }
+    });
+    runtime.wait_children(workers.clone());
+    check_files();
+    runtime.stop();
+
+    let mut files = vec![
+        fs::read_to_string(active).unwrap(),
+        fs::read_to_string(external).unwrap(),
+    ];
+    for archive in log_archives(&runtime) {
+        assert_eq!(archive.extension().unwrap(), "gz", "{archive:?}");
+        files.push(read_gzip(&archive));
+    }
+    let mut seen = BTreeSet::new();
+    let mut writers = BTreeSet::new();
+    for logs in files {
+        assert!(logs.ends_with('\n') && logs.contains("|/seq/"));
+        for line in logs.lines() {
+            let Some((pid, request)) = line.split_once("|/seq/") else {
+                assert!(!line.contains("HTTP request handled"), "{line}");
+                continue;
+            };
+            let id = request
+                .strip_suffix("|200|HTTP request handled")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!(seen.insert(id), "duplicate request {id}");
+            writers.insert(pid.parse::<i32>().unwrap());
+        }
+    }
+    assert_eq!(writers, workers.into_iter().collect());
+    let total = issued.into_inner();
+    assert_eq!(seen.len() as u64, total);
+    assert!(seen.into_iter().eq(0..total), "missing request ID");
+}
+
+#[test]
 fn logging_rotation_by_interval_archives_an_idle_file_without_compression() {
     let mut runtime = logging_runtime(
         "logging-interval",
@@ -2892,14 +3175,17 @@ fn logging_rotation_waits_for_a_stopped_worker_before_compressing() {
     send_signal(worker.pid, libc::SIGSTOP);
     wait_stopped(worker.pid);
     old.write_all(&[b'x'; 4096]).unwrap();
-    // Rotation can publish a hard link then replace the active directory entry.
-    // A /proc FD symlink can still show "app.log (deleted)" in that case.
+    // The stopped worker still holds the original inode after publication.
     let archive = poll("old inode archived and active file replaced", || {
         if identity(fs::metadata(&path).ok()?) == original {
             return None;
         }
         log_archives(&runtime).find(|p| fs::metadata(p).map(identity).ok() == Some(original))
     });
+    // The descriptor itself follows the atomic exchange to the archive.
+    // A link-then-replace sequence would show "app.log (deleted)" and
+    // leave both names linked to the active inode on a mid-cut crash.
+    assert_eq!(log_fds(worker.pid), [fs::canonicalize(&archive).unwrap()]);
     // Let another maintenance interval pass while acknowledgement is impossible.
     // A writer finishing an old batch must still reach the final gzip.
     thread::sleep(Duration::from_millis(1200));

@@ -11,6 +11,9 @@
 //!
 //! The serving master never waits on its successor. A failed exchange drops the
 //! session and leaves the running generation and its listener table intact.
+#[cfg(target_os = "linux")]
+#[path = "upgrade/predecessor.rs"]
+mod predecessor;
 #[path = "upgrade/udp.rs"]
 mod udp;
 #[cfg(windows)]
@@ -28,6 +31,8 @@ use crate::{
     ipc::Packet,
     process::{MAX_PID_BYTES, running_master},
 };
+#[cfg(target_os = "linux")]
+pub(super) use predecessor::Predecessor;
 #[cfg(target_os = "linux")]
 use socket2::{Domain, SockAddr, Socket};
 use socket2::{Protocol, Type};
@@ -47,6 +52,8 @@ use std::{
 };
 #[cfg(windows)]
 use std::{os::windows::fs::FileExt, rc::Rc};
+#[cfg(windows)]
+pub(super) use windows::Peer as Predecessor;
 #[cfg(windows)]
 use windows::same_file;
 
@@ -275,6 +282,7 @@ impl Endpoint {
             poller.add(socket.as_raw_fd(), SESSION)?;
             Some(Source {
                 channel: Channel::from_owned(socket.into()),
+                predecessor: Predecessor::new(old_pid),
                 old_pid,
                 requested_lock: false,
             })
@@ -314,9 +322,8 @@ pub(super) struct Inherited {
 
 pub(super) struct Source {
     channel: Channel,
-    #[cfg(windows)]
-    peer: windows::Peer,
-    pub(super) old_pid: i32,
+    pub(super) predecessor: Predecessor,
+    old_pid: i32,
     requested_lock: bool,
 }
 
@@ -929,6 +936,7 @@ mod tests {
         old.send(&Frame::End, None).unwrap();
         let source = Source {
             channel: new,
+            predecessor: Predecessor::new(2),
             old_pid: 2,
             requested_lock: false,
         };
@@ -1011,6 +1019,7 @@ mod tests {
             old.send(&Frame::End, None).unwrap();
             Source {
                 channel: new,
+                predecessor: Predecessor::new(2),
                 old_pid: 2,
                 requested_lock: false,
             }

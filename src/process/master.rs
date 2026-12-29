@@ -1815,7 +1815,7 @@ impl Master {
                     return;
                 }
                 Ok(Some(locked)) => {
-                    self.logs.predecessor = Some(source.old_pid);
+                    self.logs.predecessor = Some(source.predecessor);
                     self.pid_file = Some(locked);
                 }
                 Err(error) => {

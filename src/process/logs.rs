@@ -83,6 +83,16 @@ pub(super) struct CalendarPlan {
     deadlines: Vec<LocalTime>,
 }
 
+// Mtime cannot encode a blocked cut, a repeated local hour or a rule
+// activated on an older, quiet file. It can also change between masters'
+// samples. Send one authoritative deadline per distinct scheduled file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct LogDeadline {
+    pub(super) id: archive::FileId,
+    schedule: Schedule,
+    next: LocalTime,
+}
+
 fn unix_seconds(time: SystemTime) -> u64 {
     time.duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -154,18 +164,28 @@ impl Management {
                 self.schedule_retention(path, keep);
             }
         }
+        if self.switching.is_empty() && self.retention.is_empty() {
+            return;
+        }
         let paths: BTreeSet<_> = self.outputs.iter().map(|output| &output.path).collect();
+        let canonical: BTreeSet<_> = paths
+            .iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .collect();
+        let limit = |path: &PathBuf| {
+            config.rotation.keep.filter(|_| {
+                paths.contains(path) || fs::canonicalize(path).is_ok_and(|p| canonical.contains(&p))
+            })
+        };
         self.retention.retain_mut(|(path, keep)| {
-            if let Some(limit) = config.rotation.keep {
+            if let Some(limit) = limit(path) {
                 *keep = limit;
-                return paths.contains(path);
+                return true;
             }
             false
         });
         for archive in &mut self.switching {
-            if paths.contains(&archive.active) {
-                archive.keep = config.rotation.keep;
-            }
+            archive.keep = limit(&archive.active);
         }
     }
 
@@ -346,17 +366,20 @@ impl Management {
             return Ok(CalendarPlan::default());
         };
         let now = unix_seconds(SystemTime::now());
-        let next = schedule.next_after(LocalTime::from_unix(now)?);
+        let local = LocalTime::from_unix(now)?;
+        let next = schedule.next_after(local);
         let mut previous = BTreeMap::new();
         if let Some(current) = current {
             // Retain outstanding deadlines by file identity, even for reordered
-            // paths. A changed schedule on an active file starts at reload.
+            // paths. Changing the schedule cannot cancel an overdue cut
+            // blocked by a descriptor transfer. Carry it over exactly once.
             for (index, file) in current.files().enumerate() {
-                let deadline = if self.schedule == Some(schedule) {
-                    self.outputs[index].deadline.unwrap_or(next)
-                } else {
-                    next
-                };
+                let deadline = self
+                    .outputs
+                    .get(index)
+                    .and_then(|o| o.deadline)
+                    .filter(|at| self.schedule == Some(schedule) || *at <= local)
+                    .unwrap_or(next);
                 previous.insert(archive::file_id(&file)?, deadline);
             }
         }
@@ -380,6 +403,45 @@ impl Management {
             schedule: Some(schedule),
             deadlines,
         })
+    }
+
+    pub(super) fn handoff(&self, logger: &Logger) -> Result<Vec<LogDeadline>> {
+        let Some(schedule) = self.schedule else {
+            return Ok(Vec::new());
+        };
+        let mut overrides = BTreeMap::new();
+        for (output, file) in self.outputs.iter().zip(logger.files()) {
+            let Some(next) = output.deadline else {
+                continue;
+            };
+            let id = archive::file_id(&file)?;
+            overrides.insert(id, LogDeadline { id, schedule, next });
+        }
+        Ok(overrides.into_values().collect())
+    }
+}
+
+impl CalendarPlan {
+    pub(super) fn inherit(
+        &mut self,
+        logger: &Logger,
+        overrides: &BTreeMap<archive::FileId, LogDeadline>,
+    ) -> Result<()> {
+        if !overrides.is_empty() {
+            for (deadline, file) in self.deadlines.iter_mut().zip(logger.files()) {
+                if let Some(old) = overrides.get(&archive::file_id(&file)?) {
+                    // Only compare the peer's rule. Never execute an
+                    // unvalidated schedule received over the upgrade channel.
+                    if self.schedule == Some(old.schedule) {
+                        if !old.next.is_valid() {
+                            return Err("invalid log deadline during binary upgrade".into());
+                        }
+                        *deadline = old.next;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -409,7 +471,7 @@ impl Master {
     fn progress_archive(&mut self) {
         if self.logs.pruning.is_none()
             && self.logs.retention.is_empty()
-            && self.logs.compressor.is_empty()
+            && !self.logs.compressor.has_ready(Instant::now())
         {
             self.logs.archive_after = None;
             return;
@@ -434,6 +496,28 @@ impl Master {
         self.manage_switches(health);
         // Never stall an older, already released batch on new worker ACKs.
         self.progress_archive();
+    }
+
+    // Workers keep appending while the master is busy. A successor taking
+    // its first mtime sample *after* the deadline cannot reconstruct a missed
+    // cut. Check before the handoff freezes rotation and before a reload
+    // replaces the schedule. The new generation reopens the active name.
+    pub(super) fn settle_log_deadline(&mut self) {
+        let Some(now) = self.logs.local_time(&self.logger) else {
+            return;
+        };
+        if !self
+            .logs
+            .outputs
+            .iter()
+            .any(|o| o.deadline.is_some_and(|at| at <= now))
+        {
+            return;
+        }
+        if let Some(check) = &mut self.logs.size_check {
+            *check = Instant::now();
+        }
+        self.manage_switches(true);
     }
 
     fn manage_switches(&mut self, health: bool) {
@@ -506,9 +590,9 @@ impl Master {
                 }
             }
         } else {
-            if self.logs.predecessor.is_some() {
-                return;
-            }
+            // An older master still appends to its original inode. Waiting
+            // for its last connection here could stall every later cut.
+            // Compression and retention independently check for writers.
             let local = self.logs.local_time(&self.logger);
             self.rotate_files(local)
         };
@@ -888,6 +972,122 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn handoff_settles_overdue_cut_even_after_writes_have_advanced_mtime() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let logging = &mut Arc::make_mut(&mut master.config).logging;
+            logging.directory = master.path.parent().unwrap().to_owned();
+            logging.outputs.info = vec!["file:current.log".into()];
+            logging.rotation.daily = true;
+            logging.rotation.cron = Some("0 0 * * *".into());
+            logging.rotation.max_bytes = Some(u64::MAX);
+            master.logger = Logger::open(logging).unwrap();
+            let missed = LocalTime::new(2020, 1, 1, 3, 0);
+            master.logs.reconfigure(logging, calendar(logging, missed));
+            master.logger.info("test", "late write").unwrap();
+            let successor = Management::prepare_upgrade(logging, &master.logger).unwrap();
+            assert!(successor.outputs[0].deadline.unwrap() > missed);
+
+            master.logs.outputs[0].retry = Some(Instant::now() + Duration::from_secs(60));
+            master.settle_log_deadline();
+            assert_eq!(master.logs.outputs[0].deadline, Some(missed));
+            let overrides = master.logs.handoff(&master.logger).unwrap();
+            assert_eq!(overrides.len(), 1);
+            assert_eq!(overrides[0].next, missed);
+            master.logs.outputs[0].retry = None;
+            master.settle_log_deadline();
+            assert_eq!(master.logs.switching.len(), 1);
+            let raw = &master.logs.switching[0].raw;
+            assert!(fs::read_to_string(raw).unwrap().contains("late write"));
+            master.logger.info("test", "after cut").unwrap();
+            master.settle_log_deadline();
+            assert_eq!(master.logs.switching.len(), 1);
+            let new_logger = Logger::open(&master.config.logging).unwrap();
+            let plan = successor
+                .calendar_plan(&master.config.logging, new_logger.files(), None)
+                .unwrap();
+            assert_eq!(Some(plan.deadlines[0]), master.logs.outputs[0].deadline);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn rollback_handoff_preserves_the_consumed_slot_only_for_the_same_rule_and_inode() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let mut logging = master.config.logging.clone();
+            logging.directory = master.path.parent().unwrap().to_owned();
+            logging.outputs.info = vec!["file:current.log".into()];
+            logging.rotation.daily_at = Some("01:30".into());
+            logging.rotation.cron = Some("30 1 * * *".into());
+            let original = Logger::open(&logging).unwrap();
+            let first = LocalTime::new(2026, 11, 1, 0, 5400);
+            let tomorrow = LocalTime::new(2026, 11, 2, 1, 5400);
+            master
+                .logs
+                .reconfigure(&logging, calendar(&logging, tomorrow));
+            let overrides = master
+                .logs
+                .handoff(&original)
+                .unwrap()
+                .into_iter()
+                .map(|v| (v.id, v))
+                .collect();
+            // The successor's sample at the second 01:05 would otherwise
+            // replay the first 01:30 after daylight saving time ends.
+            let mut next = calendar(&logging, first);
+            next.inherit(&original, &overrides).unwrap();
+            assert_eq!(next.deadlines, [tomorrow]);
+            let mut other = logging.clone();
+            other.rotation.cron = None;
+            let mut changed = calendar(&other, first);
+            changed.inherit(&original, &overrides).unwrap();
+            assert_eq!(changed.deadlines, [first]);
+            fs::rename(
+                logging.directory.join("current.log"),
+                logging.directory.join("old.log"),
+            )
+            .unwrap();
+            let mut replaced = calendar(&logging, first);
+            replaced
+                .inherit(&Logger::open(&logging).unwrap(), &overrides)
+                .unwrap();
+            assert_eq!(replaced.deadlines, [first]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reload_replaces_pending_retention_even_when_the_log_path_changes() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let dir = master.path.parent().unwrap();
+            let mut logging = master.config.logging.clone();
+            logging.directory = dir.to_owned();
+            fs::create_dir(dir.join("other")).unwrap();
+            fs::write(dir.join("current.log"), "test").unwrap();
+            logging.outputs.info = vec!["file:other/../current.log".into()];
+            logging.rotation.daily = true;
+            logging.rotation.keep = Some(5);
+            let old = dir.join("current.log");
+            master.logs.switching.push(Archive {
+                active: old.clone(),
+                raw: dir.join("archive"),
+                id: archive::file_id(&File::open(&old).unwrap()).unwrap(),
+                keep: Some(1),
+                compress: false,
+            });
+            master.logs.schedule_retention(old, 1);
+            let next = LocalTime::new(2030, 1, 1, 2, 0);
+            master.logs.reconfigure(&logging, calendar(&logging, next));
+            assert_eq!(master.logs.switching[0].keep, Some(5));
+            assert_eq!(master.logs.retention[0].1, 5);
+            logging.rotation = Default::default();
+            master.logs.reconfigure(&logging, CalendarPlan::default());
+            master.logs.release_archives(&master.logger);
+            assert!(master.logs.retention.is_empty());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn upgrade_keeps_deadline_before_listener_handoff_only_for_same_file() {
         super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
             let dir = master.path.parent().unwrap();
@@ -919,7 +1119,7 @@ mod tests {
                 .logs
                 .calendar_plan(&logging, reopened.files(), Some(&initial))
                 .unwrap();
-            assert!(changed.deadlines[0] > before);
+            assert_eq!(changed.deadlines[0], before);
         });
     }
 

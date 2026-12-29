@@ -51,6 +51,38 @@ pub(crate) fn mark_writer(file: &File) -> io::Result<()> {
     lock(file, libc::LOCK_SH)
 }
 
+// A master from before mark_writer can outlive several successors. Probe
+// for *all* existing write handles, including those inherited by fork.
+// The archive namespace is private: no worker opens an archive by name.
+#[cfg(target_os = "linux")]
+fn check_writers(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Linux UAPI F_SETSIG is missing from libc on most architectures.
+    const F_SETSIG: libc::c_int = 10;
+    // Never hold a lease over a compression chunk. Direct any break
+    // notification during the probe to a normally ignored signal, not SIGIO.
+    for (command, arg) in [
+        (F_SETSIG, libc::SIGURG),
+        (libc::F_SETLEASE, libc::F_RDLCK),
+        (libc::F_SETLEASE, libc::F_UNLCK),
+    ] {
+        // SAFETY: all three commands take an integer, and file stays open.
+        if unsafe { libc::fcntl(file.as_raw_fd(), command, arg) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn busy(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
+    {
+        return true;
+    }
+    error.kind() == io::ErrorKind::WouldBlock
+}
+
 fn regular(meta: &Metadata) -> bool {
     #[cfg(windows)]
     if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -81,6 +113,10 @@ fn open_raw(path: &Path, idle: bool) -> io::Result<File> {
     if !regular(&file.metadata()?) {
         return Err(io::Error::other("expected a regular log archive"));
     }
+    #[cfg(target_os = "linux")]
+    if idle && path.extension().is_none_or(|ext| ext != "gz") {
+        check_writers(&file)?;
+    }
     Ok(file)
 }
 
@@ -99,11 +135,17 @@ pub(crate) fn verify_name(file: &File, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The FIFO owns only names and identities. Only its head can have open
+struct Job {
+    raw: PathBuf,
+    id: FileId,
+    retry: Option<Instant>,
+}
+
+/// Waiting jobs own only names and identities. Only the current job has open
 /// files. Backpressure must not pin a live log or consume unbounded memory.
 #[derive(Default)]
 pub(crate) struct Compressor {
-    waiting: VecDeque<(PathBuf, FileId)>,
+    waiting: VecDeque<Job>,
     current: Option<Compression>,
 }
 
@@ -111,16 +153,31 @@ impl Compressor {
     const CAPACITY: usize = 32;
 
     pub(crate) fn enqueue(&mut self, raw: PathBuf, id: FileId) -> bool {
-        if self.waiting.len() >= Self::CAPACITY {
+        if self.waiting.len() + usize::from(self.current.is_some()) >= Self::CAPACITY {
             // Keep the uncompressed file. Retention applies independently.
             return false;
         }
-        self.waiting.push_back((raw, id));
+        self.waiting.push_back(Job {
+            raw,
+            id,
+            retry: None,
+        });
         true
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.waiting.is_empty()
+        self.current.is_none() && self.waiting.is_empty()
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn has_ready(&self, now: Instant) -> bool {
+        self.current.is_some() || self.ready_index(now).is_some()
+    }
+
+    fn ready_index(&self, now: Instant) -> Option<usize> {
+        self.waiting
+            .iter()
+            .position(|job| job.retry.is_none_or(|at| now >= at))
     }
 
     #[cfg(target_os = "linux")]
@@ -131,41 +188,66 @@ impl Compressor {
     }
 
     pub(crate) fn step(&mut self) -> io::Result<()> {
-        let Some((path, id)) = self.waiting.front() else {
-            return Ok(());
-        };
-        let result = (|| {
-            if self.current.is_none() {
-                self.current = Some(Compression::start(path, *id)?);
+        self.step_at(Instant::now())
+    }
+
+    fn step_at(&mut self, now: Instant) -> io::Result<()> {
+        if self.current.is_none() {
+            let Some(index) = self.ready_index(now) else {
+                return Ok(());
+            };
+            let mut job = self.waiting.remove(index).unwrap();
+            match Compression::start(&job.raw, job.id) {
+                Ok(current) => self.current = Some(current),
+                Err(error) if busy(&error) => {
+                    // A predecessor may still be draining. Neither pin the
+                    // inode nor block later archives behind this writer.
+                    job.retry = Some(now + Duration::from_secs(1));
+                    self.waiting.push_back(job);
+                    return Ok(());
+                }
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("compress {:?}: {error}", job.raw),
+                    ));
+                }
             }
-            self.current.as_mut().unwrap().step()
-        })();
+        }
+        let result = self.current.as_mut().unwrap().step();
         if !matches!(result, Ok(false)) {
-            self.current = None;
-            let (path, _) = self.waiting.pop_front().unwrap();
-            result.map_err(|e| io::Error::new(e.kind(), format!("compress {path:?}: {e}")))?;
+            let job = self.current.take().unwrap();
+            result.map_err(|e| io::Error::new(e.kind(), format!("compress {:?}: {e}", job.raw)))?;
         }
         Ok(())
     }
 
-    fn owns(&self, path: &Path) -> bool {
-        self.current.as_ref().is_some_and(|job| job.raw == path)
-    }
-
-    fn cancel(&mut self, path: &Path, id: FileId) {
-        if let Some(index) = self.waiting.iter().position(|(p, i)| *i == id && p == path) {
-            if index == 0 {
-                // Drop the exclusive input lock and remove only our .part
-                // before the pruner re-opens and revalidates the raw file.
-                self.current = None;
-            }
-            self.waiting.remove(index);
+    fn expire(&mut self, path: &Path, id: FileId) -> io::Result<()> {
+        // Reload may have changed the directory spelling. Drop our lock
+        // and partial before the pruner re-opens and revalidates the file.
+        let matches = |raw: &Path, expected| expected == id && raw.file_name() == path.file_name();
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|job| matches(&job.raw, job.id))
+        {
+            self.current = None;
         }
+        // Keep a delayed job queued if an old writer still holds the raw
+        // file. A failed deletion does not make that archive disappear.
+        let file = open_raw(path, true)?;
+        if file_id(&file)? == id {
+            verify_name(&file, path)?;
+            fs::remove_file(path)?;
+            self.waiting.retain(|job| !matches(&job.raw, job.id));
+        }
+        Ok(())
     }
 }
 
 struct Compression {
     raw: PathBuf,
+    id: FileId,
     input: File,
     original: Metadata,
     remaining: u64,
@@ -196,6 +278,7 @@ impl Compression {
         let file = options.open(&partial)?;
         Ok(Self {
             raw: path.to_owned(),
+            id: expected,
             input,
             remaining: original.len(),
             buffer: vec![0; original.len().min(64 * 1024) as usize].into_boxed_slice(),
@@ -280,31 +363,40 @@ impl Drop for Compression {
     }
 }
 
-fn archive_name(active: &[u8], name: &[u8]) -> bool {
-    let Some(suffix) = name
-        .strip_prefix(active)
-        .and_then(|s| s.strip_prefix(b".maia-"))
-    else {
-        return false;
-    };
+fn archive_timestamp(active: &[u8], name: &[u8]) -> Option<u128> {
+    let suffix = name.strip_prefix(active)?.strip_prefix(b".maia-")?;
     let suffix = suffix.strip_suffix(b".gz").unwrap_or(suffix);
-    suffix.len() == 31
-        && suffix[20] == b'-'
-        && suffix[..20].iter().all(u8::is_ascii_digit)
-        && suffix[21..].iter().all(u8::is_ascii_digit)
+    if suffix.len() != 31
+        || suffix[20] != b'-'
+        || !suffix[..20].iter().all(u8::is_ascii_digit)
+        || !suffix[21..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    std::str::from_utf8(&suffix[..20]).ok()?.parse().ok()
 }
 
-/// Keep the directory cursor between supervisor turns. The fixed-width
-/// timestamp and PID sort chronologically within each log. A raw file and
-/// its published gzip can coexist after interruption and count as one cut.
+/// Keep the directory cursor between supervisor turns. A raw file and its
+/// published gzip can coexist after interruption and count as one cut.
 pub(crate) struct Pruner {
     name: OsString,
     entries: fs::ReadDir,
     keep: usize,
+    // After a clock rollback even a previous master's archives can sort
+    // ahead of new cuts. Exclude future names for this entire scan.
+    cutoff_ns: u128,
     newest: BTreeMap<PathBuf, Vec<(PathBuf, FileId)>>,
 }
 
 impl Pruner {
+    fn now_ns() -> io::Result<u128> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        Ok(SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_nanos())
+    }
+
     pub(crate) fn start(active: &Path, keep: u32) -> io::Result<Self> {
         let name = active
             .file_name()
@@ -315,6 +407,7 @@ impl Pruner {
             .unwrap_or(Path::new("."));
         Ok(Self {
             name: name.to_owned(),
+            cutoff_ns: Self::now_ns()?,
             entries: fs::read_dir(parent)?,
             keep: keep as usize,
             newest: BTreeMap::new(),
@@ -326,6 +419,11 @@ impl Pruner {
         protected: &[FileId],
         compressor: &mut Compressor,
     ) -> io::Result<bool> {
+        // A rollback between batches can invalidate entries already in
+        // newest. Leave them for a fresh scan on the next rotation.
+        if Self::now_ns()? < self.cutoff_ns {
+            return Ok(true);
+        }
         let start = Instant::now();
         for _ in 0..128 {
             let Some(entry) = self.entries.next() else {
@@ -334,16 +432,7 @@ impl Pruner {
             if let Err(error) = self.consider(entry?, protected, compressor) {
                 // External rotation and other masters can change a directory
                 // between batches. A vanished or still-open file isn't fatal.
-                if !matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::WouldBlock
-                ) {
-                    #[cfg(windows)]
-                    if error.raw_os_error()
-                        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
-                    {
-                        continue;
-                    }
+                if error.kind() != io::ErrorKind::NotFound && !busy(&error) {
                     return Err(error);
                 }
             }
@@ -360,17 +449,17 @@ impl Pruner {
         protected: &[FileId],
         compressor: &mut Compressor,
     ) -> io::Result<()> {
-        if !archive_name(
+        let timestamp = archive_timestamp(
             self.name.as_encoded_bytes(),
             entry.file_name().as_encoded_bytes(),
-        ) || !regular(&entry.metadata()?)
-        {
+        );
+        if timestamp.is_none_or(|ns| ns > self.cutoff_ns) || !regular(&entry.metadata()?) {
             return Ok(());
         }
         let path = entry.path();
-        // Count our own in-progress raw file even while the compressor
-        // holds its exclusive lock. All deletions still require a fresh lock.
-        let file = open_raw(&path, !compressor.owns(&path))?;
+        // Count every published cut, even while a writer or compressor
+        // holds it. Only deletion needs the exclusive lock and writer probe.
+        let file = open_raw(&path, false)?;
         let id = file_id(&file)?;
         if protected.contains(&id) {
             return Ok(());
@@ -388,12 +477,7 @@ impl Pruner {
                 if protected.contains(&expected) {
                     continue;
                 }
-                compressor.cancel(&old, expected);
-                let file = open_raw(&old, true)?;
-                if file_id(&file)? == expected {
-                    verify_name(&file, &old)?;
-                    fs::remove_file(old)?;
-                }
+                compressor.expire(&old, expected)?;
             }
         }
         Ok(())
@@ -502,6 +586,41 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn a_writer_from_before_shared_locks_cannot_lose_its_tail() {
+        let dir = Dir::new();
+        let raw = dir.path(".maia-00000000000000000001-0000000002");
+        fs::write(&raw, "first\n").unwrap();
+        let mut old = OpenOptions::new().append(true).open(&raw).unwrap();
+        let mut queue = Compressor::default();
+        assert!(queue.enqueue(raw.clone(), id(&raw)));
+        queue.step().unwrap();
+        let mut pruner = Pruner::start(&dir.path(""), 0).unwrap();
+        while !pruner.step(&[], &mut queue).unwrap() {}
+        assert!(raw.exists());
+        assert!(!queue.is_empty());
+
+        // Draining this archive must not stall work on another one.
+        let next = dir.path(".next");
+        fs::write(&next, "second\n").unwrap();
+        assert!(queue.enqueue(next.clone(), id(&next)));
+        queue.step().unwrap();
+        assert!(dir.path(".next.gz").exists());
+        old.write_all(b"last\n").unwrap();
+        drop(old);
+        let retry = Instant::now() + Duration::from_secs(2);
+        assert!(queue.has_ready(retry));
+        queue.step_at(retry).unwrap();
+        assert!(queue.is_empty());
+        let mut records = String::new();
+        GzDecoder::new(File::open(dir.path(".maia-00000000000000000001-0000000002.gz")).unwrap())
+            .read_to_string(&mut records)
+            .unwrap();
+        assert_eq!(records, "first\nlast\n");
+        assert!(!raw.exists());
+    }
+
+    #[test]
     #[cfg(unix)]
     fn an_inherited_writer_prevents_compression_and_pruning() {
         let dir = Dir::new();
@@ -570,6 +689,52 @@ mod tests {
         assert_eq!(fs::read(&raw).unwrap(), bytes);
         assert!(!dir.path(".gz").exists());
         assert!(!part.exists());
+    }
+
+    #[test]
+    fn pruning_excludes_future_cuts_until_the_clock_catches_up() {
+        let dir = Dir::new();
+        let active = dir.path("");
+        let archive = |ns: u128, ext: &str| dir.path(&format!(".maia-{ns:020}-0000000002{ext}"));
+        let old = archive(100, ".gz");
+        let current = archive(200, "");
+        let future = [archive(300, ""), archive(300, ".gz"), archive(400, ".gz")];
+        for path in [&old, &current].into_iter().chain(&future) {
+            fs::write(path, "record").unwrap();
+        }
+
+        // A scan after rollback must keep the cut exactly at its start,
+        // even with multiple later timestamps left by a previous process.
+        let mut scan = Pruner::start(&active, 1).unwrap();
+        scan.cutoff_ns = 200;
+        while !scan.step(&[], &mut Compressor::default()).unwrap() {}
+        assert!(!old.exists());
+        assert!(current.exists());
+        assert!(future.iter().all(|path| path.exists()));
+
+        // At the next scan the raw and published copy at 300 count once.
+        prune(&active, 2, &[]).unwrap();
+        assert!(!current.exists());
+        assert!(future.iter().all(|path| path.exists()));
+        prune(&active, 1, &[]).unwrap();
+        assert!(!future[0].exists());
+        assert!(!future[1].exists());
+        assert!(future[2].exists());
+    }
+
+    #[test]
+    fn a_scan_started_before_a_clock_rollback_stops_pruning() {
+        let dir = Dir::new();
+        let active = dir.path("");
+        let old = dir.path(".maia-00000000000000000300-0000000002");
+        let current = dir.path(".maia-00000000000000000200-0000000002");
+        fs::write(&old, "before rollback").unwrap();
+        fs::write(&current, "after rollback").unwrap();
+        let mut scan = Pruner::start(&active, 1).unwrap();
+        scan.cutoff_ns = u128::MAX;
+        assert!(scan.step(&[], &mut Compressor::default()).unwrap());
+        assert!(old.exists());
+        assert!(current.exists());
     }
 
     #[test]

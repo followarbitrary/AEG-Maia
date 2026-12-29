@@ -1,5 +1,7 @@
 #![cfg(target_os = "linux")]
 //! Real foreground masters, isolated files and process groups; no fork from the test harness.
+#[path = "runtime/log_upgrade.rs"]
+mod log_upgrade;
 #[path = "runtime/upgrade.rs"]
 mod upgrade;
 
@@ -3113,24 +3115,16 @@ fn logging_rotation_by_size_compresses_and_retains_complete_archives() {
     );
 }
 
-#[test]
-fn logging_rotation_and_reopen_preserve_numbered_requests_and_release_old_files() {
-    use std::io::Read;
-    use std::sync::mpsc::{RecvTimeoutError, channel};
-
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let mut runtime = Runtime::start_logged("logging-continuous", 2, |text| {
-        drop(listener);
-        format!(
-            r#"{text}
+fn numbered_http_config(address: SocketAddr, rotation: &str) -> String {
+    format!(
+        r#"
 [logging]
 directory = "."
 format = "{{pid}}|{{path}}|{{http_status}}|{{message}}"
 [logging.outputs]
 info = ["file:app.log"]
 [logging.rotation]
-max_bytes = 4096
+{rotation}
 compress = true
 [modules.http]
 version = "v1"
@@ -3142,27 +3136,13 @@ match_type = "prefix"
 path = "/seq/"
 body = "ok"
 "#
-        )
-    });
-    runtime.wait_file_log("app.log", "master: active generation=1");
-    let workers = runtime.children();
-    assert_eq!(workers.len(), 2);
-    let master = runtime.master.id();
-    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
-    let external = active.with_file_name("app.log.external");
-    let check_files = || {
-        poll("one current log descriptor per process", || {
-            workers
-                .iter()
-                .copied()
-                .chain([master])
-                .all(|pid| log_fds(pid) == std::slice::from_ref(&active))
-                .then_some(())
-        });
-    };
-    check_files();
+    )
+}
 
-    let issued = AtomicU64::new(0);
+fn with_numbered_requests(address: SocketAddr, issued: &AtomicU64, run: impl FnOnce()) {
+    use std::io::Read;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
     thread::scope(|scope| {
         // Closing the channels stops the paced producers, including on panic.
         // Fresh connections distribute numbered requests across both workers.
@@ -3170,7 +3150,6 @@ body = "ok"
         for _ in 0..4 {
             let (tx, rx) = channel::<()>();
             clients.push(tx);
-            let issued = &issued;
             scope.spawn(move || {
                 while let Err(RecvTimeoutError::Timeout) =
                     rx.recv_timeout(Duration::from_millis(10))
@@ -3204,6 +3183,62 @@ body = "ok"
             });
         }
 
+        run();
+    });
+}
+
+fn verify_numbered_requests(files: Vec<String>, total: u64) -> BTreeSet<i32> {
+    let mut seen = BTreeSet::new();
+    let mut writers = BTreeSet::new();
+    for logs in files {
+        assert!(logs.ends_with('\n') && logs.contains("|/seq/"));
+        for line in logs.lines() {
+            let Some((pid, request)) = line.split_once("|/seq/") else {
+                assert!(!line.contains("HTTP request handled"), "{line}");
+                continue;
+            };
+            let id = request
+                .strip_suffix("|200|HTTP request handled")
+                .unwrap()
+                .parse::<u64>()
+                .unwrap();
+            assert!(seen.insert(id), "duplicate request {id}");
+            writers.insert(pid.parse::<i32>().unwrap());
+        }
+    }
+    assert_eq!(seen.len() as u64, total);
+    assert!(seen.into_iter().eq(0..total), "missing request ID");
+    writers
+}
+
+#[test]
+fn logging_rotation_and_reopen_preserve_numbered_requests_and_release_old_files() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut runtime = Runtime::start_logged("logging-continuous", 2, |text| {
+        drop(listener);
+        text + &numbered_http_config(address, "max_bytes = 4096")
+    });
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let workers = runtime.children();
+    assert_eq!(workers.len(), 2);
+    let master = runtime.master.id();
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    let external = active.with_file_name("app.log.external");
+    let check_files = || {
+        poll("one current log descriptor per process", || {
+            workers
+                .iter()
+                .copied()
+                .chain([master])
+                .all(|pid| log_fds(pid) == std::slice::from_ref(&active))
+                .then_some(())
+        });
+    };
+    check_files();
+
+    let issued = AtomicU64::new(0);
+    with_numbered_requests(address, &issued, || {
         for round in 1..=3 {
             poll("gzip and subsequent traffic", || {
                 let count = log_archives(&runtime)
@@ -3241,28 +3276,8 @@ body = "ok"
         assert_eq!(archive.extension().unwrap(), "gz", "{archive:?}");
         files.push(read_gzip(&archive));
     }
-    let mut seen = BTreeSet::new();
-    let mut writers = BTreeSet::new();
-    for logs in files {
-        assert!(logs.ends_with('\n') && logs.contains("|/seq/"));
-        for line in logs.lines() {
-            let Some((pid, request)) = line.split_once("|/seq/") else {
-                assert!(!line.contains("HTTP request handled"), "{line}");
-                continue;
-            };
-            let id = request
-                .strip_suffix("|200|HTTP request handled")
-                .unwrap()
-                .parse::<u64>()
-                .unwrap();
-            assert!(seen.insert(id), "duplicate request {id}");
-            writers.insert(pid.parse::<i32>().unwrap());
-        }
-    }
+    let writers = verify_numbered_requests(files, issued.into_inner());
     assert_eq!(writers, workers.into_iter().collect());
-    let total = issued.into_inner();
-    assert_eq!(seen.len() as u64, total);
-    assert!(seen.into_iter().eq(0..total), "missing request ID");
 }
 
 fn daily_log_runtime(contents: &str, age_hours: u64, local_hour: i32) -> Runtime {
@@ -3308,18 +3323,154 @@ fn scheduled_log_runtime(
     let offset = (utc_hour - local_hour + 12).rem_euclid(24) - 12;
     let tz = format!("UTC{offset}");
     drop(reservation);
+    start_log_runtime_in_timezone(directory, address, &tz)
+}
+
+fn start_log_runtime_in_timezone(
+    directory: TempDirectory,
+    address: SocketAddr,
+    tz: &str,
+) -> Runtime {
     let master = ManagedChild::spawn_configured(
         &directory.0,
         "master",
         &["run"],
         None,
-        &[("TZ", Path::new(&tz))],
+        &[("TZ", Path::new(tz))],
     );
     Runtime {
         master,
         directory,
         address,
     }
+}
+
+#[test]
+fn logging_rotation_live_daily_at_and_cron_switch_once_while_old_workers_drain() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let directory = TempDirectory::new("logging-live-schedule");
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = echo.local_addr().unwrap();
+    let requests = http.local_addr().unwrap();
+    let schedule = "daily_at = '12:00:00'\ncron = '0 12 * * *'";
+    fs::write(
+        directory.0.join("maia.toml"),
+        config(address, 2) + &numbered_http_config(requests, schedule),
+    )
+    .unwrap();
+
+    // Make noon fall 4–5 seconds from now in this process group only. POSIX
+    // offsets include seconds and have the opposite sign to UTC offsets.
+    let target = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 5;
+    let due = UNIX_EPOCH + Duration::from_secs(target);
+    let offset = (target % 86_400) as i64 - 12 * 3600;
+    let sign = if offset < 0 { "-" } else { "+" };
+    let secs = offset.unsigned_abs();
+    let tz = format!(
+        "UTC{sign}{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    );
+    drop((echo, http));
+    let mut runtime = start_log_runtime_in_timezone(directory, address, &tz);
+    runtime.wait_file_log("app.log", "master: active generation=1");
+    let (mut held, old) = runtime.wait_response_generation(1);
+    let initial = runtime.children();
+    assert_eq!(initial.len(), 2);
+    let issued = AtomicU64::new(0);
+    let wait_writers = |workers: &[i32]| {
+        poll("numbered requests from both workers", || {
+            let logs = runtime.file_logs("app.log");
+            workers
+                .iter()
+                .all(|pid| {
+                    let prefix = format!("{pid}|/seq/");
+                    logs.lines().any(|line| line.starts_with(&prefix))
+                })
+                .then_some(())
+        });
+    };
+    with_numbered_requests(requests, &issued, || wait_writers(&initial));
+
+    // Keep one old worker draining across the cut. Pause the HTTP producers
+    // only during handover to avoid racing shutdown of the old listeners.
+    runtime.signal("reload");
+    runtime.wait_file_log("app.log", "master: active generation=2");
+    let current = poll("two new workers and one draining worker", || {
+        let children = runtime.children();
+        let current: Vec<_> = children
+            .iter()
+            .copied()
+            .filter(|pid| !initial.contains(pid))
+            .collect();
+        (children.len() == 3 && children.contains(&old.pid) && current.len() == 2)
+            .then_some(current)
+    });
+    assert_eq!(held.request("still draining").unwrap().pid, old.pid);
+    let active = fs::canonicalize(runtime.directory.0.join("app.log")).unwrap();
+    with_numbered_requests(requests, &issued, || {
+        wait_writers(&current);
+        assert!(
+            SystemTime::now() < due,
+            "missed the live schedule setup window"
+        );
+        assert_eq!(log_archives(&runtime).count(), 0);
+        poll("live scheduled gzip", || {
+            log_archives(&runtime).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+        });
+        assert!(SystemTime::now() >= due);
+        poll(
+            "all processes switched including the draining worker",
+            || {
+                current
+                    .iter()
+                    .copied()
+                    .chain([old.pid, runtime.master.id()])
+                    .all(|pid| log_fds(pid) == std::slice::from_ref(&active))
+                    .then_some(())
+            },
+        );
+        wait_writers(&current);
+        // Refill for a further calendar check so an empty log cannot hide
+        // two independent cuts at the same local time.
+        thread::sleep(Duration::from_millis(1200));
+    });
+
+    assert_eq!(held.request("after scheduled cut").unwrap().pid, old.pid);
+    drop(held);
+    runtime.wait_children(current.clone());
+    let reply = runtime.connect().request("after reload").unwrap();
+    assert_eq!(reply.generation, 2);
+    assert!(current.contains(&reply.pid));
+    runtime.stop();
+
+    let archives: Vec<_> = log_archives(&runtime).collect();
+    assert_eq!(archives.len(), 1, "{archives:?}");
+    assert_eq!(archives[0].extension().unwrap(), "gz");
+    let before = read_gzip(&archives[0]);
+    assert!(before.contains("master: active generation=2"));
+    let after = runtime.file_logs("app.log");
+    let logged = |logs: &str, pid: i32, event: &str| {
+        let prefix = format!("{pid}|");
+        logs.lines()
+            .any(|line| line.starts_with(&prefix) && line.ends_with(event))
+    };
+    assert!(logged(&before, old.pid, "|module quiescing"));
+    for pid in current.iter().copied().chain([old.pid]) {
+        assert!(
+            logged(&after, pid, "|module stopped"),
+            "missing final log for {pid}"
+        );
+    }
+    let writers = verify_numbered_requests(vec![before, after], issued.into_inner());
+    assert_eq!(writers, initial.into_iter().chain(current).collect());
 }
 
 #[test]

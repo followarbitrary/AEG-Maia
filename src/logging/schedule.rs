@@ -4,7 +4,7 @@ mod cron;
 use super::LogRotation;
 use cron::Cron;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Schedule {
     daily: Option<u32>,
     cron: Option<Cron>,
@@ -70,7 +70,9 @@ fn month_length(year: i32, month: u8) -> u8 {
 // Compare civil time directly. A forward jump past a deadline triggers
 // one cut and a repeated local hour does not repeat an accepted deadline.
 #[cfg(any(target_os = "linux", windows, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(crate) struct LocalTime {
     year: i32,
     month: u8,
@@ -81,6 +83,14 @@ pub(crate) struct LocalTime {
 
 #[cfg(any(target_os = "linux", windows, test))]
 impl LocalTime {
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn is_valid(self) -> bool {
+        (1..=12).contains(&self.month)
+            && (1..=month_length(self.year, self.month)).contains(&self.day)
+            && self.weekday < 7
+            && self.second < 86_400
+    }
+
     pub(crate) fn new(year: i32, month: u8, day: u8, weekday: u8, second: u32) -> Self {
         Self {
             year,

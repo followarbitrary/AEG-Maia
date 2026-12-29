@@ -3,7 +3,7 @@
 //!
 //! successor <- running master     Welcome / Busy      (authenticated local peer)
 //! successor -> running master     Request
-//! successor <- running master     Listener* (Datagram Route+)* End
+//! successor <- running master     LogDeadline* Listener* (Datagram Route+)* End
 //! successor -> running master     Activated           (all workers confirmed)
 //! successor <- running master     Lock                (UDP reads revoked)
 //! successor -> running master     Commit              (lock verified)
@@ -24,6 +24,7 @@ mod windows;
 use super::Poller as Signals;
 #[cfg(target_os = "linux")]
 use super::Signals;
+use super::logs::LogDeadline;
 use super::{Bindings, Channel, Level, Master, PidFile, Poller, Result, UdpAssignment, UdpGroups};
 #[cfg(target_os = "linux")]
 use crate::platform::Received;
@@ -84,6 +85,7 @@ impl AsRawFd for Resource<'_> {
 enum Frame {
     Welcome,
     Request,
+    LogDeadline(LogDeadline),
     Listener,
     End,
     Activated,
@@ -110,6 +112,7 @@ impl Packet for Frame {
         let kind = match self {
             Self::Welcome => 0,
             Self::Request => 1,
+            Self::LogDeadline(_) => 13,
             Self::Listener => 2,
             Self::End => 3,
             Self::Activated => 4,
@@ -126,6 +129,7 @@ impl Packet for Frame {
         };
         let mut bytes = vec![b'M', b'U', 1, kind];
         match self {
+            Self::LogDeadline(value) => serde_json::to_writer(&mut bytes, value)?,
             Self::Datagram {
                 module,
                 queue,
@@ -155,6 +159,9 @@ impl Packet for Frame {
         Ok(match (kind, body) {
             (0, []) => Self::Welcome,
             (1, []) => Self::Request,
+            (13, body) if body.len() <= 1024 => Self::LogDeadline(
+                serde_json::from_slice(body).map_err(|_| io::ErrorKind::InvalidData)?,
+            ),
             (2, []) => Self::Listener,
             (3, []) => Self::End,
             (4, []) => Self::Activated,
@@ -315,6 +322,7 @@ impl Endpoint {
 
 #[derive(Default)]
 pub(super) struct Inherited {
+    pub(super) logs: BTreeMap<crate::logging::archive::FileId, LogDeadline>,
     pub(super) tcp: BTreeMap<SocketAddr, TcpListener>,
     pub(super) udp: UdpGroups,
     pub(super) routes: udp::Routes,
@@ -480,6 +488,14 @@ impl Source {
                     return Err("missing UDP listener or QUIC route for binary upgrade".into());
                 }
                 Frame::End => return Ok(listeners),
+                Frame::LogDeadline(value) if listeners.tcp.is_empty() && current_udp.is_none() => {
+                    // One bounded output collection per level.
+                    if listeners.logs.len() >= 5 * crate::ipc::MAX_COLLECTION_ITEMS
+                        || listeners.logs.insert(value.id, value).is_some()
+                    {
+                        return Err("invalid log deadline list during binary upgrade".into());
+                    }
+                }
                 Frame::Listener if current_udp.is_none() => {
                     #[cfg(target_os = "linux")]
                     let socket = Socket::from(packet.fd.unwrap());
@@ -623,6 +639,7 @@ struct Offer {
     pid: i32,
     deadline: Instant,
     stage: Stage,
+    logs: Vec<LogDeadline>,
     udp: udp::Snapshot,
 }
 
@@ -658,6 +675,16 @@ impl Offer {
             // Retry the exact unsent descriptor after backpressure. The active
             // table is pinned by rejecting reload until this session ends.
             for _ in 0..128 {
+                if let Some(log) = self.logs.last() {
+                    match self.channel.send(&Frame::LogDeadline(*log), None) {
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                        Err(e) => return Err(e.into()),
+                        Ok(()) => {
+                            self.logs.pop();
+                            continue;
+                        }
+                    }
+                }
                 let (frame, resource) = if let Some(binding) = tcp.get(*index) {
                     (
                         Frame::Listener,
@@ -802,8 +829,13 @@ impl Master {
             let _ = channel.send(&Frame::Busy, None);
             return;
         }
-        let udp = match udp::Snapshot::capture(self) {
-            Ok(udp) => udp,
+        self.settle_log_deadline();
+        let snapshot = self
+            .logs
+            .handoff(&self.logger)
+            .and_then(|logs| udp::Snapshot::capture(self).map(|udp| (logs, udp)));
+        let (logs, udp) = match snapshot {
+            Ok(snapshot) => snapshot,
             Err(error) => {
                 self.logger.report(
                     Level::Warn,
@@ -831,6 +863,7 @@ impl Master {
             pid,
             deadline,
             stage: Stage::Request,
+            logs,
             udp,
         });
     }

@@ -855,6 +855,7 @@ impl Master {
         let config = candidate.config.clone();
         self.check_shared_layout(&config)?;
         let (slots, mut bindings) = self.plan_generation(&config)?;
+        let mut inherited_logs = None;
         if let Some(source) = &self.upgrade.source {
             let inherited = source.receive_listeners(
                 &bindings,
@@ -865,6 +866,7 @@ impl Master {
                 &self.poller,
             )?;
             self.listeners = inherited.tcp;
+            inherited_logs = Some(inherited.logs);
             self.udp_listeners = inherited.udp;
             self.upgrade.routes = inherited.routes;
             // Socket group widths survive a binary upgrade, just as on
@@ -892,12 +894,13 @@ impl Master {
         // Plan calendar deadlines before startup messages can change file mtimes.
         // No archive is published until this generation actually commits.
         let upgrading = self.upgrade.source.is_some();
-        let log_calendar = self.logs.calendar_plan(
+        let mut log_calendar = self.logs.calendar_plan(
             &config.logging,
             candidate.logger.files(),
             (self.active.is_some() || upgrading).then_some(&self.logger),
         )?;
-        if upgrading {
+        if let Some(logs) = inherited_logs {
+            log_calendar.inherit(&candidate.logger, &logs)?;
             self.logger = candidate.logger.clone();
         }
         bindings.sources = std::mem::take(&mut candidate.sources);
@@ -1676,6 +1679,9 @@ impl Master {
             if config.process.pid_file != self.config.process.pid_file {
                 return Err("pid_file is immutable until master restart".into());
             }
+            // Do not starve an overdue cut with back-to-back reloads. A
+            // failed cut must not prevent a reload repairing the log path.
+            self.settle_log_deadline();
             // Prepare before disturbing any generation. The candidate logger owns its
             // variable snapshot, including while deferred; active workers keep the old one.
             let logger = LoggingModule::prepare(&config.logging, variables)?
@@ -2546,10 +2552,9 @@ mod tests {
     struct TestDir(PathBuf);
     impl TestDir {
         fn new(label: &str) -> Self {
-            let unique = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SERIAL: AtomicU64 = AtomicU64::new(0);
+            let unique = SERIAL.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
                 "maia-master-{label}-{}-{unique}",
                 std::process::id()

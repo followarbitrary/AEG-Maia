@@ -428,6 +428,8 @@ error = ["console"]
 max_bytes = 1048576
 interval_secs = 3600
 daily = true
+daily_at = "03:14:15"
+cron = "*/10 8-18/2 * * 1,3,5"
 keep = 7
 compress = true
 "#,
@@ -490,6 +492,54 @@ compress = true
             );
         }
         assert!(toml::from_str::<Config>("[logging.rotation]\ndaily = 1").is_err());
+    }
+
+    #[test]
+    fn daily_at_and_cron_can_trigger_rotation_independently_or_together() {
+        for fields in [
+            "daily_at = '00:00'",
+            "daily_at = '23:59:59'",
+            "daily = true\ndaily_at = '03:04'",
+            "cron = '*/15 * * * *'",
+            "cron = '0 0 * * MON'",
+            "daily_at = '18:30:01'\ncron = '0,30 8-18/2 * * 1-5'",
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[logging.rotation]\n{fields}\nkeep = 3\ncompress = true"
+            ))
+            .unwrap();
+            config.validate().unwrap();
+            assert!(config.logging.rotation.enabled());
+            assert_eq!(
+                worker_snapshot(&config).logging.rotation,
+                config.logging.rotation
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_rotation_schedules_are_rejected_even_with_another_trigger() {
+        for field in [
+            "daily_at = ''",
+            "daily_at = '1:02'",
+            "daily_at = '24:00'",
+            "daily_at = '12:60'",
+            "daily_at = '12:00:60'",
+            "cron = ''",
+            "cron = '* * * *'",
+            "cron = '0 0 0 * * *'",
+            "cron = '*/0 * * * *'",
+            "cron = '60 0 * * *'",
+            "cron = '0 0 * * XYZ'",
+            "cron = '0 0 31 2 *'",
+        ] {
+            let config: Config =
+                toml::from_str(&format!("[logging.rotation]\ndaily = true\n{field}")).unwrap();
+            assert!(config.validate().is_err(), "accepted {field}");
+        }
+        for field in ["daily_at = 12:34:56", "cron = true"] {
+            assert!(toml::from_str::<Config>(&format!("[logging.rotation]\n{field}")).is_err());
+        }
     }
 
     #[test]

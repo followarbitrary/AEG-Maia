@@ -421,7 +421,7 @@ sequenceDiagram
 
 - [TCP 接收](src/process/acceptor.rs)使用 Winsock 的 `SOMAXCONN_HINT(4096)` 请求监听队列容量，提供程序不支持时回退到原来的 1024 参数。实际队列容量由系统决定。
 - [Windows 进程入口](src/process/windows.rs)为每次启动创建独立的本机消息管道，双方检查内核报告的对端 PID。master 把 worker 加入带 `KILL_ON_JOB_CLOSE` 的 Job Object 后才发送启动数据，master 异常退出时由系统清理已加入的进程。宿主需要允许创建子进程并加入该作业。
-- Windows worker 以相同参数重新进入程序，按传入的 v9 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。外部改名后，补拉进程仍沿用 master 当前持有的文件。执行 `-s reopen` 可切换到原路径下的新文件。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
+- Windows worker 以相同参数重新进入程序，按传入的 v10 Init 快照构建模块变量表、打开共享映射。配置文件日志时，worker 通过 `DuplicateHandle` 复制 master 已打开的日志句柄并核对文件身份。外部改名后，补拉进程仍沿用 master 当前持有的文件。执行 `-s reopen` 可切换到原路径下的新文件。worker 不读取配置 TOML。自定义宿主需要让同一命令行再次进入 `aeg_maia::run` 或 `aeg_maia::process::upgrade` 并构造等价的注册表。环境变量 `AEG_MAIA_WORKER_BOOTSTRAP` 由核心保留。
 - [Windows 平台层](src/platform/windows.rs)在 Init 前传送该 worker 的监听声明、peer 目录、已确认退出记录及日志句柄信息。启动元数据最多 256 KiB，另有至多 4096 个目标进程专用 Winsock 记录。TCP 和 UDP 监听由 master 绑定，通过 `WSADuplicateSocketW` 交给指定 worker。TCP 共享接收，普通 UDP 每个地址只有一个接收方，HTTP/3 支持同地址多 worker。
 - [网络循环](src/net/reactor_windows.rs)通过 WSAPoll 等待监听、连接和后台线程唤醒。每轮最多派发 64 条连接。全量轮询发现至少 128 条连接就绪时，最多保留后续 3 个完整批次的连接编号。随后每轮按当前订阅的读写事件复查一批，超时设为 0，同时检查监听、UDP 和后台唤醒。网络等待上限为 10 ms。
 - [worker](src/process/worker.rs) 每轮优先处理控制管道。正常接收业务时，若首次检查 [peer 邮箱](src/peer/windows.rs)未读到消息，100 微秒内可跳过重复检查，该轮网络等待上限降到 1 ms。一次用完 16 次接收机会时，下一轮零等待。启动和排空期间每轮均检查邮箱。master 通过命名事件接收控制命令，每轮检查各 worker 管道，等待上限 20 ms。这些是等待参数，实际响应时间还受系统调度和回调影响。
@@ -639,17 +639,36 @@ Logger 可克隆并跨模块线程使用。`enabled(Level)` 可避免为禁用�
 
 ### 日志轮转与 reopen
 
-省略轮转配置时，日志持续追加，自动轮转和压缩均关闭。[示例配置](examples/maia.toml) 已启用每日轮转和分批 gzip 压缩。要让每个非空日志文件每天只轮转一次，在顶层配置中使用以下设置。
+省略轮转配置时，日志持续追加，自动轮转和压缩均关闭。[示例配置](examples/maia.toml) 默认每天午夜轮转并分批压缩。要改成每天凌晨 02:30 轮转，可使用以下设置。
 
 ```toml
 [logging.rotation]
-daily = true
+daily_at = "02:30"
 compress = true
 # keep = 7
 ```
 
-- `daily = true` 以 master 进程的本地时区为准，跨过午夜后首次检查时轮转。容器中请确认进程的时区。`{timestamp}` 仍输出 UTC。对同一文件执行 reload 或 reopen 会保留已处理的日期。日期回拨时不重复轮转。空文件在跨日检查时直接更新日期。
-- 首次接管非空文件时，master 在启动 worker 前读取文件的修改日期。若文件来自更早的日期，成功激活后补转一次。启动期间的记录可能写入旧文件。跨日检查和多进程切换均有延迟，午夜附近的记录可能出现在相邻的文件中。
+`daily_at` 使用带引号的 24 小时制 `HH:MM` 或 `HH:MM:SS`，设置后即可启用每日轮转。`daily = true` 单独使用时仍在午夜轮转，同时配置 `daily_at` 时以指定时刻为准。
+
+需要更灵活的计划时，可在同一张表中设置 `cron`。只按 cron 轮转时，省略 `daily` 和 `daily_at`。以下示例每 6 小时轮转一次。
+
+```toml
+[logging.rotation]
+cron = "0 */6 * * *"
+compress = true
+```
+
+| cron 表达式 | 本地触发时间 |
+| --- | --- |
+| `*/15 * * * *` | 每小时的 00、15、30、45 分 |
+| `30 2 * * MON-FRI` | 周一至周五 02:30 |
+| `0 1,13 1 * *` | 每月 1 日的 01:00 和 13:00 |
+
+表达式依次为分（0–59）、时（0–23）、日（1–31）、月（1–12）、星期（0–7，0 和 7 都代表周日）。每个字段可用 `*`、单值、逗号列表、递增闭区间、`*/n` 或 `a-b/n` 步长。月份和星期可用不区分大小写的英文三字母缩写。日和星期都指定且都不以 `*` 开头时，任一匹配即可，否则两项都要匹配。cron 按分钟触发，限五个字段、256 字节。`check` 和 reload 会拒绝非法时间及无法命中任何日期的表达式。
+
+- 每日计划和 cron 可组合，任一时刻到达即轮转，重叠时只切一次。master 使用进程本地时区，容器中请确认该时区。`{timestamp}` 仍输出 UTC。发生时钟前跳或停顿时，错过的多个时刻合并补转一次。运行期间时钟回拨不会重复处理同一时刻。空文件到期只更新下次轮转时间。
+- 首次接管非空文件时，master 在启动 worker 前读取修改时间。若从该时间到成功激活期间已跨过计划时刻，补转一次。启动期间的记录可能写入旧文件。时间检查和多进程切换均有延迟，触发时刻附近的记录可能出现在相邻的文件中。
+- 对同一文件执行 reopen 或保留原计划的 reload 会保留下一次轮转时间。reload 改变计划时，已有活跃文件从新计划准备时开始计算，不追补过去的时刻。
 - 还可设置正整数 `interval_secs` 或 `max_bytes`。前者从本代激活、成功 reopen 或该文件最近一次轮转开始计算经过的秒数。多个条件并用时任一满足即轮转，一天可以轮转多次。启用 `compress` 或设置正整数 `keep` 时至少需要一个触发条件。省略 `keep` 会保留全部归档。多个等级共享同一文件时只轮转一次。
 - master 只轮转非空文件。仅按时间轮转时约每秒检查一次。启用大小轮转时，master 根据文件最近的增长速度在 4–20 ms 之间安排下一次检查。检查间隔、系统调度、磁盘延迟和 worker 确认耗时都会影响实际文件大小。`max_bytes` 是轮转触发值，不保证文件大小上限。独立创建的 `Logger` 不运行调度器。
 - 归档位于原目录，命名为 `原文件名.maia-20位Unix纳秒-10位PID`，启用压缩时追加 `.gz`。请为归档和临时文件保留该命名空间，避免其他进程改写或截断它们。使用可信、支持硬链接和同目录原子替换的本地文件系统，直接配置普通文件路径。
@@ -673,11 +692,11 @@ Linux 发送 `SIGUSR2`，Windows 触发独立命名事件。命令异步返回�
 
 ### 通信 fd
 
-本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端都使用 v9 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的[二进制热升级协议](#二进制热升级)，各自与本代 worker 通信。直接用 Rust 结构体字面量构造 `LogConfig`、`LogRotation`、`AccessLog`、`ProcessConfig`、`TlsContextSpec`、`HttpTlsConfig` 或 `TlsHandshakeInfo` 的调用方需补齐新增字段或沿用默认值。
+本节介绍 Linux 的描述符和信号机制。Windows 的对应机制见 [Windows 运行方式](#windows-运行方式)。两端都使用 v10 控制帧和独立的 peer 数据协议。每个 master 和它启动的 worker 须使用同一版本。新旧 master 之间使用独立的[二进制热升级协议](#二进制热升级)，各自与本代 worker 通信。直接用 Rust 结构体字面量构造 `LogConfig`、`LogRotation`、`AccessLog`、`ProcessConfig`、`TlsContextSpec`、`HttpTlsConfig` 或 `TlsHandshakeInfo` 的调用方需补齐新增字段或沿用默认值。
 
 worker 在 epoll 报告控制通道就绪后才接收消息，每轮优先处理最多 64 帧，剩余帧由水平触发事件继续唤醒。Linux 的 `Channel::recv` 每个接收线程复用一组 256 KiB 帧缓冲和辅助数据缓冲，同一线程上的多个通道共用这组缓冲。
 
-master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v9](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。Init 在日志输出列表后依次编码大小阈值、时间间隔、单字节的 `daily` 开关、保留份数和压缩开关，随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。Linux 的 `ReopenLog`（类型 14）按文件首次出现的顺序传递索引和一个 `SCM_RIGHTS` 描述符。Windows 的 `ReopenHandle`（类型 15）携带索引、master PID、句柄值和文件身份。worker 使用 `LogReopened`（类型 16）确认结果。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
+master 与 worker 使用非阻塞 Unix SOCK_SEQPACKET socketpair 和 epoll。外部配置仍为 TOML。[控制协议 v10](src/ipc.rs) 使用 20 字节小端头（magic、version、kind、payload_len、fd_count、保留位），头与 payload 合计最多 256 KiB。Init 配置快照在 `workers` 之后用一个小端 u64 编码 `network_event_batch`，随后编码 CPU 亲和性、可选身份和六项可选进程限额。快照保留定时器后端标记，并按顺序用两个小端 u64 编码 `shared_bytes` 和 `region_bytes`。`UdpOwnership(bool)` 控制帧使用类型 10，载荷为一个字节，0 收回、1 授予全部 UDP 接收权。`UdpRelease(indices)` 使用类型 11，传递严格递增的监听索引，worker 释放对应队列的接收权后原样回执。若优雅停机与接收权交接重叠，类型 12 的 `QuitAwaitUdp` 要求已提交的新接收方先停止接纳请求，等旧代释放监听后只为旧 QUIC 流转交数据。类型 13 的 `UdpGrant(indices)` 可提前授予部分已完成交接的队列。以上消息均不携带 FD。Init 在日志输出列表后依次编码大小阈值、时间间隔、单字节的 `daily` 开关、可选字符串 `daily_at` 和 `cron`、保留份数和压缩开关。两项可选字符串各以 0 或 1 标记是否存在，存在时紧跟小端 u32 字节数及 UTF-8 内容。随后用小端 u32 编码 `logging.worker_queue_records`，再用小端 u64 编码 `logging.worker_queue_wait_ms`。Linux 的 `ReopenLog`（类型 14）按文件首次出现的顺序传递索引和一个 `SCM_RIGHTS` 描述符。Windows 的 `ReopenHandle`（类型 15）携带索引、master PID、句柄值和文件身份。worker 使用 `LogReopened`（类型 16）确认结果。共享映射由 fork 继承。控制帧不传递映射内容、定时器对象、TimerId、节点或回调。
 
 协议分别编码固定宽度整数、布尔和枚举标记、带长度前缀的 UTF-8 字符串、路径及有界递归 TOML 值。模块配置保留整数、浮点和日期时间等类型，拒绝 nan 和 inf，编码不依赖 Rust 结构体布局、指针或主机字长。单集合最多 4096 项，整帧 TOML 最多 8192 个节点，嵌套深度最多 32 层，超限直接报错。
 
@@ -685,7 +704,7 @@ InitFrame/WorkerIdentity、RemovePeerFrame/PeerKey、FailureFrame 和 FrameHeade
 
 worker 在 fork 后从 master 继承 peer 身份快照和各槽位最近一次确认退出的启动序号，运行中通过不带 FD 的 AddPeer/RemovePeer 更新目录。`WorkerContext::incarnation` 标识本次启动，`PeerDirectory::reaped()` 只记录 master 确认的退出。单凭 peer 目录中没有某个身份，无法判断它已退出。每个worker仅保留自己的master-worker控制端，不建立两两socketpair网格，也不借用其他worker的channel。退出/补拉通知带incarnation，避免slot复用后的旧通知误删新身份；peer目录仍覆盖活跃代与排空代。核心管理控制fd与跨worker共享监听fd；连接fd由worker侧Acceptor接受或Connector主动创建，再交给模块安全I/O包装。业务不直接调用raw socket接口，master不是所有网络FD的创建者。
 
-PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v9，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
+PeerDirectory 只提供身份元数据，直接业务消息由 `WorkerContext::peer_transport` 提供。每个 worker 独占一个非阻塞 Unix datagram 抽象地址邮箱，地址包含每个 master 的随机命名空间及 slot/incarnation。master 在 fork 前创建本次邮箱，fork 后关闭自己的副本。发送方直接投递目标 worker 的邮箱，master 不转发、不接收业务 payload。worker 将邮箱接入自己的 epoll，每个 worker 只额外持有一个数据邮箱 FD。控制帧出站遇到 WouldBlock 时排队重试。peer 身份更新使用控制协议 v10，不携带 FD。**peer 业务数据帧的独立协议保持不变**。底层 Channel 保留通过 sendmsg 辅助数据 SCM_RIGHTS 传递 FD 的能力。
 master 对每个 worker 的待发控制队列同时限制为 1024 帧及 1MiB 编码字节（含帧头）。正常背压保留队首和 FIFO；触限前先尝试发送并重检预算，避免把批量拓扑更新误判为拥塞。真实背压下仍超过任一上限则记录原因、清理该队列并 SIGKILL 不可达 worker，等待 waitpid 后按原补拉/退役策略处理，不静默跳过生命周期消息，也不停止其他 worker。该限制不改变 worker 间直连业务消息的独立数据通道。
 
 模块调用`ctx.peer_transport.try_send(&target, module_name, payload)`，由目标模块的`Module::on_peer_message(PeerMessage, &WorkerContext)`处理；`PeerMessage.sender`给出经检查的源身份。应从当前`ctx.peers.peers()`选择完整目标，不要只保存slot：补拉或跨代后，陈旧身份不能静默投递给新进程。数据帧独立于控制帧，携带完整源/目标身份和模块名；Linux接收端核对内核SCM_CREDENTIALS中的发送PID、当前peer目录及目标身份。未知/失效源、错误目标、畸形或截断帧及意外传入FD会被拒绝；意外FD被关闭。

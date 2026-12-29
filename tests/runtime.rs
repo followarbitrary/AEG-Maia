@@ -3266,6 +3266,15 @@ body = "ok"
 }
 
 fn daily_log_runtime(contents: &str, age_hours: u64, local_hour: i32) -> Runtime {
+    scheduled_log_runtime(contents, age_hours, local_hour, "daily = true")
+}
+
+fn scheduled_log_runtime(
+    contents: &str,
+    age_hours: u64,
+    local_hour: i32,
+    schedule: &str,
+) -> Runtime {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     let directory = TempDirectory::new("logging-daily");
@@ -3283,7 +3292,7 @@ fn daily_log_runtime(contents: &str, age_hours: u64, local_hour: i32) -> Runtime
     );
     fs::write(
         directory.0.join("maia.toml"),
-        config(address, 1) + &routes + "[logging.rotation]\ndaily = true\ncompress = true\n",
+        config(address, 1) + &routes + "[logging.rotation]\n" + schedule + "\ncompress = true\n",
     )
     .unwrap();
     let mut file = fs::File::create(directory.0.join("app.log")).unwrap();
@@ -3386,6 +3395,61 @@ fn logging_rotation_daily_uses_the_local_calendar_day() {
     assert!(read_gzip(&gzip).starts_with("yesterday\n"));
     assert_eq!(log_archives(&evening).count(), 0);
     assert!(evening.file_logs("app.log").starts_with("today\n"));
+}
+
+#[test]
+fn logging_rotation_daily_at_and_cron_use_local_times_and_coalesce_overlaps() {
+    // 06:xx to 12:xx crosses the scheduled time on the same date.
+    // Yesterday 18:xx to today 06:xx crosses only midnight.
+    let mut runs = Vec::new();
+    for (schedule, crossed) in [
+        ("daily_at = '08:17'", true),
+        ("daily = true\ndaily_at = '08:17:35'", false),
+        ("cron = '17 8 * * *'", true),
+        ("cron = '17 8 * * *'", false),
+        ("daily_at = '08:17:00'\ncron = '17 8 * * *'", true),
+    ] {
+        let (age, hour) = if crossed { (6, 12) } else { (12, 6) };
+        let mut runtime = scheduled_log_runtime("before schedule\n", age, hour, schedule);
+        runtime.wait_generation(1);
+        runs.push((schedule, crossed, runtime));
+    }
+
+    // Give the independent masters the same observation window. Refill each
+    // rotated log so skipping empty files cannot mask a second rotation.
+    for (schedule, crossed, runtime) in &runs {
+        if *crossed {
+            poll(schedule, || {
+                log_archives(runtime).find(|p| p.extension().is_some_and(|ext| ext == "gz"))
+            });
+            OpenOptions::new()
+                .append(true)
+                .open(runtime.directory.0.join("app.log"))
+                .unwrap()
+                .write_all(b"after schedule\n")
+                .unwrap();
+        }
+    }
+    thread::sleep(Duration::from_millis(1200));
+    for (schedule, crossed, mut runtime) in runs {
+        runtime.stop();
+        let archives: Vec<_> = log_archives(&runtime).collect();
+        assert_eq!(
+            archives.len(),
+            usize::from(crossed),
+            "{schedule}: {archives:?}"
+        );
+        let active = runtime.file_logs("app.log");
+        if crossed {
+            assert!(
+                read_gzip(&archives[0]).starts_with("before schedule\n"),
+                "{schedule}"
+            );
+            assert!(active.contains("after schedule\n"), "{schedule}");
+        } else {
+            assert!(active.starts_with("before schedule\n"), "{schedule}");
+        }
+    }
 }
 
 #[test]

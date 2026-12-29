@@ -38,6 +38,7 @@ use std::os::fd::{AsRawFd, RawFd};
 
 #[cfg(any(target_os = "linux", windows, test))]
 pub(crate) mod archive;
+pub(crate) mod schedule;
 mod writer;
 
 const MAX_RECORD_BYTES: usize = 4096;
@@ -92,28 +93,40 @@ pub struct LogConfig {
 
 /// The running master rotates a file when any enabled trigger fires.
 /// All triggers default to off. An absent keep limit retains all archives.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogRotation {
     pub max_bytes: Option<u64>,
     pub interval_secs: Option<u64>,
-    /// Rotate at midnight in the host's local time zone.
+    /// Rotate at local midnight unless daily_at specifies another time.
     pub daily: bool,
+    /// Local HH:MM or HH:MM:SS. Specifying a time enables daily rotation.
+    pub daily_at: Option<String>,
+    /// Five fields in local time: minute, hour, day of month, month, weekday.
+    pub cron: Option<String>,
     pub keep: Option<u32>,
     pub compress: bool,
 }
 
 impl LogRotation {
     pub fn enabled(&self) -> bool {
-        self.daily || self.max_bytes.is_some() || self.interval_secs.is_some()
+        self.daily
+            || self.daily_at.is_some()
+            || self.cron.is_some()
+            || self.max_bytes.is_some()
+            || self.interval_secs.is_some()
     }
 
     fn validate(&self) -> Result<(), String> {
+        schedule::Schedule::compile(self)?;
         if self.max_bytes == Some(0) || self.interval_secs == Some(0) || self.keep == Some(0) {
             return Err("logging.rotation limits must be positive".into());
         }
         if !self.enabled() && (self.keep.is_some() || self.compress) {
-            return Err("logging.rotation needs max_bytes, interval_secs or daily = true".into());
+            return Err(
+                "logging.rotation needs max_bytes, interval_secs, daily = true, daily_at or cron"
+                    .into(),
+            );
         }
         Ok(())
     }

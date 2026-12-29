@@ -1,9 +1,11 @@
-//! Portable, bounded version-9 control packets. No native layouts or resources are serialized.
+//! Portable, bounded version-10 control packets. No native layouts or resources are serialized.
 //!
 //! All integers (including IEEE-754 float bits) are explicitly little-endian. The
 //! 20-byte header is `magic[4]`, version:u16, kind:u16, payload_len:u32, fd_count:u16,
-//! flags:u16, reserved:u32. Version 9 adds rotation.daily (u8, 0 or 1)
-//! between interval_secs and keep in Init.
+//! flags:u16, reserved:u32. Version 10 adds rotation.daily_at and rotation.cron
+//! after rotation.daily in Init. Each has a u8 presence flag (0 or 1) followed
+//! by a length-prefixed UTF-8 string when present.
+//! Version 9 added rotation.daily (u8, 0 or 1) between interval_secs and keep.
 //! Version 8 added worker_queue_records:u32 and
 //! worker_queue_wait_ms:u64 after rotation.compress in Init.
 //! Version 7 added rotation settings after log outputs,
@@ -36,7 +38,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_FRAME_SIZE: usize = 256 * 1024;
 pub const HEADER_SIZE: usize = 20;
 pub const FRAME_MAGIC: [u8; 4] = *b"MAIA";
-pub const FRAME_VERSION: u16 = 9;
+pub const FRAME_VERSION: u16 = 10;
 // Stable wire tags, independent of Rust enum discriminants and serde spellings.
 const TIMER_BACKEND_WHEEL: u8 = 0;
 const TIMER_BACKEND_RBTREE: u8 = 1;
@@ -577,7 +579,7 @@ impl Encoder {
         ] {
             self.strings(values)?;
         }
-        let rotation = config.logging.rotation;
+        let rotation = &config.logging.rotation;
         for value in [rotation.max_bytes, rotation.interval_secs] {
             self.u8(u8::from(value.is_some()))?;
             if let Some(value) = value {
@@ -585,6 +587,12 @@ impl Encoder {
             }
         }
         self.u8(u8::from(rotation.daily))?;
+        for schedule in [&rotation.daily_at, &rotation.cron] {
+            self.u8(u8::from(schedule.is_some()))?;
+            if let Some(value) = schedule {
+                self.string(value)?;
+            }
+        }
         self.u8(u8::from(rotation.keep.is_some()))?;
         if let Some(keep) = rotation.keep {
             self.u32(keep)?;
@@ -900,6 +908,8 @@ impl<'a> Decoder<'a> {
                 max_bytes: self.limit()?,
                 interval_secs: self.limit()?,
                 daily: self.present()?,
+                daily_at: self.present()?.then(|| self.string()).transpose()?,
+                cron: self.present()?.then(|| self.string()).transpose()?,
                 keep: self.present()?.then(|| self.u32()).transpose()?,
                 compress: self.present()?,
             },
@@ -1185,7 +1195,7 @@ mod tests {
         assert_eq!(
             ready,
             [
-                0x4d, 0x41, 0x49, 0x41, 9, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                0x4d, 0x41, 0x49, 0x41, 10, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
             ]
         );
         let peer = ControlMessage::AddPeer(PeerInfo {
@@ -1199,7 +1209,7 @@ mod tests {
         assert_eq!(
             peer,
             [
-                0x4d, 0x41, 0x49, 0x41, 9, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
+                0x4d, 0x41, 0x49, 0x41, 10, 0, 7, 0, 28, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 2,
                 1, 0, 0, 0, 0, 0x40, 0x30, 0x20, 0x10, 8, 7, 6, 5, 4, 3, 2, 1, 0x18, 0x17, 0x16,
                 0x15, 0x14, 0x13, 0x12, 0x11,
             ]
@@ -1220,17 +1230,52 @@ mod tests {
     }
 
     #[test]
-    fn init_daily_rotation_flag_between_interval_and_keep_is_strict() {
+    fn init_daily_rotation_flag_and_absent_schedules_are_strict() {
         for daily in [false, true] {
             let config: Config =
                 toml::from_str(&format!("[logging.rotation]\ndaily = {daily}")).unwrap();
-            let mut bytes = roundtrip(&init(config)).encode().unwrap();
-            // Five rotation tags precede the queue limits, timer and empty module count.
+            let bytes = roundtrip(&init(config)).encode().unwrap();
+            // Seven rotation tags precede the queue limits, timer and empty module count.
             let end = bytes.len() - 17;
-            assert_eq!(&bytes[end - 5..end], &[0, 0, u8::from(daily), 0, 0]);
-            bytes[end - 3] = 2;
-            invalid_frame(&bytes);
+            assert_eq!(&bytes[end - 7..end], &[0, 0, u8::from(daily), 0, 0, 0, 0]);
+            for tag in end - 5..end - 2 {
+                let mut malformed = bytes.clone();
+                malformed[tag] = 2;
+                invalid_frame(&malformed);
+            }
         }
+    }
+
+    #[test]
+    fn init_optional_schedules_follow_daily_and_require_valid_expressions() {
+        let daily_at = "06:30";
+        let cron = "15 1 * * *";
+        let config: Config = toml::from_str(&format!(
+            "[logging.rotation]\ndaily = true\ndaily_at = '{daily_at}'\ncron = '{cron}'"
+        ))
+        .unwrap();
+        let bytes = roundtrip(&init(config)).encode().unwrap();
+        // Work backwards past the queue limits, timer, empty modules, compress and keep.
+        let end = bytes.len() - 17 - 2;
+        let mut tag = end - (5 + daily_at.len()) - (5 + cron.len());
+        assert_eq!(&bytes[tag - 3..tag], &[0, 0, 1]);
+        for value in [daily_at, cron] {
+            assert_eq!(bytes[tag], 1);
+            assert_eq!(
+                &bytes[tag + 1..tag + 5],
+                &(value.len() as u32).to_le_bytes()
+            );
+            let data = tag + 5;
+            assert_eq!(&bytes[data..data + value.len()], value.as_bytes());
+            let mut malformed = bytes.clone();
+            malformed[tag] = 2;
+            invalid_frame(&malformed);
+            let mut malformed = bytes.clone();
+            malformed[data] = b'9'; // Invalid hour 96 or minute 95, with valid framing.
+            invalid_frame(&malformed);
+            tag = data + value.len();
+        }
+        assert_eq!(tag, end);
     }
 
     #[test]

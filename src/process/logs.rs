@@ -2,7 +2,10 @@
 //! have at most one file in flight. Only acknowledgements (or reaping the
 //! original worker) release an archive for compression and retention.
 use super::{Child, ConfigSource, Level, Logger, Master, PeerInfo, Result, Wire};
-use crate::logging::{LogConfig, LogRotation, archive};
+use crate::logging::{
+    LogConfig, archive,
+    schedule::{LocalTime, Schedule},
+};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, RawFd};
 use std::{
@@ -55,7 +58,8 @@ struct Archive {
     active: PathBuf,
     raw: PathBuf,
     id: archive::FileId,
-    policy: LogRotation,
+    keep: Option<u32>,
+    compress: bool,
 }
 
 // Start at the normal supervisor tick. When traffic grows, aim halfway
@@ -71,27 +75,12 @@ fn size_delay(elapsed: Duration, growth: u64, remaining: u64) -> Duration {
     Duration::from_millis(millis.clamp(4, SIZE_INTERVAL.as_millis()) as u64)
 }
 
-// Compare local calendar dates, not elapsed 24-hour periods. A day can
-// have 23 or 25 hours, and the ordinal starts over at the new year.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Day(i32, i32);
-
-impl Day {
-    fn local(seconds: u64) -> io::Result<Self> {
-        let time = seconds.try_into().map_err(io::Error::other)?;
-        let mut parts = std::mem::MaybeUninit::<libc::tm>::uninit();
-        // SAFETY: the input and writable output live through the call.
-        #[cfg(target_os = "linux")]
-        let ok = !unsafe { libc::localtime_r(&time, parts.as_mut_ptr()) }.is_null();
-        #[cfg(windows)]
-        let ok = unsafe { libc::localtime_s(parts.as_mut_ptr(), &time) } == 0;
-        if !ok {
-            return Err(io::Error::other("cannot determine local log rotation date"));
-        }
-        // SAFETY: both APIs initialize the caller-owned tm on success.
-        let parts = unsafe { parts.assume_init() };
-        Ok(Self(parts.tm_year, parts.tm_yday))
-    }
+// Prepared with the candidate logger and installed only on promotion.
+// Deadlines are in the same order as LogConfig::file_paths().
+#[derive(Default)]
+pub(super) struct CalendarPlan {
+    schedule: Option<Schedule>,
+    deadlines: Vec<LocalTime>,
 }
 
 fn unix_seconds(time: SystemTime) -> u64 {
@@ -103,7 +92,7 @@ fn unix_seconds(time: SystemTime) -> u64 {
 struct Output {
     path: PathBuf,
     opened: Instant,
-    day: Option<Day>,
+    deadline: Option<LocalTime>,
     sampled: Instant,
     length: u64,
     retry: Option<Instant>,
@@ -116,7 +105,8 @@ pub(super) struct Management {
     // A predecessor has a separate control plane and may still be draining.
     pub(super) predecessor: Option<super::upgrade::Predecessor>,
     outputs: Vec<Output>,
-    sampled_day: Option<(u64, Option<Day>)>,
+    schedule: Option<Schedule>,
+    sampled_time: Option<(u64, Option<LocalTime>)>,
     size_check: Option<Instant>,
     pending: BTreeMap<usize, Transfer>,
     // Never overlap descriptor transfers. Only this batch waits for ACKs.
@@ -130,9 +120,10 @@ pub(super) struct Management {
 }
 
 impl Management {
-    fn reset_intervals(&mut self, config: &LogConfig, days: Vec<Day>) {
+    fn reset_intervals(&mut self, config: &LogConfig, plan: CalendarPlan) {
         let now = Instant::now();
-        let mut days = days.into_iter();
+        self.schedule = plan.schedule;
+        let mut deadlines = plan.deadlines.into_iter();
         self.size_check = config.rotation.max_bytes.map(|_| now + SIZE_INTERVAL);
         self.outputs.clear();
         if config.rotation.enabled() {
@@ -140,24 +131,24 @@ impl Management {
                 .extend(config.file_paths().into_iter().map(|path| Output {
                     path,
                     opened: now,
-                    day: days.next(),
+                    deadline: deadlines.next(),
                     sampled: now,
                     length: 0,
                     retry: None,
                 }));
         }
-        debug_assert!(days.next().is_none());
+        debug_assert!(deadlines.next().is_none());
         debug_assert!(
             self.outputs
                 .iter()
-                .all(|o| o.day.is_some() == config.rotation.daily)
+                .all(|o| o.deadline.is_some() == self.schedule.is_some())
         );
     }
 
     // Re-evaluate outstanding scans on reload. A cursor using the old keep
     // value must not prune files published under a more generous policy.
-    pub(super) fn reconfigure(&mut self, config: &LogConfig, days: Vec<Day>) {
-        self.reset_intervals(config, days);
+    pub(super) fn reconfigure(&mut self, config: &LogConfig, plan: CalendarPlan) {
+        self.reset_intervals(config, plan);
         if let Some((path, _)) = self.pruning.take() {
             if let Some(keep) = config.rotation.keep {
                 self.schedule_retention(path, keep);
@@ -173,25 +164,26 @@ impl Management {
         });
         for archive in &mut self.switching {
             if paths.contains(&archive.active) {
-                archive.policy.keep = config.rotation.keep;
+                archive.keep = config.rotation.keep;
             }
         }
     }
 
     // Size sampling can run every 4 ms. Convert to local time at most
     // once per wall-clock second for the entire supervisor.
-    fn today(&mut self, logger: &Logger) -> Option<Day> {
+    fn local_time(&mut self, logger: &Logger) -> Option<LocalTime> {
+        self.schedule?;
         let now = unix_seconds(SystemTime::now());
-        if let Some((sample, day)) = self.sampled_day {
+        if let Some((sample, local)) = self.sampled_time {
             if now == sample {
-                return day;
+                return local;
             }
         }
-        let day = Day::local(now)
+        let local = LocalTime::from_unix(now)
             .inspect_err(|error| logger.report(Level::Warn, "master", error))
             .ok();
-        self.sampled_day = Some((now, day));
-        day
+        self.sampled_time = Some((now, local));
+        local
     }
 
     fn due(&mut self, health: bool) -> bool {
@@ -233,10 +225,10 @@ impl Management {
 
     fn release_archives(&mut self, logger: &Logger) {
         for archive in std::mem::take(&mut self.switching) {
-            if let Some(keep) = archive.policy.keep {
+            if let Some(keep) = archive.keep {
                 self.schedule_retention(archive.active, keep);
             }
-            if archive.policy.compress && !self.compressor.enqueue(archive.raw, archive.id) {
+            if archive.compress && !self.compressor.enqueue(archive.raw, archive.id) {
                 let now = Instant::now();
                 if self.overflow_warning.is_none_or(|next| now >= next) {
                     self.overflow_warning = Some(now + Duration::from_secs(60));
@@ -336,42 +328,62 @@ fn archive_delay(work: Duration) -> Duration {
     work.saturating_mul(5).max(Duration::from_millis(4))
 }
 
-impl Master {
-    // The order matches file_paths(). Preserve dates by file identity
-    // across reload/reopen, even if paths or output indices have changed.
-    pub(super) fn log_days(
+impl Management {
+    pub(super) fn prepare_upgrade(config: &LogConfig, logger: &Logger) -> Result<Self> {
+        let mut logs = Self::default();
+        let plan = logs.calendar_plan(config, logger.files(), None)?;
+        logs.reset_intervals(config, plan);
+        Ok(logs)
+    }
+
+    pub(super) fn calendar_plan(
         &self,
         config: &LogConfig,
         files: impl Iterator<Item = Arc<File>>,
-    ) -> io::Result<Vec<Day>> {
-        if !config.rotation.daily {
-            return Ok(Vec::new());
-        }
+        current: Option<&Logger>,
+    ) -> Result<CalendarPlan> {
+        let Some(schedule) = Schedule::compile(&config.rotation)? else {
+            return Ok(CalendarPlan::default());
+        };
         let now = unix_seconds(SystemTime::now());
-        let today = Day::local(now)?;
+        let next = schedule.next_after(LocalTime::from_unix(now)?);
         let mut previous = BTreeMap::new();
-        for (output, file) in self.logs.outputs.iter().zip(self.logger.files()) {
-            if let Some(day) = output.day {
-                previous.insert(archive::file_id(&file)?, day);
+        if let Some(current) = current {
+            // Retain outstanding deadlines by file identity, even for reordered
+            // paths. A changed schedule on an active file starts at reload.
+            for (index, file) in current.files().enumerate() {
+                let deadline = if self.schedule == Some(schedule) {
+                    self.outputs[index].deadline.unwrap_or(next)
+                } else {
+                    next
+                };
+                previous.insert(archive::file_id(&file)?, deadline);
             }
         }
-        files
+        let deadlines = files
             .map(|file| {
                 let prior = previous.get(&archive::file_id(&file)?).copied();
                 let meta = file.metadata()?;
                 if meta.len() == 0 {
-                    return Ok(prior.unwrap_or(today).max(today));
+                    return Ok(prior.unwrap_or(next).max(next));
                 }
-                if let Some(day) = prior {
-                    return Ok(day);
+                if let Some(deadline) = prior {
+                    return Ok(deadline);
                 }
-                // First seen after downtime. A future mtime must not suppress
-                // subsequent cuts if the host clock was corrected.
-                Day::local(unix_seconds(meta.modified()?).min(now))
+                // A file first seen after downtime can be overdue. Never use
+                // a future mtime to postpone the next scheduled cut.
+                let modified = unix_seconds(meta.modified()?).min(now);
+                Ok(schedule.next_after(LocalTime::from_unix(modified)?))
             })
-            .collect()
+            .collect::<io::Result<_>>()?;
+        Ok(CalendarPlan {
+            schedule: Some(schedule),
+            deadlines,
+        })
     }
+}
 
+impl Master {
     fn archive_step(&mut self) -> io::Result<()> {
         // Retention takes priority over gzip. Do not publish a gzip in
         // the middle of a scan that may still be holding the raw name.
@@ -478,8 +490,8 @@ impl Master {
         let manual = std::mem::take(&mut self.logs.requested);
         let files = if manual {
             match self.reopen_files() {
-                Ok((files, days)) => {
-                    self.logs.reset_intervals(&self.config.logging, days);
+                Ok((files, plan)) => {
+                    self.logs.reset_intervals(&self.config.logging, plan);
                     files
                 }
                 Err(error) => {
@@ -497,12 +509,8 @@ impl Master {
             if self.logs.predecessor.is_some() {
                 return;
             }
-            let today = if self.config.logging.rotation.daily {
-                self.logs.today(&self.logger)
-            } else {
-                None
-            };
-            self.rotate_files(today)
+            let local = self.logs.local_time(&self.logger);
+            self.rotate_files(local)
         };
         if !files.is_empty() {
             self.install_files(&files);
@@ -547,7 +555,7 @@ impl Master {
 
     /// Prepare every distinct active/draining path before switching any. A
     /// failed open or identity check leaves all running processes untouched.
-    fn reopen_files(&self) -> Result<(Files, Vec<Day>)> {
+    fn reopen_files(&self) -> Result<(Files, CalendarPlan)> {
         let active = self.config.logging.file_paths();
         let mut paths: BTreeSet<_> = active.iter().cloned().collect();
         let mut sources = self.bindings.sources.clone();
@@ -579,11 +587,12 @@ impl Master {
             }
             files.insert(path, Arc::new(file));
         }
-        let days = self.log_days(
+        let plan = self.logs.calendar_plan(
             &self.config.logging,
             active.iter().map(|path| files[path].clone()),
+            Some(&self.logger),
         )?;
-        Ok((files, days))
+        Ok((files, plan))
     }
 
     fn install_files(&mut self, files: &Files) {
@@ -609,6 +618,30 @@ impl Master {
             )
         };
         let active = select(&self.config.logging);
+        // Multiple path spellings can install the same replacement. In
+        // particular an alias still in retry backoff must consume the cut
+        // made through the other name, or it will rotate the new file again.
+        if active.len() > files.len() {
+            let cuts: BTreeMap<_, _> = self
+                .logs
+                .outputs
+                .iter()
+                .filter_map(|output| {
+                    let file = files.get(&output.path)?;
+                    Some((Arc::as_ptr(file), (output.opened, output.deadline)))
+                })
+                .collect();
+            for (index, file) in active.iter() {
+                if let Some(&(opened, deadline)) = cuts.get(&Arc::as_ptr(file)) {
+                    let output = &mut self.logs.outputs[*index];
+                    output.opened = opened;
+                    output.deadline = deadline;
+                    output.sampled = opened;
+                    output.length = 0;
+                    output.retry = None;
+                }
+            }
+        }
         for (index, file) in active.iter() {
             // The supervisor has no writer thread and owns the current plan.
             assert!(
@@ -639,18 +672,22 @@ impl Master {
         self.logs.progress(&self.children, &self.logger);
     }
 
-    fn rotate_files(&mut self, today: Option<Day>) -> Files {
+    fn rotate_files(&mut self, local: Option<LocalTime>) -> Files {
         let mut files = Files::new();
         let config = &self.config.logging;
-        let policy = config.rotation;
+        let policy = &config.rotation;
         let mut rotated = BTreeSet::new();
+        let mut next_deadline = None;
         let mut delay = SIZE_INTERVAL;
         let now = Instant::now();
         for (output, file) in self.logs.outputs.iter_mut().zip(self.logger.files()) {
             if output.retry.is_some_and(|at| now < at) {
                 continue;
             }
-            let time_due = today > output.day
+            let scheduled = local
+                .zip(output.deadline)
+                .filter(|(now, deadline)| now >= deadline);
+            let time_due = scheduled.is_some()
                 || policy
                     .interval_secs
                     .is_some_and(|secs| now.duration_since(output.opened).as_secs() >= secs);
@@ -674,28 +711,34 @@ impl Master {
                         return Ok(());
                     }
                 }
-                if len == 0 {
-                    // Do not archive the first write after an idle midnight.
-                    output.day = output.day.max(today);
-                    return Ok(());
+                if len != 0 {
+                    let id = archive::file_id(&file)?;
+                    if !rotated.contains(&id) {
+                        let (raw, next) = rotate(path, &file)?;
+                        rotated.insert(id);
+                        files.insert(path.clone(), Arc::new(next));
+                        self.logs.switching.push(Archive {
+                            active: path.clone(),
+                            raw,
+                            id,
+                            keep: policy.keep,
+                            compress: policy.compress,
+                        });
+                    }
+                    output.opened = now;
+                    output.retry = None;
+                    output.length = 0;
                 }
-                let id = archive::file_id(&file)?;
-                if !rotated.contains(&id) {
-                    let (raw, next) = rotate(path, &file)?;
-                    rotated.insert(id);
-                    files.insert(path.clone(), Arc::new(next));
-                    self.logs.switching.push(Archive {
-                        active: path.clone(),
-                        raw,
-                        id,
-                        policy,
-                    });
+                // Consume the deadline on success or an empty file. Skip
+                // missed occurrences in one step, never on a failed cut.
+                if let Some((at, _)) = scheduled {
+                    let schedule = self
+                        .logs
+                        .schedule
+                        .expect("calendar deadline without schedule");
+                    output.deadline =
+                        Some(*next_deadline.get_or_insert_with(|| schedule.next_after(at)));
                 }
-                // Commit only after success, including any path aliases.
-                // Keep the high-water mark across backward clock changes.
-                output.day = output.day.max(today);
-                output.opened = now;
-                output.length = 0;
                 Ok(())
             })();
             if let Err(error) = result {
@@ -836,6 +879,83 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "linux")]
+    fn calendar(config: &LogConfig, deadline: LocalTime) -> CalendarPlan {
+        CalendarPlan {
+            schedule: Schedule::compile(&config.rotation).unwrap(),
+            deadlines: vec![deadline],
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn upgrade_keeps_deadline_before_listener_handoff_only_for_same_file() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let dir = master.path.parent().unwrap();
+            let mut logging = master.config.logging.clone();
+            logging.directory = dir.into();
+            logging.outputs.info = vec!["file:one.log".into(), "file:two.log".into()];
+            logging.rotation.cron = Some("*/15 * * * *".into());
+            let initial = Logger::open(&logging).unwrap();
+            initial.info("test", "before handoff").unwrap();
+            for file in initial.files() {
+                file.set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+            }
+            master.logs = Management::prepare_upgrade(&logging, &initial).unwrap();
+            let before = master.logs.outputs[0].deadline.unwrap();
+            // The old master is still serving and may have already rotated
+            // a different file just before it accepted the upgrade.
+            initial.info("test", "during handoff").unwrap();
+            fs::rename(dir.join("two.log"), dir.join("two.old")).unwrap();
+            let reopened = Logger::open(&logging).unwrap();
+            let plan = master
+                .logs
+                .calendar_plan(&logging, reopened.files(), Some(&initial))
+                .unwrap();
+            assert_eq!(plan.deadlines[0], before);
+            assert!(plan.deadlines[1] > before);
+            logging.rotation.cron = Some("30 2 * * *".into());
+            let changed = master
+                .logs
+                .calendar_plan(&logging, reopened.files(), Some(&initial))
+                .unwrap();
+            assert!(changed.deadlines[0] > before);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cron_coalesces_missed_slots_and_rearms_an_alias_waiting_to_retry() {
+        super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
+            let logging = &mut Arc::make_mut(&mut master.config).logging;
+            logging.directory = master.path.parent().unwrap().to_owned();
+            fs::create_dir(logging.directory.join("other")).unwrap();
+            logging.outputs.debug = vec!["file:other/../current.log".into()];
+            logging.outputs.info = vec!["file:current.log".into()];
+            logging.rotation.cron = Some("*/15 * * * *".into());
+            master.logger = Logger::open(logging).unwrap();
+            let at = |minute: u32| LocalTime::new(2026, 1, 1, 4, minute * 60);
+            let mut plan = calendar(logging, at(15));
+            plan.deadlines.push(at(15));
+            master.logs.reconfigure(logging, plan);
+            master.logger.info("test", "before").unwrap();
+            master.logs.outputs[0].retry = Some(Instant::now() + Duration::from_secs(1));
+            let files = master.rotate_files(Some(at(49)));
+            assert_eq!(files.len(), 1);
+            master.install_files(&files);
+            master.logger.info("test", "after").unwrap();
+            for output in &master.logs.outputs {
+                assert_eq!(output.deadline, Some(at(60)));
+                assert!(output.retry.is_none());
+            }
+            for minute in [49, 15, 45, 59] {
+                assert!(master.rotate_files(Some(at(minute))).is_empty());
+            }
+            assert_eq!(master.rotate_files(Some(at(60))).len(), 1);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn daily_cut_survives_reopen_and_retries_without_rotating_twice() {
         super::super::tests::with_test_master(crate::timer::TimerBackend::Wheel, |master| {
@@ -847,19 +967,19 @@ mod tests {
             logging.outputs.info = vec!["file:current.log".into()];
             logging.rotation.daily = true;
             master.logger = Logger::open(logging).unwrap();
-            let yesterday = Day(125, 364);
-            let today = Day(126, 0);
-            master.logs.reconfigure(logging, vec![yesterday]);
+            let yesterday = LocalTime::new(2025, 12, 31, 3, 0);
+            let today = LocalTime::new(2026, 1, 1, 4, 0);
+            master.logs.reconfigure(logging, calendar(logging, today));
             master.logger.info("test", "old record").unwrap();
 
             // Even if writes have touched mtime after midnight, reopening
             // the same inode must not lose the outstanding daily cut.
             master.logs.requested = true;
             master.manage_logs(true);
-            assert_eq!(master.logs.outputs[0].day, Some(yesterday));
+            assert_eq!(master.logs.outputs[0].deadline, Some(today));
             fs::rename(&path, &moved).unwrap();
             assert!(master.rotate_files(Some(today)).is_empty());
-            assert_eq!(master.logs.outputs[0].day, Some(yesterday));
+            assert_eq!(master.logs.outputs[0].deadline, Some(today));
             fs::rename(&moved, &path).unwrap();
             master.logs.outputs[0].retry = None;
             let files = master.rotate_files(Some(today));
@@ -871,7 +991,12 @@ mod tests {
                 assert!(master.rotate_files(Some(date)).is_empty());
             }
             assert!(fs::read_to_string(&path).unwrap().contains("new record"));
-            assert_eq!(master.rotate_files(Some(Day(126, 4))).len(), 1);
+            assert_eq!(
+                master
+                    .rotate_files(Some(LocalTime::new(2026, 1, 5, 1, 0)))
+                    .len(),
+                1
+            );
         });
     }
 
@@ -885,13 +1010,13 @@ mod tests {
             logging.rotation.daily = true;
             logging.rotation.max_bytes = Some(256);
             master.logger = Logger::open(logging).unwrap();
-            master.logs.reconfigure(logging, vec![Day(126, 1)]);
-            let today = Day(126, 2);
+            let today = LocalTime::new(2026, 1, 3, 6, 0);
+            master.logs.reconfigure(logging, calendar(logging, today));
             assert!(master.rotate_files(Some(today)).is_empty());
             master.logger.info("test", "first record of day").unwrap();
             assert!(master.rotate_files(Some(today)).is_empty());
             master.logger.info("test", "x".repeat(300)).unwrap();
-            let tomorrow = Day(126, 3);
+            let tomorrow = LocalTime::new(2026, 1, 4, 0, 0);
             let files = master.rotate_files(Some(tomorrow));
             assert_eq!(files.len(), 1);
             master.install_files(&files);

@@ -203,6 +203,13 @@ error = ["console", "file:error.log"]
 # uncompressed logs. No automatic deletion unless keep is set.
 [logging.rotation]
 daily = true
+# Optional local HH:MM or HH:MM:SS. Enables daily rotation on its own
+# and overrides the midnight time implied by daily = true.
+# daily_at = "02:30"
+# Five local fields (minute hour day-of-month month weekday).
+# Remove daily and daily_at for cron alone. Coincident times cause one cut.
+# cron = "0 */6 * * *"          # every six hours starting at midnight
+# cron = "30 2 * * MON-FRI"   # weekdays at 02:30, choose one expression
 compress = true
 # keep = 7  # newest archives per file, unlimited if omitted
 # Optional extra triggers can cause more than one cut per day. First wins.

@@ -48,7 +48,7 @@ fn router(headers: &[(&str, &str)]) -> Router {
     Router::with_handler_factory(&config, |_| Ok(handler.clone())).unwrap()
 }
 
-fn request(method: &str, uri: &str, headers: &str) -> HttpContext {
+pub(super) fn request(method: &str, uri: &str, headers: &str) -> HttpContext {
     let wire = format!("{method} {uri} HTTP/1.1\r\n{headers}\r\n\r\n");
     let request = parse_request(
         wire.as_bytes(),
@@ -251,5 +251,385 @@ fn cache_counts_the_route_owned_inline_allocation_only_once() {
                 hit
             );
         }
+    }
+}
+
+fn configured(settings: &str, handler: Arc<dyn Handler>) -> (Router, crate::ExchangeContext) {
+    let config: HttpConfig =
+        toml::from_str(&format!("[[routes]]\ncache = {{ {settings} }}")).unwrap();
+    let router = Router::with_handler_factory(&config, |_| Ok(handler.clone())).unwrap();
+    let worker = crate::ExchangeContext::new(
+        aeg_maia::net::Connector::new(),
+        aeg_maia::timer::TimerService::new(),
+        &config,
+    );
+    router.on_worker_start(&worker).unwrap();
+    (router, worker)
+}
+
+fn counter() -> Arc<Counter> {
+    Arc::new(Counter {
+        calls: AtomicU8::new(0),
+        headers: vec![],
+    })
+}
+
+#[test]
+fn purge_only_accepts_loopback_and_invalidates_all_variants_of_one_target() {
+    let (router, _worker) = configured("purge=true", counter());
+    let read = |path, host| call(&router, "GET", path, host);
+    assert_eq!(read("/", "Host: a"), 0);
+    assert_eq!(read("/", "Host: a\r\nAccept: text/plain"), 1);
+    assert_eq!(read("/?v", "Host: a"), 2);
+    let mut ctx = request("PURGE", "/", "Host: A");
+    for (peer, client) in [("192.0.2.1:1", "127.0.0.1"), ("127.0.0.1:1", "192.0.2.1")] {
+        ctx.request.peer_addr = Some(peer.parse().unwrap());
+        ctx.request.client_ip = Some(client.parse().unwrap());
+        assert_eq!(router.handle(&ctx).status, 403);
+        assert_eq!(read("/", "Host: a"), 0);
+    }
+    ctx.request.client_ip = Some("127.0.0.1".parse().unwrap());
+    assert_eq!(router.handle(&ctx).status, 204);
+    assert_eq!(read("/", "Host: a"), 3);
+    assert_eq!(read("/", "Host: a\r\nAccept: text/plain"), 4);
+    assert_eq!(read("/?v", "Host: a"), 2);
+}
+
+struct Streams(AtomicU8);
+impl Handler for Streams {
+    fn respond(&self, _: &HttpContext) -> Reply {
+        let n = self.0.fetch_add(1, Ordering::Relaxed);
+        crate::StreamResponse::new(200, vec![], Some(1), std::io::Cursor::new([n])).into()
+    }
+}
+
+fn collect(reply: Reply, worker: &crate::ExchangeContext) -> Vec<u8> {
+    use std::io::Read;
+    let mut stream = match reply {
+        Reply::Pending(mut exchange) => {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if let crate::ExchangePoll::Ready { response, .. } = exchange
+                    .poll(worker, std::task::Waker::noop(), true)
+                    .unwrap()
+                {
+                    break response;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        }
+        Reply::Stream(stream) => stream,
+        Reply::Buffered(response) => return response.body.to_vec(),
+    };
+    assert_eq!(stream.status, 200);
+    let mut body = vec![];
+    stream.reader.read_to_end(&mut body).unwrap();
+    body
+}
+
+#[test]
+fn simultaneous_gets_share_a_stream_only_after_completion_and_recover_from_cancellation() {
+    let handler = Arc::new(Streams(AtomicU8::new(0)));
+    let (router, worker) = configured("coalesce=true", handler.clone());
+    let get = |path| router.respond(&request("GET", path, "Host: a"));
+    let first = get("/");
+    let Reply::Pending(mut second) = get("/") else {
+        panic!("expected a waiter")
+    };
+    assert!(matches!(
+        second.poll(&worker, std::task::Waker::noop(), true),
+        Ok(crate::ExchangePoll::Wait(_))
+    ));
+    assert_eq!(collect(first, &worker), [0]);
+    assert_eq!(collect(Reply::Pending(second), &worker), [0]);
+    let first = get("/?cancel");
+    let second = get("/?cancel");
+    drop(first);
+    assert_eq!(collect(second, &worker), [2]);
+    assert_eq!(handler.0.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn expired_fill_releases_followers_even_if_the_first_reader_is_parked() {
+    let (router, worker) = configured(
+        "ttl_secs=1, coalesce=true, coalesce_timeout_ms=60000",
+        Arc::new(Streams(AtomicU8::new(0))),
+    );
+    let get = || router.respond(&request("GET", "/", "Host: a"));
+    let parked = get();
+    let Reply::Pending(mut follower) = get() else {
+        panic!("expected a waiter");
+    };
+    let poll = |exchange: &mut dyn crate::Exchange| {
+        exchange
+            .poll(&worker, std::task::Waker::noop(), true)
+            .unwrap()
+    };
+    assert!(matches!(
+        poll(follower.as_mut()),
+        crate::ExchangePoll::Wait(_)
+    ));
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    worker.timers.dispatch(8);
+    let crate::ExchangePoll::Ready { response, .. } = poll(follower.as_mut()) else {
+        panic!("waiter still attached to an expired fill");
+    };
+    assert_eq!(collect(Reply::Stream(response), &worker), [1]);
+    assert_eq!(collect(parked, &worker), [0]);
+    assert_eq!(collect(get(), &worker), [1]);
+}
+
+struct Unavailable(AtomicU8);
+impl Handler for Unavailable {
+    fn respond(&self, _: &HttpContext) -> Reply {
+        let n = self.0.fetch_add(1, Ordering::Relaxed);
+        Response::empty(if n == 0 { 200 } else { 503 }).into()
+    }
+}
+
+#[test]
+fn stale_error_fallback_and_refresh_are_separate_and_use_one_background_job() {
+    let (errors, _worker) = configured(
+        "ttl_secs=1, stale_if_error_secs=30",
+        Arc::new(Unavailable(AtomicU8::new(0))),
+    );
+    let handler = counter();
+    let (refresh, worker) = configured(
+        "ttl_secs=1, stale_while_revalidate_secs=30",
+        handler.clone(),
+    );
+    let admission = crate::admission::Admission::new(4096);
+    assert!(
+        worker
+            .cache_refreshes
+            .budget
+            .set(admission.buffer_hint())
+            .is_ok()
+    );
+    let get = || errors.respond(&request("GET", "/", "Host: a"));
+    let read = || call(&refresh, "GET", "/", "Host: a");
+    assert!(matches!(
+        get(),
+        Reply::Buffered(Response { status: 200, .. })
+    ));
+    assert_eq!(read(), 0);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    assert!(matches!(
+        get(),
+        Reply::Buffered(Response { status: 200, .. })
+    ));
+    assert_eq!((read(), read()), (0, 0));
+    assert_eq!(handler.calls.load(Ordering::Relaxed), 1);
+    assert!(admission.buffer_hint().free_bytes() < 4096);
+    worker.poll_cache_refreshes();
+    assert_eq!(admission.buffer_hint().free_bytes(), 4096);
+    assert_eq!(read(), 1);
+    assert_eq!(handler.calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn disk_restores_an_evicted_object_and_respects_purge() {
+    let dir = std::env::temp_dir().join(format!("maia-cache-restore-{}", std::process::id()));
+    let handler = counter();
+    let (router, worker) = configured(
+        &format!(
+            "max_entries=1, purge=true, disk_path='{}', disk_max_bytes=1048576",
+            dir.display()
+        ),
+        handler.clone(),
+    );
+    let read = |path| collect(router.respond(&request("GET", path, "Host: a")), &worker);
+    assert_eq!(read("/"), [0]);
+    assert_eq!(read("/?second"), [1]);
+    assert_eq!(read("/"), [0]);
+    let mut ctx = request("PURGE", "/", "Host: a");
+    ctx.request.peer_addr = Some("127.0.0.1:1".parse().unwrap());
+    ctx.request.client_ip = Some("127.0.0.1".parse().unwrap());
+    assert_eq!(router.handle(&ctx).status, 204);
+    assert_eq!(read("/"), [2]);
+    assert_eq!(read("/?second"), [1]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn refresh_that_retracts_an_object_must_retire_the_stale_copy() {
+    struct Gone;
+    impl crate::Exchange for Gone {
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+        fn poll(
+            &mut self,
+            _: &crate::ExchangeContext,
+            _: &std::task::Waker,
+            _: bool,
+        ) -> Result<crate::ExchangePoll, u16> {
+            Err(410)
+        }
+    }
+
+    struct Retract(AtomicU8);
+    impl Handler for Retract {
+        fn respond(&self, ctx: &HttpContext) -> Reply {
+            let n = self.0.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                return Response::empty(200).into();
+            }
+            if ctx.uri == "/?async" && n == 1 {
+                return Reply::Pending(Box::new(Gone));
+            }
+            if ctx.uri == "/?private" {
+                let mut response = Response::empty(200);
+                response.body = Arc::from([1; 64]);
+                response.headers.push(Header {
+                    name: "Cache-Control".into(),
+                    value: "private, no-store".into(),
+                });
+                return response.into();
+            }
+            Response::empty(404).into()
+        }
+    }
+    let routers = ["/", "/?private", "/?async"].map(|uri| {
+        let (router, worker) = configured(
+            "ttl_secs=1, max_object_bytes=1, stale_while_revalidate_secs=30",
+            Arc::new(Retract(AtomicU8::new(0))),
+        );
+        let ctx = request("GET", uri, "Host: a");
+        drop(router.respond(&ctx));
+        (router, worker, ctx)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    for (router, worker, ctx) in routers {
+        drop(router.respond(&ctx));
+        worker.poll_cache_refreshes();
+        let Reply::Buffered(reply) = router.respond(&ctx) else {
+            panic!()
+        };
+        assert!(
+            !reply
+                .headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("age")),
+            "{}",
+            ctx.uri
+        );
+    }
+}
+
+#[test]
+fn coalescing_does_not_wait_for_a_get_that_was_invalidated_while_streaming() {
+    let handler = Arc::new(Streams(AtomicU8::new(0)));
+    let (router, worker) = configured("coalesce=true, purge=true", handler);
+    let get = || router.respond(&request("GET", "/", "Host: a"));
+    let first = get();
+    let mut ctx = request("PURGE", "/", "Host: a");
+    ctx.request.peer_addr = Some("127.0.0.1:1".parse().unwrap());
+    ctx.request.client_ip = Some("127.0.0.1".parse().unwrap());
+    assert_eq!(router.handle(&ctx).status, 204);
+    let next = get();
+    assert!(matches!(next, Reply::Stream(_)));
+    assert_eq!(collect(next, &worker), [1]);
+    assert_eq!(collect(first, &worker), [0]);
+    assert_eq!(collect(get(), &worker), [1]);
+}
+
+#[test]
+fn a_deferred_origin_preserves_the_buffered_response_limit() {
+    struct TooBig;
+    impl Handler for TooBig {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            let mut response = Response::empty(200);
+            response.body = vec![0; crate::types::MAX_RESPONSE_BODY_BYTES + 1].into();
+            response.into()
+        }
+    }
+    let (router, worker) = configured("disk_path='unused'", Arc::new(TooBig));
+    let Reply::Pending(mut exchange) = router.respond(&request("GET", "/", "Host: a")) else {
+        panic!()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match exchange.poll(&worker, std::task::Waker::noop(), true) {
+            Ok(crate::ExchangePoll::Wait(_)) => assert!(std::time::Instant::now() < deadline),
+            Err(500) => break,
+            _ => panic!("invalid buffered body escaped through an asynchronous lookup"),
+        }
+    }
+}
+
+#[test]
+fn multiplexed_cache_wait_preserves_the_resumed_origin_timeout() {
+    use crate::{BodyMode, ExchangePoll, RouteConfig};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy = RouteConfig {
+        proxy_pass: Some(listener.local_addr().unwrap().to_string()),
+        proxy_response_timeout_ms: Some(75),
+        ..Default::default()
+    };
+    let cfg = HttpConfig {
+        idle_timeout_ms: 50,
+        ..Default::default()
+    };
+    let (router, worker) = configured("coalesce=true", proxy.build_handler().unwrap());
+    let mut ctx = request("GET", "/", "Host: a");
+    ctx.request.version = Version::Http2;
+    let leader = router.respond(&ctx);
+    let Reply::Pending(mut follower) = router.respond(&ctx) else {
+        panic!("expected a coalesced wait")
+    };
+    let waker = std::task::Waker::noop();
+    let ExchangePoll::Wait(Some(retry)) = follower.poll(&worker, waker, true).unwrap() else {
+        panic!("missing retry deadline")
+    };
+    let completed = Instant::now() - Duration::from_millis(250);
+    let deadline = |mode: &BodyMode| mode.request_deadline(&cfg, completed, completed, true);
+    let mut mode = BodyMode::Exchange(follower);
+    assert!(deadline(&mode) > retry);
+    drop(leader);
+    let BodyMode::Exchange(follower) = &mut mode else {
+        unreachable!()
+    };
+    let before = Instant::now();
+    assert!(matches!(
+        follower.poll(&worker, waker, true),
+        Ok(ExchangePoll::Wait(_) | ExchangePoll::Yield)
+    ));
+    let timeout = Duration::from_millis(75);
+    let end = deadline(&mode);
+    assert!((before + timeout..=Instant::now() + timeout).contains(&end));
+}
+
+#[test]
+fn coalescing_timeout_allows_progress_without_replacing_the_unfinished_leader() {
+    let handler = Arc::new(Streams(AtomicU8::new(0)));
+    let (router, worker) = configured("coalesce=true, coalesce_timeout_ms=1", handler);
+    let get = || router.respond(&request("GET", "/", "Host: a"));
+    let leader = get();
+    let follower = get();
+    assert!(matches!(follower, Reply::Pending(_)));
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    assert_eq!(collect(follower, &worker), [1]);
+    assert_eq!(collect(leader, &worker), [0]);
+    assert_eq!(collect(get(), &worker), [0]);
+}
+
+#[test]
+fn purge_is_opt_in_and_cannot_shadow_a_configured_route() {
+    let ctx = request("PURGE", "/", "Host: a");
+    assert_eq!(router(&[]).handle(&ctx).status, 405);
+    for routes in [
+        "[[routes]]\ncache={purge=true}\n[[routes]]\nmethod='PURGE'",
+        "[[routes]]\nmethod='PURGE'\n[[routes]]\ncache={purge=true}",
+    ] {
+        let config: HttpConfig = toml::from_str(routes).unwrap();
+        assert!(config.validate().unwrap_err().contains("PURGE"));
     }
 }

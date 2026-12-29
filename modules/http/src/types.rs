@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::time::UNIX_EPOCH;
+use std::time::{Instant, UNIX_EPOCH};
 
 /// Size limit for inline, buffered responses. StreamResponse uses bounded reads.
 pub const MAX_RESPONSE_BODY_BYTES: usize = 64 * 1024;
@@ -418,6 +418,13 @@ pub trait Exchange: Send {
         None
     }
 
+    /// A bounded cache lookup can defer starting the final head timeout.
+    /// Once origin work starts, keep this time fixed across all polls.
+    #[doc(hidden)]
+    fn response_wait_start(&self, completed: Instant) -> Instant {
+        completed
+    }
+
     /// A proxy exchange that never returns its socket to the HTTP idle
     /// pool can keep the client's one-shot watch even under pool pressure.
     #[doc(hidden)]
@@ -428,6 +435,14 @@ pub trait Exchange: Send {
     /// The transport timed out while waiting for this exchange. This is
     /// distinct from a client disconnect or an admission limit.
     fn upstream_timeout(&mut self) {}
+
+    /// After upstream_timeout, optionally supply a complete cached response
+    /// while the transport is still waiting for a final head. The reader
+    /// must be synchronous and its storage must already be accounted for.
+    #[doc(hidden)]
+    fn take_timeout_response(&mut self) -> Option<StreamResponse> {
+        None
+    }
 
     /// Immediately after accepting [`ExchangePoll::Ready`], the transport takes
     /// this optional flag once. Share an initially false flag with the response

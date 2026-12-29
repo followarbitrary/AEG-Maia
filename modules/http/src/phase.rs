@@ -456,6 +456,20 @@ impl HttpContext {
             .unwrap_or(&self.uri)
     }
 
+    // A deferred content handler still sees the original request target.
+    // Only the live transport owns phase continuations and log observers.
+    pub(crate) fn for_cache_lookup(&self) -> Self {
+        let mut ctx = Self::new(self.request.clone(), self.request_id.clone());
+        if let Some(original) = self
+            .phases
+            .as_ref()
+            .and_then(|state| state.original.as_ref())
+        {
+            ctx.phase_state().original = Some(original.clone());
+        }
+        ctx
+    }
+
     fn rewrite(&mut self, path: String, max: usize) -> Result<(), u16> {
         if self.uri == "*"
             || path.len() > max

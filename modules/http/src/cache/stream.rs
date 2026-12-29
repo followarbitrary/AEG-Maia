@@ -15,6 +15,7 @@ struct Pending {
     action: Option<Action>,
     veto: Option<Arc<AtomicBool>>,
     upload: Option<Box<dyn Exchange>>,
+    replaced: bool,
 }
 
 impl Action {
@@ -31,6 +32,7 @@ impl Action {
             action: Some(self),
             veto,
             upload: None,
+            replaced: false,
         })
     }
 
@@ -40,13 +42,14 @@ impl Action {
         prefix: &[u8],
         veto: Option<Arc<AtomicBool>>,
     ) {
-        let Some(miss) = self.on_status(response.status) else {
+        let Some(miss) = self.on_status(response.status, &response.headers) else {
             return;
         };
         if veto
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
+            miss.withdraw();
             return;
         }
         if response
@@ -63,8 +66,37 @@ impl Action {
 }
 
 impl Pending {
+    fn replace_error(&mut self, status: u16) -> Option<ExchangePoll> {
+        let reply = self.action.as_ref()?.fallback(status)?;
+        self.replaced = true;
+        self.action = None;
+        Some(super::ready(reply))
+    }
+
+    fn checked(&mut self, poll: Result<ExchangePoll, u16>) -> Result<ExchangePoll, u16> {
+        let status = match &poll {
+            Err(status) => *status,
+            Ok(ExchangePoll::Ready { response, .. }) => response.status,
+            _ => return poll,
+        };
+        if let Some(replacement) = self.replace_error(status) {
+            return Ok(replacement);
+        }
+        // A terminal Err(404/410/...) is just as definitive as a Ready
+        // response. No response head will reach observe in this case.
+        if poll.is_err() {
+            if let Some(action) = self.action.take() {
+                action.on_status(status, &[]);
+            }
+        }
+        poll
+    }
+
     fn observe(&mut self, mut poll: ExchangePoll, prefix: &[u8]) -> ExchangePoll {
         if let ExchangePoll::Ready { response, .. } = &mut poll {
+            if self.replaced {
+                return poll;
+            }
             self.upload = self.source.take_upload();
             if let Some(action) = self.action.take() {
                 // A successful duplex head can precede the write itself.
@@ -114,6 +146,9 @@ impl Exchange for Pending {
     }
 
     fn take_response_trailers(&mut self) -> Option<crate::ResponseTrailers> {
+        if self.replaced {
+            return None;
+        }
         self.source.take_response_trailers()
     }
 
@@ -128,6 +163,10 @@ impl Exchange for Pending {
     #[cfg(any(windows, target_os = "linux"))]
     fn large_http1_uploads(&self) -> bool {
         self.source.large_http1_uploads()
+    }
+
+    fn large_http2_uploads(&self) -> bool {
+        self.source.large_http2_uploads()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -151,7 +190,21 @@ impl Exchange for Pending {
         self.source.upstream_timeout()
     }
 
+    fn take_timeout_response(&mut self) -> Option<StreamResponse> {
+        match self.action.as_ref()? {
+            Action::Fill(miss) | Action::Head(miss) => {
+                let response = miss.stale_stream()?;
+                miss.notify_stale();
+                Some(response)
+            }
+            Action::Invalidate(..) => None,
+        }
+    }
+
     fn take_body_timeout(&mut self) -> Option<Arc<AtomicBool>> {
+        if self.replaced {
+            return None;
+        }
         self.source.take_body_timeout()
     }
 
@@ -161,7 +214,8 @@ impl Exchange for Pending {
         waker: &Waker,
         complete: bool,
     ) -> Result<ExchangePoll, u16> {
-        let poll = self.source.poll(worker, waker, complete)?;
+        let poll = self.source.poll(worker, waker, complete);
+        let poll = self.checked(poll)?;
         Ok(self.observe(poll, &[]))
     }
 
@@ -172,7 +226,11 @@ impl Exchange for Pending {
         complete: bool,
         hint: &mut Option<Http1BodyHint>,
     ) -> Result<ExchangePoll, u16> {
-        let poll = self.source.poll_http1(worker, waker, complete, hint)?;
+        let poll = self.source.poll_http1(worker, waker, complete, hint);
+        let poll = self.checked(poll)?;
+        if self.replaced {
+            *hint = None;
+        }
         Ok(self.observe(poll, &[]))
     }
 
@@ -184,7 +242,12 @@ impl Exchange for Pending {
         hint: &mut Option<Http1BodyHint>,
         body: &mut Option<Vec<u8>>,
     ) -> Result<ExchangePoll, u16> {
-        let poll = self.source.poll_tls_http1(worker, waker, hint, body)?;
+        let poll = self.source.poll_tls_http1(worker, waker, hint, body);
+        let poll = self.checked(poll)?;
+        if self.replaced {
+            *hint = None;
+            *body = None;
+        }
         Ok(self.observe(poll, body.as_deref().unwrap_or_default()))
     }
 
@@ -197,9 +260,15 @@ impl Exchange for Pending {
         file: &mut Option<Box<crate::static_files::Transfer>>,
         body: &mut Option<Vec<u8>>,
     ) -> Result<ExchangePoll, u16> {
-        let mut poll = self
+        let poll = self
             .source
-            .poll_plain_http1(worker, waker, hint, file, body)?;
+            .poll_plain_http1(worker, waker, hint, file, body);
+        let mut poll = self.checked(poll)?;
+        if self.replaced {
+            *hint = None;
+            *file = None;
+            *body = None;
+        }
         if file.is_some() {
             // Keep the native path until both admission and allocation have
             // succeeded. A rejected file must not pay for a copying reader.
@@ -211,7 +280,7 @@ impl Exchange for Pending {
                 if let Some(slot) = self
                     .action
                     .take()
-                    .and_then(|action| action.on_status(response.status))
+                    .and_then(|action| action.on_status(response.status, &response.headers))
                     .and_then(|miss| miss.reserve_file(&response.headers, response.length))
                 {
                     (response.reader, *buffered_bytes) =

@@ -1719,7 +1719,18 @@ fn run_parity(case: crate::parity::Case) {
         channel.tick(&mut session, ms).unwrap();
         std::mem::take(&mut session.logs)
     });
-    check_fields(&log, &response_fields(&mut channel.drain().as_slice()));
+    let bytes = channel.drain();
+    let mut wire = bytes.as_slice();
+    check_fields(&log, &response_fields(&mut wire));
+    if case == crate::parity::Case::TimeoutFallback {
+        let mut body = wire.to_vec();
+        if !channel.tx.finish {
+            channel.tick(&mut session, 101).unwrap();
+            body.extend(channel.drain());
+        }
+        assert!(channel.tx.finish && !channel.stream.reset);
+        assert_eq!(body, frame::data(b"stale"));
+    }
 }
 
 #[test]

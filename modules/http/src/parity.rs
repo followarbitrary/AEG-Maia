@@ -21,6 +21,8 @@ pub(crate) enum Case {
     FinalUploadWait,
     YieldingUpload,
     PendingResponse,
+    TimeoutFallback,
+    YieldingResponse,
     EmptyUpload,
     BufferedUpload,
     StreamedUpload,
@@ -88,10 +90,11 @@ impl Probe {
             Case::RejectedHead | Case::EmptyUpload => 422,
             Case::PausedUpload => 408,
             Case::PendingResponse
+            | Case::YieldingResponse
             | Case::PausedUploadIdle
             | Case::YieldingUpload
             | Case::FinalUploadWait => 504,
-            Case::BufferedUpload => 200,
+            Case::BufferedUpload | Case::TimeoutFallback => 200,
             Case::StreamedUpload => 205,
             Case::DiscardedUpload => 204,
         };
@@ -122,12 +125,17 @@ impl Probe {
                 Case::PausedUploadIdle | Case::YieldingUpload | Case::FinalUploadWait => {
                     assert_eq!(ms, 10)
                 }
-                Case::PendingResponse => assert_eq!(ms, 100),
+                Case::PendingResponse | Case::YieldingResponse | Case::TimeoutFallback => {
+                    assert_eq!(ms, 100)
+                }
                 _ => assert!(ms < 19),
             }
             let timeout = matches!(
                 self.case,
-                Case::PausedUploadIdle | Case::PendingResponse | Case::FinalUploadWait
+                Case::PausedUploadIdle
+                    | Case::PendingResponse
+                    | Case::FinalUploadWait
+                    | Case::TimeoutFallback
             );
             assert_eq!(self.timeouts.load(Ordering::Relaxed), usize::from(timeout));
             assert!(!log.request_id.is_empty());
@@ -164,7 +172,10 @@ impl Handler for Probe {
 
     fn respond(&self, ctx: &HttpContext) -> Reply {
         let headers = match self.case {
-            Case::InvalidAsyncHeader | Case::PendingResponse => {
+            Case::InvalidAsyncHeader
+            | Case::PendingResponse
+            | Case::TimeoutFallback
+            | Case::YieldingResponse => {
                 return Reply::Pending(Box::new(self.clone()));
             }
             Case::TooManyRequestIds => vec![
@@ -241,6 +252,20 @@ impl Exchange for Probe {
         self.timeouts.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn take_timeout_response(&mut self) -> Option<StreamResponse> {
+        assert_eq!(self.timeouts.load(Ordering::Relaxed), 1);
+        match self.case {
+            Case::TimeoutFallback => Some(StreamResponse::new(
+                200,
+                vec![],
+                Some(5),
+                std::io::Cursor::new(b"stale"),
+            )),
+            Case::PendingResponse | Case::FinalUploadWait => None,
+            _ => panic!("not a completed request waiting for a response"),
+        }
+    }
+
     fn poll(
         &mut self,
         _: &ExchangeContext,
@@ -272,7 +297,7 @@ impl Exchange for Probe {
                 buffered_bytes: 0,
             });
         }
-        if self.case == Case::YieldingUpload {
+        if matches!(self.case, Case::YieldingUpload | Case::YieldingResponse) {
             return Ok(ExchangePoll::Yield);
         }
         Ok(ExchangePoll::Wait(None))
@@ -415,6 +440,14 @@ macro_rules! tests {
             #[test]
             fn pending_response_uses_idle_timeout() {
                 super::run_parity(Case::PendingResponse);
+            }
+            #[test]
+            fn timeout_can_supply_an_alternate_response_before_the_head() {
+                super::run_parity(Case::TimeoutFallback);
+            }
+            #[test]
+            fn yielding_response_has_no_timeout_fallback() {
+                super::run_parity(Case::YieldingResponse);
             }
             #[test]
             fn unknown_length_empty_upload_calls_begin_body() {

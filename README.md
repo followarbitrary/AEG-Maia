@@ -685,7 +685,7 @@ region_bytes = 1048576
 
 #### HTTP 容量规划
 
-HTTP 在首次启动时预留 `http::admission` 和 `http::upstream_pool`。即使最初没有监听，这两个区域也会占用 `region_bytes`。调整 HTTP 连接数、流并发或上游组之前，请按[容量公式和跨代占用](modules/http/README.md#http-容量规划)计算所需空间。
+HTTP 在首次启动时预留准入表 `http::admission`、上游池 `http::upstream_pool` 和缓存失效计数器 `http::cache_epochs`。即使最初没有监听或未启用缓存，这三个区域也会占用 `region_bytes`。缓存失效计数器默认占 32 KiB，另计区域头、锁和对齐开销。从只预留前两个区域的版本升级时，须使用新 master，并按[容量公式和跨代占用](modules/http/README.md#http-容量规划)重新核对预算。
 
 ### 共享区访问与恢复
 

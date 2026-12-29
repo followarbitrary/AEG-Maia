@@ -1,4 +1,4 @@
-//! Shared responses must be fresh on every hit. There is no stale fallback.
+//! Compute freshness and independently bounded permissions for stale reuse.
 
 use crate::Header;
 use std::time::{Duration, SystemTime};
@@ -18,6 +18,9 @@ fn set_once<T>(field: &mut Option<T>, value: T) -> Option<()> {
 struct Control {
     shared: Option<Duration>,
     general: Option<Duration>,
+    on_error: Option<Duration>,
+    refresh: Option<Duration>,
+    revalidate: bool,
 }
 
 impl Control {
@@ -35,20 +38,20 @@ impl Control {
                     set_once(&mut self.shared, age)?;
                 } else if name.eq_ignore_ascii_case("max-age") {
                     set_once(&mut self.general, age)?;
-                } else if !name.eq_ignore_ascii_case("stale-while-revalidate")
-                    && !name.eq_ignore_ascii_case("stale-if-error")
-                {
+                } else if name.eq_ignore_ascii_case("stale-while-revalidate") {
+                    set_once(&mut self.refresh, age)?;
+                } else if name.eq_ignore_ascii_case("stale-if-error") {
+                    set_once(&mut self.on_error, age)?;
+                } else {
                     return None;
                 }
-            } else if ![
-                "public",
-                "immutable",
-                "no-transform",
-                "must-revalidate",
-                "proxy-revalidate",
-            ]
-            .iter()
-            .any(|name| directive.eq_ignore_ascii_case(name))
+            } else if directive.eq_ignore_ascii_case("must-revalidate")
+                || directive.eq_ignore_ascii_case("proxy-revalidate")
+            {
+                self.revalidate = true;
+            } else if !["public", "immutable", "no-transform"]
+                .iter()
+                .any(|name| directive.eq_ignore_ascii_case(name))
             {
                 // Includes private, no-cache and no-store.
                 return None;
@@ -58,13 +61,23 @@ impl Control {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Freshness {
+    pub age: Duration,
+    pub remaining: Duration,
+    pub on_error: Duration,
+    pub refresh: Duration,
+}
+
 /// Initial Age and time left to serve, measured at receipt of the response head.
 pub(super) fn evaluate(
     headers: &[Header],
-    ttl: Duration,
+    options: &crate::CacheConfig,
     delay: Duration,
     wall: SystemTime,
-) -> Option<(Duration, Duration)> {
+    stored_age: Option<Duration>,
+) -> Option<Freshness> {
+    let ttl = Duration::from_secs(options.ttl_secs);
     let mut control = Control::default();
     let (mut age, mut date, mut expires) = (None, None, None);
     for Header { name, value } in headers {
@@ -106,7 +119,9 @@ pub(super) fn evaluate(
     // RFC 9111 §§4.2.1, 4.2.3. After this point, only monotonic time matters.
     let date = date.unwrap_or(wall);
     let apparent = wall.duration_since(date).unwrap_or_default();
-    let initial = apparent.max(age.unwrap_or_default().checked_add(delay)?);
+    // Restoring the generated Date must not subtract a second time
+    // the fractional second lost by formatting HTTP dates.
+    let initial = stored_age.unwrap_or(apparent.max(age.unwrap_or_default().checked_add(delay)?));
     let lifetime = if let Some(limit) = control.shared.or(control.general) {
         limit
     } else if let Some(expires) = expires {
@@ -118,7 +133,21 @@ pub(super) fn evaluate(
         ttl
     };
     let remaining = lifetime.checked_sub(initial)?.min(ttl);
-    (!remaining.is_zero()).then_some((initial, remaining))
+    // s-maxage includes proxy-revalidate semantics. Explicit stale windows
+    // can narrow local policy but never activate stale reuse on their own.
+    let window = |seconds, limit: Option<Duration>| {
+        if control.revalidate || control.shared.is_some() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(seconds).min(limit.unwrap_or(Duration::MAX))
+        }
+    };
+    (!remaining.is_zero()).then_some(Freshness {
+        age: initial,
+        remaining,
+        on_error: window(options.stale_if_error_secs, control.on_error),
+        refresh: window(options.stale_while_revalidate_secs, control.refresh),
+    })
 }
 
 #[cfg(test)]
@@ -135,10 +164,43 @@ mod tests {
             .collect::<Vec<_>>();
         evaluate(
             &headers,
-            Duration::from_secs(60),
+            &crate::CacheConfig::default(),
             Duration::from_secs(2),
             SystemTime::UNIX_EPOCH + Duration::from_secs(10),
+            None,
         )
+        .map(|f| (f.age, f.remaining))
+    }
+
+    #[test]
+    fn stale_reuse_respects_revalidation_and_origin_limits() {
+        let options = crate::CacheConfig {
+            stale_if_error_secs: 15,
+            stale_while_revalidate_secs: 30,
+            ..Default::default()
+        };
+        let evaluate_control = |value: &str| {
+            evaluate(
+                &[Header {
+                    name: "Cache-Control".into(),
+                    value: value.into(),
+                }],
+                &options,
+                Duration::ZERO,
+                SystemTime::now(),
+                None,
+            )
+            .unwrap()
+        };
+        for value in ["s-maxage=120", "must-revalidate", "proxy-revalidate"] {
+            let policy = evaluate_control(value);
+            assert!(policy.on_error.is_zero() && policy.refresh.is_zero());
+        }
+        let policy = evaluate_control("stale-if-error=5, stale-while-revalidate=60");
+        assert_eq!(
+            (policy.on_error.as_secs(), policy.refresh.as_secs()),
+            (5, 30)
+        );
     }
 
     #[test]

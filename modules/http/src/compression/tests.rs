@@ -247,20 +247,27 @@ fn immutable_inline_variants_are_shared_without_a_response_cache() {
         [[routes]]
         body = "common response"
         compression = { gzip = true, brotli = true, min_length = 1 }
+        [[routes]]
+        method = "POST"
+        body = "common response"
+        compression = { gzip = true, brotli = true, min_length = 1 }
     "#,
     )
     .unwrap();
     let router = Router::new(&config).unwrap();
-    for coding in ["br", "gzip", "identity"] {
-        let mut ctx = request(&format!("Accept-Encoding: {coding}\r\n"));
-        let first = router.handle(&ctx);
-        ctx.request.version = crate::Version::Http2;
-        let Multiplexed::Inline(second) = router.respond_multiplexed(&ctx) else {
-            panic!("lost inline body ownership");
-        };
-        assert!(std::sync::Arc::ptr_eq(&first.body, &second.body));
-        if coding != "identity" {
-            assert_eq!(decode(coding, &first.body), b"common response");
+    for method in ["GET", "POST"] {
+        for coding in ["br", "gzip", "identity"] {
+            let mut ctx = request(&format!("Accept-Encoding: {coding}\r\n"));
+            ctx.request.method = method.into();
+            let first = router.handle(&ctx);
+            ctx.request.version = crate::Version::Http2;
+            let Multiplexed::Inline(second) = router.respond_multiplexed(&ctx) else {
+                panic!("lost inline body ownership");
+            };
+            assert!(std::sync::Arc::ptr_eq(&first.body, &second.body));
+            if coding != "identity" {
+                assert_eq!(decode(coding, &first.body), b"common response");
+            }
         }
     }
 }

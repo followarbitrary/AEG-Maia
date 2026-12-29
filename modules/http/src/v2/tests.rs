@@ -850,5 +850,9 @@ fn run_parity(case: crate::parity::Case) {
         client.tick_with(ms, &probe);
         std::mem::take(&mut client.logs)
     });
-    check_fields(&log, &split_response(&client.peer.wire).0);
+    let (fields, body) = split_response(&client.peer.wire);
+    check_fields(&log, &fields);
+    if case == crate::parity::Case::TimeoutFallback {
+        assert_eq!(body, b"stale");
+    }
 }

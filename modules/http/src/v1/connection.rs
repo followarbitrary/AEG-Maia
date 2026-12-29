@@ -497,17 +497,19 @@ impl State {
             let idle = self.last_activity + Duration::from_millis(config.idle_timeout_ms);
             return Some(socket.deadline(config, idle));
         }
+        if let Some(pending) = &self.pending {
+            return ResponseWait::head_deadline(
+                pending.exchange.as_ref(),
+                config,
+                self.last_activity,
+            );
+        }
         let idle = if self.keep_alive_between_requests() {
-            Duration::from_millis(config.effective_keep_alive_timeout_ms())
+            config.effective_keep_alive_timeout_ms()
         } else {
-            self.pending
-                .as_ref()
-                .map_or(ResponseWait::Idle, |p| {
-                    ResponseWait::for_exchange(p.exchange.as_ref())
-                })
-                .duration(config)
+            config.idle_timeout_ms
         };
-        self.last_activity.checked_add(idle)
+        self.last_activity.checked_add(Duration::from_millis(idle))
     }
 
     fn active_request_deadline(&self, config: &HttpConfig) -> Option<Instant> {
@@ -1694,7 +1696,18 @@ impl State {
                     }),
                 )
             }
-            Err(status) => (Err(status), None),
+            Err(status) => {
+                let fallback = match &mut self.pending {
+                    Some(Pending {
+                        exchange: Work::Http(exchange),
+                        ..
+                    }) if expired && status == 504 => {
+                        crate::timeout::take_response(exchange.as_mut(), self.paused)
+                    }
+                    _ => None,
+                };
+                (fallback.map(Reply::Stream).ok_or(status), None)
+            }
         };
         if upload.is_none() || self.pending.is_some() {
             self.paused = None;

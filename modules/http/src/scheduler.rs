@@ -190,13 +190,18 @@ impl Wake for Signal {
 
 impl Signal {
     fn notify_timer(&self) {
-        let previous =
-            self.continuation
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-                    matches!(state, IDLE | SATISFIED).then_some(TIMER_ONLY)
-                });
-        if previous == Ok(IDLE) {
-            self.enqueue();
+        let mut state = self.continuation.load(Ordering::Acquire);
+        while matches!(state, IDLE | SATISFIED) {
+            match self.continuation.compare_exchange_weak(
+                state,
+                TIMER_ONLY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(IDLE) => return self.enqueue(),
+                Ok(_) => return, // SATISFIED already has an entry in the queue.
+                Err(observed) => state = observed,
+            }
         }
     }
 

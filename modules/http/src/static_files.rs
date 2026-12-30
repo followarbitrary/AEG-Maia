@@ -474,10 +474,8 @@ impl Files {
 
     fn read_block(&self, length: u64) -> (usize, Option<LargeBlock>) {
         if length >= LARGE_BLOCK as u64
-            && self
-                .large_blocks
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-                .is_ok()
+            && crate::admission::try_update_count(&self.large_blocks, |n| n.checked_sub(1))
+                .is_some()
         {
             let credit = LargeBlock(self.large_blocks.clone());
             // Leave another block of headroom for transport buffers. A busy

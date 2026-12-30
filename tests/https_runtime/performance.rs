@@ -198,10 +198,10 @@ fn http3_window_transfer() {
                 let mut peer = accept_origin(&origin);
                 peer.set_read_timeout(Some(WAIT)).unwrap();
                 let mut reader = BufReader::new(&peer);
-                let head = read_head(&mut reader).to_ascii_lowercase();
-                assert!(head.contains(&format!("content-length: {}\r\n", file.len())));
+                read_chunked_upload_head(&mut reader);
                 let mut body = vec![0; file.len()];
-                reader.read_exact(&mut body).unwrap();
+                read_chunks(&mut reader, &mut body);
+                assert_eq!(read_head(&mut reader), "0\r\n\r\n");
                 assert!(body == file);
                 peer.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",

@@ -36,11 +36,9 @@ struct Charge(usize);
 impl Charge {
     fn reserve(body: usize) -> Option<Self> {
         let bytes = body.checked_add(crate::types::MAX_RESPONSE_HEADER_BYTES + 8192)?;
-        PENDING
-            .fetch_update(Relaxed, Relaxed, |used| {
-                used.checked_add(bytes).filter(|&n| n <= MAX_PENDING_BYTES)
-            })
-            .ok()?;
+        crate::admission::try_update_count(&PENDING, |used| {
+            used.checked_add(bytes).filter(|&n| n <= MAX_PENDING_BYTES)
+        })?;
         Some(Self(bytes))
     }
 }

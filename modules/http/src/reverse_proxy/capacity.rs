@@ -29,12 +29,8 @@ impl Limit {
     }
 
     pub(super) fn acquire(self: &Arc<Self>) -> Option<Permit> {
-        self.used
-            .fetch_update(Relaxed, Relaxed, |used| {
-                (used < self.max).then_some(used + 1)
-            })
-            .ok()
-            .map(|_| Permit(self.clone()))
+        crate::admission::try_update_count(&self.used, |used| (used < self.max).then(|| used + 1))?;
+        Some(Permit(self.clone()))
     }
 }
 
@@ -104,6 +100,17 @@ pub(super) fn socket_limit() -> Arc<Limit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saturated_socket_limit_rejects_without_wrapping() {
+        let limit = Limit::new(usize::MAX);
+        limit.used.store(usize::MAX - 1, Relaxed);
+        let last = limit.acquire().unwrap();
+        assert!(limit.acquire().is_none());
+        assert_eq!(limit.used(), usize::MAX);
+        drop(last);
+        assert_eq!(limit.used(), usize::MAX - 1);
+    }
 
     #[test]
     fn proxy_concurrency_fd_headroom_covers_idle_and_active_sockets() {

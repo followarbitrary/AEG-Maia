@@ -33,8 +33,7 @@ impl Snapshot {
             return None;
         }
         let cap = (limit.rlim_cur / 16).min(128) as usize;
-        OPEN.fetch_update(Relaxed, Relaxed, |n| (n < cap).then_some(n + 1))
-            .ok()?;
+        crate::admission::try_update_count(&OPEN, |n| (n < cap).then(|| n + 1))?;
         // SAFETY: static nul-terminated name. A successful call returns a
         // fresh descriptor whose only owner is the File constructed below.
         let fd = unsafe {

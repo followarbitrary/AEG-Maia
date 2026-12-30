@@ -602,13 +602,29 @@ fn read_head(reader: &mut impl BufRead) -> String {
     head
 }
 
+// H3 uploads stream to HTTP/1.1 in chunks to preserve possible trailers.
+fn read_chunked_upload_head(reader: &mut impl BufRead) {
+    let head = read_head(reader).to_ascii_lowercase();
+    assert!(head.starts_with("put /upload http/1.1\r\n"), "{head}");
+    assert!(
+        head.contains("\r\ntransfer-encoding: chunked\r\n"),
+        "{head}"
+    );
+    assert!(!head.contains("\r\ncontent-length:"), "{head}");
+}
+
+fn read_data_chunk_size(reader: &mut impl BufRead, remaining: usize) -> usize {
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let size = usize::from_str_radix(line.strip_suffix("\r\n").unwrap(), 16).unwrap();
+    assert!((1..=remaining).contains(&size), "chunk size {size}");
+    size
+}
+
 // Allow the proxy to split an origin chunk at any byte boundary.
 fn read_chunks(reader: &mut impl BufRead, mut remaining: &mut [u8]) {
     while !remaining.is_empty() {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let size = usize::from_str_radix(line.strip_suffix("\r\n").unwrap(), 16).unwrap();
-        assert!((1..=remaining.len()).contains(&size), "chunk size {size}");
+        let size = read_data_chunk_size(reader, remaining.len());
         let (chunk, rest) = remaining.split_at_mut(size);
         reader.read_exact(chunk).unwrap();
         let mut crlf = [0; 2];
@@ -1114,7 +1130,8 @@ fn http3_verified_reload_and_udp_only_listener() {
     }
     // At 1 KiB/s the upload cannot finish before curl's 6 s deadline.
     // The origin replies after the first byte, while the client has more to send.
-    fs::write(runtime.directory.0.join("upload.bin"), [9; 32768]).unwrap();
+    const UPLOAD_SIZE: usize = 32 * 1024;
+    fs::write(runtime.directory.0.join("upload.bin"), [9; UPLOAD_SIZE]).unwrap();
     let mut upload = http3_client(
         &runtime,
         "/upload",
@@ -1129,9 +1146,8 @@ fn http3_verified_reload_and_udp_only_listener() {
     );
     let mut upstream = accept_origin(&origin);
     let mut reader = BufReader::new(&upstream);
-    let head = read_head(&mut reader).to_ascii_lowercase();
-    assert!(head.starts_with("put /upload http/1.1\r\n"), "{head}");
-    assert!(head.contains("\r\ncontent-length: 32768\r\n"), "{head}");
+    read_chunked_upload_head(&mut reader);
+    read_data_chunk_size(&mut reader, UPLOAD_SIZE);
     let mut byte = [0];
     reader.read_exact(&mut byte).unwrap();
     assert_eq!(byte, [9]);

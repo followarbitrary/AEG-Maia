@@ -11,6 +11,7 @@ pub(crate) use shared::{capacity, region};
 use std::collections::BTreeMap;
 use std::hash::RandomState;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Instant;
@@ -35,6 +36,22 @@ const MIN_AVERAGE_BUDGET: usize = 32 * 1024;
 // Leave a write quantum free for the stream lease when Flows::tick
 // lends rx/tx storage to the application before polling it.
 const MIN_SPARE_BUFFER: usize = aeg_maia::net::quic::WRITE_QUANTUM;
+
+/// For quota counters only. No other data is published by the update.
+/// Recheck the budget after a race, using atomics available on Rust 1.85.
+pub(crate) fn try_update_count(
+    count: &AtomicUsize,
+    update: impl Fn(usize) -> Option<usize>,
+) -> Option<()> {
+    let mut current = count.load(Relaxed);
+    loop {
+        let next = update(current)?;
+        match count.compare_exchange_weak(current, next, Relaxed, Relaxed) {
+            Ok(_) => return Some(()),
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Refusals {
@@ -682,6 +699,20 @@ impl Drop for Lease {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn count_update_rechecks_the_limit_after_contention() {
+        let used = AtomicUsize::new(0);
+        let result = try_update_count(&used, |n| {
+            if n == 0 {
+                // A competing reservation takes the last slot before our CAS.
+                used.fetch_add(1, Relaxed);
+            }
+            (n < 1).then_some(n + 1)
+        });
+        assert!(result.is_none());
+        assert_eq!(used.load(Relaxed), 1);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

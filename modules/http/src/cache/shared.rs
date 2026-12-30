@@ -3,6 +3,7 @@
 use crate::{HttpConfig, config::RoutingScope};
 use aeg_maia::memory::{LayoutKind, Region, RegionSpec, SharedMemory, ZoneSpec};
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -80,6 +81,7 @@ impl Scope {
 
 pub(crate) struct Epochs {
     counters: Region,
+    slots: u64,
     nonce: [u8; 16],
 }
 
@@ -106,7 +108,12 @@ impl Epochs {
         let mut nonce = [0; 16];
         nonce[..8].copy_from_slice(&counters.header().map_err(error)?.seed.to_le_bytes());
         nonce[8..].copy_from_slice(&admission.header().map_err(error)?.seed.to_le_bytes());
-        Ok(Arc::new(Self { counters, nonce }))
+        let slots = (spec.bytes / size_of::<u64>()) as u64;
+        Ok(Arc::new(Self {
+            counters,
+            slots,
+            nonce,
+        }))
     }
 
     pub(crate) fn nonce(&self) -> [u8; 16] {
@@ -114,8 +121,12 @@ impl Epochs {
     }
 
     fn counter(&self, hash: u64) -> &AtomicU64 {
-        let words = self.counters.spec().bytes / size_of::<u64>();
-        let offset = (hash % words as u64) as usize * size_of::<u64>();
+        let slot = if self.slots.is_power_of_two() {
+            hash & (self.slots - 1)
+        } else {
+            hash % self.slots
+        };
+        let offset = slot as usize * size_of::<u64>();
         self.counters
             .atomic(0, offset)
             .expect("checked atomic zone")
@@ -127,8 +138,13 @@ impl Epochs {
         self.counter(!u64::from_le_bytes(target[..8].try_into().unwrap()))
     }
 
-    pub(super) fn revision(&self, target: &[u8; 32]) -> u64 {
-        self.notification(target).load(Ordering::Acquire)
+    pub(super) fn revision(&self, target: &[u8; 32]) -> Option<NonZeroU64> {
+        // Reserve None for unchecked entries. At u64::MAX use a full scan.
+        NonZeroU64::new(
+            self.notification(target)
+                .load(Ordering::Acquire)
+                .wrapping_add(1),
+        )
     }
 
     fn counters<'a>(
@@ -262,8 +278,8 @@ pub(super) mod tests {
                 .any(|h| h.name.eq_ignore_ascii_case("age"))
         };
         assert!(!hit());
-        assert!(hit());
         VERSION_CHECKS.set(0);
+        assert!(hit());
         assert!(hit());
         let steady_checks = VERSION_CHECKS.get();
         assert_eq!(writer.handle(&request("POST")).status, 204);
@@ -308,7 +324,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn steady_shared_hits_skip_endpoint_scans_until_a_write() {
+    fn shared_hits_skip_endpoint_scans_from_publication_until_a_write() {
+        let single = ("listen = ['127.0.0.1:8081']", None);
         let shared = (
             "listen = ['127.0.0.1:8080','127.0.0.1:8081','127.0.0.1:8083']",
             None,
@@ -321,6 +338,7 @@ pub(super) mod tests {
             "[[listeners]]\naddress = '127.0.0.1:8082'",
             Some("tcp/127.0.0.1:8082"),
         );
+        assert_eq!(check_reload(single, single, false, true), 0);
         assert_eq!(check_reload(shared, shared, false, true), 0);
         assert_eq!(check_reload(local, shared, false, true), 0);
         assert_eq!(check_reload(other, shared, false, false), 0);
@@ -455,6 +473,22 @@ pub(super) mod tests {
             drop(handler.respond(&req));
             assert!(pending.stale_reply(false).is_none(), "{method}");
             assert!(!stale().stale);
+        }
+    }
+
+    #[test]
+    fn epoch_offsets_preserve_modulo_for_all_zone_sizes() {
+        for slots in [1, 3, 16, 31, 64] {
+            let spec =
+                ZoneSpec::atomic("http::cache_epochs", slots * size_of::<u64>()).schema(1, SCHEMA);
+            let zones = [ZoneSpec::raw("http::admission", 8), spec];
+            let memory = Arc::new(SharedMemory::create_with_zones(4096, &zones).unwrap());
+            let epochs = Epochs::attach(&memory).unwrap();
+            for hash in [0, 1, slots as u64, u64::MAX - 1, u64::MAX] {
+                let offset = (hash % slots as u64) as usize * size_of::<u64>();
+                let expected = epochs.counters.atomic(0, offset).unwrap();
+                assert!(std::ptr::eq(epochs.counter(hash), expected));
+            }
         }
     }
 

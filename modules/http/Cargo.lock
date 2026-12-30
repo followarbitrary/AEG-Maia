@@ -315,6 +315,7 @@ dependencies = [
  "flate2",
  "httpdate",
  "libc",
+ "lru-slab",
  "memchr",
  "rcgen",
  "regex",

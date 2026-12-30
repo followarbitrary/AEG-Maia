@@ -104,6 +104,38 @@ fn host_raw_query_and_negotiated_encoding_select_distinct_representations() {
 }
 
 #[test]
+fn read_keys_match_write_targets_without_normalizing_ports_or_raw_uris() {
+    let uri = "/page?q=%61";
+    for host in [
+        "Example.TEST:80",
+        "example.test:80",
+        "[FE80::1]:8080",
+        "MiXeD.",
+    ] {
+        let ctx = request("GET", uri, &format!("Accept: */*\r\nhOsT: {host}"));
+        let key = super::key(&ctx, super::CacheKind::Inline).unwrap();
+        let write = request("POST", uri, &format!("Host: {}", host.to_ascii_lowercase()));
+        assert_eq!(key.0, super::target(&write));
+        let mut duplicate = ctx.request;
+        duplicate.headers.push(Header {
+            name: "Host".into(),
+            value: "other".into(),
+        });
+        assert!(super::key(&duplicate, super::CacheKind::Inline).is_none());
+    }
+    let get = request("GET", uri, "Host: Example.TEST:80");
+    let read = super::key(&get, super::CacheKind::Inline).unwrap();
+    assert_ne!(
+        read.0,
+        super::target(&request("POST", uri, "Host: example.test"))
+    );
+    assert_ne!(
+        read.0,
+        super::target(&request("POST", "/page?q=a", "Host: example.test:80"))
+    );
+}
+
+#[test]
 fn bypass_requests_neither_read_nor_replace_a_public_entry() {
     let router = router(&[]);
     let public = call(&router, "GET", "/", "Host: a");

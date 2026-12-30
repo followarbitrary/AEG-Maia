@@ -23,6 +23,7 @@ use std::time::Instant;
 #[cfg(target_os = "linux")]
 pub(crate) use store::SnapshotReader;
 pub use store::StoredBody;
+pub(crate) use store::recycle_hit_headers;
 use store::{Lookup, Miss, State};
 
 type Target = [u8; 32];
@@ -38,12 +39,17 @@ fn field(hash: &mut Context, value: &str) {
 }
 
 fn target(req: &Request) -> Target {
+    target_with_host(req, req.host().unwrap_or_default())
+}
+
+fn target_with_host(req: &Request, host: &str) -> Target {
     let mut hash = Context::new(&SHA256);
     hash.update(&[u8::from(req.tls.is_some())]);
-    field(
-        &mut hash,
-        &req.host().unwrap_or_default().to_ascii_lowercase(),
-    );
+    if host.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        field(&mut hash, &host.to_ascii_lowercase());
+    } else {
+        field(&mut hash, host);
+    }
     field(&mut hash, &req.uri);
     hash.finish().as_ref().try_into().unwrap()
 }
@@ -55,14 +61,16 @@ fn key(req: &Request, kind: CacheKind) -> Option<Key> {
     // A built-in static handler without Vary serves identical bytes and
     // headers across browser profiles. Still apply every request bypass.
     let mut variant = None;
-    let mut has_host = false;
+    let mut host = None;
     let mut has_length = false;
     for h in &req.headers {
         if !crate::types::valid_header_value(&h.value) {
             return None;
         }
-        if h.name.eq_ignore_ascii_case("host") && !has_host {
-            has_host = true;
+        if h.name.eq_ignore_ascii_case("host") {
+            if host.replace(h.value.as_str()).is_some() {
+                return None;
+            }
         } else if h.name.eq_ignore_ascii_case("content-length") && !has_length && h.value == "0" {
             has_length = true;
         } else if h.name.eq_ignore_ascii_case("connection")
@@ -98,9 +106,9 @@ fn key(req: &Request, kind: CacheKind) -> Option<Key> {
             }
         }
     }
-    has_host.then(|| {
+    host.map(|host| {
         let digest = variant.map_or([0; 32], |hash| hash.finish().as_ref().try_into().unwrap());
-        Key(target(req), digest)
+        Key(target_with_host(req, host), digest)
     })
 }
 

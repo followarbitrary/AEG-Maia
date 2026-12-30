@@ -11,6 +11,61 @@ fn read(client: &mut Client, bytes: &[u8], hit: bool) {
     assert_eq!(response.headers.contains_key("age"), hit);
 }
 
+#[test]
+fn cached_headers_do_not_cross_legacy_and_independent_listeners() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut runtime =
+        Runtime::start_configured("cache-listeners", "root", &["edge.test"], |text| {
+            drop(socket);
+            format!(
+                r#"{text}
+[[modules.http.routes]]
+path = "/data"
+body = "legacy"
+headers = {{ "X-Legacy" = "yes" }}
+cache = {{}}
+
+[[modules.http.listeners]]
+address = "{address}"
+[[modules.http.listeners.sites]]
+server_names = ["edge.test"]
+[[modules.http.listeners.sites.routes]]
+path = "/data"
+body = "local"
+cache = {{}}
+[[modules.http.listeners.sites.routes]]
+path = "/data"
+method = "POST"
+status = 204
+"#
+            )
+        });
+    let mut legacy = runtime.connect();
+    let mut local = Client::connect(address).unwrap();
+    read(&mut legacy, b"legacy", false);
+    read(&mut local, b"local", false);
+    // Both connections run on the same worker and reuse its field buffers.
+    for _ in 0..3 {
+        legacy.send(GET);
+        let first = legacy.response(false);
+        assert_eq!(first.body, b"legacy");
+        assert_eq!(first.header("x-legacy"), "yes");
+        assert!(first.headers.contains_key("age"));
+        local.send(GET);
+        let second = local.response(false);
+        assert_eq!(second.body, b"local");
+        assert!(!second.headers.contains_key("x-legacy"));
+        assert!(second.headers.contains_key("age"));
+        assert_ne!(first.header("x-request-id"), second.header("x-request-id"));
+    }
+    local.send("POST /data HTTP/1.1\r\nHost: EDGE.test\r\nContent-Length: 0\r\n\r\n");
+    assert_eq!(local.response(false).status, 204);
+    read(&mut local, b"local", false);
+    read(&mut local, b"local", true);
+    runtime.stop();
+}
+
 fn files(directory: TempDirectory, policy: &str) -> (Runtime, PathBuf) {
     let site = directory.0.join("site");
     fs::create_dir(&site).unwrap();

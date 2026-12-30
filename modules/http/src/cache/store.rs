@@ -1,6 +1,8 @@
 //! One bounded LRU per route. Ready entries and unfinished response copies
 //! share both limits. Cache pressure never blocks an ordinary response.
 
+#[cfg(test)]
+mod benchmark;
 #[cfg(target_os = "linux")]
 mod snapshot;
 use super::{Cache, Key, Target, disk, flight::Leader, freshness, shared::Epochs};
@@ -10,6 +12,7 @@ use crate::types::{
 };
 use crate::{Header, Reply, Response, StreamResponse};
 use aeg_maia::timer::{TimerId, TimerService};
+use lru_slab::LruSlab;
 #[cfg(target_os = "linux")]
 pub(crate) use snapshot::SnapshotReader;
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,6 +71,22 @@ impl Drop for Entry {
 
 pub struct StoredBody(Arc<Entry>);
 
+// Only the HTTP/1 encoder returns these fields, after copying them to the
+// wire. Use the parser's size limits and scrubbing rules, but a separate
+// slot so a cache hit cannot take the spare request head.
+thread_local! {
+    static HIT_HEADERS: std::cell::Cell<Vec<Header>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+pub(crate) fn recycle_hit_headers(mut headers: Vec<Header>) {
+    if headers.capacity() <= 4 && headers.last().is_some_and(|h| h.name == "Age") {
+        // A resumed stream starts with an exact-size head. Grow it only
+        // after encoding, when we know it can return to this worker's slot.
+        headers.reserve_exact(4 - headers.len());
+        HIT_HEADERS.set(crate::v1::parser::recycled_fields(headers));
+    }
+}
+
 impl AsRef<[u8]> for StoredBody {
     fn as_ref(&self) -> &[u8] {
         self.0.body.bytes()
@@ -80,15 +99,34 @@ impl Entry {
     }
 
     fn reply(self: Arc<Self>, now: Instant, payload: Option<&mut Option<StoredBody>>) -> Reply {
-        let mut headers = Vec::with_capacity(self.headers.len() + 1);
-        headers.extend_from_slice(&self.headers);
         let age = self
             .age
-            .saturating_add(now.saturating_duration_since(self.received));
-        headers.push(Header {
-            name: "Age".into(),
-            value: age.as_secs().to_string(),
-        });
+            .saturating_add(now.saturating_duration_since(self.received))
+            .as_secs();
+        // A follower or disk read resumes through the generic lookup. Let it
+        // consume an idle, scrubbed head too. Only a buffered HTTP/1 hit
+        // should create a new four-slot head when no spare is available.
+        let spare = (self.headers.len() < 4)
+            .then(|| HIT_HEADERS.take())
+            .filter(|fields| {
+                !fields.is_empty() || (payload.is_some() && matches!(self.body, Body::Buffered(_)))
+            });
+        let headers = if let Some(spare) = spare {
+            let mut fields = crate::v1::parser::HeadFields::new(spare);
+            for field in &self.headers {
+                fields.push(&field.name, &field.value);
+            }
+            fields.push("Age", crate::response::Decimal::new(age).as_str());
+            fields.finish()
+        } else {
+            let mut headers = Vec::with_capacity(self.headers.len() + 1);
+            headers.extend_from_slice(&self.headers);
+            headers.push(Header {
+                name: "Age".into(),
+                value: age.to_string(),
+            });
+            headers
+        };
         match &self.body {
             Body::Buffered(bytes) => Response {
                 status: 200,
@@ -148,6 +186,8 @@ struct Fill {
 }
 
 struct Ready {
+    // Stable until removal. The sequence still ranks variants of one target.
+    slot: u32,
     order: u64,
     entry: Arc<Entry>,
     checked_at: Option<NonZeroU64>,
@@ -156,7 +196,7 @@ struct Ready {
 #[derive(Default)]
 pub(super) struct State {
     ready: BTreeMap<Arc<Key>, Ready>,
-    lru: BTreeMap<u64, Arc<Key>>,
+    lru: LruSlab<Arc<Key>>,
     pending: BTreeMap<Arc<Key>, Fill>,
     // A stale entry and its replacement may coexist, even at equal deadlines.
     deadlines: BTreeSet<(Instant, Arc<Key>, bool)>,
@@ -176,8 +216,13 @@ impl State {
     }
 
     fn remove(&mut self, key: &Key) {
-        if let Some((key, Ready { order, entry, .. })) = self.ready.remove_entry(key) {
-            self.lru.remove(&order);
+        if let Some((key, Ready { slot, entry, .. })) = self.ready.remove_entry(key) {
+            self.lru.remove(slot);
+            // Release a drained route's high-water allocation. Keep the
+            // initial slots for small caches replacing their only key.
+            if self.lru.is_empty() && self.lru.capacity() > 4 {
+                self.lru = LruSlab::new();
+            }
             self.deadlines.remove(&(entry.deadline(), key, false));
         }
     }
@@ -221,18 +266,24 @@ impl State {
         options: &crate::CacheConfig,
         charge: usize,
         replacing: &Key,
-    ) -> Option<Vec<Arc<Key>>> {
+    ) -> Option<impl Iterator<Item = Arc<Key>> + use<>> {
         let available = options.max_bytes.checked_sub(charge)?;
         let mut used = self.bytes.load(Relaxed);
         let slots = self.ready.len() + self.pending.len();
         let mut victims = Vec::new();
         if used <= available && slots < options.max_entries {
-            return Some(victims);
+            return Some(victims.into_iter().chain(None));
         }
         // A completed refresh replaces its own stale slot first. Readers
         // can still pin the old allocation after its slot is reclaimed.
         let old = self.ready.get_key_value(replacing).map(|(key, _)| key);
-        let others = self.lru.values().filter(|key| key.as_ref() != replacing);
+        // The slab iterates newest first. Plan evictions from its tail.
+        let others = self
+            .lru
+            .iter()
+            .rev()
+            .map(|(_, key)| key)
+            .filter(|key| key.as_ref() != replacing);
         for key in old.into_iter().chain(others).take(MAX_EVICTIONS) {
             let entry = &self.ready[key].entry;
             if Arc::strong_count(entry) == 1 {
@@ -240,10 +291,12 @@ impl State {
             } else if key.as_ref() != replacing {
                 continue;
             }
-            victims.push(key.clone());
-            if used <= available && slots - victims.len() < options.max_entries {
-                return Some(victims);
+            // This candidate frees one more slot. Keep the last key outside
+            // the Vec so a single replacement needs no heap allocation.
+            if used <= available && slots - victims.len() <= options.max_entries {
+                return Some(victims.into_iter().chain(Some(key.clone())));
             }
+            victims.push(key.clone());
         }
         None
     }
@@ -286,16 +339,16 @@ impl State {
                 ready,
             );
         };
-        // One or two endpoints are cheap to check directly. For larger
-        // groups, read the notification BEFORE scanning. A concurrent write
+        // Check a single counter directly. For multiple counters, read
+        // the notification BEFORE scanning. A concurrent write
         // then either participates in this scan or forces the next one.
         // Misses and expired entries must use the current full generation
         // for refill, even if only a colliding target changed a counter.
         if let Some(hit) = ready
             .as_deref_mut()
-            .filter(|hit| self.endpoints.len() > 2 && now < hit.entry.expires)
+            .filter(|hit| self.endpoints.len() > 1 && now < hit.entry.expires)
         {
-            let revision = NonZeroU64::new(epochs.revision(&key.0).wrapping_add(1));
+            let revision = epochs.revision(&key.0);
             if revision.is_some() && revision == hit.checked_at {
                 return (hit.entry.generation, ready);
             }
@@ -409,20 +462,29 @@ impl Cache {
         let mut finished = Vec::new();
         let mut state = self.lock();
         state.expire(now, &mut finished);
-        let order = state.next();
+        let latest = state.sequence;
         let (generation, ready) = state.lookup_generation(&key, now);
         let mut stale = false;
         if let Some(Ready {
-            order: tick, entry, ..
+            slot,
+            order: tick,
+            entry,
+            ..
         }) = ready
         {
             if entry.generation != generation || now >= entry.deadline() {
                 state.remove(&key);
             } else if now < entry.expires {
-                let previous = std::mem::replace(tick, order);
                 let hit = entry.clone();
-                let shared_key = state.lru.remove(&previous).unwrap();
-                state.lru.insert(order, shared_key);
+                // Promote in place without removing and reinserting a tree
+                // node under the cache lock. Repeated hits need no writes.
+                if *tick != latest {
+                    let order = latest.wrapping_add(1);
+                    *tick = order;
+                    let slot = *slot;
+                    state.sequence = order;
+                    state.lru.get_mut(slot);
+                }
                 drop(state);
                 return Lookup::Hit(hit.reply(now, payload));
             } else {
@@ -681,8 +743,8 @@ impl Miss {
                 value: current_http_date().to_string(),
             });
         }
-        // The key allocation, Arc control blocks, Entry/Fill, two ordered
-        // indexes plus the deadline set (including sparse nodes), and allocator
+        // The key allocation, Arc control blocks, Entry/Fill, key index,
+        // LRU slots, deadline set (including sparse nodes), and allocator
         // rounding all matter for small objects. The estimate is deliberately
         // conservative; max_bytes is a cache budget, not a process RSS limit.
         const ENTRY_COST: usize = 640;
@@ -896,6 +958,13 @@ impl Reservation {
 
 impl State {
     fn publish(&mut self, key: &Arc<Key>, body: Option<Body>, cache: &Cache) -> Option<Leader> {
+        // Capture the notification before validating the fill. Reading it
+        // afterwards could incorrectly acknowledge a concurrent write.
+        let checked_at = self
+            .epochs
+            .as_ref()
+            .filter(|_| self.endpoints.len() > 1)
+            .and_then(|epochs| epochs.revision(&key.0));
         if self.pending[key].generation != self.generation(key.0) {
             return self.cancel(key);
         }
@@ -917,7 +986,7 @@ impl State {
         }
         // Commit a slot replacement only once the body is complete.
         if self.ready.len() >= cache.options.max_entries {
-            let key = **self.lru.values().next().unwrap();
+            let key = **self.lru.peek(self.lru.lru().unwrap());
             self.remove(&key);
         }
         let entry = Arc::new(Entry {
@@ -953,13 +1022,19 @@ impl State {
         }
         self.deadlines
             .insert((entry.deadline(), key.clone(), false));
-        self.lru.insert(order, key.clone());
+        // The slab normally starts at four slots. A small disk front cache
+        // can keep replacing the same one or two entries indefinitely.
+        if self.lru.capacity() == 0 && cache.options.max_entries < 4 {
+            self.lru = LruSlab::with_capacity(cache.options.max_entries as u32);
+        }
+        let slot = self.lru.insert(key.clone());
         self.ready.insert(
             key.clone(),
             Ready {
+                slot,
                 order,
                 entry,
-                checked_at: None,
+                checked_at,
             },
         );
         fill.leader
@@ -999,6 +1074,30 @@ mod tests {
             .reserve(&[], Some(1))
             .unwrap()
             .publish(Body::Buffered(Arc::from([1])));
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn writes_on_either_side_of_publication_revoke_the_first_hit() {
+        let memory = crate::cache::shared::tests::mapping();
+        let writer = Epochs::attach(&memory).unwrap();
+        let store = Cache::new(&Default::default());
+        {
+            let mut state = store.lock();
+            state.epochs = Some(Epochs::attach(&memory).unwrap());
+            state.endpoints = Arc::from([0, 1 << 32]);
+        }
+        let k = key(0);
+        let filling = miss(&store, k).reserve(&[], Some(1)).unwrap();
+        writer.invalidate(&k.0, &[1 << 32]);
+        filling.publish(Body::Buffered(Arc::from([1])));
+        assert!(store.lock().ready.is_empty());
+
+        put(&store, k);
+        writer.invalidate(&k.0, &[1 << 32]);
+        miss(&store, k);
+        put(&store, k);
+        assert!(matches!(store.lookup(k, Instant::now()), Lookup::Hit(_)));
     }
 
     #[cfg(any(target_os = "linux", windows))]
@@ -1090,6 +1189,206 @@ mod tests {
     }
 
     #[test]
+    fn buffered_http1_hits_use_recyclable_fields_and_the_current_age() {
+        let store = Cache::new(&CacheConfig {
+            ttl_secs: 120,
+            ..Default::default()
+        });
+        put(&store, key(1));
+        let received = store.lock().ready[&key(1)].entry.received;
+        let response = |secs| {
+            let now = received + Duration::from_secs(secs);
+            let Lookup::Hit(Reply::Buffered(response)) = store.lookup_http1(key(1), now, &mut None)
+            else {
+                panic!("expected a buffered cache hit");
+            };
+            response
+        };
+        let other = Cache::new(&Default::default());
+        let extra = Header {
+            name: "X-Site".into(),
+            value: "other".into(),
+        };
+        miss(&other, key(1))
+            .reserve(&[extra], Some(1))
+            .unwrap()
+            .publish(Body::Buffered(Arc::from([2])));
+        let Lookup::Hit(Reply::Buffered(other)) =
+            other.lookup_http1(key(1), Instant::now(), &mut None)
+        else {
+            panic!("expected a buffered cache hit");
+        };
+        assert_eq!(other.headers[0].name, "X-Site");
+        let allocation = other.headers.as_ptr();
+        recycle_hit_headers(other.headers);
+
+        let first = response(1);
+        assert_eq!(first.headers.as_ptr(), allocation);
+        assert_eq!(first.headers.len(), 2);
+        assert_eq!(first.headers[0].name, "Date");
+        assert_eq!(first.headers[1].name, "Age");
+        assert_eq!(first.headers[1].value, "1");
+        let date = first.headers[0].value.clone();
+        recycle_hit_headers(first.headers);
+        let second = response(12);
+        assert_eq!(second.headers.as_ptr(), allocation);
+        assert_eq!(second.headers[0].value, date);
+        assert_eq!(second.headers[1].value, "12");
+    }
+
+    #[test]
+    fn cold_stream_hit_recycles_small_fields_with_a_fresh_age() {
+        drop(HIT_HEADERS.take());
+        let store = Cache::new(&CacheConfig::default());
+        miss(&store, key(1))
+            .reserve(&[], Some(1))
+            .unwrap()
+            .publish(Body::Shared(Arc::from([1])));
+        let received = store.lock().ready[&key(1)].entry.received;
+        let hit = |secs| {
+            let Lookup::Hit(Reply::Stream(reply)) =
+                store.lookup(key(1), received + Duration::from_secs(secs))
+            else {
+                panic!("expected a stream hit")
+            };
+            reply.headers
+        };
+        let first = hit(1);
+        assert_eq!(first.capacity(), 2);
+        recycle_hit_headers(first);
+        let spare = HIT_HEADERS.take();
+        assert_eq!(spare.capacity(), 4);
+        assert!(
+            spare
+                .iter()
+                .all(|h| h.name.is_empty() && h.value.is_empty())
+        );
+        let allocation = spare.as_ptr();
+        HIT_HEADERS.set(spare);
+        let next = hit(2);
+        assert_eq!(next.as_ptr(), allocation);
+        assert_eq!(next[1].name, "Age");
+        assert_eq!(next[1].value, "2");
+    }
+
+    #[test]
+    fn secondary_lookups_reuse_only_scrubbed_storage_across_routes() {
+        let source = Cache::new(&CacheConfig::default());
+        let target = Cache::new(&CacheConfig::default());
+        let k = key(1);
+        let private = Header {
+            name: "X-Site".into(),
+            value: "source".into(),
+        };
+        miss(&source, k)
+            .reserve(&[private], Some(1))
+            .unwrap()
+            .publish(Body::Buffered(Arc::from([1])));
+        miss(&target, k)
+            .reserve(&[], Some(1))
+            .unwrap()
+            .publish(Body::Shared(Arc::from([2])));
+        let Lookup::Hit(Reply::Buffered(first)) = source.lookup_http1(k, Instant::now(), &mut None)
+        else {
+            panic!("expected a buffered hit");
+        };
+        let allocation = first.headers.as_ptr();
+        assert_eq!(first.headers[0].value, "source");
+        recycle_hit_headers(first.headers);
+
+        let received = target.lock().ready[&k].entry.received;
+        let Lookup::Hit(Reply::Stream(second)) =
+            target.lookup(k, received + Duration::from_secs(2))
+        else {
+            panic!("expected a restored hit");
+        };
+        assert_eq!(second.headers.as_ptr(), allocation);
+        assert_eq!(second.headers.len(), 2);
+        assert_eq!(second.headers[0].name, "Date");
+        assert_eq!(second.headers[1].name, "Age");
+        assert_eq!(second.headers[1].value, "2");
+    }
+
+    #[test]
+    fn repeated_hits_keep_the_most_recent_slot_without_reordering() {
+        let store = Cache::new(&CacheConfig {
+            max_entries: 2,
+            ..Default::default()
+        });
+        put(&store, key(1));
+        put(&store, key(2));
+        let hit = |n| {
+            assert!(matches!(
+                store.lookup(key(n), Instant::now()),
+                Lookup::Hit(_)
+            ))
+        };
+        let order = store.lock().sequence;
+        hit(2);
+        hit(2);
+        assert_eq!(store.lock().sequence, order);
+        hit(1);
+        hit(1);
+        assert_eq!(store.lock().sequence, order + 1);
+        put(&store, key(3));
+        miss(&store, key(2));
+        hit(1);
+        hit(3);
+        assert_eq!(store.lock().lru.len(), 2);
+    }
+
+    #[test]
+    fn tiny_route_indexes_stay_within_the_configured_entry_limit() {
+        for limit in 1..4 {
+            let store = Cache::new(&CacheConfig {
+                max_entries: limit,
+                ..Default::default()
+            });
+            for n in 0..16 {
+                put(&store, key(n));
+                let state = store.lock();
+                assert_eq!(state.lru.capacity() as usize, limit);
+                assert!(state.ready.contains_key(&key(n)));
+            }
+        }
+    }
+
+    #[test]
+    fn rotating_hits_keep_stable_slots_and_evict_in_exact_recency_order() {
+        let store = Cache::new(&CacheConfig {
+            max_entries: 128,
+            ..Default::default()
+        });
+        for n in 0..128 {
+            put(&store, key(n));
+        }
+        let (slots, capacity) = {
+            let state = store.lock();
+            let slots: Vec<_> = (0..128).map(|n| state.ready[&key(n)].slot).collect();
+            (slots, state.lru.capacity())
+        };
+        // Visit every slot, including the middle of the list, in a different
+        // order than insertion. Leave one half untouched on the last pass.
+        let order = |i: usize| (i * 43 % 128) as u8;
+        for i in 0..(128 * 3 + 64) {
+            let n = order(i);
+            assert!(matches!(
+                store.lookup(key(n), Instant::now()),
+                Lookup::Hit(_)
+            ));
+            assert_eq!(store.lock().ready[&key(n)].slot, slots[n as usize]);
+        }
+        for i in 0..128 {
+            put(&store, key(128 + i as u8));
+            let state = store.lock();
+            assert!(!state.ready.contains_key(&key(order(i + 64))));
+            assert_eq!(state.ready.len(), 128);
+            assert_eq!(state.lru.len(), 128);
+            assert_eq!(state.lru.capacity(), capacity);
+        }
+    }
+
+    #[test]
     fn lru_and_ttl_are_independent_and_hits_never_extend_freshness() {
         let store = Cache::new(&CacheConfig {
             max_entries: 2,
@@ -1143,6 +1442,29 @@ mod tests {
     }
 
     #[test]
+    fn variant_limit_respects_promotions_and_slots_can_be_rebuilt_after_invalidation() {
+        let store = Cache::new(&CacheConfig::default());
+        let variant = |n| Key(key(1).0, [n; 32]);
+        for n in 0..MAX_VARIANTS as u8 {
+            put(&store, variant(n));
+        }
+        assert!(matches!(
+            store.lookup(variant(0), Instant::now()),
+            Lookup::Hit(_)
+        ));
+        put(&store, variant(MAX_VARIANTS as u8));
+        miss(&store, variant(1));
+        assert_eq!(store.lock().ready.len(), MAX_VARIANTS);
+        store.invalidate(key(1).0);
+        assert_eq!(store.lock().lru.capacity(), 0);
+        put(&store, variant(0));
+        assert!(matches!(
+            store.lookup(variant(0), Instant::now()),
+            Lookup::Hit(_)
+        ));
+    }
+
+    #[test]
     fn write_invalidates_every_variant_and_both_stages_of_a_fill() {
         let store = Cache::new(&CacheConfig::default());
         let target = key(1).0;
@@ -1161,6 +1483,31 @@ mod tests {
         let state = store.lock();
         assert!(state.ready.is_empty() && state.pending.is_empty() && state.lru.is_empty());
         assert_eq!(state.bytes.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn eviction_plan_includes_the_final_victim_and_skips_pinned_entries() {
+        let store = Cache::new(&CacheConfig::default());
+        for n in 1..=3 {
+            put(&store, key(n));
+        }
+        let state = store.lock();
+        let pinned = state.ready[&key(1)].entry.clone();
+        let options = CacheConfig {
+            max_bytes: state.bytes.load(Relaxed),
+            ..Default::default()
+        };
+        let charge = state.ready[&key(2)].entry.charge;
+        let plan = |bytes| {
+            state
+                .victims(&options, bytes, &key(4))
+                .map(|keys| keys.map(|key| key.0[0]).collect::<Vec<_>>())
+        };
+        assert_eq!(plan(charge), Some(vec![2]));
+        assert_eq!(plan(charge + 1), Some(vec![2, 3]));
+        assert_eq!(plan(options.max_bytes), None);
+        drop(pinned);
+        assert_eq!(plan(options.max_bytes), Some(vec![1, 2, 3]));
     }
 
     #[test]
@@ -1306,6 +1653,24 @@ mod tests {
             let mut slot = miss(&store, key(n)).reserve_stream(&[], Some(1)).unwrap();
             assert!(!slot.append(&[n], false));
         }
+        assert_eq!(store.lock().ready.len(), 2);
+    }
+
+    #[test]
+    fn stream_commit_evicts_the_oldest_at_completion() {
+        let store = Cache::new(&CacheConfig {
+            max_entries: 2,
+            ..Default::default()
+        });
+        put(&store, key(1));
+        put(&store, key(2));
+        let mut next = miss(&store, key(3)).reserve_stream(&[], Some(1)).unwrap();
+        assert!(matches!(
+            store.lookup(key(1), Instant::now()),
+            Lookup::Hit(_)
+        ));
+        assert!(!next.append(&[3], false));
+        miss(&store, key(2));
         assert_eq!(store.lock().ready.len(), 2);
     }
 

@@ -1937,6 +1937,7 @@ impl State {
                     self.close_after_write,
                     Some(&ctx.request_id),
                 )?;
+                crate::cache::recycle_hit_headers(response.headers);
                 if shared {
                     self.payload = Some(Payload::Shared(response.body));
                 }
@@ -1961,6 +1962,8 @@ impl State {
                 )?;
                 if complete {
                     crate::reverse_proxy::recycle_fields(response.headers);
+                } else if response.headers.last().is_some_and(|h| h.name == "Age") {
+                    crate::cache::recycle_hit_headers(response.headers);
                 } else {
                     #[cfg(target_os = "linux")]
                     if self.file.as_ref().is_some_and(|file| file.small_file()) {

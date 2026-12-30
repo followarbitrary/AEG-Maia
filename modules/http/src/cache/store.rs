@@ -675,9 +675,9 @@ impl Miss {
     ) -> Option<Reservation> {
         let options = &self.cache.options;
         let capacity = usize::try_from(length.unwrap_or(0)).ok()?;
-        if capacity > options.max_object_bytes
-            || fields.len() > MAX_HEADERS - 6 + usize::from(disk.is_some())
-        {
+        let max_fields = MAX_HEADERS - 6 + usize::from(disk.is_some());
+        let max_bytes = MAX_RESPONSE_HEADER_BYTES - 544 + 48 * usize::from(disk.is_some());
+        if capacity > options.max_object_bytes || fields.len() > max_fields {
             self.withdraw();
             return None;
         }
@@ -686,11 +686,20 @@ impl Miss {
         let mut bytes = 0usize;
         for field in fields {
             bytes = bytes.checked_add(field.name.len() + field.value.len() + 4)?;
-            if bytes > MAX_RESPONSE_HEADER_BYTES - 544 + 48 * usize::from(disk.is_some())
+            if bytes > max_bytes
                 || !is_token(&field.name)
                 || forbidden_response_header(&field.name)
                 || !valid_h2_h3_field(&field.name, &field.value)
             {
+                self.withdraw();
+                return None;
+            }
+        }
+        // A hit adds Age. Check the outgoing size without modifying the
+        // original fields that control freshness and storage.
+        if let Some(rules) = &self.cache.response_headers {
+            let (count, size) = rules.output_size(fields.iter().map(|h| (&h.name, &h.value)));
+            if count > max_fields || size > max_bytes {
                 self.withdraw();
                 return None;
             }

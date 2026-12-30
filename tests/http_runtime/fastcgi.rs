@@ -177,7 +177,8 @@ fn early_response_keeps_stdin_open_until_the_final_client_bytes() {
     origin.set_nonblocking(true).unwrap();
     let mut runtime = Runtime::start_configured("fcgi-duplex", "", &["edge.test"], |text| {
         format!(
-            "{text}\n[[modules.http.routes]]\npath='/app'\nmethod='POST'\nfastcgi_pass='{}'\n",
+            "{text}\n[[modules.http.routes]]\npath='/app'\nmethod='POST'\nfastcgi_pass='{}'\n\
+             response_set_headers = {{ X-Route = 'app' }}\nresponse_remove_headers = ['X-Powered-By']\n",
             origin.local_addr().unwrap()
         )
     });
@@ -194,9 +195,13 @@ fn split_upload(runtime: &Runtime, origin: &TcpListener, status: u16) {
     record(&mut peer.0, 1);
     stream(&mut peer.0, 4);
     assert_eq!(record(&mut peer.0, 5), b"one");
-    let head = format!("Status: {status}\r\nContent-Type: text/plain\r\n\r\nack");
+    let head =
+        format!("Status: {status}\r\nContent-Type: text/plain\r\nX-Powered-By: backend\r\n\r\nack");
     send(peer.0.get_mut(), 6, head.as_bytes());
-    assert_eq!(client.response(true).status, status);
+    let response = client.response(true);
+    assert_eq!(response.status, status);
+    assert_eq!(response.header("x-route"), "app");
+    assert!(!response.headers.contains_key("x-powered-by"));
     let mut body = Vec::new();
     while body.len() < 3 {
         assert_ne!(client.read_chunk(&mut body, 3), 0);

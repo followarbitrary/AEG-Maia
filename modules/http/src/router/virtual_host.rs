@@ -1,7 +1,7 @@
 //! Compile one host independently. No path lookup can fall through to a
 //! different host or select a listener.
 use super::{
-    Fallback, Handler, Handlers, HttpContext, MatchType, Methods, PrefixIndex, RouteConfig,
+    Fallback, Handler, Handlers, HttpContext, MatchType, Methods, PrefixIndex, Route, RouteConfig,
     Selection, matcher,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,22 +36,29 @@ impl VirtualHost {
         let mut indices = BTreeMap::new();
         // Each GET shares invalidation with writes to the same path group,
         // independently of route order and of any shared upstream handler.
-        let caches: BTreeMap<_, _> = configured
-            .iter()
-            .enumerate()
-            .filter_map(|(index, route)| {
-                let options = route.cache.as_ref()?;
-                Some((
+        let mut caches = BTreeMap::new();
+        let mut rules = Vec::with_capacity(configured.len());
+        for (index, route) in configured.iter().enumerate() {
+            let headers = crate::response::HeaderRules::compile(route)?.map(Arc::new);
+            if let Some(options) = &route.cache {
+                caches.insert(
                     (route.match_type, route.path.as_str()),
-                    crate::cache::Cache::for_route(options, site, index, cache_scope),
-                ))
-            })
-            .collect();
+                    crate::cache::Cache::for_route(
+                        options,
+                        site,
+                        index,
+                        cache_scope,
+                        headers.clone(),
+                    ),
+                );
+            }
+            rules.push(headers);
+        }
         // During reload, an in-flight write can finish on a worker whose
         // configuration has no cache for this target. A single write-only
         // wrapper per table still publishes the master-wide epoch change.
         let mut writes = None;
-        for (index, route) in configured.iter().enumerate() {
+        for (index, (route, response_headers)) in configured.iter().zip(rules).enumerate() {
             allow.insert(&route.method);
             let methods = match route.match_type {
                 MatchType::Exact => routes.entry(route.path.clone()).or_default(),
@@ -79,7 +86,13 @@ impl VirtualHost {
             let handler = match caches.get(&(route.match_type, route.path.as_str())) {
                 Some(cache) if route.method == "GET" => {
                     if let Some(purge) = cache.purge_handler() {
-                        methods.insert("PURGE".into(), purge);
+                        methods.insert(
+                            "PURGE".into(),
+                            Route {
+                                handler: purge,
+                                response_headers: None,
+                            },
+                        );
                         allow.insert("PURGE");
                     }
                     cache.bind(compress(handler))
@@ -95,13 +108,20 @@ impl VirtualHost {
                                 site,
                                 index,
                                 cache_scope,
+                                None,
                             )
                         })
                     });
                     compress(cache.bind(handler))
                 }
             };
-            methods.insert(route.method.clone(), handler);
+            methods.insert(
+                route.method.clone(),
+                Route {
+                    handler,
+                    response_headers,
+                },
+            );
         }
         if allow.contains("GET") {
             allow.insert("HEAD");
@@ -149,7 +169,7 @@ impl Router {
             }
         });
         match handler {
-            Some(handler) => Selection::Handler(handler),
+            Some(route) => Selection::Handler(&route.handler, route.response_headers.as_ref()),
             None => Selection::Fallback(&methods.not_allowed),
         }
     }

@@ -201,6 +201,54 @@ fn leave_room_for_transport_fields_on_large_handler_responses() {
 }
 
 #[test]
+fn dynamic_compression_reserves_space_for_response_header_rules() {
+    struct Large(Vec<Header>);
+    impl Handler for Large {
+        fn handle(&self, _: &HttpContext) -> Response {
+            Response {
+                status: 200,
+                headers: self.0.clone(),
+                body: vec![b'a'; 1024].into(),
+            }
+        }
+    }
+    let config: HttpConfig = toml::from_str(
+        "[[routes]]\ncompression = { gzip = true }\nresponse_add_headers = { Y = 'a' }",
+    )
+    .unwrap();
+    let (fields, bytes) = crate::config::response_limits(true);
+    // "X: " + CRLF costs five bytes. The additional "Y: a" costs six.
+    for (count, len, fits) in [
+        (fields - 1, 1, true),
+        (fields, 1, false),
+        (1, bytes - 11, true),
+        (1, bytes - 10, false),
+    ] {
+        let handler = std::sync::Arc::new(Large(vec![
+            Header {
+                name: "X".into(),
+                value: "v".repeat(len),
+            };
+            count
+        ]));
+        let router = Router::with_handler_factory(&config, |_| Ok(handler.clone())).unwrap();
+        let r = get(&router, "Accept-Encoding: gzip\r\n");
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            header(&r.headers, "content-encoding"),
+            fits.then_some("gzip")
+        );
+        if !fits {
+            assert_eq!(r.body.len(), 1024);
+            assert_eq!(
+                get(&router, "Accept-Encoding: gzip, identity;q=0\r\n").status,
+                406
+            );
+        }
+    }
+}
+
+#[test]
 fn synchronous_streams_cannot_park_without_a_waker() {
     use std::io::{self, Read};
     struct WouldBlock;

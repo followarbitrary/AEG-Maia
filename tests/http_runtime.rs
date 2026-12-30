@@ -1483,6 +1483,9 @@ fn static_file_validators_survive_cache_hits_and_precede_ranges() {
 path = "/data.txt"
 static_root = "site"
 cache = { ttl_secs = 60 }
+headers = { X-Source = "internal" }
+response_remove_headers = ["x-source"]
+response_add_headers = { X-Route = "file" }
 "#
     });
     let mut client = runtime.connect();
@@ -1490,7 +1493,10 @@ cache = { ttl_secs = 60 }
         client.send(&format!(
             "{method} /data.txt HTTP/1.1\r\nHost: localhost\r\n{fields}\r\n"
         ));
-        client.response(method == "HEAD")
+        let reply = client.response(method == "HEAD");
+        assert!(!reply.headers.contains_key("x-source"));
+        assert_eq!(reply.header("x-route"), "file");
+        reply
     };
     let full = request("GET", "");
     assert_eq!(full.status, 200);

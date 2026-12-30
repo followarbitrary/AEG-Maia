@@ -27,6 +27,11 @@ mod cache {
 }
 
 #[allow(dead_code)]
+mod response {
+    pub enum HeaderRules {}
+}
+
+#[allow(dead_code)]
 mod handlers {
     pub enum CacheKind {
         Ordinary,

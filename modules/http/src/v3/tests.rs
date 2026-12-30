@@ -779,7 +779,7 @@ fn retained_body_must_leave_room_for_stream_framing_and_one_data_fragment() {
             length: Some(4096),
             head_only: false,
         },
-        &"a".repeat(32),
+        "a".repeat(32).as_str().into(),
         u64::MAX,
         frame::headers,
     )

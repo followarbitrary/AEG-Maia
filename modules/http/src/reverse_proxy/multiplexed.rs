@@ -1182,7 +1182,7 @@ mod tests {
             ]
         );
         let wire =
-            String::from_utf8(handshake::proxy_response(&ctx, &head.headers).unwrap()).unwrap();
+            String::from_utf8(handshake::proxy_response(&ctx, head.headers).unwrap()).unwrap();
         assert!(wire.starts_with("HTTP/1.1 101 "));
         assert_eq!(wire.matches("Sec-WebSocket-Accept: ").count(), 1);
     }

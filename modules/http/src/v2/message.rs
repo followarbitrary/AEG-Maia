@@ -56,7 +56,7 @@ mod tests {
                 length,
                 head_only: false,
             },
-            id,
+            id.into(),
         )
         .map(|(fields, _)| {
             fields

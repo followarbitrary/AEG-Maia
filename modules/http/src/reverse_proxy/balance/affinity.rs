@@ -1,6 +1,7 @@
 //! Compute a deterministic preference before taking the scheduler lock.
 //! Retries reuse it and apply the current eligibility mask under that lock.
 use super::{MAX_NODES, Origin};
+use crate::response::HeaderRules;
 use crate::{Header, ProxyBalance, Request};
 use ring::digest::{self, SHA256};
 use std::net::IpAddr;
@@ -38,10 +39,22 @@ pub(in crate::reverse_proxy) enum Preference {
         index: Option<u8>,
         secure: bool,
         reserve_compression: bool,
+        response_headers: Option<Arc<HeaderRules>>,
     },
 }
 
 impl Preference {
+    // A named group can serve several routes. Only a sticky selection
+    // needs to retain the client's header budget until the origin replies.
+    pub(in crate::reverse_proxy) fn reserve_response_headers(&mut self, ctx: &crate::HttpContext) {
+        if let Self::Sticky {
+            response_headers, ..
+        } = self
+        {
+            *response_headers = ctx.response_headers.get().cloned();
+        }
+    }
+
     pub(in crate::reverse_proxy) fn buffered_bytes(&self) -> usize {
         match self {
             Self::Ranked(order) => order.len(),
@@ -137,6 +150,7 @@ impl Affinity {
                     index: index.map(|i| i as u8),
                     secure: request.tls.is_some(),
                     reserve_compression,
+                    response_headers: None,
                 };
             }
         };
@@ -177,6 +191,7 @@ impl Affinity {
             Key::Sticky(name),
             Preference::Sticky {
                 reserve_compression,
+                response_headers,
                 ..
             },
         ) = (&self.key, pref)
@@ -195,7 +210,7 @@ impl Affinity {
         // A route may still negotiate compression after the proxy returns.
         // Reserve both generated fields together. A cookie alone would let
         // shared caches replay a client's binding (RFC 9111 section 7.3).
-        let (fields, bytes) = crate::config::response_limits(*reserve_compression);
+        let (fields, _) = crate::config::response_limits(*reserve_compression);
         if status >= 500 || headers.len() + 2 > fields {
             return;
         }
@@ -204,13 +219,10 @@ impl Affinity {
                 name: "cache-control".into(),
                 value: "private, no-store".into(),
             };
-            let size = headers
-                .iter()
-                .chain([&control, &cookie])
-                .map(|h| h.name.len() + h.value.len() + 4)
-                .sum::<usize>();
-            if size <= bytes {
-                headers.extend([control, cookie]);
+            let original = headers.len();
+            headers.extend([control, cookie]);
+            if !HeaderRules::fits(response_headers.as_deref(), headers, *reserve_compression) {
+                headers.truncate(original);
             }
         }
     }

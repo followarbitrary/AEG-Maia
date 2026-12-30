@@ -38,8 +38,9 @@ impl Incoming {
             200,
             headers,
             crate::fields::ResponseMode::WebSocket,
-            &ctx.request_id,
-        )?;
+            ctx.into(),
+        )
+        .map_err(|_| crate::response::invalid_response(socket.is_proxy()))?;
         let ws = WebSocket {
             socket,
             data: std::mem::take(&mut self.data),

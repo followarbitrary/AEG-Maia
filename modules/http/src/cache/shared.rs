@@ -401,7 +401,7 @@ pub(super) mod tests {
                 .routing_scopes()
                 .map(|routing| {
                     let scope = Scope::new(&config, routing, routing.key().as_deref());
-                    Cache::for_route(&Default::default(), 0, 0, &scope).namespace(&worker)
+                    Cache::for_route(&Default::default(), 0, 0, &scope, None).namespace(&worker)
                 })
                 .collect::<std::collections::BTreeSet<_>>()
         };

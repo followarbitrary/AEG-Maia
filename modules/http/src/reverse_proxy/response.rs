@@ -1191,7 +1191,7 @@ mod tests {
                     ]
                 );
                 let downstream =
-                    String::from_utf8(handshake::proxy_response(&ctx, &result.headers).unwrap())
+                    String::from_utf8(handshake::proxy_response(&ctx, result.headers).unwrap())
                         .unwrap();
                 assert_eq!(downstream.matches("Set-Cookie: ").count(), 2);
                 assert!(downstream.contains("X-Request-Id: request-42\r\n"));

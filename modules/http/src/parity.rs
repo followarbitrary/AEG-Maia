@@ -397,10 +397,92 @@ pub(crate) fn compression(
     }
 }
 
+pub(crate) fn response_headers(
+    run: impl Fn(HttpConfig, crate::Router, &str, &str) -> (Vec<crate::fields::Field>, Vec<u8>),
+) {
+    // Use the same asynchronous handoff as a proxy without socket timing.
+    struct Origin;
+    impl Handler for Origin {
+        fn respond(&self, _: &HttpContext) -> Reply {
+            Reply::Pending(Box::new(Origin))
+        }
+    }
+    impl Exchange for Origin {
+        fn chunk(&mut self, _: &[u8]) -> Result<(), u16> {
+            unreachable!()
+        }
+
+        fn buffered_bytes(&self) -> usize {
+            0
+        }
+
+        fn poll(
+            &mut self,
+            _: &ExchangeContext,
+            _: &Waker,
+            complete: bool,
+        ) -> Result<ExchangePoll, u16> {
+            assert!(complete);
+            let headers = [
+                ("x-test", "old"),
+                ("X-TEST", "older"),
+                ("X-Hidden", "a"),
+                ("x-hidden", "b"),
+                ("set-cookie", "a=1"),
+                ("Set-Cookie", "b=2"),
+            ]
+            .map(|(name, value)| Header {
+                name: name.into(),
+                value: value.into(),
+            })
+            .into();
+            Ok(ExchangePoll::Ready {
+                response: StreamResponse::new(200, headers, Some(2), std::io::Cursor::new(b"ok")),
+                buffered_bytes: 0,
+            })
+        }
+    }
+
+    let cfg: HttpConfig = toml::from_str(
+        r#"
+        [[routes]]
+        response_set_headers = { X-Test = "new", X-New = "added" }
+        response_add_headers = { Set-Cookie = "c=3" }
+        response_remove_headers = ["X-HIDDEN", "Content-Type", "date"]
+        "#,
+    )
+    .unwrap();
+    let router = crate::Router::with_handler_factory(&cfg, |_| Ok(Arc::new(Origin))).unwrap();
+    for method in ["GET", "HEAD"] {
+        let (fields, body) = run(cfg.clone(), router.clone(), method, "identity");
+        let values = |name: &[u8]| {
+            fields
+                .iter()
+                .filter(|(k, _)| k.as_ref() == name)
+                .map(|(_, v)| std::str::from_utf8(v).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(b":status"), ["200"]);
+        assert_eq!(values(b"x-test"), ["new"]);
+        assert_eq!(values(b"x-new"), ["added"]);
+        assert!(values(b"x-hidden").is_empty());
+        assert!(values(b"content-type").is_empty());
+        assert!(values(b"date").is_empty());
+        assert_eq!(values(b"x-request-id").len(), 1);
+        assert_eq!(values(b"set-cookie"), ["a=1", "b=2", "c=3"]);
+        assert_eq!(values(b"content-length"), ["2"]);
+        assert_eq!(body, if method == "GET" { "ok" } else { "" }.as_bytes());
+    }
+}
+
 macro_rules! tests {
     () => {
         mod parity {
             use $crate::parity::Case;
+            #[test]
+            fn route_response_headers() {
+                $crate::parity::response_headers(super::run_compression);
+            }
             #[test]
             fn inline_compression() {
                 $crate::parity::compression(super::run_compression, false);

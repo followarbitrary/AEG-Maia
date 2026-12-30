@@ -6,6 +6,7 @@ use super::{
     vary,
 };
 use crate::handlers::{CacheKind, Multiplexed};
+use crate::response::HeaderRules;
 use crate::types::MAX_RESPONSE_BODY_BYTES;
 use crate::{
     BodyMode, BodySink, CompressionConfig, Exchange, ExchangeContext, ExchangePoll, Handler,
@@ -108,6 +109,7 @@ impl BodySink for Sink {
 struct Plan {
     prefs: Preferences,
     config: CompressionConfig,
+    response_headers: Option<Arc<HeaderRules>>,
     head: bool,
     range: bool,
 }
@@ -117,6 +119,7 @@ impl Plan {
         Self {
             prefs: Preferences::capture(ctx),
             config,
+            response_headers: ctx.response_headers.get().cloned(),
             head: ctx.method == "HEAD",
             range: ctx.header("range").is_some(),
         }
@@ -143,14 +146,7 @@ impl Plan {
             .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
         // Custom handlers and upstreams can use the full uncompressed
         // field budget. Leave those responses valid on every transport.
-        let (fields, bytes) = crate::config::response_limits(true);
-        if headers.len() > fields
-            || headers
-                .iter()
-                .map(|h| h.name.len() + h.value.len() + 4)
-                .sum::<usize>()
-                > bytes
-        {
+        if !HeaderRules::fits(self.response_headers.as_deref(), headers, true) {
             return (preencoded || status == 304 || self.prefs.identity())
                 .then_some(None)
                 .ok_or(());

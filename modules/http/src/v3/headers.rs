@@ -53,12 +53,12 @@ pub(super) fn response<T>(
     status: u16,
     headers: Vec<Header>,
     mode: fields::ResponseMode,
-    request_id: &str,
+    metadata: crate::response::Metadata<'_>,
     max_field_section_size: u64,
     encode: impl FnOnce(&[(&[u8], &[u8])]) -> T,
 ) -> Result<(T, bool), ResponseError> {
     let (headers, send_body) =
-        fields::response(status, headers, mode, request_id).map_err(|_| ResponseError::Invalid)?;
+        fields::response(status, headers, mode, metadata).map_err(|_| ResponseError::Invalid)?;
     let status_text = crate::response::Decimal::new(u64::from(status));
     let status = (b":status".as_slice(), status_text.as_str().as_bytes());
     // Keep the common short field list on the stack. Allocate a spill
@@ -308,7 +308,7 @@ mod tests {
                 head_only,
                 declaration: None,
             },
-            request_id,
+            request_id.into(),
             max_field_section_size,
             super::super::frame::headers,
         )
@@ -348,7 +348,7 @@ mod tests {
                     length: Some(u64::MAX),
                     head_only: false,
                 },
-                &id,
+                id.as_str().into(),
                 u64::MAX,
                 |fields| {
                     assert_eq!(fields.len(), n + 5);
@@ -475,7 +475,7 @@ mod tests {
                     head_only: false,
                     declaration: Some("x-result".into()),
                 },
-                "request",
+                "request".into(),
                 limit,
                 |fields| {
                     (

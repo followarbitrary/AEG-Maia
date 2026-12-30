@@ -26,11 +26,19 @@ fn opened(cfg: &HttpConfig, now: Instant) -> (State, ScriptedIo) {
 fn rewritten_upgrade_waits_for_access_before_consuming_a_coalesced_frame() {
     for deny in [false, true] {
         let mut cfg = HttpConfig {
-            routes: vec![RouteConfig {
-                path: "/ws".into(),
-                websocket: true,
-                ..Default::default()
-            }],
+            routes: vec![
+                RouteConfig {
+                    path: "/alias".into(),
+                    response_set_headers: [("X-Route".into(), "original".into())].into(),
+                    ..Default::default()
+                },
+                RouteConfig {
+                    path: "/ws".into(),
+                    websocket: true,
+                    response_set_headers: [("X-Route".into(), "final".into())].into(),
+                    ..Default::default()
+                },
+            ],
             phase_modules: vec![
                 toml::from_str("name='rewrite'\noptions={from='/alias',to='/ws'}").unwrap(),
                 toml::from_str("name='delay'\noptions={path='/ws',ms=10}").unwrap(),
@@ -57,6 +65,12 @@ fn rewritten_upgrade_waits_for_access_before_consuming_a_coalesced_frame() {
         let later = now + Duration::from_millis(10);
         let done = tick(&mut state, &mut io, &cfg, &router, false, later);
         assert_eq!(done.logs.len(), 1);
+        let head = std::str::from_utf8(
+            &io.output[..memchr::memmem::find(&io.output, b"\r\n\r\n").unwrap()],
+        )
+        .unwrap();
+        assert!(head.contains("X-Route: final"));
+        assert!(!head.contains("original"));
         if deny {
             assert!(!done.alive && state.websocket.is_none());
             assert_eq!(done.logs[0].status, 403);
@@ -80,6 +94,7 @@ fn only_matched_routes_upgrade_and_origin_must_match_the_transport() {
             RouteConfig {
                 path: "/ws".into(),
                 websocket: true,
+                response_add_headers: [("X-Route".into(), "ws".into())].into(),
                 ..Default::default()
             },
             RouteConfig {
@@ -132,6 +147,7 @@ fn only_matched_routes_upgrade_and_origin_must_match_the_transport() {
         }
         if status == 426 {
             assert!(wire.contains("Sec-WebSocket-Version: 13\r\n"));
+            assert!(wire.contains("X-Route: ws\r\n"));
         }
     }
 }

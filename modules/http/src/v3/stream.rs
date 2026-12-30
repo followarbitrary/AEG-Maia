@@ -193,6 +193,11 @@ impl Stream {
                 Err(Error::Http(status)) => Some(status),
             };
             if let Some(status) = status {
+                // A fallback must still fit if the route's outgoing fields
+                // exceeded the header or stream budget.
+                if let Some(http) = &mut self.context {
+                    http.response_headers.take();
+                }
                 self.mode = BodyMode::default();
                 self.source = None;
                 self.opening = None;
@@ -790,11 +795,11 @@ impl Stream {
         // Keep the context until the response is committed. An encoding or
         // capacity failure must reuse the same ID for the fallback response.
         let mut rejection_id = String::new();
-        let (id, head) = match &self.context {
-            Some(http) => (&http.request_id, http.method == "HEAD"),
+        let (metadata, head) = match &self.context {
+            Some(http) => (crate::response::Metadata::from(http), http.method == "HEAD"),
             None => {
                 rejection_id = request_id::generate(&[]).ok_or(500u16)?;
-                (&rejection_id, false)
+                (rejection_id.as_str().into(), false)
             }
         };
         let (status, fields, mode) = match &mut reply {
@@ -813,6 +818,7 @@ impl Stream {
             ),
             Reply::WebSocket(fields, socket) => {
                 self.info.buffered = socket.buffered_bytes();
+                self.info.asynchronous = socket.is_proxy();
                 (
                     200,
                     std::mem::take(fields),
@@ -833,7 +839,7 @@ impl Stream {
             status,
             fields,
             mode,
-            id,
+            metadata,
             ctx.control.max_field_section_size,
             |fields| {
                 ctx.control

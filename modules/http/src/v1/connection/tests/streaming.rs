@@ -115,6 +115,96 @@ fn pipelined_cache_hit_uses_the_second_request_id() {
 }
 
 #[test]
+fn response_header_rules_leave_room_for_age_on_cache_hits() {
+    for count in [57, 58] {
+        let cfg = HttpConfig {
+            keep_alive: false,
+            routes: vec![crate::RouteConfig {
+                cache: Some(Default::default()),
+                body: "ok".into(),
+                headers: (0..count).map(|i| (format!("X-{i}"), "v".into())).collect(),
+                response_add_headers: [("X-Tag".into(), "extra".into())].into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let router = crate::Router::new(&cfg).unwrap();
+        for i in 0..2 {
+            let now = Instant::now();
+            let mut io = ScriptedIo::new(&request("/"));
+            tick(&mut State::new(now), &mut io, &cfg, &router, false, now);
+            let wire = text(&io);
+            assert!(wire.starts_with("HTTP/1.1 200 "), "{wire}");
+            assert!(wire.contains("X-Tag: extra\r\n"));
+            assert_eq!(wire.contains("\r\nAge: "), i == 1 && count == 57);
+        }
+    }
+}
+
+#[test]
+fn proxy_response_header_rules_run_once_after_cache_lookup_and_fill() {
+    let origin = TcpListener::bind("127.0.0.1:0").unwrap();
+    origin.set_nonblocking(true).unwrap();
+    let cfg: HttpConfig = toml::from_str(&format!(
+        r#"
+        proxy_pool_max_idle = 0
+        [[routes]]
+        proxy_pass = "{}"
+        cache = {{ ttl_secs = 60 }}
+        response_set_headers = {{ cache-control = "no-store" }}
+        response_add_headers = {{ X-Tag = "edge" }}
+        response_remove_headers = ["X-Internal"]
+        "#,
+        origin.local_addr().unwrap()
+    ))
+    .unwrap();
+    let router = crate::Router::new(&cfg).unwrap();
+    let now = Instant::now();
+    let mut state = parity_state(now, &cfg);
+    let worker = state.exchanges.clone().unwrap();
+    let mut io = ScriptedIo::new(&request("/").repeat(2));
+    io.input
+        .extend(b"HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    let mut peer = None;
+    while state.requests_handled < 3 || !io.output.ends_with(b"\r\n\r\n") {
+        assert!(now.elapsed() < Duration::from_secs(3), "{}", text(&io));
+        worker.connector.dispatch_network_events().unwrap();
+        assert!(tick(&mut state, &mut io, &cfg, &router, false, now).alive);
+        if let Ok((mut stream, _)) = origin.accept() {
+            // Downstream no-store must not prevent the origin response being cached.
+            assert!(peer.is_none(), "cache hit opened a second connection");
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nCache-Control: public, max-age=60\r\n\
+                      x-tag: origin\r\nX-Internal: one\r\nx-internal: two\r\n\
+                      Content-Length: 2\r\n\r\nok",
+                )
+                .unwrap();
+            peer = Some(stream);
+        }
+        std::thread::yield_now();
+    }
+    let wire = text(&io).to_ascii_lowercase();
+    let replies: Vec<_> = wire.split("http/1.1 200 ok\r\n").skip(1).collect();
+    assert_eq!(replies.len(), 3, "{wire}");
+    for (i, reply) in replies.iter().enumerate() {
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        assert_eq!(head.lines().any(|line| line.starts_with("age: ")), i > 0);
+        assert_eq!(head.matches("cache-control:").count(), 1);
+        assert!(head.contains("cache-control: no-store"));
+        assert!(!head.contains("x-internal:"));
+        let tags: Vec<_> = head
+            .lines()
+            .filter_map(|s| s.strip_prefix("x-tag: "))
+            .collect();
+        assert_eq!(tags, ["origin", "edge"]);
+        assert!(head.contains("content-length: 2"));
+        assert_eq!(body, if i == 2 { "" } else { "ok" });
+    }
+}
+
+#[test]
 fn cached_stream_sends_the_pinned_slice_through_partial_writes_without_double_charging() {
     const SIZE: usize = 128 * 1024 + 17;
     struct App(Arc<[u8]>);

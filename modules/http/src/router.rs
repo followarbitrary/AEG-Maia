@@ -22,7 +22,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Included, Unbounded};
 use std::sync::Arc;
 
-type Handlers = BTreeMap<String, Arc<dyn Handler>>;
+#[derive(Clone)]
+struct Route {
+    handler: Arc<dyn Handler>,
+    response_headers: Option<Arc<crate::response::HeaderRules>>,
+}
+
+type Handlers = BTreeMap<String, Route>;
 
 // Unmatched requests still consume and validate their framed body. Keep the
 // immutable replies in the route table, including Allow for each method group.
@@ -265,15 +271,15 @@ impl<'a> PhaseRoutes<'a> {
     fn lookup(self, ctx: &HttpContext, path: &str) -> Selection<'a> {
         match self {
             Self::Table(router) => router.lookup(ctx, path),
-            Self::Custom(h) => Selection::Handler(h),
+            Self::Custom(h) => Selection::Handler(h, None),
         }
     }
 }
 
 impl PhaseTarget<'_> {
     pub(crate) fn select(&self, ctx: &HttpContext, path: &str) -> Arc<dyn Handler> {
-        match self.routes.lookup(ctx, path) {
-            Selection::Handler(h) | Selection::Fallback(h) => h.clone(),
+        match self.routes.lookup(ctx, path).bind(ctx) {
+            Selection::Handler(h, _) | Selection::Fallback(h) => h.clone(),
         }
     }
 }
@@ -286,8 +292,22 @@ fn decoded_path(path: Cow<'_, str>) -> Option<String> {
 }
 
 enum Selection<'a> {
-    Handler(&'a Arc<dyn Handler>),
+    Handler(
+        &'a Arc<dyn Handler>,
+        Option<&'a Arc<crate::response::HeaderRules>>,
+    ),
     Fallback(&'a Arc<dyn Handler>),
+}
+
+impl Selection<'_> {
+    // Only dispatch pins the route for an asynchronous response. A caller
+    // can validate a candidate and still dispatch through a different router.
+    fn bind(self, ctx: &HttpContext) -> Self {
+        if let Self::Handler(_, Some(rules)) = self {
+            ctx.response_headers.get_or_init(|| rules.clone());
+        }
+        self
+    }
 }
 
 /// Match authorities against the accepting listener's virtual hosts.
@@ -463,6 +483,10 @@ impl VirtualHostMatcher {
     }
 
     fn lookup(&self, request: &HttpContext) -> Result<Selection<'_>, u16> {
+        Ok(self.probe(request)?.bind(request))
+    }
+
+    fn probe(&self, request: &HttpContext) -> Result<Selection<'_>, u16> {
         let (dispatch, site, path) = self.checked_target(request)?;
         Ok(dispatch.routes(site, request)?.lookup(request, &path))
     }
@@ -471,7 +495,7 @@ impl VirtualHostMatcher {
     /// handler applies. A handler's response is always final.
     pub fn select(&self, ctx: &HttpContext) -> Result<&dyn Handler, Response> {
         match self.lookup(ctx).map_err(Response::empty)? {
-            Selection::Handler(handler) => Ok(handler.as_ref()),
+            Selection::Handler(handler, _) => Ok(handler.as_ref()),
             Selection::Fallback(handler) => Err(handler.handle(ctx)),
         }
     }
@@ -494,6 +518,13 @@ impl Handler for VirtualHostMatcher {
         }))
     }
 
+    fn validate_websocket_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+        if let Selection::Handler(handler, _) = self.lookup(ctx)? {
+            handler.validate_websocket_head(ctx)?;
+        }
+        Ok(())
+    }
+
     fn websocket(&self, ctx: &HttpContext) -> Result<crate::websocket::Upgrade, Response> {
         self.select(ctx)?.websocket(ctx)
     }
@@ -504,7 +535,7 @@ impl Handler for VirtualHostMatcher {
 
     fn select_target(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
         match self.lookup(ctx)? {
-            Selection::Handler(h) | Selection::Fallback(h) => Ok(Some(h.clone())),
+            Selection::Handler(h, _) | Selection::Fallback(h) => Ok(Some(h.clone())),
         }
     }
 
@@ -529,13 +560,13 @@ impl Handler for VirtualHostMatcher {
 
     fn prepare_upload(&self, ctx: &HttpContext) -> Result<Option<Arc<dyn Handler>>, u16> {
         match self.lookup(ctx)? {
-            Selection::Handler(handler) => prepare_child(handler, ctx),
+            Selection::Handler(handler, _) => prepare_child(handler, ctx),
             Selection::Fallback(handler) => Ok(Some(handler.clone())),
         }
     }
 
     fn validate_head(&self, ctx: &HttpContext) -> Result<(), u16> {
-        if let Selection::Handler(handler) = self.lookup(ctx)? {
+        if let Selection::Handler(handler, _) = self.probe(ctx)? {
             handler.validate_head(ctx)?;
         }
         Ok(())
@@ -543,7 +574,7 @@ impl Handler for VirtualHostMatcher {
 
     fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
         match self.lookup(ctx)? {
-            Selection::Handler(handler) => handler.begin_body(ctx),
+            Selection::Handler(handler, _) => handler.begin_body(ctx),
             _ => Ok(BodyMode::Discard),
         }
     }
@@ -631,6 +662,22 @@ mod tests {
             }],
             ..HttpConfig::default()
         }
+    }
+
+    #[test]
+    fn validation_probe_does_not_select_another_routes_response_headers() {
+        let mut cfg = config(&["example.com"]);
+        cfg.routes[0].response_set_headers = [("X-Route".into(), "probe".into())].into();
+        let probe = Router::new(&cfg).unwrap();
+        cfg.routes[0].response_set_headers = [("X-Route".into(), "selected".into())].into();
+        let selected = Router::new(&cfg).unwrap();
+        let ctx = request("GET", "/hello", Some("example.com"));
+        probe.validate_head(&ctx).unwrap();
+        let mut response = selected.handle(&ctx);
+        crate::response::Metadata::from(&ctx)
+            .prepare(&mut response.headers)
+            .unwrap();
+        assert_eq!(response.headers.last().unwrap().value, "selected");
     }
 
     #[test]
@@ -997,6 +1044,7 @@ mod tests {
                     .max_by_key(|prefix| prefix.len());
                 let actual = root_routes(&router).methods_for_path(&path).map(|methods| {
                     methods.handlers["GET"]
+                        .handler
                         .handle(&request("GET", &path, Some("host")))
                         .body
                 });

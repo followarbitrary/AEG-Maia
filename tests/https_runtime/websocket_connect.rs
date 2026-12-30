@@ -171,6 +171,74 @@ fn upgrade(front: &Runtime, path: &str) -> BufReader<TlsClient> {
     client
 }
 
+// The origin's successful handshake and the proxy's edits each fit, but their
+// combined field count overflows before the downstream switch can commit.
+fn overflowing_handshake(version: &str, exercise: impl FnOnce(&Runtime)) {
+    let fields = (0..33)
+        .map(|i| format!("X-Tag-{i} = 'present'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rules = format!("response_add_headers = {{ {fields} }}\n");
+    let mut origin = server("v2", &(websocket::configure(String::new()) + &rules));
+    let routes = proxy(
+        origin.address,
+        &origin.directory.0.join("cert.pem"),
+        "v2",
+        &["/ws"],
+    );
+    let mut front = server(version, &(routes + &rules));
+    exercise(&front);
+    origin.wait_log("|uri=/ws|status=200|");
+    let events = front.wait_log("|uri=/ws|status=");
+    assert!(events.contains("|uri=/ws|status=502|"), "{events}");
+    stop(&mut front);
+    stop(&mut origin);
+}
+
+#[test]
+fn oversized_proxy_handshake_http1() {
+    overflowing_handshake("v1", |front| {
+        let head = read_head(&mut upgrade(front, "/ws")).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 502 "), "{head}");
+        assert!(!head.contains("x-tag-"), "{head}");
+        assert!(!head.contains("sec-websocket-accept:"));
+    });
+}
+
+#[test]
+fn oversized_proxy_handshake_http2() {
+    overflowing_handshake("v2", |front| {
+        let mut client = h2_client::H2Client::new(tls_client_with_alpn(front, &[b"h2"]), true);
+        websocket::send_connect(&mut client, 1, "/ws", true);
+        assert!(client.body(1).is_empty());
+    });
+}
+
+#[cfg(feature = "quic-client")]
+#[test]
+fn oversized_proxy_handshake_http3() {
+    use aeg_maia::net::tls::{ClientTlsPolicy, TlsContextManager};
+    overflowing_handshake("v3", |front| {
+        let auth = ClientTlsPolicy {
+            ca_file: Some(front.directory.0.join("cert.pem").to_str().unwrap().into()),
+            ..Default::default()
+        };
+        let tls = TlsContextManager::default()
+            .client_quic(&auth, "localhost", b"h3")
+            .unwrap();
+        let mut client = quic_workers::connect(front.address, tls.client_config().clone());
+        // Literal QPACK fields after static CONNECT, https, :authority and :path.
+        let fields = b"\0\0\xcf\xd7\x50\x09localhost\x51\x03/ws\
+                       \x27\x02:protocol\x09websocket\x27\x0esec-websocket-version\x0213";
+        let mut request = vec![1];
+        aeg_maia::net::quic::put(fields.len() as u64, &mut request);
+        request.extend_from_slice(fields);
+        let id = client.open(true).unwrap();
+        assert_eq!(client.write(id, &request).unwrap(), request.len());
+        assert!(quic_workers::response(&mut client, id).is_empty());
+    });
+}
+
 #[test]
 fn verified_upstreams_reject_wrong_ca_and_mismatched_alpn() {
     let unrelated = TempDirectory::new();

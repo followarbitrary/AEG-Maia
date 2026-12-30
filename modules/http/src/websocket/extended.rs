@@ -46,7 +46,7 @@ impl Opening {
 
     fn new(ctx: &HttpContext, handler: &dyn Handler, now: Instant) -> Box<Self> {
         let request = handler
-            .validate_head(ctx)
+            .validate_websocket_head(ctx)
             .and_then(|()| handshake::validate_extended(ctx))
             .map_err(|status| {
                 let mut response = Response::empty(status);
@@ -225,6 +225,10 @@ pub(crate) struct Step {
 }
 
 impl Socket {
+    pub(crate) fn is_proxy(&self) -> bool {
+        matches!(self, Self::Proxy(_))
+    }
+
     pub(crate) fn buffered_bytes(&self) -> usize {
         match self {
             Self::Local(local) => local

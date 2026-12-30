@@ -7,7 +7,7 @@
 | 配置任务 | 参考 |
 | --- | --- |
 | 选择传输和站点 | [按监听配置协议和 TLS](#按监听配置协议和-tls) · [按监听配置独立路由](#按监听配置独立路由) · [多协议与 ALPN](#多协议共存与-alpn) · [HTTP/1](#http1-传输与限制) · [HTTP/2](#启用-http2) · [HTTP/3](#启用-http3) · [双站点](#虚拟主机与独立站点) · [证书与 SNI](../../docs/tls.md) |
-| 处理请求 | [路由规则](#路由与运行限制) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
+| 处理请求 | [路由规则](#路由与运行限制) · [客户端响应头](#客户端响应头) · [阶段扩展](../../docs/http-phase-engine.md) · [Handler 与流式传输](#自定义-handler-和流式传输) · [响应压缩](#动态压缩与预压缩文件) · [响应缓存](#路由响应缓存) · [静态文件](#静态文件服务) |
 | 连接上游 | [FastCGI 与 PHP-FPM](#fastcgi-与-php-fpm) · [反向代理](#反向代理) · [路由级代理配置](#路由级代理配置) · [全双工与 trailers](#请求与响应转发) · [gRPC](#grpc-反向代理) · [命名组](#命名上游组) · [负载均衡和健康检查](#负载均衡和健康检查) · [上游 TLS](#上游-tls) · [连接池](#上游连接池) |
 | 建立双向会话 | [WebSocket 服务端](#websocket-服务端) · [WebSocket 反向代理](#websocket-反向代理) |
 | 部署与观测 | [资源限额与超时](#http-资源限额与超时) · [容量规划](#http-容量规划) · [可信代理和 NAT](#可信入口代理与共享-nat-出口) · [访问日志](#访问日志与请求-id) |
@@ -574,6 +574,37 @@ body = "matched a numeric item\n"
 - 内联响应处理器按原样发送 `body` 中的 UTF-8 文本，支持 JSON 字符串和自定义 Content-Type，不插入路径、正则捕获组或变量。要从磁盘读取文件，可在路由上配置 [`static_root`](#静态文件服务)。[反向代理](#反向代理)支持单个地址、路由内的节点列表和多条路由共用的命名上游组。
 - 内联响应通过 `Arc<[u8]>` 共享正文。HEAD 和 GET 共用选定的表示，只有 GET 发送正文。HTTP/1 的 Content-Length 和 chunked 两种编码都预先计算完整长度并一次分配，预算仍按实际容量扣减。自定义 `Handler` 构造 `Response` 时可用 `body: bytes.into()` 将 `Vec<u8>` 转为共享正文。
 
+### 客户端响应头
+
+在路由上配置 `response_*` 字段，控制 HTTP/1、HTTP/2、HTTP/3 客户端收到的响应头。内联、静态文件、反向代理、FastCGI 和 WebSocket 握手都支持。以下示例隐藏上游软件信息，统一设置 `X-Content-Type-Options`，并保留上游已有的 `X-Tag`。
+
+```toml
+[[modules.http.routes]]
+match_type = "prefix"
+path = "/api/"
+proxy_pass = "127.0.0.1:9000"
+response_set_headers = { X-Content-Type-Options = "nosniff" }
+response_add_headers = { X-Tag = "edge" }
+response_remove_headers = ["Server", "X-Powered-By"]
+```
+
+| 路由字段 | 客户端收到的结果 |
+| --- | --- |
+| `response_set_headers` | 同名字段全部替换为一个配置值，字段不存在时新增。 |
+| `response_add_headers` | 保留原有值及顺序，另追加一条独立字段。适合允许重复的字段，例如 `Set-Cookie`。 |
+| `response_remove_headers` | 删除所有同名字段。删除 `Date` 或 `Content-Type` 也会关闭对应的默认补值。 |
+
+字段名忽略大小写，同一路由的三项规则合计最多 64 条，每个名称只能出现一次。值是固定字符串，空字符串会发送空值。非法名称、控制字符和首尾空格会导致配置检查失败。要修改发给上游的请求头，请使用[路由级代理配置](#路由级代理配置)中的 `proxy_*_headers`。
+
+规则使用重写后最终命中的路由。内联和静态路由的 `headers` 提供初始字段。Maia 在压缩和缓存处理之后、协议编码之前应用一次规则，包含 HEAD、上游错误响应和缓存命中。修改 `Cache-Control` 只改变下游看到的值，Maia 仍按原始响应判断能否缓存。缓存命中时若无法为 `Age` 和改写后的字段预留空间，Maia 会跳过该响应的缓存写入。规则不处理未匹配路由、协议层兜底错误、`100 Continue` 和 trailers。
+
+- `Content-Length`、逐跳头、`X-Request-Id` 和 `Sec-WebSocket-*` 由协议层管理。静态路由还保留 `Accept-Ranges`、`Content-Range`、`ETag` 和 `Last-Modified`。
+- `Date`、`Age` 和 `Content-Type` 只允许设置或删除，避免与缓存或协议层生成的值重复。
+- 启用压缩时，`Content-Encoding` 由压缩模块管理，`Vary` 只允许追加。不能写入 `ETag`、`Accept-Ranges` 或内容摘要字段。
+- 使用 `sticky` 时不能替换或删除 `Set-Cookie` 和 `Cache-Control`，可以追加其他名称的应用 Cookie。
+- 改写后仍受[响应头数量和大小限制](#http-资源限额与超时)。配置检查会为静态文件的范围错误和 WebSocket 握手预留字段。WebSocket 路由保留默认 `Date` 时，最多可写入 58 个字段。
+- 如果改写后空间不足，Maia 会跳过本次 sticky Cookie 签发，动态压缩会按客户端偏好回退到原文或返回 406。最终响应头仍超限时，同步响应返回 500，异步响应返回 502。
+
 ### HTTP 资源限额与超时
 
 - **同一 master 下的所有 HTTP 监听和 worker 共用 TCP 与 QUIC 连接总数、IP 配额和缓冲预算**，包括补拉进程和正在排空的旧代。默认 `max_connections = 1024`，配置 4 个 worker 也只接纳 1024 条连接。任何 worker 都可使用空闲名额。曾按 worker 数拆分限额的部署，请按整个实例的目标配置总连接数、单 IP 限额和缓冲预算。
@@ -1001,7 +1032,7 @@ Unix 上游支持明文 HTTP/1.1 和 HTTP/2。普通请求、WebSocket 代理和
 
 ### 路由级代理配置
 
-以下选项可用于全局和站点内的 `proxy_pass`、`proxy_backends`、`proxy_upstream` 路由。它们也作用于 WebSocket 的上游握手。省略时沿用原有行为。
+以下选项可用于全局和站点内的 `proxy_pass`、`proxy_backends`、`proxy_upstream` 路由。它们也作用于 WebSocket 的上游握手。省略时沿用原有行为。要修改返回给客户端的字段，见[客户端响应头](#客户端响应头)。
 
 ```toml
 [[modules.http.routes]]

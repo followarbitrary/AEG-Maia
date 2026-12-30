@@ -675,9 +675,10 @@ impl Handler for ReverseProxyHandler {
             .then(|| crate::websocket::handshake::upstream_request(ctx))
             .transpose()
             .map_err(Response::empty)?;
-        let relay = self
+        let mut relay = self
             .prepare_relay(upstream.as_deref().unwrap_or(ctx), false, true)
             .map_err(Response::empty)?;
+        relay.preference.reserve_response_headers(ctx);
         ctx.start_upstream();
         Ok(crate::websocket::Upgrade {
             target: crate::websocket::Target::Proxy { relay, upstream },
@@ -710,7 +711,8 @@ impl Handler for ReverseProxyHandler {
     }
 
     fn begin_body(&self, ctx: &HttpContext) -> Result<BodyMode, u16> {
-        let relay = self.start(ctx, true)?;
+        let mut relay = self.start(ctx, true)?;
+        relay.preference.reserve_response_headers(ctx);
         ctx.start_upstream();
         Ok(BodyMode::Exchange(relay))
     }
@@ -719,6 +721,7 @@ impl Handler for ReverseProxyHandler {
         // Usually bodyless. A wrapping handler may also delegate here after
         // buffering a complete body. Never emit framing for bytes we lack.
         let pending = self.start(ctx, false).and_then(|mut exchange| {
+            exchange.preference.reserve_response_headers(ctx);
             if exchange
                 .upload
                 .remaining

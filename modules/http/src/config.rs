@@ -568,6 +568,12 @@ pub struct RouteConfig {
     pub status: u16,
     pub body: String,
     pub headers: BTreeMap<String, String>,
+    /// Replace all matching response fields, or insert a missing field.
+    pub response_set_headers: BTreeMap<String, String>,
+    /// Append a separate field to the response sent to the client.
+    pub response_add_headers: BTreeMap<String, String>,
+    /// Remove every instance of each named response field.
+    pub response_remove_headers: Vec<String>,
 }
 
 impl Default for RouteConfig {
@@ -602,6 +608,9 @@ impl Default for RouteConfig {
             status: 200,
             body: String::new(),
             headers: BTreeMap::new(),
+            response_set_headers: BTreeMap::new(),
+            response_add_headers: BTreeMap::new(),
+            response_remove_headers: Vec::new(),
         }
     }
 }
@@ -1019,6 +1028,11 @@ impl HttpConfig {
                             "HTTP routes[{index}]: proxy_upstream references unknown group {name:?}"
                         )
                     })?;
+                if group.balance == ProxyBalance::Sticky {
+                    route
+                        .validate_sticky_response_headers(group.sticky_cookie.as_deref())
+                        .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
+                }
                 if route.requires_quic() {
                     crate::ReverseProxyHandler::validate_quic_group(group)
                         .map_err(|error| format!("HTTP routes[{index}]: {error}"))?;
@@ -1199,6 +1213,9 @@ impl RouteConfig {
                 self.proxy_sticky_cookie.as_deref(),
             )
             .map_err(|error| format!("proxy_{error}"))?;
+        if self.proxy_balance == Some(ProxyBalance::Sticky) {
+            self.validate_sticky_response_headers(self.proxy_sticky_cookie.as_deref())?;
+        }
         if inline_proxy || self.proxy_upstream.is_some() {
             if let Some(name) = &self.proxy_upstream {
                 validate_upstream_name(name).map_err(|error| format!("proxy_upstream: {error}"))?;
@@ -1323,6 +1340,7 @@ impl RouteConfig {
                 ));
             }
         }
+        crate::response::HeaderRules::compile(self)?;
         Ok(())
     }
 }
@@ -2754,6 +2772,128 @@ mod tests {
             );
         }
         assert!(parse("version = 'v2'\n[[routes]]\nheaders = { x = 'a b' }").is_ok());
+    }
+
+    #[test]
+    fn response_header_rules_apply_to_all_route_kinds_and_reject_conflicts() {
+        for handler in [
+            "body = 'ok'\nheaders = { X-Old = 'inline' }",
+            "static_root = '.'",
+            "proxy_pass = '127.0.0.1:9000'\nproxy_set_headers = { X-Test = 'request' }",
+            "fastcgi_pass = '127.0.0.1:9000'",
+            "websocket = true",
+        ] {
+            parse(&format!(
+                "[[routes]]\n{handler}\nresponse_set_headers = {{ X-Test = 'response' }}\nresponse_add_headers = {{ X-Tag = '' }}\nresponse_remove_headers = ['x-old']"
+            )).unwrap();
+        }
+
+        for invalid in [
+            "response_remove_headers = ['Bad Name']",
+            "response_add_headers = { ':status' = '200' }",
+            r#"response_set_headers = { X = "a\r\nb" }"#,
+            "response_set_headers = { X = ' padded' }",
+            "response_add_headers = { X = '1', x = '2' }",
+            "response_add_headers = { Date = 'Wed, 30 Dec 2026 00:00:00 GMT' }",
+            "response_add_headers = { AGE = '10' }",
+            "response_add_headers = { Content-Type = 'text/plain' }",
+            "response_remove_headers = ['X', 'x']",
+            "response_set_headers = { X = 'a' }\nresponse_remove_headers = ['x']",
+            "response_add_headers = { X = 'a' }\nresponse_set_headers = { x = 'b' }",
+            "response_set_headers = { Content-Length = '2' }",
+            "response_remove_headers = ['X-REQUEST-ID']",
+            "response_add_headers = { Transfer-Encoding = 'chunked' }",
+            "response_remove_headers = ['Connection']",
+            "response_set_headers = { HTTP2-Settings = 'abc' }",
+            "websocket = true\nresponse_add_headers = { Sec-WebSocket-Protocol = 'x' }",
+            "static_root = '.'\nresponse_set_headers = { ETag = 'custom' }",
+            "compression = { gzip = true }\nresponse_remove_headers = ['Content-Encoding']",
+            "compression = { gzip = true }\nresponse_set_headers = { Vary = 'Origin' }",
+            "compression = { gzip = true }\nresponse_add_headers = { Digest = 'old' }",
+            "compression = { gzip = true }\nresponse_set_headers = { ETag = 'strong' }",
+            "response_remove_headers = ['Sec-WebSocket-Version']",
+        ] {
+            let error = parse(&format!("[[routes]]\n{invalid}")).unwrap_err();
+            assert!(error.contains("response header"), "{invalid}: {error}");
+        }
+    }
+
+    #[test]
+    fn response_header_rules_preserve_sticky_cookie_and_private_cache_control() {
+        let [global, site, inline] = balance_configs("balance='sticky'\nsticky_cookie='route'");
+        for route in [
+            format!("{global}\n[[routes]]\nproxy_upstream='api'"),
+            format!("{site}\n[[sites.routes]]\nproxy_upstream='api'"),
+            inline,
+        ] {
+            parse(&format!(
+                "{route}\nresponse_add_headers = {{ Set-Cookie = 'app=ok' }}"
+            ))
+            .unwrap();
+            for rule in [
+                "response_set_headers = { Cache-Control = 'public' }",
+                "response_remove_headers = ['SET-cookie']",
+                "response_add_headers = { set-cookie = 'route=other' }",
+            ] {
+                let error = parse(&format!("{route}\n{rule}")).unwrap_err();
+                assert!(error.contains("sticky"), "{rule}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn response_header_rules_reserve_space_for_websocket_version_errors() {
+        let mut route = RouteConfig {
+            websocket: true,
+            response_add_headers: (0..59).map(|i| (format!("X-{i}"), "v".into())).collect(),
+            ..RouteConfig::default()
+        };
+        assert!(route.validate().is_err());
+        route.response_remove_headers.push("DATE".into());
+        route.validate().unwrap();
+        route.response_remove_headers.clear();
+        route.response_add_headers.remove("X-58");
+        route.validate().unwrap();
+    }
+
+    #[test]
+    fn response_header_rules_reserve_space_for_unsatisfied_file_ranges() {
+        let mut route = RouteConfig {
+            static_root: Some(".".into()),
+            response_set_headers: [("X-Content-Type-Options".into(), "nosniff".into())].into(),
+            response_add_headers: (0..54).map(|i| (format!("X-{i}"), "v".into())).collect(),
+            ..RouteConfig::default()
+        };
+        assert!(route.validate().is_err());
+        route.response_remove_headers.push("Content-Type".into());
+        route.validate().unwrap();
+        route.response_remove_headers.clear();
+        route.response_add_headers.remove("X-53");
+        route.validate().unwrap();
+    }
+
+    #[test]
+    fn response_header_rules_share_the_configured_header_budget() {
+        let fields = (0..59)
+            .map(|i| format!("X-{i} = 'v'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let base = format!("[[routes]]\nheaders = {{ {fields} }}\n");
+        parse(&format!("{base}response_set_headers = {{ x-1 = 'ok' }}")).unwrap();
+        parse(&format!(
+            "{base}response_remove_headers = ['x-1']\nresponse_add_headers = {{ X = 'ok' }}"
+        ))
+        .unwrap();
+        assert!(parse(&format!("{base}response_add_headers = {{ X = 'v' }}")).is_err());
+        let value = "a".repeat(MAX_ROUTE_HEADER_BYTES - 5);
+        let base = format!("[[routes]]\nresponse_set_headers = {{ X = '{value}' }}\n");
+        parse(&base).unwrap();
+        assert!(parse(&format!("{base}headers = {{ Y = '' }}")).is_err());
+        let names = (0..65)
+            .map(|i| format!("'X-{i}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse(&format!("[[routes]]\nresponse_remove_headers = [{names}]")).is_err());
     }
 
     #[test]

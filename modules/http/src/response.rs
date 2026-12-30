@@ -1,5 +1,8 @@
 //! Final response rules shared by the wire encoders.
 
+mod rules;
+pub(crate) use rules::HeaderRules;
+
 use crate::exchange::Source;
 use crate::handlers::Multiplexed;
 use crate::types::{
@@ -113,14 +116,41 @@ impl TryFrom<Multiplexed> for StreamReply {
     }
 }
 
-/// Enforce the application field limit before dropping caller-supplied IDs.
-/// The transport emits exactly one ID and counts generated fields separately.
-pub(crate) fn strip_request_ids(headers: &mut Vec<Header>) -> Result<(), &'static str> {
-    if headers.len() > MAX_HEADERS {
-        return Err("too many response headers");
+/// Borrow the selected route and request ID only until the head is encoded.
+#[derive(Clone, Copy)]
+pub(crate) struct Metadata<'a> {
+    pub id: &'a str,
+    rules: Option<&'a HeaderRules>,
+}
+
+impl<'a> From<&'a crate::HttpContext> for Metadata<'a> {
+    fn from(ctx: &'a crate::HttpContext) -> Self {
+        Self {
+            id: &ctx.request_id,
+            rules: ctx.response_headers.get().map(Arc::as_ref),
+        }
     }
-    headers.retain(|h| !h.name.eq_ignore_ascii_case("x-request-id"));
-    Ok(())
+}
+
+impl<'a> From<&'a str> for Metadata<'a> {
+    fn from(id: &'a str) -> Self {
+        Self { id, rules: None }
+    }
+}
+
+impl Metadata<'_> {
+    pub(crate) fn prepare(self, headers: &mut Vec<Header>) -> Result<(), &'static str> {
+        // Check the raw count before dropping caller-supplied IDs or any
+        // other fields. Final counts include the transport's generated fields.
+        if headers.len() > MAX_HEADERS {
+            return Err("too many response headers");
+        }
+        headers.retain(|h| !h.name.eq_ignore_ascii_case("x-request-id"));
+        if let Some(rules) = self.rules {
+            rules.apply(headers);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn allows_body(status: u16) -> bool {
@@ -160,7 +190,7 @@ impl Head {
         status: u16,
         length: Option<u64>,
         headers: &[Header],
-        request_id: Option<&str>,
+        metadata: Option<Metadata<'_>>,
         mut bytes: usize,
         valid_value: impl Fn(&str, &str) -> bool,
     ) -> Result<Self, &'static str> {
@@ -178,8 +208,9 @@ impl Head {
         if headers.len() > MAX_HEADERS {
             return Err("too many response headers");
         }
-        let mut content_type = false;
-        let mut date = false;
+        let rules = metadata.and_then(|m| m.rules);
+        let mut content_type = rules.is_some_and(|r| r.omit_content_type);
+        let mut date = rules.is_some_and(|r| r.omit_date);
         for Header { name, value } in headers {
             bytes = add_header_size(bytes, name, value)?;
             if !is_token(name) || !valid_value(name, value) {
@@ -191,7 +222,7 @@ impl Head {
             content_type |= name.eq_ignore_ascii_case("content-type");
             date |= name.eq_ignore_ascii_case("date");
         }
-        if request_id.is_some_and(|id| {
+        if metadata.is_some_and(|Metadata { id, .. }| {
             id.len() > MAX_RESPONSE_HEADER_BYTES || !valid_value("x-request-id", id)
         }) {
             return Err("invalid response header");

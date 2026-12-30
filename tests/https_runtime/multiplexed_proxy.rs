@@ -21,7 +21,7 @@ fn routes(version: &str, destination: &str, paths: &[(&str, &str)]) -> String {
 }
 
 #[test]
-fn named_upstream_applies_authority_and_request_headers_per_route() {
+fn named_upstream_applies_authority_and_header_rules_per_route() {
     let sink = TcpListener::bind("127.0.0.1:0").unwrap();
     sink.set_nonblocking(true).unwrap();
     let paths = [("GET", "/custom"), ("GET", "/default")];
@@ -47,7 +47,9 @@ fn named_upstream_applies_authority_and_request_headers_per_route() {
         let config = group
             + &routes(version, destination, &paths[..1])
             + "proxy_host = 'virtual.test:8443'\nproxy_set_headers = { X-Mode = 'chosen' }\n\
-               proxy_add_headers = { X-Tag = 'two' }\nproxy_remove_headers = ['X-Remove']\n"
+               proxy_add_headers = { X-Tag = 'two' }\nproxy_remove_headers = ['X-Remove']\n\
+               response_set_headers = { X-Mode = 'downstream' }\n\
+               response_add_headers = { X-Tag = 'edge' }\nresponse_remove_headers = ['X-Internal']\n"
             + &routes(version, destination, &paths[1..]);
         let mut front = configured("v1", &config, "");
         for (_, path) in paths {
@@ -77,9 +79,20 @@ fn named_upstream_applies_authority_and_request_headers_per_route() {
                 assert_eq!(fields("x-tag: "), ["one"]);
                 assert_eq!(fields("x-remove: "), ["secret"]);
             }
-            peer.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                .unwrap();
-            assert!(read_head(&mut BufReader::new(client)).starts_with("HTTP/1.1 204 "));
+            peer.write_all(
+                b"HTTP/1.1 204 No Content\r\nConnection: close\r\nX-Mode: origin\r\n\
+                  X-Tag: one\r\nX-Internal: hidden\r\n\r\n",
+            )
+            .unwrap();
+            let reply = read_head(&mut BufReader::new(client)).to_ascii_lowercase();
+            assert!(reply.starts_with("http/1.1 204 "), "{version}: {reply}");
+            let custom = path == "/custom";
+            assert_eq!(reply.matches("x-mode: ").count(), 1);
+            assert_eq!(reply.contains("x-mode: downstream\r\n"), custom);
+            assert_eq!(reply.contains("x-mode: origin\r\n"), !custom);
+            assert!(reply.contains("x-tag: one\r\n"));
+            assert_eq!(reply.contains("x-tag: edge\r\n"), custom);
+            assert_eq!(reply.contains("x-internal: hidden\r\n"), !custom);
         }
         stop(&mut front);
         stop(&mut origin);

@@ -111,6 +111,7 @@ pub struct HttpContext {
     // A custom module handler may delegate to an unbound Router. Only that
     // path needs to pass the accepting listener through the callback.
     pub(crate) routing_listener: OnceLock<Arc<str>>,
+    pub(crate) response_headers: OnceLock<Arc<crate::response::HeaderRules>>,
 }
 
 impl std::fmt::Debug for HttpContext {
@@ -141,6 +142,7 @@ impl HttpContext {
             access_timer: None,
             pending_tls: None,
             routing_listener: OnceLock::new(),
+            response_headers: OnceLock::new(),
         }
     }
 
@@ -609,6 +611,13 @@ pub trait Handler: Send + Sync {
     #[doc(hidden)]
     fn cache_kind(&self) -> crate::handlers::CacheKind {
         crate::handlers::CacheKind::Ordinary
+    }
+
+    // A handshake can produce a final rejection (e.g. 426) before the
+    // websocket callback. Dispatchers pin the response rules at this point.
+    #[doc(hidden)]
+    fn validate_websocket_head(&self, ctx: &HttpContext) -> Result<(), u16> {
+        self.validate_head(ctx)
     }
 
     /// Accept an HTTP/1.1 WebSocket Upgrade or an HTTP/2 or HTTP/3 extended

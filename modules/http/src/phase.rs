@@ -461,6 +461,7 @@ impl HttpContext {
     pub(crate) fn for_cache_lookup(&self) -> Self {
         let mut ctx = Self::new(self.request.clone(), self.request_id.clone());
         ctx.routing_listener.clone_from(&self.routing_listener);
+        ctx.response_headers.clone_from(&self.response_headers);
         if let Some(original) = self
             .phases
             .as_ref()
@@ -487,6 +488,7 @@ impl HttpContext {
         let old = std::mem::replace(&mut self.request.uri, target);
         self.phase_state().original.get_or_insert(old);
         self.clear_upload();
+        self.response_headers.take();
         Ok(())
     }
 

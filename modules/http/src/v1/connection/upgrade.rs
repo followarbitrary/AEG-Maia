@@ -2,7 +2,6 @@
 //! There is at most one pending frame. Never resume the HTTP parser.
 
 use super::{ClientIo, Payload, Pending, READ_CHUNK, State, Work};
-use crate::types::current_http_date;
 use crate::websocket::frame::{self, Event};
 pub(super) use crate::websocket::local::Socket;
 use crate::websocket::local::Turn;
@@ -23,9 +22,18 @@ enum Accepted {
     Proxy(Box<crate::reverse_proxy::Relay>),
 }
 
+// A failed switch goes through the ordinary HTTP encoder. Do not apply
+// the route's fields a second time to a transport-generated fallback.
+pub(super) fn fallback(ctx: &mut HttpContext, status: u16) -> Response {
+    ctx.response_headers.take();
+    Response::empty(status)
+}
+
 impl Socket {
-    fn accept(ctx: &HttpContext, handler: &dyn Handler) -> Result<Accepted, Response> {
-        handler.validate_head(ctx).map_err(Response::empty)?;
+    fn accept(ctx: &mut HttpContext, handler: &dyn Handler) -> Result<Accepted, Response> {
+        handler
+            .validate_websocket_head(ctx)
+            .map_err(Response::empty)?;
         let key = handshake::validate(ctx).map_err(Response::empty)?;
         handshake::check_origin(ctx).map_err(Response::empty)?;
         let upgrade = handler.websocket(ctx)?;
@@ -33,8 +41,8 @@ impl Socket {
             Target::Local(session) => session,
             Target::Proxy { relay, .. } => return Ok(Accepted::Proxy(relay)),
         };
-        let wire =
-            handshake::response(ctx, key, upgrade.protocol.as_deref()).map_err(Response::empty)?;
+        let wire = handshake::response(ctx, key, upgrade.protocol.as_deref())
+            .map_err(|status| fallback(ctx, status))?;
         Ok(Accepted::Local(Self::new(session), wire))
     }
 }
@@ -42,7 +50,7 @@ impl Socket {
 impl State {
     pub(super) fn upgrade(
         &mut self,
-        ctx: HttpContext,
+        mut ctx: HttpContext,
         handler: &dyn Handler,
         config: &HttpConfig,
         logs: &mut Vec<AccessLog>,
@@ -56,7 +64,7 @@ impl State {
         let result = if self.draining {
             Err(Response::empty(503))
         } else {
-            match Socket::accept(&ctx, handler) {
+            match Socket::accept(&mut ctx, handler) {
                 Ok(Accepted::Local(socket, wire)) => {
                     self.websocket = Some(socket);
                     Ok(wire)
@@ -79,13 +87,26 @@ impl State {
 
     pub(super) fn finish_upgrade(
         &mut self,
-        ctx: HttpContext,
+        mut ctx: HttpContext,
         result: Result<Vec<u8>, Response>,
         config: &HttpConfig,
         logs: &mut Vec<AccessLog>,
         buffer_limit: usize,
     ) {
-        let result = result.and_then(|wire| {
+        let result = match result {
+            Ok(wire) => Ok((wire, 101)),
+            Err(response) if response.status == 426 => {
+                // Even non-WebSocket routes can receive a bad version.
+                // Keep the required version advertisement if edits overflow.
+                let mut wire = handshake::upgrade_required(&ctx);
+                if wire.is_err() && ctx.response_headers.take().is_some() {
+                    wire = handshake::upgrade_required(&ctx);
+                }
+                wire.map(|wire| (wire, 426)).map_err(Response::empty)
+            }
+            Err(response) => Err(response),
+        };
+        let result = result.and_then(|(wire, status)| {
             let bytes = self.retained_bytes().saturating_add(wire.capacity());
             if bytes > buffer_limit
                 || self
@@ -95,34 +116,29 @@ impl State {
             {
                 self.websocket = None;
                 self.tunnel = None;
-                return Err(Response::empty(503));
+                return Err(fallback(&mut ctx, 503));
             }
-            Ok(wire)
+            Ok((wire, status))
         });
         let status = match result {
-            Ok(wire) => {
-                self.close_after_write = false;
+            Ok((wire, status)) => {
+                self.close_after_write = status != 101;
+                if self.close_after_write {
+                    self.input = Vec::new();
+                }
                 self.output = wire;
-                101
+                status
             }
             Err(response) => {
                 self.input = Vec::new();
                 self.close_after_write = true;
-                if response.status != 426 || !crate::types::valid_header_value(&ctx.request_id) {
-                    let reply = if (400..=599).contains(&response.status) {
-                        Ok(response.into())
-                    } else {
-                        Err(500)
-                    };
-                    self.finish_response(ctx, reply, None, config, logs, buffer_limit);
-                    return;
-                }
-                // Upgrade and Connection are transport-owned fields.
-                self.output = format!(
-                    "HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nConnection: Upgrade, close\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\nX-Request-Id: {}\r\nDate: {}\r\n\r\n",
-                    ctx.request_id, current_http_date()
-                ).into_bytes();
-                426
+                let reply = if (400..=599).contains(&response.status) {
+                    Ok(response.into())
+                } else {
+                    Err(500)
+                };
+                self.finish_response(ctx, reply, None, config, logs, buffer_limit);
+                return;
             }
         };
         self.requests_handled = self.requests_handled.saturating_add(1);

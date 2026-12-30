@@ -114,6 +114,7 @@ fn key(req: &Request, kind: CacheKind) -> Option<Key> {
 
 pub(crate) struct Cache {
     options: CacheConfig,
+    response_headers: Option<Arc<crate::response::HeaderRules>>,
     state: Mutex<State>,
     flights: flight::Flights,
     refreshes: OnceLock<Weak<Refreshes>>,
@@ -128,7 +129,7 @@ impl Cache {
     pub(crate) fn new(options: &CacheConfig) -> Arc<Self> {
         let config = crate::HttpConfig::default();
         let scope = shared::Scope::new(&config, config.default_routing(), None);
-        Self::for_route(options, 0, 0, &scope)
+        Self::for_route(options, 0, 0, &scope, None)
     }
 
     pub(crate) fn for_route(
@@ -136,9 +137,11 @@ impl Cache {
         site: usize,
         index: usize,
         scope: &shared::Scope,
+        response_headers: Option<Arc<crate::response::HeaderRules>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             route: (site, index),
+            response_headers,
             listener_key: scope.listener_key.clone(),
             flights: flight::Flights::default(),
             refreshes: OnceLock::new(),

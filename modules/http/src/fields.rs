@@ -2,7 +2,7 @@
 //! section is mapped to the protocol-specific failure by its caller.
 
 use crate::byteclass::{Class, all};
-use crate::response::{Head, add_header_size, send_body, strip_request_ids};
+use crate::response::{Head, Metadata, add_header_size, send_body};
 use crate::types::{
     MAX_HEADERS, MAX_METHOD_BYTES, forbidden_trailer, is_token, parse_authority_ref,
     valid_h2_h3_field,
@@ -419,7 +419,7 @@ pub(crate) fn response(
     status: u16,
     mut headers: Vec<Header>,
     mode: ResponseMode,
-    request_id: &str,
+    metadata: Metadata<'_>,
 ) -> Result<(ResponseFields<'_>, bool), u16> {
     let websocket = matches!(mode, ResponseMode::WebSocket);
     let (length, head_only, declaration) = match mode {
@@ -430,12 +430,12 @@ pub(crate) fn response(
         } => (length, head_only, declaration),
         ResponseMode::WebSocket => (None, false, None),
     };
-    strip_request_ids(&mut headers).map_err(|_| 500u16)?;
+    metadata.prepare(&mut headers).map_err(|_| 500u16)?;
     let fields = Head::new(
         status,
         length,
         &headers,
-        Some(request_id),
+        Some(metadata),
         ":status: 000\r\n".len(),
         valid_h2_h3_field,
     )
@@ -448,7 +448,7 @@ pub(crate) fn response(
         date: fields.date,
         content_type: if websocket { None } else { fields.content_type },
         length: fields.length.map(crate::response::Decimal::new),
-        id: request_id,
+        id: metadata.id,
     };
     let mut bytes = fields.bytes;
     for (i, (name, value)) in output.generated().enumerate() {

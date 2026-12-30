@@ -960,9 +960,9 @@ impl Incoming {
         stream_id: u32,
         out: &mut Vec<u8>,
     ) -> Option<Final> {
-        let (id, head) = match &self.context {
-            Ok(ctx) => (ctx.request_id.as_str(), ctx.method == "HEAD"),
-            Err(rejected) => (rejected.id(), false),
+        let (metadata, head) = match &self.context {
+            Ok(ctx) => (crate::response::Metadata::from(ctx), ctx.method == "HEAD"),
+            Err(rejected) => (rejected.id().into(), false),
         };
         let mut duplex = None;
         let result = reply.and_then(|(mut response, mut source)| {
@@ -977,7 +977,7 @@ impl Incoming {
                     length: response.length,
                     head_only: head,
                 },
-                id,
+                metadata,
             )
             .map_err(|_| invalid_response(source.asynchronous))?;
             let charge = if body {
@@ -1008,7 +1008,7 @@ impl Incoming {
                     length: Some(0),
                     head_only: false,
                 },
-                id,
+                metadata.id.into(),
             )
             .expect("validated internal error");
             (status, headers, None)

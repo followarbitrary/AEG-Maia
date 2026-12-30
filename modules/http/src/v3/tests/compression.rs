@@ -227,7 +227,7 @@ fn early_error_reserves_cancellation_before_committing_headers() {
             length: Some(0),
             head_only: false,
         },
-        &"a".repeat(32),
+        "a".repeat(32).as_str().into(),
         u64::MAX,
         frame::headers,
     )

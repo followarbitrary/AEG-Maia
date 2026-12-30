@@ -1629,11 +1629,11 @@ impl State {
                     headers,
                     tail,
                 }) => {
-                    let pending = self.pending.take().expect("pending WebSocket upgrade");
+                    let mut pending = self.pending.take().expect("pending WebSocket upgrade");
                     self.paused = None;
                     self.last_activity = now;
-                    let reply = crate::websocket::handshake::proxy_response(&pending.ctx, &headers)
-                        .map_err(crate::Response::empty);
+                    let reply = crate::websocket::handshake::proxy_response(&pending.ctx, headers)
+                        .map_err(|status| upgrade::fallback(&mut pending.ctx, status));
                     if reply.is_ok() {
                         self.tunnel = Some(tunnel::Tunnel::new(
                             peer,
@@ -1908,7 +1908,8 @@ impl State {
             Reply::Stream(response) => &mut response.headers,
             Reply::Pending(_) => return Err("expected a final response".into()),
         };
-        crate::response::strip_request_ids(headers)?;
+        let metadata = crate::response::Metadata::from(ctx);
+        metadata.prepare(headers)?;
         match reply {
             Reply::Pending(_) => unreachable!(),
             Reply::Buffered(response) => {
@@ -1935,7 +1936,7 @@ impl State {
                     version,
                     head,
                     self.close_after_write,
-                    Some(&ctx.request_id),
+                    Some(metadata),
                 )?;
                 crate::cache::recycle_hit_headers(response.headers);
                 if shared {
@@ -1958,7 +1959,7 @@ impl State {
                     version,
                     head,
                     self.close_after_write,
-                    Some(&ctx.request_id),
+                    Some(metadata),
                 )?;
                 if complete {
                     crate::reverse_proxy::recycle_fields(response.headers);
@@ -2215,7 +2216,15 @@ fn error_response(
         bytes: message,
         chunked: false,
     };
-    if let Ok(encoded) = encode(status, &[], body, version, head, true, request_id) {
+    if let Ok(encoded) = encode(
+        status,
+        &[],
+        body,
+        version,
+        head,
+        true,
+        request_id.map(Into::into),
+    ) {
         return (encoded, status);
     }
     let protocol = match version {
@@ -2437,6 +2446,32 @@ mod tests {
 
     fn text(io: &ScriptedIo) -> String {
         String::from_utf8(io.output.clone()).unwrap()
+    }
+
+    #[test]
+    fn oversized_upgrade_required_keeps_the_version_without_header_rules() {
+        let cfg = HttpConfig {
+            routes: vec![crate::RouteConfig {
+                response_add_headers: (0..59).map(|i| (format!("X-{i}"), "v".into())).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let router = crate::Router::new(&cfg).unwrap();
+        // An ordinary GET route can receive an unsupported upgrade version.
+        // 426 needs six generated fields, one more than a normal response.
+        let mut io = ScriptedIo::new(
+            b"GET / HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+              Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        let now = Instant::now();
+        let result = tick(&mut State::new(now), &mut io, &cfg, &router, false, now);
+        assert!(!result.alive);
+        let wire = text(&io);
+        assert!(wire.starts_with("HTTP/1.1 426 "), "{wire}");
+        assert!(wire.contains("Sec-WebSocket-Version: 13\r\n"));
+        assert!(wire.contains("X-Request-Id: transport-id\r\n"));
+        assert!(!wire.contains("X-0:"), "{wire}");
     }
 
     #[test]

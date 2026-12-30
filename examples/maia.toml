@@ -501,11 +501,13 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 #   proxy_max_in_flight = 512 limits this route per worker (1..65536).
 #   proxy_health = health thresholds and optional periodic GET probes.
 #   proxy_tls  = default TLS policy for the route. See the HTTPS example below.
-# Inline and static responses can set headers. Proxy and FastCGI routes must
-# leave response headers empty. Rules for upstream request headers appear below.
+# Only inline and static handlers accept the initial headers table.
 #   headers    = string-to-string table (default empty), <=59 fields / 15872 bytes.
 #                Enabling compression reserves two fields and 64 more bytes,
 #                leaving up to 57 fields / 15808 bytes. File limits are below.
+# All route types support response_set_headers, response_add_headers and
+# response_remove_headers. These edit the final client response after cache
+# lookup and compression. Use one rule per case-insensitive name.
 # Framing/hop-by-hop headers and X-Request-Id are managed by the runtime.
 # v2 and v3 reject HTTP2-Settings and response values with leading or trailing SP/HTAB.
 # 204/205/304 require an empty body. HEAD is explicit or falls back to GET without a body.
@@ -684,6 +686,9 @@ include = "listeners/http.toml"  # Import this listener's default routes.
 # proxy_set_headers = { X-Service = "catalog" }  # Replace matching request headers.
 # proxy_add_headers = { X-Tag = "edge" }  # Append request headers without replacing existing values.
 # proxy_remove_headers = ["X-Debug", "X-Internal-Token"]  # Strip these headers before forwarding.
+# response_set_headers = { X-Content-Type-Options = "nosniff" }  # Replace or insert.
+# response_add_headers = { X-Tag = "edge" }  # Keep existing values and append one field.
+# response_remove_headers = ["Server", "X-Powered-By"]  # Remove all matching response fields.
 # proxy_max_in_flight = 512  # Bound concurrent upstream requests for this route per worker.
 #
 # [[modules.http.listeners.routes]]

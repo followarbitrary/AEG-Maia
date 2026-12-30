@@ -67,7 +67,7 @@ pub(super) fn encode(
     version: Version,
     head: bool,
     close: bool,
-    request_id: Option<&str>,
+    metadata: Option<crate::response::Metadata<'_>>,
 ) -> Result<Vec<u8>, String> {
     let mut declaration = None;
     let (length, chunked, buffered, reserve) = match body {
@@ -101,7 +101,7 @@ pub(super) fn encode(
         status,
         length,
         headers,
-        request_id,
+        metadata,
         protocol.len() + " 000 \r\n\r\n".len() + reason.len(),
         |_, value| valid_header_value(value),
     )?;
@@ -111,7 +111,7 @@ pub(super) fn encode(
     let close = close || (version == Version::Http10 && length.is_none() && !head && !no_body);
     let length = fields.length.filter(|_| !chunked).map(Decimal::new);
     let generated = [
-        request_id.map(|id| ("X-Request-Id", id)),
+        metadata.map(|m| ("X-Request-Id", m.id)),
         fields.date.as_deref().map(|value| ("Date", value)),
         fields.content_type.map(|value| ("Content-Type", value)),
         chunked.then_some(("Transfer-Encoding", "chunked")),
@@ -342,7 +342,7 @@ mod tests {
                 Version::Http11,
                 head,
                 false,
-                Some("transport"),
+                Some("transport".into()),
             )
             .unwrap();
             assert_eq!(wire.capacity(), wire.len() + extra);
@@ -361,7 +361,7 @@ mod tests {
                     version,
                     false,
                     false,
-                    Some("transport"),
+                    Some("transport".into()),
                 )
             };
             let wire = shared(MAX_RESPONSE_BODY_BYTES).unwrap();
@@ -388,7 +388,7 @@ mod tests {
                 Version::Http11,
                 false,
                 false,
-                Some(id),
+                Some(id.into()),
             )
         };
         assert!(encode_head(&[], "id\r\nX-Forged: 1").is_err());

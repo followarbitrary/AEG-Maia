@@ -337,6 +337,34 @@ fn sticky_blocks_shared_replay_of_a_public_response_without_losing_origin_fields
 }
 
 #[test]
+fn sticky_reserves_space_for_response_header_rules() {
+    let (max_fields, _) = crate::config::response_limits(false);
+    let proxy = Proxy::configured(
+        "balance = 'sticky'",
+        "response_add_headers = { X-Edge = 'v' }",
+    );
+    // The fixture supplies Date, Cache-Control and Age. The binding requires
+    // a pair of fields and the outgoing rule requires one more.
+    for (count, issued) in [(max_fields - 6, true), (max_fields - 5, false)] {
+        let extra = "X-Field: v\r\n".repeat(count);
+        let wire = format!("{extra}Content-Length: 4\r\n\r\ndata");
+        let fresh = proxy.forward("GET", &wire);
+        let headers = &fresh.0.headers;
+        assert_eq!(
+            headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("set-cookie")),
+            issued
+        );
+        assert_eq!(
+            headers.iter().any(|h| h.value == "private, no-store"),
+            issued
+        );
+        assert_eq!(collect(fresh).unwrap(), b"data");
+    }
+}
+
+#[test]
 fn sticky_reserves_compression_headers_per_route_and_skips_cache_fills() {
     let mut proxy = Proxy::configured(
         "balance = 'sticky'",

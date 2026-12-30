@@ -245,31 +245,39 @@ pub(crate) fn response(
     key: &str,
     protocol: Option<&str>,
 ) -> Result<Vec<u8>, u16> {
-    encode(ctx, key, protocol, &[]).map_err(|_| 500)
+    encode(ctx, Some(key), protocol, Vec::new()).map_err(|_| 500)
+}
+
+pub(crate) fn upgrade_required(ctx: &HttpContext) -> Result<Vec<u8>, u16> {
+    encode(ctx, None, None, Vec::new()).map_err(|_| 500)
 }
 
 /// Rebuild transport fields after verifying the upstream challenge response.
 /// Preserve end-to-end fields, including separate Set-Cookie headers.
-pub(crate) fn proxy_response(ctx: &HttpContext, headers: &[Header]) -> Result<Vec<u8>, u16> {
+pub(crate) fn proxy_response(ctx: &HttpContext, headers: Vec<Header>) -> Result<Vec<u8>, u16> {
     let key = ctx
         .header("sec-websocket-key")
         .filter(|k| valid_key(k))
         .ok_or(502u16)?;
-    encode(ctx, key, None, headers).map_err(|_| 502)
+    encode(ctx, Some(key), None, headers).map_err(|_| 502)
 }
 
 fn encode(
     ctx: &HttpContext,
-    key: &str,
+    key: Option<&str>,
     protocol: Option<&str>,
-    headers: &[Header],
+    mut headers: Vec<Header>,
 ) -> Result<Vec<u8>, &'static str> {
     if !valid_header_value(&ctx.request_id) || headers.len() > MAX_HEADERS {
         return Err("invalid response head");
     }
     let mut selected = protocol;
     let mut has_date = false;
-    for Header { name, value } in headers {
+    if let Some(rules) = ctx.response_headers.get() {
+        rules.apply(&mut headers);
+        has_date = rules.omit_date;
+    }
+    for Header { name, value } in &headers {
         if !is_token(name)
             || !valid_header_value(value)
             || forbidden_response_header(name)
@@ -293,10 +301,28 @@ fn encode(
     if selected.is_some_and(|p| !valid_protocol(ctx, p)) {
         return Err("invalid subprotocol");
     }
-    const PREFIX: &[u8] = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ";
-    let accept = accept(key);
+    let accept = key.map(accept);
+    let (prefix, connection, challenge) = match &accept {
+        Some(value) => (
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "Upgrade",
+            (
+                "Sec-WebSocket-Accept",
+                std::str::from_utf8(value).expect("ASCII Base64"),
+            ),
+        ),
+        None => (
+            "HTTP/1.1 426 Upgrade Required\r\n",
+            "Upgrade, close",
+            ("Sec-WebSocket-Version", "13"),
+        ),
+    };
     let date = (!has_date).then(current_http_date);
     let fields = [
+        Some(("Upgrade", "websocket")),
+        Some(("Connection", connection)),
+        Some(challenge),
+        key.is_none().then_some(("Content-Length", "0")),
         Some(("X-Request-Id", ctx.request_id.as_str())),
         date.as_deref().map(|value| ("Date", value)),
         protocol.map(|p| ("Sec-WebSocket-Protocol", p)),
@@ -305,18 +331,15 @@ fn encode(
         .into_iter()
         .flatten()
         .chain(headers.iter().map(|h| (h.name.as_str(), h.value.as_str())));
-    let mut size = PREFIX.len() + accept.len() + b"\r\n\r\n".len();
-    // Upgrade, Connection and Sec-WebSocket-Accept are already in PREFIX.
+    let mut size = prefix.len() + b"\r\n".len();
     for (index, (name, value)) in fields.clone().enumerate() {
-        if index >= MAX_HEADERS - 3 {
+        if index >= MAX_HEADERS {
             return Err("too many response headers");
         }
         size = add_header_size(size, name, value)?;
     }
     let mut output = crate::wire::take(&crate::wire::RESPONSE, size);
-    output.extend_from_slice(PREFIX);
-    output.extend_from_slice(&accept);
-    output.extend_from_slice(b"\r\n");
+    output.extend_from_slice(prefix.as_bytes());
     for (name, value) in fields {
         output.extend_from_slice(name.as_bytes());
         output.extend_from_slice(b": ");
@@ -414,9 +437,9 @@ pub(crate) mod tests {
                 &"x".repeat(crate::types::MAX_RESPONSE_HEADER_BYTES),
             )],
         ] {
-            assert_eq!(proxy_response(&ctx, &fields), Err(502));
+            assert_eq!(proxy_response(&ctx, fields), Err(502));
         }
-        let wire = proxy_response(&ctx, &[date, protocol]).unwrap();
+        let wire = proxy_response(&ctx, vec![date, protocol]).unwrap();
         let wire = String::from_utf8(wire).unwrap();
         assert_eq!(wire.matches("Date: ").count(), 1);
         assert!(wire.contains("Date: Sat, 08 Mar 2025 12:34:56 GMT\r\n"));

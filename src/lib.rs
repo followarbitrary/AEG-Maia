@@ -140,6 +140,28 @@ pub fn run(path: impl AsRef<Path>, registry: Registry) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    // These tests need the last close of a writer or PID file to release its
+    // lock. A fork in another test can otherwise retain an unrelated copy.
+    #[cfg(unix)]
+    pub(super) fn isolate_lock_test(name: &str) -> bool {
+        const CHILD: &str = "AEG_MAIA_LOCK_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD, name)
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{name}: {report} {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        true
+    }
+
     #[cfg(all(any(target_os = "linux", windows), target_has_atomic = "64"))]
     #[test]
     fn named_regions_preserve_base_counters_and_charge_only_their_layout() {

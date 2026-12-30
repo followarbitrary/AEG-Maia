@@ -4363,6 +4363,11 @@ mod tests {
 
     #[test]
     fn startup_signals_are_blocked_before_pid_and_restore_mask_on_success_and_error() {
+        if isolated_test(
+            "startup_signals_are_blocked_before_pid_and_restore_mask_on_success_and_error",
+        ) {
+            return;
+        }
         let dir = TestDir::new("signals");
         let config = dir.0.join("maia.toml");
         std::fs::write(&config, "").unwrap();
@@ -4406,7 +4411,11 @@ mod tests {
                     Ok(())
                 }
             })();
-            assert_eq!(result.is_err(), fail);
+            if fail {
+                assert_eq!(result.unwrap_err().to_string(), "injected startup failure");
+            } else {
+                result.unwrap();
+            }
             let restored = crate::process::SignalMask::save().unwrap().0;
             for signal in 1..=64 {
                 assert_eq!(unsafe { libc::sigismember(&restored, signal) }, unsafe {

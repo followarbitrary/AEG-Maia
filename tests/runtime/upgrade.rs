@@ -113,4 +113,7 @@ fn binary_upgrade_rolls_back_if_worker_exits_before_committed() {
     );
     assert!(!next.master.wait().success(), "{}", next.master.logs());
     assert!(!next.master.logs().contains("master: active generation="));
+    // The failed candidate received a duplicate of the serving master's
+    // lock. Closing its copy must leave the original exclusive lock intact.
+    assert!(aeg_maia::process::is_master_running(&next.pidfile()));
 }

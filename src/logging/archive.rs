@@ -34,10 +34,10 @@ pub(crate) fn file_id(file: &File) -> io::Result<FileId> {
 pub(crate) use crate::platform::windows::file_id;
 
 #[cfg(unix)]
-fn lock(file: &File, mode: libc::c_int) -> io::Result<()> {
+fn flock(file: &File, mode: libc::c_int) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     // SAFETY: flock references an open descriptor and never waits.
-    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -48,7 +48,7 @@ fn lock(file: &File, mode: libc::c_int) -> io::Result<()> {
 /// SCM_RIGHTS. An earlier master may still be draining across several upgrades.
 #[cfg(unix)]
 pub(crate) fn mark_writer(file: &File) -> io::Result<()> {
-    lock(file, libc::LOCK_SH)
+    flock(file, libc::LOCK_SH | libc::LOCK_NB)
 }
 
 // A master from before mark_writer can outlive several successors. Probe
@@ -91,7 +91,7 @@ fn regular(meta: &Metadata) -> bool {
     meta.is_file()
 }
 
-fn open_raw(path: &Path, idle: bool) -> io::Result<File> {
+fn open_raw(path: &Path, _idle: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -100,24 +100,43 @@ fn open_raw(path: &Path, idle: bool) -> io::Result<File> {
     {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-        if idle {
+        if _idle {
             // Do not archive while any process still has write access.
             options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
         }
     }
     let file = options.open(path)?;
-    #[cfg(unix)]
-    if idle {
-        lock(&file, libc::LOCK_EX)?;
-    }
     if !regular(&file.metadata()?) {
         return Err(io::Error::other("expected a regular log archive"));
     }
-    #[cfg(target_os = "linux")]
-    if idle && path.extension().is_none_or(|ext| ext != "gz") {
-        check_writers(&file)?;
-    }
     Ok(file)
+}
+
+struct IdleArchive {
+    file: File,
+}
+
+impl IdleArchive {
+    fn open(path: &Path) -> io::Result<Self> {
+        let file = open_raw(path, true)?;
+        #[cfg(unix)]
+        flock(&file, libc::LOCK_EX | libc::LOCK_NB)?;
+        let archive = Self { file };
+        #[cfg(target_os = "linux")]
+        if path.extension().is_none_or(|ext| ext != "gz") {
+            check_writers(&archive.file)?;
+        }
+        Ok(archive)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IdleArchive {
+    fn drop(&mut self) {
+        // A forked worker may still have our input open when retention
+        // cancels compression and immediately reopens the archive.
+        let _ = flock(&self.file, libc::LOCK_UN);
+    }
 }
 
 pub(crate) fn verify_name(file: &File, path: &Path) -> io::Result<()> {
@@ -235,9 +254,9 @@ impl Compressor {
         }
         // Keep a delayed job queued if an old writer still holds the raw
         // file. A failed deletion does not make that archive disappear.
-        let file = open_raw(path, true)?;
-        if file_id(&file)? == id {
-            verify_name(&file, path)?;
+        let archive = IdleArchive::open(path)?;
+        if file_id(&archive.file)? == id {
+            verify_name(&archive.file, path)?;
             fs::remove_file(path)?;
             self.waiting.retain(|job| !matches(&job.raw, job.id));
         }
@@ -248,7 +267,7 @@ impl Compressor {
 struct Compression {
     raw: PathBuf,
     id: FileId,
-    input: File,
+    input: IdleArchive,
     original: Metadata,
     remaining: u64,
     buffer: Box<[u8]>,
@@ -259,11 +278,11 @@ struct Compression {
 
 impl Compression {
     fn start(path: &Path, expected: FileId) -> io::Result<Self> {
-        let input = open_raw(path, true)?;
-        if file_id(&input)? != expected {
+        let input = IdleArchive::open(path)?;
+        if file_id(&input.file)? != expected {
             return Err(io::Error::other("log archive replaced before compression"));
         }
-        let original = input.metadata()?;
+        let original = input.file.metadata()?;
         let mut partial = path.as_os_str().to_owned();
         partial.push(".gz.part");
         let mut options = OpenOptions::new();
@@ -292,11 +311,14 @@ impl Compression {
     #[cfg(target_os = "linux")]
     fn fds(&self) -> Vec<std::os::fd::RawFd> {
         use std::os::fd::AsRawFd;
-        vec![self.input.as_raw_fd(), self.output.get_ref().as_raw_fd()]
+        vec![
+            self.input.file.as_raw_fd(),
+            self.output.get_ref().as_raw_fd(),
+        ]
     }
 
     fn verify_input(&self) -> io::Result<()> {
-        let after = self.input.metadata()?;
+        let after = self.input.file.metadata()?;
         #[cfg(unix)]
         let changed = (after.ctime(), after.ctime_nsec())
             != (self.original.ctime(), self.original.ctime_nsec());
@@ -308,7 +330,7 @@ impl Compression {
         {
             return Err(io::Error::other("log archive changed while compressing"));
         }
-        verify_name(&self.input, &self.raw)
+        verify_name(&self.input.file, &self.raw)
     }
 
     // An external truncate keeps the inode but leaves our file position
@@ -334,7 +356,7 @@ impl Compression {
     fn step(&mut self) -> io::Result<bool> {
         self.check_output(false)?;
         let n = self.remaining.min(self.buffer.len() as u64) as usize;
-        self.input.read_exact(&mut self.buffer[..n])?;
+        self.input.file.read_exact(&mut self.buffer[..n])?;
         self.output.write_all(&self.buffer[..n])?;
         self.remaining -= n as u64;
         if self.remaining > 0 {
@@ -518,6 +540,26 @@ mod tests {
         }
     }
 
+    // Other tests can fork while fs::write has the fixture open for writing.
+    // On Linux, establish that those copies have closed before testing the
+    // first compression or retention attempt. Never retry the operation under test.
+    fn write_idle(path: impl AsRef<Path>, data: impl AsRef<[u8]>) {
+        let path = path.as_ref();
+        fs::write(path, data).unwrap();
+        #[cfg(target_os = "linux")]
+        if path.extension().is_none_or(|ext| ext != "gz") {
+            let file = File::open(path).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while let Err(error) = check_writers(&file) {
+                assert!(
+                    busy(&error) && Instant::now() < deadline,
+                    "{path:?}: {error}"
+                );
+                std::thread::yield_now();
+            }
+        }
+    }
+
     fn prune(active: &Path, keep: u32, protected: &[FileId]) -> io::Result<()> {
         let mut job = Pruner::start(active, keep)?;
         while !job.step(protected, &mut Compressor::default())? {}
@@ -531,7 +573,7 @@ mod tests {
         let mut paths = Vec::new();
         for i in 0..=Compressor::CAPACITY {
             let raw = dir.path(&format!(".maia-{i:020}-0000000002"));
-            fs::write(&raw, "record").unwrap();
+            write_idle(&raw, "record");
             assert_eq!(
                 queue.enqueue(raw.clone(), id(&raw)),
                 i < Compressor::CAPACITY
@@ -557,7 +599,7 @@ mod tests {
     fn large_directories_are_scanned_across_turns() {
         let dir = Dir::new();
         for i in 0..300 {
-            fs::write(dir.path(&format!(".maia-{i:020}-0000000002")), []).unwrap();
+            write_idle(dir.path(&format!(".maia-{i:020}-0000000002")), []);
         }
         let mut job = Pruner::start(&dir.path(""), 3).unwrap();
         assert!(!job.step(&[], &mut Compressor::default()).unwrap());
@@ -580,7 +622,7 @@ mod tests {
         fs::write(&raw, "original").unwrap();
         let expected = id(&raw);
         fs::rename(&raw, dir.path(".moved")).unwrap();
-        fs::write(&raw, "other").unwrap();
+        write_idle(&raw, "other");
         assert!(Compression::start(&raw, expected).is_err());
         assert_eq!(fs::read(&raw).unwrap(), b"other");
     }
@@ -588,6 +630,11 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn a_writer_from_before_shared_locks_cannot_lose_its_tail() {
+        if crate::tests::isolate_lock_test(
+            "logging::archive::tests::a_writer_from_before_shared_locks_cannot_lose_its_tail",
+        ) {
+            return;
+        }
         let dir = Dir::new();
         let raw = dir.path(".maia-00000000000000000001-0000000002");
         fs::write(&raw, "first\n").unwrap();
@@ -622,7 +669,34 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn expiring_a_compression_does_not_wait_for_inherited_input_descriptors() {
+        let dir = Dir::new();
+        let raw = dir.path(".maia-00000000000000000001-0000000002");
+        write_idle(&raw, vec![0; 128 * 1024]);
+        let expected = id(&raw);
+        let mut queue = Compressor::default();
+        assert!(queue.enqueue(raw.clone(), expected));
+        queue.step().unwrap();
+        // A worker forked between chunks may not have closed its copy yet.
+        let job = queue.current.as_ref().unwrap();
+        let inherited = job.input.file.try_clone().unwrap();
+        let partial = job.partial.clone();
+        assert!(partial.exists());
+        queue.expire(&raw, expected).unwrap();
+        assert!(queue.is_empty());
+        assert!(!raw.exists());
+        assert!(!partial.exists());
+        drop(inherited);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn an_inherited_writer_prevents_compression_and_pruning() {
+        if crate::tests::isolate_lock_test(
+            "logging::archive::tests::an_inherited_writer_prevents_compression_and_pruning",
+        ) {
+            return;
+        }
         let dir = Dir::new();
         let raw = dir.path(".maia-00000000000000000001-0000000002");
         fs::write(&raw, "original").unwrap();
@@ -653,7 +727,7 @@ mod tests {
         let dir = Dir::new();
         let raw = dir.path("");
         let bytes = b"test log\n".repeat(65536);
-        fs::write(&raw, &bytes).unwrap();
+        write_idle(&raw, &bytes);
         let mut job = Compression::start(&raw, id(&raw)).unwrap();
         for _ in 0..4 {
             assert!(!job.step().unwrap());
@@ -676,7 +750,7 @@ mod tests {
         let dir = Dir::new();
         let raw = dir.path("");
         let bytes = b"test log\n".repeat(65536);
-        fs::write(&raw, &bytes).unwrap();
+        write_idle(&raw, &bytes);
         let mut job = Compression::start(&raw, id(&raw)).unwrap();
         assert!(!job.step().unwrap());
         let part = dir.path(".gz.part");
@@ -700,7 +774,7 @@ mod tests {
         let current = archive(200, "");
         let future = [archive(300, ""), archive(300, ".gz"), archive(400, ".gz")];
         for path in [&old, &current].into_iter().chain(&future) {
-            fs::write(path, "record").unwrap();
+            write_idle(path, "record");
         }
 
         // A scan after rollback must keep the cut exactly at its start,
@@ -758,7 +832,7 @@ mod tests {
     fn dropping_or_losing_a_publication_race_preserves_the_original() {
         let dir = Dir::new();
         let raw = dir.path("");
-        fs::write(&raw, "original").unwrap();
+        write_idle(&raw, "original");
         let partial = dir.path(".gz.part");
         let job = Compression::start(&raw, id(&raw)).unwrap();
         assert!(partial.exists());
@@ -780,7 +854,7 @@ mod tests {
             let dir = Dir::new();
             let raw = dir.path("");
             let part = dir.path(".gz.part");
-            fs::write(&raw, "initial").unwrap();
+            write_idle(&raw, "initial");
             let mut job = Compression::start(&raw, id(&raw)).unwrap();
             match case {
                 #[cfg(unix)]
@@ -828,7 +902,7 @@ mod tests {
         symlink(&other, &raw).unwrap();
         assert!(Compression::start(&raw, id(&raw)).is_err());
         fs::remove_file(&raw).unwrap();
-        fs::write(&raw, "raw").unwrap();
+        write_idle(&raw, "raw");
         symlink(&other, dir.path(".gz.part")).unwrap();
         assert!(Compression::start(&raw, id(&raw)).is_err());
         fs::remove_file(dir.path(".gz.part")).unwrap();
@@ -848,7 +922,7 @@ mod tests {
         let archive =
             |time: u64, suffix: &str| dir.path(&format!(".maia-{time:020}-0000000123{suffix}"));
         for path in [archive(3, ".gz"), archive(2, ""), archive(1, ".gz")] {
-            fs::write(path, "archive").unwrap();
+            write_idle(path, "archive");
         }
         let preserve = [
             active.clone(),

@@ -44,18 +44,34 @@ pub fn control(path: &Path, command: Control) -> std::result::Result<i32, String
     .map_err(|e| e.to_string())
 }
 
+// Probe only a fresh open, never the master's lock shared during an upgrade.
+fn probe_master_lock(file: &File) -> std::io::Result<bool> {
+    // SAFETY: file remains open throughout the nonblocking probe.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        // A concurrent fork may keep the file description alive. Do not let
+        // this read-only check prevent the next master from taking LOCK_EX.
+        // SAFETY: we just acquired the shared lock on this descriptor.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        return Ok(false);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(true)
+    } else {
+        Err(error)
+    }
+}
+
 fn running_master(path: &Path) -> Result<(File, i32)> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     // A stale/unlocked PID file must never select an unrelated process.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+    if !probe_master_lock(&file)? {
         return Err("pid file is not locked by a running master".into());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.kind() != std::io::ErrorKind::WouldBlock {
-        return Err(error.into());
     }
     let mut text = String::new();
     (&file).take(MAX_PID_BYTES + 1).read_to_string(&mut text)?;
@@ -174,8 +190,7 @@ pub fn is_master_running(path: &Path) -> bool {
     else {
         return false;
     };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-    rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
+    probe_master_lock(&file).unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -185,21 +200,9 @@ mod tests {
 
     #[test]
     fn pid_file_protects_config_inodes_and_preserves_normal_locking() {
-        // Other unit tests fork concurrently. Their children could briefly inherit
-        // this test's open flock and make a dropped PidFile appear still locked.
-        // Exec an isolated test process instead of weakening the lock assertion.
-        const CHILD: &str = "AEG_MAIA_PID_INODE_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "process::tests::pid_file_protects_config_inodes_and_preserves_normal_locking",
-                    "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "isolated PID inode test failed: {status}");
+        if crate::tests::isolate_lock_test(
+            "process::tests::pid_file_protects_config_inodes_and_preserves_normal_locking",
+        ) {
             return;
         }
         let unique = SystemTime::now()
@@ -246,7 +249,14 @@ mod tests {
         let pid_path = dir.join("master.pid");
         for _ in 0..2 {
             let pid_file = PidFile::prepare(&pid_path, &inputs).unwrap();
+            // A child of a control client can retain its probe descriptor
+            // across the next master's attempt to publish.
+            let probe = File::open(&pid_path).unwrap();
+            let inherited = probe.try_clone().unwrap();
+            assert!(!probe_master_lock(&probe).unwrap());
+            drop(probe);
             pid_file.publish().unwrap();
+            drop(inherited);
             let contents = format!("{}\n", std::process::id());
             assert_eq!(fs::read_to_string(&pid_path).unwrap(), contents);
             assert!(is_master_running(&pid_path));

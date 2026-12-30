@@ -168,6 +168,10 @@ fn partial_snapshot_resumes_without_rebuilding_and_releases_client() {
         endpoint.close_in_child(&mut fds);
         assert_eq!(fds, [endpoint.listener.as_raw_fd(), client_fd]);
         if disconnect {
+            // A concurrent fork can retain a copy of the reader. Disconnect
+            // the socket itself so the next send sees the closed peer.
+            let _inherited = reader.try_clone().unwrap();
+            reader.shutdown(std::net::Shutdown::Both).unwrap();
             drop(reader);
             endpoint.serve(unexpected);
             assert!(endpoint.reply.is_none());

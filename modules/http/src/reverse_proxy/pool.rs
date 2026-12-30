@@ -653,9 +653,22 @@ mod idle_tests {
 
     fn pair(pool: &Pool, connector: &Connector, listener: &TcpListener) -> (Socket, TcpStream) {
         let endpoint = RemoteEndpoint::new(listener.local_addr().unwrap()).unwrap();
-        let mut attempt = connector
-            .connect(ConnectRequest::new(endpoint, ConnectOptions::default()))
-            .unwrap();
+        let request = ConnectRequest::new(endpoint, ConnectOptions::default());
+        // Parallel loopback tests can briefly hit WSAENOBUFS on Windows.
+        // Retry only fixture setup, before any connection or pool permit exists.
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut attempt = loop {
+            match connector.connect(request) {
+                Err(e)
+                    if cfg!(windows)
+                        && e.raw_os_error() == Some(10055)
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                result => break result.unwrap(),
+            }
+        };
         let peer = listener.accept().unwrap().0;
         let connection = loop {
             if let Some(connection) = attempt.poll().unwrap() {
